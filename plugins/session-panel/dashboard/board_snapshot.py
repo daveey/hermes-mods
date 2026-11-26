@@ -20,8 +20,10 @@ class FrozenMap(Mapping):
     """Owned deep-frozen mapping; unlike an arbitrary proxy it has no live backing alias."""
     __slots__ = ('_data',)
 
-    def __init__(self, value=()):
-        object.__setattr__(self, '_data', MappingProxyType({freeze(k): freeze(v) for k, v in dict(value).items()}))
+    def __init__(self, value=(), *, _validated=None):
+        validated = {} if _validated is None else _validated
+        object.__setattr__(self, '_data', MappingProxyType(
+            {freeze(k, _validated=validated): freeze(v, _validated=validated) for k, v in dict(value).items()}))
 
     def __setattr__(self, name, value):
         raise TypeError('immutable mapping')
@@ -39,24 +41,30 @@ class FrozenMap(Mapping):
         return len(self._data)
 
 
-def freeze(value: Any) -> Any:
+def freeze(value: Any, *, _validated=None) -> Any:
+    validated = {} if _validated is None else _validated
     if type(value) is FrozenMap:
         return value
     if isinstance(value, Mapping):
-        return FrozenMap(value)
+        return FrozenMap(value, _validated=validated)
     if isinstance(value, (tuple, list)):
-        return tuple(freeze(v) for v in value)
+        return tuple(freeze(v, _validated=validated) for v in value)
     if isinstance(value, (set, frozenset)):
-        return frozenset(freeze(v) for v in value)
+        return frozenset(freeze(v, _validated=validated) for v in value)
     if value is None or isinstance(value, (str, bytes, int, float, bool)):
         return value
     if hasattr(value, '__dataclass_fields__') and value.__dataclass_params__.frozen:
-        _detached(value)
+        _detached(value, validated)
         return value
     raise TypeError(f'not a detached snapshot value: {type(value).__name__}')
 
 
-def _detached(value):
+def _detached(value, validated=None):
+    # Per traversal only. Strong refs prevent id reuse; mark only AFTER complete
+    # validation, never trusting cycles or a future object's mutable aliases.
+    validated = {} if validated is None else validated
+    if id(value) in validated:
+        return
     if value is None or isinstance(value, (str, bytes, int, float, bool)):
         return
     if type(value) is FrozenMap:
@@ -65,11 +73,13 @@ def _detached(value):
         raise TypeError('unowned mapping proxy inside frozen value')
     if isinstance(value, (tuple, frozenset)):
         for item in value:
-            _detached(item)
+            _detached(item, validated)
+        validated[id(value)] = value
         return
     if hasattr(value, '__dataclass_fields__') and value.__dataclass_params__.frozen:
         for item in fields(value):
-            _detached(getattr(value, item.name))
+            _detached(getattr(value, item.name), validated)
+        validated[id(value)] = value
         return
     raise TypeError(f'mutable nested snapshot value: {type(value).__name__}')
 
@@ -649,12 +659,21 @@ class SnapshotStore:
                 'scope_receipts': {s: p.scope_receipts for s, p in self._parts.items()},
                 'failures': self._failures})
 
-    def pin(self, chat):
+    def admission(self, chat):
+        """Refresh the exact admission without constructing a discarded snapshot.
+
+        This is the same vector refresh and original-clock preservation as pin;
+        it supplies no projection snapshot and grants no publication authority.
+        """
         with self._lock:
             self._live()
-            # Refresh the vector, never its original first-admission clocks.
             self._admit(chat, 'pin')
-            return self._snapshot(), self._admissions[chat]
+            return self._admissions[chat]
+
+    def pin(self, chat):
+        with self._lock:
+            admission = self.admission(chat)
+            return self._snapshot(), admission
 
     def current(self, admission):
         with self._lock:

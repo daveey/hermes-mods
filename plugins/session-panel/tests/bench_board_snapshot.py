@@ -20,6 +20,13 @@ import time
 import threading
 
 
+def run_contention(*args, **kwargs):
+    # Same real SQL/CoreReaders fixture, extended through SourceCoordinator,
+    # Feed's serialized writer, normal transformer and authenticated ASGI writes.
+    from contention_snapshot import run_contention as measured
+    return measured(*args, **kwargs)
+
+
 def run(args):
     started_cpu, started_thread = time.process_time_ns(), time.thread_time_ns()
     with tempfile.TemporaryDirectory(prefix='panel-snapshot-bench-', dir=os.environ.get('TMPDIR')) as temp:

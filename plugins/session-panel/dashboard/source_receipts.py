@@ -29,18 +29,25 @@ EVENTS = frozenset(('source_received', 'source_error', 'capture_start', 'capture
     'forgotten', 'writer_request', 'writer_acquire', 'writer_release', 'window_end'))
 
 
-def detached(value):
+def detached(value, *, _memo=None):
     """Exact JSON custody, including dataclass-keyed maps without string coercion."""
     if is_dataclass(value) and not isinstance(value, type):
-        return {'type': type(value).__name__, **{f.name: detached(getattr(value, f.name)) for f in fields(value)}}
+        memo = _memo if getattr(type(value), '__dataclass_params__').frozen else None
+        if memo is not None and id(value) in memo:
+            return memo[id(value)][1]
+        result = {'type': type(value).__name__,
+                  **{f.name: detached(getattr(value, f.name), _memo=_memo) for f in fields(value)}}
+        if memo is not None:
+            memo[id(value)] = (value, result)
+        return result
     if isinstance(value, Mapping):
         if all(isinstance(k, str) for k in value):
-            return {k: detached(v) for k, v in value.items()}
-        return {'entries': [[detached(k), detached(v)] for k, v in value.items()]}
+            return {k: detached(v, _memo=_memo) for k, v in value.items()}
+        return {'entries': [[detached(k, _memo=_memo), detached(v, _memo=_memo)] for k, v in value.items()]}
     if isinstance(value, (tuple, list)):
-        return [detached(v) for v in value]
+        return [detached(v, _memo=_memo) for v in value]
     if isinstance(value, (set, frozenset)):
-        return sorted((detached(v) for v in value), key=encode)
+        return sorted((detached(v, _memo=_memo) for v in value), key=encode)
     if isinstance(value, bytes):
         return {'type': 'bytes', 'base64': base64.b64encode(value).decode('ascii')}
     if value is None or isinstance(value, (str, int, float, bool)):
@@ -90,27 +97,54 @@ class ReceiptLog:
         with self.lock:
             return self.dropped_records == 0 and not self.write_errors
 
-    def _value(self, event, data):
+    def _value(self, event, data, *, shared=None):
         current = threading.current_thread()
         birth = getattr(current, '_panel_receipt_birth', None)
         if birth is None:
             birth = uuid4().hex
             setattr(current, '_panel_receipt_birth', birth)
-        return {**self.identity, **detached(data), 'schema': SCHEMA, 'event': event,
+        # One owned encoding only: no retained memo, no changed wire shape or
+        # record limits. Repeated immutable certificates remain exact JSON but
+        # need not recursively detach their complete scope sets per chat.
+        return {**self.identity, **(shared or {}), **detached(data, _memo={}), 'schema': SCHEMA, 'event': event,
                 'window_id': self.window_id, 'record_id': uuid4().hex,
                 'wall_ns': time.time_ns(), 'monotonic_ns': time.monotonic_ns(),
                 'thread_id': threading.get_native_id(), 'thread_birth': birth}
 
-    def record(self, event, **data):
+    @staticmethod
+    def _validate(event, data):
         if event not in EVENTS:
             raise ValueError('unknown source receipt event')
-        # Common identities cannot be replaced by payload fields.
         reserved = set(IDENTITY_FIELDS) | {'schema', 'event', 'window_id', 'record_id', 'wall_ns', 'monotonic_ns',
                                            'thread_id', 'thread_birth'}
         if reserved.intersection(data):
             raise ValueError('receipt payload cannot override custody identity')
+
+    def record_batch(self, event, records, *, shared):
+        """Detach common capture fields once, scoped to this synchronous batch.
+
+        Each event still receives independent real custody clocks, encoding,
+        bounded enqueue and loss accounting. No state is retained for a later
+        capture; mutable common fields are detached before consuming records.
+        """
+        self._validate(event, shared)
         try:
-            raw = encode(self._value(event, data)) + b'\n'
+            owned = detached(shared, _memo={})
+        except (TypeError, ValueError):
+            # Preserve normal encoding-error/loss accounting, not a valid empty
+            # batch when its common custody cannot be represented.
+            return [self.record(event, **shared)]
+        return [self._record(event, data, shared=owned) for data in records]
+
+    def record(self, event, **data):
+        return self._record(event, data)
+
+    def _record(self, event, data, *, shared=None):
+        self._validate(event, data)
+        if shared is not None and set(shared).intersection(data):
+            raise ValueError('batch fields cannot override common custody')
+        try:
+            raw = encode(self._value(event, data, shared=shared)) + b'\n'
         except (TypeError, ValueError) as exc:
             with self.lock:
                 self.dropped_records += 1

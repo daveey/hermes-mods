@@ -1,0 +1,199 @@
+"""Same disposable SQL fixture extended through scheduler/writer/authenticated ASGI.
+
+Private raw receipts stay in the caller's evidence directory. No live services,
+extra projection slots, lowered budgets or synthetic successful receipts.
+"""
+from contextlib import closing
+from collections import Counter
+import copy
+import json
+import os
+from pathlib import Path
+import sqlite3
+import sys
+import threading
+import time
+
+
+def run_contention(fixture, monkeypatch, root, *, chats, shared_cards=40, rounds=2):
+    from hermes_cli import kanban_db, kanban_chat_links as links, plugin_events
+    from hermes_state import SessionDB
+    from fastapi import FastAPI
+    from starlette.testclient import TestClient
+    from hermes_cli.plugin_host_http_auth import with_hosted_admission
+    from test_source_receipts import receipts, read_log
+    from hermes_cli.kanban_db_connect import connect
+    import subprocess
+    import hashlib
+    from test_source_analysis import A
+    from test_source_coordinator_core import drain
+    r, first_local, first_remote, ksa = fixture
+    api = sys.modules[type(r).__module__]
+    fm = r.snapshot_feed_helpers()
+    path = r.boards()[0][1]
+    root.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv('HERMES_HUB_STATE', str(root / 'hub-state'))
+    sessions = [f'S{i}' for i in range(chats)]
+    # Replace the graph fixture's deliberately minimal session table with the
+    # actual core schema. Every board/canonical reader stays production-shaped.
+    r.release()
+    state_path = r.state_db()
+    with closing(sqlite3.connect(state_path)) as state, state:
+        state.execute('DROP TABLE sessions')
+    db = SessionDB(db_path=state_path)
+    for sid in sessions:
+        db.create_session(sid, source='desktop')
+    db.close()
+    local = connect(path)
+    remote = connect(r.ksc.shadow_path('default'))
+    local_ids, remote_ids = [first_local], [first_remote]
+    for conn, ids, label, sid in ((local, local_ids, 'Local', 'S0'), (remote, remote_ids, 'Remote', 'elsewhere')):
+        for n in range(1, shared_cards):
+            ids.append(kanban_db.create_task(conn, title=f'{label} shared {n}', session_id=sid))
+        conn.executemany("UPDATE tasks SET status='ready' WHERE id=?", [(tid,) for tid in ids])
+    # Use actual memberships, not a reader-return stub.
+    local.executemany('DELETE FROM kanban_notify_subs WHERE task_id=?', [(tid,) for tid in local_ids])
+    local.executemany("INSERT INTO kanban_notify_subs(task_id,platform,chat_id,created_at) VALUES (?,'tui',?,1)",
+        [(tid, sid) for tid in local_ids for sid in sessions[1:]])
+    remote.executemany('UPDATE tasks SET created_on=? WHERE id=?', [('remote-test', tid) for tid in remote_ids])
+    remote.executemany('INSERT OR IGNORE INTO task_chat_links(uid,task_id,chat_gateway,chat_profile,chat_session,kind,released,created_at) VALUES (?,?,?,?,?,?,0,1)',
+        [(links.link_uid(tid,'local-test','default',sid,'shepherd'),tid,'local-test','default',sid,'shepherd') for tid in remote_ids for sid in sessions])
+    local.commit(); remote.commit()
+    # A full independent canonical reader/reducer control per chat. Pin only the
+    # presentation read clock; all scheduler/admission/receipt clocks remain real.
+    clock = lambda: 1800000000.
+    control = fm.Feed(r, emit=lambda _: None, clock=clock)
+    bases = {sid: dict(session=sid, lineage=[sid], requests=[], outcome_json=None,
+        rentals=[], processes=[], subagents=[], input_errors=[], gateway='local-test', profile='default') for sid in sessions}
+    def controls():
+        with r.batch(sessions):
+            result = {sid: control.compute(sid, base=bases[sid])['model'] for sid in sessions}
+        r.release()
+        return result
+    initial_controls = controls()
+    emitted = []
+    monkeypatch.setattr(plugin_events, 'broadcast_plugin_event', lambda *args: emitted.append(args[-1]))
+    f = fm.Feed(r, emit=api._emit, clock=clock)
+    mods = Path(__file__).resolve().parents[3]
+    import hermes_state
+    core = Path(hermes_state.__file__).resolve().parent
+    def sha(directory):
+        return subprocess.check_output(['git','-C',str(directory),'rev-parse','HEAD'],text=True).strip()
+    provenance = dict(boot_id=Path('/proc/sys/kernel/random/boot_id').read_text().strip(),pid=os.getpid(),
+        process_birth_ticks=int(Path('/proc/self/stat').read_text().rsplit(')',1)[1].split()[19]),
+        runtime_sha=sha(core),core_sha=sha(core),mods_sha=sha(mods),
+        api_generation=type(r).__module__,serving_gateway='local-test',profile='default',
+        source_diff_sha256=hashlib.sha256(subprocess.check_output(['git','-C',str(mods),'diff','HEAD'])).hexdigest())
+    log = receipts().ReceiptLog(root / 'receipts.jsonl', identity=provenance,
+        queue_bytes=256*1024*1024, max_record_bytes=32*1024*1024, segment_bytes=256*1024*1024)
+    f.install_receipts(log)  # BEFORE even the first cold admission
+    f.watch(sessions)
+    lane = f.compose_board_sources(lambda: r, gateway='local-test', profile='default')
+    phases, expectations_by_endpoint, errors, contender_calls = [], {}, [], Counter()
+    monkeypatch.setattr(sys.modules[api._FEED_KEY], 'PROCESS_FEED', f)
+    monkeypatch.setattr(api, '_request_profile', lambda: api.LAUNCH_PROFILE)
+    app = FastAPI(); app.state.auth_required = True; app.include_router(api.router)
+    def record_expectations(models, start):
+        assert log.flush()
+        rows = read_log(log.path)
+        for event in rows:
+            if event['monotonic_ns'] < start:
+                continue
+            pubs = [event['publication']] if event['event']=='model_stored' else []
+            for pub in pubs:
+                adm = pub['admission']; sid = pub['session']
+                key = json.dumps([event['window_id'],adm['id'],adm['chat']],sort_keys=True)
+                expected = []
+                for section, model_rows in models[sid]['sections'].items():
+                    for row in model_rows:
+                        if row['id'] not in local_ids + remote_ids:
+                            continue
+                        expected.append(dict(owner={k:row[k] for k in ('id','key','gateway','profile','board')},
+                            section=section,title=row['title'],status={'detail':row['detail']},actions=copy.deepcopy(row['actions'])))
+                assert expected
+                expectations_by_endpoint[key] = dict(window_id=event['window_id'],admission=adm,rows=expected)
+    release, entered, finished = threading.Event(), threading.Event(), threading.Event()
+    original_external = r.external_capture
+    held = [False]
+    def capture(*a, **kw):
+        if held[0]:
+            entered.set()
+            if not release.wait(90):
+                raise TimeoutError('bounded held external fixture')
+        return original_external(*a, **kw)
+    monkeypatch.setattr(r, 'external_capture', capture)
+    started_cpu, started_wall = time.process_time_ns(), time.monotonic_ns()
+    try:
+        with TestClient(with_hosted_admission(app, True)) as client:
+            def catchup():
+                response = client.post('/changes', json={'sessions':sessions})
+                assert response.status_code == 200
+                assert set(response.json()['bundles']) == set(sessions)
+            # Cold snapshot and materialization cost retained in this same trace.
+            began = time.monotonic_ns()
+            f.changes(sessions); drain(lane); catchup()
+            phases.append(dict(name='cold',start_ns=began,end_ns=time.monotonic_ns()))
+            record_expectations(initial_controls, began)
+            for n in range(rounds):
+                # Deterministic simultaneous writer contenders: no sleep-based
+                # timing claim. Canonical, age, heartbeat and full all execute.
+                ready, go = threading.Event(), threading.Event()
+                def contend():
+                    try:
+                        ready.set(); assert go.wait(30)
+                        for name, operation in (
+                            ('canonical', f.refresh_decisions), ('age', lambda: f._publish({}, age_only=True)),
+                            ('heartbeat', f.beat), ('full', lambda: f._publish(f._compute_all(sessions)))):
+                            operation(); contender_calls[name] += 1
+                    except BaseException as e:
+                        errors.append(repr(e))
+                    finally:
+                        r.release(); finished.set()
+                thread = threading.Thread(target=contend, name='fixture-writer-contenders')
+                thread.start(); assert ready.wait(5)
+                began = time.monotonic_ns()
+                local.execute('UPDATE tasks SET title=? WHERE id=?',(f'Local burst {n}',first_local)); local.commit()
+                remote.execute('UPDATE tasks SET title=? WHERE id=?',(f'Remote burst {n}',first_remote)); remote.commit()
+                go.set(); drain(lane); catchup(); thread.join(90)
+                assert not thread.is_alive() and not errors, errors
+                phases.append(dict(name=f'burst-{n}',start_ns=began,end_ns=time.monotonic_ns()))
+                record_expectations(controls(), began)
+            # Start actual strict external capture first, THEN commit NEW local
+            # writes. The external role must not own writer/projection capacity.
+            held[0] = True
+            remote.execute('UPDATE tasks SET title=? WHERE id=?',('Remote held final',first_remote)); remote.commit()
+            lane.step(); assert entered.wait(10)
+            began = time.monotonic_ns()
+            local.execute('UPDATE tasks SET title=? WHERE id=?',('Local during held external',first_local)); local.commit()
+            lane.step()
+            deadline = time.monotonic()+30
+            while time.monotonic()<deadline:
+                lane.step()
+                if all(any(row['id']==first_local and row['title']=='Local during held external'
+                    for row in f.bundles[sid]['bundle']['tasks']) for sid in sessions):
+                    break
+                lane.service_wake.wait(.01); lane.service_wake.clear()
+            assert not release.is_set()
+            assert all(any(row['id']==first_local and row['title']=='Local during held external'
+                for row in f.bundles[sid]['bundle']['tasks']) for sid in sessions), 'local publication stalled behind strict capture'
+            phases.append(dict(name='new-local-while-external-held',start_ns=began,end_ns=time.monotonic_ns()))
+            # Inspect independent local+last-known remote semantics at this cut.
+            # Release/drain before final canonical controls to avoid claiming
+            # absence while a source is deliberately unobserved.
+            release.set(); held[0]=False; drain(lane); catchup()
+            record_expectations(controls(), began)
+    finally:
+        release.set(); held[0]=False
+        f.stopped.set(); lane.close(); r.release()
+        local.close(); remote.close(); control.stopped.set()
+        assert log.close()
+    rows=read_log(log.path)
+    manifest=dict(schema='panel-semantic-expectations/1',cases=list(expectations_by_endpoint.values()))
+    report=A.analyze_records(rows,receipts=receipts(),expectations=manifest)
+    result=dict(schema='board-snapshot-contention/1',chats=chats,shared_cards=shared_cards,
+        phases=phases,contender_calls=dict(contender_calls),analysis=report,
+        process_cpu_ns=time.process_time_ns()-started_cpu,wall_ns=time.monotonic_ns()-started_wall,
+        errors=errors,unactivated=True)
+    (root/'expectations.json').write_text(json.dumps(manifest,indent=2))
+    (root/'report.json').write_text(json.dumps(result,indent=2))
+    return result

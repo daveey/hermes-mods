@@ -562,7 +562,10 @@ def _writer_triple(A, wid, writers, pub, where, model_mono, thread):
             A.err('writer_thread_mismatch', f'{where}: writer {n} thread differs from publication thread'); ok = False
         if rec.get('feed_epoch') != pub['feed_epoch']:
             A.err('writer_feed_epoch_mismatch', f'{where}: writer {n} feed_epoch'); ok = False
-        if rec.get('producer_kind') != PRODUCER or rec.get('producer_kind') != pub['writer'].get('producer_kind'):
+        # An age/canonical/full writer may carry an EXACT earlier projection.
+        # The direct-vs-carried join below separately requires its prior writer.
+        if rec.get('producer_kind') not in (PRODUCER, 'decisions', 'age', 'heartbeat', 'full') \
+                or rec.get('producer_kind') != pub['writer'].get('producer_kind'):
             A.err('writer_producer_mismatch', f'{where}: writer {n} producer_kind'); ok = False
         if rec.get('requested_ns') != pub['writer'].get('requested_ns') or not _int(rec.get('requested_ns')):
             A.err('writer_clock_mismatch', f'{where}: writer {n} requested_ns'); ok = False
@@ -824,6 +827,8 @@ def _check_publications(A, by_event, caps, receipts, writers, projections):
                and s['monotonic_ns'] <= x['p']['writer']['requested_ns']
                and span[1] <= e['monotonic_ns'])
         if own:
+            if x['p']['writer']['producer_kind'] != PRODUCER:
+                A.err('writer_producer_mismatch', x['w'] + ': direct projection requires board writer')
             direct[pid].append(x)
             if len(direct[pid]) > 1:
                 A.err('projection_multiple_publications', pid)

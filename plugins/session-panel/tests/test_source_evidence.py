@@ -113,6 +113,20 @@ def test_real_cold_measurement_has_complete_evidence(measured):
     assert result['valid'], result
 
 
+def test_nonboard_writer_cannot_claim_a_new_projection(measured):
+    rows = copy.deepcopy(measured)
+    original = next(r for r in rows if r['event'] == 'model_stored')
+    writer = original['publication']['writer']['writer_id']
+    for row in rows:
+        if row.get('writer_id') == writer:
+            row['producer_kind'] = 'age'
+        if row.get('publication', {}).get('writer', {}).get('writer_id') == writer:
+            row['publication']['writer']['producer_kind'] = 'age'
+    result = se.audit(rows)
+    assert not result['valid']
+    assert result['counts']['error_codes'].get('writer_producer_mismatch'), result
+
+
 @pytest.mark.parametrize('event', ['source_received', 'projection_start', 'projection_end',
     'writer_request', 'writer_acquire', 'writer_release'])
 def test_omitted_actual_stage_is_not_valid(measured, event):

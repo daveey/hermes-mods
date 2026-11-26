@@ -54,13 +54,22 @@ def partial_readers(module, snapshot, admission, canonical_base):
     scopes may retain same-lineage prior visible rows for known scoped keys; no
     dependency is promoted to membership and no other owner's row is borrowed.
     """
+    # Index only the pinned demand's keys, never the union's unrequested rows.
+    # Retain producer multiplicity so competing details remain ambiguous.
+    scopes = tuple((source, snapshot.parts[source], demand)
+                   for source, demand in admission.required_scopes.items() if source in snapshot.parts)
+    keys_by_id, details_by_key, owners_by_id = {}, {}, {}
+    for source, part, demand in scopes:
+        for key in part.scope_keys.get(demand.id, part.stale_scope_keys.get(demand.id, ())):
+            keys_by_id.setdefault(key.card_id, set()).add(key)
+            if key in part.details:
+                details_by_key.setdefault(key, []).append((source, part.details[key]))
+                owners_by_id.setdefault(key.card_id, set()).add(key)
+
     class PartialReaders(module.SnapshotReaders):
         def _scopes(self):
             # Deliberately NOT the strict adapter's certification path.
-            for source, demand in admission.required_scopes.items():
-                part = snapshot.parts.get(source)
-                if part is not None:
-                    yield source, part, demand
+            yield from scopes
 
         def _keys(self, part, demand):
             return part.scope_keys.get(demand.id, part.stale_scope_keys.get(demand.id, ()))
@@ -106,8 +115,7 @@ def partial_readers(module, snapshot, admission, canonical_base):
                     if key in part.rows and (terminal or part.rows[key].get('status') not in ('done', 'archived', 'cancelled'))]
 
         def card_key(self, key):
-            found = [(source, part.details[key]) for source, part, demand in self._scopes()
-                     if key in self._keys(part, demand) and key in part.details]
+            found = details_by_key.get(key, ())
             if len(found) != 1:
                 if found:
                     self.diagnostics.append(f'ambiguous detail producer for {key}')
@@ -120,15 +128,14 @@ def partial_readers(module, snapshot, admission, canonical_base):
 
         def card_ref(self, card_id, board, row=None):
             row = row or {}
-            owners = {key for _, part, demand in self._scopes() for key in self._keys(part, demand)
-                      if key.card_id == card_id and key in part.details}
+            owners = owners_by_id.get(card_id, ())
             if len(owners) > 1:
                 # The legacy bundle.cards wire input is ID-keyed. Do not feed
                 # either owner's detail to both rows through that lossy boundary.
                 self.diagnostics.append(f'ambiguous legacy detail id {card_id}')
                 return None
-            keys = {key for _, part, demand in self._scopes() for key in self._keys(part, demand)
-                    if key.card_id == card_id and key.board == (row.get('board') or board or 'default')
+            keys = {key for key in keys_by_id.get(card_id, ())
+                    if key.board == (row.get('board') or board or 'default')
                     and all(not row.get(name) or row[name] == getattr(key, name) for name in ('gateway', 'profile'))}
             if len(keys) != 1:
                 if keys:

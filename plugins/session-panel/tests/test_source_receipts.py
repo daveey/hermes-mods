@@ -34,6 +34,29 @@ def read_log(path):
     return [json.loads(line) for p in paths if p.is_file() for line in p.read_text().splitlines()]
 
 
+def test_record_detaches_shared_snapshot_once_without_changing_json(tmp_path, monkeypatch):
+    from dataclasses import dataclass
+    m = receipts()
+    @dataclass(frozen=True)
+    class Certificate:
+        refs: tuple
+    shared = Certificate(('scope',))
+    state = {str(i): shared for i in range(78)}
+    expected = m.detached(state)
+    original, calls = m.fields, []
+    def counted(value):
+        calls.append(value)
+        return original(value)
+    monkeypatch.setattr(m, 'fields', counted)
+    log = m.ReceiptLog(tmp_path / 'shared.jsonl', identity=identity())
+    try:
+        assert log.record('source_received', current_state=state)
+        assert len(calls) == 1, 'encoded shared certificate detached once per scope'
+    finally:
+        assert log.close()
+    assert read_log(log.path)[0]['current_state'] == expected
+
+
 class MemoryLog:
     def __init__(self):
         self.events = []
@@ -439,3 +462,40 @@ def test_validator_rejects_cross_window_runtime_or_malformed_inclusion(mutation)
         record['publications'] = {'not': 'a collection'}
     result = m.validate_records(log.events)
     assert not result['valid'] and result['fulfilled'] == 0
+
+
+def test_batch_common_data_has_exact_json_and_no_cross_batch_alias(tmp_path):
+    m = receipts()
+    shared = {'coverage': ['before'], 'label': 'shared'}
+    log = m.ReceiptLog(tmp_path / 'batch.jsonl', identity=identity())
+    def records():
+        shared['coverage'].append('after')
+        yield {'session': 'S0'}
+        yield {'session': 'S1'}
+    assert log.record_batch('admitted', records(), shared=shared) == [True, True]
+    assert log.record_batch('admitted', [{'session': 'S2'}], shared=shared) == [True]
+    assert log.close()
+    rows = [r for r in read_log(log.path) if r['event'] == 'admitted']
+    for i, row in enumerate(rows):
+        expected = dict(session=f'S{i}', label='shared', coverage=['before'] if i < 2 else ['before', 'after'])
+        assert m.encode({k: row[k] for k in expected}) == m.encode(expected)
+    assert len({r['record_id'] for r in rows}) == 3
+    assert rows[0]['monotonic_ns'] <= rows[1]['monotonic_ns'] <= rows[2]['monotonic_ns']
+
+
+def test_batch_keeps_identity_refusals_and_bounded_loss_accounting(tmp_path):
+    m = receipts()
+    log = m.ReceiptLog(tmp_path / 'bounded-batch.jsonl', identity=identity(), max_record_bytes=1)
+    with pytest.raises(ValueError, match='custody identity'):
+        log.record_batch('admitted', [{}], shared={'pid': 1})
+    assert log.record_batch('admitted', [{'session': 'S0'}, {'session': 'S1'}], shared={}) == [False, False]
+    assert log.dropped_records == 2
+    assert not log.close()
+
+
+def test_batch_bad_common_value_invalidates_window(tmp_path):
+    m = receipts()
+    log = m.ReceiptLog(tmp_path / 'bad-batch.jsonl', identity=identity())
+    assert log.record_batch('admitted', [{'session': 'S0'}], shared={'bad': object()}) == [False]
+    assert log.dropped_records == 1 and log.encoding_errors
+    assert not log.close()

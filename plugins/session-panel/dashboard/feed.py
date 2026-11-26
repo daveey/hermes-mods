@@ -677,9 +677,15 @@ class Feed:
             lane.pop(s, None)
 
     # ── computing ───────────────────────────────────────────────────────────
-    @staticmethod
-    def reducer(bundle, *, now):
-        return _model().reduce_panel(bundle, now=now, wire=True)
+    def reducer(self, bundle, *, now):
+        reduce = getattr(self, '_snapshot_reduce', None) or _model().reduce_panel
+        return reduce(bundle, now=now, wire=True)
+
+    def prepare_board_projection(self):
+        # Registration owns code discovery. A composed worker only borrows this
+        # feed generation's immutable functions; hot reload constructs a new Feed.
+        self._snapshot_reduce = _model().reduce_panel
+        self._snapshot_projector = _projection()
 
     @staticmethod
     def _source_module():
@@ -808,12 +814,14 @@ class Feed:
         Callers acquire canonical inputs separately for this exact lineage. B2b
         owns scheduling and production route cutover; this method starts no work.
         """
-        return _projection().project(self, store, chat, canonical_base=canonical_base, pin=pin, seq=seq,
+        projector = getattr(self, '_snapshot_projector', None) or _projection()
+        return projector.project(self, store, chat, canonical_base=canonical_base, pin=pin, seq=seq,
                                      external_capture=external_capture)
 
     def carry_board_observations(self, store, previous, captured):
         """Pure, exact-parent-fenced canonical pull-clock carriage; no hydration."""
-        return _projection().observe(self, store, previous, captured)
+        projector = getattr(self, '_snapshot_projector', None) or _projection()
+        return projector.observe(self, store, previous, captured)
 
     def project_boards(self, store, canonical_bases, *, pins=None):
         """Shared-store full/catch-up composition, with one immutable pin per chat."""
@@ -886,7 +894,8 @@ class Feed:
             inputs = timed('panel_inputs_s', read_inputs, session, lineage)
         return timed('reduction_s', panel_bundle, session, lineage, tasks, done, cards,
                      computed_at=read_at, computed_seq=seq, inputs=inputs,
-                     canonical_seq=canonical_seq, base=base, _defer_model=_defer_model)
+                     canonical_seq=canonical_seq, base=base,
+                     reducer=getattr(self, '_snapshot_reduce', None), _defer_model=_defer_model)
 
     def _decision_result(self, session, base, seq, *, failed):
         """Set read availability only from the newest completed scoped attempt."""

@@ -42,6 +42,14 @@ class StageCost:
         if event != 'c_call':
             return
         name = getattr(function, '__name__', '')
+        # Most C calls are dict/list/attribute operations in immutable graph
+        # validation. They cannot be any counted boundary; avoid inspecting
+        # module/owner/MRO on those millions of unrelated calls.
+        if name not in ('execute', 'executemany', 'executescript', 'connect', 'connect_ex',
+                        'send', 'sendall', 'sendto', 'sendmsg', 'recv', 'recv_into',
+                        'recvfrom', 'recvfrom_into', 'recvmsg', 'recvmsg_into',
+                        'read', 'write', 'do_handshake'):
+            return
         module = getattr(function, '__module__', '')
         if name == 'connect' and module in ('sqlite3', '_sqlite3'):
             self.counters['db_opens'] += 1
@@ -295,6 +303,7 @@ class SourceCoordinator:
 
     def __init__(self, feed, reader_factory, *, gateway, profile, readers=None):
         self.feed, self.reader_factory = feed, reader_factory
+        feed.prepare_board_projection()
         self.gateway, self.profile = gateway, profile
         rd = feed.readers if readers is None else readers
         modules = rd.snapshot_modules()
@@ -347,9 +356,14 @@ class SourceCoordinator:
                             coordinator_epoch=self.store.epoch, **data)
 
     def _admission_receipts(self, admissions, *, current_state, **data):
-        for admission in admissions:
-            self._record('admitted', admission=admission, chat=admission.chat,
-                         current_state=current_state, **data)
+        recorder = self._receipt_log()
+        if recorder is not None:
+            # The source record retains exact shared current-state custody.
+            # Shared capture metadata is detached once without changing any
+            # Admission, per-record clocks, JSON fields or bounded enqueue.
+            recorder.record_batch('admitted',
+                (dict(admission=admission, chat=admission.chat) for admission in admissions),
+                shared=dict(feed_epoch=self.feed.epoch, coordinator_epoch=self.store.epoch, **data))
 
     def inherit(self, retirement):
         """Use B1's compatible stopped-store transfer; never copy live workers.
@@ -520,7 +534,7 @@ class SourceCoordinator:
         for s in sessions:
             if s in self.chats:
                 self._queue_generations[s] = self._queue_generations.get(s, 0) + 1
-                admission = self.store.pin(self.chats[s])[1]
+                admission = self.store.admission(self.chats[s])
                 signature = (admission.required_versions, admission.required_scopes,
                              admission.required_failures, admission.missing_versions)
                 previous = self.projection_attempts.get(s)
@@ -838,41 +852,46 @@ class SourceCoordinator:
                     return
                 parts = rd.capture_external(demands, {}, snapshot.parts, hints={source: hint}, raw=raw)
                 part, = parts
-                with self.lock:
-                    accepted, admissions = self.store.accept_external(part, prior)
-                    self._remember_external(accepted, raw)
             else:
                 part = rd.capture_local(source, previous, demands, hint)
-                accepted, admissions = self.store.accept_local(part, prior)
-            disposition = 'accepted'
             with self.lock:
                 if self.closed:
                     return
+                if source == self.external:
+                    accepted, admissions = self.store.accept_external(part, prior)
+                    self._remember_external(accepted, raw)
+                else:
+                    accepted, admissions = self.store.accept_local(part, prior)
+                disposition = 'accepted'
                 # Success does not renew a failure budget; only changed source /
                 # exact demand does. Unknown returned coverage is failed work.
                 unknown = self.store.pending(source)
                 self._settle_attempts(source, attempted, unknown)
                 if source == self.external:
                     self.feed._board_capture_failures.update(sid.chat.session_id for sid in unknown)
+                state = self.store.receipt_state() if measured else None
+                if measured:
+                    changed = set(part.tombstones) | set(part.invalidated_keys)
+                    for name in ('rows', 'details', 'edges'):
+                        old = getattr(previous, name) if previous is not None else {}
+                        new = getattr(part, name)
+                        changed.update(k for k in set(old) | set(new) if old.get(k) != new.get(k))
+                    if previous is not None and previous.remote_parents != part.remote_parents:
+                        changed.update(previous.rows)
+                    # Projection pins take this same coordinator lock. Publish
+                    # immutable custody before exposing the accepted source to
+                    # those workers, including already-running FIFO contenders.
+                    # Receipt sinks remain asynchronous; never flush here.
+                    self._record('source_received', **receipt_data, receipt=part.receipt,
+                        current_state=state, metrics=part.metrics, changed_keys=frozenset(changed),
+                        old_membership=previous.memberships if previous is not None else (),
+                        new_membership=accepted.parts[source].memberships,
+                        elapsed_ns=time.monotonic_ns() - started,
+                        thread_cpu_ns=time.thread_time_ns() - cpu)
+                    self._admission_receipts(admissions, current_state=state, **receipt_data)
                 self._queue(ad.chat.session_id for ad in admissions)
                 self._changed(ad.chat.session_id for ad in admissions)
                 self.completed.put(('source', source, part))
-                state = self.store.receipt_state() if measured else None
-            if measured:
-                changed = set(part.tombstones) | set(part.invalidated_keys)
-                for name in ('rows', 'details', 'edges'):
-                    old = getattr(previous, name) if previous is not None else {}
-                    new = getattr(part, name)
-                    changed.update(k for k in set(old) | set(new) if old.get(k) != new.get(k))
-                if previous is not None and previous.remote_parents != part.remote_parents:
-                    changed.update(previous.rows)
-                self._record('source_received', **receipt_data, receipt=part.receipt,
-                    current_state=state, metrics=part.metrics, changed_keys=frozenset(changed),
-                    old_membership=previous.memberships if previous is not None else (),
-                    new_membership=accepted.parts[source].memberships,
-                    elapsed_ns=time.monotonic_ns() - started,
-                    thread_cpu_ns=time.thread_time_ns() - cpu)
-                self._admission_receipts(admissions, current_state=state, **receipt_data)
         except self.module.StaleCapture:
             disposition = 'superseded'
             # A losing CAS must not poison a newer accepted source. A reset or
