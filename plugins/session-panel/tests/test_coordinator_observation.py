@@ -37,6 +37,119 @@ def observed(graph, monkeypatch, tmp_path):
         f.stopped.set(); lane.close(); c.close()
 
 
+def test_hidden_demand_lease_does_not_rehydrate_unchanged_capture(observed, monkeypatch, request):
+    from hermes_cli.kanban_db_connect import connect
+    from hermes_cli import kanban_db
+    r, f, owner, remote_conn, remote, now = observed
+    # Exercise the actual saved BoardLane constructor route, not a direct call
+    # that could conceal a missing active composed-owner fence.
+    lane = feedmod.BoardLane(f, lambda: r)
+    if lane is not owner:
+        request.addfinalizer(lane.close)
+    def settle():
+        if lane is owner:
+            drain(owner)
+        else:
+            # Legacy run() consumes the event before step(); its step() alone
+            # does not. Drive both real owners so a removed fence is rejected
+            # for redundant hidden hydration, not a source-driver mismatch.
+            f._board.clear()
+            lane.step()
+            for worker in list(lane.active.values()):
+                worker.join(3)
+            lane.service()
+            drain(owner)
+    calls, captures = [], []
+    compute, capture = f.compute, r.capture_local
+    def counted(session, **kwargs):
+        calls.append(session)
+        return compute(session, **kwargs)
+    def captured(*args, **kwargs):
+        captures.append(1)
+        return capture(*args, **kwargs)
+    monkeypatch.setattr(f, 'compute', counted)
+    monkeypatch.setattr(r, 'capture_local', captured)
+    # S1 is requested by catch-up but never the mounted visible panel.
+    payload = f.changes_bytes(['S0', 'S1'], subscriber='window', visible_session='S0')
+    assert json.loads(payload)['bundles']['S1']['model']['version'] == 1
+    settle()
+    assert f._board_requested['S1'] == now[0] + 75.0
+    calls.clear()
+    initial = {s: f.bundles[s]['board_projection'].admission.id for s in ('S0', 'S1')}
+    from pathlib import Path
+    with closing(connect(Path(owner.sources[0].canonical_path))) as local:
+        unrelated = kanban_db.create_task(local, title='Unrelated source row', session_id='unwatched')
+        local.commit()
+        for turn in range(3):
+            now[0] += 1
+            # A genuine board source change runs capture, but changes no row in
+            # either demanded scope. No forged successful capture/receipt.
+            local.execute('UPDATE tasks SET title=? WHERE id=?', (str(turn), unrelated)); local.commit()
+            f.changes_bytes(['S0', 'S1'], subscriber='window', visible_session='S0')
+            settle()
+            assert f._board_requested['S1'] == now[0] + 75.0
+            assert {s: f.bundles[s]['board_projection'].admission.id for s in initial} == initial
+    assert len(captures) >= 3, 'unchanged-capture boundary was not exercised'
+    assert not calls, 'a demanded hidden panel was hydrated again for unchanged scoped inputs'
+    assert not lane.pending
+    assert all(s != 'S1' for s, _ in f._panel_subscribers.values())
+    now[0] += 76
+    lane.service()
+    assert 'S1' not in f._board_requested, 'demand lease did not expire'
+
+
+def test_legacy_hidden_external_mark_is_required_for_real_attach(graph, monkeypatch, tmp_path):
+    from hermes_cli.kanban_db_connect import connect
+    from hermes_cli import kanban_db
+    r, local_id, remote, ksa = graph
+    monkeypatch.setenv('HERMES_HUB_STATE', str(tmp_path / 'hub-state'))
+    monkeypatch.setenv('HERMES_PANEL_EXTERNAL_VISIBLE_ONLY', '1')
+    now = [1800000000.]
+    monkeypatch.setattr(ksa.time, 'time', lambda: now[0])
+    f = feedmod.Feed(r, emit=lambda _: None, clock=lambda: now[0])
+    lane = feedmod.BoardLane(f, lambda: r)  # genuine non-opted-in legacy control
+    def settle():
+        for worker in list(lane.active.values()):
+            worker.join(3)
+            assert not worker.is_alive()
+        lane.service()
+    try:
+        f.changes(['S0', 'S1'])
+        f.changes_bytes([], subscriber='a', visible_session='S0')
+        f.changes_bytes([], subscriber='b', visible_session='S1')
+        lane.step(); settle()
+        assert not f._board_dirty
+        f.changes_bytes([], subscriber='b', visible_session=None)
+        lane.service()
+        assert not f._board_requested
+        assert 'S1' not in f._board_dirty, 'fixture failed to start from a clean hidden chat'
+        expected = next(t for t in f.bundles['S1']['bundle']['tasks'] if t['id'] == remote)['title']
+        with closing(connect(r.boards()[0][1])) as c:
+            kanban_db.create_task(c, title='Unrelated capture wake', session_id='unwatched')
+            c.commit()
+        # No local delta affects S1. The genuine legacy external-visible-only
+        # boundary must conservatively mark it dirty because it was excluded
+        # from capture, even though its actual remote rows stayed unchanged.
+        now[0] += 1
+        actual_changes, board_changes = [], r.board_changes
+        def changes(cursor):
+            change, next_cursor = board_changes(cursor)
+            actual_changes.append(change.affects(f.bundles['S1']))
+            return change, next_cursor
+        monkeypatch.setattr(r, 'board_changes', changes)
+        lane.step(); settle()
+        assert actual_changes == [False], 'fixture local change affected the hidden chat'
+        assert 'S1' in f._board_dirty, 'legacy capture lost the hidden-chat dirty mark'
+        f.changes_bytes(['S1'], subscriber='a', visible_session='S0')
+        lane.service(); settle()
+        assert 'S1' not in f._board_dirty
+        assert f._board_requested['S1'] == now[0] + 75
+        tasks = f.bundles['S1']['bundle']['tasks']
+        assert next(t for t in tasks if t['id'] == remote)['title'] == expected
+    finally:
+        f.stopped.set(); lane.close(); r.release()
+
+
 def test_observation_only_real_replica(observed, monkeypatch):
     r, f, lane, c, remote, now = observed
     before = {s: f.bundles[s]['bundle'] for s in ('S0', 'S1')}

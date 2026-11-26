@@ -17,6 +17,26 @@ spec.loader.exec_module(model)
 NOW = 1795281000
 
 
+def test_title_cleaner_does_not_run_python_range_scan_per_character(monkeypatch):
+    def forbidden(_):
+        raise AssertionError('title cleaner rescanned emoji ranges for each character')
+    monkeypatch.setattr(model, 'ord', forbidden, raising=False)
+    assert model.clean('  A normal card title  ') == 'A normal card title'
+    assert model.clean('before ' + chr(0x1F600) + ' after') == 'before after'
+
+
+def test_title_cleaner_matches_previous_integer_ranges_over_unicode():
+    # Exhaustive codepoint parity, including surrogates and variation selectors.
+    # No fonts, regex glyph classes or private captured titles enter this test.
+    def previous(value):
+        return model.flat(''.join(c for c in value if not any(
+            lo <= ord(c) <= hi for lo, hi in model._EMOJI_RANGES)))
+    for start in range(0, 0x110000, 4096):
+        value = ''.join(map(chr, range(start, min(start + 4096, 0x110000))))
+        assert model.clean(value) == previous(value), hex(start)
+
+
+
 def canonical_outcome(kind='done', revision=9):
     stripe = {'done': 'done', 'running': 'none', 'decision': 'stuck', 'unresolved': 'attention', 'waiting': 'waiting', 'muted': 'blocked'}[kind]
     return {'kind': kind, 'status': {'status_version': 1, 'revision': revision, 'generation': 3,

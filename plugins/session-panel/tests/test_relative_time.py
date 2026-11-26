@@ -7,6 +7,67 @@ from test_feed import make, feedmod, detail
 NOW = 1800000000
 
 
+def test_wire_encoding_visits_only_containers_and_parses_each_clock_once(monkeypatch):
+    rel = feedmod._model()._relative
+    token = rel.relative(NOW, 'elapsed')
+    calls, parses = [], []
+    encode, parts = rel.encode, rel.parts
+    def counted(value):
+        calls.append(type(value))
+        return encode(value)
+    def parsed(value):
+        parses.append(value)
+        return parts(value)
+    monkeypatch.setattr(rel, 'encode', counted)
+    monkeypatch.setattr(rel, 'parts', parsed)
+    source = {'id': 'plain', 'number': 42, 'detail': 'age ' + token,
+              'details': ['plain', 'started ' + token, {'title': 'nested'}],
+              'rows': [{'title': 'ordinary', 'enabled': True}]}
+    before = copy.deepcopy(source)
+    result = rel.encode(source)
+    assert source == before
+    assert result['details'] == ['plain', 'started', {'title': 'nested'}]
+    assert result['clock_text']['details'] == [['plain'], ['started ', {'timestamp': float(NOW), 'format': 'elapsed'}], {'title': 'nested'}]
+    assert parses == ['age ' + token, 'started ' + token]
+    assert all(kind in (dict, list) for kind in calls), calls
+    result['rows'][0]['title'] = 'changed'
+    assert source == before
+
+
+
+def test_wire_encoder_retains_legacy_nested_list_and_token_semantics():
+    import itertools
+    rel = feedmod._model()._relative
+    def previous(value):
+        if isinstance(value, list):
+            return [previous(v) for v in value]
+        if not isinstance(value, dict):
+            return value
+        result, clocks = {}, {}
+        for k, v in value.items():
+            if isinstance(v, str) and (p := rel.parts(v)):
+                result[k] = rel._TOKEN.sub('', v).strip(' ·')
+                clocks[k] = p
+            elif isinstance(v, list) and any(isinstance(s, str) and rel.parts(s) for s in v):
+                result[k] = [rel._TOKEN.sub('', s).strip(' ·') if isinstance(s, str) else previous(s) for s in v]
+                clocks[k] = [rel.parts(s) or [s] if isinstance(s, str) else s for s in v]
+            else:
+                result[k] = previous(v)
+        if clocks:
+            result['clock_text'] = clocks
+        return result
+    values = [' · plain · ', '', rel.relative(NOW, 'elapsed'),
+              'due ' + rel.relative(NOW + 1, 'remaining') + ' · ',
+              '\x1eunknown:1\x1f', None, 42, True,
+              {'detail': rel.relative(NOW, 'ago')},
+              [' · nested literal · ', {'title': 'nested'}]]
+    for left, right in itertools.product(values, repeat=2):
+        for value in ({'text': left, 'items': [left, right]}, [left, right]):
+            before = copy.deepcopy(value)
+            assert rel.encode(value) == previous(value)
+            assert value == before
+
+
 def test_clipping_never_loses_the_deadline_behind_a_long_location():
     rel = feedmod._model()._relative
     text = f'waiting {rel.relative(NOW - 600, "elapsed")} · {rel.relative(NOW + 60, "remaining")} left (until a fixed date)'

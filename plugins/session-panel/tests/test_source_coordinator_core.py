@@ -517,8 +517,16 @@ def test_slow_pure_projection_does_not_block_new_peer(api, board, monkeypatch, d
 
 
 def drain(lane):
-    # Join only owned bounded work; event barriers position races, never sleeps.
-    for _ in range(40):
+    import time
+    # This is a bounded TEST DRIVER, not an admission/publication budget.
+    # Two source completions can each queue the whole watched population; a
+    # fixed forty turns cannot service >=64 chats through two projection slots.
+    turns = max(40, 4 * max(len(getattr(lane, 'chats', {})), len(lane.pending),
+                            len(lane.active)))
+    deadline = time.monotonic() + 120
+    for _ in range(turns):
+        if time.monotonic() >= deadline:
+            break
         lane.step()
         workers = list(lane.active.values()) + list(getattr(lane, 'acquiring', {}).values())
         for worker in workers:
@@ -554,6 +562,24 @@ def test_manual_drain_consumes_completion_wake_before_quiescence():
     drain(lane)
     assert steps == [0, 1]
     assert not wake.is_set()
+
+
+def test_manual_drain_covers_current_maximum_two_source_population():
+    from types import SimpleNamespace
+    wake = threading.Event()
+    remaining = dict.fromkeys(range(158))
+    turns = []
+    def step():
+        wake.clear()
+        turns.append(len(remaining))
+    def service():
+        for key in list(remaining)[:2]:
+            remaining.pop(key)
+    lane = SimpleNamespace(step=step, service=service, active={}, pending=remaining,
+                           acquiring={}, feed=SimpleNamespace(_board=wake))
+    drain(lane)
+    assert not remaining
+    assert len(turns) == 79
 
 
 @pytest.mark.parametrize('route', ['compute', 'full', 'tick', 'catchup', 'board', 'keyed'])

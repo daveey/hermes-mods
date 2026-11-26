@@ -118,9 +118,14 @@ _EMOJI_RANGES = (
 )
 
 
+# Same integer codepoint ranges as Desktop; precompute the bounded deletion
+# table once, not a Python range/ord scan on every title character and row.
+_EMOJI_DELETE = dict.fromkeys(point for lo, hi in _EMOJI_RANGES for point in range(lo, hi + 1))
+
+
 def clean(value):
     """Display text without emoji glyphs the fonts cannot draw, whitespace collapsed."""
-    return flat(''.join(c for c in text(value) if not any(lo <= ord(c) <= hi for lo, hi in _EMOJI_RANGES)))
+    return flat(text(value).translate(_EMOJI_DELETE))
 
 
 def short_dur(value):

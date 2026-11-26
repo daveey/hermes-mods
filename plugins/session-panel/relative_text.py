@@ -48,19 +48,40 @@ def encode(value):
     see the static wording; new clients insert relative text using their local clock.
     """
     if isinstance(value, list):
-        return [encode(v) for v in value]
+        return [encode(v) if isinstance(v, (dict, list)) else v for v in value]
     if not isinstance(value, dict):
         return value
     result, clocks = {}, {}
     for k, v in value.items():
-        if isinstance(v, str) and (p := parts(v)):
-            result[k] = _TOKEN.sub('', v).strip(' ·')
-            clocks[k] = p
-        elif isinstance(v, list) and any(isinstance(s, str) and parts(s) for s in v):
-            result[k] = [_TOKEN.sub('', s).strip(' ·') if isinstance(s, str) else encode(s) for s in v]
-            clocks[k] = [parts(s) or [s] if isinstance(s, str) else s for s in v]
+        if isinstance(v, str):
+            p = parts(v) if '\x1e' in v else None
+            if p:
+                result[k] = _TOKEN.sub('', v).strip(' ·')
+                clocks[k] = p
+            else:
+                result[k] = v
+        elif isinstance(v, list):
+            # Parse once, then reuse the exact typed parts for clock_text.
+            # Ordinary literals need no regex or recursive encode call.
+            values, templates, timed = [], [], False
+            for item in v:
+                p = parts(item) if isinstance(item, str) and '\x1e' in item else None
+                if p:
+                    values.append(_TOKEN.sub('', item).strip(' ·'))
+                    templates.append(p)
+                    timed = True
+                else:
+                    values.append(encode(item) if isinstance(item, (dict, list)) else item)
+                    templates.append([item] if isinstance(item, str) else item)
+            if timed:
+                # Legacy mixed-list encoding strips every literal in a timed
+                # list, including ordinary strings without a token.
+                result[k] = [s.strip(' ·') if isinstance(s, str) else s for s in values]
+                clocks[k] = templates
+            else:
+                result[k] = values
         else:
-            result[k] = encode(v)
+            result[k] = encode(v) if isinstance(v, dict) else v
     if clocks:
         result['clock_text'] = clocks
     return result
