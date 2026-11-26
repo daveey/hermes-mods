@@ -13,16 +13,103 @@ import queue
 import sys
 import threading
 import time
+import types
 from typing import Any
 from uuid import uuid4
 
 log = logging.getLogger('session-panel')
 
 
+_monitor_lock = threading.RLock()
+_monitor_stages = {}
+_monitor_id = None
+_monitor_name = 'session-panel-stage-' + uuid4().hex
+_C_CALLABLES = (types.BuiltinFunctionType, types.MethodDescriptorType)
+_IO_NAMES = frozenset(('execute', 'executemany', 'executescript', 'connect', 'connect_ex',
+                       'send', 'sendall', 'sendto', 'sendmsg', 'recv', 'recv_into',
+                       'recvfrom', 'recvfrom_into', 'recvmsg', 'recvmsg_into',
+                       'read', 'write', 'do_handshake'))
+
+
+def _monitor_call(code, offset, function, arg):
+    # Most CALL events are Python functions, or unrelated native helpers. Avoid
+    # thread lookup and bound callback dispatch before this exact boundary test.
+    if type(function) not in _C_CALLABLES or function.__name__ not in _IO_NAMES:
+        return
+    stage = _monitor_stages.get(threading.get_ident())
+    if stage is not None:
+        stage._count(function, arg)
+
+
+def _start_monitor(stage):
+    global _monitor_id
+    monitor = getattr(sys, 'monitoring', None)
+    if monitor is None:
+        return False
+    with _monitor_lock:
+        thread = threading.get_ident()
+        if thread in _monitor_stages:
+            stage.reason = 'preexisting_stage_monitor'
+            return True
+        if _monitor_id is None:
+            for tool_id in range(5, -1, -1):
+                if monitor.get_tool(tool_id) is not None:
+                    continue
+                try:
+                    monitor.use_tool_id(tool_id, _monitor_name)
+                except ValueError:
+                    continue
+                _monitor_id = tool_id
+                monitor.register_callback(tool_id, monitor.events.CALL, _monitor_call)
+                monitor.set_events(tool_id, monitor.events.CALL)
+                break
+            else:
+                return False  # do not evict another profiler; retain the strict fallback
+        _monitor_stages[thread] = stage
+        stage.monitor_id = _monitor_id
+        stage.reason = None
+    return True
+
+
+def _finish_monitor(stage):
+    global _monitor_id
+    monitor = sys.monitoring
+    with _monitor_lock:
+        tool_id = stage.monitor_id
+        owned = monitor.get_tool(tool_id) == _monitor_name
+        if owned:
+            # register_callback returns the actual current callback. Do not
+            # clobber a successor even if it reused this tool's name/events.
+            callback = monitor.register_callback(tool_id, monitor.events.CALL, _monitor_call)
+            if callback is not _monitor_call:
+                monitor.register_callback(tool_id, monitor.events.CALL, callback)
+                owned = False
+            if monitor.get_events(tool_id) != monitor.events.CALL:
+                owned = False
+        if not owned:
+            for active in _monitor_stages.values():
+                active.reason = 'monitor_replaced'
+        _monitor_stages.pop(threading.get_ident(), None)
+        if not _monitor_stages:
+            if owned:
+                monitor.set_events(tool_id, 0)
+                monitor.register_callback(tool_id, monitor.events.CALL, None)
+                monitor.free_tool_id(tool_id)
+            _monitor_id = None
+        stage.monitor_id = None
+    if stage.reason is not None:
+        return dict(available=False, reason=stage.reason)
+    if sys.getprofile() is not None:
+        return dict(available=False, reason='profiler_replaced')
+    return dict(available=True, **stage.counters)
+
+
 class StageCost:
     """Explicit thread-local CPython C-boundary counter, not a syscall tracer.
 
     Counts SQLite connection/execute and socket/SSL I/O attempts in this thread.
+    CALL-only monitoring avoids Python frame/return telemetry when available;
+    the strict profile fallback and all interference/availability fences remain.
     Existing/replaced profilers remain untouched and produce unavailable evidence,
     never zero costs. Rows/VM steps are supplied only by actual capture adapters.
     """
@@ -30,17 +117,22 @@ class StageCost:
         self.counters = dict(db_opens=0, sql_calls=0, network_calls=0)
         self.hook = self._profile
         self.reason = 'not_started'
+        self.monitor_id = None
 
     def start(self):
         if sys.getprofile() is not None:
             self.reason = 'preexisting_profiler'
             return
+        if _start_monitor(self):
+            return
         self.reason = None
         sys.setprofile(self.hook)
 
     def _profile(self, frame, event, function):
-        if event != 'c_call':
-            return
+        if event == 'c_call':
+            self._count(function)
+
+    def _count(self, function, first_arg=None):
         name = getattr(function, '__name__', '')
         # Most C calls are dict/list/attribute operations in immutable graph
         # validation. They cannot be any counted boundary; avoid inspecting
@@ -54,6 +146,10 @@ class StageCost:
         if name == 'connect' and module in ('sqlite3', '_sqlite3'):
             self.counters['db_opens'] += 1
         owner = getattr(function, '__self__', None)
+        # CALL exposes an optimized unbound C descriptor plus its receiver;
+        # c_call exposes the bound builtin. Count both exact call shapes.
+        if owner is None and isinstance(function, types.MethodDescriptorType):
+            owner = first_arg
         bases = type(owner).__mro__
         if name in ('execute', 'executemany', 'executescript') and any(
                 base.__module__ == 'sqlite3' and base.__name__ in ('Connection', 'Cursor') for base in bases):
@@ -65,6 +161,8 @@ class StageCost:
             self.counters['network_calls'] += 1
 
     def finish(self):
+        if self.monitor_id is not None:
+            return _finish_monitor(self)
         if self.reason is not None:
             return dict(available=False, reason=self.reason)
         if sys.getprofile() is not self.hook:
@@ -316,6 +414,9 @@ class SourceCoordinator:
         for source in (*self.sources, self.external):
             self.store.add_source(source)
         self.lock = threading.RLock()
+        self._receipt_pending = set()
+        self._receipt_ready = threading.Event()
+        self._receipt_ready.set()
         self.completed = queue.SimpleQueue()
         self._completion_pending = False
         self.pending, self.active, self.acquiring = {}, {}, {}
@@ -871,24 +972,26 @@ class SourceCoordinator:
                     self.feed._board_capture_failures.update(sid.chat.session_id for sid in unknown)
                 state = self.store.receipt_state() if measured else None
                 if measured:
-                    changed = set(part.tombstones) | set(part.invalidated_keys)
-                    for name in ('rows', 'details', 'edges'):
-                        old = getattr(previous, name) if previous is not None else {}
-                        new = getattr(part, name)
-                        changed.update(k for k in set(old) | set(new) if old.get(k) != new.get(k))
-                    if previous is not None and previous.remote_parents != part.remote_parents:
-                        changed.update(previous.rows)
-                    # Projection pins take this same coordinator lock. Publish
-                    # immutable custody before exposing the accepted source to
-                    # those workers, including already-running FIFO contenders.
-                    # Receipt sinks remain asynchronous; never flush here.
-                    self._record('source_received', **receipt_data, receipt=part.receipt,
-                        current_state=state, metrics=part.metrics, changed_keys=frozenset(changed),
-                        old_membership=previous.memberships if previous is not None else (),
-                        new_membership=accepted.parts[source].memberships,
-                        elapsed_ns=time.monotonic_ns() - started,
-                        thread_cpu_ns=time.thread_time_ns() - cpu)
-                    self._admission_receipts(admissions, current_state=state, **receipt_data)
+                    self._receipt_pending.add(source)
+                    self._receipt_ready.clear()
+            if measured:
+                # Frozen exact source/admission custody precedes any new pin.
+                # Detachment/encoding/enqueue run outside coordinator/store locks.
+                changed = set(part.tombstones) | set(part.invalidated_keys)
+                for name in ('rows', 'details', 'edges'):
+                    old = getattr(previous, name) if previous is not None else {}
+                    new = getattr(part, name)
+                    changed.update(k for k in set(old) | set(new) if old.get(k) != new.get(k))
+                if previous is not None and previous.remote_parents != part.remote_parents:
+                    changed.update(previous.rows)
+                self._record('source_received', **receipt_data, receipt=part.receipt,
+                    current_state=state, metrics=part.metrics, changed_keys=frozenset(changed),
+                    old_membership=previous.memberships if previous is not None else (),
+                    new_membership=accepted.parts[source].memberships,
+                    elapsed_ns=time.monotonic_ns() - started,
+                    thread_cpu_ns=time.thread_time_ns() - cpu)
+                self._admission_receipts(admissions, current_state=state, **receipt_data)
+            with self.lock:
                 self._queue(ad.chat.session_id for ad in admissions)
                 self._changed(ad.chat.session_id for ad in admissions)
                 self.completed.put(('source', source, part))
@@ -923,22 +1026,24 @@ class SourceCoordinator:
                 self._admission_receipts(failed_admissions, current_state=state, **receipt_data)
             log.warning('session-panel source capture failed: %s', source.producer, exc_info=True)
         finally:
-            if measured:
-                assert cost is not None
-                io_cost = cost.finish()
-                if io_cost.get('available') is True and part is not None:
-                    # These are actual adapter counters, not inferred zeros for
-                    # adapters which cannot supply rows/VM-step observations.
-                    io_cost.update({k: part.metrics[k] for k in ('rows_returned', 'vm_steps')
-                                    if k in part.metrics})
-                self._record('capture_end', **receipt_data, disposition=disposition, error=failure,
-                    receipt=part.receipt if part is not None else None,
-                    strict_capture=raw,
-                    metrics=part.metrics if part is not None else {},
-                    io_cost=io_cost,
-                    current_state=self.store.receipt_state(),
-                    elapsed_ns=time.monotonic_ns() - started,
-                    thread_cpu_ns=time.thread_time_ns() - cpu)
+            try:
+                if measured:
+                    assert cost is not None
+                    io_cost = cost.finish()
+                    if io_cost.get('available') is True and part is not None:
+                        io_cost.update({k: part.metrics[k] for k in ('rows_returned', 'vm_steps')
+                                        if k in part.metrics})
+                    self._record('capture_end', **receipt_data, disposition=disposition, error=failure,
+                        receipt=part.receipt if part is not None else None,
+                        strict_capture=raw, metrics=part.metrics if part is not None else {},
+                        io_cost=io_cost, current_state=self.store.receipt_state(),
+                        elapsed_ns=time.monotonic_ns() - started,
+                        thread_cpu_ns=time.thread_time_ns() - cpu)
+            finally:
+                with self.lock:
+                    self._receipt_pending.discard(source)
+                    if not self._receipt_pending:
+                        self._receipt_ready.set()
 
     def _acquire_local(self, rd, stamp):
         for source in self.sources:
@@ -1065,25 +1170,33 @@ class SourceCoordinator:
         disposition, failure = 'error', None
         cost = StageCost() if measured else None
         io_cost, computation_end, computation_cpu = None, None, None
+        pinned_at = receipt_at = None
         try:
-            with self.lock:
-                chat = self.chats[s]
-                tickets = self.tickets.pop(s, [])
-                token = self.tokens[s]
-                if token is not self.feed._watch_tokens.get(s):
-                    raise RuntimeError('snapshot watch was replaced')
-                pin = self.store.pin(chat)
-                queued_generation = self._queue_generations.get(s, 0)
-                lineage = pin[0].watches[chat].lineage_tuple
-                demand = pin[1].required_scopes[self.external]
-                raw = self.external_raw.get(demand.id)
-                captured = (raw[1] if raw is not None
-                            and raw[0] == pin[1].required_versions.get(self.external) else ())
+            while True:
+                self._receipt_ready.wait()
+                with self.lock:
+                    if self._receipt_pending:
+                        continue
+                    chat = self.chats[s]
+                    tickets = self.tickets.pop(s, [])
+                    token = self.tokens[s]
+                    if token is not self.feed._watch_tokens.get(s):
+                        raise RuntimeError('snapshot watch was replaced')
+                    pin = self.store.pin(chat)
+                    queued_generation = self._queue_generations.get(s, 0)
+                    lineage = pin[0].watches[chat].lineage_tuple
+                    demand = pin[1].required_scopes[self.external]
+                    raw = self.external_raw.get(demand.id)
+                    captured = (raw[1] if raw is not None
+                                and raw[0] == pin[1].required_versions.get(self.external) else ())
+                    break
             if measured:
+                pinned_at = time.monotonic_ns()
                 self._record('projection_start', projection_attempt_id=projection_attempt_id,
                     chat=chat, admission=pin[1], pinned_versions=pin[1].required_versions,
                     frozen_demands=pin[1].required_scopes,
-                    current_state=self.store.receipt_state())
+                    current_state=self.store.receipt_state(chat))
+                receipt_at = time.monotonic_ns()
                 assert cost is not None
                 cost.start()
             base = self._base(s, lineage)
@@ -1106,10 +1219,6 @@ class SourceCoordinator:
             else:
                 projection = self.feed.project_board(self.store, chat, canonical_base=base, pin=pin,
                                                      external_capture=captured)
-                if captured:
-                    bundle = self.feed.readers.advance_external(self.module.thaw(projection.bundle), captured)
-                    bundle['model'] = self.feed.reducer(bundle, now=self.feed.clock())
-                    projection = replace(projection, bundle=self.module.freeze(bundle))
             # Bind to the watch that owned this pin, never a same-name watch
             # installed while base selection or pure projection was in flight.
             projection = replace(projection, watch_token=token,
@@ -1207,7 +1316,7 @@ class SourceCoordinator:
                 if io_cost is None:
                     io_cost = cost.finish()
                     computation_end, computation_cpu = time.monotonic_ns(), time.thread_time_ns()
-                state = self.store.receipt_state()
+                state = self.store.receipt_state(pin[1].chat if pin is not None else None)
                 if state['closed']:
                     disposition = 'retired'
                 elif pin is not None and state['watches'].get(pin[1].chat) != pin[0].watches.get(pin[1].chat):
@@ -1224,6 +1333,10 @@ class SourceCoordinator:
                     projected_membership_rows=(len(projection.bundle.get('tasks', ()))
                         + len(projection.bundle.get('done', ())) if projection is not None else None),
                     io_cost=io_cost,
+                    projection_stage_ns=dict(
+                        pin_wait=None if pinned_at is None else pinned_at - started,
+                        receipt_start=None if receipt_at is None else receipt_at - pinned_at,
+                        pure=None if receipt_at is None else computation_end - receipt_at),
                     elapsed_ns=computation_end - started, thread_cpu_ns=computation_cpu - cpu,
                     total_worker_elapsed_ns=time.monotonic_ns() - started)
                 if disposition in {'no_change', 'superseded'} and pin is not None:

@@ -164,13 +164,22 @@ def capture_local(readers, source, prior_part, demands, hints):
         readers.snapshot_feed_helpers().with_done_run_stats(
             [raw[_key(source, tid)] for tid in refresh], conn)
         memberships = tuple(Membership(_key(source, tid), sid, role) for (sid, tid), role in pairs.items())
-        details, edges, per_scope = {}, {}, {}
+        members_by_session = {}
+        for index, member in enumerate(memberships):
+            members_by_session.setdefault(member.session, []).append((index, member))
+        selected_order = {tid: index for index, tid in enumerate(selected)}
+        scoped_memberships = {}
+        details, edges, per_scope, traversal_refs = {}, {}, {}, {}
         feed = readers.snapshot_feed_helpers()
         # Walk exactly the existing breadth-first depth/card-bound chain. Work is
         # shared by CardKey across all scopes, never hydrated once per chat.
         for sid, demand in demands.items():
-            seeds = [tid for tid in selected if any((s, tid) in pairs for s in demand.lineage)
-                     and selected[tid].get('status') in LISTED_STATUSES]
+            scoped_memberships[sid] = tuple(member for _, member in sorted({
+                index: member for session in demand.lineage
+                for index, member in members_by_session.get(session, ())}.items()))
+            listed_ids = sorted({member.card.card_id for member in scoped_memberships[sid]},
+                                key=selected_order.__getitem__)
+            seeds = [tid for tid in listed_ids if selected[tid].get('status') in LISTED_STATUSES]
             seeds.extend(k.card_id for k in sorted(demand.refs)
                          if (k.gateway, k.profile, k.board) == (source.gateway, source.profile, source.board))
             queue = [(tid, selected.get(tid), 0) for tid in dict.fromkeys(seeds)]
@@ -207,12 +216,17 @@ def capture_local(readers, source, prior_part, demands, hints):
                 status = detail['task'].get('status')
                 if depth >= feed.CHAIN_DEPTH or status in feed.TERMINAL or status == 'running':
                     continue
-                for ref in feed.chain_refs(listed, thaw(detail)):
+                # The same immutable detail/seed row is traversed for every
+                # scope. Decode/discover once per exact row-presence variant;
+                # retain independent per-scope BFS depth/card bounds and reach.
+                variant = (key, listed is not None)
+                if variant not in traversal_refs:
+                    traversal_refs[variant] = tuple(feed.chain_refs(listed, thaw(detail)))
+                for ref in traversal_refs[variant]:
                     if ref not in seen:
                         queue.append((ref, None, depth + 1))
             # Membership includes done rows even though Feed only walks live rows.
-            reachable.update(_key(source, tid) for tid in selected
-                             if any((s, tid) in pairs for s in demand.lineage))
+            reachable.update(_key(source, tid) for tid in listed_ids)
             per_scope[sid] = frozenset(reachable)
         conn.rollback()
     # Projection is canonical and detached, outside the SQL transaction. Cached
@@ -238,7 +252,8 @@ def capture_local(readers, source, prior_part, demands, hints):
     invalidated = (frozenset(previous.rows) | frozenset(previous.details) if previous and full
                    else frozenset(_key(source, tid) for tid in dirty))
     return SourcePart(receipt, rows, memberships, edges, remote_parents, details, tombstones,
-                      scope_keys=per_scope, metrics=metrics, invalidated_keys=invalidated)
+                      scope_keys=per_scope, metrics=metrics, invalidated_keys=invalidated,
+                      scope_memberships=scoped_memberships)
 
 
 @dataclass(frozen=True)
@@ -308,6 +323,7 @@ def capture_external_raw(readers, demands, refs, hints, *, previous_keys=None):
     if any(not isinstance(encoded, (tuple, list)) for encoded in captured.values()):
         raise ValueError('invalid canonical external collection')
     inventory = dict(inventory)
+    inventory['upstream_annotations'] = readers.snapshot_external_annotations(inventory)
     inventory['dependency_inputs'] = _dependency_inputs(
         readers, external_demands, hint, deadline, previous_keys or {}, captured)
     return ExternalCapture(source, demands, external_demands, hint, before, start, captured, inventory)
@@ -427,7 +443,7 @@ def _external_closure(readers, rows, scope_keys, demands, hints, deadline):
     snapshots are separate observations, not falsely labelled one transaction.
     """
     feed = readers.snapshot_feed_helpers()
-    details, edges, unknown, conns = {}, {}, set(), {}
+    details, edges, unknown, conns, traversal_refs = {}, {}, set(), {}, {}
     with ExitStack() as stack:
         for sid, demand in demands.items():
             seeds = set(scope_keys[sid]) | set(demand.refs)
@@ -477,8 +493,11 @@ def _external_closure(readers, rows, scope_keys, demands, hints, deadline):
                 hydrated += 1
                 status = details[key]['task'].get('status')
                 if depth < feed.CHAIN_DEPTH and status not in feed.TERMINAL and status != 'running':
+                    variant = (key, row is not None)
+                    if variant not in traversal_refs:
+                        traversal_refs[variant] = tuple(feed.chain_refs(row, thaw(details[key])))
                     queue.extend((replace(key, card_id=ref), None, depth + 1)
-                                 for ref in feed.chain_refs(row, thaw(details[key]))
+                                 for ref in traversal_refs[variant]
                                  if replace(key, card_id=ref) not in seen)
             scope_keys[sid] = frozenset(reachable)
     if time.monotonic() > deadline:

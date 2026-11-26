@@ -179,6 +179,8 @@ def project(feed, store, chat, *, canonical_base, pin=None, seq=None, external_c
     errors += rd.diagnostics
     bundle['board_errors'] = list(dict.fromkeys(errors))
     bundle = canonical_overlay(bundle, canonical_base)
+    if external_capture:
+        bundle = feed.readers.advance_external(bundle, external_capture)
     bundle['model'] = feed.reducer(bundle, now=feed.clock())
     dependencies = {s: frozenset(snapshot.parts[s].scope_keys.get(d.id, ()))
                       | frozenset(snapshot.parts[s].stale_scope_keys.get(d.id, ()))

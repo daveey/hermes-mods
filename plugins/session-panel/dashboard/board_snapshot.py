@@ -16,6 +16,9 @@ from uuid import uuid4
 from typing import Any
 
 
+_SCALAR_TYPES = frozenset((str, bytes, int, float, bool, type(None)))
+
+
 class FrozenMap(Mapping):
     """Owned deep-frozen mapping; unlike an arbitrary proxy it has no live backing alias."""
     __slots__ = ('_data',)
@@ -23,7 +26,9 @@ class FrozenMap(Mapping):
     def __init__(self, value=(), *, _validated=None):
         validated = {} if _validated is None else _validated
         object.__setattr__(self, '_data', MappingProxyType(
-            {freeze(k, _validated=validated): freeze(v, _validated=validated) for k, v in dict(value).items()}))
+            {(k if type(k) in _SCALAR_TYPES else freeze(k, _validated=validated)):
+             (v if type(v) in _SCALAR_TYPES else freeze(v, _validated=validated))
+             for k, v in dict(value).items()}))
 
     def __setattr__(self, name, value):
         raise TypeError('immutable mapping')
@@ -42,6 +47,8 @@ class FrozenMap(Mapping):
 
 
 def freeze(value: Any, *, _validated=None) -> Any:
+    if type(value) in _SCALAR_TYPES:
+        return value
     validated = {} if _validated is None else _validated
     if type(value) is FrozenMap:
         return value
@@ -51,7 +58,7 @@ def freeze(value: Any, *, _validated=None) -> Any:
         return tuple(freeze(v, _validated=validated) for v in value)
     if isinstance(value, (set, frozenset)):
         return frozenset(freeze(v, _validated=validated) for v in value)
-    if value is None or isinstance(value, (str, bytes, int, float, bool)):
+    if isinstance(value, (str, bytes, int, float, bool)):
         return value
     if hasattr(value, '__dataclass_fields__') and value.__dataclass_params__.frozen:
         _detached(value, validated)
@@ -85,6 +92,10 @@ def _detached(value, validated=None):
 
 
 def thaw(value):
+    if type(value) in _SCALAR_TYPES:
+        return value
+    if type(value) is FrozenMap:
+        return {k: (v if type(v) in _SCALAR_TYPES else thaw(v)) for k, v in value._data.items()}
     if isinstance(value, Mapping):
         return {k: thaw(v) for k, v in value.items()}
     if isinstance(value, tuple):
@@ -558,8 +569,11 @@ class SnapshotStore:
             renewed = set()
             for sid in completed:
                 new_keys = frozenset(part.scope_keys.get(sid, ()))
-                new_members = part.scope_memberships.get(sid, tuple(
-                    m for m in part.memberships if m.card in new_keys and m.session in demands[sid].lineage))
+                if sid in part.scope_memberships:
+                    new_members = part.scope_memberships[sid]
+                else:
+                    new_members = tuple(m for m in part.memberships
+                        if m.card in new_keys and m.session in demands[sid].lineage)
                 if (not self._covered(source, demands[sid]) or keys.get(sid) != new_keys
                         or scoped_members.get(sid) != new_members
                         or scoped_rows.get(sid) != part.scope_rows.get(sid)
@@ -643,21 +657,28 @@ class SnapshotStore:
                         freeze({s: self.demands(s) for s in self._versions}))
         return self._snapshot_cache
 
-    def receipt_state(self):
+    def receipt_state(self, chat=None):
         """Read-only detached measurement view, also available after retirement.
 
-        Unlike pin(), this never creates or refreshes an admission. It grants no
-        source authority and changes neither the v1 schema nor any CAS contract.
+        Projection events select the exact chat's current custody; source events
+        keep the complete union. Receipt.coverage still preserves the full frozen
+        capture demands in either view. No source/publication authority is granted.
         Encoding and sink I/O belong to the caller after this lock is released.
         """
         with self._lock:
+            chats = self._watches if chat is None else {chat} & self._watches.keys()
+            watches = {c: self._watches[c] for c in chats}
+            admissions = self._admissions if chat is None else {
+                chat: self._admissions[chat]} if chat in self._admissions else {}
+            demands = {self._demand(c).id: self._demand(c) for c in chats}
             return freeze({'store_epoch': self.epoch, 'store_sequence': self._sequence,
                 'closed': self._closed, 'versions': self._versions,
-                'watches': self._watches, 'admissions': self._admissions,
-                'demands': {s: {self._demand(c).id: self._demand(c) for c in self._watches}
-                            for s in self._versions},
-                'scope_receipts': {s: p.scope_receipts for s, p in self._parts.items()},
-                'failures': self._failures})
+                'watches': watches, 'admissions': admissions,
+                'demands': {s: demands for s in self._versions},
+                'scope_receipts': {s: {sid: receipt for sid, receipt in p.scope_receipts.items()
+                    if chat is None or sid.chat == chat} for s, p in self._parts.items()},
+                'failures': {k: v for k, v in self._failures.items()
+                    if chat is None or k[2].chat == chat}})
 
     def admission(self, chat):
         """Refresh the exact admission without constructing a discarded snapshot.

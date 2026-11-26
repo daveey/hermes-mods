@@ -130,11 +130,14 @@ class ReceiptLog:
         self._validate(event, shared)
         try:
             owned = detached(shared, _memo={})
+            # Encode the owned common values once as canonical JSON fragments.
+            # Per-event clocks/identity and queue/record bounds remain distinct.
+            encoded = {k: encode(v) for k, v in owned.items()}
         except (TypeError, ValueError):
             # Preserve normal encoding-error/loss accounting, not a valid empty
             # batch when its common custody cannot be represented.
             return [self.record(event, **shared)]
-        return [self._record(event, data, shared=owned) for data in records]
+        return [self._record(event, data, shared=encoded) for data in records]
 
     def record(self, event, **data):
         return self._record(event, data)
@@ -144,7 +147,13 @@ class ReceiptLog:
         if shared is not None and set(shared).intersection(data):
             raise ValueError('batch fields cannot override common custody')
         try:
-            raw = encode(self._value(event, data, shared=shared)) + b'\n'
+            value = self._value(event, data)
+            if shared is None:
+                raw = encode(value) + b'\n'
+            else:
+                fragments = {**shared, **{k: encode(v) for k, v in value.items()}}
+                raw = b'{' + b','.join(encode(k) + b':' + fragments[k]
+                    for k in sorted(fragments)) + b'}\n'
         except (TypeError, ValueError) as exc:
             with self.lock:
                 self.dropped_records += 1

@@ -1010,19 +1010,7 @@ class CoreReaders:
                 raise RuntimeError('session-panel external replica capture unavailable')
         # Held parents can belong to a different chat. Match their known owner
         # coordinates, not a bare ID shared by unrelated gateways/boards.
-        refs = {s: self._external_refs(value) for s, value in held.items()}
-        def refers(session, row):
-            return any(all(not coordinate or not row.get(key) or row[key] == coordinate
-                           for key, coordinate in scope.items())
-                       for scope in refs[session].get(row.get('id'), ()))
-        # Retain every field, including evidence timestamps: they affect lease
-        # validity. No presentation classifier or guessed volatile-field filter.
-        captured = {s: tuple(sorted(json.dumps(row, sort_keys=True, separators=(',', ':'))
-                                for row in rows
-                                if set(value['lineage']).intersection(
-                                    (row.get('session'), row.get('origin_session'), row.get('resolved_session')))
-                                or refers(s, row)))
-                for s, value in held.items()}
+        captured = self._partition_external_capture(held, rows)
         if include_inventory:
             return captured, {'origin': cards, 'history': history, 'replica': replica,
                               'gateway': gateway, 'profile': profile}
@@ -1054,22 +1042,40 @@ class CoreReaders:
             rows.extend(replica)
             if unreadable:
                 raise RuntimeError('session-panel external replica capture unavailable')
-        refs = {s: self._external_refs(value) for s, value in held.items()}
-
-        def refers(session, row):
-            return any(all(not coordinate or not row.get(key) or row[key] == coordinate
-                           for key, coordinate in scope.items())
-                       for scope in refs[session].get(row.get('id'), ()))
-
-        captured = {s: tuple(sorted(json.dumps(row, sort_keys=True, separators=(',', ':'))
-                                for row in rows
-                                if set(value['lineage']).intersection(
-                                    (row.get('session'), row.get('origin_session'), row.get('resolved_session')))
-                                or refers(s, row)))
-                for s, value in held.items()}
+        captured = self._partition_external_capture(held, rows)
         if include_inventory:
             return captured, {'origin': cards, 'history': history, 'replica': replica,
                               'gateway': gateway, 'profile': profile}
+        return captured
+
+    def _partition_external_capture(self, held, rows):
+        """Exact raw tuples, indexed by lineage/ref and encoded once per row.
+
+        Row-position sets deduplicate two matching paths, never two identical
+        source rows. All fields and repeated raw rows remain in sorted custody.
+        """
+        by_session, by_id, encoded = {}, {}, {}
+        for index, row in enumerate(rows):
+            for session in {row.get('session'), row.get('origin_session'), row.get('resolved_session')}:
+                by_session.setdefault(session, set()).add(index)
+            by_id.setdefault(row.get('id'), []).append(index)
+        captured = {}
+        for session, value in held.items():
+            selected = set()
+            for ancestor in value['lineage']:
+                selected.update(by_session.get(ancestor, ()))
+            for card_id, scopes in self._external_refs(value).items():
+                for index in by_id.get(card_id, ()):
+                    row = rows[index]
+                    if any(all(not coordinate or not row.get(key) or row[key] == coordinate
+                               for key, coordinate in scope.items()) for scope in scopes):
+                        selected.add(index)
+            values = []
+            for index in selected:
+                if index not in encoded:
+                    encoded[index] = json.dumps(rows[index], sort_keys=True, separators=(',', ':'))
+                values.append(encoded[index])
+            captured[session] = tuple(sorted(values))
         return captured
 
     def diagnostic_stale(self, held):
@@ -1125,6 +1131,36 @@ class CoreReaders:
         return json.dumps({'diagnostic_inputs': facts, 'board': board, 'id': tid},
                           sort_keys=True, separators=(',', ':'))
 
+    def snapshot_external_annotations(self, inventory):
+        """Acquire canonical graph annotations once per unique scoped input.
+
+        The core helper reads id/board/status and presence of existing upstream
+        fields only. Do not share any other row state between memberships or
+        owners. Colliding bare IDs get separate core calls, never one lost row.
+        """
+        from hermes_cli.kanban_session_activity_card_details import annotate_remote_upstream
+        unique = {}
+        for row in list(inventory['origin']) + list(inventory['history']) + list(inventory['replica'] or ()):
+            unique.setdefault(_snapshot_upstream_key(row), row)
+        batches = []
+        for key, row in unique.items():
+            collision = (row.get('board') or 'default', str(row.get('id')))
+            for batch in batches:
+                if collision not in batch:
+                    break
+            else:
+                batch = {}; batches.append(batch)
+            batch[collision] = (key, row)
+        result = {}
+        for batch in batches:
+            owned = [copy.deepcopy(row) for _, row in batch.values()]
+            annotate_remote_upstream(owned)
+            for (key, original), changed in zip(batch.values(), owned):
+                result[key] = ({k: v for k, v in changed.items()
+                                if k not in original or v != original[k]},
+                               tuple(k for k in original if k not in changed))
+        return result
+
     def snapshot_select_external(self, inventory, ids, *, observed_at):
         """Select from the one strict inventory using the existing canonical helpers."""
         if self._explicit_home() is None:
@@ -1141,9 +1177,11 @@ class CoreReaders:
                 selected = preserve_origin_obligations(
                     [c for c in inventory['replica'] if c['session'] in ids], inventory['origin'],
                     gateway=inventory['gateway'], profile=inventory['profile'], ids=list(ids), statuses=statuses)
-            values = add_cards(_project_remote_listed(selected, ids, statuses), now=observed_at,
+            values = add_cards(_project_remote_listed(selected, ids, statuses,
+                                   annotations=inventory.get('upstream_annotations')), now=observed_at,
                                **({'gateway': inventory.get('gateway'), 'profile': inventory.get('profile')}
-                                  if self._explicit_home() is not None else {}))
+                                  if (self._explicit_home() is not None
+                                      or inventory.get('gateway') and inventory.get('profile')) else {}))
             if terminal:
                 values = _load_feed().with_terminal_history(values, inventory['history'], ids)
             outputs['done' if terminal else 'linked'] = _calm(values)
@@ -2278,7 +2316,13 @@ def _newest_events(c: sqlite3.Connection, card_id: str) -> list:
     return [kanban_db.Event.from_row(r) for r in reversed(rows)]
 
 
-def _project_remote_listed(cards, ids, statuses):
+def _snapshot_upstream_key(row):
+    return (row.get('gateway'), row.get('profile') or row.get('owner_profile'),
+            row.get('board') or 'default', str(row.get('id')), row.get('status'),
+            'upstream' in row, 'blocked_upstream' in row)
+
+
+def _project_remote_listed(cards, ids, statuses, *, annotations=None):
     """Existing per-lineage remote selection, shared with the unactivated snapshot adapter."""
     from hermes_cli import kanban_session_activity as ksa
     from hermes_cli.kanban_session_activity_release import PENDING_RELEASE_STATUSES
@@ -2294,7 +2338,18 @@ def _project_remote_listed(cards, ids, statuses):
             if wait is not None:
                 row['wait'] = wait
             remote.append(row)
-    annotate_remote_upstream(remote)
+    uncaptured = []
+    for row in remote:
+        delta = annotations.get(_snapshot_upstream_key(row)) if annotations is not None else None
+        if delta is None:
+            uncaptured.append(row)
+            continue
+        updates, removed = delta
+        for key in removed:
+            row.pop(key, None)
+        row.update(copy.deepcopy(updates))
+    if uncaptured:
+        annotate_remote_upstream(uncaptured)
     return remote
 
 

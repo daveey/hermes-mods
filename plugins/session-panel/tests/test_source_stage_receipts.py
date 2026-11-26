@@ -21,6 +21,9 @@ class StageLog:
             self.rows.append(dict(event=event, **data))
         return True
 
+    def record_batch(self, event, records, *, shared):
+        return [self.record(event, **shared, **data) for data in records]
+
     def events(self, kind):
         return [r for r in self.rows if r['event'] == kind]
 
