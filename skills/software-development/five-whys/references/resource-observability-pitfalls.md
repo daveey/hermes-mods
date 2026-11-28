@@ -9,6 +9,18 @@ Reference for skill `five-whys`: its SKILL.md links this file from the step that
 - Enumerate local boards, profile boards, replicas and registered resource paths, validating the actual registration format before decoding it. A registry may contain JSON strings rather than objects. Preserve malformed/missing records and missing stable IDs as coverage gaps; current sync timestamps and empty snapshots do not establish historical completeness or zero hold-minutes.
 - Transfer large remote evidence through bounded chunks with a declared byte length and content hash, not a successful command's possibly truncated stdout. Verify the complete decoded artifact before aggregation and retain transport failures separately. Exercise real registration samples and query boundary controls alongside synthetic positive/negative cases.
 
+## Retained collapsed profiles and SQLite reader attribution
+
+- Verify retained profile hashes against the producer receipt, and distinguish independently checked artifact fields from PID/birth/boot bookends known only through that receipt. Account for empty-stack weights separately from malformed rows so named-stack totals reconcile with the profiler total.
+- Read the captured process's exact Git revision, not today's checkout. A later shipped tracer may be absent from that incarnation; check ancestry and module presence before interpreting missing trace evidence. Source containment is not enablement or loaded-byte attestation.
+- Do not turn collapsed-stack occupancy into transaction lifetime: collapsed raw profiles have no sample ordering and can omit native thread/connection identity. Separate opening/closing and detached-return frames from active transaction scope. To identify a WAL pin, require contemporaneous coherent WAL/SHM generation/readmarks/lock-holder evidence and a same-incarnation connection/thread/lifetime association; a hot path from another time or PID cannot fill that gap. Preserve overlapping healthy readers/reset starvation as an alternative until discriminated.
+
+## Thresholded SQLite tracer feasibility
+
+- Inspect the exact tracer contract before planning a coherent WAL acquisition. A BEGIN-origin warning after a threshold is registration metadata, not first snapshot acquisition or a successful COMMIT/release event; disarming after a failed COMMIT does not prove release. A tracer covering one reader does not inventory competing pooled or implicit cursor readers.
+- Keep connection-to-readmark attribution UNKNOWN unless a supported observation binds the connection incarnation to the native read slot/endmark and actual snapshot lifetime. Upstream Unix VFS process locks aggregate same-process clients; PID/slot persistence cannot distinguish one long reader from overlapping short readers. Python `id(conn)` and nativeTID alone do not supply the missing join.
+- Preserve failed disposable lock-visibility qualification without weakening assertions or attributing empty matched rows to the platform prematurely. Retain bounded raw lock metadata and namespace/device/inode provenance when separately authorized; parser defects and visibility gaps remain alternatives. A nonzero SHM readmark can persist after all readers have exited.
+
 ## CPU acceptance from nested counters
 
 Before spending a bounded live capture, trace the acceptance metric to the counter's entry/exit code and inventory its child counters. Verify what is included, when cumulative values publish, and whether the snapshot carries process/start identity and deployed-code provenance; a valid same-PID interval alone does not establish the metric's scope.
