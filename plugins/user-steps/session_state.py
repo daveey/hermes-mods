@@ -9,10 +9,15 @@ def read_requests(context):
         from .dashboard import plugin_api
     except ImportError:
         import importlib.util
-        spec = importlib.util.spec_from_file_location(
-            'user_steps_session_state_api', Path(__file__).parent / 'dashboard' / 'plugin_api.py')
-        plugin_api = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(plugin_api)
+        import sys
+        key = 'user_steps_session_state_api'
+        plugin_api = sys.modules.get(key)
+        if plugin_api is None:  # load once per process, not on every collector read
+            spec = importlib.util.spec_from_file_location(
+                key, Path(__file__).parent / 'dashboard' / 'plugin_api.py')
+            plugin_api = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(plugin_api)
+            plugin_api = sys.modules.setdefault(key, plugin_api)
     return plugin_api.panel_requests(context['home'], context['tip'], context['lineage'], reconcile=False)
 
 
