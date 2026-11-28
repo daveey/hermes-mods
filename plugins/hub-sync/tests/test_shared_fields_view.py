@@ -52,6 +52,27 @@ def _session(hv, gw, key):
     return next(s for s in hv.sessions(include_archived=True)["sessions"] if s["gateway"] == gw and s["key"] == key)
 
 
+def test_legacy_orchestrator_display_uses_effective_archived_and_keeps_hidden(env):
+    hv, client, db = env
+    _mode(db, 'primary')
+    _override(db, 'mini', 'sessions', 'bb/s_old', 'archived', False)
+    _override(db, 'mini', 'sessions', 'default/s_mini', 'hidden', True)
+    result = hv.sessions(gateway='mini', projection='orchestrator')
+    assert result['partial'] is True
+    assert {r['id'] for r in result['sessions']} >= {'s_old', 's_mini'}
+
+
+def test_complete_projection_full_title_matches_applied_override(env):
+    from test_session_inventory_contract import install, record
+    hv, client, db = env
+    value = record()
+    value['title'] = 'Title ' * 100
+    install(db.parent, [value])
+    _mode(db, 'primary')
+    _override(db, 'mini', 'sessions', 'default/tip', 'title', value['title'])
+    assert hv.sessions(gateway='mini', projection='orchestrator')['partial'] is False
+
+
 def test_primary_view_shows_an_unapplied_set_and_marks_it(env):
     hv, client, db = env
     _mode(db, "primary")
