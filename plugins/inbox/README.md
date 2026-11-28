@@ -133,13 +133,18 @@ still shows junk.
 - *Archive sticks:* when the newest card with a key was archived with no action, a re-post of that key is refused
   for `ARCHIVE_STICK_S` (14 days) and filed as one Kanban card (`inbox-archived-key:<key>`).
   `hermes inbox unarchive-key '<key>'` releases it for a genuinely new decision.
-- *Every post has a sender:* a keyed post with no poster is attributed to its key family (`key · gh-actions-billing`);
-  a post with neither poster nor key is refused (`NoPoster`). The agent tool falls back to `agent · <profile>`.
+- *Every post needs a registered sender:* the agent tool derives one from its session row. If that row is
+  missing or unreadable and no explicit `poster` is supplied, it refuses with `poster_unknown`, logs the
+  refusal, and stores no Inbox card. Pass a registered `poster` or post from a session with a row; runtime
+  cron/Kanban binding and agent-owned ask rules still apply. Other transports' poster-less keyed posts
+  receive `key · <prefix>` and are refused as `poster_missing_keyed`; unkeyed posts are refused as
+  `poster_missing` (`AgentOwnedPost`, a `ValueError`). There is no registered `agent` fallback family.
 - *Per job, not per card:* `kanban · <card>`, `desktop · <chat>` and `oneshot · <x>` count as one sender each for the
   noise breaker (`poster_group`); `cron · <job>` is already per job. Key-family senders are never muted: those flows
   are one key per item and are covered by the archive rule.
 - *No test/probe cards:* titles/keys that look like tests or probes (`TEST:`, `e2e routing probe`, `SCRATCH`,
-  `safe to ignore`, keys like `x-post:TEST3`, `bsky-routing-probe:`) are refused (`JunkPost`), and so is any post
+  `safe to ignore`, keys like `x-post:TEST3`, `bsky-routing-probe:`) are refused (`JunkPost` for the
+  early junk guard, `AgentOwnedPost` / `content_test` for policy-only matches), and so is any post
   from a pytest run (or `HERMES_INBOX_TEST=1`) into a real `~/.hermes` / `~/.bb-hermes` home.
 - *Detection:* `junk_audit.py` (existing daily hub cron) reads `hermes-hub inbox --all --json`.
   `strict_counts` reports **every** untouched archive, test/status card, and poster missing from shipped
@@ -165,7 +170,7 @@ Tests: `tests/test_store.py` (streak, reset, sidebar archive, window, re-key), `
 **Agent-fixable refusal** (`store.agent_fixable_reason`): before any card exists, a post from an agent-fixable
 poster (`AGENT_FIXABLE_POSTERS`, today `kanban-dispatcher`) or whose Do-it prompt tells an agent to fix and unblock a
 Kanban card is refused with `AgentFixablePost` (a `ValueError`, same CLI/tool/REST handling). Such state goes on the
-Kanban board (comment or fix card). The noise breaker only fires after David archived 3 cards; this needs none.
+Kanban board (comment or fix card). The noise breaker only fires after David archived 2 cards; this needs none.
 Tests: `tests/test_mute_paths.py::test_agent_fixable_posts_refused_before_any_card_exists`.
 
 ## Social chats and cards go to the `pr` project
@@ -207,7 +212,7 @@ actions:
 | `prompt` | renders `prompt` (`{{field}}`, `{{input}}`, `{{key}}`, `{{title}}`, `{{accept_prompt}}`; one plain substitution pass, values are never re-expanded) and runs it in the card's chat, like Do it. |
 | Archive | always present (the id `archive` is reserved): dismissed, no decision, outcome `archived`. |
 
-Action options: `input` (`field`, `multiline`, `max`, `placeholder`, `required` default true) opens an inline editor in the composer bar (char counter, Esc cancels, ⌘Enter saves); `confirm` (true or a message); `style` (`primary` first / `secondary` / `danger`); `icon` (a codicon name); `row: true` also shows the button on the sidebar row's hover (actions without `input` only). Field options: `required`, `max` (enforced at post time and on edit), `preview` (shown as a quoted block with a char count on the card), `label`. Validation is strict: unique action ids, known kinds only (`prompt`, `resolve`, `task`), prompt and task actions need a prompt that uses only declared fields, `assignee`/`board`/each skill match `^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$` (and only `task` takes assignee/board/title/skills; `assignee` and `board` are also lowercase-only, no dots, because Kanban's profile and board names are), unknown keys are rejected, `row` is for `resolve`/`task` actions without input. YAML is safe-loaded as YAML 1.2 (PyYAML with only `true`/`false` as booleans, else ruamel.yaml, else JSON), so `id: no` stays a string; anchors/aliases and specs over 64 KB / 2000 nodes are rejected. A prompt action's button tooltip shows its template.
+Action options: `input` (`field`, `multiline`, `max`, `placeholder`, `required` default true) opens an inline editor in the composer bar (char counter, Esc cancels, ⌘Enter saves); `confirm` (true or a message); `style` (`primary` first / `secondary` / `danger`); `icon` (a codicon name); `row: true` also shows the button on the sidebar row's hover (actions without `input` only). Field options: `required`, `max` (enforced at post time and on edit), `preview` (shown as a quoted block with a char count on the card), `label`. Validation is strict: unique action ids, known kinds only (`prompt`, `resolve`, `task`), prompt and task actions need a prompt that uses only declared fields, `assignee`/`board`/each skill match `^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$` (case is preserved, including for `assignee` and `board`; only `task` takes assignee/board/title/skills), unknown keys are rejected, `row` is for `resolve`/`task` actions without input. YAML is safe-loaded as YAML 1.2 (PyYAML with only `true`/`false` as booleans, else ruamel.yaml, else JSON), so `id: no` stays a string; anchors/aliases and specs over 64 KB / 2000 nodes are rejected. A prompt action's button tooltip shows its template.
 
 **Sources** (first wins): ad-hoc local `<HERMES_HOME>/inbox/types/<name>.yaml` (written by `inbox_types define` / `PUT /types/{name}`), then `<skill>/inbox-types/<name>.yaml` in every skills dir (`~/.hermes/skills` + `skills.external_dirs`), then the built-in `default` (`do_it`: prompt `{{accept_prompt}}`). Type names match `^[a-z0-9][a-z0-9_-]{0,63}$`. `define` refuses `default` and names a skill already owns (edit the skill's file instead). Ship a type with the skill that posts it.
 

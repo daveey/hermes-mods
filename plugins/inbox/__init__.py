@@ -44,7 +44,7 @@ SCHEMA = {
         "the open message instead of adding a duplicate. Do not post routine status or completed "
         "work; post only actionable proposals. Never post what an agent can do without David: a "
         "failure, red CI or broken job goes to a Kanban card (assignee default), not the Inbox, and "
-        "never post an Inbox card next to a Kanban card for the same work. A poster whose last 3 "
+        "never post an Inbox card next to a Kanban card for the same work. A poster whose last 2 "
         "cards were archived with no action is refused (PosterMuted) until fixed and unmuted; posts "
         "telling an agent to fix/unblock a Kanban card are refused outright (AgentFixablePost).\n"
         "ASK (required unless the type has resolve actions): pass ask={interaction: approval|credential|\n"
@@ -163,10 +163,11 @@ def handle_post(args: dict, **context) -> str:
     try:
         args = args or {}
         poster, cwd = _poster_for(context.get("session_id"))
-        if not poster:  # unknown session (cron/oneshot before its row exists): still a sender the breaker can count
-            prof = os.environ.get("HERMES_PROFILE") or "default"
-            poster = f"agent · {prof}"
-        result = store_module().Inbox().post(
+        inbox = store_module().Inbox()
+        if not poster and not args.get("poster"):
+            inbox._refuse("poster_unknown", args.get("title", ""), args.get("body", ""),
+                          args.get("accept_prompt", ""), None, args.get("key"))
+        result = inbox.post(
             args.get("title", ""), args.get("body", ""), args.get("accept_prompt", ""),
             key=args.get("key"), poster=args.get("poster") or poster, cwd=args.get("cwd"), inherited_cwd=cwd, prompt_label=args.get("prompt_label"),
             type=args.get("type"), fields=args.get("fields"), ask=args.get("ask"),
@@ -175,7 +176,9 @@ def handle_post(args: dict, **context) -> str:
         result["posted"] = True
         return json.dumps(result)
     except Exception as exc:
-        return json.dumps({"posted": False, "error": f"{type(exc).__name__}: {exc}",
+        hint = (" The session row is missing or unreadable. Pass a registered poster, or post from "
+                "a session that has a row." if getattr(exc, "reason", None) == "poster_unknown" else "")
+        return json.dumps({"posted": False, "error": f"{type(exc).__name__}: {exc}{hint}",
                            **({"reason": exc.reason, "task": exc.task} if hasattr(exc, "reason") else {})})
 
 
