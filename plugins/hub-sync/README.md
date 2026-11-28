@@ -24,8 +24,16 @@ No agent hooks or tools: `register()` is a no-op; everything is `dashboard/plugi
 `GET /sessions?projection=prefetch` keeps only fields present on each final row from:
 `activity`, `archived`, `automated`, `gateway`, `hidden`, `id`, `message_count`,
 `parent_session_id`, `profile`, `started_at`. Missing fields stay missing and nulls stay null.
-Omit `projection` for the unchanged full response; any other value returns 422.
-Filtering, archive/shared overrides, ordering and limits run before projection. The response
+Omit `projection` for the unchanged full response. `projection=orchestrator` instead
+selects the user-facing conversation census **before** applying the existing 5000-row
+hard cap: `source` values `kanban`, `cron`, `subagent`, and rows explicitly marked
+`automated` or `is_internal_child`, are execution records, not separate console
+conversations. Unknown/missing source metadata remains included. This mode retains
+full selected rows and adds `inventory_scope: "user-facing"`, `total` (selected rows
+before the cap), and `has_more`. A capped/partial census must not be counted as zero.
+It does not synthesize missing canonical session outcomes. Other projection values
+return 422.
+Filtering, archive/shared overrides, ordering and limits run before field projection. The response
 envelope (including unavailable, stale and offline state) is unchanged. Full and projected
 polls have separate in-flight reads and snapshots, including warming and stale fallbacks.
 This reduces serialized response bytes, not upstream replica decoding. The shared synthetic

@@ -125,7 +125,7 @@ INVENTORY_TIMEOUT = 2.0
 async def read_inventory():
     """Bounded canonical replica read; no direct or sibling-profile database access."""
     value = await asyncio.wait_for(producer('hub-sync').get_sessions(
-        gateway=None, exclude=None, archived=0, limit=INVENTORY_LIMIT, projection=None),
+        gateway=None, exclude=None, archived=0, limit=INVENTORY_LIMIT, projection='orchestrator'),
         timeout=INVENTORY_TIMEOUT)
     if hasattr(value, 'body'):
         value = json.loads(value.body)
@@ -137,6 +137,7 @@ def inventory_complete(value):
             and not any(value.get(k) for k in ('warming', 'stale', 'offline_since', 'partial', 'has_more', 'truncated'))
             and isinstance(value.get('sessions'), list)
             and len(value['sessions']) < INVENTORY_LIMIT
+            and ('total' not in value or (type(value['total']) is int and value['total'] == len(value['sessions'])))
             and all(isinstance(r, dict) and all(r.get(k) for k in ('gateway', 'profile', 'id'))
                     for r in value['sessions']))
 
@@ -425,6 +426,12 @@ def project(lanes, panel, requests, telemetry, sources, *, q='', lane='', invent
     rows, human, machinery, chains = {}, {}, {}, {}
     for raw in obj(lanes).get('cards', []):
         row = session_row(raw)
+        attention = obj(raw.get('attention'))
+        if attention:
+            model = producer('session-panel')._load_feed()._model()
+            if model.human_owned(attention):
+                row.update(state='human', card=model.target({**attention, 'board': raw.get('board', attention.get('board'))}))
+                human[row['key']] = row
         governor = raw.get('governor')
         if governor and governor != 'human':
             row.update(governor=governor, label='Waiting for admission to lane' if governor == 'lane_gate' else governor)
