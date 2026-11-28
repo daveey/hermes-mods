@@ -318,6 +318,15 @@ def land(number, head, review_task="", implementation_task="", read=gh, repo=REP
     pr = current_pr(read, number, head, repo)
     checks = ci(read, head, repo)
     review = approval(read, number, head, pr, review_task, implementation_task, repo, worktree)
+    if worktree and review.get("review_kind") == "delta":
+        # review_chain fetches origin/main best-effort. A stale/foreign mirror can
+        # otherwise widen the root's file coverage by supplying an older fork point.
+        # Check after approval: this is the ref the chain just used, not a pre-fetch ref.
+        base_ref = subprocess.run(["git", "-C", worktree, "rev-parse", "--verify",
+                                   f"refs/remotes/origin/{BRANCH}"],
+                                  capture_output=True, text=True, timeout=30)
+        if base_ref.returncode or base_ref.stdout.strip() != pr["base"].get("sha"):
+            raise Refused("Review worktree origin/main must match the authoritative PR base")
     unresolved_threads(read, number, repo)
     # Refuse base/head movement during preflight. The REST SHA is a server-side head CAS.
     fresh = current_pr(read, number, head, repo)
