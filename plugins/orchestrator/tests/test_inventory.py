@@ -230,3 +230,18 @@ def test_lane_human_request_without_panel_bundle(real_producers, status, stale, 
         row = next(r for r in result['human'] if r['key'] == 'orphan')
         assert row['state'] == 'human' and row['card']['board'] == 'default'
         assert result['totals']['human'] == 3
+
+
+def test_status_and_attention_do_not_bootstrap_legacy_feed(monkeypatch):
+    def forbidden(*args, **kwargs):
+        raise AssertionError('legacy feed/import must not be used for pure presentation')
+    monkeypatch.setattr(api, 'producer', forbidden)
+    raw = {'id': 'chat', 'gateway': 'mini', 'profile': 'default',
+           'outcome': outcome('mini', 'default', 'chat')}
+    assert api.canonical_inventory_rows({'sessions': [raw]})[0]['state'] == 'running'
+    adapter = fixture_adapter()
+    lanes = adapter.lanes()
+    lanes['cards'] = [{'id': 'orphan', 'attention': {'id': 'orphan', 'status': 'blocked',
+        'human_request': {'action': 'Choose A', 'why_human': 'Owner choice', 'interaction': 'reply',
+                         'scope': 'Fixture', 'evidence': 'Fixture'}}}]
+    assert any(r['key'] == 'orphan' for r in run(adapter)['human'])

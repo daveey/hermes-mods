@@ -63,6 +63,20 @@ def producer(name):
         return module
 
 
+def presentation_model():
+    """Load the pure canonical consumer, never the legacy process feed owner.
+
+    External serve producers deliberately forbid _load_feed(); status validation
+    and wait/attention presentation do not require creating or loading that feed.
+    """
+    path = ROOT / 'session-panel' / 'model.py'
+    spec = importlib.util.spec_from_file_location('_orchestrator_panel_model', path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
 def read_lanes():
     value = producer('lanes').rest_view(6.0, '6h', True)
     if not value.get('configured') or value.get('warming'):
@@ -91,7 +105,7 @@ def read_sessions():
     if snap is None:
         raise RuntimeError('session-panel cached snapshot unavailable')
     snap = copy.deepcopy(snap)
-    model = api._load_feed()._model()
+    model = presentation_model()
     for held in snap.get('bundles', {}).values():
         bundle = held.get('bundle', held)
         for task in bundle.get('tasks', []):
@@ -145,7 +159,7 @@ def inventory_complete(value):
 def canonical_inventory_rows(value):
     # The public session-state-v2 wire lives in outcome.status (status_version 1).
     # Reuse its canonical consumer validator, not legacy running/status flags.
-    model = producer('session-panel')._load_feed()._model()
+    model = presentation_model()
     result = []
     for raw in obj(value).get('sessions', []):
         if not isinstance(raw, dict) or not all(raw.get(k) for k in ('gateway', 'profile', 'id')):
@@ -428,7 +442,7 @@ def project(lanes, panel, requests, telemetry, sources, *, q='', lane='', invent
         row = session_row(raw)
         attention = obj(raw.get('attention'))
         if attention:
-            model = producer('session-panel')._load_feed()._model()
+            model = presentation_model()
             if model.human_owned(attention):
                 row.update(state='human', card=model.target({**attention, 'board': raw.get('board', attention.get('board'))}))
                 human[row['key']] = row
