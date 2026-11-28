@@ -70,6 +70,12 @@ def read() -> list[str]:
     return out.stdout.splitlines()
 
 
+def backups_oldest_first() -> list[Path]:
+    # PIDs are not chronological (and may wrap) within the timestamp's one-second
+    # resolution. Use write time for both restore and retention, including legacy names.
+    return sorted(BACKUPS.glob("crontab-*.txt"), key=lambda p: (p.stat().st_mtime_ns, p.name))
+
+
 def write(old: list[str], new: list[str]) -> None:
     if new == old:
         print("crontab unchanged")
@@ -77,7 +83,7 @@ def write(old: list[str], new: list[str]) -> None:
     BACKUPS.mkdir(parents=True, exist_ok=True)
     stamp = time.strftime("%Y%m%d-%H%M%S") + f"-{os.getpid()}"
     (BACKUPS / f"crontab-{stamp}.txt").write_text("\n".join(old) + ("\n" if old else ""))
-    for stale in sorted(BACKUPS.glob("crontab-*.txt"))[:-KEEP]:
+    for stale in backups_oldest_first()[:-KEEP]:
         stale.unlink()
     text = "\n".join(new) + "\n" if new else ""
     res = subprocess.run([CRONTAB, "-"], input=text, capture_output=True, text=True)
@@ -138,7 +144,7 @@ def main(argv: list[str] | None = None) -> int:
                 raise SystemExit(f"crontab_line: replace needs exactly 1 match for {args.match!r}, found {len(hits)}")
             new[hits[0]] = args.line.strip()
         elif args.cmd == "restore":
-            files = sorted(BACKUPS.glob("crontab-*.txt"))
+            files = backups_oldest_first()
             src = Path(args.backup) if args.backup else (files[-1] if files else None)
             if not src or not src.exists():
                 raise SystemExit("crontab_line: no backup to restore")
