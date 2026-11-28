@@ -572,10 +572,12 @@ async def snapshot(*, q='', lane='', adapter=None):
         read('lanes', adapter.lanes), read('session-panel', adapter.sessions),
         read('session-repair', adapter.repair), read('sync', adapter.sync), read('auth', adapter.auth))
     inventory = None
+    inventory_scope = None
     # An absent optional seam denotes an explicitly injected, scoped fixture.
     # Defaults always require the global authority, even when offline or warming.
     if hasattr(adapter, 'inventory'):
         value = await read('session-inventory', adapter.inventory)
+        inventory_scope = obj(value).get('inventory_scope')
         source = next(s for s in sources if s['name'] == 'session-inventory')
         complete = inventory_complete(value)
         try:
@@ -621,6 +623,7 @@ async def snapshot(*, q='', lane='', adapter=None):
     result = project(lanes, panel, requests, {'repair': repair, 'sync': sync, 'auth': auth,
                      'hub': hub, 'runners': runners, 'subscription': subscription},
                      sorted(sources, key=lambda s: s['name']), q=q, lane=lane, inventory=inventory)
+    result['inventory_scope'] = inventory_scope
     result['cursor'] = hashlib.sha256(json.dumps(result, sort_keys=True, separators=(',', ':'), allow_nan=False).encode()).hexdigest()
     result['generated_at'] = time.time()
     return result
