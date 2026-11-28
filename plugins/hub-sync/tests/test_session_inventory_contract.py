@@ -9,8 +9,7 @@ from conftest import NOW
 
 
 def digest(rows):
-    bound = [{k: v for k, v in r.items() if k not in ('message_count', 'activity')} for r in rows]
-    return hashlib.sha256(json.dumps(sorted(bound, key=lambda r: r['id']), sort_keys=True,
+    return hashlib.sha256(json.dumps(sorted(rows, key=lambda r: r['id']), sort_keys=True,
                                      separators=(',', ':')).encode()).hexdigest()
 
 
@@ -107,7 +106,7 @@ def test_row_content_change_without_manifest_change_fails_closed(hub):
     assert 'projection_digest_mismatch' in data['session_inventory']['scopes'][0]['reasons']
 
 
-def test_liveness_only_row_move_keeps_complete_but_content_change_does_not(hub):
+def test_digest_binds_liveness_as_well_as_substantive_content(hub):
     hv, state = hub
     original = record()
     moved = copy.deepcopy(original)
@@ -115,7 +114,8 @@ def test_liveness_only_row_move_keeps_complete_but_content_change_does_not(hub):
     moved['message_count'] = 9
     install(state, [moved], scopes=[scope([original]), scope([], 'empty')])
     data = hv.sessions(gateway='mini', projection='orchestrator')
-    assert data['partial'] is False
+    assert data['partial'] is True
+    assert 'projection_digest_mismatch' in data['session_inventory']['scopes'][0]['reasons']
     changed = copy.deepcopy(moved)
     changed['title'] = 'Different'
     install(state, [changed], scopes=[scope([original]), scope([], 'empty')])
@@ -155,6 +155,20 @@ def test_validator_import_failure_is_cached_unknown(hub, monkeypatch, failure):
         assert data['partial'] is True
         assert data['session_inventory']['scopes'][0]['status_unknown_ids'] == ['tip']
     assert len(calls) == 1
+    monkeypatch.setattr(hv, '_INVENTORY_STATUS_RETRY_AT', 0)
+    hv.sessions(gateway='mini', projection='orchestrator')
+    assert len(calls) == 2
+
+
+def test_validator_invocation_failure_is_unknown(hub, monkeypatch):
+    hv, state = hub
+    install(state, [record()])
+    def broken(outcome):
+        raise RuntimeError('validator call failed')
+    monkeypatch.setattr(hv, '_INVENTORY_STATUS_VALIDATOR', broken)
+    data = hv.sessions(gateway='mini', projection='orchestrator')
+    assert data['partial'] is True
+    assert data['session_inventory']['scopes'][0]['status_unknown_ids'] == ['tip']
 
 
 def test_invalid_census_keeps_display_rows_without_authority(hub):

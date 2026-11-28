@@ -492,11 +492,14 @@ PREFETCH_SESSION_FIELDS = frozenset({
 
 
 _INVENTORY_STATUS_VALIDATOR = None
+_INVENTORY_STATUS_RETRY_AT = 0.0
 
 
 def _inventory_status(outcome):
     """Share the canonical wire validator; absence is unknown, not a guessed status."""
-    global _INVENTORY_STATUS_VALIDATOR
+    global _INVENTORY_STATUS_VALIDATOR, _INVENTORY_STATUS_RETRY_AT
+    if _INVENTORY_STATUS_VALIDATOR is False and time.monotonic() >= _INVENTORY_STATUS_RETRY_AT:
+        _INVENTORY_STATUS_VALIDATOR = None
     if _INVENTORY_STATUS_VALIDATOR is None:
         try:
             path = Path(__file__).resolve().parent.parent / 'session-panel' / 'model.py'
@@ -510,6 +513,7 @@ def _inventory_status(outcome):
             # Cache failed imports too: optional sibling defects cannot turn
             # inventory reads into repeated endpoint errors.
             _INVENTORY_STATUS_VALIDATOR = False
+            _INVENTORY_STATUS_RETRY_AT = time.monotonic() + 30.0
     if _INVENTORY_STATUS_VALIDATOR is False:
         return None
     try:
@@ -583,11 +587,7 @@ def _owner_session_inventory(v, candidates, gateway, excluded):
                     or counts[2] <= 0 or counts[0] != counts[1] or counts[1] != len(records)
                     or counts[0] >= counts[2] or scope.get('state') != 'complete'):
                 reasons.append('scope_incomplete_or_count_mismatch')
-            # Same contract as the client's session_inventory_digest: message_count/activity are display-only
-            # liveness, published on every row but never census authority.
-            bound = [{k: v for k, v in record.items() if k not in ('message_count', 'activity')}
-                     for record in records]
-            payload = json.dumps(sorted(bound, key=lambda row: row['id']), sort_keys=True, separators=(',', ':'))
+            payload = json.dumps(sorted(records, key=lambda row: row['id']), sort_keys=True, separators=(',', ':'))
             if scope.get('digest') != hashlib.sha256(payload.encode('utf-8')).hexdigest():
                 reasons.append('projection_digest_mismatch')
             observed = scope.get('observed_at')
