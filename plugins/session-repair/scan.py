@@ -655,11 +655,20 @@ def ready_admission_until(card: Card, now: float) -> Optional[float]:
     if not rows or len(rows) == 2 and rows[0][2] == rows[1][2]:
         return None
     data = _json(rows[0][1])
+
+    def deadline(value):
+        import math
+        until = _num(value)
+        if until is None or not math.isfinite(until):
+            return None
+        until = until / 1000 if until > 1e12 else until
+        # Bound from the source observation, never a refreshing scan clock.
+        return until if now < until <= rows[0][2] + 24 * 3600 else None
+
     if rows[0][0] == 'dispatch_skipped':
-        until = _num(data.get('until')) if isinstance(data, dict) else None
-        if until is not None:
-            until = until / 1000 if until > 1e12 else until
-        return until if until is not None and until > now else None
+        if not isinstance(data, dict) or data.get('reason') != 'llm_pacing':
+            return None
+        return deadline(data.get('until'))
     admission = data.get('admission') if isinstance(data, dict) else None
     if (not isinstance(admission, dict) or admission.get('status') != 'held'
             or admission.get('reason') != 'llm_pacing'):
@@ -671,11 +680,8 @@ def ready_admission_until(card: Card, now: float) -> Optional[float]:
     for provider in providers:
         if not isinstance(provider, dict) or provider.get('state') != 'held':
             return None
-        until = _num(provider.get('until'))
+        until = deadline(provider.get('until'))
         if until is None:
-            return None
-        until = until / 1000 if until > 1e12 else until
-        if until <= now:
             return None
         deadlines.append(until)
     return min(deadlines)
@@ -1584,14 +1590,18 @@ def rule_long_wait(card: Card, src: Sources) -> Optional[Finding]:
             src.error(f'long_wait parents {card.board}/{card.id}', e)
             return None  # unavailable admission evidence is not a stalled-child finding
     park = current_park(card)
-    if not park or healthy_future_park(card, park, src.now):
+    if not park:
         return None
+    reserved = False
     try:
         from hermes_cli import kanban_continuation as kc
-        if kc._reserved_for(c, card.id, kc.park_state(c, card.id)):
-            return None  # only the exact producer condition may spend this run
+        reader = getattr(kc, '_reserved_for', None)
+        if reader is not None:
+            reserved = bool(reader(c, card.id, kc.park_state(c, card.id)))
     except Exception as e:  # noqa: BLE001
         src.error(f'long_wait reserved {card.board}/{card.id}', e)
+        # Reservation visibility must not silence the pre-existing rule.
+    if not reserved and healthy_future_park(card, park, src.now):
         return None
     awaited, wait = wait_producer(card, park, src.now)
     if not awaited or awaited['kind'] not in LONG_WAIT_S:
@@ -1607,13 +1617,42 @@ def rule_long_wait(card: Card, src: Sources) -> Optional[Finding]:
     if kind == 'card':
         board, producer = src.find_card(ref, card.board)
         if not producer or not board or producer.get('source') != 'live':
-            return None  # no invented idle age for an unreadable/remote producer
-        at = _last_event_at(src.conn(board), ref)
-        if at is None or src.now - at < PRODUCER_QUIET_S:
-            return None
-        live = {'state': producer, 'last_event_at': at, 'happened': False}
+            if not reserved:
+                return None  # no invented idle age for an unreadable/remote producer
+        else:
+            at = _last_event_at(src.conn(board), ref)
+            if not reserved and (at is None or src.now - at < PRODUCER_QUIET_S):
+                return None
+            done = reserved and producer.get('status') in SATISFIED
+            live = {'state': producer, 'last_event_at': at, 'happened': done,
+                    'happened_at': at if done else None}
     elif kind in ('ci', 'deploy', 'external'):
         live = src.producer_state(kind, ref)
+    if reserved:
+        wake = _num(park['payload'].get('wake_at'))
+        overdue = wake is not None and src.now - wake > WAKE_OVERDUE_S
+        probe_event = c.execute(
+            "SELECT kind,created_at FROM task_events WHERE task_id=? AND created_at>=? AND created_at<=? "
+            "AND kind IN ('wake_check_broken','wake_check_lost','wake_check_stale','condition_met',"
+            "'wake_check_alive','external_watch') ORDER BY created_at DESC,id DESC LIMIT 1",
+            (card.id, park['at'], src.now)).fetchone()
+        adverse = probe_event if probe_event and probe_event[0] in (
+            'wake_check_broken', 'wake_check_lost', 'wake_check_stale', 'condition_met') else None
+        completed = _num(live.get('happened_at'))
+        explicit_pr_probe = park['payload'].get('wake_check') and re.fullmatch(
+            r'https://github\.com/[^/]+/[^/]+/pull/\d+(?:[/?#].*)?', str(ref))
+        settled = (live.get('happened') and not explicit_pr_probe
+                   and completed is not None and src.now-completed >= 600)
+        if not (overdue or adverse or settled):
+            return None  # reservation takes precedence over age alone, not condition evidence
+        return _finding('BS-long-wait', card, 'reserved_condition_unverified',
+                        f'inspect reserved condition: {kind} {ref}',
+                        {'kind': kind, 'ref': ref, 'park_id': park['id'], 'park_at': park['at'],
+                         'terminal_run_reserved': True, 'live_producer': live,
+                         'wake_at': wake, 'overdue': overdue, 'adverse': list(adverse) if adverse else None},
+                        {'kind': 'card', 'action': 'investigate reserved condition and wake custody without resuming owner',
+                         'commands': [], 'why': 'condition evidence needs investigation; preserve final-run reservation, '
+                         'exact probe, spending, safety and no-followup boundaries; no owner nudge or release'})
     if bounded_rollout_observation(card, park, awaited, live, src.now):
         return None
     if healthy_widened_ci_wait(card, park, live, src.now):

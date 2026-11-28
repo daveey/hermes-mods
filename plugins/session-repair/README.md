@@ -361,6 +361,24 @@ backstop, missing producer visibility becomes `producer_unverified`: a monitorin
 investigation card, not an owner-continue prompt or permission to manufacture evidence.
 An exact current-park `terminal_run_reserved` takes precedence over age-only long-wait
 nudges and escalation; an older park's reservation does not protect its successor.
+Completed producers (after the normal ten-minute settling interval), overdue wakes
+and current adverse probe evidence still generate `reserved_condition_unverified`
+investigation cards, never owner nudges or commands that spend the reservation.
+An explicit PR wake probe still owns its exact condition; green PR status alone is
+not completion of that probe. A newer probe receipt supersedes an older failure.
+A missing private core reservation reader retains the base long-wait behavior.
+Admission pacing must be `llm_pacing`, finite, and at most 24 hours after its source
+observation; CPU-busy skips are not admission deadlines.
+
+Qualification limitation: the blocked-deploy checkpoint exception intentionally
+trades one historically valid early reassessment for two premature reassessments
+of the same park. It cannot distinguish the historical TP using timing/hold data
+alone; the future checkpoint bounds the suppression, but no alternate rule or
+actual successful wake is claimed as coverage. Preserve this TP as suppressed in
+the audit ledger, not corrected into a historical FP. Similarly, replacing a
+false-positive owner nudge with a `producer_unverified` investigation card does
+not establish a true positive or authorize promotion: each investigation still
+needs natural-action semantic audit. These paths remain shadow pending that proof.
 No spending, safety, dependency, no-followup or unknown-delivery boundary is released.
 
 Quiet chats whose latest active user turn is the exact Desktop-stop marker are not

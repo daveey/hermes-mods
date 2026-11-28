@@ -57,6 +57,59 @@ def test_event_heartbeats_do_not_extend_four_hour_ceiling(env):
         found+=fs
     assert found
 
+
+@pytest.mark.parametrize('condition', ['completed', 'overdue', 'wake_check_broken', 'wake_check_lost'])
+def test_reserved_run_keeps_condition_evidence_as_investigation(env, monkeypatch, condition):
+    tid, pid = wait(env, monkeypatch)
+    F.event(env.conn, tid, 'terminal_run_reserved', {'park_event_id': pid}, at=env.now-100)
+    if condition == 'completed':
+        monkeypatch.setattr(env.scan_mod.Sources, 'producer_state', lambda *a: {
+            'state': 'done', 'happened': True, 'happened_at': env.now-601})
+    elif condition == 'overdue':
+        payload = json.loads(env.conn.execute('select payload from task_events where id=?', (pid,)).fetchone()[0])
+        payload['wake_at'] = env.now-1801
+        env.conn.execute('update task_events set payload=? where id=?', (json.dumps(payload), pid))
+        env.conn.commit()
+    else:
+        F.event(env.conn, tid, condition, {}, at=env.now-10)
+    fs = env.findings(rule='BS-long-wait', card=tid)
+    assert fs and fs[0]['fix']['kind'] == 'card'
+    assert fs[0]['evidence']['terminal_run_reserved'] is True
+    assert fs[0]['fix']['commands'] == []
+
+
+def test_missing_private_reservation_reader_keeps_base_long_wait(env, monkeypatch):
+    from hermes_cli import kanban_continuation as kc
+    tid, _ = wait(env, monkeypatch, kind='ci')
+    monkeypatch.delattr(kc, '_reserved_for')
+    fs = env.findings(rule='BS-long-wait', card=tid)
+    assert fs and fs[0]['variant'] == 'too_long'
+
+
+@pytest.mark.parametrize('source', ['chat_wait_unclaimed', 'dispatch_skipped'])
+@pytest.mark.parametrize('deadline', [float('inf'), float('nan'), 10*365*86400])
+def test_admission_deadline_is_finite_and_bounded(env, source, deadline):
+    tid = F.card(env.conn, 'Invalid admission deadline', status='ready')
+    F.age_all_events(env.conn, tid, env.now-3600)
+    until = env.now+deadline
+    payload = ({'reason': 'llm_pacing', 'until': until} if source == 'dispatch_skipped' else
+               {'admission': {'reason': 'llm_pacing', 'status': 'held',
+                              'providers': [{'state': 'held', 'until': until}]}})
+    F.event(env.conn, tid, source, payload, at=env.now-30)
+    task, c = env.sources().task('default', tid)
+    card = env.scan_mod.Card(tid, 'default', F.CHAT, task, c, None)
+    assert env.scan_mod.ready_admission_until(card, env.now) is None
+
+
+def test_cpu_skip_is_not_an_admission_deadline(env):
+    tid = F.card(env.conn, 'CPU busy is not pacing', status='ready')
+    F.age_all_events(env.conn, tid, env.now-3600)
+    F.event(env.conn, tid, 'dispatch_skipped', {'reason': 'cpu_busy', 'until': env.now+3600}, at=env.now-30)
+    task, c = env.sources().task('default', tid)
+    card = env.scan_mod.Card(tid, 'default', F.CHAT, task, c, None)
+    assert env.scan_mod.ready_admission_until(card, env.now) is None
+
+
 def test_recorded_admission_until_not_generic_two_hour_prediction(env):
     tid=F.card(env.conn,'Ready behind declared admission pacing',status='ready')
     F.age_all_events(env.conn,tid,env.now-3600)
@@ -131,11 +184,27 @@ def test_admission_observation_requires_current_all_route_hold(env,change):
 def test_direct_dispatch_until_preserves_real_claim_deadline(env):
     tid=F.card(env.conn,'Direct paced ready card',status='ready')
     F.age_all_events(env.conn,tid,env.now-3600)
-    until=env.now+8*3600
+    until=int(env.now)+8*3600
     F.event(env.conn,tid,'dispatch_skipped',{'reason':'llm_pacing','until':until*1000},at=env.now-30)
     tick(env,env.now)
     assert not hits(tick(env,env.now+121*60),tid)
     assert P.load_snapshot(env.home,F.CHAT)['cards'][tid]['prediction']['due_at']==until
+
+
+@pytest.mark.parametrize('source', ['chat_wait_unclaimed', 'dispatch_skipped'])
+@pytest.mark.parametrize('offset,accepted', [(0, True), (1, False)])
+def test_admission_cap_anchors_to_observation(env, source, offset, accepted):
+    tid = F.card(env.conn, 'Admission cap edge', status='ready')
+    F.age_all_events(env.conn, tid, env.now-3600)
+    observed = int(env.now-30)
+    until = observed+24*3600+offset
+    payload = ({'reason': 'llm_pacing', 'until': until} if source == 'dispatch_skipped' else
+               {'admission': {'reason': 'llm_pacing', 'status': 'held',
+                              'providers': [{'state': 'held', 'until': until}]}})
+    F.event(env.conn, tid, source, payload, at=observed)
+    task, c = env.sources().task('default', tid)
+    card = env.scan_mod.Card(tid, 'default', F.CHAT, task, c, None)
+    assert env.scan_mod.ready_admission_until(card, env.now) == (until if accepted else None)
 
 
 @pytest.mark.parametrize('change',['overdue','too_long','missing_stamp','stale_stamp','future_stamp','adverse','completed'])
@@ -194,3 +263,25 @@ def test_event_liveness_ceiling_survives_snapshot_restart(env):
     F.event(env.conn,tid,'heartbeat',None,at=start+31*60-12,run_id=rid)
     fs=hits(tick(env,start+31*60),tid)
     assert fs and fs[0]['variant']=='runtime_unverified' and fs[0]['fix']['kind']=='card'
+
+
+@pytest.mark.parametrize('case', ['superseded_failure', 'explicit_pr_probe', 'fresh_completion', 'not_yet_overdue'])
+def test_reserved_condition_negative_controls(env, monkeypatch, case):
+    tid, pid = wait(env, monkeypatch)
+    F.event(env.conn, tid, 'terminal_run_reserved', {'park_event_id': pid}, at=env.now-100)
+    if case == 'superseded_failure':
+        F.event(env.conn, tid, 'wake_check_broken', {}, at=env.now-20)
+        F.event(env.conn, tid, 'wake_check_alive', {}, at=env.now-10)
+    if case in ('explicit_pr_probe', 'fresh_completion'):
+        monkeypatch.setattr(env.scan_mod.Sources, 'producer_state', lambda *a: {
+            'state': 'done', 'happened': True,
+            'happened_at': env.now-(601 if case == 'explicit_pr_probe' else 599)})
+    if case in ('explicit_pr_probe', 'not_yet_overdue'):
+        payload = json.loads(env.conn.execute('select payload from task_events where id=?', (pid,)).fetchone()[0])
+        if case == 'explicit_pr_probe':
+            payload['awaiting']['ref'] = 'https://github.com/example/repo/pull/1'
+        else:
+            payload['wake_at'] = env.now-1799
+        env.conn.execute('update task_events set payload=? where id=?', (json.dumps(payload), pid))
+        env.conn.commit()
+    assert not env.findings(rule='BS-long-wait', card=tid)
