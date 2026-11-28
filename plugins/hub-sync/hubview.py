@@ -492,12 +492,21 @@ PREFETCH_SESSION_FIELDS = frozenset({
 
 
 def sessions(gateway: Optional[str] = None, exclude: Iterable[str] = (), include_archived: bool = False,
-             limit: int = 500, projection: Optional[Literal["prefetch"]] = None) -> dict:
+             limit: int = 500, projection: Optional[Literal["prefetch", "orchestrator"]] = None) -> dict:
     def fn(v: View):
+        total = 0
         def pick(cands):
+            nonlocal total
             ex = {g for g in exclude if g}
             rows = [c for c in cands if (not gateway or c[0] == gateway) and c[0] not in ex
                     and (include_archived or not v.effective("sessions", c[0], c[1], c[2], "archived"))]
+            if projection == "orchestrator":
+                # Worker/automation executions are represented by their cards or
+                # parent sessions, not independent user-facing conversations.
+                # Filter BEFORE the cap, using canonical source metadata only.
+                rows = [c for c in rows if c[2].get('source') not in ('kanban', 'cron', 'subagent')
+                        and not c[2].get('automated') and not c[2].get('is_internal_child')]
+            total = len(rows)
             def act(c):
                 g, k, d = c[:3]
                 return -(v.effective("sessions", g, k, d, "activity") or v.effective("sessions", g, k, d, "started_at") or 0)
@@ -508,6 +517,9 @@ def sessions(gateway: Optional[str] = None, exclude: Iterable[str] = (), include
         if projection == "prefetch":
             # Project only final decorated rows: preserve overrides, missing/null, and the decode cache.
             rows = [{k: value for k, value in row.items() if k in PREFETCH_SESSION_FIELDS} for row in rows]
+        if projection == "orchestrator":
+            return {"sessions": rows, "total": total, "has_more": total > len(rows),
+                    "inventory_scope": "user-facing"}
         return {"sessions": rows}
     return _with_view(fn, sessions=[])
 

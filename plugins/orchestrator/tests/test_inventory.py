@@ -154,7 +154,7 @@ def test_inventory_read_is_bounded_and_uses_full_projection(monkeypatch):
         return {'available': True, 'sessions': []}
     monkeypatch.setattr(api, 'producer', lambda _: SimpleNamespace(get_sessions=get_sessions))
     assert asyncio.run(api.read_inventory())['available']
-    assert calls == [dict(gateway=None, exclude=None, archived=0, limit=5000, projection=None)]
+    assert calls == [dict(gateway=None, exclude=None, archived=0, limit=5000, projection='orchestrator')]
     async def slow(**kwargs):
         await asyncio.sleep(10)
     monkeypatch.setattr(api, 'INVENTORY_TIMEOUT', .001)
@@ -178,3 +178,54 @@ def test_canonical_owner_coverage_and_staleness_fail_closed(real_producers):
     assert api.canonical_inventory_rows(value)[0]['state'] == 'unknown'
     assert not api.inventory_complete({'available': True, 'sessions': [{'id': 'ownerless'}]})
     assert not api.inventory_complete({'available': True, 'sessions': [raw] * api.INVENTORY_LIMIT})
+
+
+@pytest.mark.parametrize('count', [5000, 5001])
+def test_cap_never_manufactures_zero(real_producers, count):
+    adapter = fixture_adapter()
+    raw = {'id': 'chat', 'gateway': 'mini', 'profile': 'default',
+           'outcome': outcome('mini', 'default', 'chat')}
+    adapter.inventory = lambda: {'available': True, 'sessions': [raw] * count}
+    result = run(adapter)
+    assert all(result['totals'][k] is None for k in ('human', 'machinery', 'sessions', 'running'))
+
+
+def test_worker_exclusion_happens_before_producer_cap(real_producers):
+    hv, state = real_producers
+    with sqlite3.connect(state / 'hub.db') as db:
+        db.execute("DELETE FROM published WHERE coll='sessions'")
+        db.execute("DELETE FROM replica WHERE coll='sessions'")
+        for i in range(5100):
+            raw = {'id': str(i), 'profile': 'default', 'source': 'kanban', 'activity': 1800000000}
+            db.execute('INSERT INTO replica VALUES (?,?,?,?,?,?,?)',
+                       ('mini', 'sessions', 'default/' + str(i), 1, i + 1, json.dumps(raw), 1700000000000))
+        raw = {'id': 'user', 'profile': 'default', 'source': 'desktop',
+               'outcome': outcome('mini', 'default', 'user')}
+        db.execute('INSERT INTO replica VALUES (?,?,?,?,?,?,?)',
+                   ('mini', 'sessions', 'default/user', 1, 6000, json.dumps(raw), 1700000000000))
+    assert len(hv.sessions(limit=5000)['sessions']) == 5000
+    adapter = fixture_adapter()
+    adapter.inventory = api.read_inventory
+    result = run(adapter)
+    assert next(s for s in result['sources'] if s['name'] == 'session-inventory')['state'] == 'healthy'
+    assert all(result['totals'][k] is not None for k in ('human', 'machinery', 'sessions'))
+    assert any(r['key'] == 'mini/default/user' for r in result['sessions'])
+    # A projection can still be partial: do not trust a missing/lying has_more.
+    assert not api.inventory_complete({'available': True, 'sessions': [raw], 'total': 2})
+
+
+@pytest.mark.parametrize('status,stale,expected', [('blocked', False, True), ('done', False, False),
+                                                ('blocked', True, False)])
+def test_lane_human_request_without_panel_bundle(real_producers, status, stale, expected):
+    adapter = fixture_adapter()
+    lanes = adapter.lanes()
+    lanes['cards'] = [{'id': 'orphan', 'board': 'default', 'title': 'Need owner',
+        'attention': {'id': 'orphan', 'status': status, 'stale': stale,
+            'human_request': {'action': 'Choose A or B', 'why_human': 'Owner choice',
+                             'interaction': 'reply', 'scope': 'Fixture', 'evidence': 'Fixture'}}}]
+    result = run(adapter)
+    assert ('orphan' in {r['key'] for r in result['human']}) is expected
+    if expected:
+        row = next(r for r in result['human'] if r['key'] == 'orphan')
+        assert row['state'] == 'human' and row['card']['board'] == 'default'
+        assert result['totals']['human'] == 3

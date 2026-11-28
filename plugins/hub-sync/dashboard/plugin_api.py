@@ -355,7 +355,7 @@ async def get_status() -> Dict[str, Any]:
 
 @router.get("/sessions")
 async def get_sessions(gateway: Optional[str] = None, exclude: Optional[str] = None, archived: int = 0,
-                       limit: int = 500, projection: Optional[Literal["prefetch"]] = None) -> Dict[str, Any]:
+                       limit: int = 500, projection: Optional[Literal["prefetch", "orchestrator"]] = None) -> Dict[str, Any]:
     excluded = _split(exclude)
     key = ("sessions", gateway, tuple(excluded), bool(archived), limit, projection)
     return _respond(await _poll(key, lambda: _read("sessions", gateway, excluded, bool(archived), limit, projection)))
