@@ -206,7 +206,7 @@ def points_answered(read, number, receipt, repo=REPO):
                   '"refuted: <evidence>") posted after the review completed')
 
 
-def approval(read, number, head, pr, review_task, implementation_task, repo=REPO):
+def approval(read, number, head, pr, review_task, implementation_task, repo=REPO, worktree=""):
     effective = reviews(read, number, head, pr, repo)
     if review_task:
         # The established validator checks run/session independence and authenticated remote
@@ -220,6 +220,8 @@ def approval(read, number, head, pr, review_task, implementation_task, repo=REPO
         validator = runpy.run_path(str(path), run_name="push_guard_review_validator")
 
         class Reader:
+            cwd = worktree
+
             def json(self, *args, **kwargs):
                 try:
                     return read(*args), None
@@ -290,16 +292,32 @@ def unresolved_threads(read, number, repo):
     raise Refused('PR review thread inventory exceeds bounded pagination')
 
 
-def land(number, head, review_task="", implementation_task="", read=gh, repo=REPO):
+def verified_worktree(worktree, head):
+    """Opt-in Git context for the installed chain verifier; never infer cwd."""
+    if not worktree:
+        return ""
+    try:
+        path = str(Path(worktree).resolve(strict=True))
+        result = subprocess.run(["git", "-C", path, "rev-parse", "--verify", "HEAD"],
+                                capture_output=True, text=True, timeout=30)
+    except (OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
+        raise Refused(f"Cannot read review worktree: {exc}") from exc
+    if result.returncode or result.stdout.strip() != head:
+        raise Refused("Review worktree must be a Git checkout at the requested exact head")
+    return path
+
+
+def land(number, head, review_task="", implementation_task="", read=gh, repo=REPO, worktree=""):
     if repo not in landing_repos():
         raise Refused("Repository is not configured for this landing path")
     if not re.fullmatch(r"[0-9a-f]{40}", head) or number <= 0:
         raise Refused("A positive PR number and full lowercase 40-hex head are required")
     if review_task and (not implementation_task or review_task == implementation_task):
         raise Refused("Kanban review requires a distinct implementation task identity")
+    worktree = verified_worktree(worktree, head)
     pr = current_pr(read, number, head, repo)
     checks = ci(read, head, repo)
-    review = approval(read, number, head, pr, review_task, implementation_task, repo)
+    review = approval(read, number, head, pr, review_task, implementation_task, repo, worktree)
     unresolved_threads(read, number, repo)
     # Refuse base/head movement during preflight. The REST SHA is a server-side head CAS.
     fresh = current_pr(read, number, head, repo)
@@ -323,9 +341,12 @@ def main():
     parser.add_argument("--head", required=True)
     parser.add_argument("--review-task", default="")
     parser.add_argument("--implementation-task", default="")
+    parser.add_argument("--worktree", default="",
+                        help="Git checkout at --head for verifying delta Kanban review chains")
     args = parser.parse_args()
     try:
-        result = land(args.pr, args.head, args.review_task, args.implementation_task, repo=args.repo)
+        result = land(args.pr, args.head, args.review_task, args.implementation_task,
+                      repo=args.repo, worktree=args.worktree)
     except Exception as exc:
         print(f"PR LANDING REFUSED: {exc}", file=sys.stderr)
         return 1
