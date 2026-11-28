@@ -6,6 +6,10 @@ Keep publication, natural deployment/retirement eligibility, peer diagnostic cus
 
 Reconcile terminal CI once, then advance the earliest unmet state. Do available worker-only causal work while live custody is unavailable rather than repeatedly parking to reproduce the history.
 
+After a qualified live failure, separate deterministic source-defect work from residual live attribution: unchanged-input cache invalidation can justify RED regression tests under the existing implementation owner before another profile exists, but passing that test does not establish the defect caused the measured hot thread. Reuse retained before-tables; never order a second pre-fix baseline just because a diagnostic slot expired. Preserve exclusive sibling ownership when routing residual stacks.
+
+Test producer reassessment against unrelated/status-only comments, old and wrong-window receipts, and complete versus incomplete END/UNUSED handbacks. A local normalized-receipt fixture is not an installed live wake or proof of producer delivery; do not impose a new acknowledgement format or watcher on an existing capture owner. A blocked/triage peer status can satisfy a generic card probe immediately without producing any raw evidence.
+
 For shared diagnostic coordination, request the exact scope-specific reply or landed/loaded-SHA receipt from existing owners, not completion of their unrelated acceptance. Resolve mutual metadata-consent waits through the existing coordinator before proposing one fresh bounded measurement interval; an expired interval or another owner's diagnostic exemption grants no authority. Reconcile newer sibling implementations before selecting a hot-path fix so replanning does not duplicate published caches or already-landed CI/shipping repairs.
 
 Qualify replay configuration/cache presence before selecting an optimization: an empty private home can create a hot path absent in production. Keep local-component-only results explicitly separate from production parity and live CPU savings.
