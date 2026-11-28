@@ -61,11 +61,26 @@ and real env exec. The full plugin cohort preserves mocked ask/models/provider
 routing, token serialization, real loopback auth/SDK/streaming tests. These are
 fixture claims, not installed fleet binding or full executable-closure approval.
 
-Before bootstrap, only pool verbs (`ask`, `models`, `check`, `serve`, `env`) and
-help are admitted. Hermes-only `kanban why`, `pm repair` and post-swap update
-arguments cannot enter bootstrap's special dispatch paths. This is not an
-argument allowlist for provider calls: the existing pool parser still validates
-each admitted verb, and the existing HTTP/token/provider policy is unchanged.
+Before bootstrap, the whole argv is fenced: empty argv, argv starting with a pool
+verb (`ask`, `models`, `check`, `serve`, `env`), and exactly `-h` or `--help` alone
+are admitted. Help followed by **any** token and every other leading option are
+refused before runtime resolution or interpreter launch. Hermes-only `kanban why`,
+`pm repair` and post-swap update dispatch cannot be reached through admitted argv.
+This is not an argument allowlist for provider calls: the existing pool parser
+still validates each admitted verb, and HTTP/token/provider policy is unchanged.
+
+`serve` is also a managed-bootstrap verb, and its launch remains unchanged. In
+the audited core `1af856a5`, bootstrap line 577 defers attestation comparisons and
+line 694 invokes proof-home selection for every `serve` launch, including the
+committed unit argv `serve --host 127.0.0.1 --port 8765`. An inherited
+`HERMES_PROOF_HOME` can re-home `HERMES_HOME`, including the token directory and
+credential home (or exit 2 for an invalid/production proof home). An agent-origin
+Desktop-shaped environment on a production home exits 2: an agent-origin stamp
+plus `HERMES_DESKTOP=1` and a nonempty `HERMES_DASHBOARD_SESSION_TOKEN` (or
+`--ssh-session-token-file` in argv). These are retained environment-conditioned
+bootstrap effects, not containment or effective-service-environment approval.
+`test_runtime_binding.py` pins unchanged unit argv at a recording fixture bootstrap
+and verifies refused option-prefixed argv never imports that fixture bootstrap.
 
 `test_managed_bootstrap.py` optionally reads an explicit `POOL_CORE_SOURCE` Git
 checkout as data. It copies byte-identical bootstrap and PM environment-selection

@@ -161,9 +161,14 @@ def resolve(home=None, *, _with_command=False):
 
 
 def command(module, argv):
-    # Bootstrap itself interprets Hermes verbs (read-only fast paths, repair and
-    # post-swap handoff). They are not pool commands and must not reach it.
-    if argv and argv[0] not in ('ask', 'models', 'check', 'serve', 'env', '-h', '--help'):
+    # Refuse foreign leading verbs/options and help with any tail: pm repair,
+    # kanban why and post-swap dispatch must not be reachable through pool argv.
+    # Pool serve is also a bootstrap verb: line 577 defers attestation comparisons;
+    # line 694 selects proof-home. Inherited HERMES_PROOF_HOME can re-home
+    # HERMES_HOME (token directory and credential home); an agent-origin
+    # Desktop-shaped environment on a production home exits 2. Keep serve unchanged.
+    if (argv and argv[0] not in ('ask', 'models', 'check', 'serve', 'env')
+            and argv not in (['-h'], ['--help'])):
         raise BindingError('not a pool command')
     bound, selected = resolve(_with_command=True)
     # The full rendered launcher is authenticated as publication DATA, never
