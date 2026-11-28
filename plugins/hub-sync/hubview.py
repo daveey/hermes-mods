@@ -498,12 +498,24 @@ def _inventory_status(outcome):
     """Share the canonical wire validator; absence is unknown, not a guessed status."""
     global _INVENTORY_STATUS_VALIDATOR
     if _INVENTORY_STATUS_VALIDATOR is None:
-        path = Path(__file__).resolve().parent.parent / 'session-panel' / 'model.py'
-        spec = importlib.util.spec_from_file_location('_hub_inventory_model', path)
-        module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(module)
-        _INVENTORY_STATUS_VALIDATOR = module.published_status
-    return _INVENTORY_STATUS_VALIDATOR(outcome)
+        try:
+            path = Path(__file__).resolve().parent.parent / 'session-panel' / 'model.py'
+            spec = importlib.util.spec_from_file_location('_hub_inventory_model', path)
+            if spec is None or spec.loader is None:
+                raise ImportError('canonical status validator unavailable')
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            _INVENTORY_STATUS_VALIDATOR = module.published_status
+        except Exception:
+            # Cache failed imports too: optional sibling defects cannot turn
+            # inventory reads into repeated endpoint errors.
+            _INVENTORY_STATUS_VALIDATOR = False
+    if _INVENTORY_STATUS_VALIDATOR is False:
+        return None
+    try:
+        return _INVENTORY_STATUS_VALIDATOR(outcome)
+    except Exception:
+        return None
 
 
 def _owner_session_inventory(v, candidates, gateway, excluded):
@@ -523,6 +535,12 @@ def _owner_session_inventory(v, candidates, gateway, excluded):
         info = infos.get(gw, {})
         manifest, profiles = info.get('session_inventory'), info.get('profiles')
         raw = [candidate for candidate in candidates if candidate[0] == gw]
+        def legacy_display():
+            # Effective shared fields are applied by the ordinary display path.
+            # These rows never establish coverage, even when the manifest fails.
+            return [candidate for candidate in raw
+                    if candidate[2].get('source') not in ('kanban', 'cron', 'subagent')
+                    and not candidate[2].get('automated') and not candidate[2].get('is_internal_child')]
         def unknown(reason, profile=None):
             coverage.append({'gateway': gw, 'profile': profile, 'state': 'unknown', 'reason': reason})
         if (not isinstance(profiles, list) or not profiles or any(not isinstance(p, str) or not p for p in profiles)
@@ -531,15 +549,13 @@ def _owner_session_inventory(v, candidates, gateway, excluded):
                 or manifest.get('scope') != 'user-facing' or not isinstance(manifest.get('scopes'), list)):
             unknown('session_inventory_missing_or_malformed')
             # Legacy rows are display evidence only, never census authority.
-            selected.extend(candidate for candidate in raw
-                            if candidate[2].get('source') not in ('kanban', 'cron', 'subagent')
-                            and not candidate[2].get('archived') and not candidate[2].get('hidden')
-                            and not candidate[2].get('automated') and not candidate[2].get('is_internal_child'))
+            selected.extend(legacy_display())
             continue
         scopes = manifest['scopes']
         if (any(not isinstance(scope, dict) or scope.get('profile') not in profiles for scope in scopes)
                 or len(scopes) != len(profiles) or len({scope.get('profile') for scope in scopes}) != len(profiles)):
             unknown('session_inventory_scope_census_mismatch')
+            selected.extend(legacy_display())
             continue
         if any(candidate[2].get('profile') not in profiles for candidate in raw):
             unknown('session_inventory_unexpected_profile')

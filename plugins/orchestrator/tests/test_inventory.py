@@ -1,4 +1,5 @@
-"""Cross-gateway inventory exercises the actual hubview and public status validator."""
+"""Cross-gateway inventory exercises plugins/hub-sync and the public status validator."""
+import hashlib
 import asyncio
 import importlib.util
 import json
@@ -191,7 +192,8 @@ def test_cap_never_manufactures_zero(real_producers, count):
 
 
 @pytest.mark.parametrize('split_profiles', [False, True])
-def test_worker_exclusion_happens_before_producer_cap(real_producers, split_profiles):
+@pytest.mark.parametrize('certified', [False, True])
+def test_worker_exclusion_happens_before_producer_cap(real_producers, split_profiles, certified):
     hv, state = real_producers
     with sqlite3.connect(state / 'hub.db') as db:
         db.execute("DELETE FROM published WHERE coll='sessions'")
@@ -205,13 +207,39 @@ def test_worker_exclusion_happens_before_producer_cap(real_producers, split_prof
                'outcome': outcome('mini', 'default', 'user')}
         db.execute('INSERT INTO replica VALUES (?,?,?,?,?,?,?)',
                    ('mini', 'sessions', 'default/user', 1, 6000, json.dumps(raw), 1700000000000))
+        if certified:
+            # Every known gateway/profile, including zero-row scopes, needs
+            # owner authority; filtering a short legacy array is never enough.
+            gateways = hv._with_view(lambda view: {'names': {r['gateway'] for r in view.gateways()}})['names']
+            gateways.add('mini')
+            db.execute("DELETE FROM published WHERE coll='gateway'")
+            db.execute("DELETE FROM replica WHERE coll='gateway'")
+            for gw in gateways:
+                profiles = ['default'] + (['p0', 'p1', 'p2', 'p3'] if gw == 'mini' and split_profiles else [])
+                scopes = []
+                for profile in profiles:
+                    records = [{**raw, 'gateway': 'mini'}] if gw == 'mini' and profile == 'default' else []
+                    scopes.append({'profile': profile, 'state': 'complete', 'observed_at': hv._now(),
+                        'total': len(records), 'emitted': len(records), 'limit': 2000,
+                        'digest': hashlib.sha256(json.dumps(records, sort_keys=True, separators=(',', ':')).encode()).hexdigest()})
+                info = {'profiles': profiles, 'session_inventory': {'version': 1, 'scope': 'user-facing', 'scopes': scopes}}
+                if gw == 'laptop':
+                    db.execute('INSERT INTO published(coll,key,data) VALUES (?,?,?)', ('gateway', 'info', json.dumps(info)))
+                else:
+                    db.execute('INSERT INTO replica VALUES (?,?,?,?,?,?,?)',
+                        (gw, 'gateway', 'info', 1, 7000, json.dumps(info), 1700000000000))
+            row = {**raw, 'session_inventory_record': {**raw, 'gateway': 'mini'}}
+            db.execute("UPDATE replica SET data=? WHERE gw='mini' AND coll='sessions' AND key='default/user'", (json.dumps(row),))
     assert len(hv.sessions(limit=5000)['sessions']) == 5000
+    if certified:
+        inventory = hv.sessions(limit=5000, projection='orchestrator')
+        assert not inventory['partial'], inventory['session_inventory']['scopes']
     adapter = fixture_adapter()
     adapter.inventory = api.read_inventory
     result = run(adapter)
-    expected = 'healthy' if split_profiles else 'unknown'
+    expected = 'healthy' if certified else 'unknown'
     assert next(s for s in result['sources'] if s['name'] == 'session-inventory')['state'] == expected
-    assert all((result['totals'][k] is not None) is split_profiles for k in ('human', 'machinery', 'sessions'))
+    assert all((result['totals'][k] is not None) is certified for k in ('human', 'machinery', 'sessions'))
     assert any(r['key'] == 'mini/default/user' for r in result['sessions'])
     assert result['inventory_scope'] == 'user-facing'
     # A projection can still be partial: do not trust a missing/lying has_more.
