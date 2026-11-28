@@ -495,11 +495,23 @@ def sessions(gateway: Optional[str] = None, exclude: Iterable[str] = (), include
              limit: int = 500, projection: Optional[Literal["prefetch", "orchestrator"]] = None) -> dict:
     def fn(v: View):
         total = 0
+        source_partial = False
         def pick(cands):
-            nonlocal total
+            nonlocal total, source_partial
             ex = {g for g in exclude if g}
-            rows = [c for c in cands if (not gateway or c[0] == gateway) and c[0] not in ex
-                    and (include_archived or not v.effective("sessions", c[0], c[1], c[2], "archived"))]
+            candidates = [c for c in cands if (not gateway or c[0] == gateway) and c[0] not in ex]
+            if projection == "orchestrator":
+                # The upstream collector caps ALL sessions at 2000 per profile,
+                # including recent archived/worker rows. A small filtered result
+                # cannot erase evidence of that earlier truncation. Until the
+                # collector publishes explicit coverage, saturation stays unknown.
+                counts = {}
+                for g, key, data, *_ in candidates:
+                    identity = (g, data.get('profile') or key.split('/', 1)[0])
+                    counts[identity] = counts.get(identity, 0) + 1
+                source_partial = any(count >= 2000 for count in counts.values())
+            rows = [c for c in candidates
+                    if include_archived or not v.effective("sessions", c[0], c[1], c[2], "archived")]
             if projection == "orchestrator":
                 # Worker/automation executions are represented by their cards or
                 # parent sessions, not independent user-facing conversations.
@@ -519,7 +531,7 @@ def sessions(gateway: Optional[str] = None, exclude: Iterable[str] = (), include
             rows = [{k: value for k, value in row.items() if k in PREFETCH_SESSION_FIELDS} for row in rows]
         if projection == "orchestrator":
             return {"sessions": rows, "total": total, "has_more": total > len(rows),
-                    "inventory_scope": "user-facing"}
+                    "partial": source_partial, "inventory_scope": "user-facing"}
         return {"sessions": rows}
     return _with_view(fn, sessions=[])
 

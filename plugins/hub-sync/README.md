@@ -30,7 +30,12 @@ hard cap: `source` values `kanban`, `cron`, `subagent`, and rows explicitly mark
 `automated` or `is_internal_child`, are execution records, not separate console
 conversations. Unknown/missing source metadata remains included. This mode retains
 full selected rows and adds `inventory_scope: "user-facing"`, `total` (selected rows
-before the cap), and `has_more`. A capped/partial census must not be counted as zero.
+before the cap), and `has_more`. `partial` also remains true when any included
+gateway/profile has at least 2000 raw session rows, the upstream collector's
+per-profile saturation bound, even if worker/archive filtering leaves one row.
+This conservative guard does not certify upstream coverage below that bound;
+explicit producer coverage is still needed to eliminate hidden upstream loss.
+A capped/partial census must not be counted as zero.
 It does not synthesize missing canonical session outcomes. Other projection values
 return 422.
 Filtering, archive/shared overrides, ordering and limits run before field projection. The response
