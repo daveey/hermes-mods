@@ -316,3 +316,46 @@ def test_reserved_failure_requires_fresh_command_matched_healthy_supersession(en
     else:
         assert fs and fs[0]['variant'] == 'reserved_condition_unverified'
         assert fs[0]['fix']['kind'] == 'card' and fs[0]['fix']['commands'] == []
+
+
+@pytest.mark.parametrize('field', ['observed_at', 'every', 'next_due_at', 'check_every'])
+@pytest.mark.parametrize('value', [10**400, float('inf'), float('nan')])
+def test_reserved_receipt_invalid_numbers_keep_overdue_investigation(env, monkeypatch, field, value):
+    tid, pid = wait(env, monkeypatch)
+    payload = json.loads(env.conn.execute('select payload from task_events where id=?', (pid,)).fetchone()[0])
+    payload['wake_at'] = env.now-1801
+    payload['check_every'] = value if field == 'check_every' else 300
+    env.conn.execute('update task_events set payload=? where id=?', (json.dumps(payload), pid))
+    env.conn.commit()
+    F.event(env.conn, tid, 'terminal_run_reserved', {'park_event_id': pid}, at=env.now-100)
+    data = {'adapter': 'shell', 'state': 'external_unknown', 'health': 'ok',
+            'consecutive_failures': 0, 'observed_at': env.now-10,
+            'next_due_at': env.now+290, 'every': 300,
+            'wake_check': 'python3 exact_condition.py'}
+    kind = 'external_watch'
+    if field == 'check_every':
+        kind = 'wake_check_alive'
+    else:
+        data[field] = value
+    F.event(env.conn, tid, kind, data, at=env.now-10)
+    fs = env.findings(rule='BS-long-wait', card=tid)
+    assert fs and fs[0]['variant'] == 'reserved_condition_unverified'
+    assert fs[0]['fix']['kind'] == 'card' and fs[0]['fix']['commands'] == []
+
+
+def test_core_shaped_commandless_shell_receipt_does_not_supersede_reserved_failure(env, monkeypatch):
+    tid, pid = wait(env, monkeypatch)
+    F.event(env.conn, tid, 'terminal_run_reserved', {'park_event_id': pid}, at=env.now-100)
+    F.event(env.conn, tid, 'wake_check_broken', {}, at=env.now-20)
+    # Use the actual core writer: its receipt has no command identity. Even a
+    # healthy poll cannot prove command-matched supersession on this strict path.
+    from hermes_cli import kanban_external_watch as kew
+    kew.note_probe(env.conn, tid, 'python3 exact_condition.py', 1, '', env.now-10, 300)
+    row = env.conn.execute("select payload from task_events where task_id=? and kind='external_watch' order by id desc limit 1", (tid,)).fetchone()
+    assert row is not None
+    receipt = json.loads(row[0])
+    assert receipt['adapter'] == 'shell' and receipt['health'] == 'ok'
+    assert not receipt.get('wake_check') and not receipt.get('_wake_episode_v1')
+    fs = env.findings(rule='BS-long-wait', card=tid)
+    assert fs and fs[0]['variant'] == 'reserved_condition_unverified'
+    assert fs[0]['fix']['kind'] == 'card' and fs[0]['fix']['commands'] == []

@@ -1224,6 +1224,15 @@ def healthy_future_park(card: Card, park: dict, now: float) -> bool:
 
 def _healthy_park_receipt(park: dict, event: dict, now: float, *, strict_command: bool = False) -> bool:
     """Validate one receipt, including for a reserved park past its backstop."""
+    import math
+
+    def receipt_number(value):
+        try:
+            number = _num(value)
+        except OverflowError:
+            return None
+        return number if number is not None and math.isfinite(number) else None
+
     payload = park['payload']
     command = str(payload.get('wake_check') or '').strip()
     if event['id'] <= park['id'] or not park['at'] <= event['at'] <= now:
@@ -1246,12 +1255,15 @@ def _healthy_park_receipt(park: dict, event: dict, now: float, *, strict_command
     if event['kind'] == 'wake_check_alive':
         if recorded != command:
             return False
-        cadence = min(21600, max(10800, _num(payload.get('check_every')) or 900))
+        cadence_value = receipt_number(payload.get('check_every', 900))
+        if cadence_value is None:
+            return False
+        cadence = min(21600, max(10800, cadence_value))
         return now - event['at'] <= cadence + 900
     if event['kind'] == 'external_watch':
-        observed = _num(data.get('observed_at'))
-        due = _num(data.get('next_due_at'))
-        every = _num(data.get('every'))
+        observed = receipt_number(data.get('observed_at'))
+        due = receipt_number(data.get('next_due_at'))
+        every = receipt_number(data.get('every'))
         healthy_state = (data.get('state') == 'external_running' or
                          (data.get('adapter') == 'shell' and data.get('state') == 'external_unknown'))
         # A successful shell poll returning 'not yet' is healthy observation,

@@ -367,7 +367,15 @@ investigation cards, never owner nudges or commands that spend the reservation.
 An explicit PR wake probe still owns its exact condition; green PR status alone is
 not completion of that probe. Only a newer, fresh, command-matched healthy probe
 receipt supersedes an older failure; failing, stale or mismatched watches remain
-investigation evidence. An overdue reserved wake still produces investigation even
+investigation evidence. Core's ordinary command-less shell `external_watch`
+records deliberately do not supersede failures on this strict reserved path:
+without command identity, same-card ordering is insufficient proof of the park's
+exact probe. Core-written relayed `wake_check_alive` receipts can supersede when
+fresh and command-matched; command-bearing watch receipts must meet the same
+identity and health checks. The test suite exercises the actual command-less core
+writer as well as the command-bearing synthetic positive control. Non-finite or
+float-overflowing receipt numbers are unhealthy evidence, not scan exceptions.
+An overdue reserved wake still produces investigation even
 with a healthy receipt: its backstop and reservation need reassessment, not an owner
 nudge. This policy is shadow-only pending natural semantic qualification.
 A missing private core reservation reader retains the base long-wait behavior.
