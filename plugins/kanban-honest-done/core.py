@@ -208,8 +208,11 @@ def _created_by(conn: sqlite3.Connection, task_id: str) -> Optional[set[str]]:
     return index.get(task_id, set())
 
 
-def board_paths(env=None) -> list[Path]:
-    """Every board db: the worker's own (``HERMES_KANBAN_DB``) first, then the default + ``kanban/boards/*``."""
+def board_paths(env=None, *, reuse_validated: bool = False) -> list[Path]:
+    """Every board db: the worker's own (``HERMES_KANBAN_DB``) first, then the default + ``kanban/boards/*``.
+
+    ``reuse_validated`` (path listings only, see ``kanban_inventory.board_db_files``): a named board whose file
+    was already schema-validated is listed without opening it again."""
     env = os.environ if env is None else env
     out: list[Path] = []
     own = env.get("HERMES_KANBAN_DB")
@@ -225,7 +228,7 @@ def board_paths(env=None) -> list[Path]:
         root, boards = home, home / "kanban" / "boards"
     out.append(root / "kanban.db")
     if boards.is_dir():
-        out.extend(_board_db_files(boards))
+        out.extend(_board_db_files(boards, reuse_validated=reuse_validated))
     seen: set[str] = set()
     uniq = []
     for p in out:
@@ -1081,8 +1084,9 @@ def needs_attention(card: dict[str, Any], paths: Optional[list[Path]] = None) ->
 
 def attention_watch_paths() -> list[Path]:
     """Every file ``needs_attention`` reads, for core's event-driven holder: the boards and their Board replicas.
-    Named boards are schema-validated during discovery; no task rows are read here."""
-    boards = board_paths()
+    Named boards are schema-validated when first seen (and again when their file is replaced); no task rows are
+    read here. Core calls this on every board event, so an unchanged board set opens no database."""
+    boards = board_paths(reuse_validated=True)
     return boards + replica_paths(boards)
 
 

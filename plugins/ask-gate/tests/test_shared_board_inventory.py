@@ -78,6 +78,89 @@ def test_recovery_inventory_retains_corrupt_path_without_dropping_healthy_boards
     assert inventory.board_db_files(tmp_path, include_unreadable=True) == [broken, healthy]
 
 
+def _count_opens(monkeypatch):
+    opened = []
+    real = sqlite3.connect
+
+    def connect(target, *args, **kwargs):
+        opened.append(str(target))
+        return real(target, *args, **kwargs)
+
+    monkeypatch.setattr(sqlite3, "connect", connect)
+    return opened
+
+
+def test_reuse_validated_lists_known_boards_without_opening_them(tmp_path, inventory, monkeypatch):
+    a, b = db(tmp_path, "a"), db(tmp_path, "b")
+    placeholder = db(tmp_path, "empty", schema=None)
+    opened = _count_opens(monkeypatch)
+    assert inventory.board_db_files(tmp_path, reuse_validated=True) == [a, b]
+    assert len(opened) == 3  # first sight: every eligible file is schema-read
+    del opened[:]
+    assert inventory.board_db_files(tmp_path, reuse_validated=True) == [a, b]
+    assert len(opened) == 1 and "empty" in opened[0]  # a placeholder is never remembered
+    # It becomes a board: the next listing opens it, sees the table and lists it.
+    with closing(sqlite3.connect(placeholder)) as conn:
+        conn.execute("CREATE TABLE tasks(id TEXT)")
+        conn.commit()
+    del opened[:]
+    assert inventory.board_db_files(tmp_path, reuse_validated=True) == [a, b, placeholder]
+    assert len(opened) == 1
+    del opened[:]
+    c = db(tmp_path, "c")
+    del opened[:]
+    assert inventory.board_db_files(tmp_path, reuse_validated=True) == [a, b, c, placeholder]
+    assert len(opened) == 1 and "/c/" in opened[0]  # only the new board
+    # Same answer as a fresh full inventory.
+    assert inventory.board_db_files(tmp_path) == load("kanban_inventory.py").board_db_files(tmp_path)
+
+
+def test_default_inventory_opens_every_board_every_call(tmp_path, inventory, monkeypatch):
+    a, b = db(tmp_path, "a"), db(tmp_path, "b")
+    assert inventory.board_db_files(tmp_path, reuse_validated=True) == [a, b]
+    opened = _count_opens(monkeypatch)
+    assert inventory.board_db_files(tmp_path) == [a, b]
+    assert len(opened) == 2
+    # A board that turns unreadable still fails the default (fail-closed) listing.
+    a.write_bytes(b"not SQLite" * 100)
+    with pytest.raises(sqlite3.DatabaseError) as caught:
+        inventory.board_db_files(tmp_path)
+    assert caught.value.board_db_path == a
+
+
+def test_reuse_validated_rereads_a_replaced_file(tmp_path, inventory, monkeypatch):
+    a = db(tmp_path, "a")
+    assert inventory.board_db_files(tmp_path, reuse_validated=True) == [a]
+    held = tmp_path / "held.db"
+    a.rename(held)  # keeps the old inode alive, so the replacement cannot reuse it
+    with closing(sqlite3.connect(a)):
+        pass  # a schema-less placeholder at the same path
+    opened = _count_opens(monkeypatch)
+    assert inventory.board_db_files(tmp_path, reuse_validated=True) == []
+    assert len(opened) == 1
+    a.unlink()
+    assert inventory.board_db_files(tmp_path, reuse_validated=True) == []
+
+
+def test_reuse_validated_does_not_remember_failures(tmp_path, inventory, monkeypatch):
+    broken = db(tmp_path, "broken", schema=None)
+    broken.write_bytes(b"not SQLite" * 100)
+    for _ in range(2):
+        with pytest.raises(sqlite3.DatabaseError):
+            inventory.board_db_files(tmp_path, reuse_validated=True)
+    opened = _count_opens(monkeypatch)
+    assert inventory.board_db_files(tmp_path, include_unreadable=True, reuse_validated=True) == [broken]
+    assert opened  # retained by the recovery flag, read again each time
+
+
+def test_validated_memo_is_bounded(tmp_path, inventory, monkeypatch):
+    monkeypatch.setattr(inventory, "_VALIDATED_CAP", 2)
+    paths = [db(tmp_path, name) for name in ("a", "b", "c")]
+    assert inventory.board_db_files(tmp_path, reuse_validated=True) == paths
+    assert len(inventory._validated) <= 2
+    assert inventory.board_db_files(tmp_path, reuse_validated=True) == paths
+
+
 def test_shared_helper_changes_select_all_consumer_suites():
     import runpy
     selector = runpy.run_path(str(PLUGINS.parent / "scripts/ci-plugin-suites"))
