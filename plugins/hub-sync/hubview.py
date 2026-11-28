@@ -491,25 +491,122 @@ PREFETCH_SESSION_FIELDS = frozenset({
 })
 
 
+_INVENTORY_STATUS_VALIDATOR = None
+
+
+def _inventory_status(outcome):
+    """Share the canonical wire validator; absence is unknown, not a guessed status."""
+    global _INVENTORY_STATUS_VALIDATOR
+    if _INVENTORY_STATUS_VALIDATOR is None:
+        path = Path(__file__).resolve().parent.parent / 'session-panel' / 'model.py'
+        spec = importlib.util.spec_from_file_location('_hub_inventory_model', path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        _INVENTORY_STATUS_VALIDATOR = module.published_status
+    return _INVENTORY_STATUS_VALIDATOR(outcome)
+
+
+def _owner_session_inventory(v, candidates, gateway, excluded):
+    """Validate owner content certificates against the complete known scope census."""
+    import hashlib
+    import math
+
+    infos = {row['gateway']: row for row in v.rows('gateway') if row.get('key') == 'info'}
+    expected = {row['gateway'] for row in v.gateways()} | set(infos) | {row[0] for row in candidates}
+    if gateway:
+        expected.add(gateway)
+    expected = {name for name in expected if name and name not in excluded and (not gateway or name == gateway)}
+    coverage, selected = [], []
+    if not expected:
+        return [], [{'state': 'unknown', 'reason': 'gateway_census_unavailable'}]
+    for gw in sorted(expected):
+        info = infos.get(gw, {})
+        manifest, profiles = info.get('session_inventory'), info.get('profiles')
+        raw = [candidate for candidate in candidates if candidate[0] == gw]
+        def unknown(reason, profile=None):
+            coverage.append({'gateway': gw, 'profile': profile, 'state': 'unknown', 'reason': reason})
+        if (not isinstance(profiles, list) or not profiles or any(not isinstance(p, str) or not p for p in profiles)
+                or len(set(profiles)) != len(profiles) or not isinstance(manifest, dict)
+                or type(manifest.get('version')) is not int or manifest['version'] != 1
+                or manifest.get('scope') != 'user-facing' or not isinstance(manifest.get('scopes'), list)):
+            unknown('session_inventory_missing_or_malformed')
+            # Legacy rows are display evidence only, never census authority.
+            selected.extend(candidate for candidate in raw
+                            if candidate[2].get('source') not in ('kanban', 'cron', 'subagent')
+                            and not candidate[2].get('archived') and not candidate[2].get('hidden')
+                            and not candidate[2].get('automated') and not candidate[2].get('is_internal_child'))
+            continue
+        scopes = manifest['scopes']
+        if (any(not isinstance(scope, dict) or scope.get('profile') not in profiles for scope in scopes)
+                or len(scopes) != len(profiles) or len({scope.get('profile') for scope in scopes}) != len(profiles)):
+            unknown('session_inventory_scope_census_mismatch')
+            continue
+        if any(candidate[2].get('profile') not in profiles for candidate in raw):
+            unknown('session_inventory_unexpected_profile')
+        for scope in scopes:
+            profile = scope['profile']
+            reasons, projected, records = [], [], []
+            for candidate in raw:
+                record = candidate[2].get('session_inventory_record')
+                if candidate[2].get('profile') != profile or record is None:
+                    continue
+                if (not isinstance(record, dict) or not isinstance(record.get('id'), str) or not record['id']
+                        or record.get('profile') != profile or record.get('gateway') != gw
+                        or candidate[1] != profile + '/' + record['id'] or candidate[2].get('id') != record['id']):
+                    reasons.append('projection_identity_mismatch')
+                    continue
+                records.append(record)
+                if any(v.effective('sessions', gw, candidate[1], record, field) != record.get(field)
+                       for field in ('archived', 'hidden', 'title', 'pinned')):
+                    reasons.append('shared_projection_pending_owner')
+                projected.append((gw, candidate[1], record, candidate[3], candidate[4]))
+            if len({record['id'] for record in records}) != len(records):
+                reasons.append('projection_duplicate_id')
+            counts = [scope.get(key) for key in ('total', 'emitted', 'limit')]
+            if (any(type(value) is not int or value < 0 for value in counts)
+                    or counts[2] <= 0 or counts[0] != counts[1] or counts[1] != len(records)
+                    or counts[0] >= counts[2] or scope.get('state') != 'complete'):
+                reasons.append('scope_incomplete_or_count_mismatch')
+            payload = json.dumps(sorted(records, key=lambda row: row['id']), sort_keys=True, separators=(',', ':'))
+            if scope.get('digest') != hashlib.sha256(payload.encode('utf-8')).hexdigest():
+                reasons.append('projection_digest_mismatch')
+            observed = scope.get('observed_at')
+            if (type(observed) not in (int, float) or not math.isfinite(observed)
+                    or observed > v.now + 5 or v.now - observed > 450):
+                reasons.append('scope_stale_or_invalid_time')
+            if info.get('stale') or v.hub_stale() or v.offline_since:
+                reasons.append('source_offline_or_stale')
+            status_unknown = []
+            for record in records:
+                outcome = record.get('outcome')
+                try:
+                    status = _inventory_status(outcome) if isinstance(outcome, dict) else None
+                except (ImportError, OSError, ValueError, AttributeError, TypeError):
+                    status = None
+                identity = status.get('identity', {}) if status else {}
+                if (not status or (identity.get('gateway'), identity.get('profile'), identity.get('session_id'))
+                        != (gw, profile, record['id']) or status['coverage']['state'] != 'complete'):
+                    status_unknown.append(record['id'])
+            coverage.append({**scope, 'gateway': gw, 'state': 'unknown' if reasons else 'complete',
+                             'reasons': sorted(set(reasons)), 'status_unknown_ids': status_unknown})
+            selected.extend(projected)
+    return selected, coverage
+
+
 def sessions(gateway: Optional[str] = None, exclude: Iterable[str] = (), include_archived: bool = False,
              limit: int = 500, projection: Optional[Literal["prefetch", "orchestrator"]] = None) -> dict:
     def fn(v: View):
         total = 0
         source_partial = False
+        inventory_coverage = []
         def pick(cands):
-            nonlocal total, source_partial
+            nonlocal total, source_partial, inventory_coverage
             ex = {g for g in exclude if g}
             candidates = [c for c in cands if (not gateway or c[0] == gateway) and c[0] not in ex]
             if projection == "orchestrator":
-                # The upstream collector caps ALL sessions at 2000 per profile,
-                # including recent archived/worker rows. A small filtered result
-                # cannot erase evidence of that earlier truncation. Until the
-                # collector publishes explicit coverage, saturation stays unknown.
-                counts = {}
-                for g, key, data, *_ in candidates:
-                    identity = (g, data.get('profile') or key.split('/', 1)[0])
-                    counts[identity] = counts.get(identity, 0) + 1
-                source_partial = any(count >= 2000 for count in counts.values())
+                candidates, inventory_coverage = _owner_session_inventory(v, candidates, gateway, ex)
+                source_partial = any(scope['state'] != 'complete' or bool(scope.get('status_unknown_ids'))
+                                     for scope in inventory_coverage)
             rows = [c for c in candidates
                     if include_archived or not v.effective("sessions", c[0], c[1], c[2], "archived")]
             if projection == "orchestrator":
@@ -531,7 +628,8 @@ def sessions(gateway: Optional[str] = None, exclude: Iterable[str] = (), include
             rows = [{k: value for k, value in row.items() if k in PREFETCH_SESSION_FIELDS} for row in rows]
         if projection == "orchestrator":
             return {"sessions": rows, "total": total, "has_more": total > len(rows),
-                    "partial": source_partial, "inventory_scope": "user-facing"}
+                    "partial": source_partial, "inventory_scope": "user-facing",
+                    "session_inventory": {'version': 1, 'scope': 'user-facing', 'scopes': inventory_coverage}}
         return {"sessions": rows}
     return _with_view(fn, sessions=[])
 

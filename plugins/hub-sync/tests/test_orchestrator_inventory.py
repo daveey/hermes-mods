@@ -49,8 +49,10 @@ def test_orchestrator_projection_preserves_upstream_profile_cap(api_client, coun
     data = client.get('/sessions?projection=orchestrator&limit=5000').json()
     assert len(data['sessions']) == data['total'] == 1
     assert data['has_more'] is False
-    assert data.get('partial', False) is (count >= 2000 and not split_profiles)
-    assert client.get('/sessions?projection=orchestrator&exclude=mini').json().get('partial', False) is False
+    # Legacy publication has no owner-produced certificate. A short array is
+    # unknown too, not evidence that a profile/gateway was completely enumerated.
+    assert data['partial'] is True
+    assert client.get('/sessions?projection=orchestrator&exclude=mini').json()['partial'] is True
 
 
 @pytest.mark.parametrize('count', [5000, 5001])
