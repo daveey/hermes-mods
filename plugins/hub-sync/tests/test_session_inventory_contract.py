@@ -146,6 +146,8 @@ def test_validator_import_failure_is_cached_unknown(hub, monkeypatch, failure):
     install(state, [record()])
     monkeypatch.setattr(hv, '_INVENTORY_STATUS_VALIDATOR', None)
     calls = []
+    clock = [100.0]
+    monkeypatch.setattr(hv.time, 'monotonic', lambda: clock[0])
     def broken(*args):
         calls.append(args)
         raise failure('broken sibling')
@@ -155,7 +157,11 @@ def test_validator_import_failure_is_cached_unknown(hub, monkeypatch, failure):
         assert data['partial'] is True
         assert data['session_inventory']['scopes'][0]['status_unknown_ids'] == ['tip']
     assert len(calls) == 1
-    monkeypatch.setattr(hv, '_INVENTORY_STATUS_RETRY_AT', 0)
+    assert hv._INVENTORY_STATUS_RETRY_AT == 130.0
+    clock[0] = 129.999
+    hv.sessions(gateway='mini', projection='orchestrator')
+    assert len(calls) == 1
+    clock[0] = 130.0
     hv.sessions(gateway='mini', projection='orchestrator')
     assert len(calls) == 2
 
