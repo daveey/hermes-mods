@@ -59,6 +59,12 @@ Where the same account implements and reviews, add `--review-task <done-card> --
 The installed `hermes-core-wt-land` review validator must be present; its read-only `review_gate` validates
 the completed run/session evidence, locally or through authenticated Board execution records. There is
 no caller-supplied receipt file, approval carry or fallback to prose. Missing/incompatible validation holds.
+For a delta review, also pass `--worktree /path/to/checkout` at the exact `--head` (a detached
+checkout is fine). The helper verifies HEAD, then supplies this Git context to the installed
+`review_gate`, which runs the same `review_chain` as ship: full base custody, ancestry/replay
+and delta file coverage must all hold. Keep the base history and origin remote available.
+No worktree is inferred from cwd; omitted worktree or a broken/unreadable chain still refuses
+delta approval. Full reviews and GitHub approvals do not require this optional argument.
 A review card listing non-blocking points is held until a non-bot PR comment containing
 `<!-- hermes-review-reply -->` is posted after the review completed ("fixed in <sha>", "declined: <reason>",
 "follow-up <card>" or "refuted: <evidence>"), the same rule as `hermes-core-wt-land`'s `review_reply_guard`.
@@ -76,6 +82,8 @@ for other repositories are unchanged.
 Tests: `tests_landing.py` covers the actual helper write boundary, independent/stale/self/bot/dismissed
 review, pending/red/missing/unreadable CI, required-vs-all selection, app identity, head changes and raw
 CLI/API/auto/Python/GraphQL refusal without config. Run `scripts/test-all --no-core --exact -k plugins/push-guard -k repo-guards`.
+`tests_repo_delta.py` covers worktree/CLI plumbing and, when the installed validator is available,
+a real Git full-to-delta chain plus missing-worktree, missing-base and outside-coverage refusals.
 
 ## Landing-overlap gate (`gh pr merge` on a `require_check` repo)
 
