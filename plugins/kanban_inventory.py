@@ -34,7 +34,12 @@ def _has_tasks(path: Path) -> bool:
             ).fetchone() is not None
 
 
-def board_db_files(directory, *, include_unreadable=False) -> list[Path]:
+# (st_dev, st_ino) of files a schema read already showed to be boards, for ``reuse_validated`` listings only.
+_VALIDATED_CAP = 1024
+_validated: set[tuple[int, int]] = set()
+
+
+def board_db_files(directory, *, include_unreadable=False, reuse_validated=False) -> list[Path]:
     """Sorted existing direct ``<slug>/kanban.db`` files with a tasks table.
 
     Missing roots and schema-less SQLite files are not boards. Archived and
@@ -42,6 +47,14 @@ def board_db_files(directory, *, include_unreadable=False) -> list[Path]:
     Unreadable/corrupt eligible files raise, so destructive callers fail closed.
     Recovery readers may explicitly retain their paths with include_unreadable;
     they must apply their existing per-board error policy when opening them.
+
+    ``reuse_validated`` is for callers that only list paths (file-watch
+    declarations) and run on every board event: a file whose device and inode
+    an earlier schema read in this module showed to be a board is listed from
+    its ``stat`` alone, without opening SQLite again. A new, replaced or not
+    yet validated file is still opened, and placeholders and failures are never
+    remembered. Callers that act on the answer (destructive or fail-closed
+    readers) keep the default, which opens every file on every call.
     """
     directory = Path(directory)
     try:
@@ -56,13 +69,21 @@ def board_db_files(directory, *, include_unreadable=False) -> list[Path]:
         try:
             if not stat.S_ISDIR(child.stat().st_mode):
                 continue
-            is_file = stat.S_ISREG(path.stat().st_mode)
+            st = path.stat()
+            is_file = stat.S_ISREG(st.st_mode)
         except FileNotFoundError:
             continue
         if is_file:
+            identity = (st.st_dev, st.st_ino)
+            if reuse_validated and identity in _validated:
+                boards.append(path)
+                continue
             try:
                 if _has_tasks(path):
                     boards.append(path)
+                    if len(_validated) >= _VALIDATED_CAP:
+                        _validated.clear()
+                    _validated.add(identity)
             except (OSError, sqlite3.Error) as exc:
                 if include_unreadable:
                     boards.append(path)

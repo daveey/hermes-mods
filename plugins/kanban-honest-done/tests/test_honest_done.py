@@ -380,11 +380,55 @@ def test_attention_watch_paths_are_the_boards_and_their_replicas(tmp_path, monke
              home / "kanban" / "sync-shadow" / "default.db"]
     for p in paths:
         sqlite3.connect(p).close()
-    monkeypatch.setattr(core, "board_paths", lambda env=None: paths[:2])
+    monkeypatch.setattr(core, "board_paths", lambda env=None, **kwargs: paths[:2])
     opened = []
     monkeypatch.setattr(core, "ro_connect", lambda p: opened.append(p))
     assert sorted(core.attention_watch_paths()) == sorted(paths)
     assert opened == []  # a declaration callback lists files; it reads no database
+
+
+def test_attention_watch_paths_open_no_database_while_the_boards_are_unchanged(tmp_path, monkeypatch):
+    """Core asks for the watch paths on every board event: an unchanged board set must cost stats only."""
+    home = tmp_path / "home"
+    boards = home / "kanban" / "boards"
+    paths = [home / "kanban.db", boards / "work" / "kanban.db", boards / "play" / "kanban.db"]
+    for p in paths:
+        p.parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(p)
+        conn.execute("CREATE TABLE tasks(id TEXT)")
+        conn.commit()
+        conn.close()
+    monkeypatch.delenv("HERMES_KANBAN_DB", raising=False)
+    monkeypatch.delenv("HERMES_KANBAN_HOME", raising=False)
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    monkeypatch.setitem(sys.modules, "hermes_cli", None)  # the env layout, not a host runtime's
+    opened = []
+    real = sqlite3.connect
+
+    def connect(target, *args, **kwargs):
+        opened.append(str(target))
+        return real(target, *args, **kwargs)
+
+    monkeypatch.setattr(sqlite3, "connect", connect)
+    first = core.attention_watch_paths()
+    assert sorted(first) == sorted(paths)
+    assert len(opened) == 2  # the two named boards, schema-validated once
+    del opened[:]
+    assert core.attention_watch_paths() == first
+    assert opened == []
+    # A changed board set is still discovered: the new board is opened once, the known ones are not.
+    new = boards / "new" / "kanban.db"
+    new.parent.mkdir()
+    conn = real(new)
+    conn.execute("CREATE TABLE tasks(id TEXT)")
+    conn.commit()
+    conn.close()
+    assert sorted(core.attention_watch_paths()) == sorted(paths + [new])
+    assert len(opened) == 1 and "/new/" in opened[0]
+    del opened[:]
+    # Same answer as the full listing, which keeps opening every board (readers that act on it).
+    assert sorted(core.board_paths()) == sorted(paths + [new])
+    assert len(opened) == 3
 
 
 def _two_boards(tmp_path):
