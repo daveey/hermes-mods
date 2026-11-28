@@ -87,11 +87,11 @@ def test_missing_private_reservation_reader_keeps_base_long_wait(env, monkeypatc
 
 
 @pytest.mark.parametrize('source', ['chat_wait_unclaimed', 'dispatch_skipped'])
-@pytest.mark.parametrize('deadline', [float('inf'), float('nan'), 10*365*86400])
+@pytest.mark.parametrize('deadline', [float('inf'), float('nan'), 10*365*86400, 10**400])
 def test_admission_deadline_is_finite_and_bounded(env, source, deadline):
     tid = F.card(env.conn, 'Invalid admission deadline', status='ready')
     F.age_all_events(env.conn, tid, env.now-3600)
-    until = env.now+deadline
+    until = deadline if isinstance(deadline, int) and deadline > 10**100 else env.now+deadline
     payload = ({'reason': 'llm_pacing', 'until': until} if source == 'dispatch_skipped' else
                {'admission': {'reason': 'llm_pacing', 'status': 'held',
                               'providers': [{'state': 'held', 'until': until}]}})
@@ -271,7 +271,7 @@ def test_reserved_condition_negative_controls(env, monkeypatch, case):
     F.event(env.conn, tid, 'terminal_run_reserved', {'park_event_id': pid}, at=env.now-100)
     if case == 'superseded_failure':
         F.event(env.conn, tid, 'wake_check_broken', {}, at=env.now-20)
-        F.event(env.conn, tid, 'wake_check_alive', {}, at=env.now-10)
+        F.event(env.conn, tid, 'wake_check_alive', {'wake_check': 'python3 exact_condition.py'}, at=env.now-10)
     if case in ('explicit_pr_probe', 'fresh_completion'):
         monkeypatch.setattr(env.scan_mod.Sources, 'producer_state', lambda *a: {
             'state': 'done', 'happened': True,
@@ -285,3 +285,34 @@ def test_reserved_condition_negative_controls(env, monkeypatch, case):
         env.conn.execute('update task_events set payload=? where id=?', (json.dumps(payload), pid))
         env.conn.commit()
     assert not env.findings(rule='BS-long-wait', card=tid)
+
+
+@pytest.mark.parametrize('case', ['down', 'auth_failed', 'mismatch', 'missing_command', 'stale', 'healthy', 'healthy_overdue'])
+def test_reserved_failure_requires_fresh_command_matched_healthy_supersession(env, monkeypatch, case):
+    tid, pid = wait(env, monkeypatch)
+    F.event(env.conn, tid, 'terminal_run_reserved', {'park_event_id': pid}, at=env.now-100)
+    F.event(env.conn, tid, 'wake_check_broken', {}, at=env.now-20)
+    data = {'adapter': 'shell', 'state': 'external_unknown', 'health': 'ok',
+            'consecutive_failures': 0, 'observed_at': env.now-10,
+            'next_due_at': env.now+290, 'every': 300,
+            'wake_check': 'python3 exact_condition.py'}
+    if case in ('down', 'auth_failed'):
+        data.update(state='external_down', health=case, consecutive_failures=3)
+    elif case == 'mismatch':
+        data['wake_check'] = 'python3 foreign_condition.py'
+    elif case == 'missing_command':
+        del data['wake_check']
+    elif case == 'stale':
+        data.update(observed_at=env.now-2000, next_due_at=env.now-1700)
+    elif case == 'healthy_overdue':
+        payload = json.loads(env.conn.execute('select payload from task_events where id=?', (pid,)).fetchone()[0])
+        payload['wake_at'] = env.now-1801
+        env.conn.execute('update task_events set payload=? where id=?', (json.dumps(payload), pid))
+        env.conn.commit()
+    F.event(env.conn, tid, 'external_watch', data, at=env.now-10)
+    fs = env.findings(rule='BS-long-wait', card=tid)
+    if case == 'healthy':
+        assert not fs
+    else:
+        assert fs and fs[0]['variant'] == 'reserved_condition_unverified'
+        assert fs[0]['fix']['kind'] == 'card' and fs[0]['fix']['commands'] == []

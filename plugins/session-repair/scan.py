@@ -658,7 +658,10 @@ def ready_admission_until(card: Card, now: float) -> Optional[float]:
 
     def deadline(value):
         import math
-        until = _num(value)
+        try:
+            until = _num(value)
+        except OverflowError:
+            return None
         if until is None or not math.isfinite(until):
             return None
         until = until / 1000 if until > 1e12 else until
@@ -1216,9 +1219,18 @@ def healthy_future_park(card: Card, park: dict, now: float) -> bool:
     if not events:
         return False
     event = events[0]
+    return _healthy_park_receipt(park, event, now)
+
+
+def _healthy_park_receipt(park: dict, event: dict, now: float, *, strict_command: bool = False) -> bool:
+    """Validate one receipt, including for a reserved park past its backstop."""
+    payload = park['payload']
+    command = str(payload.get('wake_check') or '').strip()
     if event['id'] <= park['id'] or not park['at'] <= event['at'] <= now:
         return False
     data = event['payload']
+    if not isinstance(data, dict):
+        return False
     if not command:
         # Native GitHub watchers have a typed producer identity, not a shell
         # wake_check. Require the exact CI URL in this park and its fresh receipt.
@@ -1229,7 +1241,7 @@ def healthy_future_park(card: Card, park: dict, now: float) -> bool:
                 and re.fullmatch(r'https://github\.com/[^/]+/[^/]+/actions/runs/\d+', str(data.get('url') or ''))):
             return False
     recorded = str(data.get('wake_check') or (data.get('_wake_episode_v1') or {}).get('cmd') or '').strip()
-    if recorded and recorded != command:
+    if (recorded and recorded != command) or (strict_command and command and recorded != command):
         return False
     if event['kind'] == 'wake_check_alive':
         if recorded != command:
@@ -1632,12 +1644,16 @@ def rule_long_wait(card: Card, src: Sources) -> Optional[Finding]:
         wake = _num(park['payload'].get('wake_at'))
         overdue = wake is not None and src.now - wake > WAKE_OVERDUE_S
         probe_event = c.execute(
-            "SELECT kind,created_at FROM task_events WHERE task_id=? AND created_at>=? AND created_at<=? "
+            "SELECT kind,created_at,id,payload FROM task_events WHERE task_id=? AND created_at>=? AND created_at<=? "
             "AND kind IN ('wake_check_broken','wake_check_lost','wake_check_stale','condition_met',"
             "'wake_check_alive','external_watch') ORDER BY created_at DESC,id DESC LIMIT 1",
             (card.id, park['at'], src.now)).fetchone()
-        adverse = probe_event if probe_event and probe_event[0] in (
-            'wake_check_broken', 'wake_check_lost', 'wake_check_stale', 'condition_met') else None
+        # A failed, stale or foreign watch is not healthy supersession. Validate
+        # the latest receipt rather than treating its event kind as health.
+        healthy = bool(probe_event and _healthy_park_receipt(park, {
+            'kind': probe_event[0], 'at': probe_event[1], 'id': probe_event[2],
+            'payload': _json(probe_event[3])}, src.now, strict_command=True))
+        adverse = probe_event[:2] if probe_event and not healthy else None
         completed = _num(live.get('happened_at'))
         explicit_pr_probe = park['payload'].get('wake_check') and re.fullmatch(
             r'https://github\.com/[^/]+/[^/]+/pull/\d+(?:[/?#].*)?', str(ref))

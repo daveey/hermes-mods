@@ -365,14 +365,18 @@ Completed producers (after the normal ten-minute settling interval), overdue wak
 and current adverse probe evidence still generate `reserved_condition_unverified`
 investigation cards, never owner nudges or commands that spend the reservation.
 An explicit PR wake probe still owns its exact condition; green PR status alone is
-not completion of that probe. A newer probe receipt supersedes an older failure.
+not completion of that probe. Only a newer, fresh, command-matched healthy probe
+receipt supersedes an older failure; failing, stale or mismatched watches remain
+investigation evidence. An overdue reserved wake still produces investigation even
+with a healthy receipt: its backstop and reservation need reassessment, not an owner
+nudge. This policy is shadow-only pending natural semantic qualification.
 A missing private core reservation reader retains the base long-wait behavior.
 Admission pacing must be `llm_pacing`, finite, and at most 24 hours after its source
 observation; CPU-busy skips are not admission deadlines.
 
 Qualification limitation: the blocked-deploy checkpoint exception intentionally
 trades one historically valid early reassessment for two premature reassessments
-of the same park. It cannot distinguish the historical TP using timing/hold data
+of the same card across three different parks. It cannot distinguish the historical TP using timing/hold data
 alone; the future checkpoint bounds the suppression, but no alternate rule or
 actual successful wake is claimed as coverage. Preserve this TP as suppressed in
 the audit ledger, not corrected into a historical FP. Similarly, replacing a
