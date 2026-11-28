@@ -35,6 +35,14 @@ post-restart backlog.
 
 ## 3. Attribute the hot threads
 
+### When nonblocking stack reads repeatedly fail
+
+Inspect the sampler's own exit status and output, not only its wrapper: an outer helper can exit zero while the nested dump reports `Bad address` and produces no frames. Preserve those attempts as failed evidence; do not attribute a thread from them or assume a sampler upgrade repaired the failure merely because a disposable test passes.
+
+For a Python runtime supporting PEP 768, a bounded `sys.remote_exec` snapshot is an alternative that has produced usable all-thread stacks after repeated external frame-read failures. Treat it as target-process code execution, not a passive read: obtain scope-specific admission, verify current PID/birth, and first exercise the exact payload on an owned disposable process. Use a reviewed minimal payload to collect thread stacks (and only explicitly authorized connection identities) into a private 0600 artifact; exclude local-variable reprs, SQL and secrets. Verify payload completion and parse nonempty frames before claiming success. A controller timeout does not cancel a pending remote execution: retain the busy indicator until actual completion/cleanup is established. Keep this separate from CPU sampling and respect peer diagnostic exclusions.
+
+A usable stack plus a process-level WAL lock is a candidate code path, not a unique readmark-to-connection mapping; keep that attribution unknown unless separately established.
+
 - Map high-switch thread ids to stacks with `sudo -n py-spy dump --nonblocking -p <pid>`. The dump header is
   `Thread <native tid> (idle|active)` with no thread name, so join on the tid from `/proc/<pid>/task/<tid>`
   (comm = name). Take about 10 dumps 0.4 s apart and count active/idle per tid; one dump can mislead.
