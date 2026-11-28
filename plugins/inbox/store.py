@@ -527,7 +527,7 @@ class Inbox:
              type: Optional[str] = None, fields: Optional[dict] = None,
              inherited_cwd: Optional[str] = None, if_absent: bool = False,
              expected: Any = _UNSET, ask: Optional[dict] = None,
-             origin_session: Optional[str] = None) -> dict[str, Any]:
+             origin_session: Optional[str] = None, missing_provenance: bool = False) -> dict[str, Any]:
         """``origin_session`` is the posting chat (default: the per-command ``HERMES_SESSION_ID`` a terminal
         command inherits); a refresh keeps the first one.
         ``cwd`` is an explicit caller choice and always wins; ``inherited_cwd`` is the posting
@@ -549,6 +549,9 @@ class Inbox:
         if junk:
             raise JunkPost(f"refused: {junk}. Tests and probes never post to the real Inbox: use a temp "
                            f"HERMES_HOME (or check the card with the module's tests).")
+        # Entry-point provenance must not bypass test/junk guards or normalization.
+        if missing_provenance:
+            self._refuse("poster_unknown", title, body, accept_prompt, poster, key)
         named = poster  # what the caller called itself: project routing keys on this, never a derived name
         poster = policy.effective_poster(self.home, poster or key_poster(key))
         sh = selfheal_reason(poster, type, self.home)
