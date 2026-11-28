@@ -505,9 +505,18 @@ class Registry:
         norm = validate(spec, name=name)
         self.local_dir.mkdir(parents=True, exist_ok=True)
         path = self.local_dir / f"{name}.yaml"
-        tmp = path.with_name(f".{name}.{os.getpid()}.tmp")
-        tmp.write_text(json.dumps(norm, indent=2) + "\n")  # JSON is valid YAML
-        os.replace(tmp, path)
+        # Each invocation owns its temporary file. Same-name writers publish atomically;
+        # the last os.replace wins, while each return describes that call's own bytes.
+        import tempfile
+        fd, tmp = tempfile.mkstemp(dir=self.local_dir, prefix=f".{name}.", suffix=".tmp")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                stream.write(json.dumps(norm, indent=2) + "\n")  # JSON is valid YAML
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(tmp, path)
+        finally:
+            Path(tmp).unlink(missing_ok=True)
         return dict(norm, source="local")
 
 

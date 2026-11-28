@@ -23,7 +23,8 @@ this API). A watcher thread compares the sidecar files' stat (db, -wal, -journal
 and pushes on the tick after the one that first saw a change (a half-done write is one push; a sidecar
 written more often than every tick still pushes every two ticks); a write through this API pushes at once. `feed` (hostname:pid) is also on every GET /items answer, so the Desktop re-reads only the
 connection that changed. The watcher starts on the first GET /items, i.e. only in the process that
-serves a Desktop, and keeps that request's profile context. A session archived or un-hidden through
+serves a Desktop, with a separate watcher per resolved profile home. Each keeps its feed's first
+request context; a root feed and a named feed never reuse each other's watcher. A session archived or un-hidden through
 another door (core's sidebar) touches state.db only: the Desktop's 5-minute safety poll covers that.
 """
 from __future__ import annotations
@@ -80,10 +81,14 @@ def _public(item: Dict[str, Any]) -> Dict[str, Any]:
 
 def _inbox(profile: Optional[str] = None):
     st = _store()
-    if not profile or profile in ("default", _profile()):
+    if not profile:
         return st.Inbox()
+    home = st._home()
+    # A request may already be scoped to <root>/profiles/<name>. Explicit
+    # identities are relative to the root, never to that request's named home.
+    root = home.parent.parent if home.parent.name == "profiles" else home
     try:
-        return st.Inbox.for_home(st.profile_home(st._home(), profile))
+        return st.Inbox.for_home(st.profile_home(root, profile))
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 
@@ -197,14 +202,28 @@ class _Watch:
             self.check(settle=True)
 
 
-WATCH = _Watch()
+WATCH = _Watch()  # first feed; retained for embedders that inspect the default watcher
+WATCHES: dict[Path, _Watch] = {}
+_WATCHES_LOCK = threading.Lock()
+
+
+def _watch() -> _Watch:
+    """One captured request context per resolved profile home, not per module."""
+    home = _store()._home().resolve()
+    with _WATCHES_LOCK:
+        if home not in WATCHES:
+            WATCHES[home] = WATCH if not WATCHES else _Watch()
+        return WATCHES[home]
 
 
 async def _changed() -> None:
-    """After a write through this API: push now (the watcher would within WATCH_TICK_S). Off the event loop:
-    the check stats files and may broadcast."""
-    if WATCH.thread is not None:
-        await asyncio.to_thread(WATCH.check)
+    """A write may target an explicit profile, also present in the root aggregate.
+    Check all started feeds, each in its own captured context, off the event loop."""
+    with _WATCHES_LOCK:
+        watchers = tuple(WATCHES.values())
+    for watcher in watchers:
+        if watcher.thread is not None:
+            await asyncio.to_thread(watcher.check)
 
 
 async def _run(fn):
@@ -230,8 +249,9 @@ async def ping() -> Dict[str, Any]:
 @router.get("/items")
 async def items() -> Dict[str, Any]:
     rows = await asyncio.to_thread(_all_items)
-    if WATCH.thread is None:
-        await asyncio.to_thread(WATCH.start)
+    watcher = _watch()
+    if watcher.thread is None:
+        await asyncio.to_thread(watcher.start)
     return {"items": rows, "profile": _profile(), "feed": FEED_ID}
 
 
