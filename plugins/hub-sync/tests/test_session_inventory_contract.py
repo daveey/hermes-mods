@@ -9,7 +9,8 @@ from conftest import NOW
 
 
 def digest(rows):
-    return hashlib.sha256(json.dumps(sorted(rows, key=lambda r: r['id']), sort_keys=True,
+    bound = [{k: v for k, v in r.items() if k not in ('message_count', 'activity')} for r in rows]
+    return hashlib.sha256(json.dumps(sorted(bound, key=lambda r: r['id']), sort_keys=True,
                                      separators=(',', ':')).encode()).hexdigest()
 
 
@@ -103,6 +104,22 @@ def test_row_content_change_without_manifest_change_fails_closed(hub):
     install(state, [changed], scopes=[scope([original]), scope([], 'empty')])
     data = hv.sessions(gateway='mini', projection='orchestrator')
     assert data['partial'] is True
+    assert 'projection_digest_mismatch' in data['session_inventory']['scopes'][0]['reasons']
+
+
+def test_liveness_only_row_move_keeps_complete_but_content_change_does_not(hub):
+    hv, state = hub
+    original = record()
+    moved = copy.deepcopy(original)
+    moved['activity'] += 30
+    moved['message_count'] = 9
+    install(state, [moved], scopes=[scope([original]), scope([], 'empty')])
+    data = hv.sessions(gateway='mini', projection='orchestrator')
+    assert data['partial'] is False
+    changed = copy.deepcopy(moved)
+    changed['title'] = 'Different'
+    install(state, [changed], scopes=[scope([original]), scope([], 'empty')])
+    data = hv.sessions(gateway='mini', projection='orchestrator')
     assert 'projection_digest_mismatch' in data['session_inventory']['scopes'][0]['reasons']
 
 

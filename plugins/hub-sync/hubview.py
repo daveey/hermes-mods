@@ -583,7 +583,11 @@ def _owner_session_inventory(v, candidates, gateway, excluded):
                     or counts[2] <= 0 or counts[0] != counts[1] or counts[1] != len(records)
                     or counts[0] >= counts[2] or scope.get('state') != 'complete'):
                 reasons.append('scope_incomplete_or_count_mismatch')
-            payload = json.dumps(sorted(records, key=lambda row: row['id']), sort_keys=True, separators=(',', ':'))
+            # Same contract as the client's session_inventory_digest: message_count/activity are display-only
+            # liveness, published on every row but never census authority.
+            bound = [{k: v for k, v in record.items() if k not in ('message_count', 'activity')}
+                     for record in records]
+            payload = json.dumps(sorted(bound, key=lambda row: row['id']), sort_keys=True, separators=(',', ':'))
             if scope.get('digest') != hashlib.sha256(payload.encode('utf-8')).hexdigest():
                 reasons.append('projection_digest_mismatch')
             observed = scope.get('observed_at')
