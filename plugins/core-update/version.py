@@ -88,13 +88,18 @@ def _version_status_copy(
     applied: str | None,
     target: str | None,
     desktop_swap_pending: bool | None,
+    app_changes: int = 0,
 ) -> str:
     if commits > 0:
-        noun = "1 change ready" if commits == 1 else f"{commits} changes ready"
+        count = commits + app_changes
+        noun = "1 change ready" if count == 1 else f"{count} changes ready"
         if desktop_swap_pending is True:
             return f"{noun} · restarts Desktop when ready"
         return f"{noun} · no app restart needed"
     if desktop_swap_pending is True:
+        if app_changes > 0:
+            noun = "1 app change ready" if app_changes == 1 else f"{app_changes} app changes ready"
+            return f"{noun} · restarts Desktop to finish"
         return "App update ready · restarts Desktop to finish"
     if running and applied and running != applied and (not target or applied == target):
         return "Update installed · backend refreshes between turns"
@@ -147,10 +152,46 @@ def view(home=None, checkout=None):
             changes.append({"sha": sha, "subject": subject, "at": at})
             rich_commits.append({"sha": sha, "subject": subject, "at": at, "body": body})
 
+    # The running backend may already be current while the installed app is not.
+    # Only Desktop build-input commits belong to that outstanding app swap.
+    app_rich_by_sha = {}
+    backend_shas = {c["sha"] for c in changes}
+    seen_stamps = set()
+    if target:
+        for commit in result["desktop_build"]:
+            if (not isinstance(commit, str) or len(commit) != 40
+                    or any(ch not in "0123456789abcdef" for ch in commit)
+                    or commit == target or commit in seen_stamps):
+                continue
+            seen_stamps.add(commit)
+            if core._git(root, "merge-base", "--is-ancestor", commit, target) is None:
+                continue
+            if core._git(root, "diff", "--quiet", commit, target, "--", *core.DESKTOP_INPUT_PATHS) is not None:
+                continue
+            log = core._git(root, "log", "--date-order", "--format=%H%x1f%s%x1f%cI%x1f%b%x1e",
+                            f"{commit}..{target}", "--", *core.DESKTOP_INPUT_PATHS)
+            if log is None:
+                continue
+            for rec in log.split("\x1e"):
+                rec = rec.strip("\r\n")
+                if not rec:
+                    continue
+                parts = rec.split("\x1f", 3)
+                if len(parts) < 3:
+                    continue
+                sha, subject, at = parts[0], parts[1], parts[2]
+                body = parts[3] if len(parts) > 3 else ""
+                if sha not in backend_shas:
+                    app_rich_by_sha.setdefault(sha, {"sha": sha, "subject": subject, "at": at, "body": body})
+    app_rich_commits = sorted(app_rich_by_sha.values(), key=lambda c: c["at"], reverse=True)
+    app_changes = [{key: c[key] for key in ("sha", "subject", "at")} for c in app_rich_commits]
+
     result["changes"] = changes
+    result["app_changes"] = app_changes
     result["commits"] = len(changes)
     result["version_status"] = _version_status_copy(
         commits=len(changes),
+        app_changes=len(app_changes),
         running=running,
         applied=result.get("applied"),
         target=target,
@@ -193,7 +234,7 @@ def view(home=None, checkout=None):
         directory,
         running=running,
         target=target,
-        commits=rich_commits,
+        commits=rich_commits + app_rich_commits,
         desktop_swap_pending=result.get("desktop_swap_pending"),
         active_update=active_update,
     )

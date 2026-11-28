@@ -424,7 +424,8 @@ export function summaryBullets(v) {
   if (Array.isArray(v?.summary?.bullets) && v.summary.bullets.length) {
     return v.summary.bullets.map(stripHashes).filter(Boolean)
   }
-  const commits = Array.isArray(v?.changes) ? v.changes : []
+  let commits = Array.isArray(v?.changes) ? v.changes : []
+  if (!commits.length && Array.isArray(v?.app_changes)) commits = v.app_changes
   if (!commits.length) {
     return v?.desktop_swap_pending === true ? ['Finishes updating the Hermes Desktop app when it restarts'] : []
   }
@@ -659,7 +660,8 @@ export function VersionSection({ store }) {
   const stopping = useValue(store.$stopping || { get: () => ({}) })
   const prog = updateProgress(v, busy)
   const bullets = summaryBullets(v)
-  const blockers = prog.phase === 'active' ? deriveBlockers(v) : []
+  const pendingWork = prog.phase === 'active' || Number(v?.commits) > 0 || v?.desktop_swap_pending === true || (Array.isArray(v?.app_changes) && v.app_changes.length > 0)
+  const blockers = pendingWork ? deriveBlockers(v) : []
   const stoppable = blockers.filter(b => b.action === 'stop')
   const forcible = blockers.filter(b => b.action === 'force')
   const stoppingAll = !!stopping.__all__

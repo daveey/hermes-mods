@@ -458,6 +458,93 @@ test('What is in the update renders human summary bullets with zero git hashes a
   assert.equal(store.active(), false)
 })
 
+test('idle app-only updates show all Waiting on rows and Stop all instead of a terse status line', async () => {
+  const v = {
+    version_status: 'App update ready · restarts Desktop to finish',
+    commits: 0,
+    changes: [],
+    desktop_swap_pending: true,
+    summary: { bullets: ['Finishes updating the Hermes Desktop app when it restarts'] },
+    human_deferral: 'Building Desktop app update +2 more',
+    blockers: [
+      { key: 'build:desktop', kind: 'build', id: 'desktop', profile: 'default', label: 'Building Desktop app update', detail: 'Preparing the new app bundle', action: null, action_label: null },
+      { key: 'cron:default:job-one', kind: 'cron', id: 'job-one', execution_id: 'run-one', profile: 'default', label: 'Scheduled inbox check', detail: 'Scheduled job · running 2m', action: 'stop', action_label: 'Stop' },
+      { key: 'cron:default:job-two', kind: 'cron', id: 'job-two', execution_id: 'run-two', profile: 'default', label: 'Scheduled task digest', detail: 'Scheduled job · running 1m', action: 'stop', action_label: 'Stop' }
+    ]
+  }
+  const calls = []
+  const store = m.createVersionStore(async o => {
+    calls.push(o)
+    if (o.path.endsWith('/ping')) return { api: 3 }
+    if (o.method === 'POST') return { ok: true, stopped: 2 }
+    return v
+  })
+  await store.refresh()
+  assert.equal(m.updateProgress(v).phase, 'idle')
+  const tree = m.VersionSection({ store })
+  const regions = findAll(tree, n => n.props?.role === 'region' && n.props?.['aria-label'] === 'Waiting on')
+  assert.equal(regions.length, 1)
+  const rows = findAll(regions[0], n => n.props?.className === 'hs-blk-row')
+  assert.equal(rows.length, 3)
+  assert.deepEqual(rows.map(row => findAll(row, n => n.props?.className === 'hs-blk-name')[0].props.children),
+    ['Building Desktop app update', 'Scheduled inbox check', 'Scheduled task digest'])
+  const stopButtons = findAll(regions[0], n => n.type === 'button' && n.props?.className === 'hs-blk-btn')
+  assert.equal(stopButtons.length, 2)
+  assert.ok(stopButtons.every(b => b.props.children === 'Stop' && b.props.disabled === false))
+  const stopAll = findAll(regions[0], n => n.type === 'button' && n.props?.className === 'hs-blk-all')[0]
+  assert.equal(stopAll.props.children, 'Stop all (2)')
+  assert.equal(stopAll.props.disabled, false)
+  assert.equal(findAll(tree, n => n.props?.role === 'status').length, 0)
+  assert.ok(!collectText(tree).join(' ').includes(v.human_deferral))
+  await stopButtons[0].props.onClick()
+  await stopAll.props.onClick()
+  assert.ok(calls.some(c => c.path.endsWith('/blocker') && c.method === 'POST' && c.body?.action === 'stop' && c.body?.id === 'job-one'))
+  assert.ok(calls.some(c => c.path.endsWith('/blocker') && c.method === 'POST' && c.body?.action === 'stop_all'))
+})
+
+test('app-only changes use the legacy human summary path without hashes or raw subjects', () => {
+  const subject = 'fix(desktop): a subscription-quota wall is exhaustion, not first-run setup'
+  const app_changes = [{ sha: '0123456789abcdef0123456789abcdef01234567', subject, at: '2026-11-28T10:00:00Z' }]
+  const bullets = m.summaryBullets({ changes: [], app_changes, desktop_swap_pending: true })
+  assert.ok(bullets.length > 0)
+  assert.notDeepEqual(bullets, ['Finishes updating the Hermes Desktop app when it restarts'])
+  assert.deepEqual(bullets, m.summaryBullets({ changes: app_changes }))
+  const text = bullets.join(' ')
+  assert.match(text, /subscription-quota/)
+  assert.match(text, /exhaustion/)
+  assert.doesNotMatch(text, /[0-9a-f]{7,}/i)
+  assert.ok(!text.includes(subject))
+  assert.deepEqual(m.summaryBullets({ changes: [], app_changes: [], desktop_swap_pending: true }),
+    ['Finishes updating the Hermes Desktop app when it restarts'])
+})
+
+test('an up-to-date idle payload never shows Waiting on even when blockers are present', async () => {
+  const v = {
+    commits: 0, changes: [], desktop_swap_pending: false,
+    blockers: [{ key: 'cron:default:job-one', kind: 'cron', id: 'job-one', label: 'Unrelated background job', action: 'stop', action_label: 'Stop' }]
+  }
+  const store = m.createVersionStore(async o => o.path.endsWith('/ping') ? { api: 3 } : v)
+  await store.refresh()
+  assert.equal(m.updateProgress(v).phase, 'idle')
+  const tree = m.VersionSection({ store })
+  assert.equal(findAll(tree, n => n.props?.['aria-label'] === 'Waiting on').length, 0)
+  assert.equal(findAll(tree, n => n.props?.className === 'hs-blk-row').length, 0)
+  assert.equal(findAll(tree, n => n.props?.className === 'hs-blk-all').length, 0)
+})
+
+test('idle pending backend or app-change counts also expose Waiting on', async () => {
+  for (const pending of [{ commits: 1 }, { commits: 0, app_changes: [{ subject: 'fix(desktop): restore sign in' }] }]) {
+    const v = {
+      ...pending, changes: [], desktop_swap_pending: false,
+      blockers: [{ key: 'build:desktop', kind: 'build', id: 'desktop', label: 'Building Desktop app update', action: null }]
+    }
+    const store = m.createVersionStore(async o => o.path.endsWith('/ping') ? { api: 3 } : v)
+    await store.refresh()
+    assert.equal(m.updateProgress(v).phase, 'idle')
+    assert.equal(findAll(m.VersionSection({ store }), n => n.props?.['aria-label'] === 'Waiting on').length, 1)
+  }
+})
+
 test('legacy deferral_reason strings drop gateway daemon noise and keep English words like defaced', () => {
   const v = {
     progress: { state: 'draining', state_elapsed_s: 15, cap_s: 60 },

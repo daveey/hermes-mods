@@ -2,6 +2,7 @@
 import importlib.util
 import json
 from pathlib import Path
+import re
 import subprocess
 from types import SimpleNamespace
 
@@ -49,6 +50,147 @@ def test_version_returns_only_running_to_target_newest_first(tmp_path, monkeypat
     assert all(set(c) == {"sha", "subject", "at"} and "T" in c["at"] for c in result["changes"])
     assert result["running_turns"] == 2
     assert result["deferral_reason"] == "drain cooldown"
+
+
+@pytest.fixture
+def desktop_update(tmp_path, monkeypatch):
+    force = pytest.importorskip("hermes_cli.core_update_force")
+    progress = pytest.importorskip("hermes_cli.core_update_progress")
+
+    module, core = load("version"), load("core")
+    monkeypatch.setattr(module, "_core", lambda: core)
+    monkeypatch.setattr(force, "running_turn_count", lambda root: 0)
+    monkeypatch.setattr(force, "read_force_request", lambda root: None)
+    monkeypatch.setattr(progress, "read_progress", lambda: None)
+    monkeypatch.setenv("HERMES_MODS_NO_POOL_SUMMARY", "1")
+    git(tmp_path, "init", "-q")
+    desktop = tmp_path / "apps/desktop/src/a.ts"
+    desktop.parent.mkdir(parents=True)
+    desktop.write_text("export const quota = 'setup'\n")
+    git(tmp_path, "add", "apps/desktop/src/a.ts")
+    git(tmp_path, "commit", "-qm", "base")
+    base = git(tmp_path, "rev-parse", "HEAD")
+    desktop.write_text("export const quota = 'exhaustion'\n")
+    git(tmp_path, "add", "apps/desktop/src/a.ts")
+    git(tmp_path, "commit", "-qm", "fix(desktop): a subscription-quota wall is exhaustion, not first-run setup")
+    app_fix = git(tmp_path, "rev-parse", "HEAD")
+    backend = tmp_path / "src/b.py"
+    backend.parent.mkdir()
+    backend.write_text("ready = True\n")
+    git(tmp_path, "add", "src/b.py")
+    git(tmp_path, "commit", "-qm", "chore(gateway): backend only tweak")
+    target = git(tmp_path, "rev-parse", "HEAD")
+    git(tmp_path, "update-ref", "refs/remotes/origin/main", target)
+    git(tmp_path, "checkout", "--detach", target)
+    stamp = tmp_path / "apps/desktop/release/mac-arm64/Hermes.app/Contents/Resources/install-stamp.json"
+    stamp.parent.mkdir(parents=True)
+    stamp.write_text(json.dumps({"commit": base}))
+    return SimpleNamespace(module=module, core=core, root=tmp_path, home=tmp_path / "home",
+                           desktop=desktop, stamp=stamp, base=base, app_fix=app_fix, target=target)
+
+
+def test_version_lists_app_changes_when_only_desktop_swap_is_pending(desktop_update):
+    f = desktop_update
+    result = f.module.view(f.home, f.root)
+    assert result["running"] == result["target"] == f.target
+    assert result["changes"] == [] and result["commits"] == 0
+    assert result["desktop_swap_pending"] is True
+    assert [c["sha"] for c in result["app_changes"]] == [f.app_fix]
+    assert all(set(c) == {"sha", "subject", "at"} and "T" in c["at"] for c in result["app_changes"])
+    assert result["version_status"] == "1 app change ready · restarts Desktop to finish"
+    bullets = result["summary"]["bullets"]
+    assert bullets and bullets != ["Finishes updating the Hermes Desktop app when it restarts"]
+    assert result["summary"]["commit_count"] == 1
+    assert not any(re.search(r"[0-9a-f]{7,}", bullet) for bullet in bullets)
+    assert not any(c["subject"] in bullet for c in result["app_changes"] for bullet in bullets)
+
+
+@pytest.mark.parametrize("commits,app_changes,swap,expected", [
+    (0, 1, True, "1 app change ready · restarts Desktop to finish"),
+    (0, 3, True, "3 app changes ready · restarts Desktop to finish"),
+    (1, 2, True, "3 changes ready · restarts Desktop when ready"),
+    (2, 1, False, "3 changes ready · no app restart needed"),
+    (0, 0, True, "App update ready · restarts Desktop to finish"),
+    (1, 0, False, "1 change ready · no app restart needed"),
+])
+def test_version_status_copy_counts_app_changes(commits, app_changes, swap, expected):
+    module = load("version")
+    assert module._version_status_copy(
+        commits=commits, app_changes=app_changes, running="a" * 40,
+        applied="a" * 40, target="b" * 40, desktop_swap_pending=swap,
+    ) == expected
+
+
+def test_version_status_copy_retains_default_app_change_count():
+    module = load("version")
+    assert module._version_status_copy(
+        commits=0, running="a" * 40, applied="a" * 40, target="a" * 40,
+        desktop_swap_pending=True,
+    ) == "App update ready · restarts Desktop to finish"
+
+
+@pytest.mark.parametrize("raw_stamp", [
+    "not JSON", "[]", "{}", '{"commit": null}', '{"commit": 123}',
+    '{"commit": []}', '{"commit": {}}', json.dumps({"commit": "a" * 39}),
+    json.dumps({"commit": "g" * 40}), json.dumps({"commit": "f" * 40}),
+])
+def test_version_skips_bad_app_stamp_without_raising(desktop_update, raw_stamp):
+    f = desktop_update
+    f.stamp.write_text(raw_stamp)
+    result = f.module.view(f.home, f.root)
+    assert result["changes"] == [] and result["commits"] == 0
+    assert result["app_changes"] == []
+
+
+@pytest.mark.parametrize("stamp_kind", ["current", "equivalent_inputs", "unrelated"])
+def test_version_skips_app_stamps_that_do_not_describe_incoming_changes(desktop_update, stamp_kind):
+    f = desktop_update
+    commit = f.target if stamp_kind == "current" else f.app_fix
+    if stamp_kind == "unrelated":
+        commit = git(f.root, "commit-tree", f"{f.target}^{{tree}}", "-m", "unrelated installation")
+    f.stamp.write_text(json.dumps({"commit": commit}))
+    result = f.module.view(f.home, f.root)
+    assert result["app_changes"] == []
+
+
+@pytest.mark.parametrize("backend_pending", [False, True])
+def test_version_unions_app_changes_newest_first_without_backend_duplicates(desktop_update, monkeypatch, backend_pending):
+    f = desktop_update
+    app_fixes = [f.app_fix]
+    for n in (2, 3):
+        f.desktop.write_text(f"export const quota = 'exhaustion-{n}'\n")
+        git(f.root, "add", "apps/desktop/src/a.ts")
+        git(f.root, "commit", "-qm", f"fix(desktop): restore app interaction {n}", "-m", f"App change body {n}")
+        app_fixes.append(git(f.root, "rev-parse", "HEAD"))
+    git(f.root, "commit", "--allow-empty", "-qm", "chore(gateway): latest backend maintenance")
+    target = git(f.root, "rev-parse", "HEAD")
+    git(f.root, "update-ref", "refs/remotes/origin/main", target)
+    git(f.root, "checkout", "--detach", app_fixes[1] if backend_pending else target)
+    # Read a newer stamp first; repeated older stamps must add no duplicate commits.
+    f.stamp.write_text(json.dumps({"commit": f.app_fix}))
+    for arch in ("mac-x64", "mac-x64-copy"):
+        stamp = f.root / f"apps/desktop/release/{arch}/Hermes.app/Contents/Resources/install-stamp.json"
+        stamp.parent.mkdir(parents=True)
+        stamp.write_text(json.dumps({"commit": f.base}))
+    summary = f.module._summary()
+    build_summary = summary.build_summary
+    captured = []
+
+    def capture_summary(*args, **kwargs):
+        captured.extend(kwargs["commits"])
+        return build_summary(*args, **kwargs)
+
+    monkeypatch.setattr(summary, "build_summary", capture_summary)
+    monkeypatch.setattr(f.module, "_summary", lambda: summary)
+    result = f.module.view(f.home, f.root)
+    expected_app = list(reversed(app_fixes[:2] if backend_pending else app_fixes))
+    assert [c["sha"] for c in result["app_changes"]] == expected_app
+    assert result["commits"] == (2 if backend_pending else 0)
+    expected_summary = ([target, app_fixes[2]] if backend_pending else []) + expected_app
+    assert [c["sha"] for c in captured] == expected_summary
+    assert len(captured) == len({c["sha"] for c in captured})
+    assert next(c for c in captured if c["sha"] == app_fixes[1])["body"].strip() == "App change body 2"
+    assert result["summary"]["commit_count"] == len(expected_summary)
 
 
 def test_update_writes_standard_force_even_without_pending_build(tmp_path, monkeypatch):

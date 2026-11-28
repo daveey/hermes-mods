@@ -9,15 +9,18 @@ The Hub shows an up-arrow for a ready/building update with pending changes. Its
 subjects with:
 
 - A plain-English status line (`Up to date`, `N changes ready · no app restart needed`,
-  or `restarts Desktop when ready`), with zero git SHAs in user-facing copy.
-- A bulleted summary of what to expect from the update: paused chats that will
-  resume automatically, linked sessions/tasks unblocked by the incoming changes,
-  and grouped plain-English fix bullets (upgraded asynchronously via
+  `restarts Desktop when ready`, or `N app changes ready · restarts Desktop to finish`
+  when only the app is behind), with zero git SHAs in user-facing copy.
+- A bulleted summary of what to expect from the update, including Desktop changes
+  since the installed bundle even when the backend is already up to date: paused
+  chats that will resume automatically, linked sessions/tasks unblocked by the
+  incoming changes, and grouped plain-English fix bullets (upgraded asynchronously via
   `hermes-pool-llm` and cached under `cache/core-update/summaries/`, with an
   instant deterministic fallback so `GET /version` never blocks).
-- When an update is waiting or blocked, a **Waiting on** list naming the actual
-  scheduled cron jobs, chat turns, card workers, or batch window holding it up
-  (suppressing duplicate daemon `gateway ... pid=...` census strings), with
+- While any backend or Desktop app update is pending, even before **Update now**
+  is clicked, a **Waiting on** list names the actual build, scheduled cron jobs,
+  chat turns, card workers, or batch window holding it up (suppressing duplicate
+  daemon `gateway ... pid=...` census strings), with
   per-item **Stop** / **Skip wait** buttons and a **Stop all** button when
   multiple cancellable runs are holding the update.
 
@@ -46,7 +49,7 @@ historical results do not mask current status.
 Prefix `/api/plugins/core-update`:
 
 - `GET /ping`: `{ "ok": true, "api": 3 }`.
-- `GET /version`: human status, summary bullets, structured blockers, raw changes, turn count, force intent and progress.
+- `GET /version`: human status, summary bullets, structured blockers, raw backend `changes`, app-only `app_changes`, turn count, force intent and progress. App-only changes are deduplicated Desktop build-input commits since installed bundle stamps and exclude commits already in `changes`; `commits` remains the backend-only count.
 - `POST /update`: record explicit full-force intent and start the detached updater.
 - `POST /blocker`: stop a cancellable blocker (`kind: "cron"` writes per-execution `.cancel` markers; automated `kind: "turn"` records a CAS `session_turn_end_requests` row) or `action: "stop_all"`. When a running Desktop backend predates `api: 3`, the Hub panel falls back to core's `POST /api/cron/jobs/{id}/cancel`.
 - `GET /status`, `POST /restart`: retained legacy endpoints. `/restart` writes the
