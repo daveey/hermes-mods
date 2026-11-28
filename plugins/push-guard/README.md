@@ -63,6 +63,8 @@ For a delta review, also pass `--worktree /path/to/checkout` at the exact `--hea
 checkout is fine). The helper verifies HEAD, then supplies this Git context to the installed
 `review_gate`, which runs the same `review_chain` as ship: full base custody, ancestry/replay
 and delta file coverage must all hold. Keep the base history and origin remote available.
+After chain verification, `origin/main` must equal the authoritative PR base SHA; stale
+mirrors or failed fetches must not widen the full review's file coverage.
 No worktree is inferred from cwd; omitted worktree or a broken/unreadable chain still refuses
 delta approval. Full reviews and GitHub approvals do not require this optional argument.
 A review card listing non-blocking points is held until a non-bot PR comment containing

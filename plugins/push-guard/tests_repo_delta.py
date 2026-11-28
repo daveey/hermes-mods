@@ -24,6 +24,9 @@ def history(tmp_path):
     (wt / 'covered').write_text('base\n')
     git(wt, 'add', '.')
     git(wt, 'commit', '-m', 'base')
+    (wt / 'upstream-file').write_text('upstream change\n')
+    git(wt, 'add', '.')
+    git(wt, 'commit', '-m', 'upstream main change')
     git(wt, 'remote', 'add', 'origin', str(wt))
     git(wt, 'fetch', 'origin', 'main:refs/remotes/origin/main')
     git(wt, 'checkout', '-b', 'topic')
@@ -36,9 +39,22 @@ def history(tmp_path):
 
 
 @pytest.mark.skipif(not INSTALLED.is_file(), reason='installed authoritative validator absent')
-@pytest.mark.parametrize('case', ['valid', 'missing-worktree', 'outside-root', 'missing-base'])
+@pytest.mark.parametrize('case', ['valid', 'missing-worktree', 'outside-root', 'missing-base',
+                                  'current-origin', 'stale-origin', 'failed-fetch'])
 def test_delta_chain_through_landing(history, tmp_path, monkeypatch, case):
     wt, full, head = history
+    if case in ('current-origin', 'stale-origin', 'failed-fetch'):
+        (wt / 'upstream-file').write_text('delta changes upstream file\n')
+        git(wt, 'commit', '-am', 'outside original PR coverage')
+        head = git(wt, 'rev-parse', 'HEAD')
+        if case == 'stale-origin':
+            mirror = tmp_path / 'stale-mirror.git'
+            git(wt, 'clone', '--bare', str(wt), str(mirror))
+            git(mirror, 'update-ref', 'refs/heads/main', git(wt, 'rev-parse', 'main~1'))
+            git(wt, 'remote', 'set-url', 'origin', str(mirror))
+        elif case == 'failed-fetch':
+            git(wt, 'update-ref', 'refs/remotes/origin/main', git(wt, 'rev-parse', 'main~1'))
+            git(wt, 'remote', 'set-url', 'origin', str(tmp_path / 'missing-origin'))
     if case == 'outside-root':
         (wt / 'uncovered').write_text('not reviewed\n')
         git(wt, 'add', '.')
@@ -64,6 +80,7 @@ def test_delta_chain_through_landing(history, tmp_path, monkeypatch, case):
     marker.write_text('# fixture validator location')
     api = GitHub()
     api.pr['head']['sha'] = head
+    api.pr['base']['sha'] = git(wt, 'rev-parse', 'main')
     api.runs[0]['head_sha'] = head
     api.reviews = []
     kwargs = {} if case == 'missing-worktree' else {'worktree': str(wt)}
@@ -75,7 +92,8 @@ def test_delta_chain_through_landing(history, tmp_path, monkeypatch, case):
         assert len(api.writes) == 1
     else:
         match = {'missing-worktree': 'no worktree', 'outside-root': 'did not cover',
-                 'missing-base': 'no valid approval'}[case]
+                 'missing-base': 'no valid approval', 'current-origin': 'did not cover',
+                 'stale-origin': 'worktree.*base', 'failed-fetch': 'worktree.*base'}[case]
         with pytest.raises((land.Refused, real['ReviewRefused']), match=match):
             land.land(7, head, 'delta', 'implementation', read=api, **kwargs)
         assert not api.writes
