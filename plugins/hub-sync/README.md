@@ -24,20 +24,31 @@ No agent hooks or tools: `register()` is a no-op; everything is `dashboard/plugi
 `GET /sessions?projection=prefetch` keeps only fields present on each final row from:
 `activity`, `archived`, `automated`, `gateway`, `hidden`, `id`, `message_count`,
 `parent_session_id`, `profile`, `started_at`. Missing fields stay missing and nulls stay null.
-Omit `projection` for the unchanged full response. `projection=orchestrator` instead
-selects the user-facing conversation census **before** applying the existing 5000-row
-hard cap: `source` values `kanban`, `cron`, `subagent`, and rows explicitly marked
-`automated` or `is_internal_child`, are execution records, not separate console
-conversations. Unknown/missing source metadata remains included. This mode retains
-full selected rows and adds `inventory_scope: "user-facing"`, `total` (selected rows
-before the cap), and `has_more`. `partial` also remains true when any included
-gateway/profile has at least 2000 raw session rows, the upstream collector's
-per-profile saturation bound, even if worker/archive filtering leaves one row.
-This conservative guard does not certify upstream coverage below that bound;
-explicit producer coverage is still needed to eliminate hidden upstream loss.
-A capped/partial census must not be counted as zero.
-It does not synthesize missing canonical session outcomes. Other projection values
-return 422.
+Omit `projection` for the unchanged full response. `projection=orchestrator` consumes
+an additive owner-produced logical-session contract (client 1.9.71+):
+`gateway/info.session_inventory = {version:1, scope:"user-facing", scopes:[…]}`.
+Each profile scope carries `profile`, `state` (`complete`, `partial`, `unknown`),
+`observed_at`, `total`, `emitted`, `limit`, and `digest`. Source records live under
+`session_inventory_record` on the exact `<profile>/<canonical-tip-id>` session key.
+The digest is SHA256 of UTF-8 canonical JSON (`sort_keys=True`, separators `,`/`:`)
+of those complete projected records sorted by exact `id`, including `outcome.status`.
+
+The owner uses core's logical compression/local-reset listing, filters automation
+before the projection cap, and copies stored canonical outcomes without deriving
+statuses. User-facing counts at or above the source cap remain partial. Failed
+profile reads remain named unknown; an empty successful scope has a digest of `[]`.
+The consumer checks all known gateways and their advertised profile census, counts,
+digests, exact row identities, source/pull freshness, and pending shared overrides.
+Missing/legacy/malformed manifests never certify a short array as complete. Scope
+observations expire after 450 seconds; an offline or sleeping source stays unknown,
+not zero. The response includes the validated `session_inventory` scopes and named
+`status_unknown_ids`; missing, malformed, foreign-identity or incomplete canonical
+status also makes `partial` true. No outcome is synthesized or refreshed on demand.
+
+The existing 5000-row response cap still applies after owner projection, with
+`inventory_scope: "user-facing"`, `total`, and `has_more`. Legacy display evidence
+remains available when authority is absent, always marked partial. Other projection
+values return 422.
 Filtering, archive/shared overrides, ordering and limits run before field projection. The response
 envelope (including unavailable, stale and offline state) is unchanged. Full and projected
 polls have separate in-flight reads and snapshots, including warming and stale fallbacks.
