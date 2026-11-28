@@ -210,6 +210,7 @@ def test_worker_exclusion_happens_before_producer_cap(real_producers):
     assert next(s for s in result['sources'] if s['name'] == 'session-inventory')['state'] == 'healthy'
     assert all(result['totals'][k] is not None for k in ('human', 'machinery', 'sessions'))
     assert any(r['key'] == 'mini/default/user' for r in result['sessions'])
+    assert result['inventory_scope'] == 'user-facing'
     # A projection can still be partial: do not trust a missing/lying has_more.
     assert not api.inventory_complete({'available': True, 'sessions': [raw], 'total': 2})
 
