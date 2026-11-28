@@ -3493,10 +3493,14 @@ def start_publication() -> bool:
 
 
 def _serves_desktop(name: str = __name__, role: str = FEED_ROLE) -> bool:
-    """True when core's web server imported this file as the plugin's API in a backend that serves Desktops
-    (`hermes serve` / `hermes dashboard`). Core's app runs a lifespan, so a router startup hook never fires, and
-    plugin routes may be mounted long after startup: the import is the one moment every such process passes."""
-    return name.startswith('hermes_dashboard_plugin_') and role.split('-', 1)[0] in ('serve', 'dashboard')
+    """True only for a mounted API in a backend serving web/Desktop requests.
+
+    Gateway backends also mount the plugin router (and serve the Orchestration
+    Console), even before a Desktop has subscribed to /changes. Core's app uses
+    a lifespan, so router startup hooks never fire; import is the owner startup
+    boundary. start_publication() still refuses legacy startup in external mode.
+    """
+    return name.startswith('hermes_dashboard_plugin_') and role.split('-', 1)[0] in ('serve', 'dashboard', 'gateway')
 
 
 if _serves_desktop():

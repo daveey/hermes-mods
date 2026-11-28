@@ -223,15 +223,17 @@ def test_only_the_backend_import_of_the_plugin_api_starts_the_producer():
     assert api._serves_desktop('hermes_dashboard_plugin_session-panel', 'serve')
     assert api._serves_desktop('hermes_dashboard_plugin_session-panel', 'serve-always-on')
     assert api._serves_desktop('hermes_dashboard_plugin_session-panel', 'dashboard')
-    assert not api._serves_desktop('hermes_dashboard_plugin_session-panel', 'gateway')
+    assert api._serves_desktop('hermes_dashboard_plugin_session-panel', 'gateway')
+    assert api._serves_desktop('hermes_dashboard_plugin_session-panel', 'gateway-always-on')
     assert not api._serves_desktop('hermes_dashboard_plugin_session-panel', 'proc')
     assert not api._serves_desktop('_spf_serves_api', 'serve'), 'a test or tool loading the file starts nothing'
 
 
-def test_the_backend_import_starts_the_feed_before_any_request(monkeypatch):
+@pytest.mark.parametrize('role', ['serve', 'dashboard', 'gateway'])
+def test_the_backend_import_starts_the_feed_before_any_request(monkeypatch, role):
     # Core's app runs a lifespan (router startup hooks never fire) and may mount plugin routes long after startup.
     pytest.importorskip('hermes_cli.kanban_db')  # the import starts the real feed, whose readers are core's
-    monkeypatch.setattr(sys, 'argv', ['hermes', 'serve', '--port', '1'])
+    monkeypatch.setattr(sys, 'argv', ['hermes', role, '--port', '1'])
     loader = sys.modules.get('_session_panel_feed_loader')
     core = sys.modules.get('_session_panel_feed_core')
     if core is not None:
