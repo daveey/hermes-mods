@@ -190,15 +190,17 @@ def test_cap_never_manufactures_zero(real_producers, count):
     assert all(result['totals'][k] is None for k in ('human', 'machinery', 'sessions', 'running'))
 
 
-def test_worker_exclusion_happens_before_producer_cap(real_producers):
+@pytest.mark.parametrize('split_profiles', [False, True])
+def test_worker_exclusion_happens_before_producer_cap(real_producers, split_profiles):
     hv, state = real_producers
     with sqlite3.connect(state / 'hub.db') as db:
         db.execute("DELETE FROM published WHERE coll='sessions'")
         db.execute("DELETE FROM replica WHERE coll='sessions'")
         for i in range(5100):
-            raw = {'id': str(i), 'profile': 'default', 'source': 'kanban', 'activity': 1800000000}
+            profile = 'p' + str(i % 4) if split_profiles else 'default'
+            raw = {'id': str(i), 'profile': profile, 'source': 'kanban', 'activity': 1800000000}
             db.execute('INSERT INTO replica VALUES (?,?,?,?,?,?,?)',
-                       ('mini', 'sessions', 'default/' + str(i), 1, i + 1, json.dumps(raw), 1700000000000))
+                       ('mini', 'sessions', profile + '/' + str(i), 1, i + 1, json.dumps(raw), 1700000000000))
         raw = {'id': 'user', 'profile': 'default', 'source': 'desktop',
                'outcome': outcome('mini', 'default', 'user')}
         db.execute('INSERT INTO replica VALUES (?,?,?,?,?,?,?)',
@@ -207,8 +209,9 @@ def test_worker_exclusion_happens_before_producer_cap(real_producers):
     adapter = fixture_adapter()
     adapter.inventory = api.read_inventory
     result = run(adapter)
-    assert next(s for s in result['sources'] if s['name'] == 'session-inventory')['state'] == 'healthy'
-    assert all(result['totals'][k] is not None for k in ('human', 'machinery', 'sessions'))
+    expected = 'healthy' if split_profiles else 'unknown'
+    assert next(s for s in result['sources'] if s['name'] == 'session-inventory')['state'] == expected
+    assert all((result['totals'][k] is not None) is split_profiles for k in ('human', 'machinery', 'sessions'))
     assert any(r['key'] == 'mini/default/user' for r in result['sessions'])
     assert result['inventory_scope'] == 'user-facing'
     # A projection can still be partial: do not trust a missing/lying has_more.

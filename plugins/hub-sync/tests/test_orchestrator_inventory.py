@@ -32,6 +32,27 @@ def test_orchestrator_projection_filters_execution_sources_before_limit(api_clie
     assert excluded['total'] == 0 and excluded['sessions'] == []
 
 
+@pytest.mark.parametrize('count', [1999, 2000, 2001])
+@pytest.mark.parametrize('archived_workers', [False, True])
+@pytest.mark.parametrize('split_profiles', [False, True])
+def test_orchestrator_projection_preserves_upstream_profile_cap(api_client, count, archived_workers, split_profiles):
+    client, _, state = api_client
+    with sqlite3.connect(state / 'hub.db') as db:
+        db.execute("DELETE FROM published WHERE coll='sessions'")
+        db.execute("DELETE FROM replica WHERE coll='sessions'")
+        db.executemany('INSERT INTO replica VALUES (?,?,?,?,?,?,?)',
+            [('mini', 'sessions', ('other/' if split_profiles and i % 2 else 'default/') + str(i), 1, i + 1,
+              json.dumps({'id': str(i), 'profile': 'other' if split_profiles and i % 2 else 'default',
+                          'source': 'desktop' if i == 0 else 'kanban',
+                          'archived': archived_workers and i != 0}),
+              1700000000000) for i in range(count)])
+    data = client.get('/sessions?projection=orchestrator&limit=5000').json()
+    assert len(data['sessions']) == data['total'] == 1
+    assert data['has_more'] is False
+    assert data.get('partial', False) is (count >= 2000 and not split_profiles)
+    assert client.get('/sessions?projection=orchestrator&exclude=mini').json().get('partial', False) is False
+
+
 @pytest.mark.parametrize('count', [5000, 5001])
 def test_orchestrator_projection_reports_actual_truncation(api_client, count):
     client, _, state = api_client
