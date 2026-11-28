@@ -121,3 +121,28 @@ def test_offline_source_does_not_certify_fresh_empty_scopes(hub):
     with sqlite3.connect(state / 'hub.db') as db:
         db.execute("UPDATE meta SET v=? WHERE k='last_ok'", (str(NOW - 181),))
     assert hv.sessions(gateway='mini', projection='orchestrator')['partial'] is True
+
+
+@pytest.mark.parametrize('failure', [RuntimeError, AssertionError, SyntaxError])
+def test_validator_import_failure_is_cached_unknown(hub, monkeypatch, failure):
+    hv, state = hub
+    install(state, [record()])
+    monkeypatch.setattr(hv, '_INVENTORY_STATUS_VALIDATOR', None)
+    calls = []
+    def broken(*args):
+        calls.append(args)
+        raise failure('broken sibling')
+    monkeypatch.setattr(hv.importlib.util, 'spec_from_file_location', broken)
+    for _ in range(2):
+        data = hv.sessions(gateway='mini', projection='orchestrator')
+        assert data['partial'] is True
+        assert data['session_inventory']['scopes'][0]['status_unknown_ids'] == ['tip']
+    assert len(calls) == 1
+
+
+def test_invalid_census_keeps_display_rows_without_authority(hub):
+    hv, state = hub
+    install(state, [record()], scopes=[scope([record()])])
+    data = hv.sessions(gateway='mini', projection='orchestrator')
+    assert data['partial'] is True
+    assert [row['id'] for row in data['sessions']] == ['tip']
