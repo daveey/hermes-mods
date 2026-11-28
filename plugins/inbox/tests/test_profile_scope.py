@@ -54,6 +54,20 @@ def test_each_feed_keeps_its_own_watcher_in_both_request_orders(tmp_path, monkey
         assert len(watchers) == 2
         for w in watchers:
             assert w.thread.is_alive()
+        # Both feeds see named writes; only the aggregate sees root writes.
+        # Drive the real post-write fan-out, not individual watcher.check calls.
+        sent = {home: [] for home in mod.WATCHES}
+        for home, watcher in mod.WATCHES.items():
+            watcher._emit = sent[home].append
+        sidecar.write_bytes(b'named write')
+        asyncio.run(mod._changed())
+        assert {home: len(events) for home, events in sent.items()} == {tmp_path: 1, named: 1}
+        (tmp_path / 'inbox').mkdir(exist_ok=True)
+        (tmp_path / 'inbox/inbox.db').write_bytes(b'root write')
+        asyncio.run(mod._changed())
+        assert {home: len(events) for home, events in sent.items()} == {tmp_path: 2, named: 1}
+        asyncio.run(mod._changed())
+        assert {home: len(events) for home, events in sent.items()} == {tmp_path: 2, named: 1}
     finally:
         for w in getattr(mod, 'WATCHES', {'legacy': mod.WATCH}).values():
             w.stop.set()

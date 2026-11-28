@@ -42,6 +42,57 @@ def test_unknown_session_without_poster_refuses_before_storage(tmp_path, monkeyp
 
 
 @pytest.mark.needs_core
+@pytest.mark.parametrize('case', ['isolation', 'junk', 'empty'])
+def test_unknown_provenance_preserves_earlier_side_effect_free_guards(tmp_path, monkeypatch, case):
+    plugin, handle = entry(monkeypatch)
+    monkeypatch.setattr(plugin, '_poster_for', lambda sid: (None, None))
+    calls = []
+    monkeypatch.setattr(plugin.store_module(), 'kanban_task_creator', lambda **kw: calls.append(kw))
+    home = tmp_path
+    payload = dict(PAYLOAD)
+    if case == 'isolation':
+        # This is a fixture HOME, never the runner's actual home.
+        monkeypatch.setenv('HOME', str(tmp_path))
+        home = tmp_path / '.hermes'
+        monkeypatch.setenv('HERMES_HOME', str(home))
+    elif case == 'junk':
+        payload['title'] = 'TEST: e2e routing probe'
+    else:
+        payload['title'] = '  '
+    result = json.loads(handle(payload, session_id='no-session-row'))
+    assert result['posted'] is False
+    if case == 'isolation':
+        assert result['reason'] == 'test_isolation', result
+    elif case == 'junk':
+        assert result['error'].startswith('JunkPost:'), result
+    else:
+        assert result['error'] == 'ValueError: title is required', result
+    assert calls == []
+    assert not (home / 'inbox' / 'refusals.jsonl').exists()
+    assert not (home / 'inbox' / 'inbox.db').exists()
+
+
+@pytest.mark.needs_core
+def test_unknown_provenance_refusal_uses_normalized_bounded_fields(tmp_path, monkeypatch):
+    plugin, handle = entry(monkeypatch)
+    calls = []
+    monkeypatch.setattr(plugin, '_poster_for', lambda sid: (None, None))
+    monkeypatch.setattr(plugin.store_module(), 'kanban_task_creator', lambda **kw: calls.append(kw))
+    st = plugin.store_module()
+    result = json.loads(handle({**PAYLOAD, 'title': '  Review   publication  ',
+                               'body': 'x' * 500_000, 'accept_prompt': 'p' * 500_000},
+                              session_id='no-session-row'))
+    assert result['reason'] == 'poster_unknown', result
+    [event] = [json.loads(line) for line in (tmp_path / 'inbox/refusals.jsonl').read_text().splitlines()]
+    assert event['title'] == 'Review publication'
+    assert event['body'] == 'x' * st.MAX_BODY
+    assert event['accept_prompt'] == 'p' * st.MAX_PROMPT
+    assert len(calls) == 1
+    assert len(calls[0]['body']) < st.MAX_BODY + st.MAX_PROMPT + 500
+    assert not (tmp_path / 'inbox/inbox.db').exists()
+
+
+@pytest.mark.needs_core
 @pytest.mark.parametrize('known', [False, True])
 @pytest.mark.parametrize('poster', [None, 'cli', 'cron', 'unknown'])
 @pytest.mark.parametrize('runtime', ['ordinary', 'cron', 'kanban'])

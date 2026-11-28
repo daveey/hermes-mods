@@ -164,14 +164,12 @@ def handle_post(args: dict, **context) -> str:
         args = args or {}
         poster, cwd = _poster_for(context.get("session_id"))
         inbox = store_module().Inbox()
-        if not poster and not args.get("poster"):
-            inbox._refuse("poster_unknown", args.get("title", ""), args.get("body", ""),
-                          args.get("accept_prompt", ""), None, args.get("key"))
         result = inbox.post(
             args.get("title", ""), args.get("body", ""), args.get("accept_prompt", ""),
             key=args.get("key"), poster=args.get("poster") or poster, cwd=args.get("cwd"), inherited_cwd=cwd, prompt_label=args.get("prompt_label"),
             type=args.get("type"), fields=args.get("fields"), ask=args.get("ask"),
             origin_session=context.get("session_id"),
+            missing_provenance=not poster and not args.get("poster"),
         )
         result["posted"] = True
         return json.dumps(result)
