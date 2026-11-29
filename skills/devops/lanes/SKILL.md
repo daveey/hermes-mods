@@ -97,6 +97,12 @@ Use the smallest applicable command below, then read back the result: `show` for
 | "resume X" | `hermes kanban lanes set X --resume` |
 | "X only for breakage" | lower its share; if it is gated, also `--admit-per-day <lower>` |
 | "run this card now" | `hermes kanban lanes admit <card> --reason "<their words>"` |
+
+The owning chat gets two kinds of red notice for a card at the lane gate:
+- a red-card "lane_gate, stuck without actionable ask" notice;
+- a "Parent … is held in triage: requires a decision" notice. These often point at an auto-created "Replan nonconverging card" card.
+
+Both are usually just held at the lane gate. Run `lanes explain <card>` first. If it says held at the gate and the work serves an approved goal, dispositioning it is `lanes admit` with that goal as the reason. Then leave a comment on the card with your diagnosis and preferred plan. That admit is the whole disposition, so no human ask is needed when the gate is the only hold.
 | "leave this card's priority alone" | `hermes kanban lanes pin <card>` |
 | "this card belongs to X" | `hermes kanban lanes assign <card> X --reason "<why>"` |
 | "this chat's/project's work belongs to X" | assign every open card of the chat, then add a match rule (below) |
