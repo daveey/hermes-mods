@@ -80,6 +80,19 @@ def empty_board_template(tmp_path_factory):
         return EmptyBoardTemplate(home / 'empty.db')
 
 
+@pytest.fixture(scope='session')
+def empty_synced_board_template(tmp_path_factory):
+    sync = pytest.importorskip('hermes_cli.kanban_db_sync')
+    home = tmp_path_factory.mktemp('panel-empty-sync-schema')
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setenv('HERMES_HOME', str(home))
+        patch.setattr(sync, 'sync_config', lambda: dict(
+            enabled=True, links_reader='replica', gateway='template-test'))
+        # Retain only table/index definitions, including sync additions. Real
+        # clone initialization still creates identities, counters and triggers.
+        return EmptyBoardTemplate(home / 'empty.db')
+
+
 @pytest.fixture(autouse=True)
 def _own_hermes_home(tmp_path, monkeypatch):
     """Each test its own HERMES_HOME (snapshots never leak from one test into the next)."""
