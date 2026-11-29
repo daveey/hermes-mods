@@ -2827,6 +2827,10 @@ def _quiesce(f, timeout=25.0):
         if not f.lock.acquire(timeout=remaining()):
             return False
         try:
+            if getattr(f, '_resume_unused_readers', ()):
+                # A failed successor preparation retained a reader whose owning
+                # thread did not confirm release. Thread exit is not that proof.
+                return False
             threads.update(getattr(f, name, None) for name in
                            ('_feed_thread', '_decision_thread', '_board_thread', '_watch_thread'))
             todo = [getattr(f, '_board_lane', None), getattr(f, '_source_coordinator', None)]
