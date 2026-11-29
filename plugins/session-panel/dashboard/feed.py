@@ -512,12 +512,30 @@ class Feed:
                                    if getattr(p, 'installing', False))
         retirement = None
         if predecessor is not None:
-            # Withdraw source authority without joining under either writer lock.
-            # The successor is attached before saved predecessor loops can start;
-            # its four roles stay gated until retiring workers release readers.
-            retirement = (predecessor.predecessor if getattr(predecessor, 'pending_install', False)
-                          else self._source_module().RetiringOwner(predecessor))
+            module = self._source_module()
+            # RetiringOwner is not a pure snapshot: it closes store authority,
+            # clears pending work and cancels tickets. Keep its captured custody
+            # on the old feed, not on a candidate that preparation may discard.
+            # A retry must never reconstruct it from the now-mutated owner.
+            saved = getattr(prev, '_resume_retirement', None)
+            if saved is not None and saved[0] is predecessor:
+                retirement = saved[1]
+            else:
+                retirement = (predecessor.predecessor if getattr(predecessor, 'pending_install', False)
+                              else module.RetiringOwner(predecessor))
+                prev._resume_retirement = (predecessor, retirement)
         with prev.compute_lock, prev.lock:
+            # A previous failed candidate can still own a reader whose release
+            # raised. Keep that custody on the predecessor and finish it before
+            # admitting another candidate (even when the caller discarded it).
+            pending_readers = prev.__dict__.setdefault('_resume_unused_readers', [])
+            while pending_readers:
+                reader, owner_thread = pending_readers[0]
+                if owner_thread is not threading.current_thread():
+                    raise RuntimeError('failed resume reader still belongs to another thread')
+                reader.release()
+                _close_replaced_memo(reader)
+                pending_readers.pop(0)
             # First: whatever follows, the old object pushes nothing more under the revision space handed over here.
             prev.emit = lambda payload: None
             prev.stopped.set()
@@ -549,35 +567,39 @@ class Feed:
             # A carried bundle never outranks a newer computation: sequence numbers continue past every held one.
             top = max((max(int(b['bundle'].get(k) or 0) for k in ('computed_seq', 'canonical_seq')) for b in bundles.values()), default=0)
             self._seq = itertools.count(top + 1)
-            prev._successor = self
             self._publish_wire()
-            # Older feed code (a hot reload) reads neither `stopped` in its publish nor `_successor`: its entry points
-            # are routed here as instance attributes (found before the class's), so a request still on it neither
-            # moves its revision nor answers with one this feed never issued.
+            if predecessor is not None:
+                pending = module.PendingSourceOwner(self,
+                    gateway=predecessor.gateway, profile=predecessor.profile,
+                    predecessor=retirement, installers=installers)
+                awaiting = module.AwaitingReaders()
+                loader = sys.modules.get('_session_panel_feed_loader')
+                pending.api_generation = getattr(loader, 'generation', None)
+                pending.reader_factory = (SNAPSHOT_READER_FACTORY
+                    or getattr(loader, 'snapshot_reader_factory', None))
+                # Saved APIs may hold PROCESS_LOCK: only record registration,
+                # never discover current capabilities (which takes loader lock).
+                # Release the candidate's unused reader on its creating thread.
+                # Keep its handle if release fails; no old connection transfers.
+                unused = self.readers
+                custody = (unused, threading.current_thread())
+                pending_readers.append(custody)
+                unused.release()
+                _close_replaced_memo(unused)
+                pending_readers.remove(custody)
+                self.readers = awaiting
+                self._source_coordinator = self._board_lane = pending
+                self._snapshot_install_pending = True
+                self._board.set()
+            # Commit only after all fallible preparation. Until here the stopped
+            # predecessor remains the sole HTTP/retry authority, with its old
+            # wire image and retirement custody intact. No fresh epoch escapes.
+            prev._successor = self
+            # Older feed code reads neither stopped nor _successor. Redirect its
+            # saved entry points only after preparation too.
             prev._publish = lambda computed, **kwargs: {}
             prev.watch = self.watch
             prev.changes = self.changes
-        if predecessor is not None:
-            module = self._source_module()
-            self._source_coordinator = self._board_lane = module.PendingSourceOwner(self,
-                gateway=predecessor.gateway, profile=predecessor.profile, predecessor=retirement,
-                installers=installers)
-            self._snapshot_install_pending = True
-            # The saved API constructed this object on the restart thread; release
-            # its unused reader on that same thread. No old connection transfers.
-            unused, self.readers = self.readers, module.AwaitingReaders()
-            unused.release()
-            _close_replaced_memo(unused)  # never used again: its describe memo too
-            loader = sys.modules.get('_session_panel_feed_loader')
-            factory = SNAPSHOT_READER_FACTORY or getattr(loader, 'snapshot_reader_factory', None)
-            # resume can be called by a genuine saved API while PROCESS_LOCK is
-            # held. Current capability discovery takes the loader lock, whose
-            # reload path takes PROCESS_LOCK in the opposite order. Publish only
-            # registration here; the existing board loop installs after resume.
-            pending = self._source_coordinator
-            pending.api_generation = getattr(loader, 'generation', None)
-            pending.reader_factory = factory
-            self._board.set()
         return self
 
     def _current(self) -> 'Feed':

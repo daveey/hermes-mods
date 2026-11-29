@@ -116,8 +116,24 @@ class RetiringOwner:
     including ancestors still draining across consecutive reloads.
     """
     def __init__(self, owner):
+        # A withdrawal can fail after clearing pending work (for example while
+        # cancelling a ticket). Cache the captured custody before any such
+        # mutation so the next construction resumes it instead of recapturing
+        # a partially dismantled owner. Caller serialization is owner.lock.
+        with owner.lock:
+            saved = getattr(owner, '_retirement_snapshot', None)
+            if saved is not None:
+                self.__dict__ = saved.__dict__
+            else:
+                self._capture(owner)
+                owner._retirement_snapshot = self
+            self._withdraw()
+
+    def _capture(self, owner):
         self.owner = owner
         self.drained = threading.Event()
+        self.withdrawn = False
+        self.store_closed = False
         with owner.lock:
             self.parent = getattr(owner, 'predecessor', None)
             self.state = {
@@ -142,16 +158,27 @@ class RetiringOwner:
             self.remaining = {('acquisition_done', key) for key in owner.acquiring}
             self.remaining.update(('projection_done', key) for key in owner.active)
             self.workers = tuple((*owner.acquiring.values(), *owner.active.values()))
+
+    def _withdraw(self):
+        owner = self.owner
+        with owner.lock:
+            if self.withdrawn:
+                return
             owner.closed = True
-            owner.store.close(owner.store.epoch)
+            if not self.store_closed:
+                owner.store.close(owner.store.epoch)
+                self.store_closed = True
             owner.service_stop.set()
             owner.pending.clear()
             for session in list(owner.tickets):
                 owner._cancel_tickets(session, 'snapshot owner stopped')
-        owner.service_wake.set()
+            owner.service_wake.set()
+            self.withdrawn = True
 
     def ready(self):
         with self.owner.lock:
+            if not self.withdrawn:
+                return False
             while True:
                 try:
                     kind, key, value = self.owner.completed.get_nowait()
