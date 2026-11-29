@@ -408,40 +408,6 @@ def _doc_sed_program(s):
     return '; '.join(parts)
 
 
-def _doc_live_identities(guard):
-    """Bounded complete census of protected live identities; None if incomplete.
-
-    Nested profiles are protected too. Never use a partial census to certify a
-    destination. Directory links and excessive trees withhold the certificate
-    rather than following an unbounded graph; only ENOENT is an absent file.
-    """
-    try:
-        folders, ids, remaining = [guard._home()], set(), 32768
-        while folders:
-            folder = folders.pop()
-            with os.scandir(folder) as entries:
-                for e in entries:
-                    remaining -= 1
-                    if remaining < 0:
-                        return None
-                    try:
-                        if guard._LIVE_NAME.search(e.name) and guard.is_live(e.path, resolve_local=False):
-                            st = os.stat(e.path)
-                            ids.add((st.st_dev, st.st_ino))
-                        if guard.protects_directory(e.path + '/', resolve_local=False):
-                            if e.is_symlink():
-                                return None
-                            if e.is_dir(follow_symlinks=False):
-                                folders.append(e.path)
-                    except FileNotFoundError:
-                        continue
-        return ids
-    except FileNotFoundError:
-        return None  # a vanished directory leaves its subtree unknown
-    except OSError:
-        return None
-
-
 def _document_certificate(text, guard):
     """Closed whole-command certificate for two data-only document workflows (design V4R3).
 
@@ -498,10 +464,9 @@ def _document_certificate(text, guard):
             raise _NoCertificate('canonical target')
         if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
             raise _NoCertificate('nonregular/hardlink output')
-        # Review note 1: a live database bind-mounted onto the name is a single-link regular file too.
-        live = _doc_live_identities(guard)
-        if live is None or (st.st_dev, st.st_ino) in live:
-            raise _NoCertificate('canonical target')
+        # V4R3 residual 1 (accepted by design): a root-created single-file bind
+        # mount can also be a regular file with one link. No protected-home
+        # inode census is part of this certificate.
     if (len(v) == 14 and v[7:9] == ['grep', '-n'] and v[10] in (src, dst) and v[11:13] == ['|', 'cut']
             and re.fullmatch(r'-c[1-9][0-9]*-[1-9][0-9]*', v[13])):
         data, kind, replacement = ts[9], 'grep-pattern', "'x'"

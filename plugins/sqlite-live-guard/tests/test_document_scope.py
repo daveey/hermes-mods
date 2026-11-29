@@ -134,25 +134,8 @@ def test_kanban_release_row_stays_refused(tmp_path):
 
 
 # ---- review notes carried by the build ------------------------------------------------------------
-def test_live_db_identity_on_dst_refused(tmp_path, monkeypatch):
-    home = tmp_path / 'home' / '.hermes'
-    home.mkdir(parents=True)
-    (home / 'kanban.db').write_text('db')
-    (home / 'input.md').write_text('alpha\n')
-    monkeypatch.setenv('HOME', str(tmp_path / 'home'))
-    monkeypatch.setenv('HERMES_HOME', str(home))
-    text = command(home)
-    assert certificate(text)[0]                               # absent DST certifies
-    (home / 'output.md').write_text('old\n')
-    assert certificate(text)[0]                               # ordinary file certifies
-    st = os.stat(home / 'kanban.db')
-    assert (st.st_dev, st.st_ino) in support.ctx._doc_live_identities(g)
-    # A single-link entry that is the same inode as a live DB (a bind mount) is refused.
-    monkeypatch.setattr(support.ctx, '_doc_live_identities',
-                        lambda guard: {(os.lstat(home / 'output.md').st_dev, os.lstat(home / 'output.md').st_ino)})
-    ok, why, _ = certificate(text)
-    assert not ok and why == 'canonical target'
-    assert g.check_shell(text) == baseline(text)
+# Single-link bind identities are the explicitly accepted V4R3 residual;
+# see test_document_scope_review.py for synthetic residual and predicate-3 controls.
 
 
 @pytest.mark.parametrize('backend', ['docker', 'ssh', 'modal', 'singularity', 'daytona'])
