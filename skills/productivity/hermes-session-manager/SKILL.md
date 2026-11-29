@@ -267,6 +267,14 @@ If the user's sidebar archive "keeps failing", grep `agent.log` for `session.mut
 retrying. A `structural corruption` reason there is the state.db latch, which refuses every write:
 follow patching-local-hermes-runtime, then archive through the CLI.
 
+"Archived chats came back": logs record no archive/unarchive lines, so read the Desktop mutation receipts. Rows in
+`state_meta` whose value holds `"archived": true` (JSON `result.session_id`) with that session now `archived=0` and no
+later `false` receipt were undone by code, not by the user. CLI/sweep archives leave no receipt, so say what that
+misses. A `kanban_owner_*` row is reverted by `kanban_owner_chat.ensure()`, which un-archives and re-pins owner chats
+whenever it re-checks them (after a restart, on card create, or in the hourly backfill). Re-archive exactly the receipted ids with
+`SessionDB().set_session_archived(sid, True)`, read back `archived=1`, and if the source is still unfixed, say they
+can return.
+
 Never archive pinned sessions, anything with an open PR or open card, or anything ambiguous: list
 those for the user instead. Done cards: `hermes kanban archive <id>` only after reporting them.
 
