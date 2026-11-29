@@ -4,7 +4,7 @@ The left session list is core Desktop, not hermes-mods `desktop-plugins`. Read t
 
 ## Blocked section vs red stripe
 
-The **Blocked** sidebar section and the red row stripe have different inputs and owners. The section is `apps/desktop/src/plugins/kanban/blocked-section.tsx` (`fetchBlockedTasks` in `api.ts`). It lists every blocked card on every gateway and board, grouped by `managing_session_id` (the latest `tui` notify subscriber), else by the card's `session_id`, titled via `/session-labels` on the backend's own profile. The stripe turns red only from a visible row's `kanban_blocked`. When the section shows a card but no row is red, check the card's owner session on its home gateway (`home_gateway`; the local replica can be empty, so read the owner's DB through `tailnet_exec`). Cards created by background profiles have sessions the user's chats never show.
+The **Blocked** sidebar section and the red row stripe have different inputs and owners. The section is `apps/desktop/src/plugins/kanban/blocked-section.tsx` (`fetchBlockedTasks` in `api.ts`). It lists every blocked card on every gateway and board, grouped by `managing_session_id` (the latest `tui` notify subscriber), else by the card's `session_id`, titled via `/session-labels` on the backend's own profile. Trace the installed stripe selector before attributing red to `kanban_blocked`: canonical-envelope consumers paint `outcome.status.presentation.stripe`, independently of the Blocked section and card counts. When the section shows a card but no row is red, check the card's owner session on its home gateway (`home_gateway`; the local replica can be empty, so read the owner's DB through `tailnet_exec`). Cards created by background profiles have sessions the user's chats never show.
 
 ## Listing every red session and why
 
@@ -17,6 +17,13 @@ Read the stored canonical stripe instead of probing sessions one by one or readi
 3. Find what each row waits on with `hermes sessions outcome <sid> --json`. Its `items[]` are the asks, each with a `question` and a `card_id`. Its `on[]` are the cards, each with a `state` (`triage_overdue`, `retained` plus `retained_stop.reason`) and a `waiting_on`. Each call takes seconds, so loop over all the red sessions in one background job that writes JSON to the scratch dir.
 4. Cross-check the triage cards against `hermes kanban lanes held --json`. Most triage-overdue rows that have no ask are automation cards held at the lane gate. Clear those through the `lanes` skill's held-backlog procedure, not by asking the user.
 5. Report the cards that turn several sessions red at once, such as one release that blocks three chats. Clearing one of those cards clears every session it blocks.
+
+## Red sidebar but missing panel
+
+1. Compare the exact owner-qualified session's persisted status with its entry in the serving panel feed before issuing one outcome command per session. Select only identity, revision, reason codes, computed time, input errors and section counts; dumping complete outcomes or task details hides the relevant evidence in spillover.
+2. Inspect the feed's serialization before parsing it. For the line-oriented snapshot format, parse the first line as metadata and the second as the snapshot, then unwrap `snapshot['bundles'][session]['bundle']`. Whole-file `json.loads` fails with `Extra data` because these are separate JSON records. Match the feed owner to the serving process; an unrelated or retired feed is not the focused chat's input.
+3. Trace renderer gates separately from backend classification. A canonical red header can coexist with a panel-local freshness check that neutralizes it or an empty-section check that hides the frame. Shared status fields do not prove shared publication, revision or freshness semantics. An absent feed entry proves neither no ask nor a renderer defect; check watch membership and frontend state.
+4. Check what parity tests actually mount. Row/dot/tab agreement does not cover the mods panel; reproduce the mismatch through the actual panel renderer alongside the sidebar, including stale and empty-model cases. Keep source-path evidence separate from native proof: a screenshot of New session cannot establish what an affected chat painted.
 
 ## Historical timers and current ask authority
 
