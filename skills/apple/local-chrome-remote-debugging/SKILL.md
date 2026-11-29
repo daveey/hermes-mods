@@ -39,10 +39,16 @@ running browser or always starts signed out.
 4. If real-profile copying reports a locked SQLite database, try the existing
    DevTools connection before asking to quit Chrome. Do not raw-copy locked login
    databases or kill the user's browser to work around the copy failure.
-5. For an existing-session-only inspection, report an observed access limitation
-   if no supported attachment is available; do not switch to profile copying,
-   login/OAuth or debugging setup. Use setup below only when configuration is
-   authorized. Default-browser and Dock changes remain optional.
+5. For existing-session-only inspection, distinguish CDP attachment from native
+   visibility. If no supported CDP attachment is found and scope permits native
+   read-only inspection, use `computer_use(action='list_windows', app='com.google.Chrome')`.
+   Under a no-input limit, do not focus, navigate or switch tabs. Window titles
+   establish only those windows' titles, not inactive-tab contents or authentication.
+6. Scope a login wall to the inspected browser/profile and an access failure to the
+   attempted route. Uninspected everyday Chrome remains unknown; neither a managed
+   login wall nor missing CDP proves all browser routes unavailable. Do not turn
+   inspection into profile copying, login/OAuth or debugging setup; configure only
+   when authorized.
 
 ### Verify account access, not just browser access
 
@@ -106,11 +112,6 @@ When the user says they signed in but a login check still fails, inspect before
 reporting it dead: list the site's cookies (`Storage.getCookies`) and load its
 `/signin` URL — a redirect to the account home means the session is live and the
 check's selector is wrong (pages render the email/name lazily); fix the check.
-
-Scope authentication findings to the browser/profile inspected. A managed-browser
-login wall does not establish everyday Chrome's sign-in state; inability to attach
-is an access limitation, not proof of being signed out. Identify the profile before
-asking the user to repeat a sign-in.
 
 ## The procedure
 
