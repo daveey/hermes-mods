@@ -30,6 +30,26 @@ def _own_hermes_home(tmp_path, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _offline_rental_collectors(monkeypatch):
+    """Keep real home/service reads, but never admit cloud collectors in panel tests.
+
+    Legacy panel_inputs controls start the shared rental refresh. Its broker
+    workers can survive that test and resolve the process ledger's ambient home
+    while the next explicit-home test has global resolver tripwires installed.
+    Provider collection belongs to compute-rentals' own injected-adapter tests.
+    """
+    import importlib.util
+
+    path = Path(__file__).resolve().parents[2] / 'compute-rentals' / 'dashboard' / 'plugin_api.py'
+    spec = importlib.util.spec_from_file_location('_panel_fixture_rentals_api', path)
+    assert spec is not None and spec.loader is not None
+    api = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(api)
+    backend = api._plugin()
+    monkeypatch.setattr(backend, 'discover_adapters', lambda service, root=None: None)
+
+
+@pytest.fixture(autouse=True)
 def _mounted_panels_for_existing_lane_scenarios(request, monkeypatch):
     """Existing lane tests describe visible chats; sidebar-only coverage lives separately."""
     if request.module.__name__ not in {
