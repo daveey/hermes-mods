@@ -13,9 +13,9 @@ metadata:
 
 # Local Chrome Remote Debugging (macOS)
 
-Set up the user's real Chrome with `--remote-debugging-port=9222` so the agent
-can drive it via CDP (`browser_exec(local=true)` or direct WebSocket). The
-user's tabs, cookies, and logins must be present in the driven instance.
+Identify the requested Chrome instance before configuring CDP. Use the setup
+section only when browser configuration is authorized; an existing-session
+inspection does not authorize setup.
 
 ## Why this skill exists
 
@@ -39,9 +39,10 @@ running browser or always starts signed out.
 4. If real-profile copying reports a locked SQLite database, try the existing
    DevTools connection before asking to quit Chrome. Do not raw-copy locked login
    databases or kill the user's browser to work around the copy failure.
-5. Only proceed to new CDP setup below if no existing connection suffices. Changes
-   to the default browser or Dock are optional customization, not prerequisites
-   for accessing an account.
+5. For an existing-session-only inspection, report an observed access limitation
+   if no supported attachment is available; do not switch to profile copying,
+   login/OAuth or debugging setup. Use setup below only when configuration is
+   authorized. Default-browser and Dock changes remain optional.
 
 ### Verify account access, not just browser access
 
@@ -106,10 +107,10 @@ reporting it dead: list the site's cookies (`Storage.getCookies`) and load its
 `/signin` URL — a redirect to the account home means the session is live and the
 check's selector is wrong (pages render the email/name lazily); fix the check.
 
-The driven browser is a separate profile copy, so a user who says "signed in" while
-the driven tab still shows the sign-in page probably signed in to their everyday
-Chrome. Re-check the driven tab's URL, raise it again, and say it is the window
-that just came to the front, not the one they normally use.
+Scope authentication findings to the browser/profile inspected. A managed-browser
+login wall does not establish everyday Chrome's sign-in state; inability to attach
+is an access limitation, not proof of being signed out. Identify the profile before
+asking the user to repeat a sign-in.
 
 ## The procedure
 
