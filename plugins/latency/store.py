@@ -280,8 +280,15 @@ class Store:
         zone = ZoneInfo(timezone)
         lower = math.floor(since / 3600) * 3600
         with self._connection() as db:
-            rows = db.execute('SELECT hour,bucket,n FROM hist WHERE metric=? AND hour>=? AND hour<?',
-                              (metric, lower, until if until > since else lower)).fetchall()
+            # sqlite3_step drops/reacquires the GIL for every returned row.
+            # Under CPU contention thousands of histogram rows can therefore
+            # take seconds despite milliseconds of reader CPU. Materialize the
+            # same triples inside SQLite and cross into Python once; json.loads
+            # preserves integer counts (including those above 2**53) exactly.
+            encoded = db.execute('''SELECT json_group_array(json_array(hour,bucket,n))
+                FROM hist WHERE metric=? AND hour>=? AND hour<?''',
+                (metric, lower, until if until > since else lower)).fetchone()[0]
+            rows = json.loads(encoded)
             slow = db.execute('''SELECT sample FROM slow WHERE metric=? AND start>=? AND start<?
                 ORDER BY dur DESC,id LIMIT 20''', (metric, since, until)).fetchall()
         total, days, hours = defaultdict(int), defaultdict(lambda: defaultdict(int)), defaultdict(lambda: defaultdict(int))
