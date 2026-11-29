@@ -277,11 +277,8 @@ def _current_view(mods, hours, window, expanded, *, variants=False):
         with reader as conn:
             options = {}
             if observations:
-                from hermes_cli import kanban_db_sync as sync
-                # Native boards have no canonical fleet replica. Match the
-                # core observer's source selection, not an unrelated old cache.
-                native = sync.board_mode(conn) == 'off'
-                options = dict(native_reader=not native, local=native)
+                from hermes_cli import kanban_governors as gov
+                options = _sibling('governor_observation').read_options(observations, gov._board(conn))
             with read_view(conn, **options) as evidence:
                 result = _project_evidence(mods, conn, evidence, hours, window, expanded, variants=variants,
                                            observations=observations)
@@ -458,11 +455,7 @@ def _governed_sources(mods, conn, evidence, hours, window, *, observations=None)
                 continue
             try:
                 other = stack.enter_context(_sibling('board_merge').read_board(meta['db_path']))
-                options = {}
-                if observations and slug in observations:
-                    from hermes_cli import kanban_db_sync as sync
-                    native = sync.board_mode(other) == 'off'
-                    options = dict(native_reader=not native, local=native)
+                options = _sibling('governor_observation').read_options(observations or {}, slug)
                 sources.append((slug, other, stack.enter_context(read_view(other, **options))))
             except (OSError, RuntimeError, sqlite3.Error) as exc:
                 source_failed = True

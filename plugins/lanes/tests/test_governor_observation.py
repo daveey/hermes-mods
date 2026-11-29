@@ -167,9 +167,10 @@ def test_fresh_serving_receipt_not_replaced(actual_board, monkeypatch):
     assert states == {}
 
 
-@pytest.mark.parametrize('mode', ['off', 'shadow'])
+@pytest.mark.parametrize('cold_registry', [False, True])
+@pytest.mark.parametrize('mode', ['off', 'shadow', 'primary'])
 @pytest.mark.parametrize('empty', [False, True])
-def test_sibling_observation_qualifies_sync_and_serving_child(actual_board, monkeypatch, mode, empty):
+def test_sibling_observation_qualifies_sync_and_serving_child(actual_board, monkeypatch, mode, empty, cold_registry):
     """A non-default owner board must use the same native cut as its observer."""
     pytest.importorskip('hermes_cli.kanban_governor_observation')
     from hermes_cli import kanban_db as kb, kanban_db_connect as kbc
@@ -207,6 +208,18 @@ obs._transport = lambda _: nullcontext(FixtureHub())
     namespace = {}
     exec(compile(child_transport.rsplit('obs._transport', 1)[0], '<fixture-transport>', 'exec'), namespace)
     monkeypatch.setattr(obs, '_transport', lambda _: contextlib.nullcontext(namespace['FixtureHub']()))
+    if cold_registry:
+        from hermes_cli import kanban_db_sync as sync
+        monkeypatch.setattr(sync, '_SYNCED_PATHS', set())
+        # An isolated/non-serving board can retain a canonical shadow cut while
+        # not selected for dispatch sync. Presentation must not register it.
+        selected = sync.board_selected
+        monkeypatch.setattr(sync, 'board_selected', lambda name: name != str(path) and selected(name))
+        child_transport += f'''\nfrom hermes_cli import kanban_db_sync as sync
+sync._SYNCED_PATHS.clear()
+_selected = sync.board_selected
+sync.board_selected = lambda name: name != {str(path)!r} and _selected(name)
+'''
     def verify(view):
         scopes = {row['board']: row for row in view['governors']['scope']}
         row = scopes['sibling']
@@ -217,7 +230,7 @@ obs._transport = lambda _: nullcontext(FixtureHub())
         assert observation['globals_observed'] == []
         assert observation['task_charges'] == (0 if empty else None)
         assert observation['binding']['dispatch_owner'] == 'sibling-owner'
-        assert observation['binding']['selected_source']['path'] == str(replica if mode == 'shadow' else path)
+        assert observation['binding']['selected_source']['path'] == str(replica if mode != 'off' else path)
         assert observation['rule_observations'] == ({} if empty else {'unassigned': {'t_sibling': {'verdict': 'pass'}}})
         assert view['totals']['open'] == (1 if empty else 2)
     views = api._current_view(api.core(), 6., '6h', False, variants=True)
