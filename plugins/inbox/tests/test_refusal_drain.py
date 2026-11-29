@@ -170,6 +170,39 @@ def test_failed_creator_keeps_original_retry_evidence(tmp_path):
     assert p.read_bytes() == original
 
 
+def test_mixed_drain_preserves_failed_row_bytes(tmp_path):
+    p = seed(tmp_path)
+    failed = b'{ "title": "Second", "routing_error": "original failure", "key": "two" }\n'
+    with p.open('ab') as out:
+        out.write(failed)
+
+    def creator(**kw):
+        if kw['title'] == 'Inbox refused: Second':
+            raise OSError('retry still unavailable')
+        return 'fixture-first-task'
+
+    with pytest.raises(RuntimeError, match='filed=1'):
+        ja.drain_refusals(tmp_path, creator)
+    assert p.read_bytes().splitlines(keepends=True)[1] == failed
+    assert rows(p)[0]['task'] == 'fixture-first-task'
+
+
+def test_complete_json_without_newline_is_not_committed_event(tmp_path):
+    p = seed(tmp_path)
+    partial = b'{"title":"Second","routing_error":"down","key":"two"}'
+    with p.open('ab') as out:
+        out.write(partial)
+    calls = []
+
+    def creator(**kw):
+        calls.append(kw['title'])
+        return 'fixture-first-task'
+
+    assert ja.drain_refusals(tmp_path, creator) == 1
+    assert calls == ['Inbox refused: First']
+    assert p.read_bytes().endswith(b'\n' + partial)
+
+
 def test_n2_documented_separate_slug_grammars():
     text = (HERE / 'README.md').read_text()
     assert '`assignee`/`board` match `^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$`' in text
