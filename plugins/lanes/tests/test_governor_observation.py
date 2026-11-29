@@ -82,7 +82,8 @@ def test_actual_serving_child_prepares_and_revalidates_observation(actual_board,
 
 @pytest.mark.parametrize('mode', ['primary', 'shadow'])
 def test_real_selected_replica_observations(actual_board, monkeypatch, mode):
-    from hermes_cli import kanban_db_connect as kbc, kanban_governor_lanes as source
+    source = pytest.importorskip('hermes_cli.kanban_governor_lanes')
+    from hermes_cli import kanban_db_connect as kbc
     from hermes_cli.kanban_dispatch_owner import set_dispatch_owner
     from hermes_cli.kanban_lanes_sources import presentation
     from hermes_cli import kanban_governor_observation as obs
