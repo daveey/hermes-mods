@@ -255,6 +255,54 @@ runpy.run_path = controlled_pool
     assert not Path(env['HERMES_HOME']).exists()
 
 
+@pytest.mark.parametrize('help_flag', ['-h', '--help'])
+@pytest.mark.parametrize('tail', [
+    ['pm', 'repair'], ['pm', 'status'], ['pm', 'list'], ['pm', 'unknown'],
+    ['dashboard', '--proof-home', '/unused'],
+    ['serve', '--proof-home', '/unused'],
+    ['ask'], ['models'], ['check'], ['env'], ['--help'], [''],
+])
+def test_help_with_any_tail_is_refused_before_runtime_resolution(monkeypatch, help_flag, tail):
+    def unexpected_resolution(**kwargs):
+        pytest.fail('invalid argv reached runtime resolution before refusal')
+    monkeypatch.setattr(binding, 'resolve', unexpected_resolution)
+    with pytest.raises(binding.BindingError, match='^not a pool command$'):
+        binding.command(LAUNCHER.parents[1] / 'pool_llm.py', [help_flag, *tail])
+
+
+@pytest.mark.parametrize('arguments,admitted', [
+    ([], True), (['-h'], True), (['--help'], True),
+    (['ask', 'hello'], True), (['models'], True), (['check'], True),
+    (['env', '--port', '8765'], True),
+    (['serve', '--host', '127.0.0.1', '--port', '8765'], True),
+    (['-h', 'pm', 'repair'], False), (['--help', 'pm', 'repair'], False),
+    (['-h', 'pm', 'status'], False), (['-h', 'pm', 'list'], False),
+    (['-h', 'pm', 'unknown'], False),
+    (['-h', 'dashboard', '--proof-home', '/unused'], False),
+    (['-h', 'serve', '--proof-home', '/unused'], False),
+    (['--help', 'serve', '--proof-home', '/unused'], False),
+    (['-V'], False), (['--version'], False), (['-x'], False),
+])
+def test_launcher_bootstrap_argv_fence_and_healthy_controls(tmp_path, arguments, admitted):
+    root, _, env = fixture_runtime(tmp_path)
+    marker = tmp_path / 'bootstrap-argv.json'
+    path = root / 'hermes_bootstrap.py'
+    # Stop at bootstrap import: never run the pool verb, token or provider code.
+    path.write_text(path.read_text() + '\nimport json, sys\n'
+                    + f'with open({str(marker)!r}, "w") as out: json.dump(sys.argv, out)\n'
+                    + 'raise SystemExit(0)\n')
+    subprocess.check_call(['/usr/bin/git', '-C', str(root), 'add', '.'])
+    subprocess.check_call(['/usr/bin/git', '-C', str(root), '-c', 'user.name=Fixture',
+                           '-c', 'user.email=fixture@example.com', 'commit', '-qm', 'recording bootstrap'])
+    child = launch(env, *arguments)
+    if admitted:
+        assert child.returncode == 0, child.stderr
+        assert json.loads(marker.read_text()) == ['-c', *arguments]
+    else:
+        assert child.returncode == 2, child.stderr
+        assert not marker.exists(), 'refused argv imported managed bootstrap'
+
+
 def test_renderer_rejects_executable_expressions():
     with pytest.raises(binding.BindingError):
         binding.render('def render(root,module,func):\n return __import__("os").system("false")', '', Path('/fixture'))
