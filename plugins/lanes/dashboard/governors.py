@@ -35,9 +35,12 @@ def project(snapshots, cards, registry, *, adapter=None, now=None):
     complete = True
     for snap in snapshots:
         fresh = bool(snap.get('available') and not snap.get('stale'))
-        source = dict(source='kanban_governors.snapshot', gateway='hub', board=snap.get('board'),
+        source = dict(source=snap.get('source', 'kanban_governors.snapshot'),
+                      gateway=(snap.get('observation') or {}).get('binding', {}).get('gateway', 'hub'), board=snap.get('board'),
                       age_s=snap.get('age_s'), available=fresh,
                       flow_available=snap.get('flow_available', True), truncated=bool(snap.get('truncated')))
+        if snap.get('observation'):
+            source.update(kind=snap['kind'], observation=snap['observation'])
         scope.append(source)
         reasons = []
         if not fresh:
@@ -47,6 +50,10 @@ def project(snapshots, cards, registry, *, adapter=None, now=None):
         numeric = [r.get('cards') for r in snap.get('governors', [])]
         accounted = all(isinstance(n, int) for n in numeric) and snap.get('idle_total') is not None
         balanced = accounted and sum(numeric) == snap['idle_total']
+        if snap.get('kind') == 'no_open_work' and snap.get('task_charges') == 0 and snap.get('observation'):
+            # Core-qualified exhaustive empty census contributes zero TASK
+            # charges. Every individual/global rule can still be unobserved.
+            accounted = balanced = True
         if snap.get('phase') == 'preclaim_aborted':
             reasons.append('tick aborted at ' + str(snap.get('global_stop') or 'unknown governor'))
         if fresh and not balanced:
@@ -74,7 +81,7 @@ def project(snapshots, cards, registry, *, adapter=None, now=None):
         # Todo and scheduled charges are complete counters, not per-card entries.
         if charge is None:
             ident = {'todo': 'dependencies', 'scheduled': 'schedule'}.get(card.get('status'))
-            if ident and any(s['board'] == card.get('board') and s['available'] for s in scope):
+            if ident and any(s['board'] == card.get('board') and s['available'] and not s.get('observation') for s in scope):
                 charge = {'governor': ident}
         if charge:
             card['governor'] = charge['governor']
