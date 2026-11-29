@@ -392,6 +392,20 @@ def test_malformed_wrapper_fails_closed(env, prefix, body):
 
 
 @pytest.mark.parametrize('prefix', ['', 'Go\n\n'])
+@pytest.mark.parametrize('opener', ['{"a":', '['])
+def test_deeply_nested_wrapper_does_not_abort_consumers(env, prefix, opener):
+    st, r, db = env
+    text = prefix + 'Canonical user decision.\n' + '{"request":' + opener * 200000
+    with sqlite3.connect(db) as c:
+        c.execute('UPDATE messages SET content=? WHERE id=2', (text,))
+    assert chat.evidence(core, r, db, st) is None
+    assert chat.stale_counts(core, st, db)['answeredOpen'] == 0
+    assert chat.answered_open(core, st, db) == []
+    assert chat.reconcile(core, st, OWNER, judged, db) == []
+    assert st.get(OWNER, r['requestId'])['state'] == 'open'
+
+
+@pytest.mark.parametrize('prefix', ['', 'Go\n\n'])
 @pytest.mark.parametrize('alias', [False, True])
 def test_real_prompt_admission_wrapper_matching_owner_remains_evidence(env, prefix, alias):
     st, r, db = env
