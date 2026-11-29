@@ -35,7 +35,11 @@ the step, so the live owner chat that got the notice runs it itself and comments
 deferring to it. A card's action never needs a chat id: the canonical owner-terminal action ("From your own Hermes
 chat open the owner-terminal flow for task <id>") puts chat refs in scope (ask-gate refuses one in the action). Duplicates
 split the user's answer, and the copy not consumed sits stale in For-you. Withdraw yours as soon as the card shows
-the ask was answered elsewhere or the card left `blocked`. A `session_outcome` wait (or done) never retires an open request: `hermes sessions outcome <session> --refresh
+the ask was answered elsewhere or the card left `blocked`. If an open ask in this chat's name looks unfamiliar, find its
+step in `~/.hermes/user-steps/<session>.json` by the ask's text and note when it was filed, then grep agent.log at
+that minute for `origin=background_review`: a background-review fork's closing text, which the user never saw, can
+be extracted as an ask. Check these two before grepping plugin code or transcripts; withdraw the ask unless this
+chat really needs it. A `session_outcome` wait (or done) never retires an open request: `hermes sessions outcome <session> --refresh
 --json` keeps deriving `decision` from it. Withdraw it with `action_request {"withdraw": ...}`, then rerun that
 command to confirm. Say an ask is withdrawn only once the withdraw result
 reads `withdrawn`; `withdraw.requestId` needs the full UUID (an 8-char prefix returns 404 "Unknown request").
@@ -172,8 +176,6 @@ ask only once its prerequisite is verifiably in place. If an early one is alread
   while the Mac is down, and the create is refused `resolved_check_broken`.
 - A hub `systemctl --user start|stop` of a gateway unit from the chat's own terminal is refused by the gateway
   self-stop guard; put it in the same `ssh -t ubuntu@hermes-hub '...'` user-terminal command as the step that needs it.
-- The tool is eager on most hosts. Where it isn't in the tool list, call it through `tool_call` (name
-  `run_in_user_terminal`); never fall back to pasting the command.
 - The window and `cwd` belong to the user's Mac, even from a hub chat. For a reviewed script already on the hub,
   omit the hub `cwd` and run `ssh ubuntu@hermes-hub 'cd <checkout> && <clean-tree/exact-SHA guards> && <script>'`
   through `run_in_user_terminal` (name the user: the Mac's default login for the bare alias is refused with
