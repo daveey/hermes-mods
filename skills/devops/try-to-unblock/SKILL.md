@@ -73,7 +73,11 @@ from the owning chat; it records the mandate, renews applicable scope/budget and
 first, preserve historical usage, and verify the resulting state. Do not escalate to a human terminal merely because
 a worker could not renew: the owning chat can release under its existing mandate. If this chat lacks authority,
 route to the recorded owner. Before a terminal fallback, read the refusal's authentication contract: a window
-cannot turn an agent-origin request into an authenticated operator. Use the supported route in
+cannot turn an agent-origin request into an authenticated operator. `allowance_exhausted`, `allowance_in_force`
+and `budget_limit_in_force` refuse every agent path, including a `run_in_user_terminal` release and an agent
+release after a `relays_user_message` comment quoting David's "release": his chat yes is not the release. Run
+`kanban_offer_release` (returns `already_offered` if stamped) and tell him to click Release in For you; that
+click is the only human route. Use the supported route in
 the `kanban-orchestrator` skill's board-write fallbacks reference, section “Identity-sensitive release”.
 A fresh authenticated owner mandate, exact-episode `renew-scope`, then `promote` is the explicit alternative;
 comments or UI choices alone do not release it.
