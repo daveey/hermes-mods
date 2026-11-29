@@ -189,5 +189,6 @@ human_request:
 - [ ] Every PR/issue cited by number has its URL; a step names where to act (URL, numbered steps, command, device).
 - [ ] The card's acceptance really needs this step (no "or document the hold" branch covers it).
 - [ ] Unblock and Archive each map to a stated option; nothing says "reply in this chat" or asks him to type an id/command.
+- [ ] For a physical action, distinguish choosing the plan from completing the action. A prospective button such as "Finish setup" records intent, not OS execution or completion; verify the live prerequisite after the click. Do not repeat the answered choice if the action is still pending: preserve the selected plan and present only the concrete unfinished action, with completion wording rather than another approval choice.
 - [ ] A release choice for another card goes through a path that really releases it on click (step 1.7).
 - [ ] The cold read passed before filing.
