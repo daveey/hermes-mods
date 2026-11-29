@@ -368,7 +368,11 @@ def panel_requests(home: Path, session: str, lineage, *, reconcile=True,
         st = core.ActionStore() if reconcile else core.ActionStore(read_only=True)
     if not reconcile and not st.path.exists():
         return []  # a fresh profile has no producer store; readers must not create it
-    producer = _panel_presenter(core, st, bound=bound)
+    # The legacy explicit reconciliation entry point is a writer, not a
+    # captured multi-owner read. Keep board discovery confined to this branch;
+    # read-only callers always use Presentation without constructing Mirror.
+    producer = (_load('kanban_mirror').Mirror(core, st) if reconcile
+                else _panel_presenter(core, st, bound=bound))
     for own in owners:
         if reconcile:
             producer.reconcile(own)
