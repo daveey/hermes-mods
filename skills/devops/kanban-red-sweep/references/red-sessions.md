@@ -23,4 +23,5 @@ as "kept parked, nothing needs you" rather than re-asking.
 
 `hermes kanban release` refusing `allowance_exhausted` (or `allowance_in_force`) needs a human writer. Agents,
 the owning chat and `run_in_user_terminal` windows all count as agent-origin and are refused. Don't route David
-to type a release command or card id; see generate-unblock-card step 1.7 for the button that actually releases.
+route David to type a release command or card id; see generate-unblock-card step 1.7 for the button that actually releases.
+Batch every such card into ONE ask (see `obvious-asks.md` group 3); a tile per session is what David complained about on 2026-11-29.
