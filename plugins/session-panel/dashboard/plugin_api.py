@@ -71,31 +71,48 @@ _FEED_PATH = Path(__file__).resolve().parent / 'feed.py'
 _LOADER = sys.modules.setdefault('_session_panel_feed_loader', types.ModuleType('_session_panel_feed_loader'))
 _LOADER.__dict__.setdefault('lock', threading.Lock())
 _LOADER.__dict__.setdefault('generation', 0)
+_HANDOFF_PREPARING = globals().get('_HANDOFF_PREPARING', False)
+_API_TOKEN = object()
+_generation_key = '_session_panel_generation'
+if _generation_key not in sys.modules:
+    _generation_path = Path(__file__).with_name('generation.py')
+    _generation_spec = importlib.util.spec_from_file_location(_generation_key, _generation_path)
+    _generation_module = importlib.util.module_from_spec(_generation_spec)
+    sys.modules[_generation_key] = _generation_module
+    exec(compile(_generation_path.read_bytes(), str(_generation_path), 'exec'), _generation_module.__dict__)
+_GENERATIONS = sys.modules[_generation_key]
+
+
+def _producer_entry(fn):
+    @functools.wraps(fn)
+    def guarded(*args, **kwargs):
+        return _GENERATIONS.invoke(_API_TOKEN, fn.__name__, fn, args, kwargs)
+    return guarded
 
 
 def _home_context_mod():
     path = Path(__file__).with_name('home_context.py')
-    key = '_session_panel_home_context'
+    key = '_session_panel_home_context_' + hashlib.sha256(path.read_bytes()).hexdigest()
     mod = sys.modules.get(key)
     if mod is None or not hasattr(mod, 'UnsupportedHomeAdapter'):
         spec = importlib.util.spec_from_file_location(key, path)
         assert spec is not None and spec.loader is not None
         mod = importlib.util.module_from_spec(spec)
         sys.modules[key] = mod
-        spec.loader.exec_module(mod)
+        exec(compile(path.read_bytes(), str(path), 'exec'), mod.__dict__)
     return mod
 
 
 def _explicit_home_mod():
     path = Path(__file__).with_name('explicit_home.py')
-    key = '_session_panel_explicit_home'
+    key = '_session_panel_explicit_home_' + hashlib.sha256(path.read_bytes()).hexdigest()
     mod = sys.modules.get(key)
     if mod is None or not hasattr(mod, 'identity'):
         spec = importlib.util.spec_from_file_location(key, path)
         assert spec is not None and spec.loader is not None
         mod = importlib.util.module_from_spec(spec)
         sys.modules[key] = mod
-        spec.loader.exec_module(mod)
+        exec(compile(path.read_bytes(), str(path), 'exec'), mod.__dict__)
     return mod
 
 
@@ -137,15 +154,19 @@ def _load_feed():
     fix did not take effect until the backend process restarted."""
     if _external_projection() is not None:
         raise RuntimeError('external projection excludes legacy feed loading')
+    if _HANDOFF_PREPARING:
+        return _PREPARED_CORE
+    if getattr(_LOADER, 'active_api', None) is not None or getattr(_LOADER, 'handoff_pending', False):
+        return sys.modules[_FEED_KEY]
     stamp = _feed_stamp()
     old = sys.modules.get(_FEED_KEY)
     # Current, or feed.py unreadable (keep what runs). A module loaded by older code carries no stamp: checked.
-    if old is not None and (not stamp or getattr(old, 'SOURCE_STAMP', None) == stamp):
+    if old is not None and not stamp:
         return old
     restart = False
     with _LOADER.lock:
         old = sys.modules.get(_FEED_KEY)
-        if old is not None and (not stamp or getattr(old, 'SOURCE_STAMP', None) == stamp):
+        if old is not None and not stamp:
             return old
         try:
             source = _FEED_PATH.read_bytes()
@@ -159,7 +180,7 @@ def _load_feed():
         digest = hashlib.sha256(source + (lane.read_bytes() if lane.exists() else b'')
                                 + (facts.read_bytes() if facts.exists() else b'')
                                 + (coordinator.read_bytes() if coordinator.exists() else b'')).hexdigest()
-        if old is not None and getattr(old, 'SOURCE_SHA', None) == digest:
+        if old is not None and digest in (getattr(old, 'SOURCE_SHA', None), getattr(old, 'SOURCE_FAILED_SHA', None)):
             old.SOURCE_STAMP = stamp  # touched or rewritten with the same bytes: nothing to load
             return old
         _LOADER.generation += 1
@@ -170,7 +191,7 @@ def _load_feed():
         mod = importlib.util.module_from_spec(spec)
         sys.modules[name] = mod
         try:
-            spec.loader.exec_module(mod)
+            exec(compile(source, str(_FEED_PATH), 'exec'), mod.__dict__)
         except BaseException:
             sys.modules.pop(name, None)
             if old is None:
@@ -178,6 +199,7 @@ def _load_feed():
             log.warning('session-panel: feed.py failed to load; keeping the running feed until it changes again',
                         exc_info=True)
             old.SOURCE_STAMP = stamp  # not retried on every call; the next change on disk is
+            old.SOURCE_FAILED_SHA = digest
             return old
         mod.SOURCE_STAMP, mod.SOURCE_SHA, mod.RESTART = stamp, digest, feed
         mod.SNAPSHOT_READER_FACTORY = getattr(_LOADER, 'snapshot_reader_factory', None)
@@ -897,7 +919,16 @@ class CoreReaders:
                 package = types.ModuleType(name)
                 package.__path__ = [str(directory)]
                 sys.modules[name] = package
-            return importlib.import_module(f'{name}.board_capture')
+                try:
+                    for leaf in ('board_snapshot', 'board_capture', 'source_coordinator'):
+                        module = _GENERATIONS.compile_module(f'{name}.{leaf}', directory / f'{leaf}.py')
+                        setattr(package, leaf, module)
+                except BaseException:
+                    for key in tuple(sys.modules):
+                        if key == name or key.startswith(name + '.'):
+                            sys.modules.pop(key, None)
+                    raise
+            return sys.modules[f'{name}.board_capture']
 
     @staticmethod
     def snapshot_feed_helpers():
@@ -1809,7 +1840,7 @@ class CoreReaders:
             spec = importlib.util.spec_from_file_location(key, path)
             assert spec is not None and spec.loader is not None
             mod = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(mod)
+            exec(compile(path.read_bytes(), str(path), 'exec'), mod.__dict__)
             mod = sys.modules.setdefault(key, mod)
         return mod
 
@@ -1849,7 +1880,7 @@ class CoreReaders:
         spec = importlib.util.spec_from_file_location('_session_panel_inputs', path)
         assert spec is not None and spec.loader is not None
         mod = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(mod)
+        exec(compile(path.read_bytes(), str(path), 'exec'), mod.__dict__)
         return mod
 
     def runtime_stamp(self):
@@ -2570,6 +2601,7 @@ def load_snapshot(path: Optional[Path] = None, *, now: Optional[float] = None, r
         return None
     return snap
 
+@_producer_entry
 def feed():
     """The process's one feed, started on first use (its thread ticks every TICK_S until stopped)."""
     if _external_projection() is not None:
@@ -2592,9 +2624,11 @@ def feed():
                         _close_describe_memo(prev)
                     try:
                         new.resume(prev)
-                    except Exception:  # never leave the process without a running feed: start clean (clients reset)
-                        log.warning('session-panel feed: resume failed; starting a new revision space', exc_info=True)
-                        new = core.Feed(readers, emit=_emit)
+                    except Exception:
+                        # The predecessor owns any failed release/retirement
+                        # custody. Keep its held publication; never reset epoch.
+                        log.warning('session-panel feed: resume preparation failed; retaining predecessor', exc_info=True)
+                        raise
                 else:  # this process's first feed: carry on the one its previous process saved
                     snap = load_snapshot()
                     if snap is not None:
@@ -2663,6 +2697,7 @@ class _FactsMount:
             _LOADER.facts_mount = None
 
 
+@_producer_entry
 def bind_facts(ctx):
     """Published dashboard lifecycle hook; ctx is authorized by the core mount."""
     lock = _LOADER.__dict__.setdefault('facts_binding_lock', threading.Lock())
@@ -2673,6 +2708,7 @@ def bind_facts(ctx):
         return mounted
 
 
+@_producer_entry
 def install_facts(v1, scope, handle):
     # Binding custody spans close, publication and start. Do not share the mode
     # transition lock: close/report_ready may synchronously invoke that callback.
@@ -2739,6 +2775,7 @@ def _install_facts(v1, scope, handle):
     return readiness
 
 
+@_producer_entry
 def stop_facts():
     lock = _LOADER.__dict__.setdefault('facts_binding_lock', threading.Lock())
     with lock:
@@ -2891,6 +2928,7 @@ def _quiesce(f, timeout=25.0):
     return not unknown_sources and not any(getattr(owner, 'installing', False) for owner in installers)
 
 
+@_producer_entry
 def _facts_mode_changed(mode, generation, *, token=None):
     """Off-request latch callback; repeated generations never duplicate lanes."""
     if mode not in ('legacy', 'facts'):
@@ -3630,6 +3668,7 @@ def ensure_snapshot_service(feed, api_generation, reader_factory):
     return ensure(api_generation, reader_factory) if callable(ensure) else None
 
 
+@_producer_entry
 def register_snapshot_readers(reader_factory):
     """Publish capability before/after a genuine saved RESTART, without traffic.
 
@@ -3654,13 +3693,15 @@ def register_snapshot_readers(reader_factory):
 
 # Legacy reload callbacks are excluded from the producer-only import.
 _PRODUCER_ONLY = __name__ == '_session_panel_producer_api_v1'
-if not _PRODUCER_ONLY and _external_projection() is None:
+if (not _HANDOFF_PREPARING and not _PRODUCER_ONLY and _external_projection() is None
+        and getattr(_LOADER, 'active_api', None) is None):
     # Publish current readers before a saved predecessor entry can resume a
     # current Feed. Its legacy factory is not the registration authority.
     register_snapshot_readers(CoreReaders)
     _load_feed().RESTART = feed
     _load_feed().INSTALL_FACTS = install_facts
     _load_feed().STOP_FACTS = stop_facts
+    _load_feed().API_SHA = _GENERATIONS.digest(__file__)
     _binding = sys.modules.get('_session_panel_facts_binding')
     if _binding is not None:
         install_facts(_binding.v1, _binding.scope, _binding.handle)
@@ -3682,6 +3723,7 @@ _WIRE_PREFIX = json.dumps({'feed': FEED_ID, 'profile': LAUNCH_PROFILE},
                           ensure_ascii=False, separators=(',', ':')).encode()[:-1] + b','
 
 
+@_producer_entry
 def start_publication() -> bool:
     """Start (or resume) the process's feed on its own thread; True when a start was launched. Disk restore and the
     feed lifecycle locks never run on an interactive request. One start in flight per process."""
@@ -3707,7 +3749,7 @@ def _serves_desktop(name: str = __name__, role: str = FEED_ROLE) -> bool:
     return name.startswith('hermes_dashboard_plugin_') and role.split('-', 1)[0] in ('serve', 'dashboard', 'gateway')
 
 
-if _serves_desktop():
+if not _HANDOFF_PREPARING and _serves_desktop():
     # The producer runs before the first click: a restarted backend restores its saved bundles and recomputes them
     # while Desktops reconnect, instead of starting on (and making wait) the first request.
     start_publication()

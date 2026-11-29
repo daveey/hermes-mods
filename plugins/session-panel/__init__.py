@@ -1,9 +1,34 @@
 """session-panel (backend half): no hooks or tools. The feed lives in dashboard/ (plugin_api.py routes, feed.py)."""
 import sys
 import types
+import importlib.util
+from pathlib import Path
+
+
+def _generations():
+    key = '_session_panel_generation'
+    if key not in sys.modules:
+        path = Path(__file__).parent / 'dashboard/generation.py'
+        spec = importlib.util.spec_from_file_location(key, path)
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[key] = module
+        exec(compile(path.read_bytes(), str(path), 'exec'), module.__dict__)
+    return sys.modules[key]
 
 
 def register(ctx) -> None:
+    generations = _generations()
+    with generations.state().handoff_lock:
+        generations.replace(Path(__file__).parent / 'dashboard/plugin_api.py')
+        token = object()
+        generations.state().registration_token = token
+        on_unload = getattr(ctx, 'on_unload', None)
+        if callable(on_unload):
+            on_unload(lambda: generations.unload(token, stop))
+        return _register(ctx, generations)
+
+
+def _register(ctx, generations):
     # Only the published, authorized host scope enters this adapter. Old cores
     # have no facts attribute and retain the complete legacy implementation.
     loader = sys.modules.get('_session_panel_feed_loader')
@@ -21,11 +46,11 @@ def register(ctx) -> None:
         core = sys.modules.get('_session_panel_feed_core')
         install = getattr(core, 'INSTALL_FACTS', None)
         if callable(install):
-            install(binding.v1, binding.scope, binding.handle)
-    # Unload / disable stops the feed thread (the dashboard module holds it on the shared feed module).
-    on_unload = getattr(ctx, 'on_unload', None)
-    if callable(on_unload):
-        on_unload(stop)
+            try:
+                install(binding.v1, binding.scope, binding.handle)
+            except BaseException:
+                generations.unload(generations.state().registration_token, stop)
+                raise
     restart_after_reload()
 
 

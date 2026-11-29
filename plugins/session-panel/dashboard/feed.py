@@ -134,14 +134,14 @@ def _model():
     spec = importlib.util.spec_from_file_location('_session_panel_model', _MODEL_PATH)
     assert spec is not None and spec.loader is not None
     mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
+    exec(compile(Path(spec.origin).read_bytes(), spec.origin, 'exec'), mod.__dict__)
     return mod
 
 
 
 _board_spec = importlib.util.spec_from_file_location('_session_panel_board_lane', Path(__file__).with_name('board_lane.py'))
 _board_module = importlib.util.module_from_spec(_board_spec)
-_board_spec.loader.exec_module(_board_module)
+exec(compile(Path(_board_spec.origin).read_bytes(), _board_spec.origin, 'exec'), _board_module.__dict__)
 BoardLane = _board_module.BoardLane
 
 _PROJECTION_LOCK = threading.Lock()
@@ -158,7 +158,7 @@ def _projection():
             mod = importlib.util.module_from_spec(spec)
             sys.modules[name] = mod
             try:
-                spec.loader.exec_module(mod)
+                exec(compile(Path(spec.origin).read_bytes(), spec.origin, 'exec'), mod.__dict__)
             except BaseException:
                 sys.modules.pop(name, None)
                 raise
@@ -166,7 +166,7 @@ def _projection():
 
 _facts_spec = importlib.util.spec_from_file_location('_session_panel_fact_subscription', Path(__file__).with_name('fact_subscription.py'))
 _facts_module = importlib.util.module_from_spec(_facts_spec)
-_facts_spec.loader.exec_module(_facts_module)
+exec(compile(Path(_facts_spec.origin).read_bytes(), _facts_spec.origin, 'exec'), _facts_module.__dict__)
 PanelSubscription = _facts_module.PanelSubscription
 PanelReadiness = _facts_module.PanelReadiness
 
@@ -494,7 +494,7 @@ class Feed:
                    + b',"bundles":{' + b','.join(parts) + b'}}')
         return payload, tuple(entry[3] for entry in selected if len(entry) == 4)
 
-    def resume(self, prev: 'Feed') -> 'Feed':
+    def resume(self, prev: 'Feed', *, publish=True) -> 'Feed':
         """Carry a stopped feed of this process into this one, so clients see no reset.
         [daveey 2026-11-21] "the panels keep flipping between correct and incorrect": a gateway reloads its plugins
         for a new session whenever plugin inputs changed, which unloads this plugin and stopped the feed; the next
@@ -594,13 +594,17 @@ class Feed:
             # Commit only after all fallible preparation. Until here the stopped
             # predecessor remains the sole HTTP/retry authority, with its old
             # wire image and retirement custody intact. No fresh epoch escapes.
-            prev._successor = self
-            # Older feed code reads neither stopped nor _successor. Redirect its
-            # saved entry points only after preparation too.
-            prev._publish = lambda computed, **kwargs: {}
-            prev.watch = self.watch
-            prev.changes = self.changes
+            if publish:
+                self.commit_resume(prev)
         return self
+
+    def commit_resume(self, prev):
+        # Called only after resume preparation, under the lifecycle admission
+        # fence. No reader construction, serialization or release belongs here.
+        prev._successor = self
+        prev._publish = lambda computed, **kwargs: {}
+        prev.watch = self.watch
+        prev.changes = self.changes
 
     def _current(self) -> 'Feed':
         """The feed that now owns this one's revision space (itself unless a reload resumed it elsewhere)."""
@@ -678,7 +682,7 @@ class Feed:
                 # the lock prevents a second caller observing a partial module.
                 sys.modules[name] = mod
                 try:
-                    spec.loader.exec_module(mod)
+                    exec(compile(Path(spec.origin).read_bytes(), spec.origin, 'exec'), mod.__dict__)
                 except BaseException:
                     sys.modules.pop(name, None)
                     raise
