@@ -2806,22 +2806,85 @@ def _warm_facts(v1=None, scope=None, handle=None):
 
 
 def _quiesce(f, timeout=25.0):
-    """Join every old reader before subscribing. A stuck reader holds cutover."""
-    f.stopped.set()
+    """Fence and drain all reader custody, including older source generations.
+
+    One deadline includes lock acquisition and every join. Pending constructors
+    from older code expose only `installing`, not a joinable thread/event: refuse
+    while that flag is held rather than poll or infer release from lane exit.
+    Never release another thread's reader, clear its registry, or publish a
+    successor here. The caller keeps the transition fence on any refusal.
+    """
     end = time.monotonic() + timeout
-    threads = [getattr(f, name, None) for name in
-               ('_feed_thread', '_decision_thread', '_board_thread', '_watch_thread')]
-    board = getattr(f, '_board_lane', None)
-    if board is not None:
-        with f.lock:
-            threads.extend(list(board.active.values()))
-            threads.append(board.service_worker)
-        board.service_stop.set()
-        board.service_wake.set()
-    for thread in threads:
-        if thread is not None and thread is not threading.current_thread():
-            thread.join(max(0.0, end - time.monotonic()))
-    return not any(t is not None and t.is_alive() for t in threads)
+    f.stopped.set()
+    threads, installers, full_calls, unknown_sources = set(), [], set(), []
+
+    def remaining():
+        return max(0.0, end - time.monotonic())
+
+    def capture():
+        # Feed lanes can finish installing an owner during shutdown. Capture
+        # before joining AND after their exit; only then is the owner set final.
+        if not f.lock.acquire(timeout=remaining()):
+            return False
+        try:
+            threads.update(getattr(f, name, None) for name in
+                           ('_feed_thread', '_decision_thread', '_board_thread', '_watch_thread'))
+            todo = [getattr(f, '_board_lane', None), getattr(f, '_source_coordinator', None)]
+        finally:
+            f.lock.release()
+        seen = set()
+        while todo:
+            owner = todo.pop()
+            if owner is None or id(owner) in seen:
+                continue
+            seen.add(id(owner))
+            lock = getattr(owner, 'lock', getattr(getattr(owner, 'feed', None), 'lock', f.lock))
+            if not lock.acquire(timeout=remaining()):
+                return False
+            try:
+                # SourceCoordinator admission uses its own lock, not feed.lock.
+                # PendingSourceOwner admission uses its feed's lock. Retirement
+                # wrappers keep immutable worker handles after registry removal.
+                if hasattr(owner, 'store') and not getattr(owner, 'FULL_CALL_CUSTODY', False):
+                    # Old full() callers cannot be discovered retroactively.
+                    # Their owner must leave by a natural process replacement;
+                    # an empty worker registry is not a safe upgrade boundary.
+                    unknown_sources.append(owner)
+                if hasattr(owner, 'closed'):
+                    if not owner.closed and hasattr(owner, 'store'):
+                        # Later retire() clears pending, but resume still owes
+                        # this queued work and its original admission age.
+                        owner._retired_pending = dict(owner.pending)
+                    owner.closed = True
+                threads.update(getattr(owner, 'active', {}).values())
+                threads.update(getattr(owner, 'acquiring', {}).values())
+                threads.update(getattr(owner, 'workers', ()))
+                full_calls.update(getattr(owner, 'full_calls', ()))
+                threads.add(getattr(owner, 'service_worker', None))
+                if getattr(owner, 'pending_install', False):
+                    installers.append(owner)
+                todo.extend(getattr(owner, 'installers', ()))
+                todo.extend(getattr(owner, name, None) for name in ('predecessor', 'parent', 'owner'))
+                for name in ('service_stop', 'service_wake'):
+                    event = getattr(owner, name, None)
+                    if event is not None:
+                        event.set()
+            finally:
+                lock.release()
+        return True
+
+    def join():
+        for thread in threads:
+            if thread is not None and thread is not threading.current_thread():
+                thread.join(remaining())
+        for released in full_calls:
+            if not released.wait(remaining()):
+                return False
+        return not any(t is not None and t.is_alive() for t in threads)
+
+    if not capture() or not join() or not capture() or not join():
+        return False
+    return not unknown_sources and not any(getattr(owner, 'installing', False) for owner in installers)
 
 
 def _facts_mode_changed(mode, generation, *, token=None):
