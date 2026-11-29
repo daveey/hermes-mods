@@ -38,7 +38,7 @@ Spend the thinking here. Write the reasoning down in the card's comments (step 5
 
 ## Red-session unblock instructions
 
-When the user asks every red session to give unblock instructions, re-read each named held card immediately. Resolve agent-owned or already-answered advisories within existing authority, verify the disposition and report the exact card ID. Do not leave an answered advisory in triage merely because it never received lane admission. Before archiving, check reverse dependencies and preserve the unfinished delivery owner. Only genuinely human-only unresolved actions become one visible blocked request per card, with context, recommendation-first choices, consequences, and explicit unblock/archive meanings. Never convert lane pressure alone into a human-only permission ask.
+When the session says “waiting for you” but no unblock card is visible, start with `hermes kanban chat-tasks <chat-id> --json`; filter for triage/blocked rows, retaining gateway, ID and `human_request`. A local-only notice can show every card done while remote origin-linked cards remain held. Read each held card's newest comments on its home gateway before choosing recovery. Resolve already-authorized work and verify the disposition; for a stale ask, use the metadata-only removal below rather than merely commenting that approval exists. Report separately what resumed and what remains held without a user decision. Only genuinely human-only actions get a visible request with recommendation, consequences and unblock/archive meanings. Before archiving, check reverse dependencies and preserve unfinished delivery. Lane pressure alone is not a human-only permission ask.
 
 ## 1. Restate the blocker in one sentence
 
