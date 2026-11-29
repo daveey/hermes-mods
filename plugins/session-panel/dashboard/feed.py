@@ -128,13 +128,22 @@ RESTART = None               # plugin_api.feed: a plugin reload restarts (resume
 SNAPSHOT_READER_FACTORY = None  # current API registration, never a saved predecessor's factory
 log = logging.getLogger('session-panel')
 _MODEL_PATH = Path(__file__).resolve().parents[1] / 'model.py'
-# Content-addressed module generation: model/brief changes cannot leave a hot
-# feed on old reducer code. No mutable global sys.path or half-loaded singleton.
+# Cache immutable compilation only, keyed by exact bytes and filename. Each
+# call still reads current content and executes into new globals, including all
+# dependency loaders; reloads and caller mutations cannot reuse a stale module.
+from functools import lru_cache
+
+
+@lru_cache(maxsize=1)
+def _model_code(source, filename):
+    return compile(source, filename, 'exec')
+
+
 def _model():
     spec = importlib.util.spec_from_file_location('_session_panel_model', _MODEL_PATH)
     assert spec is not None and spec.loader is not None
     mod = importlib.util.module_from_spec(spec)
-    exec(compile(Path(spec.origin).read_bytes(), spec.origin, 'exec'), mod.__dict__)
+    exec(_model_code(Path(spec.origin).read_bytes(), spec.origin), mod.__dict__)
     return mod
 
 
