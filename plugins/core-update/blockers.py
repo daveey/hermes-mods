@@ -21,6 +21,7 @@ from pathlib import Path
 import re
 import sqlite3
 import subprocess
+import sys
 import tempfile
 import time
 from typing import Any, Dict, List, Optional, Sequence, Tuple
@@ -588,6 +589,51 @@ def _parse_defer_reason(
     }
 
 
+def _stopped_keys(root_home: Path) -> set[str]:
+    """Presentation only: durable exact-attempt Stop receipts beat stale census rows.
+
+    Never alter the updater's admission/safety gates. A successor lease or cron
+    execution removes the suppression automatically; schedules remain enabled.
+    """
+    keys: set[str] = set()
+    for prof, home in _homes(root_home):
+        conn = _ro_connect(home / "state.db")
+        if conn is not None:
+            try:
+                rows = conn.execute(
+                    "SELECT r.conversation_id FROM session_turn_end_requests r "
+                    "LEFT JOIN session_turn_leases l ON l.conversation_id=r.conversation_id "
+                    "WHERE l.holder IS NULL OR l.holder=r.holder"
+                ).fetchall()
+                keys.update(f"turn:{prof}:{sid}" for (sid,) in rows)
+            except sqlite3.Error:
+                pass  # Older stores have no end-request table; unknown is not stopped.
+            finally:
+                conn.close()
+        conn = _ro_connect(home / "cron" / "executions.db")
+        if conn is not None:
+            try:
+                rows = conn.execute(
+                    "SELECT id, job_id, status FROM executions "
+                    "ORDER BY COALESCE(started_at, claimed_at) DESC, rowid DESC"
+                ).fetchall()
+            except sqlite3.Error:
+                rows = []
+            finally:
+                conn.close()
+            jobs: dict[str, list[tuple[str, str]]] = {}
+            for eid, jid, state in rows:
+                jobs.setdefault(str(jid), []).append((str(eid), str(state)))
+            for jid, attempts in jobs.items():
+                live = [(eid, state) for eid, state in attempts if state in ("claimed", "running")]
+                candidates = live or attempts[:1]
+                if candidates and all(state == "cancelled" or
+                                      (home / "cron" / "cancels" / f"{eid}.cancel").is_file()
+                                      for eid, state in candidates):
+                    keys.add(f"cron:{prof}:{jid}")
+    return keys
+
+
 def collect_blockers(
     root_home: Path,
     *,
@@ -628,7 +674,7 @@ def collect_blockers(
             "action_label": "Skip wait",
         })
 
-    if status.get("state") == "building":
+    if sys.platform == "darwin" and status.get("state") == "building":
         items.append({
             "key": "build:desktop",
             "kind": "build",
@@ -640,7 +686,7 @@ def collect_blockers(
             "action": None,
             "action_label": None,
         })
-    elif w_alive and w_state == "waiting" and status.get("state") == "ready" and status.get("can_restart"):
+    elif sys.platform == "darwin" and w_alive and w_state == "waiting" and status.get("state") == "ready" and status.get("can_restart"):
         items.append({
             "key": "desktop:quit",
             "kind": "desktop",
@@ -682,7 +728,8 @@ def collect_blockers(
             if parsed["kind"] in ("cron", "kanban"):
                 has_cron_or_kanban = True
 
-    return items[:10]
+    stopped = _stopped_keys(root_home)
+    return [item for item in items if item["key"] not in stopped][:10]
 
 
 def summarize_blockers_text(blockers: Sequence[Dict[str, Any]]) -> str:
@@ -729,8 +776,7 @@ def _cancel_cron_job_in_home(home: Path, job_id: str, execution_id: Optional[str
     """Write ``.cancel`` markers for all live executions of ``job_id`` in ``home``."""
     count = 0
     exec_ids: List[str] = []
-    if execution_id:
-        exec_ids.append(execution_id)
+
     conn = _ro_connect(home / "cron" / "executions.db")
     if conn is not None:
         try:
@@ -740,7 +786,9 @@ def _cancel_cron_job_in_home(home: Path, job_id: str, execution_id: Optional[str
                 (job_id,),
             ).fetchall()
             for eid, pid, p_started in rows:
-                if eid and _cron_owner_live(pid, p_started) and str(eid) not in exec_ids:
+                if (eid and (not execution_id or str(eid) == execution_id)
+                        and _cron_owner_live(pid, p_started) and str(eid) not in exec_ids
+                        and not (home / "cron" / "cancels" / f"{eid}.cancel").exists()):
                     exec_ids.append(str(eid))
         except sqlite3.Error:
             pass
