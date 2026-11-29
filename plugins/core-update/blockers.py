@@ -210,7 +210,7 @@ def _holder_is_auto(holder: Any) -> bool:
     return bool(sep and _AUTO_HOLDER_RE.search(head))
 
 
-def _live_cron_blockers(root_home: Path, now: float) -> List[Dict[str, Any]]:
+def _live_cron_blockers(root_home: Path, now: float, *, all_attempts: bool = False) -> List[Dict[str, Any]]:
     items: List[Dict[str, Any]] = []
     seen: set[Tuple[str, str]] = set()
     for prof, home in _homes(root_home):
@@ -228,10 +228,11 @@ def _live_cron_blockers(root_home: Path, now: float) -> List[Dict[str, Any]]:
             conn.close()
         names = _cron_job_names(home) if rows else {}
         for exec_id, job_id, pid, p_started, started_at in rows:
-            if not job_id or not _cron_owner_live(pid, p_started):
+            if (not job_id or not _cron_owner_live(pid, p_started)
+                    or (home / "cron" / "cancels" / f"{exec_id}.cancel").is_file()):
                 continue
             key_pair = (prof, str(job_id))
-            if key_pair in seen:
+            if key_pair in seen and not all_attempts:
                 continue
             seen.add(key_pair)
             elapsed = _parse_iso_Or_epoch(started_at, now)
@@ -589,7 +590,16 @@ def _parse_defer_reason(
     }
 
 
-def _stopped_keys(root_home: Path) -> set[str]:
+def _recent_cron_stop(home: Path, eid: str, now: float) -> bool:
+    # The runner removes .cancel; a separate exact-attempt presentation receipt
+    # survives that cleanup. Unknown/old history is not evidence for this wait.
+    try:
+        return 0 <= now - (home / "cron" / "update-stops" / eid).stat().st_mtime < 300
+    except OSError:
+        return False
+
+
+def _stopped_keys(root_home: Path, now: float) -> set[str]:
     """Presentation only: durable exact-attempt Stop receipts beat stale census rows.
 
     Never alter the updater's admission/safety gates. A successor lease or cron
@@ -603,7 +613,8 @@ def _stopped_keys(root_home: Path) -> set[str]:
                 rows = conn.execute(
                     "SELECT r.conversation_id FROM session_turn_end_requests r "
                     "LEFT JOIN session_turn_leases l ON l.conversation_id=r.conversation_id "
-                    "WHERE l.holder IS NULL OR l.holder=r.holder"
+                    "WHERE l.holder=r.holder OR (l.holder IS NULL AND r.requested_at BETWEEN ? AND ?)",
+                    (now - 300, now),
                 ).fetchall()
                 keys.update(f"turn:{prof}:{sid}" for (sid,) in rows)
             except sqlite3.Error:
@@ -614,22 +625,27 @@ def _stopped_keys(root_home: Path) -> set[str]:
         if conn is not None:
             try:
                 rows = conn.execute(
-                    "SELECT id, job_id, status FROM executions "
+                    "SELECT id, job_id, status, pid, process_started_at FROM executions "
+                    "WHERE status IN ('claimed', 'running') OR rowid IN "
+                    "(SELECT MAX(rowid) FROM executions GROUP BY job_id) "
                     "ORDER BY COALESCE(started_at, claimed_at) DESC, rowid DESC"
                 ).fetchall()
             except sqlite3.Error:
                 rows = []
             finally:
                 conn.close()
-            jobs: dict[str, list[tuple[str, str]]] = {}
-            for eid, jid, state in rows:
-                jobs.setdefault(str(jid), []).append((str(eid), str(state)))
+            jobs: dict[str, list[tuple[str, str, bool]]] = {}
+            for eid, jid, state, pid, p_started in rows:
+                # Ignore orphan 'running' rows, but do not mistake them for a
+                # terminal latest attempt if there is no live work.
+                alive = state in ("claimed", "running") and _cron_owner_live(pid, p_started)
+                jobs.setdefault(str(jid), []).append((str(eid), str(state), alive))
             for jid, attempts in jobs.items():
-                live = [(eid, state) for eid, state in attempts if state in ("claimed", "running")]
+                live = [(eid, state, alive) for eid, state, alive in attempts if state in ("claimed", "running") and alive]
                 candidates = live or attempts[:1]
-                if candidates and all(state == "cancelled" or
+                if candidates and all((state not in ("claimed", "running") and _recent_cron_stop(home, eid, now)) or
                                       (home / "cron" / "cancels" / f"{eid}.cancel").is_file()
-                                      for eid, state in candidates):
+                                      for eid, state, _alive in candidates):
                     keys.add(f"cron:{prof}:{jid}")
     return keys
 
@@ -703,6 +719,10 @@ def collect_blockers(
     items.extend(_live_turn_blockers(root_home, now, forced=forced))
     items.extend(_live_kanban_blockers(root_home, now, forced=forced))
 
+    stopped = _stopped_keys(root_home, now)
+    # A live marker without a lease is new/unknown work, not the old holder.
+    items = [item for item in items if item["key"] not in stopped or
+             (item["kind"] == "turn" and not item.get("holder"))]
     existing_keys = {item["key"] for item in items}
     has_cron_or_kanban = any(item["kind"] in ("cron", "kanban") for item in items)
 
@@ -722,14 +742,13 @@ def collect_blockers(
             has_cron_or_kanban=has_cron_or_kanban,
             forced=forced,
         )
-        if parsed and parsed["key"] not in existing_keys:
+        if parsed and parsed["key"] not in existing_keys and parsed["key"] not in stopped:
             existing_keys.add(parsed["key"])
             items.append(parsed)
             if parsed["kind"] in ("cron", "kanban"):
                 has_cron_or_kanban = True
 
-    stopped = _stopped_keys(root_home)
-    return [item for item in items if item["key"] not in stopped][:10]
+    return items[:10]
 
 
 def summarize_blockers_text(blockers: Sequence[Dict[str, Any]]) -> str:
@@ -796,6 +815,13 @@ def _cancel_cron_job_in_home(home: Path, job_id: str, execution_id: Optional[str
             conn.close()
     for eid in exec_ids:
         if _write_cancel_marker(home, eid):
+            receipts = home / "cron" / "update-stops"
+            receipts.mkdir(parents=True, exist_ok=True)
+            (receipts / eid).touch()
+            for old in receipts.iterdir():
+                with contextlib.suppress(OSError):
+                    if time.time() - old.stat().st_mtime >= 300:
+                        old.unlink()
             count += 1
     return count
 
@@ -870,7 +896,7 @@ def act_on_blocker(root_home: Path, payload: Dict[str, Any]) -> Dict[str, Any]:
     if action == "stop_all":
         now = time.time()
         stopped = 0
-        for item in _live_cron_blockers(root_home, now):
+        for item in _live_cron_blockers(root_home, now, all_attempts=True):
             home = _resolve_profile_home(root_home, item.get("profile"))
             stopped += _cancel_cron_job_in_home(home, item["id"], item.get("execution_id"))
         for item in _live_turn_blockers(root_home, now, forced=True):
