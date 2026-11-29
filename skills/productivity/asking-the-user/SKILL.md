@@ -102,7 +102,8 @@ ask only once its prerequisite is verifiably in place. If an early one is alread
 - For an approved owner-chat-only handoff, read the recipe, pins and latest receipts, then establish one operator
   before `run_in_user_terminal`. If coordination is queued or unanswered, read the target transcript AND the actual
   unit/process, invocation receipt and log: another chat may have launched before replying. An active invocation
-  takes precedence over missing acknowledgment; do not duplicate it. For an apply, also inspect the lock holder
+  takes precedence over missing acknowledgment; do not duplicate it. When a live process's launcher is disputed,
+  `chat_history_lookup` the helper name for its job_id and poll it: that binds custody, and an earlier denial proves nothing. For an apply, also inspect the lock holder
   (`fuser <lock>`); preserve worker markers and guards.
   Return verified results to the existing card rather than asking the user to relay them. When a card blocks on
   "from your own Hermes chat open the owner-terminal flow" and this chat IS the user's Desktop chat, the launch is
@@ -147,9 +148,8 @@ ask only once its prerequisite is verifiably in place. If an early one is alread
 - A "worker exited unexpectedly" notice on a card with an owner-terminal step is often a finished handoff whose
   block was refused: read the card's newest comments and the newest evidence `HANDOFF.md` before treating it as a
   crash. A runner that is ready, reviewed and unlaunched is yours to launch that turn.
-- Serialize owner-context tests too, and give each attempt a unique log directory: isolated HOME/board fixtures
-  still overwrite evidence when two chats share output paths. If that happened, hash the retained coherent logs
-  and count them as one proof, not two independent runs; do not rerun merely to recreate overwritten evidence.
+- Serialize owner-context tests with a unique log directory per attempt; if two chats overwrote shared output,
+  count the retained coherent logs as one proof and don't rerun just to recreate them.
 - `run_in_user_terminal` returning `ok:false` with "`<device>` claimed the request but sent no answer in time" is still
   pending, not failed: call it again with only the `job_id` it returned (the request id) and a wait; never resend
   the command, which would run it twice.
