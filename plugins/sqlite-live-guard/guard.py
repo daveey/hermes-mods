@@ -35,6 +35,7 @@ appended to ``<home>/logs/sqlite-live-guard.log`` (JSON lines; ``HERMES_SQLITE_G
 from __future__ import annotations
 
 import ast
+import contextvars
 import json
 import os
 import re
@@ -299,9 +300,69 @@ def move_sources(args: list[str], ops: list[str]) -> list[str]:
     return ops[:-1]
 
 
+# Directories whose entries name per-process or device state: `/proc/self/cwd`, `/proc/thread-self/root`,
+# `/proc/<pid>/cwd`, `/dev/fd/N`, `/sys/...`. A symlink into one resolves differently in the guard's process
+# than in the shell that will run the command.
+_PROCESS_RELATIVE_ROOTS = ("/proc", "/sys", "/dev")
+_START_CWD: contextvars.ContextVar = contextvars.ContextVar("sqlite_live_guard_start_cwd", default=None)
+_MAX_CD_LINKS = 40
+
+
+def _in_process_root(path: str) -> bool:
+    return any(path == r or path.startswith(r + "/") for r in _PROCESS_RELATIVE_ROOTS)
+
+
+def process_relative_path(path: str) -> bool:
+    """True when walking the absolute ``path`` component by component (following every symlink, ``..`` applied
+    physically) passes through /proc, /sys or /dev, needs more than 40 symlink hops, or cannot be read.
+
+    Such a directory is not one the guard can name independently of its own process: `/proc/self/cwd` is the
+    guard's cwd here and the shell's start directory there. Checked before resolution, because realpath
+    would already have replaced the procfs link with the guard's own directory."""
+    pending = [c for c in path.split("/") if c]
+    cur, hops = "/", 0
+    try:
+        while pending:
+            comp = pending.pop(0)
+            if comp == ".":
+                continue
+            if comp == "..":
+                cur = os.path.dirname(cur)
+                continue
+            nxt = os.path.join(cur, comp)
+            if _in_process_root(nxt):
+                return True
+            if os.path.islink(nxt):
+                hops += 1
+                if hops > _MAX_CD_LINKS:
+                    return True
+                target = os.readlink(nxt)
+                pending = [c for c in target.split("/") if c] + pending
+                if target.startswith("/"):
+                    cur = "/"
+                continue
+            cur = nxt
+    except (OSError, ValueError):
+        return True
+    return False
+
+
 def directory_context(target, context, resolve_local=True):
+    """Directory(ies) a `cd target` can land in. A target the guard cannot resolve independently of its own
+    process (see process_relative_path) is an unknown cwd: the result keeps every prior directory, adds the
+    directory the check started in, and adds the Hermes home, so a relative live-DB name is judged live."""
     contexts = context if isinstance(context, tuple) else (context,)
-    return merge_directory_contexts(*(_normalized_path(target, c, resolve_local) for c in contexts))
+    out = []
+    for c in contexts:
+        raw = _expand(target)
+        if c and not raw.startswith(("/", "~", "$")):
+            raw = os.path.join(c if isinstance(c, str) else _home(), raw)
+        if raw.startswith("/") and (_in_process_root(os.path.normpath(raw))
+                                    or (resolve_local and process_relative_path(raw))):
+            out += [*contexts, True, _START_CWD.get() or False]
+        else:
+            out.append(_normalized_path(target, c, resolve_local))
+    return merge_directory_contexts(*out)
 
 
 def merge_directory_contexts(*contexts):
@@ -1508,6 +1569,14 @@ def check_shell(cmd: str, cwd: str = "") -> Optional[str]:
     match = _TERMINAL_NICE_PREFIX.match(cmd or "")
     if match:
         cmd = cmd[match.end():]
+    token = _START_CWD.set(os.path.realpath(_expand(cwd)) if cwd else None)
+    try:
+        return _check_shell_floored(cmd, cwd)
+    finally:
+        _START_CWD.reset(token)
+
+
+def _check_shell_floored(cmd: str, cwd: str) -> Optional[str]:
     # Monotone floor: refuse whenever main's decision logic refuses OR the analysis below refuses,
     # so this module can only add refusals relative to main. Fail closed if the floor cannot load.
     try:
@@ -1597,6 +1666,13 @@ def _check_shell_base(cmd: str, cwd: str = "") -> Optional[str]:
         elif word in ("cp", "install", "rsync", "ln", "sqlite3_rsync"):
             if ops and is_live(ops[-1], in_home):
                 return f"`{word}` would overwrite live database file {ops[-1]}"
+        if word == "ln" and not any(a == "--symbolic" or (a.startswith("-") and not a.startswith("--") and "s" in a)
+                                    for a in args):
+            # A hard link is a second name for the live inode that no path check can tell from a scratch file.
+            # (A symlink is not: is_live resolves it, and `cd` into an unresolvable directory is now an unknown cwd.)
+            hit = next((o for o in ops[:-1] if is_live(o, in_home)), None)
+            if hit:
+                return f"`ln` would hard-link live database file {hit} under another name"
         if word in ("mv", "cp", "install", "rsync", "ln"):
             hit = _into_directory(args, ops, in_home)
             if hit:

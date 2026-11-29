@@ -299,3 +299,14 @@ remembered per binary within one process (each Claude Code hook call is a new pr
 `~/.hermes/bin/hermes-core-python -m sqlite3 <db> "<sql>"` (managed SQLite), which the write and maintenance rules
 above judge like `sqlite3`; a raw Kanban write gets the board refusal first. Not inspected: script files run by an
 affected `python3`, `bash -c`/`xargs` wrappers, `uv run`, and Python heredocs.
+
+## Unresolvable `cd` targets are an unknown cwd
+
+A `cd` target is an **unknown cwd** when walking its path component by component (symlinks followed,
+`..` applied physically, before `realpath`) enters `/proc`, `/sys` or `/dev`, needs more than 40 symlink
+hops, or cannot be read. `/proc/self/cwd`, `/proc/thread-self/cwd`, `/proc/self/cwd/.`, `/dev/fd/...` and any
+symlink to them are such targets: the guard would resolve them to its own cwd, the shell to its start
+directory. The resulting context is every prior directory, the directory the check started in, and the
+Hermes home, so a following write to a relative name that is (or links to) a live DB or sidecar is refused.
+`ln` without `-s` from a live DB file is refused (a hard link is a name no path check can recognise);
+`ln -s` stays allowed because `realpath` resolves symlinks and an unresolvable `cd` no longer hides them.
