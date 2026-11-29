@@ -55,6 +55,49 @@ class StoreTests(unittest.TestCase):
                 self.assertEqual(db.execute('PRAGMA journal_mode').fetchone()[0], 'wal')
                 self.assertEqual(db.execute('SELECT COUNT(DISTINCT host) FROM hist').fetchone()[0], 2)
 
+    def test_histogram_read_crosses_sqlite_once_not_per_histogram_row(self):
+        # sqlite3_step releases/reacquires the GIL per row, so a CPU contender
+        # can turn a few thousand cheap histogram rows into seconds of waiting.
+        # Real SQLite spy rejects that crossing while leaving the result intact.
+        module = load('store')
+        real_connect = sqlite3.connect
+        class Cursor(sqlite3.Cursor):
+            def execute(self, sql, parameters=()):
+                self.histogram = 'FROM hist WHERE metric=' in sql
+                return super().execute(sql, parameters)
+            def fetchall(self):
+                if getattr(self, 'histogram', False):
+                    raise AssertionError('histogram must cross SQLite as one batch')
+                return super().fetchall()
+        class Connection(sqlite3.Connection):
+            def execute(self, sql, parameters=()):
+                return self.cursor(factory=Cursor).execute(sql, parameters)
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as root:
+            store = module.Store(Path(root) / 'store.db')
+            store.ingest([sample('a', 0, host='a'), sample('b', 10, host='b')])
+            expected = store.view('tool', 1799990000, 1800010000)
+            with patch.object(module.sqlite3, 'connect',
+                              side_effect=lambda *a, **kw: real_connect(*a, factory=Connection, **kw)):
+                self.assertEqual(store.view('tool', 1799990000, 1800010000), expected)
+                self.assertEqual(store.view('missing', 0, 2000000000)['n'], 0)
+
+    def test_histogram_batch_preserves_large_integer_counts_and_host_rows(self):
+        module = load('store')
+        with tempfile.TemporaryDirectory() as root:
+            store = module.Store(Path(root) / 'store.db')
+            hour = 1800000000 // 3600 * 3600
+            large = 2**60 + 1
+            with sqlite3.connect(store.path) as db:
+                db.executemany('INSERT INTO hist VALUES (?,?,?,?,?)',
+                               [('tool', 'a', hour, module._bucket(3), large),
+                                ('tool', 'b', hour, module._bucket(3), 7)])
+            view = store.view('tool', hour, hour + 3600)
+            self.assertEqual(view['n'], large + 7)
+            self.assertEqual(view['hours'][0]['n'], large + 7)
+            self.assertEqual(view['series'][0]['n'], large + 7)
+            self.assertEqual(view['p99'], module._edge(module._bucket(3)))
+
     def test_bucket_boundaries_never_underestimate(self):
         module = load('store')
         for index in range(-2000, 2000, 7):
