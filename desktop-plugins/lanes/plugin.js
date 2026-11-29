@@ -379,6 +379,17 @@ export function isAskOwner(row, session) {
     (link.chat_profile || 'default') === identity.profile)
 }
 
+// Canonical items survive an expired needs_you display annotation. Bind them
+// to the card's gateway/profile before using the same evidence as the stripe.
+export function outcomeHasAsk(row, session) {
+  const status = session.outcome?.status
+  const identity = status?.identity
+  return Array.isArray(status?.items) && status.items.some(item =>
+    item?.card_id === row.id && item.state === 'open') &&
+    (!row.target?.gateway || (row.target.gateway === identity?.gateway &&
+      (row.target.profile || 'default') === identity?.profile))
+}
+
 export function askCoverageReason(row, sessions, match = () => true) {
   if (!row.links?.length || row.unlinked) return 'No linked chat'
   const owners = (sessions || []).filter(session => isAskOwner(row, session))
@@ -386,6 +397,7 @@ export function askCoverageReason(row, sessions, match = () => true) {
   if (owners.every(session => session.muted || session.outcome?.status?.kind === 'muted')) return 'Chat muted'
   if (owners.every(session => session.offline_cached)) return 'Chat offline'
   if (owners.every(session => !match(session))) return 'Chat filtered out'
+  if (owners.some(session => session.kanban_unknown && !outcomeHasAsk(row, session))) return 'Chat card status unavailable'
   return 'Chat not showing this ask in red'
 }
 
@@ -406,8 +418,8 @@ export function uncoveredAsks(view, sessions, match = () => true) {
   // SDK rows precede plugin filters. Apply the very same registered matcher
   // before treating a chat as coverage; otherwise a lane-hidden ask disappears.
   return view.attention.rows.filter(row => sessions == null ? row.unlinked :
-    !sessions.some(session => match(session) && isAskOwner(row, session) && hasRedAskCoverage(session) && (session.needs_you || []).some(ask =>
-      isAskRef(row, session, ask))))
+    !sessions.some(session => match(session) && isAskOwner(row, session) && hasRedAskCoverage(session) &&
+      ((session.needs_you || []).some(ask => isAskRef(row, session, ask)) || outcomeHasAsk(row, session))))
 }
 
 export function UnlinkedAsks({ ctx }) {

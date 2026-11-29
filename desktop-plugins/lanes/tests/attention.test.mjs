@@ -195,6 +195,55 @@ test('worker-owned ask is covered only by its exact qualified card ref', () => {
   assert.deepEqual(P.uncoveredAsks({ attention: { available: true, rows: [local] } }, [session('bb/ask')]), [])
 })
 
+const canonicalAskRow = () => ({ id: 't_ask', target: { gateway: 'example', board: 'default' },
+  links: [{ chat_gateway: 'example', chat_profile: 'default', chat_session: 'chat' }] })
+const canonicalAskSession = () => ({ id: 'chat', kanban_unknown: true,
+  outcome: { status: { ...outcome().status, items: [{ card_id: 't_ask', state: 'open' }] } } })
+
+test('canonical open ask covers a live-shaped owner without needs_you', () => {
+  const row = canonicalAskRow(), session = canonicalAskSession()
+  assert.equal('needs_you' in session, false)
+  assert.deepEqual(P.uncoveredAsks({ attention: { available: true, rows: [row] } }, [session]), [])
+})
+
+test('canonical ask evidence preserves red, visibility, owner and target boundaries', () => {
+  const row = canonicalAskRow(), session = canonicalAskSession()
+  const view = { attention: { available: true, rows: [row] } }
+  for (const stripe of ['waiting', 'none', 'attention', 'blocked', 'done', 'running', 'offline']) {
+    const nonRed = { ...session, outcome: { status: { ...session.outcome.status,
+      presentation: { stripe, reason_codes: [] } } } }
+    assert.deepEqual(P.uncoveredAsks(view, [nonRed]), [row], stripe)
+  }
+  for (const extra of [{ muted: true, outcome: { status: { ...session.outcome.status,
+    kind: 'muted', presentation: { stripe: 'blocked', reason_codes: [] } } } },
+    { offline_cached: true }, { archived: true }]) {
+    assert.deepEqual(P.uncoveredAsks(view, [{ ...session, ...extra }]), [row])
+  }
+  for (const items of [[{ card_id: 't_ask', state: 'answered' }],
+    [{ card_id: 'other', state: 'open' }], [], undefined, {}]) {
+    assert.deepEqual(P.uncoveredAsks(view, [{ ...session,
+      outcome: { status: { ...session.outcome.status, items } } }]), [row])
+  }
+  for (const target of [{ gateway: 'foreign' }, { gateway: 'example', profile: 'foreign' }]) {
+    const foreign = { ...row, target }
+    assert.deepEqual(P.uncoveredAsks({ attention: { available: true, rows: [foreign] } }, [session]), [foreign])
+  }
+  const foreignOwner = { ...row, links: [{ ...row.links[0], chat_gateway: 'foreign' }] }
+  assert.deepEqual(P.uncoveredAsks({ attention: { available: true, rows: [foreignOwner] } }, [session]), [foreignOwner])
+  assert.deepEqual(P.uncoveredAsks(view, [session], () => false), [row])
+  const legacy = { ...row, target: { board: 'default' } }
+  assert.deepEqual(P.uncoveredAsks({ attention: { available: true, rows: [legacy] } }, [session]), [])
+})
+
+test('unknown card annotation without canonical ask reports unavailable status', () => {
+  const row = canonicalAskRow(), session = { id: 'chat', kanban_unknown: true, outcome: outcome() }
+  assert.equal(P.askCoverageReason(row, [session]), 'Chat card status unavailable')
+  assert.equal(P.askCoverageReason(row, [{ ...session, kanban_unknown: false }]), 'Chat not showing this ask in red')
+  assert.equal(P.askCoverageReason(row, [{ ...session, muted: true }]), 'Chat muted')
+  assert.equal(P.askCoverageReason(row, [{ ...session, offline_cached: true }]), 'Chat offline')
+  assert.equal(P.askCoverageReason(row, [session], () => false), 'Chat filtered out')
+})
+
 test('muted and offline owners remain red fallbacks with explicit reasons', async () => {
   const row = { id: 'ask', key: 'default/ask', title: 'Choose route', links: [
     { chat_gateway: 'example', chat_profile: 'default', chat_session: 'chat' }] }
