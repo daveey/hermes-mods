@@ -98,7 +98,11 @@ def test_graph_population_uses_bounded_commits_with_real_membership(api, board, 
     # Separate read-only connection proves replica population was committed,
     # not merely visible through the fixture writer's uncommitted state.
     replica = board[0].parent / 'replica.db'
-    with contextlib.closing(sqlite3.connect(f'file:{replica}?mode=ro', uri=True)) as reader:
+    # Existing-only open tolerates WAL sidecar recreation; SQL remains read-only.
+    with contextlib.closing(sqlite3.connect(f'file:{replica}?mode=rw', uri=True)) as reader:
+        reader.execute('PRAGMA query_only=ON')
+        with pytest.raises(sqlite3.OperationalError, match='readonly'):
+            reader.execute('DELETE FROM task_chat_links')
         assert {row[0] for row in reader.execute(
             'SELECT chat_session FROM task_chat_links WHERE task_id=?', (remote,))} == {
                 f'S{i}' for i in range(23)}
