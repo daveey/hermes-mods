@@ -4367,7 +4367,7 @@
           "state": "waiting",
           "status": null
         },
-        "revision": "eac05e20413c0c9685088c49a7d5fefc5e352a87669c371fb15651efe77f89f4",
+        "revision": "a1b905a10f651939f5ae44cba96e0079f018254d52970e613dc8a1d48f033c41",
         "sections": {
           "done": [],
           "needs_you": [],
@@ -4398,10 +4398,10 @@
                 "last_known": false,
                 "status": {
                   "since": 1799999940.0,
-                  "word": "unknown"
+                  "word": "waiting"
                 },
                 "target": {
-                  "label": "unpublished blocker"
+                  "label": "card t_2222222222222222"
                 }
               },
               "board": "default",
@@ -4715,7 +4715,7 @@
           },
           "wait_kind": "ci"
         },
-        "revision": "ba9938071a7c75e3a35cc24a7b2bc93c9977b6c9ab1aa8fef30c3347b4526040",
+        "revision": "bc691fb89558f741cc1465f5b4ea0338f3e605ebe82b007d0c8f42506f397976",
         "sections": {
           "done": [],
           "needs_you": [],
@@ -4754,8 +4754,7 @@
                   "word": "unknown"
                 },
                 "target": {
-                  "label": "example.com/actions run #42",
-                  "repo": "example.com/actions",
+                  "label": "run #42",
                   "run_id": "42"
                 },
                 "url": "https://example.com/actions/runs/42"
@@ -5094,7 +5093,7 @@
             "status_version": 1
           }
         },
-        "revision": "f6d01fde07a018e0180248565f92bd8163a655d0778c6015231f40b34d864d89",
+        "revision": "57bc3d89d35b010c1ffeaeab43530e1cea3553937c58598b6c5a5430ae3b0688",
         "sections": {
           "done": [],
           "needs_you": [],
@@ -5125,10 +5124,10 @@
                 "last_known": false,
                 "status": {
                   "since": 1799999940.0,
-                  "word": "unknown"
+                  "word": "waiting"
                 },
                 "target": {
-                  "label": "unpublished blocker"
+                  "label": "a declared window (Fixture cooldown finishes)"
                 }
               },
               "board": "default",
