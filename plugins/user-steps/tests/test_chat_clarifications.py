@@ -102,6 +102,25 @@ def test_stale_counts_flag_answered_but_open_until_retired(env):
     assert chat.stale_counts(core, st, db)['answeredOpen'] == 0
 
 
+@pytest.mark.parametrize('prefix', ['⏸ ', '⚠️ ', '— ', ''])
+def test_kanban_notice_is_not_a_user_answer(env, prefix):
+    st, r, db = env
+    notice = prefix + '[default] @default Kanban t_test: Parent t_parent is held in triage.'
+    with sqlite3.connect(db) as c:
+        c.execute('UPDATE messages SET content=? WHERE id=2', (notice,))
+    before = st.get(OWNER, r['requestId'])
+    assert chat.evidence(core, r, db, st) is None
+    assert chat.stale_counts(core, st, db)['answeredOpenIds'] == []
+    assert chat.answered_open(core, st, db) == []
+    def never_judge(*_):
+        pytest.fail('system notices must not reach the judge')
+    assert chat.reconcile(core, st, OWNER, never_judge, db) == []
+    assert st.get(OWNER, r['requestId']) == before
+    with st._connect() as c:
+        assert c.execute('SELECT count(*) FROM operations').fetchone()[0] == 0
+        assert c.execute('SELECT count(*) FROM chat_retirements').fetchone()[0] == 0
+
+
 def test_revision_and_owner_safety(env):
     st, r, db = env
     with pytest.raises(core.ActionError):
