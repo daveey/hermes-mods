@@ -122,7 +122,7 @@ def test_projector_reverifies_internally_inconsistent_task_accounting(actual_boa
     assert projected['idle_total'] is None and projected['scope'][0]['accounting_available'] is False
 
 
-def test_consistent_forgery_is_rejected_by_source_rederivation(actual_board, monkeypatch):
+def test_source_rederivation_rejects_consistent_forged_cached_partition(actual_board, monkeypatch):
     api, config = native(actual_board, monkeypatch)
     _seed(config, extra=[('run1', 'running', 'worker')])
     from hermes_cli import kanban_governors as gov
@@ -132,14 +132,23 @@ def test_consistent_forgery_is_rejected_by_source_rederivation(actual_board, mon
     qualified, _ = _project(api, config, states['default']['prepared'])
     forged = {**qualified, 'observation': dict(qualified['observation'])}
     ta = dict(forged['observation']['task_accounting'])
-    ta.update(classes={**ta['classes'], 'run1': 'dependencies'}, complete=True, unclassified=[],
+    ta.update(classes={**ta['classes'], 'run1': 'dependencies',
+                       'rev1': 'owner_receipt_absent', 'rev2': 'owner_receipt_absent'},
+              complete=True, unclassified=[],
               counts={'dependencies': 3, 'owner_receipt_absent': 2}, machinery_total=5)
     forged['observation']['task_accounting'] = ta
     forged.update(idle_total=5, task_accounting_complete=True, idle_total_basis='owner_scope_task_accounting')
     projected = api._sibling('governors').project([forged], [], gov.registry())
     assert projected['idle_total'] is None  # unsupported classes cannot bypass actual charge balance
+    from hermes_cli import kanban_governor_accounting as accounting
+    assert accounting.verify(list(ta['classes']), ta, idle_total=5)
+    # Exercise the cached-delivery boundary independently of projection's own
+    # refusal: a fabricated previously-available cached view must be demoted.
+    projected.update(available=True, lane_accounting_available=True, idle_total=5)
     delivered = observer.deliver({'governors': projected}, read)['governors']
     assert delivered['idle_total'] is None and delivered['available'] is False
+    assert not delivered['scope'][0]['available']
+    assert projected['available'] is True  # cached input preserved
 
 
 def test_partial_dependency_observation_does_not_bind_receipt_as_rule_evidence(actual_board, monkeypatch):
@@ -165,7 +174,7 @@ def test_partial_dependency_observation_does_not_bind_receipt_as_rule_evidence(a
     assert observer.revalidate(states) == {}
 
 
-def test_cached_delivery_demotes_on_receipt_change_or_missing_reader(actual_board, monkeypatch):
+def test_cached_partial_accounting_stays_unknown_despite_receipt_changes(actual_board, monkeypatch):
     api, config = native(actual_board, monkeypatch)
     _seed(config)
     from hermes_cli import kanban_governors as gov
