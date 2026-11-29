@@ -1295,6 +1295,20 @@ def reduce_panel(bundle, *, now, requests=None, subagents=None, processes=None, 
             continue
         seen.add(k)
         v = row_view(row)
+        # Request lifecycle and board execution freshness are independent. A
+        # current owner-bound ask remains actionable when the board list is
+        # stale; the owner revalidates it on submission. Never infer a button
+        # from human_request alone on an unavailable board snapshot.
+        current = next(((i, r) for i, r in enumerate(requests)
+                        if r.get('state') in ('open', 'needs_context') and not r.get('resolution')
+                        and any(_matches(row, a, same_gateway) for a in _aliases(r))), None)
+        if current and (state in ('blocked', 'triage') or row.get('stale') or row.get('partial_source_unknown')):
+            used.add(current[0])
+            if overdue_request(current[1]):
+                sections['stuck'].append(overdue_card(row, current[1]))
+            else:
+                sections['needs_you'].append(ask(row, current[1]))
+            continue
         retained = retained_disposition(row, detail)
         if retained and not live_request(row):
             stale = row.get('stale') or row.get('partial_source_unknown')

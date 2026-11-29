@@ -10,7 +10,8 @@ from test_withdrawal import ROOT, load_module
 def test_many_requests_share_closed_snapshots_and_preserve_scopes(tmp_path, monkeypatch, extra_owners):
     api = load_module('many_panel_api', ROOT / 'dashboard' / 'plugin_api.py')
     mirror = load_module('many_panel_mirror', ROOT / 'kanban_mirror.py')
-    monkeypatch.setattr(api, '_load', lambda name: core if name == 'core' else mirror)
+    load = api._load
+    monkeypatch.setattr(api, '_load', lambda name: core if name == 'core' else mirror if name == 'kanban_mirror' else load(name))
     monkeypatch.setattr(core, 'home', lambda: tmp_path)
     monkeypatch.setattr(core, 'server_owner', lambda sid: dict(OWNER, storedSessionId=sid))
     c = sqlite3.connect(tmp_path / 'state.db')
@@ -54,7 +55,8 @@ def test_many_requests_share_closed_snapshots_and_preserve_scopes(tmp_path, monk
         'left': ['parent', 'left', 'parent'], 'right': ['right', 'parent'],
         'deleted': ['parent'], **{sid: [] for sid in extra},
     })
-    assert len(opened) == 2
+    # State, own request capture, then read-only linked-offer candidate capture.
+    assert len(opened) == 3
     assert opened == closed
     assert [r['requestId'] for r in actual['left']] == [expected[s]['requestId'] for s in ('parent', 'left')]
     assert [r['requestId'] for r in actual['right']] == [expected[s]['requestId'] for s in ('right', 'parent')]

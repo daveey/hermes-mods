@@ -192,7 +192,8 @@ def test_panel_read_does_not_reconcile_or_initialize(tmp_path, monkeypatch):
 
     api = load('readonly_panel_api', root / 'dashboard' / 'plugin_api.py')
     mirror = load('readonly_panel_mirror', root / 'kanban_mirror.py')
-    monkeypatch.setattr(api, '_load', lambda name: {'core': core, 'kanban_mirror': mirror}[name])
+    original_load = api._load
+    monkeypatch.setattr(api, '_load', lambda name: {'core': core, 'kanban_mirror': mirror}.get(name) or original_load(name))
     monkeypatch.setattr(core, 'home', lambda: tmp_path)
     c = sqlite3.connect(tmp_path / 'state.db')
     c.execute('CREATE TABLE sessions(id TEXT PRIMARY KEY, parent_session_id TEXT, end_reason TEXT, source TEXT)')
@@ -220,7 +221,7 @@ def test_panel_read_does_not_reconcile_or_initialize(tmp_path, monkeypatch):
 
     monkeypatch.setattr(core, '_ro_connect', connect)
     assert api.panel_requests(tmp_path, 'session-a', ['session-a'], reconcile=False) == [expected]
-    assert [name for name, _ in opened] == ['state.db', 'actions.sqlite3']
+    assert [name for name, _ in opened] == ['state.db', 'actions.sqlite3', 'actions.sqlite3']
     for _, c in opened:
         with pytest.raises(sqlite3.ProgrammingError, match='closed'):
             c.execute('SELECT 1')

@@ -37,6 +37,26 @@ export async function load(u,c,n) {
 const m = await import('../plugin.js'), { createRoot } = require('react-dom/client')
 const root = createRoot(document.getElementById('root'))
 const paint = tree => React.act(async () => root.render(tree))
+test('linked shepherd: actual reader and reducer paint the original bound Release control on a stale triage row', async () => {
+ const fixture = JSON.parse(execFileSync(process.env.HERMES_MODS_PYTHON || 'python3',
+   [fileURLToPath(new URL('../../../plugins/user-steps/tests/test_linked_release.py', import.meta.url))],
+   { encoding: 'utf8', env: { ...process.env } }))
+ const row = fixture.model.sections.needs_you[0], selected = []
+ await paint(m.renderModel(fixture.model, { now: fixture.now, onChoose: (r, o) => selected.push([r, o]) }))
+ assert.ok(document.querySelector('[data-ask-row]'), 'a red/needs-you card, not a navigation-only waiting line')
+ assert.equal(document.querySelectorAll('[data-waiting-row]').length, 0)
+ const controls = [...document.querySelectorAll('[data-choice-letter]')]
+ assert.equal(controls.length, 2)
+ assert.match(controls[0].textContent, /Release/)
+ assert.match(controls[1].textContent, /Don't/)
+ assert.equal(controls[0].disabled, false)
+ await React.act(async () => controls[0].click())
+ assert.equal(selected[0][0].request_id, fixture.request.requestId)
+ assert.equal(selected[0][0].request_revision, fixture.request.revision)
+ assert.deepEqual(selected[0][0].actions.find(a => a.kind === 'decide').owner, fixture.request.owner)
+ assert.equal(selected[0][1].choice_id, 'card-0')
+ assert.equal(row.actions.find(a => a.kind === 'decide').owner.storedSessionId, 'session-a')
+})
 test('mounted panel owns progress during cold, failed and recovered delivery without granting decision coverage', async () => {
   m.resetFeedForTests()
   const route = { ...current }

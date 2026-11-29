@@ -409,6 +409,17 @@ subscriber (including legacy custom-source chats). Presentation follows core's
 compression continuation, not branches, resets or delegates. A recorded decision
 keeps its original binding across compression and suppresses a second ask while
 pending. A changed ask or a new block generation cannot reuse the old answer.
+For a stamped local release offer, panel and queue readers also show that same
+immutable request in unreleased creating/shepherd chats linked on the owning
+board. This does not create a second request or change the decision owner:
+Desktop fetches and submits the original owner/request/revision. Sharing requires
+the current ask and lifecycle generation, the local board gateway and profile,
+and an unchanged open request. Missing membership, a changed episode or revision,
+withdrawal, and a terminal task do not qualify. The panel draws a bound current
+ask before independently stale board execution data, rather than reducing it to
+a navigation-only WAITING line. Duplicate hygiene must preserve a linked chat's
+visible control. Regressions: `tests/test_linked_release.py` and the mounted
+reader-to-reducer-to-DOM case in `desktop-plugins/session-panel/test/hub-model.test.mjs`.
 Unblock/archive/ask replacement withdraws the old tile on the next queue read.
 Unavailable state is not evidence of withdrawal; malformed legacy choices are
 logged and skipped without hiding other requests.
