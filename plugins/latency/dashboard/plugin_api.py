@@ -8,6 +8,7 @@ from pathlib import Path
 import sys
 import threading
 import time
+import weakref
 
 from fastapi import APIRouter, HTTPException, Query, Request
 
@@ -15,6 +16,8 @@ _lock = threading.RLock()
 _build_lock = threading.Lock()
 _cache = {}
 _cache_generation = 0
+_loop_build_locks = weakref.WeakKeyDictionary()
+_pending_builds = set()
 
 
 def invalidate_cache():
@@ -128,16 +131,61 @@ def cached(range_key, metric=None):
         return result
 
 
-def ledger(range_key):
+async def async_cached(range_key, metric=None):
+    # Wait for report admission without consuming the default executor's slots.
+    # Span ingestion uses that executor too; queued report readers must not fill it.
+    with _lock:
+        previous = _cache.get((range_key, metric))
+        if previous and time.monotonic()-previous[0] < 15:
+            return previous[1]
+        loop = asyncio.get_running_loop()
+        reference = _loop_build_locks.get(loop)
+        gate = reference() if reference is not None else None
+        if gate is None:
+            gate = asyncio.Lock()
+            # A contended asyncio lock refers back to its loop. Keep the value
+            # weak too, otherwise a weak-key dictionary would retain that loop.
+            _loop_build_locks[loop] = weakref.ref(gate)
+
+    async def admitted():
+        async with gate:
+            return await asyncio.to_thread(cached, range_key, metric)
+
+    # Cancellation of an HTTP caller cannot release admission while its already
+    # submitted thread is still building. Keep custody until that work finishes.
+    task = asyncio.create_task(admitted())
+    with _lock:
+        _pending_builds.add(task)
+    def finished(done):
+        with _lock:
+            _pending_builds.discard(done)
+        if not done.cancelled():
+            done.exception()  # retrieve failures even when the caller disconnected
+    task.add_done_callback(finished)
+    return await asyncio.shield(task)
+
+
+def ledger_payload(current, week, day):
     module = importlib.import_module(pkg().__name__+'.ledger')
-    return module.build(cached(range_key), cached('8d'), cached('24h'))
+    return module.build(current, week, day)
+
+
+def ledger(range_key):
+    return ledger_payload(cached(range_key), cached('8d'), cached('24h'))
+
+
+async def async_ledger(range_key):
+    current = await async_cached(range_key)
+    week = await async_cached('8d')
+    day = await async_cached('24h')
+    return await asyncio.to_thread(ledger_payload, current, week, day)
 
 
 @router.get('/v1/ledger')
 async def get_ledger(range: str = Query('7d')):
     if range not in RANGES:
         raise HTTPException(400, 'invalid range')
-    return await asyncio.to_thread(ledger, range)
+    return await async_ledger(range)
 
 
 from fastapi import WebSocket, WebSocketDisconnect
@@ -160,7 +208,7 @@ async def ledger_events(ws: WebSocket):
     previous = None
     try:
         while True:
-            payload = await asyncio.to_thread(ledger, range_key)
+            payload = await async_ledger(range_key)
             # Observation clock changes every cache cycle; don't send unchanged data.
             content = json.dumps({key: value for key, value in payload.items() if key != 'at'}, sort_keys=True)
             if content != previous:
@@ -184,7 +232,7 @@ async def series(range: str = Query('7d'), metric: str | None = Query(None)):
     if range not in RANGES:
         raise HTTPException(400, 'range must be 24h, 7d, 30d or 90d')
     try:
-        return await asyncio.to_thread(cached, range, metric)
+        return await async_cached(range, metric)
     except ValueError as error:
         raise HTTPException(400, str(error)) from error
 
