@@ -238,6 +238,11 @@ def cmd_waiting(a):
 
 
 def main():
+    # Explicit dormant integration: installed `list` monitor is unchanged. No environment
+    # switch silently enables supervision, and this entrypoint never sends wake messages.
+    if len(sys.argv) > 1 and sys.argv[1] == 'supervise':
+        from release_supervisor import main as supervise
+        return supervise(sys.argv[2:])
     ap = argparse.ArgumentParser()
     sub = ap.add_subparsers(dest="cmd", required=True)
     wt = sub.add_parser("waiting", help="audit Todo + Scheduled (\"not ready\") cards by what each waits on")

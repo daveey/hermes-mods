@@ -25,6 +25,17 @@ board, unblock what an agent can, and only then ask the user about the rest, in 
 The user's standing order for this skill: do not ask before sweeping. Clear first, decide what you can
 reasonably guess for him, and ask only about what you are really unsure of.
 
+## Dormant release-supervisor collector
+
+The opt-in `scripts/red_cards.py supervise` entrypoint is a read-only dry-run queue,
+not a release executor or an enabled cron job. Before working on it, read
+`references/release-supervisor.md` for the source/state/wake contracts, capability
+gaps, exclusion policy and isolated test commands. Keep private bindings out of Git.
+A failed stream must advance scheduling fairness without advancing its data cursor;
+terminal task deltas must retire queued advice even when no comment/event follows.
+The installed CLI TUI session listing is not paginated: use the supported read-only
+SessionDB interface rather than inventing gateway request/response fields.
+
 ## 0. Scope first: red cards or not-ready cards?
 
 Pick the column set from the user's words before running anything. Red cards and not-ready cards are different
