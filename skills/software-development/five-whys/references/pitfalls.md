@@ -22,6 +22,8 @@ When fixtures depend on event chronology or expiry, read `references/clock-fixtu
 
 - Run real-handler lifecycle proofs in the CI fixture environment before review, not only under an installed launcher. Use the suite interpreter, explicit selected core and disposable storage when CI supplies source and dependencies but no launcher; prove the old failure under a launcher-free PATH and retain every transport/readback assertion. Local deployed-runtime success does not establish CI execution.
 
+- For recursive scanner depth refusals, trace each recursive input and its source before raising a cap. A lazy generator over shared candidate state can let children consume pending siblings, turning breadth into false nesting. Reserve sibling work within the existing aggregate budget; test late-discovered bindings, actual nested depth and dangerous candidates in every sibling position. Separately check variable provenance across executed scripts: a parent data variable can collide with a child's launcher variable, which sibling scheduling alone does not fix.
+
 - Writing the chain after the fix is chosen, so the chain is built to justify it. Do the chain first; let it pick
   the fix.
 - Answers that restate the question ("it failed because it errored"). Each why must add new information.
