@@ -4242,7 +4242,7 @@ def _retry_deferred(store=None, now: Optional[float] = None, filer=None, seconds
                     rest = due[i + 1:]
                     # One lane read for the whole judgement, and it ends at the pass deadline: a row not judged
                     # keeps its priority place (the pass stops at the next row anyway).
-                    lanes = _retry_lanes(store) if how == "pacing" else {}
+                    lanes = _retry_lanes(store) if "pacing" in denied.values() else {}
                     can = [time.monotonic() >= deadline or _retry_can_file(r[2], denied, lanes, now, cfg)
                            for r in rest]
                     # Stable on both halves: rows that can still file keep their priority order (the filing
@@ -4283,10 +4283,11 @@ def _retry_board(d: dict, cfg: dict):
 
 
 def _retry_lanes(store) -> Optional[dict]:
-    """The lane file, read once for a whole _retry_can_file judgement; None when unreadable."""
+    """Read lanes once per judgement. LaneState.read maps missing/corrupt files to {} (as filing does);
+    None is reserved for an exception escaping lane construction/read, not proof of file readability."""
     try:
         return LaneState(store.root).read()
-    except Exception:  # health: allow BLE001 -- unreadable lanes: every row keeps its priority place
+    except Exception:  # health: allow BLE001 -- escaped lane error: keep every row's priority place
         return None
 
 
@@ -4294,7 +4295,8 @@ def _retry_can_file(d: dict, denied: dict, lanes: Optional[dict], now: float, cf
     """Whether a pending row could still file this pass given the boards that denied one (`denied`: board -> "cap" |
     "pacing"). The daily cap denies every row on its board. Pacing does not apply to a bypass row (backlog_allowance)
     nor to a backport / undeployed recheck (decided before pacing in _file_defect; `lanes` is the lane file those
-    decisions read). Unknown reads answer True: the row keeps its priority place."""
+    decisions read). Escaped lookup/decision errors answer True; missing/corrupt lane files retain
+    LaneState.read's empty-state semantics, just like file_defect."""
     board = _retry_board(d, cfg)
     how = None if board is _UNKNOWN_BOARD else denied.get(board)
     if how is None:

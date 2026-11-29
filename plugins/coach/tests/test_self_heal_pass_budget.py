@@ -217,6 +217,7 @@ def open_lanes(env, monkeypatch):
 def test_sweep_records_a_clean_or_ended_card_and_never_shows_it_again(open_lanes):
     e, fps, clock, lane = open_lanes
     tasks = {f"t_fix{i:02d}": {"status": "running", "body": "current brief"} for i in range(12)}
+    tasks["t_fix00"]["status"] = "done"  # clean ended bodies are definitive too, not tried forever
     tasks["t_fix01"] = {"status": "done", "body": OLD_STEP}  # ended: no note, but it may be reopened
     tasks["t_fix02"] = {"status": "running", "body": OLD_STEP}
     del tasks["t_fix03"]  # unreadable: not definitive
