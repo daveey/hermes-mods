@@ -53,6 +53,32 @@ _lock = threading.RLock()
 _UNSET = object()  # explicit expected=None is invalid, never an unconditional fallback
 
 
+@contextmanager
+def refusal_log_lock(path, *, drain=False):
+    """Stable sidecar inode locks shared by every refusal writer and drainer.
+
+    Drain ownership is nonblocking; append/publication ownership is short-lived.
+    Never unlink these files: replacing a lock inode would split ownership.
+    """
+    import fcntl
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = path.with_name(path.name + ('.drain.lock' if drain else '.append.lock'))
+    fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | (fcntl.LOCK_NB if drain else 0))
+        except BlockingIOError:
+            yield False
+            return
+        try:
+            yield True
+        finally:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
+
+
 class SettlementError(ValueError):
     """Stable machine-readable producer settlement refusal."""
 
@@ -691,12 +717,18 @@ class Inbox:
         path = self.home / "inbox" / "refusals.jsonl"
         path.parent.mkdir(parents=True, exist_ok=True)
         data = (json.dumps(event, ensure_ascii=True) + "\n").encode()
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
-        try:
-            os.write(fd, data)
-            os.fsync(fd)
-        finally:
-            os.close(fd)
+        with refusal_log_lock(path):
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+            try:
+                pending = memoryview(data)
+                while pending:
+                    written = os.write(fd, pending)
+                    if written <= 0:
+                        raise OSError("refusal append made no progress")
+                    pending = pending[written:]
+                os.fsync(fd)
+            finally:
+                os.close(fd)
         if "routing_error" in event:
             reason += f"; kanban routing failed: {event['routing_error']} (saved to {path})"
         raise error_class(reason, task)

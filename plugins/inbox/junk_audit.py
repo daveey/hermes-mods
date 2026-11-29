@@ -303,45 +303,78 @@ def file_cards(res: dict, now: float, runner=subprocess.run) -> dict:
 
 
 def drain_refusals(home, creator=None) -> int:
-    """File the Kanban card for refusals whose routing failed at post time (worker fence, board down).
+    """Retry failed routes without dropping concurrent evidence.
 
-    ``<home>/inbox/refusals.jsonl`` keeps every refusal; one with ``routing_error`` and no ``task`` was never
-    filed. A cron/gateway process (not a fenced worker) retries it with the same idempotency key, then rewrites the
-    log atomically with the task id. Returns how many cards were filed.
+    One drainer owns a snapshot at a time. Creator calls do not hold the append
+    lock; publication merges the exact late suffix under that lock. A failed
+    publication leaves the original evidence for idempotent retry.
     """
-    import os
     path = Path(home) / "inbox" / "refusals.jsonl"
     if not path.exists():
         return 0
-    creator = creator or _store().kanban_task_creator
+    st = _store()
+    with st.refusal_log_lock(path, drain=True) as owned:
+        if not owned:
+            return 0
+        with st.refusal_log_lock(path):
+            snapshot = path.read_bytes()
+        return _drain_snapshot(path, snapshot, creator or st.kanban_task_creator, st.refusal_log_lock)
+
+
+def _drain_snapshot(path, snapshot, creator, lock) -> int:
+    import os
+    import stat
+    import tempfile
+
     rows, filed, errors = [], 0, []
-    for line in path.read_text().splitlines():
-        if not line.strip():
+    for line in snapshot.splitlines(keepends=True):
+        # Do not interpret an interrupted append as a complete event. Preserve
+        # malformed, blank and incomplete lines byte-for-byte for later recovery.
+        if not line.endswith(b'\n'):
+            rows.append(line)
             continue
         try:
             row = json.loads(line)
-        except ValueError:
+        except (ValueError, UnicodeError):
             rows.append(line)
             continue
-        if row.get("routing_error") and not row.get("task"):
-            try:
-                row["task"] = creator(
-                    title=f"Inbox refused: {row.get('title')}"[:120],
-                    body=f"Reason: {row.get('reason')}\n\n{row.get('title')}\n\n{row.get('body') or ''}\n\n"
-                         f"Requested instruction: {row.get('accept_prompt')}",
-                    assignee="default", idempotency_key=f"inbox-refused:{row.get('family')}:{row.get('key') or row.get('title')}")
-                if not row["task"]:
-                    raise ValueError("missing task id from refusal creator")
-                row.pop("routing_error", None)
-                filed += 1
-            except Exception as exc:  # noqa: BLE001 - leave it for the next run
-                row["routing_error"] = f"{type(exc).__name__}: {exc}"
-                errors.append(row["routing_error"])
-        rows.append(row)
+        if not isinstance(row, dict) or not row.get("routing_error") or row.get("task"):
+            rows.append(line)
+            continue
+        try:
+            row["task"] = creator(
+                title=f"Inbox refused: {row.get('title')}"[:120],
+                body=f"Reason: {row.get('reason')}\n\n{row.get('title')}\n\n{row.get('body') or ''}\n\n"
+                     f"Requested instruction: {row.get('accept_prompt')}",
+                assignee="default", idempotency_key=f"inbox-refused:{row.get('family')}:{row.get('key') or row.get('title')}")
+            if not row["task"]:
+                raise ValueError("missing task id from refusal creator")
+            row.pop("routing_error", None)
+            filed += 1
+            rows.append((json.dumps(row, ensure_ascii=True) + '\n').encode())
+        except Exception as exc:  # noqa: BLE001 - original evidence remains retryable
+            errors.append(f"{type(exc).__name__}: {exc}")
+            rows.append(line)
     if filed:
-        tmp = path.with_suffix(".jsonl.tmp")
-        tmp.write_text("\n".join(r if isinstance(r, str) else json.dumps(r, ensure_ascii=True) for r in rows) + "\n")
-        os.replace(tmp, path)
+        with lock(path):
+            current = path.read_bytes()
+            if not current.startswith(snapshot):
+                raise RuntimeError("refusal log changed outside append protocol; refusing replacement")
+            mode = stat.S_IMODE(path.stat().st_mode)
+            fd, name = tempfile.mkstemp(prefix='refusals.', suffix='.tmp', dir=path.parent)
+            try:
+                with os.fdopen(fd, 'wb') as out:
+                    out.write(b''.join(rows))
+                    out.write(current[len(snapshot):])
+                    out.flush()
+                    os.fchmod(out.fileno(), mode)
+                    os.fsync(out.fileno())
+                os.replace(name, path)
+            finally:
+                try:
+                    os.unlink(name)
+                except FileNotFoundError:
+                    pass
     if errors:
         raise RuntimeError(f"refusal drain failed ({len(errors)}); filed={filed}: {errors}")
     return filed
