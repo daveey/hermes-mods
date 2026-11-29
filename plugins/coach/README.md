@@ -218,6 +218,34 @@ results, three JSON parsing failure shapes, true core failures, and observer rec
 `tests/test_agent_channel.py` retains the existing raw traceback and infrastructure/refusal checks.
 This changes defect attribution, not the execution or parsing of caller code.
 
+## Per-rule off switch (`off.py`)
+
+Any coach rule can be turned off on its own:
+
+```yaml
+plugins:
+  entries:
+    coach:
+      settings:
+        off: [poll_loop, long_session, tip:kanban]   # or a comma string
+```
+
+`COACH_OFF=poll_loop,long_session` (env) wins over the config; `COACH_OFF=none` clears it. The default is an empty
+list, which changes nothing. A listed rule never fires, wherever it would have fired:
+
+| Path | Names it accepts |
+|---|---|
+| Agent hints (`AgentCoach._fire`) | the hint's rule: `no_checkpoint`, `poll_loop`, `empty_wait`, `repeat_failure`, `search_cap`, `card_claim`, `plan_first`, `cleanup_sweeper`, `kanban_db_write`, `gated_dispatch`, `metric_split`, `hub_ssh_heavy`, `widget_send`, `live_checkout`, ... |
+| Agent blocks | `live_checkout`; `long_wait` (both waits) or `long_wait_pending_reply` / `live_chat_sleep` |
+| Reply check | any reply rule (`report_only`, `handoff`, `confirm`, ...), dropped from `reply_check.settings()["rules"]` |
+| Desktop panels (`Store.gate`, reason `off`) | the panel rule (`hermes_bug`, `move_to_board`, `long_session`, `still_broken`, `screenshot_midturn`, and the peer panels sharing the gate); `tip:<id>` for one tip, `tips` for all |
+| Turn-start hints | `stalled_goal`, `status_plain`, `status_fresh`, `relay_repeat`, `answer_first`, `compute_envelope`, `lessons` |
+
+The existing switches (`COACH_REPLY_RULES`, `COACH_LESSONS`, `COACH_TIPS`, `COACH_STALLED_GOAL`, ...) keep working
+beside it. The first time a listed rule would have fired in a session, coach logs `{"event": "off", "rule",
+"session_id"}` once, so stats show it as off rather than quiet. Config is re-read at most every 15 s.
+Tests: `tests/test_off_switch.py`.
+
 ## Agent channel (invisible to you)
 
 The plugin watches the agent's own tool calls. When it spots a known anti-pattern, it attaches a one-line hint to the
@@ -2025,6 +2053,7 @@ nothing).
 - `stalled_goal.py`: the stalled-goal detector (a chat's delivery card idle while its graph spends runs; a human-wait ancestor frontier is `waiting_on_human`, not a takeover), hook helper
   and read-only CLI.
 - `curriculum.py` + `curriculum.yaml`: the tips (loading/overlay, live triggers, spacing, adoption read).
+- `off.py`: the per-rule off switch (`COACH_OFF` / `settings.off`), read at every place a rule fires.
 - `dashboard/plugin_api.py`: `/state`, `/offer`, `/event`, `/restart`, `/board`, `/file-bug`, `/stats`.
 - `desktop-plugins/coach/plugin.js`: the panel. It checks after each finished turn, every 60 s while a turn runs, and on screenshot sends.
 

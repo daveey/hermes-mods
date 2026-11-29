@@ -203,10 +203,30 @@ def recent_reply(session_id: str, since: float, home: str | None = None) -> bool
     return None
 
 
+def _coach_off(*names: str, sid: str = "", log=None) -> bool:
+    """True when coach's per-rule off-list (off.py: COACH_OFF / settings.off) names any of `names`."""
+    try:
+        import importlib.util as _ilu
+        import sys as _sys
+        from pathlib import Path as _P
+        cache = _sys.modules.get("_coach_module_cache")
+        if cache is None:
+            spec = _ilu.spec_from_file_location("_coach_module_cache", _P(__file__).resolve().parent / "module_cache.py")
+            assert spec and spec.loader
+            cache = _ilu.module_from_spec(spec)
+            spec.loader.exec_module(cache)
+            cache = _sys.modules.setdefault("_coach_module_cache", cache)
+        return bool(cache.load_sibling(_P(__file__).resolve().parent, "off").is_off(*names, sid=sid, log=log))
+    except Exception:
+        return False
+
+
 def check_stale(turns: dict, session_id: str, tool: str, args, log) -> str | None:
     """live_chat_sleep: the block message for this call, or None. Runs after check(): a turn that rule already held
     is left alone (one redirect per turn), so a call it let through is never refused twice."""
     if str(tool or "").rsplit("__", 1)[-1] != "terminal":
+        return None
+    if _coach_off(LIVE_RULE, "long_wait", sid=session_id, log=log):
         return None
     secs = terminal_wait(args)
     if secs is None or secs < MIN_S:
@@ -235,6 +255,8 @@ def check(turns: dict, session_id: str, tool: str, args, log) -> str | None:
     {"turn", "live", "delay", "replied", "held"}; `log(rec)` writes the coach log."""
     secs = wait_seconds(tool, args)
     if secs is None or secs < MIN_S:
+        return None
+    if _coach_off(RULE, "long_wait", sid=session_id, log=log):
         return None
     t = turns.get(session_id or "")
     if not t or not t.get("live") or t.get("delay") or t.get("replied") or not live_turn():
