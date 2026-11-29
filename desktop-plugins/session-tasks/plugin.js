@@ -93,24 +93,45 @@ export function rowColour(row, section) {
   return wait === 'deploy' ? 'purple' : ['ci','clock','card'].includes(wait) ? 'light_blue'
     : wait === 'agent' ? 'blue' : ({needs_you:'red',stuck:'amber',running:'blue',waiting:'amber',ready:'green',done:'grey'}[section] || 'grey')
 }
+/** Format producer-owned clock parts only; elapsed ticks never classify work. */
+export function displayRow(row, now = Date.now() / 1000) {
+  const duration = value => {
+    const n = Math.max(0, Math.floor(value)), m = Math.floor(n / 60), h = Math.floor(n / 3600), d = Math.floor(n / 86400)
+    return d ? `${d}d${h % 24 ? ` ${h % 24}h` : ''}` : h ? `${h}h${m % 60 ? ` ${m % 60}m` : ''}` : m ? `${m}m` : `${n}s`
+  }
+  const format = parts => list(parts).map(p => {
+    if (typeof p === 'string') return p
+    if (!p || !Number.isFinite(p.timestamp) || p.timestamp <= 0) return ''
+    const age = Math.max(0, Math.floor(now - p.timestamp))
+    if (p.format === 'elapsed') return duration(age)
+    if (p.format === 'remaining') return duration(p.timestamp - now)
+    return p.format === 'ago' ? age < 60 ? 'just now' : age < 3600 ? `${Math.floor(age / 60)} min ago` : age < 86400 ? `${Math.floor(age / 3600)} h ago` : `${Math.floor(age / 86400)} d ago` : ''
+  }).join('')
+  return {...row, ...(row.clock_text?.detail ? {detail:format(row.clock_text.detail)} : {}),
+    ...(row.clock_text?.nested_detail ? {nested_detail:format(row.clock_text.nested_detail)} : {})}
+}
 export function canonicalChips(view, scope) {
   if (!view?.object) return [{ key: 'unknown', kind: 'unknown', state: 'unknown', label: 'Session state unknown', detail: 'Canonical SessionState unavailable', colour: 'grey' }]
   const object = view.object
-  const cards = Object.values(object.cards || {}).filter(card => card.linked).map(card => ({
+  const cards = Object.values(object.cards || {}).filter(card => card.linked && card.section !== 'done').map(card => {
+    const row = displayRow(card.view || {})
+    return {
     key: card.key, kind: 'card', id: card.id, board: card.board,
-    owner: cardOwner(card, object, scope), label: text(card.view?.title) || card.title, detail: text(card.view?.detail) || card.detail,
-    state: text(card.view?.evidence_state) || card.lifecycle, colour: text(card.view?.colour) || rowColour(card.view || {},card.section), waitEta: card.view?.wait_eta && {...card.view.wait_eta,wait_kind:card.wait_kind},
+    owner: cardOwner(card, object, scope), label: text(row.title) || card.title, detail: typeof row.detail === 'string' ? row.detail : card.detail,
+    state: text(row.evidence_state) || card.lifecycle, colour: text(row.colour) || rowColour(row,card.section), waitEta: row.wait_eta && {...row.wait_eta,wait_kind:card.wait_kind},
     resolving: list(view.resolvingCards).includes(card.key),
     since: card.run?.started_at
-  }))
+  }})
   const sections = Object.entries(object.sections || {}).flatMap(([section,rows]) => list(rows).map(row => ({row,section})))
-  const work = (rows, kind) => list(rows).map((raw, index) => {
-    const found = sections.find(({row}) => row.kind === kind && row.id === raw.id)
-    const row = found?.row || raw
-    return {key: `${kind}:${text(row.id) || index}`, kind, id:text(row.id),
+  const work = (rows, kind) => list(rows).flatMap((raw, index) => {
+    const id = text(raw.id).replace(new RegExp(`^${kind}:`), '')
+    const found = sections.find(({row}) => row.kind === kind && (row.id === raw.id || row.id === id))
+    if (found?.section === 'done') return []
+    const row = displayRow(found?.row || raw)
+    return [{key: `${kind}:${text(row.id) || index}`, kind, id:text(row.id),
       label:text(row.title) || text(row.label) || text(row.id) || kind, detail:text(row.detail),
       state:text(row.evidence_state) || text(row.state) || 'unknown',
-      colour:text(row.colour) || (found ? rowColour(row,found.section) : 'grey'), since:row.started_at}
+      colour:text(row.colour) || (found ? rowColour(row,found.section) : 'grey'), since:row.started_at}]
   })
   const machines = sections.filter(({row}) => row.kind === 'machine').map(({row,section}) => ({
     key:row.key,kind:'machine',id:text(row.id),label:text(row.title),detail:text(row.detail),

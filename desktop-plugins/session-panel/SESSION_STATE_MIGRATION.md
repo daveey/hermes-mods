@@ -70,30 +70,53 @@ ETA, retained last-known category, nested hierarchy and remote process navigatio
 Core-dependent tests skip only when no core is selected; explicitly selecting a core
 without its dependencies fails, rather than silently substituting another tree.
 
-Latest configured full panel/tasks run: 390 tests, 273 pass, 116 fail, 1 skip.
-An initial dependency-only-path run (347 tests, 232 pass, 102 fail, 13 skip) still
-implicitly discovered the sibling core through the canonical helper; it is not a
-core-free qualification. A subsequent committed-source `git archive` in a directory
-with no sibling core, using only standalone React/react-dom/jsdom dependencies, runs
-330 tests:183 pass,85 fail,62 skip. Both full qualifications remain RED. Focused canonical/feed/process/tasks
-selection: 57 pass, zero fail/skip. The isolated configured endpoint/mounted composition
-passes one selected case. Core selection: six files/91 pass; renderer typecheck and
-22-check repository gate pass. These are overlapping selections, not additive totals.
+## G5b mounted parity qualification
+
+The configured full Panel/Strip glob now passes **335 tests, zero failures/skips**
+(`g5b-full-v5.log`), including separately executed nested audit (3 cases) and
+canonical custody/deadline (25 cases) fixtures. Do not sum nested and parent counts.
+The real core SessionState suite passes **54 files / 542 tests**. Earlier red runs
+remain retained in task evidence, not relabeled green.
+
+Ported structural/golden tests retain hierarchy, consent, palette/ETA, exact owner
+navigation, request binding, recorded-decision dedup and locked uncertain intents.
+The old 31 feed cases and retired hub cache/TTL cases are consolidated at the actual
+shared cache/SDK boundary; the real `SessionStateStore` produces source-deadline
+publications. Display ticks no longer withdraw authority. Non-running reason tests
+still exercise actual producer expiry; their render-only future-clock controls now
+assert no client reclassification. Structured wait descriptions remain available in
+the actual waiting-row tooltip, not duplicated as visible prose.
+
+The shared 17-scenario fixture now uses actual source collection and core reduction.
+Original goldens are unchanged. Explicit checked source-adapter deltas: the collector
+publishes an empty observation list rather than omitting it; hydrated block reasons
+add Details and supply primary clock wording; the separately landed historical
+running-category correction retains `last_wait_kind: agent`. Every other golden
+field, binding, palette, hierarchy and mounted membership is compared unchanged.
+
+These controls exposed product gaps that are fixed, not waived: core's missing
+structured `blocker`/`waiting_since` stage; coherent stale caller request-owner,
+request-ID/revision/admission mutations; Strip display clocks; terminal-history chips;
+and prefixed runtime IDs losing canonical metadata. Core port tests retain their
+original captures while excluding only the two restored additive fields, whose
+behavior has dedicated positive/negative and real collector regressions.
+
+A core-free current-source snapshot without a sibling core, using standalone Desktop
+dependencies, passes **212 of 275 cases, 63 explicit core-dependent skips**. The first
+snapshot attempt omitted a shared plugin helper and failed; the complete source copy
+passes. This is not core-backed or installed/native proof. Broad backend qualification
+is still outstanding: first combined run timed out after ask-gate PASS; subsequent
+panel/user-steps run was stopped before completion to preserve a bounded run, not
+counted as success. Public-source snapshots are task-owned test artifacts only.
 
 ## Remaining G5b exit work (not waived)
 
-1. Migrate the old panel feed/expiry/decision tests to the canonical producer/cache boundary,
-   retaining equivalent source-expiry, stale-owner, recovery, pending-receipt, hierarchy and
-   rendered palette/ETA negative controls. The legacy configured panel glob currently fails;
-   it is deliberately retained as outstanding, not silently skipped or called green.
-2. Extend configured endpoint/mounted composition to remaining remote recovery/refusal cases;
-   the local configured case and SDK inventory reply support now pass as described above.
-3. Preserve the added group-only resolving, wait/ETA palettes and remote process custody
-   regressions through the remaining legacy audit and decision-suite migrations. Historical
-   uncertain user-steps intents remain locked with stable provenance, never abandoned.
-4. After all callers move, remove replaced backend feed startup/status producers. Preserve raw
-   source and turn-custody helpers and their negative tests. Do not remove a producer while G6
-   readers still rely on it.
-5. Run the full affected backend and dependency-only Desktop globs, then publish the completed
-   G5b exit. G6 readers, G7 inventory/deletions, G8 cross-surface/latency and G9 final independent
-   review/CI/paired landing remain separate unmet gates. No installed/native proof is claimed.
+1. Run the complete affected backend suites with recoverable background ownership;
+   do not repeat broad runs without retaining their per-suite results. Complete the
+   configured remote recovery/refusal manifest qualification.
+2. Recheck the configured endpoint→mounted composition after the current-binding
+   guard, then publish both recoverable heads. Backend feed/startup deletion follows
+   G6 callers: preserve raw source and turn-custody helpers until then.
+3. G6 readers, G7 inventory/deletions, G8 all-surface/latency and G9 final independent
+   review/CI/paired landing remain unmet. No interim landing or deployment.
+

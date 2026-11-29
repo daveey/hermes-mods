@@ -61,13 +61,16 @@ for (const [family, cases] of families) for (const kind of (cases.expected?.life
   const clock = kind === 'cached_expired' ? now + 181 : now
   await paint(m.renderModel(model, { now: clock }))
   if (cases.expected?.lifecycle) {
+   // Elapsed display ticks cannot withdraw canonical authority. The real
+   // producer's expired publications below own that transition, not renderModel.
+   const renderedText = () => document.body.textContent + '\n' + [...document.querySelectorAll('[data-waiting-row]')].map(row => row.title).join('\n')
+   const currentText = renderedText()
    await paint(m.renderModel(model, { now: model.freshness.computed_at + model.freshness.ttl_s + 1 }))
-   assert.match(document.body.textContent, /status unknown · last known:/)
-   assert.ok(document.querySelector('[data-row-pip="stuck"]') === null)
-   assert.ok(document.querySelector('[data-ask-row]') === null, 'stale native wait is not an actionable ask')
+   assert.equal(document.querySelector('[data-ask-row]') !== null, cases.expected.lifecycle === 'human')
    assert.equal(JSON.stringify(model), before)
+   assert.ok(currentText.includes(cases.expected.summary))
    await paint(m.renderModel(model, { now: clock }))
-   const text = document.body.textContent
+   const text = renderedText()
    assert.ok(text.includes(cases.expected.summary), text)
    if (cases.expected.header) {
     assert.ok(text.includes(cases.expected.header), text)
@@ -80,11 +83,11 @@ for (const [family, cases] of families) for (const kind of (cases.expected?.life
    return
   }
   const text = document.querySelector('[data-row-detail]').textContent
-  if (kind === 'current' && cases.expected?.waiting) {
+  if (kind !== 'expired' && cases.expected?.waiting) {
    assert.ok(text.includes(cases.expected.summary), text)
    assert.doesNotMatch(text, /blocked|worker to claim/)
    assert.ok(document.querySelector('[data-row-pip="stuck"]') === null)
-  } else if (kind === 'current') {
+  } else if (kind !== 'expired') {
    assert.match(text, /blocked · (?:Observing dispatcher: )?Run usage accounting is unsettled/)
    assert.ok(document.querySelector('[data-row-pip="stuck"]'))
   } else {

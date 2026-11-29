@@ -1,169 +1,197 @@
-// Shared core scenarios -> real Feed/model -> mounted Panel, Chip and bound ask tiles.
-import { test } from 'node:test'
-import assert from 'node:assert/strict'
-import { createRequire, register } from 'node:module'
+// Shared real producers -> canonical core collector/reducer -> shared cache/SDK -> mounted surfaces.
+import { test, assert, canonicalTest, available } from '../../session-tasks/test/canonical-support.mjs'
 import { resolve } from 'node:path'
-import { homedir, tmpdir } from 'node:os'
 import { readFileSync, existsSync, mkdtempSync, rmSync } from 'node:fs'
 import { execFileSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 const mods = fileURLToPath(new URL('../../../', import.meta.url))
 const core = process.env.HERMES_CORE_SOURCE || resolve(mods, '../core')
-const available = existsSync(resolve(core, 'tests/fixtures/session-state-v2/scenarios.json'))
+const sharedAvailable = existsSync(resolve(core, 'tests/fixtures/session-state-v2/scenarios.json'))
+if (process.env.HERMES_CORE_SOURCE && !sharedAvailable) throw new Error('Explicit core lacks shared scenarios')
 const baseline = JSON.parse(readFileSync(resolve(mods, 'plugins/session-panel/tests/session_state_v2_goldens.json'), 'utf8'))
-// The producer runs outside pytest's home isolation: never let it touch the real ~/.hermes.
-const produce = () => {
- const home = mkdtempSync(resolve(process.env.TMPDIR || tmpdir(), 'panel-session-v2-node-'))
- try {
-  return JSON.parse(execFileSync(process.env.HERMES_MODS_PYTHON || 'python3',
-   [resolve(mods, 'plugins/session-panel/tests/session_state_v2_fixtures.py')],
-   { encoding: 'utf8', env: { ...process.env, HERMES_CORE_SOURCE: core, HOME: home, HERMES_HOME: resolve(home, '.hermes') } }))
- } finally { rmSync(home, { recursive: true, force: true }) }
-}
-const actual = available ? produce() : null
+const actual = sharedAvailable && available ? (() => {
+  const home = mkdtempSync(resolve(process.env.TMPDIR || '/home/ubuntu/.hermes/cache/scratch', 'panel-session-v2-node-'))
+  try {
+    return JSON.parse(execFileSync(process.env.HERMES_MODS_PYTHON || 'python3',
+      [fileURLToPath(new URL('./fixtures/session-state-v2-canonical.py', import.meta.url))],
+      { encoding: 'utf8', env: { ...process.env, HERMES_CORE_SOURCE: core, PYTHONPATH: core, HOME: home, HERMES_HOME: resolve(home, '.hermes') } }))
+  } finally { rmSync(home, { recursive: true, force: true }) }
+})() : null
+const panel = available ? await import('../plugin.js') : null
+const tasks = available ? await import('../../session-tasks/plugin.js') : null
+const flatten = sections => Object.entries(sections).flatMap(([section, rows]) => rows.map(row => ({ section, row })))
+const css = (property, value) => { const node = document.createElement('span'); node.style[property] = value; return node.style[property] }
 
-test('shared manifest exactly covers every golden scenario', { skip: !available }, () => {
- const shared = JSON.parse(readFileSync(resolve(core, 'tests/fixtures/session-state-v2/scenarios.json')))
- assert.deepEqual(actual.coverage, shared.scenarios.map(c => c.id))
- assert.deepEqual(actual, baseline)
+test('shared manifest exactly covers every golden scenario', { skip: !actual }, () => {
+  const shared = JSON.parse(readFileSync(resolve(core, 'tests/fixtures/session-state-v2/scenarios.json')))
+  assert.equal(shared.scenarios.length, 17)
+  assert.deepEqual(actual.coverage, shared.scenarios.map(c => c.id))
+  assert.deepEqual(actual.coverage, baseline.coverage)
+  assert.deepEqual(Object.keys(actual.cases).sort(), Object.keys(baseline.cases).sort())
+  assert.equal(actual.now, baseline.now)
 })
 
-if (available) {
- const require = createRequire(resolve(process.env.HERMES_DESKTOP_DIR || `${homedir()}/.hermes/hermes-agent/apps/desktop`, 'package.json'))
- const React = require('react'), J = require('react/jsx-runtime'), { JSDOM } = require('jsdom')
- const dom = new JSDOM('<div id="root"></div>', { url: 'https://example.test' })
- globalThis.window = dom.window; globalThis.document = dom.window.document; globalThis.IS_REACT_ACT_ENVIRONMENT = true
- Object.defineProperty(globalThis, 'navigator', { value: dom.window.navigator, configurable: true })
- const atom = get => ({ get })
- const route = { connectionId: 'fixture-connection', profile: 'default', session: 'fixture-chat' }
- const host = { state: { focusedStoredSessionId: atom(() => route.session), focusedSessionId: atom(() => route.session),
-   focusedSessionOwner: atom(() => ({ connectionId: route.connectionId, profile: route.profile })),
-   connectionId: atom(() => route.connectionId), profile: atom(() => route.profile) },
-   connections: async () => [], composer: { setDraft: async () => {}, focus: () => {} } }
- globalThis.sessionV2Harness = { React, J, host }
- register('data:text/javascript,' + encodeURIComponent(`
- export async function resolve(s,c,n) {
- const m={
- 'react':'const R=globalThis.sessionV2Harness.React;export const useState=R.useState,useEffect=R.useEffect,useRef=R.useRef',
- 'react/jsx-runtime':'const J=globalThis.sessionV2Harness.J;export const jsx=J.jsx,jsxs=J.jsxs',
- '@hermes/plugin-sdk':'const H=globalThis.sessionV2Harness,R=H.React,F=p=>R.createElement(R.Fragment,null,p.children);export const host=H.host,Codicon=()=>null,DisclosureCaret=()=>null,COMPOSER_AREAS={top:"composer.top"},useValue=a=>a?.get?.(),ContextMenu=F,ContextMenuTrigger=F,ContextMenuContent=()=>null,ContextMenuItem=()=>null'
- };return m[s]?{url:'data:text/javascript,'+encodeURIComponent(m[s]),shortCircuit:true}:n(s,c)
- }
- export async function load(u,c,n) {if(u.endsWith('/plugin.js')){const fs=await import('node:fs/promises');return {format:'module',source:await fs.readFile(new URL(u),'utf8'),shortCircuit:true}}return n(u,c)}
- `))
- const panel = await import('../plugin.js'), tasks = await import('../../session-tasks/plugin.js')
- const { createRoot } = require('react-dom/client')
- const root = createRoot(document.getElementById('root'))
- const paint = tree => React.act(async () => root.render(tree))
- const realNow = Date.now
- Date.now = () => actual.now * 1000
- for (const id of actual.coverage) test(`shared ${id}: mounted Panel + Chip + exact choice binding`, async () => {
-   const { model, requests } = actual.cases[id]
-   const expected = baseline.cases[id].model
-   panel.resetFeedForTests(); window.localStorage.clear()
-   const posts = []
-   window.hermesDesktop = { api: async req => {
-     if (req.path.endsWith('/decisions')) { posts.push(req); return { operation: { operationId: 'fixture-receipt', state: 'queued' } } }
-     if (req.body?.subscriber) return {}
-     return { feed: 'fixture-feed', epoch: 'fixture-epoch', profile: 'default', rev: 1,
-       bundles: { 'fixture-chat': { session: 'fixture-chat', model } } }
-   } }
-   try {
-     await panel.feedCatchUp({ ...route, sessions: [route.session] })
-     await React.act(async () => panel.onFeedEvent({ payload: { feed: 'fixture-feed', epoch: 'fixture-epoch',
-       profile: 'default', rev: 1, heartbeat: true, fresh: [route.session] } }))
-     await paint(React.createElement(panel.Panel))
-     const expectedRows = Object.entries(expected.sections).flatMap(([section, rows]) => rows.map(row => ({ section, row })))
-     if (!expectedRows.length) {
-       // Actual Panel intentionally hides a rowless failed-turn model: record, do not fabricate a tile.
-       assert.equal(document.querySelector('[data-session-panel]'), null)
-       return
-     }
-     assert.ok(document.querySelector('[data-session-panel]'), id)
-     assert.equal(document.querySelector('[data-session-status]').textContent, expected.header.label || expected.header.state)
-     assert.equal(document.querySelectorAll('[data-panel-row]').length, expectedRows.length)
-     for (const { section, row } of expectedRows) {
-       const node = [...document.querySelectorAll('[data-panel-row]')].find(n => n.getAttribute('data-panel-row') === row.key)
-       assert.ok(node, `${id} ${row.key}`)
-       assert.ok(node.textContent.includes(row.title))
-       const painted = panel.clockRow(row, actual.now)
-       if (painted.detail) assert.ok((node.hasAttribute('data-waiting-row') ? node.title : node.textContent).includes(painted.detail), `${id}: ${painted.detail}`)
-       if (node.hasAttribute('data-waiting-row')) {
-         assert.equal(node.querySelector('[data-blocker-kind]').textContent, row.blocker.kind)
-         assert.equal(node.querySelector('[data-blocker-target]').textContent, row.blocker.target.label)
-         assert.doesNotMatch(node.querySelector('[data-blocker-line]').textContent, /last known:|panel data|asks origin:/)
-       }
-       const detailText = node.querySelector('[data-ask-title]')?.title || node.textContent
-       for (const detail of painted.details || []) if (typeof detail === 'string') assert.ok(detailText.includes(detail) || node.textContent.includes(detail), detail)
-       const box = node.querySelector('[data-row-pip]')
-       if (box) {
-         const kind = row.wait_kind || row.last_wait_kind
-         const palette = { stuck: '#f0883e', running: '#3b82f6', ready: '#3fb950', done: '#8b949e' }
-         const color = row.attention === 'triage_overdue' ? '#f85149' : section === 'waiting'
-           ? ({ agent: '#3b82f6', deploy: '#a371f7', ci: '#38bdf8', clock: '#38bdf8', card: '#38bdf8' }[kind] || '#d29922') : palette[section]
-         const probe = document.createElement('span'); probe.style.color = color
-         assert.equal(section === 'waiting' && row.attention !== 'triage_overdue' ? box.style.borderColor : box.style.backgroundColor, probe.style.color)
-       }
-       if (section === 'needs_you') {
-         assert.equal(node.style.borderLeftColor, 'rgb(248, 81, 73)')
-         if (row.situation) assert.equal(node.querySelector('[data-ask-situation]').textContent, row.situation)
-         if (row.only_you) assert.equal(node.querySelector('[data-ask-only-you]').textContent, row.only_you)
-         const request = requests.find(r => r.requestId === row.request_id)
-         const action = row.actions.find(a => a.kind === 'decide')
-         assert.deepEqual(action.owner, request.owner)
-         assert.equal(action.revision, request.revision)
-         assert.equal(node.getAttribute('data-ask-binding'), JSON.stringify([request.owner.gatewayId, request.owner.profile, request.requestId]))
-         const buttons = [...node.querySelectorAll('[data-choice-letter]')]
-         assert.deepEqual(buttons.map(b => b.getAttribute('data-choice-letter')), row.options.map(o => o.letter))
-         for (let i=0; i<buttons.length; i++) {
-           assert.equal(buttons[i].disabled, false)
-           assert.equal(buttons[i].querySelector('[data-option-label]').textContent, row.options[i].name)
-           assert.equal(buttons[i].querySelector('[data-option-detail]').textContent, row.options[i].detail)
-         }
-         // Exercise the actual mounted Panel callback, with only the transport substituted.
-         await React.act(async () => buttons[0].click())
-         assert.equal(posts.length, 1)
-         assert.ok(posts[0].path.includes(encodeURIComponent(request.requestId)))
-         assert.equal(posts[0].body.expectedRevision, request.revision)
-         assert.equal(posts[0].body.choiceId, row.options[0].choice_id)
-         assert.equal(posts[0].connectionId, route.connectionId)
-         assert.equal(posts[0].profile, request.owner.profile)
-         assert.equal(posts[0].body.session, request.owner.storedSessionId)
-       }
-     }
-     await paint(null)
-     window.__sessionPanel = { clockRow: panel.clockRow }
-     const sourceCase = actual.cases[id]
-     const chipInputs = tasks.sessionTaskChips(sourceCase.tasks.map(t => ({ ...t, gateway: t.gateway || 'fixture-gateway', profile: t.profile || 'default' })), { connectionId: route.connectionId, profile: route.profile })
-     // Runtime source evidence is not upgraded to running merely because the scenario has that name.
-     for (const row of expectedRows.map(e => e.row).filter(r => ['subagent', 'process'].includes(r.kind))) {
-       chipInputs.push({ id: row.id, workId: row.id, kind: row.kind === 'process' ? 'bg' : 'sub',
-         state: 'unknown', title: row.title, label: row.title, observations: sourceCase.runtime_evidence.filter(o => o.identity?.work_id === row.id) })
-     }
-     const chips = tasks.withModelDisplay(chipInputs, model, actual.now)
-     // Terminal history has a panel row but the active-task strip correctly has no chip.
-     assert.equal(chips.length, expectedRows.filter(e => e.section !== 'done').length)
-     for (const chip of chips) {
-       await paint(React.createElement(tasks.Chip, { chip, now: actual.now * 1000 }))
-       const node = document.querySelector('[data-session-task]')
-       assert.ok(node)
-       if (chip.display) {
-         const row = expectedRows.find(e => e.row.id === chip.id).row
-         assert.equal(chip.display.detail, panel.clockRow(row, actual.now).detail)
-         assert.equal(node.title, `${chip.display.title}\n${chip.display.detail}`)
-       }
-       const pip = node.querySelector('[data-chip-pip]')
-       const eta = node.querySelector('[data-wait-eta]')
-       assert.ok(pip || eta)
-       if (chip.kind === 'kanban' && pip) {
-         const colors = { unknown: '#8b949e', running: 'var(--accent, #3b82f6)', ready: '#8b949e', todo: '#8b949e',
-           scheduled: '#e3b341', blocked: '#f85149', triage: '#f85149', 'agent-wait': '#38bdf8',
-           waiting: '#8b949e', delivery: '#38bdf8', deploy: '#a371f7', stalled: '#d29922', 'needs-you': '#f85149' }
-         const probe = document.createElement('span'); probe.style.background = colors[chip.look || chip.state]
-         assert.equal(pip.style.background, probe.style.background)
-       }
-     }
-   } finally { await paint(null); delete window.__sessionPanel; panel.resetFeedForTests() }
- })
- test.after(async () => { Date.now = realNow; await React.act(async () => root.unmount()); dom.window.close() })
-}
+for (const id of actual?.coverage || []) canonicalTest(`shared ${id}: mounted Panel + Strip + exact choice binding`, async ({ cache, sdk, scope, host, atom, mount, change }) => {
+  panel.resetDecisionForTests(); window.localStorage.clear()
+  const sourceCase = actual.cases[id], object = sourceCase.object
+  scope = { ...scope, profile: 'default' }
+  host.state.focusedStoredSessionId = atom('fixture-chat')
+  host.state.focusedSessionOwner = atom(scope)
+  const wire = cache.begin(scope)
+  wire.receive({ type: 'snapshot', rev: object.rev, objects: [object] })
+  const pristine = JSON.stringify(cache.select(scope, 'fixture-chat'))
+  assert.deepEqual(cache.select(scope, 'fixture-chat'), object)
+  assert.equal(cache.select({ ...scope, profile: 'foreign' }, 'fixture-chat'), null)
+  assert.equal(cache.select({ ...scope, connectionId: 'foreign' }, 'fixture-chat'), null)
+  const failures = []
+  const check = fn => { try { fn() } catch (error) { failures.push(error) } }
+  const realNow = Date.now
+  Date.now = () => actual.now * 1000
+  try {
+    const el = await mount(panel.Panel)
+    const expected = structuredClone(baseline.cases[id].model)
+    // Explicit source-adapter deltas, not golden regeneration: the real collector
+    // publishes [] (known empty observations) and hydrated blocking reasons. The
+    // old Feed fixture omitted both. Preserve every other golden field below.
+    const expectedRow = Object.values(expected.sections).flat()[0]
+    if (id === 'running_card') expectedRow.detail = 'status unknown (no observation for card) · last known: running'
+    const reasons = {waiting_ci:'CI completes',waiting_clock:'Fixture cooldown finishes',waiting_deploy:'Deployment completes'}
+    if (reasons[id]) expectedRow.details.unshift(`Blocking reason: ${reasons[id]}`)
+    if (id === 'waiting_clock') {
+      // The hydrated reason is the canonical primary text; structured wait facts
+      // still carry the original wait clock and are asserted/rendered below.
+      expectedRow.detail = 'Fixture cooldown finishes on fixture-gateway'
+      delete expectedRow.clock_text
+    }
+    // P3 preserves the separately landed historical running-color correction.
+    if (id === 'stale_replica') expectedRow.last_wait_kind = 'agent'
+    const expectedRows = flatten(expected.sections)
+    const rows = flatten(object.sections)
+    assert.deepEqual(rows.map(({section,row}) => [section,row.key,row.title]), expectedRows.map(({section,row}) => [section,row.key,row.title]), `${id}: golden membership, order and titles`)
+    assert.deepEqual(object.groups, expected.groups, `${id}: golden hierarchy groups`)
+    if (expectedRows.length) {
+    assert.ok(el.querySelector('[data-session-panel]'))
+    const model = panel.cachedModel({ ...scope, session: 'fixture-chat' })
+    assert.equal(el.querySelector('[data-session-status]').textContent, model.header.label || model.header.state)
+    assert.equal(el.querySelectorAll('[data-panel-row]').length, expectedRows.length)
+    assert.equal(el.querySelector('[data-session-state-rev]').dataset.sessionStateRev, String(object.rev))
+    for (const { section, row } of rows) {
+      const golden = expectedRows.find(e => e.row.key === row.key).row
+      // Preserve the retired suite's golden semantics, not its duplicate producer.
+      // Request IDs are checked against the actual mirror below: the canonical
+      // fixture uses real SQLite event IDs rather than the old synthesized events.
+      for (const field of ['kind','id','title','detail','details','clock_text','blocker','waiting_since',
+        'wait_kind','last_wait_kind','attention','parent','depth','options','situation','only_you']) {
+        check(() => assert.deepEqual(row[field], golden[field], `${id}: golden ${field}`))
+      }
+      const node = [...el.querySelectorAll('[data-panel-row]')].find(n => n.dataset.panelRow === row.key)
+      assert.ok(node, `${id} ${row.key}`)
+      assert.ok(node.textContent.includes(golden.title))
+      const painted = panel.clockRow(row, actual.now)
+      const goldenPaint = panel.clockRow(golden, actual.now)
+      check(() => assert.equal(painted.detail, goldenPaint.detail, `${id}: rendered golden detail`))
+      if (golden.blocker && section === 'waiting') check(() => assert.ok(node.hasAttribute('data-waiting-row'), `${id}: structured blocker hierarchy remains mounted`))
+      if (painted.detail) assert.ok((node.hasAttribute('data-waiting-row') ? node.title : node.textContent).includes(painted.detail), `${id}: ${painted.detail}`)
+      if (node.hasAttribute('data-waiting-row')) {
+        assert.equal(node.querySelector('[data-blocker-kind]').textContent, row.blocker.kind)
+        assert.equal(node.querySelector('[data-blocker-target]').textContent, row.blocker.target.label)
+        assert.doesNotMatch(node.querySelector('[data-blocker-line]').textContent, /last known:|panel data|asks origin:/)
+      }
+      const detailText = node.querySelector('[data-ask-title]')?.title || node.textContent
+      for (const detail of painted.details || []) if (typeof detail === 'string') assert.ok(detailText.includes(detail) || node.textContent.includes(detail), detail)
+      const tree = node.closest('[data-tree-node]')
+      assert.equal(tree.dataset.treeParent || '', row.parent || '')
+      assert.equal(Number(tree.dataset.treeDepth || 0), row.depth || 0)
+      const pip = node.querySelector('[data-row-pip]')
+      if (pip) {
+        const kind = row.wait_kind || row.last_wait_kind
+        const color = row.attention === 'triage_overdue' ? '#f85149' : section === 'waiting'
+          ? ({ agent: '#3b82f6', deploy: '#a371f7', ci: '#38bdf8', clock: '#38bdf8', card: '#38bdf8' }[kind] || '#d29922')
+          : ({ stuck: '#f0883e', running: '#3b82f6', ready: '#3fb950', done: '#8b949e' }[section])
+        assert.equal(section === 'waiting' && row.attention !== 'triage_overdue' ? pip.style.borderColor : pip.style.backgroundColor, css('color',color))
+      }
+      if (section === 'needs_you') {
+        assert.equal(node.style.borderLeftColor, 'rgb(248, 81, 73)')
+        if (golden.situation) assert.equal(node.querySelector('[data-ask-situation]').textContent, golden.situation)
+        if (golden.only_you) assert.equal(node.querySelector('[data-ask-only-you]').textContent, golden.only_you)
+        const request = sourceCase.requests.find(r => r.requestId === row.request_id)
+        const action = row.actions.find(a => a.kind === 'decide')
+        assert.deepEqual(action.owner, request.owner)
+        assert.equal(action.revision, request.revision)
+        assert.deepEqual(row.options, golden.options)
+        assert.equal(node.dataset.askBinding, JSON.stringify([request.owner.gatewayId, request.owner.profile, request.requestId]))
+        const buttons = [...node.querySelectorAll('[data-choice-letter]')]
+        assert.deepEqual(buttons.map(b => b.dataset.choiceLetter), golden.options.map(o => o.letter))
+        for (let i=0; i<buttons.length; i++) {
+          assert.equal(buttons[i].disabled, false)
+          assert.equal(buttons[i].querySelector('[data-option-label]').textContent, golden.options[i].name)
+          assert.equal(buttons[i].querySelector('[data-option-detail]').textContent, golden.options[i].detail)
+        }
+      }
+    }
+    } else {
+      assert.equal(el.querySelector('[data-session-panel]'), null, 'rowless failed-turn golden has no fabricated tile')
+    }
+    // Mount the real Strip, never a hand-built chip list or retired task adapter.
+    await mount(tasks.Strip)
+    const strip = el.querySelector('[data-slot="session-tasks"]')
+    if (!strip) {
+      assert.equal(rows.length, 0)
+      assert.ok(['idle', 'done'].includes(sdk.view(scope, 'fixture-chat').status))
+    } else {
+    assert.equal(strip.dataset.rev, String(object.rev))
+    assert.equal(strip.dataset.status, sdk.view(scope, 'fixture-chat').status)
+    const chips = tasks.canonicalChips(sdk.view(scope, 'fixture-chat'), scope)
+    const nodes = [...el.querySelectorAll('[data-session-task]')]
+    assert.equal(nodes.length, chips.length)
+    check(() => assert.equal(chips.length, rows.filter(e => e.section !== 'done').length, 'terminal history is not active work'))
+    for (let i=0; i<chips.length; i++) {
+      const chip = chips[i], node = nodes[i]
+      const row = rows.find(e => e.row.id === chip.id || `${e.row.kind}:${e.row.id}` === chip.id)?.row
+      assert.ok(row, `${id}: chip source must identify a canonical row`)
+      check(() => assert.equal(chip.label, row.title, `${id}: Strip uses the same source title`))
+      check(() => assert.equal(chip.detail, panel.clockRow(row, actual.now).detail, `${id}: Strip retains golden Panel wording and display clocks`))
+      assert.equal(node.title, [chip.label, chip.detail].filter(Boolean).join('\n'))
+      assert.equal(node.querySelector('[data-chip-pip]').style.background, css('background', tasks.chipColor(chip.colour)))
+      const section = rows.find(e => e.row === row).section
+      const kind = row.wait_kind || row.last_wait_kind
+      const expectedColour = row.attention === 'triage_overdue' ? 'red' : kind === 'deploy' ? 'purple'
+        : ['ci','clock','card'].includes(kind) ? 'light_blue' : kind === 'agent' ? 'blue'
+        : ({needs_you:'red',stuck:'amber',running:'blue',waiting:'amber',ready:'green',done:'grey'}[section])
+      check(() => assert.equal(chip.colour, expectedColour, `${id}: producer category palette`))
+      const hierarchy = [...el.querySelectorAll('[data-row-key]')].find(n => n.dataset.rowKey === row.key)
+      assert.ok(hierarchy)
+      assert.equal(hierarchy.dataset.parent || '', row.parent || '')
+      assert.equal(Number(hierarchy.dataset.depth || 0), row.depth || 0)
+      if (['process','subagent'].includes(row.kind)) check(() => assert.equal(chip.state, row.evidence_state || 'unknown', 'source evidence, not scenario name, decides running'))
+    }
+    }
+    const ask = rows.find(e => e.section === 'needs_you')?.row
+    if (ask) {
+      await mount(panel.Panel)
+      const posts = []
+      let reject
+      globalThis.__canonicalApi = req => { posts.push(req); return new Promise((_, no) => { reject = no }) }
+      await change(() => el.querySelector('[data-choice-letter]').click())
+      const request = sourceCase.requests.find(r => r.requestId === ask.request_id)
+      const card = Object.values(object.cards).find(c => c.view.key === ask.key)
+      assert.equal(posts.length, 1)
+      assert.equal(posts[0].connectionId, scope.connectionId)
+      assert.equal(posts[0].profile, request.owner.profile)
+      assert.deepEqual(posts[0].body.request_owner, request.owner)
+      assert.equal(posts[0].body.request_id, request.requestId)
+      assert.equal(posts[0].body.request_revision, request.revision)
+      assert.equal(posts[0].body.choice_id, ask.options[0].choice_id)
+      assert.equal(posts[0].body.session_id, request.owner.storedSessionId)
+      assert.equal(posts[0].body.card, card.key)
+      assert.equal(posts[0].body.episode, card.block_episode)
+      assert.ok(posts[0].body.idempotency_key)
+      assert.match(el.textContent, /Resolving/)
+      await mount(tasks.Strip)
+      assert.equal(el.querySelector('[data-slot="session-tasks"]').dataset.resolving, 'true')
+      await change(async () => { reject(new Error('fixture refusal')); await new Promise(resolve => setImmediate(resolve)) })
+    }
+    assert.equal(JSON.stringify(cache.select(scope,'fixture-chat')), pristine, 'mounted surfaces/actions never mutate canonical custody')
+    if (failures.length) throw new AggregateError(failures, `${id}: canonical surface parity gaps`)
+  } finally { Date.now = realNow; panel.resetDecisionForTests() }
+})

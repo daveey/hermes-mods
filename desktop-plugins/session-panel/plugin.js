@@ -633,7 +633,17 @@ export async function chooseModelOption(row, option, route) {
   const view = canonicalView(route), action = row.actions.find(a => a.kind === 'decide')
   const card = Object.values(view?.object.cards || {}).find(c => c.view.key === row.key)
   if (!card || !action?.owner || action.request_id !== row.request_id || action.revision !== row.request_revision || !option.choice_id || !sdk.sessionState?.act) throw Error('No canonical decision binding')
-  const choice = action.admission?.choices?.find(c => c.id === option.choice_id)
+  // The caller may retain an older row across a push. Bind to the current
+  // publication, not merely a self-consistent caller-provided action.
+  const current = Object.values(view.object.sections).flat().find(r => r.key === row.key) ||
+    view.object.groups?.find(r => r.key === row.key)
+  const binding = current?.actions?.find(a => a.kind === 'decide')
+  if (!binding || current.request_id !== row.request_id || current.request_revision !== row.request_revision ||
+      binding.request_id !== action.request_id || binding.revision !== action.revision ||
+      JSON.stringify(binding.owner) !== JSON.stringify(action.owner) ||
+      JSON.stringify(binding.admission) !== JSON.stringify(action.admission) ||
+      !current.options?.some(o => o.choice_id === option.choice_id)) throw Error('The canonical decision binding changed')
+  const choice = binding.admission?.choices?.find(c => c.id === option.choice_id)
   if (!choice || action.admission.state !== 'open' || action.admission.resolved || !['approve','answer','decline'].includes(choice.effect) ||
       (['approve','answer'].includes(choice.effect) && !action.admission.scope_complete) || choice.id === 'answer-text') throw Error('This choice requires the complete scope or text in the decision queue.')
   const request = {action:'answer',session_id:route.session,card:card.key,episode:card.block_episode,
