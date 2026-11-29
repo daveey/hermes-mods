@@ -409,23 +409,35 @@ def _doc_sed_program(s):
 
 
 def _doc_live_identities(guard):
-    """(st_dev, st_ino) of every live database file in the Hermes home or a board folder; None if unreadable."""
+    """Bounded complete census of protected live identities; None if incomplete.
+
+    Nested profiles are protected too. Never use a partial census to certify a
+    destination. Directory links and excessive trees withhold the certificate
+    rather than following an unbounded graph; only ENOENT is an absent file.
+    """
     try:
-        home = guard._home()
-        folders = [home]
-        boards = os.path.join(home, 'kanban', 'boards')
-        if os.path.isdir(boards):
-            folders += [e.path for e in os.scandir(boards) if e.is_dir(follow_symlinks=False)]
-        ids = set()
-        for folder in folders:
-            for e in os.scandir(folder):
-                if guard._LIVE_NAME.search(e.name):
+        folders, ids, remaining = [guard._home()], set(), 32768
+        while folders:
+            folder = folders.pop()
+            with os.scandir(folder) as entries:
+                for e in entries:
+                    remaining -= 1
+                    if remaining < 0:
+                        return None
                     try:
-                        st = os.stat(e.path)
-                    except OSError:
+                        if guard._LIVE_NAME.search(e.name) and guard.is_live(e.path, resolve_local=False):
+                            st = os.stat(e.path)
+                            ids.add((st.st_dev, st.st_ino))
+                        if guard.protects_directory(e.path + '/', resolve_local=False):
+                            if e.is_symlink():
+                                return None
+                            if e.is_dir(follow_symlinks=False):
+                                folders.append(e.path)
+                    except FileNotFoundError:
                         continue
-                    ids.add((st.st_dev, st.st_ino))
         return ids
+    except FileNotFoundError:
+        return None  # a vanished directory leaves its subtree unknown
     except OSError:
         return None
 
@@ -460,7 +472,10 @@ def _document_certificate(text, guard):
     if not cwd.startswith('/') or not _DOC_PATH.fullmatch(cwd) or '..' in pathlib.PurePosixPath(cwd).parts:
         raise _NoCertificate('cwd not static absolute')
     # P1: ABS must name the same directory in the guard process and in the shell.
-    norm, real_cwd = os.path.normpath(cwd), os.path.realpath(cwd)
+    norm = os.path.normpath(cwd)
+    if any(norm == d or norm.startswith(d + '/') for d in ('/proc', '/sys', '/dev')):
+        raise _NoCertificate('cwd not process-independent')
+    real_cwd = os.path.realpath(cwd)
     if cwd not in (norm, norm.rstrip('/') + '/') or real_cwd != norm:
         raise _NoCertificate('cwd not process-independent')
     if any(x == d or x.startswith(d + '/') for x in (norm, real_cwd) for d in ('/proc', '/sys', '/dev')):
