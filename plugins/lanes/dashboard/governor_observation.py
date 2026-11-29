@@ -46,7 +46,6 @@ def deliver(view):
     value or renew original source timestamps; a failed board stays unknown.
     """
     from copy import deepcopy
-    import time
     scopes = (view.get('governors') or {}).get('scope', [])
     if not any(row.get('observation') for row in scopes):
         return view
@@ -65,6 +64,23 @@ def deliver(view):
             qualified[board] = source.consume(raw['binding']['path'], raw, board=board)
         except (OSError, RuntimeError, ValueError, sqlite3.Error) as exc:
             failures[board] = str(exc)
+    return demote(result, failures, qualified=qualified)
+
+
+def demote(view, failures, *, qualified=None):
+    """Reject board-local observation evidence without dropping ordinary data.
+
+    Observational receipts carry no governor charges or global passes, so only
+    their availability/accounting can be withdrawn; sibling dispatch charges
+    and ordinary cards remain untouched.
+    """
+    from copy import deepcopy
+    import time
+    result = deepcopy(view)
+    governors = result.get('governors')
+    if not governors:
+        return result
+    qualified = qualified or {}
     for row in governors['scope'] + [s for rule in governors['rows'] for s in rule['scope']]:
         if not row.get('observation'):
             continue
@@ -72,7 +88,7 @@ def deliver(view):
         if board in failures:
             row.update(available=False, accounting_available=False, reason=failures[board])
             row['observation'].update(available=False, age_s=time.time() - row['observation']['sampled_at'])
-        else:
+        elif board in qualified:
             row['observation'] = qualified[board]
             row['age_s'] = qualified[board]['age_s']
     if failures:
@@ -89,10 +105,15 @@ def deliver(view):
 
 
 def revalidate(states):
-    """Consumption's canonical confirmation runs after all SQL snapshots close."""
+    """Return per-board failures after all SQL snapshots close."""
     if not states:
-        return
+        return {}
     from hermes_cli import kanban_governor_lanes as source
+    failures = {}
     for slug, state in states.items():
         if 'prepared' in state:
-            source.revalidate(state['prepared'], board=slug)
+            try:
+                source.revalidate(state['prepared'], board=slug)
+            except (OSError, RuntimeError, ValueError, sqlite3.Error) as exc:
+                failures[slug] = str(exc)
+    return failures

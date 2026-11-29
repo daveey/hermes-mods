@@ -269,10 +269,27 @@ def _current_view(mods, hours, window, expanded, *, variants=False):
     kbc = mods[0]
     try:
         observations = _sibling('governor_observation').prepare(_sibling('governors').read_snapshot)
-        with kbc.connect_closing() as conn, read_view(conn) as evidence:
-            result = _project_evidence(mods, conn, evidence, hours, window, expanded, variants=variants,
-                                       observations=observations)
-        _sibling('governor_observation').revalidate(observations)
+        if observations:
+            from hermes_cli import kanban_db as kb
+            reader = _sibling('board_merge').read_board(kb.kanban_db_path(), snapshot=False)
+        else:
+            reader = kbc.connect_closing()
+        with reader as conn:
+            options = {}
+            if observations:
+                from hermes_cli import kanban_db_sync as sync
+                # Native boards have no canonical fleet replica. Match the
+                # core observer's source selection, not an unrelated old cache.
+                native = sync.board_mode(conn) == 'off'
+                options = dict(native_reader=not native, local=native)
+            with read_view(conn, **options) as evidence:
+                result = _project_evidence(mods, conn, evidence, hours, window, expanded, variants=variants,
+                                           observations=observations)
+        observer = _sibling('governor_observation')
+        failures = observer.revalidate(observations)
+        if failures:
+            result = ({name: observer.demote(view, failures) for name, view in result.items()}
+                      if variants else observer.demote(result, failures))
         return result
     except Exception as exc:
         import logging
