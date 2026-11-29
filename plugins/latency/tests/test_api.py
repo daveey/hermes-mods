@@ -248,6 +248,78 @@ class API(unittest.TestCase):
             self.assertEqual(api.cached('7d'), {'retry': True})
             self.assertEqual(mocked.call_count, 2)
 
+    def test_events_websocket_uses_real_async_report_builder(self):
+        import types
+        import sys
+        auth = types.ModuleType('hermes_cli.web_server_chat')
+        setattr(auth, '_ws_auth_ok', lambda ws: True)
+        with patch.dict(sys.modules, {'hermes_cli.web_server_chat': auth}):
+            with self.client.websocket_connect('/v1/events?range=7d') as ws:
+                payload = ws.receive_json()
+                self.assertEqual(payload['range'], '7d')
+                self.assertTrue(payload['metrics'])
+        self.assertFalse(api._pending_builds)
+
+    def test_report_waiters_do_not_starve_span_executor_even_after_cancel(self):
+        import asyncio
+        import httpx
+        import threading
+        from concurrent.futures import ThreadPoolExecutor
+
+        async def check(route, cancel_first):
+            api._cache.clear()
+            loop = asyncio.get_running_loop()
+            loop.set_default_executor(ThreadPoolExecutor(2))
+            entered, release = threading.Event(), threading.Event()
+            original, original_cached = api.build, api.cached
+            calls = []
+            def build(*args):
+                entered.set()
+                if not release.wait(5):
+                    raise TimeoutError('test did not release build')
+                return original(*args)
+            def cached(*args):
+                calls.append(args)
+                return original_cached(*args)
+            async def until(predicate):
+                async def poll():
+                    while not predicate():
+                        await asyncio.sleep(.001)
+                await asyncio.wait_for(poll(), 2)
+            app = FastAPI()
+            app.include_router(api.router)
+            with patch.object(api, 'build', side_effect=build), patch.object(api, 'cached', side_effect=cached):
+                async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://fixture') as client:
+                    first = asyncio.create_task(client.get(route+'?range=7d'))
+                    second = span = None
+                    try:
+                        await until(entered.is_set)
+                        if cancel_first:
+                            first.cancel()
+                            with self.assertRaises(asyncio.CancelledError):
+                                await first
+                        second = asyncio.create_task(client.get(route+'?range=90d'))
+                        # New implementation waits asynchronously. Old code enters
+                        # cached in a second occupied executor slot instead.
+                        await until(lambda: len(calls) >= 2 or len(api._pending_builds) >= 2)
+                        body = {'spans': [dict(metric='ui.session_switch', start=time.time()-1,
+                            dur_ms=1, host='desktop', gateway='gateway', attrs={})]}
+                        span = asyncio.create_task(client.post('/v1/spans', json=body))
+                        response = await asyncio.wait_for(asyncio.shield(span), 2)
+                        self.assertEqual(response.status_code, 200, response.text)
+                        self.assertFalse(release.is_set())
+                        self.assertEqual(len(calls), 1)
+                    finally:
+                        release.set()
+                        await asyncio.gather(*(t for t in (first, second, span) if t), return_exceptions=True)
+                        await until(lambda: not api._pending_builds)
+            self.assertFalse(api._pending_builds)
+
+        for route in ('/v1/ledger', '/v1/series'):
+            for cancel in (False, True):
+                with self.subTest(route=route, cancel=cancel):
+                    asyncio.run(check(route, cancel))
+
     def test_15_second_cache_has_single_build(self):
         with patch.object(api,'build',return_value={'metrics':[]}) as build:
             self.assertEqual(api.cached('7d'),api.cached('7d'))
