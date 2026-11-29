@@ -91,14 +91,21 @@ class TurnRoutes(API):
         path.write_text(''.join(json.dumps(dict(boot='boot', id=str(i), stage='ingress',
                          utc_ns=int(now*1e9), mono_ns=i, method='GET', path='/api/board'))+'\n'
                          for i in range(1000)))
-        with patch.object(store, 'meta_set', wraps=store.meta_set) as meta:
-            collectors.collect_journals([path], store, [], now)
+        class NonPair(dict):
+            def __getitem__(self, key):
+                if key in ('start', 'end'):
+                    raise AssertionError('non-pair definition used for HTTP pairing')
+                return super().__getitem__(key)
+        definitions = [NonPair(id='other', source='desktop')]
+        with patch.object(store, 'meta_set', wraps=store.meta_set) as meta, \
+             patch.object(store, 'meta_get', side_effect=AssertionError('default pairing meta read')):
+            collectors.collect_journals([path], store, definitions, now)
             self.assertFalse(any(c.args[0] == 'stage_pending' for c in meta.call_args_list))
         self.assertIsNone(store.meta_get('stage_pending'))
         with patch.object(store, 'meta_get', side_effect=AssertionError('unchanged meta read')), \
              patch.object(store, 'meta_set', side_effect=AssertionError('unchanged meta write')), \
              patch.object(store, 'ingest', side_effect=AssertionError('unchanged cursor write')):
-            self.assertEqual(collectors.collect_journals([path], store, [], now+1), 0)
+            self.assertEqual(collectors.collect_journals([path], store, definitions, now+1), 0)
 
     def test_invalid_turn_does_not_poison_cursor_and_expired_replay_is_not_exported(self):
         collectors = importlib.import_module(api.pkg().__name__+'.collectors')
@@ -124,6 +131,11 @@ class TurnRoutes(API):
             collectors.collect_journals([fresh], store, [], now)
             with store._connection() as db:
                 self.assertEqual(db.execute('SELECT COUNT(*) FROM turn_spans').fetchone()[0], 5)
+            # Prune before replay: retained rows would hide a missing expiry
+            # filter through INSERT OR IGNORE deduplication.
+            turns.ingest(store, [], now+3602)
+            with store._connection() as db:
+                self.assertEqual(db.execute('SELECT COUNT(*) FROM turn_spans').fetchone()[0], 0)
             enqueue.reset_mock()
             # A different registry/source cursor re-reads the complete journal.
             collectors.collect_journals([b], store, [{'id':'other','source':'desktop'}], now+3602)
