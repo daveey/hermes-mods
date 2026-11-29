@@ -302,11 +302,19 @@ affected `python3`, `bash -c`/`xargs` wrappers, `uv run`, and Python heredocs.
 
 ## Unresolvable `cd` targets are an unknown cwd
 
-A `cd` target is an **unknown cwd** when walking its path component by component (symlinks followed,
-`..` applied physically, before `realpath`) enters `/proc`, `/sys` or `/dev`, needs more than 40 symlink
-hops, or cannot be read. `/proc/self/cwd`, `/proc/thread-self/cwd`, `/proc/self/cwd/.`, `/dev/fd/...` and any
-symlink to them are such targets: the guard would resolve them to its own cwd, the shell to its start
-directory. The resulting context is every prior directory, the directory the check started in, and the
-Hermes home, so a following write to a relative name that is (or links to) a live DB or sidecar is refused.
-`ln` without `-s` from a live DB file is refused (a hard link is a name no path check can recognise);
-`ln -s` stays allowed because `realpath` resolves symlinks and an unresolvable `cd` no longer hides them.
+A `cd` target (joined to each possible cwd when relative) is an **unknown cwd** when its lexical path, or its
+physical walk component by component (symlinks followed, `..` applied physically, before `realpath`), enters
+`/proc`, `/sys` or `/dev`, needs more than 40 symlink hops, or cannot be read. `/proc/self/cwd`,
+`/proc/thread-self/cwd`, `/proc/self/cwd/.`, `/dev/fd/...` and any symlink to them are such targets: the guard
+would resolve them to its own cwd, the shell to its start directory. The resulting context is every prior
+directory, the directory the check started in, and the Hermes home. When the target is (or links to)
+`/proc/<pid>[/task/<tid>]/cwd/<rest>`, `<rest>` joined to each of those directories is added too, so
+`cd /proc/self/cwd/sub` is judged like `cd sub`; `/proc/<pid>/root/<rest>` adds `/<rest>`. A following write to
+a relative name that is (or links to) a live DB or sidecar is refused. Not followed: a `<rest>` below
+`/dev/fd/N` (a directory descriptor the guard cannot name) or below `/sys`.
+
+Making a second name for a live DB file is refused: `ln` (hard or `-s`, incl. `-t` and a single operand),
+`link`, and `cp -l/--link` or `cp -s/--symbolic-link`. A hard link never resolves to the DB, and a symlink created
+earlier in the same command (`ln -s kanban.db x.md && cp input.md x.md`) does not exist yet when the guard
+resolves the write's path, so no later path check can catch the write; refusing the link is the only point where
+the name is still recognisable. A relative `ln -s` target is also judged from the link's directory.

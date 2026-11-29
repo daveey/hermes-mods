@@ -312,13 +312,12 @@ def _in_process_root(path: str) -> bool:
     return any(path == r or path.startswith(r + "/") for r in _PROCESS_RELATIVE_ROOTS)
 
 
-def process_relative_path(path: str) -> bool:
-    """True when walking the absolute ``path`` component by component (following every symlink, ``..`` applied
-    physically) passes through /proc, /sys or /dev, needs more than 40 symlink hops, or cannot be read.
+def _process_relative_walk(path: str):
+    """Walk the absolute ``path`` component by component (following every symlink, ``..`` applied physically).
 
-    Such a directory is not one the guard can name independently of its own process: `/proc/self/cwd` is the
-    guard's cwd here and the shell's start directory there. Checked before resolution, because realpath
-    would already have replaced the procfs link with the guard's own directory."""
+    Returns None when the walk stays out of /proc, /sys and /dev. Otherwise returns the components still to walk,
+    starting at the process root it entered (``["proc", "self", "cwd", "sub"]``), or ``[]`` when the walk needs
+    more than 40 symlink hops or cannot be read."""
     pending = [c for c in path.split("/") if c]
     cur, hops = "/", 0
     try:
@@ -331,11 +330,11 @@ def process_relative_path(path: str) -> bool:
                 continue
             nxt = os.path.join(cur, comp)
             if _in_process_root(nxt):
-                return True
+                return [c for c in nxt.split("/") if c] + pending
             if os.path.islink(nxt):
                 hops += 1
                 if hops > _MAX_CD_LINKS:
-                    return True
+                    return []
                 target = os.readlink(nxt)
                 pending = [c for c in target.split("/") if c] + pending
                 if target.startswith("/"):
@@ -343,25 +342,75 @@ def process_relative_path(path: str) -> bool:
                 continue
             cur = nxt
     except (OSError, ValueError):
-        return True
-    return False
+        return []
+    return None
 
 
-def directory_context(target, context, resolve_local=True):
-    """Directory(ies) a `cd target` can land in. A target the guard cannot resolve independently of its own
-    process (see process_relative_path) is an unknown cwd: the result keeps every prior directory, adds the
-    directory the check started in, and adds the Hermes home, so a relative live-DB name is judged live."""
+def process_relative_path(path: str) -> bool:
+    """True when walking the absolute ``path`` component by component (following every symlink, ``..`` applied
+    physically) passes through /proc, /sys or /dev, needs more than 40 symlink hops, or cannot be read.
+
+    Such a directory is not one the guard can name independently of its own process: `/proc/self/cwd` is the
+    guard's cwd here and the shell's start directory there. Checked before resolution, because realpath
+    would already have replaced the procfs link with the guard's own directory."""
+    return _process_relative_walk(path) is not None
+
+
+def _proc_link_suffix(parts: list):
+    """For components ``proc/<pid>[/task/<tid>]/(cwd|root)/<rest...>`` (``.``/``..`` before the link applied
+    lexically, as bash's logical ``cd`` does), return ``(link, rest)``; otherwise None. ``rest`` stays raw so its
+    ``..`` is resolved physically (realpath) against the real directory."""
+    stack = []
+    for i, c in enumerate(parts):
+        if c in ("", "."):
+            continue
+        if c == "..":
+            if stack:
+                stack.pop()
+            continue
+        stack.append(c)
+        if stack[0] == "proc" and c in ("cwd", "root") and (
+                len(stack) == 3 or (len(stack) == 5 and stack[2] == "task")):
+            return c, parts[i + 1:]
+    return None
+
+
+_MAX_CD_DEPTH = 4
+
+
+def directory_context(target, context, resolve_local=True, _depth=0):
+    """Directory(ies) a `cd target` can land in.
+
+    Unknown-cwd predicate: the target (joined to each current context when relative) enters /proc, /sys or /dev
+    lexically, or (local paths) its physical walk does, needs more than 40 symlink hops, or cannot be read. Then the
+    result keeps every prior directory and adds the directory the check started in and the Hermes home; when the
+    target is, or links to, ``/proc/<pid>[/task/<tid>]/cwd/<rest>`` it also adds ``<rest>`` joined to each of those
+    directories, and for ``.../root/<rest>`` it adds ``/<rest>``. A relative live-DB name below any of them is
+    judged live."""
     contexts = context if isinstance(context, tuple) else (context,)
+    start = _START_CWD.get() or False
     out = []
     for c in contexts:
         raw = _expand(target)
         if c and not raw.startswith(("/", "~", "$")):
             raw = os.path.join(c if isinstance(c, str) else _home(), raw)
-        if raw.startswith("/") and (_in_process_root(os.path.normpath(raw))
-                                    or (resolve_local and process_relative_path(raw))):
-            out += [*contexts, True, _START_CWD.get() or False]
-        else:
+        walked = _process_relative_walk(raw) if resolve_local and raw.startswith("/") else None
+        if not raw.startswith("/") or (not _in_process_root(os.path.normpath(raw)) and walked is None):
             out.append(_normalized_path(target, c, resolve_local))
+            continue
+        bases = [*contexts, True, start]
+        out += bases
+        if _depth >= _MAX_CD_DEPTH:
+            continue
+        for parts in ([p for p in raw.split("/") if p], walked or []):
+            hit = _proc_link_suffix(parts)
+            if not hit:
+                continue
+            link, rest = hit
+            roots = ["/"] if link == "root" else [b if isinstance(b, str) else _home() for b in bases if b]
+            for r in roots:
+                cand = os.path.join(r, *rest) if rest else r
+                out.append(directory_context(cand, False, resolve_local, _depth + 1))
     return merge_directory_contexts(*out)
 
 
@@ -1348,6 +1397,44 @@ def _operands(args: list[str]) -> list[str]:
     return out
 
 
+def _option_given(args: list[str], shorts: str, longs: tuple) -> bool:
+    """True when an option before `--` is one of the short letters (alone or bundled, e.g. `-al`) or an unambiguous
+    prefix (3+ chars, GNU getopt) of one of the long names."""
+    for a in args:
+        if a == "--":
+            return False
+        if a.startswith("--"):
+            name = a.split("=", 1)[0]
+            if len(name) >= 3 and any(long.startswith(name) for long in longs):
+                return True
+        elif a.startswith("-") and any(ch in shorts for ch in a[1:]):
+            return True
+    return False
+
+
+def _links_live_source(word: str, args: list[str], ops: list[str], in_home) -> Optional[str]:
+    """The live DB a link-making command would give a second name, or None.
+
+    `ln` (hard or `-s`), `link`, and `cp -l/--link` or `cp -s/--symbolic-link`. A path check cannot tell the new name
+    from a scratch file: a hard link never resolves to the DB, and a symlink made earlier in the same command does not
+    exist yet when the guard resolves the later write's path. So the link itself is refused."""
+    if word == "link":
+        sources = ops[:1]
+    elif word == "ln":
+        sources = ops if len(ops) == 1 or _option_given(args, "t", ("--target-directory",)) else ops[:-1]
+    elif word == "cp" and _option_given(args, "ls", ("--link", "--symbolic-link")):
+        sources = ops if _option_given(args, "t", ("--target-directory",)) else ops[:-1]
+    else:
+        return None
+    hit = next((o for o in sources if is_live(o, in_home)), None)
+    if hit or word == "link" or not _option_given(args, "s", ("--symbolic", "--symbolic-link")) or len(ops) < 2:
+        return hit
+    # A relative symlink target is resolved from the link's directory, not from the cwd.
+    link_dir = os.path.dirname(ops[-1])
+    return next((o for o in sources if not _expand(o).startswith(("/", "~", "$")) and link_dir
+                 and is_live(os.path.join(link_dir, o), in_home)), None)
+
+
 def _check_redirects(seg: list[str], in_home: bool | str | tuple, resolve_local: bool = True) -> Optional[str]:
     for i, tok in enumerate(seg[:-1]):
         if tok in (">", ">>", ">|", "&>") and not isinstance(tok, _Quoted) and is_live(
@@ -1666,13 +1753,10 @@ def _check_shell_base(cmd: str, cwd: str = "") -> Optional[str]:
         elif word in ("cp", "install", "rsync", "ln", "sqlite3_rsync"):
             if ops and is_live(ops[-1], in_home):
                 return f"`{word}` would overwrite live database file {ops[-1]}"
-        if word == "ln" and not any(a == "--symbolic" or (a.startswith("-") and not a.startswith("--") and "s" in a)
-                                    for a in args):
-            # A hard link is a second name for the live inode that no path check can tell from a scratch file.
-            # (A symlink is not: is_live resolves it, and `cd` into an unresolvable directory is now an unknown cwd.)
-            hit = next((o for o in ops[:-1] if is_live(o, in_home)), None)
-            if hit:
-                return f"`ln` would hard-link live database file {hit} under another name"
+        hit = _links_live_source(word, args, ops, in_home)
+        if hit:
+            return (f"`{word}` would link live database file {hit} under another name; a write through that name "
+                    "(even later in the same command) reaches the live database")
         if word in ("mv", "cp", "install", "rsync", "ln"):
             hit = _into_directory(args, ops, in_home)
             if hit:
