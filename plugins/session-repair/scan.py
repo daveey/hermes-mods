@@ -1633,8 +1633,7 @@ def rule_long_wait(card: Card, src: Sources) -> Optional[Finding]:
     if _promotion_held(c, card) or pending(c, card.id) or execution_refusal(c, card.id):
         return None  # containment, spend and independent recovery holds are not execution authority
     try:
-        if blocking_parents(card):
-            return None  # a queue/status projection never clears a prerequisite
+        dependency_held = blocking_parents(card)
     except Exception as e:  # noqa: BLE001
         src.error(f'long_wait parents {card.board}/{card.id}', e)
         return None  # unknown admission is not a stalled-child finding
@@ -1650,7 +1649,7 @@ def rule_long_wait(card: Card, src: Sources) -> Optional[Finding]:
     except Exception as e:  # noqa: BLE001
         src.error(f'long_wait reserved {card.board}/{card.id}', e)
         # Reservation visibility must not silence the pre-existing rule.
-    if not reserved and healthy_future_park(card, park, src.now):
+    if not (reserved or dependency_held) and healthy_future_park(card, park, src.now):
         return None
     awaited, wait = wait_producer(card, park, src.now)
     if not awaited or awaited['kind'] not in LONG_WAIT_S:
@@ -1671,14 +1670,15 @@ def rule_long_wait(card: Card, src: Sources) -> Optional[Finding]:
                 return None  # no invented idle age for an unreadable/remote producer
         else:
             at = _last_event_at(src.conn(board), ref)
-            if not reserved and (at is None or src.now - at < PRODUCER_QUIET_S):
+            if not (reserved or dependency_held) and (at is None or src.now - at < PRODUCER_QUIET_S):
                 return None
-            done = reserved and producer.get('status') in SATISFIED
+            done = (reserved or dependency_held) and producer.get('status') in SATISFIED
             live = {'state': producer, 'last_event_at': at, 'happened': done,
                     'happened_at': at if done else None}
     elif kind in ('ci', 'deploy', 'external'):
         live = src.producer_state(kind, ref)
-    if reserved:
+    if reserved or dependency_held:
+        # Dependency gating forbids execution, not non-executing condition diagnosis.
         wake = _num(park['payload'].get('wake_at'))
         overdue = wake is not None and src.now - wake > WAKE_OVERDUE_S
         probe_event = c.execute(
@@ -1697,15 +1697,19 @@ def rule_long_wait(card: Card, src: Sources) -> Optional[Finding]:
             r'https://github\.com/[^/]+/[^/]+/pull/\d+(?:[/?#].*)?', str(ref))
         settled = (live.get('happened') and not explicit_pr_probe
                    and completed is not None and src.now-completed >= 600)
-        if not (overdue or adverse or settled):
+        known_pending = (dependency_held and not reserved and waited >= threshold
+                         and live.get('state') not in (None, 'not_resolvable')
+                         and not live.get('happened'))
+        if not (overdue or adverse or settled or known_pending):
             return None  # reservation takes precedence over age alone, not condition evidence
-        return _finding('BS-long-wait', card, 'reserved_condition_unverified',
-                        f'inspect reserved condition: {kind} {ref}',
+        return _finding('BS-long-wait', card,
+                        'reserved_condition_unverified' if reserved else 'dependency_condition_unverified',
+                        f'inspect protected condition: {kind} {ref}',
                         {'kind': kind, 'ref': ref, 'park_id': park['id'], 'park_at': park['at'],
-                         'terminal_run_reserved': True, 'live_producer': live,
+                         'terminal_run_reserved': reserved, 'dependency_held': dependency_held, 'live_producer': live,
                          'wake_at': wake, 'overdue': overdue, 'adverse': list(adverse) if adverse else None},
-                        {'kind': 'card', 'action': 'investigate reserved condition and wake custody without resuming owner',
-                         'commands': [], 'why': 'condition evidence needs investigation; preserve final-run reservation, '
+                        {'kind': 'card', 'action': 'investigate protected condition and wake custody without resuming owner',
+                         'commands': [], 'why': 'condition evidence needs investigation; preserve dependency holds, final-run reservation, '
                          'exact probe, spending, safety and no-followup boundaries; no owner nudge or release'})
     if bounded_local_ci_observation(card, park, awaited, live, src.now):
         return None

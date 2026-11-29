@@ -46,7 +46,15 @@ pacing, not proof of healthy CI; completion, adverse events, probes, known/polla
 producer state and overdue checkpoints do not qualify. A declared future receipt wait
 on a live card producer also defers age-only consumer nudges while core says that
 producer is prerequisite-gated; adverse or overdue condition evidence still diagnoses.
-Synthetic scanner regressions and controls live in `tests/test_pending_obligations.py`.
+A child's own prerequisite gate suppresses execution claims and age-only owner nudges,
+not condition visibility. Completed producers, overdue checkpoints and broken/lost
+probes retain non-executing investigation under that gate (including a held archived
+prerequisite). A reserved park keeps `reserved_condition_unverified`; an unreserved
+held child uses `dependency_condition_unverified`, also for a known-pending producer
+past the ordinary attention threshold. Neither path resumes the owner, changes a
+hold, or spends its reservation; a reserved pending condition alone stays quiet.
+Synthetic scanner regressions and controls live in `tests/test_pending_obligations.py`,
+including parent gate × condition × reservation at observation and thirty days later.
 Natural qualification remains separate; these corrections do not promote any rule.
 
 A finding: `{id, variant, card, board, chat, title, summary, evidence, fix: {kind: auto|card|nudge, action, commands,
