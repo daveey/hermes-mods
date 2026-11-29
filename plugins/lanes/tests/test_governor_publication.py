@@ -52,6 +52,7 @@ def test_serving_child_late_failure_preserves_both_variants(actual_board, monkey
 
 
 def test_revalidation_isolates_sibling_scope(actual_board, monkeypatch):
+    from types import SimpleNamespace
     api, _ = native(actual_board, monkeypatch)
     from hermes_cli import kanban_governor_lanes as source
     seen = []
@@ -63,6 +64,7 @@ def test_revalidation_isolates_sibling_scope(actual_board, monkeypatch):
 
     monkeypatch.setattr(source, 'revalidate', validate)
     failures = api._sibling('governor_observation').revalidate(
-        {'bad': {'prepared': object()}, 'healthy': {'prepared': object()}})
+        {'bad': {'prepared': SimpleNamespace(document={})},
+         'healthy': {'prepared': SimpleNamespace(document={})}})
     assert failures == {'bad': 'late failure'}
     assert seen == ['bad', 'healthy']

@@ -37,7 +37,14 @@ def _owner_scope_accounted(snap):
         from hermes_cli import kanban_governor_accounting as accounting
         doc = snap['observation']
         open_ids = [row[0] for row in doc['task_cut'] if row[1] not in ('done', 'archived')]
-        return bool(accounting.verify(open_ids, doc.get('task_accounting'), idle_total=snap.get('idle_total')))
+        if not accounting.verify(open_ids, doc.get('task_accounting'), idle_total=snap.get('idle_total')):
+            return False
+        # A complete partition is not itself a governor charge. Until the
+        # producer supplies genuine rule-backed charges in the ordinary wire
+        # counters, it must not bypass the projector's balance invariant.
+        numeric = [row.get('cards') for row in snap.get('governors', [])]
+        return bool(numeric and all(type(n) is int and n >= 0 for n in numeric) and
+                    sum(numeric) == snap.get('idle_total'))
     except (ImportError, KeyError, TypeError, IndexError):
         return False
 
@@ -48,7 +55,7 @@ def project(snapshots, cards, registry, *, adapter=None, now=None):
     charges = {}
     idle = 0
     complete = True
-    task_accounted = 0
+
     for snap in snapshots:
         fresh = bool(snap.get('available') and not snap.get('stale'))
         source = dict(source=snap.get('source', 'kanban_governors.snapshot'),
@@ -66,14 +73,13 @@ def project(snapshots, cards, registry, *, adapter=None, now=None):
         numeric = [r.get('cards') for r in snap.get('governors', [])]
         accounted = all(isinstance(n, int) for n in numeric) and snap.get('idle_total') is not None
         balanced = accounted and sum(numeric) == snap['idle_total']
+        if snap.get('idle_total_basis') == 'owner_scope_task_accounting':
+            balanced = balanced and _owner_scope_accounted(snap)
         if snap.get('kind') == 'no_open_work' and snap.get('task_charges') == 0 and snap.get('observation'):
             # Core-qualified exhaustive empty census contributes zero TASK
             # charges. Every individual/global rule can still be unobserved.
             accounted = balanced = True
-        if _owner_scope_accounted(snap):
-            # Exhaustive owner-scope TASK accounting (not registry charges): rows stay unknown.
-            accounted = balanced = True
-            task_accounted += snap['idle_total']
+
         if snap.get('phase') == 'preclaim_aborted':
             reasons.append('tick aborted at ' + str(snap.get('global_stop') or 'unknown governor'))
         if fresh and not balanced:
@@ -234,7 +240,7 @@ def project(snapshots, cards, registry, *, adapter=None, now=None):
     if unsupported:
         stale_sources.append(dict(board='dispatcher', reason='unsupported governor id: ' + ', '.join(unsupported)))
     held_total = sum(r['cards_charged'] for r in rows if GROUPS.get(r['id']) in DIALS)
-    if charged + task_accounted != idle or unsupported:
+    if charged != idle or unsupported:
         complete = lane_complete = False
         if unsupported:
             incomplete_lanes = None

@@ -42,19 +42,44 @@ def _project(api, config, prepared):
     return qualified, api._sibling('governors').project([qualified], [], gov.registry())
 
 
-def test_complete_owner_scope_accounting_exposes_total_but_no_rule_pass(actual_board, monkeypatch):
+def test_receipt_absence_does_not_classify_owner_work(actual_board, monkeypatch):
     api, config = native(actual_board, monkeypatch)
     _seed(config)
     from hermes_cli import kanban_governors as gov
     prepared = gov.observe_scope(config['local'], board='default', serving=_serving(config))
     qualified, projected = _project(api, config, prepared)
-    assert qualified['task_accounting_complete'] and qualified['idle_total'] == 4
-    assert projected['idle_total'] == 4 and projected['available'] is True
-    assert projected['scope'][0]['accounting_available'] is True
+    assert not qualified['task_accounting_complete'] and qualified['idle_total'] is None
+    assert projected['idle_total'] is None and projected['available'] is False
+    assert projected['scope'][0]['accounting_available'] is False
     assert all(row['state'] == 'unknown' and row['cards_charged'] == 0 for row in projected['rows'])
     doc = projected['scope'][0]['observation']
     assert doc['globals_observed'] == [] and doc['task_charges'] is None and 'tick_at' not in doc
     assert set(doc['rule_observations']) == {'unassigned'}
+
+
+def test_complete_partition_without_rule_charges_cannot_bypass_balance(actual_board, monkeypatch):
+    api, config = native(actual_board, monkeypatch)
+    _seed(config)
+    from hermes_cli import kanban_governors as gov, kanban_governor_accounting as accounting
+    prepared = gov.observe_scope(config['local'], board='default', serving=_serving(config))
+    qualified, _ = _project(api, config, prepared)
+    # Model the legacy producer's internally balanced partition, independently
+    # of current core correctly declining to manufacture owner-rule evidence.
+    doc = dict(qualified['observation'])
+    held = dict(doc['task_accounting'])
+    classes = {'rev1': 'owner_receipt_absent', 'rev2': 'owner_receipt_absent',
+               'todo1': 'dependencies', 'todo2': 'dependencies'}
+    held.update(classes=classes, counts={'dependencies': 2, 'owner_receipt_absent': 2},
+                complete=True, unclassified=[], machinery_total=4)
+    assert accounting.verify(list(classes), held, idle_total=4)
+    doc['task_accounting'] = held
+    forged = dict(qualified, observation=doc, idle_total=4, task_charges=4,
+                  task_accounting_complete=True, idle_total_basis='owner_scope_task_accounting')
+    projected = api._sibling('governors').project([forged], [], gov.registry())
+    assert projected['charged_total'] == 0 and projected['held_total'] == 0
+    assert not projected['available'] and not projected['lane_accounting_available']
+    assert not projected['scope'][0]['accounting_available'] and projected['idle_total'] is None
+    assert all(row['state'] == 'unknown' for row in projected['rows'])
 
 
 def test_unmeasured_open_task_keeps_total_unknown(actual_board, monkeypatch):
@@ -112,12 +137,12 @@ def test_consistent_forgery_is_rejected_by_source_rederivation(actual_board, mon
     forged['observation']['task_accounting'] = ta
     forged.update(idle_total=5, task_accounting_complete=True, idle_total_basis='owner_scope_task_accounting')
     projected = api._sibling('governors').project([forged], [], gov.registry())
-    assert projected['idle_total'] == 5  # internally consistent: only source re-derivation can refuse it
+    assert projected['idle_total'] is None  # unsupported classes cannot bypass actual charge balance
     delivered = observer.deliver({'governors': projected}, read)['governors']
     assert delivered['idle_total'] is None and delivered['available'] is False
 
 
-def test_prepare_binds_receipt_and_demotes_when_receipt_changes(actual_board, monkeypatch):
+def test_partial_dependency_observation_does_not_bind_receipt_as_rule_evidence(actual_board, monkeypatch):
     api, config = native(actual_board, monkeypatch)
     _seed(config)
     observer = api._sibling('governor_observation')
@@ -130,15 +155,14 @@ def test_prepare_binds_receipt_and_demotes_when_receipt_changes(actual_board, mo
 
     states = observer.prepare(read_snapshot)
     prepared = states['default']['prepared']
-    bound = prepared.document['task_accounting']['serving']
-    assert bound['state'] == 'unavailable' and bound['owner'] == 'project-owner' and bound['board'] == 'default'
-    assert prepared.document['task_accounting']['complete']
+    held = prepared.document['task_accounting']
+    assert 'serving' not in held and held['complete'] is False
+    assert held['machinery_total'] is None
     assert observer.revalidate(states) == {}
     receipt.update(available=True, stale=True, tick_at=1234.5)  # now a stale receipt, not absent
-    failures = observer.revalidate(states)
-    assert 'serving receipt changed' in failures['default']
+    assert observer.revalidate(states) == {}  # telemetry is not an input to dependency predicates
     receipt.update(available=True, stale=False)  # fresh serving owner: no class survives
-    assert 'default' in observer.revalidate(states)
+    assert observer.revalidate(states) == {}
 
 
 def test_cached_delivery_demotes_on_receipt_change_or_missing_reader(actual_board, monkeypatch):
@@ -151,7 +175,7 @@ def test_cached_delivery_demotes_on_receipt_change_or_missing_reader(actual_boar
     states = observer.prepare(read)
     qualified, projected = _project(api, config, states['default']['prepared'])
     view = {'governors': projected}
-    assert observer.deliver(view, read)['governors']['idle_total'] == 4
+    assert observer.deliver(view, read)['governors']['idle_total'] is None
     assert observer.deliver(view, None)['governors']['idle_total'] is None
     receipt.update(available=True, stale=True, tick_at=9.0)
     assert observer.deliver(view, read)['governors']['idle_total'] is None
