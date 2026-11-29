@@ -320,7 +320,7 @@ def state_db(path):
 
 def notice_chat(c, sid: str, now: float, *, age_s: float, closeout: Optional[dict] = None, card_id: str = '',
                 followed: bool = False, archived: int = 0, blocked_on_human: bool = False):
-    c.execute('INSERT INTO sessions (id, title, archived, started_at) VALUES (?, ?, ?, ?)', (sid, f'Chat {sid}', archived, now - 86400))
+    c.execute("INSERT INTO sessions (id, title, archived, started_at, source) VALUES (?, ?, ?, ?, 'desktop')", (sid, f'Chat {sid}', archived, now - 86400))
     c.execute('INSERT INTO messages (session_id, role, content, timestamp) VALUES (?, ?, ?, ?)',
               (sid, 'user', 'do the thing', now - age_s - 600))
     meta = {'kanban_event_keys': [f'default:{card_id}:1'] if card_id else []}

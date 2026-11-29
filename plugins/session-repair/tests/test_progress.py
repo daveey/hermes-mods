@@ -309,6 +309,7 @@ def test_progress_between_misses_resets_the_count(env):
 
 
 def test_a_chat_turn_is_progress(env):
+    env.session_db.create_session(F.CHAT, source='desktop')
     F.running_quiet(env.conn, env.now)
     tick(env, env.now)
     env.state.execute('INSERT INTO messages (session_id, role, content, timestamp) VALUES (?, ?, ?, ?)',
@@ -319,6 +320,7 @@ def test_a_chat_turn_is_progress(env):
 
 
 def test_session_repairs_own_nudge_is_not_progress(env):
+    env.session_db.create_session(F.CHAT, source='desktop')
     tid = F.running_quiet(env.conn, env.now)
     tick(env, env.now)
     env.state.execute('INSERT INTO messages (session_id, role, content, timestamp) VALUES (?, ?, ?, ?)',
@@ -428,7 +430,7 @@ def test_replay_chat_whose_only_waits_are_two_bare_hub_processes(env, monkeypatc
     processes (bb-land PR #858, then the land chain) whose logs stopped moving. Flagged process_only, then twice."""
     chat = 'S-ci-mini'
     last_turn = 1795813511                                   # 21:05:11Z: session_outcome waiting on the process
-    env.state.execute('INSERT INTO sessions (id, title, started_at) VALUES (?, ?, ?)',
+    env.state.execute("INSERT INTO sessions (id, title, started_at, source) VALUES (?, ?, ?, 'desktop')",
                       (chat, 'Add a Mac mini to Git CI', last_turn - 3600))
     env.state.execute('INSERT INTO messages (session_id, role, content, timestamp) VALUES (?, ?, ?, ?)',
                       (chat, 'tool', json.dumps({'ok': True, 'outcome': {'kind': 'waiting', 'on': [

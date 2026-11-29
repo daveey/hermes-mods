@@ -13,21 +13,26 @@ F = fixtures()
 def env(tmp_path, monkeypatch):
     e = Env(tmp_path, monkeypatch)
     monkeypatch.setattr(e.scan_mod, '_red_chat_live', lambda *_: False)
-    e.state.execute("INSERT INTO sessions(id,title,outcome_json) VALUES (?,?,?)",
-                    (F.CHAT, 'Synthetic chat', json.dumps({'status': {'presentation': {'stripe': 'stuck'}}})))
+    e.session_db.create_session(F.CHAT, source='desktop')
+    e.session_db.set_session_title(F.CHAT, 'Synthetic chat')
     e.state.execute('INSERT INTO messages (session_id,role,content,timestamp) VALUES (?,?,?,?)',
                     (F.CHAT, 'assistant', 'Stopped with work retained.', e.now))
     e.state.commit()
+    e.before_scan = lambda: e.publish(F.CHAT)
     return e
 
 
 def hits(e):
+    e.before_scan()
     return e.scan_mod.red_no_ask_findings(e.sources(), only=F.CHAT)
 
 
 def card(e, kind: str | None = 'execution_refusal', status='triage'):
     tid = F.card(e.conn, 'Synthetic held work', status=status, block_kind=kind)
+    F._run(e.conn, tid, e.now, started_s=1800, status='completed')
     F.event(e.conn, tid, 'blocked', {'status': status, 'reason': 'Preserve this stop'}, at=e.now)
+    # Core, not a legacy chat stripe, establishes the retained triage's red episode.
+    F.age_all_events(e.conn, tid, e.now-900)
     return tid
 
 
@@ -35,7 +40,9 @@ def card(e, kind: str | None = 'execution_refusal', status='triage'):
 def test_retained_hold_shapes(env, kind):
     tid = card(env, kind)
     before = dict(env.conn.execute('SELECT * FROM tasks WHERE id=?', (tid,)).fetchone())
-    f, = hits(env)
+    found = hits(env)
+    assert found, (env.publish(F.CHAT), env.sources().errors)
+    f, = found
     assert f.fix['kind'] == 'nudge' and f.area == 'card' and f.card is None
     assert f.evidence['red_cards'] == [{'card': tid, 'board': 'default', 'status': 'triage',
                                         'hold_kind': kind, 'reason': 'Preserve this stop', 'execution_refusal': False}]
@@ -140,7 +147,9 @@ def test_unreadable_store_and_outcome_fail_closed(env):
     (root / 'actions.sqlite3').write_text('not sqlite')
     assert not hits(env)
     (root / 'actions.sqlite3').unlink()
-    env.state.execute('UPDATE sessions SET outcome_json=? WHERE id=?', ('bad json', F.CHAT))
+    env.before_scan()
+    env.before_scan = lambda: None
+    env.state.execute('UPDATE session_state SET body=? WHERE lineage=?', ('bad json', F.CHAT))
     env.state.commit()
     assert not hits(env)
 
@@ -158,9 +167,7 @@ def test_missing_outcome_is_not_an_error_and_core_overdue_still_applies(env):
 
 def test_overdue_card_even_when_other_ask_makes_chat_yellow(env):
     tid = card(env)
-    env.state.execute('UPDATE sessions SET outcome_json=? WHERE id=?',
-                      (json.dumps({'status': {'presentation': {'stripe': 'blocked'}}}), F.CHAT))
-    env.state.commit()
+    F.age_all_events(env.conn, tid, env.now)
     assert not hits(env)
     F.event(env.conn, tid, 'decision_retained', {}, at=env.now-900)
     F.age_all_events(env.conn, tid, env.now-900)
@@ -223,8 +230,10 @@ def test_covered_chat_counts_prove_zero_is_not_an_empty_scan(env):
 
 
 def decision(env, body, parents=(), ask=None):
-    return F.card(env.conn, 'Synthetic decision', status='blocked', block_kind='needs_input', parents=parents,
-                  body=body, human_request=ask or json.dumps(F.VALID_ASK))
+    tid = F.card(env.conn, 'Synthetic decision', status='blocked', block_kind='needs_input', parents=parents,
+                 body=body, human_request=ask or json.dumps(F.VALID_ASK))
+    F._run(env.conn, tid, env.now, started_s=1800, status='completed')
+    return tid
 
 
 def test_separate_decision_card_naming_the_held_card_covers_it(env):
@@ -268,3 +277,25 @@ def test_desktop_stopped_chat_is_not_resumed(env):
                       (F.CHAT, 'user', 'carry on', env.now + 2))
     env.state.commit()
     assert hits(env)
+
+
+@pytest.mark.parametrize('change', ['cards_unreadable', 'controls_unknown', 'stale', 'not_red', 'resolved'])
+def test_publication_uncertainty_and_settlement_never_authorize_red_nudge(env, change):
+    tid = card(env)
+    assert hits(env)
+    obj = env.before_scan()
+    env.before_scan = lambda: None
+    published = obj['cards'][f'default/{tid}']
+    if change == 'cards_unreadable':
+        obj['sources']['cards'] = {'coverage': 'unknown', 'reason': 'source_unavailable'}
+    elif change == 'controls_unknown':
+        obj['sources']['controls'] = {'coverage': 'unknown', 'reason': 'provider_read_failed'}
+    elif change == 'stale':
+        published['source']['freshness'] = 'unknown'
+    elif change == 'not_red':
+        published['red'] = False
+    else:
+        published['resolution'] = {'delivery': 'committed'}
+    env.state.execute('UPDATE session_state SET body=? WHERE lineage=?', (json.dumps(obj), F.CHAT))
+    env.state.commit()
+    assert not hits(env)

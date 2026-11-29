@@ -158,6 +158,14 @@ def kanban_cmd(board: str, verb: str, *args: str) -> str:
     return ' '.join([f'hermes kanban{b} {verb}', *args])
 
 
+def _persisted_state():
+    import importlib.util
+    spec = importlib.util.spec_from_file_location(__name__ + '_persisted_state', Path(__file__).with_name('persisted_state.py'))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
 # ── sources ───────────────────────────────────────────────────────────────────────────────────────────────────────
 class Sources:
     """The reads the rules need, all through the session-panel readers' query-only connections."""
@@ -199,48 +207,24 @@ class Sources:
                 cache[key] = read_github(kind, ref)
         return cache[key]
 
+    def session_states(self, sid=None):
+        return _persisted_state().read_states(self.readers.state_db(), sid)
+
     def outcome_rows(self) -> list[dict]:
-        import subprocess
-        r = subprocess.run(['hermes', 'sessions', 'outcome-audit', '--json', '--limit', str(MAX_CHATS)],
-                           capture_output=True, text=True, timeout=60)
-        if r.returncode:
-            raise RuntimeError('outcome-audit failed')
-        rows = json.loads(r.stdout)
-        if not isinstance(rows, list):
-            raise ValueError('outcome-audit did not return a list')
-        return rows
+        # Compatibility name for diagnosis callers; values are SessionState, not outcome-audit.
+        return self.session_states()
 
     def chat_obligations(self, sid: str) -> bool:
-        # Canonical liveness/cron readers include compression ancestors and live writer leases.
-        from hermes_state import SessionDB
-        from hermes_state_outcome import _lineage_ids, _live_turn, _cron_items, _process_items, _subagent_items
-        with SessionDB(self.readers.state_db(), read_only=True) as db:
-            ids = _lineage_ids(db, sid)
-            linked = self.linked_chats()
-            if any(s in linked or _live_turn(db, s) for s in ids) or _cron_items(ids):
-                return True
-            if _process_items(sid, ids) or _subagent_items(db, ids):
-                return True
-            # Read canonical asks without importing plugin hooks or initializing their writable stores.
-            asks = self.home() / 'user-steps' / 'actions.sqlite3'
-            if asks.exists():
-                c = self.readers.conn(asks)
-                if c is None:
-                    raise RuntimeError('open-ask store unreadable')
-                marks = ','.join('?' for _ in ids)
-                rows = c.execute(f"SELECT resolution FROM requests WHERE session IN ({marks}) "
-                                 "AND state IN ('open','needs_context')", ids)
-                if any(not _json(r[0]) for r in rows):
-                    return True
-            # Legacy asks can predate canonical request backfill; conservatively retain their human hold too.
-            import re
-            for ancestor in ids:
-                legacy = self.home() / 'user-steps' / (re.sub(r'[^A-Za-z0-9_.-]', '_', ancestor) + '.json')
-                if legacy.exists():
-                    data = json.loads(legacy.read_text())
-                    if any(s.get('status') == 'open' for s in data.get('steps', [])):
-                        return True
-            return False
+        objects = self.session_states(sid)
+        if not objects or not _persisted_state().known(objects[0]):
+            raise RuntimeError('SessionState coverage unknown')
+        obj = objects[0]
+        session = obj['session']
+        return bool(any(c.get('linked') and c.get('section') != 'done' for c in obj['cards'].values())
+                    or obj.get('asks') or session.get('crons') or session.get('watches')
+                    or session.get('mode') == 'running'
+                    or any(r.get('state') not in ('done', 'succeeded', 'failed', 'cancelled', 'completed')
+                           for r in [*session.get('processes', []), *session.get('subagents', [])]))
 
     def home(self) -> Path:
         return Path(Path(self.readers.state_db()).parent)
@@ -1867,7 +1851,7 @@ def red_no_ask_findings(src: Sources, only: Optional[str] = None) -> list[Findin
             continue
         try:
             before = len(src.errors)
-            session = c.execute("SELECT title,outcome_json FROM sessions WHERE id=? AND archived=0 "
+            session = c.execute("SELECT title FROM sessions WHERE id=? AND archived=0 "
                                 "AND COALESCE(muted,0)=0 AND source IN ('desktop','tui','cli') "
                                 "AND COALESCE(end_reason,'') != 'compression' "
                                 "AND COALESCE(end_reason,'') NOT LIKE 'moved_to_gateway:%'", (sid,)).fetchone()
@@ -1879,18 +1863,11 @@ def red_no_ask_findings(src: Sources, only: Optional[str] = None) -> list[Findin
                                 "ORDER BY id DESC LIMIT 1", (DESKTOP_STOP_MARKER, sid)).fetchone()
             if stopped and stopped[0]:
                 continue
-            # No stored outcome yet is not an error (core's overdue predicate still applies);
-            # an unparsable outcome still fails closed.
-            outcome = json.loads(session[1]) if session[1] is not None else {}
-            outcome = outcome if isinstance(outcome, dict) else {}
-            status = outcome.get('status') or outcome
-            status = status if isinstance(status, dict) else outcome
-            if (status.get('coverage') or {}).get('state') == 'unknown':
+            publications = src.session_states(sid)
+            if not publications or not _persisted_state().red_known(publications[0]):
                 continue
-            stuck = (status.get('presentation') or {}).get('stripe') == 'stuck'
-            items = [*(outcome.get('on') or []), *(status.get('work') or [])]
-            overdue = {str(item.get('id')) for item in items if item.get('kind') == 'card'
-                       and (item.get('state') == 'triage_overdue' or item.get('triage_overdue') is True)}
+            outcome = publications[0]
+            canonical = outcome['cards']
             coverage, ask_sig = _red_ask_coverage(src, sid)
             coverage = coverage | _red_decision_coverage(src, refs)
             red, states = [], {}
@@ -1903,17 +1880,15 @@ def red_no_ask_findings(src: Sources, only: Optional[str] = None) -> list[Findin
                 card = Card(cid, board, sid, task, conn, None)
                 if card.ours or task.status in TERMINAL:
                     continue
-                # The canonical overdue predicate covers retained triage even when
-                # the stored chat outcome is still yellow because of another ask.
-                from hermes_cli.kanban_triage_attention import annotate, overdue as is_overdue
-                raw = dict(conn.execute('SELECT * FROM tasks WHERE id=?', (cid,)).fetchone())
-                annotate(conn, [raw])
-                late = cid in overdue or is_overdue(raw, now=src.now)
-                if not late and not (stuck and task.status in ('blocked', 'triage')):
+                published = canonical.get(f'{board}/{cid}')
+                if not published or not published.get('red') or published.get('resolution'):
                     continue
-                from hermes_cli.kanban_open_asks import card_is_open_human_ask
-                valid = card_is_open_human_ask(task.status, getattr(task, 'block_kind', None),
-                                              getattr(task, 'human_request', None))
+                if published.get('source', {}).get('freshness') != 'live':
+                    continue
+                late = published.get('view', {}).get('attention') == 'triage_overdue'
+                valid = published.get('blocked_on') == 'human' and any(
+                    a.get('card') == published['key'] and a.get('state') == 'open' for a in outcome.get('asks', []))
+                raw = dict(conn.execute('SELECT * FROM tasks WHERE id=?', (cid,)).fetchone())
                 last_event = _events(conn, cid)
                 reason = (last_event[0]['payload'].get('reason') if last_event else None)
                 states[f'{board}/{cid}'] = _red_signature({'task': raw, 'last_event': last_event})
@@ -1953,26 +1928,16 @@ def quiet_chat_findings(src: Sources, only: Optional[str] = None) -> list[Findin
     if c is None:
         return out
     try:
-        if only:
-            # outcome-audit exposes this same stored outcome; revalidation reads only the exact target.
-            stored = c.execute('SELECT outcome_json FROM sessions WHERE id=?', (only,)).fetchone()
-            rows = [{'id':only, **(_json(stored[0]) or {})}] if stored else []
-        else:
-            rows = src.outcome_rows()
+        rows = src.session_states(only) if only else src.outcome_rows()
         linked = src.linked_chats()
         for row in rows:
-            sid = str(row.get('id') or '')
-            if sid in src.exclude_chats or sid in linked or row.get('kind') not in ('unresolved', 'waiting'):
+            sid = row['identity']['tip']
+            if (sid.startswith('kanban_owner_') or sid in src.exclude_chats or sid in linked
+                    or not _persisted_state().known(row)):
                 continue
-            status = row.get('status') or {}
-            if (isinstance(status, dict) and (status.get('coverage') or {}).get('state') == 'unknown'):
-                continue  # a failed source read is not evidence of unfinished cardless work
-            if sid.startswith('kanban_owner_') and row.get('reason') == 'no_summary':
-                continue  # synthetic service custody, not a person's unanswered chat
-            if (isinstance(status, dict) and status.get('kind') == 'done'
-                    and (status.get('coverage') or {}).get('state') == 'complete'):
-                continue  # canonical settled work overrides legacy no_summary/unresolved
-            if row.get('items') or any(x.get('kind') in ('human', 'decision', 'ask', 'cron', 'card') for x in row.get('on') or []):
+            if row['header']['status'] not in ('attention', 'stuck', 'waiting'):
+                continue
+            if row['cards'] or row.get('asks'):
                 continue
             source_filter = " AND source IN ('desktop','tui')"
             s = c.execute("SELECT title FROM sessions WHERE id=? AND archived=0 AND COALESCE(muted,0)=0 "
@@ -1992,7 +1957,7 @@ def quiet_chat_findings(src: Sources, only: Optional[str] = None) -> list[Findin
             if not QUIET_CHAT_S < age <= NOTICE_LOOKBACK_S or src.chat_obligations(sid):
                 continue
             out.append(Finding(rule='BS-quiet-chat', card=None, board=None, chat=sid, title=s[0] or '',
-                               summary=f'potentially stuck: {row["kind"]} chat quiet {_fmt_age(age)}', variant='quiet',
+                               summary=f'potentially stuck: {row["header"]["status"]} chat quiet {_fmt_age(age)}', variant='quiet',
                                evidence={'kind':'chat', 'ref':sid, 'waited_s':int(age), 'threshold_s':QUIET_CHAT_S,
                                          'last_message_id':last[0], 'last_activity':last[1], 'outcome':row,
                                          'live_producer':{'state':'no linked card, cron or live turn'}},
@@ -2307,6 +2272,8 @@ def _alive_chats(src: Sources) -> Callable[[str], bool]:
     cache: dict[str, bool] = {}
 
     def alive(sid: str) -> bool:
+        if sid.startswith('kanban_owner_'):
+            return False  # service attribution is never a human notification target
         if sid not in cache:
             try:
                 r = c.execute('SELECT archived FROM sessions WHERE id = ?', (sid,)).fetchone() if c is not None else None

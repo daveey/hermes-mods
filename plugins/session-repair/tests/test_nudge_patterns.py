@@ -9,7 +9,6 @@ F = fixtures()
 def env(tmp_path, monkeypatch):
     e = Env(tmp_path, monkeypatch)
     monkeypatch.setattr(e.scan_mod.Sources, 'producer_state', lambda self, kind, ref: {'state': 'pending', 'happened': False})
-    monkeypatch.setattr(e.scan_mod.Sources, 'outcome_rows', lambda self: [])
     return e
 
 def wait(env, age=3000, kind='ci', ref='https://github.com/example/project/actions/runs/123', status='scheduled'):
@@ -70,18 +69,20 @@ def test_failed_readback_still_ages(env, monkeypatch):
     assert hits(env, wait(env))[0]['evidence']['live_producer']['state'] == 'readback_failed'
 
 def quiet(env, monkeypatch, sid='quiet', age=3660):
-    env.state.execute('INSERT INTO sessions (id,title,started_at,outcome_json) VALUES (?,?,?,?)',(sid,'Session repair' if sid=='repair' else 'Quiet',env.now-7200,json.dumps({'kind':'waiting','on':[],'items':[]})))
-    env.state.execute('INSERT INTO messages (session_id,role,content,timestamp) VALUES (?,?,?,?)',(sid,'assistant','Waiting',env.now-age))
+    env.state.execute("INSERT INTO sessions (id,title,started_at,outcome_json,source) VALUES (?,?,?,?,'desktop')",(sid,'Session repair' if sid=='repair' else 'Quiet',env.now-7200,json.dumps({'kind':'waiting','on':[],'items':[]})))
+    from agent.turn_failure_copy import FAILED_TURN_DISPLAY_KIND
+    env.state.execute('INSERT INTO messages (session_id,role,content,timestamp,display_kind) VALUES (?,?,?,?,?)',
+                      (sid,'assistant','Waiting',env.now-age,FAILED_TURN_DISPLAY_KIND))
     env.state.commit()
-    monkeypatch.setattr(env.scan_mod.Sources, 'outcome_rows', lambda self: [{'id':sid,'kind':'waiting','on':[],'items':[]}])
-    monkeypatch.setattr(env.scan_mod.Sources, 'chat_obligations', lambda self,sid: False)
+    obj = env.publish(sid)
+    assert obj and obj['rev'] > 0
     return env.findings(rule='BS-quiet-chat')
 
 def test_quiet_chat_61_minutes(env, monkeypatch):
     f = quiet(env, monkeypatch)
     assert len(f)==1 and f[0]['fix']['kind']=='nudge' and f[0]['chat']=='quiet'
 
-def test_quiet_exact_target_revalidation_uses_stored_outcome(env, monkeypatch):
+def test_quiet_exact_target_revalidation_uses_stored_publication(env, monkeypatch):
     from sr_helpers import PLUGIN, load
     n = load('_sr_quiet_revalidation', PLUGIN/'nudge.py')
     f = quiet(env, monkeypatch)[0]
@@ -90,8 +91,10 @@ def test_quiet_exact_target_revalidation_uses_stored_outcome(env, monkeypatch):
     monkeypatch.setattr(env.scan_mod, 'Sources', lambda: source)
     current, _ = n.fresh(env.scan_mod, f)
     assert current is not None
-    env.state.execute('UPDATE sessions SET outcome_json=? WHERE id=?',(json.dumps({'kind':'resolved'}),'quiet'))
-    env.state.commit()
+    env.session_db.append_message('quiet', role='user', content='Finish verification')
+    env.session_db.append_message('quiet', role='assistant', content='Verified; completed successfully.')
+    obj = env.publish('quiet')
+    assert obj['header']['status'] == 'done', obj
     assert n.fresh(env.scan_mod, f)[0] is None
 
 

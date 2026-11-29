@@ -9,8 +9,26 @@ F = fixtures()
 def env(tmp_path, monkeypatch):
     e = Env(tmp_path, monkeypatch)
     monkeypatch.setattr(e.scan_mod.Sources, 'producer_state', lambda *a: {'state':'not_resolvable','happened':False})
-    monkeypatch.setattr(e.scan_mod.Sources, 'outcome_rows', lambda *a: [])
     return e
+
+
+def publish_chat(env, sid='quiet', *, settled=False, unknown=False, legacy=None):
+    from agent.turn_failure_copy import FAILED_TURN_DISPLAY_KIND
+    from hermes_session_state_collect import collect
+    env.session_db.create_session(sid, source='desktop')
+    env.session_db.set_session_title(sid, 'Quiet')
+    env.session_db.append_message(sid, role='user', content='Finish this work')
+    env.session_db.append_message(sid, role='assistant', content='Waiting',
+                                 display_kind=None if settled else FAILED_TURN_DISPLAY_KIND)
+    env.state.execute('UPDATE sessions SET outcome_json=? WHERE id=?', (json.dumps(legacy), sid))
+    env.state.execute('UPDATE messages SET timestamp=? WHERE session_id=?', (env.now-3700, sid))
+    env.state.commit()
+    def inputs(db, tip, **kw):
+        facts = collect(db, tip, **kw)
+        if unknown:
+            facts['errors']['cards'] = 'fixture acquisition failure'
+        return facts
+    return env.publish(sid, inputs=inputs)
 
 @pytest.mark.parametrize('kind', ['external', 'deploy', 'ci'])
 @pytest.mark.parametrize('bad', [None, 'stale', 'broken', 'overdue', 'old_episode', 'wrong_command'])
@@ -39,10 +57,8 @@ def test_pr_terminal_is_not_a_custom_probe_result(env,monkeypatch,kind):
 @pytest.mark.parametrize('settled',[True,False])
 def test_canonical_settled_chat_overrides_legacy_unresolved(env,monkeypatch,settled):
     row={'id':'quiet','kind':'unresolved','status':{'kind':'done' if settled else 'unresolved','coverage':{'state':'complete'}}}
-    env.state.execute('INSERT INTO sessions (id,title,started_at,outcome_json) VALUES (?,?,?,?)',('quiet','Quiet',env.now-7200,json.dumps(row)))
-    env.state.execute('INSERT INTO messages (session_id,role,content,timestamp) VALUES (?,?,?,?)',('quiet','assistant','Waiting',env.now-3700));env.state.commit()
-    monkeypatch.setattr(env.scan_mod.Sources,'outcome_rows',lambda *a:[row])
-    monkeypatch.setattr(env.scan_mod.Sources,'chat_obligations',lambda *a:False)
+    obj = publish_chat(env, settled=settled, legacy=row)
+    assert obj['header']['status'] == ('done' if settled else 'attention'), obj
     assert bool(env.findings(rule='BS-quiet-chat')) != settled
 
 @pytest.mark.parametrize('bad', [None, 'stale', 'broken', 'overdue', 'wrong_ref', 'shell_without_command'])
@@ -105,20 +121,16 @@ def test_completed_component_does_not_complete_widened_commit_wait(env, monkeypa
 @pytest.mark.parametrize('unknown', [True, False])
 def test_unknown_coverage_is_not_positive_unfinished_work(env, monkeypatch, unknown):
     row={'id':'quiet','kind':'unresolved','reason':'card_read_failed' if unknown else 'unfinished_work','status':{'kind':'unresolved','coverage':{'state':'unknown' if unknown else 'complete'}}}
-    env.state.execute('INSERT INTO sessions (id,title,started_at,outcome_json) VALUES (?,?,?,?)',('quiet','Quiet',env.now-7200,json.dumps(row)))
-    env.state.execute('INSERT INTO messages (session_id,role,content,timestamp) VALUES (?,?,?,?)',('quiet','assistant','Waiting',env.now-3700));env.state.commit()
-    monkeypatch.setattr(env.scan_mod.Sources,'outcome_rows',lambda *a:[row])
-    monkeypatch.setattr(env.scan_mod.Sources,'chat_obligations',lambda *a:False)
+    obj = publish_chat(env, unknown=unknown, legacy=row)
+    assert env.scan_mod._persisted_state().known(obj) != unknown
     assert bool(env.findings(rule='BS-quiet-chat')) != unknown
 
 @pytest.mark.parametrize('placeholder', [True, False])
 def test_owner_placeholder_no_summary_is_not_a_persons_stalled_chat(env, monkeypatch, placeholder):
     sid='kanban_owner_service' if placeholder else 'ordinary'
     row={'id':sid,'kind':'unresolved','reason':'no_summary','on':[],'items':[]}
-    env.state.execute('INSERT INTO sessions (id,title,started_at,outcome_json) VALUES (?,?,?,?)',(sid,'Quiet',env.now-7200,json.dumps(row)))
-    env.state.execute('INSERT INTO messages (session_id,role,content,timestamp) VALUES (?,?,?,?)',(sid,'assistant','Waiting',env.now-3700));env.state.commit()
-    monkeypatch.setattr(env.scan_mod.Sources,'outcome_rows',lambda *a:[row])
-    monkeypatch.setattr(env.scan_mod.Sources,'chat_obligations',lambda *a:False)
+    obj = publish_chat(env, sid, legacy=row)
+    assert obj['header']['status'] == 'attention', obj
     assert bool(env.findings(rule='BS-quiet-chat')) != placeholder
 
 @pytest.mark.parametrize('recent', [True, False])

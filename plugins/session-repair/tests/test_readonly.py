@@ -65,3 +65,17 @@ def test_a_rule_that_tries_to_write_is_an_error_not_a_write(tmp_path, monkeypatc
     out = env.scan()
     assert out['error_count'] >= 1 and 'readonly' in out['errors'][0]['error'].lower()
     assert env.conn.execute('SELECT status FROM tasks WHERE id = ?', (tid,)).fetchone()[0] == 'scheduled'
+
+
+def test_fixture_closes_every_owned_source_reader_and_writer(tmp_path, monkeypatch):
+    env = Env(tmp_path, monkeypatch)
+    handles = [env.conn, env.state]
+    for _ in range(8):
+        src = env.sources()
+        handles.extend([src.conn('default'), src.state_conn()])
+    env.close()
+    env.close()  # teardown remains safe after explicit early cleanup
+    for conn in handles:
+        with pytest.raises(sqlite3.ProgrammingError, match='closed'):
+            conn.execute('SELECT 1')
+    assert not env._sources

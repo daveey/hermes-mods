@@ -2,6 +2,16 @@
 
 HERMES_CORE_DIR overrides the default ~/.hermes/hermes-agent (core needs ruamel.yaml: `--with ruamel.yaml`)."""
 import os
+import pytest
+
+
+@pytest.fixture(autouse=True)
+def owned_fixture_handles():
+    # Env is also constructed inside tests, not only through an `env` fixture.
+    from sr_helpers import close_environments
+    yield
+    close_environments()
+
 import sys
 from pathlib import Path
 

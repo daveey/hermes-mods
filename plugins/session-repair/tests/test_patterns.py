@@ -386,7 +386,7 @@ def test_notice_about_a_card_blocked_on_a_person_is_left_alone(env):
 
 def test_subscription_with_an_undelivered_event(env):
     tid = F.blocked_agent_owned(env.conn, env.now, waited_s=600)
-    env.state.execute("INSERT INTO sessions (id, title, archived) VALUES ('C10', 'x', 0)")
+    env.state.execute("INSERT INTO sessions (id, title, archived, source, started_at) VALUES ('C10', 'x', 0, 'desktop', 0)")
     env.state.commit()
     env.conn.execute("INSERT INTO kanban_notify_subs (task_id, platform, chat_id, created_at, last_event_id) "
                      "VALUES (?, 'tui', 'C10', ?, 0)", (tid, int(env.now - 7200)))

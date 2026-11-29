@@ -66,7 +66,7 @@ def seed_runtime(home, data, scenario, monkeypatch):
         host_start_time=None, session_key=sid, parent_session_id=sid, owner_task_id='default',
         task_id='default', command=runtime.get('title'), started_at=now - 60)
     monkeypatch.setattr(process_registry, '_running', {proc.id: proc} if process else {})
-    monkeypatch.setattr(process_registry, 'list_sessions', lambda: [
+    monkeypatch.setattr(process_registry, 'list_sessions', lambda **kwargs: [
         {'session_id': proc.id, 'status': 'running'}] if process else [])
     return canonical
 
@@ -112,7 +112,7 @@ def materialize(conn, state, data, scenario, now):
     card = merged(data, scenario)
     ids = {'card': None, 'producer': None}
     chat = data['identity']['session_id']
-    state.execute('INSERT OR IGNORE INTO sessions (id, title, started_at) VALUES (?, ?, ?)', (chat, 'Fixture chat', now - 86400))
+    state.execute("INSERT OR IGNORE INTO sessions (id, title, started_at, source) VALUES (?, ?, ?, 'desktop')", (chat, 'Fixture chat', now - 86400))
     state.commit()
     if card is None or card.get('remote'):
         return ids

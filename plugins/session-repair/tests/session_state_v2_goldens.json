@@ -421,7 +421,7 @@
     "fingerprint": "BS-quiet-chat:chat/fixture-chat",
     "fix": "nudge",
     "id": "BS-quiet-chat",
-    "summary": "potentially stuck: unresolved chat quiet 2h 0m",
+    "summary": "potentially stuck: attention chat quiet 2h 0m",
     "title": "Fixture chat",
     "variant": "quiet"
    }

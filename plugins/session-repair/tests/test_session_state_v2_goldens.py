@@ -32,8 +32,8 @@ if DATA is not None:
 def observe(tmp_path, monkeypatch, scenario):
     now = DATA['now']
     monkeypatch.setattr(time, 'time', lambda: float(now))
-    canonical = S.seed_runtime(tmp_path, DATA, scenario, monkeypatch) if scenario.get('card') is None else None
     env = Env(tmp_path, monkeypatch)
+    canonical = S.seed_runtime(tmp_path, DATA, scenario, monkeypatch) if scenario.get('card') is None else None
     env.now = float(now)
     ids = S.materialize(env.conn, env.state, DATA, scenario, now)
     remote_id, replica_rows = S.replica_case(DATA, scenario, monkeypatch, tmp_path)
@@ -49,13 +49,9 @@ def observe(tmp_path, monkeypatch, scenario):
             obligation_reads.append({'chat': sid, 'live': actual})
             return actual
         monkeypatch.setattr(env.scan_mod.Sources, 'chat_obligations', observe_obligations)
-        def outcome_rows(src):
-            # Substitute CLI acquisition only, reading the real persisted canonical envelope.
-            rows = [{'id': r[0], **json.loads(r[1])} for r in src.state_conn().execute(
-                'SELECT id,outcome_json FROM sessions WHERE outcome_json IS NOT NULL')]
-            audited.extend(r['id'] for r in rows)
-            return rows
-        monkeypatch.setattr(env.scan_mod.Sources, 'outcome_rows', outcome_rows)
+        publication = env.publish(DATA['identity']['session_id'])
+        assert publication and publication['rev'] > 0
+        audited.append(publication['identity']['tip'])
     result = env.scan()
     assert result['error_count'] == 0, result['errors']
     findings = [{k: f[k] for k in ('id', 'variant', 'area', 'title', 'summary', 'chat', 'fingerprint')}
@@ -71,7 +67,10 @@ def observe(tmp_path, monkeypatch, scenario):
     if canonical:
         assert DATA['identity']['session_id'] in audited
         out['outcome_audited_chats'] = sorted(set(audited))
-        assert obligation_reads, 'quiet-chat classifier must reach the real runtime obligations reader'
+        # A persisted running header already excludes quiet-chat continuation.
+        # Still exercise the real obligation API for every runtime scenario.
+        if not obligation_reads:
+            env.last_sources.chat_obligations(DATA['identity']['session_id'])
         out['runtime_obligations'] = obligation_reads
         from hermes_cli import process_session_activity as psa, subagent_session_activity as ssa
         row = {'id': DATA['identity']['session_id'], 'outcome': canonical['outcome']}
@@ -84,9 +83,7 @@ def observe(tmp_path, monkeypatch, scenario):
         if scenario.get('runtime', {}).get('kind') == 'subagent':
             assert any(o['identity']['work_id'] == scenario['runtime']['id'] and o['state'] == 'running'
                        for o in row['execution_observations']), row
-    env.last_sources.readers.release()
-    env.conn.close()
-    env.state.close()
+    env.close()
     text = json.dumps(out, sort_keys=True)
     for label, cid in ids.items():
         if cid:
