@@ -1961,11 +1961,17 @@ withheld_notice_watch) share the route through `placement_evidence.home_route()`
 `self-heal lane: card creates refused by hub admission` card per incident. Tests:
 `tests/test_self_heal_hub_admission.py` (runs each producer's argv through core's real admission apply).
 The hub pass (`cron`) is killed at 3600 s and runs its phases in order, so each early phase has a budget: the pending
-retry yields after `retry_seconds` (default 600; `selfheal_pass_stopped`, `why: time_budget`) and, once the daily cap
-has denied a row, visits the rest least-recently-attempted first (`selfheal-backlog-attempts.json`); the lane
+retry yields after `retry_seconds` (default 600; `selfheal_pass_stopped`, `why: time_budget`). Rows that can still
+file keep priority order; once a board has denied a row in the pass (daily cap, or intraday pacing) the rows that
+board can no longer file go behind them, least-recently-attempted first (`selfheal-backlog-attempts.json`). The cap is
+per board; pacing still admits bypass, backport and undeployed rows, which keep their place. The lane
 reconcile yields after `reconcile_seconds` (default 900; `selfheal_reconcile_budget`) and resumes after the lane in
-`selfheal-reconcile-cursor.json`. Both keys are read from the lane config. Unvisited rows stay pending and unvisited
-lanes are read on a later pass; the queue drain, backstop and liveness then run in the same pass. Tests:
+`selfheal-reconcile-cursor.json`. Both keys are read from the lane config. In a budgeted `sync` the retired-step
+sweep and the proposed-lane loop get 120 s each (`selfheal_inbox_sweep_budget`, `selfheal_proposed_budget`); the
+sweep records a card it read as ended or without the step (`inbox_step_clean`) and never shows it again. Unvisited
+rows stay pending and unvisited lanes are read on a later pass; the queue drain, backstop and liveness then run in
+the same pass. The attempt and cursor files are ordering hints: a failed write logs `selfheal_hint_write_error` and
+the pass continues. Tests:
 `tests/test_self_heal_pass_budget.py`. Portable FIX titles use
 the defect's hash suffix, not the raw symptom or component (`cron` is itself a host marker): titles are always
 placement-scanned. The full fingerprint and symptom stay in a
