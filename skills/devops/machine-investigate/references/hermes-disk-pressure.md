@@ -4,9 +4,12 @@ Read when a Hermes host (not a Mac) is low on disk, including the "Low disk · /
 
 ## Order
 
-1. **Find open disk cards first.** Search every board for open cards whose title mentions disk, gc, prune or retention.
-   An approved cleanup card can carry an exact scope (paths it must never touch), and a blocked capacity ask may
-   already exist. Comment your findings on those cards; don't open duplicates.
+1. **Find open disk cards first.** On a pool worker, start with `incident.card` in its
+   `~/.hermes/state/worker-disk-pressure.json`: that detector card owns the episode and carries any blocked
+   volume-growth ask, and a title search can miss it. Then search every board for open cards whose title mentions
+   disk, gc, prune or retention. A search that errors or returns unparseable output is not a "no card" result: fix
+   it before filing anything. An approved cleanup card can carry an exact scope (paths it must never touch), and a
+   blocked capacity ask may already exist. Comment your findings on those cards; don't open duplicates.
 2. **Check whether the toast's fix would help at all.** The toast comes from `hermes_cli/prune_advisor.py`. Run
    `python -c 'from hermes_cli import prune_advisor as p; a=p.advise(); print(a)'` in the hermes-agent venv.
    `prunable_sessions=0` means `/autoprune` frees nothing: something else is filling the disk.
