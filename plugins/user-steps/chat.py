@@ -89,7 +89,8 @@ def evidence(core, request, db, store):
         return None
     text = plain(answer['content'])
     # Kanban notices can be stored as user messages, with emoji before the profile.
-    if re.match(r'^\W*\[[^\]]*\]\s*@\S+\s+Kanban\s+t_', text):
+    # The info glyph is a Unicode letter, so it is not covered by \W.
+    if re.match(r'^[\Wℹ]*\[[^\]]*\]\s*@\S+\s+Kanban\s+t_', text):
         return None
     if not text or text.startswith(('[', '<')) or text.casefold().strip(' .!') in (
             'yes', 'ok', 'okay', 'sure', 'go ahead', 'do it', 'continue', 'thanks', 'pr'):
