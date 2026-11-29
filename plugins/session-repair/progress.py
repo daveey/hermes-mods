@@ -165,6 +165,12 @@ def observe_card(scan, src, card, now: float) -> dict:
         obs['held'] = held
     except Exception as e:  # noqa: BLE001 -- unknown hold state: judge the card as unheld
         src.error(f'progress holds {card.board}/{card.id}', e)
+    if card.status in ('ready', 'scheduled', 'blocked'):
+        try:
+            obs['parents_open'] = scan.blocking_parents(card)
+        except Exception as e:  # noqa: BLE001
+            src.error(f'progress parents {card.board}/{card.id}', e)
+            obs['parents_unknown'] = True
     if card.status == 'running':
         at = obs['event_at']
         obs['healthy'] = 'running' if at is not None and now - at <= HEALTHY_RUN_S else None
@@ -242,7 +248,7 @@ def observe_card(scan, src, card, now: float) -> dict:
 def state_key(obs: dict) -> list:
     """What must stay the same for a carried prediction to keep its deadline."""
     return [obs.get('status'), obs.get('run_id'), obs.get('event_id'), (obs.get('park') or {}).get('id'),
-            obs.get('awaited_status'), obs.get('watch')]
+            obs.get('awaited_status'), obs.get('watch'), obs.get('parents_open'), obs.get('parents_unknown')]
 
 
 # ── predictions ───────────────────────────────────────────────────────────────────────────────────────────────────
@@ -266,6 +272,10 @@ def predict(obs: dict, since: float, long_wait: dict) -> dict:
                 'terminal': 'triage'}
     if st == 'running':
         return {'expect': 'a non-heartbeat event or status change', 'due_at': since + PREDICT_S}
+    if obs.get('parents_unknown'):
+        return {'expect': 'dependency eligibility is readable', 'due_at': None, 'terminal': 'unknown'}
+    if obs.get('parents_open'):
+        return {'expect': 'its parents finish (they carry their own predictions)', 'due_at': None, 'dependent': True}
     if st == 'ready':
         wait = READY_EXPLAINED_S if obs.get('skip') else PREDICT_S
         return {'expect': 'a worker claims it', 'due_at': max(since + wait, _num(obs.get('admission_until')) or 0)}

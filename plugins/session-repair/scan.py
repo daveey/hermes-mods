@@ -1597,6 +1597,32 @@ def bounded_rollout_observation(card: Card, park: dict, awaited: dict, live: dic
         (card.id, park['at'], now)).fetchone() is None
 
 
+def blocking_parents(card: Card) -> bool:
+    """Core dependency eligibility wins over a stale ready/scheduled projection."""
+    from hermes_cli import kanban_db
+    from hermes_cli import kanban_db_sync as sync
+    states = kanban_db.parent_states(card.conn, card.id, remote=sync.has_remote_parents(card.conn))
+    return any(kanban_db.parent_blocks(card.conn, pid, st) for pid, st in states)
+
+
+def bounded_local_ci_observation(card: Card, park: dict, awaited: dict, live: dict, now: float) -> bool:
+    """A short explicit local-run checkpoint is pacing, never producer-health proof."""
+    payload = park['payload']
+    wake = _num(payload.get('wake_at'))
+    ref = str(awaited.get('ref') or '').strip()
+    if not (card.status == 'scheduled' and awaited.get('kind') == 'ci'
+            and ref and not re.search(r'://|www\.', ref, re.I)
+            and str(awaited.get('why') or '').strip()
+            and not str(payload.get('wake_check') or '').strip()
+            and live.get('state') == 'not_resolvable' and not live.get('happened')
+            and wake is not None and park['at'] <= now < wake <= park['at'] + 7200):
+        return False
+    return card.conn.execute(
+        "SELECT 1 FROM task_events WHERE task_id=? AND created_at>=? AND created_at<=? "
+        "AND kind IN ('wake_check_broken','wake_check_lost','wake_check_stale','condition_met') LIMIT 1",
+        (card.id, park['at'], now)).fetchone() is None
+
+
 def rule_long_wait(card: Card, src: Sources) -> Optional[Finding]:
     if card.status not in ('scheduled', 'blocked', 'todo') or _human_request(card.task)[1]:
         return None
@@ -1606,16 +1632,12 @@ def rule_long_wait(card: Card, src: Sources) -> Optional[Finding]:
     from hermes_cli.kanban_spend_decision import pending, execution_refusal
     if _promotion_held(c, card) or pending(c, card.id) or execution_refusal(c, card.id):
         return None  # containment, spend and independent recovery holds are not execution authority
-    if card.status == 'todo' or (card.status == 'blocked' and getattr(card.task, 'block_kind', None) == 'dependency'):
-        try:
-            from hermes_cli import kanban_db
-            from hermes_cli import kanban_db_sync as sync
-            states = kanban_db.parent_states(c, card.id, remote=sync.has_remote_parents(c))
-            if any(kanban_db.parent_blocks(c, pid, st) for pid, st in states):
-                return None  # current dependency custody supersedes an older external park
-        except Exception as e:  # noqa: BLE001
-            src.error(f'long_wait parents {card.board}/{card.id}', e)
-            return None  # unavailable admission evidence is not a stalled-child finding
+    try:
+        if blocking_parents(card):
+            return None  # a queue/status projection never clears a prerequisite
+    except Exception as e:  # noqa: BLE001
+        src.error(f'long_wait parents {card.board}/{card.id}', e)
+        return None  # unknown admission is not a stalled-child finding
     park = current_park(card)
     if not park:
         return None
@@ -1641,6 +1663,7 @@ def rule_long_wait(card: Card, src: Sources) -> Optional[Finding]:
     if src.closeout_waking(card.board, card.id, wait.get('premise')):
         return None
     live = {'state': 'not_resolvable', 'happened': False}
+    board = card.board
     if kind == 'card':
         board, producer = src.find_card(ref, card.board)
         if not producer or not board or producer.get('source') != 'live':
@@ -1684,6 +1707,27 @@ def rule_long_wait(card: Card, src: Sources) -> Optional[Finding]:
                         {'kind': 'card', 'action': 'investigate reserved condition and wake custody without resuming owner',
                          'commands': [], 'why': 'condition evidence needs investigation; preserve final-run reservation, '
                          'exact probe, spending, safety and no-followup boundaries; no owner nudge or release'})
+    if bounded_local_ci_observation(card, park, awaited, live, src.now):
+        return None
+    if (kind == 'card' and card.status == 'scheduled' and not live.get('happened')
+            and str(park['payload'].get('wake_check') or '').strip()
+            and str(awaited.get('why') or '').strip()
+            and src.now < (_num(park['payload'].get('wake_at')) or 0)):
+        # A known live producer still waiting on its own prerequisite owns the
+        # progress obligation. Age alone cannot turn its consumer into an owner
+        # continuation; adverse/overdue monitor evidence retains diagnosis.
+        adverse = c.execute(
+            "SELECT 1 FROM task_events WHERE task_id=? AND created_at>=? AND created_at<=? "
+            "AND kind IN ('wake_check_broken','wake_check_lost','wake_check_stale','condition_met') LIMIT 1",
+            (card.id, park['at'], src.now)).fetchone()
+        if not adverse and board and isinstance(live.get('state'), dict) and live['state'].get('source') == 'live':
+            try:
+                producer_task, producer_conn = src.task(board, ref)
+                if producer_task and blocking_parents(Card(ref, board, None, producer_task, producer_conn, None)):
+                    return None
+            except Exception as e:  # noqa: BLE001
+                src.error(f'long_wait producer parents {board}/{ref}', e)
+                return None
     if bounded_rollout_observation(card, park, awaited, live, src.now):
         return None
     if healthy_widened_ci_wait(card, park, live, src.now):
