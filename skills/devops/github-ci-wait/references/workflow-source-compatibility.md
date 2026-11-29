@@ -1,5 +1,7 @@
 # Workflow/source compatibility
 
+For strict run-and-attempt-bound native evidence, inspect immutable artifact names before rerunning CI. `upload-artifact@v4` rejects a same-run name collision; `overwrite` deletes the old artifact and is not evidence-preserving recovery. Qualify every coupled producer, consumer pattern, and ancillary diagnostic/proof upload by `github.run_attempt`, retaining same-run download defaults and all payload run/attempt/source/architecture checks. Use a full workflow rerun so producers and consumers share the new attempt; a failed-only rerun must not recycle prior-attempt receipts. Verify prior artifact IDs survive and newly downloaded manifests bind the current attempt and actual selected source. A merged workflow repair cannot change an old run's immutable event workflow: any forward-port to a frozen reviewed PR needs explicit owner action, exact-new-head independent review, and fresh required CI, not a silent rebase-to-retrigger.
+
 After refreshing a PR with close/reopen, verify the source job's actual synthetic merge parents and executed selector regression inventory. A newly created event can still use a pre-repair synthetic merge; a post-landing event timestamp alone does not prove that the repaired base workflow executed. Read the checkout and emitted generation outputs before claiming qualification. Check every newly added required consumer too: one generation repair does not cover later qualification tooling.
 
 
