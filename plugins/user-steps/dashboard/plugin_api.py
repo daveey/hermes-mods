@@ -45,16 +45,26 @@ from pydantic import BaseModel, ConfigDict, Field, StrictInt, StrictStr, model_v
 API_VERSION = 2
 # Separate capacity from both feed reads and the default AnyIO read pool.
 _DECISION_LIMITERS = weakref.WeakKeyDictionary()
+_STEP_LIMITERS = weakref.WeakKeyDictionary()
 
 
 async def _on_decision(fn, *args):
+    return await _on_bounded_worker(_DECISION_LIMITERS, 'Decision', fn, *args)
+
+
+async def _on_step(fn, *args):
+    return await _on_bounded_worker(_STEP_LIMITERS, 'Step read', fn, *args)
+
+
+async def _on_bounded_worker(limiters, operation, fn, *args):
+    """Admit at most four workers per loop; caller cancellation cannot free a running slot."""
     loop = asyncio.get_running_loop()
-    gate, runner = _DECISION_LIMITERS.setdefault(loop, (asyncio.BoundedSemaphore(4), anyio.CapacityLimiter(4)))
+    gate, runner = limiters.setdefault(loop, (asyncio.BoundedSemaphore(4), anyio.CapacityLimiter(4)))
     try:
         async with asyncio.timeout(0.75):
             await gate.acquire()
     except TimeoutError:
-        raise HTTPException(503, 'Decision not started: capacity busy', headers={'Retry-After': '1'})
+        raise HTTPException(503, f'{operation} not started: capacity busy', headers={'Retry-After': '1'})
     work = asyncio.create_task(anyio.to_thread.run_sync(functools.partial(fn, *args), limiter=runner))
     # Native task cancellation must not free capacity while a worker is still
     # delivering the frozen operation. Keep its context and slot until it exits.
@@ -671,14 +681,14 @@ def create_router(ledger_dir: Optional[Path] = None, state_db: Optional[Path] = 
     @router.get('/step')
     async def step(request: Request, id: str, s: str = ''):
         if not s: return {'root': None, 'step': None}
-        # Desktop polls this per open step; lineage_root reads state.db, which can wait on a lock. On the
-        # shared pool it queued behind slow reads (101 Desktop timeouts in 30 min, 2026-11-22): feed lane.
+        # Passive per-step reads must not queue behind feed/default reads or
+        # decisions, including on cores without thread lanes.
         def read():
             lg = ledger(); root = lg.root(s)
             found = next((x for x in lg._read(root).get('steps', [])
                           if x.get('id') == id and x.get('session') == s), None)
             return {'root': root, 'step': _load('core').public_step(found) if found else None}
-        return await _on_lane('feed', read, request=request)
+        return await _on_step(read)
 
     def _session_cards_read(ids: str):
         # Every card the lineage created or shepherds, finished ones included, for the Desktop session panel's

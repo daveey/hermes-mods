@@ -194,3 +194,110 @@ def test_a_busy_lane_answers_503_with_retry_after(setup, monkeypatch):
     monkeypatch.setattr(api, '_run_in_lane', busy)
     out = client().get('/steps', params={'session': 'session-a'})
     assert out.status_code == 503 and out.headers['Retry-After'] == '2'
+
+
+async def wait_until(predicate):
+    async with asyncio.timeout(3):
+        while not predicate():
+            await asyncio.sleep(0.001)
+
+
+def step_ledger(api, tmp_path, monkeypatch):
+    core = api._load('core')
+    lg = core.Ledger(tmp_path / 'ledger', tmp_path / 'state.db')
+    monkeypatch.setattr(core.Ledger, 'root', lambda self, session: 'shared-root')
+    with lg.edit('shared-root') as doc:
+        doc['steps'] = [
+            {'id': 'step-a', 'session': 'session-other', 'text': 'not this session'},
+            {'id': 'step-a', 'session': 'session-a', 'text': 'exact match', 'private': 'hidden'},
+            {'id': 'step-b', 'session': 'session-a', 'text': 'not this step'},
+        ]
+    return core
+
+
+@pytest.mark.parametrize('lanes', [True, False], ids=['core-lanes', 'no-core-lanes'])
+def test_passive_step_bypasses_saturated_feed_and_default_pools(setup, tmp_path, monkeypatch, lanes):
+    api, client = setup
+    step_ledger(api, tmp_path, monkeypatch)
+
+    async def exercise():
+        feed_runner = anyio.CapacityLimiter(1)
+        async def feed(lane, fn, *args, **kwargs):
+            assert lane == 'feed'
+            return await anyio.to_thread.run_sync(lambda: fn(*args), limiter=feed_runner)
+        monkeypatch.setattr(api, '_run_in_lane', feed if lanes else None)
+        default = anyio.to_thread.current_default_thread_limiter()
+        old = default.total_tokens
+        default.total_tokens = 1
+        release = threading.Event()
+        entered = [threading.Event(), threading.Event()]
+        def hold(index):
+            entered[index].set()
+            assert release.wait(5)
+        blockers = [asyncio.create_task(anyio.to_thread.run_sync(hold, 0)),
+                    asyncio.create_task(anyio.to_thread.run_sync(hold, 1, limiter=feed_runner))]
+        try:
+            await wait_until(lambda: all(e.is_set() for e in entered))
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=client().app), base_url='http://test') as c:
+                response = await asyncio.wait_for(c.get('/step', params={'id': 'step-a', 's': 'session-a'}), 0.5)
+                assert response.status_code == 200
+                assert response.json() == {'root': 'shared-root', 'step': {
+                    'id': 'step-a', 'session': 'session-a', 'text': 'exact match'}}
+                assert not release.is_set()
+                assert (await c.get('/step', params={'id': 'step-a'})).json() == {'root': None, 'step': None}
+                assert (await c.get('/step', params={'id': 'missing', 's': 'session-a'})).json() == {
+                    'root': 'shared-root', 'step': None}
+        finally:
+            release.set()
+            await asyncio.gather(*blockers)
+            default.total_tokens = old
+    asyncio.run(exercise())
+
+
+def test_passive_step_admission_cancellation_and_decision_isolation(setup, tmp_path, monkeypatch):
+    api, client = setup
+    monkeypatch.setattr(api, 'RETRY_INTERVAL_S', 0)
+    core = step_ledger(api, tmp_path, monkeypatch)
+    original = core.Ledger._read
+    release = threading.Event()
+    entered = []
+    lock = threading.Lock()
+    def held_read(self, root):
+        with lock:
+            entered.append(root)
+        assert release.wait(8)
+        return original(self, root)
+    monkeypatch.setattr(core.Ledger, '_read', held_read)
+    app = client().app
+    view = app.state.action_store.views(
+        load_module('step_lane_decisions', HERE.parent / 'test_decisions.py').OWNER)[0]
+
+    async def exercise():
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://test') as c:
+            tasks = [asyncio.create_task(c.get('/step', params={'id': 'step-a', 's': 'session-a'})) for _ in range(4)]
+            try:
+                await wait_until(lambda: len(entered) == 4)
+                tasks[0].cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await tasks[0]
+                started = time.monotonic()
+                refused = await asyncio.wait_for(c.get('/step', params={'id': 'step-a', 's': 'session-a'}), 1.5)
+                assert refused.status_code == 503
+                assert refused.headers['Retry-After'] == '1'
+                assert refused.json()['detail'] == 'Step read not started: capacity busy'
+                assert 0.6 <= time.monotonic() - started < 1.5
+                assert len(entered) == 4  # cancelled running worker still owns its slot
+                decision = await asyncio.wait_for(c.post('/requests/' + view['requestId'] + '/decisions', json={
+                    'session': 'session-a', 'expectedRevision': view['revision'],
+                    'choiceId': view['choices'][0]['id'], 'idempotencyKey': 'step-saturated'}), 0.5)
+                assert decision.status_code == 200, decision.text
+                assert not release.is_set()
+            finally:
+                release.set()
+                await asyncio.gather(*tasks, return_exceptions=True)
+            gate, _ = api._STEP_LIMITERS[asyncio.get_running_loop()]
+            await wait_until(lambda: gate._value == 4)
+            recovered = await c.get('/step', params={'id': 'step-a', 's': 'session-a'})
+            assert recovered.status_code == 200 and recovered.json()['step']['text'] == 'exact match'
+            assert len(entered) == 5  # the refused body never ran later
+    asyncio.run(exercise())
