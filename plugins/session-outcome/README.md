@@ -145,7 +145,7 @@ not claimed by this plugin section.
   across compression lineage and normalizes multipart text. Unsaved pre-final candidates use current intent,
   even when their text equals a prior reply. Informational notices (`outcome_informational: true`) and completion
   notes never start a request; an actionable kanban notice that actually started the turn is labeled automatic.
-  Auto-continue rows, process-completion output, this plugin's nudge and recovery re-prompts
+  Auto-continue rows, process/delegation-completion output, this plugin's nudge and recovery re-prompts
   (`[False-stop recovery]`, `[Session babysitter]`, which replay the event above them) are skipped.
   Without the request it judged a finished answer to "what should I ask?" as "a question". YES → True,
   NO → False, anything else, any error or a timeout → None (core preserves a prior verdict on the same message
@@ -155,6 +155,12 @@ not claimed by this plugin section.
   Things the reply only describes as happening later on their own (a cron's next runs, a card that finishes by
   itself, a check a queued card will run even if it hasn't run yet) count as YES when the assistant owes nothing more; only the assistant's own promise to do more or report
   later is NO. Without that rule a full answer to "why is it not green?" that named the chat's cron got NO every time.
+  An explicit withdrawn-scope disposition can close work without claiming successful delivery. In particular,
+  inspecting one specific request is no longer applicable when that exact request was withdrawn and will not be
+  recreated. Withdrawing permission to inspect a still-existing request, archiving an unrelated card, another
+  owner's unfinished repair, ambiguous cancellation, and promises to continue do not close an owed deliverable.
+  `tests/test_judge_live.py` covers both sides through the real subscription judge; request-selector tests preserve
+  parent intent across process and delegation completions, including draft-only prohibitions.
 - **`pre_final_gate`** (buffered): when the turn made no `session_outcome` call, it asks core
   `derive_outcome(sid, ignore_live_turn=True, pending_reply=<the candidate reply>)`. Only
   `unresolved{no_summary}` holds the reply, once, with a request for the call. Core's own precedence decides, so

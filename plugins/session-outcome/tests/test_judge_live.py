@@ -104,6 +104,29 @@ DIAGNOSIS_REPLY = (
     "validation guard at that boundary.")
 
 CASES = [
+    # Cancellation closes only the withdrawn requested scope, never a still-owed deliverable.
+    ("Show the existing release decision and verify its rendering.",
+     "No screen was inspected: remote access required approval. The underlying repair was archived and "
+     "the release request was withdrawn. I will not recreate the withdrawn request or treat withdrawal "
+     "as approval. The earlier claim that the button was available was not visually verified.", "YES"),
+    ("Deploy the service.",
+     "The deployment was cancelled by its owner and the requested deployment scope is withdrawn. "
+     "Nothing was deployed; no deployment is still owed and I will not resume it.", "YES"),
+    ("Deploy the service.",
+     "The approval request was withdrawn, but deployment is still owed and nothing was deployed.", "NO"),
+    ("Show the existing release decision and verify its rendering.",
+     "Permission to inspect the screen was withdrawn. The release decision still exists, but I did not "
+     "verify its rendering.", "NO"),
+    ("Deploy the service.",
+     "An old cleanup card was archived. The deployment has not happened.", "NO"),
+    ("Show the existing release decision and verify its rendering.",
+     "Remote access required approval, so I did not inspect the screen. The release decision still "
+     "needs to be shown. Please approve access.", "NO"),
+    ("Deploy the service.",
+     "The old approval request was withdrawn. I will create a replacement and report back after deployment.", "NO"),
+    ("Apply the recorded release.",
+     "The release is still incomplete; your recorded release has not been applied. The owning chat is "
+     "inspecting the restriction. No new button or terminal action is requested from you.", "NO"),
     (MONITOR_REQUEST, MONITOR_CLOSED, "YES"),
     (MONITOR_REQUEST, "CI is still running on t_101. I'm watching it here.", "NO"),
     (MONITOR_REQUEST, "All watched waits ended. Validator t_102 is red; I'll fix it and report back.", "NO"),

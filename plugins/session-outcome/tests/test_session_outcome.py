@@ -354,7 +354,7 @@ def test_judge_reads_only_the_last_line_after_its_reasoning(plugin):
     assert plugin.judge("S1", "Merged and deployed v3.") is True
     plugin._llm = lambda s, u: "YES, it reports the URL\nbut I am not sure"  # no verdict on the last line
     assert plugin.judge("S1", "Posted: https://example.com/p/2") is None
-    assert "exactly YES or NO" in plugin.JUDGE_SYSTEM and "First write" in plugin.JUDGE_SYSTEM
+    assert "exactly YES or NO" in plugin.JUDGE_SYSTEM and "exactly TWO lines" in plugin.JUDGE_SYSTEM
 
 
 def test_judge_sees_head_and_tail_of_a_long_reply(plugin):
@@ -433,15 +433,17 @@ def test_judge_request_skips_recovery_reprompts(plugin, home, prefix):
     assert prefix not in seen[-1]
 
 
+@pytest.mark.parametrize("kind", ["process_complete", "async_delegation_complete"])
 @pytest.mark.parametrize("notice", [
     "[IMPORTANT: Background process proc_example completed normally (exit code 0). Output: draft ready]",
     "[IMPORTANT: Background process proc_example failed (exit code 1). Output: failure]",
+    "[ASYNC DELEGATION BATCH COMPLETE — example]\nDraft worker: done. Output: draft ready.",
 ])
-def test_judge_process_completion_keeps_original_scope(plugin, home, notice):
+def test_judge_process_completion_keeps_original_scope(plugin, home, notice, kind):
     request = "Create a reply draft only. Do not post; the user presses Post in the new card."
     _messages(home, [("S1", "user", request, None),
                      ("S1", "assistant", "The draft job is running.", None),
-                     ("S1", "user", notice, "process_complete")])
+                     ("S1", "user", notice, kind)])
     seen = []
     plugin._llm = lambda s, u: seen.append(u) or "YES"
     reply = "The reply draft is ready. Nothing has been posted."
@@ -449,8 +451,9 @@ def test_judge_process_completion_keeps_original_scope(plugin, home, notice):
     assert seen == [f"<request>\n{request}\n</request>\n\n<message>\n{reply}\n</message>"]
 
 
-def test_judge_process_completion_without_request_is_not_user_intent(plugin, home):
-    _messages(home, [("S1", "user", "Output: arbitrary subprocess text", "process_complete")])
+@pytest.mark.parametrize("kind", ["process_complete", "async_delegation_complete"])
+def test_judge_process_completion_without_request_is_not_user_intent(plugin, home, kind):
+    _messages(home, [("S1", "user", "Output: arbitrary child text", kind)])
     assert plugin._last_request("S1") == ""
 
 
