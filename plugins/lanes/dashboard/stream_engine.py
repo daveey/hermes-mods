@@ -124,10 +124,14 @@ async def run(api, ws, params, debug):
                 # view, with its pending follow-up retained, never labelled current.
                 if key == params:
                     echo = dict(zip(('hours', 'window', 'expanded'), key))
-                    digest = hashlib.sha256(json.dumps({'view': result['view'], 'params': echo}, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+                    # This socket refreshes business metrics, not canonical
+                    # status. Desktop attention subscribes to SessionState SDK
+                    # push; never ship a cached status envelope as live here.
+                    view = {k: v for k, v in result['view'].items() if k != 'attention'}
+                    digest = hashlib.sha256(json.dumps({'view': view, 'params': echo}, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
                     if digest != last_hash:
                         version += 1
-                        frame = {'version': version, 'view': result['view'], 'params': echo}
+                        frame = {'version': version, 'view': view, 'params': echo}
                         if debug:
                             frame['timing'] = {**timing, **result['timing']}
                             frame['load'] = {'pid': api.os.getpid(), 'stream_viewers': api._active_streams}

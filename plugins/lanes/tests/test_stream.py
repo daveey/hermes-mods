@@ -93,6 +93,19 @@ def test_changed_cursor_with_identical_view_does_not_push(monkeypatch):
             assert ws.receive_json() == {'type': 'heartbeat', 'version': 1}
 
 
+def test_metrics_socket_never_republishes_cached_attention(monkeypatch):
+    api = load()
+    monkeypatch.setattr(api, '_ws_upgrade_authorized', lambda ws: True)
+    monkeypatch.setattr(api, 'change_cursor', lambda: 0)
+    monkeypatch.setattr(api, 'lane_view', lambda *args: {'configured': True, 'attention': {
+        'available': True, 'inventory_rev': 1, 'rows': [{'id': 'stale'}]}})
+    app = FastAPI()
+    app.include_router(api.router)
+    with TestClient(app) as client, client.websocket_connect('/v1/lanes/stream') as ws:
+        frame = ws.receive_json()
+        assert frame['view'] == {'configured': True}
+
+
 def test_unauthorized_upgrade_closes_1008(monkeypatch):
     api = load()
     monkeypatch.setattr(api, '_ws_upgrade_authorized', lambda ws: False, raising=False)

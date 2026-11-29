@@ -46,7 +46,7 @@ def render(tmp_path, body, case, **extra):
 
 def view(api):
     # Real production evidence selection (including all-board enumeration), no REST cache.
-    return api._lane_view(6, '6h', True)
+    return api.lane_view(6, '6h', True)
 
 
 def test_admit_per_day_write_and_next_snapshot(board, api, monkeypatch):
@@ -209,12 +209,26 @@ def test_cross_board_attention_refs_use_source_board(board, api):
         tid = kb.create_task(conn, title='Choose route', assignee='default', tenant='babybear')
         assert kb.block_task(conn, tid, kind='needs_input', reason='Choose route', human_request=hr,
                              expected_run_id=kb.get_task(conn, tid).current_run_id)
-    body = view(api)
-    assert body['attention']['available'], body['attention']
-    row, = body['attention']['rows']
-    assert row['id'] == tid
-    assert row['target']['board'] == 'bb'
-    assert row['key'].split(':')[-2:] == ['bb', tid]
+    from hermes_state import SessionDB
+    from hermes_session_state_store import SessionStateStore, install
+
+    db = SessionDB(db_path=board / 'state.db')
+    store = SessionStateStore(db)
+    previous = install(store)
+    try:
+        captured = store.inventory.recompute()
+        assert captured['coverage'] == 'known'
+        # Rendering reads persisted state only, even for a never-linked card.
+        body = view(api)
+        assert body['attention']['available'], body['attention']
+        row, = body['attention']['rows']
+        assert row['id'] == tid
+        assert row['target']['board'] == 'bb'
+        assert row['key'].split(':')[-2:] == ['bb', tid]
+    finally:
+        store.stop()
+        install(previous)
+        db.close()
 
 
 def test_observer_contexts_cover_all_boards_once(board, api, monkeypatch):

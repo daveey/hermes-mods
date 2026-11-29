@@ -1,6 +1,5 @@
-"""Same-snapshot card coverage including automation asks with no chat link."""
-import sqlite3
-from contextlib import closing
+"""Lanes consumes canonical publications, not model.py or raw board asks."""
+from copy import deepcopy
 from types import SimpleNamespace
 
 import pytest
@@ -9,77 +8,89 @@ import test_api as fixtures
 api = fixtures.api
 
 
-def test_red_card_partition_matches_lane_total(api):
-    asks = pytest.importorskip('hermes_cli.kanban_open_asks')
-    if not hasattr(asks, 'needs_you'):
-        pytest.skip('requires companion shared attention core')
-    from hermes_cli.kanban_lanes_flow import classify_reason, classify_step
-    hr = {'action': 'Choose the route', 'why_human': 'Only you know', 'interaction': 'reply', 'scope': 'This card', 'evidence': 'Choice needed'}
-    cards = [{'id': name, 'title': name, 'status': status, 'human_request': hr if human else None,
-              'block_kind': 'capability', 'lane': 'work'}
-             for name, status, human in [('linked', 'blocked', True), ('headless', 'blocked', True),
-                                         ('released', 'blocked', True), ('stale-kind', 'scheduled', False)]]
-    raw = [{**card, 'reason': classify_reason(card, classify_step(card)), 'attention': card} for card in cards]
-    with closing(sqlite3.connect(':memory:')) as db:
-        db.row_factory = sqlite3.Row
-        db.execute('CREATE TABLE task_chat_links(task_id,chat_gateway,chat_profile,chat_session,released)')
-        db.executemany('INSERT INTO task_chat_links VALUES (?,?,?,?,?)',
-                       [('linked', 'edge', 'default', 'chat', 0), ('released', 'edge', 'default', 'old', 1)])
-        attention = api._attention_module().project(raw, SimpleNamespace(connection=lambda _: db))
-    assert attention['available']
-    rows = attention['rows']
-    assert {row['id'] for row in rows} == {'linked', 'headless', 'released'}
-    assert {row['id'] for row in rows if row['unlinked']} == {'headless', 'released'}
-    snap = {'lanes': {'work': {}}}
-    for expanded in (False, True):
-        view = api._view_module().project(snap, {'cards': raw, 'attention': attention}, expanded)
-        assert view['status']['you'] == len(view['attention']['rows']) == 3
-        assert sum(bool(r['links']) for r in rows) + sum(r['unlinked'] for r in rows) == 3
+def card(gateway='edge', profile='default', board='default', tid='ask'):
+    target = dict(id=tid, gateway=gateway, profile=profile, board=board)
+    key = '/'.join((gateway, profile, board, tid))
+    return key, dict(id=tid, gateway=gateway, board=board, section='needs_you',
+                     red=True, linked=False, view=dict(key=':'.join((gateway, profile, board, tid)),
+                     title='Published choice', actions=[dict(kind='open_card', target=target)]))
 
 
-def test_board_and_owner_identity_survive_attention_projection(api):
-    hr = {'action': 'Choose', 'why_human': 'Only you', 'interaction': 'reply',
-          'scope': 'This card', 'evidence': 'Choice needed'}
-    with closing(sqlite3.connect(':memory:')) as db:
-        db.row_factory = sqlite3.Row
-        db.execute('CREATE TABLE task_chat_links(task_id,chat_gateway,chat_profile,chat_session,released)')
-        db.executemany('INSERT INTO task_chat_links VALUES (?,?,?,?,?)',
-                       [('ask', 'edge-a', None, 'kanban_owner_terminal', 0),
-                        ('ask', 'edge-b', None, 'kanban_owner_terminal', 0)])
-        result = api._attention_module().project(
-            [{'id': 'ask', 'reason': 'you', 'attention': {
-                'id': 'ask', 'status': 'blocked', 'human_request': hr}, 'lane': 'work'}],
-            SimpleNamespace(connection=lambda _: db), board='bb')
+def inventory(*entries):
+    return dict(version=2, kind='card_inventory', coverage='known', rev=7,
+                identity=dict(gateway='edge', profile='default'), cards=dict(entries))
+
+
+def state(entry, gateway='edge', profile='default', tip='chat'):
+    key, row = deepcopy(entry)
+    row['linked'] = True
+    return dict(version=2, identity=dict(gateway=gateway, profile=profile, tip=tip), cards={key: row})
+
+
+def test_never_linked_card_attention_without_any_session_or_flow_card(api):
+    result = api._attention_module().project(inventory=inventory(card()), sessions=[])
+    assert result['available'] and result['inventory_rev'] == 7
     row, = result['rows']
-    assert row['target']['board'] == 'bb'
-    assert row['key'] == ':default:bb:ask'
-    assert [link['chat_gateway'] for link in row['links']] == ['edge-a', 'edge-b']
-    assert all(link['chat_session'] == 'kanban_owner_terminal' for link in row['links'])
+    assert row['title'] == 'Published choice'
+    assert row['links'] == []
+    # Inventory is not a negative membership census.
+    assert row['unlinked'] is None and row['links_coverage'] == 'unknown'
+    assert row['target'] == dict(id='ask', gateway='edge', profile='default', board='default')
 
 
-def test_created_and_shepherd_links_to_one_chat_render_once(api):
-    hr = {'action': 'Choose', 'why_human': 'Only you', 'interaction': 'reply',
-          'scope': 'This card', 'evidence': 'Choice needed'}
-    with closing(sqlite3.connect(':memory:')) as db:
-        db.row_factory = sqlite3.Row
-        db.execute('CREATE TABLE task_chat_links(task_id,chat_gateway,chat_profile,chat_session,kind,released)')
-        db.executemany('INSERT INTO task_chat_links VALUES (?,?,?,?,?,?)',
-                       [('ask', 'edge', 'default', 'chat', 'created', 0),
-                        ('ask', 'edge', 'default', 'chat', 'shepherd', 0),
-                        ('ask', 'edge', 'default', 'other', 'shepherd', 0)])
-        result = api._attention_module().project(
-            [{'id': 'ask', 'reason': 'you', 'attention': {
-                'id': 'ask', 'status': 'blocked', 'human_request': hr}, 'lane': 'work'}],
-            SimpleNamespace(connection=lambda _: db))
+def test_owner_collisions_and_duplicate_memberships(api):
+    a, b, c = card(), card('remote'), card(profile='other')
+    result = api._attention_module().project(
+        inventory=inventory(a, b, c), sessions=[state(a), state(a), state(b, 'remote'), state(c, profile='other')])
+    rows = result['rows']
+    assert len({r['key'] for r in rows}) == 3
+    assert [r['target']['gateway'] for r in rows] == ['edge', 'remote', 'edge']
+    assert [r['target']['profile'] for r in rows] == ['default', 'default', 'other']
+    assert all(len(r['links']) == 1 and r['unlinked'] is False for r in rows)
+    assert rows[1]['links'][0]['chat_gateway'] == 'remote'
+    assert rows[2]['links'][0]['chat_profile'] == 'other'
+
+
+def test_unknown_is_not_known_empty(api):
+    module = api._attention_module()
+    known = module.project(inventory=inventory(), sessions=[])
+    assert known['available'] and known['coverage'] == 'known' and known['rows'] == []
+    unknown = module.project(inventory={**inventory(), 'coverage': 'unknown'}, sessions=[])
+    assert not unknown['available'] and unknown['coverage'] == 'unknown'
+    requests_unknown = module.project(inventory={**inventory(card()), 'errors': {
+        'requests:inventory': 'provider unavailable'}}, sessions=[])
+    assert not requests_unknown['available'] and requests_unknown['rows'] == []
+
+
+def test_missing_publications_are_unknown_and_never_read_raw_evidence(api, monkeypatch):
+    module = api._attention_module()
+    monkeypatch.setattr(module, 'persisted', lambda: (None, []))
+    result = module.project([dict(id='ask', reason='you', attention={'human_request': 'invented'})],
+                            SimpleNamespace(connection=lambda _: pytest.fail('raw board read')))
+    assert not result['available'] and result['coverage'] == 'unknown'
+
+
+def test_persisted_store_reads_only(api, monkeypatch):
+    module = api._attention_module()
+    entry = card()
+    monkeypatch.setattr(module, 'persisted', lambda: (inventory(entry), [state(entry)]))
+    result = module.project([dict(id='ask', lane='work', reason='agent')], board='default')
     row, = result['rows']
-    assert [link['chat_session'] for link in row['links']] == ['chat', 'other']
+    assert row['lane'] == 'work' and row['links'][0]['chat_session'] == 'chat'
+    assert module.project(board='another')['rows'] == []
 
 
-def test_missing_membership_never_invents_unlinked_rows(api):
-    with closing(sqlite3.connect(':memory:')) as db:
-        row = {'id': 'ask', 'status': 'blocked', 'human_request': {
-            'action': 'Choose', 'why_human': 'Only you', 'interaction': 'reply', 'scope': 'This card', 'evidence': 'Choice needed'}}
-        result = api._attention_module().project(
-            [{'id': 'ask', 'reason': 'you', 'attention': row, 'lane': 'work'}],
-            SimpleNamespace(connection=lambda _: db))
-    assert not result['available'] and result['rows'] == []
+def test_no_reclassification_of_stuck_retired_or_unknown_card(api):
+    entries = []
+    for section, red in [('stuck', True), ('needs_you', False), ('waiting', False)]:
+        key, row = card(tid=section + str(red))
+        row.update(section=section, red=red)
+        entries.append((key, row))
+    assert api._attention_module().project(inventory=inventory(*entries), sessions=[])['rows'] == []
+
+
+def test_missing_exact_navigation_withdraws_authority(api):
+    key, row = card()
+    row['view']['actions'] = []
+    result = api._attention_module().project(inventory=inventory((key, row)), sessions=[])
+    assert not result['available'] and result['coverage'] == 'unknown'

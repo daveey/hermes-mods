@@ -8,7 +8,28 @@ const outcome = (stripe = 'stuck') => ({ status: {
   coverage: { state: 'complete', reasons: [] }, presentation: { stripe, reason_codes: [] }
 } })
 
+// Historical scenarios now supply publications at the shared SDK boundary.
+function canonicalSDK(getRows, getSessions = () => []) {
+  const scope = { connectionId: 'conn', profile: 'default' }
+  const cards = () => Object.fromEntries(getRows().map(row => [row.key || `default/${row.id}`, {
+    id: row.id, red: true, linked: false, section: 'needs_you',
+    view: { key: row.key || `default/${row.id}`, title: row.title,
+      actions: [{ kind: 'open_card', target: { id: row.id, gateway: 'example', profile: 'default', board: 'default' } }] }
+  }]))
+  const view = (_scope, id) => {
+    const session = getSessions().find(s => s.id === id)
+    if (!session) return null
+    return { red: session.outcome?.status?.presentation?.stripe === 'stuck', resolvingCards: [], object: {
+      identity: { gateway: 'example', profile: 'default', tip: id },
+      cards: Object.fromEntries(Object.entries(cards()).map(([key, card]) => [key, { ...card, linked: true }]))
+    } }
+  }
+  return { inventories: () => [{ scope, object: { rev: 1, coverage: 'known', identity: { gateway: 'example' }, cards: cards() } }],
+    entries: () => getSessions().map(s => ({ scope, view: view(scope, s.id) })), view }
+}
+let publishedRows = []
 const P = await loadPlugin({
+  sessionState: canonicalSDK(() => publishedRows),
   SidebarSection: ({ label, count, children }) => React.createElement('section', null,
     React.createElement('h3', null, `${label} · ${count}`), children),
   SidebarSectionRow: ({ label, accentColor, onSelect }) => React.createElement('button',
@@ -23,6 +44,7 @@ test('unlinked red rows share pushed snapshot, exclude linked asks and clear aft
     { id: 'headless', key: 'default/headless', title: 'Choose route', lane: 'work', unlinked: true },
     { id: 'linked', key: 'default/linked', title: 'Linked ask', lane: 'work', unlinked: false }
   ]
+  publishedRows = [rows[0]]
   store.publish({ attention: { available: true, rows }, status: { you: 2 } })
   const view = await mount(React.createElement(P.UnlinkedAsks, { ctx }))
   try {
@@ -30,7 +52,7 @@ test('unlinked red rows share pushed snapshot, exclude linked asks and clear aft
     assert.equal(view.container.querySelectorAll('button').length, 1)
     assert.equal(view.container.querySelector('button').textContent, 'Choose route')
     assert.equal(view.container.querySelector('button').style.color, 'rgb(239, 68, 68)')
-    await React.act(async () => store.publish({ attention: { available: true, rows: [] }, status: { you: 0 } }))
+    await React.act(async () => { publishedRows = []; store.publish({ attention: { available: true, rows: [] }, status: { you: 0 } }) })
     assert.ok(view.container.querySelector('[data-unlinked-asks]') === null)
   } finally { await view.close() }
 })
@@ -56,6 +78,7 @@ test('qualified board identity never suppresses a different board ask', () => {
 test('mounted lane filter preserves hidden-chat asks and clearing restores linked coverage without feedback', async () => {
   const sessions = [{ id: 'chat', outcome: outcome(), needs_you: [{ kind: 'card', ref: 'default/t_ask' }] }]
   const Q = await loadPlugin({ SESSION_FILTER_AREA: 'sessions.filter', useSidebarSessions: () => sessions,
+    sessionState: canonicalSDK(() => snap.attention.rows, () => sessions),
     SidebarSection: ({ children }) => React.createElement('section', null, children),
     SidebarSectionRow: ({ label }) => React.createElement('span', { 'data-ask': '1' }, label) })
   const snap = { configured: true, sessions: { chat: { alpha: { you: 1 } } },
@@ -143,6 +166,7 @@ test('mounted canonical presentation contract keeps four grey-linked asks red in
   const rows = Array.from({ length: 4 }, (_, i) => ({ id: `ask${i}`, key: `default/ask${i}`, title: `Ask ${i}` }))
   const sessions = [{ id: 'chat', outcome: outcome('waiting'), needs_you: rows.map(row => ({ kind: 'card', ref: `default/${row.id}` })) }]
   const Q = await loadPlugin({ useSidebarSessions: () => sessions,
+    sessionState: canonicalSDK(() => rows, () => sessions),
     SidebarSection: ({ children }) => React.createElement('section', null, children),
     SidebarSectionRow: ({ label }) => React.createElement('span', { 'data-ask': '1' }, label) })
   const ctx = {}
@@ -250,6 +274,7 @@ test('muted and offline owners remain red fallbacks with explicit reasons', asyn
   const sessions = [{ id: 'chat', outcome: outcome('blocked'), muted: true,
     needs_you: [{ kind: 'card', ref: 'default/ask' }] }]
   const Q = await loadPlugin({ useSidebarSessions: () => sessions,
+    sessionState: canonicalSDK(() => [row], () => sessions),
     SidebarSection: ({ label, children }) => React.createElement('section', null, label, children),
     SidebarSectionRow: ({ label, meta, tip, accentColor }) => React.createElement('span',
       { 'data-ask': '1', title: tip, style: { color: accentColor } }, label, meta) })
@@ -273,7 +298,7 @@ test('muted and offline owners remain red fallbacks with explicit reasons', asyn
   } finally { await pane.close() }
 })
 
-test('sidebar owns the shared subscription without a strip; joining never starts a second reader', async () => {
+test('sidebar status owns no lanes subscription; strip refresh remains independent', async () => {
   const ctx = {}
   let starts = 0, stops = 0, updates = 0
   P.sourceFor(ctx).subscribe = () => {
@@ -281,12 +306,12 @@ test('sidebar owns the shared subscription without a strip; joining never starts
     return Object.assign(() => { stops++ }, { update() { updates++ }, refresh() {} })
   }
   const sidebar = await mount(React.createElement(P.UnlinkedAsks, { ctx }))
-  assert.equal(starts, 1)
+  assert.equal(starts, 0)
   const strip = P.attentionStore(ctx).connect({ expanded: true }, () => {}, () => {}, true)
   assert.equal(starts, 1)
-  assert.equal(updates, 1)
+  assert.equal(updates, 0)
   strip()
-  assert.equal(stops, 0)
+  assert.equal(stops, 1)
   await sidebar.close()
   assert.equal(stops, 1)
 })

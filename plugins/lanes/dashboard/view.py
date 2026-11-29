@@ -232,9 +232,8 @@ def project(snap, raw, expanded):
         view['gates'] = gates(raw['cards'], view['lanes'])
         if 'attention' in raw:
             view['attention'] = raw['attention']
-            if view['attention'].get('available'):
-                # Governor-faulted cards count as ``you`` without being attention asks.
-                assert len(view['attention']['rows']) == sum(c.get('reason') == 'you' for c in raw['cards'])
+            # Attention is a persisted canonical publication, independent of the
+            # legacy flow snapshot and its potentially older lane reason totals.
         # The same card evidence owns counts and the fleet fair-share denominator.
         fleet_running = sum(c.get('reason') == 'run' for c in raw['cards'])
         idle = [name for name, row in view['lanes'].items() if not row['ready']]

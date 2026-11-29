@@ -391,6 +391,7 @@ export function outcomeHasAsk(row, session) {
 }
 
 export function askCoverageReason(row, sessions, match = () => true) {
+  if (row.links_coverage === 'unknown') return 'Chat membership unknown'
   if (!row.links?.length || row.unlinked) return 'No linked chat'
   const owners = (sessions || []).filter(session => isAskOwner(row, session))
   if (!owners.length) return 'Linked chat not visible'
@@ -422,18 +423,69 @@ export function uncoveredAsks(view, sessions, match = () => true) {
       ((session.needs_you || []).some(ask => isAskRef(row, session, ask)) || outcomeHasAsk(row, session))))
 }
 
+// The shared SDK owns status push, reconnect and provisional resolution. The
+// lanes socket/REST cache remains only a business-metrics refresh source.
+export function canonicalAttention() {
+  const inventories = sdk.sessionState?.inventories?.()
+  if (!inventories) return { available: false, coverage: 'unknown', rows: [] }
+  const entries = sdk.sessionState.entries?.() || []
+  const rows = []
+  for (const { scope, object, resolvingCards = [] } of inventories) {
+    if (!object || object.coverage !== 'known' ||
+        Object.keys(object.errors || {}).some(key => key.startsWith('requests:'))) continue
+    for (const [key, card] of Object.entries(object.cards)) {
+      if (card.section !== 'needs_you' || !card.red || resolvingCards.includes(key)) continue
+      const action = card.view?.actions?.find(a => a.kind === 'open_card' && !a.role)
+      if (!action?.target) continue
+      const links = entries.filter(entry => Object.values(entry.view?.object?.cards || {})
+        .some(c => c.linked && c.view?.key === card.view.key))
+        .map(entry => ({ chat_gateway: entry.view.object.identity.gateway,
+          chat_profile: entry.view.object.identity.profile, chat_session: entry.view.object.identity.tip }))
+      rows.push({ id: card.id, key: card.view.key, cardKey: key, title: card.view.title,
+        target: action.target, scope, inventory_gateway: object.identity.gateway, inventory_rev: object.rev, links,
+        unlinked: links.length ? false : null, links_coverage: links.length ? 'known' : 'unknown' })
+    }
+  }
+  return { available: true, coverage: inventories.every(i => i.object?.coverage === 'known' &&
+    !Object.keys(i.object.errors || {}).some(key => key.startsWith('requests:'))) ? 'known' : 'unknown', rows }
+}
+
+export function openCanonicalAsk(row, win = globalThis.window) {
+  const target = row.target
+  const connectionId = sdk.connectionForHubGateway?.(target.gateway) ||
+    (target.gateway === row.inventory_gateway ? row.scope.connectionId : null)
+  const open = win?.__hermesKanbanOpenTask
+  if (!connectionId || !open?.supportsQualifiedOwners) return false
+  return open(target.id, target.board, connectionId, target.profile) !== false
+}
+
+export function canonicalUncoveredAsks(attention, sessions, match = () => true) {
+  const entries = sdk.sessionState?.entries?.() || []
+  return attention.rows.filter(row => !entries.some(({ scope, view }) => {
+    if (!view?.red) return false
+    const identity = view.object.identity
+    const ids = new Set([identity.tip, identity.lineage, ...(identity.aliases || [])])
+    const visible = (sessions || []).some(session => ids.has(session.id) && match(session) &&
+      !session.archived && !session.offline_cached &&
+      (!session.connection_id || session.connection_id === scope.connectionId) &&
+      (!session.profile || session.profile === scope.profile))
+    return visible && Object.entries(view.object.cards).some(([key, card]) =>
+      card.view?.key === row.key && card.linked && card.red && !view.resolvingCards?.includes(key))
+  }))
+}
+
 export function UnlinkedAsks({ ctx }) {
   const sessions = useSidebarSessions()
   const store = attentionStore(ctx)
-  const [view, setView] = useState(store.view)
+  const [, repaint] = useState(0)
   const [open, setOpen] = useState(true)
   useEffect(() => {
-    setView(store.view)
-    const unlisten = store.listen(setView)
-    const disconnect = store.connect({ hours: loadWindow(), window: flowWindow(loadWindow()), expanded: false }, () => {})
-    return () => { unlisten(); disconnect() }
+    const update = () => repaint(v => v + 1)
+    const off = [store.listen(update), sdk.sessionState?.scopes?.subscribe(update),
+      sdk.sessionState?.actions?.subscribe(update)]
+    return () => off.forEach(stop => stop?.())
   }, [store])
-  const rows = uncoveredAsks(view, sessions, store.sessionMatch)
+  const rows = canonicalUncoveredAsks(canonicalAttention(), sessions, store.sessionMatch)
   if (!rows.length || !sdk.SidebarSection || !sdk.SidebarSectionRow) return null
   return h('div', { 'data-unlinked-asks': '1', 'data-needs-you-count': rows.length },
     h(sdk.SidebarSection, { label: 'Asks outside chats', count: rows.length, open, onToggle: () => setOpen(v => !v) },
@@ -442,7 +494,7 @@ export function UnlinkedAsks({ ctx }) {
         return h('div', { key: row.key, 'data-uncovered-ask': row.id, 'data-ask-coverage-reason': reason },
           h(sdk.SidebarSectionRow, { label: row.title,
             accentColor: CARD_COLORS.you, meta: reason, tip: `${row.title}\n${reason}\n${row.id}`,
-            onSelect: () => openCard(row.id, sourceFor(ctx).target()?.connectionId || undefined) }))
+            onSelect: () => openCanonicalAsk(row) }))
       })))
 }
 

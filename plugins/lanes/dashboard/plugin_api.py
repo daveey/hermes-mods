@@ -233,6 +233,10 @@ def _make_shared_views():
 
 
 def lane_view(hours: float = 6.0, window: str = "6h", expanded: bool = False):
+    return _attention_module().attach(_cached_lane_view(hours, window, expanded))
+
+
+def _cached_lane_view(hours: float = 6.0, window: str = "6h", expanded: bool = False):
     _validate_view(hours, window, expanded)
     mods = core()
     if mods is not None and 'evidence' not in inspect.signature(mods[2].snapshot).parameters:
@@ -343,8 +347,9 @@ def _project_evidence(mods, conn, evidence, hours, window, expanded, *, variants
                 source_row = evidence.row(card['id'])
                 card['status'] = source_row['status'] if source_row else None
             _stamp_chats(evidence.conn, raw.get('cards', []))
-            from hermes_cli import kanban_governors as gov
-            raw['attention'] = _attention_module().project(raw['cards'], evidence, board=gov._board(conn))
+            # Status authority is attached only at delivery, outside this
+            # independently cached business-metrics projection.
+            raw.pop('attention', None)
             pol = mods[1].policy()
             if pol is not None:
                 raw['strip_tokens'] = token_series(evidence.conn, pol)
@@ -607,9 +612,10 @@ def rest_view(hours, window, expanded):
     _validate_view(hours, window, expanded)
     with _lock:
         generation = _generation
-    return _shared_views().get_stale(
+    view = _shared_views().get_stale(
         (hours, window, expanded), (generation, _observation_cursor()),
         lambda: _delivery_view(hours, window, expanded))
+    return _attention_module().attach(view)
 
 
 REST_REFRESH_S = 60.  # default key only; completed views still expire at 120s

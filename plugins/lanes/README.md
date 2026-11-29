@@ -86,26 +86,42 @@ companion additive Desktop SDK seams; an unhandled browser event is not a filter
 
 ## Shared human-attention coverage
 
-With the companion core API, `needs_you(card)` classifies both lane cards and
-session-panel attention. Historical block kinds alone are not current asks.
-The lane snapshot carries `attention.rows` from the same card evidence as
-`status.you`, including active chat subscriptions. Each attention key and target
-carries the source board before aggregation, so secondary-board asks match exact
-`board/id` references. The Desktop's **Asks outside chats** section shows red,
-read-only card links for headless asks and for cards whose linked chat is not
-represented by a visible red `needs_you` card entry on its exact gateway/profile.
-Muted chats remain muted, but their uncovered asks stay red here. Offline cached
-rows cannot suppress asks: their stored canonical payload is not live red paint.
-Each fallback names why it remains outside visible chat coverage. This last
-coverage partition is necessarily client-local (sidebar filters are local); it
-does not reclassify or change the server total. It never creates decision
-requests, restores retired consent controls, or grants permission to execute.
+Attention consumes persisted SessionState v2 and CardInventory; it does not
+classify raw board rows or call a session-panel reducer. `lane_view` and REST
+attach a fresh, read-only `state.db` snapshot after the lane-metrics cache. The
+reader uses the bound served-home resolver, SQLite `mode=ro`/`query_only`, and
+one transaction for inventory plus memberships; it never constructs a store or
+writer. Never-linked inventory cards therefore remain visible in an isolated
+serving process without a process-local store. Owner-qualified view keys,
+Open-card targets and `inventory_rev` are preserved. Missing/unreadable or
+incompatible publications withdraw authority; absent memberships remain
+`links_coverage: unknown`, not a claim that no chat exists.
 
-The sidebar and strip hold one refcounted subscription, so the section works
-without a mounted strip and does not add an independent poller. Blue pill
-numerals show **total running**; `+N over` is a separate borrowing annotation,
-not a subtraction from the blue count. Companion-core or membership failures
-leave attention unavailable rather than fabricating card coverage.
+Desktop **Asks outside chats** reads `sdk.sessionState.inventories()` and
+`entries()` and listens to the shared SDK's scopes/actions atoms. Source push,
+disconnect and the shared provisional-resolution latch update attention without
+a lanes GET or lanes socket update. The lanes WS explicitly omits `attention`:
+its cursor/refresh machinery is for business metrics, not a second status
+invalidation authority. An SDK without the canonical inventory seam shows no
+attention rather than falling back to cached lanes or v1 outcome fields.
+
+Visible live red SessionState cards cover matching owner-qualified asks;
+filtered, archived and offline chats cannot hide a fallback. Card navigation
+requires the qualified-owner drawer seam and preserves gateway connection,
+profile and board. These are read-only links, never decision controls. This
+client-local coverage partition does not reclassify cards, manufacture requests
+or grant permission to execute. Blue pill numerals remain **total running**;
+`+N over` is a separate business-metrics annotation.
+
+Tests: `test_persisted_attention.py` creates a real board and publishes with the
+real inventory producer, then reads through the REST router in an isolated
+interpreter with no installed store. It verifies next-read changes despite a
+frozen metrics cache, owner keys/revision, and no database creation on failure.
+`test_stream.py` verifies cached attention is not republished on the metrics
+socket. `canonical-attention.test.mjs` verifies SDK push, provisional resolution,
+disconnect, owner collisions and absence of lanes attention polling. Historical
+negative-equivalence scenarios remain in `test_session_state_v2_goldens.py` and
+`attention.test.mjs`; they do not grant legacy status authority.
 
 ## REST stale-while-revalidate
 

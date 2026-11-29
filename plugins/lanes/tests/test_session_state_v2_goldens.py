@@ -85,12 +85,13 @@ def observe(board, scenario):
             assert evidence.rows[0]['id'] == remote_id
         out['cards'] = sorted(({k: card.get(k) for k in ('step', 'reason', 'status', 'lane', 'wait', 'governor', 'age_h')}
                                for card in raw['cards']), key=lambda c: json.dumps(c, sort_keys=True))
-        out['attention'] = raw['attention']
+        assert 'attention' not in raw, 'cached metrics must not carry status authority'
+        out['attention'] = api._attention_module().project()
         views = {}
         for name, expanded in (('collapsed', False), ('expanded', True)):
             view = api._view_module().project(snap, raw, expanded)
             views[name] = {'status': view['status'], 'totals': view['totals'], 'gates': view['gates'],
-                           'attention_rows': len(view['attention']['rows'])}
+                           'attention_rows': len(out['attention']['rows'])}
         out['view'] = views['collapsed']
         out['expanded_view'] = 'same' if views['expanded'] == views['collapsed'] else views['expanded']
     text = json.dumps(out, sort_keys=True)
@@ -109,7 +110,14 @@ def test_scenario_matches_golden(board, scenario):
         golden[scenario['id']] = seen
         S.GOLDEN.write_text(json.dumps(golden, indent=1, sort_keys=True) + '\n')
         return
-    assert seen == json.loads(S.GOLDEN.read_text())[scenario['id']]
+    expected = json.loads(S.GOLDEN.read_text())[scenario['id']]
+    # P0 goldens deliberately predate the persisted store. Keep their historical
+    # flow/count baseline; G6 must now refuse attention authority without a
+    # captured CardInventory, even when the legacy flow says ``you``.
+    expected['attention'] = {'available': False, 'coverage': 'unknown', 'rows': [],
+                             'reason': 'Canonical attention is unavailable'}
+    expected['view']['attention_rows'] = 0
+    assert seen == expected
 
 
 def test_support_import_ignores_same_name_module_cache(monkeypatch):
