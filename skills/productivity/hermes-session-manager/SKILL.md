@@ -236,6 +236,7 @@ say what's running, never what needs the user.
   this chat as its origin (`via=created`, empty `notify-list`) can't be detached (`edit --session-id` refuses
   empty); if it is lane-gated with no runner, move the defect to a HERMES-NOTE comment and archive it with
   restore steps.
+- "Too many chats track the same cards" / one session per card: follow [Card link dedupe](references/card-link-dedupe.md).
 - Verify completion with `hermes sessions outcome <id> --refresh --json`, then read it back; without
   `--refresh` the command only reads stored state. Live card links can restore `waiting` after a done declaration. Trace remote links to the
   owner's `kanban notify-list <task> --json` and the card's named canonical origin. Remove only a demonstrably
