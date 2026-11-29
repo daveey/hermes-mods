@@ -1585,30 +1585,24 @@ def _choice_labels(value: Any) -> list[str]:
             if isinstance(c, dict) and isinstance(c.get("label"), str) and c["label"].strip()]
 
 
+def _persisted_state():
+    import importlib.util
+    spec = importlib.util.spec_from_file_location(__name__ + '_persisted_state', Path(__file__).with_name('persisted_state.py'))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
 def session_human_asks(session_id: str) -> list[dict]:
-    """Asks waiting on the user from cards linked to this chat (created, shepherded, subscribed, or remote origin
-    cards), via core's session_tasks. Local rows don't carry human_request, so it is read from their board."""
-    from hermes_cli import kanban_session_activity as ksa  # type: ignore
-    rows = ksa.session_tasks(_lineage(session_id), tuple(getattr(ksa, "BLOCKED_STATUSES", ("blocked", "triage"))))
-    need = [r for r in rows if "human_request" not in r and r.get("id")]
-    if need:
-        by_board: dict[str, list] = {}
-        for r in need:
-            by_board.setdefault(str(r.get("board") or "default"), []).append(r)
-        for path in ksa._board_db_paths():
-            slug = path.parent.name if path.parent.parent.name == "boards" else "default"
-            if slug not in by_board:
-                continue
-            conn = _ro_connect(path, timeout=2)
-            try:
-                for r in by_board[slug]:
-                    got = conn.execute("select status, block_kind, human_request from tasks where id=?",
-                                       (r["id"],)).fetchone()
-                    if got:
-                        r.update(status=got[0], block_kind=got[1], human_request=got[2])
-            finally:
-                conn.close()
-    return linked_human_asks(rows)
+    """Read core's bound open asks from one persisted lineage publication."""
+    reader = _persisted_state()
+    objects = reader.read_states(_hermes_home() / 'state.db', session_id)
+    if not objects or not reader.known(objects[0]):
+        raise RuntimeError('SessionState coverage unknown')
+    obj = objects[0]
+    return [{'id': a.get('card') or a['id'], 'title': obj['cards'].get(a.get('card'), {}).get('title', ''),
+             'action': a['question'], 'choices': [c['label'] for c in a.get('choices', []) if c.get('label')],
+             'session_state_rev': obj['rev']} for a in obj.get('asks', []) if a.get('state') == 'open']
 
 
 _WORD = re.compile(r"[a-z0-9][a-z0-9./_-]{3,}")

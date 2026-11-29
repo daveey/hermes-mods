@@ -771,30 +771,22 @@ def test_denied_ask_nudge_and_outcome_records_carry_the_ask_ids(tmp_path, monkey
     assert outc["resolved"] is True and outc["asks"] == []
 
 
-def test_session_human_asks_reads_local_human_request_from_the_board(tmp_path, monkeypatch):
-    """Local session_tasks rows carry no human_request: it is read from the card's board; a running card is not an ask."""
-    import sqlite3
-    import types
-    db = tmp_path / "kanban.db"
-    c = sqlite3.connect(db)
-    c.execute("create table tasks (id text, status text, block_kind text, human_request text)")
-    c.execute("insert into tasks values ('t_f68', 'blocked', 'needs_input', ?)", (json.dumps(_ASK),))
-    c.execute("insert into tasks values ('t_run', 'running', NULL, ?)", (json.dumps(_ASK),))
-    c.commit()
-    c.close()
-    fake = types.SimpleNamespace(
-        BLOCKED_STATUSES=("blocked", "triage"), _board_db_paths=lambda: [db],
-        session_tasks=lambda ids, statuses: [{"id": "t_f68", "title": "askevepodcast GitHub", "status": "blocked",
-                                              "board": "default"},
-                                             {"id": "t_run", "title": "other", "status": "blocked", "board": "default"}])
-    import sys
-    pkg = sys.modules.get("hermes_cli") or types.ModuleType("hermes_cli")
-    monkeypatch.setitem(sys.modules, "hermes_cli", pkg)
-    monkeypatch.setattr(pkg, "kanban_session_activity", fake, raising=False)
-    monkeypatch.setitem(sys.modules, "hermes_cli.kanban_session_activity", fake)
-    monkeypatch.setattr(rc, "_lineage", lambda sid: [sid])
-    got = rc.session_human_asks("chat")
-    assert got == [{"id": "t_f68", "title": "askevepodcast GitHub", "action": _ASK["action"]}]
+def test_session_human_asks_reads_bound_publication_not_the_board(tmp_path, monkeypatch):
+    """A running card with old request prose cannot become an ask; core's binding wins."""
+    from test_g6_persisted_state import publish, state
+    obj = state()
+    obj['identity'].update(lineage='chat', tip='chat')
+    obj['cards'] = {
+        'default/t_f68': {'title': 'askevepodcast GitHub'},
+        'default/t_run': {'title': 'other'}}
+    obj['asks'] = [{'id': 'request', 'card': 'default/t_f68', 'question': _ASK['action'],
+                    'state': 'open', 'choices': []}]
+    publish(tmp_path / 'state.db', obj)
+    monkeypatch.setattr(rc, '_hermes_home', lambda: tmp_path)
+    # The adapter's root alias is fixture-owned; query it instead of any raw board projection.
+    got = rc.session_human_asks('tip')
+    assert got == [{'id': 'default/t_f68', 'title': 'askevepodcast GitHub',
+                    'action': _ASK['action'], 'choices': [], 'session_state_rev': 71}]
 
 
 def test_denied_ask_skips_a_reply_that_already_tells_the_ask():
