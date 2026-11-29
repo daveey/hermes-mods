@@ -326,6 +326,12 @@ class Store:
 
     def gate(self, sid: str, rule: str, key: str, turn: int, demoted: Optional[list] = None) -> tuple[bool, str]:
         """May `rule` (instance `key`) be shown in session `sid` at user turn `turn`? Records the show when yes."""
+        try:  # per-rule off switch (off.py): a listed rule (or tip:<id>, or "tips" for every tip) never shows
+            off = _cache.load_sibling(_HERE, "off")
+            if off.is_off(rule, *(("tips",) if str(rule).startswith("tip:") else ()), sid=sid, log=self.log):
+                return False, "off"
+        except Exception:
+            pass
         s = self.session(sid)
         if key in s.get("shown_keys", []) or key in s.get("digest_keys", []):
             return False, "already_shown"
@@ -453,6 +459,11 @@ def tip_candidates(store: Store, sid: str, counts: dict, sig: dict, db_path: Opt
     COACH_TIPS=0 turns them off (the bus rules keep working)."""
     if os.environ.get("COACH_TIPS", "1").lower() in ("0", "off", "false", "no"):
         return []
+    try:  # "tips" on the per-rule off-list (off.py) turns every tip off; tip:<id> is checked by the gate
+        if _cache.load_sibling(_HERE, "off").is_off("tips", sid=sid, log=store.log):
+            return []
+    except Exception:
+        pass
     try:
         cur = curriculum_mod()
         facts = cur.Facts(counts["ids"], db_path or hermes_home() / "state.db", store.clock)

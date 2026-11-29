@@ -88,7 +88,27 @@ def now() -> float:
     return time.time()
 
 
+def _coach_off(*names: str, sid: str = "", log=None) -> bool:
+    """True when coach's per-rule off-list (off.py: COACH_OFF / settings.off) names any of `names`."""
+    try:
+        import importlib.util as _ilu
+        import sys as _sys
+        from pathlib import Path as _P
+        cache = _sys.modules.get("_coach_module_cache")
+        if cache is None:
+            spec = _ilu.spec_from_file_location("_coach_module_cache", _P(__file__).resolve().parent / "module_cache.py")
+            assert spec and spec.loader
+            cache = _ilu.module_from_spec(spec)
+            spec.loader.exec_module(cache)
+            cache = _sys.modules.setdefault("_coach_module_cache", cache)
+        return bool(cache.load_sibling(_P(__file__).resolve().parent, "off").is_off(*names, sid=sid, log=log))
+    except Exception:
+        return False
+
+
 def enabled() -> bool:
+    if _coach_off(RULE):
+        return False
     return os.environ.get("COACH_ANSWER_FIRST", "1").strip().lower() not in ("0", "off", "false", "no")
 
 

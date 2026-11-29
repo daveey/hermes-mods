@@ -1421,7 +1421,13 @@ STATUS_FRESH_NUDGE = (
 
 
 def status_fresh_enabled() -> bool:
-    """Env COACH_STATUS_FRESH, then config plugins.entries.coach.settings.status_fresh; default on."""
+    """Env COACH_STATUS_FRESH, then config plugins.entries.coach.settings.status_fresh; default on. The per-rule off-list
+    (off.py) naming status_fresh turns it off too."""
+    try:
+        if _cache.load_sibling(_HERE, "off").is_off("status_fresh"):
+            return False
+    except Exception:
+        pass
     raw = os.environ.get("COACH_STATUS_FRESH")
     if raw is None:
         try:
@@ -1457,7 +1463,13 @@ def turn_tool_calls(turn_messages: Any) -> int:
 
 
 def status_plain_enabled() -> bool:
-    """Env COACH_STATUS_PLAIN, then config plugins.entries.coach.settings.status_plain; default on."""
+    """Env COACH_STATUS_PLAIN, then config plugins.entries.coach.settings.status_plain; default on. The per-rule off-list
+    (off.py) naming status_plain turns it off too."""
+    try:
+        if _cache.load_sibling(_HERE, "off").is_off("status_plain"):
+            return False
+    except Exception:
+        pass
     raw = os.environ.get("COACH_STATUS_PLAIN")
     if raw is None:
         try:
@@ -4399,6 +4411,11 @@ def settings() -> dict:
     right (recall 0.11); unverified found no usable signal, so it is off by default."""
     raw = os.environ.get("COACH_REPLY_RULES", ",".join(DEFAULT_RULES))
     rules = [] if raw.strip().lower() in ("", "none", "0", "off") else [r for r in raw.split(",") if r in RULES]
+    try:  # the per-rule off-list (off.py: COACH_OFF / settings.off) drops listed rules
+        _off = _cache.load_sibling(_HERE, "off").rules()
+        rules = [r for r in rules if r not in _off]
+    except Exception:
+        pass
     try:
         th = float(os.environ.get("COACH_REPLY_THRESHOLD", "0.7"))
     except ValueError:

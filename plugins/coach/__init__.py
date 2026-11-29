@@ -128,6 +128,14 @@ def build(store=None, checkout=None, selfheal_sync=False, selfheal_llm=None, sel
     same process, so a plugin reload mid-turn keeps the turn's open nudges; None = private state (tests)."""
     core, rules = _load("core"), _load("agent_rules")
     store = store or core.Store()
+
+    def _rule_off(rule: str, sid: str = "") -> bool:
+        """Per-rule off switch (off.py: COACH_OFF / settings.off); logs {"event": "off"} once per session."""
+        try:
+            return bool(_load("off").is_off(rule, sid=sid, log=store.log))
+        except Exception:
+            return False
+
     coach = rules.AgentCoach(checkout if checkout is not None else rules.default_live_checkout(), signals=store)
     goal_gate = _load("goal_disposition").build_gate(store)
     shared: dict = live if live is not None else {}
@@ -210,7 +218,8 @@ def build(store=None, checkout=None, selfheal_sync=False, selfheal_llm=None, sel
             prev = coach.loop_state(session_id).get("last_reply") or ""
             # Check before scheduling: a disabled call must not wake after its caller's
             # temporary environment has been restored and start an auxiliary LLM call.
-            if os.environ.get("COACH_LESSONS", "1").strip().lower() not in ("0", "off", "false", "no"):
+            if os.environ.get("COACH_LESSONS", "1").strip().lower() not in ("0", "off", "false", "no") \
+                    and not _rule_off("lessons", session_id):
                 _bg_thread(_lesson_bg, session_id, user_message, prev)
             _selfheal_run(_selfheal_complaint, session_id, user_message,
                           prev or _last_assistant(conversation_history), platform, parent_session_id,
@@ -595,7 +604,7 @@ def build(store=None, checkout=None, selfheal_sync=False, selfheal_llm=None, sel
         except Exception as exc:
             log.debug("coach pre_tool_call: %s", exc)
             return None
-        if not what:
+        if not what or _rule_off("live_checkout", session_id):
             return None
         log.info("coach blocked live-checkout change: %s", what)
         try:

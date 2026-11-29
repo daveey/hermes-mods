@@ -216,7 +216,13 @@ def _assess_self_verify(state: dict, turn: int, user_text: str) -> Optional[dict
 
 
 def enabled() -> bool:
-    """Env COACH_RELAY_REPEAT, then config plugins.entries.coach.settings.relay_repeat; default on."""
+    """Env COACH_RELAY_REPEAT, then config plugins.entries.coach.settings.relay_repeat; default on. The per-rule
+    off-list (off.py) naming relay_repeat turns it off too."""
+    try:
+        if _cache.load_sibling(_HERE, "off").is_off("relay_repeat"):
+            return False
+    except Exception:
+        pass
     raw: Any = os.environ.get("COACH_RELAY_REPEAT")
     if raw is None:
         try:
