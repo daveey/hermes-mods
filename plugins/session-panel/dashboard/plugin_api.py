@@ -3022,7 +3022,9 @@ class FileWatch:
         # Bind lexical ancestors AND every symlink target's ancestors. Merely
         # resolving the final target misses replacement of an intermediate link.
         guards: dict[str, set] = {}
-        pending = list(want)
+        # Start from original lexical paths too: collapsing a missing parent
+        # above a dangling symlink must not discard its target dependencies.
+        pending = list(want) + [str(Path(f).parent) for f in files] + list(self._inventory_dirs)
         seen = set()
         while pending:
             child = Path(os.path.abspath(pending.pop()))
