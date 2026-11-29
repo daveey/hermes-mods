@@ -27,7 +27,7 @@ Read the stored canonical stripe instead of probing sessions one by one or readi
 
 ## Historical timers and current ask authority
 
-Retained sidebar clocks are historical display evidence, not current ask authority: unknown/expired card observations must not paint a formerly blocked timer red or announce Needs you. Keep per-category uncertainty separate: an unknown deploy watch must not grey a separate fresh human ask. Test mixed-status rows alongside answered/running cards and retained/expired timers.
+Retained sidebar clocks are historical display evidence, not current ask authority: unknown/expired card observations must not paint a formerly blocked timer red or announce Needs you. Preserve running sky and deploy purple category history with explicit unknown/last-confirmed labeling; do not neutralize every non-waiting timer to suppress stale blocked red. Keep per-category uncertainty separate: an unknown deploy watch must neither grey nor dim a separate fresh human ask. Inventory complete mounted timer consumers before editing, then test mixed running/deploy/blocked rows under explicit unknown, expired observation, retained remount and local tick expiry; count/continuity assertions alone miss category-color regressions. Assert computed CSS where the test DOM supports it (Tailwind OKLCH is not implemented by all jsdom versions), actual utility classes, text and aria labels. Keep non-deploy wait admission/retention policy separate from this presentation contract.
 
 ## Row squares, ETA readout, Background counts
 
