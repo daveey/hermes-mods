@@ -308,6 +308,17 @@ def _close_bounded(loader, registration, end):
     # this exact worker; a retry never starts a second close beside it.
     closes = loader.__dict__.setdefault('handoff_closes', {})
     key = id(registration)
+    if key in closes:
+        _, released, errors, worker = closes[key]
+        # Callers hold handoff_lock, so no start can still be in progress here.
+        # A start failure before launch and a settled failed close can be retried
+        # against the same registration. A launched worker (even when start()
+        # raised) keeps custody until it exits; successful closes are consumed
+        # below, never repeated.
+        if released.is_set() and errors:
+            worker.join(max(0., end - time.monotonic()))
+        if worker.ident is None or (released.is_set() and errors and not worker.is_alive()):
+            del closes[key]
     if key not in closes:
         released, errors = threading.Event(), []
         def close():
