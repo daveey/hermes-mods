@@ -163,7 +163,16 @@ def _mark_local_seen(key):
 def _local_key(mirror, owner):
     """Warm is per action store and owner: another store (a test's, a profile's) has not held this owner's result."""
     store = getattr(mirror, 'store', None)
-    return encoded([str(getattr(store, 'path', None)), owner])
+    parts = [str(getattr(store, 'path', None)), owner]
+    scope = getattr(mirror, 'memo_scope', None)
+    return encoded(parts if scope is None else [scope, *parts])
+
+
+def _owner_key(mirror, owner):
+    """Retain legacy keys; explicit writers partition all caches by incarnation."""
+    if getattr(mirror, 'memo_scope', None) is None:
+        return encoded(owner)
+    return _local_key(mirror, owner)
 
 
 def _local_seen(key):
@@ -183,7 +192,7 @@ def _schedule(mirror, owner, passes):
     Every call, a duplicate included, starts a worker while passes are queued and a slot is free, so a queued
     pass is never left without one (a worker exiting, dying or failing to start is replaced by the next poll)."""
     global _BACKGROUND_WORKERS_ALIVE
-    key = encoded(owner)
+    key = _owner_key(mirror, owner)
     with _BACKGROUND_LOCK:
         pending = _BACKGROUND_PENDING.get(key)
         if pending is not None:
@@ -455,9 +464,16 @@ class Mirror:
         session_exists=None,
         tip=None,
         session_present=None,
+        state_path=None,
+        memo_scope=None,
+        remote_factory=None,
+        release_runs=None,
     ):
         self.core, self.store, self.backend = core, store, backend
-        self.remote = _remote_module().Remote(self)
+        self._state_path = Path(state_path) if state_path is not None else None
+        self.memo_scope = encoded(memo_scope) if memo_scope is not None else None
+        self.release_runs = release_runs
+        self.remote = (_remote_module().Remote(self) if remote_factory is None else remote_factory(self))
         board_source = core.kanban_boards if boards is None else boards
         self.boards = dict(board_source() if callable(board_source) else board_source)
         self.session_exists = session_exists or self._user_session
@@ -485,9 +501,12 @@ class Mirror:
         if ready is not None:
             _SCHEMA_READY.add(ready)
 
+    def _state_db(self):
+        return self._state_path if self._state_path is not None else self.core._state_db()
+
     def _session_row(self, sid):
         # Read failure is not evidence that a card lost its owner.
-        with _kept(self.core._state_db()) as c:
+        with _kept(self._state_db()) as c:
             return c.execute(
                 "SELECT id,parent_session_id,end_reason,source FROM sessions WHERE id=?",
                 (sid,),
@@ -510,7 +529,7 @@ class Mirror:
             )
         except ImportError as exc:
             raise OSError("Core continuation resolver unavailable") from exc
-        with _kept(self.core._state_db()) as c:
+        with _kept(self._state_db()) as c:
             chain = _walk_compression_chain(
                 sid, lambda s: c.execute(_CHAIN_STEP_SQL, (s,)).fetchone()
             )
@@ -1010,7 +1029,7 @@ class Mirror:
         if fresh_s <= 0:
             self.reconcile(owner)
             return
-        key = encoded(owner)
+        key = _owner_key(self, owner)
         passes = set()
         if not _remote_fresh(key, fresh_s):
             # Stale: the remote pass runs on a background worker, never on this request thread; a remote ask it
@@ -1033,7 +1052,7 @@ class Mirror:
 
         False when the projection deferred (an unknown snapshot, e.g. an unreachable owner gateway): routine and
         possibly long-lived, so not an error; the owner stays stale. Real failures raise."""
-        key = encoded(owner)
+        key = _owner_key(self, owner)
         started = time.monotonic()
         if self.remote.reconcile(owner) is False:
             return False
@@ -1142,20 +1161,20 @@ class Mirror:
             with _stage('local_reconcile'):
                 self._reconcile_local(owner, True)
         except BaseException:
-            _clear_remote_fresh(encoded(owner))
+            _clear_remote_fresh(_owner_key(self, owner))
             raise
         _mark_local_seen(_local_key(self, owner))
         if error:
             if run:
-                _clear_remote_fresh(encoded(owner))
+                _clear_remote_fresh(_owner_key(self, owner))
             raise RuntimeError(error)
         # A memo hit does not renew the canonical remote observation clock.
         if run:
-            _mark_remote_fresh(encoded(owner), now)
+            _mark_remote_fresh(_owner_key(self, owner), now)
 
     def reconcile(self, owner, *, strict=False):
         self.core.validate_owner(owner)
-        key = encoded(owner)
+        key = _owner_key(self, owner)
         started = time.monotonic()
         deferred = None
         try:
@@ -1180,7 +1199,7 @@ class Mirror:
 
     def _reconcile_local(self, owner, strict, *, force_full=False):
         with _accounted_pass("user_steps.mirror_reconcile") as acct:
-            okey = encoded(owner)
+            okey = _owner_key(self, owner)
             if force_full:
                 # The local-seen LRU may evict an owner whose keyed memo survives.
                 # Clear it before work, including when the cold full pass raises.
@@ -1260,7 +1279,7 @@ class Mirror:
                 parts.append((board, digest[0]))
                 session_ids.update(digest[1])
                 subscriber_ids.update(digest[2])
-            with _kept(self.core._state_db()) as c:
+            with _kept(self._state_db()) as c:
                 # Include subscriber sources so custom-source compression descendants
                 # invalidate on insert/delete. Creator sources must NOT expand this
                 # shape: a kanban creator would key unrelated worker-session churn.

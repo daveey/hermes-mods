@@ -94,7 +94,7 @@ def test_external_projection_encoding_is_not_a_producer_identity(monkeypatch):
         seen.append(body)
         return Response(wire, media_type='application/json')
     monkeypatch.setitem(sys.modules, 'hermes_cli.serve_producer_runtime', types.SimpleNamespace(projection_response=projection))
-    monkeypatch.setattr(api, '_external_projection', lambda: object())
+    monkeypatch.setattr(api, '_external_projection', lambda: types.SimpleNamespace(read=lambda key: None))
     app = FastAPI()
     app.include_router(api.router)
     with TestClient(app) as client:
@@ -123,7 +123,7 @@ def test_gzip_exact_boundary_unknown_encoding_and_errors(monkeypatch):
     asyncio.run(check())
     original = Response(b'{"detail":"unavailable"}', status_code=503, headers={'Retry-After': '1'})
     monkeypatch.setitem(sys.modules, 'hermes_cli.serve_producer_runtime', types.SimpleNamespace(projection_response=lambda *a: original))
-    monkeypatch.setattr(api, '_external_projection', lambda: object())
+    monkeypatch.setattr(api, '_external_projection', lambda: types.SimpleNamespace(read=lambda key: None))
     app = FastAPI()
     app.include_router(api.router)
     with TestClient(app) as client:

@@ -38,7 +38,8 @@ def test_paired_readers_ignore_unreadable_process_home(api, worlds, tripwires, m
         rows = add_cards([{'id': 't_explicit', 'board': 'default', 'status': 'ready'}],
                          gateway='gw-explicit', profile='default')
         assert rows[0]['execution_observations'][0]['identity']['gateway'] == 'gw-explicit'
-        assert 'chat' in reader.reconcile_sources(['chat'])
+        # A complete supported local producer now reconciles without ambient discovery.
+        assert reader.reconcile_sources(['chat']) == set()
         assert tripwires == []
     finally:
         reader.release()

@@ -21,6 +21,8 @@ def test_concurrent_requests_keep_their_own_captured_authority(api, monkeypatch)
 
     class Relay:
         partitioned = True
+        def read(self, key):
+            return None
         def bind_partition(self, value):
             self.bound = value
 

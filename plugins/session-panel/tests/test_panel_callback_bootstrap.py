@@ -57,7 +57,7 @@ def test_manifest_authenticates_registration_support_closure(tmp_path, monkeypat
     real_registrations(tmp_path, monkeypatch)
     manifest = load_api()._panel_provider_spec()['manifest']
     support = manifest['callback_bootstrap']
-    assert set(support) == {'kanban-honest-done', 'chat-closeout'}
+    assert set(support) == {'kanban-honest-done', 'chat-closeout', '__shared__'}
     assert set(support['chat-closeout']['files']) == {'__init__.py', 'core.py', 'waiting_inputs.py', 'hook_work.py'}
     assert 'core.py' in support['kanban-honest-done']['files']
     assert '__init__.py' not in support['kanban-honest-done']['files']

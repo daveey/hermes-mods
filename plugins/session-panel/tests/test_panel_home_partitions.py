@@ -104,12 +104,15 @@ def stub_set(provider_mod, api_mod):
 
 def test_default_partition_factory_binds_the_authorized_home(provider_mod, api, twins, monkeypatch):
     contexts = []
-    def make(actual_api, *, home_context):
+    sources = {'hub_db': '/fixture/installation/hub.db', 'mail_config': '/fixture/mail.json',
+               'key_file': '/fixture/gateway.key'}
+    def make(actual_api, *, home_context, installation):
         assert actual_api is api
+        assert installation == {'remote_sources': sources}
         contexts.append(home_context)
         return StubProducer('actual-default-factory')
     monkeypatch.setattr(provider_mod, 'PanelProducer', make)
-    producers = provider_mod.PanelProducerSet(api)
+    producers = provider_mod.PanelProducerSet(api, remote_sources=sources)
     bound = binding(twins['a'])
     try:
         assert producers(request_payload(bound)) == b'{"label":"actual-default-factory"}'
@@ -454,6 +457,21 @@ def _complete_cut(gate, installation):
                         errors=(), _acquisition=gate._acquisition)
 
 
+def published_demand(relay, payload, timeout=60):
+    """A cold source refuses its first demand; a later browser retry re-enqueues it.
+
+    Keep the original acceptance clock: retries must not extend browser interest.
+    """
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        key = relay.submit(payload)
+        wire = relay.read(key)
+        if wire is not None:
+            return wire
+        time.sleep(0.05)
+    raise AssertionError(f'no publication: {relay.error}')
+
+
 def test_real_exec_shared_child_isolates_equal_label_homes_and_revokes(api, twins, tmp_path, monkeypatch):
     seed_home(twins['a'], session='chat', marker='MARK-A')
     seed_home(twins['b'], session='chat', marker='MARK-B')
@@ -484,10 +502,9 @@ def test_real_exec_shared_child_isolates_equal_label_homes_and_revokes(api, twin
         # Lanes own computation: the first answer can precede the bundle, so ask again until it carries the data.
         deadline = time.monotonic() + 90
         while time.monotonic() < deadline:
-            key = relay.submit({'body': {'sessions': ['chat'], '_wire_identity': {'feed': 'fx', 'profile': who}},
-                                'accepted': time.monotonic() - 1})
-            assert wait_until(lambda: relay.read(key) is not None, timeout=60)
-            text = relay.read(key).decode()
+            text = published_demand(relay, {
+                'body': {'sessions': ['chat'], '_wire_identity': {'feed': 'fx', 'profile': who}},
+                'accepted': time.monotonic() - 1}).decode()
             if marker in text:
                 return text
             time.sleep(0.2)
@@ -553,9 +570,9 @@ def test_real_exec_event_attach_is_partitioned_and_revoked_with_the_binding(api,
     try:
         first, second = attach('a', a), attach('b', b)
         for relay, who in ((first, 'researcher'), (second, 'researcher')):  # demand each home's bundle first
-            key = relay.submit({'body': {'sessions': ['chat'], '_wire_identity': {'feed': 'fx', 'profile': who}},
-                                'accepted': time.monotonic() - 1})
-            assert wait_until(lambda relay=relay, key=key: relay.read(key) is not None, timeout=60)
+            published_demand(relay, {
+                'body': {'sessions': ['chat'], '_wire_identity': {'feed': 'fx', 'profile': who}},
+                'accepted': time.monotonic() - 1})
         first.set_event_sink(seen['a'].append)
         second.set_event_sink(seen['b'].append)
         assert wait_until(lambda: seen['a'] and seen['b'], timeout=60)

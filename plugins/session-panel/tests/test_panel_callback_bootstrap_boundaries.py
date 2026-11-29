@@ -67,9 +67,10 @@ def test_preexisting_callback_namespace_refused(prepared, monkeypatch, suffix):
 
 def test_empty_inventory_imports_no_registrar(prepared, monkeypatch):
     module, _ = prepared
-    assert module.capture_support({'done': {}, 'waiting': {}}) == {}
+    support = module.capture_support({'done': {}, 'waiting': {}})
+    assert set(support) == {'__shared__'}
     monkeypatch.setattr(module.importlib, 'import_module', lambda *a: pytest.fail('empty bootstrap imported'))
-    module.bootstrap({'callback_registry': {'done': {}, 'waiting': {}}, 'callback_bootstrap': {}})
+    module.bootstrap({'callback_registry': {'done': {}, 'waiting': {}}, 'callback_bootstrap': support})
 
 
 def test_verified_loader_executes_frozen_source_not_replaced_disk_or_pyc(prepared, tmp_path):
@@ -122,11 +123,13 @@ def test_support_file_symlink_cannot_escape_authenticated_root(prepared, tmp_pat
     foreign = tmp_path / 'foreign.py'
     foreign.write_text('raise AssertionError("must never execute")\n')
     (root / '__init__.py').symlink_to(foreign)
+    shared_path = module._shared_path()
+    monkeypatch.setattr(module, '_shared_path', lambda: shared_path)
     monkeypatch.setattr(module, '_root', lambda name: root)
     manifest = copy.deepcopy(manifest)
     # Keep only chat-closeout so the first checked member is the escape.
     manifest['callback_registry']['done'] = {}
-    manifest['callback_bootstrap'] = {'chat-closeout': {
+    manifest['callback_bootstrap'] = {'__shared__': manifest['callback_bootstrap']['__shared__'], 'chat-closeout': {
         'root': str(root), 'files': {name: hashlib.sha256(b'').hexdigest()
                                   for name in ('__init__.py', 'core.py', 'waiting_inputs.py', 'hook_work.py')}}}
     with pytest.raises(ProtocolError, match='escapes root'):

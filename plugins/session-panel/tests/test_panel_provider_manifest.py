@@ -28,7 +28,11 @@ def test_panel_spec_carries_a_complete_verifiable_manifest(monkeypatch):
         monkeypatch.delenv(name, raising=False)
     spec = load_api()._panel_provider_spec()
     manifest = spec['manifest']
-    assert set(manifest) == {'version', 'providers', 'callbacks', 'callback_registry', 'callback_bootstrap', 'modes', 'facts'}
+    assert set(manifest) == {'version', 'providers', 'callbacks', 'callback_registry', 'callback_bootstrap',
+                             'dependencies', 'modes', 'facts'}
+    roots = {Path(entry['root']).name: entry['files'] for entry in manifest['dependencies']}
+    assert set(roots) == {'user-steps', 'hub-sync'}
+    assert 'bound_remote.py' in roots['user-steps'] and 'hubview.py' in roots['hub-sync']
     assert manifest['callbacks'] == {'done': [], 'waiting': []}
     assert manifest['facts'] == {'HERMES_FACTS_PANEL': True}
     assert manifest['modes'] == {'HERMES_PANEL_COALESCE': True, 'HERMES_PANEL_DUTY': True,

@@ -300,12 +300,13 @@ def test_current_api_adds_one_canonical_lane_to_feed_resumed_by_older_api(monkey
         core.PROCESS_FEED.stopped.set()
         core.RESTART = old_namespace['feed']
         f = core.RESTART()
-        f.changes(['S1'])
         def delivered(payload):
             model = payload.get('bundles', {}).get('S1', {}).get('model', {})
             if model.get('header', {}).get('state') == 'done':
                 published.set()
+        monkeypatch.setattr(api, '_emit', delivered)
         f.emit = delivered
+        f.changes(['S1'])
         assert not hasattr(f.readers, 'decision_inputs')
         assert not getattr(f, '_decision_thread', None)
         assert api.feed() is f

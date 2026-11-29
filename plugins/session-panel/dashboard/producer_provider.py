@@ -60,18 +60,25 @@ def open_provider(config):
         raise RuntimeError('producer process bootstrapped an agent')
     name = '_session_panel_producer_api_v1'
     path = Path(__file__).with_name('plugin_api.py')
-    spec = importlib.util.spec_from_file_location(name, path)
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[name] = module
-    spec.loader.exec_module(module)
     provider = config.get('provider') if isinstance(config, dict) else None
     if isinstance(provider, dict) and 'callback_registry' in provider.get('manifest', {}):
-        module._callback_bootstrap_mod().bootstrap(provider['manifest'])
+        bootstrap_spec = importlib.util.spec_from_file_location(
+            '_session_panel_callback_bootstrap', path.with_name('callback_bootstrap.py'))
+        bootstrap = importlib.util.module_from_spec(bootstrap_spec)
+        sys.modules[bootstrap_spec.name] = bootstrap
+        bootstrap_spec.loader.exec_module(bootstrap)
+        module = bootstrap.load_provider_api(path, provider['manifest'])
+        bootstrap.bootstrap(provider['manifest'])
+    else:
+        spec = importlib.util.spec_from_file_location(name, path)
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[name] = module
+        spec.loader.exec_module(module)
     home_context = config.get('home_context') if isinstance(config, dict) else None
     installation = config.get('installation') if isinstance(config, dict) else None
     spec = config.get('provider') if isinstance(config, dict) else None
     if isinstance(spec, dict) and spec.get('partitioned'):
-        return PanelProducerSet(module)
+        return PanelProducerSet(module, remote_sources=spec.get('remote_sources'))
     return PanelProducer(module, home_context=home_context, installation=installation)
 
 
@@ -82,8 +89,9 @@ class PanelProducerSet:
 
     MAX_PARTITIONS = 8
 
-    def __init__(self, api, *, factory=None):
+    def __init__(self, api, *, factory=None, remote_sources=None):
         self.api = api
+        self.remote_sources = remote_sources
         self._factory = factory or self._make
         self._lock = threading.Lock()
         self._parts = OrderedDict()  # identity -> PanelProducer, least recently used first
@@ -92,7 +100,8 @@ class PanelProducerSet:
         ctx = self.api._home_context_mod().PanelHomeContext.from_authorized_home(
             binding.home, lifecycle_generation=binding.lifecycle_generation,
             authorization_generation=binding.authorization_generation)
-        return PanelProducer(self.api, home_context=ctx)
+        return PanelProducer(self.api, home_context=ctx,
+                             installation={'remote_sources': self.remote_sources})
 
     def _close_home(self, home):
         with self._lock:
@@ -264,12 +273,15 @@ class PanelProducer:
             if lane is not None:
                 lane.service_wake.set()
         try:
-            wire = f.prepared_changes_bytes(sessions, since=body.get('since', 0), epoch=body.get('epoch'))
-            unavailable = self._unavailable_error(sessions)
-            if unavailable is not None:
-                raise unavailable
-            if any(session in f.failures and session not in f._wire[2] for session in sessions):
-                raise RuntimeError('panel source capture unavailable')
+            with f.lock:
+                unavailable = self._unavailable_error(sessions)
+                if unavailable is not None:
+                    raise unavailable
+                if any(session in f.failures and session not in f._wire[2] for session in sessions):
+                    raise RuntimeError('panel source capture unavailable')
+                if any(session not in f._wire[2] for session in sessions[:200]):
+                    raise RuntimeError('panel output cold or missing: source publication unavailable')
+                wire = f.prepared_changes_bytes(sessions, since=body.get('since', 0), epoch=body.get('epoch'))
             return prefix + wire[1:]
         finally:
             self.readers.release()

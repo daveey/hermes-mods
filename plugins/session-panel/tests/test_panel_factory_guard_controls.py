@@ -21,13 +21,15 @@ def test_provider_factory_bootstraps_exact_declared_registry_before_construction
     calls = []
     manifest = {'callback_registry': {'done': [], 'waiting': []}}
     fake = types.ModuleType('_provider_api_control')
-    fake._callback_bootstrap_mod = lambda: types.SimpleNamespace(bootstrap=lambda actual: calls.append(('bootstrap', actual)))
+    bootstrap = types.ModuleType('_session_panel_callback_bootstrap')
+    bootstrap.load_provider_api = lambda path, actual: (calls.append(('load', path, actual)), fake)[1]
+    bootstrap.bootstrap = lambda actual: calls.append(('bootstrap', actual))
     loader = types.SimpleNamespace(exec_module=lambda module: calls.append(('exec', module)))
     monkeypatch.delitem(sys.modules, 'gateway.run', raising=False)
     monkeypatch.delitem(sys.modules, 'run_agent', raising=False)
-    monkeypatch.setattr(provider.importlib.util, 'spec_from_file_location', lambda *args: types.SimpleNamespace(loader=loader))
-    monkeypatch.setattr(provider.importlib.util, 'module_from_spec', lambda spec: fake)
-    monkeypatch.setitem(sys.modules, '_session_panel_producer_api_v1', None)
+    monkeypatch.setattr(provider.importlib.util, 'spec_from_file_location', lambda *args: types.SimpleNamespace(name=bootstrap.__name__, loader=loader))
+    monkeypatch.setattr(provider.importlib.util, 'module_from_spec', lambda spec: bootstrap)
+    monkeypatch.setitem(sys.modules, bootstrap.__name__, None)
     sentinel = object()
     def construct(api, **kwargs):
         calls.append(('construct', api, kwargs))
@@ -36,7 +38,10 @@ def test_provider_factory_bootstraps_exact_declared_registry_before_construction
     home, installation = object(), object()
     actual = provider.open_provider({'provider': {'manifest': manifest}, 'home_context': home, 'installation': installation})
     assert actual is sentinel
-    assert calls == [('exec', fake), ('bootstrap', manifest), ('construct', fake, {'home_context': home, 'installation': installation})]
+    assert calls == [('exec', bootstrap),
+                     ('load', Path(provider.__file__).with_name('plugin_api.py'), manifest),
+                     ('bootstrap', manifest),
+                     ('construct', fake, {'home_context': home, 'installation': installation})]
 
 
 def test_provider_contiguous_events_never_prepare_reset_snapshot(provider):

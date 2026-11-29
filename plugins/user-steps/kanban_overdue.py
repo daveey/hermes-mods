@@ -167,7 +167,8 @@ def snapshot(mirror, c, row, task, owner, *, presentation=True, now=None):
     entered = annotated['triage_entered_at']
     info = dict(version=VERSION, entered_at=entered, route=route, holder=holder, reason=reason)
     return dict(task=task, session=sid, chat_link=link, generation=generation, overdue=info, title=title,
-                ask=ask(title, info, no_release, _runs()))
+                ask=ask(title, info, no_release,
+                        mirror.release_runs if getattr(mirror, 'release_runs', None) is not None else _runs()))
 
 
 def ask(title, info, no_release, runs):

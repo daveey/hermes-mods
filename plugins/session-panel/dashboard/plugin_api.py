@@ -73,6 +73,19 @@ _FEED_PATH = Path(__file__).resolve().parent / 'feed.py'
 _LOADER = sys.modules.setdefault('_session_panel_feed_loader', types.ModuleType('_session_panel_feed_loader'))
 _LOADER.__dict__.setdefault('lock', threading.Lock())
 _LOADER.__dict__.setdefault('generation', 0)
+_API_TOKEN = object()
+_API_CLAIMED = False
+
+
+def _api_current():
+    # No filesystem or lifecycle work on requests. Unmounted reader imports do
+    # not claim authority; install_panel_lifecycle is the serving boundary.
+    return not _API_CLAIMED or getattr(_LOADER, 'api_token', _API_TOKEN) is _API_TOKEN
+
+
+def _require_current_api():
+    if not _api_current():
+        raise RuntimeError('session-panel API generation superseded')
 
 
 def _home_context_mod():
@@ -118,7 +131,7 @@ def _legacy_fenced() -> bool:
     """True from legacy retirement (or a stored external selection at start) until the lifecycle's own
     successor step lifts it. Retained callbacks (reload RESTART, facts latch, request fallbacks) check this
     instead of reviving a retired generation; a failed drain or failed external start keeps it set."""
-    return bool(getattr(_LOADER, 'legacy_fenced', False))
+    return not _api_current() or bool(getattr(_LOADER, 'legacy_fenced', False))
 
 
 def _panel_start_lock():
@@ -137,6 +150,7 @@ def _authorize_legacy():
 def _start_legacy_authorized() -> bool:
     """The lifecycle's one successor step: same stable custody before lifting the fence."""
     with _panel_start_lock():
+        _require_current_api()
         _authorize_legacy()
         _LOADER.legacy_fenced = False
         # This is the lifecycle worker, not an HTTP handler. OFF means the
@@ -1662,7 +1676,9 @@ class CoreReaders:
         """Origin receipts and hub replicas are inputs, not task-event boards."""
         if self._explicit_home() is not None:
             home = self._explicit_home().home
-            return [home / 'kanban' / 'origin-ledger.db', home / 'origin-work.db']
+            sources = (self.installation or {}).get('remote_sources') or {}
+            captured = [Path(sources['hub_db'])] if sources.get('hub_db') else []
+            return [home / 'kanban' / 'origin-ledger.db', home / 'origin-work.db'] + captured
         from hermes_constants import get_hermes_home
         from hermes_cli.kanban_db import kanban_home
         from hermes_cli.kanban_capability_registry import hub_db_path
@@ -1738,15 +1754,15 @@ class CoreReaders:
         has passed (at least one always runs) and lists the rest in
         ``reconcile_unreached``: the feed carries them to its next pass.
         """
-        if self._explicit_home() is not None:
+        bound = {}
+        ctx = self._explicit_home()
+        if ctx is not None:
             ident = self._home_identity()
             if not ident.get('install_id'):
                 self._refuse('user_steps')
-            # Presentation never reconciles. The canonical producer lane still requires a
-            # home-local Mirror; until that adapter exists, do not call process-home Mirror.
-            self.reconcile_unreached = list(sessions)
-            self.reconcile_timings = []
-            return set(self.reconcile_unreached)
+            bound = dict(install_id=ident['install_id'], profile=ident.get('profile'),
+                         bound=True, memo_scope=ctx.identity,
+                         remote_sources=(self.installation or {}).get('remote_sources'))
         self.require_scope('user_steps')
         api = self._user_step_api()
         deferred = set()
@@ -1766,7 +1782,7 @@ class CoreReaders:
             try:
                 home, lineage = self.state_db().parent, self.lineage(session)
                 preflight_ns, preflight_cpu = time.monotonic_ns(), time.thread_time_ns()
-                left = api.panel_reconcile(home, session, lineage)
+                left = api.panel_reconcile(home, session, lineage, **bound)
                 stage_timing = getattr(left, 'panel_timing', None)
             except Exception as exc:
                 stage_timing = getattr(exc, 'panel_timing', None)
@@ -1835,7 +1851,8 @@ class CoreReaders:
             mod = self._user_step_api()
             return mod.panel_requests(
                 self.state_db().parent, session, lineage, reconcile=reconcile,
-                install_id=ident['install_id'], profile=ident.get('profile'), bound=True)
+                install_id=ident['install_id'], profile=ident.get('profile'), bound=True,
+                memo_scope=self._explicit_home().identity)
         self.require_scope('user_steps')
         mod = self._user_step_api()
         if reconcile:
@@ -2314,6 +2331,8 @@ def push_payload(payload: dict, max_bytes: int = PUSH_MAX_BYTES) -> dict:
 
 
 def _emit(payload: dict) -> None:
+    if not _api_current():
+        return
     from hermes_cli.plugin_events import broadcast_plugin_event
     broadcast_plugin_event(PLUGIN_ID, 'changed', push_payload(payload))
 
@@ -2325,6 +2344,7 @@ def _emit_with_receipt(payload: dict) -> tuple[bytes, int, int]:
     The generic callback return, without these exact bytes/clocks, cannot settle
     an acquisition. Invalidation-only emission still requires scoped catch-up.
     """
+    _require_current_api()
     from hermes_cli.plugin_events import broadcast_plugin_event
     body = push_payload(payload)
     encoded = json.dumps(body, ensure_ascii=False, allow_nan=False, separators=(',', ':')).encode()
@@ -2340,6 +2360,7 @@ def attach_external(relay) -> None:
     """Bind an exec relay: HTTP projection serving plus ordered event delivery to this serve's clients.
 
     Dormant: nothing in this module calls it; the lifecycle owner does, after COMPLETE admission."""
+    _require_current_api()
     if getattr(relay, 'retired', True):
         raise RuntimeError('relay retired: a retained callback cannot attach a withdrawn generation')
     _LOADER.external_projection = relay
@@ -2376,10 +2397,18 @@ def _panel_provider_spec() -> dict:
     # The factory imports plugin_api for CoreReaders/feed helpers but never calls plugin register().
     # Include those actual bootstrap bytes; the child checks loaded digests AFTER the factory returns.
     names = sorted(p.name for p in base.glob('*.py'))
+    dependencies = []
+    for sibling in ('user-steps', 'hub-sync'):
+        root = base.parents[1] / sibling
+        members = sorted(p for p in root.rglob('*.py') if 'tests' not in p.relative_to(root).parts)
+        dependencies.append({'root': str(root), 'files': {
+            p.relative_to(root).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest() for p in members}})
     return {'path': str(base / 'producer_provider.py'), 'sha256': digest('producer_provider.py'),
             'partitioned': True,  # one child serves several canonical homes, each bound server-side
+            'remote_sources': CoreReaders._user_step_api()._load('bound_remote').installation_paths(),
             'manifest': {
                 'version': 1,
+                'dependencies': dependencies,
                 'providers': {Path(n).stem: {'path': n, 'sha256': digest(n)} for n in names},
                 'callbacks': {'done': [], 'waiting': []},
                 'callback_registry': callback_registry,
@@ -2389,6 +2418,7 @@ def _panel_provider_spec() -> dict:
 
 
 def _retire_legacy_panel(timeout: float = 25.0) -> bool:
+    _require_current_api()
     # Close admission before joining a scheduled starter. A starter that has not
     # entered the reload-stable lock will recheck the fence instead of reviving it.
     _LOADER.legacy_fenced = True
@@ -2452,14 +2482,14 @@ def _partition_still_current(identity) -> bool:
     return homes.is_current(homes.HomeBinding(*identity), getattr(_LOADER, 'app_state', None))
 
 
-def make_panel_relay(home, runtime, generation=None, *, binding=None):
+def make_panel_relay(home, runtime, generation=None, *, binding=None, provider=None):
     """Production factory: one shared owner, complete initial before broker READY, bound to one served home."""
     import secrets
     from hermes_cli.serve_producer_runtime import ProjectionRelay
     if binding is None:
         binding = current_binding()  # HomeRevoked: this serve has no authorized home, so no relay exists
     relay = ProjectionRelay(
-        _panel_provider_spec(), home=home, runtime=runtime,
+        _panel_provider_spec() if provider is None else provider, home=home, runtime=runtime,
         generation=generation or secrets.token_hex(16),
         initial=panel_initial_payload(binding),
     )
@@ -2475,6 +2505,8 @@ def _bound_external(request=None):
     relay (queued work, outputs, ACKs, events) before any reply; an unauthorized serve leaves the relay unbound,
     so the route answers 503 rather than another home's or a stale generation's bytes."""
     external = _external_projection()
+    if external is not None and not callable(getattr(external, 'read', None)):
+        return None  # selection-only/unknown authority is never a projection
     # getattr(..., False) already covers a missing external; keep one observable authority predicate.
     if not getattr(external, 'partitioned', False):
         return external
@@ -2491,6 +2523,28 @@ def _bound_external(request=None):
 
 
 def install_panel_lifecycle(environ=None):
+    global _API_CLAIMED
+    # Serialize overlapping mounted imports, not HTTP. Stopping the old watcher
+    # precedes replacing its closures; its transition lock settles any in-flight
+    # operation before adoption/withdrawal. No source owner is unlocked here.
+    lock = _LOADER.__dict__.setdefault('api_reload_lock', threading.RLock())
+    with lock:
+        _require_current_api()
+        previous = getattr(_LOADER, 'panel_lifecycle', None)
+        if previous is not None and getattr(previous, '_api_token', None) is _API_TOKEN:
+            return previous
+        _API_CLAIMED = True
+        _LOADER.api_token = _API_TOKEN
+        if previous is not None:
+            previous.stop_watching()
+            with previous._lock:
+                previous._superseded_state = previous.state
+                previous._fail('API generation superseded')
+                return _install_panel_lifecycle(environ, previous)
+        return _install_panel_lifecycle(environ, None)
+
+
+def _install_panel_lifecycle(environ, previous):
     """Join the one installation-local mode/custody seam. Returns the lifecycle, or None only when core has
     no seam (an older core: legacy only).
 
@@ -2510,24 +2564,64 @@ def install_panel_lifecycle(environ=None):
     installation = Path(get_default_hermes_root(home=get_hermes_home()))
     # Preserve the supported launcher's existing stable lock/receipt domain.
     runtime = installation / 'serve-producer-v1'
+    old_relay = getattr(_LOADER, 'external_projection', None)
+    if old_relay is None and previous is not None:
+        old_relay = previous.relay
+    if old_relay is not None and not callable(getattr(old_relay, 'withdraw', None)):
+        # A pre-import selection marker is not a negotiated relay. Preserve the
+        # exclusion of legacy import/start, without adopting output authority.
+        _LOADER.legacy_fenced = True
+        return None
+    # Descriptor equality includes callback registry/support, modes, every
+    # provider sibling and the API itself. A provider hash alone is insufficient.
+    # Capture once off-request and negotiate these exact bytes, not a later read.
+    try:
+        provider = _panel_provider_spec()
+    except (OSError, ValueError, RuntimeError):
+        _LOADER.legacy_fenced = True
+        if old_relay is not None:
+            old_relay.withdraw()
+            detach_external(old_relay)
+            old_relay.close()
+        raise
+    compatible = (old_relay is not None and not getattr(old_relay, 'retired', True)
+                  and getattr(old_relay, 'config', {}).get('provider') == provider
+                  and (previous is None or (previous._superseded_state == lifecycle_mod.EXTERNAL
+                                            and previous.installation == installation)))
+    if old_relay is not None and not compatible:
+        _LOADER.legacy_fenced = True
+        old_relay.withdraw()  # invalidates bytes, ACKs, queued work and event authority first
+        detach_external(old_relay)
+        # Drop only this serve's retainer. Other compatible serves still own
+        # the shared family; negotiation must refuse it until actual drain.
+        if old_relay.close() is not True:
+            raise RuntimeError('superseded panel relay still draining')
     if env.get('HERMES_SERVE_PANEL_EXTERNAL') is not None or env.get('HERMES_SERVE_PRODUCERS_EXTERNAL') is not None:
         runtime.mkdir(mode=0o700, parents=True, exist_ok=True)
         mode_mod.initialize_mode(installation, dict(env))
     external = mode_mod.effective_external(installation, dict(env))
     from hermes_cli.serve_producer_retirement import bind_panel
-    server = bind_panel(runtime, installation, _retire_legacy_panel, start_lock=_panel_start_lock())
+    from hermes_cli.serve_producer_admission import AdmissionUnavailable
+    try:
+        server = bind_panel(runtime, installation, _retire_legacy_panel, start_lock=_panel_start_lock())
+    except (OSError, AdmissionUnavailable):
+        _LOADER.legacy_fenced = True
+        return False  # no supported-launch custody: unavailable, never a legacy fallback
     _LOADER.panel_retirement = server
     _LOADER.panel_participant = server.participant
 
     def make_relay():
-        return make_panel_relay(installation, runtime)
+        _require_current_api()
+        return make_panel_relay(installation, runtime, provider=provider)
 
     def admit():
+        _require_current_api()
         from hermes_cli._startup_fast import project_root_str
         runtime.mkdir(mode=0o700, parents=True, exist_ok=True)  # first external start creates the custody dirs
         return lifecycle_mod.default_admit(runtime, Path(project_root_str()), root=installation)
 
     def publish_initial(relay, timeout=60.0):
+        _require_current_api()
         key = relay.submit(panel_initial_payload())  # the relay stamps its own home binding
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
@@ -2540,9 +2634,20 @@ def install_panel_lifecycle(environ=None):
         installation, admit=admit,
         retire_legacy=_retire_legacy_panel, start_legacy=_start_legacy_authorized, make_relay=make_relay,
         publish_initial=publish_initial, attach=attach_external, detach=detach_external,
-        environ=dict(env), legacy_running=not external)
+        environ=dict(env), legacy_running=not external and old_relay is None)
+    lifecycle._api_token = _API_TOKEN
+    lifecycle._provider_descriptor = provider
     _LOADER.panel_lifecycle = lifecycle
-    if external:
+    if compatible:
+        lifecycle.relay, lifecycle.state = old_relay, lifecycle_mod.EXTERNAL
+        if previous is not None and external and previous._environ == dict(env):
+            lifecycle.revision_applied = previous.revision_applied
+            lifecycle._stamp_seen = previous._stamp_seen
+        old_relay.partition_check = _partition_still_current
+        attach_external(old_relay)  # replace old event closure even for identical bytes
+        if previous is not None:
+            previous.relay = None
+    elif external or old_relay is not None:
         _LOADER.legacy_fenced = True  # a stored external selection: no legacy owner before the lifecycle's say
     else:
         from hermes_cli.serve_producer_admission import AdmissionUnavailable
@@ -2810,6 +2915,8 @@ def load_snapshot(path: Optional[Path] = None, *, now: Optional[float] = None, r
 
 def feed():
     with _panel_start_lock():
+        if _external_projection() is not None:
+            raise RuntimeError('external projection excludes legacy feed startup')
         if _legacy_fenced():
             raise RuntimeError('legacy feed startup fenced by the panel lifecycle')
         _authorize_legacy()
@@ -2869,6 +2976,8 @@ def _feed_locked():
                     readiness.wake.set()
                 core.PROCESS_FEED = new
                 new._feed_thread.start()
+            with core.PROCESS_FEED.lock:
+                core.PROCESS_FEED.emit = _emit  # an API-only OFF reload adopts the event closure too
             if getattr(core.PROCESS_FEED, '_facts_mode', False):
                 return core.PROCESS_FEED
             # An older API's saved RESTART may already have resumed a current Feed
@@ -3818,7 +3927,7 @@ if _serves_desktop():
     # The producer runs before the first click: a restarted backend restores its saved bundles and recomputes them
     # while Desktops reconnect, instead of starting on (and making wait) the first request.
     # A serve that names its panel mode (stage selector / master override) joins the mode seam instead.
-    if _external_projection() is None and install_panel_lifecycle() is None:
+    if install_panel_lifecycle() is None and _external_projection() is None:
         start_publication()
 
 
@@ -3832,6 +3941,8 @@ def _gzip_changes(wire):
 
 
 async def _changes_response(wire, encoding, request):
+    if not _api_current():
+        return _panel_unavailable_response()
     if encoding == 'gzip' and 16 * 1024 <= len(wire) <= 16 * 1024 * 1024:
         try:
             # Optional CPU work: never block the event loop or wait behind a
@@ -3841,6 +3952,8 @@ async def _changes_response(wire, encoding, request):
             if error.status_code != 503:
                 raise
             encoded = None
+        if not _api_current():
+            return _panel_unavailable_response()
         if encoded is not None:
             return Response(encoded, media_type='application/json', headers={'Content-Encoding': 'gzip'})
     return Response(wire, media_type='application/json')
@@ -3848,6 +3961,8 @@ async def _changes_response(wire, encoding, request):
 
 @router.post('/changes')
 async def changes(body: ChangesBody, request: Request):
+    if not _api_current():
+        return _panel_unavailable_response()
     profile = _request_profile()
     if profile != LAUNCH_PROFILE:
         return {'feed': FEED_ID, 'profile': profile, 'profile_unsupported': True}
@@ -3898,6 +4013,8 @@ async def changes(body: ChangesBody, request: Request):
 
 @router.get('/status')
 def status(request: Request):
+    if not _api_current():
+        return _panel_unavailable_response()
     external = _bound_external(request)
     if external is not None:
         from hermes_cli.serve_producer_runtime import projection_response
@@ -3923,6 +4040,8 @@ class DecisionRefreshBody(BaseModel):
 
 @router.post('/decision-refresh')
 async def decision_refresh(body: DecisionRefreshBody, request: Request):
+    if not _api_current():
+        return _panel_unavailable_response()
     # Server reads canonical state; the caller cannot submit a model or receipt
     # as presentation authority. Never join the background sweep or feed lane.
     from fastapi import HTTPException
@@ -3962,4 +4081,5 @@ async def decision_refresh(body: DecisionRefreshBody, request: Request):
             raise HTTPException(409, str(exc)) from exc
         finally:
             readers.release()
-    return await CoreReaders._user_step_api()._on_decision(read)
+    result = await CoreReaders._user_step_api()._on_decision(read)
+    return result if _api_current() else _panel_unavailable_response()

@@ -18,7 +18,7 @@ api = startup_helpers.api
 @pytest.mark.parametrize('path', ['/changes', '/status', '/decision-refresh'])
 def test_http_selects_only_its_ready_external_or_legacy_owner(api, monkeypatch, external, path):
     from hermes_cli import serve_producer_runtime as runtime
-    relay = object()
+    relay = types.SimpleNamespace(read=lambda key: None)
     calls = []
     def project(actual, command, **kwargs):
         assert actual is relay
@@ -43,6 +43,20 @@ def test_http_selects_only_its_ready_external_or_legacy_owner(api, monkeypatch, 
     if external:
         assert calls[0][0]['_wire_identity'] == {'feed': api.FEED_ID, 'profile': api.LAUNCH_PROFILE}
         assert calls[0][1] == ({'consume': True} if path == '/decision-refresh' else {})
+
+
+@pytest.mark.parametrize('path', ['/changes', '/status', '/decision-refresh'])
+def test_selection_marker_never_authorizes_projection(api, monkeypatch, path):
+    from hermes_cli import serve_producer_runtime as runtime
+    monkeypatch.setattr(api._LOADER, 'external_projection', object(), raising=False)
+    monkeypatch.setattr(api._LOADER, 'legacy_fenced', True, raising=False)
+    monkeypatch.setattr(runtime, 'projection_response', lambda *a, **kw: pytest.fail('marker is not a relay'))
+    app = FastAPI()
+    app.include_router(api.router)
+    with TestClient(app) as client:
+        response = client.get(path) if path == '/status' else client.post(
+            path, json={'sessions': []} if path == '/changes' else {'session': 'chat'})
+    assert response.status_code == 503 and response.headers['Retry-After'] == '1'
 
 
 @pytest.mark.parametrize(('status', 'wire', 'expected', 'detail'), [

@@ -20,7 +20,13 @@ def _populated_wire(produced, make_payload, timeout=60):
     """Lanes own computation: poll until the first populated bundle (the first answer may precede it)."""
     deadline = time.monotonic() + timeout
     while True:
-        wire = produced(make_payload())
+        try:
+            wire = produced(make_payload())
+        except RuntimeError as exc:
+            if str(exc) != 'panel output cold or missing: source publication unavailable' or time.monotonic() >= deadline:
+                raise
+            time.sleep(0.05)
+            continue
         try:
             has = bool(json.loads(wire).get("bundles"))
         except ValueError:

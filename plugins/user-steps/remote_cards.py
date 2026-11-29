@@ -45,26 +45,41 @@ def linked_cards(owner):
     if view is None:
         raise OSError('Remote ask owner projection unavailable')
     try:
-        gateway = view.gateway
-        selected = {}
-        for card in cards:
-            if (card.get('session') != owner['storedSessionId']
-                    and card.get('origin_session') != owner['storedSessionId']):
-                continue
-            if (card.get('origin_gateway', gateway) != gateway
-                    or card.get('origin_profile', owner['profile']) != owner['profile']
-                    or card.get('gateway') == gateway):
-                continue
-            target = tuple(card.get(k) for k in ('gateway', 'profile', 'board', 'id'))
-            if all(isinstance(x, str) and x for x in target):
-                selected[target] = card
-        if not selected:
-            return []
-        rows = view.rows('tasks', pick=lambda candidates: [c for c in candidates
-                         if (c[0], *c[1].split('/')) in selected])
-        return [dict(r, session=owner['storedSessionId']) for r in rows]
+        return hydrate_linked_cards(owner, cards, view)
     finally:
         view.conn.close()
+
+
+def hydrate_linked_cards(owner, cards, view):
+    """Exact membership is not proof that an absent owner record departed.
+
+    Keep an unknown placeholder for every unhydrated qualified member so Remote
+    retains its old intent instead of withdrawing it. No adapter/path discovery.
+    """
+    gateway = view.gateway
+    selected = {}
+    for card in cards:
+        if card.get('partial_source_unknown'):
+            raise OSError('Remote ask membership partial')
+        if (card.get('session') != owner['storedSessionId']
+                and card.get('origin_session') != owner['storedSessionId']):
+            continue
+        if (card.get('origin_gateway', gateway) != gateway
+                or card.get('origin_profile', owner['profile']) != owner['profile']
+                or card.get('gateway') == gateway):
+            continue
+        target = tuple(card.get(k) for k in ('gateway', 'profile', 'board', 'id'))
+        if not all(isinstance(x, str) and x for x in target):
+            raise OSError('Remote ask member identity unavailable')
+        selected[target] = card
+    if not selected:
+        return []
+    rows = view.rows('tasks', pick=lambda candidates: [c for c in candidates
+                     if (c[0], *c[1].split('/')) in selected])
+    hydrated = {tuple(r.get(k) for k in ('gateway', 'profile', 'board', 'id')): r for r in rows}
+    return [dict(hydrated[target], session=owner['storedSessionId']) if target in hydrated else
+            dict(card, session=owner['storedSessionId'], stale=True)
+            for target, card in selected.items()]
 
 
 def source_gateway():

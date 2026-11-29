@@ -54,6 +54,8 @@ def complete_admit(runtime, installation, *, root):
 def served(tmp_path, monkeypatch):
     monkeypatch.setenv('HERMES_HOME', str(tmp_path))
     monkeypatch.setenv('HOME', str(tmp_path))
+    # Explicit-home user-step acquisition requires the installation identity.
+    (tmp_path / 'install_id').write_text('a' * 32)
     monkeypatch.delenv('HERMES_KANBAN_DB', raising=False)
     monkeypatch.delenv('HERMES_KANBAN_HOME', raising=False)
     monkeypatch.delenv('HERMES_SERVE_PRODUCERS_EXTERNAL', raising=False)

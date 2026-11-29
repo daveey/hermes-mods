@@ -106,3 +106,5 @@ def _stop_mode_watchers(monkeypatch):
         loader.__dict__.pop('panel_retirement', None)
         loader.__dict__.pop('panel_lifecycle', None)
         loader.__dict__.pop('legacy_fenced', None)
+        loader.__dict__.pop('active_panel_api', None)
+        loader.__dict__.pop('panel_descriptor', None)

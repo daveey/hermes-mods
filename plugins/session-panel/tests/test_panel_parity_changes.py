@@ -76,7 +76,8 @@ def test_changes_wire_bytes_equal_legacy_route(home, monkeypatch):
         want = api._WIRE_PREFIX + legacy.changes_bytes(['chat'], since=0, epoch=None)[1:]
 
         body = {'sessions': ['chat'], 'since': 0, '_wire_identity': identity(api)}
-        provider({'body': body, 'accepted': time.monotonic()})
+        with pytest.raises(RuntimeError, match='cold or missing'):
+            provider({'body': body, 'accepted': time.monotonic()})
         provider.feed.tick()
         got = provider({'body': body, 'accepted': time.monotonic()})
         parsed = json.loads(got)
@@ -222,7 +223,8 @@ def test_acceptance_clock_75_900_runs_from_original_http_acceptance(home, age, e
             with pytest.raises(RuntimeError, match='expired browser interest'):
                 provider(payload)
             return
-        provider(payload)
+        with pytest.raises(RuntimeError, match='cold or missing'):
+            provider(payload)
         assert provider.feed.interest['chat'] - WALL <= 900 and provider._leases['s'][1] - WALL <= 75
     finally:
         provider.close()
@@ -272,7 +274,8 @@ def test_delayed_board_demand_keeps_original_75_second_deadline(home, monkeypatc
     monkeypatch.setattr(time, 'monotonic', lambda: 170.0)
     try:
         body = {'sessions': ['chat'], '_wire_identity': identity(api)}
-        provider({'body': body, 'accepted': 100.0})
+        with pytest.raises(RuntimeError, match='cold or missing'):
+            provider({'body': body, 'accepted': 100.0})
         demands = []
         while not provider.feed._board_demands.empty():
             demands.append(provider.feed._board_demands.get_nowait())
@@ -287,7 +290,8 @@ def test_event_reset_does_not_renew_http_interest_or_board_visibility(home):
     provider = provider_for(api)
     try:
         body = {'sessions': ['chat'], '_wire_identity': identity(api)}
-        provider({'body': body, 'accepted': time.monotonic()})
+        with pytest.raises(RuntimeError, match='cold or missing'):
+            provider({'body': body, 'accepted': time.monotonic()})
         provider.feed.tick()
         until = provider.feed.interest['chat']
         provider.feed.clock = lambda: WALL + 100
@@ -306,7 +310,8 @@ def test_delayed_acceptance_shortens_the_lease_by_the_queue_delay(home):
     provider = provider_for(api)
     try:
         body = {'sessions': ['chat'], '_wire_identity': identity(api), 'subscriber': 's', 'visible_session': 'chat'}
-        provider({'body': body, 'accepted': time.monotonic() - 70})
+        with pytest.raises(RuntimeError, match='cold or missing'):
+            provider({'body': body, 'accepted': time.monotonic() - 70})
         remaining = provider._leases['s'][1] - WALL
         assert 0 < remaining <= 5.5, remaining  # 75s counted from the browser request, not child dequeue
         interest = provider.feed.interest['chat'] - WALL

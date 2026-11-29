@@ -215,7 +215,7 @@ def _bound_identity(core, install_id, profile):
 
 def _panel_presenter(core, store, *, bound):
     module = _load('kanban_mirror')
-    return module.Presentation(core, store) if bound else module.Mirror(core, store)
+    return module.Presentation(core, store)
 
 
 def panel_owners(home: Path, session: str, lineage, *, install_id=None, profile=None, bound=False) -> list:
@@ -299,12 +299,14 @@ class PanelReconcileResult(list):
     unchanged = False
 
 
-def panel_reconcile(home: Path, session: str, lineage, *, install_id=None, profile=None, bound=False) -> list:
+def panel_reconcile(home: Path, session: str, lineage, *, install_id=None, profile=None, bound=False,
+                    memo_scope=None, remote_sources=None) -> list:
     trace = _load('panel_timing').Recorder()
     try:
         with _load('kanban_mirror').panel_trace(trace):
             result = _panel_reconcile(home, session, lineage, install_id=install_id,
-                                      profile=profile, bound=bound)
+                                      profile=profile, bound=bound, memo_scope=memo_scope,
+                                      remote_sources=remote_sources)
     except Exception as exc:
         exc.panel_timing = trace.finish()
         raise
@@ -314,7 +316,8 @@ def panel_reconcile(home: Path, session: str, lineage, *, install_id=None, profi
     return result
 
 
-def _panel_reconcile(home: Path, session: str, lineage, *, install_id=None, profile=None, bound=False) -> list:
+def _panel_reconcile(home: Path, session: str, lineage, *, install_id=None, profile=None, bound=False,
+                     memo_scope=None, remote_sources=None) -> list:
     """Source-event producer, separate from read-only panel presentation.
 
     Returns what stayed deferred, one line per owner ([] = every owner reconciled). One owner's
@@ -326,8 +329,6 @@ def _panel_reconcile(home: Path, session: str, lineage, *, install_id=None, prof
     try:
         with mirror_module._stage('owners'):
             owners = panel_owners(home, session, lineage, install_id=install_id, profile=profile, bound=bound)
-        if bound:
-            raise core.ActionError('Explicit-home reconciliation adapter unavailable', 503)
     except core.ActionError as exc:
         if exc.status != 404:
             raise
@@ -335,7 +336,10 @@ def _panel_reconcile(home: Path, session: str, lineage, *, install_id=None, prof
     store_path = Path(home) / 'user-steps' / 'actions.sqlite3' if bound else None
     with mirror_module._stage('store_init'):
         st = core.ActionStore(path=store_path) if store_path is not None else core.ActionStore()
-        producer = mirror_module.Mirror(core, st)
+        producer = (_load('bound_mirror').create(
+            core, mirror_module, home, st, install_id=install_id, profile=profile, memo_scope=memo_scope,
+            remote_sources=remote_sources)
+            if bound else mirror_module.Mirror(core, st))
     deferred = PanelReconcileResult()
     deferred.unchanged = bool(owners)
     for own in owners:
@@ -349,15 +353,13 @@ def _panel_reconcile(home: Path, session: str, lineage, *, install_id=None, prof
 
 
 def panel_requests(home: Path, session: str, lineage, *, reconcile=True,
-                   install_id=None, profile=None, bound=False) -> list:
+                   install_id=None, profile=None, bound=False, memo_scope=None) -> list:
     """Reconcile the canonical producer before the feed renders; no legacy GET needed.
 
     The feed's context must be the owning profile. Never turn a supplied filesystem
     path or source reference into write authority for a different profile.
     """
     core = _load('core')
-    if bound and reconcile:
-        raise core.ActionError('Explicit-home reconciliation adapter unavailable', 503)
     owners = panel_owners(home, session, lineage, install_id=install_id, profile=profile, bound=bound)
     store_path = Path(home) / 'user-steps' / 'actions.sqlite3' if bound else None
     if store_path is not None:
@@ -366,10 +368,14 @@ def panel_requests(home: Path, session: str, lineage, *, reconcile=True,
         st = core.ActionStore() if reconcile else core.ActionStore(read_only=True)
     if not reconcile and not st.path.exists():
         return []  # a fresh profile has no producer store; readers must not create it
-    producer = _panel_presenter(core, st, bound=bound)
+    producer = (_load('bound_mirror').create(
+        core, _load('kanban_mirror'), home, st, install_id=install_id, profile=profile, memo_scope=memo_scope)
+        if bound and reconcile else
+        _load('kanban_mirror').Mirror(core, st) if reconcile else
+        _panel_presenter(core, st, bound=bound))
     for own in owners:
         if reconcile:
-            producer.reconcile(own)
+            producer.reconcile(own, **({'strict': True} if bound else {}))
     return producer.views(owners, include_withdrawn=True)
 
 
