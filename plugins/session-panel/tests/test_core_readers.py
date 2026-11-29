@@ -22,10 +22,9 @@ def api(tmp_path, monkeypatch):
 
 
 @pytest.fixture
-def board(tmp_path):
+def board(tmp_path, empty_board_template):
     path = tmp_path / 'kanban.db'
-    from hermes_cli.kanban_db_connect import connect
-    conn = connect(path)
+    conn = empty_board_template(path)
     try:
         yield path, conn
     finally:
