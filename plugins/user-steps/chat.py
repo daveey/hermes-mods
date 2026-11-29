@@ -44,6 +44,21 @@ def plain(text):
     return (text or '').split('<memory-context>', 1)[0].strip()
 
 
+def foreign_decision(text, request):
+    """True for a canonical-decision wrapper that does not name this request: it answers another one."""
+    if not (text or '').lstrip().startswith('Canonical user decision.'):
+        return False
+    try:
+        start = text.index('{')
+        body = json.JSONDecoder().raw_decode(text[start:])[0]
+        req = body['intent']['request'] if 'intent' in body else body['request']
+        ids = {req.get('requestId')} | {a.get('id') for a in req.get('aliases', []) if isinstance(a, dict)}
+    except (ValueError, KeyError, TypeError, AttributeError):
+        return True  # cannot show it belongs to this request
+    mine = {request['requestId']} | {a.get('id') for a in request.get('aliases', []) if isinstance(a, dict)}
+    return not (ids & mine)
+
+
 def evidence(core, request, db, store):
     if request['kind'] not in ('choice', 'input'):
         return None
@@ -81,7 +96,8 @@ def evidence(core, request, db, store):
     if len(matches) != 1:
         return None
     i = matches[0]
-    later = [r for r in rows[i+1:] if r['role'] in ('user', 'assistant') and plain(r['content'])]
+    later = [r for r in rows[i+1:] if r['role'] in ('user', 'assistant') and plain(r['content'])
+             and not (r['role'] == 'user' and foreign_decision(plain(r['content']), request))]
     if not later or later[0]['role'] != 'user':
         return None
     answer = later[0]
