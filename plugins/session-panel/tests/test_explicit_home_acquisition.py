@@ -386,6 +386,37 @@ def test_provider_produced_payload_is_complete_home_data_and_never_ambient(api, 
     assert dict(os.environ) == env_before
 
 
+def test_legacy_reader_fixture_does_not_admit_real_rental_collectors(api, worlds, monkeypatch):
+    """Legacy controls must not leave cloud-refresh workers in later isolation tests."""
+    import hashlib
+    import types
+
+    rentals = load_module(ROOT.parent / 'compute-rentals' / 'dashboard' / 'plugin_api.py',
+                          '_rental_fixture_probe')
+    backend = rentals._plugin()
+    root = Path(backend.__file__).parent.resolve()
+    name = '_compute_rentals_providers_' + hashlib.sha256(str(root).encode()).hexdigest()[:16]
+    discoveries = []
+    # No cloud traffic even on RED: intercept the real adapter factory, not the
+    # panel input/readers or ambient resolvers whose isolation is under test.
+    def factory():
+        discoveries.append(True)
+        return {'runpod': lambda: {'machines': []}}
+    monkeypatch.setitem(sys.modules, name, types.SimpleNamespace(build_collectors=factory))
+    readers = api.CoreReaders()
+    try:
+        readers.panel_inputs('chat', ['chat'])
+        service = backend.get_service()
+        worker = getattr(service, '_refresh_thread', None)
+        if worker is not None:
+            worker.join(timeout=5)
+            assert not worker.is_alive()
+        assert discoveries == []
+        assert service.adapters == {}
+    finally:
+        readers.release()
+
+
 def test_provider_classification_is_typed_only_for_recorded_gate_refusals(api, worlds):
     provider = load_module(ROOT / 'dashboard' / 'producer_provider.py', '_explicit_acquisition_provider2')
     produced = provider.open_provider({'home_context': ctx_for(worlds['explicit'])})
