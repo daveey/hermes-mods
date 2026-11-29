@@ -261,6 +261,16 @@ def _panel_owners_many(core, lineages, *, home=None, install_id=None, profile=No
             for sid, lineage in scopes.items()}
 
 
+def _unique_requests(rows):
+    seen, out = set(), []
+    for row in rows:
+        key = (json.dumps(row['owner'], sort_keys=True), row['requestId'], row['revision'])
+        if key not in seen:
+            seen.add(key)
+            out.append(row)
+    return out
+
+
 def panel_requests_many(home: Path, lineages, *, install_id=None, profile=None, bound=False) -> dict:
     """Read all lineage requests with one closed snapshot per source database.
 
@@ -289,8 +299,11 @@ def panel_requests_many(home: Path, lineages, *, install_id=None, profile=None, 
         producer = _panel_presenter(core, st, bound=bound)
         for row in producer.views(list(owners.values()), include_withdrawn=True):
             by_session[row['owner']['storedSessionId']].append(row)
+        shared = _load('linked_release').requests(core, st, home, list(owners.values()), presenter=producer)
+        for sid, rows in shared.items():
+            by_session[sid].extend(rows)
     return {sid: group if isinstance(group, Exception) else
-            copy.deepcopy([row for own in group for row in by_session[own['storedSessionId']]])
+            copy.deepcopy(_unique_requests(row for own in group for row in by_session[own['storedSessionId']]))
             for sid, group in scopes.items()}
 
 
@@ -355,6 +368,11 @@ def panel_requests(home: Path, session: str, lineage, *, reconcile=True,
     The feed's context must be the owning profile. Never turn a supplied filesystem
     path or source reference into write authority for a different profile.
     """
+    if not reconcile:
+        result = panel_requests_many(home, {session: lineage}, install_id=install_id, profile=profile, bound=bound)[session]
+        if isinstance(result, Exception):
+            raise result
+        return result
     core = _load('core')
     if bound and reconcile:
         raise core.ActionError('Explicit-home reconciliation adapter unavailable', 503)
@@ -370,7 +388,9 @@ def panel_requests(home: Path, session: str, lineage, *, reconcile=True,
     for own in owners:
         if reconcile:
             producer.reconcile(own)
-    return producer.views(owners, include_withdrawn=True)
+    rows = producer.views(owners, include_withdrawn=True)
+    shared = _load('linked_release').requests(core, st, home, owners, presenter=producer)
+    return _unique_requests([*rows, *(r for values in shared.values() for r in values)])
 
 
 def create_router(ledger_dir: Optional[Path] = None, state_db: Optional[Path] = None,
@@ -565,7 +585,11 @@ def create_router(ledger_dir: Optional[Path] = None, state_db: Optional[Path] = 
             st = migrate(own)
             retire_moot(st, own)
             presenter = mirror()
-            return {'requests': [presenter.present(r) for r in st.views(own, include_withdrawn=include == 'withdrawn')]}
+            rows = [presenter.present(r) for r in st.views(own, include_withdrawn=include == 'withdrawn')]
+            shared = _load('linked_release').requests(_load('core'), st,
+                Path(state_db).parent if state_db is not None else st.path.parent.parent,
+                [own], presenter=presenter)
+            return {'requests': _unique_requests([*rows, *shared[own['storedSessionId']]])}
         # Desktop's queue GET has a 10s total budget; the shared lane default is
         # 25s. Refuse unstarted work promptly instead of consuming that budget
         # waiting behind unrelated feed reads. This does not interrupt admitted

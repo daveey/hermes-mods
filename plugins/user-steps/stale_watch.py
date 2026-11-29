@@ -154,8 +154,12 @@ def cross_dup_card(p):
     evidence = f"- Namespace: {p['namespace']}\n- Sessions: {sessions}\n- Request ids: {a}, {b}"
     body = (f"Two sessions on this gateway hold open user-steps requests that look like the same decision "
             f"(the core.restates_open_ask detector; overlap is not identity).\n\n{fence_evidence(evidence)}\n\n"
-            f"Trace both to their source. Withdraw the newer one with a reason only when its source proves it "
-            f"relays the other's ask (e.g. a notice relay); otherwise leave both open. "
+            f"Trace both to their source and check the card's current chat links first. Never withdraw a "
+            f"cross-session copy whose chat is linked to that card: it may be that chat's only visible control. "
+            f"For linked chats, repair presentation to reuse the exact canonical request owner, id and revision; "
+            f"do not mint an unbound duplicate approval. Only after proving the newer request's chat is NOT "
+            f"linked to the card, withdraw it with a reason if its source proves it relays the other's ask; "
+            f"otherwise leave both open. "
             f"This watcher never withdraws anything.\n"
             f"Source: plugins/user-steps/stale_watch.py.\n\n{home_pin_note(_PIN)}")
     return {'title': 'user-steps: duplicate open requests across sessions', 'body': body,
