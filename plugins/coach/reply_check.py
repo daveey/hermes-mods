@@ -4402,7 +4402,7 @@ OWNER_NUDGE = ("[coach] Your message hands a problem to another owner (\"{eviden
                "send it the exact failure (cross_session send / kanban_comment), then say what you sent.")
 
 
-def settings() -> dict:
+def settings(*, sid="", log=None) -> dict:
     """COACH_REPLY_RULES (comma list; "none" = off), COACH_REPLY_THRESHOLD and COACH_REPLY_THRESHOLDS
     ("rule=th,..." per-rule overrides on top of DEFAULT_THRESHOLDS).
 
@@ -4412,8 +4412,8 @@ def settings() -> dict:
     raw = os.environ.get("COACH_REPLY_RULES", ",".join(DEFAULT_RULES))
     rules = [] if raw.strip().lower() in ("", "none", "0", "off") else [r for r in raw.split(",") if r in RULES]
     try:  # the per-rule off-list (off.py: COACH_OFF / settings.off) drops listed rules
-        _off = _cache.load_sibling(_HERE, "off").rules()
-        rules = [r for r in rules if r not in _off]
+        _off = _cache.load_sibling(_HERE, "off")
+        rules = [r for r in rules if not _off.is_off(r, sid=sid, log=log)]
     except Exception:
         pass
     try:

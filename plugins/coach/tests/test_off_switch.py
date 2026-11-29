@@ -58,6 +58,71 @@ def _offs(store):
     return [r for r in _rows(store) if r.get("event") == "off"]
 
 
+def test_config_backend_unavailable_keeps_hook_on_and_recovers(tmp_path, monkeypatch):
+    import sys
+    import types
+    try:
+        from hermes_cli.config_backend import ConfigBackendUnavailable
+    except ImportError:
+        pytest.skip("requires core config backend")
+    real_reader = _load("off")._config_off
+    monkeypatch.setattr(off, "_config_off", real_reader)
+    fake = types.ModuleType("hermes_cli.config")
+    def unavailable():
+        raise ConfigBackendUnavailable("test backend unavailable")
+    fake.load_config_readonly = unavailable
+    fake.load_config = unavailable
+    monkeypatch.setitem(sys.modules, "hermes_cli.config", fake)
+    live = (tmp_path / "hermes-agent").resolve()
+    live.mkdir()
+    store, hooks = _hooks(tmp_path, live)
+    assert store.gate("s1", "long_session", "k", 1) == (True, "ok")
+    args = {"command": f"cd {live} && git commit -am x"}
+    out = hooks["pre_tool_call"](tool_name="terminal", args=args, session_id="s1")
+    assert out and out["action"] == "block"
+    fake.load_config_readonly = lambda: {"plugins": {"entries": {"coach": {"settings": {"off": ["live_checkout"]}}}}}
+    off.reset_cache()
+    assert hooks["pre_tool_call"](tool_name="terminal", args=args, session_id="s2") is None
+    assert [r["rule"] for r in _offs(store)] == ["live_checkout"]
+
+
+def test_status_plain_live_hook_logs_suppression_per_session(tmp_path, monkeypatch):
+    for name in ("COACH_LESSONS", "COACH_SELFHEAL", "COACH_RELAY_REPEAT", "COACH_STALLED_GOAL", "COACH_COMPUTE_ENVELOPE", "COACH_ANSWER_FIRST"):
+        monkeypatch.setenv(name, "0")
+    monkeypatch.setenv("COACH_STATUS_PLAIN", "1")
+    monkeypatch.setenv("COACH_OFF", "status_plain")
+    store, hooks = _hooks(tmp_path)
+    for sid in ("s1", "s1", "s2"):
+        hooks["pre_llm_call"](session_id=sid, user_message="what's the status?", platform="desktop")
+    assert [(r["session_id"], r["rule"]) for r in _offs(store)] == [("s1", "status_plain"), ("s2", "status_plain")]
+
+
+def test_reply_settings_logs_suppressed_rules_once(monkeypatch):
+    monkeypatch.setenv("COACH_OFF", "handoff,confirm")
+    seen = []
+    for sid in ("s1", "s1", "s2"):
+        cfg = reply_check.settings(sid=sid, log=seen.append)
+        assert "handoff" not in cfg["rules"] and "confirm" not in cfg["rules"]
+    assert sorted((r["session_id"], r["rule"]) for r in seen) == [("s1", "confirm"), ("s1", "handoff"), ("s2", "confirm"), ("s2", "handoff")]
+
+
+@pytest.mark.parametrize("rule", ["answer_first", "stalled_goal", "relay_repeat", "status_fresh", "compute_envelope", "handoff"])
+def test_hook_suppression_logs_each_session_once(rule, tmp_path, monkeypatch):
+    for name in ("HERMES_KANBAN_TASK", "HERMES_KANBAN_WORKER_TASK", "HERMES_CRON_JOB_ID"):
+        monkeypatch.delenv(name, raising=False)
+    for name in ("COACH_LESSONS", "COACH_SELFHEAL", "COACH_FIXLOOP"):
+        monkeypatch.setenv(name, "0")
+    monkeypatch.setenv("COACH_OFF", rule)
+    store, hooks = _hooks(tmp_path)
+    for sid in ("s1", "s1", "s2"):
+        hooks["pre_llm_call"](session_id=sid, user_message="what's the status?", platform="desktop")
+        if rule == "compute_envelope":
+            hooks["pre_final_gate:compute_envelope"](session_id=sid, platform="desktop", final_response="May I spend $10 on a GPU?")
+        if rule == "handoff":
+            hooks["pre_tool_call"](session_id=sid, tool_name="kanban_block", args={"reason": "Please approve"})
+    assert [(r["session_id"], r["rule"]) for r in _offs(store)] == [("s1", rule), ("s2", rule)]
+
+
 # ── off.py itself ──
 def test_parse_and_sources(monkeypatch):
     assert off.parse(None) == frozenset()
