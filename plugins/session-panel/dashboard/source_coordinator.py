@@ -262,6 +262,7 @@ class PendingSourceOwner:
 
 
 class SourceCoordinator:
+    FULL_CALL_CUSTODY = True
     capacity = 2
     visible_only = False
 
@@ -282,6 +283,7 @@ class SourceCoordinator:
         self.completed = queue.SimpleQueue()
         self._completion_pending = False
         self.pending, self.active, self.acquiring = {}, {}, {}
+        self.full_calls = set()
         self._active_ages = {}
         self._queue_generations = {}  # local worker fence, never source authority
         self.attempts = {s: Attempt() for s in (*self.sources, self.external)}
@@ -1281,6 +1283,22 @@ class SourceCoordinator:
             return sum(f.bundles.get(s, {}).get('rev') != before[s] for s in watched)
 
     def full(self, sessions):
+        # full() also serves synchronous callers outside the producer lanes.
+        # Their pool thread can remain alive after the call, so custody belongs
+        # to this invocation's release event, not the caller thread's lifetime.
+        released = threading.Event()
+        with self.lock:
+            if self.closed or self.feed.stopped.is_set():
+                raise RuntimeError('snapshot owner stopped')
+            self.full_calls.add(released)
+        try:
+            return self._full(sessions)
+        finally:
+            with self.lock:
+                self.full_calls.discard(released)
+                released.set()
+
+    def _full(self, sessions):
         self.feed.watch(sessions)
         # Wait for owned LOCAL acquisition only. Strict external is deliberately
         # never joined; unknown external coverage remains explicit in projection.
