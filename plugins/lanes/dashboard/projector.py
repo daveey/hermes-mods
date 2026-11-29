@@ -100,7 +100,11 @@ def main():
                     views = api._project_evidence(api.core(), local, presentation(local, fleet), *cmd['params'],
                                                   variants=True, observations=observations)
                     view = views['expanded' if cmd['params'][2] else 'collapsed']
-                api._sibling('governor_observation').revalidate(observations)
+                observer = api._sibling('governor_observation')
+                failures = observer.revalidate(observations)
+                if failures:
+                    views = {name: observer.demote(value, failures) for name, value in views.items()}
+                    view = views['expanded' if cmd['params'][2] else 'collapsed']
                 finished = time.time()  # snapshots released before publish
                 if not identity.matches(manifest):
                     raise RuntimeError('code identity moved')
