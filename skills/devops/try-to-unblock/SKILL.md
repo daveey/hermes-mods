@@ -118,10 +118,8 @@ first. Completing it promotes its waiting children. Archiving a safety-refused c
 refusing its children (see the withdrawal rule under rung g). Re-scoping or promoting a safety-refused card is
 refused.
 
-If the ask is superseded, clear it without releasing independent holds. Record the newer decision, withdraw
-only the obsolete `action_request` if present, then run
-`hermes kanban block <id> --metadata-only --human-request null '<reason>'` and read back `human_request`,
-status and current run. Metadata-only changes neither execution authority nor budget; it cannot change wake settings.
+For an age-generated closeout ask, compare its own scope/evidence with the latest owner disposition: it may quote an earlier ask-removal reason as justification for asking again. A retained-incomplete decision is not missing direction. Reuse an existing correction comment; otherwise record it once. Withdraw only the obsolete `action_request`, then run
+`hermes kanban block <id> --metadata-only --human-request null '<reason>'` and read back `human_request`, status and current run. A correction comment alone leaves the ask live. Preserve independent holds: metadata removal is not release, budget renewal or a wake-setting change.
 Distinguish **approval received** from **approval applied**: an authenticated approval can remain reserved/unapplied
 while the native release gate still holds. Preserve its reservation and exact limits; clear the duplicate ask,
 not the approved operation. Unblock only after the required application is verified. Otherwise retain the hold
