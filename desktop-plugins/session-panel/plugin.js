@@ -170,7 +170,7 @@ const connKey = (connectionId, profile) => JSON.stringify([connectionId || '', p
 const feedLog = msg => { try { window.hermesDesktop?.logLine?.(`[panel-feed] ${msg}`) } catch {} }
 const tasksBridge = () => (typeof window !== 'undefined' ? window.__sessionTasks : null)
 const unsupportedFeed = route => feeds.get(connKey(route?.connectionId, route?.profile))?.unsupported === true
-/** Only replace the task strip when this exact chat has a renderable model. */
+/** Model coverage is separate from mounted presentation ownership. */
 export function covers(route) {
   return !!route?.connectionId && !!route?.session && !unsupportedFeed(route) && !!cachedModel(route)
 }
@@ -1295,9 +1295,15 @@ export function PendingModel({ waiting, onRetry }) {
 // whether its "panel missing" error applies).
 const hostedScopes = new Map()
 const hostingChanged = () => { try { window.dispatchEvent?.(new window.Event('hermes:session-panel-hosting')) } catch {} }
+/** A mounted panel replaces legacy progress even while its model is loading or unavailable.
+ * Never use this presentation predicate as decision or data authority. */
+export function ownsProgress(route) {
+  const own = panelRoute()
+  return !!route?.connectionId && route.connectionId === own.connectionId && !!route.session && route.session === own.session &&
+    (route.profile || 'default') === own.profile && (hostedScopes.get(routeKey(own)) || 0) > 0
+}
 /** Whether a mounted Panel hosts the companion for the focused chat. The connection comes from this plugin's own
- *  route (one source), so a caller that resolves the active connection differently cannot disagree with a working
- *  panel; the caller's session and profile must still be the focused ones. */
+ * route (one source); the caller's session and profile must still be the focused ones. */
 export function hostsQueue(route) {
   const own = panelRoute()
   return !!route?.session && route.session === own.session && (route.profile || 'default') === own.profile && (hostedScopes.get(routeKey(own)) || 0) > 0
@@ -1378,7 +1384,7 @@ export function Panel() {
   useEffect(() => { observeDecisionRender(route, model) })
   if (!route.session) return null
   if (unsupportedFeed(route)) return bodyFrame(jsx('div', { role: 'alert', 'data-session-panel-error': '',
-    children: `Session panel isn't served for profile ${route.profile || 'default'} on ${route.connectionId}: ${feeds.get(connKey(route.connectionId, route.profile)).reason}. Linked task status remains in the task strip.` }, 'error'),
+    children: `Session panel isn't served for profile ${route.profile || 'default'} on ${route.connectionId}: ${feeds.get(connKey(route.connectionId, route.profile)).reason}. Retry when this gateway/profile serves the session panel.` }, 'error'),
     companionFor({ state: 'unsupported', collapsed: false, drawn: {}, counted: {} }))
   if (!model) return bodyFrame(jsx(PendingModel, { waiting: pending?.scope !== scope || pending.waiting, onRetry: () => setRetry(v => v + 1) }, 'pending'),
     companionFor({ state: 'loading', collapsed: false, drawn: {}, counted: {} }))
@@ -1421,7 +1427,7 @@ export default {
   name: 'Session Panel',
   register(ctx) {
     osApi = ctx?.os || null
-    if (typeof window !== 'undefined') window.__sessionPanel = { active: true, version: VERSION, covers, feedVouches, feedIsLive, cachedModel, showsDecision, clockRow, hostsQueue }
+    if (typeof window !== 'undefined') window.__sessionPanel = { active: true, version: VERSION, covers, ownsProgress, feedVouches, feedIsLive, cachedModel, showsDecision, clockRow, hostsQueue }
     ctx.register({ id: 'panel', area: COMPOSER_AREAS.top, order: -30, render: () => jsx(Panel, {}) })
     const subscribe = typeof ctx.onEvent === 'function' ? ctx.onEvent : host?.onEvent
     const offFeed = typeof subscribe === 'function' ? subscribe(FEED_EVENT, onFeedEvent) : null

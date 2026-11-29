@@ -95,7 +95,12 @@ test('the strip hides while the session panel is loaded and comes back without i
     assert.ok(render(), 'unsupported panel leaves the task strip visible')
     assert.equal(routes.at(-1).connectionId, 'owner-a')
     assert.equal(routes.at(-1).profile, 'default')
+    window.__sessionPanel.ownsProgress = () => true
+    assert.equal(render(), null, 'loading/error panel owns progress without model coverage')
+    window.__sessionPanel.ownsProgress = () => false
     covered = true
+    assert.ok(render(), 'unmounted explicit ownership does not use stale model coverage')
+    delete window.__sessionPanel.ownsProgress
     const effects = stripEffects.length
     assert.equal(render(), null, 'the panel shows this work instead')
     assert.ok(stripEffects.length > effects, 'still subscribes, so polling keeps feeding the panel')
