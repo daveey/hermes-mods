@@ -21,7 +21,9 @@ metadata:
 
 # Session status panel
 
-Compute classification and wording on the backend; render that snapshot on Desktop. For clock-only feed churn, read `references/relative-display-times.md`. The model is not permission to execute a choice. All paths below are relative to the hermes-mods repository at `~/code/hermes-mods` (the `~/.hermes/repos/hermes-mods` copy holding this skill has no session-panel plugin); work in an isolated worktree, not its deployment checkout.
+Compute classification and wording on the backend; render that snapshot on Desktop.
+
+Panel/Strip ownership: `references/progress-ownership.md`. For clock-only feed churn, read `references/relative-display-times.md`. The model is not permission to execute a choice. All paths below are relative to the hermes-mods repository at `~/code/hermes-mods` (the `~/.hermes/repos/hermes-mods` copy holding this skill has no session-panel plugin); work in an isolated worktree, not its deployment checkout.
 
 ## When to Use
 
