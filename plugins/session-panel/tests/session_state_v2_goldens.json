@@ -4363,11 +4363,48 @@
               "section": "waiting"
             }
           ],
-          "source": "derived",
+          "source": "canonical",
           "state": "waiting",
-          "status": null
+          "status": {
+            "coverage": {
+              "reasons": [],
+              "state": "complete"
+            },
+            "failures": [],
+            "generation": 1,
+            "identity": {
+              "gateway": "fixture-gateway",
+              "owner_epoch": "lineage:fixture-chat",
+              "profile": "default",
+              "session_id": "fixture-chat"
+            },
+            "kind": "waiting",
+            "on": [
+              {
+                "id": "card:t_1111111111111111",
+                "kind": "card",
+                "state": "producer_wait"
+              }
+            ],
+            "presentation": {
+              "reason_codes": [
+                "linked_card_producer_wait"
+              ],
+              "stripe": "external"
+            },
+            "revision": 1,
+            "source_revisions": {
+              "cards": "37c12f5fa5ef6658",
+              "controls": "643d5437104296e2",
+              "goals": "4f53cda18c2baa0c",
+              "processes": "4f53cda18c2baa0c",
+              "subagents": "643d5437104296e2",
+              "turn": "ed4280eccaa71ea2"
+            },
+            "status_version": 1
+          }
         },
-        "revision": "a1b905a10f651939f5ae44cba96e0079f018254d52970e613dc8a1d48f033c41",
+        "revision": "1f18089e409566577a08f7017a9f6481a44fe46ea2009a6dab313ff38bd64d7f",
         "sections": {
           "done": [],
           "needs_you": [],

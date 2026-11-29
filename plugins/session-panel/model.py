@@ -71,7 +71,7 @@ def published_status(outcome):
     identity, coverage, paint = (status[k] for k in ('identity', 'coverage', 'presentation'))
     if not all(isinstance(identity.get(k), str) and identity[k] for k in ('gateway', 'profile', 'session_id', 'owner_epoch')):
         return None
-    if coverage.get('state') not in ('complete', 'unknown') or paint.get('stripe') not in ('attention', 'blocked', 'done', 'none', 'stuck', 'waiting'):
+    if coverage.get('state') not in ('complete', 'unknown') or paint.get('stripe') not in ('attention', 'blocked', 'done', 'external', 'none', 'stuck', 'waiting'):
         return None
     for value in (coverage.get('reasons'), paint.get('reason_codes')):
         if not isinstance(value, list) or not all(isinstance(v, str) for v in value):

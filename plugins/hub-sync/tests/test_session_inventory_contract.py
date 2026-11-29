@@ -58,6 +58,39 @@ def test_complete_projection_ignores_legacy_saturation_and_retains_exact_tip(hub
     assert [s['state'] for s in data['session_inventory']['scopes']] == ['complete', 'complete']
 
 
+@pytest.mark.parametrize('reason', ['linked_ci_deploy_wait', 'linked_card_producer_wait'])
+def test_canonical_external_wait_is_accepted_unchanged(hub, reason):
+    hv, state = hub
+    value = record()
+    value['outcome']['status'].update(kind='waiting', presentation={'stripe':'external','reason_codes':[reason]})
+    install(state, [value])
+    data = hv.sessions(gateway='mini', projection='orchestrator')
+    assert data['partial'] is False
+    assert data['sessions'][0]['outcome'] == value['outcome']
+    assert data['session_inventory']['scopes'][0]['status_unknown_ids'] == []
+
+
+@pytest.mark.parametrize('state_name', ['producer_wait', 'external_running', 'external_unknown'])
+def test_real_core_external_status_is_consumed_without_reduction(hub, state_name):
+    core = pytest.importorskip('hermes_state_session_status')
+    hv, state = hub
+    value = record()
+    identity = value['outcome']['status']['identity']
+    snapshot = {'identity': identity, 'generation': 1,
+                'sources': {name:{'identity':identity,'generation':1,'revision':'r1','current_revision':'r1','coverage':'complete'}
+                            for name in core.REQUIRED_SOURCES},
+                'turn': {'state':'succeeded','generation':1},
+                'work': [{'kind':'card','id':'card:fixture','state':state_name}]}
+    canonical = core.reduce_status(snapshot)
+    assert canonical['coverage']['state'] == 'complete'
+    assert canonical['kind'] == 'waiting' and canonical['presentation']['stripe'] == 'external'
+    value['outcome']['status'] = canonical
+    install(state, [value])
+    data = hv.sessions(gateway='mini', projection='orchestrator')
+    assert data['partial'] is False
+    assert data['sessions'][0]['outcome']['status'] == canonical
+
+
 @pytest.mark.parametrize('mutation', ['digest', 'count', 'stale', 'future', 'partial', 'unknown',
                                       'absent', 'duplicate', 'wrong_profile', 'overcap', 'bool_count'])
 def test_manifest_refuses_skew_and_missing_or_failed_scopes(hub, mutation):
@@ -78,7 +111,7 @@ def test_manifest_refuses_skew_and_missing_or_failed_scopes(hub, mutation):
     assert hv.sessions(gateway='mini', projection='orchestrator')['partial'] is True
 
 
-@pytest.mark.parametrize('mutation', ['missing', 'malformed', 'ancestor', 'profile', 'gateway', 'coverage'])
+@pytest.mark.parametrize('mutation', ['missing', 'malformed', 'ancestor', 'profile', 'gateway', 'coverage', 'foreign_stripe'])
 def test_status_missing_malformed_or_wrong_identity_is_named_unknown(hub, mutation):
     hv, state = hub
     value = record()
@@ -89,6 +122,7 @@ def test_status_missing_malformed_or_wrong_identity_is_named_unknown(hub, mutati
     if mutation == 'profile': status['identity']['profile'] = 'other'
     if mutation == 'gateway': status['identity']['gateway'] = 'other'
     if mutation == 'coverage': status['coverage']['state'] = 'unknown'
+    if mutation == 'foreign_stripe': status['presentation']['stripe'] = 'unsupported'
     install(state, [value])
     data = hv.sessions(gateway='mini', projection='orchestrator')
     assert data['partial'] is True

@@ -28,6 +28,17 @@ def test_published_status_and_revision_are_shared_by_panel_header():
     assert header['label'] == 'done'
 
 
+def test_external_canonical_wait_is_not_reclassified_from_empty_rows():
+    value = outcome('waiting', 'external')
+    value['status']['presentation']['reason_codes'] = ['linked_ci_deploy_wait']
+    header = reduce(value)['header']
+    assert header['source'] == 'canonical'
+    assert header['state'] == 'waiting' and header['status'] == value['status']
+    for stripe in ('external-unknown', 'unsupported', '', None):
+        invalid = outcome('waiting', stripe)
+        assert model.published_status(invalid) is None
+
+
 def test_no_legacy_or_row_count_reclassification():
     value = outcome('unresolved', 'attention')
     task = {'id': 't_run', 'title': 'Running card', 'status': 'running', 'gateway': 'edge', 'profile': 'default', 'board': 'default',
