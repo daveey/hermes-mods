@@ -390,7 +390,7 @@ def build(store=None, checkout=None, selfheal_sync=False, selfheal_llm=None, sel
         `ask_text` (default `text`) is the part addressed to a human, the only part the under-use check reads."""
         try:
             ce = _load("compute_envelope")
-            if not ce.enabled():
+            if _rule_off("compute_envelope", session_id) or not ce.enabled():
                 return None
             hit = ((ce.authority(text, authority_users.get(session_id, ()), authority_asked.get(session_id, ()),
                                  persisted=lambda: _persisted_asks(session_id)) if text else None)
@@ -443,7 +443,7 @@ def build(store=None, checkout=None, selfheal_sync=False, selfheal_llm=None, sel
 
     def _arm_status_fresh(session_id, turn, user_message):
         try:
-            if not session_id or not _load("reply_check").status_fresh_enabled():
+            if not session_id or _rule_off("status_fresh", session_id) or not _load("reply_check").status_fresh_enabled():
                 fresh_turns.pop(session_id, None)
             else:
                 cur = fresh_turns.get(session_id)
@@ -464,7 +464,7 @@ def build(store=None, checkout=None, selfheal_sync=False, selfheal_llm=None, sel
             if not arm or turn_origin or arm.get("held") or not isinstance(final_response, str):
                 return None
             rc = _load("reply_check")
-            if not rc.status_fresh_enabled():
+            if _rule_off("status_fresh", session_id) or not rc.status_fresh_enabled():
                 return None
             tools = rc.turn_tool_calls(turn_messages)
             claim = rc.status_fresh_claim(final_response)
@@ -486,7 +486,8 @@ def build(store=None, checkout=None, selfheal_sync=False, selfheal_llm=None, sel
     # New core consumers prefer this per-session predicate over the legacy boolean.
     # The boolean remains a conservative fallback on older core builds.
     def _fresh_buffer_for_session(*, session_id=""):
-        return bool(session_id in fresh_turns and _load("reply_check").status_fresh_enabled())
+        return bool(session_id in fresh_turns and not _rule_off("status_fresh", session_id)
+                    and _load("reply_check").status_fresh_enabled())
 
     status_fresh_gate.needs_buffer_for_session = _fresh_buffer_for_session
 
@@ -507,7 +508,7 @@ def build(store=None, checkout=None, selfheal_sync=False, selfheal_llm=None, sel
             return
         try:  # stop/answer demand or plain question: answer before more tool work (answer_first.py)
             _load("answer_first").arm(wait_turns, session_id, rules.request_text(user_message),
-                                      wait_turns[session_id]["live"])
+                                      wait_turns[session_id]["live"], log=store.log)
         except Exception as exc:
             log.debug("coach answer_first turn: %s", exc)
 
@@ -624,7 +625,7 @@ def build(store=None, checkout=None, selfheal_sync=False, selfheal_llm=None, sel
             if tool_name != "tool_call" and not str(tool_name).startswith("kanban_"):
                 return None
             rc = _load("reply_check")
-            if "future_clock" not in rc.settings()["rules"]:
+            if "future_clock" not in rc.settings(sid=session_id, log=store.log)["rules"]:
                 return None
             text = rc.durable_text(tool_name, args)
             ev = rc.future_clock(text) if text else None
@@ -651,7 +652,7 @@ def build(store=None, checkout=None, selfheal_sync=False, selfheal_llm=None, sel
         the handoff nudge; the same block again goes through (logged), so it can never loop. Fail-open."""
         try:
             rc = _load("reply_check")
-            cfg = rc.settings()
+            cfg = rc.settings(sid=session_id, log=store.log)
             if "handoff" not in cfg["rules"] or not rc.block_time_enabled():
                 return None
             got = rc.human_block(tool_name, args, os.environ.get("HERMES_KANBAN_TASK", ""))
@@ -710,7 +711,7 @@ def build(store=None, checkout=None, selfheal_sync=False, selfheal_llm=None, sel
             if platform in ("cron", "kanban", "subagent") or parent_session_id:
                 return None
             rr = _load("relay_repeat")
-            if not rr.enabled():
+            if _rule_off("relay_repeat", session_id) or not rr.enabled():
                 return None
             turn = coach.turn_number(session_id)
             hit = rr.assess(coach.loop_state(session_id), turn, user_message)
@@ -728,6 +729,10 @@ def build(store=None, checkout=None, selfheal_sync=False, selfheal_llm=None, sel
         """A person's progress ask in a live chat -> one outcome-first hint per turn (reply_check.status_plain_hint,
         agent-48e909978c). Advisory only; never holds a reply. Fail-open."""
         try:
+            if _rule_off("status_plain", session_id):
+                fresh_turns.pop(session_id, None)
+                _sync_fresh_buffer()
+                return None
             hint = _load("reply_check").status_plain_hint(user_message, platform or "", parent_session_id or "")
             if not hint:
                 fresh_turns.pop(session_id, None)
@@ -752,7 +757,7 @@ def build(store=None, checkout=None, selfheal_sync=False, selfheal_llm=None, sel
             if platform in ("cron",):
                 return None
             sg = _load("stalled_goal")
-            if not sg.enabled():
+            if _rule_off("stalled_goal", session_id) or not sg.enabled():
                 return None
             ids = _load("reply_check")._lineage(session_id)
             return sg.session_hint(ids, store.root, log=store.log)
@@ -1164,7 +1169,7 @@ def build(store=None, checkout=None, selfheal_sync=False, selfheal_llm=None, sel
                 _skipped(session_id, platform, "no_session" if not session_id else "empty_reply")
                 return None
             rc = _load("reply_check")
-            cfg = rc.settings()
+            cfg = rc.settings(sid=session_id, log=store.log)
             # agent-9382d717aa: a subagent this session spawned a turn earlier and still running is a started fix the
             # judges can't see in this turn's log; add core's live-registry line (once) before any judge reads it.
             coach.note_live_subagents(session_id)
@@ -1357,7 +1362,7 @@ def build(store=None, checkout=None, selfheal_sync=False, selfheal_llm=None, sel
             ask = ask or n.get("ask") or ""
             prev = coach.prev_turn(session_id)
             plat = platform or n.get("platform") or ""
-            cfg = rc.settings()
+            cfg = rc.settings(sid=session_id, log=store.log)
             nid_ref = {"nudge_id": n["nudge_id"]} if n.get("nudge_id") else {}
             res = rc.nudge_outcome(rule, final_response, ask, log_lines, rc.aux_judge,
                                    threshold=n.get("threshold", 0.7), thresholds=n.get("thresholds") or None,

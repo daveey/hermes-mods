@@ -136,12 +136,12 @@ def classify(message) -> str | None:
     return None
 
 
-def arm(turns: dict, session_id: str, user_message, live: bool) -> None:
+def arm(turns: dict, session_id: str, user_message, live: bool, log=None) -> None:
     """pre_llm_call: record this turn's kind on the shared per-turn record (long_wait's wait_turns)."""
     t = turns.get(session_id)
     if t is None:
         return
-    kind = classify(user_message) if (live and enabled()) else None
+    kind = classify(user_message) if (live and not _coach_off(RULE, sid=session_id, log=log) and enabled()) else None
     t["af_kind"] = kind
     t["af_start"] = now()
     t["af_calls"] = 0
@@ -151,7 +151,7 @@ def arm(turns: dict, session_id: str, user_message, live: bool) -> None:
 def check(turns: dict, session_id: str, tool: str, args, log, persisted_reply=None) -> str | None:
     """The block message for this call, or None. Fails open."""
     t = turns.get(session_id or "")
-    if not t or not enabled():
+    if not t or _coach_off(RULE, sid=session_id, log=log) or not enabled():
         return None
     kind = t.get("af_kind")
     if not kind or not _live():

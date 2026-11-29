@@ -27,14 +27,23 @@ _logged: set = set()
 
 
 def _config_off() -> Any:
+    # Older/no-core installs may not have this typed SystemExit subclass.
+    # Only config unavailability is advisory; process interrupts still propagate.
+    try:
+        from hermes_cli.config_backend import ConfigBackendUnavailable
+        unavailable = (ConfigBackendUnavailable,)
+    except ImportError:
+        unavailable = ()
     try:
         from hermes_cli.config import load_config_readonly  # type: ignore
         cfg = load_config_readonly() or {}
+    except unavailable:
+        return None
     except Exception:
         try:
             from hermes_cli.config import load_config  # type: ignore
             cfg = load_config() or {}
-        except Exception:
+        except (Exception, *unavailable):
             return None
     try:
         return ((((cfg.get("plugins") or {}).get("entries") or {}).get("coach") or {}).get("settings") or {}).get("off")
