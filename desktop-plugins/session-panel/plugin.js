@@ -134,17 +134,23 @@ export function canonicalModel(view) {
   const object = view?.object
   if (!object || object.version !== 2) return null
   const sections = Object.fromEntries(['needs_you','stuck','running','waiting','ready','done'].map(key => [key, object.sections[key] || []]))
+  let groups = object.groups
+  const resolvingRow = row => ({...row, attention:undefined, detail:'Resolving…', nested_detail:undefined,
+    clock_text:undefined, options:[], actions:row.actions.filter(a => a.kind !== 'decide'), decision:undefined})
   // The sole UI overlay is the shared request-bound resolving latch.
   for (const card of Object.values(object.cards)) {
     if (!view.resolvingCards.includes(card.key)) continue
     for (const key of ['needs_you','stuck']) {
       const rows = sections[key].filter(row => row.key === card.view.key)
       sections[key] = sections[key].filter(row => row.key !== card.view.key)
-      sections.waiting = [...sections.waiting, ...rows.map(row => ({...row, kind:'card', attention:undefined,
-        detail:'Resolving…', options:[], actions:row.actions.filter(a => a.kind !== 'decide'), decision:undefined}))]
+      sections.waiting = [...sections.waiting, ...rows.map(row => ({...resolvingRow(row), kind:'card'}))]
     }
+    // Closure cards are displayed as uncounted shared blockers, not section rows.
+    // Their published group key is the classifier key with the producer's blocker prefix.
+    groups = groups.map(row => (row.key === card.view.key || row.key === `blocker:${card.view.key}`)
+      ? {...resolvingRow(row), section:'waiting'} : row)
   }
-  return {version:1, session_state:true, revision:object.rev, sections, groups:object.groups,
+  return {version:1, session_state:true, revision:object.rev, sections, groups,
     header:{...object.header, state:view.status, label:view.resolving ? 'Resolving…' : view.status,
       source:'canonical', status:{presentation:{stripe:view.stripe}}, colour:view.colour,
       counts:view.resolvingCards.length ? Object.fromEntries(Object.entries(sections).map(([key,rows]) => [key,rows.length])) : object.header.counts,

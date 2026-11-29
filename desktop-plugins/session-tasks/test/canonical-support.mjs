@@ -9,6 +9,7 @@ export { test, assert }
 const core = process.env.HERMES_CORE_SOURCE || fileURLToPath(new URL('../../../../core', import.meta.url))
 const desktop = resolve(core, 'apps/desktop')
 export const available = existsSync(resolve(desktop, 'node_modules/react'))
+if (process.env.HERMES_CORE_SOURCE && !available) throw new Error('Explicit HERMES_CORE_SOURCE lacks Desktop dependencies')
 let loaded
 export async function setup() {
   if (loaded) return loaded
