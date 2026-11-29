@@ -1615,6 +1615,11 @@ function Strip() {
   const [now, setNow] = useState(Date.now())
   const [, setQueueTick] = useState(0)
   useEffect(() => subscribeDecisionChanges(() => setQueueTick(t => t + 1)), [])
+  useEffect(() => {
+    const changed = () => setQueueTick(t => t + 1)
+    window.addEventListener?.('hermes:session-panel-hosting', changed)
+    return () => window.removeEventListener?.('hermes:session-panel-hosting', changed)
+  }, [])
   const focused = useValue(host.state.focusedSessionId)
   const stored = useValue(host.state.focusedStoredSessionId)
   // Subscribe to owner and ambient fallback changes, not just the runtime id.
@@ -1632,7 +1637,10 @@ function Strip() {
   useEffect(() => void refresh(), [focused, scope])
   const chips = snap.runtime === focused && snap.scope === scope ? progressChips(snap.chips) : []
   // The session panel shows this work in its own sections; the strip stays subscribed so polling keeps running.
-  if (!chips.length || (typeof window !== 'undefined' && window.__sessionPanel?.covers?.({ ...route, session: stored }))) return null
+  const panel = typeof window !== 'undefined' ? window.__sessionPanel : null
+  // Older panel versions expose only covers; an explicit ownership false must not fall back to cached coverage.
+  const owns = panel?.ownsProgress || panel?.covers
+  if (!chips.length || owns?.({ ...route, session: stored })) return null
   const cards = chips.filter(c => c.kind === 'kanban')
   const others = chips.filter(c => c.kind !== 'kanban')
   return jsxs('details', {

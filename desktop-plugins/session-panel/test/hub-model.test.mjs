@@ -8,7 +8,7 @@ import { execFileSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 const require = createRequire(resolve(process.env.HERMES_DESKTOP_DIR || `${homedir()}/.hermes/hermes-agent/apps/desktop`, 'package.json'))
 const React = require('react'), J = require('react/jsx-runtime'), { JSDOM } = require('jsdom')
-const dom = new JSDOM('<div id="root"></div>', { url: 'https://example.test' })
+const dom = new JSDOM('<div id="root"></div>', { url: 'https://example.test', pretendToBeVisual: true })
 globalThis.window = dom.window; globalThis.document = dom.window.document; globalThis.IS_REACT_ACT_ENVIRONMENT = true
 Object.defineProperty(globalThis, 'navigator', { value: dom.window.navigator, configurable: true })
 let current = { connectionId: 'conn', profile: 'default', session: 'chat' }
@@ -18,6 +18,7 @@ const host = {
   state: { focusedStoredSessionId: atom(() => current.session), focusedSessionId: atom(() => current.session),
     focusedSessionOwner: atom(() => ({ connectionId: current.connectionId, profile: current.profile })), connectionId: atom(() => current.connectionId), profile: atom(() => current.profile) },
   composer: { setDraft: async (...args) => drafts.push(args), focus: () => {} },
+  request: async method => method === 'process.list' ? { processes: [{ session_id: 'p', command: 'ownership regression', status: 'running' }] } : { subagents: [] },
   connections: async () => [{ id: 'foreign' }]
 }
 globalThis.hubHarness = { React, J, host }
@@ -36,6 +37,50 @@ export async function load(u,c,n) {
 const m = await import('../plugin.js'), { createRoot } = require('react-dom/client')
 const root = createRoot(document.getElementById('root'))
 const paint = tree => React.act(async () => root.render(tree))
+test('mounted panel owns progress during cold, failed and recovered delivery without granting decision coverage', async () => {
+  m.resetFeedForTests()
+  const route = { ...current }
+  const tasks = await import('../../session-tasks/plugin.js')
+  let strip
+  const dispose = tasks.default.register({ register: c => { strip = c } })
+  window.__sessionPanel = { ownsProgress: m.ownsProgress, covers: m.covers }
+  window.__userSteps = { version: 'ownership-test', ActionQueue: () => React.createElement('div', { 'data-ownership-companion': '' }, 'Decision queue remains available') }
+  window.hermesDesktop = { api: async ({ path }) => path.startsWith('/api/sessions/') ? { id: route.session, parent_session_id: null } : [] }
+  await tasks.refresh()
+  delete window.hermesDesktop
+  await paint(strip.render())
+  assert.ok(document.querySelector('[data-slot="session-tasks"]'), JSON.stringify(window.__sessionTasks.snapshot))
+  assert.equal(m.ownsProgress(route), false, 'registration alone is not a mounted panel')
+  const both = () => React.createElement(React.Fragment, null, React.createElement(m.Panel), strip.render())
+  await paint(both())
+  try {
+    assert.ok(document.querySelector('[data-hub-model-pending]'))
+    assert.equal(document.querySelector('[data-slot="session-tasks"]'), null, 'mounted cold panel suppresses legacy DOM')
+    assert.equal(m.ownsProgress(route), true, 'cold/loading panel owns progress')
+    assert.equal(m.covers(route), false)
+    assert.equal(m.showsDecision('missing', route), false)
+    for (const other of [{ ...route, connectionId: 'foreign' }, { ...route, profile: 'work' }, { ...route, session: 'other' }]) {
+      assert.equal(m.ownsProgress(other), false, 'ownership is exact-route only')
+    }
+    window.hermesDesktop = { api: async () => { throw Error('404: test outage') } }
+    await React.act(async () => m.feedCatchUp({ ...route, sessions: [route.session] }))
+    await paint(both())
+    assert.ok(document.querySelector('[data-session-panel-error]'))
+    assert.ok(document.querySelector('[data-ownership-companion]'), 'error ownership never hides the decision companion')
+    assert.equal(document.querySelector('[data-slot="session-tasks"]'), null, 'error panel suppresses legacy DOM')
+    assert.equal(m.ownsProgress(route), true, 'delivery failure does not revive legacy progress')
+    assert.equal(m.covers(route), false)
+    assert.equal(m.showsDecision('missing', route), false)
+    m.resetFeedForTests()
+    delete window.hermesDesktop
+    const model = publicCases.clock_reason.model
+    await React.act(async () => m.ingestBundle(route.connectionId, route.profile, { session: route.session, model }))
+    await paint(both())
+    assert.equal(m.ownsProgress(route), true)
+    assert.equal(m.covers(route), true, 'normal model coverage recovers independently')
+  } finally { await paint(null); m.resetFeedForTests(); delete window.hermesDesktop; delete window.__sessionPanel; delete window.__userSteps; dispose() }
+  assert.equal(m.ownsProgress(route), false, 'unmount releases ownership')
+})
 const publicCases = JSON.parse(execFileSync(process.env.HERMES_MODS_PYTHON || 'python3', [fileURLToPath(new URL('./hub-model-fixtures.py', import.meta.url))], { encoding: 'utf8' }))
 const privateCases = process.env.HERMES_PANEL_GOLDENS ? JSON.parse(readFileSync(process.env.HERMES_PANEL_GOLDENS, 'utf8')) : {}
 for (const [name, lead] of [['clock_reason', /waiting on Event watch on service owners/], ['clock_unreasoned', /reason unavailable/]]) {
