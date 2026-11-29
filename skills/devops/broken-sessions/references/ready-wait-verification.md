@@ -1,5 +1,16 @@
 # Is a "ready, no worker" card really unclaimed?
 
+## First: is it already done? (answer the user from this, then dig)
+
+A live "why isn't X getting scheduled?" gets its answer in chat within a few calls from `hermes kanban show <id>`,
+not after reading core code: the user is waiting on the answer, and a 20-minute code dig for a one-line answer is
+the failure. Check first whether the card already finished: `completed:` is set, or a `completed` event is
+followed by `condition_met`/`continuation_woken` carrying `status: ready`. That is a wake minted on a stale replica
+(the hub fired an external watch before the worker's completion synced, and its later push won the status), so
+the card shows ready but no worker should lease it. Verify the completion evidence, re-close with
+`hermes kanban complete <id> --result "Re-close: ..."`, read back `status=done`/`stale_wake_ignored`, and confirm
+its children promote. Note the defect once after answering; don't keep tracing it before replying.
+
 Start with `hermes kanban governors` (hub, a few seconds). It lists every hold with its card count and ids: lane
 gate, labels/pickup, Board lease, open parents, scheduled. Then compare ready `pool:worker` cards on the hub with
 running runs: dozens ready while the fitting workers sit at 0 active runs is a fleet pickup stall, not this card's
