@@ -68,6 +68,31 @@ def test_absent_malformed_or_unreadable_authority_is_unknown(hub,monkeypatch,tmp
     assert reason is not None
 
 
+@pytest.mark.parametrize('mutation',['phase','version','empty_slots','deep_json','missing_step','pending_launch'])
+def test_real_ledger_boundary_family_through_consumer(hub,monkeypatch,tmp_path,mutation):
+    hv,state=hub;install(state,[record()])
+    path=tmp_path/'lifecycle.db'
+    value={'version':2,'last_tick':NOW,'slots':{'new-worker':{'step':'FREE'}}}
+    if mutation=='phase':value['slots']['new-worker']['step']='UNKNOWN_PHASE'
+    if mutation=='version':value['version']=1
+    if mutation=='empty_slots':value['slots']={}
+    if mutation=='missing_step':value['slots']['new-worker']={}
+    if mutation=='pending_launch':value['slots']['new-worker']['pending']={'step':'SCALEUP'}
+    raw=('['*20000+'0'+']'*20000) if mutation=='deep_json' else json.dumps(value)
+    db=sqlite3.connect(path);db.execute('CREATE TABLE slot(k TEXT,v TEXT)')
+    db.execute('INSERT INTO slot VALUES(?,?)',('slot',raw));db.commit();db.close()
+    configure(hv,monkeypatch,tmp_path,{'gateways':['mini'],'worker_ledger':str(path)})
+    data=hv.sessions(gateway=None if mutation=='pending_launch' else 'mini',projection='orchestrator')
+    assert data['available'] is True and data['sessions']
+    if mutation=='missing_step':
+        assert data['partial'] is False
+    elif mutation=='pending_launch':
+        assert any(s.get('gateway')=='new-worker' and s['state']=='unknown' for s in data['session_inventory']['scopes'])
+    else:
+        assert data['partial'] is True
+        assert any(s.get('reason')=='gateway_census_unavailable' for s in data['session_inventory']['scopes'])
+
+
 def test_membership_generation_change_is_unknown(hub,monkeypatch):
     hv,state=hub;install(state,[record()])
     reads=iter([({'mini'},None),({'mini','new-worker'},None)])

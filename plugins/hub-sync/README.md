@@ -59,8 +59,11 @@ inferred from publishers. Without scaling, omit `worker_ledger` and maintain the
 list when admitting gateways. With scaling, configure the existing v2 lifecycle
 ledger on the authoritative consumer host. The reader opens it read-only and reads
 `slot[k='slot'].v` as one JSON snapshot: `version=2`, finite `last_tick` no older
-than180 seconds and no more than5 seconds in the future, and a nonempty `slots` map.
-Every recognized non-FREE slot is expected, including enrollment and drain phases.
+than 180 seconds and no more than 5 seconds in the future, and a nonempty `slots` map.
+Every recognized non-FREE slot is expected, including enrollment and drain phases,
+as is a FREE slot with a pending lifecycle operation. An absent step defaults to
+FREE, matching the producer. The query-only SQLite open may create WAL sidecars,
+but never creates a missing database or writes its tables.
 Unknown phases, malformed/missing authority, unreadable stores and stale snapshots
 keep coverage unknown. No cloud call, provisioning or schema write runs on demand.
 A never-published expected gateway gets a named unknown scope instead of silently
