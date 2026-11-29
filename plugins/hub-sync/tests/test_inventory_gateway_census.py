@@ -1,5 +1,6 @@
 """Independent lifecycle membership cannot silently vanish with a publisher."""
 import json,sqlite3
+from pathlib import Path
 import pytest
 from conftest import NOW
 from test_session_inventory_contract import install,record
@@ -8,6 +9,26 @@ from test_session_inventory_contract import install,record
 def configure(hv, monkeypatch, tmp_path, value):
     client=hv.load_client()
     monkeypatch.setattr(client,'load_config',lambda:{'session_inventory_census':value})
+
+
+def test_checkpointed_wal_ledger_uses_query_only_reader(hub,monkeypatch,tmp_path):
+    hv,state=hub
+    path=tmp_path/'checkpointed.db'
+    db=sqlite3.connect(path)
+    db.execute('PRAGMA journal_mode=WAL')
+    db.execute('CREATE TABLE slot(k TEXT,v TEXT)')
+    db.execute('INSERT INTO slot VALUES(?,?)',('slot',json.dumps({'version':2,'last_tick':NOW,'slots':{'new-worker':{'step':'ACTIVE'}}})))
+    db.commit();db.close()
+    assert not Path(str(path)+'-wal').exists()
+    configure(hv,monkeypatch,tmp_path,{'gateways':['mini'],'worker_ledger':str(path)})
+    connect=hv.ro_connect
+    def checked(p):
+        c=connect(p)
+        assert c.execute('PRAGMA query_only').fetchone()[0]==1
+        with pytest.raises(sqlite3.OperationalError):c.execute('DELETE FROM slot')
+        return c
+    monkeypatch.setattr(hv,'ro_connect',checked)
+    assert hv._inventory_gateway_census(NOW)==({'mini','new-worker'},None)
 
 
 def test_never_published_expected_gateway_is_unknown(hub,monkeypatch,tmp_path):

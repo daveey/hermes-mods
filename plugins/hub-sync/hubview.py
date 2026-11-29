@@ -545,8 +545,9 @@ def _inventory_gateway_census(now):
             path = config['worker_ledger']
             if not isinstance(path, str) or not path:
                 raise ValueError('invalid ledger')
-            conn = sqlite3.connect(Path(path).expanduser().resolve().as_uri() + '?mode=ro',
-                                   uri=True, timeout=1)
+            conn = ro_connect(Path(path).expanduser())
+            if conn is None:
+                raise ValueError('unreadable lifecycle snapshot')
             try:
                 row = conn.execute("SELECT v FROM slot WHERE k='slot'").fetchone()
             finally:
