@@ -192,7 +192,7 @@ _NO_PANEL_INPUTS = object()
 
 
 def panel_bundle(session, lineage, tasks, done, cards, *, computed_at, computed_seq,
-                 inputs=_NO_PANEL_INPUTS, canonical_seq=None, base=None, reducer=None):
+                 inputs=_NO_PANEL_INPUTS, canonical_seq=None, base=None, reducer=None, _defer_model=False):
     """Canonical pure assembly from captured inputs, shared with owner adapters.
 
     Source capture and reconciliation are deliberately outside this function.
@@ -205,7 +205,12 @@ def panel_bundle(session, lineage, tasks, done, cards, *, computed_at, computed_
     if inputs is not _NO_PANEL_INPUTS:
         bundle['canonical_seq'] = canonical_seq
         bundle.update(inputs)
-    bundle['model'] = (reducer or _model().reduce_panel)(bundle, now=bundle['computed_at'], wire=True)
+    if _defer_model:
+        # Snapshot projection applies acquisition age/availability/canonical
+        # overlays next, then reduces once. Never carry an inherited model.
+        bundle.pop('model', None)
+    else:
+        bundle['model'] = (reducer or _model().reduce_panel)(bundle, now=bundle['computed_at'], wire=True)
     return bundle
 
 
@@ -826,7 +831,11 @@ class Feed:
         self._publish({}, _projections=projections, _snapshot_store=store, _results=results)
         return results
 
-    def compute(self, session: str, *, seq: Optional[int] = None, readers=None, base=None, stages=None) -> dict:
+    def _compute_board_inputs(self, session, **kwargs):
+        """Pure projection assembly; the caller reduces after its overlays."""
+        return self.compute(session, _defer_model=True, **kwargs)
+
+    def compute(self, session: str, *, seq: Optional[int] = None, readers=None, base=None, stages=None, _defer_model=False) -> dict:
         owner = getattr(self, '_source_coordinator', None)
         if owner is not None and readers is None:
             return owner.full([session])[session]
@@ -877,7 +886,7 @@ class Feed:
             inputs = timed('panel_inputs_s', read_inputs, session, lineage)
         return timed('reduction_s', panel_bundle, session, lineage, tasks, done, cards,
                      computed_at=read_at, computed_seq=seq, inputs=inputs,
-                     canonical_seq=canonical_seq, base=base)
+                     canonical_seq=canonical_seq, base=base, _defer_model=_defer_model)
 
     def _decision_result(self, session, base, seq, *, failed):
         """Set read availability only from the newest completed scoped attempt."""

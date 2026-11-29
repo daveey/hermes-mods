@@ -158,7 +158,10 @@ def project(feed, store, chat, *, canonical_base, pin=None, seq=None, external_c
     rd = partial_readers(module, snapshot, admission, canonical_base)
     with feed.lock:
         owner, token, epoch = feed._projection_owner, feed._watch_tokens.get(chat.session_id), feed.epoch
-    bundle = feed.compute(chat.session_id, seq=seq, readers=rd, base=canonical_base)
+    # A saved predecessor Feed can discover this module after a disk update.
+    # Its compute signature stays supported until normal generation handoff.
+    assemble = getattr(feed, '_compute_board_inputs', feed.compute)
+    bundle = assemble(chat.session_id, seq=seq, readers=rd, base=canonical_base)
     receipts = [snapshot.parts[s].scope_receipts[d.id] for s, d in admission.required_scopes.items()
                 if s in admission.required_versions]
     # Retain actual acquisition age, never projection/completion time. Missing
