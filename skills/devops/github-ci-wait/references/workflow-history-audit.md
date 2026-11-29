@@ -47,7 +47,12 @@ print(collections.Counter((run["status"], run["conclusion"]) for run in runs))
 ```
 
 Record the query bounds, raw pages, unique count and conclusion counts. Recheck nonterminal runs before
-closing the audit. Listing describes retained, accessible runs, not deleted history; disclose retention gaps.
+closing the audit. For a strict no-unfinished recovery gate on a frequently pushed branch, an individual
+newest-run success is not the aggregate wake condition: newer pushes can keep the gate false indefinitely.
+Preserve the acceptance, re-audit later failures before assuming pending-only recovery, and use a durable
+whole-workflow predicate plus a bounded observation backstop rather than repeated model activations for
+each successful run. Refresh the tail before closure; a frozen pagination cutoff is collection hygiene,
+not permission to exclude newer runs from an explicitly live acceptance condition. Listing describes retained, accessible runs, not deleted history; disclose retention gaps.
 To identify the workflow, use `gh run view RUN -R O/R --json workflowDatabaseId`, then
 `gh api repos/O/R/actions/workflows/WORKFLOW_ID --jq .path`.
 
