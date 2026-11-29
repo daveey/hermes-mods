@@ -295,7 +295,7 @@ def test_judge_prose_or_extra_objects_fail_closed(env, raw):
 
 
 def _wrapper(request_id):
-    body = {'operationId': 'op1', 'intent': {'request': {'requestId': request_id, 'aliases': []},
+    body = {'operationId': 'op1', 'intent': {'request': {'requestId': request_id, 'owner': OWNER, 'aliases': []},
                                              'userText': 'C - drop the migration'}}
     return ('Canonical user decision. Act only on the frozen revision below.\n'
             + json.dumps(body, sort_keys=True, separators=(',', ':')))
@@ -311,3 +311,62 @@ def test_other_requests_canonical_decision_is_not_the_answer(env):
     with sqlite3.connect(db) as c:
         c.execute('UPDATE messages SET content=? WHERE id=2', (_wrapper(r['requestId']),))
     assert chat.stale_counts(core, st, db)['answeredOpen'] == 1
+
+
+@pytest.mark.parametrize('prefix', ['', 'Go\n\n'])
+def test_foreign_wrapper_keeps_first_reply_boundary(env, prefix):
+    st, r, db = env
+    with sqlite3.connect(db) as c:
+        c.execute('DELETE FROM messages WHERE id=3')
+        c.execute('UPDATE messages SET content=? WHERE id=2', (prefix + _wrapper('other'),))
+        c.execute("INSERT INTO messages VALUES (3,'session','user','Open a pull request',1,NULL,NULL)")
+    assert chat.evidence(core, r, db, st) is None
+    assert chat.reconcile(core, st, OWNER, judged, db) == []
+    assert st.get(OWNER, r['requestId'])['state'] == 'open'
+
+
+@pytest.mark.parametrize('mutation', ['gateway', 'profile', 'session', 'type', 'null', 'list'])
+def test_wrapper_identity_is_scoped_and_well_formed(env, mutation):
+    st, r, db = env
+    req: dict = dict(requestId='other', owner=dict(OWNER), aliases=[dict(r['aliases'][0])])
+    if mutation in ('gateway', 'profile', 'session'):
+        key = {'gateway': 'gatewayId', 'profile': 'profile', 'session': 'storedSessionId'}[mutation]
+        req['owner'][key] = 'foreign'
+        if key != 'storedSessionId':
+            req['aliases'][0][key] = 'foreign'
+    elif mutation == 'type':
+        req['aliases'][0]['type'] = 'message'
+    elif mutation == 'null':
+        req['requestId'] = None
+        req['aliases'] = [{'id': None}]
+    elif mutation == 'list':
+        req['requestId'] = []
+    text = 'Canonical user decision.\n' + json.dumps({'request': req})
+    with sqlite3.connect(db) as c:
+        c.execute('UPDATE messages SET content=? WHERE id=2', (text,))
+    assert chat.evidence(core, r, db, st) is None
+
+
+@pytest.mark.parametrize('prefix', ['', 'Go\n\n'])
+@pytest.mark.parametrize('body', ['broken', 'null', '[]', '{}', '{"request":null}'])
+def test_malformed_wrapper_fails_closed(env, prefix, body):
+    st, r, db = env
+    with sqlite3.connect(db) as c:
+        c.execute('UPDATE messages SET content=? WHERE id=2',
+                  (prefix + 'Canonical user decision.\n' + body,))
+    assert chat.evidence(core, r, db, st) is None
+
+
+@pytest.mark.parametrize('prefix', ['', 'Go\n\n'])
+@pytest.mark.parametrize('alias', [False, True])
+def test_real_prompt_admission_wrapper_matching_owner_remains_evidence(env, prefix, alias):
+    st, r, db = env
+    delivery = load('chat_prompt_delivery', ROOT / 'prompt_delivery.py')
+    req = dict(r, requestId='other') if alias else r
+    op = dict(operationId='op-test', owner=OWNER,
+              intent=dict(request=req, userText='Go' if prefix else 'chosen'))
+    text = delivery.PromptAdmission._params(op)['text']
+    assert text.startswith(prefix + 'Canonical user decision.')
+    with sqlite3.connect(db) as c:
+        c.execute('UPDATE messages SET content=? WHERE id=2', (text,))
+    assert chat.evidence(core, r, db, st)['answer'] == text
