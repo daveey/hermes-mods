@@ -25,6 +25,20 @@ def prepare(read_snapshot):
     return out
 
 
+def read_options(states, slug):
+    """Match the prepared canonical cut, not process-local dispatch enrollment.
+
+    Non-serving boards can retain a shadow cut without being selected for sync
+    dispatch in this process. Final core qualification still checks that exact
+    source; selecting it grants no owner or dispatch authority.
+    """
+    prepared = states.get(slug, {}).get('prepared')
+    if prepared is None:
+        return {}
+    native = prepared.document['binding']['feed_revision'] is None
+    return dict(native_reader=not native, local=native)
+
+
 def consume(states, slug, conn, evidence, receipt):
     state = states.get(slug)
     if state is None:
