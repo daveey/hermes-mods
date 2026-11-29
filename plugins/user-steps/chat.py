@@ -45,18 +45,45 @@ def plain(text):
 
 
 def foreign_decision(text, request):
-    """True for a canonical-decision wrapper that does not name this request: it answers another one."""
-    if not (text or '').lstrip().startswith('Canonical user decision.'):
+    """Reject canonical wrappers unless they identify this request in its owner namespace."""
+    text = (text or '').strip()
+    if text.startswith('Go\n\n'):
+        text = text[4:]
+    if not text.startswith('Canonical user decision.'):
         return False
     try:
         start = text.index('{')
         body = json.JSONDecoder().raw_decode(text[start:])[0]
         req = body['intent']['request'] if 'intent' in body else body['request']
-        ids = {req.get('requestId')} | {a.get('id') for a in req.get('aliases', []) if isinstance(a, dict)}
+        if req['owner'] != request['owner']:
+            return True
+        rid = req['requestId']
+        if not isinstance(rid, str) or not rid:
+            return True
+        aliases = req['aliases']
+        if not isinstance(aliases, list):
+            return True
+
+        def identity(ref):
+            keys = ('gatewayId', 'profile', 'type', 'id')
+            if not isinstance(ref, dict) or any(not isinstance(ref.get(k), str) or not ref[k] for k in keys):
+                raise ValueError('Malformed reference')
+            if ref['type'] not in ('message', 'user_step', 'kanban'):
+                raise ValueError('Invalid reference type')
+            if (ref['type'] == 'kanban') != ('board' in ref):
+                raise ValueError('Invalid reference namespace')
+            board = ref.get('board', '')
+            if not isinstance(board, str) or (ref['type'] == 'kanban' and not board):
+                raise ValueError('Invalid board')
+            return tuple(ref[k] for k in keys) + (board,)
+
+        theirs = {identity(a) for a in aliases}
+        mine = {identity(a) for a in request['aliases']}
+        owner = request['owner']
+        overlap = any(ref in mine and ref[:2] == (owner['gatewayId'], owner['profile']) for ref in theirs)
+        return rid != request['requestId'] and not overlap
     except (ValueError, KeyError, TypeError, AttributeError):
         return True  # cannot show it belongs to this request
-    mine = {request['requestId']} | {a.get('id') for a in request.get('aliases', []) if isinstance(a, dict)}
-    return not (ids & mine)
 
 
 def evidence(core, request, db, store):
@@ -96,11 +123,13 @@ def evidence(core, request, db, store):
     if len(matches) != 1:
         return None
     i = matches[0]
-    later = [r for r in rows[i+1:] if r['role'] in ('user', 'assistant') and plain(r['content'])
-             and not (r['role'] == 'user' and foreign_decision(plain(r['content']), request))]
+    later = [r for r in rows[i+1:] if r['role'] in ('user', 'assistant') and plain(r['content'])]
     if not later or later[0]['role'] != 'user':
         return None
     answer = later[0]
+    # A foreign decision occupies the first reply turn; never promote a later reply.
+    if foreign_decision(plain(answer['content']), request):
+        return None
     if answer['display_kind'] or answer['tool_calls']:
         return None
     text = plain(answer['content'])
