@@ -311,6 +311,7 @@ and the final response.
 Read `references/pitfalls.md` before acting on this skill's steps (moved verbatim from SKILL.md).
 
 ## Done means
+- [ ] When a gateway alternates between a live reader and its replica, were blocked-event IDs reconciled with the owner lifecycle and prior ledger, rather than treating a replica event renumbering as a new ask?
 - [ ] If this chat created a cron or re-parked a linked card, does `hermes sessions outcome <id> --refresh --json` show no cron it still owns and no long-parked card it waits on (or the reply says which one and until when)?
 - [ ] Scope matched his words (step 0): a not-ready/Todo/Scheduled ask got the `waiting` audit at the top of the reply, not a red sweep?
 - [ ] Every board was inventoried, and the count per board and status was reported?
