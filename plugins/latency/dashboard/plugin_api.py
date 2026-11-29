@@ -12,7 +12,16 @@ import time
 from fastapi import APIRouter, HTTPException, Query, Request
 
 _lock = threading.RLock()
+_build_lock = threading.Lock()
 _cache = {}
+_cache_generation = 0
+
+
+def invalidate_cache():
+    global _cache_generation
+    with _lock:
+        _cache_generation += 1
+        _cache.clear()
 RANGES = {'24h': 86400, '7d': 7*86400, '30d': 30*86400, '90d': 90*86400}
 MAX_BODY = 256*1024
 
@@ -97,14 +106,25 @@ def build(range_key, metric=None, now=None):
 
 
 def cached(range_key, metric=None):
-    # At most 17 registry metric filters, four ranges. Unknown keys never cache.
+    # Warm readers and span ingestion never wait for a cold SQL/registry build.
+    # Retain single-flight builds, but not under package/cache bookkeeping lock.
+    key = (range_key, metric)
     with _lock:
-        key = (range_key, metric)
         previous = _cache.get(key)
         if previous and time.monotonic()-previous[0] < 15:
             return previous[1]
+    with _build_lock:
+        with _lock:
+            previous = _cache.get(key)
+            if previous and time.monotonic()-previous[0] < 15:
+                return previous[1]
+            generation = _cache_generation
         result = build(range_key, metric)
-        _cache[key] = (time.monotonic(), result)
+        with _lock:
+            # A successful concurrent write invalidated this pre-write view.
+            # Its original readers may finish, but later readers must rebuild.
+            if generation == _cache_generation:
+                _cache[key] = (time.monotonic(), result)
         return result
 
 
@@ -184,8 +204,7 @@ def ingest(body):
     normalized = spans.append_batch(validated, root=root)
     inserted = store.ingest([s for s in normalized if s['metric'] not in turns.METRICS])
     inserted += turns.ingest(store, normalized, time.time())
-    with _lock:
-        _cache.clear()
+    invalidate_cache()
     exporter = importlib.import_module(pkg().__name__+'.exporter')
     exporter.enqueue(normalized)
     return {'ok': True, 'accepted': len(normalized), 'inserted': inserted}
@@ -208,8 +227,7 @@ async def add_watch(request: Request):
             sampler, _, _, root = services()
             watch = importlib.import_module(pkg().__name__+'.watch')
             result = watch.add(root, body['definition'])
-            with _lock:
-                _cache.clear()
+            invalidate_cache()
             return result
         return await asyncio.to_thread(apply)
     except (ValueError, TypeError, RecursionError) as error:
