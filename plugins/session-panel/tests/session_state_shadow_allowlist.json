@@ -13,12 +13,42 @@
   },
   "process_running": {
     "differences": {
+      "/sections/waiting/0/blocker/kind": [
+        "RUNNING",
+        {
+          "absent": true
+        }
+      ],
+      "/sections/waiting/0/blocker/last_known": [
+        true,
+        {
+          "absent": true
+        }
+      ],
+      "/sections/waiting/0/blocker/status/word": [
+        "running",
+        {
+          "absent": true
+        }
+      ],
+      "/sections/waiting/0/blocker/target/label": [
+        "fixture-gateway",
+        {
+          "absent": true
+        }
+      ],
+      "/sections/waiting/0/waiting_since": [
+        null,
+        {
+          "absent": true
+        }
+      ],
       "/stripe": [
         "waiting",
         "none"
       ]
     },
-    "reason": "Registry presence without a run identity does not certify an executor."
+    "reason": "Registry presence without a run identity does not certify an executor. V1 adds display-only blocker/waiting_since fields; V2 has not adopted this additive contract."
   },
   "reblocked": {
     "differences": {},
@@ -633,9 +663,24 @@
         1,
         0
       ],
-      "/groups/0/clock_text/detail/0": [{"absent": true}, "unblocked by you \u00b7 Small \u00b7 "],
-      "/groups/0/clock_text/detail/1/format": [{"absent": true}, "ago"],
-      "/groups/0/clock_text/detail/1/timestamp": [{"absent": true}, 1800000000.0],
+      "/groups/0/clock_text/detail/0": [
+        {
+          "absent": true
+        },
+        "unblocked by you \u00b7 Small \u00b7 "
+      ],
+      "/groups/0/clock_text/detail/1/format": [
+        {
+          "absent": true
+        },
+        "ago"
+      ],
+      "/groups/0/clock_text/detail/1/timestamp": [
+        {
+          "absent": true
+        },
+        1800000000.0
+      ],
       "/groups/0/detail": [
         "waiting on you to answer the current request",
         "unblocked by you \u00b7 Small"
@@ -958,16 +1003,184 @@
           "absent": true
         }
       ],
+      "/sections/waiting/0/blocker/kind": [
+        "CARD",
+        {
+          "absent": true
+        }
+      ],
+      "/sections/waiting/0/blocker/last_known": [
+        false,
+        {
+          "absent": true
+        }
+      ],
+      "/sections/waiting/0/blocker/status/word": [
+        "blocked",
+        {
+          "absent": true
+        }
+      ],
+      "/sections/waiting/0/blocker/target/card/board": [
+        "default",
+        {
+          "absent": true
+        }
+      ],
+      "/sections/waiting/0/blocker/target/card/gateway": [
+        "fixture-gateway",
+        {
+          "absent": true
+        }
+      ],
+      "/sections/waiting/0/blocker/target/card/id": [
+        "t_1111111111111111",
+        {
+          "absent": true
+        }
+      ],
+      "/sections/waiting/0/blocker/target/card/profile": [
+        "default",
+        {
+          "absent": true
+        }
+      ],
+      "/sections/waiting/0/blocker/target/card/title": [
+        "Fixture work",
+        {
+          "absent": true
+        }
+      ],
+      "/sections/waiting/0/blocker/target/label": [
+        "Fixture work",
+        {
+          "absent": true
+        }
+      ],
+      "/sections/waiting/0/blocker/then/kind": [
+        "YOU",
+        {
+          "absent": true
+        }
+      ],
+      "/sections/waiting/0/blocker/then/label": [
+        "your decision",
+        {
+          "absent": true
+        }
+      ],
+      "/sections/waiting/0/blocker/then/status/since": [
+        1799999940.0,
+        {
+          "absent": true
+        }
+      ],
+      "/sections/waiting/0/blocker/then/status/word": [
+        "pending",
+        {
+          "absent": true
+        }
+      ],
       "/sections/waiting/0/detail": [
         "waiting on: Fixture work (your check) on fixture-gateway",
         "waiting on: Fixture work (unblocked by you) on fixture-gateway"
       ],
+      "/sections/waiting/0/waiting_since": [
+        null,
+        {
+          "absent": true
+        }
+      ],
+      "/sections/waiting/1/blocker/kind": [
+        "CARD",
+        {
+          "absent": true
+        }
+      ],
+      "/sections/waiting/1/blocker/last_known": [
+        false,
+        {
+          "absent": true
+        }
+      ],
+      "/sections/waiting/1/blocker/status/word": [
+        "blocked",
+        {
+          "absent": true
+        }
+      ],
+      "/sections/waiting/1/blocker/target/card/board": [
+        "default",
+        {
+          "absent": true
+        }
+      ],
+      "/sections/waiting/1/blocker/target/card/gateway": [
+        "fixture-gateway",
+        {
+          "absent": true
+        }
+      ],
+      "/sections/waiting/1/blocker/target/card/id": [
+        "t_1111111111111111",
+        {
+          "absent": true
+        }
+      ],
+      "/sections/waiting/1/blocker/target/card/profile": [
+        "default",
+        {
+          "absent": true
+        }
+      ],
+      "/sections/waiting/1/blocker/target/card/title": [
+        "Fixture work",
+        {
+          "absent": true
+        }
+      ],
+      "/sections/waiting/1/blocker/target/label": [
+        "Fixture work",
+        {
+          "absent": true
+        }
+      ],
+      "/sections/waiting/1/blocker/then/kind": [
+        "YOU",
+        {
+          "absent": true
+        }
+      ],
+      "/sections/waiting/1/blocker/then/label": [
+        "your decision",
+        {
+          "absent": true
+        }
+      ],
+      "/sections/waiting/1/blocker/then/status/since": [
+        1799999940.0,
+        {
+          "absent": true
+        }
+      ],
+      "/sections/waiting/1/blocker/then/status/word": [
+        "pending",
+        {
+          "absent": true
+        }
+      ],
       "/sections/waiting/1/detail": [
         "waiting on: Fixture work (your check) on fixture-gateway",
         "waiting on: Fixture work (unblocked by you) on fixture-gateway"
+      ],
+      "/sections/waiting/1/waiting_since": [
+        null,
+        {
+          "absent": true
+        }
       ]
     },
-    "reason": "PLAN items6/7: the same qualified resolved parent becomes a non-red shared group; dependent rows retain hierarchy and wait text."
+    "reason": "PLAN items6/7: the same qualified resolved parent becomes a non-red shared group; dependent rows retain hierarchy and wait text. V1 adds display-only blocker/waiting_since fields; V2 has not adopted this additive contract."
   },
   "resolution_sibling": {
     "differences": {
@@ -1278,12 +1491,42 @@
         "running",
         "waiting"
       ],
+      "/sections/waiting/0/blocker/kind": [
+        "RUNNING",
+        {
+          "absent": true
+        }
+      ],
+      "/sections/waiting/0/blocker/last_known": [
+        true,
+        {
+          "absent": true
+        }
+      ],
+      "/sections/waiting/0/blocker/status/word": [
+        "running",
+        {
+          "absent": true
+        }
+      ],
+      "/sections/waiting/0/blocker/target/label": [
+        "fixture-gateway",
+        {
+          "absent": true
+        }
+      ],
+      "/sections/waiting/0/waiting_since": [
+        null,
+        {
+          "absent": true
+        }
+      ],
       "/stripe": [
         "waiting",
         "none"
       ]
     },
-    "reason": "Lifecycle alone is not executor evidence; withdraw running and stripe authority."
+    "reason": "Lifecycle alone is not executor evidence; withdraw running and stripe authority. V1 adds display-only blocker/waiting_since fields; V2 has not adopted this additive contract."
   },
   "stale_replica": {
     "differences": {
@@ -1293,31 +1536,165 @@
         },
         "agent"
       ],
+      "/sections/waiting/0/blocker/kind": [
+        "RUNNING",
+        {
+          "absent": true
+        }
+      ],
+      "/sections/waiting/0/blocker/last_known": [
+        true,
+        {
+          "absent": true
+        }
+      ],
+      "/sections/waiting/0/blocker/status/word": [
+        "running",
+        {
+          "absent": true
+        }
+      ],
+      "/sections/waiting/0/blocker/target/label": [
+        "fixture-remote",
+        {
+          "absent": true
+        }
+      ],
       "/sections/waiting/0/last_wait_kind": [
         {
           "absent": true
         },
         "agent"
+      ],
+      "/sections/waiting/0/waiting_since": [
+        null,
+        {
+          "absent": true
+        }
       ]
     },
-    "reason": "Withdraw live authority but retain the last-known agent category in row and pip."
+    "reason": "Withdraw live authority but retain the last-known agent category in row and pip. V1 adds display-only blocker/waiting_since fields; V2 has not adopted this additive contract."
   },
   "subagent_running": {
     "differences": {
       "/kind": [
         "waiting",
         "running"
+      ],
+      "/sections/running/0/blocker/kind": [
+        "RUNNING",
+        {
+          "absent": true
+        }
+      ],
+      "/sections/running/0/blocker/last_known": [
+        false,
+        {
+          "absent": true
+        }
+      ],
+      "/sections/running/0/blocker/status/word": [
+        "running",
+        {
+          "absent": true
+        }
+      ],
+      "/sections/running/0/blocker/target/label": [
+        "fixture-gateway",
+        {
+          "absent": true
+        }
+      ],
+      "/sections/running/0/waiting_since": [
+        null,
+        {
+          "absent": true
+        }
       ]
     },
-    "reason": "The header projects the fresh child observation already classified Running."
+    "reason": "The header projects the fresh child observation already classified Running. V1 adds display-only blocker/waiting_since fields; V2 has not adopted this additive contract."
   },
   "triage_599": {
-    "differences": {},
-    "reason": "No divergence: preserve the legacy presentation and status."
+    "differences": {
+      "/sections/waiting/0/blocker/kind": [
+        "AGENT",
+        {
+          "absent": true
+        }
+      ],
+      "/sections/waiting/0/blocker/last_known": [
+        false,
+        {
+          "absent": true
+        }
+      ],
+      "/sections/waiting/0/blocker/status/since": [
+        1799999401.0,
+        {
+          "absent": true
+        }
+      ],
+      "/sections/waiting/0/blocker/status/word": [
+        "pending",
+        {
+          "absent": true
+        }
+      ],
+      "/sections/waiting/0/blocker/target/label": [
+        "blocked \u00b7 execution reason unknown \u00b7 next actor/action not published \u00b7 in triage \u00b7 elapsed:1799999401.0",
+        {
+          "absent": true
+        }
+      ],
+      "/sections/waiting/0/waiting_since": [
+        1799999401.0,
+        {
+          "absent": true
+        }
+      ]
+    },
+    "reason": "No divergence: preserve the legacy presentation and status. V1 adds display-only blocker/waiting_since fields; V2 has not adopted this additive contract."
   },
   "triage_600": {
-    "differences": {},
-    "reason": "No divergence: preserve the legacy presentation and status."
+    "differences": {
+      "/sections/waiting/0/blocker/kind": [
+        "AGENT",
+        {
+          "absent": true
+        }
+      ],
+      "/sections/waiting/0/blocker/last_known": [
+        false,
+        {
+          "absent": true
+        }
+      ],
+      "/sections/waiting/0/blocker/status/since": [
+        1799999400.0,
+        {
+          "absent": true
+        }
+      ],
+      "/sections/waiting/0/blocker/status/word": [
+        "pending",
+        {
+          "absent": true
+        }
+      ],
+      "/sections/waiting/0/blocker/target/label": [
+        "blocked \u00b7 execution reason unknown \u00b7 next actor/action not published \u00b7 in triage \u00b7 elapsed:1799999400.0",
+        {
+          "absent": true
+        }
+      ],
+      "/sections/waiting/0/waiting_since": [
+        1799999400.0,
+        {
+          "absent": true
+        }
+      ]
+    },
+    "reason": "No divergence: preserve the legacy presentation and status. V1 adds display-only blocker/waiting_since fields; V2 has not adopted this additive contract."
   },
   "triage_601": {
     "differences": {
@@ -1343,33 +1720,226 @@
   },
   "waiting_card": {
     "differences": {
+      "/sections/waiting/0/blocker/kind": [
+        "CARD",
+        {
+          "absent": true
+        }
+      ],
+      "/sections/waiting/0/blocker/last_known": [
+        false,
+        {
+          "absent": true
+        }
+      ],
+      "/sections/waiting/0/blocker/status/word": [
+        "running",
+        {
+          "absent": true
+        }
+      ],
+      "/sections/waiting/0/blocker/target/card/board": [
+        "default",
+        {
+          "absent": true
+        }
+      ],
+      "/sections/waiting/0/blocker/target/card/gateway": [
+        "fixture-gateway",
+        {
+          "absent": true
+        }
+      ],
+      "/sections/waiting/0/blocker/target/card/id": [
+        "t_2222222222222222",
+        {
+          "absent": true
+        }
+      ],
+      "/sections/waiting/0/blocker/target/card/profile": [
+        "default",
+        {
+          "absent": true
+        }
+      ],
+      "/sections/waiting/0/blocker/target/card/title": [
+        "Fixture prerequisite",
+        {
+          "absent": true
+        }
+      ],
+      "/sections/waiting/0/blocker/target/label": [
+        "Fixture prerequisite",
+        {
+          "absent": true
+        }
+      ],
+      "/sections/waiting/0/blocker/then/kind": [
+        "RUNNING",
+        {
+          "absent": true
+        }
+      ],
+      "/sections/waiting/0/blocker/then/label": [
+        "fixture-gateway",
+        {
+          "absent": true
+        }
+      ],
+      "/sections/waiting/0/blocker/then/status/word": [
+        "running",
+        {
+          "absent": true
+        }
+      ],
+      "/sections/waiting/0/waiting_since": [
+        1799999940.0,
+        {
+          "absent": true
+        }
+      ],
       "/stripe": [
         "waiting",
         "external"
       ]
     },
-    "reason": "The classified card producer owns the external stripe."
+    "reason": "The classified card producer owns the external stripe. V1 adds display-only blocker/waiting_since fields; V2 has not adopted this additive contract."
   },
   "waiting_ci": {
     "differences": {
+      "/sections/waiting/0/blocker/kind": [
+        "CI",
+        {
+          "absent": true
+        }
+      ],
+      "/sections/waiting/0/blocker/last_known": [
+        false,
+        {
+          "absent": true
+        }
+      ],
+      "/sections/waiting/0/blocker/status/word": [
+        "unknown",
+        {
+          "absent": true
+        }
+      ],
+      "/sections/waiting/0/blocker/target/label": [
+        "example.com/actions run #42",
+        {
+          "absent": true
+        }
+      ],
+      "/sections/waiting/0/blocker/target/repo": [
+        "example.com/actions",
+        {
+          "absent": true
+        }
+      ],
+      "/sections/waiting/0/blocker/target/run_id": [
+        "42",
+        {
+          "absent": true
+        }
+      ],
+      "/sections/waiting/0/blocker/url": [
+        "https://example.com/actions/runs/42",
+        {
+          "absent": true
+        }
+      ],
+      "/sections/waiting/0/waiting_since": [
+        1799999940.0,
+        {
+          "absent": true
+        }
+      ],
       "/stripe": [
         "waiting",
         "external"
       ]
     },
-    "reason": "The classified CI producer owns the external stripe."
+    "reason": "The classified CI producer owns the external stripe. V1 adds display-only blocker/waiting_since fields; V2 has not adopted this additive contract."
   },
   "waiting_clock": {
-    "differences": {},
-    "reason": "No divergence: preserve the legacy presentation and status."
+    "differences": {
+      "/sections/waiting/0/blocker/kind": [
+        "UNKNOWN",
+        {
+          "absent": true
+        }
+      ],
+      "/sections/waiting/0/blocker/last_known": [
+        false,
+        {
+          "absent": true
+        }
+      ],
+      "/sections/waiting/0/blocker/status/since": [
+        1799999940.0,
+        {
+          "absent": true
+        }
+      ],
+      "/sections/waiting/0/blocker/status/word": [
+        "unknown",
+        {
+          "absent": true
+        }
+      ],
+      "/sections/waiting/0/blocker/target/label": [
+        "unpublished blocker",
+        {
+          "absent": true
+        }
+      ],
+      "/sections/waiting/0/waiting_since": [
+        1799999940.0,
+        {
+          "absent": true
+        }
+      ]
+    },
+    "reason": "No divergence: preserve the legacy presentation and status. V1 adds display-only blocker/waiting_since fields; V2 has not adopted this additive contract."
   },
   "waiting_deploy": {
     "differences": {
+      "/sections/waiting/0/blocker/kind": [
+        "DEPLOY",
+        {
+          "absent": true
+        }
+      ],
+      "/sections/waiting/0/blocker/last_known": [
+        false,
+        {
+          "absent": true
+        }
+      ],
+      "/sections/waiting/0/blocker/status/word": [
+        "unknown",
+        {
+          "absent": true
+        }
+      ],
+      "/sections/waiting/0/blocker/target/label": [
+        "fixture-release",
+        {
+          "absent": true
+        }
+      ],
+      "/sections/waiting/0/waiting_since": [
+        1799999940.0,
+        {
+          "absent": true
+        }
+      ],
       "/stripe": [
         "waiting",
         "external"
       ]
     },
-    "reason": "The classified deploy producer owns the external stripe."
+    "reason": "The classified deploy producer owns the external stripe. V1 adds display-only blocker/waiting_since fields; V2 has not adopted this additive contract."
   }
 }

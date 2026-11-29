@@ -87,7 +87,12 @@ if (available) {
        assert.ok(node, `${id} ${row.key}`)
        assert.ok(node.textContent.includes(row.title))
        const painted = panel.clockRow(row, actual.now)
-       if (painted.detail) assert.ok(node.textContent.includes(painted.detail), `${id}: ${painted.detail}`)
+       if (painted.detail) assert.ok((node.hasAttribute('data-waiting-row') ? node.title : node.textContent).includes(painted.detail), `${id}: ${painted.detail}`)
+       if (node.hasAttribute('data-waiting-row')) {
+         assert.equal(node.querySelector('[data-blocker-kind]').textContent, row.blocker.kind)
+         assert.equal(node.querySelector('[data-blocker-target]').textContent, row.blocker.target.label)
+         assert.doesNotMatch(node.querySelector('[data-blocker-line]').textContent, /last known:|panel data|asks origin:/)
+       }
        const detailText = node.querySelector('[data-ask-title]')?.title || node.textContent
        for (const detail of painted.details || []) if (typeof detail === 'string') assert.ok(detailText.includes(detail) || node.textContent.includes(detail), detail)
        const box = node.querySelector('[data-row-pip]')

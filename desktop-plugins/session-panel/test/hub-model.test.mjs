@@ -42,7 +42,8 @@ for (const [name, lead] of [['clock_reason', /waiting on Event watch on service 
   test(`clock wait ${name} paints the prerequisite before the timer`, async () => {
     const { model, now } = publicCases[name]
     await paint(m.renderModel(model, { now }))
-    const detail = document.querySelector('[data-row-detail]').textContent
+    const detailNode = document.querySelector('[data-row-detail]')
+    const detail = detailNode.hasAttribute('data-blocker-line') ? detailNode.closest('[data-panel-row]').title : detailNode.textContent
     assert.match(detail, lead)
     assert.match(detail, /left \(until 2027-01-15 00:01 PST\)/)
     assert.match(document.querySelector('[data-ask-title]').title, /Next actor: unknown \(the park recorded none\)/)
@@ -54,7 +55,8 @@ for (const [name, lead] of [['clock_reason', /waiting on Event watch on service 
 test('probe watch renders named actors and a complete separate backstop', async () => {
   const { model, now } = publicCases.clock_probe
   await paint(m.renderModel(model, { now }))
-  const detail = document.querySelector('[data-row-detail]').textContent
+  const detailNode = document.querySelector('[data-row-detail]')
+    const detail = detailNode.hasAttribute('data-blocker-line') ? detailNode.closest('[data-panel-row]').title : detailNode.textContent
   assert.match(detail, /waiting on Service rollout/)
   assert.match(detail, /watching 2 cards/)
   assert.match(detail, /left \(backstop 2027-01-15 00:01 PST\)/)
@@ -68,7 +70,8 @@ test('aged parked board data keeps its status and age in the panel and task chip
   const { model, now } = publicCases.aged_parked
   const row = model.sections.waiting[0]
   await paint(m.renderModel(model, { now }))
-  const detail = document.querySelector('[data-row-detail]').textContent
+  const detailNode = document.querySelector('[data-row-detail]')
+    const detail = detailNode.hasAttribute('data-blocker-line') ? detailNode.closest('[data-panel-row]').title : detailNode.textContent
   assert.match(detail, /waiting on CI/)
   assert.match(detail, /as of .*panel data 2m old/)
   assert.doesNotMatch(detail, /status unknown/)
@@ -79,7 +82,7 @@ test('aged parked board data keeps its status and age in the panel and task chip
   window.__sessionPanel = { clockRow: m.clockRow }
   const [chip] = tasks.withModelDisplay([{ kind: 'kanban', id: row.id, gateway: row.gateway,
     profile: row.profile, board: row.board, state: 'scheduled', observations: [], title: 'Card' }], model, now)
-  assert.equal(chip.display.detail, detail)
+  assert.equal(chip.display.detail, m.clockRow(row, now).detail)
   await paint(React.createElement(tasks.Chip, { chip, now: now * 1000 }))
   assert.match(document.querySelector('[data-session-task]').title, /panel data 2m old/)
   assert.doesNotMatch(document.querySelector('[data-session-task]').title, /status unknown/)
@@ -94,7 +97,8 @@ for (const variant of ['settled', 'backfill', 'stale', 'original']) {
   for (const expired of [false, true]) {
    const shown = expired ? m.expireNativeWaits({ ...model, freshness: { computed_at: now, ttl_s: 60, trusted: true } }, now + 61, true) : model
    await paint(m.renderModel(shown, { now: now + (expired ? 61 : 0) }))
-   const text = document.querySelector('[data-row-detail]').textContent
+   const detailNode = document.querySelector('[data-row-detail]')
+   const text = detailNode.hasAttribute('data-blocker-line') ? detailNode.closest('[data-panel-row]').title.split('\n').slice(1).join('\n') : detailNode.textContent
    assert.ok(text.startsWith('stopped · incomplete · evidence retained · no action needed'), text)
    assert.doesNotMatch(text, /owner has not decided|waiting on|reviewer escalated/)
    assert.equal(shown.sections.done.length, 0)
@@ -348,8 +352,8 @@ for (const [name, trusted, age, vouched] of [
   assert.equal(JSON.stringify(model), before)
  })
 }
-for (const [name, expected] of Object.entries({ fresh: 'running', stale55: 'running · synced 55s ago',
- stale30m: 'running · synced 30m ago', future: 'status unknown (stale)', no_state: 'status unknown (stale · 55s old)' })) {
+for (const [name, expected] of Object.entries({ fresh: 'running', stale55: 'running',
+ stale30m: 'running', future: 'status unknown (stale)', no_state: 'status unknown (stale)' })) {
  test(`real Python header clock ${name} renders without renewing evidence`, async () => {
   const { model, now, vouched } = publicCases['header_clock_' + name]
   const before = JSON.stringify(model)
@@ -388,14 +392,14 @@ for (const name of ['agent_held_local', 'agent_held_replica', 'agent_held_spend'
     assert.equal(window.getComputedStyle(pip).borderTopColor, 'rgb(59, 130, 246)')
    }
    const detail = document.querySelector('[data-row-detail]')
-   assert.ok(detail.textContent.includes("waiting on this chat's agent to decide: "))
+   assert.ok((detail.hasAttribute('data-blocker-line') ? detail.closest('[data-panel-row]').title : detail.textContent).includes("waiting on this chat's agent to decide: "))
    // Elapsed triage age needs core's lifecycle-entry derivation; without it the age is unknown, never fabricated.
    if (aged) assert.ok(detail.textContent.includes('in triage · 5h 20m'))
    else assert.doesNotMatch(detail.textContent, /in triage · \d/)
-   assert.equal(detail.style.whiteSpace, 'normal')
-   assert.equal(detail.style.overflowWrap, 'anywhere')
-   assert.equal(detail.style.overflow, 'visible')
-   assert.equal(detail.style.flexBasis, '100%')
+   assert.equal(detail.hasAttribute('data-blocker-line') ? detail.style.flexWrap : detail.style.whiteSpace, detail.hasAttribute('data-blocker-line') ? 'wrap' : 'normal')
+   if (!detail.hasAttribute('data-blocker-line')) assert.equal(detail.style.overflowWrap, 'anywhere')
+   if (!detail.hasAttribute('data-blocker-line')) assert.equal(detail.style.overflow, 'visible')
+   if (!detail.hasAttribute('data-blocker-line')) assert.equal(detail.style.flexBasis, '100%')
    await paint(m.renderModel(model, { now: now + 120 }))
    if (aged) assert.ok(document.querySelector('[data-row-detail]').textContent.includes('in triage · 5h 22m'))
    assert.equal(document.querySelectorAll('[data-choice-id]').length, 0)
@@ -417,8 +421,8 @@ for (const state of ['dismissed', 'answered', 'withdrawn', 'open']) {
   assert.equal(state === 'open' ? style.backgroundColor : style.borderTopColor, state === 'open' ? 'rgb(248, 81, 73)' : 'rgb(59, 130, 246)')
   if (state !== 'open') {
    assert.equal(document.querySelectorAll('[data-choice-id], [data-choice-letter]').length, 0)
-   assert.ok(node.textContent.includes(`request ${state}`))
-   assert.ok(node.textContent.includes("waiting on this chat's agent"))
+   assert.ok(node.title.includes(`request ${state}`))
+   assert.ok(node.title.includes("waiting on this chat's agent"))
   } else {
    assert.ok(document.querySelectorAll('[data-choice-letter]').length > 0)
    assert.ok(node.textContent.includes('waiting on you to answer the current request'))
@@ -434,7 +438,9 @@ test('ETA formatter matches both standalone plugins', () => {
 })
 for (const kind of ['ci', 'deploy', 'clock']) for (const state of ['normal', 'over', 'unknown']) {
  test(`real reducer ETA ${kind}/${state} keeps its coloured pip, ticks and preserves opening`, async () => {
-  const { model, now } = cases[`eta_${kind}_${state}`]
+  const { model, now } = structuredClone(cases[`eta_${kind}_${state}`])
+  // Legacy ETA compatibility: new producers use the structured blocker line.
+  for (const row of model.sections.waiting) delete row.blocker
   const row = model.sections.waiting[0]
   const actions = []
   await paint(m.renderModel(model, { now, onAction: (...args) => actions.push(args) }))
@@ -486,7 +492,7 @@ test('an unread hub-deploy watch (external_unknown) paints purple on the panel r
   assert.equal(pip.dataset.waitKind, 'deploy')
   assert.equal(window.getComputedStyle(pip).borderTopColor, 'rgb(163, 113, 247)')
   assert.equal(document.querySelector('[data-model-pip="waiting"] [data-card-colour]').dataset.cardColour, 'violet')
-  assert.ok(document.querySelector('[data-line-row]').textContent.includes('waiting on hub deploy'))
+  assert.ok(document.querySelector('[data-line-row]').title.includes('waiting on hub deploy'))
   const [chip] = tasksEta.sessionTaskChips([{ id: row.id, status: 'scheduled', board: 'default', title: 'deploy wait', wait }])
   assert.equal(chip.look, 'deploy')
   assert.equal(chip.waitingOn, wait.waiting_on, 'the chip keeps the named prerequisite')
@@ -571,7 +577,7 @@ for (const [name, expected] of [['source_unavailable', "status unknown · couldn
   assert.equal(document.querySelectorAll('[data-panel-row]').length, 1)
   assert.equal(model.sections.running.length, 0)
   assert.equal(model.sections.waiting[0].evidence_state, 'unknown')
-  assert.ok(document.body.textContent.includes('waiting for status from remote'))
+  assert.ok([...document.querySelectorAll('[data-panel-row]')].some(row => row.title.includes('waiting for status from remote')))
   assert.equal(document.querySelectorAll('[data-choice-id]').length, 0)
  })
 }
@@ -607,7 +613,7 @@ for (const name of ['tree_direct', 'tree_multihop', 'tree_cross_section', 'tree_
    const article = [...document.querySelectorAll('[data-panel-row]')].find(n => n.dataset.panelRow === row.key)
    assert.equal(article.querySelector('[data-ask-title]').textContent, row.title)
    const expectedDetail = row.parent ? row.nested_detail ?? row.detail : row.detail
-   if (expectedDetail) assert.ok(article.textContent.includes(expectedDetail))
+   if (expectedDetail) assert.ok((article.hasAttribute('data-waiting-row') ? article.title : article.textContent).includes(expectedDetail))
    assert.equal(Number(node.dataset.treeDepth), row.depth)
    if (row.parent) {
     assert.equal(node.parentElement.dataset.treeGuide, '')
@@ -636,7 +642,7 @@ for (const name of ['tree_direct', 'tree_multihop', 'tree_cross_section', 'tree_
 test('old flat models render without parent fields', async () => {
  const model = structuredClone(cases.tree_direct.model)
  delete model.groups
- for (const row of Object.values(model.sections).flat()) { delete row.parent; delete row.depth; delete row.nested_detail }
+ for (const row of Object.values(model.sections).flat()) { delete row.parent; delete row.depth; delete row.nested_detail; delete row.blocker }
  await paint(m.renderModel(model))
  assert.equal(document.querySelectorAll('[data-panel-row]').length, 2)
  assert.equal(document.querySelectorAll('[data-tree-guide]').length, 0)
@@ -680,7 +686,10 @@ test('mounted feed timing survives local ticks, replacement, session switch and 
   for (const name of ['elapsed_layout', 'eta_ci_normal', 'eta_deploy_normal', 'eta_clock_normal']) {
    now=cases[name].now
    current = {connectionId:'conn',profile:'default',session:`timing-${name}`}
-   const model=structuredClone(cases[name].model), original=JSON.stringify(model)
+   const model=structuredClone(cases[name].model)
+   // Compatibility control for pre-blocker producers.
+   if (name.startsWith('eta_')) for (const row of model.sections.waiting) delete row.blocker
+   const original=JSON.stringify(model)
    await React.act(async () => m.ingestBundle(current.connectionId,current.profile,{session:current.session,model}))
    await paint(J.jsx(m.Panel, {}))
    // Cache and HTTP catch-up alone do not attest a live source. Exercise the
@@ -905,12 +914,12 @@ test('named dependency paints human title; its card opens from the row menu, not
  const model = cases.named_parent.model
  await paint(m.renderModel(model))
  const row = document.querySelector('[data-panel-row]')
- assert.ok(row.textContent.includes('waiting on: Publish the release on remote · 2m'))
+ assert.ok(row.title.includes('waiting on: Publish the release on remote · 2m'))
  assert.ok(![...row.querySelectorAll('button')].some(b => /parent card|dependency/i.test(b.textContent)), 'no Open parent card link')
  const dep = m.rowMenuItems(model.sections.waiting[0]).find(i => i.key === 'dependency').action
  assert.equal(dep.role, 'dependency')
  assert.notEqual(dep.target.id, model.sections.waiting[0].id)
- assert.equal(row.querySelector('[data-row-detail]').textContent, 'waiting on: Publish the release on remote · 2m')
+ assert.equal(row.title.split('\n')[1], 'waiting on: Publish the release on remote · 2m')
 })
 
 test('deep leaf wait paints gateway and reason without dropping simultaneous Running', async () => {
@@ -919,9 +928,9 @@ test('deep leaf wait paints gateway and reason without dropping simultaneous Run
  assert.equal(model.header.counts.waiting, 1)
  await paint(m.renderModel(model))
  const wait = document.querySelector('[data-model-section="waiting"]')
- assert.match(wait.textContent, /Reconcile cutover/)
- assert.match(wait.textContent, /on worker-one \(worker-one-host\)/)
- assert.match(wait.textContent, /asks origin: Choose which premise to retain/)
+ assert.match(wait.querySelector('[data-panel-row]').title, /Reconcile cutover/)
+ assert.match(wait.querySelector('[data-panel-row]').title, /on worker-one \(worker-one-host\)/)
+ assert.match(wait.querySelector('[data-panel-row]').title, /asks origin: Choose which premise to retain/)
  const running = document.querySelector('[data-model-section="running"]')
  assert.ok(running, 'a populated Running section must not disappear beside waiting work')
  assert.match(running.textContent, /Active portable work/)
@@ -965,7 +974,7 @@ for (const [name, fixture] of Object.entries(publicCases).filter(([name]) => nam
   await paint(m.renderModel(fixture.model))
   const rows = document.querySelectorAll('[data-panel-row]')
   assert.equal(rows.length, 1)
-  assert.equal(rows[0].querySelector('[data-row-detail]')?.textContent, plain.detail)
+  assert.equal(rows[0].hasAttribute('data-waiting-row') ? rows[0].title.split('\n')[1] : rows[0].querySelector('[data-row-detail]')?.textContent, plain.detail)
   assert.equal(rows[0].querySelectorAll('[data-decision-status]').length, 1)
   assert.match(rows[0].textContent, /Delivering…|Delivery to remote not confirmed \(120 min\)/)
   assert.doesNotMatch(rows[0].textContent, /request cancelled/i)
@@ -993,13 +1002,13 @@ for (const [name, fixture] of Object.entries(cases).filter(([name]) => !name.sta
     const row = m.clockRow(raw, fixture.now)
     const article = articles[i]
     assert.equal(article.querySelector('[data-ask-title]').textContent, row.title)
-    if (row.detail) assert.ok(article.textContent.includes(row.detail))
+    if (row.detail) assert.ok((article.hasAttribute('data-waiting-row') ? article.title : article.textContent).includes(row.detail))
     const actionable = section === 'needs_you' || row.kind === 'overdue'
     if (row.details.length && actionable) assert.deepEqual([...article.querySelectorAll('details > div')].map(e => e.textContent), row.details)
     // Line rows are one line: details[] ride the title tooltip, never a Details disclosure.
     if (!actionable) {
      assert.equal(!!article.querySelector('details'), false)
-     assert.equal(article.querySelector('[data-ask-title]').title, [row.title, ...row.details].join('\n'))
+     assert.equal(article.querySelector('[data-ask-title]').title, [row.title, ...(section === 'waiting' && row.blocker && row.detail ? [row.detail] : []), ...row.details].join('\n'))
     }
     if (!actionable) continue
     if (row.situation) {
@@ -1047,7 +1056,7 @@ test('a CI wait whose cached snapshot expires keeps one category on its row box 
  assert.equal(waitingSquare(), 'blue')
  // The source snapshot is no longer vouched for: historical text, no live producer claim, same colour category.
  await paint(m.renderModel(model, { now, vouched: false }))
- assert.match(document.querySelector('[data-row-detail]').textContent, /^status unknown · last known: waiting on CI/)
+ assert.match(document.querySelector('[data-panel-row]').title, /status unknown · last known: waiting on CI/)
  assert.equal(rowBox(), DELIVERY_RGB, 'the row box keeps the known CI category')
  assert.equal(waitingSquare(), 'blue', 'the numbered square agrees with the row box')
  assert.ok(document.querySelector('[data-wait-eta]') === null)
@@ -1070,9 +1079,9 @@ test('a stale replica CI wait from the reducer paints the same category on row b
  assert.equal(model.header.wait_kind, undefined)
  for (const vouched of [null, false]) {
   await paint(m.renderModel(model, { now, vouched }))
-  assert.match(document.querySelector('[data-row-detail]').textContent, /^status unknown · last known: waiting on CI/)
+  assert.match(document.querySelector('[data-panel-row]').title, /status unknown · last known: waiting on CI/)
   assert.doesNotMatch(document.querySelector('[data-row-detail]').textContent, /last known: status unknown/, 'one historical prefix')
-  assert.match(document.querySelector('[data-row-detail]').textContent, /not synced for 58 min/)
+  assert.match(document.querySelector('[data-panel-row]').title, /not synced for 58 min/)
   assert.equal(rowBox(), DELIVERY_RGB)
   assert.equal(waitingSquare(), 'blue')
   assert.ok(document.querySelector('[data-wait-eta]') === null)
@@ -1734,6 +1743,74 @@ test('canonical click admission preserves foreign routing and rejects incomplete
  }
  delete window.__sessionTasks; window.localStorage.clear(); m.resetFeedForTests()
 })
+test('structured waiting rows expose ordered blocker facts and preserve source prose only in tooltips', async () => {
+ const model = structuredClone(cases.eta_ci_normal.model), now = cases.eta_ci_normal.now
+ const row = model.sections.waiting[0]
+ row.waiting_since = now - 3120
+ row.blocker = {kind: 'CI', target: {label: 'example/repo PR #42'}, status: {word: 'running', since: now - 180},
+  checks: {passed: 5, total: 8, running: 2, failed: 1}, then: {kind: 'AGENT', label: 'release decision', status: {word: 'deciding'}}, url: 'https://example.test/checks', last_known: false}
+ row.clock_text = null
+ row.detail = 'status unknown · last known: waiting on CI as of yesterday PST (panel data 3m old)'
+ const before = JSON.stringify(model), opened = []
+ await paint(m.renderModel(model, {now, onAction: (r,a) => opened.push(a)}))
+ const article = document.querySelector('[data-waiting-row]'), line = article.querySelector('[data-blocker-line]')
+ assert.equal(article.style.gridTemplateColumns, '12px minmax(0,1fr) 64px')
+ assert.deepEqual([...line.children].map(n => n.getAttributeNames().find(k => k.startsWith('data-'))),
+  ['data-blocker-kind', 'data-blocker-target', 'data-blocker-status', 'data-blocker-checks', 'data-blocker-then', 'data-open-url'])
+ assert.equal(article.querySelector('[data-wait-age]').textContent, '52mwaiting')
+ assert.equal(article.querySelector('[data-blocker-status]').textContent, 'running3m')
+ assert.equal(article.querySelector('[data-blocker-checks]').textContent, '5/8· 1 failed')
+ assert.equal(article.querySelectorAll('[data-check-meter] > span').length, 8)
+ assert.equal(article.querySelector('[data-blocker-leaf-status]').textContent, 'deciding')
+ assert.doesNotMatch(article.textContent, /status unknown|last known|panel data|PST/)
+ assert.ok(article.title.includes(row.detail))
+ assert.match(document.querySelector('[data-section="waiting"]').textContent, /1 CI/)
+ assert.equal(document.querySelectorAll('[data-panel-freshness]').length, 1)
+ await React.act(async () => article.querySelector('[data-blocker-link]').click())
+ assert.equal(opened[0].url, row.blocker.url)
+ await paint(m.renderModel(model, {now: now + 60}))
+ assert.equal(document.querySelector('[data-blocker-age]').textContent, '4m')
+ const expired = m.expireNativeWaits({...model, freshness: {computed_at: now, trusted: true, ttl_s: 60}}, now + 61, true)
+ assert.equal(expired.sections.waiting[0].blocker.last_known, true)
+ await paint(m.renderModel(expired, {now: now + 61}))
+ assert.equal(document.querySelector('[data-row-pip]').style.borderStyle, 'dashed')
+ assert.equal(document.querySelector('[data-blocker-dot]').dataset.blockerDot, 'hollow')
+ assert.equal(document.querySelector('[data-blocker-age]').textContent, '3m', 'historical state age freezes at the source snapshot')
+ assert.doesNotMatch(document.querySelector('[data-waiting-row]').textContent, /status unknown|last known|panel data/)
+ assert.equal(JSON.stringify(model), before)
+ delete row.blocker
+ await paint(m.renderModel(model, {now}))
+ assert.equal(document.querySelector('[data-waiting-row]'), null)
+ assert.equal(document.querySelector('[data-row-detail]').textContent, row.detail)
+})
+test('structured waiting unknown clocks and TIMER wire deadline never invent elapsed ages', async () => {
+ const {model, now} = structuredClone(cases.eta_clock_normal)
+ const row = model.sections.waiting[0]
+ row.waiting_since = null
+ row.blocker = {kind: 'TIMER', target: {label: 'scheduled check'}, status: {word: 'left', since: now + 120, clock_text: {text: [{timestamp: now + 120, format: 'remaining'}, ' left']}}, last_known: false}
+ await paint(m.renderModel(model, {now}))
+ assert.equal(document.querySelector('[data-wait-age]').textContent, '—waiting')
+ assert.equal(document.querySelector('[data-blocker-status]').textContent, '2m left')
+ await paint(m.renderModel(model, {now: now + 60}))
+ assert.equal(document.querySelector('[data-blocker-status]').textContent, '1m left')
+ const stale = {...model, freshness: {computed_at: now, trusted: true, ttl_s: 60}}
+ await paint(m.renderModel(stale, {now: now + 180, vouched: true}))
+ assert.equal(document.querySelector('[data-blocker-status]').textContent, '2m left', 'expired timer is historical, not a live countdown')
+})
+
+test('real reducer running facts survive client expiry with a numeric running age', async () => {
+ const {model: source, now} = cases.elapsed_layout
+ const model = structuredClone(source)
+ model.freshness = {computed_at: now, trusted: true, ttl_s: 60}
+ const row = model.sections.running.find(r => r.id === 't_elapsed')
+ assert.equal(row.blocker.kind, 'RUNNING')
+ await paint(m.renderModel(model, {now: now + 61, vouched: true}))
+ const article = document.querySelector('[data-panel-row$="t_elapsed"]')
+ assert.equal(article.querySelector('[data-wait-age]').textContent, '7mrunning')
+ assert.equal(article.querySelector('[data-blocker-kind]').textContent, 'RUNNING')
+ assert.doesNotMatch(article.textContent, /status unknown|last known|panel data/)
+})
+
 test.after(async () => { await React.act(async () => root.unmount()); dom.window.close() })
 
 test('right-clicking a row offers Open session, Open card, Open dependency in that order', async () => {

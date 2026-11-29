@@ -42,6 +42,9 @@ test('timing text stays inside the painted panel across ticks, replacement and r
     // Running children are a renderer compatibility control: current producer
     // normally nests waiting children beneath running parents, not vice versa.
     if(nested) { const row=model.sections.running[0], parent={...row,id:'parent',key:'parent',title:'Parent',detail:'',clock_text:{},parent:null};row.parent='parent';row.depth=1;model.sections.running.unshift(parent) }
+    // Preserve the pre-blocker timing control; structured running expiry is
+    // exercised separately below and in the real-producer mounted DOM test.
+    for (const row of model.sections.running) delete row.blocker
     model.revision+=`-${nested}-${step}`
     await page.evaluate(({model,now,remount})=>window.paint(model,now,remount),{model,now:now+step,remount:step===120})
     await page.waitForFunction(rev=>document.querySelector('[data-hub-model]')?.dataset.hubModel===rev,model.revision)
@@ -49,11 +52,44 @@ test('timing text stays inside the painted panel across ticks, replacement and r
    }
    for(const kind of ['ci','deploy','clock']) for(const mode of ['normal','over','unknown']) for(const step of [0,60,120]) {
     const fixture=fixtures[`eta_${kind}_${mode}`],model=structuredClone(fixture.model); model.revision+=`-${step}`
+    // Pre-blocker producer compatibility continues to expose the legacy ETA.
+    for (const row of model.sections.waiting) delete row.blocker
+    // Layout under a newly published snapshot at each step; source expiry is tested by mounted jsdom.
+    if (model.freshness) model.freshness.computed_at = fixture.now + step
     await page.evaluate(({model,now,remount})=>window.paint(model,now,remount),{model,now:fixture.now+step,remount:step===120})
     await page.waitForFunction(rev=>document.querySelector('[data-hub-model]')?.dataset.hubModel===rev,model.revision)
     await visible('[data-wait-eta]')
     const text=await page.locator('[data-wait-eta]').textContent()
     assert.match(text,mode==='unknown'?/\/ \?—/:mode==='over'?/\+/:/\/ 25m/)
+   }
+   // Layout-only stress variants of a real reducer row: all kinds, long unbroken targets,
+   // nested guides, live and last-known states. Verify actual text Range rectangles.
+   for (const kind of ['CI','PR','DEPLOY','TIMER','CARD','AGENT','YOU','RUNNING','UNKNOWN']) for (const historical of [false,true]) {
+    const {now,model:base}=fixtures.eta_ci_normal, model=structuredClone(base), row=model.sections.waiting[0]
+    model.revision=`structured-${width}-${kind}-${historical}`
+    row.title='Long waiting title '.repeat(24)
+    row.waiting_since=now-3120
+    row.blocker={kind,target:{label:'example/repository-'+ 'unbroken-target'.repeat(30)},status:{word:'running',since:now-180},last_known:historical,
+     ...(kind==='CI'?{checks:{passed:4,failed:1,running:2,total:7},url:'https://example.test/checks'}:{}),
+     ...(kind==='CARD'?{then:{kind:'AGENT',label:'Independent review decision '.repeat(12)}}:{})}
+    if(kind==='TIMER')row.blocker.status={word:'left',since:now+120,clock_text:{text:[{timestamp:now+120,format:'remaining'},' left']}}
+    const parent={...structuredClone(row),key:'layout-parent',id:'layout-parent',title:'Parent',parent:null,depth:0}
+    row.parent=parent.key;row.depth=1;model.sections.waiting.unshift(parent);model.header.counts.waiting=2
+    await page.evaluate(({model,now})=>window.paint(model,now,true),{model,now})
+    await page.waitForFunction(rev=>document.querySelector('[data-hub-model]')?.dataset.hubModel===rev,model.revision)
+    assert.equal(await page.locator('[data-waiting-row]').count(),2)
+    for(const selector of ['[data-wait-age]','[data-blocker-status]','[data-blocker-target]',...(kind==='CI'?['[data-blocker-checks]']:[]),...(kind==='CARD'?['[data-blocker-then]']:[])]) {
+     for(let index=0;index<2;index++) {
+      const el=page.locator(selector).nth(index)
+      const metrics=await el.evaluate(el=>{
+       const panel=el.closest('[data-session-panel]').getBoundingClientRect(),clip=el.closest('[data-panel-body]').getBoundingClientRect(),walker=document.createTreeWalker(el,NodeFilter.SHOW_TEXT),rects=[];let text
+       while((text=walker.nextNode())){const r=document.createRange();r.selectNodeContents(text);rects.push(...[...r.getClientRects()].map(r=>({left:r.left,right:r.right,top:r.top,bottom:r.bottom})))}
+       return {text:el.textContent,rects,panel:{left:panel.left,right:panel.right},clip:{top:clip.top,bottom:clip.bottom}}
+      })
+      assert.ok(metrics.rects.length,JSON.stringify(metrics))
+      for(const r of metrics.rects)assert.ok(r.left>=metrics.panel.left && r.right<=metrics.panel.right+1,`clipped ${kind} ${selector} at ${width}: ${JSON.stringify(metrics)}`)
+     }
+    }
    }
   }
   assert.deepEqual(errors,[])
