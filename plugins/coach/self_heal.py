@@ -3398,8 +3398,29 @@ BACKLOG_CLASSIFY_SECONDS = 60  # plus at most one existing bounded in-flight poo
 # its budget and resumes where it stopped on the next pass. Cooperative: an in-flight row keeps its own timeout.
 CRON_RETRY_SECONDS = 600
 CRON_RECONCILE_SECONDS = 900
+# sync's two smaller per-lane loops after reconcile (retired-step sweep, proposed lanes): one board/Inbox subprocess
+# per lane each, so each gets its own slice whenever sync is budgeted.
+SYNC_SWEEP_SECONDS = 120
+SYNC_PROPOSED_SECONDS = 120
 BACKLOG_ATTEMPT_STATE = "selfheal-backlog-attempts.json"
 RECONCILE_CURSOR_STATE = "selfheal-reconcile-cursor.json"
+
+
+def _stamp(value) -> float:
+    """An ordering-hint timestamp; anything unreadable sorts as never attempted."""
+    try:
+        return float(value or 0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _save_hint(store, name: str, state: dict) -> None:
+    """Write an ordering hint (attempt stamps, reconcile cursor). A failed write is logged and the pass goes on:
+    the hint only decides who is visited first next time, never custody."""
+    try:
+        _save_json_state(store, name, state)
+    except Exception as exc:  # health: allow BLE001 -- ordering hint only; rows and lanes keep their state
+        store.log({"event": "selfheal_hint_write_error", "state": name, "error": str(exc)[:200]})
 
 
 def _phase_seconds(key: str, default: float) -> float:
@@ -4107,9 +4128,12 @@ def _retry_deferred(store=None, now: Optional[float] = None, filer=None, seconds
     """Recheck due investigations through normal admission, never automatically release a card.
 
     `seconds` bounds the filing pass: at the deadline it stops (`selfheal_pass_stopped`, why time_budget) and the
-    unvisited rows stay pending. Rows are visited in priority order until the daily cap denies one; no later row
-    can file after that, so the rest are visited least-recently-attempted first (BACKLOG_ATTEMPT_STATE) and a
-    budget-cut pass does not re-walk the same head while the tail never gets its adoption/dedupe recheck.
+    unvisited rows stay pending. Rows that can still file are visited in priority order, exactly as unbudgeted.
+    Once a board has denied a row this pass (daily cap, or intraday pacing), the rows that board can no longer
+    file are moved behind them and visited least-recently-attempted first (BACKLOG_ATTEMPT_STATE), so a budget-cut
+    pass does not re-walk the same head while the tail never gets its adoption/dedupe recheck. The cap is per
+    board and denies every row for it; pacing still admits bypass, backport and undeployed rows, which therefore
+    keep their priority place (see _retry_can_file).
 
     Ranked rollout uses importance and pacing; the legacy comparison uses `_pending_priority`.
     Age alone never deletes evidence, even on rollback. Resolved sibling crash
@@ -4192,7 +4216,8 @@ def _retry_deferred(store=None, now: Optional[float] = None, filer=None, seconds
         deadline = time.monotonic() + seconds if seconds else None
         attempts = _json_state(store, BACKLOG_ATTEMPT_STATE) if deadline is not None else {}
         attempted: dict = {}
-        capped = False
+        denied: dict = {}  # board -> "cap" | "pacing", learned from this pass's results
+        cfg = lane_config()
         i = -1
         while i + 1 < len(due):
             if deadline is not None and time.monotonic() >= deadline:
@@ -4208,9 +4233,19 @@ def _retry_deferred(store=None, now: Optional[float] = None, filer=None, seconds
                 result = {"action": "error", "why": str(exc)[:300]}
             out.append(result)
             attempted[fp] = now
-            if deadline is not None and not capped and result.get("over_cap"):
-                capped = True  # stable: priority order survives among rows attempted equally long ago
-                due[i + 1:] = sorted(due[i + 1:], key=lambda r: float(attempts.get(r[1]) or 0))
+            if deadline is not None:
+                how = ("cap" if result.get("over_cap") else
+                       "pacing" if result.get("why") == "intraday pacing" else None)
+                board = _retry_board(d, cfg) if how else None
+                if how and board is not _UNKNOWN_BOARD and denied.get(board) not in ("cap", how):
+                    denied[board] = how
+                    rest = due[i + 1:]
+                    can = [_retry_can_file(r[2], denied, store, now, cfg) for r in rest]
+                    # Stable on both halves: rows that can still file keep their priority order (the filing
+                    # decision), the others keep it among rows attempted equally long ago.
+                    due[i + 1:] = ([r for r, ok in zip(rest, can) if ok]
+                                   + sorted((r for r, ok in zip(rest, can) if not ok),
+                                            key=lambda r: _stamp(attempts.get(r[1]))))
             if result.get("action") in ("filed", "skip"):
                 with db:
                     # Do not erase a newer detection written while this retry was executing.
@@ -4224,15 +4259,43 @@ def _retry_deferred(store=None, now: Optional[float] = None, filer=None, seconds
                            "left": len(due) - i - 1})
                 break
         if deadline is not None:
-            try:  # only rows still due keep a stamp: the file is bounded by the pending table
-                live = {r[1] for r in due}
-                _save_json_state(store, BACKLOG_ATTEMPT_STATE,
-                                 {fp: ts for fp, ts in {**attempts, **attempted}.items() if fp in live})
-            except Exception as exc:  # health: allow BLE001 -- ordering hint only; the rows stay pending
-                store.log({"event": "selfheal_backlog_attempts_error", "error": str(exc)[:200]})
+            live = {r[1] for r in due}  # only rows still due keep a stamp: bounded by the pending table
+            _save_hint(store, BACKLOG_ATTEMPT_STATE,
+                       {fp: ts for fp, ts in {**attempts, **attempted}.items() if fp in live})
     finally:
         db.close()
     return out
+
+
+_UNKNOWN_BOARD = object()
+
+
+def _retry_board(d: dict, cfg: dict):
+    """The board a pending row files on (route), or _UNKNOWN_BOARD when it cannot be told."""
+    try:
+        return route(d, cfg)["board"]
+    except Exception:  # health: allow BLE001 -- unknown board: the row keeps its priority place
+        return _UNKNOWN_BOARD
+
+
+def _retry_can_file(d: dict, denied: dict, store, now: float, cfg: dict) -> bool:
+    """Whether a pending row could still file this pass given the boards that denied one (`denied`: board -> "cap" |
+    "pacing"). The daily cap denies every row on its board. Pacing does not apply to a bypass row (backlog_allowance)
+    nor to a backport / undeployed recheck (decided before pacing in _file_defect). Unknown reads answer True: the
+    row keeps its priority place."""
+    board = _retry_board(d, cfg)
+    how = None if board is _UNKNOWN_BOARD else denied.get(board)
+    if how is None:
+        return True
+    if how == "cap":
+        return False
+    try:
+        if backlog_bypass(d):
+            return True
+        st = LaneState(store.root).get(d["fingerprint"])
+        return decide(d, st, now, cfg).get("action") in ("stale_runtime", "not_deployed")
+    except Exception:  # health: allow BLE001 -- an unreadable decision keeps the row's priority place
+        return True
 
 def generation(st: dict) -> int:
     """Generations used so far for a fingerprint (0 = never filed). Lane files written before `gen` existed derive it
@@ -7932,7 +7995,7 @@ def reconcile(store=None, runner=None, now: Optional[float] = None, seconds: Opt
         if deadline is not None and n and time.monotonic() >= deadline:
             store.log({"event": "selfheal_reconcile_budget", "seconds": seconds, "visited": n,
                        "left": len(order) - n, "after": order[n - 1][0]})
-            _save_json_state(store, RECONCILE_CURSOR_STATE, {"after": order[n - 1][0]})
+            _save_hint(store, RECONCILE_CURSOR_STATE, {"after": order[n - 1][0]})
             break
         try:
             if fp in legacy:
@@ -7952,7 +8015,7 @@ def reconcile(store=None, runner=None, now: Optional[float] = None, seconds: Opt
             done.append((fp, what))
     else:
         if deadline is not None and (Path(store.root) / RECONCILE_CURSOR_STATE).exists():
-            _save_json_state(store, RECONCILE_CURSOR_STATE, {})  # a full cycle: the next pass starts from the top
+            _save_hint(store, RECONCILE_CURSOR_STATE, {})  # a full cycle: the next pass starts from the top
     return done
 
 
@@ -8194,17 +8257,31 @@ INBOX_STEP_NOTE = ("self-heal: IGNORE the `hermes inbox post` step in this card'
                    "selfheal-results/<fp>.md). The Inbox refuses self-heal posts (AgentFixablePost).")
 
 
-def sweep_inbox_steps(store=None, runner=None) -> list:
+def sweep_inbox_steps(store=None, runner=None, seconds: Optional[float] = None) -> list:
     """Cards keep the instructions they were filed with: comment once on each open self-heal card whose body still
-    carries the retired `hermes inbox post --...` step. Returns [(fp, card)]. Lane field `inbox_step_noted` = card."""
+    carries the retired `hermes inbox post --...` step. Returns [(fp, card)]. Lane field `inbox_step_noted` = card.
+
+    Each card costs one board subprocess, so a definitive read is recorded and never repeated: `inbox_step_clean`
+    = card when the card was read and is ended or carries no retired step (a body never gains it). An unreadable or
+    unreachable card is read again later; `inbox_step_tried` orders those least-recently-tried first. `seconds`
+    stops the sweep at a deadline (`selfheal_inbox_sweep_budget`); the rest wait for the next pass."""
     store = _store(store)
     lane = LaneState(store.root)
     done = []
+    todo = []
     for fp, st in lane.read().items():
         status = st.get("status")
         card = st.get("card") if status == "filed" else st.get("fix_card") if status == "approved" else None
-        if not card or st.get("inbox_step_noted") == card:
+        if not card or st.get("inbox_step_noted") == card or st.get("inbox_step_clean") == card:
             continue
+        todo.append((fp, st, card))
+    todo.sort(key=lambda r: _stamp(r[1].get("inbox_step_tried")))  # stable: lane order among never-tried cards
+    deadline = time.monotonic() + seconds if seconds else None
+    for n, (fp, st, card) in enumerate(todo):
+        if deadline is not None and time.monotonic() >= deadline:
+            store.log({"event": "selfheal_inbox_sweep_budget", "seconds": seconds, "visited": n,
+                       "left": len(todo) - n})
+            break
         own = lane_owner(card, st.get("board"), runner)
         argv = own["argv"]
         if argv is None:
@@ -8212,9 +8289,14 @@ def sweep_inbox_steps(store=None, runner=None) -> list:
                 lane.update(fp, inbox_step_skipped=card)
                 store.log({"event": "selfheal_inbox_step_noted", "fingerprint": fp, "card": card, "ok": None,
                            "skipped": own["why"], "board": st.get("board")})
+            lane.update(fp, inbox_step_tried=time.time())
             continue
         task = own["task"] if own["shown"] else _show_task(argv, card, runner)[0]
-        if not task or task.get("status") in ENDED or not OLD_INBOX_STEP.search(task.get("body") or ""):
+        if not task:
+            lane.update(fp, inbox_step_tried=time.time())
+            continue
+        if task.get("status") in ENDED or not OLD_INBOX_STEP.search(task.get("body") or ""):
+            lane.update(fp, inbox_step_clean=card)
             continue
         try:
             rc, out, err = _run(argv + ["comment", card, INBOX_STEP_NOTE], runner)
@@ -8250,12 +8332,22 @@ def sync(store=None, runner=None, now: Optional[float] = None, fixer: Optional[C
     lane = LaneState(store.root)
     done = reconcile(store, runner, now, seconds)  # `seconds` bounds the owner reads (see reconcile)
     try:
-        done += [(fp, f"inbox step noted on {card}") for fp, card in sweep_inbox_steps(store, runner)]
+        done += [(fp, f"inbox step noted on {card}") for fp, card in
+                 sweep_inbox_steps(store, runner, **({"seconds": SYNC_SWEEP_SECONDS} if seconds else {}))]
     except Exception as exc:
         store.log({"event": "selfheal_inbox_step_error", "error": str(exc)[:200]})
-    for fp, st in lane.read().items():
-        if st.get("status") != "proposed":
-            continue
+    proposed = [(fp, st) for fp, st in lane.read().items() if st.get("status") == "proposed"]
+    deadline = None
+    if seconds:  # one Inbox subprocess per proposed lane: a lane left undecided is checked least-recently first
+        deadline = time.monotonic() + SYNC_PROPOSED_SECONDS
+        proposed.sort(key=lambda r: _stamp(r[1].get("proposal_checked")))
+    for n, (fp, st) in enumerate(proposed):
+        if deadline is not None and time.monotonic() >= deadline:
+            store.log({"event": "selfheal_proposed_budget", "seconds": SYNC_PROPOSED_SECONDS, "visited": n,
+                       "left": len(proposed) - n})
+            break
+        if deadline is not None:
+            lane.update(fp, proposal_checked=now)
         o = inbox_outcome(fp, runner)
         stale = bool(o) and (o.get("at") or now) < (st.get("filed_at") or 0)  # an earlier generation's decision
         undecided = not o or o.get("state") == "open" or stale
