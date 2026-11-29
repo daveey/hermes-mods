@@ -67,7 +67,11 @@ class TurnRoutes(API):
         folder = self.root/'logs'
         folder.mkdir(exist_ok=True)
         path = folder/'request-stages-123.jsonl'
-        path.write_text(''.join(json.dumps({**bridge.validate_span(s), 'stage': s['name']})+'\n' for s in spans[1:-1]))
+        native = [{**bridge.validate_span(s), 'stage': s['name'], 'seq': i,
+                   'boot': 'native-boot', 'pid': 123, 'utc_ns': int(s['start_time_unix_nano']),
+                   'mono_ns': 12345+i, 'dropped': 0, 'io_lost': 0}
+                  for i, s in enumerate(spans[1:-1])]
+        path.write_text(''.join(json.dumps(row)+'\n' for row in native))
         now = time.time()
         result = sampler.cycle(self.root, store, now, include_github=False)
         self.assertEqual(result['errors'], {})
@@ -78,6 +82,53 @@ class TurnRoutes(API):
         sampler.cycle(self.root, store, now, include_github=False)
         with store._connection() as db:
             self.assertEqual(db.execute('SELECT COUNT(*) FROM turn_spans').fetchone()[0], 5)
+
+    def test_default_journals_do_not_pair_and_unchanged_files_do_no_projection_io(self):
+        collectors = importlib.import_module(api.pkg().__name__+'.collectors')
+        _, _, store, _ = api.services()
+        path = self.root/'request-stages-default.jsonl'
+        now = time.time()
+        path.write_text(''.join(json.dumps(dict(boot='boot', id=str(i), stage='ingress',
+                         utc_ns=int(now*1e9), mono_ns=i, method='GET', path='/api/board'))+'\n'
+                         for i in range(1000)))
+        with patch.object(store, 'meta_set', wraps=store.meta_set) as meta:
+            collectors.collect_journals([path], store, [], now)
+            self.assertFalse(any(c.args[0] == 'stage_pending' for c in meta.call_args_list))
+        self.assertIsNone(store.meta_get('stage_pending'))
+        with patch.object(store, 'meta_get', side_effect=AssertionError('unchanged meta read')), \
+             patch.object(store, 'meta_set', side_effect=AssertionError('unchanged meta write')), \
+             patch.object(store, 'ingest', side_effect=AssertionError('unchanged cursor write')):
+            self.assertEqual(collectors.collect_journals([path], store, [], now+1), 0)
+
+    def test_invalid_turn_does_not_poison_cursor_and_expired_replay_is_not_exported(self):
+        collectors = importlib.import_module(api.pkg().__name__+'.collectors')
+        turns = importlib.import_module(api.pkg().__name__+'.turn_stages')
+        bridge = importlib.import_module(api.pkg().__name__+'.spans')
+        exporter = importlib.import_module(api.pkg().__name__+'.exporter')
+        _, _, store, _ = api.services()
+        samples = [bridge.validate_span(s) for s in self.spans()]
+        bad = {**samples[1], 'parent_span_id': samples[1]['span_id']}
+        a, b = self.root/'a.jsonl', self.root/'b.jsonl'
+        a.write_text(json.dumps(bad)+'\n')
+        b.write_text(''.join(json.dumps(s)+'\n' for s in samples))
+        now = time.time()
+        with patch.object(exporter, 'enqueue') as enqueue:
+            collectors.collect_journals([a, b], store, [], now)
+            self.assertTrue(turns.latest(store, 0, now)['complete'])
+            self.assertEqual(len(enqueue.call_args.args[0]), 5)
+            # Force a real replay from offset 0, rather than an unchanged-file read.
+            a.unlink()
+            b.write_text(b.read_text()+json.dumps(bad)+'\n')
+            fresh = self.root/'replay.jsonl'
+            fresh.write_bytes(b.read_bytes())
+            collectors.collect_journals([fresh], store, [], now)
+            with store._connection() as db:
+                self.assertEqual(db.execute('SELECT COUNT(*) FROM turn_spans').fetchone()[0], 5)
+            enqueue.reset_mock()
+            # A different registry/source cursor re-reads the complete journal.
+            collectors.collect_journals([b], store, [{'id':'other','source':'desktop'}], now+3602)
+            self.assertIsNone(turns.latest(store, 0, now+3602)['trace_id'])
+            enqueue.assert_not_called()
 
     def test_actual_exporter_delivers_one_trace_with_root_parent_links(self):
         received = []
