@@ -32,6 +32,9 @@ def test_inotify_no_ready_event_never_reads_descriptor(monkeypatch):
     watch = object.__new__(api.FileWatch)
     watch._kq = None
     watch._fd = 12345
+    # Newer native-topology watches register an optional drain interrupt;
+    # this empty-notification control deliberately has no interrupt source.
+    watch._interrupt = None
     assert watch.wait(0) is False
     assert calls == [('register', 12345, select.POLLIN), ('poll', 0.0)]
 
