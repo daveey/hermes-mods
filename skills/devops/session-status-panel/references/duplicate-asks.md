@@ -11,4 +11,6 @@ The card's native ask is projected into exactly ONE chat (`kanban_mirror.py:_ask
 2. Prose copies in other chats: `revisions.body LIKE '%<card>%'` joined to `lifecycle.withdrawal`. A `by=hygiene` withdrawal citing "duplicate notice relay" came from `stale_watch.cross_dup_card` advice (withdraw the newer cross-session copy). That can delete the only control in the chat the user is looking at.
 3. Linked chats: `task_chat_links` and `kanban_notify_subs` for the card on the kanban DB.
 
+A non-owning linked chat can also turn red with no card of its own. Its stripe goes `stuck` through `triage_overdue` + `linked_work_open` once the card has sat in triage for more than 10 min. But the overdue-card producer (`plugins/user-steps/kanban_overdue.py`) skips any card whose `human_request` is non-null, on the assumption that the ask covers it, and that ask lives only in the owning chat. A chat whose `desktop_surfaces` history flips from `human_ask` to `triage_overdue` with no control matches this pattern. It is a producer coverage gap, not a renderer bug or stale data.
+
 Reply first with where the working button is (the owning chat's title) or offer `release <card>` in chat. Then route the gap to the open Desktop release-button card as added acceptance. Do not mint another unbound duplicate ask.
