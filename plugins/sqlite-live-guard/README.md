@@ -306,12 +306,18 @@ A `cd` target (joined to each possible cwd when relative) is an **unknown cwd** 
 physical walk component by component (symlinks followed, `..` applied physically, before `realpath`), enters
 `/proc`, `/sys` or `/dev`, needs more than 40 symlink hops, or cannot be read. `/proc/self/cwd`,
 `/proc/thread-self/cwd`, `/proc/self/cwd/.`, `/dev/fd/...` and any symlink to them are such targets: the guard
-would resolve them to its own cwd, the shell to its start directory. The resulting context is every prior
-directory, the directory the check started in, and the Hermes home. When the target is (or links to)
+would resolve them in its own process, not the executing shell. The resulting context includes an explicit
+**unresolved** state, not just a finite set of candidate directories. Every relative destructive destination
+is potentially a live DB/sidecar alias, even an ordinary name such as `notes.txt`, and is refused. This state
+survives relative `cd`, branches and nested shells. Ordinary known-cwd scratch writes, read-only `cat`, and
+absolute scratch destinations remain allowed. A known absolute `cd` can narrow the directory context, but
+the shell analyzer conservatively retains prior contexts on ambiguous control-flow joins.
+Candidate directories are also retained: every prior directory, the start directory and Hermes home.
+When the target is (or links to)
 `/proc/<pid>[/task/<tid>]/cwd/<rest>`, `<rest>` joined to each of those directories is added too, so
-`cd /proc/self/cwd/sub` is judged like `cd sub`; `/proc/<pid>/root/<rest>` adds `/<rest>`. A following write to
-a relative name that is (or links to) a live DB or sidecar is refused. Not followed: a `<rest>` below
-`/dev/fd/N` (a directory descriptor the guard cannot name) or below `/sys`.
+`cd /proc/self/cwd/sub` includes the `cd sub` candidate; `/proc/<pid>/root/<rest>` adds `/<rest>`.
+Unresolvable descriptors such as `/proc/self/fd/9` and `/dev/fd/9`, their symlink aliases and suffixes,
+and `/sys` paths all retain the unresolved state, so a shell-only descriptor cannot hide a relative write.
 
 Making a second name for a live DB file is refused: `ln` (hard or `-s`, incl. `-t` and a single operand),
 `link`, and `cp -l/--link` or `cp -s/--symbolic-link`. A hard link never resolves to the DB, and a symlink created

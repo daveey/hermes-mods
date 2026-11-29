@@ -38,6 +38,7 @@ import ast
 import contextvars
 import json
 import os
+import stat
 import re
 import shlex
 import shutil
@@ -233,6 +234,8 @@ def is_live(path: str, in_home: bool | str | tuple = False, resolve_local: bool 
         return False
     if path.startswith("file:"):
         path = path[5:].split("?", 1)[0]
+    if in_home is _UNRESOLVED_CWD and not _expand(path).startswith("/"):
+        return True  # any relative name can be a pre-existing alias to a live file
     path = _normalized_path(path, in_home, resolve_local)
     base = path.rsplit("/", 1)[-1]
     if not _LIVE_NAME.search(base) or any(m in base for m in _NOT_LIVE_MARKERS):
@@ -262,6 +265,8 @@ def protects_directory(path: str, in_home: bool | str | tuple = False, resolve_l
         return any(protects_directory(path, context, resolve_local) for context in in_home)
     if not path or path.startswith("-"):
         return False
+    if in_home is _UNRESOLVED_CWD and not _expand(path).startswith("/"):
+        return True
     full = _normalized_path(path, in_home, resolve_local).rstrip("/") or "/"
     home = _home().rstrip("/")
     # A database/backup-shaped operand is a file, not a subtree. Existing local
@@ -306,6 +311,8 @@ def move_sources(args: list[str], ops: list[str]) -> list[str]:
 _PROCESS_RELATIVE_ROOTS = ("/proc", "/sys", "/dev")
 _START_CWD: contextvars.ContextVar = contextvars.ContextVar("sqlite_live_guard_start_cwd", default=None)
 _MAX_CD_LINKS = 40
+# Distinct from legacy False (no supplied cwd): no finite set bounds this directory.
+_UNRESOLVED_CWD = object()
 
 
 def _in_process_root(path: str) -> bool:
@@ -331,7 +338,11 @@ def _process_relative_walk(path: str):
             nxt = os.path.join(cur, comp)
             if _in_process_root(nxt):
                 return [c for c in nxt.split("/") if c] + pending
-            if os.path.islink(nxt):
+            try:
+                mode = os.lstat(nxt).st_mode
+            except FileNotFoundError:
+                mode = 0
+            if stat.S_ISLNK(mode):
                 hops += 1
                 if hops > _MAX_CD_LINKS:
                     return []
@@ -383,7 +394,9 @@ def directory_context(target, context, resolve_local=True, _depth=0):
 
     Unknown-cwd predicate: the target (joined to each current context when relative) enters /proc, /sys or /dev
     lexically, or (local paths) its physical walk does, needs more than 40 symlink hops, or cannot be read. Then the
-    result keeps every prior directory and adds the directory the check started in and the Hermes home; when the
+    result includes an explicit unresolved sentinel, which makes every relative destination potentially live.
+    Relative cd and shell context merges preserve it; it is never replaced by a finite candidate set.
+    It also keeps every prior directory and adds the directory the check started in and the Hermes home; when the
     target is, or links to, ``/proc/<pid>[/task/<tid>]/cwd/<rest>`` it also adds ``<rest>`` joined to each of those
     directories, and for ``.../root/<rest>`` it adds ``/<rest>``. A relative live-DB name below any of them is
     judged live."""
@@ -392,6 +405,9 @@ def directory_context(target, context, resolve_local=True, _depth=0):
     out = []
     for c in contexts:
         raw = _expand(target)
+        if c is _UNRESOLVED_CWD and not raw.startswith("/"):
+            out.append(_UNRESOLVED_CWD)
+            continue
         if c and not raw.startswith(("/", "~", "$")):
             raw = os.path.join(c if isinstance(c, str) else _home(), raw)
         walked = _process_relative_walk(raw) if resolve_local and raw.startswith("/") else None
@@ -399,7 +415,7 @@ def directory_context(target, context, resolve_local=True, _depth=0):
             out.append(_normalized_path(target, c, resolve_local))
             continue
         bases = [*contexts, True, start]
-        out += bases
+        out += [*bases, _UNRESOLVED_CWD]
         if _depth >= _MAX_CD_DEPTH:
             continue
         for parts in ([p for p in raw.split("/") if p], walked or []):

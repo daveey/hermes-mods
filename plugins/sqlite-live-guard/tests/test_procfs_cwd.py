@@ -68,7 +68,7 @@ def test_ordinary_cd_and_symlink_dirs_still_allowed(home, tmp_path):
     (work / 'lnk.md').write_text('x')
     assert guard.check_shell(f'cd {work} && cp input.md lnk.md', str(home)) is None
     assert guard.check_shell(f'cd {tmp_path}/wlink && cp input.md lnk.md', str(home)) is None
-    assert guard.check_shell('cd /proc/self/cwd && cp input.md notes.txt', str(home)) is None
+    assert guard.check_shell('cd /proc/self/cwd && cp input.md notes.txt', str(home))
 
 
 def test_process_relative_predicate(tmp_path):
@@ -110,8 +110,8 @@ def test_symlink_to_procfs_suffix_and_root_link(work, tmp_path):
     assert guard.check_shell(f'cd {tmp_path}/hop/sub && cp input.md only.md', str(work))
     # /proc/self/root/<abs> is <abs>
     assert guard.check_shell(f'cd /proc/self/root{work}/sub && cp input.md only.md', str(tmp_path))
-    # a suffix naming an ordinary file stays allowed
-    assert guard.check_shell('cd /proc/self/cwd/sub && cp input.md notes.txt', str(work)) is None
+    # An innocent-looking name may alias a live file in an unknown cwd.
+    assert guard.check_shell('cd /proc/self/cwd/sub && cp input.md notes.txt', str(work))
 
 
 @pytest.mark.parametrize('cmd', [
@@ -166,3 +166,67 @@ def test_real_bash_fixture_db_unchanged(home, work, start, cmd):
     if why is None:
         subprocess.run(['bash', '-c', cmd], cwd=cwd, check=True)
     assert db.read_text() == 'SENTINEL'
+
+
+@pytest.mark.parametrize('target', ['/proc/self/fd/9', '/dev/fd/9', 'fdalias', 'fdalias/.',
+                                     '/proc/self/fd/9/nested', '/dev/fd/9/nested', 'fdalias/nested'])
+@pytest.mark.parametrize('write', ['cp input.md only.md', 'truncate -s 0 only.md', 'tee only.md'])
+def test_unresolved_descriptor_cwd_refused(home, work, target, write):
+    os.symlink('/proc/self/fd/9', work / 'fdalias')
+    assert guard.check_shell(f'exec 9<sub; cd {target} && {write}', str(work))
+
+
+@pytest.mark.skipif(not shutil.which('bash') or not Path('/proc/self/fd').exists(), reason='needs bash and procfs')
+@pytest.mark.parametrize('target', ['/proc/self/fd/9', '/dev/fd/9', 'fdalias', 'fdalias/.',
+                                     '/proc/self/fd/9/nested', '/dev/fd/9/nested', 'fdalias/nested'])
+def test_real_bash_descriptor_fixture(home, work, target):
+    os.symlink('/proc/self/fd/9', work / 'fdalias')
+    nested = work / 'sub' / 'nested'
+    nested.mkdir()
+    for d in (work / 'sub', nested):
+        (d / 'input.md').write_text('payload')
+    os.symlink(home / 'kanban.db', nested / 'only.md')
+    cmd = f'exec 9<sub; cd {target} && cp input.md only.md'
+    db = home / 'kanban.db'
+    subprocess.run(['bash', '-c', cmd], cwd=work, check=True)
+    assert db.read_text() == 'payload'
+    db.write_text('SENTINEL')
+    why = guard.check_shell(cmd, str(work))
+    if why is None:
+        subprocess.run(['bash', '-c', cmd], cwd=work, check=True)
+    assert db.read_text() == 'SENTINEL'
+    assert why
+
+
+@pytest.mark.parametrize('suffix', ['cd nested && ', 'cd .. && ', '( ', 'bash -c "'])
+def test_unresolved_context_survives_relative_cd_and_child_shell(work, suffix):
+    closing = ')' if suffix == '( ' else '"' if suffix.startswith('bash') else ''
+    assert guard.check_shell('cd /dev/fd/9 && ' + suffix + 'cp input.md only.md' + closing, str(work))
+
+
+@pytest.mark.parametrize('target', ['/sys/kernel', '/dev/fd/9', '/proc/self/fd/9'])
+@pytest.mark.parametrize('write', ['echo x > only.md', 'dd if=input.md of=only.md', 'rm -rf subtree'])
+def test_unresolved_cwd_other_destructive_sinks(work, target, write):
+    assert guard.check_shell(f'cd {target} && {write}', str(work))
+
+
+def test_unreadable_cd_component_is_unresolved(work, monkeypatch):
+    original = guard.os.lstat
+    blocked = str(work / 'unreadable')
+
+    def lstat(path, *args, **kwargs):
+        if str(path) == blocked:
+            raise PermissionError('fixture permission denial')
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(guard.os, 'lstat', lstat)
+    context = guard.directory_context(blocked, str(work))
+    assert guard.is_live('innocent.txt', context)
+    assert guard.protects_directory('subtree', context)
+
+
+def test_unresolved_context_read_and_absolute_scratch_controls(work, tmp_path):
+    assert guard.check_shell('cd /dev/fd/9 && cat notes.txt', str(work)) is None
+    assert guard.check_shell(f'cd /dev/fd/9 && cp input.md {tmp_path}/notes.txt', str(work)) is None
+    assert guard.check_shell(f'cd {work} && cp input.md notes.txt', str(work)) is None
+    assert guard.directory_context(str(work), guard._UNRESOLVED_CWD) == str(work)
