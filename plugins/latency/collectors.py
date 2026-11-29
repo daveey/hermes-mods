@@ -181,13 +181,19 @@ def collect_journals(paths, store, definitions, until, host='local', gateway='lo
     """Persist unfinished stage pairs across files, rotation and process restarts."""
     from . import turn_stages
     inserted = 0
+    pairs = [d for d in definitions if d.get('source') == 'request-stages']
+    metrics = {d['id'] for d in definitions}
+    from .registry import fingerprint
+    revision = fingerprint(definitions)
     for path in sorted(map(Path, paths)):
         stat = path.stat()
-        from .registry import fingerprint
-        source = 'journal:' + str(path.resolve()) + ':' + fingerprint(definitions)
+        source = 'journal:' + str(path.resolve()) + ':' + revision
         old = store.cursor(source) or {}
         offset = old.get('offset', 0) if old.get('inode') == stat.st_ino and old.get('offset', 0) <= stat.st_size else 0
-        pending = store.meta_get('stage_pending', {})
+        if old.get('inode') == stat.st_ino and offset == stat.st_size:
+            continue
+        # Native trace discovery must not build the unrelated HTTP pair blob.
+        pending = store.meta_get('stage_pending', {}) if pairs else {}
         samples = []
         turn_samples = []
         with path.open('rb') as stream:
@@ -202,10 +208,14 @@ def collect_journals(paths, store, definitions, until, host='local', gateway='lo
                     if 'metric' in row:
                         if row['metric'] in turn_stages.METRICS:
                             from .store import _sample
-                            turn_samples.append(_sample(row))
-                        if row['metric'] in {d['id'] for d in definitions}:
+                            turn = _sample(row)
+                            if turn_stages.valid(turn) and until-turn_stages.RETENTION <= turn['start'] <= until:
+                                turn_samples.append(turn)
+                        if row['metric'] in metrics:
                             from .store import _sample
                             samples.append(_sample(row))
+                        continue
+                    if not pairs:
                         continue
                     key = str(row.get('boot')) + ':' + str(row['id'])
                     stages = pending.setdefault(key, {})
@@ -224,8 +234,9 @@ def collect_journals(paths, store, definitions, until, host='local', gateway='lo
                 except (ValueError, TypeError, KeyError):
                     continue
         # Pending rows are a recoverable projection: save before cursor commit.
-        pending = {key: stages for key, stages in pending.items() if any((s.get('utc_ns') or 0)/1e9 >= until-3600 for s in stages.values())}
-        store.meta_set('stage_pending', dict(list(pending.items())[-10000:]))
+        if pairs:
+            pending = {key: stages for key, stages in pending.items() if any((s.get('utc_ns') or 0)/1e9 >= until-3600 for s in stages.values())}
+            store.meta_set('stage_pending', dict(list(pending.items())[-10000:]))
         # Commit projection before the cursor: interruption replays safely.
         if turn_stages.ingest(store, turn_samples, until):
             from . import exporter
