@@ -70,8 +70,12 @@ ETA, retained last-known category, nested hierarchy and remote process navigatio
 Core-dependent tests skip only when no core is selected; explicitly selecting a core
 without its dependencies fails, rather than silently substituting another tree.
 
-Latest configured full panel/tasks run: 390 tests, 273 pass, 116 fail, 1 skip. Dependency-only
-run: 347 tests, 232 pass, 102 fail, 13 skip. Both remain RED. Focused canonical/feed/process/tasks
+Latest configured full panel/tasks run: 390 tests, 273 pass, 116 fail, 1 skip.
+An initial dependency-only-path run (347 tests, 232 pass, 102 fail, 13 skip) still
+implicitly discovered the sibling core through the canonical helper; it is not a
+core-free qualification. A subsequent committed-source `git archive` in a directory
+with no sibling core, using only standalone React/react-dom/jsdom dependencies, runs
+330 tests:183 pass,85 fail,62 skip. Both full qualifications remain RED. Focused canonical/feed/process/tasks
 selection: 57 pass, zero fail/skip. The isolated configured endpoint/mounted composition
 passes one selected case. Core selection: six files/91 pass; renderer typecheck and
 22-check repository gate pass. These are overlapping selections, not additive totals.
