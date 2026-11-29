@@ -69,6 +69,20 @@ class StoreTests(unittest.TestCase):
                 if getattr(self, 'histogram', False):
                     raise AssertionError('histogram must cross SQLite as one batch')
                 return super().fetchall()
+            def fetchone(self):
+                row = super().fetchone()
+                if getattr(self, 'histogram', False):
+                    if row is None or len(row) != 1 or not isinstance(row[0], str):
+                        raise AssertionError('histogram must return one encoded batch')
+                return row
+            def fetchmany(self, size=1):
+                if getattr(self, 'histogram', False):
+                    raise AssertionError('histogram must cross SQLite as one batch')
+                return super().fetchmany(size)
+            def __iter__(self):
+                if getattr(self, 'histogram', False):
+                    raise AssertionError('histogram must cross SQLite as one batch')
+                return super().__iter__()
         class Connection(sqlite3.Connection):
             def execute(self, sql, parameters=()):
                 return self.cursor(factory=Cursor).execute(sql, parameters)
