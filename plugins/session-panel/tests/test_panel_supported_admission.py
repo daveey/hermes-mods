@@ -23,6 +23,9 @@ def test_supported_panel_real_census_legacy_drain_exec_and_same_pid_rollback(tmp
     privilege = [] if os.geteuid() == 0 else ['sudo', '-n']
     command = [*privilege, bwrap, '--ro-bind', '/', '/', '--bind', str(tmp_path), str(tmp_path),
                '--unshare-pid', '--proc', '/proc', '--dev', '/dev', '--clearenv',
+               # Newer bubblewrap releases drop real-root capabilities before exec; keep exactly the two
+               # setpriv needs to return to the unprivileged caller (hosted CI saw setresuid EPERM).
+               '--cap-drop', 'ALL', '--cap-add', 'CAP_SETUID', '--cap-add', 'CAP_SETGID',
                '--setenv', 'PATH', '/usr/bin:/bin', '--setenv', 'LANG', 'C.UTF-8',
                # Preserve the canonical runner's offline-install policy across clearenv.
                '--setenv', 'HERMES_DISABLE_LAZY_INSTALLS', '1',
