@@ -2,31 +2,47 @@
 import importlib.util
 import threading
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 
 HERE = Path(__file__).resolve().parents[1]
 
 
-def test_disabled_lessons_do_not_schedule_after_environment_restore(monkeypatch, tmp_path):
+@pytest.mark.parametrize('lessons, expected', [('0', 0), ('off', 0), ('false', 0), ('no', 0), ('1', 1)])
+def test_disabled_lessons_do_not_schedule_after_environment_restore(monkeypatch, tmp_path, lessons, expected):
     spec = importlib.util.spec_from_file_location('coach_isolation_probe', HERE / '__init__.py')
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
-    monkeypatch.setenv('COACH_LESSONS', '0')
+    monkeypatch.setenv('COACH_LESSONS', lessons)
     monkeypatch.setenv('COACH_SELFHEAL', 'off')
     core = mod._load('core')
     _, hooks = mod.build(store=core.Store(root=tmp_path / 'coach'), checkout=None)
     pending = []
+    # Deterministic control for unrelated lazy/core work during this same hook.
+    # It must actually execute, rather than being captured as a leaked lesson.
+    loaded = threading.Event()
+    load = mod._load
 
-    def capture(*, target, args=(), **kwargs):
-        return SimpleNamespace(start=lambda: pending.append((target, args)))
+    def load_with_worker(name):
+        if name == 'goal_scope':
+            worker = threading.Thread(target=loaded.set)
+            worker.start()
+            worker.join(timeout=5)
+        return load(name)
 
-    # Capture only the scheduling window. Core's lazy imports still get real threads.
+    monkeypatch.setattr(mod, '_load', load_with_worker)
+
+    def capture(fn, *args):
+        pending.append((fn, args))
+
+    # Observe coach scheduling, not process-global threading.Thread: core's lazy
+    # load-deadline helpers also start threads and must run normally. Capturing
+    # before the context wrapper also lets us identify the actual lesson callback.
     with monkeypatch.context() as patch:
-        patch.setattr(threading, 'Thread', capture)
+        patch.setattr(mod, '_bg_thread', capture)
         hooks['pre_llm_call'](session_id='isolation-probe', user_message='Please fix this test')
-    assert not pending, 'leaked _lesson_bg scheduled while COACH_LESSONS=0'
+    assert loaded.is_set(), 'unrelated hook worker did not execute'
+    assert [fn.__name__ for fn, _ in pending] == ['_lesson_bg'] * expected
 
 
 def test_enabled_lessons_complete_within_test(monkeypatch, tmp_path):
