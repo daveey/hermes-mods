@@ -1750,6 +1750,51 @@ class CoreReaders:
         return {'outcome_json': outcome if isinstance(outcome, dict) else {},
                 'requests': self._user_step_requests(session, lineage, reconcile=False)}
 
+    def decision_inputs_many(self, lineages):
+        """One materialized capture for admitted chats; no connection crosses sources.
+
+        Missing own session rows remain empty, never inheriting parent authority.
+        Per-chat request errors remain errors, so the feed retains its retry fence.
+        """
+        if not lineages:
+            return {}
+        explicit = self._explicit_home() is not None
+        if not explicit:
+            self.require_scope('user_steps')
+        options = {}
+        if explicit:
+            ident = self._home_identity()
+            if not ident.get('install_id'):
+                self._refuse('user_steps')
+            options = dict(install_id=ident['install_id'], profile=ident.get('profile'), bound=True)
+        try:
+            c = self.conn(self.state_db())
+            if c is None:
+                raise RuntimeError('session outcome unavailable')
+            rows = c.execute('SELECT id, outcome_json FROM sessions '
+                             'WHERE id IN (SELECT value FROM json_each(?))',
+                             (json.dumps(list(lineages)),)).fetchall()
+        finally:
+            self.release()
+        outcomes = {}
+        for row in rows:
+            try:
+                outcome = json.loads(row['outcome_json'] or '{}')
+            except (TypeError, ValueError):
+                outcome = {}
+            outcomes[row['id']] = outcome if isinstance(outcome, dict) else {}
+        scopes = {s: ids for s, ids in lineages.items() if s in outcomes}
+        requests = self._user_step_api().panel_requests_many(self.state_db().parent, scopes, **options) if scopes else {}
+        result = {}
+        for session in lineages:
+            if session not in outcomes:
+                result[session] = {'outcome_json': {}, 'requests': []}
+            else:
+                value = requests[session]
+                result[session] = value if isinstance(value, Exception) else {
+                    'outcome_json': outcomes[session], 'requests': copy.deepcopy(value)}
+        return result
+
     @staticmethod
     def _user_step_api():
         path = Path(__file__).resolve().parents[2] / 'user-steps' / 'dashboard' / 'plugin_api.py'

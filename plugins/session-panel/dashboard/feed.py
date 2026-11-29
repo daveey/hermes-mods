@@ -947,16 +947,31 @@ class Feed:
             count = 0
             settled = self.__dict__.setdefault('_runtime_fp', {})
             retry = self.__dict__.setdefault('_runtime_retry', {})
-            for s, base in held.items():
+            due = {s: base for s, base in held.items()
+                   if stamps.get(s) is None or self._decision_seen.get(s) is None
+                   or self._decision_seen[s][0] != stamps[s] or s in failed or s in runtime_due}
+            # Capture only admitted chats, once per source rather than opening the
+            # board inventory once per held chat. Allocate publication sequences
+            # before capture so concurrent request refreshes still win the CAS.
+            sequences = {s: next(self._seq) for s in due}
+            many = getattr(rd, 'decision_inputs_many', None)
+            captured = None
+            if due and callable(many) and not self.stopped.is_set():
+                try:
+                    captured = many({s: base['lineage'] for s, base in due.items()})
+                    if not isinstance(captured, dict):
+                        raise ValueError('incomplete canonical decision capture')
+                except Exception as exc:
+                    captured = {s: exc for s in due}
+            for s, base in due.items():
                 if self.stopped.is_set():
                     break
                 stamp = stamps.get(s)
-                seen = self._decision_seen.get(s)
-                if stamp is not None and seen is not None and seen[0] == stamp and s not in failed and s not in runtime_due:
-                    continue
-                seq = next(self._seq)
+                seq = sequences[s]
                 try:
-                    inputs = read(s, base['lineage'])
+                    inputs = captured[s] if captured is not None else read(s, base['lineage'])
+                    if isinstance(inputs, Exception):
+                        raise inputs
                     if not isinstance(inputs, dict) or any(k not in inputs for k in ('outcome_json', 'requests')):
                         raise ValueError('incomplete canonical decision inputs')
                     if s in runtime_due:
