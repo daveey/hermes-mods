@@ -565,12 +565,16 @@ def _inventory_gateway_census(now):
                      'REMOVE_B', 'REVOKE', 'TERMINATE', 'REHOME', 'CLEANUP'}
             for name, item in ledger['slots'].items():
                 if (not isinstance(name, str) or not name or not isinstance(item, dict)
-                        or item.get('step') not in steps):
+                        or item.get('step', 'FREE') not in steps):
                     raise ValueError('invalid lifecycle slot')
-                if item['step'] != 'FREE':
+                pending = item.get('pending')
+                if (pending is not None and (not isinstance(pending, dict)
+                        or pending.get('step', 'FREE') not in steps)):
+                    raise ValueError('invalid pending lifecycle slot')
+                if item.get('step', 'FREE') != 'FREE' or pending:
                     names.add(name)
         return names, None
-    except (AttributeError, OSError, sqlite3.Error, ValueError, TypeError):
+    except (AttributeError, OSError, sqlite3.Error, ValueError, TypeError, RecursionError):
         return set(), 'gateway_census_unavailable'
 
 
