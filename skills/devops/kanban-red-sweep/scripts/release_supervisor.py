@@ -205,6 +205,26 @@ def audit(state, now, kind, key):
     state['audit'] = state['audit'][-128:]
 
 
+def queue_wake(state, route, keys, now):
+    """Immutable delivery identity; a delivered/uncertain identity is never reopened."""
+    if keys:
+        keys = sorted(keys)
+        oid = digest([route, keys])
+        state['outbox'].setdefault(oid, dict(state='pending', keys=keys, route=route,
+            created_at=now, deadline=now+600))
+
+
+def retire_candidate(state, key, now):
+    del state['queue'][key]
+    for wake in list(state['outbox'].values()):
+        if key in wake['keys'] and wake['state'] == 'pending':
+            wake['state'] = 'superseded'
+            # Split only an unsent batch. Its surviving obligations need a new,
+            # immutable identity, not another classification or a rewritten send.
+            survivors = [k for k in wake['keys'] if k in state['queue']]
+            queue_wake(state, wake['route'], survivors, now)
+
+
 def ingest(state, source, stream, rows, policy, now):
     require(isinstance(rows, list) and len(rows) <= 200)
     for row in rows:
@@ -217,10 +237,7 @@ def ingest(state, source, stream, rows, policy, now):
         if row.get('terminal') is True:
             for old_key, old in list(state['queue'].items()):
                 if old['identity'] == identity:
-                    del state['queue'][old_key]
-                    for wake in state['outbox'].values():
-                        if old_key in wake['keys'] and wake['state'] == 'pending':
-                            wake['state'] = 'superseded'
+                    retire_candidate(state, old_key, now)
                     audit(state, now, 'candidate_terminal', old_key)
             continue
         key = candidate_key(source, stream['board'], row, policy)
@@ -229,10 +246,7 @@ def ingest(state, source, stream, rows, policy, now):
         # A new episode/revision supersedes queued advice and unsent wake, never uncertain actions.
         for old_key, old in list(state['queue'].items()):
             if old['identity'] == identity:
-                del state['queue'][old_key]
-                for item in state['outbox'].values():
-                    if old_key in item['keys'] and item['state'] == 'pending':
-                        item['state'] = 'superseded'
+                retire_candidate(state, old_key, now)
         state['queue'][key] = dict(identity=identity, summary=row, phase='pending', detected_at=now,
                                    policy_revision=policy, source=source_key(source))
         audit(state, now, 'candidate_changed', key)
@@ -293,7 +307,7 @@ def read_page(state, cfg, source, read, deadline, now):
     s['coverage'] = 'complete' if not s.get('gaps') and all(v['coverage'] == 'complete' for v in s['streams'].values()) else 'partial'
 
 
-def reconcile_operations(state, cfg, read, deadline, now):
+def reconcile_operations(state, cfg, read, deadline, now, limit=MAX_DECISIONS):
     """Imported executor records are receipt-only. No not-found/timeout ever permits resend."""
     sources = {source_key(s): s for s in cfg['sources']}
     count = 0
@@ -301,8 +315,10 @@ def reconcile_operations(state, cfg, read, deadline, now):
     offset = state.get('operation_turn', 0) % max(1, len(operations))
     for oid in operations[offset:] + operations[:offset]:
         operation = state['operations'][oid]
-        if count >= MAX_DECISIONS or time.monotonic() >= deadline:
+        if count >= limit or time.monotonic() >= deadline:
             break
+        if operation.get('execution_state') == 'completed':
+            continue  # Keep native custody, but settled execution has no polling obligation.
         if operation['state'] not in ('in_flight', 'uncertain', 'receipt_verified') or operation.get('next_check', 0) > now:
             continue
         count += 1
@@ -387,7 +403,11 @@ def tick(root, cfg, read=None, *, now=None, pressure=False, wall_budget=25):
                     for stream in s.get('streams', {}).values():
                         stream['coverage'] = 'unknown'
                     failures += 1
-            used = reconcile_operations(state, cfg, read, deadline, now)
+            # Both work classes must progress. Reserve a candidate slot whenever
+            # pending work exists; unused receipt capacity flows to candidates.
+            has_pending = any(v['phase'] == 'pending' for v in state['queue'].values())
+            used = reconcile_operations(state, cfg, read, deadline, now,
+                MAX_DECISIONS-1 if has_pending else MAX_DECISIONS)
             sources = {source_key(s): s for s in cfg['sources']}
             pending = [k for k, v in state['queue'].items() if v['phase'] == 'pending']
             # Insertion order is durable JSON order only for the current tick; explicit cursor is fair across restarts.
@@ -434,9 +454,7 @@ def tick(root, cfg, read=None, *, now=None, pressure=False, wall_budget=25):
                 except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
                     failures += 1  # Leave pending: disconnection is not a negative disposition.
             if actionable:
-                oid = digest([cfg['route'], sorted(actionable)])
-                state['outbox'].setdefault(oid, dict(state='pending', keys=sorted(actionable), route=cfg['route'],
-                                                     created_at=now, deadline=now+600))
+                queue_wake(state, cfg['route'], actionable, now)
             state['failures'] = state['failures']+1 if failures else 0
             state['not_before'] = now + min(1800, 600 * 2**min(state['failures']-1, 2)) if failures else 0
         # Overdue verification is a new bounded wake, not another renewal.

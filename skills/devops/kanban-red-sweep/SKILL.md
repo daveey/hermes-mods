@@ -35,6 +35,12 @@ A failed stream must advance scheduling fairness without advancing its data curs
 terminal task deltas must retire queued advice even when no comment/event follows.
 The installed CLI TUI session listing is not paginated: use the supported read-only
 SessionDB interface rather than inventing gateway request/response fields.
+When retiring a member of a pending wake batch, preserve healthy siblings under a
+new immutable subset identity; never rewrite or reopen uncertain/delivered batches.
+Exercise terminal, revision and no-update controls across persistence/restart.
+Test mixed recovery/new-decision workloads above the shared five-slot ceiling:
+round-robin within receipts alone does not prevent starvation of new candidates.
+Completed attributable execution retains its receipt but no longer polls forever.
 
 ## 0. Scope first: red cards or not-ready cards?
 
