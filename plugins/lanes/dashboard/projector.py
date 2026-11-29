@@ -39,8 +39,13 @@ def readers(local, fleet, mode):
             if path is None:
                 handles.append(None)
                 continue
-            uri = Path(path).resolve().as_uri() + '?mode=ro'
-            db = guard.connect(uri, uri=True, timeout=.25)
+            try:
+                from hermes_cli.kanban_governor_observation import open_reader
+            except ImportError:
+                uri = Path(path).resolve().as_uri() + '?mode=ro'
+                db = guard.connect(uri, uri=True, timeout=.25)
+            else:
+                db = open_reader(path)
             scope.callback(db.close)
             db.row_factory = sqlite3.Row
             if local_source:
@@ -89,10 +94,13 @@ def main():
                 if not identity.matches(manifest):
                     raise RuntimeError('code identity mismatch')
                 started = time.time()
+                observations = api._sibling('governor_observation').prepare(api._sibling('governors').read_snapshot)
                 with readers(config['local'], config.get('fleet'), cmd['mode']) as (local, fleet):
                     from hermes_cli.kanban_lanes_sources import presentation
-                    views = api._project_evidence(api.core(), local, presentation(local, fleet), *cmd['params'], variants=True)
+                    views = api._project_evidence(api.core(), local, presentation(local, fleet), *cmd['params'],
+                                                  variants=True, observations=observations)
                     view = views['expanded' if cmd['params'][2] else 'collapsed']
+                api._sibling('governor_observation').revalidate(observations)
                 finished = time.time()  # snapshots released before publish
                 if not identity.matches(manifest):
                     raise RuntimeError('code identity moved')

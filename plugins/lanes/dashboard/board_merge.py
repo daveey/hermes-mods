@@ -68,7 +68,12 @@ def arm_deadline(db, *, phase='open'):
 def read_board(path, *, snapshot=True):
     """Borrow an independent board without init/migrations or retained evidence."""
     from hermes_cli import kanban_db as kb, kanban_db_sync as sync, kanban_lockguard as guard
-    db = guard.connect(Path(path).resolve().as_uri() + '?mode=ro', uri=True, timeout=.25)
+    try:
+        from hermes_cli.kanban_governor_observation import open_reader
+    except ImportError:
+        db = guard.connect(Path(path).resolve().as_uri() + '?mode=ro', uri=True, timeout=.25)
+    else:
+        db = open_reader(path)
     try:
         db.row_factory = sqlite3.Row
         db.text_factory = kb._lossy_text

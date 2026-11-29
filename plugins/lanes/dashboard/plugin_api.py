@@ -241,8 +241,9 @@ def lane_view(hours: float = 6.0, window: str = "6h", expanded: bool = False):
         return _lane_view(hours, window, expanded)
     with _lock:
         generation = _generation
-    return _shared_views().get((hours, window, expanded), (generation, _observation_cursor()),
+    view = _shared_views().get((hours, window, expanded), (generation, _observation_cursor()),
                                lambda: _lane_view(hours, window, expanded))
+    return _sibling('governor_observation').deliver(view)
 
 
 def _lane_views(hours, window):
@@ -267,8 +268,12 @@ def _current_view(mods, hours, window, expanded, *, variants=False):
     from hermes_cli.kanban_lanes_sources import read_view
     kbc = mods[0]
     try:
+        observations = _sibling('governor_observation').prepare(_sibling('governors').read_snapshot)
         with kbc.connect_closing() as conn, read_view(conn) as evidence:
-            return _project_evidence(mods, conn, evidence, hours, window, expanded, variants=variants)
+            result = _project_evidence(mods, conn, evidence, hours, window, expanded, variants=variants,
+                                       observations=observations)
+        _sibling('governor_observation').revalidate(observations)
+        return result
     except Exception as exc:
         import logging
         logging.getLogger(__name__).exception('lanes view computation failed')
@@ -301,10 +306,10 @@ def token_series(db, policy, *, now=None):
 
 
 def _project_evidence(mods, conn, evidence, hours, window, expanded, *, variants=False, sources=False, reader=None,
-                      metrics_now=None):
+                      metrics_now=None, observations=None):
     """Same hub-computed projection for owned in-process or borrowed RPC readers."""
     if not sources:
-        snap, raw = _governed_sources(mods, conn, evidence, hours, window)
+        snap, raw = _governed_sources(mods, conn, evidence, hours, window, observations=observations)
         metrics = _sibling('metrics')
         slots = metrics.fleet_slots()
         if variants:
@@ -404,7 +409,7 @@ def _arm_source(source_conn, source, phase):
             _sibling('board_merge').arm_deadline(db, phase=phase)
 
 
-def _governed_sources(mods, conn, evidence, hours, window):
+def _governed_sources(mods, conn, evidence, hours, window, *, observations=None):
     from contextlib import ExitStack
     from collections import defaultdict
     import sqlite3
@@ -458,6 +463,11 @@ def _governed_sources(mods, conn, evidence, hours, window):
         with _observer_init_lock:
             reader = _observations().reader(combined)
         for slug, source_conn, source in sources:
+            if observations and slug in observations:
+                receipt = receipt_by_board[slug]
+                qualified = _sibling('governor_observation').consume(observations, slug, source_conn, source, receipt)
+                receipt.clear()
+                receipt.update(qualified)
             try:
                 _arm_source(source_conn, source, 'projection')
                 if slug in context_failures:
@@ -607,9 +617,10 @@ def rest_view(hours, window, expanded):
     _validate_view(hours, window, expanded)
     with _lock:
         generation = _generation
-    return _shared_views().get_stale(
+    view = _shared_views().get_stale(
         (hours, window, expanded), (generation, _observation_cursor()),
         lambda: _delivery_view(hours, window, expanded))
+    return _sibling('governor_observation').deliver(view)
 
 
 REST_REFRESH_S = 60.  # default key only; completed views still expire at 120s
