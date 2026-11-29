@@ -1104,7 +1104,6 @@ class SourceCoordinator:
             results = self.feed.publish_projections(self.store, {s: projection})
             result = results[s]
             disposition = result.disposition
-            bundle = BoardBundle(projection, self.module)
             with self.lock:
                 if self.closed:
                     for ticket in tickets:
