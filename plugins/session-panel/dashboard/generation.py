@@ -310,18 +310,25 @@ def _close_bounded(loader, registration, end):
     key = id(registration)
     if key in closes:
         _, released, errors, worker = closes[key]
-        # Callers hold handoff_lock, so no start can still be in progress here.
-        # A start failure before launch and a settled failed close can be retried
-        # against the same registration. A launched worker (even when start()
-        # raised) keeps custody until it exits; successful closes are consumed
-        # below, never repeated.
+        # Thread.start can raise after OS launch but before ident is published.
+        # Only explicit target revocation or an exited failed attempt permits
+        # retry. Legacy attempts without a revocation token retain custody.
+        revoked = getattr(worker, '_panel_close_revoked', None)
         if released.is_set() and errors:
             worker.join(max(0., end - time.monotonic()))
-        if worker.ident is None or (released.is_set() and errors and not worker.is_alive()):
+        if (revoked is not None and revoked.is_set()) or (released.is_set() and errors and not worker.is_alive()):
             del closes[key]
     if key not in closes:
         released, errors = threading.Event(), []
+        admission = threading.Lock()
+        entered, revoked = threading.Event(), threading.Event()
         def close():
+            # Serialize target admission with interrupted-start recovery. A
+            # delayed bootstrap can still run, but a revoked target is inert.
+            with admission:
+                if revoked.is_set():
+                    return
+                entered.set()
             try:
                 registration.close()
             except BaseException as error:
@@ -329,8 +336,15 @@ def _close_bounded(loader, registration, end):
             finally:
                 released.set()
         worker = threading.Thread(target=close, name='session-panel-close', daemon=True)
+        worker._panel_close_revoked = revoked
         closes[key] = (registration, released, errors, worker)
-        worker.start()
+        try:
+            worker.start()
+        except BaseException:
+            with admission:
+                if not entered.is_set():
+                    revoked.set()
+            raise
     _, released, errors, worker = closes[key]
     if not released.wait(max(0., end - time.monotonic())):
         raise RuntimeError('panel readiness close did not drain')
