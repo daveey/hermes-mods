@@ -1240,7 +1240,7 @@
             "status_version": 1
           }
         },
-        "revision": "499cdbc00956ceb56509b9924c36cf2c96736d1e0f9c7a8d3d6581ff4ce7d337",
+        "revision": "8f77004ac9280e038590671738a41fa0e31eeab8dfa4d5e614c47b9eb2ed54ed",
         "sections": {
           "done": [],
           "needs_you": [],
@@ -1261,6 +1261,16 @@
                   }
                 }
               ],
+              "blocker": {
+                "kind": "RUNNING",
+                "last_known": true,
+                "status": {
+                  "word": "running"
+                },
+                "target": {
+                  "label": "fixture-gateway"
+                }
+              },
               "board": "default",
               "depth": 0,
               "detail": "unknown (no run identity)",
@@ -1272,7 +1282,8 @@
               "kind": "process",
               "parent": null,
               "profile": "default",
-              "title": "Fixture command"
+              "title": "Fixture command",
+              "waiting_since": null
             }
           ]
         },
@@ -1995,7 +2006,7 @@
             "status_version": 1
           }
         },
-        "revision": "56011fed0229e96d617da8740f93ad2c8ee7c639e633ce26ccaa0ae50cef9d8e",
+        "revision": "495e0e0d180366b97441a565e5ab6735d6fedacdaedeb514e5f630071fddbf72",
         "sections": {
           "done": [],
           "needs_you": [],
@@ -2021,6 +2032,16 @@
                   }
                 }
               ],
+              "blocker": {
+                "kind": "RUNNING",
+                "last_known": true,
+                "status": {
+                  "word": "running"
+                },
+                "target": {
+                  "label": "fixture-gateway"
+                }
+              },
               "board": "default",
               "depth": 0,
               "detail": "status unknown (producer sent no observations) \u00b7 last known: running",
@@ -2034,7 +2055,8 @@
               "kind": "card",
               "parent": null,
               "profile": "default",
-              "title": "Fixture work"
+              "title": "Fixture work",
+              "waiting_since": null
             }
           ]
         },
@@ -2295,7 +2317,7 @@
             "status_version": 1
           }
         },
-        "revision": "891fcde3048bb8d8a26ddc8f6c91f437975414b825cab47641c8598b49ed8d5c",
+        "revision": "3d4ec46e26e122ab7987d8b2fc10cf1c2c0bf38feb9d5b1df528f52b850ef7b5",
         "sections": {
           "done": [],
           "needs_you": [],
@@ -2321,6 +2343,16 @@
                   }
                 }
               ],
+              "blocker": {
+                "kind": "RUNNING",
+                "last_known": true,
+                "status": {
+                  "word": "running"
+                },
+                "target": {
+                  "label": "fixture-remote"
+                }
+              },
               "board": "default",
               "depth": 0,
               "detail": "status unknown \u00b7 last known: running; waiting for status from fixture-remote",
@@ -2335,7 +2367,8 @@
               "kind": "card",
               "parent": null,
               "profile": "default",
-              "title": "Fixture work"
+              "title": "Fixture work",
+              "waiting_since": null
             }
           ]
         },
@@ -2582,7 +2615,7 @@
             "status_version": 1
           }
         },
-        "revision": "a0e5b9af0e5f0e2b5fc46393dbc85648ebe01686719fcb1ef4df4661b161d242",
+        "revision": "0bfa46eac318ab6e5f2c5b90e05e1f6ed8285f41d9992015e8f9840c7abd2557",
         "sections": {
           "done": [],
           "needs_you": [],
@@ -2590,6 +2623,16 @@
           "running": [
             {
               "actions": [],
+              "blocker": {
+                "kind": "RUNNING",
+                "last_known": false,
+                "status": {
+                  "word": "running"
+                },
+                "target": {
+                  "label": "fixture-gateway"
+                }
+              },
               "board": "default",
               "depth": 0,
               "detail": "running",
@@ -2601,7 +2644,8 @@
               "kind": "subagent",
               "parent": null,
               "profile": "default",
-              "title": "Fixture research"
+              "title": "Fixture research",
+              "waiting_since": null
             }
           ],
           "stuck": [],
@@ -2838,7 +2882,7 @@
           },
           "wait_kind": "agent"
         },
-        "revision": "f201a1229a846f935bc15dca918534f677cae37ae1fa64bc8bcb501d750d1147",
+        "revision": "02ba65ad2fb92189a4bdab02420a9a9ce5f274ab4f5847d8a448f5ce72db938f",
         "sections": {
           "done": [],
           "needs_you": [],
@@ -2864,6 +2908,17 @@
                   }
                 }
               ],
+              "blocker": {
+                "kind": "AGENT",
+                "last_known": false,
+                "status": {
+                  "since": 1799999401.0,
+                  "word": "pending"
+                },
+                "target": {
+                  "label": "blocked \u00b7 execution reason unknown \u00b7 next actor/action not published \u00b7 in triage \u00b7 elapsed:1799999401.0"
+                }
+              },
               "board": "default",
               "clock_text": {
                 "detail": [
@@ -2910,7 +2965,8 @@
               "profile": "default",
               "queued": false,
               "title": "Fixture work",
-              "wait_kind": "agent"
+              "wait_kind": "agent",
+              "waiting_since": 1799999401.0
             }
           ]
         },
@@ -3177,7 +3233,7 @@
           },
           "wait_kind": "agent"
         },
-        "revision": "89b3670d646d57c82d95599fdb6adf2fe7f810e9d7a7765079987236894f3364",
+        "revision": "0064ef7bd46a9a7bfc2270d47a1ecafff601f560fdd5745419f2ce3af17c6045",
         "sections": {
           "done": [],
           "needs_you": [],
@@ -3203,6 +3259,17 @@
                   }
                 }
               ],
+              "blocker": {
+                "kind": "AGENT",
+                "last_known": false,
+                "status": {
+                  "since": 1799999400.0,
+                  "word": "pending"
+                },
+                "target": {
+                  "label": "blocked \u00b7 execution reason unknown \u00b7 next actor/action not published \u00b7 in triage \u00b7 elapsed:1799999400.0"
+                }
+              },
               "board": "default",
               "clock_text": {
                 "detail": [
@@ -3249,7 +3316,8 @@
               "profile": "default",
               "queued": false,
               "title": "Fixture work",
-              "wait_kind": "agent"
+              "wait_kind": "agent",
+              "waiting_since": 1799999400.0
             }
           ]
         },
@@ -4299,7 +4367,7 @@
           "state": "waiting",
           "status": null
         },
-        "revision": "c0b9e873a83080471caae002b4a57ba4bb001318a852615f4f1040399938f3d6",
+        "revision": "eac05e20413c0c9685088c49a7d5fefc5e352a87669c371fb15651efe77f89f4",
         "sections": {
           "done": [],
           "needs_you": [],
@@ -4325,6 +4393,17 @@
                   }
                 }
               ],
+              "blocker": {
+                "kind": "UNKNOWN",
+                "last_known": false,
+                "status": {
+                  "since": 1799999940.0,
+                  "word": "unknown"
+                },
+                "target": {
+                  "label": "unpublished blocker"
+                }
+              },
               "board": "default",
               "clock_text": {
                 "detail": [
@@ -4354,7 +4433,8 @@
               "profile": "default",
               "queued": false,
               "title": "Fixture work",
-              "wait_next_actor": "card t_2222222222222222"
+              "wait_next_actor": "card t_2222222222222222",
+              "waiting_since": 1799999940.0
             }
           ]
         },
@@ -4635,7 +4715,7 @@
           },
           "wait_kind": "ci"
         },
-        "revision": "efdd7d81eef4aa461b5634fbdbaa4c82a8012ca44da054421b53327b9cff74ad",
+        "revision": "ba9938071a7c75e3a35cc24a7b2bc93c9977b6c9ab1aa8fef30c3347b4526040",
         "sections": {
           "done": [],
           "needs_you": [],
@@ -4667,6 +4747,19 @@
                   "url": "https://example.com/actions/runs/42"
                 }
               ],
+              "blocker": {
+                "kind": "CI",
+                "last_known": false,
+                "status": {
+                  "word": "unknown"
+                },
+                "target": {
+                  "label": "example.com/actions run #42",
+                  "repo": "example.com/actions",
+                  "run_id": "42"
+                },
+                "url": "https://example.com/actions/runs/42"
+              },
               "board": "default",
               "clock_text": {
                 "detail": [
@@ -4704,7 +4797,8 @@
               },
               "wait_kind": "ci",
               "wait_next_actor": "ci https://example.com/actions/runs/42",
-              "wait_reason": "CI completes"
+              "wait_reason": "CI completes",
+              "waiting_since": 1799999940.0
             }
           ]
         },
@@ -5000,7 +5094,7 @@
             "status_version": 1
           }
         },
-        "revision": "d69b315f71494983bef011313e48787e082883aaa6f832ab1e50b725cdafcfd3",
+        "revision": "f6d01fde07a018e0180248565f92bd8163a655d0778c6015231f40b34d864d89",
         "sections": {
           "done": [],
           "needs_you": [],
@@ -5026,6 +5120,17 @@
                   }
                 }
               ],
+              "blocker": {
+                "kind": "UNKNOWN",
+                "last_known": false,
+                "status": {
+                  "since": 1799999940.0,
+                  "word": "unknown"
+                },
+                "target": {
+                  "label": "unpublished blocker"
+                }
+              },
               "board": "default",
               "clock_text": {
                 "detail": [
@@ -5057,7 +5162,8 @@
               "queued": false,
               "title": "Fixture work",
               "wait_next_actor": "the clock (timed check)",
-              "wait_reason": "Fixture cooldown finishes"
+              "wait_reason": "Fixture cooldown finishes",
+              "waiting_since": 1799999940.0
             }
           ]
         },
@@ -5345,7 +5451,7 @@
           },
           "wait_kind": "deploy"
         },
-        "revision": "1438986744f8e44dbb872ac2b93e40e3688bf6b7b87d8e87ab5748d128672d57",
+        "revision": "98f9c1e9a6c792cbd59b8c05ec70c60b2f197569a00e714b4f90f393a3161af0",
         "sections": {
           "done": [],
           "needs_you": [],
@@ -5371,6 +5477,16 @@
                   }
                 }
               ],
+              "blocker": {
+                "kind": "DEPLOY",
+                "last_known": false,
+                "status": {
+                  "word": "unknown"
+                },
+                "target": {
+                  "label": "fixture-release"
+                }
+              },
               "board": "default",
               "clock_text": {
                 "detail": [
@@ -5408,7 +5524,8 @@
               },
               "wait_kind": "deploy",
               "wait_next_actor": "deploy fixture-release",
-              "wait_reason": "Deployment completes"
+              "wait_reason": "Deployment completes",
+              "waiting_since": 1799999940.0
             }
           ]
         },

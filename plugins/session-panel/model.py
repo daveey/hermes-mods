@@ -513,6 +513,118 @@ def wait_info(row, now, *, wire=False):
             **({'next_actor': recorded['actor']} if recorded['actor'] else {})}
 
 
+def waiting_blocker(row, view, bundle, now, *, wire=False, chain=True, requests=None):
+    """Display-only projection of accepted snapshots, after classification. Never reads a source."""
+    wait = obj(row.get('wait'))
+    external = obj(wait.get('external'))
+    wi = wait_info(row, now, wire=wire)
+    on = text(wait.get('waiting_on'))
+    requests = requests if requests is not None else bundle.get('requests') or []
+    aliases = frozenset(g for g in [bundle.get('gateway'), *(bundle.get('gateway_aliases') or [])] if g)
+    matched = [r for r in requests if any(_matches(row, a, aliases) for a in _aliases(r))]
+    current_human = human_owned(row) and (not matched or any(
+        r.get('state') in ('open', 'needs_context') and not r.get('resolution') for r in matched))
+
+    def known_time(value):
+        # Unknown ages stay unknown; creation/read time is never a wait clock.
+        at = seconds(value) if not isinstance(value, bool) else 0
+        return at if 0 < at <= now else None
+
+    since = known_time(wait.get('waiting_since'))
+    status: dict = {'word': 'waiting'}
+    if since is not None:
+        status['since'] = since
+    result = {'kind': 'UNKNOWN', 'target': {'label': 'unpublished blocker'}, 'status': status,
+              'last_known': bool(row.get('stale') or row.get('partial_source_unknown')
+                                 or view.get('last_wait_kind')
+                                 or (view.get('evidence_state') == 'unknown' and not view.get('parked'))
+                                 or any(isinstance(d, str) and d.startswith('Historical board status:')
+                                        for d in view.get('details') or []))}
+    detail = obj(row.get('_accepted_detail')) or obj(owned_card(row, bundle).get('detail'))
+    dependency = wait_target(row, bundle, detail) if chain else None
+    if chain and not dependency and not on and obj(detail.get('links')).get('parents'):
+        parents = wait_parents(row, bundle)
+        dependency = parents[0] if parents else None
+    if dependency:
+        result.update(kind='CARD', target={'label': clean(dependency.get('title')),
+                      'card': {**target(dependency), 'title': clean(dependency.get('title'))}})
+        status['word'] = text(dependency.get('status')) or 'unknown'
+        status.pop('since', None)  # the dependent's park is not the parent's status clock
+        leaf = wait_leaf(dependency, bundle)
+        leaf_view = {'parked': True}
+        projected, _ = waiting_blocker(leaf, leaf_view, bundle, now, wire=wire, chain=False, requests=requests)
+        if projected['kind'] != 'UNKNOWN':
+            result['then'] = {'kind': projected['kind'], 'label': projected['target']['label'],
+                              'status': projected['status']}
+        result['last_known'] |= projected['last_known']
+    elif wi.get('kind') == 'clock':
+        result.update(kind='TIMER', target={'label': wi.get('prerequisite') or 'scheduled check'})
+        match = re.match(r'the clock until (\d{4}-\d\d-\d\d) (\d\d:\d\d) UTC\b', on)
+        assert match is not None  # wait_info validated this same canonical clock
+        due = datetime.fromisoformat(f'{match[1]}T{match[2]}:00+00:00').timestamp()
+        status['word'] = 'left' if due >= now else 'overdue'
+        status['since'] = due  # TIMER's status clock is its deadline, not the park's start
+        status['text'] = ((relative(due, 'remaining') if wire else short_dur(due - now)) + ' left'
+                          if due >= now else 'overdue by ' +
+                          (relative(due, 'elapsed') if wire else short_dur(now - due)))
+    elif wi.get('kind') in ('ci', 'deploy') or re.match(r'(?:pr\b|pull request\b)', on, re.I):
+        kind = wi.get('kind', 'pr').upper()
+        urls = [text(external.get('url')), *wi['urls'], text(row.get('pr_url'))]
+        url = next((u for u in urls if re.match(r'^https?://', u)), '')
+        pr = _pr_number(row, urls, on)
+        repo_match = next((m for u in urls if (m := re.search(r'github\.com/([^/\s]+/[^/\s]+)', u))), None)
+        repo_match = repo_match or re.search(r'\b([\w.-]+/[\w.-]+)\b', on)
+        repo = repo_match[1] if repo_match else ''
+        run = next((m[1] for u in urls if (m := re.search(r'/actions/runs/(\d+)', u))), '')
+        label = (f'{repo + " " if repo else ""}PR #{pr}' if pr else
+                 f'{repo + " " if repo else ""}run #{run}' if run else repo or kind)
+        if kind == 'DEPLOY':
+            label = _deploy_target(row, urls, on).removeprefix(' · ') or 'deployment'
+        result.update(kind=kind, target={'label': label})
+        for field, value in (('repo', repo), ('number', int(pr) if pr else None),
+                             ('run_id', run), ('sha', text(external.get('sha')))):
+            if value:
+                result['target'][field] = value
+        if url:
+            result['url'] = url
+        status['word'] = text(external.get('job')) or 'waiting'
+        # A poll observation is not a job transition. Older adapters publish no
+        # status clock; never label time since last poll as time spent running.
+        status.pop('since', None)
+        transitioned = known_time(external.get('state_since'))
+        if transitioned is not None:
+            status['since'] = transitioned
+        checks = obj(external.get('checks'))
+        if all(type(checks.get(k)) is int and checks[k] >= 0 for k in ('passed', 'failed', 'running', 'total')):
+            result['checks'] = {k: checks[k] for k in ('passed', 'failed', 'running', 'total')}
+    elif view.get('retained_disposition'):
+        result.update(kind='UNKNOWN', target={'label': view['retained_disposition']['text']})
+        status['word'] = 'stopped'
+        status.pop('since', None)
+    elif current_human:
+        result.update(kind='YOU', target={'label': 'your decision'})
+        status['word'] = 'pending'
+    elif row.get('status') in ('running', 'review') or row.get('kind') in ('subagent', 'process'):
+        result.update(kind='RUNNING', target={'label': where_text(row) or model_text(row) or 'worker'})
+        status['word'] = 'review' if row.get('status') == 'review' else 'running'
+        started = known_time(row.get('current_run_started_at')) or known_time(row.get('started_at'))
+        status.pop('since', None)
+        if started is not None:
+            status['since'] = started
+        if row.get('current_run_id'):
+            result['target']['run_id'] = str(row['current_run_id'])
+    elif agent_hold(row, bundle) or view.get('wait_kind') == 'agent' or view.get('last_wait_kind') == 'agent' or matched:
+        reason = re.sub(r'^asks origin:\s*', '', wait_reason(row, bundle))
+        result.update(kind='AGENT', target={'label': ('this chat decides: ' + reason[:160]) if reason and not matched else 'agent continuation' if matched else clean(view.get('detail')) or 'agent decision'})
+        status['word'] = 'deciding' if reason and not matched else 'pending'
+        entered = known_time(triage_entry(row, bundle))
+        if entered is not None:
+            status['since'] = entered
+    if result['kind'] == 'UNKNOWN' and not view.get('retained_disposition'):
+        status['word'] = 'unknown'
+    return result, since
+
+
 def wait_target(row, bundle, detail):
     """Resolve the named dependency from already-hydrated evidence, never a new read."""
     if row.get('status') not in ('scheduled', 'todo', 'blocked', 'triage'):
@@ -1614,6 +1726,15 @@ def reduce_panel(bundle, *, now, requests=None, subagents=None, processes=None, 
     here = {str(s) for s in [bundle.get('session'), *(bundle.get('lineage') or [])] if s}
     for view in [v for values in sections.values() for v in values] + groups:
         view['actions'] = [a for a in view.get('actions') or [] if not (a.get('kind') == 'open_session' and str(obj(a.get('target')).get('session')) in here)]
+    # Additive waiting-row presentation only, after every classifier and hierarchy pass.
+    # Include non-card fallbacks and shared waiting groups; never alter their custody/palette.
+    # Running rows carry the same facts for a later client-side last-known demotion.
+    for view in sections['waiting'] + sections['running'] + [g for g in groups if g.get('section') == 'waiting']:
+        source_row = rows_by_key.get(view['key'])
+        if source_row is None:
+            detail = obj(owned_card(view, bundle).get('detail')) if view.get('kind') == 'blocker' else {}
+            source_row = {**obj(detail.get('task')), **view}
+        view['blocker'], view['waiting_since'] = waiting_blocker(source_row, view, bundle, now, wire=wire, requests=requests)
     outcome = obj(bundle.get('outcome_json') or bundle.get('outcome'))
     counts = {s: len(sections[s]) for s in SECTIONS}
     pips = [pip for s in SECTIONS for pip in section_pips(s, sections[s])]

@@ -169,6 +169,62 @@ the readout without network reads or model revisions. Missing estimates show
 producer's estimate source. Older payloads lacking a park timestamp retain pips.
 Double-clicking the readout retains the owner-qualified Open card action.
 
+## Structured waiting-row blockers
+
+Every row in `sections.waiting` (including stale/unknown and running fallbacks),
+and every shared group whose final section is waiting, carries additive
+`blocker` and `waiting_since` fields. Projection runs **after** classification,
+hierarchy, actions and palette decisions; none of those existing decisions change.
+No source reads, external probes, persisted state or new execution authority are added.
+`detail`, `details` and their clock templates remain populated for older Desktop.
+Running rows carry these facts too, solely for later client-side expiry into Waiting.
+
+```text
+blocker = {
+  kind: CI | PR | DEPLOY | TIMER | CARD | AGENT | YOU | RUNNING | UNKNOWN,
+  target: {label, repo?, number?, run_id?, sha?,
+           card?: {id, title, gateway, profile, board}},
+  status: {word, since?, text?, clock_text?: {text: [literal | clock-part, ...]}},
+  checks?: {passed, failed, running, total},
+  url?, then?: {kind, label, status}, last_known: boolean
+}
+waiting_since: absolute Unix seconds | null
+```
+
+`waiting_since` comes only from the recorded wait's `waiting_since`; no creation,
+read or observation clock is substituted. Missing, invalid and future ages remain
+unknown. `status.since` is an absolute numeric source clock, never formatted age:
+external waits use an explicitly published `external.state_since` when present;
+`observed_at` is only a poll clock and never presented as time in a job state.
+Ordinary waits use their recorded
+start, agent decisions use core's current triage entry when known, and running
+fallbacks use the recorded current-run start. Unknown ages omit `since`.
+For TIMER only, `status.since` is its absolute deadline (which may be in the
+future), `word` is `left` or `overdue`, and `status.clock_text.text` carries its
+remaining/elapsed template. A display tick alone keeps the wire revision;
+existing semantic expiry, overdue and classification thresholds may change it.
+
+CI/DEPLOY project canonical `wait_info`, PR labels, deployment targets and
+`wait.external` job/url. A PR-labelled wait projects PR; a PR's checks still
+project CI when CI is the named producer. Repo, PR number and run ID are extracted
+from already published links/labels; SHA is copied only when explicitly published.
+A check meter is omitted unless all four published counts are nonnegative integers;
+older cores need not supply counts. No totals or successes are estimated.
+
+CARD keeps the **immediate** owner-qualified hydrated target. Its optional `then`
+uses the existing bounded, cycle-safe `wait_leaf` traversal to name the leaf
+producer (including AGENT or CI), never a new graph lookup. The dependent's park
+start is not used as the parent's status age. Human predicates and agent custody
+are the existing helpers, not a new attention classifier. UNKNOWN explicitly names
+an unpublished blocker. `last_known` marks source/partial/withdrawn or historical
+presentation; it never upgrades execution evidence. Renderer expiry can additionally
+mark it on a cached copy without changing the backend revision.
+
+Tests: `tests/test_waiting_blocker.py` exercises persisted real CoreReaders
+hydration for delivery, timer, agent, two-hop card, human and running fallback
+paths, additive external/check overlays, missing clocks, last-known state,
+determinism, unchanged input and a no-SQL projection tripwire.
+
 ## Recorded waiting prerequisite
 
 Scheduled/blocked rows may expose `wait_reason` and `wait_next_actor` strings.
@@ -608,6 +664,8 @@ presentation, never execution/decision authority; ask bindings stay unchanged.
         "parent": {"type": ["string", "null"]},
         "depth": {"type": "integer", "minimum": 0, "maximum": 4},
         "nested_detail": {"type": "string"},
+        "waiting_since": {"type": ["number", "null"]},
+        "blocker": {"$ref": "#/$defs/blocker"},
         "wait_kind": {"enum": ["ci", "deploy", "clock", "card", "agent"]},
         "last_wait_kind": {"enum": ["ci", "deploy", "clock", "card", "agent"], "description": "The wait category a stale/unknown row last showed. Colour only: no ETA, header dot or producer liveness."},
         "status": {"type": "string"},
@@ -617,6 +675,36 @@ presentation, never execution/decision authority; ask bindings stay unchanged.
         "details": {"type": "array", "items": {"type": "string"}},
         "actions": {"type": "array", "items": {"type": "object", "required": ["kind", "label"]}}
       }
+    },
+    "blocker": {
+      "type": "object", "required": ["kind", "target", "status", "last_known"],
+      "properties": {
+        "kind": {"enum": ["CI", "PR", "DEPLOY", "TIMER", "CARD", "AGENT", "YOU", "RUNNING", "UNKNOWN"]},
+        "target": {
+          "type": "object", "required": ["label"],
+          "properties": {
+            "label": {"type": "string"}, "repo": {"type": "string"},
+            "number": {"type": "integer"}, "run_id": {"type": "string"}, "sha": {"type": "string"},
+            "card": {"type": "object", "required": ["id", "title", "gateway", "profile", "board"]}
+          }
+        },
+        "status": {"$ref": "#/$defs/blocker_status"},
+        "checks": {
+          "type": "object", "required": ["passed", "failed", "running", "total"],
+          "additionalProperties": {"type": "integer", "minimum": 0}
+        },
+        "url": {"type": "string"}, "last_known": {"type": "boolean"},
+        "then": {
+          "type": "object", "required": ["kind", "label", "status"],
+          "properties": {"kind": {"type": "string"}, "label": {"type": "string"},
+                         "status": {"$ref": "#/$defs/blocker_status"}}
+        }
+      }
+    },
+    "blocker_status": {
+      "type": "object", "required": ["word"],
+      "properties": {"word": {"type": "string"}, "since": {"type": "number"},
+                     "text": {"type": "string"}, "clock_text": {"type": "object"}}
     },
     "ask": {
       "allOf": [{"$ref": "#/$defs/row"}],
