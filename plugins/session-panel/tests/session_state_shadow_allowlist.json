@@ -1826,13 +1826,7 @@
         }
       ],
       "/sections/waiting/0/blocker/target/label": [
-        "example.com/actions run #42",
-        {
-          "absent": true
-        }
-      ],
-      "/sections/waiting/0/blocker/target/repo": [
-        "example.com/actions",
+        "run #42",
         {
           "absent": true
         }
@@ -1883,13 +1877,13 @@
         }
       ],
       "/sections/waiting/0/blocker/status/word": [
-        "unknown",
+        "waiting",
         {
           "absent": true
         }
       ],
       "/sections/waiting/0/blocker/target/label": [
-        "unpublished blocker",
+        "a declared window (Fixture cooldown finishes)",
         {
           "absent": true
         }
