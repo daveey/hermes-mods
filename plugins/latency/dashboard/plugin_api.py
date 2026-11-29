@@ -98,6 +98,7 @@ def build(range_key, metric=None, now=None):
         if row['collection_label'] and range_key != '90d' and store.view(definition['id'], now-90*86400, now)['n']:
             row['collection_label'] = None  # data outside the selected range is not uninstrumented
         row = links.enrich(row, sources)
+        row['components'] = store.components(definition['id'], now-({'8d': 8*86400}.get(range_key) or RANGES[range_key]), now)
         if definition['id'] == 'turn_first':
             turns = importlib.import_module(pkg().__name__+'.turn_stages')
             trace = turns.latest(store, now-RANGES.get(range_key, 8*86400), now)

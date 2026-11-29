@@ -9,7 +9,7 @@ const root = fileURLToPath(new URL('.', import.meta.url))
 const spark = Array.from({ length: 8 }, (_, i) => ({ day: `2026-11-${20+i}`, p50: 100+i*10, p90: 300+i*10, n: 10 }))
 function fixture(range = '7d') {
   const rows = [
-    { id: 'turn_first', label: 'Turn: first reply', group: 'Using Hermes', n: 80, p50: 140, p90: 340, target_p90: 100, status: 'bad', spark, series: spark, hours: [], slowest: [{ id: 'slow-1', start: 1795800000, dur_ms: 400, attrs: { session: 'session-1' }, link: { kind: 'session', id: 'session-1', gateway: 'hermes-hub', profile: 'default' } }], turn_trace: { trace_id: 'a'.repeat(32), end_to_end_ms: 340 }, stages: [{ name: 'Send → hub', dur_ms: 20 }, { name: 'Hub → admitted', dur_ms: null }, { name: 'Admitted → first token', dur_ms: 300 }, { name: 'First token → painted', dur_ms: 20 }] },
+    { id: 'turn_first', label: 'Turn: first reply', group: 'Using Hermes', n: 80, p50: 140, p90: 340, target_p90: 100, status: 'bad', spark, series: spark, hours: [], slowest: [{ id: 'slow-1', start: 1795800000, dur_ms: 400, attrs: { session: 'session-1' }, link: { kind: 'session', id: 'session-1', gateway: 'hermes-hub', profile: 'default' } }], turn_trace: { trace_id: 'a'.repeat(32), end_to_end_ms: 340 }, components: [{ name: 'model', n: 80, p50: 9000, p90: 30000, total_ms: 600000, share: 0.6 }, { name: 'tools', n: 80, p50: 2000, p90: 20000, total_ms: 400000, share: 0.4 }, { name: 'tool:terminal', n: 40, p50: 3000, p90: 15000, total_ms: 300000, share: 0.3 }, { name: 'tool:read_file', n: 20, p50: 200, p90: 900, total_ms: 10000, share: 0.01 }], stages: [{ name: 'Send → hub', dur_ms: 20 }, { name: 'Hub → admitted', dur_ms: null }, { name: 'Admitted → first token', dur_ms: 300 }, { name: 'First token → painted', dur_ms: 20 }] },
     { id: 'ui.session_switch', label: 'Switch session', group: 'Using Hermes', n: 0, p50: null, p90: null, target_p90: 250, status: 'none', spark: [], series: [], hours: [], slowest: [] },
     { id: 'card_queue', label: 'Card waits for worker', group: 'Cards & workers', n: 3, p50: 100, p90: 200, target_p90: 300, status: 'ok', spark: [{ p50: 0, p90: 0 }], series: [{ day: '2026-11-27', p50: 0, p90: 0 }], slowest: [] },
     { id: 'ci_core', label: 'Core CI', group: 'Ship', n: 3, p50: 100, p90: 400, target_p90: 300, status: 'warn', spark, series: spark, slowest: [] }
@@ -97,7 +97,13 @@ test('Ledger browser acceptance and Desktop span batching', { timeout: 90000 }, 
     assert.deepEqual(turn.zeroTrace, [])
     assert.deepEqual(turn.zeroRoot, [])
     assert(!JSON.stringify(turn).includes('PRIVATE'))
-    await page.getByRole('button', { name: 'session-1', exact: true }).click()
+    const parts = page.getByTestId('metric-components')
+    assert.deepEqual(await parts.locator('.lat-part[data-part]').evaluateAll(rows => rows.map(r => r.dataset.part)), ['model', 'tools', 'tool:terminal', 'tool:read_file'])
+    assert.match(await parts.locator('[data-part="model"]').innerText(), /Model responses\s+9s\s+30s\s+60%/)
+    assert.match(await parts.locator('[data-part="tool:terminal"]').innerText(), /terminal · 50% of turns/)
+    // Examples are not listed: no session sample links in the detail.
+    assert.doesNotMatch(await page.getByTestId('metric-detail').innerText(), /Slowest|session-1/)
+    await page.evaluate(async moduleUrl => { const { openSample } = await import(moduleUrl); await openSample({}, { link: { kind: 'session', id: 'session-1', gateway: 'hermes-hub', profile: 'default' } }) }, '/@fs/'+fileURLToPath(new URL('../plugin.js', import.meta.url)))
     assert.deepEqual(await page.evaluate(() => window.opened[0]), ['session-1', { route: { connectionId: 'hermes-hub', mode: 'remote', profile: 'default', targetProfile: 'default' } }])
     const empty = page.locator('[data-metric="ui.session_switch"]')
     assert.match(await empty.innerText(), /not measured yet/)

@@ -98,15 +98,51 @@ def state_samples(rows, definitions, source_id='state', host='local', gateway='l
                     continue
                 end = assistants[0] if definition['end'] == 'first_assistant' and assistants else (finals[-1] if definition['end'] == 'explicit_final' and finals else None)
                 if end:
-                    result = sample(definition['id'], (source_id, sid, user.get('message_uid') or user['id']), user['timestamp'], end['timestamp'], host, gateway, session=sid, **({'profile': profile} if profile else {}))
+                    key = (source_id, sid, user.get('message_uid') or user['id'])
+                    extra = {'profile': profile} if profile else {}
+                    result = sample(definition['id'], key, user['timestamp'], end['timestamp'], host, gateway, session=sid, **extra)
                     if result:
                         yield result
+                        if definition['end'] == 'explicit_final':
+                            yield from turn_components(definition['id'], key, clean[i:boundary], end, host, gateway, sid, extra)
+
+
+def turn_components(metric, key, turn, end, host, gateway, sid, extra):
+    """Split one turn into time waiting on the model and time running tools.
+
+    Each gap between consecutive messages ends in either an assistant message
+    (model) or a tool result (that tool). Gaps partition the turn exactly, so
+    model + tools equals the turn duration. Parallel tool results are counted
+    in arrival order, never twice. Only metric names and durations are kept.
+    """
+    totals = {'model': 0.0, 'tools': 0.0}
+    tools = {}
+    previous = turn[0]
+    for m in turn[1:]:
+        gap = max(0.0, m['timestamp'] - previous['timestamp'])
+        if m['role'] == 'tool':
+            name = (m.get('tool_name') or 'unknown')[:80]
+            totals['tools'] += gap
+            tools[name] = tools.get(name, 0.0) + gap
+        else:
+            totals['model'] += gap
+        previous = m
+        if m is end:
+            break
+    start = turn[0]['timestamp']
+    parts = [*totals.items(), *(('tool:' + n, d) for n, d in tools.items())]
+    for part, seconds in parts:
+        result = sample(metric + '~' + part, key + (part,), start, start + seconds, host, gateway, session=sid, **extra)
+        if result:
+            yield result
 
 
 def collect_state(path, store, definitions, since, until, host='local', gateway='local', profile=None):
     source = 'state:' + str(Path(path).resolve())
     from .registry import fingerprint
-    cursor_key = source + ':' + fingerprint(definitions)
+    # components-v1: replay retained sessions once so existing turns gain their
+    # model/tool split; parent samples are deduplicated by identity.
+    cursor_key = source + ':' + fingerprint(definitions) + ':components-v1'
     previous = store.cursor(cursor_key) or {}
     with closing(ro_connect(path)) as db:
         ceiling = db.execute('SELECT COALESCE(MAX(id),0) FROM messages').fetchone()[0]

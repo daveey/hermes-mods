@@ -44,7 +44,7 @@ class Collectors(unittest.TestCase):
             self.assertEqual(store.view('first',0,200)['p50']//1000,10)
             self.assertEqual(collectors.collect_state(path,store,defs,0,200),0)
             from latency_fixture.registry import fingerprint
-            self.assertTrue(store.cursor('state:' + str(path.resolve()) + ':' + fingerprint(defs)))
+            self.assertTrue(store.cursor('state:' + str(path.resolve()) + ':' + fingerprint(defs) + ':components-v1'))
             add(5, 'tool', 130, tool_call_id='c', tool_name='kanban_show')
             self.assertEqual(collectors.collect_state(path,store,defs,0,200),1)
             self.assertEqual(store.view('show',0,200)['n'],1)
@@ -52,6 +52,54 @@ class Collectors(unittest.TestCase):
             defs.append(definition('first_new','typed_user','first_assistant'))
             self.assertEqual(collectors.collect_state(path,store,defs,0,200),1)
             self.assertEqual(store.view('first_new',0,200)['n'],1)
+            db.close()
+
+    def test_turn_components_split_model_and_tool_time(self):
+        """A finished turn splits exactly into model time and per-tool time."""
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)/'state.db'
+            db = sqlite3.connect(path)
+            db.executescript('''CREATE TABLE sessions(id TEXT,source TEXT);
+                INSERT INTO sessions VALUES ('s','desktop');
+                CREATE TABLE messages(id INTEGER PRIMARY KEY,session_id TEXT,role TEXT,content TEXT,
+                tool_call_id TEXT,tool_calls TEXT,tool_name TEXT,timestamp REAL,finish_reason TEXT,
+                display_kind TEXT,message_uid TEXT);''')
+            def add(id, role, at, content='x', **fields):
+                row = dict(id=id, session_id='s', role=role, content=content, timestamp=at, **fields)
+                db.execute(f'INSERT INTO messages ({",".join(row)}) VALUES ({",".join("?" for _ in row)})', list(row.values()))
+                db.commit()
+            calls = json.dumps([{'id': 'a', 'function': {'name': 'terminal'}}, {'id': 'b', 'function': {'name': 'read_file'}}])
+            add(1, 'user', 100, 'first question')
+            add(2, 'assistant', 110, tool_calls=calls)          # model 10s
+            add(3, 'tool', 113, tool_call_id='a', tool_name='terminal')   # tool 3s
+            add(4, 'tool', 118, tool_call_id='b', tool_name='read_file')  # tool 5s
+            add(5, 'assistant', 125, finish_reason='stop')      # model 7s
+            add(6, 'user', 200, 'second question')
+            add(7, 'assistant', 204, finish_reason='stop')      # model 4s, no tools
+            store = Store(Path(tmp)/'series.sqlite')
+            defs = [definition('first','typed_user','first_assistant'),definition('final','typed_user','explicit_final')]
+            collectors.collect_state(path, store, defs, 0, 300)
+            parts = {p['name']: p for p in store.components('final', 0, 300)}
+            self.assertEqual(list(parts), ['model', 'tools', 'tool:read_file', 'tool:terminal'])
+            self.assertEqual(parts['model']['n'], 2)
+            self.assertEqual(parts['tools']['n'], 2)  # a tool-free turn counts as zero tool time
+            self.assertEqual(parts['tool:terminal']['n'], 1)
+            near = lambda a, b: self.assertLess(abs(a-b), b*0.006+1e-9)
+            near(parts['tool:terminal']['p90'], 3000)
+            near(parts['tool:read_file']['p90'], 5000)
+            near(parts['model']['total_ms'], 21000)
+            near(parts['tools']['total_ms'], 8000)
+            near(parts['model']['share'], 21/29)
+            near(parts['tools']['share'], 8/29)
+            near(parts['tool:read_file']['share'], 5/29)
+            self.assertEqual(store.components('first', 0, 300), [])  # first reply has no parts
+            self.assertEqual(store.view('final', 0, 300)['n'], 2)
+            # Replay is idempotent: no part or parent is counted twice.
+            add(8, 'user', 250, '[runtime notice]')
+            collectors.collect_state(path, store, defs, 0, 300)
+            self.assertEqual({p['name']: p['n'] for p in store.components('final', 0, 300)},
+                             {'model': 2, 'tools': 2, 'tool:read_file': 1, 'tool:terminal': 1})
+            self.assertEqual(store.view('final', 0, 300)['n'], 2)
             db.close()
 
     def test_board_new_definition_backfills_and_completed_late(self):

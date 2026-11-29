@@ -273,6 +273,34 @@ class Store:
             # Keep the boundary hour: it can contain observations newer than cutoff.
             db.execute('DELETE FROM hist WHERE hour + 3600 <= ?', (cutoff,))
 
+    def components(self, parent, since, until):
+        """Per-turn parts of `parent` (metrics named `parent~part`) for [since, until).
+
+        Returns model, tools, then individual tools by total time, each with
+        n, p50, p90 and its share of the summed parent time (bucket upper
+        edges, so shares carry the same 0.5% bound as quantiles).
+        """
+        since, until = _number(since, 'since'), _number(until, 'until')
+        lower = math.floor(since / 3600) * 3600
+        with self._connection() as db:
+            encoded = db.execute('''SELECT json_group_array(json_array(metric,bucket,n)) FROM
+                (SELECT metric,bucket,SUM(n) n FROM hist WHERE metric>? AND metric<? AND hour>=? AND hour<?
+                 GROUP BY metric,bucket)''',
+                (parent + '~', parent + '\x7f', lower, until if until > since else lower)).fetchone()[0]
+        hists = defaultdict(lambda: defaultdict(int))
+        for metric, bucket, n in json.loads(encoded):
+            hists[metric[len(parent) + 1:]][bucket] += n
+        parts = []
+        for name, hist in hists.items():
+            total = sum(_edge(b) * n for b, n in hist.items())
+            parts.append(dict(name=name, total_ms=total, **_stats(hist)))
+        whole = sum(p['total_ms'] for p in parts if p['name'] in ('model', 'tools')) or None
+        for p in parts:
+            p['share'] = p['total_ms'] / whole if whole else None
+            p.pop('p99', None)
+        rank = {'model': 0, 'tools': 1}
+        return sorted(parts, key=lambda p: (rank.get(p['name'], 2), -p['total_ms'], p['name']))
+
     def view(self, metric, since, until, timezone='America/Los_Angeles'):
         since, until = _number(since, 'since'), _number(until, 'until')
         if until < since:

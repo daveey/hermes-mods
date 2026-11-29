@@ -209,7 +209,13 @@ The standard dashboard authentication applies to both routes.
 returns `{api:1,range,at,timezone,bucket_seconds,quantile_relative_error,metrics,
 collection}`. Each metric carries its registry fields plus `measured_since`,
 `n,p50,p90,p99`, `series:[{day,n,p50,p90,p99}]`, `hours:[{hour,...}]`, and
-`slowest:[{id,metric,start,dur_ms,host,gateway,attrs}]`. All numeric durations and
+`slowest:[{id,metric,start,dur_ms,host,gateway,attrs}]` and
+`components:[{name,n,p50,p90,total_ms,share}]`. Components are stored as
+`<metric>~<part>` histograms: `turn_final` emits `model`, `tools` (zero when no
+tool ran) and `tool:<name>` per turn. Gaps between consecutive messages ending in
+an assistant message count as model time, gaps ending in a tool result as that
+tool's time, so model + tools equals the turn exactly; `share` is the part's
+summed time over all turn time. All numeric durations and
 targets are **milliseconds**. Empty percentiles are **null**, never zero.
 The service caches reads for 15 seconds, single-flight; POST invalidates the cache.
 `collection` reports the last collection time/counts/error classes, not raw errors.
