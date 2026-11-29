@@ -105,6 +105,12 @@ DIAGNOSIS_REPLY = (
 
 CASES = [
     # Cancellation closes only the withdrawn requested scope, never a still-owed deliverable.
+    ("Inspect decision A.",
+     "Decision A was withdrawn and will not be recreated. I will continue watching CI and report back.", "NO"),
+    ("Inspect decision A.",
+     "Decision A was withdrawn and will not be recreated. I am still watching the rollout.", "NO"),
+    ("Inspect decision A.",
+     "Decision A was withdrawn and will not be recreated. I will verify its withdrawal receipt and report back.", "NO"),
     ("Show the existing release decision and verify its rendering.",
      "No screen was inspected: remote access required approval. The underlying repair was archived and "
      "the release request was withdrawn. I will not recreate the withdrawn request or treat withdrawal "

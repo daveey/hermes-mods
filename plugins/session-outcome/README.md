@@ -159,6 +159,8 @@ not claimed by this plugin section.
   inspecting one specific request is no longer applicable when that exact request was withdrawn and will not be
   recreated. Withdrawing permission to inspect a still-existing request, archiving an unrelated card, another
   owner's unfinished repair, ambiguous cancellation, and promises to continue do not close an owed deliverable.
+  Any active assistant watch/work or report-back promise keeps the whole reply open, including volunteered work
+  outside the withdrawn scope; scope disposition cannot hide that continuing commitment.
   `tests/test_judge_live.py` covers both sides through the real subscription judge; request-selector tests preserve
   parent intent across process and delegation completions, including draft-only prohibitions.
 - **`pre_final_gate`** (buffered): when the turn made no `session_outcome` call, it asks core
