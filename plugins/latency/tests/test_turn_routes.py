@@ -130,6 +130,20 @@ class TurnRoutes(API):
             self.assertIsNone(turns.latest(store, 0, now+3602)['trace_id'])
             enqueue.assert_not_called()
 
+    def test_journal_rows_newer_than_cycle_start_are_not_consumed_and_lost(self):
+        collectors = importlib.import_module(api.pkg().__name__+'.collectors')
+        turns = importlib.import_module(api.pkg().__name__+'.turn_stages')
+        bridge = importlib.import_module(api.pkg().__name__+'.spans')
+        _, _, store, _ = api.services()
+        samples = [bridge.validate_span(s) for s in self.spans()]
+        path = self.root/'during-cycle.jsonl'
+        path.write_text(''.join(json.dumps(s)+'\n' for s in samples))
+        began = min(s['start'] for s in samples)-1
+        collectors.collect_journals([path], store, [], began)
+        # A live gateway can append these after the sampler captures cycle.now.
+        # The committed cursor must not permanently lose those valid points.
+        self.assertTrue(turns.latest(store, 0, time.time())['complete'])
+
     def test_actual_exporter_delivers_one_trace_with_root_parent_links(self):
         received = []
         arrived = threading.Event()

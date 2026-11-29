@@ -209,7 +209,9 @@ def collect_journals(paths, store, definitions, until, host='local', gateway='lo
                         if row['metric'] in turn_stages.METRICS:
                             from .store import _sample
                             turn = _sample(row)
-                            if turn_stages.valid(turn) and until-turn_stages.RETENTION <= turn['start'] <= until:
+                            # The producer may append after cycle.now was taken;
+                            # only expired rows are excluded before cursor advance.
+                            if turn_stages.valid(turn) and turn['start'] >= until-turn_stages.RETENTION:
                                 turn_samples.append(turn)
                         if row['metric'] in metrics:
                             from .store import _sample
