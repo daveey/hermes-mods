@@ -326,3 +326,22 @@ def test_judge_prose_or_extra_objects_fail_closed(env, raw):
     st, r, db = env
     assert chat.reconcile(core, st, OWNER, lambda s, u: raw, db) == []
     assert st.get(OWNER, r['requestId'])['state'] == 'open'
+
+
+def _wrapper(request_id):
+    body = {'operationId': 'op1', 'intent': {'request': {'requestId': request_id, 'aliases': []},
+                                             'userText': 'C - drop the migration'}}
+    return ('Canonical user decision. Act only on the frozen revision below.\n'
+            + json.dumps(body, sort_keys=True, separators=(',', ':')))
+
+
+def test_other_requests_canonical_decision_is_not_the_answer(env):
+    st, r, db = env
+    with sqlite3.connect(db) as c:
+        c.execute('UPDATE messages SET content=? WHERE id=2', (_wrapper('5c9f061a-other'),))
+    assert chat.stale_counts(core, st, db)['answeredOpen'] == 0
+    assert chat.reconcile(core, st, OWNER, judged, db) == []
+    # a decision naming this very request stays ordinary evidence for the judge
+    with sqlite3.connect(db) as c:
+        c.execute('UPDATE messages SET content=? WHERE id=2', (_wrapper(r['requestId']),))
+    assert chat.stale_counts(core, st, db)['answeredOpen'] == 1
