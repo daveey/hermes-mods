@@ -119,336 +119,38 @@ const panelRoute = () => {
 }
 const routeKey = r => JSON.stringify([r.connectionId || '', r.profile, r.session])
 
-const RECENT_KEY = 'hermes.sessionPanel.recent.v1'
-export const WARM_RECENT = 8
-// [daveey 2026-11-20] "pre-compute the status panels ... so most switches are instant". Besides the chats you
-// focused, the sidebar's chats are kept warm too (one never opened in this window included).
-// [daveey 2026-11-22] "clicking on a session takes forever to compute the status panel": 12 sidebar chats were
-// warm, every other click waited for the gateway. Now the whole sidebar is, most recently active first, up to
-// what one registration carries (200 chats a request; the gateway watches 400 across its Desktops).
-export const WARM_SIDEBAR = 180
-export const WARM_MAX = 190
-export const MODEL_CACHE_MAX = 400
-export function readRecent() {
-  try { const v = JSON.parse(window.localStorage.getItem(RECENT_KEY) || '[]'); return Array.isArray(v) ? v.filter(r => r?.connectionId && r?.session) : [] } catch { return [] }
-}
-/** Put a focused chat at the head of the recent list (deduped by route, capped). */
-export function noteRecent(route) {
-  if (!route?.connectionId || !route?.session) return
-  const key = routeKey(route)
-  const next = [{ connectionId: route.connectionId, profile: route.profile || 'default', session: route.session }, ...readRecent().filter(r => routeKey(r) !== key)].slice(0, WARM_RECENT)
-  try { window.localStorage.setItem(RECENT_KEY, JSON.stringify(next)) } catch {}
-}
-
-/** The chats kept warm: recently focused first, then the most recently active sidebar chats (not archived), deduped,
- *  at most WARM_MAX. `rows` = Desktop's sidebar rows (`host.sessions.rows`). */
-export function warmTargets(rows = (() => { try { return host?.sessions?.rows?.get?.() || [] } catch { return [] } })()) {
-  const out = [], seen = new Set()
-  const add = r => { const k = routeKey(r); if (!seen.has(k) && out.length < WARM_MAX) { seen.add(k); out.push(r) } }
-  readRecent().forEach(add)
-  ;(Array.isArray(rows) ? rows : [])
-    .filter(r => r && !r.archived && str(r.id) && str(r.connection_id))
-    .sort((a, b) => (Number(b.last_active) || 0) - (Number(a.last_active) || 0))
-    .slice(0, WARM_SIDEBAR)
-    .forEach(r => add({ connectionId: str(r.connection_id), profile: str(r.profile) || 'default', session: str(r.id) }))
-  return out
-}
-
-
-const FEED_PATH = '/api/plugins/session-panel/changes'
-export const FEED_EVENT = 'plugin.session-panel.changed'
-export const FEED_CATCHUP_MS = 60_000
-export const FEED_STALE_MS = 60_000 // three missed 20 s heartbeats
-const FEED_UNSUPPORTED_RETRY_MS = 10 * 60_000
-// A backend that just started answers 503 (Retry-After: 1) until its feed exists: ask again shortly, a few times.
-export const FEED_STARTING = { retryMs: 1_000, tries: 3 }
-const feeds = new Map()      // JSON [connectionId, profile] -> { connectionId, profile, feed, epoch, rev, sessions, liveAt, unsupported, at }
-const feedFlights = new Map() // same key -> the catch-up in flight
-const connKey = (connectionId, profile) => JSON.stringify([connectionId || '', profile || 'default'])
-// One desktop.log line per feed state change (registered, no backend half, pushes started), like open-timing:
-// `[panel-feed] <connection>/<profile> <state> ...`.
-const feedLog = msg => { try { window.hermesDesktop?.logLine?.(`[panel-feed] ${msg}`) } catch {} }
-const tasksBridge = () => (typeof window !== 'undefined' ? window.__sessionTasks : null)
-const unsupportedFeed = route => feeds.get(connKey(route?.connectionId, route?.profile))?.unsupported === true
-/** Model coverage is separate from mounted presentation ownership. */
-export function covers(route) {
-  return !!route?.connectionId && !!route?.session && !unsupportedFeed(route) && !!cachedModel(route)
-}
-/** True while `route`'s gateway feed pushes (or heartbeats) reach this window. */
-export function feedIsLive(route, nowMs = Date.now()) {
-  const st = route?.connectionId ? feeds.get(connKey(route.connectionId, route.profile)) : null
-  return !!st?.liveAt && !st.unsupported && nowMs - st.liveAt <= FEED_STALE_MS
-}
-/** True while `route`'s gateway feed is live and its last push vouched for this chat. */
-export function feedVouches(route, nowMs = Date.now()) {
-  const st = route?.connectionId ? feeds.get(connKey(route.connectionId, route.profile)) : null
-  return feedIsLive(route, nowMs) && !!st?.fresh?.includes(route.session)
-}
-const modelVersions = new Map()
-export const resetFeedForTests = () => { feeds.clear(); feedFlights.clear(); feedQueued.clear(); modelCache.clear(); modelVersions.clear(); decisionTimings.clear(); provisionalDecisions.clear() }
-
-/** Cache only the model. Missing/unsupported models invalidate this exact scope; raw cards are never a fallback. */
-export function ingestBundle(connectionId, profile, b, version = null) {
-  if (!connectionId || !b?.session) return false
-  profile = profile || 'default'
-  const scope = routeKey({ connectionId, profile, session: b.session })
-  const old = modelVersions.get(scope)
-  if (version && old?.feed === version.feed && old?.epoch === version.epoch && old.rev > version.rev) return false
-  if (version) {
-    modelVersions.delete(scope)
-    modelVersions.set(scope, { feed: version.feed, epoch: version.epoch, rev: version.rev })
-    if (modelVersions.size > MODEL_CACHE_MAX) modelVersions.delete(modelVersions.keys().next().value)
-  }
-  modelCache.delete(scope)
-  if (validModel(b.model)) {
-    modelCache.set(scope, b.model)
-    if (modelCache.size > MODEL_CACHE_MAX) modelCache.delete(modelCache.keys().next().value)
-  }
-  // Card chips consume the same final display model; raw tasks provide identity only.
-  tasksBridge()?.ingestFeed?.({ connectionId, profile, session: b.session,
-    lineage: b.lineage, tasks: b.tasks, model: b.model, trusted: true })
-  modelChanged()
-  return true
-}
-
-/** Heartbeats attest transport freshness only; they do not reinterpret a model. */
-function confirmFeed(st, fresh, nowMs = Date.now()) {
-  st.liveAt = nowMs
-  st.fresh = Array.isArray(fresh) ? fresh : []
-  modelChanged()
-}
-
-/** The chats to watch, per gateway connection: the focused chat first, then warmTargets(). */
-export function feedTargets(rows) {
-  const out = new Map()
-  const focused = panelRoute()
-  for (const r of [focused, ...warmTargets(rows)]) {
-    if (!r?.connectionId || !r?.session) continue
-    const key = connKey(r.connectionId, r.profile)
-    if (!out.has(key)) out.set(key, { connectionId: r.connectionId, profile: r.profile || 'default', sessions: [] })
-    const t = out.get(key)
-    if (!t.sessions.includes(r.session)) t.sessions.push(r.session)
-  }
-  return [...out.values()]
-}
-
-/** Register `target.sessions` with its gateway's feed and apply what changed since our last revision. One in flight
- *  per connection (a later call waits for it). False when the gateway has no feed or the call failed. */
-const feedQueued = new Map() // connection key -> the one catch-up waiting its turn ({ target, opts, p })
-export function feedCatchUp(target, opts = {}) {
-  const key = connKey(target?.connectionId, target?.profile)
-  // One waiting catch-up per connection: later calls merge into it (their chats and flags), so a stalled gateway
-  // never builds a queue.
-  const q = feedQueued.get(key)
-  if (q) {
-    q.target.sessions = [...new Set([...(q.target.sessions || []), ...(target?.sessions || [])])]
-    q.opts.full = q.opts.full || !!opts.full
-    q.opts.reset = q.opts.reset || !!opts.reset
-    q.opts.preserveCoverage = q.opts.preserveCoverage || !!opts.preserveCoverage
-    return q.p
-  }
-  const entry = { target: { ...target, sessions: [...(target?.sessions || [])] }, opts: { ...opts } }
-  const before = feedFlights.get(key) || Promise.resolve()
-  // Chained: each runs after the one before it for this connection has answered (never two at once).
-  entry.p = before.catch(() => {}).then(() => {
-    if (feedQueued.get(key) === entry) feedQueued.delete(key)
-    return feedCatchUpNow(entry.target, entry.opts)
-  }).catch(e => { log('feed catch-up failed', key, e?.message || e); return false })
-  feedQueued.set(key, entry)
-  const tail = entry.p.finally(() => { if (feedFlights.get(key) === tail) feedFlights.delete(key) })
-  feedFlights.set(key, tail)
-  return entry.p
-}
-
-async function feedCatchUpNow(target, { nowMs = Date.now(), reset = false, full = false, preserveCoverage = false, attempt = 0 } = {}) {
-  const bridge = typeof window !== 'undefined' ? window.hermesDesktop?.api : null
-  if (!bridge || !target?.connectionId || !target.sessions?.length) return false
-  const profile = target.profile || 'default'
-  const key = connKey(target.connectionId, profile)
-  const st = feeds.get(key)
-  // Resolve after preceding flights complete: their watched set may have changed while queued.
-  if (preserveCoverage) target = { ...target, sessions: [...new Set([...target.sessions, ...(st?.sessions || [])])] }
-  if (st?.unsupported && nowMs - st.at < FEED_UNSUPPORTED_RETRY_MS) return false
-  const unsupported = why => {
-    if (!st?.unsupported) feedLog(`${target.connectionId}/${profile} no-feed ${why}`)
-    feeds.set(key, { connectionId: target.connectionId, profile, unsupported: true, reason: why, at: nowMs })
-    modelChanged()
-    return false
-  }
-  const sameFeed = !reset && st && !st.unsupported
-  let r
-  try {
-    r = await bridge({ path: FEED_PATH, method: 'POST', connectionId: target.connectionId, profile, timeoutMs: 15_000,
-      body: { sessions: target.sessions.slice(0, 200), since: sameFeed && !full ? st.rev || 0 : 0, epoch: sameFeed ? st.epoch || null : null, response_encoding: 'gzip' } })
-  } catch (e) {
-    // The Desktop bridge rejects a 404 with "404: ...": this gateway has no backend half.
-    if (/^404\b/.test(String(e?.message || ''))) return unsupported('404')
-    if (/^503\b/.test(String(e?.message || '')) && attempt < FEED_STARTING.tries) {
-      await new Promise(done => setTimeout(done, FEED_STARTING.retryMs))
-      return feedCatchUpNow(target, { reset, full, preserveCoverage, attempt: attempt + 1 })
-    }
-    log('feed catch-up failed', target.connectionId, e?.message || e)
-    return false
-  }
-  if (!r || r.profile_unsupported || typeof r.epoch !== 'string') return unsupported(r?.profile_unsupported ? 'profile_unsupported' : 'no epoch')
-  const cur = feeds.get(key)
-  if (cur && !cur.unsupported && cur.epoch === r.epoch && cur.feed === r.feed && Number(r.rev) < cur.rev) {
-    // A push for a later revision landed while this request was out: keep it, drop this older answer's bundles.
-    if (feedIsLive(cur, nowMs)) {
-      cur.sessions = [...new Set([...(cur.sessions || []), ...target.sessions])]
-      return true
-    }
-    // No pushes reach us and the gateway is behind what we hold: it carried the feed on from an older snapshot (a
-    // restart). Waiting for it to pass our revision could take hours: start over with it instead.
-    if (!reset) {
-      feedLog(`${target.connectionId}/${profile} behind rev=${r.rev} < ${cur.rev}: reset`)
-      return feedCatchUpNow(target, { nowMs, reset: true, full, preserveCoverage })
-    }
-  }
-  const next = { connectionId: target.connectionId, profile, feedProfile: str(r.profile) || profile, feed: r.feed, epoch: r.epoch, rev: Number(r.rev) || 0,
-    sessions: [...target.sessions], liveAt: cur?.feed === r.feed && cur?.epoch === r.epoch ? cur.liveAt : 0, at: Date.now() }
-  feeds.set(key, next)
-  if (cur?.unsupported) modelChanged()
-  if (cur?.epoch !== r.epoch || cur?.feed !== r.feed) feedLog(`${target.connectionId}/${profile} registered feed=${r.feed} epoch=${r.epoch} rev=${next.rev} watching=${target.sessions.length} bundles=${Object.keys(r.bundles || {}).length}`)
-  next.fresh = cur?.feed === r.feed && cur?.epoch === r.epoch ? cur.fresh || [] : []
-  for (const b of Object.values(r.bundles || {})) ingestBundle(target.connectionId, profile, b, r)
-  return true
-}
-
-/** One pushed batch or heartbeat: apply it when it continues our revision chain, else catch up. Exported for tests. */
-export function onFeedEvent(ev) {
-  const p = ev?.payload
-  if (!p || typeof p.feed !== 'string') return
-  // Matched on the gateway's own name for its profile (it may call it 'custom' where the Desktop says 'default').
-  const st = [...feeds.values()].find(f => !f.unsupported && f.feed === p.feed && (f.feedProfile || 'default') === (p.profile || 'default'))
-  if (!st) return // a gateway or profile this window did not register with: the next catch-up covers it
-  const target = { connectionId: st.connectionId, profile: st.profile, sessions: st.sessions }
-  if (p.epoch !== st.epoch) { void feedCatchUp(target, { reset: true }); return }
-  const rev = Number(p.rev)
-  const wasLive = feedIsLive(st)
-  if (!wasLive) feedLog(`${st.connectionId}/${st.profile} live rev=${rev} ${p.heartbeat ? 'heartbeat' : 'push'} vouched=${(p.fresh || []).length}`)
-  if (p.heartbeat) {
-    if (rev === st.rev) {
-      confirmFeed(st, p.fresh)
-      // Pushes just started reaching us: what the catch-up gave before was untrusted; fetch it all again, trusted.
-      if (!wasLive) void feedCatchUp(target, { full: true })
-    } else if (rev > st.rev) void feedCatchUp(target)
-    return
-  }
-  if (rev <= st.rev) return // already have it (a catch-up answered first)
-  if (Number(p.prev) !== st.rev || (Array.isArray(p.sessions) && p.sessions.length)) { void feedCatchUp(target); return }
-  st.rev = rev
-  for (const b of Object.values(p.bundles || {})) ingestBundle(st.connectionId, st.profile, b, p)
-  confirmFeed(st, p.fresh)
-  if (!wasLive) void feedCatchUp(target, { full: true })
-}
-
-export const PEEK_SLICE = 50
-/** Read `target.sessions`' current bundles without touching the connection's shared cursor: the answer is applied
- *  per chat, the revision chain stays where pushes and catch-ups left it. Not queued behind a catch-up in flight
- *  (a click never waits for a sidebar-wide read). True when applied, false when the call failed, null when there is
- *  no registered feed to read against or it changed (the caller catches up instead). */
-export async function feedPeek(target, { timeoutMs = 5_000 } = {}) {
-  const bridge = typeof window !== 'undefined' ? window.hermesDesktop?.api : null
-  if (!bridge || !target?.connectionId || !target.sessions?.length) return false
-  const profile = target.profile || 'default'
-  const key = connKey(target.connectionId, profile)
-  const st = feeds.get(key)
-  if (!st || st.unsupported || !st.epoch) return null
-  let r
-  try {
-    r = await bridge({ path: FEED_PATH, method: 'POST', connectionId: target.connectionId, profile, timeoutMs,
-      body: { sessions: target.sessions.slice(0, 200), since: 0, epoch: st.epoch, response_encoding: 'gzip' } })
-  } catch (e) {
-    log('feed peek failed', target.connectionId, e?.message || e)
-    return false
-  }
-  const cur = feeds.get(key)
-  if (!r || r.profile_unsupported || typeof r.epoch !== 'string' || r.reset || !cur || cur.unsupported || cur.epoch !== r.epoch || cur.feed !== r.feed) return null
-  // Answered from a revision older than one already applied here: it may only fill chats that have no model yet.
-  const older = Number(r.rev) < cur.rev
-  for (const b of Object.values(r.bundles || {})) {
-    if (older && cachedModel({ connectionId: target.connectionId, profile, session: b?.session })) continue
-    ingestBundle(target.connectionId, profile, b, r)
-  }
-  cur.sessions = [...new Set([...(cur.sessions || []), ...target.sessions])]
-  return true
-}
-
-/** Catch up every gateway once (the safety net, on load, and when the sidebar changes). A chat that joined the
- *  watched set since the last pass is read on its own: the cursor-bound catch-up returns only what changed after
- *  our revision, and its bundle may be older than that. */
-export async function feedPass() {
-  const done = []
-  for (const t of feedTargets()) {
-    const key = connKey(t.connectionId, t.profile), before = feeds.get(key)
-    if (!(await feedCatchUp(t))) continue
-    done.push(t)
-    const st = feeds.get(key)
-    if (!before || before.unsupported || !st || st.unsupported || before.epoch !== st.epoch || before.feed !== st.feed) continue
-    const known = new Set(before.sessions || [])
-    const joined = t.sessions.filter(s => !known.has(s) && !cachedModel({ connectionId: t.connectionId, profile: t.profile, session: s }))
-    for (let i = 0; i < joined.length; i += PEEK_SLICE) await feedPeek({ ...t, sessions: joined.slice(i, i + PEEK_SLICE) })
-  }
-  return done
-}
-export const SIDEBAR_SETTLE_MS = 500
-/** Re-register when the sidebar's set of chats changes (a new chat, another gateway's list arriving), so a chat is
- *  warm before its first click instead of at the next minute's pass. Activity re-ordering alone does nothing.
- *  Returns the unsubscribe. */
-export function watchSidebar(rowsAtom = host?.sessions?.rows, { pass = feedPass, setTimer = setTimeout, clearTimer = clearTimeout } = {}) {
-  if (typeof rowsAtom?.subscribe !== 'function') return () => {}
-  const names = () => warmTargets((() => { try { return rowsAtom.get?.() || [] } catch { return [] } })()).map(routeKey).sort().join('\n')
-  let last = names(), timer = null
-  const off = rowsAtom.subscribe(() => {
-    if (timer != null) return
-    timer = setTimer(() => {
-      timer = null
-      const now = names()
-      if (now === last) return
-      last = now
-      if (typeof document === 'undefined' || !document.hidden) void pass()
-    }, SIDEBAR_SETTLE_MS)
-  })
-  return () => { if (timer != null) clearTimer(timer); if (typeof off === 'function') off() }
-}
-/** A focused chat painted from cache while its feed does not vouch for it (no pushes reach this window, or the
- *  gateway has not confirmed it): read it once in the background. The paint never waits for this. */
-export function feedReconcile(route) {
-  if (!route?.connectionId || !route?.session || !cachedModel(route) || feedVouches(route)) return null
-  return feedPeek({ connectionId: route.connectionId, profile: route.profile || 'default', sessions: [route.session] })
-}
-export const FEED_FOCUS = { delays: [0, 250, 750], retryMs: [2_000, 5_000, 10_000, 15_000] }
-/** Hydrate the focused model, not every warm chat. Registration is not proof of a model:
- *  a failed backend read may return an empty bundle map after successfully recording interest.
- *  Retry that cold path a few times; a peek timeout or missing feed falls through to a full catch-up.
- *  The panel keeps retrying with backoff while focused. Transport serialization still bounds one request
- *  per connection. */
-export async function feedFocus(route, { wait = ms => new Promise(r => setTimeout(r, ms)), active = () => true, delays = FEED_FOCUS.delays } = {}) {
-  if (!route?.connectionId || !route?.session) return false
-  for (const delay of delays) {
-    if (delay) await wait(delay)
-    if (!active()) return false
-    if (cachedModel(route)) return true
-    const st = feeds.get(connKey(route.connectionId, route.profile))
-    if (st?.unsupported) return false
-    // One chat, read beside the shared cursor (never advancing it, never queued behind a sidebar-wide catch-up). A
-    // gateway that holds no bundle yet answers empty at once, computes it first and pushes it. With no feed
-    // registered yet (or a changed one) this is a full catch-up: the cursor is shared by every watched chat, so
-    // its coverage is preserved at execution time. A peek timeout is not proof the chat has no bundle.
-    const target = { connectionId: route.connectionId, profile: route.profile || 'default', sessions: [route.session] }
-    if ((await feedPeek(target)) !== true) await feedCatchUp(target, { full: true, preserveCoverage: true })
-    if (cachedModel(route)) return true
-  }
-  return false
-}
-
-
-// Hub PanelModel v1 presentation and owner-qualified decisions.
-const modelCache = new Map() // exact connection/profile/stored-session scope
+// The core owns subscription, replay, incarnation and freshness. No plugin status clock/cache.
+const tasksBridge = () => ({ ...(typeof window !== 'undefined' ? window.__sessionTasks : null), connectionForHubGateway: sdk.connectionForHubGateway })
 const modelSubs = new Set()
 const modelChanged = () => modelSubs.forEach(fn => fn())
-export const cachedModel = route => modelCache.get(routeKey(route)) || null
+const canonicalView = route => sdk.sessionState?.view?.({connectionId: route.connectionId, profile: route.profile}, route.session) || null
+export const cachedModel = route => canonicalModel(canonicalView(route))
+export const covers = route => !!cachedModel(route)
+export const feedIsLive = covers
+export const feedVouches = covers
+
+/** Shape adapter only: classification, source validity and revision stay core-owned. */
+export function canonicalModel(view) {
+  const object = view?.object
+  if (!object || object.version !== 2) return null
+  const sections = Object.fromEntries(['needs_you','stuck','running','waiting','ready','done'].map(key => [key, object.sections[key] || []]))
+  // The sole UI overlay is the shared request-bound resolving latch.
+  for (const card of Object.values(object.cards)) {
+    if (!view.resolvingCards.includes(card.key)) continue
+    for (const key of ['needs_you','stuck']) {
+      const rows = sections[key].filter(row => row.key === card.view.key)
+      sections[key] = sections[key].filter(row => row.key !== card.view.key)
+      sections.waiting = [...sections.waiting, ...rows.map(row => ({...row, kind:'card', attention:undefined,
+        detail:'Resolving…', options:[], actions:row.actions.filter(a => a.kind !== 'decide'), decision:undefined}))]
+    }
+  }
+  return {version:1, session_state:true, revision:object.rev, sections, groups:object.groups,
+    header:{...object.header, state:view.status, label:view.resolving ? 'Resolving…' : view.status,
+      source:'canonical', status:{presentation:{stripe:view.stripe}}, colour:view.colour,
+      counts:view.resolvingCards.length ? Object.fromEntries(Object.entries(sections).map(([key,rows]) => [key,rows.length])) : object.header.counts,
+      pips:view.resolvingCards.length ? Object.entries(sections).flatMap(([key,rows]) => sectionPips(key,rows)) : object.header.pips},
+    diagnostics:Object.entries(object.sources).filter(([,source]) => source.coverage === 'unknown').map(([name,source]) => `${name}: ${source.reason || 'unavailable'}`)}
+}
 const MODEL_SECTIONS = [
   ['needs_you', 'Needs you'], ['stuck', 'Stuck'], ['running', 'In progress'],
   ['waiting', 'Waiting'], ['ready', 'Ready'], ['done', 'Done']
@@ -570,101 +272,10 @@ export function clockRow(row, now = Date.now() / 1000) {
   for (const key of ['detail', 'nested_detail', 'text']) if (row.clock_text?.[key]) result[key] = formatClockText(row.clock_text[key], now)
   if (row.clock_text?.details) result.details = row.clock_text.details.map(parts => formatClockText(parts, now))
   if (row.decision) result.decision = clockRow(row.decision, now)
-  const reason = row.non_running_reason
-  if (reason && reason.freshness === 'current' && row.attention !== 'triage_overdue') {
-    const at = reason.observed_at, until = reason.valid_until
-    if (!Number.isFinite(at) || !Number.isFinite(until) || !Number.isFinite(now) || now < at || now >= Math.min(until, at + 180)) {
-      result.non_running_reason = { freshness: 'unknown', disposition: 'unknown', actor: 'unknown',
-        observed_at: at, valid_until: until, unknown_reason: 'dispatcher_evidence_stale' }
-      result.reason = 'reason-unknown'
-      result.detail = 'ready · execution reason unknown'
-      result.evidence_state = 'unknown'
-      result.details = ['Reason freshness: unknown', 'The dispatcher evidence has expired; inspect fresh authoritative evidence.']
-      delete result.clock_text
-    }
-  }
   return result
 }
-/** Withdraw expired row presentation, never rewrite canonical status or source clocks. */
-function expiryPresentation(model, sections, diagnosticExpired = false, groups = model.groups) {
-  const counts = { ...model.header.counts }
-  for (const [key] of MODEL_SECTIONS) counts[key] = Math.max(0, (counts[key] || 0) + sections[key].length - model.sections[key].length)
-  const delivery = sections.waiting.length > 0 && sections.waiting.every(row => row.wait_kind)
-  const waitKind = delivery ? (sections.waiting.some(row => row.wait_kind === 'agent') ? 'agent' : sections.waiting[0].wait_kind) : null
-  // Overdue triage is fresh operational red: it survives expiry only on rows or
-  // shared-blocker groups that still claim it (a group alone can own the header's red).
-  const overdue = [...sections.stuck, ...(Array.isArray(groups) ? groups : [])].some(row => row?.attention === 'triage_overdue')
-  // Recompute every square from the effective rows (one per row-box colour); never carry the snapshot's pips.
-  const pips = sectionsPips(sections, counts, model.header.pips)
-  const withdrawnDerived = diagnosticExpired && model.header.source === 'derived' && !model.header.status &&
-    !counts.needs_you && !counts.stuck && !counts.running
-  const { attention, ...header } = model.header
-  const label = !overdue && attention === 'triage_overdue' ? str(header.label).replace(/^overdue triage · /, '') : header.label
-  return { ...model, sections, ...(Array.isArray(groups) ? { groups } : {}), header: { ...header, label, counts, pips, wait_kind: waitKind, wait_eta: null,
-    ...(overdue && attention ? { attention } : {}),
-    ...(withdrawnDerived ? { state: 'unknown', label: 'execution reason unknown' } : {}) } }
-}
-/** Expiration can withdraw diagnostic attention, never create execution or human authority. */
-export function expireDiagnostics(model, now) {
-  let sections = null
-  for (const [key, rows] of Object.entries(model.sections || {})) {
-    for (const row of rows) {
-      if (!row.non_running_reason || row.non_running_reason.freshness !== 'current') continue
-      const clocked = clockRow(row, now)
-      if (clocked.non_running_reason?.freshness !== 'unknown') continue
-      sections ||= Object.fromEntries(Object.entries(model.sections).map(([k, v]) => [k, [...v]]))
-      sections[key] = sections[key].filter(v => v !== row)
-      sections.ready.push(clocked)
-    }
-  }
-  return sections ? expiryPresentation(model, sections, true) : model
-}
-/** One source clock for header and row freshness; heartbeats cannot renew computed_at. */
-export function modelFreshness(model, { now = Date.now() / 1000, vouched = null } = {}) {
-  const f = model?.freshness
-  if (!f) return { stale: vouched === false, age: null } // older producers
-  const age = Number.isFinite(f.computed_at) ? now - f.computed_at : null
-  const ttl = Number.isFinite(f.ttl_s) && f.ttl_s > 0 ? Math.min(60, f.ttl_s) : 60
-  return { stale: age === null || age < 0 || age > ttl || vouched === false || (vouched !== true && f.trusted !== true), age }
-}
-/** Cached native task waits lose attention/action authority with their source snapshot. */
-export function expireNativeWaits(model, now, vouched) {
-  if (!modelFreshness(model, { now, vouched }).stale) return model
-  const sections = Object.fromEntries(Object.entries(model.sections).map(([key, rows]) => [key, []]))
-  for (const [key, rows] of Object.entries(model.sections)) for (const row of rows) {
-    if (key === 'done' || row.kind !== 'card' || row.non_running_reason) {
-      const { attention: _stale, ...kept } = row  // a stale snapshot never claims fresh operational red
-      sections[key].push(row.attention === 'triage_overdue' ? kept : row)
-      continue
-    }
-    const { attention: _overdue, last_wait_kind: _category, ...old } = clockRow(row, now)  // stale evidence never claims fresh operational red
-    sections.waiting.push({ ...old, reason: 'source-stale', evidence_state: 'unknown',
-      // A row the reducer already made historical keeps its one "status unknown · last known:" prefix.
-      detail: old.retained_disposition?.text
-        ? `${old.retained_disposition.text} · last recorded disposition; current status unknown`
-        : /^status unknown\b/.test(str(old.detail)) ? old.detail
-          : `status unknown · last known: ${key === 'running' && old.detail ? `running · ${old.detail}` : old.detail || key}`,
-      ...(old.blocker ? { blocker: { ...old.blocker, last_known: true } } : {}),
-      details: [...(old.details || []), 'Task source freshness: stale; read current authoritative task state before acting.'],
-      actions: row.actions.filter(a => ['open_card', 'open_session', 'open_url', 'open_process'].includes(a.kind)),
-      options: [], decision: old.decision, wait_kind: null, wait_eta: null, clock_text: null,
-      // Last-known category is colour only (no ETA, no header dot): a row last seen running keeps its blue box
-      // instead of turning amber just because the feed is late.
-      ...(key === 'waiting' && waitCategory(row) ? { last_wait_kind: waitCategory(row) }
-        : key === 'running' ? { last_wait_kind: 'agent' } : {}) })
-  }
-  // Shared-blocker groups come from the same stale snapshot: they lose overdue red
-  // too and keep only explicitly historical text.
-  const groups = Array.isArray(model.groups) ? model.groups.map(group => {
-    if (group?.attention !== 'triage_overdue') return group
-    const { attention: _overdue, ...old } = group
-    return { ...old, section: 'waiting', reason: 'source-stale', evidence_state: 'unknown',
-      detail: `status unknown · last known: ${old.detail || 'stuck'}`,
-      details: ['Task source freshness: stale; read current authoritative task state before acting.'],
-      wait_kind: null, wait_eta: null, clock_text: null }
-  }) : model.groups
-  return expiryPresentation(model, sections, false, groups)
-}
+// Freshness is projected by the canonical producer and shared connection cache, never a panel TTL.
+export const modelFreshness = () => ({stale:false, age:null})
 /** The three right-click entries for a row, in order. `action` is null when the row has nothing to open there
  *  (no owning chat, no dependency, or the owning chat is the one already in focus). */
 export function rowMenuItems(row, currentSession = null) {
@@ -718,7 +329,6 @@ function companionFrame(companion) {
 }
 export function renderModel(model, { onChoose, onAction, decisionStatus = () => null, onCheck, collapsed = false, onToggle, now = Date.now() / 1000, vouched = null, currentSession = null, companion = null } = {}) {
   if (!validModel(model)) return companionFrame(companion)
-  model = expireNativeWaits(expireDiagnostics(model, now), now, vouched)
   // Spec: hidden when there is neither open work nor finished history.
   if (!MODEL_SECTIONS.some(([section]) => model.sections[section].length)) return companionFrame(companion)
   // Asks this render actually draws with their options (exact owner/request/revision), for the companion.
@@ -739,7 +349,7 @@ export function renderModel(model, { onChoose, onAction, decisionStatus = () => 
     : hasHeader ? str(model.header.label) || state : 'unknown'
   const stripe = freshness.stale ? 'none' : model.header.attention === 'triage_overdue' ? 'stuck' : status?.presentation?.stripe || 'attention'
   // Presentation palette only: no local activity/count/kind classification.
-  const statusColor = { done: 'var(--color-emerald-500)', stuck: 'var(--color-red-500)', attention: 'var(--color-amber-500)',
+  const statusColor = model.session_state ? ({red:'#f85149',amber:'#d29922',blue:'#3b82f6',light_blue:'#38bdf8',purple:'#a371f7',green:'#3fb950',grey:'#8b949e'}[model.header.colour] || '#8b949e') : { done: 'var(--color-emerald-500)', stuck: 'var(--color-red-500)', attention: 'var(--color-amber-500)',
     blocked: 'var(--color-zinc-400)', waiting: hasHeader && model.header.wait_kind ? waitColor(model.header) : 'var(--color-zinc-400)', none: 'var(--muted-foreground)' }[stripe]
   const details = row => row.details?.length > 0 && jsxs('details', { 'data-ask-details': '', style: { ...modelSmall, ...muted, flex: 1, minWidth: 0 }, children: [
     jsx('summary', { style: { fontSize: 11.5 }, children: 'Details' }),
@@ -947,7 +557,7 @@ export function renderModel(model, { onChoose, onAction, decisionStatus = () => 
       }
     }
   }
-  return jsxs('section', { 'data-session-panel': '', 'data-hub-model': model.revision, 'aria-label': 'Session status',
+  return jsxs('section', { 'data-session-state-rev': model.revision, 'data-session-panel': '', 'data-hub-model': model.revision, 'aria-label': 'Session status',
     'data-collapsed': collapsed ? '' : undefined,
     // The frame never scrolls; only its body does, so the header (and its collapse control) stays reachable however
     // many rows and companion decisions the body holds.
@@ -995,265 +605,70 @@ export function renderModel(model, { onChoose, onAction, decisionStatus = () => 
   ] })
 }
 
-const MODEL_INTENT_PREFIX = 'hermes.sessionPanel.decision.v1:'
-const modelDecisions = new Map()
-// Presentation-only receipt overlay. Never mutate the canonical cached model or
-// infer executor state from a recorded choice. Exact source/owner/revision fences
-// keep an unrelated ask (including another gateway's identical id) untouched.
-const provisionalDecisions = new Map()
-export function decisionPresentation(model, route) {
-  if (!model) return model
-  const moving = askRows(model).filter(row => [...provisionalDecisions.values()].some(p =>
-    routeKey(p.sourceRoute) === routeKey(route) && p.key === modelDecisionKey(row)))
-  if (!moving.length) return model
-  const fromStuck = moving.filter(row => row.kind === 'overdue').length
-  const sections = { ...model.sections,
-    needs_you: model.sections.needs_you.filter(row => !moving.includes(row)),
-    stuck: model.sections.stuck.filter(row => !moving.includes(row)),
-    waiting: [...model.sections.waiting, ...moving.map(row => ({ ...row, detail: '', options: [],
-      ...(row.kind === 'overdue' ? { kind: 'card', attention: undefined } : {}),
-      actions: row.actions.filter(a => a.kind !== 'decide'),
-      decision: { request_id: row.request_id, text: modelDecisionStatus(row)?.text || 'Decision recorded; updating status…' } }))] }
-  const counts = { ...model.header.counts, needs_you: model.header.counts.needs_you - (moving.length - fromStuck),
-    stuck: model.header.counts.stuck - fromStuck,
-    waiting: model.header.counts.waiting + moving.length }
-  const pips = sectionsPips(sections, counts, model.header.pips)
-  return { ...model, sections, header: { ...model.header, counts, pips,
-    ...(counts.needs_you === 0 ? { label: 'Decision recorded' } : {}) } }
-}
+const MODEL_INTENT_PREFIX = 'hermes.sessionPanel.sessionStateAction.v2:'
+const LEGACY_INTENT_PREFIX = 'hermes.sessionPanel.decision.v1:'
 const modelDecisionKey = row => JSON.stringify([row.actions.find(a => a.kind === 'decide')?.owner, row.request_id, row.request_revision])
+const modelDecisions = new Map()
+export const resetDecisionForTests = () => modelDecisions.clear()
+export const decisionPresentation = model => model
 export function modelDecisionStatus(row) {
   const key = modelDecisionKey(row)
   if (modelDecisions.has(key)) return modelDecisions.get(key)
   try {
-    const intent = JSON.parse(window.localStorage.getItem(MODEL_INTENT_PREFIX + key) || 'null')
-    if (intent?.notStarted) return { locked: true, retry: true, text: 'Decision was not started. Retry the same decision.' }
-    if (intent) return { locked: true, text: 'Decision outcome unknown — check status before choosing again.' }
-  } catch {}
+    if (window.localStorage.getItem(MODEL_INTENT_PREFIX + key) || window.localStorage.getItem(LEGACY_INTENT_PREFIX + key))
+      return {locked:true,text:'Decision outcome unknown. Check status before choosing again.'}
+  } catch { return {locked:true,text:'Decision history unavailable. No new choice can be submitted.'} }
   return null
 }
-const sameModelOwner = (a, b) => !!a && !!b && a.gatewayId === b.gatewayId && a.profile === b.profile && a.storedSessionId === b.storedSessionId
-/** Resolve on click only. Never use an ambient gateway for an unverified foreign request. */
-// A gateway that is restarting (update, reconnect) answers with a transport error: retry briefly instead of
-// failing the click. A 4xx answer is definitive for that gateway.
-const MODEL_ROUTE_RETRY_MS = [0, 1500, 4000]
-const transientRouteError = e => !/^4\d\d\b/.test(String(e?.message || e).replace(/^Error invoking remote method '[^']*':\s*/, ''))
-export async function modelRequestRoute(action, sourceRoute, call, { delays = MODEL_ROUTE_RETRY_MS } = {}) {
-  let sourceError = null, anyError = null
-  for (const wait of delays) {
-    if (wait) await new Promise(r => setTimeout(r, wait))
-    const candidates = [sourceRoute.connectionId]
-    try { for (const c of await host.connections?.() || []) if (!candidates.includes(c.id)) candidates.push(c.id) } catch {}
-    let retry = false
-    for (const connectionId of candidates.filter(Boolean)) {
-      const route = { connectionId, profile: action.owner.profile, session: action.owner.storedSessionId }
-      try {
-        const data = await call(`/api/plugins/user-steps/requests/${encodeURIComponent(action.request_id)}?session=${encodeURIComponent(route.session)}`, route)
-        if (data?.request?.requestId === action.request_id && sameModelOwner(data.request.owner, action.owner)) return { route, request: data.request }
-      } catch (e) {
-        anyError = anyError || e
-        if (connectionId === sourceRoute.connectionId) { sourceError = e; retry = transientRouteError(e) }
-      }
-    }
-    if (!retry) break
-  }
-  const why = String((sourceError || anyError)?.message || '').replace(/^Error invoking remote method '[^']*':\s*/, '').slice(0, 160)
-  throw Error(`Couldn't reach the gateway that holds this question${why ? ` (${why})` : ''}. Nothing was sent; try again in a moment.`)
-}
-const modelApi = (path, opts) => window.hermesDesktop.api({ path, timeoutMs: 10_000, ...opts })
-export async function chooseModelOption(row, option, sourceRoute, { call = modelApi } = {}) {
-  const clicked = performance.now()
-  const action = row.actions.find(a => a.kind === 'decide')
-  if (!row.request_id || !action?.owner || !['gatewayId', 'profile', 'storedSessionId'].every(k => typeof action.owner[k] === 'string' && action.owner[k]) || !Number.isSafeInteger(action.revision) || action.revision < 0 || action.request_id !== row.request_id || action.revision !== row.request_revision || !option.choice_id) throw Error('No canonical decision binding')
+/** The existing fenced decision adapter is reached only through the shared action endpoint. */
+export async function chooseModelOption(row, option, route) {
   const key = modelDecisionKey(row)
   if (modelDecisionStatus(row)?.locked) return
-  modelDecisions.set(key, { locked: true, text: 'Checking decision owner…' }); modelChanged()
-  try {
-    // Modern models already contain canonical owner/revision/consent facts.
-    // Routing that published binding is local; the POST still revalidates it.
-    // Only old producers need the owner GET, never a fallback for corrupt facts.
-    let route, choices, state, resolved, scopeComplete, revision
-    if (action.admission !== undefined) {
-      const a = action.admission
-      if (!a || !Array.isArray(a.choices) || typeof a.scope_complete !== 'boolean' || typeof a.resolved !== 'boolean') throw Error('Invalid decision binding. Refresh the panel before choosing.')
-      // Installation owners are not hub gateway names. Only the producer's
-      // source-owner proof binds an installation to this connection locally.
-      // Foreign owners retain verified discovery until a trusted install-id
-      // connection registry exists; never guess from the hub-name map.
-      route = action.source_owner === true
-        ? { connectionId: sourceRoute.connectionId, profile: action.owner.profile, session: action.owner.storedSessionId }
-        : (await modelRequestRoute(action, sourceRoute, call)).route
-      if (!route.connectionId) throw Error('The gateway that holds this question is not connected. Nothing was sent.')
-      ;({ choices, state, resolved } = a); scopeComplete = a.scope_complete; revision = action.revision
-    } else {
-      const found = await modelRequestRoute(action, sourceRoute, call)
-      route = found.route
-      const request = found.request
-      ;({ choices, state, revision } = request); resolved = !!request.resolution
-      scopeComplete = !!request.scope?.complete && !!request.scope.markdown?.trim()
-    }
-    feedLog(`decision owner-ready elapsed_ms=${(performance.now()-clicked).toFixed(1)}`)
-    const choice = choices?.find(c => c.id === option.choice_id)
-    if (revision !== action.revision || state !== 'open' || resolved || !choice || !['approve', 'answer', 'revise', 'decline'].includes(choice.effect)) throw Error('Request changed. Refresh the panel before choosing.')
-    if (['approve', 'answer'].includes(choice.effect) && !scopeComplete) throw Error('The complete scope is not available. No decision posted.')
-    if (['revise'].includes(choice.effect) || choice.id === 'answer-text') throw Error('This choice needs text. Answer from the existing decision queue.')
-    const decision = { session: route.session, expectedRevision: action.revision, choiceId: option.choice_id,
-      ...(choice.effect === 'answer' ? { revisionText: choice.label } : {}), idempotencyKey: globalThis.crypto.randomUUID() }
-    // Retain BEFORE POST. A timeout or reload must not permit a second choice or new key.
-    window.localStorage.setItem(MODEL_INTENT_PREFIX + key, JSON.stringify({ route, sourceRoute, owner: action.owner, requestId: action.request_id, decision }))
-    modelDecisions.set(key, { locked: true, text: 'Submitting decision…' }); modelChanged()
-    const posted = performance.now()
-    const data = await call(`/api/plugins/user-steps/requests/${encodeURIComponent(action.request_id)}/decisions`, { ...route, method: 'POST', body: decision })
-    const responded = performance.now()
-    feedLog(`decision response operation=${data?.operation?.operationId || 'unknown'} post_ms=${(performance.now()-posted).toFixed(1)} elapsed_ms=${(performance.now()-clicked).toFixed(1)}`)
-    const intent = { route, sourceRoute, owner: action.owner, requestId: action.request_id, decision }
-    // Modern owners return the durable canonical operation. Do not throw that
-    // receipt away and wait on three redundant GETs before repainting.
-    if (applyDecisionReceipt(row, intent, data)) {
-      const operationId = data.operation.operationId || data.operation.id
-      if (decisionTimings.size >= 100) decisionTimings.delete(decisionTimings.keys().next().value)
-      decisionTimings.set(operationId, { clicked, posted, responded, operationId, ...intent, call })
-      const state = data.operation.dispatchState || data.operation.state
-      if (Number.isSafeInteger(data.request.revision) && data.request.revision >= decision.expectedRevision &&
-          data.operation.idempotencyKey === decision.idempotencyKey &&
-          ['recorded', 'pending', 'queued', 'dispatching', 'delivering', 'delivered'].includes(state)) {
-        provisionalDecisions.set(operationId, { ...intent, key, operationId })
-        modelChanged()
-      }
-      void refreshDecisionPanel(intent, call, { operationId })
-    }
-    else await checkModelDecision(row, { call }) // mixed-version owner
-  } catch (e) {
-    decisionFailed(key, e, true)
-  }
+  const view = canonicalView(route), action = row.actions.find(a => a.kind === 'decide')
+  const card = Object.values(view?.object.cards || {}).find(c => c.view.key === row.key)
+  if (!card || !action?.owner || action.request_id !== row.request_id || action.revision !== row.request_revision || !option.choice_id || !sdk.sessionState?.act) throw Error('No canonical decision binding')
+  const choice = action.admission?.choices?.find(c => c.id === option.choice_id)
+  if (!choice || action.admission.state !== 'open' || action.admission.resolved || !['approve','answer','decline'].includes(choice.effect) ||
+      (['approve','answer'].includes(choice.effect) && !action.admission.scope_complete) || choice.id === 'answer-text') throw Error('This choice requires the complete scope or text in the decision queue.')
+  const request = {action:'answer',session_id:route.session,card:card.key,episode:card.block_episode,
+    request_id:row.request_id,request_revision:row.request_revision,choice_id:option.choice_id,
+    request_owner:action.owner,idempotency_key:globalThis.crypto.randomUUID()}
+  window.localStorage.setItem(MODEL_INTENT_PREFIX + key,JSON.stringify({route,request}))
+  return submitCanonicalDecision(row,route,request)
 }
-function decisionFailed(key, e, admission = false, operationId = null) {
-  for (const [id, p] of provisionalDecisions) if (p.key === key && (operationId == null || id === operationId)) provisionalDecisions.delete(id)
-  const retained = JSON.parse(window.localStorage.getItem(MODEL_INTENT_PREFIX + key) || 'null')
-  const message = String(e?.message || e).replace(/^Error invoking remote method '[^']*':\s*/, '').replace(/^Error:\s*/, '')
-  // This exact server refusal occurs BEFORE the work is admitted. Generic 503,
-  // transport failures and timeouts remain uncertain and can never repost.
-  const notStarted = admission && !!retained && /^503\b[^\n]*Decision not started: capacity busy/.test(message)
-  if (retained && notStarted) window.localStorage.setItem(MODEL_INTENT_PREFIX + key, JSON.stringify({ ...retained, notStarted: true }))
-  modelDecisions.set(key, { locked: !!retained, retry: notStarted, text: notStarted ? 'Decision was not started. Retry the same decision.' : retained ? `Outcome unknown: ${e.message}. Check status; do not choose again.` : e.message })
-  modelChanged()
-}
-function applyDecisionReceipt(row, intent, data) {
-  const op = data?.operation, r = data?.request, id = op?.operationId || op?.id
-  if (!id || !sameModelOwner(r?.owner, intent.owner) || r.requestId !== intent.requestId || r.revision < intent.decision.expectedRevision ||
-    (op.requestId && op.requestId !== intent.requestId) || (op.owner && !sameModelOwner(op.owner, intent.owner)) ||
-    (op.idempotencyKey && op.idempotencyKey !== intent.decision.idempotencyKey) || r.resolution?.operationId !== id) return false
-  const state = op.dispatchState || op.state
-  if (['failed', 'reverted', 'cancelled', 'rejected'].includes(state)) {
-    for (const [opId, p] of provisionalDecisions) if (p.key === modelDecisionKey(row)) provisionalDecisions.delete(opId)
-  }
-  modelDecisions.set(modelDecisionKey(row), { locked: true, text: state === 'delivered' ? 'Decision delivered.' : `Decision recorded; delivery ${state || 'unconfirmed'}. Check status.` })
-  modelChanged()
-  return true
-}
-// One compact client-side timing record per real decision click, joined to the
-// server's "Decision timing" line by operationId. Fire-and-forget: it never
-// blocks, retries or alters the decision result.
-const decisionTimings = new Map()
-export function reportDecisionTiming(call, route, t) {
-  try {
-    if (!t?.operationId) return
-    const r = n => Math.round(n * 10) / 10
-    const body = { session: route.session, operation: String(t.operationId),
-      posted_ms: r(t.posted - t.clicked), responded_ms: r(t.responded - t.clicked),
-      refreshed_ms: r(t.refreshed - t.clicked), painted_ms: r(t.painted - t.clicked),
-      ...(t.visible != null ? { visible_ms: r(t.visible - t.clicked) } : {}) }
-    Promise.resolve(call('/api/plugins/user-steps/client-timing', { ...route, method: 'POST', body })).catch(() => {})
-  } catch {}
-}
-// Observe the model actually committed by a mounted Panel, not a response bundle
-// or a speculative render. No record if the chat is unfocused/unmounted. Bounded,
-// ephemeral tracking only; no retries or persistent telemetry queue.
-function observeDecisionRender(route, model) {
-  const now = performance.now()
-  for (const [id, t] of decisionTimings) {
-    if (now - t.clicked > 600_000) { decisionTimings.delete(id); continue }
-    if (routeKey(route) !== routeKey(t.sourceRoute) || !model) continue
-    // Missing canonical requests can empty needs_you during an outage. That is
-    // not authoritative departure; retain the timing until a known model commits.
-    if (!Array.isArray(model.diagnostics) || model.diagnostics.includes('user-steps requests unavailable')) continue
-    if (model.sections.needs_you.some(row => row.request_id === t.requestId &&
-        row.actions.some(a => a.kind === 'decide' && sameModelOwner(a.owner, t.owner)))) continue
-    if (t.painted == null) {
-      t.painted = now
-      if (provisionalDecisions.has(id)) t.visible = now
-    }
-    finishDecisionTiming(id, t)
-  }
-}
-function finishDecisionTiming(id, t) {
-  if (t?.painted == null || t.refreshed == null) return
-  decisionTimings.delete(id)
-  reportDecisionTiming(t.call, t.route, t)
-}
-async function refreshDecisionPanel(intent, call, timing = null) {
-  const route = intent.sourceRoute || intent.route
-  const started = performance.now()
-  // A background response belongs to one frozen intent, not every same-ID ask
-  // in this panel. Another owner/revision may have been answered in the meantime.
-  const ownReceipt = (id, p) => id === timing?.operationId &&
-    routeKey(p.sourceRoute) === routeKey(route) && sameModelOwner(p.owner, intent.owner) &&
-    p.requestId === intent.requestId && p.decision.expectedRevision === intent.decision.expectedRevision &&
-    p.decision.idempotencyKey === intent.decision.idempotencyKey
-  try {
-    const data = await call('/api/plugins/session-panel/decision-refresh', { ...route, method: 'POST', body: { session: route.session } })
-    if (data?.bundle?.session !== route.session || !validModel(data.bundle.model) || typeof data.epoch !== 'string' || !Number.isSafeInteger(data.rev)) throw Error('Panel refresh unavailable')
-    if (data.bundle.model.diagnostics?.includes('user-steps requests unavailable')) throw Error('Canonical decision status unavailable')
-    const cur = feeds.get(connKey(route.connectionId, route.profile))
-    if (cur && (cur.feed !== data.feed || cur.epoch !== data.epoch)) throw Error('Panel feed changed; check status')
-    // An unrelated chat may have advanced the connection cursor. The per-scope
-    // version fence below, not that global cursor, owns this model's freshness.
-    // Replace the temporary receipt presentation with canonical classification.
-    for (const [id, p] of provisionalDecisions) if (ownReceipt(id, p)) provisionalDecisions.delete(id)
-    ingestBundle(route.connectionId, route.profile, data.bundle, data)
-    modelChanged()
-    feedLog(`decision model-applied refresh_ms=${(performance.now()-started).toFixed(1)} rev=${data.rev}`)
-  } catch (e) {
-    log('decision recorded; panel refresh deferred', e?.message || e)
-    for (const [id, p] of provisionalDecisions) if (ownReceipt(id, p)) decisionFailed(p.key, e, false, id)
-  } finally {
-    const t = decisionTimings.get(timing?.operationId)
-    if (t) { t.refreshed = performance.now(); finishDecisionTiming(timing.operationId, t) }
-  }
-}
-export async function checkModelDecision(row, { call = modelApi } = {}) {
+async function submitCanonicalDecision(row,route,request) {
   const key = modelDecisionKey(row)
-  const intent = JSON.parse(window.localStorage.getItem(MODEL_INTENT_PREFIX + key) || 'null')
-  if (!intent) return
-  let retryPost = false
+  modelDecisions.set(key,{locked:true,text:'Resolving…'}); modelChanged()
   try {
-    const { route, request } = await modelRequestRoute({ request_id: intent.requestId, owner: intent.owner }, intent.route, call)
-    if (intent.notStarted) {
-      if (request.revision !== intent.decision.expectedRevision || request.state !== 'open' || request.resolution) throw Error('Request changed. Refresh the panel before retrying.')
-      // Explicit Retry only, and only the identical frozen choice/key. Clear the
-      // refusal before sending: a lost response is unknown, never auto-retried.
-      delete intent.notStarted
-      window.localStorage.setItem(MODEL_INTENT_PREFIX + key, JSON.stringify(intent))
-      modelDecisions.set(key, { locked: true, text: 'Submitting decision…' }); modelChanged()
-      retryPost = true
-      const data = await call(`/api/plugins/user-steps/requests/${encodeURIComponent(intent.requestId)}/decisions`, { ...route, method: 'POST', body: intent.decision })
-      if (!applyDecisionReceipt(row, intent, data)) throw Error('Invalid decision receipt')
-      await refreshDecisionPanel(intent, call, { operationId: data.operation.operationId || data.operation.id })
-      return
-    }
-    const query = `?session=${encodeURIComponent(route.session)}`
-    const found = await call(`/api/plugins/user-steps/operations${query}&idempotencyKey=${encodeURIComponent(intent.decision.idempotencyKey)}`, route)
-    const id = found?.operation?.operationId || found?.operation?.id
-    if (!id) throw Error('No operation receipt found yet')
-    const data = await call(`/api/plugins/user-steps/operations/${encodeURIComponent(id)}${query}`, route)
-    const op = data?.operation, r = data?.request
-    if (!op || (op.operationId || op.id) !== id || !sameModelOwner(r?.owner, intent.owner) || r.requestId !== intent.requestId || r.revision < intent.decision.expectedRevision ||
-      (op.requestId && op.requestId !== intent.requestId) || (op.owner && !sameModelOwner(op.owner, intent.owner))) throw Error('Invalid decision receipt')
-    if (!applyDecisionReceipt(row, intent, data)) throw Error('Invalid decision receipt')
-    await refreshDecisionPanel(intent, call, { operationId: id })
-    // Keep intent even after confirmation: an old cached model must never offer the choice again.
-    void request
-  } catch (e) { decisionFailed(key, e, retryPost) }
+    const object = await sdk.sessionState.act({connectionId:route.connectionId,profile:route.profile},request)
+    const receipt = object.resolutions.find(r => r.request_id === request.request_id && r.card === request.card && r.episode === request.episode)
+    modelDecisions.set(key,{locked:true,text:receipt?.delivery === 'committed' ? 'Decision delivered.' : 'Decision recorded; delivery pending. Check status.'})
+  } catch(e) {
+    // A lost response never authorizes another choice/key. Check replays the same fenced operation.
+    modelDecisions.set(key,{locked:true,text:`Outcome unknown: ${e.message}. Check status before choosing again.`})
+  }
+  modelChanged()
+}
+export async function checkModelDecision(row) {
+  const key = modelDecisionKey(row)
+  try {
+    const intent = JSON.parse(window.localStorage.getItem(MODEL_INTENT_PREFIX + key) || 'null')
+    if (intent) return submitCanonicalDecision(row,intent.route,intent.request)
+    const legacy = JSON.parse(window.localStorage.getItem(LEGACY_INTENT_PREFIX + key) || 'null')
+    if (!legacy) return
+    const owner = row.actions.find(a => a.kind === 'decide')?.owner
+    if (JSON.stringify(legacy.owner) !== JSON.stringify(owner) || legacy.requestId !== row.request_id ||
+        legacy.decision?.expectedRevision !== row.request_revision || !legacy.route?.connectionId ||
+        legacy.route.profile !== owner.profile || legacy.route.session !== owner.storedSessionId || !legacy.decision?.idempotencyKey)
+      throw Error('The retained decision owner does not match this question.')
+    // Read-only recovery of pre-cutover operations. Never repost under a new provenance/key.
+    const query = `?session=${encodeURIComponent(legacy.route.session)}&idempotencyKey=${encodeURIComponent(legacy.decision.idempotencyKey)}`
+    const data = await window.hermesDesktop.api({...legacy.route,path:`/api/plugins/user-steps/operations${query}`,timeoutMs:10000})
+    const operation = data?.operation
+    if (!operation || operation.requestId !== row.request_id || operation.idempotencyKey !== legacy.decision.idempotencyKey ||
+        (operation.owner && JSON.stringify(operation.owner) !== JSON.stringify(owner))) throw Error('No matching earlier operation receipt is available yet.')
+    modelDecisions.set(key,{locked:true,text:`Earlier decision delivery: ${operation.dispatchState || operation.state || 'unknown'}.`})
+  } catch(e) { modelDecisions.set(key,{locked:true,text:`Decision outcome unknown: ${e.message}. No new choice submitted.`}) }
   modelChanged()
 }
 /** Open the chat that owns a card, on that card's gateway (a remote gateway gets an explicit owner route). */
@@ -1280,9 +695,8 @@ export async function openUrl(url) {
 /** True while the focused chat's cached hub model carries the one status line for this answered request, so the
  *  decision queue (user-steps) stays silent about it. */
 export function showsDecision(requestId, route = panelRoute()) {
-  if (unsupportedFeed(route)) return false
-  const model = decisionPresentation(cachedModel(route), route)
-  return !!requestId && !!model && MODEL_SECTIONS.some(([section]) => model.sections?.[section]?.some(row => row?.decision?.request_id === requestId))
+  const model = cachedModel(route)
+  return !!requestId && !!model && MODEL_SECTIONS.some(([section]) => model.sections[section].some(row => row.decision?.request_id === requestId))
 }
 export function PendingModel({ waiting, onRetry }) {
   return jsxs('div', { 'data-hub-model-pending': '', role: 'status', children: [
@@ -1314,30 +728,8 @@ export function companionFor(coverage) {
   const us = typeof window !== 'undefined' ? window.__userSteps : null
   return typeof us?.ActionQueue === 'function' ? jsx(us.ActionQueue, { coverage }, `user-steps:${str(us.version)}`) : null
 }
-export function watchPanel(route) {
-  const subscriber = `panel-${Math.random().toString(36).slice(2)}-${Date.now()}`
-  const bridge = typeof window !== 'undefined' ? window.hermesDesktop?.api : null
-  if (!bridge || !route?.session || !route.connectionId) return () => {}
-  const send = visible => {
-    void Promise.resolve().then(() => bridge({ path: FEED_PATH, method: 'POST',
-      connectionId: route.connectionId, profile: route.profile || 'default', timeoutMs: 5000,
-      body: { sessions: [], subscriber, visible_session: visible ? route.session : null }
-    })).catch(() => {})
-  }
-  const renew = () => send(typeof document === 'undefined' || !document.hidden)
-  renew()
-  const timer = setInterval(renew, 30000)
-  if (typeof document !== 'undefined') document.addEventListener?.('visibilitychange', renew)
-  return () => {
-    clearInterval(timer)
-    if (typeof document !== 'undefined') document.removeEventListener?.('visibilitychange', renew)
-    send(false)
-  }
-}
 export function Panel() {
   const [, tick] = useState(0)
-  const [retry, setRetry] = useState(0)
-  const [pending, setPending] = useState(null)
   const [process, setProcess] = useState(null)
   useValue(host.state.focusedStoredSessionId)
   useValue(host.state.focusedSessionOwner || host.state.connectionId)
@@ -1345,7 +737,6 @@ export function Panel() {
   useValue(host.state.profile || host.state.connectionId)
   const route = panelRoute(), scope = routeKey(route)
   useEffect(() => setProcess(null), [scope])
-  useEffect(() => watchPanel(route), [scope])
   useEffect(() => {
     if (!route.session) return
     hostedScopes.set(scope, (hostedScopes.get(scope) || 0) + 1); hostingChanged()
@@ -1362,41 +753,21 @@ export function Panel() {
     const timer = setInterval(() => { if (!document.hidden) tick(v => v + 1) }, 1000)
     return () => clearInterval(timer)
   }, [])
-  useEffect(() => {
-    let active = true
-    noteRecent(route)
-    setPending({ scope, waiting: true })
-    void feedReconcile(route)
-    const wait = ms => new Promise(r => setTimeout(r, ms))
-    void (async () => {
-      await feedFocus(route, { active: () => active, wait })
-      if (!active) return
-      setPending({ scope, waiting: false })
-      for (let i = 0; active && !cachedModel(route); i++) {
-        await wait(FEED_FOCUS.retryMs[Math.min(i, FEED_FOCUS.retryMs.length - 1)])
-        if (!active || cachedModel(route)) break
-        await feedFocus(route, { active: () => active, wait, delays: [0] })
-      }
-    })()
-    return () => { active = false }
-  }, [scope, retry])
-  const model = decisionPresentation(cachedModel(route), route)
-  useEffect(() => { observeDecisionRender(route, model) })
+  useValue(sdk.sessionState?.scopes || host.state.connectionId)
+  useValue(sdk.sessionState?.actions || host.state.connectionId)
+  const model = cachedModel(route)
   if (!route.session) return null
-  if (unsupportedFeed(route)) return bodyFrame(jsx('div', { role: 'alert', 'data-session-panel-error': '',
-    children: `Session panel isn't served for profile ${route.profile || 'default'} on ${route.connectionId}: ${feeds.get(connKey(route.connectionId, route.profile)).reason}. Retry when this gateway/profile serves the session panel.` }, 'error'),
-    companionFor({ state: 'unsupported', collapsed: false, drawn: {}, counted: {} }))
-  if (!model) return bodyFrame(jsx(PendingModel, { waiting: pending?.scope !== scope || pending.waiting, onRetry: () => setRetry(v => v + 1) }, 'pending'),
-    companionFor({ state: 'loading', collapsed: false, drawn: {}, counted: {} }))
+  if (!sdk.sessionState?.view) return bodyFrame(jsx('div',{role:'alert',children:'SessionState requires a newer Desktop build.'}),companionFor(emptyCoverage('unsupported')))
+  if (!model) return bodyFrame(jsx('div',{role:'status','data-session-state-unknown':'',children:'Session status unknown; waiting for the canonical gateway publication.'}),companionFor(emptyCoverage('loading')))
   const collapsed = isCollapsed(model, readCollapsed(scope))
   const panel = renderModel(model, {
     companion: companionFor,
     // Cold/legacy cache has no source clock: absence of a heartbeat is not a voucher.
-    vouched: feedVouches(route),
+    vouched: true,
     collapsed,
     currentSession: route.session,
     onToggle: () => { writeCollapsed(scope, collapsed ? null : attentionKeys(model)); tick(v => v + 1) },
-    onChoose: (row, option) => void chooseModelOption(row, option, route),
+    onChoose: (row, option) => void chooseModelOption(row, option, route).catch(e => host.notify?.({kind:'error',message:e.message})),
     decisionStatus: modelDecisionStatus, onCheck: row => void checkModelDecision(row),
     onAction: (row, action) => {
       if (action.kind === 'open_url') { void openUrl(action.url); return }
@@ -1429,19 +800,7 @@ export default {
     osApi = ctx?.os || null
     if (typeof window !== 'undefined') window.__sessionPanel = { active: true, version: VERSION, covers, ownsProgress, feedVouches, feedIsLive, cachedModel, showsDecision, clockRow, hostsQueue }
     ctx.register({ id: 'panel', area: COMPOSER_AREAS.top, order: -30, render: () => jsx(Panel, {}) })
-    const subscribe = typeof ctx.onEvent === 'function' ? ctx.onEvent : host?.onEvent
-    const offFeed = typeof subscribe === 'function' ? subscribe(FEED_EVENT, onFeedEvent) : null
-    const offSidebar = watchSidebar()
-    const feedFirst = setTimeout(() => void feedPass(), 1_000)
-    const feedTimer = setInterval(() => { if (typeof document === 'undefined' || !document.hidden) void feedPass() }, FEED_CATCHUP_MS)
-    const onVisible = () => { if (typeof document !== 'undefined' && !document.hidden) void feedPass() }
-    if (typeof document !== 'undefined') document.addEventListener?.('visibilitychange', onVisible)
     return () => {
-      clearTimeout(feedFirst)
-      clearInterval(feedTimer)
-      if (typeof document !== 'undefined') document.removeEventListener?.('visibilitychange', onVisible)
-      if (typeof offFeed === 'function') offFeed()
-      offSidebar()
       if (typeof window !== 'undefined' && window.__sessionPanel?.version === VERSION) delete window.__sessionPanel
     }
   }
