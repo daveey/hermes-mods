@@ -542,7 +542,8 @@ def waiting_blocker(row, view, bundle, now, *, wire=False, chain=True, requests=
                                         for d in view.get('details') or []))}
     detail = obj(row.get('_accepted_detail')) or obj(owned_card(row, bundle).get('detail'))
     dependency = wait_target(row, bundle, detail) if chain else None
-    if chain and not dependency and not on and obj(detail.get('links')).get('parents'):
+    if (chain and not dependency and not on and obj(detail.get('links')).get('parents')
+            and row.get('status') not in ('running', 'review') and row.get('kind') not in ('subagent', 'process')):
         parents = wait_parents(row, bundle)
         dependency = parents[0] if parents else None
     if dependency:
@@ -567,13 +568,12 @@ def waiting_blocker(row, view, bundle, now, *, wire=False, chain=True, requests=
         status['text'] = ((relative(due, 'remaining') if wire else short_dur(due - now)) + ' left'
                           if due >= now else 'overdue by ' +
                           (relative(due, 'elapsed') if wire else short_dur(now - due)))
-    elif wi.get('kind') in ('ci', 'deploy') or re.match(r'(?:pr\b|pull request\b)', on, re.I):
+    elif wi.get('kind') in ('ci', 'deploy') or re.match(r'(?:pr|pull request)(?![-\w])', on, re.I):
         kind = wi.get('kind', 'pr').upper()
         urls = [text(external.get('url')), *wi['urls'], text(row.get('pr_url'))]
         url = next((u for u in urls if re.match(r'^https?://', u)), '')
         pr = _pr_number(row, urls, on)
         repo_match = next((m for u in urls if (m := re.search(r'github\.com/([^/\s]+/[^/\s]+)', u))), None)
-        repo_match = repo_match or re.search(r'\b([\w.-]+/[\w.-]+)\b', on)
         repo = repo_match[1] if repo_match else ''
         run = next((m[1] for u in urls if (m := re.search(r'/actions/runs/(\d+)', u))), '')
         label = (f'{repo + " " if repo else ""}PR #{pr}' if pr else
@@ -613,7 +613,7 @@ def waiting_blocker(row, view, bundle, now, *, wire=False, chain=True, requests=
             status['since'] = started
         if row.get('current_run_id'):
             result['target']['run_id'] = str(row['current_run_id'])
-    elif agent_hold(row, bundle) or view.get('wait_kind') == 'agent' or view.get('last_wait_kind') == 'agent' or matched:
+    elif agent_hold(row, bundle) or view.get('wait_kind') == 'agent' or view.get('last_wait_kind') == 'agent' or matched or re.match(r'owning chat\b', on, re.I):
         reason = re.sub(r'^asks origin:\s*', '', wait_reason(row, bundle))
         result.update(kind='AGENT', target={'label': ('this chat decides: ' + reason[:160]) if reason and not matched else 'agent continuation' if matched else clean(view.get('detail')) or 'agent decision'})
         status['word'] = 'deciding' if reason and not matched else 'pending'
@@ -622,6 +622,10 @@ def waiting_blocker(row, view, bundle, now, *, wire=False, chain=True, requests=
             status['since'] = entered
     if result['kind'] == 'UNKNOWN' and not view.get('retained_disposition'):
         status['word'] = 'unknown'
+        if on and 'did not publish' not in on and 'untyped block' not in on:
+            # A published wait names its target even when no richer kind applies.
+            result['target'] = {'label': clean(_HASHY.sub('', _URL.sub('', on)))[:160] or 'published wait'}
+            status['word'] = 'waiting'
     return result, since
 
 

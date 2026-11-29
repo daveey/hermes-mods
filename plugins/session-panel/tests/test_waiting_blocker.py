@@ -232,3 +232,32 @@ def test_status_observation_does_not_reset_state_age(hydrated):
     b['tasks'][0]['wait']['external']['observed_at'] = NOW
     _, row = painted(b)
     assert row['blocker']['status']['since'] == NOW - 70
+
+
+@pytest.mark.parametrize('on_kind,ref', [('chat', ''), ('external', 'job-42'), ('card', 't_deadbeef0000')])
+def test_published_wait_names_target_not_unpublished(hydrated, on_kind, ref):
+    make, capture = hydrated
+    cid = make(on_kind=on_kind, ref=ref)
+    _, row = painted(capture(cid))
+    blocker = row['blocker']
+    assert blocker['target']['label'] != 'unpublished blocker'
+    if on_kind == 'chat':
+        assert blocker['kind'] == 'AGENT'
+
+
+def test_running_card_with_unfinished_parent_is_not_card_chain(hydrated):
+    make, capture = hydrated
+    parent = make(on_kind='ci')
+    child = make(status='running', parents=[parent])
+    result = model.reduce_panel(capture(child), now=NOW, wire=True)
+    rows = [r for s in ('running', 'waiting') for r in result['sections'][s] if r.get('blocker')]
+    assert not [r for r in rows if r['blocker']['kind'] == 'CARD'
+                and r['blocker']['target'].get('card', {}).get('id') == parent and r.get('key', '').endswith(child)]
+
+
+@pytest.mark.parametrize('why', ['ci required checks build/test', 'merge window 11/29', 'ci.example.com/job'])
+def test_prose_never_invents_repo(why):
+    row = task(status='scheduled', wait={'waiting_on': why, 'waiting_since': NOW - 60})
+    out = model.reduce_panel(bundle(row), now=NOW, wire=True)
+    for r in out['sections']['waiting']:
+        assert 'repo' not in r['blocker']['target']
