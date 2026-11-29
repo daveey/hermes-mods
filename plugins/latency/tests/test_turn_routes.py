@@ -54,6 +54,31 @@ class TurnRoutes(API):
         turns.ingest(store, [], time.time()+3601)
         self.assertIsNone(turns.latest(store, 0, time.time()+3601)['trace_id'])
 
+    def test_default_sampler_discovers_native_turn_journal_without_custom_metric(self):
+        spans = self.spans()
+        bridge = importlib.import_module(api.pkg().__name__+'.spans')
+        sampler = importlib.import_module(api.pkg().__name__+'.sampler')
+        turns = importlib.import_module(api.pkg().__name__+'.turn_stages')
+        _, definitions, store, _ = api.services()
+        self.assertFalse(any(d['source'] == 'request-stages' for d in definitions.registry(self.root)))
+        # Desktop posts only the root and painted point; the native gateway
+        # writes the three middle points to its ordinary request-stage journal.
+        self.assertEqual(self.client.post('/v1/spans', json={'spans': [spans[0], spans[-1]]}).status_code, 200)
+        folder = self.root/'logs'
+        folder.mkdir(exist_ok=True)
+        path = folder/'request-stages-123.jsonl'
+        path.write_text(''.join(json.dumps({**bridge.validate_span(s), 'stage': s['name']})+'\n' for s in spans[1:-1]))
+        now = time.time()
+        result = sampler.cycle(self.root, store, now, include_github=False)
+        self.assertEqual(result['errors'], {})
+        trace = turns.latest(store, 0, now)
+        self.assertTrue(trace['complete'], trace)
+        self.assertEqual([s['dur_ms'] for s in trace['stages']], [10, 20, 60, 10])
+        self.assertEqual(store.view('turn_first', 0, now)['n'], 0)
+        sampler.cycle(self.root, store, now, include_github=False)
+        with store._connection() as db:
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM turn_spans').fetchone()[0], 5)
+
     def test_actual_exporter_delivers_one_trace_with_root_parent_links(self):
         received = []
         arrived = threading.Event()
