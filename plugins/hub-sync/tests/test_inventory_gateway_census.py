@@ -22,13 +22,20 @@ def test_checkpointed_wal_ledger_uses_query_only_reader(hub,monkeypatch,tmp_path
     assert not Path(str(path)+'-wal').exists()
     configure(hv,monkeypatch,tmp_path,{'gateways':['mini'],'worker_ledger':str(path)})
     connect=hv.ro_connect
+    calls=[]
     def checked(p):
+        calls.append(p)
         c=connect(p)
         assert c.execute('PRAGMA query_only').fetchone()[0]==1
         with pytest.raises(sqlite3.OperationalError):c.execute('DELETE FROM slot')
         return c
     monkeypatch.setattr(hv,'ro_connect',checked)
     assert hv._inventory_gateway_census(NOW)==({'mini','new-worker'},None)
+    assert calls == [path]
+    missing = tmp_path / 'missing.db'
+    configure(hv,monkeypatch,tmp_path,{'gateways':['mini'],'worker_ledger':str(missing)})
+    assert hv._inventory_gateway_census(NOW)[1] == 'gateway_census_unavailable'
+    assert not missing.exists()
 
 
 def test_never_published_expected_gateway_is_unknown(hub,monkeypatch,tmp_path):
@@ -78,7 +85,7 @@ def test_real_ledger_boundary_family_through_consumer(hub,monkeypatch,tmp_path,m
     if mutation=='empty_slots':value['slots']={}
     if mutation=='missing_step':value['slots']['new-worker']={}
     if mutation=='pending_launch':value['slots']['new-worker']['pending']={'step':'SCALEUP'}
-    raw=('['*20000+'0'+']'*20000) if mutation=='deep_json' else json.dumps(value)
+    raw=('['*200000+'0'+']'*200000) if mutation=='deep_json' else json.dumps(value)
     db=sqlite3.connect(path);db.execute('CREATE TABLE slot(k TEXT,v TEXT)')
     db.execute('INSERT INTO slot VALUES(?,?)',('slot',raw));db.commit();db.close()
     configure(hv,monkeypatch,tmp_path,{'gateways':['mini'],'worker_ledger':str(path)})
@@ -91,6 +98,21 @@ def test_real_ledger_boundary_family_through_consumer(hub,monkeypatch,tmp_path,m
     else:
         assert data['partial'] is True
         assert any(s.get('reason')=='gateway_census_unavailable' for s in data['session_inventory']['scopes'])
+
+
+@pytest.mark.parametrize('step', ['FREE', 'ACTIVE', 'SCALEUP'])
+@pytest.mark.parametrize('pending', [True, 'bad', ['bad'], {'step':'BOGUS'}, {'step':None}, {'step':'active'}])
+def test_malformed_pending_is_unknown_through_consumer(hub,monkeypatch,tmp_path,step,pending):
+    hv,state=hub;install(state,[record()])
+    path=tmp_path/'pending.db'
+    value={'version':2,'last_tick':NOW,'slots':{'new-worker':{'step':step,'pending':pending}}}
+    with sqlite3.connect(path) as db:
+        db.execute('CREATE TABLE slot(k TEXT,v TEXT)')
+        db.execute('INSERT INTO slot VALUES(?,?)',('slot',json.dumps(value)))
+    configure(hv,monkeypatch,tmp_path,{'gateways':['mini'],'worker_ledger':str(path)})
+    data=hv.sessions(gateway='mini',projection='orchestrator')
+    assert data['available'] is True and data['sessions'] and data['partial'] is True
+    assert any(s.get('reason')=='gateway_census_unavailable' for s in data['session_inventory']['scopes'])
 
 
 def test_membership_generation_change_is_unknown(hub,monkeypatch):
