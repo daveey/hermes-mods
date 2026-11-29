@@ -102,7 +102,7 @@ def test_stale_counts_flag_answered_but_open_until_retired(env):
     assert chat.stale_counts(core, st, db)['answeredOpen'] == 0
 
 
-@pytest.mark.parametrize('prefix', ['⏸ ', '⚠️ ', '— ', ''])
+@pytest.mark.parametrize('prefix', ['⏸ ', '⚠️ ', '— ', 'ℹ ', ''])
 def test_kanban_notice_is_not_a_user_answer(env, prefix):
     st, r, db = env
     notice = prefix + '[default] @default Kanban t_test: Parent t_parent is held in triage.'
@@ -119,6 +119,21 @@ def test_kanban_notice_is_not_a_user_answer(env, prefix):
     with st._connect() as c:
         assert c.execute('SELECT count(*) FROM operations').fetchone()[0] == 0
         assert c.execute('SELECT count(*) FROM chat_retirements').fetchone()[0] == 0
+
+
+@pytest.mark.parametrize('answer', [
+    '⏸ make the changes you want',
+    'ℹ make the changes you want',
+    '— make the changes you want',
+    'Please implement the changes; ⏸ [default] @default Kanban t_test is just a notice.',
+])
+def test_notice_filter_preserves_genuine_user_answers(env, answer):
+    st, r, db = env
+    with sqlite3.connect(db) as c:
+        c.execute('UPDATE messages SET content=? WHERE id=2', (answer,))
+    assert chat.evidence(core, r, db, st)['answer'] == answer
+    assert chat.stale_counts(core, st, db)['answeredOpenIds'] == [r['requestId']]
+    assert chat.reconcile(core, st, OWNER, judged, db)[0]['request']['state'] == 'superseded'
 
 
 def test_revision_and_owner_safety(env):
