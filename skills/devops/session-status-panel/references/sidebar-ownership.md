@@ -6,6 +6,18 @@ The left session list is core Desktop, not hermes-mods `desktop-plugins`. Read t
 
 The **Blocked** sidebar section and the red row stripe have different inputs and owners. The section is `apps/desktop/src/plugins/kanban/blocked-section.tsx` (`fetchBlockedTasks` in `api.ts`). It lists every blocked card on every gateway and board, grouped by `managing_session_id` (the latest `tui` notify subscriber), else by the card's `session_id`, titled via `/session-labels` on the backend's own profile. The stripe turns red only from a visible row's `kanban_blocked`. When the section shows a card but no row is red, check the card's owner session on its home gateway (`home_gateway`; the local replica can be empty, so read the owner's DB through `tailnet_exec`). Cards created by background profiles have sessions the user's chats never show.
 
+## Listing every red session and why
+
+Read the stored canonical stripe instead of probing sessions one by one or reading `logs/desktop-stripe.jsonl` (that log holds only rows the Desktop happened to report, so it misses most red sessions):
+
+1. Do one read-only query over `~/.hermes/state.db` using `~/.hermes/bin/hermes-core-python`. The system `sqlite3` is refused on live DBs. Select sessions where `json_extract(outcome_json,'$.status.presentation.stripe')` is `stuck`. Exclude rows that are archived, hidden or muted. Muted rows carry stripe `blocked`, reason `muted`, and do not show as red.
+2. Group the rows by `presentation.reason_codes`:
+   - `human_ask`: an open ask to the user.
+   - `triage_overdue` together with `linked_work_open`, `linked_work_retained`, `linked_status_unknown` or `own_turn_active`: a linked card has been in triage more than 10 min.
+3. Find what each row waits on with `hermes sessions outcome <sid> --json`. Its `items[]` are the asks, each with a `question` and a `card_id`. Its `on[]` are the cards, each with a `state` (`triage_overdue`, `retained` plus `retained_stop.reason`) and a `waiting_on`. Each call takes seconds, so loop over all the red sessions in one background job that writes JSON to the scratch dir.
+4. Cross-check the triage cards against `hermes kanban lanes held --json`. Most triage-overdue rows that have no ask are automation cards held at the lane gate. Clear those through the `lanes` skill's held-backlog procedure, not by asking the user.
+5. Report the cards that turn several sessions red at once, such as one release that blocks three chats. Clearing one of those cards clears every session it blocks.
+
 ## Historical timers and current ask authority
 
 Retained sidebar clocks are historical display evidence, not current ask authority: unknown/expired card observations must not paint a formerly blocked timer red or announce Needs you. Keep per-category uncertainty separate: an unknown deploy watch must not grey a separate fresh human ask. Test mixed-status rows alongside answered/running cards and retained/expired timers.
