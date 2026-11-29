@@ -9,8 +9,7 @@ no job in the repo has started since it began, and the queued count keeps rising
 that a fix waits on it, check what gates that fix's landing:
 - **Needs CI:** core landings through `hermes-core-wt ship` (it requires the exact-head aggregate check) and any merge
   that branch protection gates. Tell their owners once, and leave the queued runs alone.
-- **Doesn't:** a change on the `state` branch (hermes-sync) deploys from the push itself, through each host's sync;
-  CI only checks it afterwards. Tell its owner to push as soon as its own tests pass.
+- **State changes:** distinguish automatic deployment from permission to land. Authored changes outside `home/` (including tests, docs, manifests and mixed commits) require the normal state PR, independent exact-head review and green CI before landing. An Actions outage does not waive those gates or authorize direct publication. Only ordinary generated sync exports and verified home-only edits retain their established guarded direct route; do not generalize that exception to an authored state PR.
 
 Once Actions recovers, run `--once` on each head you waited for before calling it green: runs created during the
 incident can be ghosts (next section).
