@@ -7,7 +7,10 @@ arguments are never recursively interpreted. No remote filesystem is observed.
 import os
 import re
 import itertools
+import pathlib
 import shlex  # delimiter quote removal only; never used to reserialize code
+import stat
+import sys
 
 _VAR = re.compile(r"\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))")
 _ASSIGN = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)=(.*)$", re.S)
@@ -232,7 +235,8 @@ def check(text, guard, cwd="", depth=0, inherited=None, *, remote=False, in_home
     try:
         budget.spend(len(text))
         why = _unsupported_write_context(text, guard, budget)
-        if why:
+        if why and not (depth == 0 and inherited is None and not remote
+                        and _document_scope_exempt(text, guard, cwd)):
             return why
         return _check(text, guard, cwd, depth, inherited, remote, in_home, budget)
     except (ValueError, RecursionError):
@@ -302,6 +306,215 @@ def _env_command(argv, guard, budget):
                     argv = _env_split(value, budget) + argv
                 break  # an option with an operand consumes the bundle's tail
     return argv, hazardous
+
+
+class _NoCertificate(ValueError):
+    pass
+
+
+_DOC_PATH = re.compile(r'[A-Za-z0-9_./+-]+')
+_DOC_LEAF = re.compile(r'[A-Za-z0-9_][A-Za-z0-9_.+-]*')
+_DOC_ROOTS = ('/dev/', '/proc/', '/sys/', '/etc/', '/bin/', '/usr/', '/lib/', '/sbin/')
+
+
+def _doc_tokens(text):
+    """Tokenize the closed document shapes; every other syntax is no certificate."""
+    out, i = [], 0
+    while i < len(text):
+        if text[i] in ' \t':
+            i += 1
+            continue
+        start = i
+        if text.startswith('&&', i):
+            out.append(('&&', '&&', i, i + 2))
+            i += 2
+            continue
+        if text[i] == '|':
+            out.append(('|', '|', i, i + 1))
+            i += 1
+            continue
+        if text[i] in "'\"":
+            quote, value = text[i], ''
+            i += 1
+            while i < len(text) and text[i] != quote:
+                c = text[i]
+                if c in '\n\r':
+                    raise _NoCertificate('multiline word')
+                if quote == '"':
+                    if c in '$`':
+                        raise _NoCertificate('active expansion')
+                    if c == '\\' and i + 1 < len(text) and text[i + 1] in '$`"\\':
+                        i += 1
+                        c = text[i]
+                value += c
+                i += 1
+            if i == len(text):
+                raise _NoCertificate('unclosed quote')
+            i += 1
+        else:
+            m = re.match(r'[A-Za-z0-9_./+,:=-]+', text[i:])
+            if not m:
+                raise _NoCertificate('unsupported source')
+            value = m[0]
+            i += len(value)
+        if i < len(text) and text[i] not in ' \t&|':
+            raise _NoCertificate('concatenation/operator')
+        out.append(('word', value, start, i))
+    return out
+
+
+def _doc_sed_program(s):
+    """Only [decimal-address]s/pattern/replacement/ statements; returns the inert twin program."""
+    pos, parts = 0, []
+    while pos < len(s):
+        m = re.match(r' *([1-9][0-9]*)?s/', s[pos:])
+        if not m:
+            raise _NoCertificate('sed command/address')
+        address = m[1] or ''
+        pos += m.end()
+        fields = []
+        for _ in range(2):
+            field = ''
+            while pos < len(s):
+                c = s[pos]
+                pos += 1
+                if c == '/':
+                    break
+                # GNU sed keeps '/' inside a regex bracket expression as data.
+                if c == '[' and not fields:
+                    raise _NoCertificate('sed regex bracket expression')
+                if c in '\n\r\x00':
+                    raise _NoCertificate('sed newline')
+                if c == '\\':
+                    if pos == len(s) or s[pos] in '\n\r':
+                        raise _NoCertificate('sed escape')
+                    field += c + s[pos]
+                    pos += 1
+                else:
+                    field += c
+            else:
+                raise _NoCertificate('sed missing delimiter')
+            fields.append(field)
+        if not fields[0]:
+            raise _NoCertificate('empty sed regexp')
+        parts.append(address + 's/x/x/')
+        if pos == len(s):
+            break
+        if s[pos] != ';':
+            raise _NoCertificate('sed flags or extra command')
+        pos += 1
+        if pos == len(s):
+            raise _NoCertificate('trailing sed separator')
+    return '; '.join(parts)
+
+
+def _doc_live_identities(guard):
+    """(st_dev, st_ino) of every live database file in the Hermes home or a board folder; None if unreadable."""
+    try:
+        home = guard._home()
+        folders = [home]
+        boards = os.path.join(home, 'kanban', 'boards')
+        if os.path.isdir(boards):
+            folders += [e.path for e in os.scandir(boards) if e.is_dir(follow_symlinks=False)]
+        ids = set()
+        for folder in folders:
+            for e in os.scandir(folder):
+                if guard._LIVE_NAME.search(e.name):
+                    try:
+                        st = os.stat(e.path)
+                    except OSError:
+                        continue
+                    ids.add((st.st_dev, st.st_ino))
+        return ids
+    except OSError:
+        return None
+
+
+def _document_certificate(text, guard):
+    """Closed whole-command certificate for two data-only document workflows (design V4R3).
+
+    Never executes input and follows no link at the destination. Returns
+    (kind, twin) or raises _NoCertificate.
+    """
+    # Predicate 1a plus review note 2: GNU userland on Linux, one local host and mount namespace.
+    if not sys.platform.startswith('linux'):
+        raise _NoCertificate('platform outside certified scope')
+    if os.environ.get('TERMINAL_ENV', 'local') not in ('', 'local'):
+        raise _NoCertificate('terminal backend is not local')
+    # F2: printable ASCII only (multibyte locales can swallow a 0x5C trail byte).
+    if len(text) > 32768 or any(not (c == '\t' or ' ' <= c <= '~') for c in text):
+        raise _NoCertificate('budget/non-ASCII/control')
+    ts = _doc_tokens(text)
+    v = [t[1] for t in ts]
+    # F3: a quoted '&&' or '|' is a word, not an operator.
+    ops = {i: t[0] for i, t in enumerate(ts) if t[0] != 'word'}
+    if not ((len(ts) == 14 and ops == {2: '&&', 6: '&&', 11: '|'})
+            or (len(ts) == 16 and ops == {2: '&&', 6: '&&', 11: '&&'})):
+        raise _NoCertificate('operator provenance')
+    if len(v) < 10 or v[:1] != ['cd'] or v[2:4] != ['&&', 'cp'] or v[6] != '&&':
+        raise _NoCertificate('not closed document shape')
+    # Only the data word (token 9) may be quoted.
+    if any(t[0] == 'word' and i != 9 and text[t[2]] in "'\"" for i, t in enumerate(ts)):
+        raise _NoCertificate('quoted non-data word')
+    cwd, src, dst = v[1], v[4], v[5]
+    if not cwd.startswith('/') or not _DOC_PATH.fullmatch(cwd) or '..' in pathlib.PurePosixPath(cwd).parts:
+        raise _NoCertificate('cwd not static absolute')
+    # P1: ABS must name the same directory in the guard process and in the shell.
+    norm, real_cwd = os.path.normpath(cwd), os.path.realpath(cwd)
+    if cwd not in (norm, norm.rstrip('/') + '/') or real_cwd != norm:
+        raise _NoCertificate('cwd not process-independent')
+    if any(x == d or x.startswith(d + '/') for x in (norm, real_cwd) for d in ('/proc', '/sys', '/dev')):
+        raise _NoCertificate('cwd not process-independent')
+    for name in (src, dst):
+        if not _DOC_LEAF.fullmatch(name):
+            raise _NoCertificate('file not plain relative leaf')
+    if not dst.endswith('.md') or not src.endswith(('.md', '.tmp')):
+        raise _NoCertificate('document suffix')
+    # P2: one lstat of ABS/DST, nothing followed; absent or a single-link regular file.
+    target = os.path.join(norm, dst)
+    if target.startswith(_DOC_ROOTS):
+        raise _NoCertificate('canonical target')
+    try:
+        st = os.lstat(target)
+    except FileNotFoundError:
+        st = None  # any other error (EACCES, ENOTDIR, ELOOP) is an OSError: no certificate
+    if st is not None:
+        if stat.S_ISLNK(st.st_mode):
+            raise _NoCertificate('canonical target')
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+            raise _NoCertificate('nonregular/hardlink output')
+        # Review note 1: a live database bind-mounted onto the name is a single-link regular file too.
+        live = _doc_live_identities(guard)
+        if live is None or (st.st_dev, st.st_ino) in live:
+            raise _NoCertificate('canonical target')
+    if (len(v) == 14 and v[7:9] == ['grep', '-n'] and v[10] in (src, dst) and v[11:13] == ['|', 'cut']
+            and re.fullmatch(r'-c[1-9][0-9]*-[1-9][0-9]*', v[13])):
+        data, kind, replacement = ts[9], 'grep-pattern', "'x'"
+    elif (len(v) == 16 and v[7:9] == ['sed', '-i'] and v[10] == dst and v[11:14] == ['&&', 'sed', '-n']
+            and re.fullmatch(r'[1-9][0-9]*p', v[14]) and v[15] == dst):
+        data, kind = ts[9], 'sed-substitution'
+        if not text[data[2]:data[3]].startswith("'"):
+            raise _NoCertificate('sed program must be single quoted')
+        replacement = "'" + _doc_sed_program(data[1]) + "'"
+    else:
+        raise _NoCertificate('consumer/arguments outside closed shapes')
+    return kind, text[:data[2]] + replacement + text[data[3]:]
+
+
+def _document_scope_exempt(text, guard, cwd):
+    """True when `text` is exactly a certified data-only document command.
+
+    The exemption is the conjunction of (1) the closed certificate, (2) the full
+    unmodified guard accepting the provenance-bound twin (data replaced by `x`), and
+    (3) the caller then running every other analysis on the ORIGINAL text with only
+    `_unsupported_write_context` skipped (the floor and base passes already ran on
+    it). Any other veto wins.
+    """
+    try:
+        _, twin = _document_certificate(text, guard)
+        return not guard.check_shell(twin, cwd)
+    except (_NoCertificate, OSError, ValueError, RecursionError):
+        return False
 
 
 def _unsupported_write_context(text, guard, budget):
