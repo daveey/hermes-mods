@@ -8638,8 +8638,10 @@ def drain(store=None, m: Optional[str] = None, filer: Optional[Callable] = None,
             off = 0
         out = []
         deadline = time.monotonic() + seconds
+        lines = 0
         with q.open() as queue:
             for index, line in enumerate(queue):
+                lines = index + 1
                 if index < off:
                     continue
                 if index - off >= limit or time.monotonic() >= deadline or not line.endswith("\n"):
@@ -8657,6 +8659,13 @@ def drain(store=None, m: Optional[str] = None, filer: Optional[Callable] = None,
                 tmp = done_p.with_suffix(".tmp")
                 tmp.write_text(str(index + 1))
                 os.replace(tmp, done_p)
+        if lines < off:
+            # The queue ends before the cursor: it was truncated or replaced. Every row in it is unfiled, so the
+            # next pass starts from the top instead of waiting for the line count to pass the old cursor.
+            tmp = done_p.with_suffix(".tmp")
+            tmp.write_text("0")
+            os.replace(tmp, done_p)
+            store.log({"event": "selfheal_queue_cursor_reset", "was": off, "lines": lines})
         return out
 
 

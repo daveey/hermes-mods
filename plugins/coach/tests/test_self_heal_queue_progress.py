@@ -116,3 +116,49 @@ def test_reentrant_consumer_cannot_replay_or_regress_cursor(queue):
         return {"action": "filed"}
     sh.drain(store, filer=nested, limit=1)
     assert offset.read_text() == "1"
+
+
+def test_cursor_beyond_a_truncated_queue_restarts_from_the_top(queue):
+    store, path, offset = queue
+    logged = []
+    store.log = logged.append
+    offset.write_text("10")
+    path.write_text(json.dumps({"fingerprint": "kept-0"}) + "\n" + json.dumps({"fingerprint": "kept-1"}) + "\n")
+    assert sh.drain(store, filer=lambda *a, **k: pytest.fail("reset pass files nothing")) == []
+    assert offset.read_text() == "0"
+    assert logged == [{"event": "selfheal_queue_cursor_reset", "was": 10, "lines": 2}]
+    seen = []
+    sh.drain(store, filer=lambda d, **kw: seen.append(d["fingerprint"]) or {})
+    assert seen == ["kept-0", "kept-1"]
+    assert offset.read_text() == "2" and len(logged) == 1
+
+
+def test_cursor_at_the_end_of_the_queue_is_not_reset(queue):
+    store, _, offset = queue
+    store.log = lambda rec: pytest.fail(f"unexpected {rec}")
+    offset.write_text("5")
+    assert sh.drain(store, filer=lambda *a, **k: pytest.fail("nothing new")) == []
+    assert offset.read_text() == "5"
+
+
+def test_default_pass_is_bounded_to_100_rows(queue):
+    store, path, offset = queue
+    path.write_text("".join(json.dumps({"fingerprint": f"agent-{i}"}) + "\n" for i in range(250)))
+    assert len(sh.drain(store, filer=lambda d, **kw: {"action": "filed"})) == 100
+    assert offset.read_text() == "100"
+
+
+def test_negative_cursor_reads_from_the_top(queue):
+    store, _, offset = queue
+    offset.write_text("-3")
+    seen = []
+    sh.drain(store, filer=lambda d, **kw: seen.append(d["fingerprint"]) or {})
+    assert seen == [f"agent-{i}" for i in range(5)]
+
+
+def test_trailing_malformed_row_is_checkpointed(queue):
+    store, path, offset = queue
+    path.write_text(json.dumps({"fingerprint": "good"}) + "\nbad json\n")
+    seen = []
+    sh.drain(store, filer=lambda d, **kw: seen.append(d["fingerprint"]) or {})
+    assert seen == ["good"] and offset.read_text() == "2"
