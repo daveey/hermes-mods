@@ -186,6 +186,42 @@ def test_same_path_replacement_during_registration_admits_capture(tmp_path, monk
     assert replaced and getattr(f, '_watching', True) is not False
 
 
+@pytest.mark.parametrize('was_present', [False, True])
+def test_dangling_symlink_target_creation_and_restoration(tmp_path, was_present):
+    import shutil
+    _, w = linux_watch()
+    local, external = tmp_path / 'local', tmp_path / 'external'
+    local.mkdir()
+    external.mkdir()
+    target = external / 'target'
+    alias = local / 'alias'
+    alias.symlink_to(target, target_is_directory=True)
+    db = alias / 'state.db'
+    try:
+        if was_present:
+            target.mkdir()
+            db.write_bytes(b'previous source')
+            w.set_paths([db], directories=[local])
+            shutil.rmtree(target)
+            assert w.wait(.2) and w.stale
+        w.set_paths([db], directories=[local])
+        while w.wait(.01):
+            if w.stale:
+                w.set_paths([db], directories=[local])
+        target.mkdir()
+        db.write_bytes(b'created')
+        assert w.wait(.2), 'target-side creation must wake without inventory polling'
+        assert w.stale
+        w.set_paths([db], directories=[local])
+        while w.wait(.01):
+            if w.stale:
+                w.set_paths([db], directories=[local])
+        db.write_bytes(b'subsequent commit')
+        assert w.wait(.2)
+    finally:
+        w.close()
+
+
 def test_registration_rescan_captures_pre_watch_creation(tmp_path, monkeypatch):
     api, w = linux_watch()
     f, r, _, _ = make()
