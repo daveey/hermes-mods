@@ -41,6 +41,32 @@ def test_different_scope_repeat_is_semantically_rechecked(gate, structured):
     assert len(calls) == 2
 
 
+@pytest.mark.parametrize("structured", [False, True])
+@pytest.mark.parametrize("canonical", [False, True])
+def test_prepare_only_is_not_the_later_execution_decision(gate, structured, canonical):
+    prior = "Revise means prepare a replacement plan ONLY, then return for a fresh decision before execution."
+    if canonical:
+        prior = json.dumps({"effect": "approve", "scope": "Four packages only; no changes to the test universe.",
+                            "choice_descriptions": prior})
+    ask = "Approve executing the replacement CI plan, or leave it unstarted?"
+    calls = []
+    def llm(system, user):
+        calls.append(system)
+        # Contract test only: the live pooled-judge replay tests semantic behavior.
+        assert "An instruction to prepare a replacement plan is not an answer" in system
+        if canonical:
+            assert "selected effect/answer" in system
+        if len(calls) == 1:
+            return '{"asks":[{"i":0,"verdict":"already_answered"}]}'
+        assert "requires a future decision" in system
+        if canonical:
+            assert "Quote the SELECTED answer" in system
+        assert prior[:240] in user and ask in user
+        return '{"asks":[{"i":0,"verdict":"ok","reason":"The execution decision is still open"}]}'
+    assert run(gate, ask, llm, structured=structured, users=[prior])["verdict"] == "ok"
+    assert len(calls) == 2
+
+
 def test_two_topic_words_are_not_deterministic_repeat(gate):
     ledger = [{"topic": "autonomous agent privilege boundary", "answer": "Keep administrative access manual"}]
     ask = "Approve autonomous agent logging retention?"
