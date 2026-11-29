@@ -43,6 +43,10 @@ class Store:
                     context TEXT NOT NULL, text TEXT NOT NULL,
                     UNIQUE(team_id, channel_id, message_id));
             ''')
+            # Only normal writers migrate the mutation epoch. Observers use the
+            # separate read-only API and must refuse old/partial schemas.
+            from .ledger_epoch import initialize_ledger_epoch
+            initialize_ledger_epoch(db)
 
     @contextmanager
     def connect(self):

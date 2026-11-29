@@ -31,6 +31,31 @@ This is a transport-independent plugin, not an installation of a particular work
 A deployment must supply the native transport/readers described below. Unit tests do
 not establish live Slack delivery, project sidebar ownership, worker isolation or CI.
 
+## Ledger mutation epoch (supporting component only)
+
+Normal `Store` writer initialization transactionally installs a v1 ledger
+incarnation and monotonic revision, with SQLite triggers on every
+INSERT/UPDATE/DELETE of `workflows` and `inbound`. Changes from other cooperating
+SQLite writers are covered, including content-equal A→B→A updates. Rolled-back
+writes do not publish a revision. Migrated ledgers begin at revision zero; no
+pre-migration history is inferred. Missing or altered epoch schema is refused,
+not silently repaired.
+
+`ledger_epoch.read_ledger_cut(db)` only reads inside an **already open query-only
+transaction**, which it leaves owned by the caller. It never opens a path or
+initializes a Store: SQLite `mode=ro` alone can create WAL/SHM files, so it is not
+a no-filesystem-write collector. A future adapter must separately establish
+filesystem no-write custody and qualified source identity before passing a
+connection. This component is not owner authentication, a qualified collector,
+complete task accounting, or permission to access a private ledger. Matching
+cuts do not detect a byte-identical database copy or in-place backup restore;
+those require independent source-incarnation/restore custody. No live schema
+migration or production acceptance is established by the synthetic tests.
+
+Tests: `tests/test_ledger_epoch.py` covers writer migration/restart, save ABA,
+external SQL mutations, rollback, WAL visibility, refused unconstrained readers,
+missing schema/triggers and the explicit copied-epoch identity limitation.
+
 ## Private configuration
 
 Create `project-work.json` under the source profile home, owner-owned and not
