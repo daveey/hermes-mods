@@ -155,8 +155,12 @@ ask only once its prerequisite is verifiably in place. If an early one is alread
   start (`not_resent: true`). If its result is lost, inspect actual side effects before retrying.
   When David cannot see the terminal, focus the exact job rather than repeat the ask. If focus reports an
   ended/withdrawn job, read its final output: expiry at a pre-write approval prompt is different from partial
-  execution. If the step remains needed and nonexecution is confirmed, reopen the guarded recipe, focus the new
-  window, and record the replacement job id on the SAME owning card. When only recovering an expired window for
+  execution. If the step remains needed and nonexecution is confirmed, first re-read the coordinating owner's newest
+  comments and messages: a "status-only" or "do not relaunch" instruction there limits you to recording the receipt,
+  because a relaunch it didn't sanction becomes a disputed second invocation. Otherwise reopen the guarded recipe,
+  focus the new window, and record the replacement job id on the SAME owning card. A window parked at a
+  sudo or keychain prompt expires as WITHDRAWN after `user_terminal.max_wait_minutes`. Tell the user which password
+  goes in which window in the same turn you launch it, not later. When only recovering an expired window for
   an unchanged ask, reuse its approval card; a request to show the window grants no execution consent. This
   prevents a persistent blocked card from pointing to an expired terminal that no longer exists.
 - `run_in_user_terminal` refusing with "`<mac>` has no Hermes Desktop connected to this gateway right now (live
