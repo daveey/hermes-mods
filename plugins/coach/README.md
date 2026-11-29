@@ -1959,7 +1959,14 @@ withheld_notice_watch) share the route through `placement_evidence.home_route()`
 `REMOTE_NOTE`); tests: `tests/test_producer_hub_admission.py`. A create refused on placement logs
 `selfheal_file_error` with `code: placement_refused`, stops the pending pass (`selfheal_pass_stopped`) and files one
 `self-heal lane: card creates refused by hub admission` card per incident. Tests:
-`tests/test_self_heal_hub_admission.py` (runs each producer's argv through core's real admission apply). Portable FIX titles use
+`tests/test_self_heal_hub_admission.py` (runs each producer's argv through core's real admission apply).
+The hub pass (`cron`) is killed at 3600 s and runs its phases in order, so each early phase has a budget: the pending
+retry yields after `retry_seconds` (default 600; `selfheal_pass_stopped`, `why: time_budget`) and, once the daily cap
+has denied a row, visits the rest least-recently-attempted first (`selfheal-backlog-attempts.json`); the lane
+reconcile yields after `reconcile_seconds` (default 900; `selfheal_reconcile_budget`) and resumes after the lane in
+`selfheal-reconcile-cursor.json`. Both keys are read from the lane config. Unvisited rows stay pending and unvisited
+lanes are read on a later pass; the queue drain, backstop and liveness then run in the same pass. Tests:
+`tests/test_self_heal_pass_budget.py`. Portable FIX titles use
 the defect's hash suffix, not the raw symptom or component (`cron` is itself a host marker): titles are always
 placement-scanned. The full fingerprint and symptom stay in a
 sanitized evidence fence in the body, so incident words cannot re-pin otherwise portable source work. Non-split
