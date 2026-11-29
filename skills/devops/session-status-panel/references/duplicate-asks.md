@@ -1,4 +1,14 @@
-# Duplicate or option-less ask tiles
+# Duplicate, option-less or missing ask tiles
 
 - "The panel asked me the same question twice" means duplicate user-steps requests, not a renderer bug. List the session's requests in the owner's `~/.hermes/user-steps/actions.sqlite3`: `requests` (namespace, id, session, state, resolution) joined to `revisions.body` (JSON title/kind/choices) and `lifecycle` (created_at, withdrawal). Then read `~/.hermes/cache/user-steps/trace.jsonl` for that session around the second request's created_at. An `open_ask_hold` → `publication_buffer verdict=pass attempt=<budget>` with the sentence in `unmapped`, followed by `transform new:[us_…]`, means the reply's prose restatement of a card the producer tool published that turn was minted as a second tile (`core.same_open_ask` maps only exact titles or corroborated repeats). Fix that in user-steps, not in the panel.
 - An approval tile showing only "A · Request changes" is a `needs_context` request: an `approve` step extracted from prose with no plan, so user-steps offers only the revise choice. `model.py:ask` emits no options for it. If the work was already answered and done, withdraw the moot request; then file the producer leak as a user-steps card. Withdraw by hand from the user-steps plugin dir with `core.withdraw_request(core.ActionStore(<dir>/actions.sqlite3), core.Ledger(<dir>, None), owner, request_id, by='agent', reason=...)`. Take `owner` from the ledger step's `requestOwner` in `~/.hermes/user-steps/<session>.json`: `core.server_owner()` raises "Server gateway identity ... missing" outside the gateway process.
+
+## "I don't see the Release/approve button" in this chat
+
+The card's native ask is projected into exactly ONE chat (`kanban_mirror.py:_ask_session`: creator session, else earliest local subscriber). Other chats linked to the card (`task_chat_links` kind `shepherd`) get only a waiting row with no control, and `kanban_offer_release` returning `already_offered` adds nothing for them. Trace it in this order (read-only):
+
+1. Which chat owns the native bound ask: `SELECT p.request_id,p.session,r.state FROM kanban_projections p JOIN requests r ON r.namespace=p.namespace AND r.id=p.request_id WHERE p.task='<card>'` on `actions.sqlite3`. Map session ids to titles via `state.db` with `~/.hermes/bin/hermes-core-python -m sqlite3` (system sqlite3 is guarded off live DBs).
+2. Prose copies in other chats: `revisions.body LIKE '%<card>%'` joined to `lifecycle.withdrawal`. A `by=hygiene` withdrawal citing "duplicate notice relay" came from `stale_watch.cross_dup_card` advice (withdraw the newer cross-session copy). That can delete the only control in the chat the user is looking at.
+3. Linked chats: `task_chat_links` and `kanban_notify_subs` for the card on the kanban DB.
+
+Reply first with where the working button is (the owning chat's title) or offer `release <card>` in chat. Then route the gap to the open Desktop release-button card as added acceptance. Do not mint another unbound duplicate ask.
