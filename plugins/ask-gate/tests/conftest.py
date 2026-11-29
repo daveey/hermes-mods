@@ -102,7 +102,7 @@ def gate(tmp_path, monkeypatch, request):
 
 
 @pytest.fixture
-def board(tmp_path):
+def board(tmp_path, gate):
     db = tmp_path / "kanban.db"
     c = sqlite3.connect(db)
     c.execute("create table tasks (id text, title text, status text, assignee text, created_at real, "
@@ -115,6 +115,8 @@ def board(tmp_path):
         c.execute("insert into tasks values (?,?,?,?,?,?,?,?)", (id, title, status, "default", created, completed, result, session))
         c.commit()
         c.close()
+        from persisted_fixture import publish_boards
+        publish_boards(gate, session, [db])
     return add
 
 

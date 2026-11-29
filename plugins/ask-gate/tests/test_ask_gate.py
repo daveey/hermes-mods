@@ -214,6 +214,8 @@ def test_l1_block_lists_cards_and_ledger(board, gate):
 
 
 def test_l1_silent_when_nothing_to_say(gate):
+    from persisted_fixture import publish_boards
+    publish_boards(gate, "s1", [])
     assert gate.pre_llm_call(session_id="s1", user_message="hi", conversation_history=[], platform="tui") is None
 
 
@@ -233,6 +235,8 @@ def test_l4_user_answer_is_recorded_and_shown_next_turn(gate):
     assert "cancel Superhuman subscription" in out["context"]
     assert gate.ledger().open_asks("s1") == []
     # Unrelated chats may concern a different account: no implicit global scope.
+    from persisted_fixture import publish_boards
+    publish_boards(gate, "s9", [])
     out2 = gate.pre_llm_call(session_id="s9", user_message="hello", conversation_history=[], platform="tui")
     assert out2 is None
 
@@ -693,8 +697,10 @@ def test_linked_cards_include_cards_subscribed_to_the_chat(tmp_path, gate):
         insert into kanban_notify_subs values('t_sub','tui','chat'),('t_own','tui','chat');""")
     c.commit(); c.close()
     core = gate.core
+    from persisted_fixture import publish_boards
+    publish_boards(gate, "chat", [db])
     ids = [x["id"] for x in core.linked_cards("chat", db_paths=[db])]
-    assert ids == ["t_sub", "t_own"]
+    assert set(ids) == {"t_sub", "t_own"}
 
 
 
@@ -716,10 +722,12 @@ def test_touch_only_subscription_is_marked_notice_only(tmp_path, gate):
         ("t_herd", "tui", "chat", _json.dumps({"reason": "shepherd"})),
         ("t_touchdone", "tui", "chat", _json.dumps({"reason": "touch"}))])
     c.commit(); c.close()
+    from persisted_fixture import publish_boards
+    publish_boards(gate, "chat", [db])
     cards = {x["id"]: x for x in gate.core.linked_cards("chat", db_paths=[db])}
     assert cards["t_touch"]["notice_only"] and not cards["t_herd"]["notice_only"]
     text = gate.core.render_cards(list(cards.values()), replica=lambda gw: [])
-    lines = {l.split()[1]: l for l in text.splitlines()}
+    lines = {l.split()[1].split('/')[-1]: l for l in text.splitlines()}
     assert "notices only" in lines["t_touch"]
     assert "notices only" not in lines["t_herd"] and "notices only" not in lines["t_touchdone"]
 

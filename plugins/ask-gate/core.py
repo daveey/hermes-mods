@@ -333,90 +333,17 @@ _FINAL = ("done", "archived", "cancelled")
 _NO_HUMAN_KINDS = ("dependency", "time", "transient")  # blocked on a clock or another card, not on David
 
 
-def _task_cols(c: sqlite3.Connection) -> set[str]:
-    try:
-        return {r[1] for r in c.execute("pragma table_info(tasks)")}
-    except sqlite3.Error:
-        return set()
-
-
-# Core's chat projection: the cards ``hermes kanban chat-tasks`` and the Desktop task panel list for a chat,
-# including cards it placed on OTHER gateways (owner-qualified rows from the synced replica / origin ledger). This
-# Mac's board files never hold those, so without it the live list missed most cards placement=auto creates.
-_CORE_ACTIVITY = "hermes_cli.kanban_session_activity"
-REMOTE_TIMEOUT_S = 2.0  # runs in every turn's pre-LLM hook: a slow or hung projection degrades to local-only
-_remote_busy = threading.Lock()  # held while a projection read runs; a hung read never stacks a second one
-
-
-def _core_projection():
-    """(core ``session_tasks``, statuses) or None on an older core / failed import."""
-    import importlib
-    try:
-        mod = importlib.import_module(_CORE_ACTIVITY)
-    except Exception:  # noqa: BLE001 -- no core, a broken core, or a pre-projection core: local-only
-        return None
-    fn = getattr(mod, "session_tasks", None)
-    if not callable(fn):
-        return None
-    listed = getattr(mod, "LISTED_STATUSES", None) or ("todo", "ready", "running", "scheduled", "review",
-                                                        "blocked", "triage")
-    return fn, tuple(dict.fromkeys(tuple(listed) + ("done", "archived")))  # what `chat-tasks` lists
-
-
-def _watch_sql(c: sqlite3.Connection) -> str:
-    """SQL (alias ``t``) that is 1 for a watch park: a card parked ``scheduled`` with ``kanban_schedule(watch=true)``.
-    Core's own predicate (``hermes_cli.kanban_watch``), which ``session_tasks`` / ``hermes kanban chat-tasks`` and
-    the chat counts use to leave a watch out of the chat's open work. An older core (no module or no
-    ``not_watch_sql``), a non-string result or a predicate that does not run on this board: ``0`` (no watches), as
-    ``_core_projection`` degrades to local-only. Core's own "no watches" answer for a board without park payloads
-    (a constant true predicate, however it is spelled) negates to false here, so it needs no special case."""
-    try:
-        from hermes_cli.kanban_watch import not_watch_sql
-        expr = not_watch_sql(c, "t")
-        if not isinstance(expr, str) or not expr.strip():
-            return "0"
-        expr = f"(not ({expr}))"
-        c.execute(f"select {expr} from tasks t limit 0").fetchall()
-        return expr
-    except Exception:  # noqa: BLE001 -- the live list never breaks on core's predicate
-        return "0"
-
-
-class _NoProjection(Exception):
-    """No core, a broken core, or a core without ``session_tasks``: local-only, not worth a log line."""
-
-
-def _read_projection(ids: list[str]) -> Any:
-    """Import core's projection and read ``ids``' rows. Runs on a reader thread with ``_remote_busy`` held, so the
-    cold import is bounded by the turn's budget too (it can take a large part of a cold process's first read)."""
-    probe = _core_projection()
-    if probe is None:
-        raise _NoProjection()
-    fn, statuses = probe
-    try:
-        return fn(ids, statuses, stale_ok=True)
-    except TypeError:  # a core whose session_tasks predates stale_ok
-        return fn(ids, statuses)
-
-
-WARM_SESSION = "ask-gate-projection-warmup"  # no chat has this id: the read returns nothing, but walks every path
+def _persisted_state():
+    import importlib.util
+    spec = importlib.util.spec_from_file_location(__name__ + '_persisted_state', Path(__file__).with_name('persisted_state.py'))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
 def warm_projection() -> bool:
-    """Pay a fresh process's cold projection read (2.5 s live: imports, board/replica path and reader caches) once,
-    off-turn: called from a daemon thread at plugin register. Holds ``_remote_busy`` like a turn's read, so a turn
-    arriving meanwhile waits for it within its own budget instead of starting a second cold read. True on a read."""
-    with _remote_busy:
-        t0 = time.monotonic()
-        try:
-            _read_projection([WARM_SESSION])
-        except _NoProjection:
-            return False
-        except BaseException as exc:  # noqa: BLE001 -- a warm-up never raises into a daemon thread's stderr
-            log_event("linked_remote_warm", ok=False, error=f"{type(exc).__name__}: {exc}"[:300])
-            return False
-        log_event("linked_remote_warm", ok=True, seconds=round(time.monotonic() - t0, 3))
-        return True
+    # Kept for registration compatibility; publication reads have no cold producer.
+    return True
 
 
 def _hr_dict(value: Any) -> dict | None:
@@ -435,56 +362,52 @@ def _board_path(board: Any) -> Path | None:
 
 
 def projected_cards(session_id: str, timeout: float | None = None) -> list[dict] | None:
-    """This chat's cards (its compression lineage) from core's projection, shaped like ``linked_cards`` rows;
-    None when it cannot be read (no/older core, an error, or no answer within ``REMOTE_TIMEOUT_S``)."""
-    deadline = time.monotonic() + (REMOTE_TIMEOUT_S if timeout is None else timeout)
-    ids = answer_lineage(session_id)
-    # One read at a time: a read already in flight (the register-time warm-up, or an earlier turn's timed-out read)
-    # is waited out for what is left of this turn's budget, then this turn reads warm caches; never a second read.
-    if not _remote_busy.acquire(timeout=max(0.0, deadline - time.monotonic())):
-        log_event("linked_remote_unavailable", session=session_id, reason="previous read still running")
+    """Read the persisted lineage publication; absent/unreadable is unknown, not local fallback."""
+    reader = _persisted_state()
+    try:
+        objects = reader.read_states(home() / 'state.db', session_id)
+        if not objects or not reader.known(objects[0]):
+            return None
+        rows = list(reader.card_rows(objects[0]))
+        for row in rows:
+            # History/content only: current lifecycle and human ownership remain
+            # from SessionState. Never look up a remote id on a local board.
+            if not row['remote']:
+                path = _board_path(row['board'])
+                row['db'] = str(path) if path else None
+                if path:
+                    try:
+                        conn = _ro(path)
+                        try:
+                            raw = conn.execute('SELECT human_request FROM tasks WHERE id=?', (row['id'],)).fetchone()
+                        finally:
+                            conn.close()
+                        if raw and (historical := _hr_dict(raw[0])):
+                            row['human_request'] = {**historical, **(row['human_request'] or {})}
+                    except sqlite3.Error:
+                        pass
+                    try:
+                        conn = _ro(path)
+                        try:
+                            owner = conn.execute('SELECT session_id FROM tasks WHERE id=?', (row['id'],)).fetchone()
+                            reasons = [json.loads(r[0] or '{}').get('reason') for r in conn.execute(
+                                'SELECT delivery_metadata FROM kanban_notify_subs WHERE task_id=? AND chat_id=?',
+                                (row['id'], session_id))]
+                            row['notice_only'] = bool(owner and owner[0] != session_id and reasons
+                                                      and all(r in ('touch', 'send_refused') for r in reasons))
+                        finally:
+                            conn.close()
+                    except (sqlite3.Error, ValueError, AttributeError):
+                        pass
+        # Passive watches are core-published presentation, never lifecycle authority.
+        for watch in objects[0].get('session', {}).get('watches', []):
+            rows.append({'id': watch['id'], 'key': 'watch:' + watch['id'],
+                         'title': watch.get('label') or watch['id'], 'status': 'scheduled',
+                         'watch': True, 'pinned': False, 'notice_only': False, 'remote': False,
+                         'session_state_rev': objects[0]['rev'], 'human_request': None})
+        return rows
+    except (OSError, sqlite3.Error, ValueError, KeyError):
         return None
-    box: dict[str, Any] = {}
-
-    def run() -> None:
-        try:
-            box["rows"] = _read_projection(ids)
-        except _NoProjection:
-            box["nocore"] = True
-        except BaseException as exc:  # noqa: BLE001 -- any failure means local-only, never a broken turn
-            box["err"] = f"{type(exc).__name__}: {exc}"
-        finally:
-            _remote_busy.release()
-    t = threading.Thread(target=run, name="ask-gate-linked-remote", daemon=True)
-    t.start()
-    t.join(max(0.0, deadline - time.monotonic()))
-    rows = box.get("rows")
-    if box.get("nocore"):
-        return None
-    if t.is_alive() or not isinstance(rows, list):
-        log_event("linked_remote_unavailable", session=session_id,
-                  reason="timeout" if t.is_alive() else box.get("err") or "no rows")
-        return None
-    out = []
-    for r in rows:
-        if not isinstance(r, dict) or not is_card_id(r.get("id")):
-            continue
-        remote = bool(r.get("remote"))
-        out.append({"id": r["id"], "title": r.get("title"), "status": r.get("status"),
-                    "assignee": r.get("assignee"), "created": r.get("created_at"),
-                    "completed": r.get("completed_at"),
-                    "db": None if remote else (str(p) if (p := _board_path(r.get("board"))) else None),
-                    "block_kind": r.get("block_kind"), "human_request": _hr_dict(r.get("human_request")),
-                    "notice_only": False, "remote": remote, "key": r.get("key") if remote else None,
-                    "stale": bool(r.get("stale")) if remote else False})
-    return out
-
-
-def _needs_person(card: dict) -> bool:
-    status = card.get("status")
-    if status in _FINAL or status == "unknown":  # unknown = core's done-but-unreleased obligation
-        return False
-    return status in ("blocked", "review") or bool(card.get("human_request"))
 
 
 def linked_cards(session_id: str, limit: int = 15, db_paths: list[Path] | None = None) -> list[dict]:
@@ -493,108 +416,15 @@ def linked_cards(session_id: str, limit: int = 15, db_paths: list[Path] | None =
 
 
 def linked_state(session_id: str, limit: int = 15, db_paths: list[Path] | None = None) -> tuple[list[dict], bool]:
-    """(cards, complete). Cards created by this chat or notifying it (kanban_notify_subs), newest first, plus the
-    cards core's chat projection lists for it on other gateways (``projected_cards``). ``complete`` is False when
-    that projection could not be read: the list then holds this gateway's cards only. Explicit ``db_paths`` read
-    exactly those boards (complete by the caller's choice).
+    """One persisted publication, including remote owners. No board-status fallback.
 
-    The ``limit`` newest cards, plus every open card that needs a person (blocked, in review, or carrying a
-    human_request) however old: in a long chat the oldest cards drop out of a recency list first, and those are
-    the ones blocked on David (self-heal agent-d9399023fc). Pinned cards plus the chat's open cards are capped at
-    LINKED_CAP by dropping the oldest non-pinned ones (a pinned card is never cut). Local watch parks
-    (``_watch_sql``) are listed outside that cap and never cut, so the list can exceed LINKED_CAP by their number
-    (as it can through pinned cards alone). A remote watch card has no watch flag in core's projection: it is an
-    ordinary open card."""
-    out: list[dict] = []
+    db_paths is retained for call compatibility, not an alternate status authority.
+    The canonical linked set is not recency-truncated by this consumer.
+    """
     if not session_id:
-        return out, True
-    for p in db_paths if db_paths is not None else boards():
-        try:
-            c = _ro(p)
-            cols = _task_cols(c)
-            extra = ", " + ", ".join(f"t.{x}" if x in cols else "null" for x in ("block_kind", "human_request"))
-            watch = _watch_sql(c)  # a watch park: listed and marked, never open work or a pinned ask
-            extra += f", {watch}"
-            base = f"select t.id, t.title, t.status, t.assignee, t.created_at, t.completed_at{extra} from tasks t "
-            needs = (f"not {watch} and t.status not in ('done','archived','cancelled') "
-                     "and (t.status in ('blocked','review')"
-                     + (" or t.human_request is not null" if "human_request" in cols else "") + ")")
-            rows = c.execute(base + "where t.session_id=? order by t.created_at desc limit ?",
-                             (session_id, limit)).fetchall()
-            # Every open card counts, however old: it is the chat's live work (the recency window above is for
-            # finished ones). Bounded only as a runaway guard; the cap below says how many it cut.
-            rows += c.execute(base + "where t.session_id=? and t.status not in ('done','archived','cancelled') "
-                              "order by t.created_at desc limit ?", (session_id, _OPEN_READ_MAX)).fetchall()
-            pinned = c.execute(base + f"where t.session_id=? and {needs}", (session_id,)).fetchall()
-            try:  # cards created elsewhere but notifying this chat count too (matches the sidebar count)
-                sub = "t.id in (select task_id from kanban_notify_subs where chat_id=?)"
-                rows += c.execute(base + f"where {sub} order by t.created_at desc limit ?",
-                                  (session_id, limit)).fetchall()
-                rows += c.execute(base + f"where {sub} and t.status not in ('done','archived','cancelled') "
-                                  "order by t.created_at desc limit ?", (session_id, _OPEN_READ_MAX)).fetchall()
-                pinned += c.execute(base + f"where {sub} and {needs}", (session_id,)).fetchall()
-            except sqlite3.Error:
-                pass
-            pin_ids = {r[0] for r in pinned}
-            # A touch-only sub (comment/link/unblock on someone else's card) notifies the chat but the sidebar does
-            # not count it as the chat's work (core kanban_session_activity.COUNTED_SUB_REASONS). Mark it, so a
-            # green chat with open "linked" cards reads as notice-only, not as tracking drift.
-            try:
-                untracked = {r[0] for r in c.execute(
-                    "select s.task_id from kanban_notify_subs s join tasks t on t.id = s.task_id "
-                    "where s.chat_id=? and coalesce(t.session_id,'') != ? and json_valid(s.delivery_metadata) "
-                    "and json_extract(s.delivery_metadata, '$.reason') in ('touch', 'send_refused') "
-                    "and s.task_id not in (select task_id from kanban_notify_subs where chat_id=? and "
-                    "(not json_valid(delivery_metadata) or coalesce(json_extract(delivery_metadata, '$.reason'), '') "
-                    "not in ('touch', 'send_refused')))", (session_id, session_id, session_id))}
-            except sqlite3.Error:
-                untracked = set()
-            for r in rows + pinned:
-                hr = None
-                if r[7]:
-                    try:
-                        hr = json.loads(r[7]) if isinstance(r[7], str) else None
-                    except ValueError:
-                        hr = {"action": str(r[7])}
-                out.append({"id": r[0], "title": r[1], "status": r[2], "assignee": r[3],
-                            "created": r[4], "completed": r[5], "db": str(p), "block_kind": r[6],
-                            "human_request": hr if isinstance(hr, dict) else None, "pinned": r[0] in pin_ids,
-                            "notice_only": r[0] in untracked, "remote": False, "key": None, "stale": False,
-                            "watch": bool(r[8])})
-            c.close()
-        except sqlite3.Error:
-            continue
-    complete = True
-    if db_paths is None:
-        projected = projected_cards(session_id)
-        if projected is None:
-            complete = False
-        else:  # local rows win: they carry the board path, the notice-only mark and the recency window
-            have = {x["id"] for x in out}
-            for x in projected:
-                if x["id"] not in have:
-                    have.add(x["id"])
-                    out.append({**x, "pinned": _needs_person(x)})
-    seen: set[str] = set()
-    out = [x for x in sorted(out, key=lambda x: (not x["pinned"], -(x.get("created") or 0)))
-           if not (x["id"] in seen or seen.add(x["id"]))]
-    # Pinned (needs a person) cards are never cut. Then the chat's open cards, newest first, up to LINKED_CAP: they
-    # are its live work, so they rank ahead of every done/archived row. Finished rows (and another chat's card that
-    # only notifies this one) fill what is left of the ``limit`` recency window. Open cards past the cap are counted
-    # in ``more_open``, which the block prints, so nothing is cut silently. A watch park is not open work (core's
-    # chat-tasks leaves it out, so ``more_open`` matches it), but it is a pending check the agent must name: it is
-    # always listed, with its mark, outside the cap.
-    pins = [x for x in out if x["pinned"]]
-    watches = [x for x in out if not x["pinned"] and x.get("watch")]
-    room = max(0, LINKED_CAP - len(pins))
-    live = [x for x in out if not x["pinned"] and _is_open(x)]
-    rest = [x for x in out if not x["pinned"] and not _is_open(x) and not x.get("watch")]
-    keep_live = live[:room]
-    keep_rest = rest[:max(0, min(limit, room) - len(keep_live))]
-    cards = CardList(sorted(pins + keep_live + watches + keep_rest, key=lambda x: x.get("created") or 0,
-                            reverse=True))
-    cards.more_open = len(live) - len(keep_live)
-    return cards, complete
+        return CardList(), True
+    rows = projected_cards(session_id)
+    return CardList(rows or []), rows is not None
 
 
 _OPEN_READ_MAX = 500  # per board query: a runaway guard, far above any chat's open cards
@@ -606,15 +436,14 @@ class CardList(list):
 
 
 def _is_open(card: dict) -> bool:
-    """The chat's own unfinished work (local or remote); a notice-only card is another chat's work, and a watch
-    park (``_watch_sql``) is a later check that does not hold the chat open, as core's ``session_tasks`` counts."""
+    """The chat's own unfinished published work; notices and passive watches do not hold it open."""
     return card.get("status") not in _FINAL and not card.get("notice_only") and not card.get("watch")
 
 
 def waiting_on_david(cards: list[dict]) -> list[dict]:
-    """Listed cards blocked on a person: blocked with a human_request, or blocked with no typed agent-side kind."""
-    return [x for x in cards if x.get("status") == "blocked"
-            and (x.get("human_request") or (x.get("block_kind") or "") not in _NO_HUMAN_KINDS)]
+    """Core-classified unresolved human asks, never blocked-kind heuristics."""
+    return [c for c in cards if c.get('blocked_on') == 'human' and c.get('red')
+            and not c.get('resolution') and not c.get('stale')]
 
 
 _DROP_CAUSE = {"resolved_check_broken": "its probe kept failing", "resolved_check_lost": "its probe went missing"}
@@ -669,21 +498,39 @@ def denied_wait(text: str, cards: list[dict]) -> tuple[str, list[dict]] | None:
 
 
 def card_status(ids: list[str], db_paths: list[Path] | None = None) -> dict[str, dict]:
-    """Live status of arbitrary card ids (mentioned in a reply), any board."""
-    out: dict[str, dict] = {}
-    if not ids:
+    """Published linked cards only. Ambiguous bare ids have no status authority."""
+    try:
+        reader = _persisted_state()
+        objects = reader.read_states(home() / 'state.db')
+        cards = {}
+        for obj in objects:
+            for row in reader.card_rows(obj):
+                if reader.known(obj):
+                    cards[row['key']] = row
+                else:
+                    # A newer incomplete publication cannot revive an older verdict.
+                    cards.pop(row['key'], None)
+        out = {}
+        for token in ids:
+            hits = [row for key, row in cards.items() if token == key or token == row['id']]
+            if len(hits) == 1:
+                row = {**hits[0], 'result': ''}
+                if not row['remote'] and (path := _board_path(row['board'])):
+                    # Completion prose is action-equivalence evidence only. The
+                    # deterministic status verdict above came from SessionState.
+                    try:
+                        conn = _ro(path)
+                        try:
+                            raw = conn.execute('SELECT result FROM tasks WHERE id=?', (row['id'],)).fetchone()
+                        finally:
+                            conn.close()
+                        row['result'] = str((raw or [''])[0] or '')[:300]
+                    except sqlite3.Error:
+                        pass
+                out[token] = row
         return out
-    ph = ",".join("?" * len(ids))
-    for p in db_paths if db_paths is not None else boards():
-        try:
-            c = _ro(p)
-            for r in c.execute(f"select id, title, status, completed_at, result from tasks where id in ({ph})", ids):
-                out[r[0]] = {"id": r[0], "title": r[1], "status": r[2], "completed": r[3],
-                             "result": (r[4] or "")[:300]}
-            c.close()
-        except sqlite3.Error:
-            continue
-    return out
+    except (OSError, sqlite3.Error, ValueError, KeyError):
+        return {}
 
 
 def placed_copy(db: str | Path, task_id: str) -> dict | None:
@@ -712,18 +559,6 @@ def placed_copy(db: str | Path, task_id: str) -> dict | None:
     return {"gateway": gw, "task_id": rid} if gw and rid else None
 
 
-def hub_replica(gateway: str, timeout: float = 8) -> list[dict] | None:
-    """Tasks of another gateway as the hub replica sees them (`hermes-hub tasks --gw X --all --json`)."""
-    import subprocess
-    try:
-        r = subprocess.run(["hermes-hub", "tasks", "--gw", gateway, "--all", "--json"],
-                           capture_output=True, text=True, timeout=timeout)
-        data = json.loads(r.stdout) if r.returncode == 0 else None
-    except (OSError, ValueError, subprocess.SubprocessError):
-        return None
-    return data if isinstance(data, list) else None
-
-
 def card_ref(card: dict) -> str:
     """The card's id; a card owned by another gateway is owner-qualified (``gateway/profile/board/id``), so the
     agent knows it is not on this gateway's board."""
@@ -731,35 +566,23 @@ def card_ref(card: dict) -> str:
 
 
 def render_cards(cards: list[dict], replica=None) -> str:
-    """One line per card; a card whose copy was forwarded to another gateway gets `-> gw:id <live status>`.
-    ``replica(gateway)`` returns that gateway's task dicts (default: the hub replica); None = unreachable."""
-    replica = replica or hub_replica
-    cache: dict[str, list[dict] | None] = {}
+    """Render published status and retained custody hints; never fetch a replica."""
     lines = []
     for c in cards:
-        when = f", completed {fmt_ts(c['completed'])}" if c.get("completed") else ""
-        line = f"- {card_ref(c)} [{c['status']}{when}] {str(c.get('title') or '')[:90]}"
-        if c.get("stale"):
-            line += " (replica stale: kanban_show it before relying on this status)"
-        pc = placed_copy(c["db"], c["id"]) if c.get("db") else None
-        if pc:
-            gw = pc["gateway"]
-            if gw not in cache:
-                try:
-                    cache[gw] = replica(gw)
-                except Exception:
-                    cache[gw] = None
-            rows = cache[gw]
-            hit = next((t for t in rows or [] if t.get("id") == pc["task_id"]), None)
-            live = (hit or {}).get("status") or ("not in replica" if rows is not None else "status unknown")
-            line += f" -> {gw}:{pc['task_id']} {live}"
-        if c.get("watch") and c.get("status") not in _FINAL:
+        line = (f"- {c.get('key') or c['id']} [{c['status']}] "
+                f"{str(c.get('title') or '')[:90]} (SessionState rev {c.get('session_state_rev', '?')})")
+        if c.get('stale'):
+            line += " (source unknown: do not rely on a remembered lifecycle)"
+        if c.get('watch'):
             line += (" (watch: a pending check parked until it wakes; it does not hold this chat open, but asked "
                      "about the chat's state, name this check and do not say everything is finished)")
-        if c.get("notice_only") and c.get("status") not in _FINAL:
+        if c.get('notice_only') and c.get('status') not in _FINAL:
             line += " (notices only: another chat's card, not counted in this chat's status; shepherd it to track)"
+        pc = placed_copy(c['db'], c['id']) if c.get('db') else None
+        if pc:
+            line += f" -> {pc['gateway']}:{pc['task_id']} (placement custody; status only from its owner-qualified SessionState card)"
         lines.append(line)
-    return "\n".join(lines)
+    return '\n'.join(lines)
 
 
 def newer_waiting_comment(card: dict, session_id: str) -> str:
@@ -806,18 +629,19 @@ def l1_block(session_id: str, ledger: "Ledger | None", db_paths: list[Path] | No
     cards, complete = linked_state(session_id, db_paths=db_paths)
     answered = ledger.relevant(session_id, limit=8) if ledger else []
     stopped = ledger.workflow_stopped(session_id) if ledger else False
-    if not cards and not answered and not stopped:
+    if not cards and not answered and not stopped and complete:
         return None
-    parts = ["[ask-gate] Live state, read from the database just now. It outranks anything you remember about "
-             "these cards; completion notices reach the chat late."]
+    parts = ["[ask-gate] Persisted core SessionState and answered-ask history. The published revision, not "
+             "remembered cards or delayed notices, owns session status."]
+    if not complete:
+        parts.append("SessionState unavailable or coverage unknown. This is NOT evidence that no cards or human "
+                     "asks remain; do not claim completion or that nothing needs the user from this read.")
     if stopped:
         parts.append("The current workflow is terminal by an explicit user stop. Do not execute it, "
                      "request action, or reopen it. Only an explicit current-workflow resume can lift this state; "
                      "resuming does not grant approvals or clear retired account/action records.")
     if cards:
-        head = "Cards linked to this chat" + ("" if complete else (
-            " (local cards only: the cards this chat placed on other gateways could not be read just now, so this "
-            "list and the waiting list below may be incomplete; `hermes kanban chat-tasks <chat>` lists them all)"))
+        head = "Cards linked to this chat (persisted SessionState)"
         more = getattr(cards, "more_open", 0)
         tail = f"\n{more} more open cards: run `hermes kanban chat-tasks {session_id}`" if more else ""
         parts.append(head + ":\n" + render_cards(cards) + tail)

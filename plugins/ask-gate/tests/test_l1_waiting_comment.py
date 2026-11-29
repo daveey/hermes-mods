@@ -59,6 +59,8 @@ def control(tmp_path):
 
 
 def lines(gate, *dbs):
+    from persisted_fixture import publish_boards
+    publish_boards(gate, "chat", dbs)
     out = gate.core.l1_block("chat", None, db_paths=list(dbs))
     block = out.split("Waiting on David now:\n", 1)[1].split("\n\n", 1)[0]
     return {ln[2:].split(":", 1)[0]: ln for ln in block.splitlines() if ln.startswith("- t_")}

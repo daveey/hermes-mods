@@ -18,26 +18,26 @@ def _db(tmp_path):
     return db
 
 
-def test_archived_origin_shows_still_scheduled_remote_copy(tmp_path, gate):
-    core = gate.core
-    cards = core.linked_cards("chat", db_paths=[_db(tmp_path)])
-    asked = []
+def test_archived_origin_keeps_custody_and_published_remote_copy(tmp_path, gate):
+    from persisted_fixture import publish_boards
+    from test_l1_remote_cards import row
+    db = _db(tmp_path)
+    remote = row(tid='t_remote', status='scheduled', gateway='macbook')
+    publish_boards(gate, 'chat', [db], extra_rows=[remote])
+    cards = gate.core.linked_cards('chat')
+    def forbidden(gw):
+        raise AssertionError('replica status fetch')
+    out = gate.core.render_cards(cards, replica=forbidden)
+    assert 'default/t_origin [archived]' in out
+    assert '-> macbook:t_remote (placement custody;' in out
+    assert remote['key'] + ' [scheduled]' in out
+    assert 'default/t_plain [running]' in out
 
-    def replica(gw):
-        asked.append(gw)
-        return [{"id": "t_remote", "status": "scheduled"}]
-    out = core.render_cards(cards, replica=replica).splitlines()
-    assert any(l.startswith("- t_origin [archived") and l.endswith("-> macbook:t_remote scheduled") for l in out)
-    assert [l for l in out if "t_plain" in l][0].endswith("plain")  # unforwarded card unchanged
-    assert asked == ["macbook"]
 
-
-def test_unreachable_or_missing_replica_is_stated_not_hidden(tmp_path, gate):
-    core = gate.core
-    cards = core.linked_cards("chat", db_paths=[_db(tmp_path)])
-    assert core.render_cards(cards, replica=lambda gw: None).count("status unknown") == 1
-    assert "not in replica" in core.render_cards(cards, replica=lambda gw: [])
-
-    def boom(gw):
-        raise RuntimeError("x")
-    assert "status unknown" in core.render_cards(cards, replica=boom)
+def test_missing_owner_publication_retains_placement_not_invented_replica_status(tmp_path, gate):
+    from persisted_fixture import publish_boards
+    db = _db(tmp_path)
+    publish_boards(gate, 'chat', [db])
+    out = gate.core.render_cards(gate.core.linked_cards('chat'), replica=lambda gw: (_ for _ in ()).throw(AssertionError()))
+    assert '-> macbook:t_remote' in out and 'status only from its owner-qualified SessionState card' in out
+    assert 't_remote [scheduled]' not in out

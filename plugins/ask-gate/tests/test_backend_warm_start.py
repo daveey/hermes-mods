@@ -53,66 +53,26 @@ class _Context:
         pass
 
 
-def test_backend_register_returns_while_real_daemon_warm_is_pending(gate, monkeypatch):
+def test_backend_register_never_starts_a_consumer_producer(gate, monkeypatch):
     monkeypatch.setenv("HERMES_ALWAYS_ON_BACKEND", "9148")
-    monkeypatch.delenv("ASK_GATE_WARM_JOIN_S", raising=False)
     monkeypatch.delenv("ASK_GATE_NO_PREWARM", raising=False)
-    started, release, finished = threading.Event(), threading.Event(), threading.Event()
-    daemon = []
-
-    def warm():
-        daemon.append(threading.current_thread().daemon)
-        started.set()
-        try:
-            release.wait(8)
-        finally:
-            finished.set()
-
-    monkeypatch.setattr(gate.core, "warm_projection", warm)
+    monkeypatch.setattr(gate.core, "warm_projection", lambda: pytest.fail('consumer warm producer'))
     ctx = _Context()
-    try:
-        began = time.monotonic()
-        gate.register(ctx)
-        assert time.monotonic() - began < 0.5
-        assert started.wait(2) and daemon == [True]
-        assert not finished.is_set()
-        assert ctx.hooks == {"pre_llm_call": gate.pre_llm_call, "post_tool_call": gate.post_tool_call,
-                             "pre_tool_call": gate.pre_tool_call, "pre_final_gate": gate.pre_final_gate}
-    finally:
-        release.set()
-        assert finished.wait(2)
+    began = time.monotonic()
+    gate.register(ctx)
+    assert time.monotonic() - began < 0.5
+    assert ctx.hooks == {"pre_llm_call": gate.pre_llm_call, "post_tool_call": gate.post_tool_call,
+                         "pre_tool_call": gate.pre_tool_call, "pre_final_gate": gate.pre_final_gate}
 
 
-def test_immediate_backend_turn_reports_incomplete_then_recovers(gate, monkeypatch, board, tmp_path):
+def test_immediate_backend_turn_unknown_until_publication_then_recovers(gate, monkeypatch, tmp_path):
+    from persisted_fixture import publish_boards
     monkeypatch.setenv("HERMES_ALWAYS_ON_BACKEND", "9148")
-    monkeypatch.delenv("ASK_GATE_WARM_JOIN_S", raising=False)
-    monkeypatch.delenv("ASK_GATE_NO_PREWARM", raising=False)
-    monkeypatch.setattr(gate.core, "REMOTE_TIMEOUT_S", 0.05)
-    board("t_cafe0123456789ab", "running", session="chat")
-    monkeypatch.setattr(gate.core, "boards", lambda: [tmp_path / "kanban.db"])
-    started, release = threading.Event(), threading.Event()
-    calls = []
-
-    def read(ids):
-        calls.append(ids)
-        if ids == [gate.core.WARM_SESSION]:
-            started.set()
-            assert release.wait(8)
-        return []
-
-    monkeypatch.setattr(gate.core, "_read_projection", read)
-    try:
-        gate.register(_Context())
-        assert started.wait(2)
-        began = time.monotonic()
-        cards, complete = gate.core.linked_state("chat")
-        assert not complete and [card["id"] for card in cards] == ["t_cafe0123456789ab"]
-        assert time.monotonic() - began < 0.5
-        assert "local cards only" in gate.core.l1_block("chat", None)
-        assert calls == [[gate.core.WARM_SESSION]]  # no second cold read
-    finally:
-        release.set()
-        assert gate.core._remote_busy.acquire(timeout=2)
-        gate.core._remote_busy.release()
-    cards, complete = gate.core.linked_state("chat")
-    assert complete and [card["id"] for card in cards] == ["t_cafe0123456789ab"]
+    gate.register(_Context())
+    assert gate.core.linked_state('chat') == ([], False)
+    assert 'coverage unknown' in gate.core.l1_block('chat', None)
+    publish_boards(gate, 'chat', [])
+    began = time.monotonic()
+    assert gate.core.linked_state('chat') == ([], True)
+    assert time.monotonic() - began < 0.5
+    assert gate.core.l1_block('chat', None) is None

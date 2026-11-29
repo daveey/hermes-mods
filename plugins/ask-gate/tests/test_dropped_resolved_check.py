@@ -41,13 +41,16 @@ def test_unknown_or_missing_reason_still_warns(gate):
 
 
 def test_l1_block_digest_warns_prominently(tmp_path, gate):
-    out = gate.core.l1_block("chat", None, db_paths=[_db(tmp_path, DROPPED)])
+    from persisted_fixture import publish_boards
+    db = _db(tmp_path, DROPPED)
+    publish_boards(gate, "chat", [db])
+    out = gate.core.l1_block("chat", None, db_paths=[db])
     sec = out.split("Waiting on David now:")[1]
     assert "Automatic detection stopped" in sec and "manual unblock" in sec and "notice automatically" in sec
     assert sec.index("Automatic detection stopped") < sec.index("notice automatically")
 
 
 def test_denied_wait_nudge_names_drop(gate):
-    cards = [{"id": "t_00000000dropped", "status": "blocked", "human_request": DROPPED}]
+    cards = [{"id": "t_00000000dropped", "status": "blocked", "blocked_on": "human", "red": True, "human_request": DROPPED}]
     hit = gate.core.denied_wait("Nothing is waiting on you.", cards)
     assert hit and "Automatic detection stopped" in gate.core.card_ask(hit[1][0], 120)

@@ -28,12 +28,16 @@ def _db(tmp_path, n_done=16, blocked=True, human=True):
 
 def test_old_blocked_card_survives_many_newer_cards(tmp_path, gate):
     db = _db(tmp_path)
+    from persisted_fixture import publish_boards
+    publish_boards(gate, "chat", [db])
     ids = [x["id"] for x in gate.core.linked_cards("chat", db_paths=[db])]
     assert "t_0000blockedc0de" in ids
 
 
 def test_l1_block_names_what_waits_on_david(tmp_path, gate):
     db = _db(tmp_path)
+    from persisted_fixture import publish_boards
+    publish_boards(gate, "chat", [db])
     out = gate.core.l1_block("chat", None, db_paths=[db])
     assert "t_0000blockedc0de [blocked" in out
     assert "Waiting on David now:" in out
@@ -55,25 +59,32 @@ def test_blocked_card_is_never_cut_even_past_the_cap(tmp_path, gate):
         c.execute("insert into tasks values (?,?,?,?,?,?,?,?,?,?)",
                   (f"t_new{i:012x}", "n", "done", "a", 1000.0 + i, 2000.0, "", "chat", None, None))
     c.commit(); c.close()
+    from persisted_fixture import publish_boards
+    publish_boards(gate, "chat", [db])
     ids = [x["id"] for x in gate.core.linked_cards("chat", db_paths=[db])]
     assert all(f"t_blk{i:012x}" in ids for i in range(30))
 
 
 def test_finished_only_chat_is_unchanged(tmp_path, gate):
     db = _db(tmp_path, n_done=20, blocked=False)
+    from persisted_fixture import publish_boards
+    publish_boards(gate, "chat", [db])
     cards = gate.core.linked_cards("chat", db_paths=[db])
-    assert [x["id"] for x in cards] == [f"t_done{i:012x}" for i in range(19, 4, -1)]  # the 15 newest, as before
+    assert {x["id"] for x in cards} == {f"t_done{i:012x}" for i in range(20)}  # complete published set; no consumer recency loss
     assert "Waiting on David" not in gate.core.l1_block("chat", None, db_paths=[db])
 
 
 def test_legacy_board_without_human_request_columns_still_lists(board, gate, tmp_path):
     board("t_aaaaaaaa", "blocked", title="Other", created=1100.0)
     out = gate.core.l1_block("s1", None, db_paths=[tmp_path / "kanban.db"])
-    assert "t_aaaaaaaa [blocked" in out and "Waiting on David now:" in out
+    assert "t_aaaaaaaa [blocked" in out
+    assert "Waiting on David now:" not in out  # core has no human ask without typed request evidence
 
 
 # ---- detection: a "nothing waits on you" reply while a linked card is blocked on David ---------------------
 def _wire(gate, monkeypatch, db):
+    from persisted_fixture import publish_boards
+    publish_boards(gate, "chat", [db])
     real = gate.core.linked_cards
     monkeypatch.setattr(gate.core, "linked_cards", lambda sid, limit=15, db_paths=None: real(sid, limit, [db]))
 

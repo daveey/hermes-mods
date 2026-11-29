@@ -1723,19 +1723,8 @@ def _warm_join_s() -> float:
 
 
 def _warm_projection(join: float = 0.0) -> None:
-    """Run core's chat-projection warm-up (core.warm_projection) on a daemon thread and wait up to ``join`` seconds
-    for it. A fresh process's first read takes 2.4-2.6 s live on the MacBook, over the turn's 2 s bound: a turn
-    arriving right after a bare background start still timed out (complete=False), so register pays the cold read
-    at load, bounded so a hung read never stalls startup (the daemon thread keeps the single-flight lock)."""
-    if _off() or _is_worker() or os.environ.get("ASK_GATE_NO_PREWARM"):
-        return
-    import contextvars
-    import threading
-    ctx = contextvars.copy_context()  # profile-scoped home resolution is context-bound, as in _prewarm
-    t = threading.Thread(target=ctx.run, args=(core.warm_projection,), name="ask-gate-projection-warm", daemon=True)
-    t.start()
-    if join > 0:
-        t.join(join)
+    """Compatibility no-op: persisted SessionState has no consumer producer to warm."""
+    return None
 
 
 def register(ctx) -> None:
