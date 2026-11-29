@@ -276,7 +276,10 @@ whenever it re-checks them (after a restart, on card create, or in the hourly ba
 can return.
 
 Never archive pinned sessions, anything with an open PR or open card, or anything ambiguous: list
-those for the user instead. Done cards: `hermes kanban archive <id>` only after reporting them.
+those for the user instead. Splitting a chat into new sessions doesn't free it: if a stop notice names it as an open
+card's `Recorded renewal authority`, archiving strands the next renewal. Moving that authority is
+`hermes kanban delegate grant --session <new> --reason ...`, which refuses agents (`not_human`), so keep the chat
+until the card finishes and say why. Done cards: `hermes kanban archive <id>` only after reporting them.
 
 ## Ledger (source of truth across compaction)
 
