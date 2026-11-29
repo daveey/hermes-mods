@@ -6,7 +6,10 @@ A macOS permission ask (Screen Recording, Accessibility, "grant it at the Mac") 
    `sqlite3 '/Library/Application Support/com.apple.TCC/TCC.db' "select service,client,auth_value from access where service in ('kTCCServiceScreenCapture','kTCCServiceAccessibility')"`
    An `auth_value` of 2 means allowed. Use the system TCC.db: the user-level one is unreadable over ssh.
 2. A worker that only probed `screencapture` over ssh has not checked these grants.
-3. Often some client already holds the permission: sshd for input, or an installed app for capture. Then re-plan the
-   card onto that client, with no new grant.
+3. Before reusing an existing grant, bind its client to the intended account and GUI session. Read the hostname,
+   physical-console UID (`stat -f '%u' /dev/console`), target runner UID and fixed-client TCC rows. An allowed
+   sshd client in the console user's route does not qualify a separate virtual test session. Re-plan onto an
+   existing client only within the approved account/session boundary; otherwise preserve the isolated-session
+   setup ask. A grant row alone proves neither runner readiness nor permission to borrow the physical console.
 
 Never forward the ask to David before this read.
