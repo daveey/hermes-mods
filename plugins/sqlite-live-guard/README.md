@@ -51,6 +51,25 @@ producer contract and corpus-wide transparency checks live in
 `set -euo pipefail; ls | wc -l > /tmp/n.txt` remains unsupported with or without
 that prefix.
 
+**Data-only document scope (the one narrowing of that fallback).** Backticks, braces, `$PWD`,
+`$OLDPWD`, `~+` and `~-` that are only *data* are exempt from the fallback in exactly two closed,
+whole-command shapes (design brief V4R3, task t_01a22002cdcf9346); everything else keeps its
+refusal:
+
+```
+cd ABS && cp SRC DST && grep -n PATTERN READ | cut -cA-B
+cd ABS && cp SRC DST && sed -i PROGRAM DST && sed -n Np DST
+```
+
+ABS is a canonical, symlink-free absolute path outside `/proc`, `/sys`, `/dev`; SRC/DST are plain
+relative leaves (`.md`/`.tmp` and `.md`); DST is absent or a single-link regular file that is not a
+live database inode (one `lstat`, no link followed). Only the pattern/program word may be quoted;
+PROGRAM is single-quoted `[N]s/re/repl/` statements with no flags and no unescaped `[` in a regex.
+The exemption needs the closed certificate, the full guard accepting a twin whose data is replaced
+by `x`, and every other analysis still passing on the original. Linux only, local terminal backend
+only, printable ASCII only, top-level scope only (no nested shell or ssh scope inherits it).
+Tests: `tests/test_document_scope*.py`.
+
 Split safe maintenance into a separate explicit-path command; use `swap_db.py`
 for live replacements. This fallback is deliberately conservative, not a claim
 that those shell constructs have been implemented. `find . -delete` in HOME is
