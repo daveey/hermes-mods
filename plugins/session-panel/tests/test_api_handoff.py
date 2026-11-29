@@ -255,6 +255,99 @@ def test_bounded_close_keeps_exact_custody_for_retry(isolated, monkeypatch):
     assert sys.modules['_session_panel_feed_core'].PROCESS_FEED.epoch == old.epoch
 
 
+@pytest.mark.parametrize('failure', ['before_start', 'close_exception', 'after_start', 'after_start_exception'])
+def test_failed_close_journal_recovers(isolated, monkeypatch, failure):
+    api, core, old = _held(isolated)
+    _no_workers(api, monkeypatch)
+    calls, attempted = [], []
+    def close():
+        calls.append(registration)
+        if failure in ('close_exception', 'after_start_exception') and len(calls) == 1:
+            raise RuntimeError('transient close')
+    registration = types.SimpleNamespace(close=close, stopped=threading.Event(), wake=threading.Event())
+    api._LOADER.facts_registration = registration
+    core.API_SHA = 'changed'
+    path = isolated / 'dashboard/plugin_api.py'
+    start = threading.Thread.start
+    with monkeypatch.context() as patch:
+        if failure != 'close_exception':
+            def fail_start(thread, *args, **kwargs):
+                if thread.name == 'session-panel-close':
+                    attempted.append(thread)
+                    if failure != 'before_start':
+                        start(thread, *args, **kwargs)
+                        thread.join(3)
+                        assert not thread.is_alive()
+                    raise RuntimeError('transient start')
+                return start(thread, *args, **kwargs)
+            patch.setattr(threading.Thread, 'start', fail_start)
+        with pytest.raises(RuntimeError, match='transient start|close failed'):
+            api._GENERATIONS.replace(path, timeout=.2)
+    assert sys.modules['_session_panel_feed_core'] is core
+    assert api._LOADER.facts_registration is registration
+    assert old._successor is None and api._LOADER.handoff_pending
+    assert registration.stopped.is_set() and registration.wake.is_set()
+    assert core.RESTART() is old
+    with pytest.raises(RuntimeError, match='handoff'):
+        core.INSTALL_FACTS(None, None, None)
+    api._GENERATIONS.replace(path, timeout=.5)
+    assert calls == [registration] * (2 if 'exception' in failure else 1)
+    assert old._successor is sys.modules['_session_panel_feed_core'].PROCESS_FEED
+    assert old._successor.epoch == old.epoch
+    assert api._LOADER.facts_registration is None
+    assert not api._LOADER.handoff_pending
+    assert not api._LOADER.handoff_closes
+
+
+@pytest.mark.parametrize('after_start', [False, True])
+def test_running_close_retry_never_duplicates_worker(isolated, monkeypatch, after_start):
+    api, core, old = _held(isolated)
+    _no_workers(api, monkeypatch)
+    entered, release = threading.Event(), threading.Event()
+    calls = []
+    def close():
+        calls.append(registration)
+        entered.set()
+        assert release.wait(5)
+    registration = types.SimpleNamespace(close=close)
+    api._LOADER.facts_registration = registration
+    core.API_SHA = 'changed'
+    path = isolated / 'dashboard/plugin_api.py'
+    start = threading.Thread.start
+    try:
+        with monkeypatch.context() as patch:
+            if after_start:
+                def fail_start(thread, *args, **kwargs):
+                    result = start(thread, *args, **kwargs)
+                    if thread.name == 'session-panel-close':
+                        assert entered.wait(3)
+                        raise RuntimeError('after start')
+                    return result
+                patch.setattr(threading.Thread, 'start', fail_start)
+            with pytest.raises(RuntimeError, match='after start|close did not drain'):
+                api._GENERATIONS.replace(path, timeout=.05)
+        assert entered.wait(3)
+        entry = api._LOADER.handoff_closes[id(registration)]
+        with pytest.raises(RuntimeError, match='close did not drain'):
+            api._GENERATIONS.replace(path, timeout=.05)
+        assert api._LOADER.handoff_closes[id(registration)] is entry
+        assert entry[0] is registration and entry[3].is_alive()
+        assert calls == [registration]
+        assert api._LOADER.facts_registration is registration
+        assert old._successor is None and api._LOADER.handoff_pending
+        assert sys.modules['_session_panel_feed_core'] is core
+    finally:
+        release.set()
+        entry = api._LOADER.handoff_closes.get(id(registration))
+        if entry is not None and entry[3].ident is not None:
+            entry[3].join(3)
+    api._GENERATIONS.replace(path, timeout=.5)
+    assert calls == [registration]
+    assert old._successor is sys.modules['_session_panel_feed_core'].PROCESS_FEED
+    assert old._successor.epoch == old.epoch
+    assert not api._LOADER.handoff_pending
+
+
 def test_unknown_full_call_owner_fails_closed(isolated):
     api, core, old = _held(isolated)
     owner = types.SimpleNamespace(store=object(), lock=threading.RLock(), closed=False, pending={})
