@@ -343,6 +343,15 @@ def test_unavailable_membership_is_not_withdrawal_but_confirmed_departure_is(tmp
 
 @pytest.mark.parametrize('other,stale', [(False, False), (False, True), (True, False), (True, True)])
 def test_mirrored_real_store_answer_receipt_against_owner(tmp_path, monkeypatch, request, other, stale):
+    _real_owner_courier(tmp_path, monkeypatch, request, other, stale)
+
+
+@pytest.mark.parametrize('stale', [False, True])
+def test_registered_session_state_real_owner_courier(tmp_path, monkeypatch, request, stale):
+    _real_owner_courier(tmp_path, monkeypatch, request, False, stale, session_state=True)
+
+
+def _real_owner_courier(tmp_path, monkeypatch, request, other, stale, *, session_state=False):
     guards = [getattr(p, '__file__', '') for p in request.config.pluginmanager.get_plugins()]
     if not any(str(p).endswith('/tests/conftest.py') and 'user-steps' not in str(p) for p in guards):
         pytest.skip('Run with isolated core tests.conftest guards: ' + repr(guards))
@@ -362,6 +371,7 @@ def test_mirrored_real_store_answer_receipt_against_owner(tmp_path, monkeypatch,
     from hermes_constants import set_hermes_home_override, reset_hermes_home_override
     token = set_hermes_home_override(str(owner_home))
     world = None
+    dispose = None
     try:
         kb.init_db(owner_home / 'kanban.db')
         with connect_closing(owner_home / 'kanban.db') as conn:
@@ -386,7 +396,24 @@ def test_mirrored_real_store_answer_receipt_against_owner(tmp_path, monkeypatch,
         payload = dict(requestId=request['requestId'], expectedRevision=1, idempotencyKey='user-click',
                        choiceId='answer-text' if other else 'card-0',
                        revisionText='plan-a' if other else request['choices'][0]['label'])
-        result = mirror.decide_other(source, payload) if other else store.decide(source, payload)
+        if session_state:
+            from hermes_session_state_actions import register_answer_handler, answer_handler
+            adapter = load_module('session_state_remote_decision_adapter', ROOT / 'session_state_decisions.py')
+            def handler(value):
+                return adapter.answer(lambda name: core, value, store=store, producer=mirror,
+                                      owner_for=lambda sid: dict(source, storedSessionId=sid),
+                                      hint_delivery=lambda: None)
+            dispose = register_answer_handler(handler)
+            callback = answer_handler(owner_home)
+            value = dict(request_owner=source, request_revision=1, choice_id='card-0',
+                request_id=request['requestId'], idempotency_key='user-click',
+                card='owner/default/default/' + answer['task'], episode=snap['generation'],
+                _precondition=lambda: None)
+            result = callback(value)
+            assert result['delivery'] == 'pending'
+            assert callback(value)['operation']['operationId'] == result['operation']['operationId']
+        else:
+            result = mirror.decide_other(source, payload) if other else store.decide(source, payload)
         op = result['operation']
         if stale:
             with connect_closing(owner_home / 'kanban.db') as conn:
@@ -423,6 +450,8 @@ def test_mirrored_real_store_answer_receipt_against_owner(tmp_path, monkeypatch,
             assert mirror.deliver(op) == receipt
             delivered = store.dispatch(source, op['operationId'], mirror)['operation']
             assert delivered['dispatchState'] == 'delivered'
+            if session_state:
+                assert callback(value)['delivery'] == 'committed'
             if other:
                 mirror.remote.reconcile(source)
                 opens = [r for r in store.requests(source) if r['state'] == 'open']
@@ -437,6 +466,8 @@ def test_mirrored_real_store_answer_receipt_against_owner(tmp_path, monkeypatch,
                 events = kb.list_events(conn, answer['task'])
                 assert not any(e.kind == 'unblocked' for e in events)
     finally:
+        if dispose:
+            dispose()
         if world:
             for db in world.dbs.values():
                 db.close()

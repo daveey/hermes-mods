@@ -609,6 +609,14 @@ def create_router(ledger_dir: Optional[Path] = None, state_db: Optional[Path] = 
             return recorded
         return await _on_decision(run, action)
 
+    def session_state_answer(request):
+        return _load('session_state_decisions').answer(
+            _load, request, store=store(), producer=mirror(),
+            owner_for=owner, hint_delivery=hint_delivery)
+
+    router.session_state_answer = session_state_answer
+    router.stop_session_state_delivery = stop_delivery
+
     @router.post('/client-timing')
     def client_timing(body: ClientTimingBody):
         def action():

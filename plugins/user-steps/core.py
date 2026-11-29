@@ -3577,8 +3577,8 @@ class ActionStore:
         if text is not None and not isinstance(text, str): raise ActionError('Invalid revisionText')
         return text
 
-    def decide(self, owner, decision):
-        return self._decide(owner, decision)
+    def decide(self, owner, decision, *, precondition=None, provenance=None):
+        return self._decide(owner, decision, precondition=precondition, provenance=provenance)
 
     def answer_numbered(self, owner, source_id, snapshot_digest, number, idempotency_key):
         """A numbered answer to the exact list snapshot the person was shown, then the ordinary decide contract.
@@ -3619,10 +3619,13 @@ class ActionStore:
         return self._decide(owner, {'idempotencyKey': idempotency_key}, provenance=provenance,
                             fingerprint=fingerprint, resolve=resolve)
 
-    def _decide(self, owner, decision, *, provenance=None, fingerprint=None, resolve=None, supplemental_choice=None):
+    def _decide(self, owner, decision, *, provenance=None, fingerprint=None, resolve=None, supplemental_choice=None, precondition=None):
         if resolve is None:
             text = self._check_decision(decision)
-            fingerprint = _json(dict(decision, revisionText=text))
+            bound = dict(decision, revisionText=text)
+            if provenance is not None:
+                bound['provenance'] = provenance
+            fingerprint = _json(bound)
         else:
             text = None
         ns = self._ns(owner)
@@ -3632,6 +3635,8 @@ class ActionStore:
             if existing:
                 if existing['fingerprint'] != fingerprint: raise ActionError('Idempotency key payload conflict', 409)
                 return self._operation(c, owner, existing['id'])
+            if precondition is not None:
+                precondition()
             if resolve is not None:
                 decision = resolve(c)
                 text = self._check_decision(decision)
