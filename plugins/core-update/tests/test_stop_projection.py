@@ -135,15 +135,45 @@ def test_stop_receipts_do_not_leak_profiles(tmp_path):
     assert not any(i['key'] == 'cron:work:job' for i in rows)
 
 
-def test_terminal_receipt_expires_and_survives_non_cancelled_finish(tmp_path):
+@pytest.mark.parametrize('retain_marker', [False, True])
+def test_terminal_receipt_expires_and_survives_non_cancelled_finish(tmp_path, retain_marker):
     import time
     mod = load('blockers')
     _seed_cron(tmp_path, {'job': 'Check'}, [('run1', 'job', os.getpid())])
     mod.act_on_blocker(tmp_path, {'action': 'stop', 'kind': 'cron', 'id': 'job', 'execution_id': 'run1'})
     with sqlite3.connect(tmp_path / 'cron/executions.db') as db:
         db.execute("UPDATE executions SET status='failed'")
-    (tmp_path / 'cron/cancels/run1.cancel').unlink()
+    if not retain_marker:
+        (tmp_path / 'cron/cancels/run1.cancel').unlink()
     assert not any(i['kind'] == 'cron' for i in collect(load('blockers'), tmp_path, ['cron:job']))
     old = time.time() - 301
     os.utime(tmp_path / 'cron/update-stops/run1', (old, old))
     assert any(i['kind'] == 'cron' for i in collect(mod, tmp_path, ['cron:job']))
+
+
+@pytest.mark.parametrize('failure', ['mkdir', 'touch', 'iterdir'])
+def test_stop_all_continues_when_presentation_receipts_fail(tmp_path, monkeypatch, failure):
+    from pathlib import Path
+    mod = load('blockers')
+    _seed_cron(tmp_path, {'job': 'Check'}, [('run1', 'job', os.getpid()), ('run2', 'job', os.getpid())])
+    original = getattr(Path, failure)
+
+    def fail_receipt(path, *args, **kwargs):
+        if 'update-stops' in path.parts:
+            raise OSError('presentation storage unavailable')
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, failure, fail_receipt)
+    assert mod.act_on_blocker(tmp_path, {'action': 'stop_all'})['stopped'] == 2
+    assert all((tmp_path / f'cron/cancels/{eid}.cancel').is_file() for eid in ('run1', 'run2'))
+
+
+def test_repeated_exact_stop_does_not_refresh_receipt_or_count(tmp_path):
+    mod = load('blockers')
+    _seed_cron(tmp_path, {'job': 'Check'}, [('run1', 'job', os.getpid())])
+    request = {'action': 'stop', 'kind': 'cron', 'id': 'job', 'execution_id': 'run1'}
+    assert mod.act_on_blocker(tmp_path, request)['stopped'] == 1
+    receipt = tmp_path / 'cron/update-stops/run1'
+    os.utime(receipt, (1, 1))
+    assert mod.act_on_blocker(tmp_path, request)['stopped'] == 0
+    assert receipt.stat().st_mtime == 1

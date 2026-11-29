@@ -644,8 +644,8 @@ def _stopped_keys(root_home: Path, now: float) -> set[str]:
                 live = [(eid, state, alive) for eid, state, alive in attempts if state in ("claimed", "running") and alive]
                 candidates = live or attempts[:1]
                 if candidates and all((state not in ("claimed", "running") and _recent_cron_stop(home, eid, now)) or
-                                      (home / "cron" / "cancels" / f"{eid}.cancel").is_file()
-                                      for eid, state, _alive in candidates):
+                                      (alive and (home / "cron" / "cancels" / f"{eid}.cancel").is_file())
+                                      for eid, state, alive in candidates):
                     keys.add(f"cron:{prof}:{jid}")
     return keys
 
@@ -815,14 +815,16 @@ def _cancel_cron_job_in_home(home: Path, job_id: str, execution_id: Optional[str
             conn.close()
     for eid in exec_ids:
         if _write_cancel_marker(home, eid):
-            receipts = home / "cron" / "update-stops"
-            receipts.mkdir(parents=True, exist_ok=True)
-            (receipts / eid).touch()
-            for old in receipts.iterdir():
-                with contextlib.suppress(OSError):
-                    if time.time() - old.stat().st_mtime >= 300:
-                        old.unlink()
+            # Cancellation is authoritative; presentation storage is best effort.
             count += 1
+            with contextlib.suppress(OSError):
+                receipts = home / "cron" / "update-stops"
+                receipts.mkdir(parents=True, exist_ok=True)
+                (receipts / eid).touch()
+                for old in receipts.iterdir():
+                    with contextlib.suppress(OSError):
+                        if time.time() - old.stat().st_mtime >= 300:
+                            old.unlink()
     return count
 
 
