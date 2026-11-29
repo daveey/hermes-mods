@@ -36,6 +36,19 @@ rather than becoming immediate missed claims; the same observation expires at th
 attention ceiling even if scans continue. New eligible/unknown observations supersede
 it. Non-finite/overflowing deadlines and CPU-capacity skips are not timed model holds.
 
+Core prerequisite eligibility takes precedence over a projected `ready` or `scheduled`
+status: an open or independently restricted prerequisite has no child-claim deadline.
+A changed dependency gate re-arms the prediction rather than carrying an old claim
+miss. Unreadable dependency evidence is a visible scan error, not claim authority.
+For an unresolved, non-URL local CI producer, an explicit reason and unprobed future
+checkpoint of at most two hours defers age-only nudges until that checkpoint. This is
+pacing, not proof of healthy CI; completion, adverse events, probes, known/pollable
+producer state and overdue checkpoints do not qualify. A declared future receipt wait
+on a live card producer also defers age-only consumer nudges while core says that
+producer is prerequisite-gated; adverse or overdue condition evidence still diagnoses.
+Synthetic scanner regressions and controls live in `tests/test_pending_obligations.py`.
+Natural qualification remains separate; these corrections do not promote any rule.
+
 A finding: `{id, variant, card, board, chat, title, summary, evidence, fix: {kind: auto|card|nudge, action, commands,
 why}, area: hermes|card, fingerprint}`; fingerprint = `<id>:<board>/<card>` (`<id>:chat/<session>` for a chat-level
 one). `area` says who a fix card is for: `hermes` (Hermes machinery misbehaved) or `card` (the card owner's work).
