@@ -665,8 +665,11 @@ def ready_admission_until(card: Card, now: float) -> Optional[float]:
         if until is None or not math.isfinite(until):
             return None
         until = until / 1000 if until > 1e12 else until
-        # Bound from the source observation, never a refreshing scan clock.
-        return until if now < until <= rows[0][2] + 24 * 3600 else None
+        # A legitimate model reset can be longer than a day. Keep its hold,
+        # but require fresh attention after one day from THIS observation;
+        # discarding the deadline instead predicts an impossible claim now.
+        bounded = min(until, rows[0][2] + 24 * 3600)
+        return bounded if now < bounded else None
 
     if rows[0][0] == 'dispatch_skipped':
         if not isinstance(data, dict) or data.get('reason') != 'llm_pacing':

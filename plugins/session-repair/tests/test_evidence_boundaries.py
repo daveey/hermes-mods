@@ -87,7 +87,7 @@ def test_missing_private_reservation_reader_keeps_base_long_wait(env, monkeypatc
 
 
 @pytest.mark.parametrize('source', ['chat_wait_unclaimed', 'dispatch_skipped'])
-@pytest.mark.parametrize('deadline', [float('inf'), float('nan'), 10*365*86400, 10**400])
+@pytest.mark.parametrize('deadline', [float('inf'), float('nan'), 10**400])
 def test_admission_deadline_is_finite_and_bounded(env, source, deadline):
     tid = F.card(env.conn, 'Invalid admission deadline', status='ready')
     F.age_all_events(env.conn, tid, env.now-3600)
@@ -192,8 +192,8 @@ def test_direct_dispatch_until_preserves_real_claim_deadline(env):
 
 
 @pytest.mark.parametrize('source', ['chat_wait_unclaimed', 'dispatch_skipped'])
-@pytest.mark.parametrize('offset,accepted', [(0, True), (1, False)])
-def test_admission_cap_anchors_to_observation(env, source, offset, accepted):
+@pytest.mark.parametrize('offset', [0, 1, 10*365*86400])
+def test_admission_cap_anchors_to_observation(env, source, offset):
     tid = F.card(env.conn, 'Admission cap edge', status='ready')
     F.age_all_events(env.conn, tid, env.now-3600)
     observed = int(env.now-30)
@@ -204,7 +204,8 @@ def test_admission_cap_anchors_to_observation(env, source, offset, accepted):
     F.event(env.conn, tid, source, payload, at=observed)
     task, c = env.sources().task('default', tid)
     card = env.scan_mod.Card(tid, 'default', F.CHAT, task, c, None)
-    assert env.scan_mod.ready_admission_until(card, env.now) == (until if accepted else None)
+    assert env.scan_mod.ready_admission_until(card, env.now) == observed+24*3600
+    assert env.scan_mod.ready_admission_until(card, observed+24*3600) is None
 
 
 @pytest.mark.parametrize('change',['overdue','too_long','missing_stamp','stale_stamp','future_stamp','adverse','completed'])

@@ -30,6 +30,12 @@ Three parts:
 | BS-red-no-ask | stuck human chat or overdue triage card without a valid card-scoped ask; retained/spend/safety/containment/lane holds remain intact | one owning-chat reassessment turn; same cards/asks two hours after verified settled reply escalate to one fix card, never a repeat nudge |
 | BS-no-progress | per-chat progress snapshot + deterministic predictions ([`session-progress`](../../skills/devops/session-progress/SKILL.md)); a due prediction unmet with no progress signal anywhere in the chat: `missed_once`, `missed_twice` (same card, next window), `process_only` (cardless desktop/tui/cli chat whose only waits are live background processes whose logs stopped); valid human_request / containment / spend holds never miss; a card another rule flagged this tick gets no second finding | **soaks in shadow** (`shadow_rules`, default `["BS-no-progress"]`); then `missed_once`/`process_only` `nudge`, `missed_twice` fix card (24 h fingerprint dedupe) |
 
+A recorded all-route model hold defers ready-card claim predictions until its deadline,
+clamped to 24 hours from that admission observation. Longer finite resets remain holds
+rather than becoming immediate missed claims; the same observation expires at that
+attention ceiling even if scans continue. New eligible/unknown observations supersede
+it. Non-finite/overflowing deadlines and CPU-capacity skips are not timed model holds.
+
 A finding: `{id, variant, card, board, chat, title, summary, evidence, fix: {kind: auto|card|nudge, action, commands,
 why}, area: hermes|card, fingerprint}`; fingerprint = `<id>:<board>/<card>` (`<id>:chat/<session>` for a chat-level
 one). `area` says who a fix card is for: `hermes` (Hermes machinery misbehaved) or `card` (the card owner's work).
