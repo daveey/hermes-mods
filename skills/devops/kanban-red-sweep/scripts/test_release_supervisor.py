@@ -25,7 +25,7 @@ def facts(**kw):
     return out
 
 
-def config(sources=1, pages=8):
+def config(sources=1, pages=8) -> dict:
     return dict(version=1, policy_revision='policy-1', pages=pages, page_size=2,
         route=dict(gateway='supervisor-home', profile='default', session_id='fixture-supervisor'),
         sources=[dict(home='home-'+str(i), profile='default', argv=['fixture-reader']) for i in range(sources)])
@@ -89,6 +89,75 @@ class Case(unittest.TestCase):
 
     def test_eligible_release_advisory_only(self):
         self.assertEqual(s.classify(facts()), ('release', 'dry_run_ten_runs_only'))
+
+    def test_superseded_batch_preserves_healthy_unsent_sibling(self):
+        for change in (None, 'terminal', 'revision'):
+            with self.subTest(change=change), tempfile.TemporaryDirectory() as tmp:
+                root, cfg, reader = Path(tmp)/'state', config(), Reader(count=2, boards=1)
+                s.tick(root, cfg, reader, now=10000)
+                state = s.load_state(root)
+                victim, survivor = sorted(state['queue'])
+                original = next(w for w in state['outbox'].values() if set(w['keys']) == {victim,survivor})
+                original_keys = list(original['keys'])
+                item = state['queue'][victim]
+                if change:
+                    row = dict(task=item['identity'][3], terminal=True) if change == 'terminal' else dict(
+                        task=item['identity'][3], episode='new-episode', revision='new-version')
+                    s.ingest(state, cfg['sources'][0], dict(kind='tasks',board=item['identity'][2]), [row],cfg['policy_revision'],10001)
+                self.assertEqual(original['keys'], original_keys)  # Never rewrite immutable batch identity.
+                self.assertEqual(original['state'], 'superseded' if change else 'pending')
+                s.atomic_json(root/'state.json', state)
+                if change == 'revision':
+                    reader.episode, reader.revision = 'new-episode', 'new-version'
+                for i in range(4):
+                    s.tick(root,cfg,reader,now=10002+i)
+                state = s.load_state(root)
+                self.assertEqual(state['queue'][survivor]['phase'], 'decided')
+                self.assertTrue(any(survivor in w['keys'] and w['state']=='pending' for w in state['outbox'].values()))
+
+    def test_supersession_never_reissues_uncertain_or_delivered_batch_siblings(self):
+        for delivery in ('uncertain', 'delivered'):
+            with self.subTest(delivery=delivery), tempfile.TemporaryDirectory() as tmp:
+                root, cfg, reader = Path(tmp)/'state', config(), Reader(count=2,boards=1)
+                s.tick(root,cfg,reader,now=10000)
+                state = s.load_state(root)
+                victim, survivor = sorted(state['queue'])
+                wake_id = next(iter(state['outbox']))
+                s.acknowledge_wake(root,wake_id,uncertain=delivery=='uncertain',receipt=None if delivery=='uncertain' else 'native')
+                state = s.load_state(root)
+                before = copy.deepcopy(state['outbox'][wake_id])
+                item = state['queue'][victim]
+                s.ingest(state,cfg['sources'][0],dict(kind='tasks',board=item['identity'][2]),
+                    [dict(task=item['identity'][3],terminal=True)],cfg['policy_revision'],10001)
+                self.assertEqual(state['outbox'][wake_id], before)
+                self.assertFalse(any(survivor in w['keys'] and w['state']=='pending' for w in state['outbox'].values()))
+
+    def test_receipt_and_candidate_lanes_both_progress_under_mixed_backlog(self):
+        self.cfg, self.read = config(pages=1), Reader(count=1,boards=1)
+        self.root.mkdir(mode=0o700)
+        state = s.load_state(self.root)
+        for i in range(9):
+            state['operations']['op-'+str(i)] = dict(state='uncertain',source=s.source_key(self.cfg['sources'][0]),verification_deadline=999999)
+        s.atomic_json(self.root/'state.json',state)
+        for _ in range(12):
+            before = len(self.read.calls)
+            self.tick()
+            calls = [req for _,req in self.read.calls[before:] if req['op'] in ('receipt','detail')]
+            self.assertLessEqual(len(calls),s.MAX_DECISIONS)
+        self.assertTrue(any(req['op']=='detail' for _,req in self.read.calls))
+        receipts = {req['operation_id'] for _,req in self.read.calls if req['op']=='receipt'}
+        self.assertEqual(receipts, set(state['operations']))
+        self.assertTrue(all(v['phase']=='decided' for v in s.load_state(self.root)['queue'].values()))
+
+    def test_completed_execution_retains_receipt_without_endless_polling(self):
+        self.seed_operation()
+        state = s.load_state(self.root)
+        state['operations']['operation-1'].update(state='receipt_verified',receipt='native-release',
+            execution_state='completed',execution_receipt='native-execution')
+        s.atomic_json(self.root/'state.json',state)
+        self.settle(3)
+        self.assertFalse(any(req['op']=='receipt' for _,req in self.read.calls))
+        self.assertEqual(s.load_state(self.root)['operations']['operation-1']['receipt'],'native-release')
 
     def test_complete_paginated_boards_sessions_and_homes(self):
         self.cfg = config(sources=3, pages=5)
@@ -416,6 +485,23 @@ class Case(unittest.TestCase):
         p=subprocess.run(argv,env=env,capture_output=True,text=True,timeout=10)
         self.assertEqual(json.loads(p.stdout)['wakes'],[])
         self.assertFalse((Path(env['HERMES_HOME'])/'state.db').exists())
+
+    def test_actual_subprocess_mixed_receipts_do_not_starve_new_candidate(self):
+        argv,env,_ = self.subprocess_setup()
+        self.root.mkdir(mode=0o700)
+        state = s.load_state(self.root)
+        for i in range(5):
+            state['operations']['op-'+str(i)] = dict(state='uncertain',source=s.source_key(self.cfg['sources'][0]),verification_deadline=999999999999)
+        s.atomic_json(self.root/'state.json',state)
+        # Reader refuses receipt calls (subprocess error), which cannot consume
+        # every candidate slot or authorize any resend, release or native write.
+        proc = subprocess.run(argv,env=env,capture_output=True,text=True,timeout=10)
+        self.assertEqual(proc.returncode,0,proc.stderr)
+        state = s.load_state(self.root)
+        self.assertTrue(state['queue'])
+        self.assertTrue(all(v['phase']=='decided' for v in state['queue'].values()))
+        self.assertTrue(all(v['state']=='uncertain' for v in state['operations'].values()))
+        self.assertEqual(json.loads(proc.stdout)['external_writes'],0)
 
     def test_concurrent_collector_subprocess_nonblocking_lock(self):
         argv,env,_=self.subprocess_setup()
