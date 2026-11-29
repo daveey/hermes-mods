@@ -67,6 +67,17 @@ hub replica and origin ledger remain immediate inputs. Regression controls in
 using real inotify, and preserve concurrent source writes, new-board discovery,
 legacy fallback and the two 30-second recovery admissions.
 
+On Linux the inventory watcher has no periodic rescan deadline. Inotify covers
+source parents, lexical and symlink-target ancestors, and discovery directories
+(including profiles with no process checkpoint yet). Registration includes a
+post-arm scan; replaced coverage and overflow force reconciliation. Shared inode
+watch descriptors retain the union of their pathname filters. Feed shutdown
+interrupts the native wait through a socketpair, not a source write or stop tick.
+`tests/test_native_inventory.py` exercises these boundaries and keyed recovery
+without inventory scans. This is not a claim that every producer is timer-free:
+keyed recovery remains separate, and kqueue retains its 20-second inventory
+fallback pending equivalent target-platform identity/discovery proof.
+
 The feed thread starts on the first request (only `hermes serve`, which runs plugin routers and holds the Desktop sockets, ever serves one), one per process, and ticks every second until the plugin unloads (`register` stops it). `feed.py` lives under `dashboard/`, so hermes-sync's dashboard restart picks up a change to it.
 
 1. Data stamps of every board, board replica and `state.db` (core's `session_list_flight.data_stamp`, else file mtime/size): 2 ms on the hub for 19 files. Unchanged and no full refresh due: done.

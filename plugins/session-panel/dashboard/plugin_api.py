@@ -1590,7 +1590,8 @@ class CoreReaders:
         """Every file a bundle is computed from: a write to any of them is what makes a pass due."""
         home = self.state_db().parent
         # Every profile's process checkpoint, as core's process inventory reads them (a write wakes the lane).
-        checkpoints = [home / 'processes.json'] + sorted((home / 'profiles').glob('*/processes.json'))
+        checkpoints = [home / 'processes.json'] + [p / 'processes.json' for p in
+            sorted((home / 'profiles').glob('*')) if p.is_dir()]
         return self.board_paths() + [self.state_db(), home / 'user-steps' / 'actions.sqlite3'] + checkpoints \
             + self.external_paths()
 
@@ -1628,6 +1629,10 @@ class CoreReaders:
                  root / 'kanban' / kanban_db_sync.SHADOW_DIR]
         if boards.is_dir():
             roots.extend(p for p in boards.iterdir() if p.is_dir())
+        profiles = self.state_db().parent / 'profiles'
+        roots.append(profiles)
+        if profiles.is_dir():
+            roots.extend(p for p in profiles.iterdir() if p.is_dir())
         return roots
 
     def panel_files_stamp(self):
@@ -2929,14 +2934,14 @@ def _pause(elapsed: float, tick_s: Optional[float] = None) -> float:
 
 DEBOUNCE_S = 0.15        # a write burst is one pass
 MIN_GAP_S = 0.5          # under continuous writes, passes start at least this far apart (a waiting reader skips it)
-WATCH_REFRESH_S = 20.0   # the watcher re-lists the files it watches (a new board) and notices a stop; no database
+WATCH_REFRESH_S = 20.0   # legacy kqueue inventory recovery; Linux uses topology notifications
 
 
 class FileWatch:
     """Kernel notification of writes to a set of files: Linux inotify on their directories, kqueue elsewhere.
     Nothing here polls: `wait` sleeps in select until the kernel reports a write (or `timeout`). `ok` is False
     where neither exists; source freshness then remains unavailable, without a DB polling fallback."""
-    _IN = 0x2 | 0x40 | 0x80 | 0x100 | 0x200  # MODIFY | MOVED_FROM | MOVED_TO | CREATE | DELETE
+    _IN = 0x2 | 0x40 | 0x80 | 0x100 | 0x200 | 0x400 | 0x800  # plus DELETE_SELF | MOVE_SELF
     _Q_OVERFLOW, _IGNORED = 0x4000, 0x8000   # the kernel dropped events | a watch ended (its directory is gone)
 
     def __init__(self):
@@ -2946,12 +2951,18 @@ class FileWatch:
         self._names: dict[int, set] = {}     # inotify: watch descriptor -> file names wanted in it
         self._fds: dict[str, int] = {}       # kqueue: path -> descriptor
         self._wanted: list[str] = []
+        self._interrupt_lock = threading.Lock()
+        self._interrupt = None
         try:
             if sys.platform.startswith('linux'):
                 import ctypes
                 self._libc = ctypes.CDLL(None, use_errno=True)
                 self._fd = self._libc.inotify_init1(os.O_NONBLOCK | os.O_CLOEXEC)
                 self.ok = self._fd >= 0
+                if self.ok:
+                    self._interrupt = socket.socketpair()
+                    for sock in self._interrupt:
+                        sock.setblocking(False)
             else:
                 import select
                 if hasattr(select, 'kqueue'):
@@ -2966,6 +2977,15 @@ class FileWatch:
         for p in paths:
             out += [str(p), f'{p}-wal']
         return list(dict.fromkeys(out))
+
+    def set(self) -> None:
+        """Interrupt an idle Linux wait; the watcher alone closes its descriptors."""
+        with self._interrupt_lock:
+            if self._interrupt is not None:
+                try:
+                    self._interrupt[1].send(b'!')
+                except BlockingIOError:
+                    pass  # already readable
 
     def set_paths(self, paths, *, directories=()) -> None:
         """Watch source files, and entry changes in inventory directories.
@@ -2999,32 +3019,51 @@ class FileWatch:
                     name, parent = parent.name, parent.parent
                 want.setdefault(str(parent), set()).add(name)
                 rearm.setdefault(str(parent), set()).add(name)
+        # Bind lexical ancestors AND every symlink target's ancestors. Merely
+        # resolving the final target misses replacement of an intermediate link.
+        guards: dict[str, set] = {}
+        pending = list(want)
+        seen = set()
+        while pending:
+            child = Path(os.path.abspath(pending.pop()))
+            while child != child.parent and str(child) not in seen:
+                seen.add(str(child))
+                parent = child.parent
+                if child.is_symlink():
+                    target = Path(os.readlink(child))
+                    pending.append(str(target if target.is_absolute() else parent / target))
+                if parent.is_dir():
+                    guards.setdefault(str(parent), set()).add(child.name)
+                    want.setdefault(str(parent), set())
+                child = parent
+        self._guards = guards
         self._rearm = rearm
-        for d in [d for d in self._dirs if d not in want]:
-            wd = self._dirs.pop(d)
-            self._names.pop(wd, None)
-            self._libc.inotify_rm_watch(self._fd, wd)
         self.stale = False
         import ctypes
+        registered = getattr(self, '_registered_wds', set(self._dirs.values()))
+        self._registered_wds = registered
+        new_dirs, aliases, names_by_wd = {}, {}, {}
         for d, names in want.items():
-            # Asked every time: the kernel answers with the watch it already has for this directory, or a new one
-            # when the directory was removed and made again (the old watch died with it).
             wd = self._libc.inotify_add_watch(self._fd, os.fsencode(d), self._IN)
-            old = self._dirs.get(d)
             if wd < 0:
                 err = ctypes.get_errno()
-                if old is not None:
-                    self._dirs.pop(d)
-                    self._names.pop(old, None)
-                if err in (errno.ENOENT, errno.ENOTDIR):
-                    continue  # no such directory yet: taken up by a later set_paths
-                # Refused (ENOSPC: fs.inotify.max_user_watches; EACCES...): a feed that believed it was watching
-                # would never hear a write. The owner logs this and goes back to the timed loop.
+                # A partial registration is never certified. The owner retries
+                # topology races; permission/resource failures stay unavailable.
                 raise OSError(err, f'inotify_add_watch refused: {os.strerror(err)}', d)
+            registered.add(wd)
+            old = self._dirs.get(d)
             if old is not None and old != wd:
-                self._names.pop(old, None)
-            self._dirs[d] = wd
-            self._names[wd] = names
+                self.coverage_changed = True
+            new_dirs[d] = wd
+            aliases.setdefault(wd, set()).add(d)
+            names_by_wd.setdefault(wd, set()).update(names)
+        # A descriptor belongs to an inode, not a lexical alias. Removing one
+        # alias must not remove a watch retained by another source/guard path.
+        for wd in registered - set(new_dirs.values()):
+            self._libc.inotify_rm_watch(self._fd, wd)
+        self._registered_wds = set(new_dirs.values())
+        self._dirs, self._names, self._aliases = new_dirs, names_by_wd, aliases
+        self._path_names = want
 
     def _arm(self) -> None:
         import select
@@ -3050,7 +3089,7 @@ class FileWatch:
             self._fds[p] = fd
             self._kq.control([select.kevent(fd, select.KQ_FILTER_VNODE, select.KQ_EV_ADD | select.KQ_EV_CLEAR, flags)], 0, 0)
 
-    def wait(self, timeout: float) -> bool:
+    def wait(self, timeout: Optional[float]) -> bool:
         """Sleep until a watched file is written; False after `timeout` seconds without one."""
         import math
         import select
@@ -3061,11 +3100,13 @@ class FileWatch:
         if self._kq is None:
             poller = select.poll()
             poller.register(self._fd, select.POLLIN)
-        until = time.monotonic() + timeout
+            if self._interrupt is not None:
+                poller.register(self._interrupt[0], select.POLLIN)
+        until = None if timeout is None else time.monotonic() + timeout
         self.changed_paths = set()
         self.source_changed = False
         while True:
-            left = max(0.0, until - time.monotonic())
+            left = None if until is None else max(0.0, until - time.monotonic())
             if self._kq is not None:
                 events = self._kq.control(None, 8, left)
                 if not events:
@@ -3082,7 +3123,14 @@ class FileWatch:
                 self._arm()  # a replaced or newly created file is watched from here on
                 return True
             assert poller is not None  # Linux branch; kqueue returned above
-            if not poller.poll(math.ceil(left * 1000)):
+            events = poller.poll(None if left is None else math.ceil(left * 1000))
+            if not events:
+                return False
+            if self._interrupt is not None and any(fd == self._interrupt[0].fileno() for fd, _ in events):
+                try:
+                    self._interrupt[0].recv(65536)
+                except BlockingIOError:
+                    pass
                 return False
             try:
                 data = os.read(self._fd, 65536)
@@ -3094,6 +3142,7 @@ class FileWatch:
                 name = data[at + 16:at + 16 + size].split(b'\0', 1)[0]
                 at += 16 + size
                 if mask & self._Q_OVERFLOW:
+                    self.stale = True
                     self.source_changed = True
                     self.changed_paths = None
                     hit = True  # events were dropped: any of ours may be among them
@@ -3109,19 +3158,29 @@ class FileWatch:
                     entry = mask & (0x40 | 0x80 | 0x100 | 0x200)
                     inventory = '*' in names and entry
                     self.source_changed |= decoded in names
-                    parent = next((d for d, w in self._dirs.items() if w == wd), None)
-                    if inventory or decoded in getattr(self, '_rearm', {}).get(parent, ()):
+                    parents = getattr(self, '_aliases', {}).get(wd, ())
+                    topology = (entry and any(decoded in self._guards.get(p, ()) for p in parents)) or bool(mask & (0x400 | 0x800))
+                    if topology:
+                        self.stale = hit = self.source_changed = True
+                        self.changed_paths = None
+                    if inventory or any(decoded in self._rearm.get(p, ()) for p in parents):
                         self.stale = True
                     if self.changed_paths is not None and (decoded in names or inventory):
-                        if parent is None:
+                        if not parents:
                             self.changed_paths = None
                         else:
-                            self.changed_paths.add(Path(parent) / decoded)
+                            self.changed_paths.update(Path(p) / decoded for p in parents
+                                if decoded in self._path_names[p] or (entry and '*' in self._path_names[p]))
                     hit = hit or decoded in names or bool(inventory)
             if hit:
                 return True  # anything else in those directories (logs, locks) is not ours
 
     def close(self) -> None:
+        with self._interrupt_lock:
+            if self._interrupt is not None:
+                for sock in self._interrupt:
+                    sock.close()
+                self._interrupt = None
         for fd in [self._fd, *self._fds.values()]:
             if fd >= 0:
                 try:
@@ -3153,35 +3212,66 @@ def _watch(f, watch: FileWatch, paths) -> None:
         hints = _keyed_hints()
         listed_paths = None
 
+        native = getattr(watch, '_interrupt', None) is not None
+        if native:
+            # Publish before checking stop: stop-before-publication is observed
+            # by the loop, stop-after-publication makes the descriptor readable.
+            f._native_stop = watch
+
         def rearm():
             nonlocal listed_paths
             readers = f.readers
             invalidate = getattr(readers, 'invalidate_inventory', None)
-            if callable(invalidate):
-                invalidate()
-            publications = getattr(readers, 'publication_paths', lambda: ())() if hints is not None else ()
-            current = tuple(p for p in paths() if p not in publications)
-            changed = listed_paths is not None and set(current) != set(listed_paths)
-            listed_paths = current
             roots = getattr(readers, 'watch_directories', None)
-            if callable(roots):
-                watch.set_paths(current, directories=roots())
-            else:
-                watch.set_paths(current)
+            initial = listed_paths
+            current = ()
+            watch.coverage_changed = False
+            # Scan once after coverage is armed as well. Creations before
+            # registration are seen by that scan; later ones stay queued in the
+            # kernel. A missing checkpoint remains an explicit wanted pathname.
+            for _ in range(2 if native else 1):
+                while not f.stopped.is_set():
+                    if callable(invalidate):
+                        invalidate()
+                    publications = getattr(readers, 'publication_paths', lambda: ())() if hints is not None else ()
+                    current = tuple(p for p in paths() if p not in publications)
+                    if initial is None:
+                        initial = current
+                    try:
+                        if callable(roots):
+                            watch.set_paths(current, directories=roots())
+                        else:
+                            watch.set_paths(current)
+                        break
+                    except OSError as exc:
+                        if not native or exc.errno not in (errno.ENOENT, errno.ENOTDIR):
+                            raise
+                        # Failed coverage, not an idle inventory timer. Retry a
+                        # disappearing pathname through its surviving ancestor.
+                        f.stopped.wait(.05)
+                else:
+                    return False
+            changed = set(current) != set(initial or ()) or watch.coverage_changed
+            listed_paths = current
             return changed
 
         while not f.stopped.is_set():
-            # Periodic maintenance is filesystem-only; it never admits a DB pass.
-            # Inventory events rearm immediately, before waking either producer.
-            if listed is None or watch.stale or time.monotonic() - listed >= WATCH_REFRESH_S:
-                rearm()
+            inventory_due = False
+            if listed is None or watch.stale or (not native and time.monotonic() - listed >= WATCH_REFRESH_S):
+                inventory_due = rearm()
                 listed = time.monotonic()
-            deadline = listed + WATCH_REFRESH_S
+            if f.stopped.is_set():
+                break
+            deadline = None if native else listed + WATCH_REFRESH_S
             if hints is not None:
-                deadline = min(deadline, hints.next_reconcile)
+                deadline = hints.next_reconcile if deadline is None else min(deadline, hints.next_reconcile)
                 if hints.reader.source_dirty:
                     deadline = time.monotonic()
-            hit = watch.wait(max(0.0, deadline - time.monotonic()))
+            if inventory_due:
+                hit = watch.source_changed = True
+                watch.changed_paths = None
+            else:
+                hit = watch.wait(None if deadline is None else max(0.0, deadline - time.monotonic()))
             recovery = hints is not None and hints.due()
             if recovery:
                 with f.lock:
