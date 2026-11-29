@@ -337,8 +337,12 @@ def running(api, f):
 def test_idle_means_idle_and_a_write_is_pushed_within_a_second(tmp_path, monkeypatch):
     monkeypatch.setenv('HERMES_PANEL_COALESCE', '0')  # legacy subsecond contract
     api = load('_spf_event_api', API)
-    if not api.FileWatch().ok:
-        pytest.skip('no kernel file notification on this platform')
+    probe = api.FileWatch()
+    try:
+        if not probe.ok:
+            pytest.skip('no kernel file notification on this platform')
+    finally:
+        probe.close()
     monkeypatch.setattr(api, 'save_snapshot', lambda f: True)
     monkeypatch.setattr(api, 'CoreReaders', lambda: r)
     r = Watched(tmp_path)
@@ -391,10 +395,19 @@ def test_idle_means_idle_and_a_write_is_pushed_within_a_second(tmp_path, monkeyp
         # A burst of writes is coalesced, not one pass per write.
         time.sleep(0.8)
         before = len(ticks)
+        burst_started = time.monotonic()
+        write_times = []
+        # A short burst, not a sleep-defined stream whose duration grows with
+        # scheduler load. Keep the real writes/watcher and original pass ceiling;
+        # reject an invalid stimulus explicitly rather than granting more passes.
         for i in range(40):
             r.db.write_bytes(b'%d' % i)
-            time.sleep(0.005)
+            write_times.append(time.monotonic())
+        burst_ended = time.monotonic()
+        assert burst_ended - burst_started < 0.3, write_times
         time.sleep(1.2)
+        print({'burst_seconds': burst_ended - burst_started,
+               'write_times': write_times, 'tick_times': ticks[before:]}, flush=True)
         assert 1 <= len(ticks) - before <= 3, len(ticks) - before
         # A cold read needs no write and skips the debounce.
         asked = time.monotonic()
@@ -404,9 +417,69 @@ def test_idle_means_idle_and_a_write_is_pushed_within_a_second(tmp_path, monkeyp
         assert b'"COLD":' in f.changes_bytes(['COLD']) and time.monotonic() - asked < 0.5
     finally:
         f.stopped.set()
-        for t in threads:
+        watcher = getattr(f, '_watch_thread', None)
+        owned = threads + ([watcher] if watcher is not None else [])
+        for t in owned:
             t.join(5)
-    assert not any(t.is_alive() for t in threads), 'a stop wakes the sleeping producers'
+    assert not any(t.is_alive() for t in owned), 'a stop wakes all owned producers and watcher'
+
+
+def test_sustained_real_writes_preserve_pacing_final_state_and_return_to_idle(tmp_path, monkeypatch):
+    monkeypatch.setenv('HERMES_PANEL_COALESCE', '0')
+    api = load('_spf_sustained_event_api', API)
+    probe = api.FileWatch()
+    try:
+        if not probe.ok:
+            pytest.skip('no kernel file notification on this platform')
+    finally:
+        probe.close()
+    r = Watched(tmp_path)
+    monkeypatch.setattr(api, 'CoreReaders', lambda: r)
+    monkeypatch.setattr(api, 'save_snapshot', lambda f: True)
+    pushed = []
+    f = Feed(r, emit=pushed.append)
+    ticks = []
+    tick = f.tick
+    f.tick = lambda: (ticks.append(time.monotonic()), tick())[1]
+    f.changes(['S1'])
+    threads = running(api, f)
+    try:
+        deadline = time.monotonic() + 5
+        while 'S1' not in f.bundles and time.monotonic() < deadline:
+            time.sleep(.01)
+        assert 'S1' in f.bundles
+        time.sleep(.3)
+        before = len(ticks)
+        started = wrote = time.monotonic()
+        for i in range(40):
+            r.files += 1
+            r.rows['S1'] = {'kind': 'done', 'sequence': i}
+            wrote = time.monotonic()
+            r.db.write_bytes(str(i).encode())
+            time.sleep(.04)
+        ended = time.monotonic()
+        final = {'kind': 'done', 'sequence': 39}
+        deadline = wrote + 1.0
+        while f.bundles['S1']['bundle']['outcome_json'] != final and time.monotonic() < deadline:
+            time.sleep(.01)
+        assert f.bundles['S1']['bundle']['outcome_json'] == final
+        assert time.monotonic() < deadline, 'final write is visible within the original second'
+        time.sleep(1.2)  # queued final notification may own one trailing pass
+        burst_ticks = ticks[before:]
+        assert ended - started >= 1.6
+        assert 2 <= len(burst_ticks) < 40, burst_ticks
+        assert all(b - a >= api.MIN_GAP_S - .01
+                   for a, b in zip(burst_ticks, burst_ticks[1:])), burst_ticks
+        quiet = (len(ticks), r.batches, len(r.decisions))
+        time.sleep(1.2)
+        assert (len(ticks), r.batches, len(r.decisions)) == quiet, 'no residual polling after writes'
+    finally:
+        f.stopped.set()
+        watcher = getattr(f, '_watch_thread', None)
+        owned = threads + ([watcher] if watcher is not None else [])
+        for t in owned:
+            t.join(5)
+    assert not any(t.is_alive() for t in owned)
 
 
 def test_the_idle_heartbeat_reads_no_database(tmp_path):
