@@ -117,6 +117,113 @@ class API(unittest.TestCase):
             self.assertEqual(response.status_code,200,response.text)
             self.assertEqual(response.json()['definition']['target_p90'],target)
 
+    def test_span_post_finishes_while_ledger_build_is_blocked(self):
+        import threading
+        from concurrent.futures import ThreadPoolExecutor
+        entered, release = threading.Event(), threading.Event()
+        original = api.build
+        def build(*args):
+            entered.set()
+            if not release.wait(5):
+                raise TimeoutError('test did not release build')
+            return original(*args)
+        body = {'spans': [dict(metric='ui.session_switch', start=time.time()-60,
+                              dur_ms=123, host='desktop', gateway='gateway', attrs={})]}
+        with patch.object(api, 'build', side_effect=build), ThreadPoolExecutor(2) as pool:
+            ledger = pool.submit(self.client.get, '/v1/ledger?range=7d')
+            try:
+                self.assertTrue(entered.wait(2))
+                response = pool.submit(self.client.post, '/v1/spans', json=body).result(2)
+                self.assertEqual(response.status_code, 200, response.text)
+                self.assertEqual(response.json()['inserted'], 1)
+                self.assertFalse(ledger.done())
+            finally:
+                release.set()
+                self.assertEqual(ledger.result(5).status_code, 200)
+
+    def test_writes_during_build_do_not_publish_stale_cache(self):
+        import importlib
+        import threading
+        from concurrent.futures import ThreadPoolExecutor
+        watch = importlib.import_module(api.pkg().__name__+'.watch')
+        for entry in ('spans', 'watch'):
+            with self.subTest(entry=entry):
+                api._cache.clear()
+                entered, release = threading.Event(), threading.Event()
+                calls = []
+                def build(*args):
+                    calls.append(args)
+                    if len(calls) == 1:
+                        entered.set()
+                        if not release.wait(5):
+                            raise TimeoutError('test did not release build')
+                        return {'snapshot': 'old'}
+                    return {'snapshot': 'new'}
+                with patch.object(api, 'build', side_effect=build), ThreadPoolExecutor(2) as pool:
+                    first = pool.submit(api.cached, '7d')
+                    try:
+                        self.assertTrue(entered.wait(2))
+                        if entry == 'spans':
+                            body = {'spans': [dict(metric='ui.session_switch', start=time.time()-1,
+                                dur_ms=1, host='desktop', gateway='gateway', attrs={})]}
+                            write = pool.submit(self.client.post, '/v1/spans', json=body)
+                        else:
+                            definition = watch.propose(describe='decision_requested -> unblocked')['definition']
+                            write = pool.submit(self.client.post, '/v1/watch', json={'definition': definition})
+                        response = write.result(2)
+                        self.assertEqual(response.status_code, 200, response.text)
+                    finally:
+                        release.set()
+                        self.assertEqual(first.result(5), {'snapshot': 'old'})
+                    self.assertEqual(api.cached('7d'), {'snapshot': 'new'})
+                    self.assertEqual(len(calls), 2)
+
+    def test_warm_key_remains_readable_during_another_cold_build(self):
+        import threading
+        from concurrent.futures import ThreadPoolExecutor
+        entered, release = threading.Event(), threading.Event()
+        with patch.object(api, 'build', return_value={'warm': True}):
+            api.cached('24h')
+        def build(*args):
+            entered.set()
+            if not release.wait(5):
+                raise TimeoutError('test did not release build')
+            return {'cold': True}
+        with patch.object(api, 'build', side_effect=build), ThreadPoolExecutor(2) as pool:
+            cold = pool.submit(api.cached, '7d')
+            try:
+                self.assertTrue(entered.wait(2))
+                self.assertEqual(pool.submit(api.cached, '24h').result(2), {'warm': True})
+                self.assertFalse(cold.done())
+            finally:
+                release.set()
+                self.assertEqual(cold.result(5), {'cold': True})
+
+    def test_concurrent_cold_readers_share_build_and_failure_can_retry(self):
+        import threading
+        from concurrent.futures import ThreadPoolExecutor
+        entered, release = threading.Event(), threading.Event()
+        def build(*args):
+            entered.set()
+            if not release.wait(5):
+                raise TimeoutError('test did not release build')
+            return {'result': True}
+        with patch.object(api, 'build', side_effect=build) as mocked, ThreadPoolExecutor(2) as pool:
+            first = pool.submit(api.cached, '7d')
+            try:
+                self.assertTrue(entered.wait(2))
+                second = pool.submit(api.cached, '7d')
+            finally:
+                release.set()
+            self.assertEqual(first.result(5), second.result(5))
+            self.assertEqual(mocked.call_count, 1)
+        api._cache.clear()
+        with patch.object(api, 'build', side_effect=[ValueError('bad input'), {'retry': True}]) as mocked:
+            with self.assertRaises(ValueError):
+                api.cached('7d')
+            self.assertEqual(api.cached('7d'), {'retry': True})
+            self.assertEqual(mocked.call_count, 2)
+
     def test_15_second_cache_has_single_build(self):
         with patch.object(api,'build',return_value={'metrics':[]}) as build:
             self.assertEqual(api.cached('7d'),api.cached('7d'))
