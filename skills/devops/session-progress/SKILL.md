@@ -31,6 +31,18 @@ acceptance. Treat census counts as last-verified unless freshly measured. On rep
 acceptance and the next deliverable instead of renewal-by-renewal narration, and cite the underlying refusal/error
 receipt rather than a summary label.
 
+## Finding every session on one topic ("several sessions are fixing X, status?")
+
+1. `cross_session list` once per synonym (`slow`, `latency`, `performance`, `CPU`, ...): `query` matches titles only,
+   so one word misses sibling chats. Skip `hermes sessions list` for this: it truncates titles to ~26 chars and is
+   flooded with cron/lane-planner rows.
+2. Also regex the open board titles (`hermes kanban list --json`) for the same synonyms: cards owned by other chats
+   or orphaned cards carry most of the real status.
+3. `cross_session read` returns empty `messages` when the newest rows are tool turns; report that chat as
+   unreadable rather than guessing its state.
+4. `hermes kanban show <id> --json` can take 25 s+ each on a loaded hub: run them in parallel threads in one
+   `execute_code` call, not serially.
+
 ## What a session is
 
 The chat's open cards: every card linked to it (`tasks.session_id`, or an unreleased `task_chat_links` row for this
