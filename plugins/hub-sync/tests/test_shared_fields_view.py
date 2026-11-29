@@ -24,7 +24,10 @@ def env(tmp_path, monkeypatch):
     state.mkdir()
     monkeypatch.setenv("HERMES_HUB_STATE", str(state))
     monkeypatch.setenv("HERMES_HUB_CLIENT", str(CLIENT))
-    monkeypatch.setenv("HERMES_MAIL_CONFIG", str(tmp_path / "cfg" / "config.json"))
+    config = tmp_path / "cfg" / "config.json"
+    config.parent.mkdir()
+    config.write_text(json.dumps({'session_inventory_census': {'gateways': ['mini', 'laptop']}}))
+    monkeypatch.setenv("HERMES_MAIL_CONFIG", str(config))
     monkeypatch.setenv("HERMES_HUB_URL", "http://127.0.0.1:9")
     client = _load(CLIENT, "shared_hermes_hub")
     build_db(state / "hub.db", client.SCHEMA)
