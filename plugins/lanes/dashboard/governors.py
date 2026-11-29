@@ -27,12 +27,28 @@ DIALS = ('lane_dial', 'fleet_dial')
 NEEDS_YOU = ('budget', 'fault')
 
 
+def _owner_scope_accounted(snap):
+    """Independently re-verify core's owner-scope task accounting before trusting its total."""
+    if not (snap.get('observation') and snap.get('kind') == 'observed_open_work' and
+            snap.get('task_accounting_complete') is True and snap.get('available') and not snap.get('stale') and
+            snap.get('idle_total_basis') == 'owner_scope_task_accounting'):
+        return False
+    try:
+        from hermes_cli import kanban_governor_accounting as accounting
+        doc = snap['observation']
+        open_ids = [row[0] for row in doc['task_cut'] if row[1] not in ('done', 'archived')]
+        return bool(accounting.verify(open_ids, doc.get('task_accounting'), idle_total=snap.get('idle_total')))
+    except (ImportError, KeyError, TypeError, IndexError):
+        return False
+
+
 def project(snapshots, cards, registry, *, adapter=None, now=None):
     now = time.time() if now is None else now
     scope, groups = [], defaultdict(list)
     charges = {}
     idle = 0
     complete = True
+    task_accounted = 0
     for snap in snapshots:
         fresh = bool(snap.get('available') and not snap.get('stale'))
         source = dict(source=snap.get('source', 'kanban_governors.snapshot'),
@@ -54,6 +70,10 @@ def project(snapshots, cards, registry, *, adapter=None, now=None):
             # Core-qualified exhaustive empty census contributes zero TASK
             # charges. Every individual/global rule can still be unobserved.
             accounted = balanced = True
+        if _owner_scope_accounted(snap):
+            # Exhaustive owner-scope TASK accounting (not registry charges): rows stay unknown.
+            accounted = balanced = True
+            task_accounted += snap['idle_total']
         if snap.get('phase') == 'preclaim_aborted':
             reasons.append('tick aborted at ' + str(snap.get('global_stop') or 'unknown governor'))
         if fresh and not balanced:
@@ -214,7 +234,7 @@ def project(snapshots, cards, registry, *, adapter=None, now=None):
     if unsupported:
         stale_sources.append(dict(board='dispatcher', reason='unsupported governor id: ' + ', '.join(unsupported)))
     held_total = sum(r['cards_charged'] for r in rows if GROUPS.get(r['id']) in DIALS)
-    if charged != idle or unsupported:
+    if charged + task_accounted != idle or unsupported:
         complete = lane_complete = False
         if unsupported:
             incomplete_lanes = None

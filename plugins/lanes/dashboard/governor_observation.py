@@ -2,6 +2,41 @@
 import sqlite3
 
 
+def serving_of(read_snapshot, path, slug):
+    """Lanes' own receipt facts for an exact-owner scope; None when serving evidence is fresh.
+
+    A file/sidecar read only (no SQL, no network). Core never learns liveness: it
+    binds this evidence and the lanes consumer re-reads it at every consumption.
+    """
+    from pathlib import Path
+    from hermes_cli.kanban_dispatch_owner import owner_binding
+    import math
+    try:
+        binding = owner_binding(Path(path))
+    except (OSError, ValueError, UnicodeError, RecursionError):
+        return None
+    if binding['dispatch_owner'] is None:
+        return None
+    receipt = read_snapshot(path=path, board=slug)
+    if not receipt.get('available'):
+        state = 'unavailable'
+    elif receipt.get('stale'):
+        state = 'stale'
+    elif receipt.get('phase') == 'preclaim_aborted':
+        state = 'aborted'
+    else:
+        return None
+    tick = receipt.get('tick_at')
+    tick = tick if type(tick) in (int, float) and math.isfinite(tick) else None
+    return dict(state=state, board=slug, owner=binding['dispatch_owner'],
+                owner_generation=binding['owner_generation'], tick_at=tick)
+
+
+def _bound_serving(doc):
+    held = doc.get('task_accounting') if isinstance(doc, dict) else None
+    return held.get('serving') if isinstance(held, dict) else None
+
+
 def prepare(read_snapshot):
     """HTTP/canonical reads finish before the presentation read reservations."""
     from hermes_cli import kanban_db as kb
@@ -19,7 +54,8 @@ def prepare(read_snapshot):
             receipt = read_snapshot(path=path, board=slug)
             if receipt.get('available') and not receipt.get('stale') and receipt.get('phase') != 'preclaim_aborted':
                 continue  # Preserve real serving-owner dispatch readings/charges.
-            out[slug] = dict(prepared=source.prepare(path, board=slug))
+            out[slug] = dict(prepared=source.prepare(path, board=slug, serving=serving_of(read_snapshot, path, slug)),
+                             read=read_snapshot)
         except (OSError, RuntimeError, ValueError, sqlite3.Error) as exc:
             out[slug] = dict(error=str(exc))
     return out
@@ -47,13 +83,25 @@ def consume(states, slug, conn, evidence, receipt):
         if 'error' in state:
             raise ValueError(state['error'])
         from hermes_cli import kanban_governor_lanes as source
+        _check_serving(state['prepared'].document, state.get('read'), slug)
         return source.in_view(conn, evidence, state['prepared'], board=slug)
     except (ImportError, OSError, RuntimeError, ValueError, sqlite3.Error) as exc:
         return dict(board=slug, available=False, stale=True, governors=[],
                     source='canonical_governor_observation', reason=str(exc))
 
 
-def deliver(view):
+def _check_serving(doc, read_snapshot, slug):
+    """Receipt evidence bound into a document must still be exactly what lanes reads now."""
+    bound = _bound_serving(doc)
+    if bound is None:
+        return
+    if read_snapshot is None:
+        raise ValueError('serving receipt cannot be revalidated')
+    if serving_of(read_snapshot, doc['binding']['path'], slug) != bound:
+        raise ValueError('serving receipt changed since observation')
+
+
+def deliver(view, read_snapshot=None):
     """Cached projections are historical until their observations requalify.
 
     Run outside cache locks and SQLite reservations. Never mutate the shared
@@ -75,6 +123,7 @@ def deliver(view):
         board = row['board']
         raw = {key: value for key, value in doc.items() if key not in ('available', 'age_s')}
         try:
+            _check_serving(raw, read_snapshot, board)
             qualified[board] = source.consume(raw['binding']['path'], raw, board=board)
         except (OSError, RuntimeError, ValueError, sqlite3.Error) as exc:
             failures[board] = str(exc)
@@ -127,6 +176,7 @@ def revalidate(states):
     for slug, state in states.items():
         if 'prepared' in state:
             try:
+                _check_serving(state['prepared'].document, state.get('read'), slug)
                 source.revalidate(state['prepared'], board=slug)
             except (OSError, RuntimeError, ValueError, sqlite3.Error) as exc:
                 failures[slug] = str(exc)

@@ -243,7 +243,7 @@ def lane_view(hours: float = 6.0, window: str = "6h", expanded: bool = False):
         generation = _generation
     view = _shared_views().get((hours, window, expanded), (generation, _observation_cursor()),
                                lambda: _lane_view(hours, window, expanded))
-    return _sibling('governor_observation').deliver(view)
+    return _sibling('governor_observation').deliver(view, _sibling('governors').read_snapshot)
 
 
 def _lane_views(hours, window):
@@ -635,7 +635,7 @@ def rest_view(hours, window, expanded):
     view = _shared_views().get_stale(
         (hours, window, expanded), (generation, _observation_cursor()),
         lambda: _delivery_view(hours, window, expanded))
-    return _sibling('governor_observation').deliver(view)
+    return _sibling('governor_observation').deliver(view, _sibling('governors').read_snapshot)
 
 
 REST_REFRESH_S = 60.  # default key only; completed views still expire at 120s
