@@ -80,9 +80,10 @@ def cycle(root, store=None, now=None, include_github=True):
                     decisions.collect(root/'user-steps/actions.sqlite3', p, b, store,
                                       selected_decisions, now, host, g, pr))
     selected_journal = [d for d in definitions if d['source'] in ('request-stages', 'desktop') or d['kind'] == 'span']
-    paths = [*root.glob('cache/latency/spans-*.jsonl')]
-    if any(d['source'] == 'request-stages' for d in selected_journal):
-        paths += list(root.glob('logs/request-stages-*.jsonl*'))
+    # Turn points are internal trace telemetry, not opt-in registry metrics.
+    # Native gateways journal them even when no request-stage watch is defined.
+    paths = [*root.glob('cache/latency/spans-*.jsonl'),
+             *root.glob('logs/request-stages-*.jsonl*')]
     collect('journals', lambda: collectors.collect_journals(paths, store, selected_journal, now, host, gateway))
     if include_github and config.get('github'):
         collect('github', lambda: github.collect_github(root, store, definitions, config['github'], since, now, host, gateway))
