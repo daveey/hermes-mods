@@ -13,6 +13,7 @@ def test_many_requests_share_closed_snapshots_and_preserve_scopes(tmp_path, monk
     monkeypatch.setattr(api, '_load', lambda name: core if name == 'core' else mirror)
     monkeypatch.setattr(core, 'home', lambda: tmp_path)
     monkeypatch.setattr(core, 'server_owner', lambda sid: dict(OWNER, storedSessionId=sid))
+    monkeypatch.setattr(core, 'kanban_boards', lambda: pytest.fail('presentation discovered boards'))
     c = sqlite3.connect(tmp_path / 'state.db')
     c.execute('CREATE TABLE sessions(id TEXT PRIMARY KEY)')
     extra = [f'extra-{i}' for i in range(extra_owners)]

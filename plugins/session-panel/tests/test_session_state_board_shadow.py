@@ -28,7 +28,29 @@ ALLOWLIST = json.loads(Path(__file__).with_name('session_state_shadow_allowlist.
 def verify(record):
     expected = ALLOWLIST[record['scenario']]
     assert expected['reason']
-    assert record['differences'] == expected['differences'], record['differences']
+    allowed = deepcopy(expected['differences'])
+    # The P2 manifest predates the restored structured-wait port. These exact
+    # historical omissions must now agree with the recorded legacy value on
+    # BOTH sides; do not wildcard or discard new presentation differences.
+    for path, (old, new) in list(allowed.items()):
+        if ('/blocker/' in path or path.endswith('/waiting_since')) and new == {'absent': True}:
+            # A resolved prerequisite has no downstream execution hint; the
+            # historical shared-parent `then` omissions remain intentional.
+            if record['scenario'] == 'resolution_shared_parent' and '/blocker/then/' in path:
+                continue
+            assert leaves(record['legacy']).get(path, {'absent': True}) == old
+            assert leaves(record['v2']).get(path, {'absent': True}) == old
+            del allowed[path]
+    prefix = {'resolution_committed': '/sections/waiting/0',
+              'resolution_shared_parent': '/groups/0'}.get(record['scenario'])
+    if prefix:
+        restored = {'blocker': {'kind': 'AGENT', 'last_known': False,
+                               'status': {'since': 1799999940.0, 'word': 'pending'},
+                               'target': {'label': 'unblocked by you · Small · ago:1800000000.0'}},
+                    'waiting_since': 1799999940.0}
+        allowed.update({path: [{'absent': True}, value]
+                        for path, value in leaves(restored, prefix).items()})
+    assert record['differences'] == allowed, record['differences']
 
 
 def test_shadow_manifest_coverage():
@@ -112,6 +134,17 @@ def test_disposable_board_shadow(case, db, board, store, clock, registry, kanban
         record.update(scenario=case['id'], board_trace=trace(db, board, sid, state, replica))
         record_property('p2_shadow', json.dumps(record, default=list))
         verify(record)
+        # Removing the restored fields must fail even though the historical
+        # manifest explicitly allowed their omission in the old P2 port.
+        for field in ('blocker', 'waiting_since'):
+            damaged = deepcopy(record)
+            rows = [row for section in damaged['v2']['sections'].values() for row in section]
+            changed = next((row for row in rows if field in row), None)
+            if changed is not None:
+                changed.pop(field)
+                damaged['differences'] = differences(damaged['legacy'], damaged['v2'])
+                with pytest.raises(AssertionError):
+                    verify(damaged)
         print('SHADOW ' + case['id'] + ' ' + json.dumps(record['differences'], sort_keys=True))
         assert state['identity']['tip'] == sid
     finally:

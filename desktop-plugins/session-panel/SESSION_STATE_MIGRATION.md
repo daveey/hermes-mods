@@ -104,10 +104,29 @@ behavior has dedicated positive/negative and real collector regressions.
 A core-free current-source snapshot without a sibling core, using standalone Desktop
 dependencies, passes **212 of 275 cases, 63 explicit core-dependent skips**. The first
 snapshot attempt omitted a shared plugin helper and failed; the complete source copy
-passes. This is not core-backed or installed/native proof. Broad backend qualification
-is still outstanding: first combined run timed out after ask-gate PASS; subsequent
-panel/user-steps run was stopped before completion to preserve a bounded run, not
-counted as success. Public-source snapshots are task-owned test artifacts only.
+passes. This is not core-backed or installed/native proof. The complete serial backend
+qualification returned RED: panel exceeded the existing 1500-second suite bound after
+assertion failures; user-steps completed with 2095 passed, 2 failed and 79 guarded skips.
+The two user-steps failures exposed implicit presentation constructing a Mirror and
+performing board discovery outside its closed two-database snapshot. Both implicit and
+explicit readers now use captured Presentation, with a fail-fast discovery tripwire;
+16 focused reader/presentation tests pass (8 guarded collection skips).
+
+Panel's 12 reproduced shadow failures were historical expectations that the core port
+omits `blocker` and `waiting_since`; G5b restored those display fields. The immutable
+P2 manifest remains retained. The comparator now requires each restored historical
+leaf to equal its exact legacy value on both sides, while preserving the shared-parent
+resolved `then` omissions. Committed ordinary/group resolutions assert six exact added
+leaves. Omission mutation controls reject either restored field disappearing; no wildcard
+suppression or changed golden files. All 32 shadow/shared-golden cases pass. Separately,
+263 model/non-running/needs-you tests pass; these selections overlap broad coverage and
+must not be summed.
+
+Guarded remote composed qualification passed with 38 required / 136 total PASS / 0 SKIP
+using the seven-file real-core/courier runner and fail-closed manifest validator, at the
+previous paired source heads. This remains isolated owner/courier proof, not native proof.
+Public-source snapshots are task-owned test artifacts only. Full backend qualification
+on the corrected source remains required; interrupted fail-fast discovery is not green.
 
 ## Remaining G5b exit work (not waived)
 

@@ -215,7 +215,9 @@ def _bound_identity(core, install_id, profile):
 
 def _panel_presenter(core, store, *, bound):
     module = _load('kanban_mirror')
-    return module.Presentation(core, store) if bound else module.Mirror(core, store)
+    # Both implicit and explicitly bound readers consume captured presentation;
+    # constructing Mirror here would discover boards outside the two-source cut.
+    return module.Presentation(core, store)
 
 
 def panel_owners(home: Path, session: str, lineage, *, install_id=None, profile=None, bound=False) -> list:
