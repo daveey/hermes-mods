@@ -217,23 +217,47 @@ def open_lanes(env, monkeypatch):
 def test_sweep_records_a_clean_or_ended_card_and_never_shows_it_again(open_lanes):
     e, fps, clock, lane = open_lanes
     tasks = {f"t_fix{i:02d}": {"status": "running", "body": "current brief"} for i in range(12)}
-    tasks["t_fix01"] = {"status": "done", "body": OLD_STEP}  # ended: no note, and definitive
+    tasks["t_fix01"] = {"status": "done", "body": OLD_STEP}  # ended: no note, but it may be reopened
     tasks["t_fix02"] = {"status": "running", "body": OLD_STEP}
     del tasks["t_fix03"]  # unreadable: not definitive
     r = Shows(clock, 0, tasks)
     assert sh.sweep_inbox_steps(e.store, r) == [("lane-02", "t_fix02")]
     assert len(r.shown) == 12 and r.comments == ["t_fix02"]
     assert lane.get("lane-00")["inbox_step_clean"] == "t_fix00"
-    assert lane.get("lane-01")["inbox_step_clean"] == "t_fix01"
-    assert "inbox_step_clean" not in lane.get("lane-02") and "inbox_step_clean" not in lane.get("lane-03")
+    assert not any("inbox_step_clean" in lane.get(f"lane-0{i}") for i in (1, 2, 3))
     del r.shown[:]
     assert sh.sweep_inbox_steps(e.store, r) == []
-    assert r.shown == ["t_fix03"] and r.comments == ["t_fix02"]  # only the unreadable card is read again
+    assert sorted(r.shown) == ["t_fix01", "t_fix03"] and r.comments == ["t_fix02"]  # the two not definitive
+    tasks["t_fix01"]["status"] = "running"  # reopened with the retired step still in its body
+    assert sh.sweep_inbox_steps(e.store, r) == [("lane-01", "t_fix01")]
+    del tasks["t_fix01"]
     lane.update("lane-00", fix_card="t_fix99")  # a new owner card is a new read
     tasks["t_fix99"] = {"status": "running", "body": OLD_STEP}
     del r.shown[:]
     assert sh.sweep_inbox_steps(e.store, r) == [("lane-00", "t_fix99")]
     assert sorted(r.shown) == ["t_fix03", "t_fix99"]
+
+
+def test_sweep_does_not_let_refused_comments_or_unreachable_cards_hold_the_head(open_lanes, monkeypatch):
+    """Review 6100965741 point 2: three cards whose comment is refused, ahead of six that need the note."""
+    e, fps, clock, lane = open_lanes
+    monkeypatch.setattr(sh, "_this_gateway_names", lambda: {"this-host"})
+    lane.update("lane-11", board="elsewhere:default")  # another gateway's card: unreachable from here
+    tasks = {f"t_fix{i:02d}": {"status": "running", "body": OLD_STEP} for i in range(9)}
+
+    class Refusing(Shows):
+        def __call__(self, argv, **kw):
+            argv = list(argv)
+            if "comment" in argv and argv[argv.index("comment") + 1] in ("t_fix00", "t_fix01", "t_fix02"):
+                self.clock[0] += self.cost
+                return SimpleNamespace(returncode=1, stdout="", stderr="refused")
+            return super().__call__(argv, **kw)
+    r = Refusing(clock, 20, tasks)
+    for _ in range(5):
+        sh.sweep_inbox_steps(e.store, r, seconds=120)
+    assert sorted(r.comments) == [f"t_fix{i:02d}" for i in range(3, 9)]
+    assert "inbox_step_tried" in lane.get("lane-00") and "inbox_step_tried" in lane.get("lane-11")
+    assert "inbox_step_clean" not in lane.get("lane-11")
 
 
 def test_sweep_stops_at_its_deadline_and_reaches_every_card_over_passes(open_lanes):
@@ -438,3 +462,135 @@ def test_malformed_attempt_stamp_sorts_as_never_attempted(backlog):
     sh.retry_deferred(e.store, now=NOW + 3600, filer=capped_filer(seen, clock, 0), seconds=600)
     assert seen == [order[0], order[2], order[3], order[1]] and pending(e) == 4
     assert set(fps) == set(seen)
+
+
+def test_sweep_does_not_let_ended_cards_with_the_step_hold_the_head(open_lanes):
+    e, fps, clock, lane = open_lanes
+    tasks = {f"t_fix{i:02d}": {"status": "done" if i < 6 else "running", "body": OLD_STEP} for i in range(12)}
+    r = Shows(clock, 20, tasks)
+    for _ in range(3):
+        sh.sweep_inbox_steps(e.store, r, seconds=120)
+    assert sorted(r.comments) == [f"t_fix{i:02d}" for i in range(6, 12)]
+
+
+# ── review 6100965741: the can-file judgement ──
+def paced_except(seen, clock, cost, free=()):
+    def filer(d, **kw):
+        seen.append(d["fingerprint"])
+        clock[0] += cost
+        if d["fingerprint"] in free:
+            return {"action": "deferred", "stop_pass": False}
+        return {"action": "queued", "why": "intraday pacing", "stop_pass": False}
+    return filer
+
+
+def priority_order(e):
+    plain = []
+    sh.retry_deferred(e.store, now=NOW + 1, filer=lambda d, **kw: plain.append(d["fingerprint"]) or
+                      {"action": "deferred", "stop_pass": False})
+    return plain
+
+
+@pytest.mark.parametrize("action,keeps", [("stale_runtime", True), ("not_deployed", True), ("file", False),
+                                          ("skip", False)])
+def test_pacing_keeps_a_backport_or_undeployed_row_in_priority_order(backlog, monkeypatch, action, keeps):
+    e, clock = backlog
+    seed(e, 5)
+    sh.retry_deferred(e.store, now=NOW, filer=capped_filer([], clock, 0), seconds=600)  # stamp every row
+    plain = priority_order(e)
+    special = plain[2]
+    sh._save_json_state(e.store, sh.BACKLOG_ATTEMPT_STATE, {fp: NOW - i for i, fp in enumerate(plain)})
+    asked = []
+    monkeypatch.setattr(sh, "decide", lambda d, st, now, cfg=None: asked.append(d["fingerprint"]) or
+                        {"action": action if d["fingerprint"] == special else "file"})
+    seen = []
+    sh.retry_deferred(e.store, now=NOW + 3600, filer=paced_except(seen, clock, 0, free=(special,)), seconds=600)
+    assert sorted(asked) == sorted(plain[1:])  # every remaining row is judged, once
+    # Rows pacing denies go least-recently-attempted first: the stamps above reverse their priority order.
+    assert seen == ([plain[0], special, plain[4], plain[3], plain[1]] if keeps else [plain[0]] + plain[:0:-1])
+
+
+def test_can_file_judgement_reads_the_lane_file_once_and_ends_at_the_deadline(backlog, monkeypatch):
+    """Review 6100965741 point 1: 200 rows, 5 s per decide(), one pacing denial, seconds=600."""
+    e, clock = backlog
+    seed(e, 200)
+    reads = []
+    real = sh.LaneState.read
+    monkeypatch.setattr(sh.LaneState, "read", lambda self: reads.append(1) or real(self))
+    judged = []
+
+    def slow_decide(d, st, now, cfg=None):
+        judged.append(d["fingerprint"])
+        clock[0] += 5
+        return {"action": "file"}
+    monkeypatch.setattr(sh, "decide", slow_decide)
+    t0 = clock[0]
+    seen = []
+    sh.retry_deferred(e.store, now=NOW, filer=paced_except(seen, clock, 0), seconds=600)
+    assert len(seen) == 1 and len(judged) == 120 and clock[0] - t0 == 600
+    assert len(reads) == 1
+    assert pending(e) == 200
+
+
+def test_cap_after_pacing_on_the_same_board_moves_the_exempt_rows_too(backlog):
+    e, clock = backlog
+    seed(e, 4)
+    urgent = {**defect(symptom="dispatcher down", component="kanban", at=NOW - 60), "fingerprint": "budget-urgent",
+              "source": "digest", "p_defect": 0.1}
+    sh._defer_investigation(urgent, {"retry_at": sh._iso(NOW - 1)}, e.store)
+    second = {**urgent, "symptom": "gateway down", "component": "gateway", "fingerprint": "budget-urgent-2",
+              "p_defect": 0.05}
+    sh._defer_investigation(second, {"retry_at": sh._iso(NOW - 1)}, e.store)
+    plain = priority_order(e)
+    assert plain[-2:] == ["budget-urgent", "budget-urgent-2"]
+    # Oldest stamp on the last paced row, newest on the second exempt row.
+    sh._save_json_state(e.store, sh.BACKLOG_ATTEMPT_STATE,
+                        {**{fp: NOW - i for i, fp in enumerate(plain)}, "budget-urgent-2": NOW + 5})
+    seen = []
+
+    def filer(d, **kw):
+        seen.append(d["fingerprint"])
+        if d["fingerprint"].startswith("budget-urgent"):  # exempt from pacing, but the board reached its cap
+            return {"action": "queued", "over_cap": True, "stop_pass": False}
+        return {"action": "queued", "why": "intraday pacing", "stop_pass": False}
+    sh.retry_deferred(e.store, now=NOW + 3600, filer=filer, seconds=600)
+    # Pacing keeps both exempt rows next; the cap then denies the second one too and it goes behind the rest.
+    assert seen == [plain[0], "budget-urgent"] + plain[3:0:-1] + ["budget-urgent-2"]
+
+
+@pytest.mark.parametrize("broken", ["route", "decide", "lanes"])
+def test_a_row_that_cannot_be_judged_keeps_its_priority_place(backlog, monkeypatch, broken):
+    e, clock = backlog
+    seed(e, 5)
+    plain = priority_order(e)
+    sh._save_json_state(e.store, sh.BACKLOG_ATTEMPT_STATE, {fp: NOW - i for i, fp in enumerate(plain)})
+    odd = plain[2]
+    boom = lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("unreadable"))
+    if broken == "route":
+        real = sh.route
+        monkeypatch.setattr(sh, "route", lambda d, cfg=None: boom() if d["fingerprint"] == odd else real(d, cfg))
+    elif broken == "decide":
+        monkeypatch.setattr(sh, "decide", lambda d, st, now, cfg=None:
+                            boom() if d["fingerprint"] == odd else {"action": "file"})
+    else:
+        monkeypatch.setattr(sh.LaneState, "read", boom)
+    seen = []
+    sh.retry_deferred(e.store, now=NOW + 3600, filer=paced_except(seen, clock, 0), seconds=600)
+    rest = [fp for fp in plain[1:] if fp != odd]
+    want = {"route": [plain[0], odd] + rest[::-1], "decide": [plain[0], odd] + rest[::-1], "lanes": plain}[broken]
+    assert seen == want
+
+
+def test_unbudgeted_pass_never_reorders_across_boards_or_denials(backlog, monkeypatch):
+    e, clock = backlog
+    monkeypatch.setattr(sh, "remote_verify", lambda: False)
+    seed(e, 4)
+    for i in range(2):
+        d = {**defect(symptom=f"bb failure {i}", component="bb", at=NOW - 60), "fingerprint": f"budget-bb-{i}"}
+        sh._defer_investigation(d, {"retry_at": sh._iso(NOW - 1)}, e.store)
+    plain = priority_order(e)
+    sh._save_json_state(e.store, sh.BACKLOG_ATTEMPT_STATE, {fp: NOW - i for i, fp in enumerate(plain)})
+    for filer in (capped_filer, paced_filer):
+        seen = []
+        sh.retry_deferred(e.store, now=NOW + 3600, filer=filer(seen, clock, 0))
+        assert seen == plain

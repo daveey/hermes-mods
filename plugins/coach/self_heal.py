@@ -4240,7 +4240,11 @@ def _retry_deferred(store=None, now: Optional[float] = None, filer=None, seconds
                 if how and board is not _UNKNOWN_BOARD and denied.get(board) not in ("cap", how):
                     denied[board] = how
                     rest = due[i + 1:]
-                    can = [_retry_can_file(r[2], denied, store, now, cfg) for r in rest]
+                    # One lane read for the whole judgement, and it ends at the pass deadline: a row not judged
+                    # keeps its priority place (the pass stops at the next row anyway).
+                    lanes = _retry_lanes(store) if how == "pacing" else {}
+                    can = [time.monotonic() >= deadline or _retry_can_file(r[2], denied, lanes, now, cfg)
+                           for r in rest]
                     # Stable on both halves: rows that can still file keep their priority order (the filing
                     # decision), the others keep it among rows attempted equally long ago.
                     due[i + 1:] = ([r for r, ok in zip(rest, can) if ok]
@@ -4278,11 +4282,19 @@ def _retry_board(d: dict, cfg: dict):
         return _UNKNOWN_BOARD
 
 
-def _retry_can_file(d: dict, denied: dict, store, now: float, cfg: dict) -> bool:
+def _retry_lanes(store) -> Optional[dict]:
+    """The lane file, read once for a whole _retry_can_file judgement; None when unreadable."""
+    try:
+        return LaneState(store.root).read()
+    except Exception:  # health: allow BLE001 -- unreadable lanes: every row keeps its priority place
+        return None
+
+
+def _retry_can_file(d: dict, denied: dict, lanes: Optional[dict], now: float, cfg: dict) -> bool:
     """Whether a pending row could still file this pass given the boards that denied one (`denied`: board -> "cap" |
     "pacing"). The daily cap denies every row on its board. Pacing does not apply to a bypass row (backlog_allowance)
-    nor to a backport / undeployed recheck (decided before pacing in _file_defect). Unknown reads answer True: the
-    row keeps its priority place."""
+    nor to a backport / undeployed recheck (decided before pacing in _file_defect; `lanes` is the lane file those
+    decisions read). Unknown reads answer True: the row keeps its priority place."""
     board = _retry_board(d, cfg)
     how = None if board is _UNKNOWN_BOARD else denied.get(board)
     if how is None:
@@ -4292,7 +4304,9 @@ def _retry_can_file(d: dict, denied: dict, store, now: float, cfg: dict) -> bool
     try:
         if backlog_bypass(d):
             return True
-        st = LaneState(store.root).get(d["fingerprint"])
+        if lanes is None:
+            return True
+        st = lanes.get(d["fingerprint"]) or {}
         return decide(d, st, now, cfg).get("action") in ("stale_runtime", "not_deployed")
     except Exception:  # health: allow BLE001 -- an unreadable decision keeps the row's priority place
         return True
@@ -8262,9 +8276,10 @@ def sweep_inbox_steps(store=None, runner=None, seconds: Optional[float] = None) 
     carries the retired `hermes inbox post --...` step. Returns [(fp, card)]. Lane field `inbox_step_noted` = card.
 
     Each card costs one board subprocess, so a definitive read is recorded and never repeated: `inbox_step_clean`
-    = card when the card was read and is ended or carries no retired step (a body never gains it). An unreadable or
-    unreachable card is read again later; `inbox_step_tried` orders those least-recently-tried first. `seconds`
-    stops the sweep at a deadline (`selfheal_inbox_sweep_budget`); the rest wait for the next pass."""
+    = card when the card was read and its body carries no retired step (a body never gains it). Every other card is
+    read again later: unreadable, unreachable, ended with the step still in its body (it may be reopened), or one
+    whose comment was refused. `inbox_step_tried` orders those least-recently-tried first. `seconds` stops the sweep
+    at a deadline (`selfheal_inbox_sweep_budget`); the rest wait for the next pass."""
     store = _store(store)
     lane = LaneState(store.root)
     done = []
@@ -8295,8 +8310,11 @@ def sweep_inbox_steps(store=None, runner=None, seconds: Optional[float] = None) 
         if not task:
             lane.update(fp, inbox_step_tried=time.time())
             continue
-        if task.get("status") in ENDED or not OLD_INBOX_STEP.search(task.get("body") or ""):
+        if not OLD_INBOX_STEP.search(task.get("body") or ""):
             lane.update(fp, inbox_step_clean=card)
+            continue
+        if task.get("status") in ENDED:
+            lane.update(fp, inbox_step_tried=time.time())
             continue
         try:
             rc, out, err = _run(argv + ["comment", card, INBOX_STEP_NOTE], runner)
@@ -8305,6 +8323,8 @@ def sweep_inbox_steps(store=None, runner=None, seconds: Optional[float] = None) 
         if rc == 0:
             lane.update(fp, inbox_step_noted=card)
             done.append((fp, card))
+        else:
+            lane.update(fp, inbox_step_tried=time.time())
         store.log({"event": "selfheal_inbox_step_noted", "fingerprint": fp, "card": card, "ok": rc == 0,
                    "error": (err or out)[-200:] if rc else None})
     return done

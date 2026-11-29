@@ -1968,7 +1968,7 @@ per board; pacing still admits bypass, backport and undeployed rows, which keep 
 reconcile yields after `reconcile_seconds` (default 900; `selfheal_reconcile_budget`) and resumes after the lane in
 `selfheal-reconcile-cursor.json`. Both keys are read from the lane config. In a budgeted `sync` the retired-step
 sweep and the proposed-lane loop get 120 s each (`selfheal_inbox_sweep_budget`, `selfheal_proposed_budget`); the
-sweep records a card it read as ended or without the step (`inbox_step_clean`) and never shows it again. Unvisited
+sweep records a card whose body it read without the step (`inbox_step_clean`) and never shows it again. Unvisited
 rows stay pending and unvisited lanes are read on a later pass; the queue drain, backstop and liveness then run in
 the same pass. The attempt and cursor files are ordering hints: a failed write logs `selfheal_hint_write_error` and
 the pass continues. Tests:
