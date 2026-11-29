@@ -199,6 +199,30 @@ class API(unittest.TestCase):
                 release.set()
                 self.assertEqual(cold.result(5), {'cold': True})
 
+    def test_warm_ledger_route_does_not_wait_for_unrelated_cold_range(self):
+        import threading
+        from concurrent.futures import ThreadPoolExecutor
+        warm = self.client.get('/v1/ledger?range=7d')
+        self.assertEqual(warm.status_code, 200, warm.text)
+        entered, release = threading.Event(), threading.Event()
+        original = api.build
+        def build(*args):
+            entered.set()
+            if not release.wait(5):
+                raise TimeoutError('test did not release build')
+            return original(*args)
+        with patch.object(api, 'build', side_effect=build), ThreadPoolExecutor(2) as pool:
+            cold = pool.submit(self.client.get, '/v1/ledger?range=90d')
+            try:
+                self.assertTrue(entered.wait(2))
+                response = pool.submit(self.client.get, '/v1/ledger?range=7d').result(2)
+                self.assertEqual(response.status_code, 200, response.text)
+                self.assertEqual(response.json(), warm.json())
+                self.assertFalse(cold.done())
+            finally:
+                release.set()
+                self.assertEqual(cold.result(5).status_code, 200)
+
     def test_concurrent_cold_readers_share_build_and_failure_can_retry(self):
         import threading
         from concurrent.futures import ThreadPoolExecutor
