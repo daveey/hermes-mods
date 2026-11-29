@@ -153,3 +153,61 @@ def test_parent_completion_rearms_claim_window_instead_of_carrying_old_deadline(
     assert not hits(tick(env,env.now+7200),tid)
     assert hits(tick(env,env.now+7200+1860),tid)
 
+
+
+@pytest.mark.parametrize('reserved', [False, True])
+@pytest.mark.parametrize('parent_status', ['running', 'archived'])
+@pytest.mark.parametrize('condition', ['completed', 'overdue', 'wake_check_broken', 'wake_check_lost', 'pending'])
+@pytest.mark.parametrize('delta', [0, 30*86400])
+def test_parent_gate_preserves_condition_investigation(env, monkeypatch, reserved, parent_status, condition, delta):
+    from test_evidence_boundaries import wait
+    from hermes_cli import kanban_continuation as kc
+    tid, pid = wait(env, monkeypatch)
+    parent = F.card(env.conn, 'Execution prerequisite', status=parent_status, session=None)
+    if parent_status == 'archived':
+        F.event(env.conn, parent, 'decision_hold_restricted', {'cause':'scope_stopped'}, at=env.now-3600)
+    link(env, parent, tid)
+    if reserved:
+        F.event(env.conn, tid, 'terminal_run_reserved', {'park_event_id':pid}, at=env.now-100)
+        assert kc._reserved_for(env.conn, tid, kc.park_state(env.conn, tid))
+    if condition == 'completed':
+        monkeypatch.setattr(env.scan_mod.Sources, 'producer_state', lambda *a: {
+            'state':'done', 'happened':True, 'happened_at':env.now-601})
+    elif condition == 'pending':
+        monkeypatch.setattr(env.scan_mod.Sources, 'producer_state', lambda *a: {'state':'pending','happened':False})
+    elif condition == 'overdue':
+        payload = json.loads(env.conn.execute('SELECT payload FROM task_events WHERE id=?',(pid,)).fetchone()[0])
+        payload['wake_at'] = env.now-1801
+        env.conn.execute('UPDATE task_events SET payload=? WHERE id=?',(json.dumps(payload),pid));env.conn.commit()
+    else:
+        F.event(env.conn, tid, condition, {}, at=env.now-10)
+    before = list(env.conn.execute('SELECT * FROM task_events WHERE task_id IN (?,?) ORDER BY id',(tid,parent)))
+    r = env.scan(now=env.now+delta, rules=['BS-long-wait'])
+    assert not r['errors'], r['errors']
+    fs = hits(r,tid)
+    # Reservation without condition evidence keeps its age-only protection.
+    if reserved and condition == 'pending' and not delta:
+        assert not fs
+    else:
+        assert fs
+        assert fs[0]['variant'] == ('reserved_condition_unverified' if reserved else 'dependency_condition_unverified')
+        assert fs[0]['fix']['kind'] == 'card'
+        assert fs[0]['fix']['commands'] == []
+        assert fs[0]['evidence']['terminal_run_reserved'] is reserved
+        assert fs[0]['evidence']['dependency_held'] is True
+        assert 'without resuming owner' in fs[0]['fix']['action']
+    assert before == list(env.conn.execute('SELECT * FROM task_events WHERE task_id IN (?,?) ORDER BY id',(tid,parent)))
+    assert env.conn.execute('SELECT status FROM tasks WHERE id=?',(parent,)).fetchone()[0] == parent_status
+
+
+@pytest.mark.parametrize('parent_status', ['running', 'archived'])
+@pytest.mark.parametrize('reserved', [False, True])
+def test_parent_gate_never_turns_unknown_age_into_owner_nudge(env, monkeypatch, parent_status, reserved):
+    from test_evidence_boundaries import wait
+    tid,pid = wait(env,monkeypatch)
+    parent = F.card(env.conn,'Execution prerequisite',status=parent_status,session=None)
+    if parent_status == 'archived':
+        F.event(env.conn,parent,'decision_hold_restricted',{'cause':'scope_stopped'},at=env.now-3600)
+    link(env,parent,tid)
+    if reserved:F.event(env.conn,tid,'terminal_run_reserved',{'park_event_id':pid},at=env.now-100)
+    assert not env.findings(rule='BS-long-wait',card=tid)
