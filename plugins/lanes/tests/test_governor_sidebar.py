@@ -211,8 +211,11 @@ def test_cross_board_attention_refs_use_source_board(board, api):
                              expected_run_id=kb.get_task(conn, tid).current_run_id)
     from hermes_state import SessionDB
     from hermes_session_state_store import SessionStateStore, install
+    from hermes_session_state_requests import register_request_provider
 
     db = SessionDB(db_path=board / 'state.db')
+    dispose_requests = register_request_provider('governor-fixture', lambda context: [],
+                                                  inventory_reader=lambda context: [])
     store = SessionStateStore(db)
     previous = install(store)
     try:
@@ -227,6 +230,7 @@ def test_cross_board_attention_refs_use_source_board(board, api):
         assert row['key'].split(':')[-2:] == ['bb', tid]
     finally:
         store.stop()
+        dispose_requests()
         install(previous)
         db.close()
 
