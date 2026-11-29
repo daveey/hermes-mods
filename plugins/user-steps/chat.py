@@ -82,7 +82,7 @@ def foreign_decision(text, request):
         owner = request['owner']
         overlap = any(ref in mine and ref[:2] == (owner['gatewayId'], owner['profile']) for ref in theirs)
         return rid != request['requestId'] and not overlap
-    except (ValueError, KeyError, TypeError, AttributeError):
+    except (ValueError, KeyError, TypeError, AttributeError, RecursionError):
         return True  # cannot show it belongs to this request
 
 
