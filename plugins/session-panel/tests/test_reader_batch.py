@@ -10,10 +10,9 @@ from test_core_readers import api, board, kanban_db, readers_for
 
 
 @pytest.fixture
-def graph(api, board, tmp_path, monkeypatch):
+def graph(api, board, tmp_path, monkeypatch, empty_board_template):
     from hermes_cli import kanban_session_activity as ksa, kanban_sync_client as ksc
     from hermes_cli import kanban_db_sync as sync, kanban_chat_links as links
-    from hermes_cli.kanban_db_connect import connect
     path, c = board
     # Only fixture-owned paths; retain real core membership, hydration, replica runs and queue code.
     for name in ('HERMES_KANBAN_DB', 'HERMES_KANBAN_BOARD', 'HERMES_KANBAN_HOME'):
@@ -40,7 +39,7 @@ def graph(api, board, tmp_path, monkeypatch):
         c.execute("INSERT INTO kanban_notify_subs (task_id, platform, chat_id, created_at) VALUES (?, 'tui', ?, 1)",
                   (local, f'S{i}'))
     c.commit()
-    rc = connect(replica)
+    rc = empty_board_template(replica)
     remote = kanban_db.create_task(rc, title='Shared remote ready card', session_id='elsewhere', initial_status='running')
     rc.execute('UPDATE tasks SET created_on=? WHERE id=?', ('remote-test', remote))
     for i in range(23):
