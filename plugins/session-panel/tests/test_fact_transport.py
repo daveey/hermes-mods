@@ -7,6 +7,8 @@ import json
 import multiprocessing
 import threading
 import time
+import tempfile
+from pathlib import Path
 
 import pytest
 
@@ -101,7 +103,16 @@ def assert_request_no_io(f, readers, monkeypatch, expected):
         assert attempts == []
 
 
-def test_host_large_reset_recovers_panel_without_resubscription_loop(tmp_path, monkeypatch):
+@pytest.fixture
+def short_socket_directory():
+    # pytest's node/xdist directories can exceed sockaddr_un.sun_path even
+    # with a short socket name. Keep the real IPC fixture, using TMPDIR's root.
+    with tempfile.TemporaryDirectory(prefix='pf-') as directory:
+        yield Path(directory)
+
+
+def test_host_large_reset_recovers_panel_without_resubscription_loop(short_socket_directory, monkeypatch):
+    tmp_path = short_socket_directory
     process, pipe = start_owner(tmp_path)
     handle = hostmod.acquire(SCOPE, endpoint=replica.Endpoint(str(tmp_path / 'facts.sock'), TOKEN))
     f, readers, pushed, clock = make()
