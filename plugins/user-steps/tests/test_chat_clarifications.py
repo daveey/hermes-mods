@@ -409,7 +409,7 @@ def test_deeply_nested_wrapper_does_not_abort_consumers(env, prefix, opener):
                                        'alias_type', 'alias_board', 'alias_container'])
 def test_matching_id_cannot_bypass_wrapper_validation(env, mutation):
     st, r, db = env
-    req = dict(r, owner=dict(OWNER), aliases=[dict(r['aliases'][0])])
+    req: dict = dict(r, owner=dict(OWNER), aliases=[dict(r['aliases'][0])])
     if mutation.startswith('owner_'):
         req['owner'][{'owner_gateway': 'gatewayId', 'owner_profile': 'profile'}[mutation]] = 'foreign'
     elif mutation == 'foreign_alias':
