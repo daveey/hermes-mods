@@ -153,10 +153,10 @@ ask only once its prerequisite is verifiably in place. If an early one is alread
 - `run_in_user_terminal` returning `ok:false` with "`<device>` claimed the request but sent no answer in time" is still
   pending, not failed: call it again with only the `job_id` it returned (the request id) and a wait; never resend
   the command, which would run it twice.
-- Recover an owner-terminal job before resending: poll its `job_id` (a courier id from
-  `session_mentions/claimed/` also works). Missing output, update drains and unknown ids do not prove nonexecution;
-  the Mac window can survive reconnects. An identical command from the same session can recover the existing
-  start (`not_resent: true`). If its result is lost, inspect actual side effects before retrying.
+- Recover by `job_id` before resending. Lost/expired SSH jobs require BOTH remote process/write checks and
+  launching-Mac process/queued-record checks: remote absence cannot exclude a locally pending invocation.
+  Bound searches to `cache/user-terminal`, `cache/user-terminal-relayed` and `session_mentions` under `~/.hermes`;
+  match job/recipe, read status/final receipts, and record both gates before retrying. Whole-home scans can time out.
   When David cannot see the terminal, focus the exact job rather than repeat the ask. If focus reports an
   ended/withdrawn job, read its final output: expiry at a pre-write approval prompt is different from partial
   execution. If the step remains needed and nonexecution is confirmed, first re-read the coordinating owner's newest
