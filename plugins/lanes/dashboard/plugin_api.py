@@ -458,7 +458,12 @@ def _governed_sources(mods, conn, evidence, hours, window, *, observations=None)
                 continue
             try:
                 other = stack.enter_context(_sibling('board_merge').read_board(meta['db_path']))
-                sources.append((slug, other, stack.enter_context(read_view(other))))
+                options = {}
+                if observations and slug in observations:
+                    from hermes_cli import kanban_db_sync as sync
+                    native = sync.board_mode(other) == 'off'
+                    options = dict(native_reader=not native, local=native)
+                sources.append((slug, other, stack.enter_context(read_view(other, **options))))
             except (OSError, RuntimeError, sqlite3.Error) as exc:
                 source_failed = True
                 source_errors.append(f'{slug}: {exc}')
