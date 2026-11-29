@@ -715,7 +715,7 @@ def test_a_watched_directory_removed_and_made_again_is_watched_again(tmp_path):
         w.close()
 
 
-def test_the_watcher_lists_the_files_on_a_period_not_once_per_write(tmp_path, monkeypatch):
+def test_the_watcher_lists_at_registration_not_once_per_write(tmp_path, monkeypatch):
     api = load('_spf_listing_api', API)
     if not api.FileWatch().ok:
         pytest.skip('no kernel file notification on this platform')
@@ -733,9 +733,10 @@ def test_the_watcher_lists_the_files_on_a_period_not_once_per_write(tmp_path, mo
             time.sleep(0.01)
         time.sleep(0.3)
         assert f._wake.is_set() and f._decide.is_set()
-        assert len(listings) == 1, len(listings)
+        assert len(listings) == (2 if watch._libc is not None else 1), len(listings)
     finally:
         f.stopped.set()
-        r.db.write_bytes(b'stop')
+        if watch._libc is None:  # legacy kqueue still has bounded stop recovery
+            r.db.write_bytes(b'stop')
         t.join(5)
     assert not t.is_alive()

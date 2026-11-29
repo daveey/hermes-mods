@@ -240,7 +240,7 @@ class _Stop(threading.Event):
 
     def set(self):
         super().set()
-        for name in ('_wake', '_cold', '_decide', '_board'):
+        for name in ('_wake', '_cold', '_decide', '_board', '_native_stop'):
             e = getattr(self._feed, name, None)
             if e is not None:
                 e.set()
