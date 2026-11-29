@@ -72,7 +72,7 @@ any day, or a card the turns reported creating for that fingerprint, directly or
 `fix.open_fix_card`: comment there, never file a second card.
 
 Rules for every fix:
-- Re-read the card, producer and newer decisions: archived producers cannot deliver; answered asks need no duplicate wake. Report original-goal progress separately from chat activity or administrative repair—“running again” alone does not mean product progress.
+- Re-read the card, producer and newer decisions: archived producers cannot deliver; answered asks need no duplicate wake. Report original-goal progress separately from chat activity or administrative repair—“running again” alone does not mean product progress. A stuck chat with no finding is usually a retained stop: `references/retained-stop-reassessment.md`.
 - For primary/local-board custody refusals, follow [board-custody diagnosis](references/board-custody-diagnosis.md) before delegating.
 - Use the Kanban tools/CLI only. Never edit a database, delete or archive a card, or kill/reclaim a live worker.
 - A safe fix that did not take becomes a fix card, and counts against the card cap.
