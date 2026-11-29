@@ -45,6 +45,28 @@ not zero. The response includes the validated `session_inventory` scopes and nam
 `status_unknown_ids`; missing, malformed, foreign-identity or incomplete canonical
 status also makes `partial` true. No outcome is synthesized or refreshed on demand.
 
+Independent gateway membership is required in the local hermes-mail `config.json`:
+
+```json
+{"session_inventory_census": {
+  "gateways": ["primary", "laptop"],
+  "worker_ledger": "/example/state/worker-scaler.db"
+}}
+```
+
+`gateways` is a nonempty exact-name declaration for fixed gateways, not a list
+inferred from publishers. Without scaling, omit `worker_ledger` and maintain the
+list when admitting gateways. With scaling, configure the existing v2 lifecycle
+ledger on the authoritative consumer host. The reader opens it read-only and reads
+`slot[k='slot'].v` as one JSON snapshot: `version=2`, finite `last_tick` no older
+than180 seconds and no more than5 seconds in the future, and a nonempty `slots` map.
+Every recognized non-FREE slot is expected, including enrollment and drain phases.
+Unknown phases, malformed/missing authority, unreadable stores and stale snapshots
+keep coverage unknown. No cloud call, provisioning or schema write runs on demand.
+A never-published expected gateway gets a named unknown scope instead of silently
+disappearing. Static list omissions are not discoverable automatically; scaling
+installations must use the ledger. Legacy/full/prefetch consumers are unchanged.
+
 The existing 5000-row response cap still applies after owner projection, with
 `inventory_scope: "user-facing"`, `total`, and `has_more`. Legacy display evidence
 remains available when authority is absent, always marked partial. Other projection

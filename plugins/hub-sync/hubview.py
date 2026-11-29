@@ -522,17 +522,71 @@ def _inventory_status(outcome):
         return None
 
 
+def _inventory_gateway_census(now):
+    """Independent configured membership, not a census inferred from publishers.
+
+    Static gateways are explicitly administered. An optional scaler v2 ledger
+    adds all allocated lifecycle slots, including not-yet-publishing workers.
+    This is a read-only snapshot; no scaler import, cloud call or provisioning.
+    """
+    import math
+    try:
+        client = load_client()
+        config = client.load_config().get('session_inventory_census')
+        if not isinstance(config, dict):
+            raise ValueError('missing census')
+        names = config.get('gateways')
+        if (not isinstance(names, list) or not names
+                or any(not isinstance(n, str) or not n.strip() or n != n.strip() for n in names)
+                or len(set(names)) != len(names)):
+            raise ValueError('invalid gateway names')
+        names = set(names)
+        if 'worker_ledger' in config:
+            path = config['worker_ledger']
+            if not isinstance(path, str) or not path:
+                raise ValueError('invalid ledger')
+            conn = sqlite3.connect(Path(path).expanduser().resolve().as_uri() + '?mode=ro',
+                                   uri=True, timeout=1)
+            try:
+                row = conn.execute("SELECT v FROM slot WHERE k='slot'").fetchone()
+            finally:
+                conn.close()
+            ledger = json.loads(row[0]) if row else None
+            if (not isinstance(ledger, dict) or ledger.get('version') != 2
+                    or not isinstance(ledger.get('slots'), dict) or not ledger['slots']):
+                raise ValueError('invalid lifecycle snapshot')
+            stamp = ledger.get('last_tick')
+            if (type(stamp) not in (int, float) or not math.isfinite(stamp)
+                    or not -5 <= now - stamp <= 180):
+                return names, 'gateway_census_stale'
+            steps = {'FREE', 'SCALEUP', 'SEEN', 'GATEWAY', 'SECRETS', 'NODE', 'VERIFY', 'CANARY',
+                     'CONTINUE', 'POOL_ADD_B', 'POOL_ADD_C', 'ACTIVE', 'DRAIN', 'REMOVE_C',
+                     'REMOVE_B', 'REVOKE', 'TERMINATE', 'REHOME', 'CLEANUP'}
+            for name, item in ledger['slots'].items():
+                if (not isinstance(name, str) or not name or not isinstance(item, dict)
+                        or item.get('step') not in steps):
+                    raise ValueError('invalid lifecycle slot')
+                if item['step'] != 'FREE':
+                    names.add(name)
+        return names, None
+    except (AttributeError, OSError, sqlite3.Error, ValueError, TypeError):
+        return set(), 'gateway_census_unavailable'
+
+
 def _owner_session_inventory(v, candidates, gateway, excluded):
     """Validate owner content certificates against the complete known scope census."""
     import hashlib
     import math
 
     infos = {row['gateway']: row for row in v.rows('gateway') if row.get('key') == 'info'}
-    expected = {row['gateway'] for row in v.gateways()} | set(infos) | {row[0] for row in candidates}
+    declared, census_error = _inventory_gateway_census(v.now)
+    expected = declared | {row['gateway'] for row in v.gateways()} | set(infos) | {row[0] for row in candidates}
     if gateway:
         expected.add(gateway)
     expected = {name for name in expected if name and name not in excluded and (not gateway or name == gateway)}
     coverage, selected = [], []
+    if census_error:
+        coverage.append({'state': 'unknown', 'reason': census_error})
     if not expected:
         return [], [{'state': 'unknown', 'reason': 'gateway_census_unavailable'}]
     for gw in sorted(expected):
@@ -610,6 +664,12 @@ def _owner_session_inventory(v, candidates, gateway, excluded):
             coverage.append({**scope, 'gateway': gw, 'state': 'unknown' if reasons else 'complete',
                              'reasons': sorted(set(reasons)), 'status_unknown_ids': status_unknown})
             selected.extend(projected)
+    # Membership must not change while content certificates are being checked.
+    # A scaler tick with unchanged membership is harmless; a newly admitted or
+    # removed slot invalidates this response rather than certifying an old set.
+    after, after_error = _inventory_gateway_census(v.now)
+    if after != declared or after_error != census_error:
+        coverage.append({'state': 'unknown', 'reason': 'gateway_census_generation_changed'})
     return selected, coverage
 
 

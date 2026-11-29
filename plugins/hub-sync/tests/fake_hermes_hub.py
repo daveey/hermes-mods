@@ -33,7 +33,8 @@ class Offline(Exception):
 
 
 def load_config():
-    return {"hub_url": "https://hub.example.com", "gateway": "laptop"}
+    return {"hub_url": "https://hub.example.com", "gateway": "laptop",
+            "session_inventory_census": {"gateways": ["laptop", "mini"]}}
 
 
 def read_key():
