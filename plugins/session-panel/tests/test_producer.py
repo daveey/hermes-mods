@@ -424,6 +424,87 @@ def test_idle_means_idle_and_a_write_is_pushed_within_a_second(tmp_path, monkeyp
     assert not any(t.is_alive() for t in owned), 'a stop wakes all owned producers and watcher'
 
 
+@pytest.mark.parametrize('coalesce', [False, True])
+@pytest.mark.parametrize('delayed_stage', ['beat', 'lock', 'keyed'])
+def test_full_pass_floor_uses_tick_start_after_variable_pre_tick_work(monkeypatch, coalesce, delayed_stage):
+    """Real loop, deterministic clock: maintenance delay must not shorten the next gap."""
+    import types
+
+    api = load('_spf_delayed_tick_api', API)
+    clock = types.SimpleNamespace(now=100.0)
+    monkeypatch.setattr(api, 'time', types.SimpleNamespace(monotonic=lambda: clock.now))
+    monkeypatch.setenv('HERMES_PANEL_COALESCE', '1' if coalesce else '0')
+    monkeypatch.setenv('HERMES_PANEL_DUTY', '0')
+    monkeypatch.setattr(api, '_event_driven', lambda f: False)
+    monkeypatch.setattr(api, 'write_timing', lambda f: None)
+    monkeypatch.setattr(api, 'save_snapshot', lambda f: True)
+
+    class Event:
+        def __init__(self):
+            self.set_flag = False
+
+        def is_set(self):
+            return self.set_flag
+
+        def set(self):
+            self.set_flag = True
+
+        def clear(self):
+            self.set_flag = False
+
+        def wait(self, timeout=None):
+            if not self.set_flag:
+                assert timeout is not None, 'this fixture never owns an unbounded idle wait'
+                clock.now += max(0.0, timeout)
+            return self.set_flag
+
+    class Lock:
+        def __enter__(self):
+            if beats == 2 and delayed_stage == 'lock':
+                # Only the first lock of iteration two precedes its full pass.
+                if not getattr(self, 'delayed', False):
+                    clock.now += .02
+                    self.delayed = True
+            return self
+
+        def __exit__(self, *args):
+            pass
+
+    ticks, beats = [], 0
+    f = types.SimpleNamespace(stopped=Event(), _cold=Event(), _wake=Event(),
+        lock=Lock(), _retry=set(), readers=types.SimpleNamespace(release=lambda: None),
+        rev=0, interest=set())
+
+    def beat():
+        nonlocal beats
+        beats += 1
+        if beats == 2:
+            if delayed_stage == 'beat':
+                clock.now += .02
+            elif delayed_stage == 'keyed':
+                f._keyed_pending = {'S1'}
+                f._legacy_wake = True  # a keyed batch preceding a due full pass
+
+    def tick():
+        ticks.append(clock.now)
+        f._cold.clear()
+        clock.now += .01
+        if len(ticks) == 4:
+            f.stopped.set()
+        # Sustained source demand retains a trailing full pass.
+        f._wake.set()
+
+    def refresh_keyed(keys):
+        assert keys == {'S1'}
+        clock.now += .02
+
+    f.beat, f.tick, f.refresh_keyed = beat, tick, refresh_keyed
+    api._run(f)
+    floor = 3.0 if coalesce else api.MIN_GAP_S
+    assert len(ticks) == 4
+    assert all(b - a >= floor - 1e-9 for a, b in zip(ticks, ticks[1:])), ticks
+
+
 def test_sustained_real_writes_preserve_pacing_final_state_and_return_to_idle(tmp_path, monkeypatch):
     monkeypatch.setenv('HERMES_PANEL_COALESCE', '0')
     api = load('_spf_sustained_event_api', API)
