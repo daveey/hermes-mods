@@ -37,21 +37,35 @@ def _owner_scope_accounted(snap):
         from hermes_cli import kanban_governor_accounting as accounting
         doc = snap['observation']
         open_ids = [row[0] for row in doc['task_cut'] if row[1] not in ('done', 'archived')]
-        if not accounting.verify(open_ids, doc.get('task_accounting'), idle_total=snap.get('idle_total')):
+        held = doc.get('task_accounting')
+        if not accounting.verify(open_ids, held, observed=doc['rule_observations'],
+                                 idle_total=snap.get('idle_total')):
             return False
-        # A complete partition is not itself a governor charge. Until the
-        # producer supplies genuine rule-backed charges in the ordinary wire
-        # counters, it must not bypass the projector's balance invariant.
-        numeric = [row.get('cards') for row in snap.get('governors', [])]
-        return bool(numeric and all(type(n) is int and n >= 0 for n in numeric) and
-                    sum(numeric) == snap.get('idle_total'))
-    except (ImportError, KeyError, TypeError, IndexError):
+        # Native owner rules have their own descriptor/namespace. Equality to
+        # core's verified presentation also fences forged descriptors/versions.
+        native = snap.get('native_charges')
+        if native != accounting.native_charges(held):
+            return False
+        counts = native['charges']
+        registered = {row['id'] for row in native['presentation_registry']}
+        return bool(isinstance(counts, dict) and set(counts) <= registered and
+                    all(type(n) is int and n >= 0 for n in counts.values()) and
+                    sum(counts.values()) == snap.get('idle_total'))
+    except (ImportError, KeyError, TypeError, IndexError, ValueError, AttributeError):
         return False
 
 
 def project(snapshots, cards, registry, *, adapter=None, now=None):
+    from copy import deepcopy
     now = time.time() if now is None else now
+    # Retain exact provenance only for observational views: late invalidation
+    # can then re-project without subtracting a sibling's ordinary counters.
+    inputs = (dict(snapshots=deepcopy(snapshots), cards=deepcopy(cards), registry=deepcopy(registry),
+                   adapter=deepcopy(adapter), now=now) if any(s.get('observation') for s in snapshots) else None)
     scope, groups = [], defaultdict(list)
+    native_charges = []
+    native_total = 0
+    task_complete = True
     charges = {}
     idle = 0
     complete = True
@@ -73,8 +87,15 @@ def project(snapshots, cards, registry, *, adapter=None, now=None):
         numeric = [r.get('cards') for r in snap.get('governors', [])]
         accounted = all(isinstance(n, int) for n in numeric) and snap.get('idle_total') is not None
         balanced = accounted and sum(numeric) == snap['idle_total']
+        owner_accounted = False
         if snap.get('idle_total_basis') == 'owner_scope_task_accounting':
-            balanced = balanced and _owner_scope_accounted(snap)
+            owner_accounted = _owner_scope_accounted(snap)
+            accounted = balanced = owner_accounted
+            source['task_accounting_complete'] = owner_accounted
+            if owner_accounted:
+                source['native_charges'] = deepcopy(snap['native_charges'])
+                native_charges.append(dict(board=snap.get('board'), **deepcopy(snap['native_charges'])))
+                native_total += snap['idle_total']
         if snap.get('kind') == 'no_open_work' and snap.get('task_charges') == 0 and snap.get('observation'):
             # Core-qualified exhaustive empty census contributes zero TASK
             # charges. Every individual/global rule can still be unobserved.
@@ -87,8 +108,12 @@ def project(snapshots, cards, registry, *, adapter=None, now=None):
         if reasons:
             source['reason'] = '; '.join(reasons)
         source['accounting_available'] = bool(fresh and balanced)
-        complete &= fresh and balanced and snap.get('flow_available', True)
-        if fresh:
+        coverage = not owner_accounted or all(type(n) is int for n in numeric)
+        if owner_accounted and not coverage:
+            source['coverage_reason'] = 'stock governors and globals not observed'
+        task_complete &= fresh and balanced and snap.get('flow_available', True)
+        complete &= fresh and balanced and coverage and snap.get('flow_available', True)
+        if fresh and (snap.get('idle_total_basis') != 'owner_scope_task_accounting' or owner_accounted):
             idle += snap.get('idle_total') or 0
         for row in snap.get('governors', []):
             groups[row['governor']].append((row, source, snap))
@@ -172,7 +197,7 @@ def project(snapshots, cards, registry, *, adapter=None, now=None):
                          readings=readings, detail=reading_row.get('detail'), lanes=lanes,
                          since=min((r['since'] for r, _, _ in known if r.get('since')), default=None),
                          scope=row_scope, partial=bool(partial or unknown), clears=entry['threshold']))
-    charged = sum(r['cards_charged'] for r in rows)
+    charged = sum(r['cards_charged'] for r in rows) + native_total
     # Per-lane holds. A lane dial's receipt (scope = lane) is a complete counter; card charges are the
     # only evidence for the rest and are fenced by incomplete_lanes in the view, never extended here.
     by_id = {r['id']: r for r in rows}
@@ -241,7 +266,7 @@ def project(snapshots, cards, registry, *, adapter=None, now=None):
         stale_sources.append(dict(board='dispatcher', reason='unsupported governor id: ' + ', '.join(unsupported)))
     held_total = sum(r['cards_charged'] for r in rows if GROUPS.get(r['id']) in DIALS)
     if charged != idle or unsupported:
-        complete = lane_complete = False
+        complete = lane_complete = task_complete = False
         if unsupported:
             incomplete_lanes = None
         # A board's incomplete census cannot invalidate another governor's
@@ -257,7 +282,8 @@ def project(snapshots, cards, registry, *, adapter=None, now=None):
         age, device_fresh = None, False
     return dict(rows=rows, scope=scope, available=complete, lane_accounting_available=lane_complete,
                 incomplete_lanes=incomplete_lanes,
-                idle_total=idle if complete else None,
+                idle_total=idle if task_complete else None,
+                native_charges=native_charges, _projection_inputs=inputs,
                 known_idle_total=idle, charged_total=charged,
                 counts={state: sum(r['state'] == state for r in rows)
                         for state in ('on', 'off', 'at_cap', 'unknown')},

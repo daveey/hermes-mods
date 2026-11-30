@@ -71,7 +71,7 @@ def test_complete_partition_without_rule_charges_cannot_bypass_balance(actual_bo
                'todo1': 'dependencies', 'todo2': 'dependencies'}
     held.update(classes=classes, counts={'dependencies': 2, 'owner_receipt_absent': 2},
                 complete=True, unclassified=[], machinery_total=4)
-    assert accounting.verify(list(classes), held, idle_total=4)
+    assert not accounting.verify(list(classes), held, observed=doc['rule_observations'], idle_total=4)
     doc['task_accounting'] = held
     forged = dict(qualified, observation=doc, idle_total=4, task_charges=4,
                   task_accounting_complete=True, idle_total_basis='owner_scope_task_accounting')
@@ -141,7 +141,7 @@ def test_source_rederivation_rejects_consistent_forged_cached_partition(actual_b
     projected = api._sibling('governors').project([forged], [], gov.registry())
     assert projected['idle_total'] is None  # unsupported classes cannot bypass actual charge balance
     from hermes_cli import kanban_governor_accounting as accounting
-    assert accounting.verify(list(ta['classes']), ta, idle_total=5)
+    assert not accounting.verify(list(ta['classes']), ta, observed=forged['observation']['rule_observations'], idle_total=5)
     # Exercise the cached-delivery boundary independently of projection's own
     # refusal: a fabricated previously-available cached view must be demoted.
     projected.update(available=True, lane_accounting_available=True, idle_total=5)
