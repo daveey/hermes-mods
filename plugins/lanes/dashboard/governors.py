@@ -122,7 +122,8 @@ def project(snapshots, cards, registry, *, adapter=None, now=None):
                 charges[snap.get('board'), tid] = charge
     lane_complete = complete and not any(s.get('truncated') for s in snapshots)
     incomplete_sources = [snap for snap, source in zip(snapshots, scope)
-                          if not source['accounting_available'] or not source['flow_available'] or source['truncated']]
+                          if not source['accounting_available'] or source.get('coverage_reason') or
+                          not source['flow_available'] or source['truncated']]
     incomplete_lanes = (None if any('open_lanes' not in s for s in incomplete_sources) else
                         sorted({name for s in incomplete_sources for name in s['open_lanes']}))
     rows = []
@@ -258,10 +259,11 @@ def project(snapshots, cards, registry, *, adapter=None, now=None):
                               threshold=row['threshold'], group=group, clears=row['clears'], stop=stop,
                               readings=row['readings'], detail=row['detail'], since=row['since']))
     fleet.sort(key=lambda f: (f['group'] != 'safety', not f['stop'], -f['count'], f['id']))
-    stale_sources = [dict(board=s['board'], reason=s.get('reason') or (
+    stale_sources = [dict(board=s['board'], reason=s.get('reason') or s.get('coverage_reason') or (
                          'governor receipts truncated' if s.get('truncated') else 'stale dispatcher snapshot'))
                      for s in scope
-                     if not s['available'] or not s['accounting_available'] or not s['flow_available'] or s['truncated']]
+                     if not s['available'] or not s['accounting_available'] or s.get('coverage_reason') or
+                     not s['flow_available'] or s['truncated']]
     if unsupported:
         stale_sources.append(dict(board='dispatcher', reason='unsupported governor id: ' + ', '.join(unsupported)))
     held_total = sum(r['cards_charged'] for r in rows if GROUPS.get(r['id']) in DIALS)

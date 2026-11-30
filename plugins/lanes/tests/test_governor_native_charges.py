@@ -70,6 +70,7 @@ def test_complete_native_total_does_not_promote_stock_or_globals(measured):
     assert got['native_charges'][0]['charges'] == {'capsule': 1}
     assert got['charged_total'] == 1
     assert not got['available'] and not got['lane_accounting_available']
+    assert got['incomplete_lanes'] is None  # must not let view.py's lane-local override certify coverage
     assert all(r['state'] == 'unknown' and r['partial'] and r['cards_charged'] == 0 for r in got['rows'])
     assert snap['globals'] == [] and snap['observation']['globals_observed'] == []
     assert not any('unsupported' in s['reason'] for s in got['stale_sources'])
