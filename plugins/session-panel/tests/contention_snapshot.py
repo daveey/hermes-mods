@@ -16,11 +16,13 @@ import time
 
 
 # Per-chat allowances for caller-declared analysis bounds (SOURCE_RECEIPTS.md
-# "Declared analysis bounds"). Measured at 78 chats (40 shared cards): about
-# 94k bounded nodes, 131k canonical audit nodes, 7 MB of receipt text and
-# 0.33 MB per catch-up line per chat. Allowances keep roughly 1.5x headroom;
-# a population needing more is refused, never silently admitted.
-PER_CHAT_NODES = 160_000
+# "Declared analysis bounds"). Measured at 78 chats (40 shared cards), counted
+# the way the analyzer counts (a dict item is a node with key and value
+# children): 19.3M bounded nodes (2.1M in the largest single catch-up payload),
+# 10.2M canonical audit nodes, 489 MB of receipt text and 26.8 MB catch-up
+# lines. Allowances keep roughly 1.5x headroom; a population needing more is
+# refused, never silently admitted.
+PER_CHAT_NODES = 400_000
 PER_CHAT_EVIDENCE_NODES = 200_000
 PER_CHAT_INPUT_BYTES = 12 * 1024 * 1024
 
@@ -85,13 +87,16 @@ def run_contention(fixture, monkeypatch, root, *, chats, shared_cards=40, rounds
     bases = {sid: dict(session=sid, lineage=[sid], requests=[], outcome_json=None,
         rentals=[], processes=[], subagents=[], input_errors=[], gateway='local-test', profile='default') for sid in sessions}
     def controls():
+        # Held as one JSON text, not a live object graph: harness-owned state
+        # must not inflate the cyclic collector's heap under measurement.
         with r.batch(sessions):
             result = {sid: control.compute(sid, base=bases[sid])['model'] for sid in sessions}
         r.release()
-        return result
+        return json.dumps(result)
     initial_controls = controls()
-    emitted = []
-    monkeypatch.setattr(plugin_events, 'broadcast_plugin_event', lambda *args: emitted.append(args[-1]))
+    emitted = Counter()
+    # Production broadcast fans out and retains nothing; count, never retain.
+    monkeypatch.setattr(plugin_events, 'broadcast_plugin_event', lambda *args: emitted.update(['events']))
     f = fm.Feed(r, emit=api._emit, clock=clock)
     mods = Path(__file__).resolve().parents[3]
     import hermes_state
@@ -112,14 +117,25 @@ def run_contention(fixture, monkeypatch, root, *, chats, shared_cards=40, rounds
     monkeypatch.setattr(sys.modules[api._FEED_KEY], 'PROCESS_FEED', f)
     monkeypatch.setattr(api, '_request_profile', lambda: api.LAUNCH_PROFILE)
     app = FastAPI(); app.state.auth_required = True; app.include_router(api.router)
-    def record_expectations(models, start):
-        assert log.flush()
-        rows = read_log(log.path)
-        for event in rows:
-            if event['monotonic_ns'] < start:
+    def model_stored_since(start):
+        # Stream only model_stored lines (compact, key-sorted JSONL) instead
+        # of decoding the whole multi-hundred-MB log into the measured heap.
+        paths = [log.path] + sorted(log.path.parent.glob(log.path.name + '.*'))
+        for p in paths:
+            if not p.is_file():
                 continue
-            pubs = [event['publication']] if event['event']=='model_stored' else []
-            for pub in pubs:
+            with p.open(encoding='utf-8') as stream:
+                for line in stream:
+                    if '"event":"model_stored"' not in line:
+                        continue
+                    event = json.loads(line)
+                    if event['event'] == 'model_stored' and event['monotonic_ns'] >= start:
+                        yield event
+    def record_expectations(models_text, start):
+        assert log.flush()
+        models = json.loads(models_text)
+        for event in model_stored_since(start):
+            for pub in [event['publication']]:
                 adm = pub['admission']; sid = pub['session']
                 key = json.dumps([event['window_id'],adm['id'],adm['chat']],sort_keys=True)
                 expected = []
@@ -130,7 +146,7 @@ def run_contention(fixture, monkeypatch, root, *, chats, shared_cards=40, rounds
                         expected.append(dict(owner={k:row[k] for k in ('id','key','gateway','profile','board')},
                             section=section,title=row['title'],status={'detail':row['detail']},actions=copy.deepcopy(row['actions'])))
                 assert expected
-                expectations_by_endpoint[key] = dict(window_id=event['window_id'],admission=adm,rows=expected)
+                expectations_by_endpoint[key] = json.dumps(dict(window_id=event['window_id'],admission=adm,rows=expected))
     release, entered, finished = threading.Event(), threading.Event(), threading.Event()
     original_external = r.external_capture
     held = [False]
@@ -207,12 +223,12 @@ def run_contention(fixture, monkeypatch, root, *, chats, shared_cards=40, rounds
         local.close(); remote.close(); control.stopped.set()
         assert log.close()
     rows=read_log(log.path)
-    manifest=dict(schema='panel-semantic-expectations/1',cases=list(expectations_by_endpoint.values()))
+    manifest=dict(schema='panel-semantic-expectations/1',cases=[json.loads(case) for case in expectations_by_endpoint.values()])
     # Independent expectations are retained even when the analysis refuses input.
     (root/'expectations.json').write_text(json.dumps(manifest,indent=2))
     report=A.analyze_records(rows,receipts=receipts(),expectations=manifest,**analysis_bounds(chats))
     result=dict(schema='board-snapshot-contention/1',chats=chats,shared_cards=shared_cards,
-        phases=phases,contender_calls=dict(contender_calls),analysis=report,
+        phases=phases,contender_calls=dict(contender_calls),broadcast_events=emitted['events'],analysis=report,
         process_cpu_ns=time.process_time_ns()-started_cpu,wall_ns=time.monotonic_ns()-started_wall,
         errors=errors,unactivated=True)
     (root/'report.json').write_text(json.dumps(result,indent=2))

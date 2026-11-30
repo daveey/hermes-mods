@@ -179,8 +179,9 @@ strict proof. `--timing-only` explicitly permits diagnostic-only legacy analysis
 
 The fixed defaults (2M bounded nodes and 256 MiB of text per bounded value,
 12 MiB per JSONL line, 5M canonical nodes per strict window audit) cannot hold a
-full-population window: at 78 chats one window measured about 7.3M nodes, 10.2M
-canonical audit nodes and 26 MB catch-up lines, mostly distinct exact-inclusion
+full-population window: at 78 chats one window measured 19.3M bounded nodes
+(2.1M in its largest single catch-up payload), 10.2M canonical audit nodes,
+489 MB of text and 26.8 MB catch-up lines, mostly distinct exact-inclusion
 payloads that must not be dropped. A caller may therefore declare larger bounds,
 like the existing `max_records`/`max_inclusion_checks`: `analyze_records(...,
 max_nodes=, max_input_bytes=, evidence_max_nodes=)`, `source_evidence.audit(...,

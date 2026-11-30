@@ -116,6 +116,6 @@ def test_harness_bounds_scale_with_population_and_never_shrink_defaults():
     small = analysis_bounds(4)
     assert small == dict(max_nodes=A.MAX_NODES, max_input_bytes=A.MAX_INPUT_BYTES, evidence_max_nodes=E.MAX_NODES)
     big = analysis_bounds(78)
-    assert big['max_nodes'] > 7_330_000 and big['evidence_max_nodes'] > 10_200_000
-    assert big['max_input_bytes'] > 539 * 1000 * 1000
+    assert big['max_nodes'] > 19_300_000 and big['evidence_max_nodes'] > 10_200_000
+    assert big['max_input_bytes'] > 489 * 1000 * 1000
     A.declared_bounds(**big)  # inside the fixed ceilings
