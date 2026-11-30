@@ -113,20 +113,31 @@ DESKTOP_INPUT_PATHS = ("apps/desktop", "apps/shared", "package.json", "package-l
                        "pyproject.toml", "uv.lock")
 
 
+def _installed_desktop_stamps(root: Path) -> list[Path]:
+    """Installed bundle stamps across both checkout ``release/`` and macOS Applications bundles."""
+    stamps = sorted((root / "apps/desktop/release").glob("*/Hermes.app/Contents/Resources/install-stamp.json"))
+    for app in (Path("/Applications/Hermes.app"), Path.home() / "Applications" / "Hermes.app"):
+        stamp = app / "Contents" / "Resources" / "install-stamp.json"
+        if stamp.is_file() and stamp not in stamps:
+            stamps.append(stamp)
+    return stamps
+
+
 def _desktop_swap_pending(root: Path, sha: str, git: Callable[..., Optional[str]]) -> Optional[bool]:
-    """Derive swap debt from installed bundle stamps; never the staged app's stamp.
+    """Derive swap debt from installed bundle stamps across release/ and Applications; never the staged app's stamp.
 
     None means no installed bundle identity is available (legacy/non-Desktop host).
     Re-read on each poll so a completed swap clears the offer without a state writer.
     Older bundles that have identical build inputs already serve this target.
     """
-    stamps = sorted((root / "apps/desktop/release").glob("*/Hermes.app/Contents/Resources/install-stamp.json"))
+    stamps = _installed_desktop_stamps(root)
     commits = [_read_json(p).get("commit") for p in stamps]
-    if not commits or any(not isinstance(c, str) or len(c) != 40
-                          or any(ch not in "0123456789abcdef" for ch in c) for c in commits):
+    valid = [c for c in commits if isinstance(c, str) and len(c) == 40
+             and all(ch in "0123456789abcdef" for ch in c)]
+    if not valid:
         return None
     return any(c != sha and git(root, "diff", "--quiet", c, sha, "--", *DESKTOP_INPUT_PATHS) is None
-               for c in commits)
+               for c in valid)
 
 
 def status(home: Optional[Path] = None, checkout: Optional[Path] = None,
