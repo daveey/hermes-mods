@@ -469,8 +469,15 @@ def _stable_equal(A, x, y):
                ('id', 'chat', 'watch_token', 'first_admitted_mono_ns', 'first_admitted_wall_ns'))
 
 
-def _attest(A, adm, receipts, where, publication):
-    """Receipt joins for one admission; ``publication`` additionally demands version attestation."""
+def _attest(A, adm, receipts, where, publication, inherited=()):
+    """Receipt joins for one admission; ``publication`` additionally demands version attestation.
+
+    ``inherited`` are receipt ids recorded as admitted to an EARLIER admission of
+    the same chat. An acknowledged (served) admission retires its receipt ids, so
+    a successor re-pinned without a new receipt still requires that unchanged
+    certified version. Such a receipt may attest the version only: it must still
+    complete exactly the successor's demanded scopes for that source/version.
+    """
     got = []
     for rid in adm['receipts']:
         rc = receipts.get(rid)
@@ -489,13 +496,15 @@ def _attest(A, adm, receipts, where, publication):
                 A.err('receipt_version_exceeds_admission', f'{where}: receipt {rid}')
     if not publication or A.stop:
         return
+    own = set(adm['receipts'])
+    prior = [receipts[rid] for rid in inherited if rid not in own and rid in receipts]
     # every required (source, version) must be attested by an admitted receipt that completed
     # (not merely left unknown) the admission's demanded scopes for that source
     for sk, (key, ver) in adm['rv'].items():
         demands = {A.canon(v['id']): v for _, (kk, v) in adm['rs'].items() if A.same(kk, key)}
         need = set(demands)
         hit = False
-        for rc in got:
+        for rc in got + prior:
             A.tick()
             if (A.same(rc['source'], key) and A.same(rc['version'], ver)
                     and need <= rc['completed'].keys() and not need & rc['unknown']
@@ -723,12 +732,17 @@ PUB_FIELDS = ('admission', 'canonical_seq', 'chat', 'chat_rev', 'computed_at', '
 
 def _check_publications(A, by_event, caps, receipts, writers, projections):
     adm_seen = defaultdict(list)
+    chat_receipts = defaultdict(dict)   # canon(chat) -> {receipt id: earliest admitted monotonic_ns}
     for i, r in by_event.get('admitted', ()):
         a = r.get('admission')
         if isinstance(a, dict) and _str(a.get('id')):
             ap = _parse_quiet(A, a)
             if ap is not None:
                 adm_seen[ap['id']].append((r['monotonic_ns'], ap))
+                known = chat_receipts[A.canon(ap['a']['chat'])]
+                for rid in ap['receipts']:
+                    if rid not in known or r['monotonic_ns'] < known[rid]:
+                        known[rid] = r['monotonic_ns']
     models = by_event.get('model_stored', ())
     A.counts['publications'] = len(models)
     pubs, seen_ids = [], set()
@@ -770,7 +784,9 @@ def _check_publications(A, by_event, caps, receipts, writers, projections):
             A.err('admission_identity_conflict', f'{w}: differs from admitted record identity'); ok = False
         if adm['mv'] or adm['ms'] or p['missing_scopes'] != {}:
             A.counts['publications_with_missing_scopes'] += 1   # never authoritative absence
-        _attest(A, adm, receipts, w, publication=True)
+        inherited = [rid for rid, at in chat_receipts.get(A.canon(adm['a']['chat']), {}).items()
+                     if at <= r['monotonic_ns']]
+        _attest(A, adm, receipts, w, publication=True, inherited=inherited)
         if not adm['mv'] and not adm['ms']:
             _dependency_rows(A, r, dp, w)
         else:

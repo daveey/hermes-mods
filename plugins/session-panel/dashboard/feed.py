@@ -355,6 +355,10 @@ class Feed:
         self._receipt_emitted = {}  # at most one exact successful model per current watched session
         self._receipt_delivery_times = {}
         self._receipt_delivery_lock = threading.Lock()
+        # session -> (Admission, SnapshotStore) of the latest stored board
+        # projection. Read without Feed.lock on the delivery path (one dict get).
+        self._served_admissions = {}
+        self._emitted_hashes = {}  # session -> stored hash of the last successfully emitted bundle (no receipt log)
         self._wire = (self.epoch, self.rev, MappingProxyType({}), b'')
         self._publish_wire()
 
@@ -651,6 +655,8 @@ class Feed:
         with self._receipt_delivery_lock:
             self._receipt_emitted.pop(s, None)
             self._receipt_delivery_times.pop(s, None)
+        self._served_admissions.pop(s, None)
+        self._emitted_hashes.pop(s, None)
         self._board_failures.discard(s)
         self._board_capture_failures.discard(s)
         self._decision_failures.discard(s)
@@ -832,8 +838,9 @@ class Feed:
     def publish_projections(self, store, projections):
         """CAS and store under writer+scope fences; emit outside the store lock.
 
-        Results separate storage/no-change from transport success. This is not
-        the B3 authenticated model-inclusion receipt and never acknowledges work.
+        Results separate storage/no-change from transport success. Storage is not
+        the B3 authenticated model-inclusion receipt; the admission is retired
+        only on delivery of a complete exact vector (see _receipt_delivered).
         """
         results = {}
         self._publish({}, _projections=projections, _snapshot_store=store, _results=results)
@@ -1446,6 +1453,7 @@ class Feed:
                                                      projection_module=projection_module, reducer=projection_reducer)
                             self.bundles[s]['board_admission'] = projection.admission
                             self.bundles[s]['board_projection'] = projection
+                            self._served_admissions[s] = (projection.admission, _snapshot_store)
                             model_bytes = prior_publication = None
                             if not did_change and self.receipt_log is not None:
                                 model_bytes = self.receipt_module.semantic_model(self.bundles[s]['bundle'])
@@ -1453,6 +1461,12 @@ class Feed:
                                     prior_publication = self.receipt_module.unchanged_predecessor(
                                         self._receipt_emitted.get(s), epoch=self.epoch,
                                         token=self._watch_tokens.get(s), model=model_bytes)
+                            if not did_change and (prior_publication is not None if self.receipt_log is not None
+                                    else self._emitted_hashes.get(s) == self.bundles[s]['hash']):
+                                # The identical model was already delivered to this
+                                # watch: this exact vector is served without a new
+                                # emission. Failed/absent prior delivery keeps its age.
+                                self._acknowledge(projection.admission, _snapshot_store)
                             _results[s] = projection_module.PublishResult('stored' if did_change else 'no_change', did_change,
                                 revision=self.bundles[s]['rev'], prior_successful_publication=prior_publication,
                                 identical_model=model_bytes)
@@ -1466,12 +1480,23 @@ class Feed:
                     # The chats this push vouches for: held, watched, and last computed without a failure. Clients
                     # re-stamp only these (a dropped or failing chat is never confirmed by a heartbeat).
                     fresh = sorted(s for s in self.interest if self._bundle_fresh(s, now))
+                    # Exactly the stored values this push carries (writer-held).
+                    carried = {s: (self.bundles[s]['hash'], self.bundles[s].get('board_admission'))
+                               for s in changed if s in self.bundles}
                 try:
                     payload = {'epoch': self.epoch, 'prev': prev, 'rev': self.rev,
                                'bundles': {s: self._client_bundle(s, b, s in fresh) for s, b in changed.items()}, 'fresh': fresh,
                                **({} if changed else {'heartbeat': True})}
                     if self.receipt_log is None:
                         self.emit(payload)
+                        # Without a receipt adapter a returned callback is the
+                        # only delivery evidence; a raised one keeps the age.
+                        for s, (digest, admission) in carried.items():
+                            self._emitted_hashes[s] = digest
+                            if admission is not None:
+                                served = self._served_admissions.get(s)
+                                if served is not None and served[0] is admission:
+                                    self._acknowledge(admission, served[1])
                     else:
                         assert receipt_entries is not None
                         custody = [receipt_entries[s][3].publication for s in changed
@@ -1530,6 +1555,35 @@ class Feed:
                 self._receipt_delivery_times[session] = completed_ns
                 self._receipt_emitted[session] = (self.epoch, token,
                     self.receipt_module.semantic_model(json.loads(bundle)), self.receipt_module.encode(publication))
+        for publication, _bundle, token in entries:
+            # Exact delivery of the publication's admission vector serves it.
+            # The store refuses unless that vector is still the current pending
+            # one with identical receipt custody; later work keeps its age.
+            delivered = publication.get('admission')
+            served = self._served_admissions.get(publication['session'])
+            if (served is None or not isinstance(delivered, dict) or publication['feed_epoch'] != self.epoch
+                    or token is None or self._watch_tokens.get(publication['session']) is not token
+                    or served[0].id != delivered.get('id')
+                    or list(served[0].receipt_ids) != delivered.get('receipt_ids')):
+                continue
+            self._acknowledge(served[0], served[1])
+
+    @staticmethod
+    def _acknowledge(admission, store) -> bool:
+        """Retire one exact served vector. Incomplete vectors keep their age.
+
+        A vector with a missing or failed scope is never served: its first
+        unserved clock must survive until a complete publication reaches a
+        client. Store refusal (newer receipts, changed vector) is not an error.
+        """
+        if (store is None or admission is None or admission.missing_scopes
+                or admission.missing_versions or admission.required_failures):
+            return False
+        try:
+            return bool(store.acknowledge(admission))
+        except Exception:  # a closed/transferred store owns no custody to retire
+            log.debug('session-panel feed: acknowledgement refused', exc_info=True)
+            return False
 
     def _note_publish(self, changed: dict) -> None:
         """Wall-clock record of a push that carried bundles: the latest, and the last RECENT_PUBLISHES with the

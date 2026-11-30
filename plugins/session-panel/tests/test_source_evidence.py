@@ -185,3 +185,63 @@ def test_partial_stage_omissions_never_become_projection_carriage(measured, kind
             if r['event'] == 'source_received':
                 r['monotonic_ns'] = later
     assert not se.audit(rows)['valid']
+
+
+def test_failure_after_served_admission_keeps_unchanged_versions_attested(graph, monkeypatch, tmp_path):
+    """A served (acknowledged) admission's successor still needs its certified versions attested.
+
+    A later source failure opens a fresh episode with no receipt of its own, yet
+    it still requires the unchanged certified version of the other source. That
+    version is attested by the receipt admitted to the same chat's earlier
+    admission, on the real coordinator/writer/receipt path; nothing is relaxed.
+    """
+    r, local, remote, ksa = graph
+    from hermes_cli import plugin_events
+    monkeypatch.setattr(plugin_events, 'broadcast_plugin_event', lambda *args: None)
+    owner_api = sys.modules[type(r).__module__]
+    f = feedmod.Feed(r, emit=owner_api._emit, clock=lambda: 1800000000.)
+    log = receipts().ReceiptLog(tmp_path / 'served.jsonl', identity={**identity(), 'serving_gateway': 'local-test'})
+    f.install_receipts(log)
+    f.watch(['S0'])
+    lane = f.compose_board_sources(lambda: r, gateway='local-test', profile='default')
+    source_before_projection(lane, log, monkeypatch)
+    owner = lane._current() if callable(getattr(lane, '_current', None)) else lane
+    owner = owner or lane
+    try:
+        f.changes(['S0'])
+        drain(lane)
+        lane._admit(['S0'], 0)
+        drain(lane)
+        store = owner.store
+        chat = next(c for c in store._watches if c.session_id == 'S0')
+        served = store._admissions[chat]
+        assert store.served(served), 'exact emitted publication must serve the admission'
+        # A real local read failure on the production capture path; the
+        # unchanged external source is an observation, not a new receipt.
+        original, calls = r.capture_local, []
+        def unavailable(*args, **kwargs):
+            if not calls:
+                calls.append(1)
+                raise OSError('fixture local read unavailable')
+            return original(*args, **kwargs)
+        monkeypatch.setattr(r, 'capture_local', unavailable)
+        from hermes_cli.kanban_db_connect import connect
+        conn = connect(r.boards()[0][1])
+        try:
+            conn.execute('UPDATE tasks SET title=? WHERE id=?', ('Local after served', local)); conn.commit()
+        finally:
+            conn.close()
+        drain(lane)
+        assert calls, 'the local capture ran and failed'
+        successor = store._admissions[chat]
+        assert successor.id != served.id and successor.receipt_ids == ()
+        assert successor.required_versions, 'the other source stays certified'
+    finally:
+        f.stopped.set()
+        lane.close()
+        assert log.close()
+    rows = read_log(log.path)
+    assert [row for row in rows if row['event'] == 'model_stored'
+            and row['publication']['admission']['id'] == successor.id], 'the failure episode was published'
+    result = se.audit(rows)
+    assert result['valid'], result

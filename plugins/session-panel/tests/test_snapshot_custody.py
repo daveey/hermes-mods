@@ -77,10 +77,17 @@ def test_exact_publication_ack_retires_only_fulfilled_custody(owned):
     assert served.id == old.id
     assert served.first_admitted_mono_ns == old.first_admitted_mono_ns
     assert store.acknowledge(served)
-    assert not store.current(served)
+    # The served vector stays the CAS vector; a repeat pin opens no episode.
+    assert store.current(served) and store.served(served)
+    _, again = store.pin(chats[0])
+    assert again is served or again == served
+    # New work never inherits the served clocks or receipt ids.
+    accept(owned, rows={owned[-1]: {'title': 'after served'}})
+    assert not store.current(served) and not store.served(served)
     _, fresh = store.pin(chats[0])
     assert fresh.id != served.id
-    assert fresh.receipt_ids == ()
+    assert fresh.first_admitted_mono_ns > served.first_admitted_mono_ns
+    assert len(fresh.receipt_ids) == 1 and fresh.receipt_ids[0] not in served.receipt_ids
 
 
 def test_repeated_publication_has_finite_receipt_custody(owned):

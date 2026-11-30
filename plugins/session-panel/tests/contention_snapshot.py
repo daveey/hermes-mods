@@ -151,20 +151,46 @@ def run_contention(fixture, monkeypatch, root, *, chats, shared_cards=40, rounds
                     event = json.loads(line)
                     if event['event'] == 'model_stored' and event['monotonic_ns'] >= start:
                         yield event
-    def record_expectations(models_text, start):
+    def versions():
+        # Exact store version per producer, read under the store's own lock.
+        out = {}
+        for source in list(lane.store._versions):
+            v = lane.store.version(source)
+            out[source.producer] = (v.source_generation, v.source_revision)
+        return out
+    def idle(role, timeout=10):
+        worker = lane.acquiring.get(role)
+        if worker is not None:
+            worker.join(timeout)
+            assert not worker.is_alive(), f'{role} acquisition still in flight before a write cut'
+    def record_expectations(models_text, start, *, before=None, cuts=None):
+        # Expectations are per admitted endpoint, not per phase: an admission
+        # served mid-phase (for example new local plus old remote) is checked
+        # against the control at exactly the versions it covers. A source
+        # version above that source's write cut was captured after the write
+        # (the lane is idle at the cut), so it reflects the post-write control.
         assert log.flush()
-        models = json.loads(models_text)
+        after = json.loads(models_text)
+        prior = json.loads(before) if before is not None else None
+        def model_for(adm, producer):
+            if prior is None or cuts is None or producer not in cuts:
+                return after
+            for key, version in adm['required_versions']['entries']:
+                if key['producer'] == producer:
+                    return after if (version['source_generation'], version['source_revision']) > cuts[producer] else prior
+            return after  # missing scope: the post-write control is still owed
         for event in model_stored_since(start):
             for pub in [event['publication']]:
                 adm = pub['admission']; sid = pub['session']
                 key = json.dumps([event['window_id'],adm['id'],adm['chat']],sort_keys=True)
                 expected = []
-                for section, model_rows in models[sid]['sections'].items():
-                    for row in model_rows:
-                        if row['id'] not in local_ids + remote_ids:
-                            continue
-                        expected.append(dict(owner={k:row[k] for k in ('id','key','gateway','profile','board')},
-                            section=section,title=row['title'],status={'detail':row['detail']},actions=copy.deepcopy(row['actions'])))
+                for ids, producer in ((local_ids, 'local'), (remote_ids, 'hub-links')):
+                    for section, model_rows in model_for(adm, producer)[sid]['sections'].items():
+                        for row in model_rows:
+                            if row['id'] not in ids:
+                                continue
+                            expected.append(dict(owner={k:row[k] for k in ('id','key','gateway','profile','board')},
+                                section=section,title=row['title'],status={'detail':row['detail']},actions=copy.deepcopy(row['actions'])))
                 assert expected
                 expectations_by_endpoint[key] = json.dumps(dict(window_id=event['window_id'],admission=adm,rows=expected))
     release, entered, finished = threading.Event(), threading.Event(), threading.Event()
@@ -189,6 +215,7 @@ def run_contention(fixture, monkeypatch, root, *, chats, shared_cards=40, rounds
             f.changes(sessions); drain(lane); catchup()
             phases.append(dict(name='cold',start_ns=began,end_ns=time.monotonic_ns()))
             record_expectations(initial_controls, began)
+            phase_controls = initial_controls
             for n in range(rounds):
                 # Deterministic simultaneous writer contenders: no sleep-based
                 # timing claim. Canonical, age, heartbeat and full all execute.
@@ -207,18 +234,26 @@ def run_contention(fixture, monkeypatch, root, *, chats, shared_cards=40, rounds
                 thread = threading.Thread(target=contend, name='fixture-writer-contenders')
                 thread.start(); assert ready.wait(5)
                 began = time.monotonic_ns()
+                idle('local'); idle('external')
+                cuts = versions()
                 local.execute('UPDATE tasks SET title=? WHERE id=?',(f'Local burst {n}',first_local)); local.commit()
                 remote.execute('UPDATE tasks SET title=? WHERE id=?',(f'Remote burst {n}',first_remote)); remote.commit()
                 go.set(); drain(lane); catchup(); thread.join(90)
                 assert not thread.is_alive() and not errors, errors
                 phases.append(dict(name=f'burst-{n}',start_ns=began,end_ns=time.monotonic_ns()))
-                record_expectations(controls(), began)
+                final = controls()
+                record_expectations(final, began, before=phase_controls, cuts=cuts)
+                phase_controls = final
             # Start actual strict external capture first, THEN commit NEW local
             # writes. The external role must not own writer/projection capacity.
             held[0] = True
+            idle('local'); idle('external')
+            cuts = {'hub-links': versions()['hub-links']}
             remote.execute('UPDATE tasks SET title=? WHERE id=?',('Remote held final',first_remote)); remote.commit()
             lane.step(); assert entered.wait(10)
             began = time.monotonic_ns()
+            idle('local')
+            cuts['local'] = versions()['local']
             local.execute('UPDATE tasks SET title=? WHERE id=?',('Local during held external',first_local)); local.commit()
             lane.step()
             deadline = time.monotonic()+30
@@ -236,7 +271,7 @@ def run_contention(fixture, monkeypatch, root, *, chats, shared_cards=40, rounds
             # Release/drain before final canonical controls to avoid claiming
             # absence while a source is deliberately unobserved.
             release.set(); held[0]=False; drain(lane); catchup()
-            record_expectations(controls(), began)
+            record_expectations(controls(), began, before=phase_controls, cuts=cuts)
     finally:
         release.set(); held[0]=False
         f.stopped.set(); lane.close(); r.release()

@@ -78,9 +78,9 @@ omits internal board diagnostics from raw fields but retains reducer diagnostics
 
 Each result distinguishes `stored`, `no_change`, `superseded`, `stopped`,
 `changed`, callback `emit_succeeded` and revision. `stored` is not a transport
-receipt; successful callback is not authenticated model inclusion. This API does
-not acknowledge the Admission: downstream inclusion receipts must retire only
-exact current source work. Never acknowledge superseded/transport-failed work.
+receipt; successful callback is not authenticated model inclusion. Storage itself
+does not acknowledge the Admission; Feed acknowledges a complete exact vector only
+on delivery (see BOARD_SNAPSHOT.md). Never acknowledge superseded/transport-failed work.
 
 ## Observation-only carriage
 

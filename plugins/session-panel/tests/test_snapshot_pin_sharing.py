@@ -43,9 +43,10 @@ def test_64_pins_construct_one_snapshot_without_reusing_admissions(monkeypatch):
     assert len({a.id for _, a in pins}) == 64
     snapshot, admission = pins[0]
     assert store.acknowledge(admission)
-    again, fresh = store.pin(chats[0])
+    again, repeat = store.pin(chats[0])
     assert again is snapshot
-    assert fresh.id != admission.id and not store.current(admission)
+    # Served vector: a repeat pin opens no new episode and stays current.
+    assert repeat.id == admission.id and store.served(admission)
     with pytest.raises(TypeError):
         snapshot.watches[chats[0]] = None
 

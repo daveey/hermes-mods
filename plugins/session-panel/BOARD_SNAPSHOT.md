@@ -45,6 +45,17 @@ vector and missing-source versions. The latter fence even an already-unknown
 projection after source reset. `current(admission)` checks the exact vector without
 I/O. Call `acknowledge(admission)` only after the consumer's successful exact-vector
 publication; acknowledgement is not itself publication or an emission receipt.
+Acknowledgement retires the episode, not the vector: the served admission stays
+the current CAS vector (`served(admission)` is true) and a repeat pin with no new
+work returns it without opening an episode. Any new work (accepted receipt,
+failure, reset, missing scope, changed vector) opens a fresh admission with new
+first-unserved clocks and no inherited receipt ids, so pending custody stays
+bounded. Feed acknowledges only a complete vector (no missing scope, missing
+version or scope failure): after the exact receipt-adapter emission or
+authenticated catch-up of that admission's publication, after a returned plain
+emit callback when no receipt log is installed, or on `no_change` when the
+identical model was already delivered to the same watch. Failed or inexact
+transport keeps the original age.
 
 `fail(source, generation, error, affected, prior_version=...)` retains last-known
 payload and marks specified current scopes unknown. Pass captured prior_version to

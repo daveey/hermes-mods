@@ -524,6 +524,10 @@ class SnapshotStore:
         self._owners = {}
         self._failures = {}
         self._admissions = {}
+        # chat -> id of an acknowledged (served) admission. It stays the
+        # current CAS vector until new work arrives; new work never inherits
+        # its first-unserved clocks or receipt ids.
+        self._served = {}
         self._used_tokens = set()
         self._snapshot_cache = None
 
@@ -662,6 +666,7 @@ class SnapshotStore:
         old = self._admissions.get(chat)
         if old and old.watch_token != watch.opaque_watch_token:
             old = None
+        served = old is not None and self._served.get(chat) == old.id
         scopes = {s: self._demand(chat) for s in self._versions}
         versions, missing = {}, {}
         for source, demand in scopes.items():
@@ -669,6 +674,15 @@ class SnapshotStore:
                 versions[source] = self._parts[source].scope_receipts[demand.id].version
             else:
                 missing[source] = demand
+        if served:
+            if (reason == 'pin' and receipt is None and not dirty
+                    and dict(old.required_versions) == versions and dict(old.missing_scopes) == missing
+                    and dict(old.required_scopes) == scopes
+                    and dict(old.required_failures) == self._scope_failures(scopes)
+                    and dict(old.missing_versions) == {s: self._versions[s] for s in missing}):
+                return  # nothing new since the served vector: no new episode
+            old = None  # new work opens a fresh episode
+            self._served.pop(chat, None)
         ids = old.receipt_ids if old else ()
         if receipt and receipt.coverage.capture_id not in ids:
             ids += (receipt.coverage.capture_id,)
@@ -710,7 +724,8 @@ class SnapshotStore:
                          if demands.get(sid) == receipt.coverage.captured_demands[sid]}
             for sid in demands:
                 pending = self._admissions.get(sid.chat)
-                if (pending and len(pending.receipt_ids) >= self._limits[3]
+                if (pending and self._served.get(sid.chat) != pending.id
+                        and len(pending.receipt_ids) >= self._limits[3]
                         and receipt.coverage.capture_id not in pending.receipt_ids):
                     raise SnapshotCapacity('unserved receipt custody capacity reached')
             old = self._parts.get(source)
@@ -915,8 +930,15 @@ class SnapshotStore:
             pending = self._admissions[admission.chat]
             if pending.receipt_ids != admission.receipt_ids:
                 return False
-            del self._admissions[admission.chat]
+            # Retire the episode, not the vector: it remains the current CAS
+            # vector (a repeat pin opens no episode) until new work arrives.
+            self._served[admission.chat] = pending.id
             return True
+
+    def served(self, admission):
+        """True when this exact admission was acknowledged and is still current."""
+        with self._lock:
+            return self._served.get(admission.chat) == admission.id and self.current(admission)
 
     def forget(self, chat, token):
         with self._lock:
@@ -928,6 +950,7 @@ class SnapshotStore:
             self._refs.pop(chat)
             self._refs_gen.pop(chat)
             self._admissions.pop(chat, None)
+            self._served.pop(chat, None)
             self._failures = {k: v for k, v in self._failures.items() if k[2].chat != chat}
             for source, part in list(self._parts.items()):
                 receipts = {k: v for k, v in part.scope_receipts.items() if k.chat != chat}
@@ -964,7 +987,7 @@ class SnapshotStore:
             new = cls(max_watches=stopped_owner._limits[0], max_sources=stopped_owner._limits[1],
                       max_tokens=stopped_owner._limits[2], max_pending_receipts=stopped_owner._limits[3])
             new.epoch, new._sequence = stopped_owner.epoch, stopped_owner._sequence
-            for name in ('_parts', '_watches', '_refs', '_refs_gen', '_versions', '_failures', '_admissions'):
+            for name in ('_parts', '_watches', '_refs', '_refs_gen', '_versions', '_failures', '_admissions', '_served'):
                 setattr(new, name, dict(rehome(getattr(stopped_owner, name))))
             new._used_tokens = set(stopped_owner._used_tokens)
             new._owners = {source: uuid4().hex for source in new._versions}
