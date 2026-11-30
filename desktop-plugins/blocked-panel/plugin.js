@@ -859,6 +859,30 @@ function Linked({ text }) {
   )
 }
 
+function itemRouteOpts(item) {
+  const connectionId = item.connectionId || (item.gateway && sdk.connectionForHubGateway?.(item.gateway)) || activeConnection()
+  const profile = item.readProfile || item.profile || ownerRoute().profile || 'default'
+  return { ...(connectionId ? { connectionId } : {}), ...(profile ? { profile } : {}) }
+}
+
+export async function operatorCardAction(item, action, call = api) {
+  try {
+    const isRelease = action === 'release'
+    const path = taskPath(item.id, item.board, isRelease ? '/release' : '')
+    const result = await call(path, {
+      ...itemRouteOpts(item),
+      method: isRelease ? 'POST' : 'PATCH',
+      body: isRelease ? { force: true } : { status: 'archived' }
+    })
+    notify('success', `${isRelease ? 'Released' : 'Archived'} ${item.id}`)
+    await refresh(true)
+    return result
+  } catch (e) {
+    notify('error', str(e?.message || e))
+    return null
+  }
+}
+
 export function Item({ item }) {
   const [open, setOpen] = useState(false)
   const [showNote, setShowNote] = useState(false)
@@ -918,6 +942,8 @@ export function Item({ item }) {
           long && jsx('button', { type: 'button', style: { ...btn(), border: 'none', padding: '2px 4px', opacity: 0.75 }, onClick: () => setOpen(!open), children: open ? 'Show less' : `Show all ${list.steps.length} steps` }),
           item.text && list.source !== 'parsed' && jsx('button', { type: 'button', style: { ...btn(), border: 'none', padding: '2px 4px', opacity: 0.75 }, onClick: () => setShowNote(!showNote), children: showNote ? 'Hide agent\u2019s note' : 'Agent\u2019s note' }),
           jsx('span', { style: { flex: 1 } }),
+          jsx('button', { type: 'button', 'data-blocked-release': item.id, style: btn(true), onClick: () => void operatorCardAction(item, 'release'), children: 'Release' }),
+          jsx('button', { type: 'button', 'data-blocked-archive': item.id, style: btn(), onClick: () => void operatorCardAction(item, 'archive'), children: 'Archive' }),
           jsx('button', { type: 'button', style: btn(), onClick: () => openCard(item), children: 'Open card' }),
           jsx('span', { children: 'Answer in chat or on the card; this is not an approval button.' }),
           jsx('button', { type: 'button', style: btn(), onClick: () => { const session = host.state.focusedStoredSessionId.get(); void host.composer?.setDraft?.(session, `Please provide a complete versioned action request inline for: ${item.text || item.title}`); host.composer?.focus?.(session) }, children: 'Request complete action' })
@@ -948,6 +974,8 @@ function IssueItem({ issue }) {
         children: [
           jsx('span', { style: { fontSize: 11.5, opacity: 0.75 }, children: 'No action required from you.' }),
           jsx('span', { style: { flex: 1 } }),
+          jsx('button', { type: 'button', 'data-blocked-release': issue.id, style: btn(true), onClick: () => void operatorCardAction(issue, 'release'), children: 'Release' }),
+          jsx('button', { type: 'button', 'data-blocked-archive': issue.id, style: btn(), onClick: () => void operatorCardAction(issue, 'archive'), children: 'Archive' }),
           jsx('button', { type: 'button', style: btn(), onClick: () => openCard(issue), children: 'Open card' })
         ]
       })

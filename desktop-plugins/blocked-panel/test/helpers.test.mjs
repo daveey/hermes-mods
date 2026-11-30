@@ -363,3 +363,17 @@ test('structured kind=time (external-event wait, classified in place) is not a h
   assert.equal(m.needsHuman({ kind: 'capability', reason: 'External-event wait: restore the API login.' }), false)
   assert.equal(m.needsHuman({ kind: 'capability', human_request: request('Restore the API login.', 'external') }), true)
 })
+
+test('operatorCardAction sends POST /release {force:true} and PATCH {status:archived}', async () => {
+  const calls = []
+  const call = async (path, opts) => {
+    calls.push([path, opts.method, opts.body])
+    return { ok: true }
+  }
+  await m.operatorCardAction({ id: 't_rel', board: 'ops' }, 'release', call)
+  await m.operatorCardAction({ id: 't_arc', board: 'ops' }, 'archive', call)
+  assert.deepEqual(calls, [
+    ['/api/plugins/kanban/tasks/t_rel/release?board=ops', 'POST', { force: true }],
+    ['/api/plugins/kanban/tasks/t_arc?board=ops', 'PATCH', { status: 'archived' }]
+  ])
+})
