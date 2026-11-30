@@ -57,6 +57,10 @@ export const SESSION_FILTER_AREA = sdk.SESSION_FILTER_AREA || ''
 // toggle there; older ones keep them on the strip's first row.
 export const SESSIONS_TAB_STRIP_AREA = sdk.SESSIONS_TAB_STRIP_AREA || ''
 const useSidebarSessions = typeof sdk.useSidebarSessions === 'function' ? sdk.useSidebarSessions : () => null
+// Coverage is a presentation observation, not the recent-page candidate list.
+// Keep useSidebarSessions for lane filter INPUTS; never feed mounted rows back
+// into that filter or collapse/filter changes would oscillate.
+const useRenderedSidebarSessions = typeof sdk.useRenderedSidebarSessions === 'function' ? sdk.useRenderedSidebarSessions : () => null
 
 // ── which gateway to talk to ──────────────────────────────────────────────
 // Lanes are configured on one gateway (the one that holds the board and runs the dispatcher), which is often
@@ -354,7 +358,7 @@ export function attentionStore(ctx) {
 // The SDK has no canonical selector export. Fail closed on unknown envelopes:
 // needs_you is evidence of an ask, not proof that its session actually paints red.
 export function hasRedAskCoverage(session) {
-  if (session.archived || session.offline_cached) return false
+  if (session.archived || session.offline_cached || session.muted) return false
   const status = session.outcome?.status
   const strings = value => Array.isArray(value) && value.every(item => typeof item === 'string')
   const count = value => Number.isSafeInteger(value) && value >= 0
@@ -392,6 +396,7 @@ export function outcomeHasAsk(row, session) {
 
 export function askCoverageReason(row, sessions, match = () => true) {
   if (!row.links?.length || row.unlinked) return 'No linked chat'
+  if (sessions == null) return 'Chat visibility unavailable'
   const owners = (sessions || []).filter(session => isAskOwner(row, session))
   if (!owners.length) return 'Linked chat not visible'
   if (owners.every(session => session.muted || session.outcome?.status?.kind === 'muted')) return 'Chat muted'
@@ -415,15 +420,18 @@ export function isAskRef(row, session, ask) {
 
 export function uncoveredAsks(view, sessions, match = () => true) {
   if (!view?.attention?.available) return []
-  // SDK rows precede plugin filters. Apply the very same registered matcher
-  // before treating a chat as coverage; otherwise a lane-hidden ask disappears.
-  return view.attention.rows.filter(row => sessions == null ? row.unlinked :
+  // A candidate or rendered-row caller must apply the very same registered
+  // matcher as the sidebar. Committed-row consumers additionally gate actual
+  // paint before calling here; candidate membership alone is not coverage.
+  return view.attention.rows.filter(row => sessions == null ? true :
     !sessions.some(session => match(session) && isAskOwner(row, session) && hasRedAskCoverage(session) &&
       ((session.needs_you || []).some(ask => isAskRef(row, session, ask)) || outcomeHasAsk(row, session))))
 }
 
 export function UnlinkedAsks({ ctx }) {
-  const sessions = useSidebarSessions()
+  const rendered = useRenderedSidebarSessions()
+  const sessions = rendered?.map(entry => entry.session) ?? null
+  const redSessions = rendered?.filter(entry => entry.stripe === 'stuck').map(entry => entry.session) ?? null
   const store = attentionStore(ctx)
   const [view, setView] = useState(store.view)
   const [open, setOpen] = useState(true)
@@ -433,7 +441,7 @@ export function UnlinkedAsks({ ctx }) {
     const disconnect = store.connect({ hours: loadWindow(), window: flowWindow(loadWindow()), expanded: false }, () => {})
     return () => { unlisten(); disconnect() }
   }, [store])
-  const rows = uncoveredAsks(view, sessions, store.sessionMatch)
+  const rows = uncoveredAsks(view, redSessions, store.sessionMatch)
   if (!rows.length || !sdk.SidebarSection || !sdk.SidebarSectionRow) return null
   return h('div', { 'data-unlinked-asks': '1', 'data-needs-you-count': rows.length },
     h(sdk.SidebarSection, { label: 'Asks outside chats', count: rows.length, open, onToggle: () => setOpen(v => !v) },

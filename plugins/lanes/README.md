@@ -96,6 +96,14 @@ read-only card links for headless asks and for cards whose linked chat is not
 represented by a visible red `needs_you` card entry on its exact gateway/profile.
 Muted chats remain muted, but their uncovered asks stay red here. Offline cached
 rows cannot suppress asks: their stored canonical payload is not live red paint.
+Coverage reads core's committed `useRenderedSidebarSessions` presentation, not
+`useSidebarSessions`'s recent-page candidates. That includes project-tree rows
+outside the recent page and excludes collapsed Background owners, collapsed
+projects and filtered rows. A qualifying envelope must also actually paint red;
+local/offline stripe overrides do not count. The pre-plugin candidate hook keeps
+its existing semantics for lane filtering, avoiding a coverage/filter feedback
+loop. Older SDKs without committed row evidence keep every ask in explicit
+fallback (`Chat visibility unavailable`), never silently infer visibility.
 Each fallback names why it remains outside visible chat coverage. This last
 coverage partition is necessarily client-local (sidebar filters are local); it
 does not reclassify or change the server total. It never creates decision
