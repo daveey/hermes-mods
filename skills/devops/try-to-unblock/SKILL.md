@@ -230,16 +230,18 @@ authority needed rather than treating every spent attempt as a new approval requ
   <script>`, where the script runs `hermes kanban --board <b> unblock <id>`. Withdraw any duplicate card-derived
   `action_request` for the same ask.
 
-## 5. Leave a trail
+## 5. Verify and report the disposition
 
-For a new disposition, record the rung and exact supporting evidence once on the card, then read it back.
-For delayed duplicate notices, reuse that receipt instead of posting another waking comment; repeated replies
-otherwise restart already-settled coordination.
+Record a new disposition once on the card and read it back. Reuse that receipt for duplicate notices;
+additional waking comments restart settled coordination.
+
+Report the changed gate, its evidence and what remains. Check only applicable criteria; N/A is not passed.
+Do not reload unrelated skills to count checklist footers: those counts add no execution evidence.
 
 ## Done means
-- [ ] The blocker is one concrete sentence, and its premise was re-read live this turn.
-- [ ] The disposition records the successful rung and relevant failed alternatives; stop at success. Do not add a second waking comment solely to complete this checklist.
-- [ ] Readback proves either release, a valid filed human request, or removal of the stale ask while an
-      independent hold remains. Distinguish metadata correction from execution authorization. Release means a
-      `claimed` event after the promote: `ready` followed by `respawn_guarded active_pr` sits unclaimed until
-      `hermes kanban resume` (a desk renewal read `ready` as done and the card idled 7 minutes).
+- [ ] The concrete blocker was checked live.
+- [ ] The disposition records the successful rung and relevant failed alternatives; stop at success.
+- [ ] Readback proves the reported outcome: a post-promotion `claimed` event for resumed execution, a valid
+      persisted human request, or stale-ask removal with independent holds preserved. Keep scope renewal,
+      queue readiness, execution and acceptance separate. A verified renewal followed only by `ready` means
+      "scope renewed; queued; execution unverified", not an all-passed unblock.
