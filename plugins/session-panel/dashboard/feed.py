@@ -128,20 +128,29 @@ RESTART = None               # plugin_api.feed: a plugin reload restarts (resume
 SNAPSHOT_READER_FACTORY = None  # current API registration, never a saved predecessor's factory
 log = logging.getLogger('session-panel')
 _MODEL_PATH = Path(__file__).resolve().parents[1] / 'model.py'
-# Content-addressed module generation: model/brief changes cannot leave a hot
-# feed on old reducer code. No mutable global sys.path or half-loaded singleton.
+# Cache immutable compilation only, keyed by exact bytes and filename. Each
+# call still reads current content and executes into new globals, including all
+# dependency loaders; reloads and caller mutations cannot reuse a stale module.
+from functools import lru_cache
+
+
+@lru_cache(maxsize=1)
+def _model_code(source, filename):
+    return compile(source, filename, 'exec')
+
+
 def _model():
     spec = importlib.util.spec_from_file_location('_session_panel_model', _MODEL_PATH)
     assert spec is not None and spec.loader is not None
     mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
+    exec(_model_code(Path(spec.origin).read_bytes(), spec.origin), mod.__dict__)
     return mod
 
 
 
 _board_spec = importlib.util.spec_from_file_location('_session_panel_board_lane', Path(__file__).with_name('board_lane.py'))
 _board_module = importlib.util.module_from_spec(_board_spec)
-_board_spec.loader.exec_module(_board_module)
+exec(compile(Path(_board_spec.origin).read_bytes(), _board_spec.origin, 'exec'), _board_module.__dict__)
 BoardLane = _board_module.BoardLane
 
 _PROJECTION_LOCK = threading.Lock()
@@ -158,7 +167,7 @@ def _projection():
             mod = importlib.util.module_from_spec(spec)
             sys.modules[name] = mod
             try:
-                spec.loader.exec_module(mod)
+                exec(compile(Path(spec.origin).read_bytes(), spec.origin, 'exec'), mod.__dict__)
             except BaseException:
                 sys.modules.pop(name, None)
                 raise
@@ -166,7 +175,7 @@ def _projection():
 
 _facts_spec = importlib.util.spec_from_file_location('_session_panel_fact_subscription', Path(__file__).with_name('fact_subscription.py'))
 _facts_module = importlib.util.module_from_spec(_facts_spec)
-_facts_spec.loader.exec_module(_facts_module)
+exec(compile(Path(_facts_spec.origin).read_bytes(), _facts_spec.origin, 'exec'), _facts_module.__dict__)
 PanelSubscription = _facts_module.PanelSubscription
 PanelReadiness = _facts_module.PanelReadiness
 
@@ -183,7 +192,7 @@ _NO_PANEL_INPUTS = object()
 
 
 def panel_bundle(session, lineage, tasks, done, cards, *, computed_at, computed_seq,
-                 inputs=_NO_PANEL_INPUTS, canonical_seq=None, base=None, reducer=None):
+                 inputs=_NO_PANEL_INPUTS, canonical_seq=None, base=None, reducer=None, _defer_model=False):
     """Canonical pure assembly from captured inputs, shared with owner adapters.
 
     Source capture and reconciliation are deliberately outside this function.
@@ -196,7 +205,12 @@ def panel_bundle(session, lineage, tasks, done, cards, *, computed_at, computed_
     if inputs is not _NO_PANEL_INPUTS:
         bundle['canonical_seq'] = canonical_seq
         bundle.update(inputs)
-    bundle['model'] = (reducer or _model().reduce_panel)(bundle, now=bundle['computed_at'], wire=True)
+    if _defer_model:
+        # Snapshot projection applies acquisition age/availability/canonical
+        # overlays next, then reduces once. Never carry an inherited model.
+        bundle.pop('model', None)
+    else:
+        bundle['model'] = (reducer or _model().reduce_panel)(bundle, now=bundle['computed_at'], wire=True)
     return bundle
 
 
@@ -494,7 +508,7 @@ class Feed:
                    + b',"bundles":{' + b','.join(parts) + b'}}')
         return payload, tuple(entry[3] for entry in selected if len(entry) == 4)
 
-    def resume(self, prev: 'Feed') -> 'Feed':
+    def resume(self, prev: 'Feed', *, publish=True) -> 'Feed':
         """Carry a stopped feed of this process into this one, so clients see no reset.
         [daveey 2026-11-21] "the panels keep flipping between correct and incorrect": a gateway reloads its plugins
         for a new session whenever plugin inputs changed, which unloads this plugin and stopped the feed; the next
@@ -512,12 +526,30 @@ class Feed:
                                    if getattr(p, 'installing', False))
         retirement = None
         if predecessor is not None:
-            # Withdraw source authority without joining under either writer lock.
-            # The successor is attached before saved predecessor loops can start;
-            # its four roles stay gated until retiring workers release readers.
-            retirement = (predecessor.predecessor if getattr(predecessor, 'pending_install', False)
-                          else self._source_module().RetiringOwner(predecessor))
+            module = self._source_module()
+            # RetiringOwner is not a pure snapshot: it closes store authority,
+            # clears pending work and cancels tickets. Keep its captured custody
+            # on the old feed, not on a candidate that preparation may discard.
+            # A retry must never reconstruct it from the now-mutated owner.
+            saved = getattr(prev, '_resume_retirement', None)
+            if saved is not None and saved[0] is predecessor:
+                retirement = saved[1]
+            else:
+                retirement = (predecessor.predecessor if getattr(predecessor, 'pending_install', False)
+                              else module.RetiringOwner(predecessor))
+                prev._resume_retirement = (predecessor, retirement)
         with prev.compute_lock, prev.lock:
+            # A previous failed candidate can still own a reader whose release
+            # raised. Keep that custody on the predecessor and finish it before
+            # admitting another candidate (even when the caller discarded it).
+            pending_readers = prev.__dict__.setdefault('_resume_unused_readers', [])
+            while pending_readers:
+                reader, owner_thread = pending_readers[0]
+                if owner_thread is not threading.current_thread():
+                    raise RuntimeError('failed resume reader still belongs to another thread')
+                reader.release()
+                _close_replaced_memo(reader)
+                pending_readers.pop(0)
             # First: whatever follows, the old object pushes nothing more under the revision space handed over here.
             prev.emit = lambda payload: None
             prev.stopped.set()
@@ -549,36 +581,44 @@ class Feed:
             # A carried bundle never outranks a newer computation: sequence numbers continue past every held one.
             top = max((max(int(b['bundle'].get(k) or 0) for k in ('computed_seq', 'canonical_seq')) for b in bundles.values()), default=0)
             self._seq = itertools.count(top + 1)
-            prev._successor = self
             self._publish_wire()
-            # Older feed code (a hot reload) reads neither `stopped` in its publish nor `_successor`: its entry points
-            # are routed here as instance attributes (found before the class's), so a request still on it neither
-            # moves its revision nor answers with one this feed never issued.
-            prev._publish = lambda computed, **kwargs: {}
-            prev.watch = self.watch
-            prev.changes = self.changes
-        if predecessor is not None:
-            module = self._source_module()
-            self._source_coordinator = self._board_lane = module.PendingSourceOwner(self,
-                gateway=predecessor.gateway, profile=predecessor.profile, predecessor=retirement,
-                installers=installers)
-            self._snapshot_install_pending = True
-            # The saved API constructed this object on the restart thread; release
-            # its unused reader on that same thread. No old connection transfers.
-            unused, self.readers = self.readers, module.AwaitingReaders()
-            unused.release()
-            _close_replaced_memo(unused)  # never used again: its describe memo too
-            loader = sys.modules.get('_session_panel_feed_loader')
-            factory = SNAPSHOT_READER_FACTORY or getattr(loader, 'snapshot_reader_factory', None)
-            # resume can be called by a genuine saved API while PROCESS_LOCK is
-            # held. Current capability discovery takes the loader lock, whose
-            # reload path takes PROCESS_LOCK in the opposite order. Publish only
-            # registration here; the existing board loop installs after resume.
-            pending = self._source_coordinator
-            pending.api_generation = getattr(loader, 'generation', None)
-            pending.reader_factory = factory
-            self._board.set()
+            if predecessor is not None:
+                pending = module.PendingSourceOwner(self,
+                    gateway=predecessor.gateway, profile=predecessor.profile,
+                    predecessor=retirement, installers=installers)
+                awaiting = module.AwaitingReaders()
+                loader = sys.modules.get('_session_panel_feed_loader')
+                pending.api_generation = getattr(loader, 'generation', None)
+                pending.reader_factory = (SNAPSHOT_READER_FACTORY
+                    or getattr(loader, 'snapshot_reader_factory', None))
+                # Saved APIs may hold PROCESS_LOCK: only record registration,
+                # never discover current capabilities (which takes loader lock).
+                # Release the candidate's unused reader on its creating thread.
+                # Keep its handle if release fails; no old connection transfers.
+                unused = self.readers
+                custody = (unused, threading.current_thread())
+                pending_readers.append(custody)
+                unused.release()
+                _close_replaced_memo(unused)
+                pending_readers.remove(custody)
+                self.readers = awaiting
+                self._source_coordinator = self._board_lane = pending
+                self._snapshot_install_pending = True
+                self._board.set()
+            # Commit only after all fallible preparation. Until here the stopped
+            # predecessor remains the sole HTTP/retry authority, with its old
+            # wire image and retirement custody intact. No fresh epoch escapes.
+            if publish:
+                self.commit_resume(prev)
         return self
+
+    def commit_resume(self, prev):
+        # Called only after resume preparation, under the lifecycle admission
+        # fence. No reader construction, serialization or release belongs here.
+        prev._successor = self
+        prev._publish = lambda computed, **kwargs: {}
+        prev.watch = self.watch
+        prev.changes = self.changes
 
     def _current(self) -> 'Feed':
         """The feed that now owns this one's revision space (itself unless a reload resumed it elsewhere)."""
@@ -656,7 +696,7 @@ class Feed:
                 # the lock prevents a second caller observing a partial module.
                 sys.modules[name] = mod
                 try:
-                    spec.loader.exec_module(mod)
+                    exec(compile(Path(spec.origin).read_bytes(), spec.origin, 'exec'), mod.__dict__)
                 except BaseException:
                     sys.modules.pop(name, None)
                     raise
@@ -791,7 +831,11 @@ class Feed:
         self._publish({}, _projections=projections, _snapshot_store=store, _results=results)
         return results
 
-    def compute(self, session: str, *, seq: Optional[int] = None, readers=None, base=None, stages=None) -> dict:
+    def _compute_board_inputs(self, session, **kwargs):
+        """Pure projection assembly; the caller reduces after its overlays."""
+        return self.compute(session, _defer_model=True, **kwargs)
+
+    def compute(self, session: str, *, seq: Optional[int] = None, readers=None, base=None, stages=None, _defer_model=False) -> dict:
         owner = getattr(self, '_source_coordinator', None)
         if owner is not None and readers is None:
             return owner.full([session])[session]
@@ -842,7 +886,7 @@ class Feed:
             inputs = timed('panel_inputs_s', read_inputs, session, lineage)
         return timed('reduction_s', panel_bundle, session, lineage, tasks, done, cards,
                      computed_at=read_at, computed_seq=seq, inputs=inputs,
-                     canonical_seq=canonical_seq, base=base)
+                     canonical_seq=canonical_seq, base=base, _defer_model=_defer_model)
 
     def _decision_result(self, session, base, seq, *, failed):
         """Set read availability only from the newest completed scoped attempt."""

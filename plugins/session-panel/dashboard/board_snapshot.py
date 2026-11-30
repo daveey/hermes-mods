@@ -332,6 +332,7 @@ class SnapshotStore:
         self._failures = {}
         self._admissions = {}
         self._used_tokens = set()
+        self._snapshot_cache = None
 
     def _live(self):
         if self._closed:
@@ -344,6 +345,7 @@ class SnapshotStore:
                 if len(self._versions) >= self._limits[1]:
                     raise SnapshotCapacity('source capacity reached')
                 self._versions[source] = SourceVersion(self.epoch, 0, 0)
+                self._snapshot_cache = None
                 self._owners[source] = uuid4().hex
                 for chat in self._watches:
                     self._admit(chat, 'scope_missing')
@@ -384,6 +386,7 @@ class SnapshotStore:
                     watch = replace(proposed, opaque_watch_token=token, lineage_generation=0)
                     self._refs[chat], self._refs_gen[chat] = frozenset(), 0
                 self._watches[chat] = watch
+                self._snapshot_cache = None
                 self._retire_obsolete(chat)
                 self._admit(chat, 'scope_missing')
                 dirty.add(chat)
@@ -398,6 +401,7 @@ class SnapshotStore:
             if self._refs[chat] == refs:
                 return False
             self._refs[chat] = refs
+            self._snapshot_cache = None
             self._refs_gen[chat] += 1
             self._retire_obsolete(chat)
             self._admit(chat, 'scope_missing')
@@ -500,6 +504,7 @@ class SnapshotStore:
     def _accept(self, part, prior_version):
         with self._lock:
             self._live()
+            self._snapshot_cache = None
             receipt, source = part.receipt, part.receipt.source
             current = self._versions.get(source)
             if (current != prior_version or receipt.version.store_epoch_uuid != self.epoch
@@ -593,6 +598,7 @@ class SnapshotStore:
             current = self.demands(source)
             for sid in affected:
                 if sid in current:
+                    self._snapshot_cache = None
                     self._failures[(source, generation, sid)] = str(error)
                     self._admit(sid.chat, 'source_error')
             return True
@@ -600,6 +606,7 @@ class SnapshotStore:
     def reset(self, source):
         with self._lock:
             self._live()
+            self._snapshot_cache = None
             v = self._versions[source]
             self._versions[source] = SourceVersion(self.epoch, v.source_generation + 1, 0)
             self._owners[source] = uuid4().hex
@@ -610,15 +617,21 @@ class SnapshotStore:
                 self._admit(chat, 'source_reset')
 
     def _snapshot(self):
+        # The cache owns only an already detached value, never an admission.
+        # Every source/watch/ref/failure mutation clears it under this lock.
+        # Pin still refreshes the per-chat CAS vector and first-admission custody.
+        if self._snapshot_cache is not None:
+            return self._snapshot_cache
         refs, members = {}, {}
         for chat, watch in self._watches.items():
             for key in self._refs[chat]:
                 refs.setdefault(key, set()).add(chat)
             for session in watch.lineage_tuple:
                 members.setdefault(session, set()).add(chat)
-        return Snapshot(self.epoch, self._sequence, freeze(self._parts), freeze(self._watches),
+        self._snapshot_cache = Snapshot(self.epoch, self._sequence, freeze(self._parts), freeze(self._watches),
                         freeze(refs), freeze(members), freeze(self._failures),
                         freeze({s: self.demands(s) for s in self._versions}))
+        return self._snapshot_cache
 
     def receipt_state(self):
         """Read-only detached measurement view, also available after retirement.
@@ -699,6 +712,7 @@ class SnapshotStore:
             if watch is None or watch.opaque_watch_token != token:
                 return False
             del self._watches[chat]
+            self._snapshot_cache = None
             self._refs.pop(chat)
             self._refs_gen.pop(chat)
             self._admissions.pop(chat, None)
@@ -721,6 +735,7 @@ class SnapshotStore:
 
     def export_resume(self):
         with self._lock:
+            self._live()
             return self._snapshot()
 
     @classmethod

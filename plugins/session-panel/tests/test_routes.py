@@ -101,11 +101,14 @@ def test_a_plugin_reload_resumes_on_register_not_on_the_request(monkeypatch):
         assert started.wait(5)
         assert core.PROCESS_FEED is not resumed and not core.PROCESS_FEED.stopped.is_set()
         assert core.PROCESS_FEED.epoch == first['epoch']
-        # A resume that fails still leaves a running feed (a new revision space).
+        # Failed preparation retains the stopped publication, never a new epoch.
         plugin.stop()
         monkeypatch.setattr(core.Feed, 'resume', lambda self, prev: (_ for _ in ()).throw(RuntimeError('boom')))
-        f = api.feed()
-        assert not f.stopped.is_set() and f.epoch != first['epoch']
+        held_feed = core.PROCESS_FEED
+        with pytest.raises(RuntimeError, match='boom'):
+            api.feed()
+        assert core.PROCESS_FEED is held_feed
+        assert held_feed.stopped.is_set() and held_feed.epoch == first['epoch']
     finally:
         if core.PROCESS_FEED is not None:
             core.PROCESS_FEED.stopped.set()

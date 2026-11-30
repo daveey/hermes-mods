@@ -10,10 +10,9 @@ from test_core_readers import api, board, kanban_db, readers_for
 
 
 @pytest.fixture
-def graph(api, board, tmp_path, monkeypatch):
+def graph(api, board, tmp_path, monkeypatch, empty_synced_board_template):
     from hermes_cli import kanban_session_activity as ksa, kanban_sync_client as ksc
     from hermes_cli import kanban_db_sync as sync, kanban_chat_links as links
-    from hermes_cli.kanban_db_connect import connect
     path, c = board
     # Only fixture-owned paths; retain real core membership, hydration, replica runs and queue code.
     for name in ('HERMES_KANBAN_DB', 'HERMES_KANBAN_BOARD', 'HERMES_KANBAN_HOME'):
@@ -35,13 +34,17 @@ def graph(api, board, tmp_path, monkeypatch):
     state.executemany('INSERT INTO sessions VALUES (?, NULL)', [(f'S{i}',) for i in range(23)])
     state.commit(); state.close()
     local = kanban_db.create_task(c, title='Shared local ready card', session_id='S0', initial_status='running')
+    # Core connections are autocommit: commit() alone does not batch inserts.
+    # Only fixture population is grouped; real task creation remains unchanged.
+    c.execute('BEGIN')
     c.execute("UPDATE tasks SET status='ready' WHERE id=?", (local,))
     for i in range(1, 23):
         c.execute("INSERT INTO kanban_notify_subs (task_id, platform, chat_id, created_at) VALUES (?, 'tui', ?, 1)",
                   (local, f'S{i}'))
     c.commit()
-    rc = connect(replica)
+    rc = empty_synced_board_template(replica)
     remote = kanban_db.create_task(rc, title='Shared remote ready card', session_id='elsewhere', initial_status='running')
+    rc.execute('BEGIN')
     rc.execute('UPDATE tasks SET created_on=? WHERE id=?', ('remote-test', remote))
     for i in range(23):
         rc.execute('INSERT INTO task_chat_links (uid, task_id, chat_gateway, chat_profile, chat_session, kind, released, created_at) '
@@ -55,6 +58,54 @@ def graph(api, board, tmp_path, monkeypatch):
     finally:
         r.release(); rc.close(); c.close()
         ksa._reset_cache_for_tests()
+
+
+def test_graph_population_uses_bounded_commits_with_real_membership(api, board, monkeypatch, request):
+    from hermes_cli import kanban_db_connect
+    traces = {'local': [], 'replica': []}
+    board[1].set_trace_callback(traces['local'].append)
+    connect = kanban_db_connect.connect
+    def traced(path, *args, **kwargs):
+        conn = connect(path, *args, **kwargs)
+        if str(path).endswith('/replica.db'):
+            conn.set_trace_callback(traces['replica'].append)
+        return conn
+    monkeypatch.setattr(kanban_db_connect, 'connect', traced)
+    _, local, remote, _ = request.getfixturevalue('graph')
+    for key, table, count in [('local', 'KANBAN_NOTIFY_SUBS', 22),
+                              ('replica', 'TASK_CHAT_LINKS', 23)]:
+        transaction = None
+        generation = 0
+        writes = []
+        for sql in traces[key]:
+            sql = sql.strip().upper()
+            if sql.startswith('BEGIN'):
+                generation += 1
+                transaction = generation
+            elif sql.startswith(('COMMIT', 'ROLLBACK')):
+                transaction = None
+            elif sql.startswith(f'INSERT INTO {table} '):
+                # SQLite trace repeats the triggering statement for triggers.
+                if not writes or writes[-1][0] != sql:
+                    writes.append((sql, transaction))
+        assert len(writes) >= count
+        assert {txn for _, txn in writes[-count:]} != {None}
+        assert len({txn for _, txn in writes[-count:]}) == 1
+        assert transaction is None
+    assert {row[0] for row in board[1].execute(
+        'SELECT chat_id FROM kanban_notify_subs WHERE task_id=?', (local,))} >= {
+            f'S{i}' for i in range(1, 23)}
+    # Separate read-only connection proves replica population was committed,
+    # not merely visible through the fixture writer's uncommitted state.
+    replica = board[0].parent / 'replica.db'
+    # Existing-only open tolerates WAL sidecar recreation; SQL remains read-only.
+    with contextlib.closing(sqlite3.connect(f'file:{replica}?mode=rw', uri=True)) as reader:
+        reader.execute('PRAGMA query_only=ON')
+        with pytest.raises(sqlite3.OperationalError, match='readonly'):
+            reader.execute('DELETE FROM task_chat_links')
+        assert {row[0] for row in reader.execute(
+            'SELECT chat_session FROM task_chat_links WHERE task_id=?', (remote,))} == {
+                f'S{i}' for i in range(23)}
 
 
 def stable(value):
