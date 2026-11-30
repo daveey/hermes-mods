@@ -14,41 +14,44 @@ def evidence(db, **rows):
         'id': tid, 'created_on': 'source-owner'}))
 
 
-@pytest.mark.parametrize('owner,profile,board', [
-    ('source-a', 'default', 'default'), ('source-b', 'default', 'default'),
-    ('source-a', 'research', 'default'), ('source-a', 'default', 'other')])
-def test_attention_target_uses_selected_card_owner_not_linked_chat(api, owner, profile, board):
+@pytest.mark.parametrize('owner,board', [
+    ('source-a', 'default'), ('source-b', 'default'), ('source-a', 'other')])
+def test_attention_target_uses_selected_card_owner_not_linked_chat(api, owner, board):
     hr = {'action': 'Choose', 'why_human': 'Only you', 'interaction': 'reply',
           'scope': 'This card', 'evidence': 'Choice needed'}
-    raw = {'id': 'same-id', 'status': 'blocked', 'human_request': hr}
+    raw = {'id': 'same-id', 'status': 'blocked', 'human_request': hr,
+           'gateway': 'stale-owner', 'profile': 'foreign-profile'}
     with closing(sqlite3.connect(':memory:')) as db:
         db.row_factory = sqlite3.Row
         db.execute('CREATE TABLE task_chat_links(task_id,chat_gateway,chat_profile,chat_session,released)')
         db.execute('INSERT INTO task_chat_links VALUES (?,?,?,?,?)',
                    ('same-id', 'linked-chat-host', 'chat-profile', 'chat', 0))
-        selected = {'id': 'same-id', 'created_on': owner, 'profile': profile}
+        selected = {'id': 'same-id', 'created_on': owner}
         result = api._attention_module().project(
             [{'id': 'same-id', 'reason': 'you', 'attention': raw, 'lane': 'work'}],
             evidence(db, **{'same-id': selected}), board=board)
     assert result['available']
     row, = result['rows']
-    assert row['target'] == {'id': 'same-id', 'gateway': owner, 'profile': profile, 'board': board}
-    assert row['key'] == f'{owner}:{profile}:{board}:same-id'
+    assert row['target'] == {'id': 'same-id', 'gateway': owner, 'profile': 'default', 'board': board}
+    assert row['key'] == f'{owner}:default:{board}:same-id'
     assert row['links'][0]['chat_gateway'] == 'linked-chat-host'
-    assert raw == {'id': 'same-id', 'status': 'blocked', 'human_request': hr}
+    assert raw == {'id': 'same-id', 'status': 'blocked', 'human_request': hr,
+                   'gateway': 'stale-owner', 'profile': 'foreign-profile'}
 
 
-def test_unknown_selected_owner_never_inherits_chat_or_other_card(api):
+def test_unknown_replica_owner_never_inherits_chat_or_other_card(api):
     hr = {'action': 'Choose', 'why_human': 'Only you', 'interaction': 'reply',
           'scope': 'This card', 'evidence': 'Choice needed'}
     with closing(sqlite3.connect(':memory:')) as db:
         db.row_factory = sqlite3.Row
         db.execute('CREATE TABLE task_chat_links(task_id,chat_gateway,chat_profile,chat_session,released)')
         db.execute('INSERT INTO task_chat_links VALUES (?,?,?,?,?)', ('ask', 'chat-host', 'default', 'chat', 0))
+        selected = evidence(db, ask={'id': 'ask', 'created_on': None})
+        selected.local = object()  # Selected connection is the fleet, not local.
         result = api._attention_module().project(
             [{'id': 'ask', 'reason': 'you', 'attention': {
                 'id': 'ask', 'status': 'blocked', 'human_request': hr}, 'lane': 'work'}],
-            evidence(db, ask={'id': 'ask', 'created_on': None}), board='default')
+            selected, board='default')
     assert not result['available'] and result['rows'] == []
 
 

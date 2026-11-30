@@ -17,7 +17,7 @@ def panel_model():
     return module
 
 
-def project(cards, evidence, *, board=None):
+def project(cards, evidence, *, board=None, local_connection=None):
     model = panel_model()
     rows = []
     for card in cards:
@@ -31,17 +31,28 @@ def project(cards, evidence, *, board=None):
         # linked chat (a foreign chat can shepherd this owner's card).
         source = evidence.row(card['id'])
         source = dict(source) if source is not None else {}
-        gateway = source.get('gateway') or source.get('created_on')
-        if not gateway or source.get('ownership_state') == 'unknown':
-            return {'available': False, 'rows': [], 'reason': 'Attention source owner is unavailable'}
-        # Synced board rows live in the shared default-profile kanban home.
-        # Qualified profile-board snapshots retain their explicit owner profile.
-        raw = {**raw, 'gateway': gateway,
-               'profile': source.get('profile') or raw.get('profile') or 'default',
+        db = evidence.connection(card['id'])
+        gateway = source.get('created_on')
+        if not gateway:
+            # created_on is Board-written: pending native rows are NULL until
+            # echoed. Only the selected LOCAL source may use its own identity.
+            local = (local_connection if local_connection is not None
+                     else getattr(evidence, 'local', getattr(evidence, 'conn', db)))
+            if db is not local or not source:
+                return {'available': False, 'rows': [], 'reason': 'Attention source owner is unavailable'}
+            has_identity = db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='kanban_sync_state'").fetchone()
+            identity = (db.execute('SELECT gateway_id FROM kanban_sync_state LIMIT 1').fetchone()
+                        if has_identity else None)
+            # Board-less installs retain the serving-local contract. Other SQL
+            # failures propagate instead of being mistaken for missing identity.
+            gateway = identity[0] if identity else None
+        # tasks rows have no profile/gateway fields. Shared boards are in the
+        # default-profile home; chat profiles never qualify the card owner.
+        raw = {**raw, 'gateway': gateway, 'profile': 'default',
                'board': board if board is not None else raw.get('board', 'default')}
         if not model.human_owned(raw):
             return {'available': False, 'rows': [], 'reason': 'Attention snapshot is incompatible'}
-        db = evidence.connection(card['id'])
         # Membership is not a creator session_id: automation and worker sessions
         # can have those without a user-facing chat. Ignore released subscriptions.
         # One chat holds a created and a shepherd row per card: list each chat once.

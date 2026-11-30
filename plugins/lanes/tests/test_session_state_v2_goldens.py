@@ -61,11 +61,6 @@ def observe(board, scenario):
     api, conn, connect, sources, monkeypatch, home = board
     now = DATA['now']
     ids = S.materialize(conn, DATA, scenario, now)
-    from hermes_cli.kanban_db_sync import apply_sync_schema_steps
-    apply_sync_schema_steps(conn)
-    # Unsynced fixture boards have no captured creator gateway. Supply explicit
-    # source ownership, distinct from the linked chat, as production sync does.
-    conn.execute("UPDATE tasks SET created_on='fixture-owner'")
     remote_id, replica_rows = S.replica_case(DATA, scenario, monkeypatch, home)
     if remote_id:
         ids['card'] = remote_id

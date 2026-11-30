@@ -207,7 +207,6 @@ def test_cross_board_attention_refs_use_source_board(board, api):
         # Chat membership is sync-owned; ordinary fixture boards omit that table.
         apply_sync_schema_steps(conn)
         tid = kb.create_task(conn, title='Choose route', assignee='default', tenant='babybear')
-        conn.execute('UPDATE tasks SET created_on=? WHERE id=?', ('fixture-owner', tid))
         assert kb.block_task(conn, tid, kind='needs_input', reason='Choose route', human_request=hr,
                              expected_run_id=kb.get_task(conn, tid).current_run_id)
     body = view(api)
