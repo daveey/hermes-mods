@@ -84,19 +84,54 @@ def test_unavailable_gateway_identity_is_structured_409(tmp_path, monkeypatch, e
     assert 'Remote ask unavailable' in str(err.value)
 
 
-@pytest.mark.parametrize('status', ['running', 'done'])
-def test_local_lookup_rechecks_card_snapshot(tmp_path, monkeypatch, status):
+@pytest.mark.parametrize('session', ['session-a', 'session-b'])
+@pytest.mark.parametrize('change', ['running', 'done', 'episode'])
+def test_local_lookup_rechecks_card_snapshot(tmp_path, monkeypatch, session, change):
     mirror, store, path, target = setup(tmp_path, monkeypatch)
     with sqlite3.connect(path) as conn:
-        conn.execute('UPDATE tasks SET status=?', (status,))
+        if change == 'episode':
+            hr = json.loads(conn.execute('SELECT human_request FROM tasks').fetchone()[0])
+            hr['release_target']['episode'] = 'episode-2'
+            conn.execute('UPDATE tasks SET human_request=?', (json.dumps(hr),))
+        else:
+            conn.execute('UPDATE tasks SET status=?', (change,))
+    # Isolate the final snapshot guard: reconcile must not mask its removal.
+    monkeypatch.setattr(mirror, 'reconcile', lambda owner: None)
+    with pytest.raises(core.ActionError) as err:
+        native.request_for(mirror, dict(OWNER, storedSessionId=session), target)
+    assert err.value.status == 409
+
+
+def test_local_lookup_plain_own_session_ask_without_link(tmp_path, monkeypatch):
+    mirror, store, path, target = setup(tmp_path, monkeypatch)
+    with sqlite3.connect(path) as conn:
+        hr = json.loads(conn.execute('SELECT human_request FROM tasks').fetchone()[0])
+        hr.pop('release_target')
+        conn.execute('UPDATE tasks SET human_request=?, status=?', (json.dumps(hr), 'blocked'))
+        conn.execute('DELETE FROM task_chat_links')
+    mirror.reconcile(OWNER)
+    opened = [r for r in store.requests(OWNER) if r['state'] == 'open']
+    assert len(opened) == 1
+    assert native.request_for(mirror, OWNER, target) == opened[0]
     with pytest.raises(core.ActionError) as err:
         native.request_for(mirror, dict(OWNER, storedSessionId='session-b'), target)
     assert err.value.status == 409
 
 
-def test_local_lookup_ignores_unbound_plain_ask(tmp_path, monkeypatch):
+@pytest.mark.parametrize('failure', ['corrupt', 'reconcile', 'read_snapshot', 'oserror'])
+def test_tool_local_board_failure_is_structured_409(tmp_path, monkeypatch, failure):
+    from test_review_regressions import plugin_at
+    plugin = plugin_at(tmp_path, monkeypatch)
     mirror, store, path, target = setup(tmp_path, monkeypatch)
-    target['task'] = 't_unbound'
-    with pytest.raises(core.ActionError) as err:
-        native.request_for(mirror, dict(OWNER, storedSessionId='session-a'), target)
-    assert err.value.status == 409
+    if failure == 'corrupt':
+        path.write_bytes(b'not a sqlite database' * 64)
+    else:
+        def boom(*args, **kwargs):
+            if failure == 'oserror':
+                raise OSError('board unavailable')
+            raise sqlite3.OperationalError('database is locked')
+        monkeypatch.setattr(mirror, '_read_snapshot' if failure == 'read_snapshot' else 'reconcile', boom)
+    monkeypatch.setattr(plugin, '_presenter', lambda st: mirror)
+    result = json.loads(plugin.publish_action_request({'cardAsk': target}, session_id=OWNER['storedSessionId']))
+    assert result['status'] == 409
+    assert 'not an ad-hoc copy' in result['error']
