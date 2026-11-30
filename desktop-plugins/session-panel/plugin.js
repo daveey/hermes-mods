@@ -767,12 +767,36 @@ export function renderModel(model, { onChoose, onAction, decisionStatus = () => 
         'data-row-menu-item': item.key, disabled: !item.action, onSelect: () => item.action && onAction(row, item.action), children: item.label }, item.key)) })
     ] }, row.key)
   }
+  // Non-terminal blocked / red / stopped cards always expose direct Release & Archive overrides.
+  const isBlockedOrStoppedCard = (row, section) => {
+    if (section === 'done' || !str(row?.id)) return false
+    const st = str(row.status)
+    return (row.source === 'card' || row.kind === 'card' || row.kind === 'overdue') && (
+      section === 'stuck' || section === 'needs_you' || st === 'blocked' || st === 'triage' || st === 'scheduled'
+      || row.attention === 'triage_overdue' || row.kind === 'overdue'
+    )
+  }
+  const cardTarget = row => ownCard(row)?.target || row.actions?.find(a => a.target?.id)?.target || { id: row.id, gateway: row.gateway, profile: row.profile, board: row.board }
+  const operatorButtons = (row, section) => {
+    if (!onAction || !isBlockedOrStoppedCard(row, section)) return []
+    const target = cardTarget(row)
+    return [
+      jsx('button', { type: 'button', 'data-operator-release': row.id,
+        style: { ...ghostBtn, fontSize: 11.5, padding: '2px 8px', whiteSpace: 'nowrap', cursor: 'pointer' },
+        onClick: () => onAction(row, { kind: 'operator_release', target }), children: 'Release' }, 'op-release'),
+      jsx('button', { type: 'button', 'data-operator-archive': row.id,
+        style: { ...ghostBtn, fontSize: 11.5, padding: '2px 8px', whiteSpace: 'nowrap', cursor: 'pointer' },
+        onClick: () => onAction(row, { kind: 'operator_archive', target }), children: 'Archive' }, 'op-archive'),
+    ]
+  }
   const askRow = (row, hidden = false) => {
     const bound = boundAsk(row)
     if (bound && !hidden) drawn[bound] = row.request_revision
     const status = decisionStatus(row)
     const enabled = option => !!onChoose && !!row.request_id && !!option.choice_id && row.actions.some(a => a.kind === 'decide' && a.owner && a.request_id === row.request_id && a.revision === row.request_revision) && !status?.locked
     const decision = row.options.length > 0
+    const hasEnabledReleaseChoice = decision && row.options.some(o => enabled(o) && /release/i.test(str(o.name) || str(o.label)))
+    const fallbackOps = !hasEnabledReleaseChoice ? operatorButtons(row, 'needs_you') : []
     return withMenu(row, jsxs('article', { 'data-panel-row': row.key, 'data-ask-row': row.source, 'data-ask-binding': bound || undefined,
       style: { border: '1px solid var(--border)', borderLeft: `3px solid ${SECTION_COLOR.needs_you}`, borderRadius: 8, padding: '10px 12px', marginBottom: 8, minWidth: 0, display: 'grid', gap: 8 }, children: [
       jsxs('div', { style: { display: 'flex', alignItems: 'baseline', gap: 8, minWidth: 0 }, children: [
@@ -808,8 +832,8 @@ export function renderModel(model, { onChoose, onAction, decisionStatus = () => 
       row.source === 'card' && !row.request_id && decision && jsx('div', { role: 'status', style: { ...muted, fontSize: 11 }, children: 'Answer unavailable until the exact owner ask is mirrored. Open the card for details.' }),
       status?.text && jsx('div', { role: 'status', style: { ...modelSmall, color: status.locked ? 'var(--foreground)' : ALERT_TEXT }, children: status.text }),
       status?.locked && onCheck && jsx('button', { type: 'button', style: { ...ghostBtn, justifySelf: 'start', cursor: 'pointer' }, onClick: () => onCheck(row), children: status.retry ? 'Retry decision' : 'Check status' }),
-      (row.details?.length > 0 || row.actions.some(a => a.kind === 'open_card')) && jsxs('div', { style: { display: 'flex', alignItems: 'flex-start', gap: 12, minWidth: 0 }, children: [
-        details(row), ...openLinks(row)
+      (row.details?.length > 0 || row.actions.some(a => a.kind === 'open_card') || fallbackOps.length > 0) && jsxs('div', { style: { display: 'flex', alignItems: 'center', gap: 8, minWidth: 0, flexWrap: 'wrap' }, children: [
+        details(row), ...fallbackOps, ...openLinks(row)
       ] })
     ] }, row.key))
   }
@@ -909,7 +933,7 @@ export function renderModel(model, { onChoose, onAction, decisionStatus = () => 
         // An answered ask: one status line on its own card ("Done · delivers when this turn ends"); gone once delivered.
         row.decision?.text && jsx('div', { 'data-decision-status': row.decision.request_id || '', role: 'status', style: { ...muted, overflowWrap: 'anywhere' }, children: row.decision.text })
       ] }),
-      jsxs('span', { style: { display: 'flex', gap: 8, paddingTop: 2 }, children: [eta, ...openLinks(row, own, hit ? linked : null)] })
+      jsxs('span', { style: { display: 'flex', gap: 8, paddingTop: 2, alignItems: 'center' }, children: [eta, ...operatorButtons(row, section), ...openLinks(row, own, hit ? linked : null)] })
     ] }, row.key))
   }
   // The backend owns parent/depth. Keep classification/counts on the original
@@ -1418,6 +1442,25 @@ export function Panel() {
       if (!t?.id) return
       const connectionId = t.gateway ? tasksBridge()?.connectionForHubGateway?.(t.gateway) : route.connectionId
       if (!connectionId) { host.notify?.({ kind: 'error', message: 'Card owner connection unavailable.' }); return }
+      if (action.kind === 'operator_release' || action.kind === 'operator_archive') {
+        const boardQs = t.board && t.board !== 'default' ? `?board=${encodeURIComponent(t.board)}` : ''
+        const profile = t.profile || route.profile || 'default'
+        const isRelease = action.kind === 'operator_release'
+        const path = isRelease
+          ? `/api/plugins/kanban/tasks/${encodeURIComponent(t.id)}/release${boardQs}`
+          : `/api/plugins/kanban/tasks/${encodeURIComponent(t.id)}${boardQs}`
+        void modelApi(path, {
+          connectionId, profile,
+          method: isRelease ? 'POST' : 'PATCH',
+          body: isRelease ? { force: true } : { status: 'archived' }
+        }).then(() => {
+          host.notify?.({ kind: 'success', message: `${isRelease ? 'Released' : 'Archived'} ${t.id}` })
+          void feedReconcile(route)
+        }).catch(e => {
+          host.notify?.({ kind: 'error', message: String(e?.message || e) })
+        })
+        return
+      }
       void tasksBridge()?.openTaskChip?.({ id: t.id, kind: 'kanban', gatewayId: t.gateway, profile: t.profile, board: t.board, connectionId })
     }
   })
