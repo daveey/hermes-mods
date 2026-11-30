@@ -273,6 +273,7 @@ def test_unavailable_remote_preserves_local_queue_without_certifying_remote(tmp_
             raise failure('fixture remote adapter unavailable')
         return False
     monkeypatch.setattr(mirror.remote, 'reconcile', missing)
+    monkeypatch.setattr(api._load('queue_snapshot'), 'SERVICE_S', 2)  # availability test, not a latency test
     # Freshness marks are process-global per owner: a background pass a previous test left running must
     # neither pre-certify nor later re-certify this owner. Drain it, then fence its start time.
     scheduler = router.queue.scheduler
@@ -299,6 +300,18 @@ def test_unavailable_remote_preserves_local_queue_without_certifying_remote(tmp_
                 assert await asyncio.to_thread(router.queue_idle, 5)
                 await asyncio.to_thread(router.stop_delivery)
     asyncio.run(scenario())
+
+
+def test_core_free_host_remote_reader_import_error_is_not_deferral(tmp_path):
+    """No remote reader (ImportError) is the base clean no-op: the panel producer must not see a deferral."""
+    from test_kanban_mirror import fixture
+    mirror, store, path, _ = fixture(tmp_path)
+    def no_reader(owner):
+        raise ImportError('no remote reader in this core')
+    mirror.remote.cards = no_reader
+    assert mirror.remote.reconcile(OWNER) is not False
+    mirror.reconcile_panel(OWNER)
+    mirror.reconcile(OWNER, strict=True)
 
 
 def test_partial_capture_names_only_bound_remote_requests(tmp_path, monkeypatch):

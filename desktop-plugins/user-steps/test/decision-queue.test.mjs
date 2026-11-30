@@ -137,6 +137,15 @@ test('partial remote queue preserves local controls and locks only unavailable r
  await show(null); delete window.hermesDesktop
 })
 
+test('host without a remote source: idle chat with empty partial availability paints nothing', async () => {
+ window.hermesDesktop = { api: async () => ({ requests: [], availability: { state: 'partial', remote_cards: 'unavailable', unavailableRequestIds: [] } }) }
+ await show(React.createElement(m.ActionQueue, { key: 'empty-partial' }))
+ await React.act(async () => { await m.refreshRequests(); await flush() })
+ assert.equal(m.queueVisible(), false, 'no asks and nothing locked: no status frame')
+ assert.equal(el().querySelector('[role="alert"]'), null)
+ await show(null); delete window.hermesDesktop
+})
+
 test('queue capacity refusal remains visible and explains that the read never started', async () => {
  window.hermesDesktop = { api: async () => { throw Error('HTTP 503: {"detail":{"error":"lane_busy","lane":"feed","reason":"deadline","waited_s":0.75}}') } }
  await show(React.createElement(m.ActionQueue, { key: 'queue-capacity' }))

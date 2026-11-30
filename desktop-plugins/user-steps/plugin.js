@@ -651,7 +651,7 @@ export async function refreshRequests(call = api) {
     if (availability !== undefined && (availability?.state !== 'partial' || availability?.remote_cards !== 'unavailable' || !Array.isArray(availability.unavailableRequestIds) || availability.unavailableRequestIds.some(id => typeof id !== 'string' || !requests.some(r => r.requestId === id)))) throw Error('Invalid action queue availability')
     canonical = { scope, requests, error: null,
       unavailableIds: availability?.unavailableRequestIds || [],
-      warning: availability ? 'Remote action status unavailable. Local actions remain available; earlier remote asks cannot be answered until their source reloads. Reload actions only retries this read; it does not submit or resend a decision.' : null }
+      warning: availability?.unavailableRequestIds?.length ? 'Remote action status unavailable. Local actions remain available; earlier remote asks cannot be answered until their source reloads. Reload actions only retries this read; it does not submit or resend a decision.' : null }
     // A withdrawn request can carry no decision for its revision: a retry intent saved for it is dead.
     for (const r of requests) {
       const key = `${scope}:${requestKey(r)}`

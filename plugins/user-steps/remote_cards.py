@@ -285,9 +285,7 @@ class Remote(DeliveryPresentation):
         try:
             snapshots = list(self.snapshots(owner))  # failure is not departure evidence
         except ImportError:
-            # Unknown source is not an empty successful capture. Legacy callers
-            # may defer, but strict queue/panel publishers must not mark it fresh.
-            return False
+            return  # core-free installation: no remote decision authority or withdrawal
         valid = [snap for snap in snapshots if 'unknown' not in snap]
         unknown = {snap['unknown'] for snap in snapshots if 'unknown' in snap}
         current = {self._target(snap['remote']['target']): snap for snap in valid}
