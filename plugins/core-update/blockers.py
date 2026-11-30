@@ -702,7 +702,11 @@ def collect_blockers(
             "action": None,
             "action_label": None,
         })
-    elif sys.platform == "darwin" and w_alive and w_state == "waiting" and status.get("state") == "ready" and status.get("can_restart"):
+    elif (sys.platform == "darwin" and w_alive and w_state == "waiting" and status.get("state") == "ready"
+          and status.get("can_restart") and status.get("desktop_swap_pending") is True):
+        # Only an app swap waits on a Desktop quit. A backend-only update installs with Desktop open
+        # (hermes-sync defers the bundle swap) and the header says "no app restart needed"; the
+        # re-armed quit-waiter alone is no reason to tell David to restart.
         items.append({
             "key": "desktop:quit",
             "kind": "desktop",

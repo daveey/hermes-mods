@@ -118,9 +118,24 @@ def test_desktop_quit_only_gates_mac(tmp_path, monkeypatch, platform, expected):
     mod = load('blockers')
     monkeypatch.setattr(sys, 'platform', platform)
     rows = mod.collect_blockers(tmp_path, progress={'state': 'draining'}, force_request={},
-                                status={'state': 'ready', 'can_restart': True},
+                                status={'state': 'ready', 'can_restart': True, 'desktop_swap_pending': True},
                                 waiter={'pid': os.getpid(), 'state': 'waiting'})
     assert any(i['kind'] == 'desktop' for i in rows) is expected
+
+
+@pytest.mark.parametrize('swap_pending,expected', [(True, True), (False, False), (None, False)])
+def test_desktop_quit_row_only_when_an_app_swap_is_owed(tmp_path, monkeypatch, swap_pending, expected):
+    """A backend-only update installs with Desktop open (hermes-sync defers the bundle swap), so the
+    panel must not say it waits for a Desktop restart or offer "Restart now" while its header says
+    "no app restart needed" (live Mac payload 2026-11-30: state ready, desktop_swap_pending false)."""
+    mod = load('blockers')
+    monkeypatch.setattr(sys, 'platform', 'darwin')
+    rows = mod.collect_blockers(tmp_path, progress={'state': 'draining'}, force_request={},
+                                status={'state': 'ready', 'can_restart': True, 'desktop_swap_pending': swap_pending},
+                                waiter={'pid': os.getpid(), 'state': 'waiting'})
+    assert any(i['kind'] == 'desktop' for i in rows) is expected
+    assert any(i.get('action') == 'restart' for i in rows) is expected
+    assert ('Desktop to restart' in (mod.summarize_blockers_text(rows) or '')) is expected
 
 
 def test_stop_receipts_do_not_leak_profiles(tmp_path):

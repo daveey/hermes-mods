@@ -160,6 +160,37 @@ def test_version_never_calls_an_unbuilt_app_update_ready_end_to_end(desktop_upda
     assert "ready" not in result["version_status"]
 
 
+@pytest.mark.parametrize("installed,swap", [("app_fix", False), ("base", True)])
+def test_version_offers_desktop_restart_only_for_an_app_swap_end_to_end(desktop_update, monkeypatch, installed, swap):
+    # The live Mac panel (2026-11-30) read "1 change ready · no app restart needed" above "Waiting for
+    # Hermes Desktop to restart · Ready to swap in the new app build [Restart now]": the re-armed
+    # quit-waiter alone produced the row while the update was backend-only.
+    import sys
+
+    f = desktop_update
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setattr(f.core, "_waiter_available", lambda: True)
+    git(f.root, "checkout", "-q", "--detach", f.app_fix)
+    f.stamp.write_text(json.dumps({"commit": getattr(f, installed)}))
+    app = f.root / "prebuilt/Hermes.app"
+    app.mkdir(parents=True)
+    directory = f.core.state_dir(f.home)
+    directory.mkdir(parents=True)
+    for name, body in (("state.json", {"status": "ready", "sha": f.target, "app_path": str(app),
+                                        "updated_at": datetime.now(timezone.utc).isoformat()}),
+                       ("waiter.json", {"pid": os.getpid(), "state": "waiting"})):
+        (directory / name).write_text(json.dumps(body))
+        (directory / name).chmod(0o600)
+    result = f.module.view(f.home, f.root)
+    assert result["state"] == "ready" and result["can_restart"] and result["commits"] == 1
+    assert result["desktop_swap_pending"] is swap
+    assert any(b["kind"] == "desktop" for b in result["blockers"]) is swap
+    assert any(b.get("action") == "restart" for b in result["blockers"]) is swap
+    if not swap:
+        assert result["version_status"] == "1 change ready · no app restart needed"
+        assert "restart" not in (result["human_deferral"] or "").lower()
+
+
 def test_version_status_copy_retains_default_app_change_count():
     module = load("version")
     assert module._version_status_copy(
