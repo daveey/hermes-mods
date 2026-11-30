@@ -87,7 +87,7 @@ export function renderWaitEta(eta, now, props = {}) {
 }
 
 const ID = 'session-panel'
-const VERSION = 'session-panel-v29-frame'
+const VERSION = 'session-panel-v30-selectable'
 const str = v => (typeof v === 'string' ? v : v == null ? '' : String(v))
 // Emoji-presentation glyphs the Desktop fonts draw as tofu (a Hermes-bug title carried "⛔"); the model strips them
 // too, this covers a cached older model.
@@ -698,10 +698,14 @@ export const PANEL_MAX_HEIGHT = '55vh'
 const frameStyle = { minWidth: 0, width: '100%', color: 'var(--foreground)', maxHeight: PANEL_MAX_HEIGHT, minHeight: 0,
   display: 'flex', flexDirection: 'column', overflow: 'hidden', boxSizing: 'border-box',
   borderBottom: '1px solid color-mix(in srgb, var(--border) 60%, transparent)', userSelect: 'text', WebkitUserSelect: 'text' }
+// The panel mounts inside the composer form, whose assistant-ui ComposerPrimitive.Root cancels every left
+// mousedown on non-interactive content (preventDefault + focus the editor). That killed drag-selection and ⌘C
+// on panel text. Stop the press at the frame so the composer never sees it; buttons and menus are unaffected.
+export const keepTextSelectable = event => { event.stopPropagation() }
 const bodyStyle = { minHeight: 0, minWidth: 0, flex: '1 1 auto', overflowY: 'auto', overflowX: 'hidden', overscrollBehavior: 'contain' }
 /** A frame with no model header (loading, unsupported, empty model): still bounded, still scrolls inside. */
 export function bodyFrame(...children) {
-  return jsx('section', { 'data-session-panel': '', 'data-panel-frame': 'bare', 'aria-label': 'Session status', style: { ...frameStyle, padding: '6px 12px 8px' },
+  return jsx('section', { 'data-session-panel': '', 'data-panel-frame': 'bare', 'aria-label': 'Session status', onMouseDown: keepTextSelectable, style: { ...frameStyle, padding: '6px 12px 8px' },
     children: jsxs('div', { 'data-panel-body': '', style: bodyStyle, children }) })
 }
 const emptyCoverage = state => ({ state, collapsed: false, drawn: {}, counted: {} })
@@ -713,7 +717,7 @@ function companionFrame(companion) {
   const us = typeof window !== 'undefined' ? window.__userSteps : null
   if (typeof us?.queueVisible !== 'function' || us.queueVisible()) return bodyFrame(queue)
   // Not a landmark: an unpainted idle frame must not announce an empty "Session status" region.
-  return jsx('div', { 'data-session-panel': '', 'data-panel-frame': 'idle', style: { ...frameStyle, borderBottom: 0, padding: 0 },
+  return jsx('div', { 'data-session-panel': '', 'data-panel-frame': 'idle', onMouseDown: keepTextSelectable, style: { ...frameStyle, borderBottom: 0, padding: 0 },
     children: jsx('div', { 'data-panel-body': '', style: bodyStyle, children: queue }) })
 }
 export function renderModel(model, { onChoose, onAction, decisionStatus = () => null, onCheck, collapsed = false, onToggle, now = Date.now() / 1000, vouched = null, currentSession = null, companion = null } = {}) {
@@ -947,7 +951,7 @@ export function renderModel(model, { onChoose, onAction, decisionStatus = () => 
       }
     }
   }
-  return jsxs('section', { 'data-session-panel': '', 'data-hub-model': model.revision, 'aria-label': 'Session status',
+  return jsxs('section', { 'data-session-panel': '', 'data-hub-model': model.revision, 'aria-label': 'Session status', onMouseDown: keepTextSelectable,
     'data-collapsed': collapsed ? '' : undefined,
     // The frame never scrolls; only its body does, so the header (and its collapse control) stays reachable however
     // many rows and companion decisions the body holds.
