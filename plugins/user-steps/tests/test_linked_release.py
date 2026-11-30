@@ -23,6 +23,7 @@ def setup_offer(tmp_path):
                         "INSERT INTO kanban_sync_state VALUES ('gateway-a');"
                         'CREATE TABLE task_chat_links(task_id TEXT, chat_gateway TEXT, chat_profile TEXT,'
                         'chat_session TEXT,kind TEXT,released INTEGER);'
+                        "INSERT INTO task_chat_links VALUES ('t_test','gateway-a','default','session-a','created',0);"
                         "INSERT INTO task_chat_links VALUES ('t_test','gateway-a','default','session-b','shepherd',0);")
     with sqlite3.connect(tmp_path / 'state.db') as c:
         c.executescript("CREATE TABLE sessions(id TEXT PRIMARY KEY);"
@@ -89,6 +90,9 @@ def panel_scenario(tmp_path, monkeypatch):
     rows = api.panel_requests_many(tmp_path, {'session-a': [], 'session-b': ['session-a']})
     original = store.requests(OWNER)[0]
     assert len(rows['session-a']) == len(rows['session-b']) == 1
+    assert rows['session-a'][0]['release_binding_current'] is True
+    assert rows['session-b'][0]['release_binding_current'] is True
+    assert 'release_binding_current' not in store.requests(OWNER)[0]
     single = api.panel_requests(tmp_path, 'session-b', [], reconcile=False)
     assert single == rows['session-b']
     model = load_module('linked_panel_model', ROOT.parent / 'session-panel' / 'model.py')

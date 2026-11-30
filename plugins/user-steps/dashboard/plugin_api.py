@@ -262,13 +262,12 @@ def _panel_owners_many(core, lineages, *, home=None, install_id=None, profile=No
 
 
 def _unique_requests(rows):
-    seen, out = set(), []
+    out = {}
     for row in rows:
         key = (json.dumps(row['owner'], sort_keys=True), row['requestId'], row['revision'])
-        if key not in seen:
-            seen.add(key)
-            out.append(row)
-    return out
+        if key not in out or row.get('release_binding_current') is True:
+            out[key] = row
+    return list(out.values())
 
 
 def panel_requests_many(home: Path, lineages, *, install_id=None, profile=None, bound=False) -> dict:

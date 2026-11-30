@@ -30,6 +30,12 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22.23.4'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.14'
+      - name: Install real panel reader fixture dependencies
+        # hub-model runs the producer -> Python reader/reducer -> DOM invariant.
+        run: python -m pip install pytest fastapi
       - name: Install isolated desktop test dependencies
         env:
           HERMES_DESKTOP_DIR: ${{ runner.temp }}/desktop-test-deps
