@@ -189,11 +189,12 @@ def run_contention(fixture, monkeypatch, root, *, chats, shared_cards=40, rounds
         assert log.close()
     rows=read_log(log.path)
     manifest=dict(schema='panel-semantic-expectations/1',cases=list(expectations_by_endpoint.values()))
+    # Independent expectations are retained even when the analysis refuses input.
+    (root/'expectations.json').write_text(json.dumps(manifest,indent=2))
     report=A.analyze_records(rows,receipts=receipts(),expectations=manifest)
     result=dict(schema='board-snapshot-contention/1',chats=chats,shared_cards=shared_cards,
         phases=phases,contender_calls=dict(contender_calls),analysis=report,
         process_cpu_ns=time.process_time_ns()-started_cpu,wall_ns=time.monotonic_ns()-started_wall,
         errors=errors,unactivated=True)
-    (root/'expectations.json').write_text(json.dumps(manifest,indent=2))
     (root/'report.json').write_text(json.dumps(result,indent=2))
     return result

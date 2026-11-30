@@ -122,6 +122,23 @@ watch, canonical sequence and first-unserved age. `source_received` names the
 first local observation, not an invented remote mutation timestamp.
 Observation-only carriage does not renew semantic/computation/execution clocks.
 
+### Recorded current state
+
+The recorded `current_state` is the store's `receipt_state()` with one
+lossless normalization. Each scope receipt's `coverage` is recorded as
+`{"type":"CoverageRef","capture_id":…}`, and `current_state.coverages` maps
+capture_id to the full `Coverage` (all frozen capture demands and dispositions)
+for every coverage not yet listed in full in this receipt window. A Coverage is
+created once per capture with a fresh uuid capture_id, so the reference is exact.
+Resolve references across the whole window, not only earlier lines: concurrent
+producers can enqueue a reference before the record that lists it. A reference
+with no full entry in its window, or two different full entries for one
+capture_id, is invalid custody. The writer's memo is bounded; an evicted entry or
+a new window lists the coverage in full again, never omits it. Before this, the
+union view repeated each capture's full Coverage once per chat and source (about
+12M of 14M recorded state nodes at 78 chats). Records' own `receipt` fields and
+the live store are unchanged.
+
 `StageCost` counts SQLite connects/statements on new or existing handles and
 socket/SSL I/O attempts at the calling thread's CPython C-call boundary. It is
 not a syscall or byte tracer. Existing/replaced profilers remain untouched and

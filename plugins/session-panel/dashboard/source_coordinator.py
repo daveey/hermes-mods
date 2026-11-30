@@ -19,6 +19,15 @@ from uuid import uuid4
 
 log = logging.getLogger('session-panel')
 
+# Receipt measurement only (see SOURCE_RECEIPTS.md "Recorded current state").
+COVERAGE_MEMO = 256
+
+
+@dataclass(frozen=True)
+class CoverageRef:
+    """Recorded-view reference to a Coverage listed in full in the same window."""
+    capture_id: str
+
 
 _monitor_lock = threading.RLock()
 _monitor_stages = {}
@@ -432,6 +441,9 @@ class SourceCoordinator:
         # Exact per-scope raw provenance, keyed by the accepted scope receipt.
         # Not inherited across reload: a new owner must perform its own strict read.
         self.external_raw = {}
+        # Measurement-only memo of Coverage recorded in full per receipt window.
+        self._coverage_lock = threading.Lock()
+        self._coverage_window, self._coverage_logged = None, {}
         self.canonical_dirty = {}
         self._change_seq = 0
         self.service_wake = threading.Event()
@@ -452,9 +464,48 @@ class SourceCoordinator:
     def _record(self, event, **data):
         recorder = self._receipt_log()
         if recorder is not None:
+            if data.get('current_state') is not None:
+                data['current_state'] = self._recorded_state(recorder, data['current_state'])
             # Called after source/store locks; never flush/close from this seam.
             recorder.record(event, feed_epoch=self.feed.epoch,
                             coordinator_epoch=self.store.epoch, **data)
+
+    def _recorded_state(self, recorder, state):
+        """Record each capture's Coverage in full once per window, then by reference.
+
+        Every scope receipt of one capture shares one Coverage holding the full
+        frozen capture demands, so a union view repeated it once per chat and
+        source (quadratic in watched chats). The recorded view replaces
+        ``receipt.coverage`` with ``CoverageRef(capture_id)`` and lists, under
+        ``coverages``, every Coverage not yet recorded in full in this receipt
+        window (capture_id is a fresh uuid per Coverage). Each reference resolves
+        to an exact full entry in the same window; nothing is summarized. A lost
+        record already invalidates the window. A forgotten or pruned entry is
+        recorded in full again, never omitted. Measurement only: the store and
+        live receipts are unchanged.
+        """
+        receipts = state.get('scope_receipts')
+        if not receipts:
+            return state
+        window = getattr(recorder, 'window_id', None) or id(recorder)
+        full, scoped = {}, {}
+        with self._coverage_lock:
+            if self._coverage_window != window:
+                self._coverage_window, self._coverage_logged = window, {}
+            logged = self._coverage_logged
+            for source, by_scope in receipts.items():
+                out = {}
+                for sid, receipt in by_scope.items():
+                    coverage = receipt.coverage
+                    seen = logged.get(coverage.capture_id)
+                    if seen is not coverage and seen != coverage:
+                        full[coverage.capture_id] = logged[coverage.capture_id] = coverage
+                    out[sid] = replace(receipt, coverage=CoverageRef(coverage.capture_id))
+                scoped[source] = out
+            if len(logged) > COVERAGE_MEMO:
+                # Bounded memo: dropping entries only causes full re-recording.
+                self._coverage_logged = {k: v for k, v in logged.items() if k in full}
+        return {**state, 'scope_receipts': scoped, 'coverages': full}
 
     def _admission_receipts(self, admissions, *, current_state, **data):
         recorder = self._receipt_log()
