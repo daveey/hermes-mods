@@ -38,6 +38,7 @@ First distinguish a repair request from a bounded routing acceptance check. For 
 - **One chat shows only a spinner / no reasoning or progress / partial work vanishes back to the spinner**: prove whether the turn is alive first: `references/backend-wide-stall.md` § One chat shows only a spinner.
 - **"My sessions disappeared" / new chats missing from the sidebar**: `references/missing-sessions.md`.
 - **Chat won't take messages / "busy … Nothing was sent" / "Result unavailable"**: scanner can't see it; `references/message-not-delivered.md`.
+- While diagnosing, give the best-so-far verdict within a few calls, then dig; put one visible line before each tool batch saying what it checks and why (reasoning summaries are invisible; silent tool chains read as aimless). "Why did that chat take so long?": state.db timeline, `references/backend-wide-stall.md`.
 
 ```sh
 # read-only; on the hub (where the boards live), with core's Python. Prints {findings: [...], errors: [...]}
@@ -125,8 +126,8 @@ unless it is a timed hold whose `until` has passed. Otherwise, by core's queue v
 skips via `kanban_show` on that worker, skill hermes-workers). **Done when:** the card is claimed, or its queue
 note names a real reason (pacing, quota, placement).
 
-**Hand fix for a long ready wait:** `references/ready-wait-verification.md` (first: is it already done? answer from
-`kanban show` before any code dig; then stale hub view, re-placement, foreign cards; priority bumps rarely help).
+**Hand fix for a long ready wait:** `references/ready-wait-verification.md` (first: already done? fleet-wide ask: classify
+every hub-ready id on a worker replica in one loop; then stale hub view, re-placement, foreign cards).
 
 ## BS-overdue-wake: a park whose wake never fired
 
@@ -351,12 +352,7 @@ fingerprint merely because the owner answered. If the same cards/asks remain two
 hours after a verified settled owner response, escalate to one area-card repair
 finding. Re-read asks, linked cards and live turn state before acting.
 
-For scoped rollout with other nudges shadow, preserve existing config and add
-`BS-red-no-ask:uncovered_red_cards` to `live_rules` and `BS-red-no-ask` to
-`nudge_live_rules`; `mode` must be live and `shadow_rules` must not hold it. Remove
-that override to reverse rollout. Verify actual message receipts separately from
-original-goal progress. A covered chat remains `valid_red`; only matching uncovered
-chats lose that healthy-hold classification.
+Scoped live rollout: `references/delayed-nudge-receipts.md`.
 
 ## Adding a pattern or example
 
