@@ -26,10 +26,19 @@ def project(cards, evidence, *, board=None):
         raw = card.get('attention')
         if not isinstance(raw, dict):
             return {'available': False, 'rows': [], 'reason': 'Attention needs the companion core update'}
-        # The flow's raw attention object predates aggregate board stamping.
-        # Qualify before ask/key/target projection, not after boards are merged.
-        if board is not None:
-            raw = {**raw, 'board': board}
+        # Flow attention omits source coordinates. Recover them from the SAME
+        # selected card as its history/membership, not the serving gateway or a
+        # linked chat (a foreign chat can shepherd this owner's card).
+        source = evidence.row(card['id'])
+        source = dict(source) if source is not None else {}
+        gateway = source.get('gateway') or source.get('created_on')
+        if not gateway or source.get('ownership_state') == 'unknown':
+            return {'available': False, 'rows': [], 'reason': 'Attention source owner is unavailable'}
+        # Synced board rows live in the shared default-profile kanban home.
+        # Qualified profile-board snapshots retain their explicit owner profile.
+        raw = {**raw, 'gateway': gateway,
+               'profile': source.get('profile') or raw.get('profile') or 'default',
+               'board': board if board is not None else raw.get('board', 'default')}
         if not model.human_owned(raw):
             return {'available': False, 'rows': [], 'reason': 'Attention snapshot is incompatible'}
         db = evidence.connection(card['id'])

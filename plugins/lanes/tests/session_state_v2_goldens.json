@@ -37,7 +37,7 @@
    "rows": [
     {
      "id": "<card>",
-     "key": ":default:default:<card>",
+     "key": "fixture-owner:default:default:<card>",
      "lane": "work",
      "links": [
       {
@@ -48,9 +48,9 @@
      ],
      "target": {
       "board": "default",
-      "gateway": null,
+      "gateway": "fixture-owner",
       "id": "<card>",
-      "profile": null
+      "profile": "default"
      },
      "title": "Reply A or B.",
      "unlinked": false
@@ -100,7 +100,7 @@
    "rows": [
     {
      "id": "<card>",
-     "key": ":default:default:<card>",
+     "key": "fixture-owner:default:default:<card>",
      "lane": "work",
      "links": [
       {
@@ -111,9 +111,9 @@
      ],
      "target": {
       "board": "default",
-      "gateway": null,
+      "gateway": "fixture-owner",
       "id": "<card>",
-      "profile": null
+      "profile": "default"
      },
      "title": "Reply A or B.",
      "unlinked": false
@@ -293,7 +293,7 @@
    "rows": [
     {
      "id": "<card>",
-     "key": ":default:default:<card>",
+     "key": "fixture-owner:default:default:<card>",
      "lane": "work",
      "links": [
       {
@@ -304,9 +304,9 @@
      ],
      "target": {
       "board": "default",
-      "gateway": null,
+      "gateway": "fixture-owner",
       "id": "<card>",
-      "profile": null
+      "profile": "default"
      },
      "title": "Reply A or B.",
      "unlinked": false
