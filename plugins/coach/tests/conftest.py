@@ -488,6 +488,9 @@ def _isolated_worker_context(monkeypatch, tmp_path):
     # Core terminal probes toolchain facts independently of HERMES_HOME.
     monkeypatch.setenv("HERMES_RUNTIME_DIR", str(tmp_path / "tools"))
     monkeypatch.setenv("COACH_LESSONS", "0")
+    # Default-rule tests must not inherit the publisher's reply-check selection.
+    # Individual tests still opt into overrides using their monkeypatch fixture.
+    monkeypatch.delenv("COACH_REPLY_RULES", raising=False)
     for key in tuple(os.environ):
         if key in ("HERMES_DELEGATED_CHILD_CONTEXT", "HERMES_SINGLE_QUERY_SESSION") or key.startswith("HERMES_KANBAN_"):
             monkeypatch.delenv(key)
