@@ -15,6 +15,25 @@ import threading
 import time
 
 
+# Per-chat allowances for caller-declared analysis bounds (SOURCE_RECEIPTS.md
+# "Declared analysis bounds"). Measured at 78 chats (40 shared cards): about
+# 94k bounded nodes, 131k canonical audit nodes, 7 MB of receipt text and
+# 0.33 MB per catch-up line per chat. Allowances keep roughly 1.5x headroom;
+# a population needing more is refused, never silently admitted.
+PER_CHAT_NODES = 160_000
+PER_CHAT_EVIDENCE_NODES = 200_000
+PER_CHAT_INPUT_BYTES = 12 * 1024 * 1024
+
+
+def analysis_bounds(chats):
+    """Bounds for the measured population: the larger of default and per-chat need."""
+    from test_source_analysis import A
+    evidence = A.load_sibling('source_evidence.py')
+    return dict(max_nodes=max(A.MAX_NODES, chats * PER_CHAT_NODES),
+                max_input_bytes=max(A.MAX_INPUT_BYTES, chats * PER_CHAT_INPUT_BYTES),
+                evidence_max_nodes=max(evidence.MAX_NODES, chats * PER_CHAT_EVIDENCE_NODES))
+
+
 def run_contention(fixture, monkeypatch, root, *, chats, shared_cards=40, rounds=2):
     from hermes_cli import kanban_db, kanban_chat_links as links, plugin_events
     from hermes_state import SessionDB
@@ -191,7 +210,7 @@ def run_contention(fixture, monkeypatch, root, *, chats, shared_cards=40, rounds
     manifest=dict(schema='panel-semantic-expectations/1',cases=list(expectations_by_endpoint.values()))
     # Independent expectations are retained even when the analysis refuses input.
     (root/'expectations.json').write_text(json.dumps(manifest,indent=2))
-    report=A.analyze_records(rows,receipts=receipts(),expectations=manifest)
+    report=A.analyze_records(rows,receipts=receipts(),expectations=manifest,**analysis_bounds(chats))
     result=dict(schema='board-snapshot-contention/1',chats=chats,shared_cards=shared_cards,
         phases=phases,contender_calls=dict(contender_calls),analysis=report,
         process_cpu_ns=time.process_time_ns()-started_cpu,wall_ns=time.monotonic_ns()-started_wall,

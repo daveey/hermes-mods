@@ -30,16 +30,46 @@ MAX_LIST, MAX_STR, SAMPLE = 4096, 512, 50
 MAX_INPUT_BYTES, MAX_LINE_BYTES = 256 * 1024 * 1024, 12 * 1024 * 1024
 MAX_NODES, MAX_DEPTH = 2_000_000, 32
 MAX_JOIN_WORK = 2_000_000
+# Caller-declared structural bounds (SOURCE_RECEIPTS.md "Declared analysis
+# bounds"). The defaults above are unchanged; a caller analysing a larger
+# measured population may declare larger node/byte bounds up to these fixed
+# ceilings, never an unbounded analysis. MAX_LIST/MAX_DEPTH stay fixed.
+MAX_DECLARED_NODES = 64_000_000
+MAX_DECLARED_INPUT_BYTES = 4 * 1024 * 1024 * 1024
+MAX_DECLARED_LINE_BYTES = 256 * 1024 * 1024
 
 
-def _bound_content(records):
+def declared_bounds(*, max_nodes=None, max_input_bytes=None, max_line_bytes=None, evidence_max_nodes=None):
+    """Resolve caller-declared bounds; ``None`` keeps the current module default.
+
+    A declared value must be a positive int no larger than its fixed ceiling;
+    anything else raises AnalysisBounds (fail closed, never silently clamped).
+    """
+    evidence = load_sibling('source_evidence.py')
+    spec = (('max_nodes', max_nodes, MAX_NODES, MAX_DECLARED_NODES),
+            ('max_input_bytes', max_input_bytes, MAX_INPUT_BYTES, MAX_DECLARED_INPUT_BYTES),
+            ('max_line_bytes', max_line_bytes, MAX_LINE_BYTES, MAX_DECLARED_LINE_BYTES),
+            ('evidence_max_nodes', evidence_max_nodes, evidence.MAX_NODES, MAX_DECLARED_NODES))
+    out = {}
+    for name, value, default, ceiling in spec:
+        if value is None:
+            value = default
+        elif type(value) is not int or not 0 < value <= ceiling:
+            raise AnalysisBounds(f'declared {name} outside 1..{ceiling}')
+        out[name] = value
+    return out
+
+
+def _bound_content(records, bounds=None):
     """Bound detached JSON work before validator hashing/decoding or recursion."""
+    bounds = bounds or declared_bounds()
+    max_nodes, max_bytes = bounds['max_nodes'], bounds['max_input_bytes']
     stack = [(records, 0)]
     nodes = size = 0
     while stack:
         value, depth = stack.pop()
         nodes += 1
-        if nodes > MAX_NODES or depth > MAX_DEPTH:
+        if nodes > max_nodes or depth > MAX_DEPTH:
             raise AnalysisBounds('input structural bound exceeded')
         if isinstance(value, (dict, list, tuple)):
             if len(value) > MAX_RECORDS:
@@ -48,7 +78,7 @@ def _bound_content(records):
             stack.extend((child, depth + 1) for child in children)
         elif isinstance(value, str):
             size += len(value.encode('utf-8'))
-            if size > MAX_INPUT_BYTES:
+            if size > max_bytes:
                 raise AnalysisBounds('input byte bound exceeded')
         elif value is not None and type(value) not in (int, float, bool):
             raise AnalysisBounds('non JSON input')
@@ -186,13 +216,21 @@ def _screen(r, ctx):
 
 def analyze_records(records, *, receipts=None, budget_ns=BUDGET_NS, require_closed=True,
                     expected_identity=None, max_records=MAX_RECORDS,
-                    max_inclusion_checks=MAX_INCLUSION_CHECKS, strict_evidence=True, expectations=None):
-    """Analyze one measurement manifest. Never raises on adversarial content except bounds."""
+                    max_inclusion_checks=MAX_INCLUSION_CHECKS, strict_evidence=True, expectations=None,
+                    max_nodes=None, max_input_bytes=None, evidence_max_nodes=None):
+    """Analyze one measurement manifest. Never raises on adversarial content except bounds.
+
+    ``max_nodes``/``max_input_bytes`` (per bounded value) and
+    ``evidence_max_nodes`` (per strict window audit) are caller-declared
+    bounds; the report's ``bounds`` records every bound actually applied.
+    """
+    bounds = declared_bounds(max_nodes=max_nodes, max_input_bytes=max_input_bytes,
+                             evidence_max_nodes=evidence_max_nodes)
     if not isinstance(records, (list, tuple)):
         raise AnalysisBounds('records must be a list')
     if len(records) > max_records:
         raise AnalysisBounds(f'record count exceeds {max_records}')
-    _bound_content(records)
+    _bound_content(records, bounds)
     for record in records:
         if isinstance(record, dict) and isinstance(record.get('payload_b64'), str):
             try:
@@ -201,12 +239,12 @@ def analyze_records(records, *, receipts=None, budget_ns=BUDGET_NS, require_clos
                 raise AnalysisBounds('embedded payload recursion bound exceeded') from exc
             except (ValueError, TypeError):
                 continue  # the exact inclusion validator reports corrupt payloads
-            _bound_content(body)
+            _bound_content(body, bounds)
     R = receipts or load_receipts()
     ctx = _Ctx(R, budget_ns)
     oracle_module = load_sibling('source_oracle.py')
     if expectations is not None:
-        _bound_content(expectations)
+        _bound_content(expectations, bounds)
     oracle = oracle_module.Oracle(expectations)
 
     # ---- screen + dedupe (identical duplicate observations are never pooled) ----
@@ -418,7 +456,8 @@ def analyze_records(records, *, receipts=None, budget_ns=BUDGET_NS, require_clos
         grouped = {w: [] for w in windows}
         for row in recs:
             grouped[row['window_id']].append(row)
-        stage_audits = {w: auditor.audit(rows) for w, rows in grouped.items()}
+        stage_audits = {w: auditor.audit(rows, max_nodes=bounds['evidence_max_nodes'])
+                        for w, rows in grouped.items()}
         # Never turn incomplete source/writer/scope evidence into passing samples.
         invalid_windows = {w for w, audit in stage_audits.items() if not audit['valid']}
         fulfil = [item for item in fulfil if item['window'] not in invalid_windows]
@@ -697,6 +736,9 @@ def analyze_records(records, *, receipts=None, budget_ns=BUDGET_NS, require_clos
         semantic_expectations=semantic_report, no_change_evidence=no_change_report,
         strict_evidence=strict_evidence, evidence_valid=evidence_valid, evidence_audits=stage_audits,
         cpu_gate=NOT_EVALUATED,
+        bounds=dict(max_records=max_records, max_inclusion_checks=max_inclusion_checks,
+                    max_nodes=bounds['max_nodes'], max_input_bytes=bounds['max_input_bytes'],
+                    evidence_max_nodes=bounds['evidence_max_nodes'], max_list=MAX_LIST, max_depth=MAX_DEPTH),
         note='semantic presentation and exact inclusion are distinct; performance, population, native and CPU gates remain separate',
         inputs_valid=inputs_valid,
         validator={k: validator[k] for k in ('valid', 'errors', 'stored', 'fulfilled', 'server_emitted',
@@ -726,30 +768,39 @@ def main(argv=None):
     parser.add_argument('--allow-open', action='store_true')
     parser.add_argument('--expectations', type=Path, help='independent owner/admission-qualified semantic manifest')
     parser.add_argument('--timing-only', action='store_true', help='legacy diagnostic inspection; never preflight evidence')
+    for flag in ('max-nodes', 'max-input-bytes', 'max-line-bytes', 'evidence-max-nodes'):
+        parser.add_argument('--' + flag, type=int, default=None,
+                            help='caller-declared bound (default: module default; fixed ceiling applies)')
     args = parser.parse_args(argv)
     records = []
     try:
+        bounds = declared_bounds(max_nodes=args.max_nodes, max_input_bytes=args.max_input_bytes,
+                                 max_line_bytes=args.max_line_bytes, evidence_max_nodes=args.evidence_max_nodes)
+        max_line, max_input = bounds['max_line_bytes'], bounds['max_input_bytes']
         size = 0
         for p in args.segments:
             with p.open('rb') as s:
                 while True:
-                    line = s.readline(MAX_LINE_BYTES + 1)
+                    line = s.readline(max_line + 1)
                     if not line:
                         break
                     size += len(line)
-                    if len(line) > MAX_LINE_BYTES or size > MAX_INPUT_BYTES or len(records) >= MAX_RECORDS:
+                    if len(line) > max_line or size > max_input or len(records) >= MAX_RECORDS:
                         raise AnalysisBounds('file input bound exceeded')
                     if line.strip():
                         records.append(json.loads(line))
         expected = None
         if args.expectations is not None:
             with args.expectations.open('rb') as stream:
-                data = stream.read(MAX_INPUT_BYTES + 1)
-            if len(data) > MAX_INPUT_BYTES:
+                data = stream.read(max_input + 1)
+            if len(data) > max_input:
                 raise AnalysisBounds('expectation input bound exceeded')
             expected = json.loads(data)
         out = analyze_records(records, require_closed=not args.allow_open,
-                              strict_evidence=not args.timing_only, expectations=expected)
+                              strict_evidence=not args.timing_only, expectations=expected,
+                              max_nodes=bounds['max_nodes'], max_input_bytes=max_input,
+                              evidence_max_nodes=bounds['evidence_max_nodes'])
+        out['bounds']['max_line_bytes'] = max_line
     except (OSError, ValueError, TypeError, RecursionError) as exc:
         out = {'acceptance': NOT_EVALUATED, 'inputs_valid': False, 'error': type(exc).__name__}
     print(json.dumps(out, sort_keys=True))

@@ -162,7 +162,8 @@ mark StageCost unavailable; they establish custody, not performance or cost.
 `dashboard/source_analysis.py` consumes bounded private JSONL and delegates exact
 inclusion to the real receipt validator. It reports P/A/E/T stage statistics,
 budget violations, missing/unmatched/superseded accounting and unavailable costs.
-Bytes, depth, records, joins and inclusion checks have fixed bounds. Malformed,
+Bytes, depth, records, joins and inclusion checks are bounded (see "Declared
+analysis bounds" below). Malformed,
 incomplete or cross-process evidence fails closed. Strict stage completeness is
 now the default: `source_evidence.audit` requires actual source receipt/admission,
 exact frozen demand values, complete demanded dependency-source maps, projection
@@ -173,6 +174,26 @@ records are missing. Other-chat serialization can carry that exact prior attempt
 never an attempt inferred from similar metadata. Install the sink before the
 first watch/acquisition; a warm legacy log with missing predecessor stages is not
 strict proof. `--timing-only` explicitly permits diagnostic-only legacy analysis.
+
+### Declared analysis bounds
+
+The fixed defaults (2M bounded nodes and 256 MiB of text per bounded value,
+12 MiB per JSONL line, 5M canonical nodes per strict window audit) cannot hold a
+full-population window: at 78 chats one window measured about 7.3M nodes, 10.2M
+canonical audit nodes and 26 MB catch-up lines, mostly distinct exact-inclusion
+payloads that must not be dropped. A caller may therefore declare larger bounds,
+like the existing `max_records`/`max_inclusion_checks`: `analyze_records(...,
+max_nodes=, max_input_bytes=, evidence_max_nodes=)`, `source_evidence.audit(...,
+max_nodes=)`, and the CLI flags `--max-nodes`, `--max-input-bytes`,
+`--max-line-bytes`, `--evidence-max-nodes`. Omitted values keep the defaults. A
+declared value must be a positive int at most its fixed ceiling (64M nodes,
+4 GiB text, 256 MiB per line); anything else fails closed. Input above a declared
+bound is still refused. The report's `bounds` (and each audit's
+`counts.max_nodes`) records every bound applied. `MAX_LIST` (4096 lineage),
+`MAX_DEPTH`, record, window and join bounds stay fixed. The contention harness
+derives its bounds from the measured chat count (`analysis_bounds` in
+`tests/contention_snapshot.py`: the larger of default and a per-chat allowance).
+To reverse, drop the keyword arguments; every caller then gets the defaults.
 
 `--expectations /private/expected.json` adds an independent semantic oracle:
 `panel-semantic-expectations/1` with nonempty `cases`. Each case binds `window_id`

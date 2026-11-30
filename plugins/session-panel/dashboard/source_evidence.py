@@ -71,8 +71,9 @@ def _str(v):
 
 
 class _Audit:
-    def __init__(self, max_errors):
+    def __init__(self, max_errors, max_nodes=None):
         self.errors, self.codes, self.max_errors = [], Counter(), max_errors
+        self.max_nodes = MAX_NODES if max_nodes is None else max_nodes
         self.counts = Counter()
         self.nodes = 0
         self.work = 0
@@ -110,7 +111,7 @@ class _Audit:
         while stack:
             x, d = stack.pop()
             self.nodes += 1
-            if self.nodes > MAX_NODES or d > MAX_DEPTH:
+            if self.nodes > self.max_nodes or d > MAX_DEPTH:
                 raise _Bad('bounds')
             if x is None or isinstance(x, (bool, str)):
                 continue
@@ -190,8 +191,12 @@ ADMISSION_FIELDS = ('chat', 'dirty_keys', 'first_admitted_mono_ns', 'first_admit
                     'required_failures', 'required_scopes', 'required_versions', 'type', 'watch_token')
 
 
-def audit(records, *, max_errors=MAX_ERRORS):
+def audit(records, *, max_errors=MAX_ERRORS, max_nodes=None):
     """Strictly audit evidence completeness; return ``dict(valid, errors, counts)``.
+
+    ``max_nodes`` is a caller-declared canonicalization bound (``None`` keeps
+    MAX_NODES); a non-positive or non-int value fails closed as an error, and
+    ``counts['max_nodes']`` records the bound applied.
 
     ``records`` is an iterable of decoded dicts and/or JSON text lines. Malformed
     JSON, duplicate keys, non-object records, missing fields and mismatched joins
@@ -200,12 +205,17 @@ def audit(records, *, max_errors=MAX_ERRORS):
     ``counts`` carries exact tallies, ``error_codes`` and censored diagnostics
     (unfulfilled failed records), which never count as errors or success.
     """
-    A = _Audit(max_errors)
-    try:
-        _run(A, records)
-    except Exception as e:  # defensive: the gate must fail closed, never raise
-        A.err('audit_internal_error', type(e).__name__)
+    declared_ok = max_nodes is None or (type(max_nodes) is int and max_nodes > 0)
+    A = _Audit(max_errors, max_nodes if declared_ok else 0)
+    if not declared_ok:
+        A.err('invalid_declared_bound', 'max_nodes must be a positive int')
+    else:
+        try:
+            _run(A, records)
+        except Exception as e:  # defensive: the gate must fail closed, never raise
+            A.err('audit_internal_error', type(e).__name__)
     counts = dict(A.counts)
+    counts['max_nodes'] = A.max_nodes
     counts['error_total'] = sum(A.codes.values())
     counts['error_codes'] = dict(sorted(A.codes.items()))
     counts['errors_truncated'] = counts['error_total'] > len(A.errors)
