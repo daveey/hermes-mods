@@ -2,6 +2,7 @@
 import importlib.util
 import json
 import re
+import sqlite3
 from pathlib import Path
 
 
@@ -19,6 +20,14 @@ def request_for(mirror, owner, target):
         return mirror.remote.request_for(owner, target)
     if target['ownerProfile'] != owner['profile']:
         raise core.ActionError('Current linked local ask unavailable on this profile', 409)
+    try:
+        return _local_request_for(mirror, owner, target)
+    except (sqlite3.Error, OSError) as exc:
+        raise core.ActionError('Local ask unavailable; retry native lookup, not an ad-hoc copy', 409) from exc
+
+
+def _local_request_for(mirror, owner, target):
+    core = mirror.core
     mirror.reconcile(owner)
     rows = mirror.views([owner], include_withdrawn=False)
     spec = importlib.util.spec_from_file_location('native_linked_release', Path(__file__).with_name('linked_release.py'))
