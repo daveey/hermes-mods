@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Any
 
 try:
-    from . import cards as cards_mod, core, chat
+    from . import cards as cards_mod, core, chat, native_cards
 except ImportError:  # pytest/spec loading imports the hyphenated plugin dir without a parent package
     import importlib.util as _ilu
     import sys as _sys
@@ -34,6 +34,7 @@ except ImportError:  # pytest/spec loading imports the hyphenated plugin dir wit
         return _sys.modules.setdefault(key, mod)
 
     core, cards_mod, chat = _sib("core"), _sib("cards"), _sib("chat")
+    native_cards = _sib("native_cards")
 
 log = logging.getLogger("user-steps")
 SKIP_PLATFORMS = {"cron", "kanban", "webhook", "subagent"}
@@ -741,7 +742,7 @@ def publish_action_request(args: dict, session_id: str = '', **_) -> str:
             # answer would only reach this chat as ordinary prose.
             core._object(args, ('cardAsk',))
             owner = core.server_owner(session_id)
-            out = _presenter(core.ActionStore()).remote.request_for(owner, args['cardAsk'])
+            out = native_cards.request_for(_presenter(core.ActionStore()), owner, args['cardAsk'])
             return json.dumps({'request': _published(owner, out), 'note':
                 'Use this existing card ask unchanged. Its recorded choices go to the owner and resume '
                 'the current ask; Other is comment-only. Do not relay the answer with origin-comment.'})

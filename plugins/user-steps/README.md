@@ -385,6 +385,15 @@ core's normal dependency gating. The fallback Archive abandons it. These are not
 commands: a `user_terminal` ask still needs authentication in its terminal window;
 Unblock means resume without that terminal result.
 
+`action_request cardAsk` dispatches by the card's exact gateway identity. Remote
+cards use the courier; local cards return one existing undecided native request,
+including a stamped Release offer visible through an active linked chat. Lookup
+preserves its original owner, revision and executor, and performs no decision.
+Different profiles, retired links, changed snapshots and revised scopes fail closed.
+Generic `user_step` requests containing `release t_<id>` commands are rejected:
+a Done answer in another chat cannot authenticate that release. Use the native
+Release button instead.
+
 On an ask that offered a release, the fallback Unblock releases the stopped card to finish
 through core's `hermes kanban release` (`hermes_cli.kanban_release.release`), recorded as the human
 act the authenticated Desktop operation is and noted `Desktop Unblock, operation <operationId>`: one
