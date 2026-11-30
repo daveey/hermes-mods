@@ -5,6 +5,24 @@ shepherd`, and because a shepherded card keeps a chat "waiting", one look at a c
 that card ended (2,300 such links, 131 chats on a single incident). A chat that really owns the work takes it with
 `hermes-hub adopt-task`.
 
+## Session identity failures
+
+Read/send rejects visibly ellipsized targets (`…`, `...`, or literal `\u2026`)
+before transport. Missing-session refusals retain their original error and delivery
+fields and add `reason=session_not_found`, the exact target and recovery guidance:
+list sessions on the intended gateway, verify the profile, and copy the full ref.
+No prefix search, profile substitution or automatic resend occurs. Silently
+truncated IDs and incorrect profiles cannot be safely repaired automatically.
+
+Root (happened): display abbreviations and incorrect profile-qualified references
+were accepted as opaque identities, then produced an undifferentiated not-found.
+Root (not caught): handler regressions covered missing argument keys and routing,
+not abbreviated identity inputs or actionable missing-session results.
+Tests: `test_cross_session_args.py` covers both read/send, all three ellipsis
+representations, error preservation, exactly one transport attempt, and unchanged
+successful/policy/unrelated error results. This does not claim every historical
+missing session had the same cause or that legitimately deleted sessions exist.
+
 ## Idempotent decision relays
 
 For `cross_session(action="send", ...)`, set `dedupe_key="kanban:<task_id>:<comment_id>"`

@@ -183,6 +183,12 @@ def handle(args: dict, session_id: str | None = None, **_kw) -> str:
         return _err("target is required for read/send — pass the session link as `target` "
                     "(e.g. target=\"@session:default/20260101_000000_abc123\"); got keys: "
                     + (", ".join(got) or "none"))
+    if action in ("read", "send"):
+        target = str(args["target"])
+        # Display abbreviations are not identities. Never guess the omitted bytes or route a send.
+        if any(mark in target for mark in ("…", "...", r"\u2026")):
+            return json.dumps({"ok": False, "reason": "invalid_session_target",
+                               "error": "Session target is ellipsized; use action=list and copy the full session ref."})
     if action == "send" and not str(args.get("message") or "").strip():
         return _err("message is required for send — pass the text as `message`")
 
@@ -204,6 +210,19 @@ def handle(args: dict, session_id: str | None = None, **_kw) -> str:
             asked = 0
         wait = min(asked, SEND_TOTAL_WAIT_MAX - SEND_REPLY_MARGIN)
     out = _relay(action, args, session_id, wait)
+    if action in ("read", "send"):
+        try:
+            result = json.loads(out)
+        except ValueError:
+            result = None
+        if isinstance(result, dict) and result.get("ok") is False and not result.get("reason"):
+            error = str(result.get("error", "")).casefold()
+            if error == "session not found" or error in (
+                    '404: {"detail":"session not found"}', '404: {"detail": "session not found"}'):
+                result.update(reason="session_not_found", target=args["target"], recovery=(
+                    "Use action=list on the intended gateway, verify the profile, and copy the full session ref. "
+                    "Do not shorten IDs or retry the same missing target; no alternate session was contacted."))
+                out = json.dumps(result)
     if asked:
         try:
             data = json.loads(out)

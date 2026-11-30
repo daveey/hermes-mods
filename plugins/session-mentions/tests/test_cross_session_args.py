@@ -73,3 +73,46 @@ def test_missing_target_error_names_the_key(relay):
     assert "target is required" in out["error"]
     assert "`target`" in out["error"] and "sesion" in out["error"]
     assert relay == []
+
+
+@pytest.mark.parametrize("action", ["read", "send"])
+@pytest.mark.parametrize("suffix", ["local-1234…abcd", "local-1234...abcd", r"local-1234\u2026abcd"])
+def test_ellipsized_identity_is_rejected_before_transport(monkeypatch, action, suffix):
+    def unexpected(*args, **kwargs):
+        pytest.fail("malformed identity reached transport")
+    monkeypatch.setattr(sm, "_relay", unexpected)
+    out = json.loads(sm.handle({"action": action, "target": "@session:default/" + suffix, "message": "hello"}))
+    assert out["ok"] is False
+    assert out["reason"] == "invalid_session_target"
+    assert "full" in out["error"] and "list" in out["error"]
+
+
+@pytest.mark.parametrize("error", ["session not found", '404: {"detail":"Session not found"}'])
+@pytest.mark.parametrize("action", ["read", "send"])
+def test_missing_session_preserves_refusal_with_identity_recovery(monkeypatch, error, action):
+    target = "@session:default@other/local-1234"
+    calls = []
+    def missing(*args):
+        calls.append(args)
+        return json.dumps({"ok": False, "error": error, "retry_safe": False})
+    monkeypatch.setattr(sm, "_relay", missing)
+    monkeypatch.setattr(sm.rf, "worker_send_refusal", lambda target: None)
+    out = json.loads(sm.handle({"action": action, "target": target, "message": "hello"}))
+    assert out["error"] == error
+    assert out["reason"] == "session_not_found"
+    assert out["target"] == target
+    assert out["retry_safe"] is False
+    assert "profile" in out["recovery"] and "gateway" in out["recovery"]
+    assert "list" in out["recovery"] and "full" in out["recovery"]
+    assert len(calls) == 1  # no fuzzy lookup or automatic resend
+
+
+@pytest.mark.parametrize("response", [
+    {"ok": True, "messages": [{"content": "session not found"}]},
+    {"ok": False, "error": "gateway unavailable"},
+    {"ok": False, "error": "session not found in quoted user text", "reason": "policy_refusal"},
+])
+def test_other_results_are_unchanged(monkeypatch, response):
+    raw = json.dumps(response)
+    monkeypatch.setattr(sm, "_relay", lambda *args: raw)
+    assert sm.handle({"action": "read", "target": "@session:default/id"}) == raw
