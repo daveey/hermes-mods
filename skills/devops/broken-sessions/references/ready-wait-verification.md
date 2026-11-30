@@ -79,6 +79,7 @@ The hub's local kanban.db can keep showing a card as `ready`, with no spawned/ru
 (`hub-worker-exec` needs `--` before the command.)
 
 - A fresh workspace dir, a worktree named after the card, or a live process means the hub view is stale and the card is running. Comment that on any open stall or dispatcher card. Do not re-place it or reprioritize it.
+- To check the Desktop Gateway Workers slot counts ("N/16 busy"), count the cards each worker is really running: `hub-worker-exec all -- 'for p in $(pgrep -u ubuntu -f python); do tr "\0" "\n" < /proc/$p/environ 2>/dev/null | grep -m1 ^HERMES_KANBAN_TASK= ; done | sort -u | wc -l'`. Don't use `pgrep -f` name patterns, which miscount, or the replica's `list --status running`, which lags. The panel refreshes every 15 s from the lagging hub/Board view, so polling it more often doesn't help. The scaler journal's `worker-X not spare (N runs ...)` line is the live number to cite.
 - Note which workers answered. Missing workers mean the real capacity is below the board's reported slot count ("6/16 busy" can really be 2 live machines).
 - Workers' own `~/.hermes/logs/agent.log` lines `claim_deferred: lease_held|not_claimable` show the claim activity the hub replica is missing.
 - `hermes kanban dispatch --dry-run --json` returning only `skipped_locked: true`, with every list empty, is no verdict: a tick held the lock. Do not read it as "nothing to do". Do not treat it as a side-effect-free preview either: a run of it has spawned ready cards. Use `governors`, `why` and the candidate receipts to inspect.
