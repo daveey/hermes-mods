@@ -188,3 +188,127 @@ def test_error_contract(api, monkeypatch, path):
                     await client.post(path)
 
     asyncio.run(exercise())
+
+
+def test_concurrent_version_load_publishes_once(api, monkeypatch, tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    import sys
+
+    source = tmp_path / "version.py"
+    source.write_text("ready = True\n")
+    key = f"_core_update_version_{source.stat().st_mtime_ns}"
+    monkeypatch.delitem(sys.modules, key, raising=False)
+    monkeypatch.setattr(api, "_VERSION", source)
+    entered, release, duplicate = threading.Event(), threading.Event(), threading.Event()
+    calls = []
+    real_spec = api.importlib.util.spec_from_file_location
+
+    def spec_with_pause(*args):
+        spec = real_spec(*args)
+        execute = spec.loader.exec_module
+
+        def paused(module):
+            calls.append(module)
+            if len(calls) > 1:
+                duplicate.set()
+            entered.set()
+            assert release.wait(5), "fixture loader watchdog"
+            execute(module)
+
+        spec.loader.exec_module = paused
+        return spec
+
+    monkeypatch.setattr(api.importlib.util, "spec_from_file_location", spec_with_pause)
+    start = threading.Barrier(9)
+
+    def load():
+        start.wait(timeout=5)
+        return api._version()
+
+    try:
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            futures = [pool.submit(load) for _ in range(8)]
+            try:
+                start.wait(timeout=5)
+                assert entered.wait(5)
+                assert key not in sys.modules
+                duplicate.wait(0.2)
+            finally:
+                release.set()
+            modules = [future.result(timeout=5) for future in futures]
+        assert len(calls) == 1
+        assert all(module is modules[0] and module.ready for module in modules)
+        assert api._version() is modules[0]
+    finally:
+        sys.modules.pop(key, None)
+
+
+def test_version_view_caches_coalesces_and_invalidates(api, monkeypatch, tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    git_dir = tmp_path / ".git"
+    git_dir.mkdir()
+    (git_dir / "HEAD").write_text("ref: refs/heads/main\n")
+
+    entered, release = threading.Event(), threading.Event()
+    calls = []
+
+    fake_core = SimpleNamespace(
+        hermes_home=lambda: tmp_path,
+        running_checkout=lambda: tmp_path,
+        state_dir=lambda _root: state_dir,
+    )
+
+    def slow_view():
+        calls.append(1)
+        entered.set()
+        assert release.wait(5)
+        return {"commits": len(calls), "version_status": "Up to date"}
+
+    fake_ver = SimpleNamespace(
+        __file__=str(tmp_path / "version.py"),
+        _core=lambda: fake_core,
+        installation_root=lambda h: h,
+        view=slow_view,
+        update_now=lambda: {"ok": True},
+    )
+    monkeypatch.setattr(api, "_version", lambda: fake_ver)
+    api._invalidate_version_cache()
+
+    # 4 concurrent GET /version calls share one in-flight computation
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        futs = [pool.submit(api.version) for _ in range(4)]
+        assert entered.wait(5)
+        release.set()
+        results = [f.result(timeout=5) for f in futs]
+    assert len(calls) == 1
+    assert all(r == {"commits": 1, "version_status": "Up to date"} for r in results)
+
+    # Caller mutation must not corrupt cached response
+    results[0]["commits"] = 999
+    assert api.version()["commits"] == 1
+    assert len(calls) == 1
+
+    # State file change invalidates immediately
+    (state_dir / "hub-update.json").write_text('{"phase":"updating"}')
+    assert api.version()["commits"] == 2
+    assert len(calls) == 2
+
+    # POST /update invalidates immediately even without file change
+    api.update()
+    assert api.version()["commits"] == 3
+    assert len(calls) == 3
+
+
+def test_version_load_sibling_caches_by_mtime():
+    spec = importlib.util.spec_from_file_location(
+        "core_update_version_sibling_test",
+        Path(__file__).resolve().parents[1] / "version.py",
+    )
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    assert mod._core() is mod._core()
+    assert mod._summary() is mod._summary()
+    assert mod._blockers() is mod._blockers()

@@ -11,15 +11,24 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import threading
 import time
+
+_SIBLING_LOCK = threading.Lock()
 
 
 def _load_sibling(mod_name: str, filename: str):
-    spec = importlib.util.spec_from_file_location(mod_name, Path(__file__).with_name(filename))
-    assert spec is not None and spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+    path = Path(__file__).with_name(filename)
+    with _SIBLING_LOCK:
+        key = f"_core_update_{mod_name}_{int(path.stat().st_mtime_ns)}"
+        module = sys.modules.get(key)
+        if module is None:
+            spec = importlib.util.spec_from_file_location(key, path)
+            assert spec is not None and spec.loader is not None
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            sys.modules[key] = module
+        return module
 
 
 def _core():
@@ -137,8 +146,11 @@ def view(home=None, checkout=None):
     # Stale prebuild records must not select an older target. The fetched ref is
     # authoritative when it is a descendant; reads never fetch or mutate Git.
     latest = core._git(root, "rev-parse", "origin/main")
-    if latest and running and core._git(root, "merge-base", "--is-ancestor", running, latest) is not None:
-        target = latest
+    running_is_ancestor = False
+    if latest and running:
+        if latest == running or core._git(root, "merge-base", "--is-ancestor", running, latest) is not None:
+            target = latest
+            running_is_ancestor = True
     result["target"] = target
     result["desktop_swap_pending"] = core._desktop_swap_pending(root, target, core._git) if target else None
     stamps = sorted((root / "apps/desktop/release").glob("*/Hermes.app/Contents/Resources/install-stamp.json"))
@@ -146,7 +158,9 @@ def view(home=None, checkout=None):
 
     changes = []
     rich_commits = []
-    if running and target and running != target and core._git(root, "merge-base", "--is-ancestor", running, target) is not None:
+    if running and target and running != target and (
+        running_is_ancestor or core._git(root, "merge-base", "--is-ancestor", running, target) is not None
+    ):
         log = core._git(root, "log", "--date-order", "--format=%H%x1f%s%x1f%cI%x1f%b%x1e", f"{running}..{target}")
         if log is None:
             raise RuntimeError("Could not read update commits")
