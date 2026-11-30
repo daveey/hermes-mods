@@ -9,6 +9,8 @@ const outcome = (stripe = 'stuck') => ({ status: {
 } })
 
 const P = await loadPlugin({
+  useRenderedSidebarSessions: () => [{ session: { id: 'linked-chat', outcome: outcome(),
+    needs_you: [{ kind: 'card', ref: 'default/linked' }] }, stripe: 'stuck' }],
   SidebarSection: ({ label, count, children }) => React.createElement('section', null,
     React.createElement('h3', null, `${label} · ${count}`), children),
   SidebarSectionRow: ({ label, accentColor, onSelect }) => React.createElement('button',
@@ -56,6 +58,7 @@ test('qualified board identity never suppresses a different board ask', () => {
 test('mounted lane filter preserves hidden-chat asks and clearing restores linked coverage without feedback', async () => {
   const sessions = [{ id: 'chat', outcome: outcome(), needs_you: [{ kind: 'card', ref: 'default/t_ask' }] }]
   const Q = await loadPlugin({ SESSION_FILTER_AREA: 'sessions.filter', useSidebarSessions: () => sessions,
+    useRenderedSidebarSessions: () => sessions.map(session => ({ session, stripe: session.outcome?.status?.presentation?.stripe ?? null })),
     SidebarSection: ({ children }) => React.createElement('section', null, children),
     SidebarSectionRow: ({ label }) => React.createElement('span', { 'data-ask': '1' }, label) })
   const snap = { configured: true, sessions: { chat: { alpha: { you: 1 } } },
@@ -143,6 +146,7 @@ test('mounted canonical presentation contract keeps four grey-linked asks red in
   const rows = Array.from({ length: 4 }, (_, i) => ({ id: `ask${i}`, key: `default/ask${i}`, title: `Ask ${i}` }))
   const sessions = [{ id: 'chat', outcome: outcome('waiting'), needs_you: rows.map(row => ({ kind: 'card', ref: `default/${row.id}` })) }]
   const Q = await loadPlugin({ useSidebarSessions: () => sessions,
+    useRenderedSidebarSessions: () => sessions.map(session => ({ session, stripe: session.outcome?.status?.presentation?.stripe ?? null })),
     SidebarSection: ({ children }) => React.createElement('section', null, children),
     SidebarSectionRow: ({ label }) => React.createElement('span', { 'data-ask': '1' }, label) })
   const ctx = {}
@@ -250,6 +254,7 @@ test('muted and offline owners remain red fallbacks with explicit reasons', asyn
   const sessions = [{ id: 'chat', outcome: outcome('blocked'), muted: true,
     needs_you: [{ kind: 'card', ref: 'default/ask' }] }]
   const Q = await loadPlugin({ useSidebarSessions: () => sessions,
+    useRenderedSidebarSessions: () => sessions.map(session => ({ session, stripe: session.outcome?.status?.presentation?.stripe ?? null })),
     SidebarSection: ({ label, children }) => React.createElement('section', null, label, children),
     SidebarSectionRow: ({ label, meta, tip, accentColor }) => React.createElement('span',
       { 'data-ask': '1', title: tip, style: { color: accentColor } }, label, meta) })
