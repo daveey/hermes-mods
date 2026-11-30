@@ -41,7 +41,10 @@ Answer "what is it actually doing" from the hub logs, not from the transcript:
 For a FINISHED slow turn ("why did it take so long / what was it doing?"), `cross_session read` shows only final
 messages. Read the timeline from `~/.hermes/state.db`: `select timestamp, tool_calls, content, reasoning from
 messages where session_id='<id>' order by id`. Print each tool call's offset from the user message, and count steps
-with empty `content` but non-empty `reasoning`: those are reasons the user never saw.
+with empty `content` but non-empty `reasoning`: those are reasons the user never saw. On a question turn that went
+longer than 6 calls or 2 min with no text, check whether the coach guard fired: `grep <id> ~/.hermes/coach/log.jsonl`
+for `"rule": "answer_first"` (`agent_block`). If it isn't there, the guard failed, not just the agent's habits:
+put that on the coach card, since another rule for the agent won't hold without the guard.
 
 A live turn the client doesn't render is a desktop display defect (live parts lost on a background tail refresh
 or reconnect): file it with the log evidence, and tell the user the turn is alive.
