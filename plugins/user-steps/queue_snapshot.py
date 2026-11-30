@@ -196,7 +196,7 @@ class Queue:
             if entry['error'] is not None:
                 raise HTTPException(entry['error'], entry.get('detail') or
                                     {'error': 'queue_unavailable', 'reason': 'refresh_failed'},
-                                    headers={'Retry-After': '2'})
+                                    headers={'Retry-After': '2'} if entry['error'] == 503 else None)
             if entry['data'] is None or not 0 <= age <= TTL_S:
                 raise HTTPException(503, {'error': 'queue_unavailable',
                     'reason': 'cold' if entry['data'] is None else 'stale'}, headers={'Retry-After': '2'})

@@ -1011,16 +1011,23 @@ class Mirror:
     def reconcile_queue(self, owner, fresh_s):
         """Complete preparation on an existing background worker, not a poll hint.
 
-        Only a completed clean remote pass supplies freshness. Warm local and
-        cold remote failures propagate to the snapshot publisher.
+        Only a completed clean remote pass supplies remote freshness. Optional
+        remote deferral cannot suppress healthy local asks; return its separate
+        availability to the snapshot publisher. Local failures still propagate.
         """
         self.core.validate_owner(owner)
-        if not _remote_fresh(encoded(owner), fresh_s):
-            if not self._reconcile_remote(owner):
-                raise RuntimeError('Queue remote reconciliation deferred')
+        remote_available = _remote_fresh(encoded(owner), fresh_s)
+        if not remote_available:
+            try:
+                remote_available = self._reconcile_remote(owner)
+            except Exception as exc:
+                _clear_remote_fresh(encoded(owner))
+                logging.getLogger('user-steps').warning(
+                    'Queue remote source unavailable error=%s', type(exc).__name__)
         local_key = _local_key(self, owner)
         self._reconcile_local(owner, True, force_full=not _local_seen(local_key))
         _mark_local_seen(local_key)
+        return remote_available
 
     def reconcile_poll(self, owner, fresh_s):
         """The Desktop request poll: ``reconcile`` without the remote pass while a strict pass for this owner

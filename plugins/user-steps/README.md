@@ -311,6 +311,15 @@ pass can be shared with the panel for 60 s; asynchronous mirror hints do not cer
 freshness. Exact request owners, revisions and choice IDs are preserved. Cached
 bytes are presentation only; decision POST still validates the exact live binding.
 
+Optional remote-source failure does not suppress a healthy local/store capture.
+Such a response explicitly carries `availability: {state: 'partial',
+remote_cards: 'unavailable', unavailableRequestIds: [...]}`; it never claims a
+complete empty queue or renews remote-source freshness. Desktop keeps local actions
+available, shows a read-only reload warning, and locks the named last-known remote
+asks until a complete read recovers. A failed local/store preparation still returns
+503. Unknown-session 404 details are preserved without a retry header, so new chats
+remain an intentionally empty queue rather than an outage.
+
 Custom authenticated `owner_resolver` integrations must provide a pure,
 nonblocking `queue_scope_resolver()` returning an immutable, owner-qualified
 principal/permission-generation key to reuse cached bytes. Without it, snapshots

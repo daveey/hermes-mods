@@ -248,6 +248,8 @@ def test_get_requests_for_existing_observer_retires_deleted_owner(owner_env, tmp
 
     _, _, db = owner_env
     api = load_module('owner_gone_api', ROOT / 'dashboard' / 'plugin_api.py')
+    # This tests the completed retirement capture, not its cold HTTP deadline.
+    monkeypatch.setattr(api._load('queue_snapshot'), 'SERVICE_S', 2)
     live = api._load('core')  # the hot-loaded core the route really calls
     monkeypatch.setattr(live, 'server_owner', lambda sid: dict(OWNER, storedSessionId=sid))
     monkeypatch.setattr(live, 'home', lambda: tmp_path / 'wrong-profile')

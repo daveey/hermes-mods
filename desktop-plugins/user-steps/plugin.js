@@ -647,7 +647,11 @@ export async function refreshRequests(call = api) {
     if (!Array.isArray(result?.requests)) throw Error('Invalid action queue response')
     const requests = projectRequests(result.requests)
     if (requests.length !== new Set(result.requests.map(requestKey)).size || requests.some(r => r.owner.storedSessionId !== route.session || r.owner.profile !== route.profile)) throw Error('Invalid action request owner or schema')
-    canonical = { scope, requests, error: null }
+    const availability = result.availability
+    if (availability !== undefined && (availability?.state !== 'partial' || availability?.remote_cards !== 'unavailable' || !Array.isArray(availability.unavailableRequestIds) || availability.unavailableRequestIds.some(id => typeof id !== 'string' || !requests.some(r => r.requestId === id)))) throw Error('Invalid action queue availability')
+    canonical = { scope, requests, error: null,
+      unavailableIds: availability?.unavailableRequestIds || [],
+      warning: availability ? 'Remote action status unavailable. Local actions remain available; earlier remote asks cannot be answered until their source reloads. Reload actions only retries this read; it does not submit or resend a decision.' : null }
     // A withdrawn request can carry no decision for its revision: a retry intent saved for it is dead.
     for (const r of requests) {
       const key = `${scope}:${requestKey(r)}`
@@ -1127,7 +1131,7 @@ function queueRequests(snap, scope, audience = 'all') {
 export function queueVisible() {
   const route = decisionRoute(), scope = routeKey(route)
   if (!route.session || canonical.scope !== scope) return false
-  return queueRequests(canonical, scope).length > 0 || !!canonical.error
+  return queueRequests(canonical, scope).length > 0 || !!canonical.error || !!canonical.warning
 }
 // The session panel owns the frame, headings, options and minimize control.
 export function ActionQueue({ audience = 'all', coverage = null } = {}) {
@@ -1145,12 +1149,12 @@ export function ActionQueue({ audience = 'all', coverage = null } = {}) {
   }, [])
   if (!route.session || snap.scope !== scope) return null
   const requests = queueRequests(snap, scope, audience)
-  if (!requests.length && (!snap.error || audience === 'agent')) return null
+  if (!requests.length && (!(snap.error || snap.warning) || audience === 'agent')) return null
   return jsxs('section', { 'data-action-queue': '', 'data-embedded': '', 'aria-label': 'Session decisions', onKeyDown: e => { if (['Enter','Escape','ArrowDown','ArrowUp'].includes(e.key)) e.stopPropagation() }, style: { ...SELECTABLE, width: '100%', minWidth: 0, color: 'var(--foreground)' }, children: [
     jsx('style', { children: '[data-action-queue] button:disabled{opacity:.5;cursor:not-allowed}[data-action-queue] button:not(:disabled):hover{filter:brightness(1.15)}[data-action-queue] :is(button,textarea,input,[tabindex]):focus-visible{outline:2px solid var(--ring,var(--primary));outline-offset:2px}' }),
-    snap.error && jsxs('div', { role: 'alert', children: [snap.error, jsx('button', { style: actionStyle, onClick: () => refreshRequests(), children: 'Reload actions' })] }),
+    (snap.error || snap.warning) && jsxs('div', { role: 'alert', children: [snap.error || snap.warning, jsx('button', { style: actionStyle, onClick: () => refreshRequests(), children: 'Reload actions' })] }),
     // No scroll container of its own: the hosting panel body is the one bounded scroller (header stays reachable).
-    jsx('div', { 'data-action-queue-body': '', style: { minWidth: 0 }, onKeyDown: e => { if (e.target.tagName !== 'ARTICLE') return; const rows = [...e.currentTarget.querySelectorAll('article')], i = rows.indexOf(e.target); if (['ArrowDown','ArrowUp','Enter'].includes(e.key)) { e.stopPropagation(); e.preventDefault(); if (e.key === 'Enter') e.target.querySelector('button:not(:disabled)')?.focus(); else rows[(i + (e.key === 'ArrowDown' ? 1 : rows.length - 1)) % rows.length]?.focus() } }, children: requests.map(r => jsx(DecisionRow, { request: r, route, coverage, unavailable: !!snap.error || !!snap.stale }, `${scope}:${requestKey(r)}`)) })
+    jsx('div', { 'data-action-queue-body': '', style: { minWidth: 0 }, onKeyDown: e => { if (e.target.tagName !== 'ARTICLE') return; const rows = [...e.currentTarget.querySelectorAll('article')], i = rows.indexOf(e.target); if (['ArrowDown','ArrowUp','Enter'].includes(e.key)) { e.stopPropagation(); e.preventDefault(); if (e.key === 'Enter') e.target.querySelector('button:not(:disabled)')?.focus(); else rows[(i + (e.key === 'ArrowDown' ? 1 : rows.length - 1)) % rows.length]?.focus() } }, children: requests.map(r => jsx(DecisionRow, { request: r, route, coverage, unavailable: !!snap.error || !!snap.stale || !!snap.unavailableIds?.includes(r.requestId) }, `${scope}:${requestKey(r)}`)) })
   ] })
 }
 

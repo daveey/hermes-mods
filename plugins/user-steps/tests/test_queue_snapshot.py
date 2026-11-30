@@ -264,24 +264,66 @@ def test_scheduler_reload_retains_two_worker_bound(tmp_path):
     assert entered[2].is_set()
 
 
-def test_missing_remote_import_cannot_certify_queue_snapshot(tmp_path, monkeypatch):
+@pytest.mark.parametrize('failure', [ImportError, OSError, None], ids=['missing-import', 'partial-source', 'deferred'])
+def test_unavailable_remote_preserves_local_queue_without_certifying_remote(tmp_path, monkeypatch, failure):
     api, router, app, mirror = setup(tmp_path)
+    original = mirror.remote.reconcile
     def missing(owner):
-        raise ImportError('fixture remote adapter unavailable')
-    monkeypatch.setattr(mirror.remote, 'snapshots', missing)
+        if failure is not None:
+            raise failure('fixture remote adapter unavailable')
+        return False
+    monkeypatch.setattr(mirror.remote, 'reconcile', missing)
     async def scenario():
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://test') as client:
             try:
                 response = await client.get('/requests?session=session-a')
-                assert response.status_code == 503, response.text
-                assert 'requests' not in response.json()
+                assert response.status_code == 200, response.text
+                assert response.json()['requests']
+                assert response.json()['availability'] == {
+                    'state': 'partial', 'remote_cards': 'unavailable', 'unavailableRequestIds': []}
                 assert await asyncio.to_thread(router.queue_idle, 5)
                 assert not router.queue.scheduler._remote_fresh(
                     router.queue.scheduler.encoded(OWNER), 60)
+                monkeypatch.setattr(mirror.remote, 'reconcile', original)
                 monkeypatch.setattr(mirror.remote, 'snapshots', lambda owner: [])
                 recovered = await client.get('/requests?session=session-a')
                 assert recovered.status_code == 200, recovered.text
                 assert recovered.json()['requests']
+                assert 'availability' not in recovered.json()
+            finally:
+                assert await asyncio.to_thread(router.queue_idle, 5)
+                await asyncio.to_thread(router.stop_delivery)
+    asyncio.run(scenario())
+
+
+def test_partial_capture_names_only_bound_remote_requests(tmp_path, monkeypatch):
+    import json
+    from test_remote_card_courier import remote_row
+    api, router, app, mirror = setup(tmp_path)
+    monkeypatch.setattr(api, 'FEED_FRESH_S', 0)
+    monkeypatch.setattr(api._load('queue_snapshot'), 'SERVICE_S', 2)
+    mirror.remote.cards = lambda owner: []
+    async def scenario():
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://test') as client:
+            try:
+                local = await client.get('/requests?session=session-a')
+                assert local.status_code == 200, local.text
+                assert await asyncio.to_thread(router.queue_idle, 5)
+                local_id = local.json()['requests'][0]['requestId']
+                hr = json.loads(mirror.binding(OWNER, local_id)['snapshot'])['ask']
+                mirror.remote.cards = lambda owner: [remote_row(hr)]
+                full = await client.get('/requests?session=session-a')
+                assert full.status_code == 200, full.text
+                assert await asyncio.to_thread(router.queue_idle, 5)
+                remote_ids = [r['requestId'] for r in full.json()['requests'] if r['requestId'] != local_id]
+                assert len(remote_ids) == 1
+                def unavailable(owner):
+                    raise OSError('fixture source partial')
+                mirror.remote.cards = unavailable
+                partial = await client.get('/requests?session=session-a')
+                assert partial.status_code == 200, partial.text
+                assert partial.json()['availability']['unavailableRequestIds'] == remote_ids
+                assert {r['requestId'] for r in partial.json()['requests']} == {local_id, *remote_ids}
             finally:
                 assert await asyncio.to_thread(router.queue_idle, 5)
                 await asyncio.to_thread(router.stop_delivery)
@@ -345,6 +387,7 @@ def test_unknown_session_preserves_original_404_detail(tmp_path, monkeypatch):
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://test') as client:
             response = await client.get('/requests?session=unknown')
             assert response.status_code == 404
+            assert 'retry-after' not in response.headers
             assert response.json() == {'detail': 'Unknown stored session on this profile'}
             assert await asyncio.to_thread(router.queue_idle, 5)
     asyncio.run(scenario())

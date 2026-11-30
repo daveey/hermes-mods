@@ -581,8 +581,9 @@ def create_router(ledger_dir: Optional[Path] = None, state_db: Optional[Path] = 
         phase('mirror')
         producer = mirror()
         reconcile = getattr(producer, 'reconcile_queue', None)
+        remote_available = True
         if reconcile is not None:
-            reconcile(own, FEED_FRESH_S)
+            remote_available = reconcile(own, FEED_FRESH_S) is not False
         elif producer.reconcile(own, strict=True) is False:
             raise RuntimeError('Queue reconciliation deferred')
         phase('migration_chat')
@@ -598,7 +599,24 @@ def create_router(ledger_dir: Optional[Path] = None, state_db: Optional[Path] = 
             Path(state_db).parent if state_db is not None else st.path.parent.parent,
             [own], presenter=presenter)
         rows = _unique_requests([*rows, *shared[own['storedSessionId']]])
-        return {True: {'requests': rows}, False: {'requests': [r for r in rows if r.get('state') != 'withdrawn']}}
+        availability = {}
+        unavailable = []
+        if not remote_available:
+            for row in rows:
+                binding = presenter.binding(row['owner'], row['requestId'])
+                if binding and json.loads(binding['snapshot']).get('remote'):
+                    unavailable.append(row['requestId'])
+            availability = {'availability': {'state': 'partial', 'remote_cards': 'unavailable',
+                                            'unavailableRequestIds': unavailable}}
+        # A known local/store snapshot is useful even when an optional remote
+        # source is down. Never certify that partial observation as complete.
+        def view(values):
+            if not availability:
+                return {'requests': values}
+            ids = {r['requestId'] for r in values}
+            status = dict(availability['availability'], unavailableRequestIds=[rid for rid in unavailable if rid in ids])
+            return {'requests': values, 'availability': status}
+        return {True: view(rows), False: view([r for r in rows if r.get('state') != 'withdrawn'])}
 
     queue_core = _load('core')
     queue_module = _load('queue_snapshot')

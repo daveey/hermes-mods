@@ -110,6 +110,33 @@ test('queue timeout names the route, explains read-only recovery, and preserves 
  await show(null); delete window.hermesDesktop
 })
 
+test('partial remote queue preserves local controls and locks only unavailable remote asks', async () => {
+ const local = freshRequest({ title: 'Local action remains available' })
+ const remote = freshRequest({ title: 'Remote action status unknown' })
+ const calls = []
+ let partial = true
+ window.hermesDesktop = { api: async ({ path, ...opts }) => {
+  calls.push({ path, ...opts })
+  return { requests: [local, remote], ...(partial ? { availability: {
+   state: 'partial', remote_cards: 'unavailable', unavailableRequestIds: [remote.requestId]
+  } } : {}) }
+ } }
+ await show(React.createElement(m.ActionQueue, { key: 'partial-remote-queue' }))
+ await React.act(async () => { await m.refreshRequests(); await flush() })
+ assert.match(el().querySelector('[role="alert"]')?.textContent || '', /Remote action status unavailable/)
+ assert.match(el().textContent, /Local action remains available/)
+ const controls = [...el().querySelectorAll('[data-decision-effect="revise"]')]
+ assert.equal(controls.length, 2)
+ assert.equal(controls[0].disabled, false)
+ assert.equal(controls[1].disabled, true)
+ partial = false
+ await click('Reload actions')
+ assert.equal(el().querySelector('[role="alert"]'), null)
+ assert.ok([...el().querySelectorAll('[data-decision-effect="revise"]')].every(b => !b.disabled))
+ assert.equal(calls.some(c => c.method === 'POST'), false)
+ await show(null); delete window.hermesDesktop
+})
+
 test('queue capacity refusal remains visible and explains that the read never started', async () => {
  window.hermesDesktop = { api: async () => { throw Error('HTTP 503: {"detail":{"error":"lane_busy","lane":"feed","reason":"deadline","waited_s":0.75}}') } }
  await show(React.createElement(m.ActionQueue, { key: 'queue-capacity' }))
