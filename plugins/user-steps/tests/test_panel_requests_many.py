@@ -6,6 +6,20 @@ from test_decisions import core, OWNER, request
 from test_withdrawal import ROOT, load_module
 
 
+@pytest.mark.parametrize('bound', [False, True])
+def test_readonly_panel_presenter_never_discovers_runtime_boards(tmp_path, monkeypatch, bound):
+    api = load_module('readonly_many_presenter_api', ROOT / 'dashboard' / 'plugin_api.py')
+    mirror = load_module('readonly_many_presenter_mirror', ROOT / 'kanban_mirror.py')
+    monkeypatch.setattr(api, '_load', lambda name: mirror)
+    monkeypatch.setattr(core, 'kanban_boards',
+                        lambda *a, **kw: pytest.fail('reader discovered runtime boards'))
+    store = core.ActionStore(path=tmp_path / 'absent.sqlite3', read_only=True)
+    presenter = api._panel_presenter(core, store, bound=bound)
+    assert isinstance(presenter, mirror.Presentation)
+    assert presenter.store is store
+    assert not store.path.exists()
+
+
 @pytest.mark.parametrize('extra_owners', [0, 510])
 def test_many_requests_share_closed_snapshots_and_preserve_scopes(tmp_path, monkeypatch, extra_owners):
     api = load_module('many_panel_api', ROOT / 'dashboard' / 'plugin_api.py')

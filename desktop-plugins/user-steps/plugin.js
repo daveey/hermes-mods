@@ -758,7 +758,9 @@ export const COVERAGE_TEXT = {
   omitted: 'Session status hasn\u2019t shown this ask yet; its options appear there once it updates. Nothing has been decided.',
   unmounted: 'Session status isn\u2019t showing this chat, so this ask\u2019s options can\u2019t be shown. Nothing has been decided.'
 }
-export function DecisionRow({ request, route, call = api, unavailable = false, coverage = null }) {
+export function DecisionRow({ request, route, call = api, unavailable = false, coverage = null, standalone = false, isCurrent = currentRoute }) {
+  // Explicit host scope for task drawers; chat consumers keep the focused-route fence.
+  const currentRoute = isCurrent
   const key = `${routeKey(route)}:${requestKey(request)}`
   const [state, setState] = useState(() => {
     const decision = recoverIntent(key, request)
@@ -785,7 +787,7 @@ export function DecisionRow({ request, route, call = api, unavailable = false, c
   const locked = !!state.decision || !!r.resolution || !['open','needs_context'].includes(r.state)
   // "Not needed" retires an undecided ask on its owner. It is offered only when no decision is recorded or in
   // flight, no decision card is bound to it (that card decides it), and the owner's ping advertises withdraw.
-  const withdrawable = !locked && ['open','needs_context'].includes(r.state) && !['submitting','checking'].includes(state.phase)
+  const withdrawable = !standalone && !locked && ['open','needs_context'].includes(r.state) && !['submitting','checking'].includes(state.phase)
     && !(r.aliases || []).some(a => a?.type === 'kanban')
   const [features, setFeatures] = useState(() => freshFeatures(routeKey(route)))
   useEffect(() => {
@@ -985,16 +987,21 @@ export function DecisionRow({ request, route, call = api, unavailable = false, c
   const recommended = shown.find(c => c.recommended === true)
   const ordered = recommended ? [recommended, ...shown.filter(c => c !== recommended)] : shown
   const own = ordered.filter(needsText)
+  const plain = standalone ? ordered.filter(c => !needsText(c)) : []
   const choiceDisabled = c => unavailable || dismissal.busy || (['approve','answer'].includes(c.effect) && (!r.scope?.complete || !r.scope?.markdown?.trim() || r.state !== 'open'))
   // Nothing for this plugin to draw under the panel: the panel already shows the ask and posts its plain options.
   if (remoteRetiring(r, state.operation)) return jsx('div', { 'data-remote-retiring': '', role: 'status', children: r.delivery?.text || 'Delivering…' })
-  const cover = locked ? { covered: true } : askCoverage(coverage, r)
+  const cover = standalone || locked ? { covered: true } : askCoverage(coverage, r)
   const quiet = state.phase === 'idle' && !editing && !state.error && !dismissal.note && !dismissal.error
   // A collapsed panel still counts this ask in its header; the user minimized it, so nothing is drawn here.
   if (!locked && quiet && cover.counted) return null
-  if (!locked && quiet && cover.covered && !own.length && !approvalPending && !canWithdraw) return null
+  if (!standalone && !locked && quiet && cover.covered && !own.length && !approvalPending && !canWithdraw) return null
   return jsxs('article', { ref: article, 'data-action-request': requestKey(r), 'data-decision-audience': agentPending(r) ? 'agent' : 'human', tabIndex: -1, 'aria-label': r.title, style: { ...rowStyle, minWidth: 0 }, children: [
     jsx('h3', { style: { margin: '2px 0 4px', fontSize: 14, fontWeight: 600, lineHeight: 1.4, overflowWrap: 'anywhere', minWidth: 0 }, children: r.title }),
+    standalone && jsx('div', { 'data-action-scope': '', style: planStyle, children: jsx(MessageTextContent, { media: false, text: r.scope.markdown }) }),
+    standalone && r.limits.length > 0 && jsxs('div', { 'data-action-limits': '', children: [jsx('strong', { children: 'Limits' }), jsx('ul', { children: r.limits.map((l, i) => jsx('li', { children: `${l.key}: ${l.value}${permissionNote(l.permissionRequired, choices.some(c => c.effect === 'approve'))}` }, i)) })] }),
+    standalone && r.exclusions.length > 0 && jsxs('div', { 'data-action-exclusions': '', children: [jsx('strong', { children: 'Not included' }), jsx('ul', { children: r.exclusions.map((text, i) => jsx('li', { children: text }, i)) })] }),
+    standalone && Object.entries(r.outcomes).map(([effect, text]) => jsx('div', { 'data-action-outcome': effect, style: planStyle, children: `${effect}: ${text}` }, effect)),
     // Never an apparently actionable title-only row: say why this ask's options are not on screen.
     !locked && !cover.covered && !cover.counted && jsx('div', { 'data-ask-coverage': cover.reason, role: 'status', style: { color: 'var(--muted-foreground)', fontSize: 12, padding: '2px 0 4px', overflowWrap: 'anywhere' }, children: COVERAGE_TEXT[cover.reason] || COVERAGE_TEXT.unmounted }),
     !locked && approvalReason && jsx('div', { 'data-approval-blocked': '', 'data-agent-completion-pending': '', style: { color: AMBER, padding: '8px 0', fontSize: 12 }, children: approvalReason }),
@@ -1003,8 +1010,9 @@ export function DecisionRow({ request, route, call = api, unavailable = false, c
     selected && locked && jsx('div', { children: `${state.operation || r.resolution ? 'Recorded choice' : 'Submitted choice'}: ${selected.label}. ${state.phase === 'cancelled' ? 'Cancelled before delivery.' : explainOf(selected)}` }),
     state.error && jsx('div', { role: delivering ? 'status' : 'alert', style: delivering ? { color: 'var(--muted-foreground)' } : undefined, children: state.error }),
     !locked && jsxs('div', { style: flowStyle, children: [
+      ...plain.map(c => jsx('button', { type: 'button', 'data-decision-effect': c.effect, title: explainOf(c) || c.label, style: actionStyle, disabled: choiceDisabled(c), onClick: () => void send(c), children: choiceLabel(c, choices, r.kind) }, c.id)),
       ...own.map(c => jsx('button', { type: 'button', 'data-decision-effect': c.effect, title: explainOf(c) || c.label, style: { ...actionStyle, fontSize: 12.5, borderColor: 'transparent', background: 'transparent', color: 'var(--muted-foreground)' }, disabled: choiceDisabled(c), onClick: e => { trigger.current = e.currentTarget; setEditing(c) }, children: choiceLabel(c, choices, r.kind) }, c.id)),
-      ...(approvalPending ? [
+      ...(!standalone && approvalPending ? [
         jsx('button', { type: 'button', 'data-ask-plan': '', style: actionStyle, onClick: () => askAgentForPlan(r, route), children: r.kind === 'approval' ? 'Ask agent for the plan' : 'Ask agent for the full step' }, 'ask-plan'),
         // An owner without the withdraw route (older backend) can only hide it on this device.
         !canWithdraw && jsx('button', { type: 'button', 'data-dismiss-request': '', style: actionStyle, title: 'Hide this until the agent posts a new revision', onClick: () => dismissRequest(r), children: 'Dismiss' }, 'dismiss')
@@ -1154,6 +1162,91 @@ export function ActionQueue({ audience = 'all', coverage = null } = {}) {
   ] })
 }
 
+/** Drawer reads are exclusively scoped by the host seam, never by the focused chat. */
+const taskScopeKey = d => JSON.stringify([d?.ownerGatewayId, d?.ownerProfileId, d?.board, d?.taskId])
+export async function readTaskRequests(details, call = api, previous = []) {
+  if (![details?.ownerGatewayId, details?.ownerProfileId, details?.board, details?.taskId].every(x => typeof x === 'string' && !!x.trim())) throw Error('Task decision owner unavailable')
+  const route = { connectionId: details.ownerGatewayId, profile: details.ownerProfileId }
+  const result = await call(`${BASE}/task-requests?board=${encodeURIComponent(details.board)}&task=${encodeURIComponent(details.taskId)}`, route)
+  if (!Array.isArray(result?.requests)) throw Error('Invalid task requests response')
+  for (const request of result.requests) {
+    const ref = cardPresentation(request)?.sourceRef
+    if (!validRequest(request) || request.owner.profile !== route.profile || ref?.type !== 'kanban' || ref.id !== details.taskId || ref.board !== details.board || ref.profile !== route.profile || ref.gatewayId !== request.owner.gatewayId) throw Error('Invalid task request owner or source')
+    // Installation gateway identities are not registry IDs. Verify the original
+    // owner on THIS selected connection just like the existing panel owner GET;
+    // never discover another connection or substitute the ambient route.
+    const exact = await call(`${BASE}/requests/${encodeURIComponent(request.requestId)}?session=${encodeURIComponent(request.owner.storedSessionId)}`, { ...route, session: request.owner.storedSessionId })
+    if (!validRequest(exact?.request) || requestKey(exact.request) !== requestKey(request) || exact.request.owner.storedSessionId !== request.owner.storedSessionId || exact.request.revision !== request.revision) throw Error('Task request owner or revision changed; reload actions')
+  }
+  // /task-requests lists only the current open offer. Closing that offer must not
+  // unmount its recorded intent/result. Recover metadata only from this scope's
+  // known rows or exact route-keyed operations, never from an undecided cache row.
+  const requests = [...result.requests], seen = new Set(requests.map(requestKey))
+  const known = new Map(previous.map(r => [requestKey(r), r]))
+  for (const [key, op] of operations) {
+    const r = op.request
+    if (r && key === `${routeKey({ ...route, session: r.owner?.storedSessionId })}:${requestKey(r)}`) known.set(requestKey(r), r)
+  }
+  for (const request of known.values()) {
+    const ref = cardPresentation(request)?.sourceRef
+    const ownerRoute = { ...route, session: request.owner?.storedSessionId }, ownerScope = routeKey(ownerRoute)
+    const op = operations.get(`${ownerScope}:${requestKey(request)}`)
+    if (seen.has(requestKey(request)) || !validRequest(request) || request.owner.profile !== route.profile
+      || ref?.type !== 'kanban' || ref.id !== details.taskId || ref.board !== details.board
+      || ref.profile !== route.profile || ref.gatewayId !== request.owner.gatewayId
+      || !(requestNeedsReadback(ownerScope, request) || (op?.phase === 'confirmed' && request.resolution))) continue
+    // Durable retry intent alone has no source/owner metadata after a hard reload;
+    // without a known request we cannot safely discover or invent its drawer row.
+    const exact = await call(`${BASE}/requests/${encodeURIComponent(request.requestId)}?session=${encodeURIComponent(ownerRoute.session)}`, ownerRoute)
+    if (!validRequest(exact?.request) || requestKey(exact.request) !== requestKey(request)
+      || exact.request.owner.storedSessionId !== ownerRoute.session || exact.request.revision !== request.revision) throw Error('Task request owner or revision changed; reload actions')
+    requests.push(exact.request); seen.add(requestKey(request))
+  }
+  return requests
+}
+
+export function TaskDecisions({ call = api } = {}) {
+  const details = latencySdk.useKanbanTaskDetails?.()
+  const scope = taskScopeKey(details)
+  const active = useRef(scope)
+  active.current = scope // invalidate handlers immediately, before effect cleanup
+  const [snap, setSnap] = useState({ scope: null, requests: [], error: '' })
+  const last = useRef(snap)
+  last.current = snap
+  const [retry, setRetry] = useState(0)
+  useEffect(() => {
+    active.current = scope
+    let live = true, generation = 0
+    const read = async () => {
+      const mine = ++generation
+      try {
+        const requests = await readTaskRequests(details, call, last.current.scope === scope ? last.current.requests : [])
+        if (live && active.current === scope && mine === generation) {
+          setSnap({ scope, requests, error: '' })
+          readbacks.forEach(check => check())
+        }
+      } catch (e) {
+        if (live && active.current === scope && mine === generation) setSnap(previous => ({ scope, requests: previous.scope === scope ? previous.requests : [], error: str(e?.message || e) }))
+      }
+    }
+    if (!details) return
+    void read()
+    const timer = setInterval(() => { if (!document.hidden) void read() }, queuePoll.ms)
+    const changed = () => void read()
+    window.addEventListener('hermes:user-steps-changed', changed)
+    return () => { live = false; ++generation; if (active.current === scope) active.current = null; clearInterval(timer); window.removeEventListener('hermes:user-steps-changed', changed) }
+  }, [scope, retry, call])
+  if (!details || snap.scope !== scope) return null
+  if (!snap.error && !snap.requests.length) return null
+  return jsxs('section', { 'data-task-decisions': '', 'aria-label': 'Task decisions', style: { ...SELECTABLE, minWidth: 0 }, children: [
+    snap.error && jsxs('div', { role: 'alert', children: [`Task decisions unavailable: ${snap.error}`, jsx('button', { type: 'button', style: actionStyle, onClick: () => setRetry(v => v + 1), children: 'Reload actions' })] }),
+    ...snap.requests.map(request => {
+      const route = { connectionId: details.ownerGatewayId, profile: details.ownerProfileId, session: request.owner.storedSessionId }
+      return jsx(DecisionRow, { request, route, call, unavailable: !!snap.error, standalone: true, isCurrent: () => active.current === scope }, `${scope}:${requestKey(request)}`)
+    })
+  ] })
+}
+
 /** An authorizing numbered option is answerable only when the list froze the COMPLETE request beside it. Older lists
  * (no `display`) fail closed here; the server refuses them too. Presentation only: the server stays authoritative. */
 export const listDisplayComplete = e => {
@@ -1237,6 +1330,9 @@ export default {
     // queue (free text, pending-delivery Check/Retry, plan request, withdraw) inside its own bounded frame, so the
     // composer gets one session-status block. This slot shows only the explicit error for a missing panel, never the
     // old standalone queue + strip: a silent fallback hid a broken panel load behind an outdated view.
+    if (typeof latencySdk.useKanbanTaskDetails === 'function' && typeof latencySdk.KANBAN_TASK_DETAILS_AREA === 'string') {
+      ctx.register({ id: 'task-decisions', area: latencySdk.KANBAN_TASK_DETAILS_AREA, render: () => jsx(TaskDecisions, {}) })
+    }
     panelWait.since = Date.now()
     ctx.register({ id: 'strip', area: COMPOSER_AREAS.top, order: -25, render: () => legacyPanel() ? jsx(ActionQueue, { coverage: LEGACY_COVERAGE }) : jsx(PanelMissing, {}) })
     ctx.register({ id: 'user-step-directive', area: TRANSCRIPT_DIRECTIVE_AREA, data: { name: 'user-step', render: props => jsx(StepBox, props) } })

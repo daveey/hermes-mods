@@ -2911,15 +2911,19 @@ def server_owner(session: str, *, install_id: str | None = None, profile: str | 
         if install_id:
             owner = {'gatewayId': f'install:{install_id}', 'profile': profile or 'default',
                      'storedSessionId': session}
+        else:
+            from hermes_cli.install_identity import get_install_id
+            from hermes_cli.profiles import current_profile_name
+            install_id = get_install_id()
+            if not install_id: raise ValueError('Missing install identity')
+            owner = {'gatewayId': f'install:{install_id}', 'profile': current_profile_name(),
+                     'storedSessionId': session}
+        if session == '':
+            # Namespace-only readers cannot use this as a decision owner:
+            # validate_owner deliberately still rejects an empty stored session.
+            _string(owner['gatewayId']); _string(owner['profile'])
+        else:
             validate_owner(owner)
-            return owner
-        from hermes_cli.install_identity import get_install_id
-        from hermes_cli.profiles import current_profile_name
-        install_id = get_install_id()
-        if not install_id: raise ValueError('Missing install identity')
-        owner = {'gatewayId': f'install:{install_id}', 'profile': current_profile_name(),
-                 'storedSessionId': session}
-        validate_owner(owner)
         return owner
     except Exception as exc:
         raise ActionError('Server gateway identity or stored session missing', 503) from exc

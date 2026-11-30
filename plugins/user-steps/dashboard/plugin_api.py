@@ -215,7 +215,10 @@ def _bound_identity(core, install_id, profile):
 
 def _panel_presenter(core, store, *, bound):
     module = _load('kanban_mirror')
-    return module.Presentation(core, store) if bound else module.Mirror(core, store)
+    # Every read-only feed uses captured-store presentation. Constructing a
+    # Mirror also discovers install-shared boards (and imports their runtime),
+    # even when there are no linked offers to validate.
+    return module.Presentation(core, store) if bound or store.read_only else module.Mirror(core, store)
 
 
 def panel_owners(home: Path, session: str, lineage, *, install_id=None, profile=None, bound=False) -> list:
@@ -423,7 +426,9 @@ def create_router(ledger_dir: Optional[Path] = None, state_db: Optional[Path] = 
         finally:
             await run_in_threadpool(stop_delivery)
 
-    async def ensure_recovered():
+    async def ensure_recovered(request: Request):
+        if getattr(request.scope.get('endpoint'), '_user_steps_read_only', False):
+            return  # visibility-only readers must not start producer recovery
         # A sync dependency would queue before the isolated endpoint can start.
         key = str(_load('core').home().resolve())
         if key not in recovered:
@@ -594,6 +599,29 @@ def create_router(ledger_dir: Optional[Path] = None, state_db: Optional[Path] = 
         # waiting behind unrelated feed reads. This does not interrupt admitted
         # reconciliation or turn an unavailable queue into an empty one.
         return await _on_lane('feed', run, action, request=request, deadline=0.75)
+
+    @router.get('/task-requests')
+    def task_requests(board: str, task: str):
+        """Existing exact local release offers only; visibility is not consent."""
+        def action():
+            if not board.strip() or not task.strip():
+                raise HTTPException(422, 'Exact board and task are required')
+            core = _load('core')
+            own = core.server_owner('')  # authenticated multiplexed server namespace
+            core._string(own['gatewayId'])
+            core._string(own['profile'])
+            if own['storedSessionId'] != '':
+                raise core.ActionError('Server namespace identity unavailable', 503)
+            path = (action_store.path if action_store is not None else
+                    Path(ledger_dir) / 'actions.sqlite3' if ledger_dir else None)
+            st = core.ActionStore(path, timeout=2, read_only=True)
+            presenter = _load('kanban_mirror').Presentation(core, st)
+            shared = _load('linked_release').requests(core, st,
+                Path(state_db).parent if state_db is not None else core.home(),
+                [own], presenter=presenter, task_target=(board, task))
+            return {'requests': shared['']}
+        return run(action)
+    setattr(task_requests, '_user_steps_read_only', True)
 
     @router.get('/requests/{request_id}')
     async def request(request_id: str, session: str):

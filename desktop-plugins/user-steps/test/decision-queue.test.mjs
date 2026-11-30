@@ -40,6 +40,56 @@ let serial = 0
 const freshRequest = extra => request({ requestId: `00000000-0000-4000-8000-${String(++serial).padStart(12, '0')}`, ...extra })
 after(async () => { await React.act(async () => root.unmount()); dom.window.close() })
 
+test('standalone decision host shows exact scope and keeps owner readback independent of focused chat', async () => {
+ const drawerRoute = { connectionId: 'drawer-connection', profile: 'drawer-profile', session: 'drawer-session' }
+ const r = freshRequest({ owner: { gatewayId: 'producer-installation', profile: drawerRoute.profile, storedSessionId: drawerRoute.session } })
+ const calls = []; let finishPost
+ const recorded = { ...r, state: 'resolved', resolution: { operationId: 'drawer-op', choiceId: 'yes', revision: r.revision } }
+ const call = async (path, opts = {}) => {
+  calls.push([path, opts])
+  assert.equal(opts.connectionId, drawerRoute.connectionId); assert.equal(opts.profile, drawerRoute.profile)
+  if (opts.method === 'POST') return new Promise(resolve => { finishPost = resolve })
+  if (path.includes('/receipts')) return { phase: 'unknown', receipts: [] }
+  return { request: recorded, operation: { operationId: 'drawer-op', state: 'delivered' } }
+ }
+ const scoped = () => true
+ await show(React.createElement(React.Fragment, {}, ...[1,2].map(n => React.createElement(m.DecisionRow, { key: `drawer-${n}`, request: r, route: drawerRoute, standalone: true, isCurrent: scoped, call }))))
+ assert.equal(el().querySelector('[data-action-scope]').textContent, r.scope.markdown)
+ assert.match(el().querySelector('[data-action-limits]').textContent, /4 CPU core-hours/)
+ assert.match(el().querySelector('[data-action-exclusions]').textContent, /No rentals or new spend/)
+ assert.match(el().textContent, /approve: Stage A only/)
+ assert.equal(el().querySelector('[data-ask-coverage]'), null)
+ assert.equal(el().querySelector('[data-withdraw-request]'), null)
+ await React.act(async () => {
+  const buttons = [...el().querySelectorAll('[data-decision-effect="approve"]')]
+  buttons[0].click(); buttons[1].click(); await flush()
+ })
+ assert.equal(calls.filter(([,o]) => o.method === 'POST').length, 1, 'the existing operation lock spans both mounts')
+ assert.equal(calls[0][1].body.session, drawerRoute.session)
+ host.state.focusedSessionOwner.value = { connectionId: 'unrelated-chat', profile: 'other' }
+ await React.act(async () => {
+  finishPost({ request: recorded, operation: { operationId: 'drawer-op', state: 'pending' } }); await flush()
+ })
+ assert.match(el().textContent, /Confirmed — decision delivered/)
+ assert.equal(el().querySelector('[data-decision-effect="approve"]'), null)
+ host.state.focusedSessionOwner.value = { connectionId: 'C1', profile: 'default' }
+ await show(null)
+})
+
+test('standalone host remains fail-closed for incomplete scope and invalidated scope', async () => {
+ const r = freshRequest({ scope: { complete: false, markdown: 'Incomplete scope', sourceRefs: [] } })
+ const calls = []
+ await show(React.createElement(m.DecisionRow, { key: 'drawer-incomplete', request: r, route, standalone: true, isCurrent: () => true, call: async (...args) => { calls.push(args); return {} } }))
+ assert.equal(el().querySelector('[data-decision-effect="approve"]'), null)
+ assert.equal(el().querySelector('[data-ask-plan]'), null, 'no ambient composer draft from the drawer')
+ assert.equal(el().querySelector('[data-dismiss-request]'), null)
+ const complete = freshRequest()
+ await show(React.createElement(m.DecisionRow, { key: 'drawer-invalidated', request: complete, route, standalone: true, isCurrent: () => false, call: async (...args) => { calls.push(args); return {} } }))
+ await click('Approve Stage A')
+ assert.equal(calls.length, 0)
+ await show(null)
+})
+
 test('canonical projection uses exact identity and qualified aliases only', () => {
  const r = freshRequest(), other = request({ requestId: '00000000-0000-4000-8000-000000000002' })
  assert.equal(m.projectRequests([r,r,other]).length, 2)

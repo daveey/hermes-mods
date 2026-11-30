@@ -7,22 +7,36 @@ Never create a request or infer consent from a chat link.
 import json
 
 
-def requests(core, store, home, owners, *, presenter):
+def requests(core, store, home, owners, *, presenter, task_target=None):
+    """Reuse existing offers; task_target is a namespace-local visibility lookup.
+
+    In task mode owners supplies the authenticated server namespace (not a chat
+    link). It never supplies or changes the canonical request's decision owner.
+    """
     out = {o['storedSessionId']: [] for o in owners}
     if not owners or not store.path.exists():
         return out
-    namespaces = {store._ns(o) for o in owners}
+    def namespace(owner):
+        if task_target is not None and owner['storedSessionId'] == '':
+            core._string(owner['gatewayId'])
+            core._string(owner['profile'])
+            return core._json([owner['gatewayId'], owner['profile']])
+        return store._ns(owner)
+    namespaces = {namespace(o) for o in owners}
     # First capture only immutable candidates. Do not hold the store while
     # reading a board, nor carry a connection across presentation callbacks.
     with store._read() as c:
-        if not c.execute("SELECT 1 FROM sqlite_master WHERE name='kanban_projections'").fetchone():
+        tables = {r[0] for r in c.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if not {'kanban_projections', 'requests', 'revisions'} <= tables:
             return out
+        target_sql = ' AND p.board=? AND p.task=?' if task_target is not None else ''
         rows = c.execute(
             'SELECT p.*,v.body FROM kanban_projections p JOIN requests r '
             'ON r.namespace=p.namespace AND r.id=p.request_id AND r.session=p.session '
             'JOIN revisions v ON v.namespace=r.namespace AND v.id=r.id AND v.revision=r.revision '
             "WHERE r.state='open' AND r.resolution IS NULL AND r.namespace IN "
-            '(SELECT value FROM json_each(?))', (json.dumps(list(namespaces)),)).fetchall()
+            '(SELECT value FROM json_each(?))' + target_sql,
+            (json.dumps(list(namespaces)), *(task_target or ()))).fetchall()
     candidates = []
     for row in rows:
         try:
@@ -31,6 +45,10 @@ def requests(core, store, home, owners, *, presenter):
                     or snap['ask'].get('interaction') != 'approval' or current != frozen):
                 continue
             owner = current['owner']
+            if task_target is not None and (
+                    snap.get('task') != row['task'] or snap.get('session') != row['session']
+                    or current.get('requestId') != row['request_id']):
+                continue
             if owner['storedSessionId'] != row['session'] or store._ns(owner) != row['namespace']:
                 continue
             candidates.append((dict(row), snap, owner))
@@ -55,11 +73,15 @@ def requests(core, store, home, owners, *, presenter):
         try:
             c.execute('BEGIN')
             tables = {r[0] for r in c.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-            if not {'task_chat_links', 'kanban_sync_state'} <= tables:
+            required = {'tasks', 'task_events', 'kanban_sync_state'}
+            if task_target is None:
+                required.add('task_chat_links')
+            if not required <= tables:
                 continue  # legacy unqualified memberships cannot share consent
-            gateway = c.execute('SELECT gateway_id FROM kanban_sync_state LIMIT 1').fetchone()
-            if not gateway or not gateway[0]:
+            gateways = c.execute('SELECT DISTINCT gateway_id FROM kanban_sync_state').fetchall()
+            if len(gateways) != 1 or not gateways[0][0]:
                 continue
+            gateway = gateways[0]
             for row, snap, owner in candidates:
                 if row['board'] != board:
                     continue
@@ -76,6 +98,12 @@ def requests(core, store, home, owners, *, presenter):
                     (row['task'],)).fetchone()[0]
                 if ask != snap['ask'] or generation != snap['generation']:
                     continue
+                if task_target is not None:
+                    key = (row['namespace'], row['session'], row['request_id'])
+                    for target in owners:
+                        if namespace(target) == row['namespace']:
+                            selected.setdefault(target['storedSessionId'], {})[key] = json.loads(row['request'])
+                    continue
                 links = c.execute(
                     'SELECT chat_session FROM task_chat_links WHERE task_id=? AND released=0 '
                     "AND kind IN ('created','shepherd') AND chat_gateway=? "
@@ -89,6 +117,8 @@ def requests(core, store, home, owners, *, presenter):
                         selected.setdefault(link[0], {})[key] = json.loads(row['request'])
         finally:
             c.close()
+    if task_target is not None and any(len(keys) > 1 for keys in selected.values()):
+        raise core.ActionError('Ambiguous current task release requests', 409)
     original_owners = {tuple(sorted(owner.items())): owner for _, _, owner in candidates}
     views = presenter.views(list(original_owners.values()), include_withdrawn=False) if selected else []
     for view in views:
