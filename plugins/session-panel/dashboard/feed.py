@@ -867,15 +867,31 @@ class Feed:
         tasks = timed('linked_s', lambda: list(r.linked(lineage)))
         done = timed('done_s', lambda: list(r.done(lineage)))
         cards: dict[str, dict] = {}
+        # One accounted card stage per compute, not one per card: each core
+        # pass takes the process-wide accounting lock twice, which every
+        # concurrent role thread contends on. Card reads stay inside the stage.
+        timed('cards_s', self._chain_cards, r, tasks, cards)
+        read_inputs = getattr(r, 'panel_inputs', None)
+        inputs, canonical_seq = _NO_PANEL_INPUTS, None
+        if base is None and callable(read_inputs):
+            canonical_seq = next(self._seq)
+            inputs = timed('panel_inputs_s', read_inputs, session, lineage)
+        return timed('reduction_s', panel_bundle, session, lineage, tasks, done, cards,
+                     computed_at=read_at, computed_seq=seq, inputs=inputs,
+                     canonical_seq=canonical_seq, base=base,
+                     reducer=getattr(self, '_snapshot_reduce', None), _defer_model=_defer_model)
+
+    @staticmethod
+    def _chain_cards(r, tasks, cards):
         queue = [(str(t.get('id')), str(t.get('board') or 'default'), t, 0) for t in tasks if t.get('id')]
         seen: set[str] = set()
+        qualified = getattr(r, 'card_ref', None)
         while queue and len(cards) < CHAIN_CARDS:
             cid, board, row, depth = queue.pop(0)
             if cid in seen:
                 continue
             seen.add(cid)
-            qualified = getattr(r, 'card_ref', None)
-            rec = timed('cards_s', qualified, cid, board, row) if callable(qualified) else timed('cards_s', r.card, cid, board)
+            rec = qualified(cid, board, row) if callable(qualified) else r.card(cid, board)
             if rec is None:
                 continue
             cards[cid] = rec
@@ -887,15 +903,6 @@ class Feed:
                     parent = (next((p for p in (rec.get('detail') or {}).get('link_tasks', ())
                                    if p.get('id') == ref), None) if callable(qualified) else None)
                     queue.append((ref, rec.get('board') or board, parent, depth + 1))
-        read_inputs = getattr(r, 'panel_inputs', None)
-        inputs, canonical_seq = _NO_PANEL_INPUTS, None
-        if base is None and callable(read_inputs):
-            canonical_seq = next(self._seq)
-            inputs = timed('panel_inputs_s', read_inputs, session, lineage)
-        return timed('reduction_s', panel_bundle, session, lineage, tasks, done, cards,
-                     computed_at=read_at, computed_seq=seq, inputs=inputs,
-                     canonical_seq=canonical_seq, base=base,
-                     reducer=getattr(self, '_snapshot_reduce', None), _defer_model=_defer_model)
 
     def _decision_result(self, session, base, seq, *, failed):
         """Set read availability only from the newest completed scoped attempt."""

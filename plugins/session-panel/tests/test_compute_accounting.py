@@ -55,10 +55,27 @@ def test_compute_stages_cover_lazy_readers_and_reduction(accounting, monkeypatch
     result = f.compute('S1', stages=stages)
     assert len(result['cards']) == 3
     assert [e['name'].rsplit('.', 1)[1] for e in events] == [
-        'lineage', 'linked', 'done', 'cards', 'cards', 'cards', 'panel_inputs', 'reduction']
+        'lineage', 'linked', 'done', 'cards', 'panel_inputs', 'reduction']
     assert all(e['closed'] and not e.get('error') for e in events)
     assert set(stages) == {'lineage_s', 'linked_s', 'done_s', 'cards_s', 'panel_inputs_s', 'reduction_s'}
     assert not active
+
+
+def test_card_stage_opens_one_accounted_pass_per_compute_not_per_card(accounting, monkeypatch):
+    """Each core pass takes the process-wide accounting lock; contending role
+    threads must not pay it once per card. Every card read stays inside the stage."""
+    events, active = accounting
+    f, r, _, _ = make()
+    reads = []
+    original_card = r.card
+    def card(*args):
+        reads.append(active[-1])
+        return original_card(*args)
+    r.card = card
+    result = f.compute('S1', stages={})
+    assert len(result['cards']) == 3 and len(reads) >= 3
+    assert set(reads) == {'session_panel.compute.cards'}
+    assert [e['name'] for e in events].count('session_panel.compute.cards') == 1
 
 
 @pytest.mark.parametrize('stage', ['linked', 'done', 'cards', 'panel_inputs', 'reduction'])
