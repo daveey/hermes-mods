@@ -75,9 +75,7 @@ a worker could not renew: the owning chat can release under its existing mandate
 route to the recorded owner. Before a terminal fallback, read the refusal's authentication contract: a window
 cannot turn an agent-origin request into an authenticated operator. `allowance_exhausted`, `allowance_in_force`
 and `budget_limit_in_force` refuse every agent path, including a `run_in_user_terminal` release and an agent
-release after a `relays_user_message` comment quoting David's "release": his chat yes is not the release. Run
-`kanban_offer_release` (returns `already_offered` if stamped) and tell him to click Release in For you; that
-click is the only human route. Use the supported route in
+release after a `relays_user_message` comment quoting David's "release": his chat yes is not the release. Before offering Release, compare the refusal with newer owner dispositions: a genuine exhausted allowance does not override a later decision retaining incomplete work with no renewed ask. If continuation is still requested, run `kanban_offer_release` (returns `already_offered` if stamped) and direct him to its Release control; otherwise use the stale-ask removal below. Use the supported route in
 the `kanban-orchestrator` skill's board-write fallbacks reference, section “Identity-sensitive release”.
 A fresh authenticated owner mandate, exact-episode `renew-scope`, then `promote` is the explicit alternative;
 comments or UI choices alone do not release it.
