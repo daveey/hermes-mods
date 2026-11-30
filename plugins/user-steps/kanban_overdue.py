@@ -19,8 +19,10 @@ the overdue predicate publishes nothing.
 """
 
 import json
+import os
 import re
 import sqlite3
+import threading
 import time
 
 VERSION = 1
@@ -119,9 +121,98 @@ def _runs():
         return 10
 
 
+_GATEWAY_S = 2.0  # one pass's worth: the name is re-resolved for the next pass, never kept for a Mirror's life
+
+
 def _gateway(mirror):
     # Chat links use the courier name, not ActionStore's install:<id> namespace.
     return mirror.remote.gateway()
+
+
+def _pass_gateway(mirror, c):
+    """``_gateway`` for one pass.
+
+    Resolving the name reopens hub.db, and a pass asked once per overdue card while holding the board's
+    reader lock. A valid name is kept on the Mirror for ``_GATEWAY_S`` so one pass resolves it once. Failures
+    and invalid values are never kept, and a caller inside a board transaction (every delivery fence) always
+    resolves it afresh."""
+    slot = None if c.in_transaction else getattr(mirror, '__dict__', None)
+    now = time.monotonic()
+    if slot is not None:
+        kept = slot.get('_overdue_gateway')
+        if kept is not None and 0 <= now - kept[1] < _GATEWAY_S:
+            return kept[0]
+    name = _gateway(mirror)
+    if slot is not None:
+        if isinstance(name, str) and name:
+            slot['_overdue_gateway'] = (name, now)
+        else:
+            slot.pop('_overdue_gateway', None)
+    return name
+
+
+# Core's triage reading of one card (when the current triage episode began, and a Keep-parked quiet window)
+# depends only on that card's events, never on the session asking. Every session's pass used to re-read and
+# re-parse the card's whole lifecycle history while holding the board's reader lock, so sessions queued behind
+# each other (t_01a205c88aff2581). The reading is kept per (board file, card) and reused only while one
+# index-only statement on the caller's own connection shows that nothing about the card moved; whether the
+# card is overdue is still decided against the clock on every call.
+_READINGS: dict = {}
+_READINGS_MAX = 2048
+_READINGS_S = 60.0  # hard age ceiling, the same bound as the mirror's keyed-skip ceiling
+_READINGS_LOCK = threading.Lock()
+_READING_KEYS = ('id', 'status', 'triage_entered_at', 'triage_quiet_until')
+# Core's per-task change cursor (kanban_task_change.rev) moves on every insert, delete or content update of
+# the card's rows, an in-place rewrite of an event by hub sync included. The event id/count/clock sums are a
+# second, independent witness. A board without the cursor tables is never cached.
+_MARK_SQL = (
+    "SELECT (SELECT file FROM pragma_database_list WHERE name='main'), "
+    "(SELECT schema_version FROM pragma_schema_version), "
+    "(SELECT rev FROM kanban_task_change WHERE task_id=?1), "
+    "(SELECT revision FROM kanban_activity_revision WHERE id=1), "
+    "(SELECT MAX(rev) FROM kanban_task_change), "
+    "MAX(id), COUNT(*), TOTAL(created_at) FROM task_events WHERE task_id=?1")
+
+
+def _mark(c, task):
+    """``(key, validator)`` for ``task`` on ``c``, or None when this board cannot vouch for a kept reading."""
+    try:
+        path, schema, rev, revision, newest, last, count, clocks = c.execute(_MARK_SQL, (task,)).fetchone()
+    except sqlite3.OperationalError as exc:
+        if 'no such' not in str(exc):
+            raise
+        return None  # no change cursor on this board (older core): always read core
+    # The cursor vouches only while every bump is attributed to a task (core's kanban_task_change rule (a)):
+    # an older writer's bump-only triggers leave the counter ahead of the change table.
+    if not path or rev is None or revision is None or newest is None or revision != newest:
+        return None
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    return (st.st_dev, st.st_ino, task), (schema, rev, last, count, clocks)
+
+
+def _reading(attention, c, task):
+    """Core's reading of ``task`` (``triage_entered_at``, ``triage_quiet_until``), kept across sessions."""
+    # Inside a transaction (the Release / Archive / Keep parked fences run under the board write lock) the
+    # connection may see uncommitted rows that a rollback takes back: neither read nor write the kept value.
+    mark = None if c.in_transaction else _mark(c, task)
+    if mark is not None:
+        with _READINGS_LOCK:
+            kept = _READINGS.get(mark[0])
+        if kept is not None and kept[0] == mark[1] and 0 <= time.monotonic() - kept[2] < _READINGS_S:
+            return dict(kept[1])
+    annotated = attention.annotate(c, [{'id': task, 'status': 'triage'}])[0]
+    # Keep it only if the card did not move while core was reading it.
+    if mark is not None and not c.in_transaction and _mark(c, task) == mark:
+        reading = {k: annotated[k] for k in _READING_KEYS if k in annotated}
+        with _READINGS_LOCK:
+            _READINGS.pop(mark[0], None)
+            while len(_READINGS) >= _READINGS_MAX:
+                del _READINGS[next(iter(_READINGS))]
+            _READINGS[mark[0]] = (mark[1], reading, time.monotonic())
+    return annotated
 
 
 def _session(mirror, c, row, task, owner):
@@ -131,7 +222,7 @@ def _session(mirror, c, row, task, owner):
     if creator:
         candidates.append((creator, None))
     try:
-        gateway = _gateway(mirror)
+        gateway = _pass_gateway(mirror, c)
         rows = c.execute(
             "SELECT chat_session FROM task_chat_links WHERE task_id=? AND kind='created' "
             "AND chat_gateway=? AND chat_profile=? AND COALESCE(released, 0)=0 ORDER BY chat_session",
@@ -151,7 +242,7 @@ def snapshot(mirror, c, row, task, owner, *, presentation=True, now=None):
     attention = _attention()
     if attention is None or row.get('status') != 'triage' or row.get('human_request') not in (None, ''):
         return None
-    annotated = attention.annotate(c, [{'id': task, 'status': 'triage'}])[0]
+    annotated = _reading(attention, c, task)
     if not attention.overdue(annotated, now=time.time() if now is None else now):
         return None
     sid, link = _session(mirror, c, row, task, owner)
