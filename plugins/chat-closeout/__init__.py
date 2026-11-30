@@ -2361,6 +2361,9 @@ def _server():
     return mod if mod is not None and hasattr(mod, "_wake_session_turn") else None
 
 
+_wake_or_sideband = core.wake_or_sideband
+
+
 def _lineage(sid: str) -> list[str]:
     ids = [sid]
     try:
@@ -2730,10 +2733,13 @@ def _wake_tick(*, now, wake, unseen, last_user, read, proof, mono=None, healthy=
                   unlinked=core.briefed(row.get("unlinked"), now))
         wake_error = None
         try:
-            result = wake(sid, prompt, display_kind="kanban_notice",
-                          display_metadata={"display_text": core.notice_text(row, cards), "closeout": True,
-                                            "task_ids": sorted(row["batch"])},
-                          label="chat-closeout")
+            result = _wake_or_sideband(
+                wake, sid, prompt,
+                event_kind="chat_closeout",
+                display_metadata={"display_text": core.notice_text(row, cards), "closeout": True,
+                                  "task_ids": sorted(row["batch"])},
+                label="chat-closeout",
+            )
         except Exception as exc:
             wake_error = exc
             logger.warning("chat-closeout: wake failed for %s", sid, exc_info=True)
@@ -2957,9 +2963,13 @@ def _relay(led, sid: str, row: dict, cards: dict, key: str, now: float, wake: Ca
         if gateway:
             result = _handoff_ask(led, sid, gateway, key, prompt, now)
         else:
-            result = wake(sid, prompt, display_kind="kanban_notice",
-                          display_metadata={"display_text": core.ask_notice_text(cards, ids), "ask_relay": True,
-                                            "task_ids": ids}, label="chat-closeout")
+            result = _wake_or_sideband(
+                wake, sid, prompt,
+                event_kind="ask_relay",
+                display_metadata={"display_text": core.ask_notice_text(cards, ids), "ask_relay": True,
+                                  "task_ids": ids},
+                label="chat-closeout",
+            )
     except Exception as exc:
         wake_error = exc
         logger.warning("chat-closeout: ask relay wake failed for %s", sid, exc_info=True)

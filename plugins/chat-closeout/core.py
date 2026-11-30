@@ -2412,3 +2412,27 @@ VISIBILITY_NUDGE = (
     "Link {it} to this chat and re-check, or tell the user plainly that {it} isn't linked to this chat. Don't say "
     "a pending link or acknowledgement will appear later.")
 VISIBILITY_APPEND = "⚠ {cards} isn't shown in this chat's task list yet."
+
+
+def wake_or_sideband(
+    wake_fn,
+    sid: str,
+    prompt: str,
+    *,
+    event_kind: str,
+    display_metadata: dict,
+    label: str,
+) -> str:
+    """Route production closeout/owner-wake notices on interactive sessions into ``session_events`` sideband."""
+    if getattr(wake_fn, "__module__", "").startswith("tui_gateway."):
+        try:
+            from tui_gateway.kanban_unloaded import find_session_db
+
+            with find_session_db(sid) as (db, tip):
+                target = tip or sid
+                if db is not None and getattr(db, "should_route_notice_to_sideband", lambda _id: False)(target):
+                    db.append_session_event(target, event_kind, prompt, display_metadata)
+                    return "started"
+        except Exception:
+            pass
+    return wake_fn(sid, prompt, display_kind="kanban_notice", display_metadata=display_metadata, label=label)

@@ -261,6 +261,16 @@ REVERSE_DEPS_RULE = (
     "to close; a card another card still waits on stays open (hand it to a live owner instead).")
 
 
+def _wake_or_sideband(wake_fn, sid: str, prompt: str, *, display_metadata: dict, label: str) -> str:
+    core_spec = importlib.util.spec_from_file_location("_closeout_core", Path(__file__).resolve().with_name("core.py"))
+    assert core_spec and core_spec.loader
+    _core = importlib.util.module_from_spec(core_spec)
+    core_spec.loader.exec_module(_core)
+    return _core.wake_or_sideband(
+        wake_fn, sid, prompt, event_kind="owner_wake", display_metadata=display_metadata, label=label
+    )
+
+
 def wake_prompt(cards: list[dict[str, Any]]) -> str:
     lines = "\n".join(card_line(c) for c in cards)
     return (
@@ -408,10 +418,12 @@ def tick(*, cards: Iterable[dict[str, Any]], wake: Optional[Callable[..., str]],
             tried_this_tick += 1  # failed attempts count too: a refusing chat can't burn the tick
             prompt = wake_prompt(annotate(claimed))
             try:
-                result = wake(sid, prompt, display_kind="kanban_notice",
-                              display_metadata={"display_text": notice_text(claimed), "owner_wake": True,
-                                                "task_ids": [c["key"] for c in claimed]},
-                              label="owner-wake")
+                result = _wake_or_sideband(
+                    wake, sid, prompt,
+                    display_metadata={"display_text": notice_text(claimed), "owner_wake": True,
+                                      "task_ids": [c["key"] for c in claimed]},
+                    label="owner-wake",
+                )
             except Exception:
                 logger.warning("owner-wake: wake of %s failed", sid, exc_info=True)
                 result = "error"
