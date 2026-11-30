@@ -122,15 +122,19 @@ def requests(core, store, home, owners, *, presenter, task_target=None):
         try:
             c.execute('BEGIN')
             tables = {r[0] for r in c.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-            required = {'tasks', 'task_events', 'kanban_sync_state'}
+            required = {'tasks', 'task_events'}
             if task_target is None:
-                required.add('task_chat_links')
+                required.update({'task_chat_links', 'kanban_sync_state'})
             if not required <= tables:
                 continue  # legacy unqualified memberships cannot share consent
-            gateways = c.execute('SELECT DISTINCT gateway_id FROM kanban_sync_state').fetchall()
-            if len(gateways) != 1 or not gateways[0][0]:
+            # Task details already carries the authenticated selected server's
+            # namespace; a local-only board need not pretend to be sync-active.
+            # Linked-chat sharing still needs the canonical gateway/link fence.
+            gateways = (c.execute('SELECT DISTINCT gateway_id FROM kanban_sync_state').fetchall()
+                        if 'kanban_sync_state' in tables else [])
+            if 'kanban_sync_state' in tables and (len(gateways) != 1 or not gateways[0][0]):
                 continue
-            gateway = gateways[0]
+            gateway = gateways[0] if gateways else None
             for row, snap, owner in candidates:
                 if row['board'] != board:
                     continue
@@ -153,6 +157,7 @@ def requests(core, store, home, owners, *, presenter, task_target=None):
                         if namespace(target) == row['namespace']:
                             selected.setdefault(target['storedSessionId'], {})[key] = json.loads(row['request'])
                     continue
+                assert gateway is not None  # linked mode requires qualified sync state above
                 links = c.execute(
                     'SELECT chat_session FROM task_chat_links WHERE task_id=? AND released=0 '
                     "AND kind IN ('created','shepherd') AND chat_gateway=? "

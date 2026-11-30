@@ -93,7 +93,7 @@ for (const delivery of ['pending', 'failed', 'delivered', 'dependency']) test(`h
   assert.notEqual(opts.method, 'POST', 'recovery must only read')
   if (path.includes('/task-requests?')) return { requests: [recorded] }
   if (path.includes('/receipts')) return delivery === 'dependency' ? { phase: 'not_applied', receipts: [{ phase: 'not_applied', reason: 'dependency still blocked' }] } : { phase: 'acknowledged', receipts: [{ phase: 'acknowledged', evidence: [] }] }
-  if (path.includes('/operations/')) return { request: recorded, operation: { operationId: opId, dispatchState: delivery === 'dependency' ? 'delivered' : delivery, ...(delivery === 'failed' ? { error: 'exact failed release' } : {}) } }
+  if (path.includes('/operations/')) return { request: recorded, operation: { operationId: opId, dispatchState: delivery === 'dependency' ? 'delivered' : delivery, ...(delivery === 'failed' ? { error: 'exact failed release', lastError: { message: 'Release refused: safety_restricted' } } : ['dependency','delivered'].includes(delivery) ? { receipt: { released: details.taskId, outcome: delivery === 'dependency' ? 'waiting_on_parents' : 'released' } } : {}) } }
   return { request: recorded }
  }
  try {
@@ -102,7 +102,12 @@ for (const delivery of ['pending', 'failed', 'delivered', 'dependency']) test(`h
   await React.act(async () => { await flush(); await flush() })
   assert.ok(el().querySelector('[data-action-request]'))
   assert.match(el().textContent, ['delivered', 'dependency'].includes(delivery) ? /Confirmed — decision delivered/ : delivery === 'failed' ? /delivery unconfirmed/ : /delivery pending/)
-  if (delivery === 'dependency') assert.match(el().textContent, /did not apply it: dependency still blocked/)
+  if (delivery === 'dependency') {
+   assert.match(el().textContent, /did not apply it: dependency still blocked/)
+   assert.match(el().textContent, /remaining dependencies still prevent work/)
+  }
+  if (delivery === 'delivered') assert.match(el().textContent, /Stop released\. Execution has not been confirmed started/)
+  if (delivery === 'failed') assert.match(el().textContent, /Owner result: Release refused: safety_restricted/)
   assert.equal(el().querySelector('[data-decision-effect="approve"]'), null)
   assert.ok(calls.some(([p]) => p.includes('/operations/')))
  } finally { window.localStorage.removeItem(key); await show(null, call) }

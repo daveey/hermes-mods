@@ -586,6 +586,18 @@ class Mirror:
             ask=hr,
             title=row.get("title") or hr["action"],
         )
+        # Freeze core's portable generation along with the local projection. The
+        # answer authority rechecks this exact ask/lifecycle under its write lock.
+        if self._canonical_offer(hr):
+            try:
+                from hermes_cli import kanban_card_answer
+            except ImportError:
+                pass  # Older core: delivery fails closed, never generic unblock.
+            else:
+                answer_snapshot = kanban_card_answer.snapshot(c, task)
+                if answer_snapshot is None:
+                    return None
+                snap['card_answer_generation'] = answer_snapshot['generation']
         cited = self._citations(c, task, hr, owner)
         if cited:
             snap['cited_set'] = cited
@@ -1572,6 +1584,55 @@ class Mirror:
             raise self.core.ActionError("Exact server projection binding required", 409)
         return binding
 
+    @staticmethod
+    def _canonical_offer(ask):
+        # Routing only, never permission: core validates the home-filed digest,
+        # pending episode, safety restrictions and recorded human decision.
+        return (isinstance(ask, dict) and 'release_target' in ask and ask.get('choices') == [
+            dict(label='Release', value='release'), dict(label="Don't", value='dont')])
+
+    def _offer_answer(self, binding, op):
+        snap = json.loads(binding['snapshot'])
+        request = json.loads(binding['request'])
+        selected = next((i for i, ch in enumerate(request['choices'])
+                         if ch['id'] == op['decision']['choiceId']), None)
+        if selected is None:
+            raise self.core.ActionError('Unknown release offer choice', 409)
+        owner = op['owner']
+        return dict(ownerGateway=owner['gatewayId'], ownerProfile=owner['profile'],
+                    board=binding['board'], task=binding['task'],
+                    generation=snap['card_answer_generation'],
+                    choice=snap['ask']['choices'][selected]['value'], operationId=op['operationId'])
+
+    def _deliver_offer(self, c, binding, op, fence):
+        """Adapt a local frozen Desktop operation to core's existing answer authority.
+
+        Keep the authority's own receipt, including its crash/retry recovery. No
+        generic unblock (especially for Don't) substitutes for a refused answer.
+        """
+        from hermes_cli import kanban_card_answer as answers
+        answer = self._offer_answer(binding, op)
+
+        def verify_source(expected):
+            stored = self.store.operation(op['owner'], op['operationId'])['operation']
+            # If the card already left its ask, let core resolve its own
+            # operation-bound release recovery. A still-present local ask must
+            # retain the entire frozen projection, not just core's generation.
+            current = answers.snapshot(c, binding['task'])
+            if (self._bound(stored) != binding or self._offer_answer(binding, stored) != expected
+                    or stored['intent'] != op['intent'] or stored['decision'] != op['decision']
+                    or (current is not None and fence(c))):
+                raise answers.AnswerRefused('stale_or_unverified_local_operation')
+            return dict(answer=expected, recorded=True, gateway=op['owner']['gatewayId'])
+
+        try:
+            answers.apply(c, answer, owner_gateway=answer['ownerGateway'],
+                          owner_profile=answer['ownerProfile'], board=answer['board'],
+                          verify_source=verify_source)
+        except answers.AnswerRefused as exc:
+            raise self.core.ActionError('Release offer answer refused: ' + str(exc), 409) from exc
+        return self._receipt(c, binding, op)
+
     def _receipt(self, c, binding, op):
         fingerprint = hashlib.sha256(
             encoded([op["intent"], op["decision"]]).encode()
@@ -1592,6 +1653,38 @@ class Mirror:
             if receipt.get("fingerprint") != fingerprint:
                 raise self.core.ActionError("Projection operation conflict", 409)
             return receipt
+        snap = json.loads(binding['snapshot'])
+        if (self._canonical_offer(snap.get('ask')) and snap.get('card_answer_generation')
+                and op['decision']['choiceId'] != 'answer-text'):
+            from hermes_cli import kanban_card_answer as answers
+            answer = self._offer_answer(binding, op)
+            try:
+                authoritative = answers._receipt(c, answer, answers.digest(answer))
+            except answers.AnswerRefused as exc:
+                raise self.core.ActionError('Release offer receipt refused: ' + str(exc), 409) from exc
+            if authoritative is not None:
+                receipt = dict(destination='kanban_ask', board=binding['board'], task=binding['task'],
+                               operationId=op['operationId'], value=answer['choice'],
+                               executionStarted=False, fingerprint=fingerprint, cardAnswer=authoritative)
+                # Derive the result from the durable authoritative event, not
+                # today's stop (which may already be a later episode).
+                released = c.execute("SELECT id FROM task_events WHERE task_id=? AND kind=? "
+                                     "AND json_extract(payload,'$.card_answer.operationId')=?",
+                                     (binding['task'], answers.RELEASED, op['operationId'])).fetchone()
+                if released:
+                    target = snap['ask']['release_target']['task']
+                    # Historical placement is part of the verified result, not
+                    # a guess from today's potentially different stop episode.
+                    from hermes_cli import kanban_release
+                    stop = c.execute("SELECT id FROM task_events WHERE task_id=? AND kind='stop_released' "
+                                     "AND json_extract(payload,'$.note')=? AND id<=? ORDER BY id DESC LIMIT 1",
+                                     (target, kanban_release.desktop_note(op['operationId']), released[0])).fetchone()
+                    waiting = stop and c.execute("SELECT 1 FROM task_events WHERE task_id=? "
+                        "AND kind='promoted_manual' AND id>? AND id<=? "
+                        "AND json_array_length(json_extract(payload,'$.waiting_on_parents'))>0 LIMIT 1",
+                        (target, stop[0], released[0])).fetchone()
+                    receipt.update(released=target, outcome='waiting_on_parents' if waiting else 'released')
+                return receipt
         return None
 
     def _answered_citations(self, c, binding, snap):
@@ -1839,6 +1932,10 @@ class Mirror:
                 )
 
             archive = not other and not hr.get("choices") and choice["value"] == "archive"
+            if not other and self._canonical_offer(hr):
+                if not json.loads(binding['snapshot']).get('card_answer_generation'):
+                    raise self.core.ActionError('Release offer requires a fresh core snapshot', 409)
+                return self._deliver_offer(c, binding, op, fence)
             if not other and not hr.get("choices") and choice["value"] == "unblock":
                 released = self._release(api, c, binding, op, comment, receipt, fence, hr)
                 if released is not None:

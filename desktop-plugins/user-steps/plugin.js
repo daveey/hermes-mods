@@ -731,7 +731,7 @@ export const autoRetry = { ms: 15_000 }
 const sessionBusy = op => /busy/i.test(str(op?.error))
 const failedText = op => sessionBusy(op)
   ? 'Decision recorded. The session is busy with another turn; it is delivered automatically when that turn ends.'
-  : 'Decision recorded; delivery unconfirmed. Work may have started. Retrying automatically with the same operation.'
+  : 'Decision recorded; delivery unconfirmed. Work may have started. Retrying automatically with the same operation.' + (str(op?.lastError?.message).trim() ? ` Owner result: ${str(op.lastError.message).trim()}` : '')
 
 // `companion`: the hub session panel draws every ask's options and posts plain-option decisions. The row then keeps
 // only what the panel cannot do: free-text choices (revise / Other), the plan-less ask's composer draft, "Not needed"
@@ -1006,6 +1006,7 @@ export function DecisionRow({ request, route, call = api, unavailable = false, c
     !locked && !cover.covered && !cover.counted && jsx('div', { 'data-ask-coverage': cover.reason, role: 'status', style: { color: 'var(--muted-foreground)', fontSize: 12, padding: '2px 0 4px', overflowWrap: 'anywhere' }, children: COVERAGE_TEXT[cover.reason] || COVERAGE_TEXT.unmounted }),
     !locked && approvalReason && jsx('div', { 'data-approval-blocked': '', 'data-agent-completion-pending': '', style: { color: AMBER, padding: '8px 0', fontSize: 12 }, children: approvalReason }),
     jsx('div', { role: 'status', 'aria-live': 'polite', style: delivering ? { color: 'var(--muted-foreground)' } : undefined, children: delivering ? `Delivering to chat… ${phaseText}` : phaseText }),
+    state.phase === 'confirmed' && state.operation?.receipt?.released && jsx('div', { 'data-release-result': '', children: state.operation.receipt.outcome === 'waiting_on_parents' ? 'Stop released; remaining dependencies still prevent work from starting.' : 'Stop released. Execution has not been confirmed started.' }),
     state.phase === 'confirmed' && jsx('div', { 'data-owner-phase': ownerPhase(state.consumer), children: ownerPhaseText(state.consumer) }),
     selected && locked && jsx('div', { children: `${state.operation || r.resolution ? 'Recorded choice' : 'Submitted choice'}: ${selected.label}. ${state.phase === 'cancelled' ? 'Cancelled before delivery.' : explainOf(selected)}` }),
     state.error && jsx('div', { role: delivering ? 'status' : 'alert', style: delivering ? { color: 'var(--muted-foreground)' } : undefined, children: state.error }),

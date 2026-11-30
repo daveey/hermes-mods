@@ -75,7 +75,7 @@ def test_exact_offer_no_chat_link_no_writes(tmp_path, monkeypatch, offer):
     'missing-projections', 'missing-requests', 'missing-revisions', 'missing-file',
     'wrong-gateway', 'wrong-profile', 'stale-generation', 'changed-ask',
     'deleted-session', 'deleted-task', 'completed', 'remote', 'no-stamp',
-    'unqualified-gateway', 'missing-sync', 'wrong-board', 'wrong-task', 'changed-body',
+    'unqualified-gateway', 'wrong-board', 'wrong-task', 'changed-body',
     'withdrawn', 'snapshot-task', 'snapshot-session',
 ])
 def test_unavailable_offer_is_empty(tmp_path, monkeypatch, invalid):
@@ -132,6 +132,13 @@ def test_unavailable_offer_is_empty(tmp_path, monkeypatch, invalid):
     assert response.json() == {'requests': []}
     if invalid == 'missing-file':
         assert not store.path.exists()
+
+
+def test_local_only_task_lookup_does_not_require_sync_activation(tmp_path, monkeypatch):
+    client, store, board, hr = endpoint(tmp_path, monkeypatch)
+    with sqlite3.connect(board) as c:
+        c.execute('DROP TABLE kanban_sync_state')
+    assert len(get(client).json()['requests']) == 1
 
 
 def test_duplicate_current_canonical_offers_fail_closed(tmp_path, monkeypatch):
