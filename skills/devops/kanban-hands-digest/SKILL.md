@@ -101,7 +101,7 @@ Before presenting an unblock request:
 Treat recurring stalls or wrong chat associations as recovery plus prevention, not repeated status replies. Trace the original producer and follow-up inheritance before relinking: a valid fallback owner can conceal missing project context. Repair existing cards and the producer; report relinking, prevention tests and deployed proof separately. Relinking alone is not recurrence prevention.
 1. Sweep blocked cards and clear agent-operable causes through supported transitions (recipe: `references/clearing-blockers-yourself.md`). Keep true approvals and safety holds; verify a new claim or completed acceptance, not merely `ready`.
 Applies to every board-status reply, including "why are only N running": what waits on him is written as concrete actions grouped by where he does them (reply here / phone / Mac / when on site), each with the device and what done looks like. No card ids, no "see t_x", no table of cards for him to open.
-2. Bring genuine decisions to him INLINE as a `clarify` form. Use one question per decision in plain words, recommended option first, and batch the low-stakes defaults into one "accept all recommended" question. Never answer with card ids or links, or with "answer in a comment on t_x". Then record his answers on the cards yourself (comment the decision on the card and on every card waiting on it, then `hermes kanban complete` the decision card).
+2. Bring genuine decisions inline in plain words, using the session's supported decision surface; honor an explicit no-`clarify` instruction. Record answers on the affected cards yourself rather than sending David to edit them. When he asks for a session link, lead with the exact gateway-qualified `@session:<profile>@<gateway>/<id>` link, not another explanation of For you. Verify separately that the proposed action works there: locating an owning chat does not prove a typed instruction clears a human-only release gate.
    Not a decision: "close it unproven, or keep waiting?" on an approved goal whose acceptance is unmet. The
    ask-gate refuses it (`replan_hold`): write a new approach to reach the acceptance on the owner card, archive
    the stale decision card and unlink it from its child, then send the work to a reviewer-plus-executor
@@ -123,8 +123,7 @@ Applies to every board-status reply, including "why are only N running": what wa
 4. A "walk me through it" request still means doing everything automatable yourself; the walk-through covers only what remains.
 5. Never post a For-you step (user-step `do`/`input`) for a change you can make yourself (a config edit, a setting, locating where a value lives): he clicks Done without knowing what it meant, and a follow-up "where did you change it?" gets "I don't know what you're asking, just fix it". Make the change, verify it, report it. If he clicks Done on such a step anyway, re-read the state; if it didn't change, do it yourself instead of asking.
 
-When the user's step is done, re-queue the card yourself (`kanban_unblock`, or the CLI for triage) after a
-comment saying what changed. Don't wait for the card to notice. Go global (the digest script below, all
+When David reports a physical step done, record his exact report on the card, label inferred timestamps as approximate and missing observations as unknown, then re-queue through the supported transition if that resolves the blocker. Read back status and `human_request`; remove the completed step from every later checklist. Do not expand a short reported phrase into the requested script or treat performing a probe as a passing result. His report supplies evidence, not unrelated release authority. Go global (the digest script below, all
 boards) only when the user says so ("globally", "all boards", "everything") or the session has no cards — then
 say it's a global view.
 
@@ -202,10 +201,7 @@ uv run --with pytest python -m pytest -q -p no:cacheprovider skills/devops/kanba
   a normal session; run on-demand with `--no-unblock` there.
 - **Your own reply text can become an ask.** On Desktop, the user-steps output transform publishes any reply
   sentence that tells the user to do or decide something as a "For you" prompt.
-  - Sentences that did this: "Answering either with 'no action needed' clears it", a closing note that an
-    option was deliberately not taken, a reminder that an already-open request "needs a Mac name, or
-    'Wait'" (published as a duplicate of that request, more than once), and a "Still to do: I queued a card
-    that will ..." note about agent work (he asked "is this waiting for me?").
+  - Keep agent-owned work and already-answered steps out of closing action lists: prose reminders can create duplicate asks even when the card's human request is cleared.
   - A `::user-step` directive holds only the one action he must take, never agent progress, a queued card's plan
     or background facts about other cards: it renders as a For you ask with an answer box. Say those in plain prose
     and that nothing needs him. Never reuse an open request's `us_…` id for other text: that id is the request's
