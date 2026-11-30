@@ -250,10 +250,14 @@ Read `references/prevent-decision-blocks.md` (apply-the-recommendation rule, `IF
   test names from `--log-failed`) and `hermes kanban unblock <id>`, or its dependents wait on a dead timer.
 - A worker can't archive cards outside its own task; when its handoff names an exact archive/unblock command for
   sibling cards that follows the user's recorded answer, run it here, read back the status, and re-queue the worker.
-- Link every card still waiting on the user to this chat, so its wake lands here:
+- Check the live owner of every card still waiting on the user. Do not subscribe an already-owned card to
+  bind this chat too: route the ask to its owner and leave existing notification/wake destinations intact.
+  Only if there is no live owner, bind this chat:
   `hermes kanban [--board B] notify-subscribe <id> --platform tui --chat-id <this session id> --delivery-mode notify+wake`.
   The sync loop's chat-link reconcile turns that `tui` subscription into a `shepherd` row in `task_chat_links`
-  within about a minute. Check `released=0`. A raw `INSERT INTO task_chat_links` is released again by the next
+  within about a minute when no live owner exists; otherwise it is notice-only `touch`. Check the counted owner
+  and `released=0`. Use `--take-over` only to transfer ownership deliberately, never as a sweep default; verify
+  the new counted owner and retained notice destinations. A raw `INSERT INTO task_chat_links` is released again by the next
   reconcile, so don't write that table directly. Remote gateways refuse this chat's id (`not a chat in this
   profile's state.db`): name their waiting cards in the report instead.
 - Mac probes that a worker reports "no agent route" for (mini/MacBook check_compat, git ancestry, sqlite reads) often
@@ -318,7 +322,7 @@ Read `references/pitfalls.md` before acting on this skill's steps (moved verbati
 - [ ] Each red card was classified with a live premise check, not from the block reason alone?
 - [ ] Every agent-clearable card was completed, archived or unblocked, each with an evidence comment, and every open core PR (bots aside) still has a live owner card that isn't spend-triaged, by a census that read archived rows too (`references/pr-owner-cards.md`)?
 - [ ] Each decision card was either unblocked on your recommendation (comment says it is a guess under the standing rule) or asked because you were really unsure?
-- [ ] Cards still waiting on the user are linked via `notify-subscribe --platform tui`, read back `released=0`?
+- [ ] Cards still waiting on the user retain their existing live owner; only ownerless cards were bound via `notify-subscribe --platform tui`, with the counted owner read back `released=0`; any `--take-over` was a deliberate transfer, not a second link?
 - [ ] The remaining asks went out as no-timeout `clarify` batches (recommended first, Skip last, no card ids), each answer recorded on its card, and stale For-you requests withdrawn?
 - [ ] The report names the unlinked and reaped-only cards that still need the user, and every status and count in it was read on its home board this turn (he may have answered since), earlier-turn writes worded as earlier (coach `claimed_mutation` rejects older write claims)?
 - [ ] Every red card has a `red_cards.py log` line with class, action, avoidable and a prevention slug, and any slug at 3+ in `stats` has its one prevention card?
