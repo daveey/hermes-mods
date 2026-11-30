@@ -134,6 +134,36 @@ def _api(monkeypatch):
     return api
 
 
+@pytest.mark.parametrize('coalesce', ['0', '1'])
+@pytest.mark.parametrize('prework', ['none', 'heartbeat', 'keyed'])
+def test_tick_floor_starts_at_dispatch_after_prework(monkeypatch, coalesce, prework):
+    """Maintenance/lock scheduling and keyed work must not consume the next tick's floor."""
+    api = _api(monkeypatch)
+    monkeypatch.setenv('HERMES_PANEL_COALESCE', coalesce)
+    clock = [100.0]
+    f, ticks, _ = _duty_feed(api, monkeypatch, clock, cold=False)
+
+    def tick():
+        ticks.append(clock[0])
+        f._cold.clear()  # startup demand consumed; subsequent writes are not cold reads
+        if len(ticks) == 3:
+            # Stop after a bounded number of passes, not elapsed fake time.
+            f.stopped.is_set = lambda: True
+    f.tick = tick
+
+    def beat():
+        if not ticks and prework == 'heartbeat':
+            clock[0] += .1
+    f.beat = beat
+    if prework == 'keyed':
+        f._keyed_pending = {'S1'}  # startup is also a full pass, not keyed-only
+        f.refresh_keyed = lambda sessions: clock.__setitem__(0, clock[0] + .1)
+    api._run(f)
+    floor = 3.0 if coalesce == '1' else api.MIN_GAP_S
+    assert len(ticks) == 3
+    assert all(b - a >= floor - 1e-9 for a, b in zip(ticks, ticks[1:])), ticks
+
+
 def test_full_pass_rests_twice_its_duration_under_continuous_writes(monkeypatch):
     api = _api(monkeypatch)
     clock = [100.0]
