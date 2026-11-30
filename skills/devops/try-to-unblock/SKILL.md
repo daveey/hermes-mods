@@ -81,6 +81,11 @@ click is the only human route. Use the supported route in
 the `kanban-orchestrator` skill's board-write fallbacks reference, section “Identity-sensitive release”.
 A fresh authenticated owner mandate, exact-episode `renew-scope`, then `promote` is the explicit alternative;
 comments or UI choices alone do not release it.
+`allowance_invalidated` (the reviewer allowance was voided when the card was re-homed off a dead worker) refuses
+every release, including the human Release click, and `kanban_offer_release` returning `already_offered` changes nothing. Don't offer it to David.
+Read the card's PR live: if it has merged, have the recorded owner chat either complete the card (remaining gate passes)
+or file a fresh successor that carries the remaining acceptance, re-point the children to it and archive the old card.
+Message that chat with `cross_session`; the card holds every child until it is disposed of.
 
 On `budget_decision_unread`, read the listed comments and retry with the exact `--seen` ID requested by the refusal.
 Do not use your newer handoff comment or the maximum comment ID: the gate acknowledges the newest qualifying
