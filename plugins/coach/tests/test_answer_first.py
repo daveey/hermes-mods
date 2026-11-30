@@ -51,6 +51,7 @@ def chat(tmp_path, monkeypatch):
         monkeypatch.delenv(k, raising=False)
     monkeypatch.setenv("HERMES_HOME", str(tmp_path / "home"))
     monkeypatch.setenv("COACH_LESSONS", "0")
+    monkeypatch.setenv("COACH_NARRATE", "0")  # these legacy tests isolate answer_first
     clock = Clock()
     monkeypatch.setattr(long_wait, "now", clock, raising=False)
     af = plugin._load("answer_first")

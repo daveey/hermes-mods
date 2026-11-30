@@ -205,6 +205,19 @@ Quiet for cron, Kanban workers, subagents; `COACH_ANSWER_FIRST=0` disables. Orig
 "explain what this session is doing" got 13 silent calls, and after "STOP DOING THINGS< ANSWER MY … QUESTION" two more,
 one filing an approval request). Tests: `tests/test_answer_first.py`.
 
+Runtime memory-context blocks and image attachment markers are removed before the short-question
+length limit is applied. Reasoning-only interim text does not count as an answer.
+
+## Narrate silent tool chains
+
+`narrate.py` allows four consecutive tool calls without public assistant text, then refuses the
+next call once per turn (`agent_block rule=narrate calls=4`). The reminder asks for one plain
+visible line explaining what is being checked and why; retrying the call is allowed. A visible
+interim line or text stream delta resets the streak; reasoning deltas and think/memory blocks do
+not. The refusal does not consume answer_first's six-call budget. Stop demands retain priority.
+Cron, Kanban workers and subagents are exempt. `COACH_NARRATE=0` or the coach per-rule off-list
+disables it. Tests: `tests/test_narrate.py` (runtime-shaped hook replay plus core-free counters).
+
 ## Traceback attribution
 
 Bug detection decodes JSON tool envelopes before inspecting frame paths and exception tails.
