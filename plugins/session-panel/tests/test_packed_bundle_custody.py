@@ -184,26 +184,34 @@ def test_repeat_projection_neither_rewalks_shared_details_nor_revalidates_pinned
         for s, d in admission.required_scopes.items()})
     expected_covered = m.freeze({s: d for s, d in admission.required_scopes.items()
                                  if s not in admission.missing_scopes})
-    thaw, fields, walked, validated = m.thaw, m.fields, [], []
+    thaw, detached, walked, validated = m.thaw, m._detached, [], []
 
     def counted_thaw(value):
         walked.append(1)
         return thaw(value)
 
-    def counted_fields(value):
-        validated.append(value)
-        return fields(value)
+    def counted_detached(value, trusted=None):
+        # A frozen dataclass whose fields are walked again, not one the
+        # traversal already holds as validated.
+        if hasattr(type(value), '__dataclass_fields__') and (trusted is None or id(value) not in trusted):
+            validated.append(value)
+        return detached(value, trusted)
 
     monkeypatch.setattr(m, 'thaw', counted_thaw)
-    monkeypatch.setattr(m, 'fields', counted_fields)
+    monkeypatch.setattr(m, '_detached', counted_detached)
     projection = f.project_board(lane.store, chat, canonical_base=base, pin=pin)
     monkeypatch.setattr(m, 'thaw', thaw)
-    monkeypatch.setattr(m, 'fields', fields)
+    monkeypatch.setattr(m, '_detached', detached)
     plain_bundle = thaw(projection.bundle)
     copies = len(plain_bundle['cards']) + len(plain_bundle['tasks'])
     assert copies >= 2
     assert len(walked) == 0, f'{len(walked)} generic thaw walks for {copies} shared rows/details'
     assert not validated, 'pinned demands/card keys were validated again per projection'
+    # Control: the same counter does observe a key that a traversal validates anew.
+    monkeypatch.setattr(m, '_detached', counted_detached)
+    m.freeze({'fresh': (m.CardKey('gateway', 'default', 'default', 'control'),)})
+    monkeypatch.setattr(m, '_detached', detached)
+    assert len(validated) == 1
     assert dict(projection.dependencies) == dict(expected_dependencies)
     assert dict(projection.covered_scopes) == dict(expected_covered)
     assert type(projection.dependencies) is m.FrozenMap and type(projection.covered_scopes) is m.FrozenMap

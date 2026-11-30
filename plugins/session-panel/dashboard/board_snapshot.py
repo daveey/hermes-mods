@@ -18,6 +18,21 @@ from typing import Any
 
 
 _SCALAR_TYPES = frozenset((str, bytes, int, float, bool, type(None)))
+# Class facts only: field names of a frozen dataclass that is not itself one of
+# the container/scalar shapes the generic rules rebuild or pass through. Every
+# instance's field values are still checked on every traversal.
+_FROZEN_FIELDS = {}
+_UNCLASSIFIED = object()
+
+
+def _frozen_fields(kind):
+    names = None
+    if (hasattr(kind, '__dataclass_fields__') and kind.__dataclass_params__.frozen
+            and not issubclass(kind, (Mapping, tuple, list, set, frozenset, str, bytes, int, float,
+                                      MappingProxyType))):
+        names = tuple(item.name for item in fields(kind))
+    _FROZEN_FIELDS[kind] = names
+    return names
 
 
 class FrozenMap(Mapping):
@@ -152,7 +167,14 @@ def freeze(value: Any, *, _validated=None) -> Any:
     if type(value) in _SCALAR_TYPES:
         return value
     validated = {} if _validated is None else _validated
-    if type(value) is FrozenMap or type(value) is PackedMap:
+    kind = type(value)
+    if kind is FrozenMap or kind is PackedMap:
+        return value
+    names = _FROZEN_FIELDS.get(kind, _UNCLASSIFIED)
+    if names is _UNCLASSIFIED:
+        names = _frozen_fields(kind)
+    if names is not None:
+        _detached(value, validated)
         return value
     if isinstance(value, Mapping):
         return FrozenMap(value, _validated=validated)
@@ -173,6 +195,19 @@ def _detached(value, validated=None):
     # validation, never trusting cycles or a future object's mutable aliases.
     validated = {} if validated is None else validated
     if id(value) in validated:
+        return
+    kind = type(value)
+    if kind in _SCALAR_TYPES:
+        return
+    names = _FROZEN_FIELDS.get(kind, _UNCLASSIFIED)
+    if names is _UNCLASSIFIED:
+        names = _frozen_fields(kind)
+    if names is not None:
+        for name in names:
+            item = getattr(value, name)
+            if type(item) not in _SCALAR_TYPES:
+                _detached(item, validated)
+        validated[id(value)] = value
         return
     if value is None or isinstance(value, (str, bytes, int, float, bool)):
         return
