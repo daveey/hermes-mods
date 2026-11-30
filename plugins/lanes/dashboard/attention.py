@@ -42,11 +42,13 @@ def project(cards, evidence, *, board=None, local_connection=None):
                 return {'available': False, 'rows': [], 'reason': 'Attention source owner is unavailable'}
             has_identity = db.execute(
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name='kanban_sync_state'").fetchone()
-            identity = (db.execute('SELECT gateway_id FROM kanban_sync_state LIMIT 1').fetchone()
+            identity = (db.execute('SELECT gateway_id, board_id FROM kanban_sync_state LIMIT 1').fetchone()
                         if has_identity else None)
-            # Board-less installs retain the serving-local contract. Other SQL
-            # failures propagate instead of being mistaken for missing identity.
-            gateway = identity[0] if identity else None
+            # install_or_remove seeds an unenrolled local: board and provisional
+            # gateway. It is not a routable owner until ensure_identity enrolls it.
+            # Board-less/unenrolled installs retain the serving-local contract.
+            # Other SQL failures propagate, not mistaken for missing identity.
+            gateway = identity[0] if identity and not str(identity[1]).startswith('local:') else None
         # tasks rows have no profile/gateway fields. Shared boards are in the
         # default-profile home; chat profiles never qualify the card owner.
         raw = {**raw, 'gateway': gateway, 'profile': 'default',

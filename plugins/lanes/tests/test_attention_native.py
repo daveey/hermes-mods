@@ -67,8 +67,8 @@ def test_p3_sources_pending_local_card_before_echo(api, local_gateway):
         fleet.execute("INSERT INTO tasks VALUES ('fresh','blocked',99,100,'foreign-owner')")
         fleet.execute("INSERT INTO tasks VALUES ('old','blocked',3,90,'hub')")
         if local_gateway:
-            local.execute('CREATE TABLE kanban_sync_state(gateway_id)')
-            local.execute('INSERT INTO kanban_sync_state VALUES (?)', (local_gateway,))
+            local.execute('CREATE TABLE kanban_sync_state(gateway_id,board_id)')
+            local.execute("INSERT INTO kanban_sync_state VALUES (?,'default')", (local_gateway,))
         selected = sources.Sources(local, fleet)
         cards = [{'id': tid, 'reason': 'you', 'lane': 'work', 'attention': {
             'id': tid, 'status': 'blocked', 'human_request': HR}} for tid in ('old', 'fresh')]
@@ -117,3 +117,82 @@ def test_replica_only_evidence_cannot_borrow_local_identity(api):
             'attention': {'id': 'ask', 'status': 'blocked', 'human_request': HR}}],
             selected, board='default', local_connection=local)
     assert result == {'available': False, 'rows': [], 'reason': 'Attention source owner is unavailable'}
+
+
+def _replica(conn, path):
+    """Full-schema separate replica; its sync identity belongs to the reader."""
+    conn.commit()
+    out = sqlite3.connect(path)
+    conn.backup(out)
+    out.row_factory = sqlite3.Row
+    out.execute('DELETE FROM kanban_sync_state')
+    out.execute("INSERT INTO kanban_sync_state(board_id,gateway_id,hlc_last,mode) "
+                "VALUES ('default','replica-reader-not-owner','','shadow')")
+    out.commit()
+    return out
+
+
+@pytest.mark.parametrize('owner', [None, 'hub'])
+def test_real_replica_entry_does_not_borrow_reader(board, api, tmp_path, monkeypatch, owner):
+    from hermes_cli import kanban_lanes_cli
+    config(board)
+    with kbc.connect() as conn:
+        tid = _ask(conn)
+        fleet = _replica(conn, tmp_path / 'replica.db')
+    fleet.execute('UPDATE tasks SET created_on=? WHERE id=?', (owner, tid))
+    fleet.commit()
+    fleet.close()
+
+    def opened(_conn, local):
+        db = sqlite3.connect(tmp_path / 'replica.db')
+        db.row_factory = sqlite3.Row
+        return db
+    monkeypatch.setattr(kanban_lanes_cli, '_fleet', opened)
+    result = view(api)['attention']
+    if owner:
+        assert result['available'], result
+        assert [r['target']['gateway'] for r in result['rows']] == ['hub']
+    else:
+        assert result == {'available': False, 'rows': [], 'reason': 'Attention source owner is unavailable'}
+
+
+@pytest.mark.parametrize('stamped', [False, True])
+def test_unenrolled_native_ask_keeps_serving_local_target(board, api, stamped):
+    config(board)
+    with kbc.connect() as conn:
+        tid = _ask(conn, owner='real-source' if stamped else None)
+        # install_or_remove seeds a local: board marker, then ensure_identity
+        # replaces BOTH board and gateway after enrolment; never route to its seed.
+        conn.execute("INSERT INTO kanban_sync_state(board_id,gateway_id,hlc_last,mode) "
+                     "VALUES ('local:fixture','gw_placeholder','','shadow')")
+    result = view(api)['attention']
+    assert result['available'], result
+    row, = result['rows']
+    assert row['id'] == tid
+    assert row['target']['gateway'] == ('real-source' if stamped else None)
+
+
+def test_real_primary_entry_keeps_selected_source_owners(board, api, tmp_path, monkeypatch):
+    from hermes_cli import kanban_lanes_cli, kanban_db_sync as sync
+    config(board)
+    with kbc.connect() as conn:
+        remote, native = _ask(conn), _ask(conn)
+        conn.execute("INSERT INTO kanban_sync_state(board_id,gateway_id,hlc_last,mode) "
+                     "VALUES ('default','native-owner','','primary')")
+        fleet = _replica(conn, tmp_path / 'replica.db')
+        monkeypatch.setattr(sync, '_SYNCED_PATHS', {sync._db_key(conn)})
+        assert sync.board_mode(conn) == 'primary'
+    fleet.execute('DELETE FROM tasks WHERE id=?', (native,))
+    fleet.execute("UPDATE tasks SET created_on='hub',sync_version=9 WHERE id=?", (remote,))
+    fleet.commit()
+    fleet.close()
+
+    def opened(_conn, local):
+        db = sqlite3.connect(tmp_path / 'replica.db')
+        db.row_factory = sqlite3.Row
+        return db
+    monkeypatch.setattr(kanban_lanes_cli, '_fleet', opened)
+    result = view(api)['attention']
+    assert result['available'], result
+    assert {r['id']: r['target']['gateway'] for r in result['rows']} == {remote: 'hub', native: 'native-owner'}
+    assert all(r['target']['profile'] == 'default' for r in result['rows'])
