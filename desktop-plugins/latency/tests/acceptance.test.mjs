@@ -222,6 +222,83 @@ test('chat proposal Add / target controls, failures and collecting panel row', {
   } finally { if (browser) await browser.close(); await server.close() }
 })
 
+test('Gateway execution timing tab renders surfaces, phases, health, fallback and stays 640px wide', { timeout: 90000 }, async () => {
+  const server = await createServer({ root, configFile: false, resolve: { alias: { '@hermes/plugin-sdk': root+'sdk.js', react: root+'node_modules/react', 'react-dom': root+'node_modules/react-dom' }, dedupe: ['react', 'react-dom'] }, server: { port: 0, host: '127.0.0.1', fs: { allow: [root+'..'] } } })
+  await server.listen()
+  let browser
+  try {
+    browser = await chromium.launch({ headless: true, args: ['--no-sandbox'] })
+    const page = await browser.newPage({ viewport: { width: 664, height: 800 } })
+    const errors = []
+    page.on('pageerror', e => errors.push(e.message))
+    let gwCalls = 0
+    let failNextGw = true
+    const gwFixture = {
+      api: 1,
+      at: 1796055000,
+      has_execution_timings: true,
+      processes: [{ role: 'gateway', pid: 1001, alive: true, uptime_s: 3600, cpu_s: 900, accounted_cpu_s: 720, unaccounted_cpu_s: 180, cores: 1.5, accounted_pct: 80, gen2_runs: 14, gen2_wall_s: 8.2, gen2_max_wall_ms: 820, slow_callbacks: 5, slow_callback_threshold_ms: 500, has_execution_timings: true }],
+      summary: { total_cores: 1.5, accounted_pct: 80, gen2_runs: 14, gen2_max_wall_ms: 820, slow_callbacks: 5, http_requests: 3200, http_response_mb: 142.5, stage_sample_count: 120 },
+      categories: {
+        http: { source: 'execution_timings', totals: { count: 3200, errors: 1, wall_ms_sum: 50000 }, rows: [{ key: 'GET /api/plugins/kanban/board', count: 90, errors: 0, p50_ms: 175, p90_ms: 730, p99_ms: 1400, avg_ms: 290, max_ms: 2653, wall_ms_sum: 26100, cpu_ms_sum: 12000, cpu_avg_ms: 133, ttfb_avg_ms: 260, ttfb_max_ms: 2500, queue_avg_ms: 12, queue_max_ms: 90, worker_avg_ms: 240, worker_max_ms: 2300, avg_kb: 48.2, total_mb: 4.2, source: 'execution_timings', phases: [{ name: 'live_build', count: 90, p50_ms: 110, p90_ms: 420, max_ms: 1200, avg_ms: 160, share: 0.55 }, { name: 'shadow', count: 90, p50_ms: 35, p90_ms: 90, max_ms: 210, avg_ms: 40, share: 0.14 }] }] },
+        rpc: { source: 'execution_timings', totals: { count: 25, errors: 0, wall_ms_sum: 420 }, rows: [{ key: 'session.prompt', count: 25, errors: 0, p50_ms: 12, p90_ms: 45, p99_ms: 80, avg_ms: 16.8, max_ms: 82, wall_ms_sum: 420, cpu_ms_sum: 100, cpu_avg_ms: 4, queue_avg_ms: 3, queue_max_ms: 15, source: 'execution_timings' }] },
+        turn_stages: { source: 'execution_timings', totals: { count: 8, errors: 0, wall_ms_sum: 14400 }, rows: [{ key: 'llm_api_call', count: 8, errors: 0, p50_ms: 1500, p90_ms: 2800, p99_ms: 3200, avg_ms: 1800, max_ms: 3200, wall_ms_sum: 14400, cpu_ms_sum: 120, cpu_avg_ms: 15, source: 'execution_timings' }] },
+        api_server: { source: 'execution_timings', totals: { count: 4, errors: 0, wall_ms_sum: 200 }, rows: [{ key: 'POST /v1/chat/completions', count: 4, errors: 0, p50_ms: 40, p90_ms: 80, p99_ms: 80, avg_ms: 50, max_ms: 80, wall_ms_sum: 200, cpu_ms_sum: 20, cpu_avg_ms: 5, source: 'execution_timings' }] },
+        control: { source: 'execution_timings', totals: { count: 6, errors: 0, wall_ms_sum: 24 }, rows: [{ key: 'ping', count: 6, errors: 0, p50_ms: 2, p90_ms: 5, p99_ms: 8, avg_ms: 4, max_ms: 8, wall_ms_sum: 24, cpu_ms_sum: 6, cpu_avg_ms: 1, source: 'execution_timings' }] },
+      },
+      loops: [{ role: 'gateway', name: 'session_panel.feed_tick', runs: 1060, skips: 800, changes: 200, errors: 0, cpu_s: 512, wall_s: 950, cpu_max_ms: 1980, cpu_avg_ms: 483, wall_avg_ms: 896, cpu_pct: 56.9 }],
+      unaccounted: [{ role: 'gateway', family: 'session-state', cpu_s: 180, accounted_cpu_s: 0, unaccounted_cpu_s: 180, unaccounted_pct: 100 }],
+      gc: [{ role: 'gateway', generation: 2, runs: 14, wall_s: 8.2, cpu_s: 8.1, max_wall_ms: 820, collected: 4200 }],
+      slow_callbacks: [{ role: 'gateway', name: 'sync_tick', count: 5, max_ms: 620, total_s: 2.1 }],
+      slow_spans: [{ category: 'http', key: 'GET /api/plugins/kanban/board', wall_ms: 2653, cpu_ms: 400, ttfb_ms: 2500, queue_ms: 90, error: false, status: 200, at: 1796054998, role: 'gateway' }],
+    }
+    await page.route('**/api/**', route => {
+      const url = new URL(route.request().url())
+      if (url.pathname.endsWith('/v1/gateway')) {
+        gwCalls += 1
+        if (failNextGw) {
+          failNextGw = false
+          return route.fulfill({ status: 404, json: { detail: 'Not found' } })
+        }
+        return route.fulfill({ json: gwCalls === 2 ? { ...gwFixture, has_execution_timings: false } : gwFixture })
+      }
+      return route.fulfill({ json: fixture(url.searchParams.get('range') || '7d') })
+    })
+    await page.goto(server.resolvedUrls.local[0])
+    await page.getByRole('button', { name: 'Latency', exact: true }).click()
+    await page.getByTestId('ledger-panel').waitFor()
+    assert.equal(gwCalls, 0, 'opening Ledger view does not call /v1/gateway')
+    await page.getByRole('button', { name: 'Gateway', exact: true }).click()
+    await page.getByRole('alert').waitFor()
+    await page.getByRole('button', { name: 'Retry', exact: true }).click()
+    await page.getByTestId('gateway-view').waitFor()
+    await page.getByTestId('gateway-fallback-banner').waitFor()
+    assert.match(await page.getByTestId('gateway-kpis').innerText(), /1\.5 cores[\s\S]*820ms[\s\S]*3\.2k req/)
+    const boardRow = page.locator('[data-gw-key="GET /api/plugins/kanban/board"]')
+    await boardRow.click()
+    await page.getByTestId('gateway-row-detail').waitFor()
+    assert.match(await page.getByTestId('gateway-row-detail').innerText(), /live_build[\s\S]*55%/)
+    await page.getByRole('button', { name: /WS RPC/ }).click()
+    await page.locator('[data-gw-key="session.prompt"]').waitFor()
+    await page.getByRole('button', { name: /Turns/ }).click()
+    await page.locator('[data-gw-key="llm_api_call"]').waitFor()
+    await page.getByRole('button', { name: /API \/ Ctrl/ }).click()
+    await page.locator('[data-gw-key="POST /v1/chat/completions"]').waitFor()
+    await page.locator('[data-gw-key="ping"]').waitFor()
+    await page.getByRole('button', { name: /Loops & CPU/ }).click()
+    await page.locator('[data-loop="session_panel.feed_tick"]').waitFor()
+    await page.locator('[data-unaccounted="session-state"]').waitFor()
+    await page.getByRole('button', { name: /Slow Spans/ }).click()
+    await page.getByTestId('gateway-slow-spans').waitFor()
+    assert(await page.locator('.lat-dialog').evaluate(e => Math.round(e.getBoundingClientRect().width)) === 640)
+    assert(await page.locator('.lat-dialog').evaluate(e => e.scrollWidth <= e.clientWidth), 'no horizontal overflow in 640px gateway panel')
+    const evidence = process.env.LATENCY_EVIDENCE_DIR || root+'evidence'
+    await mkdir(evidence, { recursive: true })
+    await page.screenshot({ path: evidence+'/gateway-fixture.png' })
+    assert.deepEqual(errors, [])
+  } finally { if (browser) await browser.close(); await server.close() }
+})
+
 test('runtime imports stay within the real Desktop loader contract', async () => {
   const source = await readFile(new URL('../plugin.js', import.meta.url), 'utf8')
   const imports = [...source.matchAll(/from ['"]([^'"]+)['"]/g)].map(m => m[1])

@@ -14,17 +14,21 @@ from fastapi import APIRouter, HTTPException, Query, Request
 
 _lock = threading.RLock()
 _build_lock = threading.Lock()
+_gateway_build_lock = threading.Lock()
 _cache = {}
+_gateway_cache = None
 _cache_generation = 0
 _loop_build_locks = weakref.WeakKeyDictionary()
+_loop_gateway_locks = weakref.WeakKeyDictionary()
 _pending_builds = set()
 
 
 def invalidate_cache():
-    global _cache_generation
+    global _cache_generation, _gateway_cache
     with _lock:
         _cache_generation += 1
         _cache.clear()
+        _gateway_cache = None
 RANGES = {'24h': 86400, '7d': 7*86400, '30d': 30*86400, '90d': 90*86400}
 MAX_BODY = 256*1024
 
@@ -187,6 +191,64 @@ async def get_ledger(range: str = Query('7d')):
     if range not in RANGES:
         raise HTTPException(400, 'invalid range')
     return await async_ledger(range)
+
+
+def build_gateway(now=None):
+    sampler = importlib.import_module(pkg().__name__+'.sampler')
+    module = importlib.import_module(pkg().__name__+'.gateway_exec')
+    return module.snapshot(sampler.home(), now=now)
+
+
+def gateway_cached():
+    global _gateway_cache
+    with _lock:
+        previous = _gateway_cache
+        if previous and time.monotonic()-previous[0] < 10:
+            return previous[1]
+    with _gateway_build_lock:
+        with _lock:
+            previous = _gateway_cache
+            if previous and time.monotonic()-previous[0] < 10:
+                return previous[1]
+            generation = _cache_generation
+        result = build_gateway()
+        with _lock:
+            if generation == _cache_generation:
+                _gateway_cache = (time.monotonic(), result)
+        return result
+
+
+async def async_gateway():
+    with _lock:
+        previous = _gateway_cache
+        if previous and time.monotonic()-previous[0] < 10:
+            return previous[1]
+        loop = asyncio.get_running_loop()
+        reference = _loop_gateway_locks.get(loop)
+        gate = reference() if reference is not None else None
+        if gate is None:
+            gate = asyncio.Lock()
+            _loop_gateway_locks[loop] = weakref.ref(gate)
+
+    async def admitted():
+        async with gate:
+            return await asyncio.to_thread(gateway_cached)
+
+    task = asyncio.create_task(admitted())
+    with _lock:
+        _pending_builds.add(task)
+    def finished(done):
+        with _lock:
+            _pending_builds.discard(done)
+        if not done.cancelled():
+            done.exception()
+    task.add_done_callback(finished)
+    return await asyncio.shield(task)
+
+
+@router.get('/v1/gateway')
+async def get_gateway():
+    return await async_gateway()
 
 
 from fastapi import WebSocket, WebSocketDisconnect

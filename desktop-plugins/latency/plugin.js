@@ -9,8 +9,9 @@ const SAFE = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,255}$/
 export const CSS = `
 .hermes-latency{--lat-bg:#000;--lat-surface:#121214;--lat-line:#2c2c31;--lat-fg:#ededed;--lat-muted:#7c7c84;--lat-cyan:#7cf2ff;--lat-ok:#3ddc84;--lat-warn:#ffb020;--lat-bad:#ff4d5e;color:var(--lat-fg);background:var(--lat-bg);font:12px/1.4 Inter,-apple-system,system-ui,sans-serif;box-sizing:border-box;min-width:0}
 .hermes-latency *{box-sizing:border-box}.hermes-latency button{font:inherit;color:inherit;cursor:pointer}.lat-chip{display:inline-flex;align-items:center;gap:6px;white-space:nowrap;flex:none;border:1px solid var(--lat-line);border-radius:5px;padding:2px 7px;height:24px}.lat-chip svg{width:44px;height:14px;flex:none}.lat-pop{padding:8px 10px;border:1px solid var(--lat-line);border-radius:8px;width:380px;max-width:calc(100vw - 16px);max-height:calc(100vh - 48px);overflow:auto;box-shadow:0 10px 30px #000a}.lat-pop header{font-size:11px;color:var(--lat-muted);margin-bottom:6px}.lat-pop-row{display:grid;grid-template-columns:minmax(0,1fr) 48px 96px;gap:6px;align-items:center;width:100%;background:none;border:0;text-align:left;padding:4px 0}.lat-name{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}.lat-value{text-align:right;font-variant-numeric:tabular-nums}.lat-muted{color:var(--lat-muted)}.lat-dot{display:inline-block;width:7px;height:7px;border-radius:2px;margin-right:6px}.lat-dot[data-status=none]{border:1px dashed var(--lat-muted)}.lat-dot[data-status=ok]{background:var(--lat-ok)}.lat-dot[data-status=warn]{background:var(--lat-warn)}.lat-dot[data-status=bad]{background:var(--lat-bad)}.lat-bad{color:var(--lat-bad)}.lat-warn{color:var(--lat-warn)}.lat-ok{color:var(--lat-ok)}
-.lat-dialog{padding:0!important;width:min(640px,calc(100vw - 24px))!important;max-width:calc(100vw - 24px)!important;max-height:calc(100vh - 48px);overflow:auto;border:1px solid var(--lat-line);border-radius:8px;gap:0!important}.lat-header{display:flex;align-items:center;gap:8px;padding:10px;border-bottom:1px solid var(--lat-line);padding-right:38px}.lat-header h2{font-size:13px;font-weight:600;margin:0}.lat-range{display:flex;margin-left:auto;border:1px solid var(--lat-line);border-radius:5px;overflow:hidden}.lat-range button{background:none;border:0;padding:2px 7px;color:var(--lat-muted)}.lat-range button[aria-pressed=true]{color:var(--lat-fg);background:var(--lat-surface)}.lat-group{padding:8px 10px 3px;text-transform:uppercase;letter-spacing:.06em;font-size:10.5px;color:var(--lat-muted);margin:0}.lat-row{display:grid;grid-template-columns:minmax(0,1fr) 50px 52px 110px;align-items:center;gap:6px;padding:4px 10px;width:100%;background:none;border:0;text-align:left;font-size:12px}.lat-row[aria-expanded=true]{background:var(--lat-surface);box-shadow:inset 2px 0 0 var(--lat-cyan)}.lat-row-head{color:var(--lat-muted);font-size:10.5px}.lat-row svg{width:100%;height:22px}.lat-empty{color:var(--lat-muted);font-size:10.5px}.lat-detail{padding:8px 10px 10px;background:var(--lat-surface);border-block:1px solid var(--lat-line);min-width:0}.lat-chart{width:100%;height:auto;display:block;overflow:visible}.lat-chart text{font-size:10px;fill:var(--lat-muted)}.lat-legend{display:flex;gap:10px;flex-wrap:wrap;color:var(--lat-muted);font-size:10.5px}.lat-parts{margin-top:10px}.lat-part{display:grid;grid-template-columns:minmax(0,1fr) 50px 52px 110px;align-items:center;gap:6px;padding:3px 0;font-size:12px}.lat-part[data-tool=true] .lat-name{padding-left:14px}.lat-part[data-tool=true]{font-size:11px}.lat-share{display:flex;align-items:center;gap:6px;min-width:0}.lat-share i{display:block;height:6px;border-radius:2px;background:var(--lat-cyan);opacity:.7;flex:none}.lat-share span{font-size:10.5px}.lat-stages{display:flex;height:16px;border-radius:3px;overflow:hidden;margin:8px 0 4px}.lat-notice{padding:8px 10px;color:var(--lat-muted);font-size:11px}.lat-retry{background:none;border:1px solid var(--lat-line);border-radius:4px}.lat-chip:focus-visible,.hermes-latency button:focus-visible{outline:1px solid var(--lat-cyan);outline-offset:2px}
-@media(max-width:500px){.lat-row{grid-template-columns:minmax(0,1fr) 40px 44px 90px;gap:4px}.lat-pop-row{grid-template-columns:minmax(0,1fr) 42px 70px}.lat-slow time{display:none}}
+.lat-dialog{padding:0!important;width:min(640px,calc(100vw - 24px))!important;max-width:calc(100vw - 24px)!important;max-height:calc(100vh - 48px);overflow:auto;border:1px solid var(--lat-line);border-radius:8px;gap:0!important}.lat-header{display:flex;align-items:center;gap:8px;padding:10px;border-bottom:1px solid var(--lat-line);padding-right:38px;flex-wrap:wrap}.lat-header h2{font-size:13px;font-weight:600;margin:0}.lat-views{display:flex;border:1px solid var(--lat-line);border-radius:5px;overflow:hidden}.lat-views button{background:none;border:0;padding:2px 8px;color:var(--lat-muted);font-size:11.5px}.lat-views button[aria-pressed=true]{color:var(--lat-fg);background:var(--lat-surface)}.lat-range{display:flex;margin-left:auto;border:1px solid var(--lat-line);border-radius:5px;overflow:hidden}.lat-range button{background:none;border:0;padding:2px 7px;color:var(--lat-muted)}.lat-range button[aria-pressed=true]{color:var(--lat-fg);background:var(--lat-surface)}.lat-group{padding:8px 10px 3px;text-transform:uppercase;letter-spacing:.06em;font-size:10.5px;color:var(--lat-muted);margin:0}.lat-row{display:grid;grid-template-columns:minmax(0,1fr) 50px 52px 110px;align-items:center;gap:6px;padding:4px 10px;width:100%;background:none;border:0;text-align:left;font-size:12px}.lat-row[aria-expanded=true]{background:var(--lat-surface);box-shadow:inset 2px 0 0 var(--lat-cyan)}.lat-row-head{color:var(--lat-muted);font-size:10.5px}.lat-row svg{width:100%;height:22px}.lat-empty{color:var(--lat-muted);font-size:10.5px}.lat-detail{padding:8px 10px 10px;background:var(--lat-surface);border-block:1px solid var(--lat-line);min-width:0}.lat-chart{width:100%;height:auto;display:block;overflow:visible}.lat-chart text{font-size:10px;fill:var(--lat-muted)}.lat-legend{display:flex;gap:10px;flex-wrap:wrap;color:var(--lat-muted);font-size:10.5px}.lat-parts{margin-top:10px}.lat-part{display:grid;grid-template-columns:minmax(0,1fr) 50px 52px 110px;align-items:center;gap:6px;padding:3px 0;font-size:12px}.lat-part[data-tool=true] .lat-name{padding-left:14px}.lat-part[data-tool=true]{font-size:11px}.lat-share{display:flex;align-items:center;gap:6px;min-width:0}.lat-share i{display:block;height:6px;border-radius:2px;background:var(--lat-cyan);opacity:.7;flex:none}.lat-share span{font-size:10.5px}.lat-stages{display:flex;height:16px;border-radius:3px;overflow:hidden;margin:8px 0 4px}.lat-notice{padding:8px 10px;color:var(--lat-muted);font-size:11px}.lat-retry{background:none;border:1px solid var(--lat-line);border-radius:4px;padding:1px 6px}.lat-chip:focus-visible,.hermes-latency button:focus-visible{outline:1px solid var(--lat-cyan);outline-offset:2px}
+.lat-gw-kpis{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:6px;padding:8px 10px;border-bottom:1px solid var(--lat-line)}.lat-gw-kpi{background:var(--lat-surface);border:1px solid var(--lat-line);border-radius:6px;padding:6px 8px;min-width:0}.lat-gw-kpi-label{font-size:10px;text-transform:uppercase;letter-spacing:.05em;color:var(--lat-muted)}.lat-gw-kpi-val{font-size:13px;font-weight:600;font-variant-numeric:tabular-nums;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.lat-gw-kpi-sub{font-size:10.5px;color:var(--lat-muted);font-variant-numeric:tabular-nums;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.lat-gw-tabs{display:flex;gap:4px;flex-wrap:wrap;padding:7px 10px;border-bottom:1px solid var(--lat-line)}.lat-gw-tabs button{background:none;border:1px solid var(--lat-line);border-radius:4px;padding:2px 7px;font-size:11px;color:var(--lat-muted)}.lat-gw-tabs button[aria-pressed=true]{color:var(--lat-fg);border-color:var(--lat-cyan);background:var(--lat-surface)}.lat-gw-banner{padding:6px 10px;font-size:10.5px;color:var(--lat-muted);background:var(--lat-surface);border-bottom:1px solid var(--lat-line)}.lat-gw-row{display:grid;grid-template-columns:minmax(0,1fr) 40px 48px 48px 48px 50px;align-items:center;gap:6px;padding:4px 10px;width:100%;background:none;border:0;text-align:left;font-size:11.5px}.lat-gw-row[aria-expanded=true]{background:var(--lat-surface);box-shadow:inset 2px 0 0 var(--lat-cyan)}.lat-gw-row-head{color:var(--lat-muted);font-size:10.5px}.lat-gw-loop-row{display:grid;grid-template-columns:minmax(0,1fr) 48px 54px 54px 52px;align-items:center;gap:6px;padding:4px 10px;font-size:11.5px}.lat-gw-slow-row{display:grid;grid-template-columns:62px minmax(0,1fr) 52px 54px 76px;align-items:center;gap:6px;padding:4px 10px;font-size:11.5px}.lat-gw-slow-row>:last-child{white-space:nowrap}.lat-gw-kv{display:flex;flex-wrap:wrap;gap:6px 14px;font-size:11px;color:var(--lat-muted);font-variant-numeric:tabular-nums}.lat-gw-kv strong{color:var(--lat-fg);font-weight:500}.lat-gw-badge{display:inline-block;padding:0 5px;border:1px solid var(--lat-line);border-radius:3px;font-size:10px;color:var(--lat-muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:100%}
+@media(max-width:500px){.lat-row{grid-template-columns:minmax(0,1fr) 40px 44px 90px;gap:4px}.lat-pop-row{grid-template-columns:minmax(0,1fr) 42px 70px}.lat-slow time{display:none}.lat-gw-kpis{grid-template-columns:repeat(2,minmax(0,1fr))}.lat-gw-row{grid-template-columns:minmax(0,1fr) 34px 44px 44px 46px}.lat-gw-row .lat-gw-p99{display:none}}
 `
 
 export function duration(ms) {
@@ -110,17 +111,222 @@ function Detail({ ctx, row, range }) {
   )
 }
 
-export function LedgerPanel({ ctx, payload, range, setRange, selected, setSelected, live, error, retry }) {
+const GW_TABS = [
+  { id: 'http', label: 'HTTP API' },
+  { id: 'rpc', label: 'WS RPC' },
+  { id: 'turn_stages', label: 'Turns' },
+  { id: 'api_ctrl', label: 'API / Ctrl' },
+  { id: 'loops', label: 'Loops & CPU' },
+  { id: 'slow', label: 'Slow Spans' },
+]
+
+function fmtCount(n) {
+  if (n == null || !Number.isFinite(n)) return '—'
+  if (n >= 1000000) return `${+(n / 1000000).toFixed(1)}M`
+  if (n >= 1000) return `${+(n / 1000).toFixed(1)}k`
+  return String(Math.round(n))
+}
+
+function p90Class(ms) {
+  if (ms == null || !Number.isFinite(ms)) return 'lat-muted'
+  if (ms >= 1000) return 'lat-bad'
+  if (ms >= 250) return 'lat-warn'
+  return 'lat-ok'
+}
+
+function TimingRowDetail({ row }) {
+  const phases = Array.isArray(row.phases) ? row.phases : []
+  const items = [
+    row.wall_ms_sum > 0 && ['total', duration(row.wall_ms_sum)],
+    row.avg_ms != null && ['avg', duration(row.avg_ms)],
+    row.cpu_ms_sum > 0 && ['cpu', `${duration(row.cpu_ms_sum)} (${duration(row.cpu_avg_ms)}/req)`],
+    row.ttfb_avg_ms != null && ['ttfb', `${duration(row.ttfb_avg_ms)} avg · ${duration(row.ttfb_max_ms)} max`],
+    row.queue_avg_ms != null && ['queue/wait', `${duration(row.queue_avg_ms)} avg · ${duration(row.queue_max_ms)} max`],
+    row.worker_avg_ms != null && ['worker', `${duration(row.worker_avg_ms)} avg · ${duration(row.worker_max_ms)} max`],
+    row.dispatch_avg_ms != null && ['dispatch', duration(row.dispatch_avg_ms)],
+    row.errors > 0 && ['errors', String(row.errors)],
+    row.avg_kb > 0 && ['payload', `${row.avg_kb} KB avg · ${row.total_mb} MB total`],
+    row.source && ['source', row.source],
+  ].filter(Boolean)
+  return h('section', { className: 'lat-detail', 'data-testid': 'gateway-row-detail' },
+    h('div', { className: 'lat-gw-kv' }, items.map(([k, v]) => h('span', { key: k }, `${k} `, h('strong', null, v)))),
+    phases.length > 0 && h('div', { className: 'lat-parts' },
+      h('div', { className: 'lat-part lat-row-head' }, h('span', null, 'internal read phases'), h('span', { className: 'lat-value' }, 'p50'), h('span', { className: 'lat-value' }, 'p90'), h('span', null, 'share')),
+      phases.map(p => {
+        const share = p.share == null ? null : Math.max(0, Math.min(1, p.share))
+        return h('div', { key: p.name, className: 'lat-part', 'data-phase': p.name },
+          h('span', { className: 'lat-name', title: p.name }, p.name),
+          h('span', { className: 'lat-value' }, duration(p.p50_ms)),
+          h('span', { className: 'lat-value' }, duration(p.p90_ms)),
+          h('span', { className: 'lat-share' }, h('i', { style: { width: share == null ? 0 : `${Math.max(1, share * 70)}px` } }), h('span', { className: 'lat-muted' }, share == null ? '—' : `${Math.round(share * 100)}%`)))
+      })))
+}
+
+function TimingTable({ rows, emptyText, expanded, setExpanded, idPrefix }) {
+  if (!rows || rows.length === 0) return h('div', { className: 'lat-notice' }, emptyText)
+  return h('div', null,
+    h('div', { className: 'lat-gw-row lat-gw-row-head' },
+      h('span', null, 'operation'),
+      h('span', { className: 'lat-value' }, 'n'),
+      h('span', { className: 'lat-value' }, 'p50'),
+      h('span', { className: 'lat-value' }, 'p90'),
+      h('span', { className: 'lat-value lat-gw-p99' }, 'p99'),
+      h('span', { className: 'lat-value' }, 'max')),
+    rows.map(row => {
+      const id = `${idPrefix}:${row.key}`
+      const open = expanded === id
+      return h('div', { key: id },
+        h('button', { type: 'button', className: 'lat-gw-row', 'data-gw-key': row.key, 'aria-expanded': open, onClick: () => setExpanded(open ? null : id) },
+          h('span', { className: 'lat-name', title: row.key }, row.key, row.errors > 0 && h('span', { className: 'lat-bad' }, ` · ${row.errors} err`)),
+          h('span', { className: 'lat-value lat-muted' }, fmtCount(row.count)),
+          h('span', { className: 'lat-value lat-muted' }, duration(row.p50_ms)),
+          h('span', { className: `lat-value ${p90Class(row.p90_ms)}` }, duration(row.p90_ms)),
+          h('span', { className: 'lat-value lat-muted lat-gw-p99' }, duration(row.p99_ms)),
+          h('span', { className: 'lat-value' }, duration(row.max_ms))),
+        open && h(TimingRowDetail, { row }))
+    }))
+}
+
+function LoopsAndHealth({ data }) {
+  const processes = data.processes || []
+  const loops = data.loops || []
+  const unaccounted = data.unaccounted || []
+  const gc = data.gc || []
+  const slowCbs = data.slow_callbacks || []
+  return h('div', { 'data-testid': 'gateway-loops-view' },
+    processes.length > 0 && h('section', null,
+      h('h3', { className: 'lat-group' }, 'Processes'),
+      h('div', { className: 'lat-gw-loop-row lat-gw-row-head' }, h('span', null, 'role · pid'), h('span', { className: 'lat-value' }, 'cores'), h('span', { className: 'lat-value' }, 'acct'), h('span', { className: 'lat-value' }, 'gen2'), h('span', { className: 'lat-value' }, 'uptime')),
+      processes.map(p => h('div', { key: `${p.role}-${p.pid}`, className: 'lat-gw-loop-row' },
+        h('span', { className: 'lat-name' }, `${p.role} · #${p.pid}`),
+        h('span', { className: 'lat-value' }, `${p.cores}c`),
+        h('span', { className: 'lat-value lat-muted' }, `${p.accounted_pct}%`),
+        h('span', { className: `lat-value ${p90Class(p.gen2_max_wall_ms)}` }, duration(p.gen2_max_wall_ms)),
+        h('span', { className: 'lat-value lat-muted' }, duration(p.uptime_s * 1000))))),
+    h('section', null,
+      h('h3', { className: 'lat-group' }, 'Top Background Loops (by CPU)'),
+      loops.length === 0 ? h('div', { className: 'lat-notice' }, 'No loop-accounting data yet.') : h('div', null,
+        h('div', { className: 'lat-gw-loop-row lat-gw-row-head' }, h('span', null, 'loop'), h('span', { className: 'lat-value' }, 'runs'), h('span', { className: 'lat-value' }, 'cpu'), h('span', { className: 'lat-value' }, 'wall'), h('span', { className: 'lat-value' }, 'max')),
+        loops.slice(0, 15).map(l => h('div', { key: `${l.role}:${l.name}`, className: 'lat-gw-loop-row', 'data-loop': l.name },
+          h('span', { className: 'lat-name', title: `${l.role}: ${l.name}` }, l.name),
+          h('span', { className: 'lat-value lat-muted' }, fmtCount(l.runs)),
+          h('span', { className: 'lat-value' }, duration(l.cpu_s * 1000)),
+          h('span', { className: 'lat-value lat-muted' }, duration(l.wall_s * 1000)),
+          h('span', { className: `lat-value ${p90Class(l.cpu_max_ms)}` }, duration(l.cpu_max_ms)))))),
+    unaccounted.length > 0 && h('section', null,
+      h('h3', { className: 'lat-group' }, 'Unaccounted Thread CPU'),
+      h('div', { className: 'lat-gw-loop-row lat-gw-row-head' }, h('span', null, 'thread family'), h('span', { className: 'lat-value' }, 'role'), h('span', { className: 'lat-value' }, 'unacct'), h('span', { className: 'lat-value' }, 'total'), h('span', { className: 'lat-value' }, 'share')),
+      unaccounted.slice(0, 10).map(u => h('div', { key: `${u.role}:${u.family}`, className: 'lat-gw-loop-row', 'data-unaccounted': u.family },
+        h('span', { className: 'lat-name', title: u.family }, u.family),
+        h('span', { className: 'lat-value lat-muted' }, u.role),
+        h('span', { className: 'lat-value lat-warn' }, duration(u.unaccounted_cpu_s * 1000)),
+        h('span', { className: 'lat-value lat-muted' }, duration(u.cpu_s * 1000)),
+        h('span', { className: 'lat-value lat-muted' }, `${u.unaccounted_pct}%`)))),
+    gc.length > 0 && h('section', null,
+      h('h3', { className: 'lat-group' }, 'Python GC Pauses'),
+      h('div', { className: 'lat-gw-loop-row lat-gw-row-head' }, h('span', null, 'generation'), h('span', { className: 'lat-value' }, 'runs'), h('span', { className: 'lat-value' }, 'wall'), h('span', { className: 'lat-value' }, 'max'), h('span', { className: 'lat-value' }, 'objs')),
+      gc.map(g => h('div', { key: `${g.role}-g${g.generation}`, className: 'lat-gw-loop-row' },
+        h('span', { className: 'lat-name' }, `${g.role} · Gen ${g.generation}`),
+        h('span', { className: 'lat-value lat-muted' }, fmtCount(g.runs)),
+        h('span', { className: 'lat-value' }, duration(g.wall_s * 1000)),
+        h('span', { className: `lat-value ${p90Class(g.max_wall_ms)}` }, duration(g.max_wall_ms)),
+        h('span', { className: 'lat-value lat-muted' }, fmtCount(g.collected))))),
+    slowCbs.length > 0 && h('section', null,
+      h('h3', { className: 'lat-group' }, 'Slow Event-Loop Callbacks'),
+      h('div', { className: 'lat-gw-loop-row lat-gw-row-head' }, h('span', null, 'callback'), h('span', { className: 'lat-value' }, 'role'), h('span', { className: 'lat-value' }, 'n'), h('span', { className: 'lat-value' }, 'total'), h('span', { className: 'lat-value' }, 'max')),
+      slowCbs.slice(0, 10).map(cb => h('div', { key: `${cb.role}:${cb.name}`, className: 'lat-gw-loop-row' },
+        h('span', { className: 'lat-name', title: cb.name }, cb.name),
+        h('span', { className: 'lat-value lat-muted' }, cb.role),
+        h('span', { className: 'lat-value lat-muted' }, fmtCount(cb.count)),
+        h('span', { className: 'lat-value' }, duration(cb.total_s * 1000)),
+        h('span', { className: `lat-value ${p90Class(cb.max_ms)}` }, duration(cb.max_ms))))))
+}
+
+function SlowSpansTable({ spans }) {
+  if (!spans || spans.length === 0) return h('div', { className: 'lat-notice' }, 'No slow spans recorded above threshold.')
+  return h('div', { 'data-testid': 'gateway-slow-spans' },
+    h('div', { className: 'lat-gw-slow-row lat-gw-row-head' }, h('span', null, 'surface'), h('span', null, 'operation'), h('span', { className: 'lat-value' }, 'wall'), h('span', { className: 'lat-value' }, 'wait/ttfb'), h('span', { className: 'lat-value' }, 'time')),
+    spans.slice(0, 30).map((s, i) => h('div', { key: `${s.category}-${s.key}-${s.at}-${i}`, className: 'lat-gw-slow-row' },
+      h('span', { className: 'lat-gw-badge' }, s.category),
+      h('span', { className: 'lat-name', title: s.key }, s.key, s.error && h('span', { className: 'lat-bad' }, ' err')),
+      h('span', { className: `lat-value ${p90Class(s.wall_ms)}` }, duration(s.wall_ms)),
+      h('span', { className: 'lat-value lat-muted' }, duration(s.queue_ms != null ? s.queue_ms : s.ttfb_ms)),
+      h('span', { className: 'lat-value lat-muted' }, s.at ? new Date(s.at * 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }) : '—'))))
+}
+
+export function GatewayView({ data, error, retry }) {
+  const [subtab, setSubtab] = useState('http')
+  const [expanded, setExpanded] = useState(null)
+  if (error) return h('div', { className: 'lat-notice', role: 'alert' }, 'Gateway execution timing is unavailable. ', h('button', { type: 'button', className: 'lat-retry', onClick: retry }, 'Retry'))
+  if (!data) return h('div', { className: 'lat-notice' }, 'Loading gateway telemetry…')
+  const summary = data.summary || {}
+  const cats = data.categories || {}
+  const cbThresh = data.processes?.[0]?.slow_callback_threshold_ms || 100
+  const counts = {
+    http: cats.http?.rows?.length || 0,
+    rpc: cats.rpc?.rows?.length || 0,
+    turn_stages: cats.turn_stages?.rows?.length || 0,
+    api_ctrl: (cats.api_server?.rows?.length || 0) + (cats.control?.rows?.length || 0),
+    loops: data.loops?.length || 0,
+    slow: data.slow_spans?.length || 0,
+  }
+  return h('div', { 'data-testid': 'gateway-view' },
+    h('div', { className: 'lat-gw-kpis', 'data-testid': 'gateway-kpis' },
+      h('div', { className: 'lat-gw-kpi' },
+        h('div', { className: 'lat-gw-kpi-label' }, 'CPU'),
+        h('div', { className: 'lat-gw-kpi-val' }, `${summary.total_cores ?? 0} cores`),
+        h('div', { className: 'lat-gw-kpi-sub' }, summary.accounted_pct != null ? `${summary.accounted_pct}% accounted` : 'no process snapshot')),
+      h('div', { className: 'lat-gw-kpi' },
+        h('div', { className: 'lat-gw-kpi-label' }, 'Gen-2 GC'),
+        h('div', { className: `lat-gw-kpi-val ${p90Class(summary.gen2_max_wall_ms)}` }, duration(summary.gen2_max_wall_ms)),
+        h('div', { className: 'lat-gw-kpi-sub' }, `${fmtCount(summary.gen2_runs ?? 0)} runs · max pause`)),
+      h('div', { className: 'lat-gw-kpi' },
+        h('div', { className: 'lat-gw-kpi-label' }, 'Slow CBs'),
+        h('div', { className: `lat-gw-kpi-val ${(summary.slow_callbacks || 0) > 0 ? 'lat-warn' : 'lat-ok'}` }, fmtCount(summary.slow_callbacks ?? 0)),
+        h('div', { className: 'lat-gw-kpi-sub' }, `>${duration(cbThresh)} event loop`)),
+      h('div', { className: 'lat-gw-kpi' },
+        h('div', { className: 'lat-gw-kpi-label' }, 'HTTP Vol'),
+        h('div', { className: 'lat-gw-kpi-val' }, `${fmtCount(summary.http_requests ?? 0)} req`),
+        h('div', { className: 'lat-gw-kpi-sub' }, `${summary.http_response_mb ?? 0} MB out`))),
+    !data.has_execution_timings && h('div', { className: 'lat-gw-banner', 'data-testid': 'gateway-fallback-banner' }, 'Showing live loop-accounting & request-stages data · deploy core execution timing for WS RPC, turn stages, and full HTTP histograms.'),
+    h('div', { className: 'lat-gw-tabs', 'aria-label': 'Gateway surfaces', 'data-testid': 'gateway-subtabs' }, GW_TABS.map(t => h('button', { key: t.id, type: 'button', 'aria-pressed': subtab === t.id, onClick: () => { setSubtab(t.id); setExpanded(null) } }, t.label, counts[t.id] > 0 ? ` (${counts[t.id]})` : ''))),
+    subtab === 'http' && h(TimingTable, { rows: cats.http?.rows, emptyText: 'No HTTP route timings recorded yet.', expanded, setExpanded, idPrefix: 'http' }),
+    subtab === 'rpc' && h(TimingTable, { rows: cats.rpc?.rows, emptyText: 'No WebSocket JSON-RPC timings recorded yet.', expanded, setExpanded, idPrefix: 'rpc' }),
+    subtab === 'turn_stages' && h(TimingTable, { rows: cats.turn_stages?.rows, emptyText: 'No agent turn stage timings recorded yet.', expanded, setExpanded, idPrefix: 'turn' }),
+    subtab === 'api_ctrl' && h('div', null,
+      h('h3', { className: 'lat-group' }, 'Gateway API Server'),
+      h(TimingTable, { rows: cats.api_server?.rows, emptyText: 'No API server route timings recorded yet.', expanded, setExpanded, idPrefix: 'api' }),
+      h('h3', { className: 'lat-group' }, 'Control Socket Verbs'),
+      h(TimingTable, { rows: cats.control?.rows, emptyText: 'No control socket verb timings recorded yet.', expanded, setExpanded, idPrefix: 'ctrl' })),
+    subtab === 'loops' && h(LoopsAndHealth, { data }),
+    subtab === 'slow' && h(SlowSpansTable, { spans: data.slow_spans }))
+}
+
+export function LedgerPanel({ ctx, payload, range, setRange, selected, setSelected, live, error, retry, view: controlledView, setView: setControlledView, gatewayData, gatewayError, retryGateway, gatewayTargets = [], gatewayTarget, setGatewayTarget }) {
+  const [localView, setLocalView] = useState('ledger')
+  const view = controlledView ?? localView
+  const setView = setControlledView ?? setLocalView
+  const activePayload = view === 'gateway' ? gatewayData : payload
   return h('div', { className: 'hermes-latency', 'data-testid': 'ledger-panel' },
-    h('header', { className: 'lat-header' }, h(DialogTitle, null, 'Latency'), h('div', { className: 'lat-range', 'aria-label': 'History range' }, RANGES.map(r => h('button', { key: r, 'aria-pressed': range === r, onClick: () => setRange(r) }, r)))),
-    h('div', { className: 'lat-row lat-row-head' }, h('span', null, 'operation'), h('span', { className: 'lat-value' }, 'p50'), h('span', { className: 'lat-value' }, 'p90'), h('span', null, '8 days')),
-    error ? h('div', { className: 'lat-notice', role: 'alert' }, 'Latency is unavailable. ', h('button', { className: 'lat-retry', onClick: retry }, 'Retry')) : !payload ? h('div', { className: 'lat-notice' }, 'Loading latency…') : payload.groups.map(group => h('section', { key: group.label }, h('h3', { className: 'lat-group' }, group.label), group.rows.map(row => h('div', { key: row.id },
-      h('button', { className: 'lat-row', 'data-metric': row.id, 'aria-expanded': selected === row.id, 'aria-controls': `lat-detail-${row.id}`, onClick: () => setSelected(selected === row.id ? null : row.id) },
-        h('span', { className: 'lat-name', title: row.label }, h(Dot, { status: row.status }), row.label),
-        h('span', { className: 'lat-value lat-muted' }, duration(row.p50)), h('span', { className: `lat-value lat-${row.status}` }, duration(row.p90)),
-        row.n ? h(Spark, { points: row.spark, target: row.target_p90 }) : h('span', { className: 'lat-empty' }, row.collection_label || 'not measured yet')),
-      selected === row.id && h(Detail, { ctx, row, range }))))),
-    h('footer', { className: 'lat-notice' }, live ? 'Live · hub measurements' : 'Not live · refreshes every 30s', payload && ` · observed ${new Date(payload.at * 1000).toLocaleTimeString()}`))
+    h('header', { className: 'lat-header' },
+      h(DialogTitle, null, 'Latency'),
+      h('div', { className: 'lat-views', 'aria-label': 'Latency view' },
+        h('button', { type: 'button', 'aria-pressed': view === 'ledger', onClick: () => setView('ledger') }, 'Ledger'),
+        h('button', { type: 'button', 'aria-pressed': view === 'gateway', onClick: () => setView('gateway') }, 'Gateway')),
+      view === 'ledger'
+        ? h('div', { className: 'lat-range', 'aria-label': 'History range' }, RANGES.map(r => h('button', { key: r, 'aria-pressed': range === r, onClick: () => setRange(r) }, r)))
+        : gatewayTargets.length > 1 && h('div', { className: 'lat-range', 'aria-label': 'Gateway target' }, gatewayTargets.map(g => h('button', { key: g.id, type: 'button', 'aria-pressed': gatewayTarget === g.id, onClick: () => setGatewayTarget?.(g.id) }, g.label)))),
+    view === 'gateway'
+      ? h(GatewayView, { data: gatewayData, error: gatewayError, retry: retryGateway })
+      : h('div', null,
+        h('div', { className: 'lat-row lat-row-head' }, h('span', null, 'operation'), h('span', { className: 'lat-value' }, 'p50'), h('span', { className: 'lat-value' }, 'p90'), h('span', null, '8 days')),
+        error ? h('div', { className: 'lat-notice', role: 'alert' }, 'Latency is unavailable. ', h('button', { className: 'lat-retry', onClick: retry }, 'Retry')) : !payload ? h('div', { className: 'lat-notice' }, 'Loading latency…') : payload.groups.map(group => h('section', { key: group.label }, h('h3', { className: 'lat-group' }, group.label), group.rows.map(row => h('div', { key: row.id },
+          h('button', { className: 'lat-row', 'data-metric': row.id, 'aria-expanded': selected === row.id, 'aria-controls': `lat-detail-${row.id}`, onClick: () => setSelected(selected === row.id ? null : row.id) },
+            h('span', { className: 'lat-name', title: row.label }, h(Dot, { status: row.status }), row.label),
+            h('span', { className: 'lat-value lat-muted' }, duration(row.p50)), h('span', { className: `lat-value lat-${row.status}` }, duration(row.p90)),
+            row.n ? h(Spark, { points: row.spark, target: row.target_p90 }) : h('span', { className: 'lat-empty' }, row.collection_label || 'not measured yet')),
+          selected === row.id && h(Detail, { ctx, row, range })))))),
+    h('footer', { className: 'lat-notice' }, view === 'gateway' ? 'Gateway telemetry · refreshes every 15s' : live ? 'Live · hub measurements' : 'Not live · refreshes every 30s', activePayload?.at && ` · observed ${new Date(activePayload.at * 1000).toLocaleTimeString()}`))
 }
 
 // IDs generated without an OTel SDK; no prompts, bodies, URLs, query or credentials.
@@ -197,12 +403,39 @@ function useLedger(ctx, range) {
   return { ...query, live }
 }
 
+function availableGatewayTargets(gateways) {
+  const list = Array.isArray(gateways) ? gateways : []
+  const hubId = hubConnection(list)
+  const out = []
+  if (hubId) out.push({ id: hubId, label: 'Hub' })
+  const local = list.find(g => g.kind === 'local' && g.id !== hubId)
+  if (local) out.push({ id: local.id, label: 'Local' })
+  if (!out.length && list.length) out.push({ id: list[0].id, label: list[0].label || list[0].id })
+  return out
+}
+
+function useGateway(ctx, enabled, targetId) {
+  return useQuery({
+    queryKey: ['latency', 'gateway', targetId],
+    queryFn: () => targetId ? ctx.rest('/v1/gateway', { connectionId: targetId, profile: 'default' }) : hubRest(ctx, '/v1/gateway'),
+    enabled: !!enabled && !!targetId,
+    refetchInterval: enabled ? 15000 : false,
+    refetchOnWindowFocus: true,
+  })
+}
+
 export function LedgerSurface({ ctx }) {
   const [range, setRange] = useState('7d'), [selected, setSelected] = useState(null), [panel, setPanel] = useState(false), [hover, setHover] = useState(false)
+  const [view, setView] = useState('ledger')
+  const gateways = useValue(host.state.gateways)
+  const targets = availableGatewayTargets(gateways)
+  const [gatewayTarget, setGatewayTarget] = useState(null)
+  const activeTarget = targets.some(t => t.id === gatewayTarget) ? gatewayTarget : (targets[0]?.id || null)
   const closeTimer = useRef(null)
   const query = useLedger(ctx, range)
-  const show = id => { setHover(false); if (id) setSelected(id); setPanel(true) }
-  useEffect(() => { const listener = e => show(e.detail?.metric); window.addEventListener(SHOW, listener); return () => { window.removeEventListener(SHOW, listener); clearTimeout(closeTimer.current) } }, [])
+  const gwQuery = useGateway(ctx, panel && view === 'gateway', activeTarget)
+  const show = (id, nextView) => { setHover(false); if (nextView) setView(nextView); if (id) setSelected(id); setPanel(true) }
+  useEffect(() => { const listener = e => show(e.detail?.metric, e.detail?.view); window.addEventListener(SHOW, listener); return () => { window.removeEventListener(SHOW, listener); clearTimeout(closeTimer.current) } }, [])
   const enter = () => { clearTimeout(closeTimer.current); if (!panel) setHover(true) }
   const leave = () => { clearTimeout(closeTimer.current); closeTimer.current = setTimeout(() => setHover(false), 150) }
   const chip = query.data?.chip
@@ -210,8 +443,8 @@ export function LedgerSurface({ ctx }) {
     h(Popover, { open: hover && !panel, onOpenChange: setHover },
       h(PopoverTrigger, { asChild: true }, h('button', { className: 'hermes-latency lat-chip', type: 'button', 'aria-label': 'Latency', onPointerEnter: enter, onPointerLeave: leave, onFocus: enter, onBlur: leave, onClick: () => show() }, h('b', null, 'Latency'), h(Spark, { points: chip?.spark, width: 44, height: 14 }), h('span', { className: 'lat-bad', 'data-testid': 'latency-count', title: 'Metrics more than 2× target (24h p90)' }, chip ? chip.over_target_count : '—'))),
       h(PopoverContent, { className: 'hermes-latency lat-pop', side: 'top', align: 'end', sideOffset: 6, collisionPadding: 8, sticky: 'always', onPointerEnter: enter, onPointerLeave: leave, onFocus: enter, onBlur: leave, onOpenAutoFocus: e => e.preventDefault(), onCloseAutoFocus: e => e.preventDefault(), 'data-testid': 'latency-popover' },
-        h('header', null, 'Latency · worst vs target · 24h p90'), chip?.worst.map(row => h('button', { className: 'lat-pop-row', key: row.id, onClick: () => show(row.id) }, h('span', { className: 'lat-name' }, h(Dot, { status: row.status }), row.label), h('span', { className: `lat-value lat-${row.status}` }, duration(row.p90)), h(Spark, { points: row.spark, target: row.target_p90 }))), chip?.worst.length === 0 && h('p', { className: 'lat-muted' }, 'not measured yet'))),
-    h(Dialog, { open: panel, onOpenChange: setPanel }, h(DialogContent, { className: 'hermes-latency lat-dialog', 'aria-describedby': undefined }, h(LedgerPanel, { ctx, payload: query.data, range, setRange, selected, setSelected, live: query.live, error: query.isError, retry: query.refetch }))))
+        h('header', null, 'Latency · worst vs target · 24h p90'), chip?.worst.map(row => h('button', { className: 'lat-pop-row', key: row.id, onClick: () => show(row.id, 'ledger') }, h('span', { className: 'lat-name' }, h(Dot, { status: row.status }), row.label), h('span', { className: `lat-value lat-${row.status}` }, duration(row.p90)), h(Spark, { points: row.spark, target: row.target_p90 }))), chip?.worst.length === 0 && h('p', { className: 'lat-muted' }, 'not measured yet'))),
+    h(Dialog, { open: panel, onOpenChange: setPanel }, h(DialogContent, { className: 'hermes-latency lat-dialog', 'aria-describedby': undefined }, h(LedgerPanel, { ctx, payload: query.data, range, setRange, selected, setSelected, live: query.live, error: query.isError, retry: query.refetch, view, setView, gatewayData: gwQuery.data, gatewayError: gwQuery.isError, retryGateway: gwQuery.refetch, gatewayTargets: targets, gatewayTarget: activeTarget, setGatewayTarget }))))
 }
 
 export function decodeWatch(encoded) {
@@ -265,6 +498,7 @@ export default {
     ctx.register({ id: 'watch-definition', area: TRANSCRIPT_DIRECTIVE_AREA, data: { name: 'latency-watch', render: props => h(WatchProposal, { ...props, ctx }) } })
     ctx.register({ id: 'chip', area: STATUSBAR_AREAS.right, order: 8, render: () => h(LedgerSurface, { ctx }) })
     ctx.register({ id: 'show', area: PALETTE_AREA, data: { title: 'Show Latency', onSelect: () => window.dispatchEvent(new CustomEvent(SHOW)) } })
+    ctx.register({ id: 'show-gateway', area: PALETTE_AREA, data: { title: 'Show Gateway Latency', onSelect: () => window.dispatchEvent(new CustomEvent(SHOW, { detail: { view: 'gateway' } })) } })
     const queue = spanQueue(ctx)
     const off = host.onEvent('desktop.ui_latency', event => queue.add(event.payload))
     const offTurn = host.onEvent('desktop.turn_latency', event => queue.add(event.payload))

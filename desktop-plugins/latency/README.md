@@ -9,12 +9,14 @@ connection's default profile, not whichever chat is focused.
   metrics over 2× target in the last 24h.
 - Hover or focus opens the five worst metrics **upward**, with collision bounds.
   Click the chip or a worst-metric row to open the full panel; Esc closes.
-- Panel: Using Hermes / Cards & workers / Ship, p50/p90, target and eight-day
-  history, selected-range chart, a "where the time goes" breakdown (Turn: done
-  splits into model responses, tool calls and the top 8 tools, each with per-turn
-  p50/p90 and share of all turn time) and the traced stage bar once a trace is
-  measured. Individual samples are not listed. Ranges are
-  24h / 7d / 30d / 90d. Missing stays `not measured yet`, never zero.
+- Panel: **Ledger** view (Using Hermes / Cards & workers / Ship, p50/p90, target and eight-day
+  history, selected-range chart, a "where the time goes" breakdown and the traced stage bar once a
+  trace is measured; ranges 24h / 7d / 30d / 90d; missing stays `not measured yet`, never zero)
+  and **Gateway** view (`GET /v1/gateway`, also via `Show Gateway Latency` in the palette),
+  showing live gateway CPU/GC/slow-callback health KPIs, HTTP API route percentiles with internal
+  read-phase breakdowns, WebSocket JSON-RPC methods, agent turn stages, API server & control socket
+  timings, top background loops, unaccounted thread CPU, and recent slow spans. When both Hub and
+  Local gateways are configured, the Gateway view header offers a target switcher.
 - Black/monochrome and cyan match approved Ledger A. Red/amber/green dots encode
   >2× target / above target / within target; no samples has an outlined dot.
 - Initial `GET /v1/ledger`; changed-only `/v1/events` pushes when the active

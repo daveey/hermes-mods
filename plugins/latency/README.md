@@ -103,6 +103,19 @@ proposal result and expanded panel row link the instrumentation card. Because
 these references are created on Ledger's hub, the button resolves that same
 configured hub transport, not the currently focused chat connection.
 
+## Gateway execution endpoint (`GET /v1/gateway`)
+
+`GET /v1/gateway` returns a read-only, 10-second cached snapshot built off the
+event loop from `$HERMES_HOME/run/loop-accounting/*.json` and a bounded tail
+(at most 2 MiB) of the active gateway's `$HERMES_HOME/logs/request-stages-*.jsonl`.
+It merges `execution_timings` histograms across active `gateway` and `serve`
+processes when available (`http`, `rpc`, `turn_stages`, `api_server`, `control`,
+and `slow_spans`), enriches HTTP routes with internal `request-stages` worker,
+queue-wait, and `read_phase` breakdowns plus `http.routes` payload volume, and
+exposes top background loops, unaccounted thread-family CPU, Python GC pauses,
+and slow event-loop callbacks. Dynamic path IDs and query strings are normalized
+out; SQLite is never opened on this route.
+
 ## Sources and limitations
 
 * Interactive turn/tool history is Desktop-source only. Earliest message UID
