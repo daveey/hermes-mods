@@ -273,6 +273,11 @@ def test_unavailable_remote_preserves_local_queue_without_certifying_remote(tmp_
             raise failure('fixture remote adapter unavailable')
         return False
     monkeypatch.setattr(mirror.remote, 'reconcile', missing)
+    # Freshness marks are process-global per owner: a background pass a previous test left running must
+    # neither pre-certify nor later re-certify this owner. Drain it, then fence its start time.
+    scheduler = router.queue.scheduler
+    assert scheduler._background_idle(10)
+    scheduler._clear_remote_fresh(scheduler.encoded(OWNER))
     async def scenario():
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://test') as client:
             try:
