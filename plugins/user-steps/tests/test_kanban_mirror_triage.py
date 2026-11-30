@@ -26,8 +26,8 @@ def test_panel_read_produces_canonical_request_without_legacy_poll(tmp_path, mon
             return core
         if name == 'kanban_mirror':
             runtime = mirror.reconcile_panel.__func__.__globals__
-            return SimpleNamespace(Mirror=lambda *_: mirror, panel_trace=runtime['panel_trace'],
-                                   _stage=runtime['_stage'])
+            return SimpleNamespace(Mirror=lambda *_: mirror, Presentation=runtime['Presentation'],
+                                   panel_trace=runtime['panel_trace'], _stage=runtime['_stage'])
         return original_load(name)
     monkeypatch.setattr(api, '_load', load)
     # Only the store constructor is substituted; projection, immutable binding,

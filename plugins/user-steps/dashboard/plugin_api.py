@@ -619,7 +619,9 @@ def create_router(ledger_dir: Optional[Path] = None, state_db: Optional[Path] = 
             shared = _load('linked_release').requests(core, st,
                 Path(state_db).parent if state_db is not None else core.home(),
                 [own], presenter=presenter, task_target=(board, task))
-            return {'requests': shared['']}
+            recorded = _load('linked_release').recorded_task_requests(
+                core, st, own, board, task, presenter=presenter)
+            return {'requests': _unique_requests([*shared[''], *recorded])}
         return run(action)
     setattr(task_requests, '_user_steps_read_only', True)
 

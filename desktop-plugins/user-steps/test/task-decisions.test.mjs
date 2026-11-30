@@ -82,6 +82,32 @@ test('intent-only storage after a hard reload cannot invent missing owner/task r
  } finally { window.localStorage.removeItem(key); await show(null, backend(null)) }
 })
 
+for (const delivery of ['pending', 'failed', 'delivered', 'dependency']) test(`hard reload discovers original recorded ${delivery} result with no in-memory metadata or resubmission`, async () => {
+ const r = request(), calls = []
+ const opId = `reload-${delivery}`
+ const recorded = { ...r, state: 'resolved', resolution: { operationId: opId, revision: r.revision, choiceId: 'release' } }
+ const key = 'hermes.actionIntent.v2:' + JSON.stringify([details.ownerGatewayId, details.ownerProfileId, r.owner.storedSessionId]) + ':' + m.requestKey(r)
+ window.localStorage.setItem(key, JSON.stringify({ session: r.owner.storedSessionId, expectedRevision: r.revision, choiceId: 'release', idempotencyKey: 'durable-reload' }))
+ const call = async (path, opts) => {
+  calls.push([path, opts])
+  assert.notEqual(opts.method, 'POST', 'recovery must only read')
+  if (path.includes('/task-requests?')) return { requests: [recorded] }
+  if (path.includes('/receipts')) return delivery === 'dependency' ? { phase: 'not_applied', receipts: [{ phase: 'not_applied', reason: 'dependency still blocked' }] } : { phase: 'acknowledged', receipts: [{ phase: 'acknowledged', evidence: [] }] }
+  if (path.includes('/operations/')) return { request: recorded, operation: { operationId: opId, dispatchState: delivery === 'dependency' ? 'delivered' : delivery, ...(delivery === 'failed' ? { error: 'exact failed release' } : {}) } }
+  return { request: recorded }
+ }
+ try {
+  await show(null, call)
+  await show(details, call)
+  await React.act(async () => { await flush(); await flush() })
+  assert.ok(el().querySelector('[data-action-request]'))
+  assert.match(el().textContent, ['delivered', 'dependency'].includes(delivery) ? /Confirmed — decision delivered/ : delivery === 'failed' ? /delivery unconfirmed/ : /delivery pending/)
+  if (delivery === 'dependency') assert.match(el().textContent, /did not apply it: dependency still blocked/)
+  assert.equal(el().querySelector('[data-decision-effect="approve"]'), null)
+  assert.ok(calls.some(([p]) => p.includes('/operations/')))
+ } finally { window.localStorage.removeItem(key); await show(null, call) }
+})
+
 test('registers optional host task seam contribution', () => {
  const registrations = []
  const stop = m.default.register({ register: x => registrations.push(x) })

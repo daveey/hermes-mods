@@ -1178,9 +1178,9 @@ export async function readTaskRequests(details, call = api, previous = []) {
     const exact = await call(`${BASE}/requests/${encodeURIComponent(request.requestId)}?session=${encodeURIComponent(request.owner.storedSessionId)}`, { ...route, session: request.owner.storedSessionId })
     if (!validRequest(exact?.request) || requestKey(exact.request) !== requestKey(request) || exact.request.owner.storedSessionId !== request.owner.storedSessionId || exact.request.revision !== request.revision) throw Error('Task request owner or revision changed; reload actions')
   }
-  // /task-requests lists only the current open offer. Closing that offer must not
-  // unmount its recorded intent/result. Recover metadata only from this scope's
-  // known rows or exact route-keyed operations, never from an undecided cache row.
+  // The server also discovers recorded bound results after hard reload. Closing
+  // an offer must not unmount its recorded intent/result. In-runtime fallback
+  // metadata stays route-keyed; it never revives an undecided cached request.
   const requests = [...result.requests], seen = new Set(requests.map(requestKey))
   const known = new Map(previous.map(r => [requestKey(r), r]))
   for (const [key, op] of operations) {

@@ -7,6 +7,55 @@ Never create a request or infer consent from a chat link.
 import json
 
 
+def recorded_task_requests(core, store, owner, board, task, *, presenter):
+    """Historical result discovery only, never a current release offer.
+
+    The existing exact-owner operation/receipt endpoints remain authoritative.
+    No localStorage scope or client-supplied request metadata is required.
+    """
+    if not store.path.exists():
+        return []
+    ns = core._json([owner['gatewayId'], owner['profile']])
+    with store._read() as c:
+        tables = {r[0] for r in c.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if not {'kanban_projections', 'requests', 'revisions'} <= tables:
+            return []
+        rows = c.execute(
+            'SELECT p.*,v.body FROM kanban_projections p JOIN requests r '
+            'ON r.namespace=p.namespace AND r.id=p.request_id AND r.session=p.session '
+            'JOIN revisions v ON v.namespace=r.namespace AND v.id=r.id AND v.revision=r.revision '
+            "WHERE p.namespace=? AND p.board=? AND p.task=? AND r.state IN ('open','resolved') "
+            'AND r.resolution IS NOT NULL', (ns, board, task)).fetchall()
+    selected = {}
+    owners = {}
+    for row in rows:
+        try:
+            frozen, snapshot, body = (json.loads(row[k]) for k in ('request', 'snapshot', 'body'))
+            original = frozen['owner']
+            if (body != frozen or snapshot.get('remote') or snapshot.get('task') != task
+                    or snapshot.get('session') != row['session']
+                    or not isinstance(snapshot.get('ask', {}).get('release_target'), dict)
+                    or snapshot['ask'].get('interaction') != 'approval'
+                    or original['storedSessionId'] != row['session'] or store._ns(original) != ns
+                    or frozen['requestId'] != row['request_id']):
+                continue
+            key = (row['session'], row['request_id'])
+            selected[key] = frozen
+            owners[row['session']] = original
+        except (ValueError, TypeError, KeyError):
+            continue
+    result = []
+    for view in presenter.views(list(owners.values()), include_withdrawn=False) if selected else []:
+        frozen = selected.get((view['owner']['storedSessionId'], view['requestId']))
+        resolution = view.get('resolution') or {}
+        if (frozen is not None and view['state'] in ('open', 'resolved')
+                and resolution.get('revision') == frozen['revision']
+                and isinstance(resolution.get('operationId'), str) and resolution['operationId']
+                and all(view.get(k) == v for k, v in frozen.items() if k != 'state')):
+            result.append(view)
+    return result
+
+
 def requests(core, store, home, owners, *, presenter, task_target=None):
     """Reuse existing offers; task_target is a namespace-local visibility lookup.
 

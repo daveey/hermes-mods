@@ -160,6 +160,61 @@ def test_duplicate_current_canonical_offers_fail_closed(tmp_path, monkeypatch):
     assert 'Ambiguous' in response.json()['detail']
 
 
+@pytest.mark.parametrize('recorded_state', ['open', 'resolved'])
+def test_recorded_task_result_survives_offer_closure_read_only(tmp_path, monkeypatch, recorded_state):
+    client, store, board, hr = endpoint(tmp_path, monkeypatch)
+    r = store.requests(OWNER)[0]
+    decision = store.decide(OWNER, dict(requestId=r['requestId'], expectedRevision=r['revision'],
+                                       choiceId='card-0', revisionText='Release', idempotencyKey='task-recovery'))
+    with sqlite3.connect(board) as c:
+        c.execute("UPDATE tasks SET status='ready',human_request=NULL")
+        c.execute("INSERT INTO task_events(task_id,kind) VALUES ('t_test','unblocked')")
+    with sqlite3.connect(store.path) as c:
+        c.execute('UPDATE requests SET state=?', (recorded_state,))
+    paths = [store.path, board, tmp_path / 'state.db']
+    before = database_snapshot(paths)
+    response = get(client)
+    assert response.status_code == 200, response.text
+    rows = response.json()['requests']
+    assert len(rows) == 1
+    assert rows[0]['requestId'] == r['requestId']
+    assert rows[0]['resolution']['operationId'] == decision['operation']['operationId']
+    assert rows[0]['state'] == recorded_state
+    assert not rows[0].get('release_binding_current')
+    assert rows[0]['presentation']['sourceRef']['id'] == 't_test'
+    assert database_snapshot(paths) == before
+    assert get(client, board='default', task='other').json() == {'requests': []}
+
+
+@pytest.mark.parametrize('invalid', ['namespace', 'body', 'remote', 'snapshot-task', 'snapshot-session',
+                                      'unstamped', 'withdrawn', 'resolution-revision'])
+def test_recorded_result_cannot_revive_or_cross_binding(tmp_path, monkeypatch, invalid):
+    client, store, board, hr = endpoint(tmp_path, monkeypatch)
+    r = store.requests(OWNER)[0]
+    store.decide(OWNER, dict(requestId=r['requestId'], expectedRevision=r['revision'],
+                            choiceId='card-0', revisionText='Release', idempotencyKey='old-result'))
+    with sqlite3.connect(board) as c:
+        c.execute("UPDATE tasks SET status='ready',human_request=NULL")
+    if invalid == 'namespace':
+        monkeypatch.setattr(core, 'server_owner', lambda sid: dict(OWNER, storedSessionId=sid, gatewayId='foreign'))
+    else:
+        with sqlite3.connect(store.path) as c:
+            if invalid == 'withdrawn':
+                c.execute("UPDATE requests SET state='withdrawn'")
+            elif invalid == 'resolution-revision':
+                c.execute("UPDATE requests SET resolution=json_set(resolution,'$.revision',99)")
+            elif invalid == 'body':
+                c.execute("UPDATE revisions SET body=json_set(body,'$.title','changed')")
+            else:
+                snap = json.loads(c.execute('SELECT snapshot FROM kanban_projections').fetchone()[0])
+                if invalid == 'unstamped':
+                    snap['ask'].pop('release_target')
+                else:
+                    snap[{'remote': 'remote', 'snapshot-task': 'task', 'snapshot-session': 'session'}[invalid]] = 'foreign'
+                c.execute('UPDATE kanban_projections SET snapshot=?', (json.dumps(snap),))
+    assert get(client).json() == {'requests': []}
+
+
 def test_query_requires_exact_identifiers(tmp_path, monkeypatch):
     client, store, board, hr = endpoint(tmp_path, monkeypatch)
     assert client.get(PREFIX + '/task-requests').status_code == 422

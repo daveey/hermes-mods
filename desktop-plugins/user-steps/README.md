@@ -23,6 +23,11 @@ outcomes and producer choices (including Release / Don’t release). It reuses t
 same global operation lock, idempotency intent and authoritative operation
 readback as the session UI, without requiring the owning chat to be focused.
 There is no task-specific POST endpoint or generic task-unblock mutation.
+The task reader also returns already-recorded exact bound requests after the
+current offer closes. This is result discovery, not renewed consent: resolution
+locks the choices, and the original operation/receipt endpoints determine pending,
+failed, delivered or remaining-dependency results even after a hard reload. No
+request scope or success assertion is persisted in browser storage.
 
 Reads poll at the normal queue interval and refresh on decision-change events.
 Scope switches immediately remove the previous task's rows and ignore late
