@@ -1113,6 +1113,9 @@ def validate(raw_steps: Any, reply: str, open_steps: list[dict], dropped: Option
         # Options keep their full text: migration only turns ones literally present in the
         # source into buttons, so a cut-off label would never match (or would show mid-word).
         opts = [re.sub(r"\s+", " ", str(o)).strip()[:OPTION_MAX] for o in (s.get("options") or []) if str(o).strip()]
+        if re.search(r'\b(?:hermes\s+kanban\s+)?release\s+t_[0-9a-f]+\b', text + '\n' + span, re.I):
+            why("native_release_required", text)
+            continue  # Done cannot authenticate a release command in another chat
         if not text or not span:
             why("missing_text" if not text else "missing_span", text or span)
             continue
@@ -1638,6 +1641,8 @@ def add_step(session_id: str, question: str, options: list, *, ledger: Optional[
     """Public helper (session-outcome): record one explicit ask, no extraction. ``options`` are labels or
     {label, value}; two or more make a ``choose`` step whose labels become its buttons. An open step with the
     same question in this chat is returned instead of a duplicate. Grants nothing."""
+    if re.search(r'\b(?:hermes\s+kanban\s+)?release\s+t_[0-9a-f]+\b', str(question or ''), re.I):
+        raise ValueError('A Done user-step cannot release a card. Use action_request cardAsk for its native Release button.')
     q = re.sub(r"\s+", " ", str(question or "")).strip()[:300]
     if not session_id or not q:
         raise ValueError("session_id and question are required")
