@@ -1113,7 +1113,7 @@ def validate(raw_steps: Any, reply: str, open_steps: list[dict], dropped: Option
         # Options keep their full text: migration only turns ones literally present in the
         # source into buttons, so a cut-off label would never match (or would show mid-word).
         opts = [re.sub(r"\s+", " ", str(o)).strip()[:OPTION_MAX] for o in (s.get("options") or []) if str(o).strip()]
-        if re.search(r'\b(?:hermes\s+kanban\s+)?release\s+t_[0-9a-f]+\b', text + '\n' + span, re.I):
+        if _RELEASE_COMMAND.search(text + '\n' + span):
             why("native_release_required", text)
             continue  # Done cannot authenticate a release command in another chat
         if not text or not span:
@@ -1636,12 +1636,18 @@ def current_publication_turn(ledger, session_id):
     return None
 
 
+# A release command for a card id, tolerating markdown/quote/filler between the verb and the id
+# (`release t_x`, release **t_x**, release: t_x, release card t_x, release --runs 5 t_x).
+_RELEASE_COMMAND = re.compile(
+    r"\brelease\b(?:[\s`'\"*<>:()\[\]\-]|\b(?:card|task|the|runs?|\d+)\b)*t_[0-9a-f]+\b", re.I)
+
+
 def add_step(session_id: str, question: str, options: list, *, ledger: Optional["Ledger"] = None,
              now: Optional[float] = None) -> dict:
     """Public helper (session-outcome): record one explicit ask, no extraction. ``options`` are labels or
     {label, value}; two or more make a ``choose`` step whose labels become its buttons. An open step with the
     same question in this chat is returned instead of a duplicate. Grants nothing."""
-    if re.search(r'\b(?:hermes\s+kanban\s+)?release\s+t_[0-9a-f]+\b', str(question or ''), re.I):
+    if _RELEASE_COMMAND.search(str(question or '')):
         raise ValueError('A Done user-step cannot release a card. Use action_request cardAsk for its native Release button.')
     q = re.sub(r"\s+", " ", str(question or "")).strip()[:300]
     if not session_id or not q:

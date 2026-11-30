@@ -4,7 +4,10 @@ from test_withdrawal import core
 
 
 @pytest.mark.parametrize('command', ['release t_abc123', 'hermes kanban release t_abc123',
-                                    'release\nt_abc123'])
+                                    'release\nt_abc123', 'release `t_abc123`', 'release **t_abc123**',
+                                    'release "t_abc123"', 'release: t_abc123', 'release <t_abc123>',
+                                    'release card t_abc123', 'release the card t_abc123',
+                                    'hermes kanban release --runs 5 t_abc123', 'RELEASE T_ABC123'])
 def test_release_in_other_chat_never_becomes_done_tile(tmp_path, command):
     text = 'Type `' + command + '` in the owning chat, then click Done here.'
     reasons = []

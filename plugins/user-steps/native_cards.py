@@ -11,7 +11,11 @@ def request_for(mirror, owner, target):
     core._object(target, fields)
     if any(not isinstance(target[k], str) or not re.fullmatch('[A-Za-z0-9_.-]+', target[k]) for k in fields):
         raise core.ActionError('Invalid remote card identity')
-    if target['ownerGateway'] != mirror.remote.gateway():
+    try:
+        local_gateway = mirror.remote.gateway()
+    except (OSError, ImportError) as exc:  # hub view/courier identity unavailable: same 409 as the remote path
+        raise core.ActionError('Remote ask unavailable; retry native lookup, not an ad-hoc copy', 409) from exc
+    if target['ownerGateway'] != local_gateway:
         return mirror.remote.request_for(owner, target)
     if target['ownerProfile'] != owner['profile']:
         raise core.ActionError('Current linked local ask unavailable on this profile', 409)
