@@ -388,8 +388,20 @@ export function stripHashes(text) {
     .replace(SHA_RE, '')
     .replace(/\(\s*\)/g, '')
     .replace(/\s+/g, ' ')
+    .replace(/\(\s+/g, '(')
+    .replace(/\s+\)/g, ')')
     .replace(/[\s:;,-]+$/, '')
     .trim()
+}
+
+// A title cut mid-hash ("hub-status 57…"): a hex run holding a digit, ending at the ellipsis.
+const CUT_SHA_RE = /\b(?=[0-9a-f]*\d)[0-9a-f]{1,39}…/gi
+const BLOCKER_FALLBACK = { turn: 'Active chat', kanban: 'Task board card', cron: 'Scheduled background job' }
+
+/** Display text for a Waiting on row: chat and card titles are agent-written and can carry hashes, even cut mid-hash. */
+export function blockerText(text) {
+  if (text == null) return null
+  return stripHashes(String(text).replace(CUT_SHA_RE, '…')).replace(/\s+…/g, '…')
 }
 
 export function humanizeSubject(subject) {
@@ -439,7 +451,13 @@ export function summaryBullets(v) {
 
 /** Structured blockers when waiting, falling back to parsing legacy deferral_reason strings cleanly. */
 export function deriveBlockers(v) {
-  if (Array.isArray(v?.blockers)) return v.blockers
+  if (Array.isArray(v?.blockers)) {
+    return v.blockers.filter(b => b && typeof b === 'object').map(b => ({
+      ...b,
+      label: blockerText(b.label) || BLOCKER_FALLBACK[b.kind] || 'Background work',
+      detail: blockerText(b.detail) || null
+    }))
+  }
   const active = v?.progress || v?.force_request
   if (!active || v?.progress?.state === 'applying') return []
   const raw = String(v?.deferral_reason || '').trim()
@@ -557,7 +575,7 @@ export function createVersionStore(api = options => window.hermesDesktop.api(opt
       const operation = !v.force_request || v.operation?.requested_at >= v.force_request.requested_at ? v.operation : null
       if (['failed', 'deferred'].includes(operation?.phase)) {
         $message.set(stripHashes(operation.reason || 'Update deferred') || 'Update deferred'); setBusy(false)
-      } else if (v.human_deferral) $message.set(v.human_deferral)
+      } else if (v.human_deferral) $message.set(blockerText(v.human_deferral))
       else if (v.deferral_reason) {
         const parsed = deriveBlockers(v)
         $message.set(parsed.length ? (parsed.length === 1 ? parsed[0].label : `${parsed[0].label} +${parsed.length - 1} more`) : (stripHashes(v.deferral_reason) || v.deferral_reason))

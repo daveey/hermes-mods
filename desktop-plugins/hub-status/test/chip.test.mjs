@@ -555,3 +555,51 @@ test('legacy deferral_reason strings drop gateway daemon noise and keep English 
   assert.ok(blockers.every(b => b.kind === 'cron' && b.action === 'stop'))
   assert.equal(m.stripHashes('Fix defaced layout at a61d6a3958 [author] (t_01a20505d1103ebf) PR #42'), 'Fix defaced layout at')
 })
+
+test('Waiting on rows never show git hashes from chat or card titles, even when a title is cut mid-hash', async () => {
+  // Label shapes from a recorded Mac payload: agent-written card titles embed a short hash, and the
+  // stored chat title derived from one is cut mid-hash ("57…") before its " #3" suffix.
+  const turnTitle = 'Watch: check the real update panel on the MacBook at the next Desktop app update (hub-status 57… #3'
+  const cardTitle = 'Watch: check the real update panel on the MacBook at the next Desktop app update (hub-status 57ec7724)'
+  const v = {
+    state: 'building', commits: 0, changes: [], desktop_swap_pending: true,
+    app_changes: [{ subject: 'fix(desktop): pinned sessions resolve in the project tree' }],
+    human_deferral: `${cardTitle} +3 more`,
+    blockers: [
+      { key: 'build:desktop', kind: 'build', id: 'desktop', profile: 'default', label: 'Building Desktop app update', detail: 'Compiling and signing in the background', action: null, action_label: null },
+      { key: 'turn:default:20261129_120000_ab12cd', kind: 'turn', id: '20261129_120000_ab12cd', profile: 'default', holder: 'proc:turn:platform=desktop', label: turnTitle, detail: 'Active chat · running', action: 'force', action_label: 'Pause & update' },
+      { key: 'kanban:default:t_01a224a3eccbc50f', kind: 'kanban', id: 't_01a224a3eccbc50f', profile: 'default', label: cardTitle, detail: 'Card worker · running 69356409f915', action: 'force', action_label: 'Skip wait' },
+      { key: 'turn:default:s_hash_only', kind: 'turn', id: 's_hash_only', profile: 'default', label: 'a61d6a3958 (t_01a20505d1103ebf)', detail: 'Active chat · running', action: 'force', action_label: 'Pause & update' }
+    ]
+  }
+  const blockers = m.deriveBlockers(v)
+  // Actions still target the real ids; only the display text is cleaned.
+  assert.deepEqual(blockers.map(b => [b.key, b.id, b.kind, b.action, b.action_label]),
+    v.blockers.map(b => [b.key, b.id, b.kind, b.action, b.action_label]))
+  assert.equal(blockers[1].holder, 'proc:turn:platform=desktop')
+  assert.deepEqual(blockers.map(b => b.label), [
+    'Building Desktop app update',
+    'Watch: check the real update panel on the MacBook at the next Desktop app update (hub-status… #3',
+    'Watch: check the real update panel on the MacBook at the next Desktop app update (hub-status)',
+    'Active chat'
+  ])
+  assert.equal(blockers[2].detail, 'Card worker · running')
+  assert.equal(blockers[0].detail, 'Compiling and signing in the background')
+
+  const store = m.createVersionStore(async o => o.path.endsWith('/ping') ? { api: 3 } : v)
+  await store.refresh()
+  assert.equal(store.$message.get(), 'Watch: check the real update panel on the MacBook at the next Desktop app update (hub-status) +3 more')
+  const tree = m.VersionSection({ store })
+  const region = findAll(tree, n => n.props?.role === 'region' && n.props?.['aria-label'] === 'Waiting on')[0]
+  assert.ok(region, 'Waiting on region renders')
+  assert.equal(findAll(region, n => n.props?.className === 'hs-blk-row').length, 4)
+  const shown = [
+    ...collectText(region),
+    ...findAll(region, n => typeof n.props?.title === 'string').map(n => n.props.title)
+  ].join(' | ')
+  assert.doesNotMatch(shown, /\b(?=[0-9a-f]*\d)[0-9a-f]{7,40}\b/i)
+  assert.doesNotMatch(shown, /\b(?=[0-9a-f]*\d)[0-9a-f]+…/i)
+  assert.doesNotMatch(shown, /\bt_[0-9a-z]{8,}/i)
+  assert.match(shown, /Pause & update/)
+  assert.match(shown, /Skip wait/)
+})
