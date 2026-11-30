@@ -7,7 +7,7 @@ card, the chat, the evidence the rule read and the fix the skill prescribes.
 
 What is scanned: every chat of this gateway with an open linked card (`tasks.session_id`, or an unreleased
 `task_chat_links` row for this gateway), not only the chats a Desktop window watches. Each chat is walked with the
-session-panel feed (`plugins/session-panel/dashboard/feed.py` `Feed.compute` over its `CoreReaders`), so every card
+query-only `raw_evidence.read` over session-panel's `CoreReaders` (no status producer or reducer), so every card
 on a linked card's dependency chain is judged too; and, for BS-notice-undelivered, every chat in `state.db`.
 
 Read-only by construction: every SQLite handle comes from the session-panel `CoreReaders.conn` (`mode=rw` +
@@ -177,7 +177,10 @@ class Sources:
         api, feedmod = load_panel()
         self.api = api
         self.readers = readers if readers is not None else api.CoreReaders()
-        self.feed = feedmod.Feed(self.readers, emit=lambda _payload: None)
+        spec = importlib.util.spec_from_file_location(__name__ + '_raw_evidence', Path(__file__).with_name('raw_evidence.py'))
+        self.raw_evidence = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.raw_evidence)
+        self.chain_limits = (feedmod.CHAIN_DEPTH, feedmod.CHAIN_CARDS, feedmod.TERMINAL)
         self.chain_refs = feedmod.chain_refs
         self.card_id = feedmod.CARD_ID
         self.now = time.time() if now is None else now
@@ -437,7 +440,9 @@ class Sources:
 
     def bundle(self, chat: str) -> Optional[dict]:
         try:
-            return self.feed.compute(chat)
+            depth, cards, terminal = self.chain_limits
+            return self.raw_evidence.read(self.readers, chat, chain_refs=self.chain_refs,
+                                          max_depth=depth, max_cards=cards, terminal=terminal)
         except Exception as e:  # noqa: BLE001
             self.error(f'bundle {chat}', e)
             return None

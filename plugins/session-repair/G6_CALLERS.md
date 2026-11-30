@@ -30,9 +30,13 @@ identity is checked against the served path. `computed_at` is not an expiry.
   diagnostic inputs for repair hypotheses (`BS-*`), completion-grace and
   no-progress predictions. They are not persisted SessionState replacements.
   Their diagnostic thresholds/snapshot retention remain, not status TTLs.
-- Repair `Sources.bundle` still calls session-panel's `Feed.compute` for raw
-  task/dependency evidence. That cross-plugin dependency must remain a raw
-  evidence interface; this change does not own session-panel.
+- Repair `Sources.bundle` uses query-only `raw_evidence.read` for raw task and
+  dependency evidence, without constructing `Feed`, reading panel inputs or
+  calling its reducer. It retains the shared chain-reference parser and reader
+  owner/board selection, hop/card limits, running/terminal stopping and errors.
+  Tests `test_raw_evidence.py` prohibit producer construction and panel reads,
+  retain real linked/unlinked dependencies and error recovery, and exercise the
+  traversal bounds/cycles. `test_readonly.py` retains byte/write/handle guards.
 - Ask-gate local `human_request` content (drop-probe warning/history), newer
   waiting comments and completion `result` prose: ask wording/history and
   action-equivalence evidence only. Canonical lifecycle/ownership still decides
