@@ -210,3 +210,58 @@ def test_repeat_projection_neither_rewalks_shared_details_nor_revalidates_pinned
     expected = m.thaw(warm.bundle)
     expected['computed_seq'] += 1
     assert _typed(m.thaw(projection.bundle)) == _typed(expected)
+
+
+def test_pack_proof_decode_is_handed_to_exactly_one_consumer(observed, monkeypatch):
+    """pack already decodes the text once to prove it; the writer's thaw must
+    reuse that private decode instead of decoding the whole bundle again."""
+    import threading
+    m = observed[2].module
+    original = {'tasks': [{'id': 't1', 'tags': ['a']}], 'cards': {'t1': {'detail': {'n': 1}}}, 'n': 1}
+    reference = _typed(original)
+    decodes = []
+    loads = m._json.loads
+
+    def counted(text, *args, **kwargs):
+        decodes.append(1)
+        return loads(text, *args, **kwargs)
+
+    monkeypatch.setattr(m._json, 'loads', counted)
+    packed = m.pack({'tasks': [{'id': 't1', 'tags': ['a']}], 'cards': {'t1': {'detail': {'n': 1}}}, 'n': 1})
+    assert type(packed) is m.PackedMap and len(decodes) == 1
+    first = m.thaw(packed)
+    assert len(decodes) == 1, 'the first whole-bundle consumer decoded the proven text a second time'
+    assert _typed(first) == reference
+    # The handoff transfers ownership once: later consumers decode the immutable text.
+    first['tasks'][0]['tags'].append('mutated')
+    first['cards']['t1']['detail']['n'] = 'mutated'
+    second = m.thaw(packed)
+    assert len(decodes) == 2 and second is not first
+    assert _typed(second) == reference and _typed(m.thaw(packed)) == reference
+    assert packed == m.freeze(original) and packed['tasks'][0]['tags'] == ('a',)
+    # Item access before any thaw must not expose or consume the private decode.
+    again = m.pack({'tasks': [{'id': 't1', 'tags': ['a']}], 'cards': {'t1': {'detail': {'n': 1}}}, 'n': 1})
+    assert _typed(m.thaw(again['tasks'])) == _typed(original['tasks'])
+    assert again == packed and len(again._fresh) == 1
+    claimed = m.thaw(again)
+    assert again['tasks'][0]['tags'] == ('a',)
+    claimed['tasks'].clear()
+    assert _typed(m.thaw(again)) == reference
+    # Concurrent consumers never share one mutable graph.
+    racing = m.pack({'tasks': [{'id': 't1', 'tags': ['a']}], 'cards': {'t1': {'detail': {'n': 1}}}, 'n': 1})
+    results, gate = [], threading.Barrier(8)
+
+    def consume():
+        gate.wait(10)
+        results.append(m.thaw(racing))
+
+    threads = [threading.Thread(target=consume) for _ in range(8)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(10)
+    assert len(results) == 8 and len({id(value) for value in results}) == 8
+    assert len({id(value['tasks']) for value in results}) == 8
+    assert all(_typed(value) == reference for value in results)
+    with pytest.raises(TypeError):
+        racing._fresh = [original]

@@ -57,11 +57,18 @@ class PackedMap(Mapping):
     `pack` builds one, after proving the text decodes to an equal value.
     Scalar items and container lengths are readable without decoding; any
     other item access decodes and deep-freezes (compatibility, not a hot path).
-    """
-    __slots__ = ('_text', '_keys', '_head', '_sizes')
 
-    def __init__(self, text, keys, head, sizes):
+    `pack`'s proof already decoded the text into a private graph nothing else
+    references. `thaw` gives that graph to exactly one consumer (the writer)
+    instead of decoding again; it is never read in place, and every later
+    consumer decodes the immutable text.
+    """
+    __slots__ = ('_text', '_keys', '_head', '_sizes', '_fresh')
+
+    def __init__(self, text, keys, head, sizes, decoded=None):
         object.__setattr__(self, '_text', text)
+        # One-shot ownership transfer; list.pop is the atomic claim.
+        object.__setattr__(self, '_fresh', [] if decoded is None else [decoded])
         object.__setattr__(self, '_keys', keys)
         object.__setattr__(self, '_head', MappingProxyType(head))
         object.__setattr__(self, '_sizes', MappingProxyType(sizes))
@@ -117,7 +124,8 @@ def pack(value: Any) -> Any:
         return freeze(value)
     try:
         text = _json.dumps(value, allow_nan=False, separators=(',', ':'))
-        if _json.loads(text) != value:
+        decoded = _json.loads(text)
+        if type(decoded) is not dict or decoded != value:
             return freeze(value)
     except (TypeError, ValueError, RecursionError):
         return freeze(value)
@@ -129,7 +137,7 @@ def pack(value: Any) -> Any:
             sizes[key] = len(item)
         else:
             return freeze(value)
-    return PackedMap(text, tuple(value), head, sizes)
+    return PackedMap(text, tuple(value), head, sizes, decoded)
 
 
 def length(value: Any, key, default=0) -> int:
@@ -189,7 +197,10 @@ def thaw(value):
     if type(value) in _SCALAR_TYPES:
         return value
     if type(value) is PackedMap:
-        return _json.loads(value._text)
+        try:
+            return value._fresh.pop()
+        except IndexError:
+            return _json.loads(value._text)
     if type(value) is FrozenMap:
         return {k: (v if type(v) in _SCALAR_TYPES else thaw(v)) for k, v in value._data.items()}
     if isinstance(value, Mapping):
