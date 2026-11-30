@@ -2293,13 +2293,26 @@ def kanban_asks(session_id: str, user_msg: str = "", *, boards=None, db: Optiona
                     f"SELECT DISTINCT task_id FROM kanban_notify_subs WHERE chat_id IN ({marks})", tuple(chats))}
             except sqlite3.Error:
                 linked = set()
+            # Canonical shepherd links need not have legacy notification rows.
+            # Qualify their namespace; a foreign/released link is not this chat's ask.
+            try:
+                owner = server_owner(session_id)
+                gateway = c.execute('SELECT gateway_id FROM kanban_sync_state LIMIT 1').fetchone()
+                if gateway and gateway[0] == owner.get('gatewayId'):
+                    linked.update(r[0] for r in c.execute(
+                        f"SELECT DISTINCT task_id FROM task_chat_links WHERE chat_session IN ({marks}) "
+                        "AND released=0 AND kind IN ('created','shepherd') AND chat_gateway=? "
+                        "AND COALESCE(NULLIF(chat_profile,''),'default')=?",
+                        (*chats, gateway[0], owner.get('profile', 'default'))))
+            except (sqlite3.Error, ValueError):
+                pass  # old boards retain their existing notification membership
             ids = linked | named
             if not ids:
                 continue
             cols = {r[1] for r in c.execute("PRAGMA table_info(tasks)")}
             title_col = "title" if "title" in cols else "''"
             rows = c.execute(
-                f"SELECT id, human_request, {title_col} FROM tasks WHERE status='blocked' "
+                f"SELECT id, human_request, {title_col} FROM tasks WHERE status IN ('blocked','triage') "
                 f"AND human_request IS NOT NULL AND id IN ({','.join('?' * len(ids))})", tuple(sorted(ids))).fetchall()
         except sqlite3.Error:
             continue
