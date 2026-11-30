@@ -1,15 +1,18 @@
 # "My sessions disappeared": locate before recovering
 
-Read-only until the user picks what to restore. Answer per session: stored / archived-or-hidden / on another
-connection / never persisted.
+Read-only until the user picks what to restore. Answer per session: stored / archived-or-hidden / no project / on
+another connection / never persisted.
 
 1. **Which connection the app shows.** On the Mac running Hermes Desktop (`tailnet_exec`), read
    `~/Library/Application Support/Hermes/active-profile.json` (`defaultRoute.connectionId` + profile) and
    `connections.json` (every connection: `local`, ssh hubs/minis). Sessions live in the `state.db` of the
    connection that created them; a session made while another connection was active is not "lost".
 2. **Stored records per connection.** Query each connection's `~/.hermes/state.db` and
-   `~/.hermes/profiles/*/state.db` for recent `source in ('desktop','tui','cli')` rows: `id, title, archived,
-   hidden, message_count, end_reason, started_at`. `archived=1` or `hidden=1` drops a session from the sidebar
+   `~/.hermes/profiles/*/state.db` for recent `source in ('desktop','tui','cli')` rows: `id, title, cwd,
+   archived, hidden, message_count, end_reason, started_at`. "Missing from Projects" with `cwd` NULL is a
+   chat created while no project was active: it sits in the loose chat list, not lost (compare `cwd` with
+   `desktop_project list` `primary_path`s). `desktop_project switch` moves only the calling chat, so the user
+   moves others from the sidebar. `archived=1` or `hidden=1` drops a session from the sidebar
    with its transcript intact; `end_reason` like `*_orphan_reap` is a reaper end, not an archive reason. There is
    no archive audit column, so do not claim who archived it.
 3. **Ids seen but never stored.** Regex session ids (`YYYYMMDD_HHMMSS_xxxxxx`) out of `logs/gui.log*`,
