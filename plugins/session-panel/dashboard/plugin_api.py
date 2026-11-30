@@ -3616,7 +3616,10 @@ def _run(f) -> None:
                         timing = f.__dict__.setdefault('timing', {})
                         timing['duty_deferrals'] = timing.get('duty_deferrals', 0) + 1
                     else:
-                        tick_started = time.monotonic()
+                        # The next floor is measured from tick dispatch, not the
+                        # iteration's earlier heartbeat/lock/keyed maintenance.
+                        # Variable prework must not shorten successive tick gaps.
+                        tick_started = last = time.monotonic()
                         f.__dict__['_full_pass'] = (tick_started, 0.0)  # a pass that raises earns no rest
                         f.tick()
                         ended = time.monotonic()
