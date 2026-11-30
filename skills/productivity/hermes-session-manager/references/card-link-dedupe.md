@@ -21,11 +21,17 @@ Use when the user wants each open card linked from only one chat.
    `~/.hermes/bin/hermes-core-python` from `~/.hermes/hermes-agent`. The `hermes kanban notify-unsubscribe` CLI costs
    ~13 s per call (startup), so 100+ removals take half an hour; in-process takes ~30 s.
 5. Wait ~60–90 s, recount, and diff the leftovers against your backup by `created_at` (a newer row = re-added).
+6. Attribute each leftover by its sub's `delivery_metadata.reason` before naming a cause: only counted reasons make a
+   link; `touch` is in `UNCOUNTED_SUB_REASONS` and never does. Guessing from timing blamed comments wrongly.
 
 ## Producers that re-add duplicates (say so; don't loop removing)
-- `kanban_comment` subscribes the commenting chat, so a card under live discussion regains shepherds within minutes.
-  Unsubscribe your own chat after any comment you post during the cleanup.
-- Stuck-card escalation (`stranded_park_escalated`) subscribes the standing triage chat as `shepherd` each time.
+- Explicit `hermes kanban notify-subscribe` defaults to reason `shepherd` (counted), and this skill's "Existing work"
+  route used to tell chats to run it on cards another chat owns: the largest source.
+- Stuck-card escalation (`kanban_stranded_park` desk subscribe/link) and the release offer (`kanban_release_offer`,
+  promotes `touch` → `shepherd`) link the standing triage chat on top of the owner.
+- `kanban_owner_*` chats linked as `created` beside the human creator chat.
 - Origin restore re-adds a `reason: origin` sub for a creator chat you unsubscribed.
+- Not a producer: `kanban_comment` subscribes the commenter as `touch` (uncounted). Still unsubscribe your own chat
+  afterwards so it doesn't receive the card's notices.
 A lasting "one chat per card" rule is a Hermes core change (notify the owner instead of subscribing); propose it, and
 record the producer as a HERMES-NOTE on the open card for that area.

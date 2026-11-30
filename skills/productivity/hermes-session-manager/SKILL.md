@@ -22,7 +22,7 @@ Route quickly, recover stalled work, and verify closeout in the originating sess
 | Route | When | Do |
 |---|---|---|
 | **Answer here** | A few tool calls: status, "what's blocked", a lookup | Answer from the ledger and one fresh read |
-| **Existing work** | A card or session already owns it | Comment on the card (`kanban_comment`) or resume that session with the message; reply with the id. A comment subscribes this chat (`via=subscribed`); that link doesn't hold the chat open for work, so bind it with `hermes kanban --board <b> notify-subscribe <task> --platform tui --chat-id <this session>` (`kanban_origin_adopt` is for cross-gateway courier adoption only) and read back `outcome` = `waiting` on that card |
+| **Existing work** | A card or session already owns it | Comment on the card (`kanban_comment`) or resume that session with the message; reply with the id. A comment subscribes this chat (`via=subscribed`); that link doesn't hold the chat open for work. Only if no other live chat already owns the card (a second owner doubles its sidebar link), bind it with `hermes kanban --board <b> notify-subscribe <task> --platform tui --chat-id <this session>` (`kanban_origin_adopt` is for cross-gateway courier adoption only) and read back `outcome` = `waiting` on that card |
 | **New work** | Anything bigger or long-running | `kanban_create` a card with acceptance criteria (never `hermes kanban create` from a shell, so it links to this chat); reply with the card id at once |
 
 Never wait on a worker inside a turn and never predict its result. For a user-requested separate chat that preserves stopped work without restarting it, follow [Preservation handoff](references/preservation-handoff.md).
