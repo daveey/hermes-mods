@@ -215,11 +215,14 @@ def handle(args: dict, session_id: str | None = None, **_kw) -> str:
             result = json.loads(out)
         except ValueError:
             result = None
-        if isinstance(result, dict) and result.get("ok") is False and not result.get("reason"):
+        if isinstance(result, dict) and result.get("ok") is False:
             error = str(result.get("error", "")).casefold()
-            if error == "session not found" or error in (
-                    '404: {"detail":"session not found"}', '404: {"detail": "session not found"}'):
-                result.update(reason="session_not_found", target=args["target"], recovery=(
+            missing = result.get("reason") == "not_found" or (not result.get("reason") and (
+                error == "session not found" or error in (
+                    '404: {"detail":"session not found"}', '404: {"detail": "session not found"}')))
+            if missing:
+                result.setdefault("reason", "session_not_found")
+                result.update(target=args["target"], recovery=(
                     "Use action=list on the intended gateway, verify the profile, and copy the full session ref. "
                     "Do not shorten IDs or retry the same missing target; no alternate session was contacted."))
                 out = json.dumps(result)

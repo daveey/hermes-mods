@@ -107,6 +107,16 @@ def test_missing_session_preserves_refusal_with_identity_recovery(monkeypatch, e
     assert len(calls) == 1  # no fuzzy lookup or automatic resend
 
 
+def test_native_not_found_preserves_typed_reason_and_safety(monkeypatch):
+    response = {"ok": False, "delivered": False, "status": "refused", "retry_safe": True,
+                "reason": "not_found", "transport": "local_owner",
+                "error": "Local gateway owner refused the request; nothing was submitted."}
+    monkeypatch.setattr(sm, "_relay", lambda *args: json.dumps(response))
+    out = json.loads(sm.handle({"action": "read", "target": "@session:default/local-1234"}))
+    assert all(out[k] == v for k, v in response.items())
+    assert "profile" in out["recovery"]
+
+
 @pytest.mark.parametrize("response", [
     {"ok": True, "messages": [{"content": "session not found"}]},
     {"ok": False, "error": "gateway unavailable"},
