@@ -411,11 +411,16 @@ class SourcePart:
     invalidated_keys: frozenset = frozenset()
 
     def __post_init__(self):
+        # One traversal for the whole part: the same Membership/CardKey
+        # instances recur across memberships, scope_memberships and scope_keys,
+        # and are validated once here instead of once per field. Every value is
+        # still validated by this construction; nothing is trusted across parts.
+        validated = {}
         for name in ('rows', 'edges', 'remote_parents', 'details', 'observations',
                      'scope_keys', 'scope_receipts', 'metrics', 'stale_scope_keys', 'scope_memberships', 'scope_rows'):
-            object.__setattr__(self, name, freeze(getattr(self, name)))
+            object.__setattr__(self, name, freeze(getattr(self, name), _validated=validated))
         for name in ('memberships', 'errors'):
-            object.__setattr__(self, name, freeze(getattr(self, name)))
+            object.__setattr__(self, name, freeze(getattr(self, name), _validated=validated))
         object.__setattr__(self, 'tombstones', frozenset(self.tombstones))
         object.__setattr__(self, 'invalidated_keys', frozenset(self.invalidated_keys))
 
