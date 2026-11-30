@@ -1,6 +1,8 @@
 """Hub update contract against disposable Git and the real core force writer."""
+from datetime import datetime, timezone
 import importlib.util
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -119,6 +121,43 @@ def test_version_status_copy_counts_app_changes(commits, app_changes, swap, expe
         commits=commits, app_changes=app_changes, running="a" * 40,
         applied="a" * 40, target="b" * 40, desktop_swap_pending=swap,
     ) == expected
+
+
+@pytest.mark.parametrize("commits,app_changes,state,expected", [
+    (0, 2, "building", "2 app changes · building the app update"),
+    (0, 1, "building", "1 app change · building the app update"),
+    (0, 0, "building", "Building the app update"),
+    (0, 2, "failed", "2 app changes · app build failed, retries automatically"),
+    (0, 0, "failed", "App build failed, retries automatically"),
+    (0, 2, "ready", "2 app changes ready · restarts Desktop to finish"),
+    (3, 0, "building", "3 changes ready · restarts Desktop when ready"),
+])
+def test_version_status_copy_never_calls_an_unbuilt_app_update_ready(commits, app_changes, state, expected):
+    module = load("version")
+    assert module._version_status_copy(
+        commits=commits, app_changes=app_changes, running="a" * 40, applied="a" * 40,
+        target="b" * 40, desktop_swap_pending=True, state=state,
+    ) == expected
+
+
+@pytest.mark.parametrize("record,state,expected", [
+    ({"status": "building", "pid": os.getpid()}, "building", "1 app change · building the app update"),
+    ({"status": "failed", "error": "codesign failed"}, "failed",
+     "1 app change · app build failed, retries automatically"),
+])
+def test_version_never_calls_an_unbuilt_app_update_ready_end_to_end(desktop_update, record, state, expected):
+    # The real Mac panel read "2 app changes ready" above "Building Desktop app update" while
+    # the app was still compiling (2026-11-28 21:34 PST, card t_01a224a3eccbc50f).
+    f = desktop_update
+    state_file = f.core.state_dir(f.home) / "state.json"
+    state_file.parent.mkdir(parents=True)
+    state_file.write_text(json.dumps({**record, "sha": f.target,
+                                      "updated_at": datetime.now(timezone.utc).isoformat()}))
+    state_file.chmod(0o600)
+    result = f.module.view(f.home, f.root)
+    assert result["state"] == state and result["desktop_swap_pending"] is True
+    assert result["version_status"] == expected
+    assert "ready" not in result["version_status"]
 
 
 def test_version_status_copy_retains_default_app_change_count():

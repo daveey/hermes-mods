@@ -89,6 +89,7 @@ def _version_status_copy(
     target: str | None,
     desktop_swap_pending: bool | None,
     app_changes: int = 0,
+    state: str | None = None,
 ) -> str:
     if commits > 0:
         count = commits + app_changes
@@ -97,9 +98,18 @@ def _version_status_copy(
             return f"{noun} · restarts Desktop when ready"
         return f"{noun} · no app restart needed"
     if desktop_swap_pending is True:
+        noun = None
         if app_changes > 0:
-            noun = "1 app change ready" if app_changes == 1 else f"{app_changes} app changes ready"
-            return f"{noun} · restarts Desktop to finish"
+            noun = "1 app change" if app_changes == 1 else f"{app_changes} app changes"
+        # Only a finished build is "ready": the panel lists "Building Desktop app update" right
+        # below this line, and a failed build is retried by the updater (after 2 h or a new head).
+        if state == "building":
+            return f"{noun} · building the app update" if noun else "Building the app update"
+        if state == "failed":
+            return (f"{noun} · app build failed, retries automatically" if noun
+                    else "App build failed, retries automatically")
+        if noun:
+            return f"{noun} ready · restarts Desktop to finish"
         return "App update ready · restarts Desktop to finish"
     if running and applied and running != applied and (not target or applied == target):
         return "Update installed · backend refreshes between turns"
@@ -196,6 +206,7 @@ def view(home=None, checkout=None):
         applied=result.get("applied"),
         target=target,
         desktop_swap_pending=result.get("desktop_swap_pending"),
+        state=result.get("state"),
     )
 
     from hermes_cli.core_update_force import read_force_request, running_turn_count
