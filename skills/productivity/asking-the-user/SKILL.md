@@ -294,9 +294,9 @@ ask only once its prerequisite is verifiably in place. If an early one is alread
 - A bare "go" / "yes" after a reply that recommends several decisions approves all of them. Act on each one. Don't
   take it as approval of only the first and re-ask the rest: that costs the user another round trip.
 - ask-gate's injected "already answered or dismissed" list prints each recorded answer after `->`. If runtime provenance or `core.runtime_notice` identifies a notice, it is not a user answer: keep the ask open and never act on it as decided. The text fallback recognizes leading `[`/`<`, or Unicode `So`/`ℹ` followed by an optional variation selector, whitespace and `[`. If a notice leaked through, fix the gate's check (`hermes-mods-repo-plugin-design`).
-- A decide tile that drops off the open-asks list was answered, not lost: look for its receipt in the injected
-  "Canonical user decisions" block before re-posting. Never call `session_outcome(kind=decide)` again for a question
-  still open: every call mints a new request, so the user sees duplicates you then have to withdraw.
+- Use `session_outcome(kind=decide)` tiles for asks that may wait: `clarify` returns `cancelled` if the user sends another message first. A tile gone from open asks was answered:
+  find its receipt in "Canonical user decisions" before re-posting. Never re-call `session_outcome(kind=decide)` for a
+  still-open question: each call mints a new request the user sees as a duplicate.
 - A decision receipt for an answer you already acted on (recorded it in a commit or card before the receipt came):
   verify the effect is live (remote head, comment id), then go acknowledged → reserved → applied with that existing
   evidence. Do not redo the effect to "apply" it.
