@@ -37,7 +37,7 @@ First distinguish a repair request from a bounded routing acceptance check. For 
 - **"All my sessions are stalled" / every prompt waits minutes / Desktop timeouts, no timing indicators**: backend-wide, the scanner can't see it: `references/backend-wide-stall.md`.
 - **One chat shows only a spinner / no reasoning or progress / partial work vanishes back to the spinner**: prove whether the turn is alive first: `references/backend-wide-stall.md` § One chat shows only a spinner.
 - **"My sessions disappeared" / new chats missing from the sidebar**: `references/missing-sessions.md`.
-- **"Chat isn't accepting my messages"**: this is a transport problem and the scanner can't see it. Follow `references/message-not-delivered.md`.
+- **Chat won't take messages / "busy … Nothing was sent" / "Result unavailable"**: scanner can't see it; `references/message-not-delivered.md`.
 
 ```sh
 # read-only; on the hub (where the boards live), with core's Python. Prints {findings: [...], errors: [...]}
