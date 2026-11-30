@@ -15,11 +15,14 @@ import logging
 import os
 import re
 import sqlite3
+import sys
 import threading
 import time
 import uuid
 from contextlib import contextmanager, nullcontext
 from pathlib import Path
+from types import ModuleType
+from typing import Any
 
 _PANEL_TRACE = contextvars.ContextVar('panel_reconcile_trace', default=None)
 
@@ -139,10 +142,13 @@ def _clear_remote_fresh(key):
 # poll held a web worker thread and the backend answered other Desktop calls with "Timed out connecting to Hermes
 # backend". A remote ask now reaches the queue when its owner's background pass finishes (queue wait included).
 BACKGROUND_WORKERS = 2
-_BACKGROUND_LOCK = threading.Condition()
-_BACKGROUND_PENDING: dict = {}  # owner key -> (mirror, owner, the poll's context, passes wanted), waiting
-_BACKGROUND_RUNNING: set = set()  # owner keys a worker is reconciling now
-_BACKGROUND_WORKERS_ALIVE = 0
+_candidate = ModuleType(__name__ + '_scheduler')
+_candidate.__dict__.update(lock=threading.Condition(), pending={}, running=set(), alive=0,
+    predecessor=sys.modules.get(__name__))
+_BACKGROUND_STATE: Any = sys.modules.setdefault(_candidate.__name__, _candidate)
+_BACKGROUND_LOCK = _BACKGROUND_STATE.lock
+_BACKGROUND_PENDING = _BACKGROUND_STATE.pending
+_BACKGROUND_RUNNING = _BACKGROUND_STATE.running
 # [daveey] Owners whose local pass already ran in this process. A poll for one of them answers from the action
 # store (the last good result) and queues its local pass here instead of running it on the request thread: the
 # local pass re-reads every card binding (222 on the hub, 2026-11-23) through one kept connection per board, and
@@ -182,7 +188,6 @@ def _schedule(mirror, owner, passes, *, wait=True):
 
     Every call, a duplicate included, starts a worker while passes are queued and a slot is free, so a queued
     pass is never left without one (a worker exiting, dying or failing to start is replaced by the next poll)."""
-    global _BACKGROUND_WORKERS_ALIVE
     key = encoded(owner)
     if not _BACKGROUND_LOCK.acquire(blocking=wait):
         return None  # interactive hint refused, not a queued/running pass
@@ -194,9 +199,10 @@ def _schedule(mirror, owner, passes, *, wait=True):
         if queued:
             # Threads do not inherit contextvars: the pass must see the poll's profile.
             _BACKGROUND_PENDING[key] = (mirror, owner, contextvars.copy_context(), frozenset(passes))
-        start = bool(_BACKGROUND_PENDING) and _BACKGROUND_WORKERS_ALIVE < BACKGROUND_WORKERS
+        legacy_alive = getattr(_BACKGROUND_STATE.predecessor, '_BACKGROUND_WORKERS_ALIVE', 0)
+        start = bool(_BACKGROUND_PENDING) and _BACKGROUND_STATE.alive + legacy_alive < BACKGROUND_WORKERS
         if start:
-            _BACKGROUND_WORKERS_ALIVE += 1
+            _BACKGROUND_STATE.alive += 1
     finally:
         _BACKGROUND_LOCK.release()
     if start:
@@ -204,7 +210,7 @@ def _schedule(mirror, owner, passes, *, wait=True):
             threading.Thread(target=_drain_remote, name='user-steps-card-pass', daemon=True).start()
         except BaseException as exc:  # e.g. "can't start new thread": give the slot back; the next poll starts one
             with _BACKGROUND_LOCK:
-                _BACKGROUND_WORKERS_ALIVE -= 1
+                _BACKGROUND_STATE.alive -= 1
                 _BACKGROUND_LOCK.notify_all()
             if not isinstance(exc, Exception):
                 raise
@@ -216,11 +222,10 @@ def _background_idle(timeout):
     """Wait until no background card pass (remote or local) is queued or running (tests); True when idle."""
     with _BACKGROUND_LOCK:
         return _BACKGROUND_LOCK.wait_for(
-            lambda: not _BACKGROUND_WORKERS_ALIVE and not _BACKGROUND_PENDING and not _BACKGROUND_RUNNING, timeout)
+            lambda: not _BACKGROUND_STATE.alive and not _BACKGROUND_PENDING and not _BACKGROUND_RUNNING, timeout)
 
 
 def _drain_remote():
-    global _BACKGROUND_WORKERS_ALIVE
     log = logging.getLogger('user-steps')
     released = False
     try:
@@ -229,7 +234,7 @@ def _drain_remote():
                 if not _BACKGROUND_PENDING:
                     # Leave in the same critical section that saw the queue empty: a pass queued after this
                     # point sees the freed slot and starts a worker.
-                    _BACKGROUND_WORKERS_ALIVE -= 1
+                    _BACKGROUND_STATE.alive -= 1
                     released = True
                     _BACKGROUND_LOCK.notify_all()
                     return
@@ -255,7 +260,7 @@ def _drain_remote():
     finally:
         if not released:  # died on a BaseException: give the slot back (the next poll starts a replacement)
             with _BACKGROUND_LOCK:
-                _BACKGROUND_WORKERS_ALIVE -= 1
+                _BACKGROUND_STATE.alive -= 1
                 _BACKGROUND_LOCK.notify_all()
 
 

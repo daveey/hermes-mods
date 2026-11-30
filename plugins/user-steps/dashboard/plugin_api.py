@@ -423,7 +423,10 @@ def create_router(ledger_dir: Optional[Path] = None, state_db: Optional[Path] = 
         finally:
             await run_in_threadpool(stop_delivery)
 
-    async def ensure_recovered():
+    async def ensure_recovered(request: Request):
+        # Queue reads cannot await registration, loader locks or filesystem work.
+        if getattr(request.scope.get('route'), 'endpoint', None) is requests:
+            return
         # A sync dependency would queue before the isolated endpoint can start.
         key = str(_load('core').home().resolve())
         if key not in recovered:
@@ -571,12 +574,17 @@ def create_router(ledger_dir: Optional[Path] = None, state_db: Optional[Path] = 
         return out
 
     def prepare_queue(session, phase):
+        phase('outbox_registration')
+        recover_once()
         phase('owner')
         own = owner(session)
         phase('mirror')
         producer = mirror()
         reconcile = getattr(producer, 'reconcile_queue', None)
-        reconcile(own, FEED_FRESH_S) if reconcile is not None else producer.reconcile(own)
+        if reconcile is not None:
+            reconcile(own, FEED_FRESH_S)
+        elif producer.reconcile(own, strict=True) is False:
+            raise RuntimeError('Queue reconciliation deferred')
         phase('migration_chat')
         st = migrate(own)
         phase('retire_moot')
@@ -601,7 +609,7 @@ def create_router(ledger_dir: Optional[Path] = None, state_db: Optional[Path] = 
                      queue_module.uncached_scope() if owner_resolver is not None else '')
         return (str(queue_core.home()), str(ledger_dir), str(state_db),
                 str(id(action_store)) if action_store is not None else '', principal)
-    queue = _load('queue_snapshot').Queue(queue_scope, prepare_queue, _load('kanban_mirror'))
+    queue = queue_module.Queue(queue_scope, prepare_queue, _load('kanban_mirror'), _on_decision)
     router.queue_idle = queue.idle
     router.queue = queue
 

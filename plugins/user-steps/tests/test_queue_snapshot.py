@@ -170,7 +170,7 @@ def test_scheduler_lock_never_blocks_snapshot_and_reload_shares_custody(tmp_path
                 assert response.status_code == 200
                 previous = api._load('queue_snapshot')
                 current = load_module(previous.__name__, ROOT / 'queue_snapshot.py')
-                replacement = current.Queue(queue.scope, queue.prepare, queue.scheduler)
+                replacement = current.Queue(queue.scope, queue.prepare, queue.scheduler, queue.dispatch)
                 old_key, old_entry = queue.lookup('session-a')
                 new_key, new_entry = replacement.lookup('session-a')
                 assert old_key == new_key and old_entry is new_entry
@@ -183,6 +183,98 @@ def test_scheduler_lock_never_blocks_snapshot_and_reload_shares_custody(tmp_path
                     await asyncio.to_thread(thread.join, 2)
                     assert not thread.is_alive()
                 assert await asyncio.to_thread(queue.idle, 5)
+                await asyncio.to_thread(router.stop_delivery)
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize('resource', ['loader', 'outbox', 'thread_start'])
+def test_queue_get_never_waits_for_registration_or_startup(tmp_path, monkeypatch, resource):
+    api, router, app, mirror = setup(tmp_path)
+    router.queue.prepare = lambda *args: {False: {'requests': []}, True: {'requests': []}}
+    held, release = threading.Event(), threading.Event()
+    runtime = api._load('outbox')
+    lock = api._LOAD_LOCK if resource == 'loader' else runtime._LOCK
+    def holder():
+        with lock:
+            held.set()
+            release.wait(5)
+    original = threading.Thread.start
+    thread = threading.Thread(target=holder) if resource != 'thread_start' else None
+    if thread:
+        thread.start()
+        assert held.wait(1)
+    else:
+        def delayed_start(self):
+            if self.name == 'user-steps-card-pass':
+                held.set()
+                release.wait(5)
+            return original(self)
+        monkeypatch.setattr(threading.Thread, 'start', delayed_start)
+    # Watchdog permits the RED probe to exit even if it blocks the event loop.
+    watchdog = threading.Timer(1.2, release.set)
+    if resource == 'thread_start':
+        original(watchdog)
+    else:
+        watchdog.start()
+    async def scenario():
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://test') as client:
+            try:
+                start = time.monotonic()
+                response = await client.get('/requests?session=session-a')
+                assert time.monotonic() - start < 1
+                assert response.status_code in (200, 503)
+                if response.status_code == 503:
+                    assert 'requests' not in response.json()
+            finally:
+                release.set()
+                await asyncio.to_thread(router.queue_idle, 5)
+                await asyncio.to_thread(router.stop_delivery)
+    try:
+        asyncio.run(scenario())
+    finally:
+        release.set()
+        watchdog.cancel()
+        if thread:
+            thread.join(2)
+
+
+def test_scheduler_reload_retains_two_worker_bound(tmp_path):
+    from types import SimpleNamespace
+    api, router, app, mirror = setup(tmp_path)
+    old = router.queue.scheduler
+    release = threading.Event()
+    entered = [threading.Event() for _ in range(3)]
+    def blocked(index):
+        def run(*args):
+            entered[index].set()
+            assert release.wait(10)
+        return run
+    new = old
+    try:
+        for i in range(2):
+            old._schedule(SimpleNamespace(_reconcile_local=blocked(i)), {'id': str(i)}, ('local',))
+        assert entered[0].wait(1) and entered[1].wait(1)
+        new = load_module(old.__name__, ROOT / 'kanban_mirror.py')
+        new._schedule(SimpleNamespace(_reconcile_local=blocked(2)), {'id': 'new'}, ('local',))
+        assert not entered[2].wait(.2)
+    finally:
+        release.set()
+        assert old._background_idle(5) and new._background_idle(5)
+        router.stop_delivery()
+    assert entered[2].is_set()
+
+
+def test_deferred_compatibility_producer_is_unavailable(tmp_path):
+    api, router, app, mirror = setup(tmp_path)
+    mirror.reconcile_queue = None
+    mirror.reconcile = lambda *args, **kwargs: False
+    async def scenario():
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://test') as client:
+            try:
+                response = await client.get('/requests?session=session-a')
+                assert response.status_code == 503 and 'requests' not in response.json()
+            finally:
+                await asyncio.to_thread(router.queue_idle, 5)
                 await asyncio.to_thread(router.stop_delivery)
     asyncio.run(scenario())
 

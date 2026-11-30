@@ -172,7 +172,7 @@ def test_binding_write_failure_rolls_back_request(tmp_path, monkeypatch):
     assert store.requests(OWNER) == []
 
 
-def test_projection_failure_does_not_hide_rest_queue(tmp_path, monkeypatch):
+def test_projection_failure_preserves_requests_but_exposes_unavailable(tmp_path, monkeypatch):
     from fastapi import FastAPI
     from fastapi.testclient import TestClient
     from test_withdrawal import ROOT, load_module, complete_request
@@ -184,8 +184,8 @@ def test_projection_failure_does_not_hide_rest_queue(tmp_path, monkeypatch):
         raise sqlite3.OperationalError("projection unavailable")
 
     monkeypatch.setattr(mirror, "reconcile", fail)
-    # The Desktop poll enters through reconcile_poll (its remote pass runs in the background); fail it too.
-    monkeypatch.setattr(mirror, "reconcile_poll", lambda owner, fresh_s: fail(owner))
+    # Completed queue capture is strict: a failed source is not a good snapshot.
+    monkeypatch.setattr(mirror, "reconcile_queue", lambda owner, fresh_s: fail(owner))
     api = load_module("mirror_failure_api", ROOT / "dashboard" / "plugin_api.py")
     api.RETRY_INTERVAL_S = 0
     app = FastAPI()
@@ -200,10 +200,10 @@ def test_projection_failure_does_not_hide_rest_queue(tmp_path, monkeypatch):
         )
     )
     response = TestClient(app).get("/requests", params={"session": "session-a"})
-    assert response.status_code == 200
-    assert [r["requestId"] for r in response.json()["requests"]] == [
-        request["requestId"]
-    ]
+    assert response.status_code == 503
+    assert response.json()['detail']['reason'] == 'refresh_failed'
+    assert 'requests' not in response.json()
+    assert [r['requestId'] for r in store.requests(OWNER)] == [request['requestId']]
 
 
 def test_legacy_custom_source_uses_explicit_user_subscription(tmp_path, monkeypatch):

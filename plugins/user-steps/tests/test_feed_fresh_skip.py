@@ -310,7 +310,7 @@ def test_thread_start_failure_is_retried_by_the_next_poll(monkeypatch, caplog):
     mirror_mod.Mirror.reconcile_poll(self, OWNER, 15)  # the poll itself still answers
     assert local == [(OWNER, False)] and remote == []
     assert 'Background card pass not started' in caplog.text
-    assert mirror_mod._BACKGROUND_WORKERS_ALIVE == 0  # no slot leaked
+    assert mirror_mod._BACKGROUND_STATE.alive == 0  # no slot leaked
     monkeypatch.setattr(mirror_mod.threading, 'Thread', real_thread)
     mirror_mod.Mirror.reconcile_poll(self, OWNER, 15)  # a duplicate poll still starts the missing worker
     idle()
@@ -320,9 +320,9 @@ def test_thread_start_failure_is_retried_by_the_next_poll(monkeypatch, caplog):
 def test_a_pass_queued_while_workers_exit_is_not_stranded(monkeypatch):
     """Workers counted but leaving (queue seen empty) when a poll queues: the next poll must start one."""
     self, remote, _ = fake()
-    monkeypatch.setattr(mirror_mod, '_BACKGROUND_WORKERS_ALIVE', mirror_mod.BACKGROUND_WORKERS)  # all mid-exit
+    monkeypatch.setattr(mirror_mod._BACKGROUND_STATE, 'alive', mirror_mod.BACKGROUND_WORKERS)  # all mid-exit
     assert mirror_mod._schedule_remote(self, OWNER) is True  # queued, no free slot
-    monkeypatch.setattr(mirror_mod, '_BACKGROUND_WORKERS_ALIVE', 0)  # they finished leaving
+    monkeypatch.setattr(mirror_mod._BACKGROUND_STATE, 'alive', 0)  # they finished leaving
     assert mirror_mod._schedule_remote(self, OWNER) is False  # duplicate, but it starts a worker
     idle()
     assert remote == [OWNER]
@@ -376,13 +376,13 @@ def test_warm_poll_answers_from_the_store_and_reconciles_local_in_background():
 def test_a_queued_remote_pass_is_widened_to_local_not_duplicated():
     self, remote, local = fake()
     mirror_mod._mark_local_seen(mirror_mod._local_key(self, OWNER))
-    mirror_mod._BACKGROUND_WORKERS_ALIVE, saved = mirror_mod.BACKGROUND_WORKERS, mirror_mod._BACKGROUND_WORKERS_ALIVE
+    mirror_mod._BACKGROUND_STATE.alive, saved = mirror_mod.BACKGROUND_WORKERS, mirror_mod._BACKGROUND_STATE.alive
     try:  # no free worker slot: the passes stay queued so the merge is observable
         assert mirror_mod._schedule(self, OWNER, ('remote',)) is True
         assert mirror_mod._schedule(self, OWNER, ('local',)) is False
         assert mirror_mod._BACKGROUND_PENDING[mirror_mod.encoded(OWNER)][3] == frozenset({'remote', 'local'})
     finally:
-        mirror_mod._BACKGROUND_WORKERS_ALIVE = saved
+        mirror_mod._BACKGROUND_STATE.alive = saved
     mirror_mod._schedule(self, OWNER, ())  # a free slot again: a worker drains the queued pass
     idle()
     assert remote == [OWNER] and local == [(OWNER, False)]

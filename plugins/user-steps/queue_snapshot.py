@@ -40,9 +40,25 @@ def uncached_scope():
 
 
 class Queue:
-    def __init__(self, scope, prepare, scheduler):
+    def __init__(self, scope, prepare, scheduler, dispatch):
         self.scope, self.prepare, self.scheduler = scope, prepare, scheduler
+        self.dispatch, self.pending = dispatch, set()
         self.gates = weakref.WeakKeyDictionary()  # event-loop-owned; never a thread pool
+
+    def kick(self, entry):
+        # Even Thread.start() and scheduler locks belong off the event loop.
+        # Dispatch uses the existing bounded decision lane, not another pool.
+        task = entry.get('dispatch_task')
+        if task is not None and not task.done():
+            return
+        async def invoke():
+            try:
+                await self.dispatch(entry['kick'])
+            except Exception as exc:
+                _log.warning('Queue scheduling deferred error=%s', type(exc).__name__)
+        task = entry['dispatch_task'] = asyncio.create_task(invoke())
+        self.pending.add(task)
+        task.add_done_callback(self.pending.discard)
 
     def gate(self):
         loop = asyncio.get_running_loop()
@@ -74,7 +90,7 @@ class Queue:
             # Retry the same hint even after thread-start failure. Scheduler
             # coalescing forbids a second in-flight invocation of this ticket.
             if entry.get('kick'):
-                entry['kick']()
+                self.kick(entry)
             return
         # Request-side transitions are short and never held during work.
         if not _LOCK.acquire(blocking=False):
@@ -118,7 +134,7 @@ class Queue:
         adapter = SimpleNamespace(_reconcile_local=refresh)
         entry['kick'] = lambda: self.scheduler._schedule(adapter, ticket, ('local',), wait=False)
         try:
-            entry['kick']()
+            self.kick(entry)
         except BaseException:
             entry['running'] = False
             raise
@@ -163,4 +179,9 @@ class Queue:
                 round(now-entry['started'], 3) if entry and entry['data'] is not None else 'unavailable')
 
     def idle(self, timeout=5):
-        return self.scheduler._background_idle(timeout)
+        deadline = time.monotonic() + timeout
+        while any(not task.done() for task in self.pending):
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(.005)
+        return self.scheduler._background_idle(max(0, deadline-time.monotonic()))

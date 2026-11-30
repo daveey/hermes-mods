@@ -302,7 +302,10 @@ returns a last good snapshot no older than 60 s from capture start, or an explic
 retryable 503 (`queue_unavailable`: cold/stale/refresh_failed). A failed capture
 never becomes empty-success. GET does not dispatch decisions. Snapshot refreshes
 coalesce per profile/storage/session and reuse the existing two bounded card-pass
-workers: owner validation, mirror preparation, migration/chat reconciliation,
+workers, with worker-count custody retained across module reloads. Only the short
+scheduler/startup hint uses existing bounded decision-worker admission; registration,
+thread startup and preparation never run inline in queue GET. No new pool or worker
+budget is added. On the card-pass workers: owner validation, mirror preparation, migration/chat reconciliation,
 moot retirement, presentation and JSON serialization all run there. A clean remote
 pass can be shared with the panel for 60 s; asynchronous mirror hints do not certify
 freshness. Exact request owners, revisions and choice IDs are preserved. Cached
