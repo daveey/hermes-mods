@@ -9,7 +9,8 @@ that card ended (2,300 such links, 131 chats on a single incident). A chat that 
 
 Read/send rejects visibly ellipsized targets (`…`, `...`, or literal `\u2026`)
 before transport. Missing-session refusals retain their original error and delivery
-fields and add `reason=session_not_found`, the exact target and recovery guidance:
+fields and add recovery guidance and the exact target, retaining typed `not_found`
+or adding `reason=session_not_found` for legacy errors:
 list sessions on the intended gateway, verify the profile, and copy the full ref.
 No prefix search, profile substitution or automatic resend occurs. Silently
 truncated IDs and incorrect profiles cannot be safely repaired automatically.
