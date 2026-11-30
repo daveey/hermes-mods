@@ -26,6 +26,29 @@ def plain(value, limit):
     return ' '.join(str(value or 'unknown').split())[:limit]
 
 
+def _route_repair_nudge_to_sideband(current: dict, text: str, fp: str) -> bool:
+    """Never spawn ``hermes chat --resume -q`` (injects ``role='user'``) against an interactive session."""
+    chat_id = str(current.get('chat') or '')
+    if not chat_id:
+        return False
+    try:
+        from tui_gateway.kanban_unloaded import find_session_db
+
+        with find_session_db(chat_id) as (db, tip):
+            target = tip or chat_id
+            if db is not None and getattr(db, 'should_route_notice_to_sideband', lambda _id: False)(target):
+                db.append_session_event(
+                    target,
+                    'session_repair',
+                    text,
+                    {'fingerprint': fp, 'finding': current, 'display_text': text},
+                )
+                return True
+    except Exception:
+        pass
+    return False
+
+
 def producer_line(producer):
     state = (producer or {}).get('state')
     if not isinstance(state, dict):
@@ -462,18 +485,21 @@ def process(findings, *, home, now, scan, runner, argv, read_json, write_json, a
                 cmd = argv + ['chat','--resume',current['chat'],'--oneshot','-Q','-q',text]
             try:
                 if not current.get('card') and runner is subprocess.run:
-                    # Wait for admission receipt, not turn completion. Never timeout-kill an owner's resumed work.
-                    proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                            stderr=subprocess.DEVNULL, start_new_session=True)
-                    history['pending']['pid'] = proc.pid
-                    write_json(path, state)
-                    rec = None
-                    until = min(deadline, time.monotonic()+15)
-                    while time.monotonic() < until:
-                        rec = receipt(scan.Sources(), current, text)
-                        if rec or proc.poll() is not None:
-                            break
-                        time.sleep(0.2)
+                    if _route_repair_nudge_to_sideband(current, text, fp):
+                        rec = {'session_id': current['chat'], 'via': 'session_events'}
+                    else:
+                        # Wait for admission receipt, not turn completion. Never timeout-kill an owner's resumed work.
+                        proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                                stderr=subprocess.DEVNULL, start_new_session=True)
+                        history['pending']['pid'] = proc.pid
+                        write_json(path, state)
+                        rec = None
+                        until = min(deadline, time.monotonic()+15)
+                        while time.monotonic() < until:
+                            rec = receipt(scan.Sources(), current, text)
+                            if rec or proc.poll() is not None:
+                                break
+                            time.sleep(0.2)
                 else:
                     runner(cmd, capture_output=True, text=True, timeout=max(1, min(30, deadline-time.monotonic())))
                     rec = receipt(scan.Sources(), current, text)
