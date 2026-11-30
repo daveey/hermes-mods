@@ -213,7 +213,7 @@ def _waiting_cards(fleet, shadow_dir, boards=None):
     from hermes_cli.kanban_db_dispatch import _profile_exists_fn
     token = set_hermes_home_override(kanban_home())
     try:
-        return fleet.waiting_cards(shadow_dir, _profile_exists_fn(), boards=boards)
+        return fleet.waiting_cards(shadow_dir, _profile_exists_fn(), boards=boards, require_fresh=True)
     finally:
         reset_hermes_home_override(token)
 
@@ -255,6 +255,8 @@ def _gateway_section():
                                     waiting=_waiting_cards(fleet, ksc.shadow_path('x').parent, boards))
     # Worker lifecycle events for the panel's timeline: a read-only look at the autoscaler's ledger,
     # [] on every host that has none.
+    if section['waiting'] is None:
+        section['queue_note'] = 'Queue unknown: Board replica/profile policy unavailable or no feed-head observation within 3 minutes.'
     return fleet.with_worker_events(section, fleet.scaler_ledger_path(), now_ms / 1000)
 
 

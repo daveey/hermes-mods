@@ -595,9 +595,26 @@ def test_fleet_route_gateway_section_ignores_unsynced_board_replicas(disk_api, m
                    'lease_holder TEXT, lease_expires INTEGER)')
         db.executemany('INSERT INTO tasks VALUES (?,?,?,?,?,?,?)', [
             (f'{board}_ready', 'Ready', 'ready', 'default', None, None, None),
+            (f'{board}_done', 'Done', 'done', 'default', 1, None, None),
+            (f'{board}_parked', 'Parked', 'scheduled', 'default', None, None, None),
+            (f'{board}_paced', 'Paced', 'ready', 'default', None, None, None),
             (f'{board}_run', 'Running', 'running', 'default', 1, 'hub', lease_until)])
+        db.execute('CREATE TABLE task_events (id INTEGER PRIMARY KEY,task_id TEXT,kind TEXT,payload TEXT,created_at INTEGER)')
+        db.execute('CREATE TABLE task_links (parent_id TEXT, child_id TEXT)')
+        db.execute('CREATE TABLE kanban_sync_state (pulled_at REAL)')
+        db.execute('INSERT INTO kanban_sync_state VALUES (?)', (time.time(),))
+        db.execute('INSERT INTO task_events VALUES (1,?,?,?,?)',
+                   (f'{board}_paced', 'dispatch_skipped', '{"reason":"llm_paced","detail":"provider paced"}', int(time.time())))
+        db.execute('INSERT INTO task_events VALUES (2,?,?,?,?)',
+                   (f'{board}_parked', 'scheduled', '{"awaiting":{"kind":"ci","ref":"run/123"}}', int(time.time())))
         db.commit()
         db.close()
+    # The hub's mutable copy may still say ready for the running/done Board cards.
+    live = sqlite3.connect(tmp_path / 'kanban.db')
+    live.execute('CREATE TABLE tasks (id TEXT,status TEXT)')
+    live.executemany('INSERT INTO tasks VALUES (?,?)', [('default_run', 'ready'), ('default_done', 'ready')])
+    live.commit()
+    live.close()
     ksc = types.ModuleType('hermes_cli.kanban_sync_client')
     ksc.shadow_path = lambda board: replicas / f'{board}.db'
     ksc.board_paths = lambda: [('default', tmp_path / 'kanban.db')]
@@ -619,12 +636,22 @@ def test_fleet_route_gateway_section_ignores_unsynced_board_replicas(disk_api, m
     monkeypatch.setattr(module, '_local_cap', lambda: 4)
     seen = []
     monkeypatch.setattr(module, '_waiting_cards', lambda fleet, shadow_dir, boards=None: seen.append(boards) or
-                        fleet.waiting_cards(shadow_dir, lambda p: True, boards=boards))
+                        fleet.waiting_cards(shadow_dir, lambda p: True, boards=boards, require_fresh=True))
     gateways = client.get(PREFIX + '/fleet', headers=TOKEN).json()['gateways']
     hub = next(m for m in gateways['machines'] if m['name'] == 'hub')
     assert gateways['waiting'] == 1 and hub['waiting'] == 1
+    assert (hub['parked'], hub['held']) == (1, 1)
+    assert {q['task']: (q['state'], q['reason']) for q in hub['queue_details']} == {
+        'default_parked': ('parked', 'run/123'), 'default_paced': ('held', 'llm_paced: provider paced')}
     assert [(r['board'], r['task']) for r in hub['running']] == [('default', 'default_run')]
     assert seen == [{'default'}]
+    db = sqlite3.connect(replicas / 'default.db')
+    db.execute('UPDATE kanban_sync_state SET pulled_at=?', (time.time() - 181,))
+    db.commit()
+    db.close()
+    stale = client.get(PREFIX + '/fleet', headers=TOKEN).json()['gateways']
+    assert stale['waiting'] is None and stale['machines'][0]['waiting'] is None
+    assert 'Queue unknown' in stale['queue_note']
 
 
 def test_fleet_route_without_runner_config_still_serves_gateways(disk_api, monkeypatch):
@@ -924,7 +951,8 @@ def test_waiting_policy_uses_kanban_home_and_restores_context(api, monkeypatch, 
         assert hc.get_hermes_home() == tmp_path
         return lambda name: hc.get_hermes_home() == tmp_path and name == 'default'
     monkeypatch.setattr(dispatch, '_profile_exists_fn', predicate)
-    def collect(path, allowed, boards=None):
+    def collect(path, allowed, boards=None, require_fresh=False):
+        assert require_fresh is True
         assert path == tmp_path / 'replicas' and boards == {'default'}
         assert allowed('default') and not allowed('queue')
         return ['fixture']

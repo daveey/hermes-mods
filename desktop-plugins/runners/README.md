@@ -20,15 +20,21 @@ The Runners panel now contains **gateway workers only** (see the independent CI 
   registry's `max_card_runs` (this gateway falls back to its own `kanban.max_in_progress`; otherwise
   "slots not set" and only the busy count). Busy slots are live Board leases from the gateway's sync-shadow
   board replicas: hover shows card id, title, board and run time; click opens the card. The section header adds
-  `· N waiting`: unleased ready cards assigned to profiles the machine-wide gateway dispatcher can spawn
+  `· N ready`: Board-ready cards without a live lease, incomplete parent, or observed admission hold,
+  fitting at least one active gateway and assigned to profiles the machine-wide dispatcher can spawn
   (existing profiles permitted by `kanban.dispatch_profiles`, evaluated under the Kanban home, not the UI profile).
-  Each row splits this queue into `N waiting` (placement fits here) and `N can't run here` (labels, including
+  Rows show **Ready**, **Parked** (scheduled waits), **Held** (dependencies, pacing/refusal/admission reasons,
+  or unavailable machines), and **Can't run** (placement restrictions: labels, including
   skill labels, machine pins, creator/workspace restrictions, pinned-only policy, or another gateway's
   default-placement card that a machine with `explicit` pickup never takes). Hover either number
-  for its meaning. Portable cards may fit multiple rows but count once in the header. Availability, holds,
-  quotas and transient admission limits are separate: a fit does not promise immediate dispatch.
+  for its meaning. Expand the parked/held reasons beneath the table to open the affected card.
+  Portable cards may fit multiple rows but count once in the header. Admission is rechecked at claim time;
+  these are observed queue states, not a promise of immediate dispatch. The hub row explains that
+  `pool:worker` cards run on workers, not the hub: free hub slots cannot take them.
   The projection assumes the shared board's machine-wide dispatcher policy; it does not inventory remote
-  profile configs. Older gateways and unreadable replica scans show no waiting count, never a false 0.
+  profile configs. Production requires every configured Board replica and a head observation no older than
+  three minutes. Missing/stale observations and unreadable scans show unknown Ready/Parked/Held counts,
+  never a false 0 or stale ready demand. Mutable origin database rows never supply queue counts.
 ## CI (GitHub Actions)
 
 A separate **CI** chip (order 7, right of Runners) opens its own panel. Mac then Linux each show a
@@ -52,7 +58,7 @@ line) for **Repair in new session** / **Open repair session**. The captured owne
 same query cache, with Runners owning the single fleet polling interval.
 
 Gateway workers stay a flat list. Each gateway machine is one line under a column header
-(Machine, Slots, Waiting, Can't run, CPU, RAM, Disk free, Busy): rows hold bare numbers and bars, the
+(Machine, Slots, Ready, Parked, Held, Can't run, CPU, RAM, Disk free, Tok/slot, Busy): rows hold bare numbers and bars, the
 header carries the unit, and all rows share one column grid. Flags and reasons (pinned only, slots not set, on hold,
 not seen, load N min old, load not reported) are a tooltip on a small ⓘ at the right end of the row,
 shown only on machines that have any (drawn by CSS: native `title` tooltips do not appear in the Desktop popover). A stale load greys its cells and an unreported one shows "–". The panel is as wide as this table (at least 680 px, at most the window) and reserves a gutter for its scrollbar.

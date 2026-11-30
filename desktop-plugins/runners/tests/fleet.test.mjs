@@ -81,13 +81,13 @@ test('waiting: header counts dispatched cards; rows split placement fit with too
   body.gateways.waiting = 90
   body.gateways.machines = body.gateways.machines.map((m) => m.name === 'hub' ? { ...m, waiting: 18, ineligible: 72 } : { ...m, waiting: 0, ineligible: 90 })
   const ui = await render(P.merge([{ route, body, at: NOW }], NOW))
-  assert.match(ui.container.textContent, /1 \/ 7 slots busy · 90 waiting/)
-  assert.match(ui.container.querySelector('.hermes-fleet-head [title]').title, /gateway-dispatched profiles.*counted once/)
+  assert.match(ui.container.textContent, /1 \/ 7 slots busy · 90 ready/)
+  assert.match(ui.container.querySelector('.hermes-fleet-head [title]').title, /Board-ready.*counted once/)
   const hub = ui.container.querySelector('[data-machine="hub"]')
   assert.equal(hub.querySelector('.hermes-fleet-count').textContent, '1/4')
   const fit = hub.querySelector(':scope > .hermes-fleet-waiting')
   assert.equal(fit.textContent, '18')
-  assert.match(fit.title, /Need a slot here.*other machines/)
+  assert.match(fit.title, /excludes live leases, unsatisfied parents and observed holds/)
   const excluded = hub.querySelector('.hermes-fleet-ineligible')
   assert.equal(excluded.textContent, '72')
   assert.match(excluded.title, /placement labels, skill labels, machine pins or pinned-only/)
@@ -95,12 +95,31 @@ test('waiting: header counts dispatched cards; rows split placement fit with too
   assert.deepEqual(['waiting', 'ineligible'].map((k) => mini.querySelector(`.hermes-fleet-${k}`).textContent), ['0', '90'])
   // The units are in the column header, once.
   assert.deepEqual([...ui.container.querySelectorAll('.hermes-fleet-cols > span')].map((e) => e.textContent),
-    ['Machine', 'Slots', 'Waiting', "Can't run", 'CPU', 'RAM', 'Disk free', 'Tok/slot', 'Busy', ''])
+    ['Machine', 'Slots', 'Ready', 'Parked', 'Held', "Can't run", 'CPU', 'RAM', 'Disk free', 'Tok/slot', 'Busy', ''])
   await ui.close()
   const old = await render(P.merge([{ route, body: fleet(), at: NOW }], NOW))  // older gateway: no count
   assert.doesNotMatch(old.container.textContent, /waiting/)
-  assert.equal(old.container.querySelector('[data-machine="hub"] > .hermes-fleet-waiting').textContent, '')
+  assert.equal(old.container.querySelector('[data-machine="hub"] > .hermes-fleet-waiting').textContent, '–')
   await old.close()
+})
+
+test('queue: parked and held reasons are separate from ready slots; hub explains pool placement', async () => {
+  const body = fleet()
+  body.gateways.waiting = 0
+  body.gateways.machines[0] = { ...body.gateways.machines[0], waiting: 0, parked: 1, held: 1, pool_worker: 3,
+    queue_details: [
+      { board: 'default', task: 't_park', state: 'parked', reason: 'CI run/123' },
+      { board: 'default', task: 't_hold', state: 'held', reason: 'llm_paced: provider held' }
+    ] }
+  const ui = await render(P.merge([{ route, body, at: NOW }], NOW))
+  const hub = ui.container.querySelector('[data-machine="hub"]')
+  assert.equal(hub.querySelector('.hermes-fleet-waiting').textContent, '0')
+  assert.equal(hub.querySelector('.hermes-fleet-parked').textContent, '1')
+  assert.equal(hub.querySelector('.hermes-fleet-held').textContent, '1')
+  assert.match(ui.container.textContent, /pool:worker cards run on workers, not the hub/)
+  assert.match(ui.container.textContent, /parked: CI run\/123/)
+  assert.match(ui.container.textContent, /held: llm_paced: provider held/)
+  await ui.close()
 })
 
 test('registry: each machine keeps its own cap whichever gateway answered last', () => {
@@ -460,7 +479,7 @@ test('gateway rows: one grid line each in a shared column grid, no Investigate c
   assert.deepEqual(rows.map((r) => r.dataset.machine), ['hub', 'worker-1', 'mini'])
   for (const r of rows) {
     assert.deepEqual([...r.children].map((c) => c.className.split(' ')[0]),
-      ['hermes-fleet-name', 'hermes-fleet-slots', 'hermes-fleet-cell', 'hermes-fleet-cell', 'hermes-fleet-cell', 'hermes-fleet-cell', 'hermes-fleet-cell', 'hermes-fleet-cell', 'hermes-fleet-count', 'hermes-fleet-info'])  // + Tok/slot
+      ['hermes-fleet-name', 'hermes-fleet-slots', ...Array(8).fill('hermes-fleet-cell'), 'hermes-fleet-count', 'hermes-fleet-info'])  // ready, parked, held, placement + meters + Tok/slot
     assert.equal(r.children.length, ui.container.querySelectorAll('.hermes-fleet-cols > span').length, 'one cell per header column')
   }
   // Flags are hover text on the (i): a row with nothing to say keeps an empty, hidden placeholder so columns hold.

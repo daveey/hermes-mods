@@ -629,7 +629,9 @@ function openCard(run) {
 // Column headers for the gateway grid: the unit of each number lives here, not in every row.
 const GW_COLS = [
   ['name', 'Machine'], ['slots', 'Slots'],
-  ['waiting', 'Waiting', 'Unleased ready cards that match this machine and need a slot here'],
+  ['waiting', 'Ready', 'Board-ready cards with no live lease, unsatisfied parent or observed hold; rechecked at claim time'],
+  ['parked', 'Parked', 'Scheduled cards, not waiting for a slot'],
+  ['held', 'Held', 'Cards withheld by a dependency, admission or refusal hold'],
   ['ineligible', "Can't run", 'Unleased ready cards whose placement, skills or pins do not match this machine'],
   ['cpu', 'CPU', '1-min load ÷ cores'], ['ram', 'RAM', 'Memory in use'], ['disk', 'Disk free'],
   ['tok', 'Tok/slot', 'In+out tokens per busy slot per minute, last 15 min'],
@@ -697,7 +699,8 @@ function GatewayRow({ m, now, limit }) {
         const x = over(m.running.length + i)
         return h(Slot, { key: `free-${i}`, state: freeState, throttled: x, title: drainNote || (x ? `cannot start: ${lim.why}` : SLOT_TITLE[freeState]) })
       })),
-    h('span', { className: 'hermes-fleet-cell hermes-fleet-waiting', title: m.waiting != null ? `${m.waiting} unleased ready card(s) for gateway-dispatched profiles match placement labels (including skill labels) on ${m.name}. Need a slot here; portable cards can also fit other machines. Does not include transient admission limits or machine availability.` : undefined }, m.waiting != null ? `${m.waiting}` : ''),
+    h('span', { className: 'hermes-fleet-cell hermes-fleet-waiting', title: 'Ready in the Board replica; excludes live leases, unsatisfied parents and observed holds. Admission is rechecked at claim time.' }, m.waiting ?? '–'),
+    ...['parked', 'held'].map((key) => h('span', { key, className: `hermes-fleet-cell hermes-fleet-${key}` }, m[key] ?? '–')),
     h('span', { className: 'hermes-fleet-cell hermes-fleet-ineligible', title: m.ineligible != null ? `${m.ineligible} unleased ready card(s) for gateway-dispatched profiles cannot run here: placement labels, skill labels, machine pins or pinned-only policy do not match ${m.name}, or the card is another gateway's default-placement card that ${m.name} never picks up.` : undefined }, m.ineligible != null ? `${m.ineligible}` : ''),
     h(MeterCell, { k: 'cpu', v }), h(MeterCell, { k: 'ram', v }), h(MeterCell, { k: 'disk', v }),
     h('span', {
@@ -1183,6 +1186,19 @@ export function ScalerControls({ client }) {
     error ? h('span', { role: 'alert', className: 'hermes-fleet-warning' }, error) : null)
 }
 
+export function QueueNotes({ machines }) {
+  const notes = new Map()
+  for (const m of machines) for (const q of m.queue_details || []) notes.set(`${q.board}/${q.task}`, q)
+  const pool = machines.some((m) => isHub(m) && m.pool_worker > 0)
+  if (!pool && !notes.size) return null
+  return h('div', { className: 'hermes-fleet-queue-notes' },
+    pool ? h('div', null, 'pool:worker cards run on workers, not the hub; free hub slots cannot take them.') : null,
+    notes.size ? h('details', null, h('summary', null, `${notes.size} parked / held cards — reasons`),
+      ...Array.from(notes.values(), (q) => h('div', { key: `${q.board}/${q.task}` },
+        h('button', { type: 'button', onClick: () => openCard(q) }, `${q.board}/${q.task}`),
+        ` · ${q.state}: ${text(q.reason)}`))) : null)
+}
+
 export function Panel({ view, now, repairClient, throttle = null, onThrottle, throttleError, scalerClient }) {
   const s = summarize(view, throttle)
   const stopped = view.gateways.machines.filter((m) => m.state === 'stopped')
@@ -1190,13 +1206,15 @@ export function Panel({ view, now, repairClient, throttle = null, onThrottle, th
     h('div', { className: 'hermes-fleet-head' },
       h('span', null, 'Gateway workers'),
       h('span', null, `${s.gBusy} / ${s.gSlots} slots busy`,
-        s.gWaiting != null ? h('span', { title: 'Unleased ready cards assigned to gateway-dispatched profiles, counted once across board replicas. Excludes non-dispatched assignees; some cards cannot run on every machine.' }, ` · ${s.gWaiting} waiting`) : null)),
+        s.gWaiting != null ? h('span', { title: 'Board-ready cards matching an active gateway, counted once; no live lease, unsatisfied parent or observed hold. Admission rechecked at claim time.' }, ` · ${s.gWaiting} ready`) : null)),
     h(SectionNote, { section: view.gateways }),
+    view.gateways.queue_note ? h('div', { className: 'hermes-fleet-queue-notes' }, text(view.gateways.queue_note)) : null,
     h(ThrottleBar, { throttle, onThrottle, error: throttleError }),
     scalerClient ? h(ScalerControls, { client: scalerClient }) : null,
     h('div', { className: 'hermes-fleet-gw' },
       h(GatewayHead),
       ...view.gateways.machines.filter((m) => m.state !== 'stopped').map((m) => h(GatewayRow, { key: m.name, m, now, limit: limitRow(throttle, m.name) }))),
+    h(QueueNotes, { machines: view.gateways.machines }),
     h(Timeline, { events: view.gateways.events, now }),
     h(StoppedNote, { machines: stopped, now }),
     h('div', { className: 'hermes-fleet-foot' }, `Updated ${ago(now - view.at)} · every ${POLL_OPEN_MS / 1000}s`)
@@ -1471,7 +1489,9 @@ button.hermes-ci-offline-name:hover{text-decoration:underline}
 .hermes-fleet-group-meta{font-size:11px;color:var(--ui-text-tertiary);white-space:nowrap}
 .hermes-fleet-chev{color:var(--ui-text-tertiary);font-size:10px}
 .hermes-fleet-group>.hermes-fleet-row{padding-left:18px}
-.hermes-fleet-gw{display:grid;grid-template-columns:repeat(8,max-content) minmax(max-content,1fr) max-content;row-gap:3px}
+.hermes-fleet-gw{display:grid;grid-template-columns:repeat(10,max-content) minmax(max-content,1fr) max-content;row-gap:3px}
+.hermes-fleet-queue-notes{font-size:11px;color:var(--text-secondary);white-space:normal;overflow-wrap:anywhere;margin-top:6px}
+.hermes-fleet-queue-notes button{font:inherit;color:inherit;background:none;border:0;padding:0;text-decoration:underline;cursor:pointer}
 .hermes-fleet-gw>.hermes-fleet-row,.hermes-fleet-cols{display:grid;grid-column:1/-1;grid-template-columns:subgrid;column-gap:16px;align-items:center;white-space:nowrap}
 .hermes-fleet-gw>.hermes-fleet-row>*{grid-row:1}
 .hermes-fleet-cols{font-size:10px;text-transform:uppercase;letter-spacing:.04em;color:var(--ui-text-tertiary)}

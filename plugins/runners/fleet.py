@@ -7,6 +7,8 @@ grouped into machines by runner name. Pure functions; callers do the I/O.
 import os
 import re
 import sqlite3
+import json
+import time
 from pathlib import Path
 
 UNSEEN_MS = 10 * 60 * 1000
@@ -178,39 +180,135 @@ def live_leases(shadow_dir, now_ms, boards=None):
     return out
 
 
-def waiting_cards(shadow_dir, profile_dispatchable, boards=None):
-    """Unleased ready cards assigned to profiles the gateway dispatcher can spawn.
+def _payload(raw):
+    try:
+        value = json.loads(raw or '{}')
+        return value if isinstance(value, dict) else {}
+    except (ValueError, TypeError):
+        return {}
 
-    Retain placement fields for the core's eligibility predicate. Old replicas
-    without an assignee cannot establish slot demand and are excluded. ``boards``
-    limits the scan to synced boards (``_replicas``).
+
+# Placement and slot-cap skips are not task holds. Everything else is conservative:
+# an observed refusal must not be advertised as demand for an otherwise free slot.
+_PLACEMENT_SKIPS = {('skipped_ineligible', 'labels_mismatch'), ('claim_deferred', 'capacity'),
+                    ('claim_deferred', 'lease_held')}
+_EPISODE_ENDS = {'claimed', 'continued', 'scheduled', 'reassigned', 'reopened',
+                'hold_released', 'unblocked', 'condition_met', 'completed', 'model_override_set',
+                # Core kanban_ready_events: also bound skip evidence on genuine ready re-entry.
+                'created', 'promoted', 'promoted_manual', 'triage_swept', 'containment_released',
+                'review_reopened', 'changes_requested', 'reclaimed', 'continuation_woken',
+                'wake_probe_stale', 'wake_check_stale', 'wake_check_flapping', 'owner_restart_lost',
+                'wake_check_broken', 'wake_check_lost', 'ci_run_unstartable',
+                'wake_check_dead_ancestry', 'external_ref_broken', 'external_service_down',
+                'supervisor_request_wake', 'spawned'}
+
+
+def _queue_state(db, card, tables, now_ms):
+    if card['status'] == 'scheduled':
+        event = db.execute("SELECT payload FROM task_events WHERE task_id=? AND kind IN "
+                           "('scheduled','continued') ORDER BY created_at DESC,id DESC LIMIT 1",
+                           (card['id'],)).fetchone() if 'task_events' in tables else None
+        payload = _payload(event[0]) if event else {}
+        wait = payload.get('awaiting')
+        reason = (wait.get('why') or wait.get('ref')) if isinstance(wait, dict) else None
+        return 'parked', str(reason or payload.get('reason') or payload.get('checkpoint') or 'scheduled wait')[:500]
+    if 'task_links' in tables and db.execute(
+            "SELECT 1 FROM task_links l LEFT JOIN tasks p ON p.id=l.parent_id "
+            "WHERE l.child_id=? AND (p.id IS NULL OR p.status NOT IN ('done','archived')) LIMIT 1",
+            (card['id'],)).fetchone():
+        return 'held', 'parents_incomplete'
+    if 'task_events' in tables:
+        # Guard continuity is independent of advisory skip expiry. Match core's
+        # _current_guard_hold(include_replies=False): any non-advisory event clears it.
+        guard = db.execute("SELECT kind,payload FROM task_events WHERE task_id=? AND kind NOT IN "
+                           "('commented','dispatch_skipped','parent_held','hold_creator_notified') "
+                           "ORDER BY created_at DESC,id DESC LIMIT 1", (card['id'],)).fetchone()
+        if guard and guard[0] == 'respawn_guarded':
+            payload = _payload(guard[1])
+            return 'held', str(payload.get('reason') or 'respawn_guarded')
+        # Read current episode only; later clears/claims retire old pacing/refusal evidence.
+        events = db.execute("SELECT kind,payload FROM task_events WHERE task_id=? "
+                            "ORDER BY created_at DESC,id DESC", (card['id'],))
+        seen = set()
+        for kind, raw in events:
+            if kind in _EPISODE_ENDS or kind == 'respawn_guarded':
+                break
+            if kind != 'dispatch_skipped':
+                continue
+            payload = _payload(raw)
+            reason = str(payload.get('reason') or kind)
+            detail = payload.get('detail')
+            if (reason, str(detail)) in _PLACEMENT_SKIPS:
+                continue  # hub placement/capacity cannot retire a worker's admission hold
+            if reason in seen:
+                continue
+            seen.add(reason)
+            until = payload.get('until')
+            if isinstance(until, (int, float)) and until <= now_ms / 1000:
+                continue
+            return 'held', reason + (f': {detail}' if detail else '')
+    return 'waiting', None
+
+
+def waiting_cards(shadow_dir, profile_dispatchable, boards=None, *, now_ms=None, require_fresh=False):
+    """Board replica queue: waiting, parked and held, never the mutable origin copy.
+
+    Eligibility here is observational, not a promise of admission. A single read
+    transaction binds status/lease, parents and current-episode hold evidence.
     """
     out = []
+    now_ms = time.time() * 1000 if now_ms is None else now_ms
     if profile_dispatchable is None:
-        return None  # unknown is not zero (nor every ready card)
-    for path in _replicas(shadow_dir, boards):
+        return None
+    paths = _replicas(shadow_dir, boards)
+    if require_fresh and (boards is None or {p.stem for p in paths} != set(boards)):
+        return None
+    for path in paths:
         try:
             db = _ro_connect(path, timeout=1)
         except sqlite3.Error:
-            return None  # an incomplete replica scan cannot establish a total
+            return None
         try:
+            db.execute('BEGIN')
             columns = {r[1] for r in db.execute('PRAGMA table_info(tasks)')}
             if 'assignee' not in columns:
-                continue  # legacy replica: no evidence of a dispatchable assignment
+                if require_fresh:
+                    return None
+                continue
+            tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            if require_fresh:
+                if not {'task_links', 'task_events'}.issubset(tables):
+                    return None  # absent dependency/hold evidence is not eligibility
+                stamp = db.execute('SELECT pulled_at FROM kanban_sync_state LIMIT 1').fetchone()
+                if not stamp or type(stamp[0]) not in (int, float) or not 0 <= now_ms / 1000 - stamp[0] <= REGISTRY_STALE_S:
+                    return None  # no recent head observation: never promote stale ready rows to slot demand
             optional = ', '.join(k if k in columns else f'NULL AS {k}'
-                                 for k in ('runs_on', 'created_on', 'workspace_kind'))
+                                 for k in ('runs_on', 'created_on', 'workspace_kind', 'title'))
             db.row_factory = sqlite3.Row
-            rows = db.execute(f"SELECT id, assignee, {optional} FROM tasks "
-                              "WHERE status = 'ready' AND lease_holder IS NULL ORDER BY id").fetchall()
+            # A non-null holder without an expiry is unknown, never free demand.
+            lease = '(lease_holder IS NULL OR lease_expires <= ?)' if 'lease_expires' in columns else 'lease_holder IS NULL'
+            rows = db.execute(f"SELECT id, assignee, status, {optional} FROM tasks "
+                              f"WHERE status IN ('ready','scheduled') AND {lease} ORDER BY id",
+                              (now_ms,) if 'lease_expires' in columns else ()).fetchall()
+            for row in rows:
+                card = dict(row)
+                if card['assignee'] and profile_dispatchable(card['assignee']):
+                    state, reason = _queue_state(db, card, tables, now_ms)
+                    out.append(dict(card, board=path.stem, task=card['id'], queue_state=state, reason=reason))
         except sqlite3.Error:
-            return None
+            return None  # incomplete scan is unknown, never zero
         finally:
             db.close()
-        for row in rows:
-            card = dict(row)
-            if card['assignee'] and profile_dispatchable(card['assignee']):
-                out.append(dict(card, board=path.stem, task=card['id']))
     return out
+
+
+def _labels(card):
+    raw = card.get('runs_on')
+    try:
+        raw = json.loads(raw) if isinstance(raw, str) else raw
+    except ValueError:
+        return []
+    return raw if isinstance(raw, list) else []
 
 
 def _offered(card, name, entry):
@@ -283,10 +381,26 @@ def gateway_workers(registry, leases, now_ms, *, local_cap=None, registry_age_s=
         else:
             state, reason = 'active', None
         held = state in ('draining', 'stopped')
-        fit = None
+        fit, parked, holds, pool_worker, ineligible, details = None, None, None, None, None, []
+        ready = [w for w in waiting or [] if w.get('queue_state', 'waiting') == 'waiting']
         if waiting is not None and eligible is not None and entry is not None:
             placement = dict(machines, **{name: dict(entry, hold=False)})
-            fit = sum(eligible(w, name, placement) is None and _offered(w, name, entry) for w in waiting)
+            matches = lambda w: eligible(w, name, placement) is None and _offered(w, name, entry)
+            ineligible = sum(not matches(w) for w in ready)
+            fitting = [w for w in waiting if matches(w)]
+            fit = sum(w.get('queue_state', 'waiting') == 'waiting' for w in fitting)
+            parked = sum(w.get('queue_state') == 'parked' for w in fitting)
+            holds = sum(w.get('queue_state') == 'held' for w in fitting)
+            details = [dict(board=w['board'], task=w['task'], state=w['queue_state'], reason=w['reason'])
+                       for w in fitting if w.get('queue_state') in ('parked', 'held')]
+            pool_worker = sum('pool:worker' in _labels(w) for w in ready if not matches(w))
+            if state != 'active':
+                details += [dict(board=w['board'], task=w['task'], state='held',
+                                 reason=entry.get('hold_reason') or reason or f'machine_{state}')
+                            for w in fitting if w.get('queue_state', 'waiting') == 'waiting'
+                            and 'board' in w and 'task' in w]
+                holds += fit
+                fit = 0
         rows.append(dict(
             name=name, me=name == me, state=state, reason=reason, last_seen=seen,
             # Registry hold metadata (ms epoch like last_seen); only a current hold reports it.
@@ -298,12 +412,21 @@ def gateway_workers(registry, leases, now_ms, *, local_cap=None, registry_age_s=
             labels=list(entry.get('labels') or []) if entry else [],
             pinned_only=bool(entry and entry.get('pinned_only')),
             slots=slots, slots_source=slots_source,
-            waiting=fit, ineligible=None if fit is None else len(waiting) - fit,
+            waiting=fit, ineligible=ineligible,
+            parked=parked, held=holds, queue_details=details, pool_worker=pool_worker,
             load=_load(entry.get('metrics'), now_ms) if entry else None,
             running=[dict(board=l['board'], task=l['task'], title=l['title'], started_at=l['started_at'])
                      for l in running]))
+    demand = None
+    if waiting is not None and eligible is not None and registry is not None and not stale:
+        demand = sum(any(m['state'] == 'active' and eligible(w, m['name'], machines) is None
+                         and _offered(w, m['name'], machines[m['name']])
+                         for m in rows if m['name'] in machines)
+                     for w in waiting if w.get('queue_state', 'waiting') == 'waiting')
     return dict(state='unknown' if registry is None else ('stale' if stale else 'ready'), machines=rows,
-                waiting=None if waiting is None else len(waiting))
+                waiting=demand,
+                parked=None if waiting is None else sum(w.get('queue_state') == 'parked' for w in waiting),
+                held=None if waiting is None else sum(w.get('queue_state') == 'held' for w in waiting))
 
 
 def machine_of(display_name):

@@ -156,11 +156,11 @@ def test_waiting_split_uses_core_placement_and_skill_labels():
                     mini=dict(labels=['macos'], pinned_only=True), held=dict(hold=True, labels=['linux']))
     out = fleet.gateway_workers(reg, [], NOW, waiting=waiting, eligible=node.eligible)
     m = {r['name']: r for r in out['machines']}
-    assert out['waiting'] == 5  # not the sum of overlapping machine counts
+    assert out['waiting'] == 4  # unique cards fitting an active machine; impossible macos pin excluded
     assert (m['hub']['waiting'], m['hub']['ineligible']) == (3, 2)
     assert (m['worker']['waiting'], m['worker']['ineligible']) == (2, 3)
     assert (m['mini']['waiting'], m['mini']['ineligible']) == (0, 5)
-    assert (m['held']['waiting'], m['held']['ineligible']) == (1, 4)
+    assert (m['held']['waiting'], m['held']['ineligible'], m['held']['held']) == (0, 4, 1)
     assert reg['machines']['held']['hold'] is True  # never mutate registry
     assert m['held']['state'] == 'draining'
 
