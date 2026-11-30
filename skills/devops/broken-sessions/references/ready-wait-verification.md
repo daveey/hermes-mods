@@ -11,6 +11,13 @@ the card shows ready but no worker should lease it. Verify the completion eviden
 `hermes kanban complete <id> --result "Re-close: ..."`, read back `status=done`/`stale_wake_ignored`, and confirm
 its children promote. Note the defect once after answering; don't keep tracing it before replying.
 
+For a fleet-wide "plenty of slots, plenty waiting" ask, do this BEFORE any per-card or code dig: classify EVERY
+hub-ready id by its status on a worker's Board replica in one `hub-worker-exec worker-<n> -- 'for i in <ids>; do
+hermes kanban show $i --json ...; done'` loop. The hub replica often lags (most hub-ready rows are already
+running/done/scheduled), so hub-side checks (`dispatch --dry-run`, `list --status ready`) mislead and a
+card-by-card dig on them turns a 2-minute answer into 12+. Post the tally as the answer, then dig only the few truly
+runnable or held cards.
+
 Start with `hermes kanban governors` (hub, a few seconds). It lists every hold with its card count and ids: lane
 gate, labels/pickup, Board lease, open parents, scheduled. Then compare ready `pool:worker` cards on the hub with
 running runs: dozens ready while the fitting workers sit at 0 active runs is a fleet pickup stall, not this card's
@@ -71,7 +78,6 @@ The hub's local kanban.db can keep showing a card as `ready`, with no spawned/ru
 
 (`hub-worker-exec` needs `--` before the command.)
 
-- For a fleet-wide "plenty of slots, plenty waiting" ask, classify EVERY hub-ready id by its status on a worker's Board replica in one `hub-worker-exec` loop (`hermes kanban show <id> --json` there) before any per-card dig: most hub-ready rows can already be running/done/scheduled, which shrinks the real backlog to a handful.
 - A fresh workspace dir, a worktree named after the card, or a live process means the hub view is stale and the card is running. Comment that on any open stall or dispatcher card. Do not re-place it or reprioritize it.
 - Note which workers answered. Missing workers mean the real capacity is below the board's reported slot count ("6/16 busy" can really be 2 live machines).
 - Workers' own `~/.hermes/logs/agent.log` lines `claim_deferred: lease_held|not_claimable` show the claim activity the hub replica is missing.

@@ -38,6 +38,11 @@ Answer "what is it actually doing" from the hub logs, not from the transcript:
 6. Tool errors the user never saw (e.g. a `pre_tool_call plugin callback timed out` from a plugin hook) appear only
    in agent.log; count them across sessions to tell a plugin-wide outage from this one chat.
 
+For a FINISHED slow turn ("why did it take so long / what was it doing?"), `cross_session read` shows only final
+messages. Read the timeline from `~/.hermes/state.db`: `select timestamp, tool_calls, content, reasoning from
+messages where session_id='<id>' order by id`. Print each tool call's offset from the user message, and count steps
+with empty `content` but non-empty `reasoning`: those are reasons the user never saw.
+
 A live turn the client doesn't render is a desktop display defect (live parts lost on a background tail refresh
 or reconnect): file it with the log evidence, and tell the user the turn is alive.
 
