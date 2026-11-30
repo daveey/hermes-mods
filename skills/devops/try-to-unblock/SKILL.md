@@ -79,6 +79,7 @@ release after a `relays_user_message` comment quoting David's "release": his cha
 the `kanban-orchestrator` skill's board-write fallbacks reference, section “Identity-sensitive release”.
 A fresh authenticated owner mandate, exact-episode `renew-scope`, then `promote` is the explicit alternative;
 comments or UI choices alone do not release it.
+Before offering or advising Release, read `actionability.private_restrictions`. A Release renews only the newest scope episode, so an older `capability_unavailable` / `restriction_unattributable` entry survives it and the next run stops at once with `execution_restricted`. To find the real blocker, look up the `decision_retained` event whose `payload.episode_uid` matches that entry's `source_uid`. Its `disposition.summary`/`next_step` names the missing capability or decision. Route that to the owner. Use `hermes kanban release <id> --capability-episode <uid>` (repeatable) only once the capability actually exists.
 `allowance_invalidated` (the reviewer allowance was voided when the card was re-homed off a dead worker) refuses
 every release, including the human Release click, and `kanban_offer_release` returning `already_offered` changes nothing. Don't offer it to David.
 Read the card's PR live: if it has merged, have the recorded owner chat either complete the card (remaining gate passes)
