@@ -176,7 +176,7 @@ def _schedule_remote(mirror, owner):
     return _schedule(mirror, owner, ('remote',))
 
 
-def _schedule(mirror, owner, passes):
+def _schedule(mirror, owner, passes, *, wait=True):
     """Queue one background pass for *owner* doing *passes* ('remote', 'local'); False when one was already
     queued (its passes are widened to include these) or running (the next poll queues again).
 
@@ -184,18 +184,21 @@ def _schedule(mirror, owner, passes):
     pass is never left without one (a worker exiting, dying or failing to start is replaced by the next poll)."""
     global _BACKGROUND_WORKERS_ALIVE
     key = encoded(owner)
-    with _BACKGROUND_LOCK:
+    if not _BACKGROUND_LOCK.acquire(blocking=wait):
+        return None  # interactive hint refused, not a queued/running pass
+    try:
         pending = _BACKGROUND_PENDING.get(key)
         if pending is not None:
             _BACKGROUND_PENDING[key] = pending[:3] + (pending[3] | frozenset(passes),)
         queued = pending is None and key not in _BACKGROUND_RUNNING
         if queued:
-            # Threads do not inherit contextvars: the pass must see the poll's profile (multiplexed HERMES_HOME
-            # overrides), exactly as the outbox worker runs under its captured context.
+            # Threads do not inherit contextvars: the pass must see the poll's profile.
             _BACKGROUND_PENDING[key] = (mirror, owner, contextvars.copy_context(), frozenset(passes))
         start = bool(_BACKGROUND_PENDING) and _BACKGROUND_WORKERS_ALIVE < BACKGROUND_WORKERS
         if start:
             _BACKGROUND_WORKERS_ALIVE += 1
+    finally:
+        _BACKGROUND_LOCK.release()
     if start:
         try:
             threading.Thread(target=_drain_remote, name='user-steps-card-pass', daemon=True).start()
@@ -999,6 +1002,20 @@ class Mirror:
             if not {"precondition", "comment", "event_extra"} <= set(params):
                 return False
         return True
+
+    def reconcile_queue(self, owner, fresh_s):
+        """Complete preparation on an existing background worker, not a poll hint.
+
+        Only a completed clean remote pass supplies freshness. Warm local and
+        cold remote failures propagate to the snapshot publisher.
+        """
+        self.core.validate_owner(owner)
+        if not _remote_fresh(encoded(owner), fresh_s):
+            if not self._reconcile_remote(owner):
+                raise RuntimeError('Queue remote reconciliation deferred')
+        local_key = _local_key(self, owner)
+        self._reconcile_local(owner, True, force_full=not _local_seen(local_key))
+        _mark_local_seen(local_key)
 
     def reconcile_poll(self, owner, fresh_s):
         """The Desktop request poll: ``reconcile`` without the remote pass while a strict pass for this owner

@@ -1,6 +1,6 @@
-"""GET /requests, /steps and /session-cards run on core's ``feed`` thread lane (hermes_cli.web_thread_lanes);
-a core without lanes keeps the shared pool. Live 2026-11-21 these reads held shared-pool threads for minutes
-and starved /api/status on the hub's always-on backend."""
+"""Compatibility /steps and /session-cards use core's feed lane. Queue GET has
+its own bounded snapshot bulkhead, independent of feed and shared read threads.
+"""
 import importlib.util
 import asyncio
 import threading
@@ -182,7 +182,7 @@ def test_the_polled_reads_run_on_the_feed_lane(setup, monkeypatch, lanes):
     assert c.get('/steps', params={'session': 'session-a'}).status_code == 200
     cards = c.get('/session-cards', params={'ids': 'session-a'})
     assert cards.status_code == 200 and cards.json() == {'tasks': [], 'includes': ['done', 'archived']}
-    assert seen == ([('feed', True)] * 3 if lanes else [])
+    assert seen == ([('feed', True)] * 2 if lanes else [])
 
 
 def test_a_busy_lane_answers_503_with_retry_after(setup, monkeypatch):

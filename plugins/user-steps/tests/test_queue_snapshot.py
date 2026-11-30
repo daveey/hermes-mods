@@ -1,0 +1,225 @@
+"""Real queue HTTP admission must never wait for mutable preparation."""
+import asyncio
+import threading
+import time
+
+import httpx
+import pytest
+from fastapi import FastAPI
+from test_withdrawal import ROOT, OWNER, load_module
+
+
+def setup(tmp_path):
+    from test_kanban_mirror import fixture
+    mirror, store, path, _ = fixture(tmp_path)
+    api = load_module('bounded_queue_api', ROOT / 'dashboard' / 'plugin_api.py')
+    api.RETRY_INTERVAL_S = 0
+    router = api.create_router(ledger_dir=tmp_path / 'ledger', state_db=tmp_path / 'missing.db',
+        action_store=store, owner_resolver=lambda sid: dict(OWNER, storedSessionId=sid),
+        kanban_boards=[('default', path)], kanban_mirror=mirror, queue_scope_resolver=lambda: 'fixture')
+    app = FastAPI()
+    app.include_router(router)
+    return api, router, app, mirror
+
+
+def test_queue_get_does_not_wait_for_blocked_cold_refresh(tmp_path):
+    api, router, app, mirror = setup(tmp_path)
+    entered, release = threading.Event(), threading.Event()
+    calls = []
+    def blocked(*args):
+        calls.append(args)
+        entered.set()
+        assert release.wait(10)
+    mirror.reconcile_queue = blocked
+    async def scenario():
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://test') as client:
+            try:
+                start = time.monotonic()
+                response = await asyncio.wait_for(client.get('/requests?session=session-a'), 1)
+                assert time.monotonic() - start < 1
+                assert response.status_code == 503
+                assert 'requests' not in response.json()
+                assert response.headers['retry-after']
+                assert await asyncio.to_thread(entered.wait, 1)
+                for _ in range(6):
+                    response = await asyncio.wait_for(client.get('/requests?session=session-a'), 1)
+                    assert response.status_code == 503
+                assert len(calls) == 1
+            finally:
+                release.set()
+                await asyncio.to_thread(router.queue_idle, 5)
+                await asyncio.to_thread(router.stop_delivery)
+    asyncio.run(scenario())
+
+
+def test_six_blocked_refresh_reads_keep_last_snapshot_and_bindings(tmp_path, monkeypatch):
+    api, router, app, mirror = setup(tmp_path)
+    queue = router.queue
+    expected = {'requests': [{'owner': OWNER, 'requestId': 'frozen-request', 'revision': 7,
+                              'choices': [{'id': 'choice-C', 'label': 'Keep'}]}]}
+    def seed(session, phase):
+        return {False: expected, True: expected}
+    queue.prepare = seed
+    entered, release = threading.Event(), threading.Event()
+    calls = []
+    def blocked(session, phase):
+        phase('migration_chat')
+        calls.append(session)
+        entered.set()
+        assert release.wait(10)
+        return seed(session, phase)
+    async def scenario():
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://test') as client:
+            try:
+                first = await client.get('/requests?session=session-a')
+                assert first.status_code == 200
+                assert first.json() == expected
+                assert await asyncio.to_thread(queue.idle, 5)
+                queue.prepare = blocked
+                # Six simultaneous real HTTP handlers cannot accumulate six
+                # synchronous refreshes. One held owner refresh, last bytes safe.
+                started = time.monotonic()
+                cohort = await asyncio.gather(*(client.get('/requests?session=session-a') for _ in range(6)))
+                assert time.monotonic() - started < 1
+                assert entered.is_set() and calls == ['session-a']
+                assert all(r.status_code == 200 and r.json() == expected for r in cohort)
+                next_read = await asyncio.wait_for(client.get('/requests?session=session-a'), 1)
+                assert next_read.status_code == 200 and next_read.json() == expected
+                # Age is capture-start age, never renewed by a held refresher.
+                module = api._load('queue_snapshot')
+                monkeypatch.setattr(module, 'TTL_S', 0)
+                stale = await client.get('/requests?session=session-a')
+                assert stale.status_code == 503 and 'requests' not in stale.json()
+                other = await client.get('/requests?session=session-b')
+                assert other.status_code == 503 and 'requests' not in other.json()
+            finally:
+                release.set()
+                assert await asyncio.to_thread(queue.idle, 5)
+                await asyncio.to_thread(router.stop_delivery)
+    asyncio.run(scenario())
+
+
+def test_failed_refresh_is_not_empty_success_and_recovers(tmp_path):
+    api, router, app, mirror = setup(tmp_path)
+    def fail(*args):
+        raise OSError('unavailable source')
+    router.queue.prepare = fail
+    async def scenario():
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://test') as client:
+            try:
+                bad = await client.get('/requests?session=session-a')
+                assert bad.status_code == 503 and bad.json()['detail']['reason'] == 'refresh_failed'
+                assert 'requests' not in bad.json()
+                assert await asyncio.to_thread(router.queue_idle, 5)
+                router.queue.prepare = lambda *args: {False: {'requests': []}, True: {'requests': []}}
+                good = await client.get('/requests?session=session-a')
+                assert good.status_code == 200 and good.json() == {'requests': []}
+            finally:
+                assert await asyncio.to_thread(router.queue_idle, 5)
+                await asyncio.to_thread(router.stop_delivery)
+    asyncio.run(scenario())
+
+
+def test_snapshot_worker_start_failure_can_be_kicked_again(tmp_path, monkeypatch):
+    api, router, app, mirror = setup(tmp_path)
+    scheduler = router.queue.scheduler
+    real_thread = scheduler.threading.Thread
+    class Refused:
+        def __init__(self, *args, **kwargs):
+            pass
+        def start(self):
+            raise RuntimeError('fixture thread start refusal')
+    router.queue.prepare = lambda *args: {False: {'requests': []}, True: {'requests': []}}
+    async def scenario():
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://test') as client:
+            try:
+                response = await client.get('/requests?session=session-a')
+                assert response.status_code == 200
+                assert await asyncio.to_thread(router.queue_idle, 5)
+                monkeypatch.setattr(scheduler.threading, 'Thread', Refused)
+                await client.get('/requests?session=session-b')
+                monkeypatch.setattr(scheduler.threading, 'Thread', real_thread)
+                recovered = await client.get('/requests?session=session-b')
+                assert recovered.status_code == 200
+            finally:
+                monkeypatch.setattr(scheduler.threading, 'Thread', real_thread)
+                assert await asyncio.to_thread(router.queue_idle, 5)
+                await asyncio.to_thread(router.stop_delivery)
+    asyncio.run(scenario())
+
+
+def test_scheduler_lock_never_blocks_snapshot_and_reload_shares_custody(tmp_path):
+    api, router, app, mirror = setup(tmp_path)
+    queue = router.queue
+    queue.prepare = lambda *args: {False: {'requests': []}, True: {'requests': []}}
+    locked, release = threading.Event(), threading.Event()
+    def holder():
+        with queue.scheduler._BACKGROUND_LOCK:
+            locked.set()
+            assert release.wait(10)
+    async def scenario():
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://test') as client:
+            thread = None
+            try:
+                assert (await client.get('/requests?session=session-a')).status_code == 200
+                assert await asyncio.to_thread(queue.idle, 5)
+                thread = threading.Thread(target=holder)
+                thread.start()
+                assert await asyncio.to_thread(locked.wait, 1)
+                response = await asyncio.wait_for(client.get('/requests?session=session-a'), 1)
+                assert response.status_code == 200
+                previous = api._load('queue_snapshot')
+                current = load_module(previous.__name__, ROOT / 'queue_snapshot.py')
+                replacement = current.Queue(queue.scope, queue.prepare, queue.scheduler)
+                old_key, old_entry = queue.lookup('session-a')
+                new_key, new_entry = replacement.lookup('session-a')
+                assert old_key == new_key and old_entry is new_entry
+                release.set()
+                again = await client.get('/requests?session=session-a')
+                assert again.status_code == 200
+            finally:
+                release.set()
+                if thread:
+                    await asyncio.to_thread(thread.join, 2)
+                    assert not thread.is_alive()
+                assert await asyncio.to_thread(queue.idle, 5)
+                await asyncio.to_thread(router.stop_delivery)
+    asyncio.run(scenario())
+
+
+def test_custom_resolver_without_principal_scope_never_reuses_prior_owner_bytes(tmp_path):
+    import contextvars
+    from test_kanban_mirror import fixture
+    principal = contextvars.ContextVar('queue_test_principal', default='owner-a')
+    mirror, store, path, _ = fixture(tmp_path)
+    api = load_module('unscoped_principal_queue_api', ROOT / 'dashboard' / 'plugin_api.py')
+    api.RETRY_INTERVAL_S = 0
+    router = api.create_router(ledger_dir=tmp_path / 'ledger', state_db=tmp_path / 'missing.db',
+        action_store=store, owner_resolver=lambda sid: dict(OWNER, storedSessionId=sid),
+        kanban_mirror=mirror, kanban_boards=[('default', path)])
+    app = FastAPI()
+    app.include_router(router)
+    release = threading.Event()
+    def prepare(session, phase):
+        if principal.get() == 'owner-b':
+            assert release.wait(10)
+        row = {'requests': [{'owner': principal.get()}]}
+        return {False: row, True: row}
+    router.queue.prepare = prepare
+    async def scenario():
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://test') as client:
+            try:
+                first = await client.get('/requests?session=session-a')
+                assert first.status_code == 200 and first.json()['requests'][0]['owner'] == 'owner-a'
+                assert await asyncio.to_thread(router.queue_idle, 5)
+                token = principal.set('owner-b')
+                try:
+                    second = await asyncio.wait_for(client.get('/requests?session=session-a'), 1)
+                    assert second.status_code == 503 and 'requests' not in second.json()
+                finally:
+                    principal.reset(token)
+            finally:
+                release.set()
+                assert await asyncio.to_thread(router.queue_idle, 5)
+                await asyncio.to_thread(router.stop_delivery)
+    asyncio.run(scenario())

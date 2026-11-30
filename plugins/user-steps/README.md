@@ -295,8 +295,32 @@ terminal-history read exclusion, missing/mismatched rows, active withdrawal,
 resolution candidacy, revival/key invalidation and active-to-terminal races.
 
 The session-panel feed reconciles local card asks before reading its canonical
-requests; the compatibility `/requests` read also reconciles. A cold compatibility
-poll synchronously runs the complete local pass, without first building a change
+requests. Queue GET `/requests` now serves pre-serialized, owner-qualified bytes
+through its own two-slot asynchronous admission bulkhead (0.75 s deadline), not
+the core `feed` thread lane. It spends at most 150 ms waiting for a refresh, then
+returns a last good snapshot no older than 60 s from capture start, or an explicit
+retryable 503 (`queue_unavailable`: cold/stale/refresh_failed). A failed capture
+never becomes empty-success. GET does not dispatch decisions. Snapshot refreshes
+coalesce per profile/storage/session and reuse the existing two bounded card-pass
+workers: owner validation, mirror preparation, migration/chat reconciliation,
+moot retirement, presentation and JSON serialization all run there. A clean remote
+pass can be shared with the panel for 60 s; asynchronous mirror hints do not certify
+freshness. Exact request owners, revisions and choice IDs are preserved. Cached
+bytes are presentation only; decision POST still validates the exact live binding.
+
+Custom authenticated `owner_resolver` integrations must provide a pure,
+nonblocking `queue_scope_resolver()` returning an immutable, owner-qualified
+principal/permission-generation key to reuse cached bytes. Without it, snapshots
+are isolated to each capturing request, never shared by callback identity. The
+normal server mount is qualified by its authenticated profile home and storage.
+
+`Queue GET` logs admission/service timings, current refresh phase and holder age;
+`Queue refresh` logs bounded phase durations without request text or owner IDs.
+`tests/test_queue_snapshot.py` covers held cold/warm preparation, six concurrent
+HTTP reads, stale/failure responses, worker-start recovery and reload custody;
+`test_feed_fresh_skip.py` covers real core feed saturation versus independent
+queue saturation and preserves clean-pass sharing. Cold local preparation runs
+the complete pass on the background worker, without first building a change
 key that cannot justify skipping its first result. It clears any surviving owner
 memo before work and does not attach a post-pass key to older inputs. Subsequent
 background and strict passes retain their ordinary pre-pass key and full-pass

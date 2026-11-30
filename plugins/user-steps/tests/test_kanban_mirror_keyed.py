@@ -282,7 +282,8 @@ def test_cold_http_returns_ask_without_constructing_change_key(keyed, monkeypatc
         assert [r['title'] for r in response.json()['requests']] == ['Choose a color']
         assert len(k.passes) == 1  # actual full local resolver, not a fake local pass
         assert k.mod['encoded'](OWNER) not in k.mod['_MEMO']
-        assert scheduled == [{'remote'}]
+        assert scheduled == []  # queue preparation completes remote work on its background worker
+        assert k.mod['_remote_fresh'](k.mod['encoded'](OWNER), 60)
     finally:
         router.stop_delivery()
 
@@ -320,7 +321,8 @@ def test_cold_http_reader_warmup_failure_still_returns_ask(keyed, monkeypatch, t
         assert len(k.passes) == 1
         assert k.mod['_local_seen'](k.mod['_local_key'](k.mirror, OWNER))
         assert k.mod['encoded'](OWNER) not in k.mod['_MEMO']
-        assert scheduled == [{'remote'}]
+        assert scheduled == []  # queue preparation completes remote work on its background worker
+        assert k.mod['_remote_fresh'](k.mod['encoded'](OWNER), 60)
     finally:
         router.stop_delivery()
 

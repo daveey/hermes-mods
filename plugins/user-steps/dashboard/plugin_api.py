@@ -394,7 +394,7 @@ def panel_requests(home: Path, session: str, lineage, *, reconcile=True,
 
 def create_router(ledger_dir: Optional[Path] = None, state_db: Optional[Path] = None,
                   cards=None, *, action_store=None, owner_resolver=None, receiver=None, kanban_boards=None,
-                  session_tasks=None, kanban_mirror=None):
+                  session_tasks=None, kanban_mirror=None, queue_scope_resolver=None):
     recovered = set()
     recovery_lock = threading.Lock()
     recovery_tasks = weakref.WeakKeyDictionary()
@@ -562,7 +562,7 @@ def create_router(ledger_dir: Optional[Path] = None, state_db: Optional[Path] = 
 
     @router.get('/ping')
     def ping():
-        out = {'ok': True, 'api': API_VERSION, 'features': ['withdraw', 'receipts']}
+        out = {'ok': True, 'api': API_VERSION, 'features': ['withdraw', 'receipts', 'bounded-queue-snapshot']}
         try:
             # Requests still up after their question was answered (desktop-1321064734); >0 needs a look.
             out['stale'] = _load('chat').stale_counts(_load('core'), store(), db=state_db)
@@ -570,30 +570,44 @@ def create_router(ledger_dir: Optional[Path] = None, state_db: Optional[Path] = 
             out['stale'] = None
         return out
 
+    def prepare_queue(session, phase):
+        phase('owner')
+        own = owner(session)
+        phase('mirror')
+        producer = mirror()
+        reconcile = getattr(producer, 'reconcile_queue', None)
+        reconcile(own, FEED_FRESH_S) if reconcile is not None else producer.reconcile(own)
+        phase('migration_chat')
+        st = migrate(own)
+        phase('retire_moot')
+        # Unlike compatibility paths, failed preparation must not certify a new
+        # good queue snapshot. Retain the bytes, but expose unavailable.
+        _load('core').reconcile_moot(st, ledger(), own, boards=kanban_boards)
+        phase('presentation')
+        presenter = mirror()
+        rows = [presenter.present(r) for r in st.views(own, include_withdrawn=True)]
+        shared = _load('linked_release').requests(_load('core'), st,
+            Path(state_db).parent if state_db is not None else st.path.parent.parent,
+            [own], presenter=presenter)
+        rows = _unique_requests([*rows, *shared[own['storedSessionId']]])
+        return {True: {'requests': rows}, False: {'requests': [r for r in rows if r.get('state') != 'withdrawn']}}
+
+    queue_core = _load('core')
+    queue_module = _load('queue_snapshot')
+    def queue_scope():
+        # These are server-derived coordinates. Resolving a session/owner or
+        # reading a store is background work, never part of HTTP admission.
+        principal = (queue_scope_resolver() if queue_scope_resolver is not None else
+                     queue_module.uncached_scope() if owner_resolver is not None else '')
+        return (str(queue_core.home()), str(ledger_dir), str(state_db),
+                str(id(action_store)) if action_store is not None else '', principal)
+    queue = _load('queue_snapshot').Queue(queue_scope, prepare_queue, _load('kanban_mirror'))
+    router.queue_idle = queue.idle
+    router.queue = queue
+
     @router.get('/requests')
     async def requests(request: Request, session: str, include: str = ''):
-        # Withdrawn requests are omitted unless asked for: older Desktop builds reject unknown states.
-        def action():
-            own = owner(session)
-            try:
-                producer = mirror()
-                poll = getattr(producer, 'reconcile_poll', None)  # an injected mirror without it: full pass
-                poll(own, FEED_FRESH_S) if poll is not None else producer.reconcile(own)
-            except (ValueError, sqlite3.Error, OSError):
-                logging.getLogger('user-steps').exception('Card projection reconciliation deferred')
-            st = migrate(own)
-            retire_moot(st, own)
-            presenter = mirror()
-            rows = [presenter.present(r) for r in st.views(own, include_withdrawn=include == 'withdrawn')]
-            shared = _load('linked_release').requests(_load('core'), st,
-                Path(state_db).parent if state_db is not None else st.path.parent.parent,
-                [own], presenter=presenter)
-            return {'requests': _unique_requests([*rows, *shared[own['storedSessionId']]])}
-        # Desktop's queue GET has a 10s total budget; the shared lane default is
-        # 25s. Refuse unstarted work promptly instead of consuming that budget
-        # waiting behind unrelated feed reads. This does not interrupt admitted
-        # reconciliation or turn an unavailable queue into an empty one.
-        return await _on_lane('feed', run, action, request=request, deadline=0.75)
+        return await queue.read(session, include)
 
     @router.get('/requests/{request_id}')
     async def request(request_id: str, session: str):
