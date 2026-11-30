@@ -114,16 +114,12 @@ def test_bad_worktree_refused_before_merge(history, tmp_path, case):
     assert not api.writes
 
 
-def test_cli_passes_worktree(history, monkeypatch, capsys):
+def test_cli_refuses_worktree_without_calling_pre_shim_land(history, monkeypatch, capsys):
     import sys
     wt, _, head = history
-    observed = {}
-    def landing(*args, **kwargs):
-        observed.update(kwargs)
-        return {'merged': True}
-    monkeypatch.setattr(land, 'land', landing)
-    monkeypatch.setattr(sys, 'argv', ['land.py', '--pr', '7', '--head', head,
+    called = []
+    monkeypatch.setattr(land, 'land', lambda *a, **k: called.append(k))
+    monkeypatch.setattr(sys, 'argv', ['land.py', '--pr', '7', '--head', head, '--base', 'b' * 40,
                                      '--worktree', str(wt)])
-    assert land.main() == 0
-    assert observed['worktree'] == str(wt)
-    assert '"merged": true' in capsys.readouterr().out
+    assert land.main() == 1
+    assert not called and 'worktree' in capsys.readouterr().err

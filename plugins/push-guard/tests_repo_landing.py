@@ -184,25 +184,16 @@ def test_existing_default_and_other_repo_control(configured):
     assert not api.reads
 
 
-def test_cli_passes_repository(configured):
-    # Execute the actual main parser, replacing only network I/O in the child.
-    path = Path(land.__file__)
-    code = '''import runpy, sys
-m = runpy.run_path(sys.argv[1], run_name='landing_fixture')
-sys.path.insert(0, str(__import__('pathlib').Path(sys.argv[1]).parent))
-from tests_landing import GitHub
-api = GitHub()
-repo = sys.argv[2]
-api.pr['base']['repo']['full_name'] = repo
-real = m['land']
-m['main'].__globals__['land'] = lambda *a, **kw: real(*a, read=api, **kw)
-sys.argv = ['land.py', '--repo', repo, '--pr', '7', '--head', 'a'*40]
-raise SystemExit(m['main']())
-'''
-    p = subprocess.run([sys.executable, '-c', code, str(path), REPO], capture_output=True, text=True)
-    assert p.returncode == 0, p.stderr
-    result = json.loads(p.stdout)
-    assert result['repo'] == REPO and result['merged']
+def test_cli_passes_repository(configured, monkeypatch):
+    # The real main parser and selector path; only the parent launch transport is replaced.
+    import io
+    sent = []
+    monkeypatch.setattr(land, 'launch_request', lambda raw, args: sent.append(args) or
+                        {'ok': True, 'outcome': 'merged_verified', 'repo': args['repo']})
+    out = io.StringIO()
+    argv = ['--repo', REPO, '--pr', '7', '--head', 'a' * 40, '--base', 'b' * 40]
+    assert land.run(argv, {}, out, io.StringIO()) == 0
+    assert sent[0]['repo'] == REPO and json.loads(out.getvalue())['repo'] == REPO
 
 
 def test_core_policy_is_not_pr_policy(configured):

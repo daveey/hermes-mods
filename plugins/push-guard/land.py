@@ -1,14 +1,22 @@
 #!/usr/bin/env python3
-"""Immediate, exact-head PR landing. Never changes direct-push or server policy."""
+"""Immediate, exact-head PR landing. Never changes direct-push or server policy.
+
+CLI entry is launch/display-only: it sends data selectors to the terminal tool's parent-owned launch and
+prints the parent's final-effect receipt. Everything above ENV_KEY is the pre-shim implementation, kept for
+its regression tests; main() never calls it.
+"""
 from __future__ import annotations
 
 import argparse
+import array
 import contextlib
 from datetime import datetime
 import json
+import os
 from pathlib import Path
 import re
 import runpy
+import socket
 import subprocess
 import sys
 
@@ -343,24 +351,107 @@ def land(number, head, review_task="", implementation_task="", read=gh, repo=REP
             "merge_commit_sha": after.get("merge_commit_sha"), "checks": checks, "review": review}
 
 
-def main():
+ENV_KEY = "HERMES_ORIGIN_CLI_BRIDGE"
+_PACKET_LIMIT = 65536
+_UNKNOWN = "CLI bridge outcome unknown; do not retry automatically"
+
+
+def _locator(raw):
+    """Parse the inherited launch locator. A locator is a channel, never a grant."""
+    try:
+        value = json.loads(raw)
+    except (TypeError, ValueError) as exc:
+        raise Refused("No managed launch is offered to this process; landing runs only through the terminal "
+                      "tool's parent-owned launch") from exc
+    if (not isinstance(value, dict) or type(value.get("fd")) is not int or value["fd"] < 0
+            or not isinstance(value.get("nonce"), str)):
+        raise Refused(_UNKNOWN)
+    return value
+
+
+def launch_request(raw, args, timeout=60):
+    """One attempt over the inherited parent socket; the parent is the only authority.
+
+    No retry and no fallback to any direct GitHub path: an offered-but-broken channel is an unknown outcome.
+    """
+    value = _locator(raw)
+    data = json.dumps({"nonce": value["nonce"], "args": args, "operation": "mods_land"},
+                      separators=(",", ":")).encode("utf-8")
+    if len(data) > _PACKET_LIMIT:
+        raise Refused("Landing request is too large")
+    try:
+        duplicate = os.dup(value["fd"])
+        try:
+            channel = socket.socket(fileno=duplicate)
+        except OSError:
+            os.close(duplicate)
+            raise
+        with channel:
+            if channel.family != socket.AF_UNIX or channel.type != socket.SOCK_SEQPACKET:
+                raise Refused(_UNKNOWN)
+            reader, writer = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+            with reader, writer:
+                reader.settimeout(timeout)
+                channel.settimeout(timeout)
+                channel.sendmsg([data], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", [writer.fileno()]))])
+                writer.close()  # only the parent may keep the reply endpoint alive
+                response, _, flags, _ = reader.recvmsg(_PACKET_LIMIT)
+                if flags & socket.MSG_TRUNC:
+                    raise Refused(_UNKNOWN)
+        result = json.loads(response)
+    except (OSError, ValueError, TypeError, RecursionError) as exc:
+        raise Refused(_UNKNOWN) from exc
+    if not isinstance(result, dict):
+        raise Refused(_UNKNOWN)
+    return result
+
+
+def _selectors(args, gh_read):
+    """Validate data selectors only. Base is read as a hint when absent; the parent service verifies it."""
+    repo = args.repo
+    if repo not in landing_repos():
+        raise Refused("Repository is not configured for this landing path")
+    if not re.fullmatch(r"[0-9a-f]{40}", args.head) or args.pr <= 0:
+        raise Refused("A positive PR number and full lowercase 40-hex head are required")
+    if args.worktree:
+        raise Refused("Managed landing does not accept --worktree yet (delta review chains are not ported)")
+    if bool(args.review_task) != bool(args.implementation_task) or args.review_task == args.implementation_task != "":
+        raise Refused("Kanban review requires a distinct implementation task identity")
+    base = args.base
+    if not base:
+        pr = gh_read("api", f"repos/{repo}/pulls/{args.pr}")
+        base = pr.get("base", {}).get("sha") if isinstance(pr, dict) and isinstance(pr.get("base"), dict) else None
+    if not isinstance(base, str) or not re.fullmatch(r"[0-9a-f]{40}", base):
+        raise Refused("Cannot establish the PR base selector; pass --base <40-hex>")
+    return {"repo": repo, "pr": args.pr, "head": args.head, "base": base,
+            "implementation_task": args.implementation_task, "review_task": args.review_task}
+
+
+def run(argv, environ, stdout, stderr, gh=gh):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repo", default=REPO)
     parser.add_argument("--pr", required=True, type=int)
     parser.add_argument("--head", required=True)
+    parser.add_argument("--base", default="")
     parser.add_argument("--review-task", default="")
     parser.add_argument("--implementation-task", default="")
-    parser.add_argument("--worktree", default="",
-                        help="Git checkout at --head for verifying delta Kanban review chains")
-    args = parser.parse_args()
+    parser.add_argument("--worktree", default="")
+    args = parser.parse_args(argv)
     try:
-        result = land(args.pr, args.head, args.review_task, args.implementation_task,
-                      repo=args.repo, worktree=args.worktree)
-    except Exception as exc:
-        print(f"PR LANDING REFUSED: {exc}", file=sys.stderr)
+        selectors = _selectors(args, gh)
+        result = launch_request(environ.get(ENV_KEY, ""), selectors)
+        # Success is the parent's final-effect receipt only; nothing the child process knows can merge.
+        if result.get("ok") is not True or result.get("outcome") != "merged_verified":
+            raise Refused(str(result.get("error") or f"landing did not complete (outcome={result.get('outcome')})"))
+    except Refused as exc:
+        print(f"PR LANDING REFUSED: {exc}", file=stderr)
         return 1
-    print(json.dumps(result, sort_keys=True))
+    print(json.dumps(result, sort_keys=True), file=stdout)
     return 0
+
+
+def main():
+    return run(sys.argv[1:], os.environ, sys.stdout, sys.stderr)
 
 
 if __name__ == "__main__":
