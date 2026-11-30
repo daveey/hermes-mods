@@ -1300,7 +1300,8 @@ def reduce_panel(bundle, *, now, requests=None, subagents=None, processes=None, 
         # stale; the owner revalidates it on submission. Never infer a button
         # from human_request alone on an unavailable board snapshot.
         current = next(((i, r) for i, r in enumerate(requests)
-                        if r.get('state') in ('open', 'needs_context') and not r.get('resolution')
+                        if r.get('release_binding_current') is True
+                        and r.get('state') == 'open' and not r.get('resolution')
                         and any(_matches(row, a, same_gateway) for a in _aliases(r))), None)
         if current and (state in ('blocked', 'triage') or row.get('stale') or row.get('partial_source_unknown')):
             used.add(current[0])

@@ -99,5 +99,6 @@ def requests(core, store, home, owners, *, presenter):
         for session, keys in selected.items():
             frozen = keys.get(key)
             if frozen is not None and all(view.get(k) == v for k, v in frozen.items()):
-                out[session].append(view)
+                # Read-local evidence, never stored approval or write authority.
+                out[session].append(dict(view, release_binding_current=True))
     return out
