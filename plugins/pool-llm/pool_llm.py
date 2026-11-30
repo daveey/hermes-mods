@@ -1270,6 +1270,7 @@ def _run_routed(
     needs_tools: bool = False,
     min_context_tokens: int = 0,
     reroute_on_policy_block: Optional[bool] = None,
+    out_route: Optional[dict] = None,
     invoke: Callable[[Any, dict], tuple[Any, dict]],
 ) -> tuple[Any, dict]:
     cfg = r2.load_router_config()
@@ -1407,15 +1408,22 @@ def _run_routed(
                     break
                 except PoolExhausted as exc:
                     last_exc = exc
+                    is_spend_wall = r2.is_provider_spend_cap_error(exc)
                     breaker.record_failure(
                         spec.provider,
-                        "quota",
-                        model=spec.model,
+                        "spend_cap" if is_spend_wall else "quota",
+                        model=None if is_spend_wall else spec.model,
                         retry_after=r2.extract_retry_after(exc),
                         message=str(exc),
                     )
                     tried_models.append(spec.model)
-                    tried_details.append(f"{spec.provider}/{spec.model}:{exc.reason}")
+                    tried_details.append(f"{spec.provider}/{spec.model}:{'spend_cap' if is_spend_wall else exc.reason}")
+                    if is_spend_wall:
+                        excluded_provs.add(spec.provider)
+                        if not cross:
+                            raise
+                        made_progress = True
+                        break
                     if not cross and spec.provider == "anthropic":
                         # Same-provider tier fallback (e.g., Fable -> Opus) stays within provider.
                         continue
@@ -1443,11 +1451,12 @@ def _run_routed(
                     quota = is_quota_error(exc)
                     if transient or auth or quota:
                         last_exc = exc
-                        kind = "5xx" if transient and not quota else ("auth" if auth else "quota")
+                        is_spend_wall = r2.is_provider_spend_cap_error(exc)
+                        kind = "spend_cap" if is_spend_wall else ("5xx" if transient and not quota else ("auth" if auth else "quota"))
                         breaker.record_failure(
                             spec.provider,
                             kind,
-                            model=spec.model,
+                            model=None if is_spend_wall else spec.model,
                             retry_after=r2.extract_retry_after(exc),
                             message=str(exc),
                         )
@@ -1479,8 +1488,15 @@ def _run_routed(
             ) from last_exc
         detail = ", ".join(tried_models) or "none available"
         raise PoolExhausted(f"every route refused (tried: {detail}); {last_exc}") from last_exc
-    except BaseException:
+    except BaseException as exc:
         token_ledger.release(res_id)
+        if out_route is not None:
+            out_route.setdefault("tier", effective_tier)
+            out_route.setdefault("workload", ctx.workload)
+            if tried_models:
+                out_route["tried"] = list(tried_models)
+            if getattr(exc, "reason", None):
+                out_route["reason"] = exc.reason
         raise
 
 
@@ -1839,6 +1855,7 @@ def _chat_completions(body: dict, route: dict, *, headers: Optional[Any] = None)
         needs_tools=tool_request,
         min_context_tokens=min_ctx,
         reroute_on_policy_block=policy_reroute,
+        out_route=route,
         invoke=lambda spec, r_info: _invoke_chat_payload(
             spec,
             clean_body,
@@ -1951,6 +1968,7 @@ def _responses_routed(body: dict, route: dict, *, headers: Optional[Any] = None)
         est_prompt_tokens=est_tokens,
         auto_failover=True,
         reroute_on_policy_block=policy_reroute,
+        out_route=route,
         invoke=invoke,
     )
     route.update(route_meta)
@@ -2010,6 +2028,7 @@ def _messages_routed(body: dict, route: dict, *, headers: Optional[Any] = None, 
         est_prompt_tokens=est_tokens,
         auto_failover=True,
         reroute_on_policy_block=policy_reroute,
+        out_route=route,
         invoke=invoke,
     )
     route.update(route_meta)

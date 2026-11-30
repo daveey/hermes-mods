@@ -59,6 +59,11 @@ QUOTA_TEXT = re.compile(
     r"|personal-team-blocked:spending-limit|spending limit|budget limit exceeded",
     re.I,
 )
+PROVIDER_SPEND_CAP_TEXT = re.compile(
+    r"monthly spending cap|exceeded its.*spending cap|personal-team-blocked:spending-limit"
+    r"|spending limit|budget limit exceeded",
+    re.I,
+)
 TRANSIENT_TEXT = re.compile(
     r"overloaded|server_overload|temporarily unavailable|at capacity|over capacity"
     r"|upstream connect error|timed out|timeout|connection reset|connection refused"
@@ -450,6 +455,18 @@ def is_quota_error(exc: BaseException) -> bool:
     return bool(QUOTA_TEXT.search(_error_blob(exc)))
 
 
+def is_provider_spend_cap_error(exc: BaseException) -> bool:
+    """True when upstream reports a project/org-wide spending cap (e.g. Google monthly spend cap)."""
+    cur: Optional[BaseException] = exc
+    seen: set[int] = set()
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        if PROVIDER_SPEND_CAP_TEXT.search(_error_blob(cur)):
+            return True
+        cur = cur.__cause__ or cur.__context__
+    return False
+
+
 def is_transient_5xx_error(exc: BaseException) -> bool:
     if is_policy_block_error(exc):
         return False
@@ -806,6 +823,9 @@ class CircuitBreaker:
                 if st.consecutive_5xx < threshold_5xx:
                     return 0.0
                 dur = min(300.0, 30.0 * (2 ** min(3, st.consecutive_5xx - threshold_5xx)))
+            elif kind == "spend_cap":
+                # Upstream project/account spending cap affects every model on this provider.
+                dur = max(1800.0, float(retry_after or 1800.0))
             elif kind == "quota":
                 dur = min(300.0, max(30.0, float(retry_after or 60.0)))
             elif kind == "auth":

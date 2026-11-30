@@ -441,3 +441,62 @@ def test_router_status_cli_and_http_boundary(isolated_home, monkeypatch, capsys)
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+def test_upstream_project_spend_cap_opens_provider_wide_breaker(isolated_home, monkeypatch):
+    """When Google returns a project-wide monthly spending cap 429, open ('gemini', '') for 30m
+    so sibling Gemini models (Carbon/Pro) stop hammering Google and 429s carry diagnostic route metadata."""
+    pl = load_pool_llm()
+    monkeypatch.setenv("GEMINI_API_KEY", "AIzaFakeSpendWall")
+    calls = []
+
+    def fail_google_spend_cap(body, **_kw):
+        calls.append(body["model"])
+        raise pl.PoolExhausted(
+            "every pooled account refused (tried: f072e5); last error: Gemini HTTP 429 "
+            "(RESOURCE_EXHAUSTED): Your project has exceeded its monthly spending cap.",
+            status_code=429,
+        )
+
+    monkeypatch.setattr(pl, "gemini_chat", fail_google_spend_cap)
+    monkeypatch.setattr(
+        pl,
+        "load_pool",
+        lambda _p: NS(entries=lambda: [], has_credentials=lambda: False, select=lambda **_kw: None),
+    )
+
+    srv, tok = _serve_bg(pl, 0, monkeypatch)
+    try:
+        port = srv.server_address[1]
+        # 1. Hit project monthly spend cap on gemini-3.8-flash -> HTTP 429 with diagnostic route header.
+        code1, hdrs1, _ = _http_req(
+            port,
+            tok,
+            "/v1/chat/completions",
+            {"model": "gemini-3.8-flash", "messages": [{"role": "user", "content": "hi"}]},
+        )
+        assert code1 == 429
+        assert calls == ["gemini-3.8-flash"]
+        route1 = json.loads(hdrs1.get("x-hermes-pool-route") or hdrs1.get("X-Hermes-Pool-Route"))
+        assert route1["tier"] == "fast"
+        assert "gemini-3.8-flash" in route1["tried"]
+
+        # Provider-wide breaker ("gemini") must now be open for ~30 minutes (>= 1700s).
+        snap = pl._router_status()["circuit_breaker"]
+        assert "gemini" in snap
+        assert snap["gemini"]["open"] is True
+        assert snap["gemini"]["reason"] == "spend_cap"
+        assert snap["gemini"]["remaining_s"] >= 1700.0
+
+        # 2. Subsequent class:carbon call MUST skip Gemini immediately without making another upstream call.
+        code2, _, _ = _http_req(
+            port,
+            tok,
+            "/v1/chat/completions",
+            {"model": "class:carbon", "messages": [{"role": "user", "content": "hi again"}]},
+        )
+        assert code2 == 429
+        assert calls == ["gemini-3.8-flash"]  # ZERO extra calls to Google!
+    finally:
+        srv.shutdown()
+        srv.server_close()
