@@ -167,7 +167,7 @@ def command(module, argv):
     # line 694 selects proof-home. Inherited HERMES_PROOF_HOME can re-home
     # HERMES_HOME (token directory and credential home); an agent-origin
     # Desktop-shaped environment on a production home exits 2. Keep serve unchanged.
-    if (argv and argv[0] not in ('ask', 'models', 'check', 'serve', 'env')
+    if (argv and argv[0] not in ('ask', 'models', 'check', 'serve', 'env', 'status')
             and argv not in (['-h'], ['--help'])):
         raise BindingError('not a pool command')
     bound, selected = resolve(_with_command=True)

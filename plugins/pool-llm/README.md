@@ -136,8 +136,24 @@ Not covered: embeddings (no pool path) and models the pool doesn't carry; those 
 
 The coach plugin's `credit_ask` reply rule is the final-reply half of the same guard.
 
+## v2 Multi-Model Auto-Failover Router
+
+`router_v2.py` + `pool_llm.py` turn `hermes-pool-llm` into a dynamic auto-failover router across Hermes subscription pools (`anthropic`, `openai-codex`, `xai-oauth`) and metered `gemini` fallback (`gemini-3.8-flash`, `gemini-3.1-pro-preview`, `gemini-4-carbon`):
+
+- **Live headroom scoring:** Scores subscription pools from `~/.hermes/llm_pacing.json` `v2.pools` per-account `(1 - used_7d) * (1 - used_5h)` combined with live `pool.entries()` availability and circuit breakers. Ignores legacy static route `weight` values.
+- **Transparent failover (429 / quota / 5xx):** Automatically fails over across providers within the active tier on `429`/quota exhaustion or transient `5xx`/timeout errors without poisoning OAuth credentials on `5xx`.
+- **Safety-refusal reroute:** Detects `content_policy_blocked` / `content_filter` cybersecurity false positives from OpenAI Codex and transparently retries on Anthropic or Gemini across `complete()`, `/v1/chat/completions`, `/v1/responses`, and `/v1/messages` (including SSE), setting `x-hermes-pool-route` (`rerouted_from`, `reroute_reason`). Pass `X-Hermes-No-Reroute: 1` or `reroute_on_policy_block=False` to opt out.
+- **Interactive reserve & shedding:** Reserves 20% headroom (`HERMES_POOL_INTERACTIVE_FLOOR=0.20`) exclusively for interactive chats and human-created cards, and sheds `cron`/`triage`/`summary`/`self_work`/`background` workloads below 30% (`HERMES_POOL_BG_SHED_THRESHOLD=0.30`) with HTTP `429` (`Retry-After: 300`) and no metered Gemini spill.
+- **4-tier routing & self-work cap:** Forces `cron`/`triage`/`summary`/`heartbeat` onto `fast`, restricts `deep` to `interactive`/`architecture`/`security`/`escalation`, and enforces a `<=10%` daily token ceiling for `self_work` (`HERMES_POOL_SELF_WORK_MAX_SHARE=0.10`).
+- **Pre-call Gemini spend caps:** Tracks spend atomically in `~/.hermes/pool-llm/gemini_spend.json` and enforces daily (`HERMES_POOL_GEMINI_DAILY_CAP_USD=3.00`) and monthly (`HERMES_POOL_GEMINI_MONTHLY_CAP_USD=90.00`) USD caps before calling Google.
+- **Inspection & headers:** Run `hermes-pool-llm status [--json]` or authenticated `GET /v1/router/status` (`/status`). HTTP callers may tag workloads via `X-Hermes-Workload`, `X-Hermes-Task-Creator`, `X-Hermes-Deep-Reason`, `X-Hermes-Escalated`, and `X-Hermes-Auto-Failover`.
+
 ## Tests
 
 ```bash
 cd ~/code/hermes-mods/plugins/pool-llm && uv run -q --with pytest python -m pytest -q -p no:cacheprovider tests
 ```
+
+Focused v2 router suites:
+- `tests/test_router_v2_headroom_and_caps.py`: dynamic headroom scoring, interactive 20% floor, <30% background shedding, 4-tier enforcement, 10% self-work daily token cap, pre-call Gemini daily/monthly USD caps.
+- `tests/test_router_v2_failover_and_reroute.py`: 429/5xx cross-provider failover, circuit breakers, `content_policy_blocked` rerouting across Python & HTTP/SSE endpoints, and `/v1/router/status`.
