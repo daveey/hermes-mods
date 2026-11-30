@@ -29,22 +29,44 @@ EVENTS = frozenset(('source_received', 'source_error', 'capture_start', 'capture
     'forgotten', 'writer_request', 'writer_acquire', 'writer_release', 'window_end'))
 
 
+_JSON_SCALARS = frozenset((str, int, float, bool, type(None)))
+# Class facts only, learned once per type: (field names, frozen) for a
+# dataclass type, None otherwise. Every instance's values are still detached.
+_DATACLASS_FACTS = {}
+_UNKNOWN = object()
+
+
+def _dataclass_facts(kind):
+    facts = None
+    if not issubclass(kind, type) and is_dataclass(kind):
+        facts = (tuple(f.name for f in fields(kind)), bool(getattr(kind, '__dataclass_params__').frozen))
+    _DATACLASS_FACTS[kind] = facts
+    return facts
+
+
 def detached(value, *, _memo=None):
     """Exact JSON custody, including dataclass-keyed maps without string coercion."""
-    if is_dataclass(value) and not isinstance(value, type):
-        memo = _memo if getattr(type(value), '__dataclass_params__').frozen else None
+    kind = type(value)
+    if kind in _JSON_SCALARS:
+        return value
+    facts = _DATACLASS_FACTS.get(kind, _UNKNOWN)
+    if facts is _UNKNOWN:
+        facts = _dataclass_facts(kind)
+    if facts is not None:
+        names, frozen = facts
+        memo = _memo if frozen else None
         if memo is not None and id(value) in memo:
             return memo[id(value)][1]
-        result = {'type': type(value).__name__,
-                  **{f.name: detached(getattr(value, f.name), _memo=_memo) for f in fields(value)}}
+        result = {'type': kind.__name__,
+                  **{name: detached(getattr(value, name), _memo=_memo) for name in names}}
         if memo is not None:
             memo[id(value)] = (value, result)
         return result
-    if isinstance(value, Mapping):
-        if all(isinstance(k, str) for k in value):
+    if kind is dict or isinstance(value, Mapping):
+        if all(type(k) is str or isinstance(k, str) for k in value):
             return {k: detached(v, _memo=_memo) for k, v in value.items()}
         return {'entries': [[detached(k, _memo=_memo), detached(v, _memo=_memo)] for k, v in value.items()]}
-    if isinstance(value, (tuple, list)):
+    if kind is list or kind is tuple or isinstance(value, (tuple, list)):
         return [detached(v, _memo=_memo) for v in value]
     if isinstance(value, (set, frozenset)):
         return sorted((detached(v, _memo=_memo) for v in value), key=encode)

@@ -43,11 +43,13 @@ def test_record_detaches_shared_snapshot_once_without_changing_json(tmp_path, mo
     shared = Certificate(('scope',))
     state = {str(i): shared for i in range(78)}
     expected = m.detached(state)
-    original, calls = m.fields, []
-    def counted(value):
-        calls.append(value)
-        return original(value)
-    monkeypatch.setattr(m, 'fields', counted)
+    original, calls = m.detached, []
+    def counted(value, **kw):
+        # Reached only when the certificate itself is walked, not a memo hit.
+        if value is shared.refs:
+            calls.append(value)
+        return original(value, **kw)
+    monkeypatch.setattr(m, 'detached', counted)
     log = m.ReceiptLog(tmp_path / 'shared.jsonl', identity=identity())
     try:
         assert log.record('source_received', current_state=state)

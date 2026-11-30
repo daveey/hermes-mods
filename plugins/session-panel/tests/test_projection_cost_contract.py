@@ -329,12 +329,13 @@ def test_admission_receipts_detach_shared_fields_once_per_owned_batch(observed, 
         value: tuple
     shared = Certificate(('exact shared custody',))
     visits = []
-    fields = m.fields
-    def counted(obj):
-        if isinstance(obj, Certificate):
+    detached = m.detached
+    def counted(obj, **kw):
+        # Reached only when the certificate itself is walked, not a memo hit.
+        if obj is shared.value:
             visits.append(obj)
-        return fields(obj)
-    monkeypatch.setattr(m, 'fields', counted)
+        return detached(obj, **kw)
+    monkeypatch.setattr(m, 'detached', counted)
     log = m.ReceiptLog(tmp_path / 'batch.jsonl', identity=identity())
     f.install_receipts(log)
     admissions = list(lane.store.receipt_state()['admissions'].values())
