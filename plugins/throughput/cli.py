@@ -94,3 +94,80 @@ def handler(args) -> int:
     except ValueError as exc:
         print(f"hermes throttle: {exc}", file=sys.stderr)
         return 2
+
+
+# --- ``hermes value`` CLI ---------------------------------------------------------------------------
+
+def setup_value(parser) -> None:
+    sub = parser.add_subparsers(dest="value_cmd")
+    st = sub.add_parser("status", help="net value throughput, efficiency and recent events (the default)")
+    st.add_argument("--range", dest="range_key", default="24h", choices=("1h", "6h", "24h", "7d"))
+    bf = sub.add_parser("backfill", help="score unscored recent cards/sessions now and print results")
+    bf.add_argument("--hours", type=float, default=24.0)
+    bf.add_argument("--limit", type=int, default=30)
+    ov = sub.add_parser("override", help="override a card/session score (0..10) and save a calibration anchor")
+    ov.add_argument("item_id", help="item id (e.g. card:t_... or session:... or raw t_...)")
+    ov.add_argument("score", type=float, help="calibrated score from 0 to 10")
+    ov.add_argument("reason", nargs="*", help="optional explanation saved for future scoring prompts")
+    hi = sub.add_parser("history", help="list recent value ledger events with rationales")
+    hi.add_argument("--limit", type=int, default=20)
+
+
+def value_status_lines(range_key: str = "24h", now: Optional[float] = None) -> list[str]:
+    from . import sampler, store, value_series, value_store
+    root = sampler.hermes_root()
+    vs = value_store.ValueStore(value_store.value_path(root))
+    ts = store.Store(sampler.series_path(root)) if sampler.series_path(root).is_file() else None
+    data = value_series.build(vs, range_key, token_store=ts, now=now)
+    s = data["summary"]
+    eff = "n/a" if s["val_per_mtok"] is None else f"{s['val_per_mtok']:+.2f} val/Mtok"
+    avg = "n/a" if s["avg_score"] is None else f"{s['avg_score']:.1f}/10"
+    lines = [
+        f"range ({range_key}):    net {s['net']:+.1f}  (gross +{s['gross']:.1f}, lost -{s['lost']:.1f})",
+        f"rate ({s['window_min']}m):     {s['rate_per_min']:+.3f} val/m  ({s['rate_per_hour']:+.1f} val/h)",
+        f"efficiency:     {eff}  (avg score {avg}, {s['scored_items']} scored, {s['pending_scores']} pending)",
+        f"in-flight:      {s['inflight_items']} items (~{s['inflight_value']:.1f} est val), {s['calibration_count']} calibrations",
+    ]
+    return lines
+
+
+def handler_value(args) -> int:
+    from . import sampler, value_scorer, value_store
+    root = sampler.hermes_root()
+    vs = value_store.ValueStore(value_store.value_path(root))
+    cmd = getattr(args, "value_cmd", None) or "status"
+    try:
+        if cmd == "backfill":
+            hours = max(0.5, float(getattr(args, "hours", 24.0)))
+            limit = max(0, int(getattr(args, "limit", 30)))
+            scorer = value_scorer.ValueScorer(root, store=vs, max_llm_per_pass=limit)
+            res = scorer.tick(lookback_s=hours * 3600.0, max_llm=limit)
+            print(
+                f"backfill ({hours:.1f}h): settled={res['settled']} estimated={res['estimated']} "
+                f"overhead={res['overhead']} penalties={res['penalties']} pending={res['pending_settle']}"
+            )
+            for line in value_status_lines("24h"):
+                print(line)
+            return 0
+        if cmd == "override":
+            raw_id = str(args.item_id).strip()
+            item_id = value_store.make_item_id("card" if raw_id.startswith("t_") else "session", raw_id)
+            reason = " ".join(args.reason or []).strip()
+            out = vs.apply_override(item_id, args.score, reason)
+            print(f"overrode {item_id}: {out['old_score']} -> {out['new_score']} (delta {out['delta']:+.2f})")
+            return 0
+        if cmd == "history":
+            events = vs.recent_events(getattr(args, "limit", 20))
+            if not events:
+                print("(no value events yet; run `hermes value backfill` to score recent work)")
+                return 0
+            for e in events:
+                ts_s = time.strftime("%m-%d %H:%M", time.localtime(e["created_at"]))
+                print(f"{ts_s}  {e['delta']:+5.1f}  [{e['event_kind']:<19}]  {e['item_id']}  {e['title'][:52]}  — {e['rationale'][:80]}")
+            return 0
+        for line in value_status_lines(getattr(args, "range_key", "24h")):
+            print(line)
+        return 0
+    except ValueError as exc:
+        print(f"hermes value: {exc}", file=sys.stderr)
+        return 2

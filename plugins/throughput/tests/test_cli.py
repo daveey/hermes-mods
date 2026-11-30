@@ -73,4 +73,7 @@ def test_register_adds_the_throttle_cli_command(monkeypatch, tmp_path):
     from throughput_under_test import sampler
     monkeypatch.setattr(sampler, "eligible_process", lambda *a, **k: False)
     plugin.register(ctx)
-    assert [(n, s, h) for n, s, h in commands] == [("throttle", C.setup, C.handler)]
+    assert [(n, s, h) for n, s, h in commands] == [
+        ("throttle", C.setup, C.handler),
+        ("value", C.setup_value, C.handler_value),
+    ]

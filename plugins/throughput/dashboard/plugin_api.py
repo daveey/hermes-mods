@@ -82,11 +82,15 @@ def _services():
     cards = importlib.import_module(p.__name__ + ".cards")
     series = importlib.import_module(p.__name__ + ".series")
     store_mod = importlib.import_module(p.__name__ + ".store")
+    value_store_mod = importlib.import_module(p.__name__ + ".value_store")
     with _lock:
         if "store" not in _state:
             root = sampler.hermes_root()
             _state.update(root=root, store=store_mod.Store(sampler.series_path(root)),
-                          cards=cards.Cards(root, known=_known_machines))
+                          cards=cards.Cards(root, known=_known_machines),
+                          value_store=value_store_mod.ValueStore(value_store_mod.value_path(root)))
+        elif "value_store" not in _state and "root" in _state:
+            _state["value_store"] = value_store_mod.ValueStore(value_store_mod.value_path(_state["root"]))
     return sampler, series
 
 
@@ -113,12 +117,95 @@ def build(range_key: str, by: str = "gateway") -> Dict[str, Any]:
         sampler.start(_state["root"], replace_stale=False)  # no-op when a sampler thread already runs here
     except Exception:
         pass
+    try:
+        import importlib
+        value_scorer = importlib.import_module(pkg().__name__ + ".value_scorer")
+        value_scorer.start(_state["root"], replace_stale=False)
+    except Exception:
+        pass
     reg = _registry()
     machines = list(((reg or {}).get("machines") or {}).keys())
     local = (reg or {}).get("me") or _state["store"].get_meta("me") or "local"
     if by != "gateway":
-        return series.build(_state["store"], _state["cards"].events(), machines, local, range_key, by=by)
-    return series.build(_state["store"], _state["cards"].events(), machines, local, range_key)
+        out = series.build(_state["store"], _state["cards"].events(), machines, local, range_key, by=by)
+    else:
+        out = series.build(_state["store"], _state["cards"].events(), machines, local, range_key)
+    try:
+        import importlib
+        vseries = importlib.import_module(pkg().__name__ + ".value_series")
+        vs = _state.get("value_store")
+        if vs is not None:
+            out["value_summary"] = vseries.chip_summary(vs, token_store=_state.get("store"))
+    except Exception:
+        pass
+    return out
+
+
+def value_build(range_key: str, now: float | None = None) -> Dict[str, Any]:
+    sampler, _ = _services()
+    import importlib
+    try:
+        value_scorer = importlib.import_module(pkg().__name__ + ".value_scorer")
+        value_scorer.start(_state["root"], replace_stale=False)
+    except Exception:
+        pass
+    vseries = importlib.import_module(pkg().__name__ + ".value_series")
+    reg = _registry()
+    machines = list(((reg or {}).get("machines") or {}).keys())
+    local = (reg or {}).get("me") or _state["store"].get_meta("me") or "local"
+    return vseries.build(
+        _state["value_store"],
+        range_key,
+        machines=machines,
+        local=local,
+        token_store=_state.get("store"),
+        now=now,
+    )
+
+
+def cached_value(range_key: str, now: float | None = None) -> Dict[str, Any]:
+    key = f"value|{range_key}"
+    with _lock:
+        rlock = _range_locks.setdefault(key, threading.Lock())
+    with rlock:
+        now_m = time.monotonic() if now is None else now
+        hit = _cache.get(key)
+        if hit and now_m - hit[0] < CACHE_S:
+            return hit[1]
+        payload = value_build(range_key)
+        _cache[key] = (time.monotonic(), payload)
+        return payload
+
+
+def _invalidate_value_cache() -> None:
+    with _lock:
+        for k in list(_cache):
+            if k.startswith("value|") or k in ("1h", "6h", "24h", "7d") or k.endswith("|model"):
+                _cache.pop(k, None)
+
+
+def apply_value_override(body: Dict[str, Any]) -> Dict[str, Any]:
+    if not isinstance(body, dict):
+        raise ValueError("body must be a JSON object")
+    raw_id = body.get("item_id")
+    if not isinstance(raw_id, str) or not raw_id.strip():
+        raise ValueError("item_id is required")
+    score = body.get("score")
+    reason = str(body.get("reason") or "").strip()
+    _services()
+    import importlib
+    vs_mod = importlib.import_module(pkg().__name__ + ".value_store")
+    raw_s = raw_id.strip()
+    item_id = vs_mod.make_item_id("card" if raw_s.startswith("t_") else "session", raw_s)
+    res = _state["value_store"].apply_override(
+        item_id,
+        score,
+        reason,
+        title=body.get("title") if isinstance(body.get("title"), str) else None,
+        gateway=body.get("gateway") if isinstance(body.get("gateway"), str) else None,
+    )
+    _invalidate_value_cache()
+    return res
 
 
 def cached(range_key: str, by: str = "gateway", now: float | None = None) -> Dict[str, Any]:
@@ -148,6 +235,22 @@ async def get_series(range: str = Query("6h"), by: str = Query("gateway")) -> Di
         raise HTTPException(status_code=400, detail="by must be gateway or model")
     note_interest([(range, by)])
     return await asyncio.to_thread(cached, range, by)
+
+
+@router.get("/v1/value")
+async def get_value(range: str = Query("6h")) -> Dict[str, Any]:  # noqa: A002
+    if range not in ("1h", "6h", "24h", "7d"):
+        raise HTTPException(status_code=400, detail="range must be 1h, 6h, 24h or 7d")
+    note_interest([(range, "gateway")])
+    return await asyncio.to_thread(cached_value, range)
+
+
+@router.post("/v1/value/override")
+async def post_value_override(body: Dict[str, Any] = Body(...)) -> Dict[str, Any]:
+    try:
+        return await asyncio.to_thread(apply_value_override, body)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
 
 
 def throttle_payload(now: float | None = None, interest: bool = True) -> Dict[str, Any]:
@@ -430,10 +533,11 @@ class Pusher:
     """Interest, the push thread and its snapshots for this process. ``emit(payload)`` delivers one push; ``clock`` is
     monotonic, ``wall`` the minute clock. Tests drive ``step()`` directly."""
 
-    def __init__(self, emit, build_throttle, build_series, clock=time.monotonic, wall=time.time):
+    def __init__(self, emit, build_throttle, build_series, clock=time.monotonic, wall=time.time, build_value=None):
         self.emit = emit
         self.build_throttle = build_throttle
         self.build_series = build_series
+        self.build_value = build_value
         self.clock = clock
         self.wall = wall
         self.epoch = uuid.uuid4().hex[:12]
@@ -484,21 +588,33 @@ class Pusher:
             _log.debug("throughput push: throttle unavailable", exc_info=True)
             throttle = None
         series = {}
+        value_views = {}
         for k in keys:
             r, by = k.split("|", 1)
             try:
                 series[k] = self.build_series(r, by)
             except Exception:
                 _log.debug("throughput push: series %s unavailable", k, exc_info=True)
+            if self.build_value is not None and by == "gateway" and r not in value_views:
+                try:
+                    value_views[r] = self.build_value(r)
+                except Exception:
+                    _log.debug("throughput push: value %s unavailable", r, exc_info=True)
         now = self.wall()
-        return {"feed": FEED_ID, "epoch": self.epoch, "at": now, "minute": int(now // 60) * 60, "interval_s": 60,
-                "throttle": throttle, "series": series, "series_keys": sorted(series)}
+        out = {"feed": FEED_ID, "epoch": self.epoch, "at": now, "minute": int(now // 60) * 60, "interval_s": 60,
+               "throttle": throttle, "series": series, "series_keys": sorted(series)}
+        if value_views:
+            out["value"] = value_views
+            out["value_keys"] = sorted(value_views)
+        return out
 
     def push(self) -> Dict[str, Any]:
         body = json_safe(self.snapshot())
         body["seq"] = next(self.seq)
         if len(json.dumps(body)) > PUSH_MAX_BYTES:
             body["series"] = {}  # names stay in series_keys: clients read those views themselves
+            if "value" in body:
+                body["value"] = {}
         self.emit(body)
         self.pushes += 1
         return body
@@ -567,7 +683,7 @@ def pusher() -> Pusher:
             import importlib
             _services()
             advisory = importlib.import_module(pkg().__name__ + ".advisory")
-            p = Pusher(_emit, lambda: throttle_payload(interest=False), cached)
+            p = Pusher(_emit, lambda: throttle_payload(interest=False), cached, build_value=cached_value)
             p.off = advisory.subscribe(p.on_flight)
             _pusher["p"] = p
         return p

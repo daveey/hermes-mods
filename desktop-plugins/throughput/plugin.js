@@ -42,7 +42,10 @@ export const SHOW_EVENT = 'hermes-show-throughput'
 
 export const validSeries = (body, by = 'gateway') =>
   !!body && Array.isArray(body.gateways) && (by !== 'model' || Array.isArray(body.models)) && !!body.series && !!body.bucket_s
+export const validValue = (body) =>
+  !!body && Array.isArray(body.gateways) && !!body.pos && !!body.neg && Array.isArray(body.net_rate_per_min) && Array.isArray(body.ticks) && !!body.summary && !!body.bucket_s
 export const seriesQueryKey = (range, by = 'gateway') => by === 'model' ? ['throughput', 'series', range, 'model'] : ['throughput', 'series', range]
+export const valueQueryKey = (range) => ['throughput', 'value', range]
 
 // A push counts toward liveness only when it carries every view this window shows (by name: a view too big to push is
 // still named in series_keys and re-read).
@@ -59,6 +62,12 @@ export function applySnapshot(client, p) {
     const body = p.series?.[key]
     if (validSeries(body, by)) { client.setQueryData(seriesQueryKey(range, by), body); used = true }
     else client.invalidateQueries({ queryKey: seriesQueryKey(range, by), exact: true })
+  }
+  for (const range of Array.isArray(p.value_keys) ? p.value_keys : []) {
+    if (!RANGES.includes(range)) continue
+    const body = p.value?.[range]
+    if (validValue(body)) { client.setQueryData(valueQueryKey(range), body); used = true }
+    else client.invalidateQueries({ queryKey: valueQueryKey(range), exact: true })
   }
   if (p.throttle && typeof p.throttle.percent === 'number') { client.setQueryData(['throughput', 'throttle'], p.throttle); used = true }
   return used
@@ -90,6 +99,17 @@ export function fmt(v) {
   if (a >= 1) return v.toFixed(1)
   if (a === 0) return '0'
   return v.toFixed(2)
+}
+
+export function fmtSigned(v) {
+  if (v == null || !Number.isFinite(v)) return '\u2013'
+  if (v === 0) return '0'
+  return (v > 0 ? '+' : '-') + fmt(Math.abs(v))
+}
+
+export function valueRateInUnit(ratePerMin, unit) {
+  if (ratePerMin == null || !Number.isFinite(ratePerMin)) return null
+  return (ratePerMin * (UNIT_S[unit] || 60)) / 60
 }
 
 export function colorFor(gateways) {
@@ -195,7 +215,10 @@ export function chipNumbers(payload, view) {
   const tok = rateNow(payload, 'tokens', gws, view)
   const cards = rateNow(payload, 'cards_out', gws, view)
   const { total } = layers(payload, 'tokens', gws, view)
-  return { tok, cards, spark: total.slice(-24) }
+  const vs = payload.value_summary
+  const val = vs?.has_data && typeof vs.rate_per_min === 'number' ? valueRateInUnit(vs.rate_per_min, view.unit) : null
+  const valSpark = vs?.has_data && Array.isArray(vs.spark) ? vs.spark : null
+  return { tok, cards, spark: total.slice(-24), val, valSpark, valPerMtok: vs?.val_per_mtok ?? null }
 }
 
 // ── throttle + runway (pure) ──────────────────────────────────────────────
@@ -440,8 +463,10 @@ export function chartSeries(budget, pool, { burst = null, preview = null, now = 
 
 function Spark({ values, w = 34, h: H = 14 }) {
   const v = values.map((x) => x || 0)
+  const mn = Math.min(...v, 0)
   const mx = Math.max(...v, 1e-9)
-  const pts = v.map((x, i) => `${((i / Math.max(v.length - 1, 1)) * w).toFixed(1)},${(H - 1 - (x / mx) * (H - 2)).toFixed(1)}`).join(' ')
+  const span = Math.max(mx - mn, 1e-9)
+  const pts = v.map((x, i) => `${((i / Math.max(v.length - 1, 1)) * w).toFixed(1)},${(H - 1 - ((x - mn) / span) * (H - 2)).toFixed(1)}`).join(' ')
   return h('svg', { width: w, height: H, viewBox: `0 0 ${w} ${H}`, 'aria-hidden': true, className: 'hermes-tp-spark' },
     h('polyline', { points: pts, fill: 'none', stroke: 'currentColor', strokeWidth: 1.4 }))
 }
@@ -544,6 +569,258 @@ function Chart({ id, title, up, down, upLabel, downLabel, payload, view, gws, co
         D ? h('div', { className: 'hermes-tp-tiphead is-down' }, `${downLabel} ${fmt(D.total[hover.i])}`) : null,
         D ? tipRows(D, hover.i) : null) : null),
     children)
+}
+
+// Value Throughput: mirrored captured (+) / lost (-) flow by gateway, rolling net velocity line,
+// zero-axis event tick line (hover = rationale, click = human score override), plus cumulative equity curve mode.
+const VALUE_GREEN = '#3ddc97'
+const VALUE_RED = '#ef4444'
+const VALUE_AMBER = '#f59e0b'
+const VALUE_MODES = [['flow', 'Flow'], ['cum', 'Cumul']]
+const VH = 132
+
+export function ValueChart({ value, view, gws, colors, onOverride = null, overrideBusy = false, overrideError = null }) {
+  const [mode, setMode] = useState('flow')
+  const [hover, setHover] = useState(null)
+  const [selected, setSelected] = useState(null)
+  const [scoreDraft, setScoreDraft] = useState('')
+  const [reasonDraft, setReasonDraft] = useState('')
+  if (!validValue(value)) return null
+
+  const t0 = value.since, bs = value.bucket_s
+  const len = Math.max(value.net?.length ?? 0, 2)
+  const gwSet = new Set(gws)
+  const visibleTicks = (value.ticks || []).filter((tk) => !gwSet.size || gwSet.has(tk.gw))
+
+  // Per-bucket positive / negative rates across visible gateways (in chosen view.unit).
+  const posLayers = []
+  const negLayers = []
+  const posTotal = new Array(len).fill(0)
+  const negTotal = new Array(len).fill(0)
+  for (const g of gws) {
+    const p = value.pos?.[g]
+    if (Array.isArray(p) && p.some((v) => v > 0)) {
+      const rates = toRate(p, bs, view.unit)
+      posLayers.push({ g, v: rates })
+      rates.forEach((v, i) => { posTotal[i] += v || 0 })
+    }
+    const ng = value.neg?.[g]
+    if (Array.isArray(ng) && ng.some((v) => v > 0)) {
+      const rates = toRate(ng, bs, view.unit)
+      negLayers.push({ g, v: rates })
+      rates.forEach((v, i) => { negTotal[i] += v || 0 })
+    }
+  }
+
+  // Rolling net velocity line scaled to view.unit (all gateways from server when unfiltered, or visible recomputed when filtered).
+  const unfiltered = gws.length >= (value.gateways?.length || 0)
+  const rollRate = unfiltered
+    ? (value.net_rate_per_min || []).map((r) => valueRateInUnit(r, view.unit) || 0)
+    : (() => {
+        const w = Math.max(1, Math.round(((value.rolling_min || 15) * 60) / bs))
+        const bucketNet = Array.from({ length: len }, (_, i) => {
+          let s = 0
+          for (const g of gws) s += (value.pos?.[g]?.[i] || 0) - (value.neg?.[g]?.[i] || 0)
+          return s
+        })
+        const out = []
+        let acc = 0
+        for (let i = 0; i < len; i++) {
+          acc += bucketNet[i]
+          if (i >= w) acc -= bucketNet[i - w]
+          const denomMin = (Math.min(i + 1, w) * bs) / 60
+          out.push(valueRateInUnit(acc / Math.max(denomMin, 1), view.unit) || 0)
+        }
+        return out
+      })()
+
+  // Cumulative equity curve across [since, now) for visible gateways.
+  const cumCurve = unfiltered && Array.isArray(value.cum)
+    ? value.cum
+    : (() => {
+        const out = []
+        let acc = 0
+        for (let i = 0; i < len; i++) {
+          for (const g of gws) acc += (value.pos?.[g]?.[i] || 0) - (value.neg?.[g]?.[i] || 0)
+          out.push(acc)
+        }
+        return out
+      })()
+
+  const mid = VH * 0.52
+  const topPad = 14, botPad = 16
+  const x = (i) => (i / Math.max(len - 1, 1)) * W
+  const tx = (t) => Math.max(2, Math.min(W - 2, ((t - t0) / Math.max(value.now - t0, 1)) * W))
+
+  const flowMax = Math.max(...posTotal, ...negTotal, ...rollRate.map((r) => Math.abs(r)), 1e-6)
+  const cumMax = Math.max(...cumCurve.map((c) => Math.abs(c)), 1e-6)
+  const yuFlow = (v) => mid - (v / flowMax) * (mid - topPad)
+  const ydFlow = (v) => mid + (v / flowMax) * (VH - mid - botPad)
+  const yNetFlow = (v) => v >= 0 ? yuFlow(v) : ydFlow(-v)
+  const yCum = (v) => v >= 0 ? mid - (v / cumMax) * (mid - topPad) : mid + (-v / cumMax) * (VH - mid - botPad)
+
+  const paths = []
+  if (mode === 'flow') {
+    const stack = (L, yFn, opacity, side, fixedColor = null) => {
+      let base = new Array(len).fill(0)
+      for (const l of L) {
+        const top = base.map((b, i) => b + (l.v[i] || 0))
+        const d = 'M' + top.map((v, i) => `${x(i).toFixed(1)},${yFn(v).toFixed(1)}`).join('L') + 'L' +
+          base.map((_, j) => `${x(len - 1 - j).toFixed(1)},${yFn(base[len - 1 - j]).toFixed(1)}`).join('L') + 'Z'
+        paths.push(h('path', { key: side + l.g, d, fill: fixedColor || colors[l.g] || VALUE_GREEN, fillOpacity: opacity, 'data-gw': l.g, 'data-side': side }))
+        base = top
+      }
+    }
+    stack(posLayers, yuFlow, 0.45, 'up')
+    stack(negLayers, ydFlow, 0.55, 'down', VALUE_RED)
+    if (rollRate.length >= 2) {
+      const d = rollRate.map((v, i) => `${i ? 'L' : 'M'}${x(i).toFixed(1)},${yNetFlow(v).toFixed(1)}`).join('')
+      paths.push(h('path', { key: 'net-rate', 'data-line': 'net-rate', d, fill: 'none', stroke: 'var(--ui-text-primary, #e5e7eb)', strokeWidth: 1.6, vectorEffect: 'non-scaling-stroke' }))
+    }
+  } else if (cumCurve.length >= 2) {
+    const dLine = cumCurve.map((v, i) => `${i ? 'L' : 'M'}${x(i).toFixed(1)},${yCum(v).toFixed(1)}`).join('')
+    const lastCum = cumCurve[cumCurve.length - 1] ?? 0
+    const stroke = lastCum >= 0 ? VALUE_GREEN : VALUE_RED
+    const dArea = `${dLine}L${x(len - 1).toFixed(1)},${mid.toFixed(1)}L${x(0).toFixed(1)},${mid.toFixed(1)}Z`
+    paths.push(h('path', { key: 'cum-area', d: dArea, fill: stroke, fillOpacity: 0.16 }))
+    paths.push(h('path', { key: 'cum-line', 'data-line': 'cum', d: dLine, fill: 'none', stroke, strokeWidth: 1.7, vectorEffect: 'non-scaling-stroke' }))
+  }
+
+  // Group ticks by bucket index for hover tooltip lookup.
+  const bucketTicks = (i) => {
+    const lo = t0 + i * bs, hi = lo + bs
+    return visibleTicks.filter((tk) => tk.t >= lo && tk.t < hi)
+  }
+
+  const pickTick = (tk) => {
+    if (!onOverride || !tk) return
+    setSelected(tk)
+    setScoreDraft(String(tk.raw_score != null ? tk.raw_score : Math.min(10, Math.max(0, Math.abs(tk.delta)))))
+    setReasonDraft('')
+  }
+
+  const submitOverride = async (e) => {
+    e.preventDefault()
+    if (!selected || !onOverride) return
+    const num = Number(scoreDraft)
+    if (!Number.isFinite(num) || num < 0 || num > 10) return
+    const ok = await onOverride({
+      item_id: selected.item_id,
+      score: num,
+      reason: reasonDraft.trim(),
+      title: selected.title,
+      gateway: selected.gw
+    })
+    if (ok) setSelected(null)
+  }
+
+  const onMove = (e) => {
+    const r = e.currentTarget.getBoundingClientRect()
+    if (!r.width) return
+    const i = Math.round(((e.clientX - r.left) / r.width) * (len - 1))
+    const vh = typeof window === 'undefined' ? 0 : window.innerHeight || 0
+    const up = vh > 0 && r.top + r.height / 2 > vh / 2
+    setHover(i >= 0 && i < len ? { i, px: e.clientX - r.left, w: r.width, up } : null)
+  }
+
+  const onPlotClick = () => {
+    if (!hover || !onOverride) return
+    const tks = bucketTicks(hover.i)
+    if (tks.length) pickTick(tks[tks.length - 1])
+  }
+
+  const s = value.summary || {}
+  const nowRate = unfiltered
+    ? valueRateInUnit(s.rate_per_min, view.unit)
+    : (rollRate.length ? rollRate[rollRate.length - 1] : 0)
+  const grossVis = unfiltered ? s.gross : visibleTicks.filter((t) => t.delta >= 0).reduce((a, b) => a + b.delta, 0)
+  const lostVis = unfiltered ? s.lost : visibleTicks.filter((t) => t.delta < 0).reduce((a, b) => a + Math.abs(b.delta), 0)
+  const ticksAxis = [0, Math.floor(len / 2), len - 1]
+  const hoverTks = hover ? bucketTicks(hover.i) : []
+
+  return h('section', { className: 'hermes-tp-chart hermes-tp-vchart', 'data-chart': 'value' },
+    h('div', { className: 'hermes-tp-chead' },
+      h('h3', null, 'Value'),
+      h('span', { className: 'hermes-tp-now' },
+        h('span', { className: `hermes-tp-big ${nowRate == null ? '' : nowRate >= 0 ? 'is-pos' : 'is-neg'}`, 'data-now': 'value' }, fmtSigned(nowRate)),
+        h('span', { className: 'hermes-tp-lbl' }, `val/${view.unit}`)),
+      h('span', { className: 'hermes-tp-vsplit', 'data-value-split': '' },
+        h('span', { className: 'is-pos' }, `+${fmt(grossVis)}`),
+        ' / ',
+        h('span', { className: 'is-neg' }, `-${fmt(lostVis)}`)),
+      unfiltered && s.val_per_mtok != null
+        ? h('span', { className: 'hermes-tp-veff', 'data-value-eff': '', title: 'Net useful value delivered per 1M input+output tokens' }, `${fmtSigned(s.val_per_mtok)} val/Mtok`)
+        : null,
+      h('span', { className: 'hermes-tp-vmode' },
+        h(Seg, { label: 'Value view', value: mode, options: VALUE_MODES.map(([k]) => k), onPick: setMode, render: (k) => VALUE_MODES.find(([id]) => id === k)?.[1] || k }))),
+    h('div', { className: 'hermes-tp-plot', onMouseMove: onMove, onMouseLeave: () => setHover(null), onClick: onPlotClick },
+      h('svg', { viewBox: `0 0 ${W} ${VH}`, preserveAspectRatio: 'none', height: VH, width: '100%', role: 'img', 'aria-label': 'Value throughput' },
+        h('line', { x1: 0, x2: W, y1: mid, y2: mid, stroke: 'var(--ui-stroke-secondary, #2a2f39)' }),
+        paths,
+        // Zero-axis event tick line: green up for captured value, red down for failures/rework/bug clawbacks.
+        h('g', { 'data-tick-line': '' },
+          visibleTicks.map((tk) => {
+            const xPos = tx(tk.t)
+            const mag = Math.min(10, Math.max(1, Math.abs(tk.delta)))
+            const stem = 4 + (mag / 10) * 20
+            const pos = tk.delta >= 0
+            const y2 = pos ? mid - stem : mid + stem
+            const stroke = pos ? VALUE_GREEN : (tk.kind === 'rework' ? VALUE_AMBER : VALUE_RED)
+            return h('g', {
+              key: tk.id, 'data-tick': tk.id, 'data-tick-kind': tk.kind,
+              style: { cursor: onOverride ? 'pointer' : 'default' },
+              onClick: (e) => { e.stopPropagation(); pickTick(tk) }
+            },
+              h('line', { x1: xPos, x2: xPos, y1: mid, y2, stroke, strokeWidth: 1.8, vectorEffect: 'non-scaling-stroke' }),
+              h('title', null, `${fmtSigned(tk.delta)} · ${tk.title}${tk.rationale ? ' — ' + tk.rationale : ''}`))
+          })),
+        h('text', { x: 2, y: 11, className: 'hermes-tp-axis' }, mode === 'flow' ? `captured \u2191 peak ${fmt(Math.max(...posTotal, 0))}` : `net cumul peak ${fmtSigned(Math.max(...cumCurve, 0))}`),
+        h('text', { x: 2, y: VH - 16, className: 'hermes-tp-axis' }, mode === 'flow' ? `lost/bugs \u2193 peak ${fmt(Math.max(...negTotal, 0))}` : `min ${fmtSigned(Math.min(...cumCurve, 0))}`),
+        hover ? h('line', { x1: x(hover.i), x2: x(hover.i), y1: 0, y2: VH - 12, stroke: 'var(--ui-text-secondary, #8a909c)', strokeWidth: 0.7 }) : null),
+      h('div', { className: 'hermes-tp-ticks' }, ticksAxis.map((i) => h('span', { key: i }, timeLabel(t0 + i * bs, view.range)))),
+      hover ? h('div', {
+        className: 'hermes-tp-tip hermes-tp-vtip', role: 'tooltip',
+        style: {
+          ...(hover.px > hover.w / 2 ? { right: `${hover.w - hover.px + 10}px` } : { left: `${hover.px + 10}px` }),
+          ...(hover.up ? { bottom: '16px' } : { top: '4px' })
+        }
+      },
+        h('div', { className: 'hermes-tp-tiptime' }, `${timeLabel(t0 + hover.i * bs, view.range)} \u00b7 ${mode === 'flow' ? `net ${fmtSigned(rollRate[hover.i])}/${view.unit}` : `cumul ${fmtSigned(cumCurve[hover.i])}`}`),
+        mode === 'flow' ? h('div', { className: 'hermes-tp-tiprow' },
+          h('span', { className: 'is-pos' }, `+${fmt(posTotal[hover.i])}/${view.unit}`),
+          h('span', { className: 'hermes-tp-num is-neg' }, `-${fmt(negTotal[hover.i])}/${view.unit}`)) : null,
+        hoverTks.length ? h('div', { className: 'hermes-tp-vticks' },
+          hoverTks.slice(0, 5).map((tk) => h('div', { key: tk.id, className: 'hermes-tp-vtickrow' },
+            h('span', { className: tk.delta >= 0 ? 'is-pos' : 'is-neg' }, fmtSigned(tk.delta)),
+            h('span', { className: 'hermes-tp-vtitle' }, tk.title || tk.item_id),
+            tk.rationale ? h('div', { className: 'hermes-tp-vwhy' }, tk.rationale) : null)),
+          hoverTks.length > 5 ? h('div', { className: 'hermes-tp-vwhy' }, `+${hoverTks.length - 5} more events`) : null,
+          onOverride ? h('div', { className: 'hermes-tp-vwhy' }, 'Click tick to override score') : null)
+          : h('div', { className: 'hermes-tp-vwhy' }, 'No value events in this bucket')) : null),
+    selected ? h('form', { className: 'hermes-tp-vover', 'data-value-override': '', onSubmit: submitOverride },
+      h('div', { className: 'hermes-tp-vover-head' },
+        h('strong', null, selected.title || selected.item_id),
+        h('span', { className: 'hermes-tp-lbl' }, ` (${selected.item_id} · was ${fmtSigned(selected.delta)})`)),
+      h('div', { className: 'hermes-tp-vover-row' },
+        h('input', {
+          type: 'number', min: 0, max: 10, step: 0.5, value: scoreDraft, disabled: overrideBusy,
+          'aria-label': 'Override score (0 to 10)', className: 'hermes-tp-vscore',
+          onChange: (e) => setScoreDraft(e.target.value)
+        }),
+        h('input', {
+          type: 'text', value: reasonDraft, disabled: overrideBusy, placeholder: 'Why? (saved for future scoring)',
+          'aria-label': 'Override reason', className: 'hermes-tp-vreason',
+          onChange: (e) => setReasonDraft(e.target.value)
+        }),
+        h('button', { type: 'submit', className: 'hermes-tp-btn', disabled: overrideBusy }, overrideBusy ? 'Saving…' : 'Save'),
+        h('button', { type: 'button', className: 'hermes-tp-btn is-quiet', onClick: () => setSelected(null) }, '\u00d7')),
+      overrideError ? h('div', { className: 'hermes-tp-note hermes-tp-warn', role: 'alert' }, overrideError) : null) : null,
+    h('div', { className: 'hermes-tp-vfoot' },
+      `rolling ${value.rolling_min || 15}m · ${s.scored_items ?? 0} scored` +
+      (s.avg_score != null ? ` (avg ${s.avg_score}/10)` : '') +
+      (s.overhead_items > 0 ? ` · ${s.overhead_items} overhead` : '') +
+      (s.pending_scores > 0 ? ` · ${s.pending_scores} pending` : '') +
+      (s.inflight_items > 0 ? ` · ${s.inflight_items} in-flight (~${fmt(s.inflight_value)} val)` : '')))
 }
 
 // One budget pool's (or the total's) capacity and spend: measured spend left of "now", the capacity steps and the
@@ -713,7 +990,7 @@ export function TokenTiles({ throttle, unit, onLimit, busy = false, error, budge
 // `payload` is the selected range's data, or null while it loads / after it failed (`status` says which); the
 // previous range's data is never drawn under the new range's label. `frame` (the last good payload, any range)
 // only supplies the gateway list for the legend, so the controls stay usable meanwhile.
-export function Panel({ payload, frame = payload, status = null, modelPayload = null, modelFrame = null, modelStatus = null, modelFilter = { solo: null, hidden: [] }, setModelFilter, view, setView, filter, setFilter, onHoverRange, throttle = null, onLimit = null, limitBusy = false, throttleError = null, budget = null, burstPick = DEFAULT_BURST, setBurstPick = () => {}, onBurst = null, onEndBurst = null, burstError = null }) {
+export function Panel({ payload, frame = payload, status = null, modelPayload = null, modelFrame = null, modelStatus = null, modelFilter = { solo: null, hidden: [] }, setModelFilter, view, setView, filter, setFilter, onHoverRange, throttle = null, onLimit = null, limitBusy = false, throttleError = null, budget = null, burstPick = DEFAULT_BURST, setBurstPick = () => {}, onBurst = null, onEndBurst = null, burstError = null, valuePayload = null, onOverride = null, overrideBusy = false, overrideError = null }) {
   const colors = useMemo(() => colorFor(frame.gateways), [frame.gateways])
   const gws = visibleGateways(frame.gateways, filter)
   const models = modelFrame?.models || []
@@ -741,6 +1018,7 @@ export function Panel({ payload, frame = payload, status = null, modelPayload = 
       }, h('span', { className: 'hermes-tp-sw', style: { background: colors[g] } }), g)),
       h('span', { className: 'hermes-tp-hint' }, 'click = only \u00b7 \u21e7click = hide')),
     ...(payload ? [
+    valuePayload ? h(ValueChart, { key: 'value', value: valuePayload, view, gws, colors, onOverride, overrideBusy, overrideError }) : null,
     ...(view.by === 'model' ? [
       h('div', { className: 'hermes-tp-legend', key: 'models', 'aria-label': 'Models' },
         h('button', { type: 'button', onClick: () => setModelFilter(legendClick(modelFilter, 'all')) }, 'All models'),
@@ -868,11 +1146,10 @@ export function Throughput({ ctx, placement = 'bar' }) {
     return () => { gone = true; clearInterval(t); rewatch.current = () => {} }
   }, [ctx, client, visible, view.range, view.by, advisory])
   // Hovering a range button fetches it ahead of the click, so switching is usually instant.
-  const prefetch = (range) => {
-    if (range !== view.range) {
-      client.prefetchQuery({ queryKey: ['throughput', 'series', range], queryFn: fetchRange(range), staleTime: 10000 }).catch(() => {})
-      if (view.by === 'model') client.prefetchQuery({ queryKey: ['throughput', 'series', range, 'model'], queryFn: fetchRange(range, 'model'), staleTime: 10000 }).catch(() => {})
-    }
+  const fetchValueRange = (range) => async () => {
+    const body = await ctx.rest(`/v1/value?range=${encodeURIComponent(range)}`, { timeoutMs: REQUEST_TIMEOUT_MS })
+    if (!validValue(body)) throw Error('Invalid value response')
+    return body
   }
   const query = useQuery({
     queryKey: ['throughput', 'series', view.range],
@@ -884,6 +1161,42 @@ export function Throughput({ ctx, placement = 'bar' }) {
     staleTime: 10000,
     placeholderData: (prev) => prev
   })
+  const hasValueApi = !!query.data?.value_summary
+  const prefetch = (range) => {
+    if (range !== view.range) {
+      if (hasValueApi) client.prefetchQuery({ queryKey: valueQueryKey(range), queryFn: fetchValueRange(range), staleTime: 10000 }).catch(() => {})
+      client.prefetchQuery({ queryKey: ['throughput', 'series', range], queryFn: fetchRange(range), staleTime: 10000 }).catch(() => {})
+      if (view.by === 'model') client.prefetchQuery({ queryKey: ['throughput', 'series', range, 'model'], queryFn: fetchRange(range, 'model'), staleTime: 10000 }).catch(() => {})
+    }
+  }
+  const valueQuery = useQuery({
+    queryKey: valueQueryKey(view.range),
+    queryFn: fetchValueRange(view.range),
+    enabled: open && hasValueApi,
+    refetchInterval: poll(open && hasValueApi),
+    refetchIntervalInBackground: false,
+    refetchOnWindowFocus: false,
+    retry: false,
+    staleTime: 10000,
+    placeholderData: (prev) => prev
+  })
+  const [overrideBusy, setOverrideBusy] = useState(false)
+  const [overrideError, setOverrideError] = useState(null)
+  const onOverride = async (body) => {
+    setOverrideBusy(true)
+    setOverrideError(null)
+    try {
+      await ctx.rest('/v1/value/override', { method: 'POST', body, timeoutMs: REQUEST_TIMEOUT_MS })
+      client.invalidateQueries({ queryKey: ['throughput', 'value'] })
+      client.invalidateQueries({ queryKey: ['throughput', 'series'] })
+      return true
+    } catch (e) {
+      setOverrideError(String(e?.message || e).slice(0, 200))
+      return false
+    } finally {
+      setOverrideBusy(false)
+    }
+  }
   const modelQuery = useQuery({
     queryKey: ['throughput', 'series', view.range, 'model'],
     queryFn: fetchRange(view.range, 'model'),
@@ -1004,12 +1317,17 @@ export function Throughput({ ctx, placement = 'bar' }) {
   const status = payload ? null : query.error
     ? `${view.range} unavailable: ${String(query.error.message || query.error).slice(0, 200)}`
     : `Loading ${view.range}\u2026`
+  const valuePayload = valueQuery.data && !valueQuery.isPlaceholderData && valueQuery.data.range === view.range ? valueQuery.data : null
   const n = frame ? chipNumbers(frame, view) : null
-  const label = n ? `${fmt(n.tok)} tok/${view.unit} \u00b7 ${fmt(n.cards)} cards/${view.unit}` : 'Throughput \u2026'
+  const label = n
+    ? (n.val != null
+        ? `${fmt(n.tok)} tok/${view.unit} \u00b7 ${fmtSigned(n.val)} val/${view.unit}`
+        : `${fmt(n.tok)} tok/${view.unit} \u00b7 ${fmt(n.cards)} cards/${view.unit}`)
+    : 'Throughput \u2026'
   // In the titlebar the chip sits inside the titlebar tool's own <button>: render a span trigger, not a nested button.
   const inTitlebar = placement === 'titlebar'
-  const chip = h(inTitlebar ? 'span' : 'button', { ref: triggerRef, ...(inTitlebar ? {} : { type: 'button' }), className: inTitlebar ? TB_CHIP : BAR, 'data-slot': 'throughput-chip', 'aria-label': `Show throughput: ${label}`, title: 'Throughput: tokens and cards done per ' + { s: 'second', m: 'minute', h: 'hour' }[view.unit] + ' (rate now) \u00b7 right-click: limit and raise' },
-    n ? h(Spark, { values: n.spark }) : null,
+  const chip = h(inTitlebar ? 'span' : 'button', { ref: triggerRef, ...(inTitlebar ? {} : { type: 'button' }), className: inTitlebar ? TB_CHIP : BAR, 'data-slot': 'throughput-chip', 'aria-label': `Show throughput: ${label}`, title: 'Throughput: tokens, value and cards done per ' + { s: 'second', m: 'minute', h: 'hour' }[view.unit] + ' (rate now) \u00b7 right-click: limit and raise' },
+    n ? h(Spark, { values: n.valSpark || n.spark }) : null,
     h('span', { className: 'hermes-tp-chiptext' }, label))
   return h(Popover, { open, onOpenChange: setOpen },
     h(ContextMenu, { onOpenChange: setMenuOpen },
@@ -1030,7 +1348,7 @@ export function Throughput({ ctx, placement = 'bar' }) {
       onFocusOutside: (e) => e.preventDefault(),
       style: { width: 'min(680px, calc(100vw - 24px))', maxHeight: '80vh', overflowY: 'auto' }
     }, frame
-      ? h(Panel, { payload, frame, status, modelPayload, modelFrame: lastModel.current, modelStatus, modelFilter, setModelFilter, view, setView, filter, setFilter, onHoverRange: prefetch, throttle: throttleQuery.data || null, onLimit, limitBusy, throttleError, budget, burstPick, setBurstPick, onBurst, onEndBurst, burstError })
+      ? h(Panel, { payload, frame, status, modelPayload, modelFrame: lastModel.current, modelStatus, modelFilter, setModelFilter, view, setView, filter, setFilter, onHoverRange: prefetch, throttle: throttleQuery.data || null, onLimit, limitBusy, throttleError, budget, burstPick, setBurstPick, onBurst, onEndBurst, burstError, valuePayload, onOverride, overrideBusy, overrideError })
       : h('div', { className: 'hermes-tp-note' }, query.error ? `Unavailable: ${String(query.error.message || query.error).slice(0, 200)}` : 'Loading\u2026')))
 }
 
@@ -1128,6 +1446,22 @@ export const CSS = `
 .hermes-tp-btn:hover:not(:disabled){background:var(--chrome-action-hover)}
 .hermes-tp-btn:disabled{opacity:.5;cursor:default}
 .hermes-tp-warn{color:var(--ui-orange,#c2410c)}
+.hermes-tp-vchart .is-pos{color:var(--ui-green,#3ddc97)}
+.hermes-tp-vchart .is-neg{color:var(--ui-red,#ef4444)}
+.hermes-tp-vsplit{font-size:11px;font-variant-numeric:tabular-nums;color:var(--ui-text-secondary)}
+.hermes-tp-veff{font-size:10.5px;font-variant-numeric:tabular-nums;padding:1px 6px;border-radius:4px;background:var(--ui-surface-secondary,rgba(127,127,127,.12));color:var(--ui-text-secondary)}
+.hermes-tp-vmode{margin-left:auto}
+.hermes-tp-vtip{max-width:300px}
+.hermes-tp-vticks{margin-top:4px;display:flex;flex-direction:column;gap:3px;border-top:1px solid var(--ui-stroke-secondary,#2a2f39);padding-top:4px}
+.hermes-tp-vtickrow{display:flex;flex-wrap:wrap;align-items:baseline;gap:5px;font-size:11px}
+.hermes-tp-vtitle{font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:210px}
+.hermes-tp-vwhy{width:100%;font-size:10px;color:var(--ui-text-tertiary);line-height:1.3}
+.hermes-tp-vfoot{font-size:10.5px;color:var(--ui-text-tertiary);margin-top:2px;font-variant-numeric:tabular-nums}
+.hermes-tp-vover{margin-top:6px;padding:6px 8px;border:1px solid var(--ui-stroke-secondary,#2a2f39);border-radius:6px;background:var(--ui-surface-secondary,rgba(127,127,127,.08));display:flex;flex-direction:column;gap:5px}
+.hermes-tp-vover-head{font-size:11px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.hermes-tp-vover-row{display:flex;align-items:center;gap:6px}
+.hermes-tp-vscore{width:54px;font:inherit;font-size:11.5px;padding:2px 5px;border:1px solid var(--ui-stroke-secondary);border-radius:4px;background:transparent;color:inherit}
+.hermes-tp-vreason{flex:1;min-width:0;font:inherit;font-size:11.5px;padding:2px 6px;border:1px solid var(--ui-stroke-secondary);border-radius:4px;background:transparent;color:inherit}
 `
 
 // Additive plugin-owned area protocol, shared with lanes; no dependency on it.

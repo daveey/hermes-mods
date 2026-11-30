@@ -1,0 +1,178 @@
+// Value Throughput UI: signed formatting, applySnapshot value cache, ValueChart tick line,
+// Flow <-> Cumul toggle, click-to-override calibration bar, and titlebar chip integration.
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { loadPlugin, mount, button, React } from './sdk-mock.mjs'
+
+const P = await loadPlugin()
+const END = 1_800_000_000 - (1_800_000_000 % 60)
+
+function valuePayload(over = {}) {
+  const n = 60
+  const zeros = () => new Array(n).fill(0)
+  const posHub = zeros(); posHub[45] = 8; posHub[55] = 4
+  const negHub = zeros(); negHub[50] = 3
+  const net = zeros(); net[45] = 8; net[50] = -3; net[55] = 4
+  const rate = zeros(); for (let i = 45; i < n; i++) rate[i] = i < 50 ? 0.53 : i < 55 ? 0.33 : 0.6
+  const cum = zeros(); let a = 0; for (let i = 0; i < n; i++) { a += net[i]; cum[i] = a }
+  return {
+    now: END, since: END - 3600, bucket_s: 60, range: '1h', rolling_min: 15, local: 'hub',
+    gateways: ['hub', 'worker-1'],
+    pos: { hub: posHub, 'worker-1': zeros() },
+    neg: { hub: negHub, 'worker-1': zeros() },
+    net,
+    net_rate_per_min: rate,
+    cum,
+    ticks: [
+      { id: 'settled:card:t_1', t: END - 15 * 60 + 10, delta: 8, raw_score: 8, kind: 'settled', item_id: 'card:t_1', item_kind: 'card', gw: 'hub', title: 'Build value ledger', rationale: 'Major subsystem delivered' },
+      { id: 'clawback:card:t_2', t: END - 10 * 60 + 10, delta: -3, raw_score: 3, kind: 'regression_clawback', item_id: 'card:t_2', item_kind: 'card', gw: 'hub', title: 'Fix cache regression', rationale: 'Self-regression discovered' },
+      { id: 'settled:session:s_1', t: END - 5 * 60 + 10, delta: 4, raw_score: 4, kind: 'settled', item_id: 'session:s_1', item_kind: 'session', gw: 'hub', title: 'Debug flaky test', rationale: 'Root-cause fix' }
+    ],
+    summary: {
+      gross: 12, lost: 3, net: 9, rate_per_min: 0.6, rate_per_hour: 36, window_min: 15,
+      tokens_io: 2_000_000, val_per_mtok: 4.5, pending_scores: 1, scored_items: 3,
+      avg_score: 5.7, inflight_items: 2, inflight_value: 11, calibration_count: 1
+    },
+    ...over
+  }
+}
+
+function seriesPayload(withValue = true) {
+  const n = 60
+  const arr = (v) => new Array(n).fill(v)
+  const rec = (v) => new Array(15).fill(v)
+  return {
+    now: END, since: END - 3600, bucket_s: 60, range: '1h', local: 'hub', recent_minutes: 15,
+    gateways: ['hub', 'worker-1'],
+    series: {
+      tokens_io: { hub: arr(1000), 'worker-1': null },
+      tokens_cache: { hub: arr(100), 'worker-1': null },
+      sess_in: { hub: arr(1), 'worker-1': null },
+      sess_out: { hub: arr(1), 'worker-1': null },
+      cards_in: { hub: arr(1), 'worker-1': arr(0) },
+      cards_out: { hub: arr(1), 'worker-1': arr(0) }
+    },
+    recent: {
+      tokens_io: { hub: rec(1000), 'worker-1': null },
+      tokens_cache: { hub: rec(100), 'worker-1': null },
+      sess_in: { hub: rec(1), 'worker-1': null },
+      sess_out: { hub: rec(1), 'worker-1': null },
+      cards_in: { hub: rec(1), 'worker-1': rec(0) },
+      cards_out: { hub: rec(1), 'worker-1': rec(0) }
+    },
+    ...(withValue ? {
+      value_summary: {
+        has_data: true, window_min: 60, gross: 12, lost: 3, net: 9,
+        rate_per_min: 0.6, rate_per_hour: 36, val_per_mtok: 4.5,
+        spark: [0, 0.1, 0.2, 0.4, 0.5, 0.3, 0.6, -0.1, 0.2, 0.4, 0.5, 0.5, 0.55, 0.58, 0.6]
+      }
+    } : {})
+  }
+}
+
+test('fmtSigned and valueRateInUnit scale cleanly across /s /m /h', () => {
+  assert.equal(P.fmtSigned(0.6), '+0.60')
+  assert.equal(P.fmtSigned(-3.5), '-3.5')
+  assert.equal(P.fmtSigned(0), '0')
+  assert.equal(P.fmtSigned(null), '\u2013')
+  assert.equal(P.valueRateInUnit(0.6, 'm'), 0.6)
+  assert.equal(P.valueRateInUnit(0.6, 'h'), 36)
+  assert.equal(P.valueRateInUnit(6, 's'), 0.1)
+})
+
+test('applySnapshot caches pushed value views and invalidates omitted value_keys', () => {
+  const set = [], inv = []
+  const client = {
+    setQueryData: (k, v) => set.push([k, v]),
+    invalidateQueries: (o) => inv.push(o.queryKey)
+  }
+  const vp = valuePayload()
+  const ok = P.applySnapshot(client, {
+    series_keys: [],
+    value_keys: ['1h', '6h'],
+    value: { '1h': vp }
+  })
+  assert.equal(ok, true)
+  assert.deepEqual(set.map(([k]) => k), [['throughput', 'value', '1h']])
+  assert.deepEqual(inv, [['throughput', 'value', '6h']])
+})
+
+test('ValueChart renders tick line, Flow/Cumul toggle, and click-to-override calibration', async () => {
+  const overrides = []
+  const vp = valuePayload()
+  const ui = await mount(React.createElement(P.ValueChart, {
+    value: vp,
+    view: { unit: 'm', range: '1h', cache: false, by: 'gateway' },
+    gws: ['hub', 'worker-1'],
+    colors: { hub: '#7aa2ff', 'worker-1': '#3ddc97' },
+    onOverride: async (body) => { overrides.push(body); return true }
+  }))
+  try {
+    assert.ok(ui.container.querySelector('[data-chart="value"]'), 'value chart section rendered')
+    assert.equal(ui.container.querySelector('[data-now="value"]')?.textContent, '+0.60')
+    assert.ok(ui.container.querySelector('[data-value-eff]')?.textContent.includes('+4.5 val/Mtok'))
+    assert.equal(ui.container.querySelectorAll('[data-tick]').length, 3, 'three event ticks on zero axis')
+    assert.ok(ui.container.querySelector('[data-line="net-rate"]'), 'rolling net velocity line drawn in flow mode')
+
+    // Switch to Cumul equity curve mode.
+    await ui.click(button('Cumul'))
+    assert.ok(ui.container.querySelector('[data-line="cum"]'), 'cumulative equity line drawn in cumul mode')
+
+    // Click a tick to open inline override bar and submit a calibrated score.
+    const tick = ui.container.querySelector('[data-tick="settled:card:t_1"]')
+    assert.ok(tick, 'tick element present')
+    await ui.click(tick)
+    const form = ui.container.querySelector('[data-value-override]')
+    assert.ok(form, 'override form opened')
+    const scoreInput = form.querySelector('.hermes-tp-vscore')
+    const reasonInput = form.querySelector('.hermes-tp-vreason')
+    await React.act(async () => {
+      const setVal = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set
+      setVal.call(scoreInput, '9.5')
+      scoreInput.dispatchEvent(new window.Event('input', { bubbles: true }))
+      setVal.call(reasonInput, 'Critical architecture win')
+      reasonInput.dispatchEvent(new window.Event('input', { bubbles: true }))
+    })
+    await React.act(async () => {
+      form.dispatchEvent(new window.Event('submit', { bubbles: true, cancelable: true }))
+    })
+    await ui.flush()
+    assert.equal(overrides.length, 1)
+    assert.equal(overrides[0].item_id, 'card:t_1')
+    assert.equal(overrides[0].score, 9.5)
+    assert.equal(overrides[0].reason, 'Critical architecture win')
+    assert.ok(ui.container.querySelector('[data-value-override]') === null, 'form closed after save')
+  } finally {
+    await ui.close()
+  }
+})
+
+test('Throughput chip shows val/m when value_summary has data and renders ValueChart in popover', async () => {
+  localStorage.clear()
+  const vp = valuePayload()
+  const sp = seriesPayload(true)
+  const ctx = {
+    rest: async (path) => {
+      const m = /range=([^&]+)/.exec(path)
+      const range = m ? m[1] : '6h'
+      if (path.startsWith('/v1/series')) return { ...sp, range }
+      if (path.startsWith('/v1/value')) return { ...vp, range }
+      if (path.startsWith('/v1/throttle')) return { percent: 0, mode: 'manual', cap_per_s: null, pools: [] }
+      if (path.startsWith('/v1/budget')) return { pools: {}, history: {} }
+      return {}
+    }
+  }
+  const ui = await mount(React.createElement(P.Throughput, { ctx }))
+  try {
+    await ui.flush()
+    const chip = ui.container.querySelector('[data-slot="throughput-chip"]')
+    assert.ok(chip, 'chip rendered')
+    assert.ok(chip.textContent.includes('+0.60 val/m'), `expected val/m in chip, got: ${chip.textContent}`)
+    await ui.click(chip)
+    await ui.flush()
+    const chart = document.querySelector('[data-chart="value"]')
+    assert.ok(chart, 'ValueChart rendered inside Throughput popover')
+  } finally {
+    await ui.close()
+  }
+})

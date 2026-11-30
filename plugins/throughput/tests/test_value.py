@@ -1,0 +1,347 @@
+"""Value Throughput tests: ledger store, async scorer, deterministic penalties, series, REST API & CLI."""
+from __future__ import annotations
+
+import importlib.util
+import json
+import sqlite3
+import types
+from pathlib import Path
+
+import pytest
+
+from throughput_under_test import cli, store as token_store_mod, value_scorer, value_series, value_store
+
+
+def _make_replica(path: Path) -> sqlite3.Connection:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    c = sqlite3.connect(str(path))
+    c.executescript(
+        """
+        CREATE TABLE tasks (
+            id TEXT PRIMARY KEY,
+            title TEXT NOT NULL,
+            body TEXT,
+            status TEXT NOT NULL,
+            created_at REAL NOT NULL,
+            completed_at REAL,
+            created_on TEXT,
+            result TEXT,
+            consecutive_failures INTEGER DEFAULT 0
+        );
+        CREATE TABLE task_events (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            task_id TEXT NOT NULL,
+            kind TEXT NOT NULL,
+            payload TEXT,
+            created_at REAL NOT NULL
+        );
+        CREATE TABLE task_runs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            task_id TEXT NOT NULL,
+            status TEXT NOT NULL,
+            claim_lock TEXT,
+            started_at REAL,
+            ended_at REAL
+        );
+        CREATE TABLE task_links (
+            parent_id TEXT NOT NULL,
+            child_id TEXT NOT NULL,
+            PRIMARY KEY (parent_id, child_id)
+        );
+        CREATE TABLE task_chat_links (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            task_id TEXT NOT NULL,
+            chat_session TEXT NOT NULL,
+            kind TEXT NOT NULL
+        );
+        CREATE TABLE task_comments (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            task_id TEXT NOT NULL,
+            author TEXT NOT NULL,
+            body TEXT NOT NULL,
+            created_at REAL NOT NULL
+        );
+        """
+    )
+    return c
+
+
+def _make_state_db(path: Path) -> sqlite3.Connection:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    c = sqlite3.connect(str(path))
+    c.executescript(
+        """
+        CREATE TABLE sessions (
+            id TEXT PRIMARY KEY,
+            source TEXT,
+            title TEXT,
+            started_at REAL NOT NULL,
+            ended_at REAL,
+            outcome_json TEXT,
+            outcome_at REAL,
+            rewind_count INTEGER DEFAULT 0
+        );
+        CREATE TABLE messages (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            session_id TEXT NOT NULL,
+            role TEXT NOT NULL,
+            content TEXT,
+            display_kind TEXT
+        );
+        """
+    )
+    return c
+
+
+def test_store_override_and_calibration_survive_prune(tmp_path):
+    vs = value_store.ValueStore(tmp_path / "value.sqlite")
+    now = 1_800_000_000.0
+    vs.upsert_item(
+        "card:t_1", kind="card", title="Ship widget", gateway="worker-1",
+        created_at=now - 100, completed_at=now - 20, est_value=6.0, settled_value=6.0,
+        delivery_factor=1.0, status="settled", now=now,
+    )
+    assert vs.record_event(
+        "settled:card:t_1", item_id="card:t_1", item_kind="card", event_kind="settled",
+        delta=6.0, raw_score=6.0, gateway="worker-1", title="Ship widget",
+        rationale="Initial judge", created_at=now - 20,
+    )
+    # Duplicate event id is idempotent.
+    assert not vs.record_event(
+        "settled:card:t_1", item_id="card:t_1", item_kind="card", event_kind="settled",
+        delta=6.0, raw_score=6.0, gateway="worker-1", title="Ship widget",
+        rationale="Duplicate", created_at=now - 20,
+    )
+
+    out = vs.apply_override("card:t_1", 9.0, "High leverage race fix", now=now)
+    assert out["old_score"] == 6.0
+    assert out["new_score"] == 9.0
+    assert out["delta"] == 3.0
+    assert vs.item_settled_delta("card:t_1") == pytest.approx(9.0)
+
+    # Second override adjusts incrementally from 9.0 -> 4.0 (-5.0 delta).
+    out2 = vs.apply_override("card:t_1", 4.0, "Actually modest", now=now + 1)
+    assert out2["delta"] == -5.0
+    assert vs.item_settled_delta("card:t_1") == pytest.approx(4.0)
+
+    # Pruning 30 days later clears old events/items but preserves calibration_examples.
+    vs.prune(now + 30 * 86400)
+    assert vs.events_in(0, now + 30 * 86400) == []
+    cals = vs.calibration_examples()
+    assert len(cals) == 1 and cals[0]["new_score"] == 4.0
+
+
+def test_is_human_message_strips_runtime_notices():
+    assert value_scorer.is_human_message("Fix the login race", None) == (True, "Fix the login race")
+    assert value_scorer.is_human_message("\U0001f44d yes", None) == (True, "\U0001f44d yes")
+    assert value_scorer.is_human_message("[Automatic notice] done", None) == (False, "")
+    assert value_scorer.is_human_message("<system> ping", None) == (False, "")
+    assert value_scorer.is_human_message("\u23f3 [waiting on CI]", None) == (False, "")
+    assert value_scorer.is_human_message("\u2139\ufe0f [info notice]", None) == (False, "")
+    assert value_scorer.is_human_message("hello", "kanban_notice") == (False, "")
+    assert value_scorer.is_human_message("Canonical user decision. Picked A", "internal_notification")[0] is True
+    assert value_scorer.is_human_message("[OOB steer] stop and pivot", None) == (True, "stop and pivot")
+
+
+def test_scorer_cards_sessions_penalties_and_regression_clawback(tmp_path):
+    now = 1_800_000_000.0
+    rep_dir = tmp_path / "kanban" / "sync-shadow"
+    c = _make_replica(rep_dir / "default.db")
+    # 1) Normal shipped feature card
+    c.execute(
+        "INSERT INTO tasks VALUES (?,?,?,?,?,?,?,?,?)",
+        ("t_feat", "Build value ledger", "Implement SQLite ledger and API", "done", now - 1200, now - 300, "hub", "", 0),
+    )
+    c.execute(
+        "INSERT INTO task_events(task_id, kind, payload, created_at) VALUES (?,?,?,?)",
+        ("t_feat", "claimed", json.dumps({"holder": "worker-1"}), now - 1000),
+    )
+    c.execute(
+        "INSERT INTO task_events(task_id, kind, payload, created_at) VALUES (?,?,?,?)",
+        ("t_feat", "completed", json.dumps({"summary": "Shipped ledger + tests"}), now - 300),
+    )
+    # 2) Pure overhead review card -> deterministic 0 (must NOT invoke LLM)
+    c.execute(
+        "INSERT INTO tasks VALUES (?,?,?,?,?,?,?,?,?)",
+        ("t_rev", "Independent exact-head review PR #42 @abcdef (core-wt ship review required)", "", "done", now - 900, now - 600, "hub", "", 0),
+    )
+    # 3) Self-inflicted regression fix card -> negative clawback at created_at + fix credit at completed_at
+    c.execute(
+        "INSERT INTO tasks VALUES (?,?,?,?,?,?,?,?,?)",
+        ("t_reg", "Revert broken cache invalidation from t_feat", "Fixes regression introduced earlier", "done", now - 500, now - 120, "hub", "Reverted and added test", 0),
+    )
+    # 4) Open card with one hard crash + one infra rate_limit (only hard crash penalized!)
+    c.execute(
+        "INSERT INTO tasks VALUES (?,?,?,?,?,?,?,?,?)",
+        ("t_open", "Optimize query planner", "Reduce latency", "running", now - 400, None, "hub", "", 1),
+    )
+    c.execute(
+        "INSERT INTO task_runs(task_id, status, claim_lock, started_at, ended_at) VALUES (?,?,?,?,?)",
+        ("t_open", "crashed", "hermes-worker-2:99", now - 350, now - 300),
+    )
+    c.execute(
+        "INSERT INTO task_runs(task_id, status, claim_lock, started_at, ended_at) VALUES (?,?,?,?,?)",
+        ("t_open", "rate_limited", "hermes-worker-2:99", now - 250, now - 240),
+    )
+    # 5) Link s_deleg to t_feat so s_deleg is deduplicated as delegated (0 direct value)
+    c.execute("INSERT INTO task_chat_links(task_id, chat_session, kind) VALUES (?,?,?)", ("t_feat", "s_deleg", "created"))
+    c.commit()
+    c.close()
+
+    # Local state.db with 1 direct completed session (with 1 rewind), 1 delegated session, 1 notice-only session
+    sc = _make_state_db(tmp_path / "state.db")
+    sc.execute(
+        "INSERT INTO sessions VALUES (?,?,?,?,?,?,?,?)",
+        ("s_direct", "desktop", "Diagnose flaky test", now - 800, now - 200, json.dumps({"kind": "done", "summary": "Fixed race condition", "at": now - 200}), now - 200, 1),
+    )
+    sc.execute("INSERT INTO messages(session_id, role, content, display_kind) VALUES (?,?,?,?)", ("s_direct", "user", "Why is test_foo flaking?", None))
+    sc.execute("INSERT INTO messages(session_id, role, content, display_kind) VALUES (?,?,?,?)", ("s_direct", "assistant", "Found race in lock teardown.", None))
+
+    sc.execute(
+        "INSERT INTO sessions VALUES (?,?,?,?,?,?,?,?)",
+        ("s_deleg", "desktop", "Delegate build", now - 1300, now - 100, json.dumps({"kind": "done", "summary": "Tracked t_feat", "at": now - 100}), now - 100, 0),
+    )
+    sc.execute("INSERT INTO messages(session_id, role, content, display_kind) VALUES (?,?,?,?)", ("s_deleg", "user", "Kick off value ledger card", None))
+
+    sc.execute(
+        "INSERT INTO sessions VALUES (?,?,?,?,?,?,?,?)",
+        ("s_notice", "desktop", "Auto notice only", now - 700, now - 500, json.dumps({"kind": "done", "summary": "ok", "at": now - 500}), now - 500, 0),
+    )
+    sc.execute("INSERT INTO messages(session_id, role, content, display_kind) VALUES (?,?,?,?)", ("s_notice", "user", "[Automatic notice] cron tick", "kanban_notice"))
+    sc.commit()
+    sc.close()
+
+    prompts_seen: list[str] = []
+
+    def fake_llm(system: str, user: str) -> tuple[str, str]:
+        prompts_seen.append(user)
+        if "Build value ledger" in user:
+            return json.dumps({"score": 8, "delivery_factor": 1.0, "is_self_regression": False, "caused_by": None, "rationale": "Major new subsystem"}), "fake-fast"
+        if "Revert broken cache" in user:
+            return json.dumps({"score": 5, "delivery_factor": 1.0, "is_self_regression": True, "caused_by": "t_feat", "rationale": "Fixed regression from t_feat"}), "fake-fast"
+        if "Diagnose flaky test" in user:
+            return json.dumps({"score": 4, "delivery_factor": 1.0, "is_self_regression": False, "caused_by": None, "rationale": "Solid root-cause debug"}), "fake-fast"
+        if "Optimize query planner" in user:
+            return json.dumps({"score": 6, "rationale": "Meaningful perf work"}), "fake-fast"
+        raise AssertionError(f"unexpected prompt: {user}")
+
+    vs = value_store.ValueStore(tmp_path / "cache" / "throughput" / "value.sqlite")
+    # Seed a calibration anchor and assert it appears in judge prompts.
+    vs.apply_override("card:t_cal", 7.0, "Anchor example", title="Calibration anchor", now=now - 5000)
+
+    scorer = value_scorer.ValueScorer(
+        tmp_path, store=vs, llm=fake_llm, replica_dir=rep_dir,
+        local_gateway=lambda: "macbook", clock=lambda: now, max_llm_per_pass=10,
+    )
+    res = scorer.tick(lookback_s=3600)
+    assert res["settled"] == 3  # t_feat, t_reg, s_direct
+    assert res["estimated"] == 1  # t_open
+    assert res["overhead"] == 1  # t_rev skipped deterministically
+    assert res["penalties"] == 2  # t_open crash + s_direct rewind (rate_limited excluded!)
+    assert all("Calibration anchor" in p for p in prompts_seen)
+    assert not any("Independent exact-head review" in p for p in prompts_seen)
+
+    # Delegated session & notice-only session must not earn direct credit.
+    assert vs.get_item("session:s_deleg")["status"] == "delegated"
+    assert vs.get_item("session:s_notice")["status"] == "skipped"
+    assert vs.item_net_delta("session:s_deleg") == 0.0
+
+    # Regression card booked a clawback at created_at (-5.0) and settled (+5.0) at completed_at -> net 0!
+    assert vs.item_net_delta("card:t_reg") == pytest.approx(0.0)
+    evs = vs.events_in(now - 3600, now + 60)
+    kinds = {e["event_kind"] for e in evs}
+    assert {"settled", "failure", "rework", "regression_clawback"} <= kinds
+
+    # Re-running tick is completely idempotent (0 new LLM calls, 0 new penalties).
+    prompts_seen.clear()
+    res2 = scorer.tick(lookback_s=3600)
+    assert prompts_seen == []
+    assert res2["settled"] == 0 and res2["penalties"] == 0
+
+
+def test_value_series_rolling_rate_cum_and_efficiency(tmp_path):
+    now = 1_800_000_000.0
+    vs = value_store.ValueStore(tmp_path / "value.sqlite")
+    ts = token_store_mod.Store(tmp_path / "series.sqlite")
+    # Put 2M tokens in the last hour so efficiency = net / 2.0
+    minute0 = int((now - 1800) // 60) * 60
+    ts.put("hub", "tokens_io", [(minute0, 2_000_000.0)])
+
+    # Pre-window event (70m ago, inside 15m rolling lookback of 1h window!) + window events
+    vs.record_event(
+        "e_pre", item_id="card:t_pre", item_kind="card", event_kind="settled",
+        delta=6.0, raw_score=6.0, gateway="hub", title="Pre-window ship", rationale="warm",
+        created_at=now - 3900,  # 65 min ago -> warms bucket 0 of 1h range (15m rolling)!
+    )
+    vs.record_event(
+        "e_pos", item_id="card:t_1", item_kind="card", event_kind="settled",
+        delta=9.0, raw_score=9.0, gateway="hub", title="Big feature", rationale="delivered",
+        created_at=now - 300,
+    )
+    vs.record_event(
+        "e_neg", item_id="card:t_2", item_kind="card", event_kind="regression_clawback",
+        delta=-3.0, raw_score=3.0, gateway="worker-1", title="Regression", rationale="broke build",
+        created_at=now - 120,
+    )
+
+    out = value_series.build(vs, "1h", machines=["hub", "worker-1"], local="hub", token_store=ts, now=now)
+    assert out["range"] == "1h" and out["bucket_s"] == 60 and len(out["net"]) == 60
+    # Bucket 0 rolling rate is warm from e_pre (6.0 / 15m = 0.4 val/m), not 0!
+    assert out["net_rate_per_min"][0] == pytest.approx(6.0 / 15.0, rel=1e-3)
+    assert out["summary"]["gross"] == pytest.approx(9.0)
+    assert out["summary"]["lost"] == pytest.approx(3.0)
+    assert out["summary"]["net"] == pytest.approx(6.0)
+    # Trailing 15m net = +9 - 3 = +6 -> 0.4 val/m, 24 val/h
+    assert out["summary"]["rate_per_min"] == pytest.approx(0.4, rel=1e-3)
+    assert out["summary"]["rate_per_hour"] == pytest.approx(24.0, rel=1e-2)
+    # 6.0 net / 2.0 Mtok = 3.0 val/Mtok
+    assert out["summary"]["val_per_mtok"] == pytest.approx(3.0, rel=1e-2)
+    assert out["cum"][-1] == pytest.approx(6.0)
+    assert len(out["ticks"]) == 2
+
+    chip = value_series.chip_summary(vs, token_store=ts, now=now)
+    assert chip["has_data"] is True
+    assert chip["net"] == pytest.approx(6.0)
+    assert len(chip["spark"]) == 15
+
+
+def test_value_api_and_cli(tmp_path, monkeypatch):
+    fastapi = pytest.importorskip("fastapi")
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setenv("HERMES_VALUE_SCORER_OFF", "1")
+    api_path = Path(__file__).resolve().parents[1] / "dashboard" / "plugin_api.py"
+    spec = importlib.util.spec_from_file_location("throughput_value_api_test", api_path)
+    api = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(api)
+
+    app = FastAPI()
+    app.include_router(api.router, prefix="/api/plugins/throughput")
+    client = TestClient(app)
+
+    r_bad = client.get("/api/plugins/throughput/v1/value?range=99d")
+    assert r_bad.status_code == 400
+
+    r_ok = client.get("/api/plugins/throughput/v1/value?range=6h")
+    assert r_ok.status_code == 200
+    body = r_ok.json()
+    assert body["range"] == "6h" and body["summary"]["net"] == 0.0
+
+    r_ov = client.post("/api/plugins/throughput/v1/value/override", json={"item_id": "t_abc", "score": 7.5, "reason": "Nice ship"})
+    assert r_ov.status_code == 200
+    assert r_ov.json()["item"]["item_id"] == "card:t_abc"
+    assert r_ov.json()["delta"] == 7.5
+
+    r_after = client.get("/api/plugins/throughput/v1/value?range=6h")
+    assert r_after.json()["summary"]["net"] == pytest.approx(7.5)
+    assert len(r_after.json()["ticks"]) == 1
+
+    # Invalid score rejected with 400
+    assert client.post("/api/plugins/throughput/v1/value/override", json={"item_id": "t_abc", "score": "nope"}).status_code == 400
+
+    # CLI status + history + override
+    assert cli.handler_value(types.SimpleNamespace(value_cmd="status", range_key="24h")) == 0
+    assert cli.handler_value(types.SimpleNamespace(value_cmd="history", limit=10)) == 0
+    assert cli.handler_value(types.SimpleNamespace(value_cmd="override", item_id="t_abc", score=5.0, reason=["calibrated"])) == 0

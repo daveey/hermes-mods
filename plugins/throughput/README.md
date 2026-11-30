@@ -475,6 +475,39 @@ a gateway without `/v1/watch`): the 30 s reads resume. Nothing runs while the wi
 are not pushed; they still read every 30 s while the panel is open. Tests: `throughput.test.mjs` "push: …",
 "applySnapshot: …".
 
+## Value throughput
+
+Measures useful net value delivered over time alongside raw tokens and card counts, rather than treating every
+card or token identically (`value_store.py`, `value_scorer.py`, `value_series.py`).
+
+- **Ledger (`cache/throughput/value.sqlite`)**: `value_items` (per card or interactive session: initial
+  `est_value`, `settled_value`, `delivery_factor`, `is_self_regression`, `rationale`), append-only `value_events`
+  (`settled`, `failure`, `rework`, `regression_clawback`, `human_override`), and `calibration_examples` (human
+  overrides retained across pruning as few-shot anchors for future scoring).
+- **Scale & deduplication**: anchored `0..10` scale where `0` is reserved for pure overhead (exact-head reviews,
+  sync/stash reconciliation, provisional skill checks, empty/notice-only chats). Interactive sessions that spawn
+  Kanban cards (`task_chat_links` with `kind='created'`) are marked `delegated` (`0` direct credit) so their cards
+  capture the value without double-counting. Subtasks pass their parent's score into the judge prompt.
+- **Negative value**: hard card failures (`gave_up`, `crashed`, `timed_out`, `oom_killed`, `safety_refused`),
+  review rework (`review_requested`), abandoned failed cards (`archived` with `consecutive_failures >= 2`),
+  non-converging replan triggers, and session rewinds (`rewind_count`) book negative events deterministically
+  without LLM calls; infra-only events (`rate_limited`, `reclaimed`, `host_reboot`) are not penalized. When a
+  settled card fixes a self-inflicted regression, a `regression_clawback` negative event is booked at `created_at`
+  (discovery time) so introducing and fixing one's own bug dips red on discovery and nets ~0.
+- **Background scorer**: runs in its own file-locked daemon thread (`value-scorer.lock`, `pool-llm` `fast` tier,
+  bounded to `MAX_LLM_PER_PASS` calls/min, newest completions first) so LLM scoring never blocks token/throttle
+  sampling. Disable with `HERMES_VALUE_SCORER_OFF=1`.
+- **REST & push**: `GET /api/plugins/throughput/v1/value?range=1h|6h|24h|7d` returns per-gateway `pos`/`neg`,
+  rolling `net_rate_per_min` (with pre-window lookback), cumulative `cum` equity curve, discrete `ticks` for the
+  zero-axis tick line, and `summary` (including `val_per_mtok`). `POST /v1/value/override` records a human score
+  override (`0..10`) and saves a calibration anchor. `GET /v1/series` includes a compact `value_summary` for the
+  titlebar chip, and `plugin.throughput.snapshot` pushes watched value views.
+- **CLI**: `hermes value [status|backfill|override|history]`.
+- **Desktop**: `desktop-plugins/throughput` renders `ValueChart` (mirrored `+`/`-` flow + rolling net velocity
+  line, `Flow`/`Cumul` toggle, zero-axis tick line with hover rationales and click-to-override calibration) and
+  shows `+val/<unit>` in the titlebar chip once scored events exist. Tests: `tests/test_value.py`,
+  `desktop-plugins/throughput/tests/value-chart.test.mjs`.
+
 ## Tests
 
 ```bash

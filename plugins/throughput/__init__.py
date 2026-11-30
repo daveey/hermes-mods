@@ -62,6 +62,7 @@ def register(ctx):
         try:
             from . import cli
             register_cli("throttle", "Read or set the fleet's token cap (tokens/min)", cli.setup, cli.handler)
+            register_cli("value", "Inspect, backfill or override Value Throughput scores", cli.setup_value, cli.handler_value)
         except Exception:  # never break plugin loading
             log.debug("throughput: CLI command registration failed", exc_info=True)
     if sampler.eligible_process():
@@ -69,10 +70,20 @@ def register(ctx):
             sampler.start()
         except Exception:  # never break plugin loading
             log.exception("throughput: sampler failed to start")
+        try:
+            from . import value_scorer
+            value_scorer.start()
+        except Exception:  # never break plugin loading
+            log.exception("throughput: value scorer failed to start")
         on_unload = getattr(ctx, "on_unload", None)
         if callable(on_unload):
             try:
                 on_unload(sampler.stop)
+            except Exception:
+                pass
+            try:
+                from . import value_scorer
+                on_unload(value_scorer.stop)
             except Exception:
                 pass
     return None

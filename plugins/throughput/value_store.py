@@ -1,0 +1,505 @@
+"""Append-only Value Throughput ledger: ``<hermes root>/cache/throughput/value.sqlite``.
+
+Tracks:
+* ``value_items``: one row per scored/tracked Kanban card or interactive session (initial estimate,
+  settled score, delivery factor, self-regression flag, rationale, retry backoff).
+* ``value_events``: timestamped signed value deltas (``settled``, ``failure``, ``rework``,
+  ``regression_clawback``, ``human_override``) with deterministic idempotent ``event_id`` keys.
+* ``calibration_examples``: human overrides persisted as few-shot anchors for the scoring judge
+  (never pruned by retention).
+* ``value_meta``: small key/value bookkeeping.
+"""
+from __future__ import annotations
+
+import contextlib
+import math
+import sqlite3
+import threading
+import time
+from pathlib import Path
+from typing import Any, Iterable, Iterator, Optional
+
+RETENTION_S = 14 * 24 * 3600  # 14 days (covers 7d charts + recent regression lookbacks)
+MAX_CALIBRATION_PROMPT = 12
+
+VALID_ITEM_KINDS = frozenset({"card", "session"})
+VALID_EVENT_KINDS = frozenset({"settled", "failure", "rework", "regression_clawback", "human_override"})
+VALID_STATUSES = frozenset({"pending", "estimated", "settled", "skipped", "delegated"})
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS value_items (
+    item_id            TEXT PRIMARY KEY,
+    kind               TEXT NOT NULL,
+    title              TEXT NOT NULL DEFAULT '',
+    gateway            TEXT NOT NULL DEFAULT 'local',
+    parent_id          TEXT,
+    created_at         REAL NOT NULL,
+    completed_at       REAL,
+    est_value          REAL,
+    settled_value      REAL,
+    delivery_factor    REAL,
+    is_self_regression INTEGER NOT NULL DEFAULT 0,
+    caused_by          TEXT,
+    rationale          TEXT NOT NULL DEFAULT '',
+    status             TEXT NOT NULL DEFAULT 'pending',
+    scorer_model       TEXT,
+    retry_after        REAL NOT NULL DEFAULT 0,
+    attempts           INTEGER NOT NULL DEFAULT 0,
+    updated_at         REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS value_items_by_status ON value_items(status, retry_after, updated_at);
+CREATE INDEX IF NOT EXISTS value_items_by_time ON value_items(created_at);
+
+CREATE TABLE IF NOT EXISTS value_events (
+    event_id    TEXT PRIMARY KEY,
+    item_id     TEXT NOT NULL,
+    item_kind   TEXT NOT NULL,
+    event_kind  TEXT NOT NULL,
+    delta       REAL NOT NULL,
+    raw_score   REAL,
+    gateway     TEXT NOT NULL DEFAULT 'local',
+    title       TEXT NOT NULL DEFAULT '',
+    rationale   TEXT NOT NULL DEFAULT '',
+    created_at  REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS value_events_by_time ON value_events(created_at);
+CREATE INDEX IF NOT EXISTS value_events_by_item ON value_events(item_id, created_at);
+
+CREATE TABLE IF NOT EXISTS calibration_examples (
+    item_id         TEXT PRIMARY KEY,
+    kind            TEXT NOT NULL,
+    title           TEXT NOT NULL DEFAULT '',
+    context_snippet TEXT NOT NULL DEFAULT '',
+    old_score       REAL,
+    new_score       REAL NOT NULL,
+    reason          TEXT NOT NULL DEFAULT '',
+    created_at      REAL NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS value_meta (
+    key   TEXT PRIMARY KEY,
+    value TEXT
+);
+"""
+
+
+def value_path(root: Path) -> Path:
+    return Path(root) / "cache" / "throughput" / "value.sqlite"
+
+
+def clamp_score(value: Any) -> float:
+    """Clamp a value rating into [0.0, 10.0], rounded to 1 decimal place."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"score must be a number in [0, 10], got {value!r}")
+    v = float(value)
+    if not math.isfinite(v):
+        raise ValueError(f"score must be finite, got {value!r}")
+    return round(min(10.0, max(0.0, v)), 1)
+
+
+def clamp_delivery(value: Any) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return 1.0
+    v = float(value)
+    if not math.isfinite(v):
+        return 1.0
+    return round(min(1.0, max(0.0, v)), 2)
+
+
+def make_item_id(kind: str, raw_id: str) -> str:
+    raw = str(raw_id).strip()
+    if raw.startswith(("card:", "session:")):
+        return raw
+    return f"{kind}:{raw}"
+
+
+class ValueStore:
+    """Thread-safe SQLite store for Value Throughput items, events, and human calibrations."""
+
+    def __init__(self, path: Path):
+        self.path = Path(path)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.Lock()
+        with self._conn() as c:
+            c.execute("PRAGMA journal_mode=WAL").fetchone()
+            c.executescript(SCHEMA)
+
+    @contextlib.contextmanager
+    def _conn(self) -> Iterator[sqlite3.Connection]:
+        c = sqlite3.connect(str(self.path), timeout=10)
+        c.row_factory = sqlite3.Row
+        try:
+            with c:
+                yield c
+        finally:
+            c.close()
+
+    # --- items --------------------------------------------------------------------------------------
+
+    def get_item(self, item_id: str) -> Optional[dict[str, Any]]:
+        with self._conn() as c:
+            row = c.execute("SELECT * FROM value_items WHERE item_id=?", (item_id,)).fetchone()
+            return dict(row) if row is not None else None
+
+    def get_items(self, item_ids: Iterable[str]) -> dict[str, dict[str, Any]]:
+        ids = [str(i) for i in item_ids if i]
+        if not ids:
+            return {}
+        out: dict[str, dict[str, Any]] = {}
+        with self._conn() as c:
+            for i in range(0, len(ids), 400):
+                part = ids[i:i + 400]
+                marks = ",".join("?" * len(part))
+                for row in c.execute(f"SELECT * FROM value_items WHERE item_id IN ({marks})", part):
+                    d = dict(row)
+                    out[d["item_id"]] = d
+        return out
+
+    def upsert_item(
+        self,
+        item_id: str,
+        *,
+        kind: str,
+        title: str,
+        gateway: str,
+        created_at: float,
+        completed_at: Optional[float] = None,
+        parent_id: Optional[str] = None,
+        est_value: Optional[float] = None,
+        settled_value: Optional[float] = None,
+        delivery_factor: Optional[float] = None,
+        is_self_regression: bool = False,
+        caused_by: Optional[str] = None,
+        rationale: str = "",
+        status: str = "pending",
+        scorer_model: Optional[str] = None,
+        retry_after: float = 0.0,
+        attempts: int = 0,
+        now: Optional[float] = None,
+    ) -> None:
+        if kind not in VALID_ITEM_KINDS:
+            raise ValueError(f"invalid item kind: {kind!r}")
+        if status not in VALID_STATUSES:
+            raise ValueError(f"invalid status: {status!r}")
+        ts = time.time() if now is None else float(now)
+        est = None if est_value is None else clamp_score(est_value)
+        settled = None if settled_value is None else clamp_score(settled_value)
+        df = None if delivery_factor is None else clamp_delivery(delivery_factor)
+        with self._lock, self._conn() as c:
+            c.execute(
+                """INSERT INTO value_items (
+                    item_id, kind, title, gateway, parent_id, created_at, completed_at,
+                    est_value, settled_value, delivery_factor, is_self_regression, caused_by,
+                    rationale, status, scorer_model, retry_after, attempts, updated_at
+                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                ON CONFLICT(item_id) DO UPDATE SET
+                    title = COALESCE(NULLIF(excluded.title, ''), value_items.title),
+                    gateway = COALESCE(NULLIF(excluded.gateway, ''), value_items.gateway),
+                    parent_id = COALESCE(excluded.parent_id, value_items.parent_id),
+                    completed_at = COALESCE(excluded.completed_at, value_items.completed_at),
+                    est_value = COALESCE(excluded.est_value, value_items.est_value),
+                    settled_value = COALESCE(excluded.settled_value, value_items.settled_value),
+                    delivery_factor = COALESCE(excluded.delivery_factor, value_items.delivery_factor),
+                    is_self_regression = CASE WHEN excluded.is_self_regression != 0
+                                              THEN excluded.is_self_regression
+                                              ELSE value_items.is_self_regression END,
+                    caused_by = COALESCE(excluded.caused_by, value_items.caused_by),
+                    rationale = CASE WHEN excluded.rationale != '' THEN excluded.rationale
+                                     ELSE value_items.rationale END,
+                    status = excluded.status,
+                    scorer_model = COALESCE(excluded.scorer_model, value_items.scorer_model),
+                    retry_after = excluded.retry_after,
+                    attempts = excluded.attempts,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    item_id, kind, str(title or "")[:240], str(gateway or "local")[:128],
+                    parent_id, float(created_at),
+                    None if completed_at is None else float(completed_at),
+                    est, settled, df, 1 if is_self_regression else 0, caused_by,
+                    str(rationale or "")[:400], status, scorer_model,
+                    float(retry_after), int(attempts), ts,
+                ),
+            )
+
+    def mark_retry(self, item_id: str, *, kind: str, title: str, gateway: str, created_at: float,
+                   completed_at: Optional[float], now: float, backoff_s: float = 120.0) -> None:
+        existing = self.get_item(item_id)
+        attempts = (existing["attempts"] if existing else 0) + 1
+        delay = min(3600.0, backoff_s * (2 ** min(attempts - 1, 4)))
+        status = existing["status"] if existing and existing["status"] in ("estimated", "settled") else "pending"
+        self.upsert_item(
+            item_id,
+            kind=kind,
+            title=title,
+            gateway=gateway,
+            created_at=created_at,
+            completed_at=completed_at,
+            status=status,
+            retry_after=now + delay,
+            attempts=attempts,
+            now=now,
+        )
+
+    # --- events -------------------------------------------------------------------------------------
+
+    def record_event(
+        self,
+        event_id: str,
+        *,
+        item_id: str,
+        item_kind: str,
+        event_kind: str,
+        delta: float,
+        raw_score: Optional[float],
+        gateway: str,
+        title: str,
+        rationale: str,
+        created_at: float,
+        replace: bool = False,
+    ) -> bool:
+        """Insert a value event. Returns True when a new row was written (or replaced)."""
+        if item_kind not in VALID_ITEM_KINDS:
+            raise ValueError(f"invalid item_kind: {item_kind!r}")
+        if event_kind not in VALID_EVENT_KINDS:
+            raise ValueError(f"invalid event_kind: {event_kind!r}")
+        d = round(float(delta), 3)
+        if not math.isfinite(d):
+            raise ValueError(f"delta must be finite, got {delta!r}")
+        sql = (
+            "INSERT OR REPLACE INTO value_events "
+            if replace
+            else "INSERT OR IGNORE INTO value_events "
+        ) + (
+            "(event_id, item_id, item_kind, event_kind, delta, raw_score, gateway, title, rationale, created_at) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?)"
+        )
+        with self._lock, self._conn() as c:
+            cur = c.execute(
+                sql,
+                (
+                    str(event_id), str(item_id), item_kind, event_kind, d,
+                    None if raw_score is None else round(float(raw_score), 2),
+                    str(gateway or "local")[:128], str(title or "")[:240],
+                    str(rationale or "")[:400], float(created_at),
+                ),
+            )
+            return cur.rowcount > 0
+
+    def existing_event_ids(self, event_ids: Iterable[str]) -> set[str]:
+        ids = [str(e) for e in event_ids if e]
+        if not ids:
+            return set()
+        found: set[str] = set()
+        with self._conn() as c:
+            for i in range(0, len(ids), 400):
+                part = ids[i:i + 400]
+                marks = ",".join("?" * len(part))
+                for row in c.execute(f"SELECT event_id FROM value_events WHERE event_id IN ({marks})", part):
+                    found.add(row[0])
+        return found
+
+    def events_in(self, since: float, until: float) -> list[dict[str, Any]]:
+        with self._conn() as c:
+            rows = c.execute(
+                "SELECT event_id, item_id, item_kind, event_kind, delta, raw_score, gateway, title, rationale, created_at "
+                "FROM value_events WHERE created_at >= ? AND created_at < ? ORDER BY created_at ASC, event_id ASC",
+                (float(since), float(until)),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def recent_events(self, limit: int = 30) -> list[dict[str, Any]]:
+        lim = max(1, min(500, int(limit)))
+        with self._conn() as c:
+            rows = c.execute(
+                "SELECT event_id, item_id, item_kind, event_kind, delta, raw_score, gateway, title, rationale, created_at "
+                "FROM value_events ORDER BY created_at DESC, event_id DESC LIMIT ?",
+                (lim,),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def item_net_delta(self, item_id: str) -> float:
+        with self._conn() as c:
+            row = c.execute(
+                "SELECT COALESCE(SUM(delta), 0.0) FROM value_events WHERE item_id=?",
+                (item_id,),
+            ).fetchone()
+            return float(row[0] if row else 0.0)
+
+    def item_settled_delta(self, item_id: str) -> float:
+        """Sum of settled + human_override deltas currently credited for ``item_id``."""
+        with self._conn() as c:
+            row = c.execute(
+                "SELECT COALESCE(SUM(delta), 0.0) FROM value_events "
+                "WHERE item_id=? AND event_kind IN ('settled', 'human_override')",
+                (item_id,),
+            ).fetchone()
+            return float(row[0] if row else 0.0)
+
+    # --- human override & calibration ---------------------------------------------------------------
+
+    def apply_override(
+        self,
+        item_id: str,
+        new_score: float,
+        reason: str = "",
+        *,
+        title: Optional[str] = None,
+        kind: Optional[str] = None,
+        gateway: Optional[str] = None,
+        context_snippet: str = "",
+        now: Optional[float] = None,
+    ) -> dict[str, Any]:
+        """Record a human score override (`0..10`) as an adjustment event and save a calibration anchor."""
+        score = clamp_score(new_score)
+        ts = time.time() if now is None else float(now)
+        with self._lock, self._conn() as c:
+            row = c.execute("SELECT * FROM value_items WHERE item_id=?", (item_id,)).fetchone()
+            existing = dict(row) if row is not None else None
+            if existing is None:
+                inferred_kind = kind or ("session" if item_id.startswith("session:") else "card")
+                if inferred_kind not in VALID_ITEM_KINDS:
+                    raise ValueError(f"invalid kind for unknown item: {inferred_kind!r}")
+                item_title = str(title or item_id)[:240]
+                item_gw = str(gateway or "local")[:128]
+                old_score: Optional[float] = None
+                current_credit = 0.0
+                c.execute(
+                    """INSERT INTO value_items (
+                        item_id, kind, title, gateway, created_at, completed_at,
+                        est_value, settled_value, delivery_factor, is_self_regression,
+                        rationale, status, scorer_model, retry_after, attempts, updated_at
+                    ) VALUES (?,?,?,?,?,?,?,?,?,0,?,'settled','human',0,0,?)""",
+                    (
+                        item_id, inferred_kind, item_title, item_gw, ts, ts,
+                        score, score, 1.0, str(reason or "Human override")[:400], ts,
+                    ),
+                )
+            else:
+                inferred_kind = existing["kind"]
+                item_title = str(title or existing["title"] or item_id)[:240]
+                item_gw = str(gateway or existing["gateway"] or "local")[:128]
+                old_score = existing["settled_value"] if existing["settled_value"] is not None else existing["est_value"]
+                row_sum = c.execute(
+                    "SELECT COALESCE(SUM(delta), 0.0) FROM value_events "
+                    "WHERE item_id=? AND event_kind IN ('settled', 'human_override')",
+                    (item_id,),
+                ).fetchone()
+                current_credit = float(row_sum[0] if row_sum else 0.0)
+                c.execute(
+                    """UPDATE value_items SET
+                        settled_value=?, delivery_factor=1.0, status='settled',
+                        scorer_model='human', rationale=?, updated_at=?
+                    WHERE item_id=?""",
+                    (
+                        score,
+                        str(reason or existing["rationale"] or "Human override")[:400],
+                        ts,
+                        item_id,
+                    ),
+                )
+
+            delta = round(score - current_credit, 3)
+            event_ts = ts
+            event_id = f"override:{item_id}:{int(ts * 1000)}"
+            note = f"Human override: {old_score if old_score is not None else '?'} -> {score}"
+            if reason:
+                note = f"{note} ({reason})"
+            c.execute(
+                """INSERT OR REPLACE INTO value_events (
+                    event_id, item_id, item_kind, event_kind, delta, raw_score, gateway, title, rationale, created_at
+                ) VALUES (?,?,?,?,?,?,?,?,?,?)""",
+                (event_id, item_id, inferred_kind, "human_override", delta, score, item_gw, item_title, note[:400], event_ts),
+            )
+            c.execute(
+                """INSERT INTO calibration_examples (
+                    item_id, kind, title, context_snippet, old_score, new_score, reason, created_at
+                ) VALUES (?,?,?,?,?,?,?,?)
+                ON CONFLICT(item_id) DO UPDATE SET
+                    title=excluded.title,
+                    context_snippet=CASE WHEN excluded.context_snippet != '' THEN excluded.context_snippet
+                                         ELSE calibration_examples.context_snippet END,
+                    old_score=excluded.old_score,
+                    new_score=excluded.new_score,
+                    reason=excluded.reason,
+                    created_at=excluded.created_at
+                """,
+                (
+                    item_id, inferred_kind, item_title, str(context_snippet or "")[:400],
+                    old_score, score, str(reason or "")[:300], ts,
+                ),
+            )
+            updated = dict(c.execute("SELECT * FROM value_items WHERE item_id=?", (item_id,)).fetchone())
+        return {
+            "item": updated,
+            "event_id": event_id,
+            "delta": delta,
+            "old_score": old_score,
+            "new_score": score,
+        }
+
+    def calibration_examples(self, limit: int = MAX_CALIBRATION_PROMPT) -> list[dict[str, Any]]:
+        lim = max(0, min(50, int(limit)))
+        if lim == 0:
+            return []
+        with self._conn() as c:
+            rows = c.execute(
+                "SELECT item_id, kind, title, context_snippet, old_score, new_score, reason, created_at "
+                "FROM calibration_examples ORDER BY created_at DESC LIMIT ?",
+                (lim,),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    # --- summary / maintenance ----------------------------------------------------------------------
+
+    def stats(self, since: float) -> dict[str, Any]:
+        with self._conn() as c:
+            pending = c.execute(
+                "SELECT COUNT(*) FROM value_items WHERE status IN ('pending', 'estimated') AND completed_at IS NOT NULL AND completed_at >= ?",
+                (float(since),),
+            ).fetchone()[0]
+            scored = c.execute(
+                "SELECT COUNT(*), AVG(settled_value) FROM value_items "
+                "WHERE status='settled' AND settled_value IS NOT NULL AND COALESCE(scorer_model, '') != 'deterministic' "
+                "AND COALESCE(completed_at, updated_at) >= ?",
+                (float(since),),
+            ).fetchone()
+            overhead = c.execute(
+                "SELECT COUNT(*) FROM value_items "
+                "WHERE status IN ('settled', 'skipped', 'delegated') AND scorer_model='deterministic' "
+                "AND COALESCE(completed_at, updated_at) >= ?",
+                (float(since),),
+            ).fetchone()[0]
+            inflight = c.execute(
+                "SELECT COUNT(*), COALESCE(SUM(est_value), 0.0) FROM value_items WHERE status='estimated' AND completed_at IS NULL AND created_at >= ?",
+                (float(since),),
+            ).fetchone()
+            calibrations = c.execute("SELECT COUNT(*) FROM calibration_examples").fetchone()[0]
+            return {
+                "pending_scores": int(pending or 0),
+                "scored_items": int(scored[0] or 0),
+                "overhead_items": int(overhead or 0),
+                "avg_score": None if scored[1] is None else round(float(scored[1]), 2),
+                "inflight_items": int(inflight[0] or 0),
+                "inflight_value": round(float(inflight[1] or 0.0), 1),
+                "calibration_count": int(calibrations or 0),
+            }
+
+    def get_meta(self, key: str, default: Optional[str] = None) -> Optional[str]:
+        with self._conn() as c:
+            row = c.execute("SELECT value FROM value_meta WHERE key=?", (key,)).fetchone()
+            return row[0] if row is not None else default
+
+    def set_meta(self, key: str, value: str) -> None:
+        with self._lock, self._conn() as c:
+            c.execute(
+                "INSERT INTO value_meta(key, value) VALUES (?,?) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                (key, str(value)),
+            )
+
+    def prune(self, now: Optional[float] = None) -> None:
+        cutoff = (time.time() if now is None else float(now)) - RETENTION_S
+        with self._lock, self._conn() as c:
+            c.execute("DELETE FROM value_events WHERE created_at < ?", (cutoff,))
+            c.execute("DELETE FROM value_items WHERE COALESCE(completed_at, created_at) < ?", (cutoff,))
