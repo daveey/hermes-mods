@@ -471,7 +471,7 @@ request without publishing a second, unbound approval:
 ```
 
 Pass `cardAsk` alone to `action_request`. The tool resolves only this session's
-current linked remote ask and reuses its producer-bound request. The caller cannot
+current linked ask (hub-local release-offer card or remote worker-homed card) and reuses its producer-bound request. The caller cannot
 supply a generation, choice mapping, recorded operation, or source proof. A missing,
 stale, closed, already-decided, or explicitly revised request is refused; do not
 substitute an ad-hoc copy or forward its answer via ordinary `origin-comment`

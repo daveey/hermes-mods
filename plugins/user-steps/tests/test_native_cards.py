@@ -82,3 +82,21 @@ def test_unavailable_gateway_identity_is_structured_409(tmp_path, monkeypatch, e
         native.request_for(mirror, dict(OWNER, storedSessionId='session-a'), target)
     assert err.value.status == 409
     assert 'Remote ask unavailable' in str(err.value)
+
+
+@pytest.mark.parametrize('status', ['running', 'done'])
+def test_local_lookup_rechecks_card_snapshot(tmp_path, monkeypatch, status):
+    mirror, store, path, target = setup(tmp_path, monkeypatch)
+    with sqlite3.connect(path) as conn:
+        conn.execute('UPDATE tasks SET status=?', (status,))
+    with pytest.raises(core.ActionError) as err:
+        native.request_for(mirror, dict(OWNER, storedSessionId='session-b'), target)
+    assert err.value.status == 409
+
+
+def test_local_lookup_ignores_unbound_plain_ask(tmp_path, monkeypatch):
+    mirror, store, path, target = setup(tmp_path, monkeypatch)
+    target['task'] = 't_unbound'
+    with pytest.raises(core.ActionError) as err:
+        native.request_for(mirror, dict(OWNER, storedSessionId='session-a'), target)
+    assert err.value.status == 409
