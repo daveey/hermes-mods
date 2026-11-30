@@ -46,7 +46,9 @@ def render(tmp_path, body, case, **extra):
 
 def view(api):
     # Real production evidence selection (including all-board enumeration), no REST cache.
-    return api.lane_view(6, '6h', True)
+    # The metrics cache is exercised separately by test_cold_views/test_shared_views;
+    # fault/recovery assertions here must observe this read, not an earlier cached one.
+    return api._attention_module().attach(api._lane_view(6, '6h', True))
 
 
 def test_admit_per_day_write_and_next_snapshot(board, api, monkeypatch):
@@ -527,7 +529,7 @@ def test_missing_board_summary_is_unknown_not_zero(board, api, monkeypatch, tmp_
         assert all(row['not_ready'] is None and row['actual'] is None for row in partial['lanes'].values())
         monkeypatch.setattr(merge, 'read_board', original)
         recovered = view(api)
-        assert recovered['summary_complete'] is True
+        assert recovered['summary_complete'] is True, recovered.get('flow_error')
         assert recovered['totals']['not_ready'] == 1
 
 
