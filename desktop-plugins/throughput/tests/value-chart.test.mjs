@@ -94,7 +94,7 @@ test('applySnapshot caches pushed value views and invalidates omitted value_keys
   })
   assert.equal(ok, true)
   assert.deepEqual(set.map(([k]) => k), [['throughput', 'value', '1h']])
-  assert.deepEqual(inv, [['throughput', 'value', '6h']])
+  assert.deepEqual(inv, [['throughput', 'value', '6h'], ['throughput', 'value-item']])
 })
 
 test('ValueChart renders tick line, Flow/Cumul toggle, and click-to-override calibration', async () => {
@@ -172,6 +172,80 @@ test('Throughput chip shows val/m when value_summary has data and renders ValueC
     await ui.flush()
     const chart = document.querySelector('[data-chart="value"]')
     assert.ok(chart, 'ValueChart rendered inside Throughput popover')
+  } finally {
+    await ui.close()
+  }
+})
+
+test('sessionValueSummary formats settled, estimated, negative, delegated, and unscored states', () => {
+  assert.equal(P.sessionValueSummary(null).text, 'val \u2013')
+  assert.equal(P.sessionValueSummary({ item: { status: 'settled', settled_value: 7 }, net_delta: 7, linked_cards: [] }).text, 'val 7.0/10')
+  assert.equal(P.sessionValueSummary({ item: { status: 'estimated', est_value: 5 }, net_delta: 0, linked_cards: [] }).text, 'est 5.0/10')
+  const neg = P.sessionValueSummary({ item: { status: 'settled', settled_value: 2 }, net_delta: -3, linked_cards: [] })
+  assert.equal(neg.tone, 'neg')
+  assert.equal(neg.text, 'val -3.0')
+  const del = P.sessionValueSummary({
+    item: { status: 'delegated', settled_value: 0, scorer_model: 'deterministic' },
+    linked_cards: [{ item_id: 'card:t_1' }, { item_id: 'card:t_2' }],
+    linked_net_delta: 9.5,
+    linked_est_total: 0
+  })
+  assert.equal(del.tone, 'pos')
+  assert.equal(del.text, 'val +9.5 \u00b7 2 cards')
+})
+
+test('SessionValuePill renders active session value, switches to linked card, and posts override', async () => {
+  const posts = []
+  const ctx = {
+    rest: async (path, opts) => {
+      if (path.startsWith('/v1/value/item')) {
+        return {
+          item_id: 'session:s_live',
+          kind: 'session',
+          found: true,
+          item: { item_id: 'session:s_live', status: 'delegated', settled_value: 0, scorer_model: 'deterministic', rationale: 'Delegated to Kanban cards' },
+          net_delta: 0,
+          events: [],
+          linked_cards: [
+            { item_id: 'card:t_abc12345', task_id: 't_abc12345', title: 'Ship feature X', status: 'settled', settled_value: 6, est_value: 6, net_delta: 6, rationale: 'Clean PR' }
+          ],
+          linked_net_delta: 6,
+          linked_est_total: 0
+        }
+      }
+      if (path === '/v1/value/override') {
+        posts.push(opts.body)
+        return { item: { item_id: opts.body.item_id, settled_value: opts.body.score }, delta: 2 }
+      }
+      return {}
+    }
+  }
+  const ui = await mount(React.createElement(P.SessionValuePill, { ctx, sessionId: 's_live' }))
+  try {
+    await ui.flush()
+    const pill = ui.container.querySelector('[data-session-value-pill]')
+    assert.ok(pill, 'session value pill rendered')
+    assert.equal(pill.textContent, 'val +6.0 \u00b7 1 card')
+    await ui.click(pill)
+    const pop = document.querySelector('[data-slot="session-value-popover"]')
+    assert.ok(pop, 'editor popover opened')
+    // Single delegated card is auto-selected; quick-pick score 8 and submit.
+    await ui.click(button('8'))
+    const reason = pop.querySelector('.hermes-tp-vreason')
+    await React.act(async () => {
+      const setVal = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set
+      setVal.call(reason, 'Harder than it looked')
+      reason.dispatchEvent(new window.Event('input', { bubbles: true }))
+    })
+    await React.act(async () => {
+      pop.querySelector('form').dispatchEvent(new window.Event('submit', { bubbles: true, cancelable: true }))
+    })
+    await ui.flush()
+    assert.equal(posts.length, 1)
+    assert.equal(posts[0].item_id, 'card:t_abc12345')
+    assert.equal(posts[0].score, 8)
+    assert.equal(posts[0].reason, 'Harder than it looked')
+    assert.ok(document.querySelector('[data-slot="session-value-popover"]') === null, 'popover closed after save')
   } finally {
     await ui.close()
   }

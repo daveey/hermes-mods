@@ -459,7 +459,7 @@ test('register: titlebar chip left of llm-split, status-bar fallback, palette en
   const regs = []
   const disposers = []
   P.default.register({ register: (r) => regs.push(r), onDispose: (f) => { disposers.push(f) } })
-  assert.deepEqual(regs.map((r) => [r.id, r.area, r.order]), [['titlebar-chip', 'titleBar.tools.right', 40], ['chip', 'statusBar.right', 7], ['show-throughput', 'palette', undefined]])
+  assert.deepEqual(regs.map((r) => [r.id, r.area, r.order]), [['titlebar-chip', 'titleBar.tools.right', 40], ['chip', 'statusBar.right', 7], ['session-value', 'composer.underside', 20], ['show-throughput', 'palette', undefined]])
   const tool = regs[0].data
   assert.equal(tool.span, P.TITLEBAR_SPAN)
   assert.equal(tool.className, 'hermes-tp-tool')

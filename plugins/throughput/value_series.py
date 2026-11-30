@@ -13,11 +13,14 @@ from __future__ import annotations
 
 import time
 from collections import defaultdict
+from pathlib import Path
 from typing import Any, Iterable, Optional
 
+from . import cards as cards_mod
+from .sampler import ro_connect
 from .series import RANGES, order_gateways
 from .store import Store, minute_of
-from .value_store import ValueStore
+from .value_store import ValueStore, make_item_id
 
 # Rolling smoothing window (minutes) per chart range so lumpy completions read as a clean velocity curve.
 ROLLING_MIN = {
@@ -229,4 +232,113 @@ def chip_summary(
         "rate_per_hour": rate_per_hour,
         "val_per_mtok": val_per_mtok,
         "spark": spark,
+    }
+
+
+def _linked_cards_for_session(root: Optional[Path], session_id: str, replica_dir: Optional[Path] = None) -> list[dict[str, Any]]:
+    """Return Kanban cards created by ``session_id`` across replicas (read-only via ``ro_connect``)."""
+    import sqlite3
+    dbs = sorted(Path(replica_dir).glob("*.db")) if replica_dir else (cards_mod.replica_paths(root) if root else [])
+    found: dict[str, dict[str, Any]] = {}
+    for db in dbs:
+        try:
+            c = ro_connect(db)
+        except sqlite3.Error:
+            continue
+        try:
+            tables = {r[0] for r in c.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            if "task_chat_links" not in tables or "tasks" not in tables:
+                continue
+            rows = c.execute(
+                "SELECT DISTINCT t.id, t.title, t.status, t.created_at, t.completed_at "
+                "FROM task_chat_links l JOIN tasks t ON t.id = l.task_id "
+                "WHERE l.chat_session = ? AND l.kind = 'created' "
+                "ORDER BY t.created_at DESC LIMIT 20",
+                (session_id,),
+            ).fetchall()
+            for tid, title, status, created_at, completed_at in rows:
+                t = str(tid)
+                if t not in found:
+                    found[t] = {
+                        "task_id": t,
+                        "item_id": make_item_id("card", t),
+                        "title": str(title or t),
+                        "task_status": str(status or ""),
+                        "created_at": float(created_at or 0.0),
+                        "completed_at": None if completed_at is None else float(completed_at),
+                    }
+        except sqlite3.Error:
+            continue
+        finally:
+            c.close()
+    return sorted(found.values(), key=lambda x: x["created_at"], reverse=True)
+
+
+def item_detail(
+    value_store: ValueStore,
+    raw_id: str,
+    *,
+    root: Optional[Path] = None,
+    replica_dir: Optional[Path] = None,
+) -> dict[str, Any]:
+    """Current value state for one session or card (plus any Kanban cards spawned by that session)."""
+    s = str(raw_id or "").strip()
+    if not s:
+        raise ValueError("id is required")
+    kind = "card" if (s.startswith("card:") or s.startswith("t_")) else "session"
+    item_id = make_item_id(kind, s)
+    bare_id = item_id.split(":", 1)[1] if ":" in item_id else item_id
+
+    item = value_store.get_item(item_id)
+    events = value_store.item_events(item_id, limit=20)
+    net_delta = round(sum(float(e["delta"]) for e in events), 2) if events else 0.0
+
+    linked_cards: list[dict[str, Any]] = []
+    linked_net = 0.0
+    linked_est = 0.0
+    if kind == "session":
+        raw_cards = _linked_cards_for_session(root, bare_id, replica_dir=replica_dir)
+        card_items = value_store.get_items(c["item_id"] for c in raw_cards)
+        for rc in raw_cards:
+            ci = card_items.get(rc["item_id"])
+            c_net = round(value_store.item_net_delta(rc["item_id"]), 2)
+            linked_net += c_net
+            est = None if ci is None else ci.get("est_value")
+            settled = None if ci is None else ci.get("settled_value")
+            if settled is None and est is not None:
+                linked_est += float(est)
+            linked_cards.append({
+                "item_id": rc["item_id"],
+                "task_id": rc["task_id"],
+                "title": (ci or {}).get("title") or rc["title"],
+                "task_status": rc["task_status"],
+                "status": (ci or {}).get("status", "pending"),
+                "est_value": est,
+                "settled_value": settled,
+                "delivery_factor": None if ci is None else ci.get("delivery_factor"),
+                "net_delta": c_net,
+                "rationale": (ci or {}).get("rationale", ""),
+                "scorer_model": (ci or {}).get("scorer_model"),
+            })
+
+    return {
+        "item_id": item_id,
+        "kind": kind,
+        "found": item is not None,
+        "item": item,
+        "net_delta": net_delta,
+        "events": [
+            {
+                "id": e["event_id"],
+                "t": float(e["created_at"]),
+                "delta": round(float(e["delta"]), 2),
+                "raw_score": None if e.get("raw_score") is None else round(float(e["raw_score"]), 2),
+                "kind": e["event_kind"],
+                "rationale": e["rationale"],
+            }
+            for e in events
+        ],
+        "linked_cards": linked_cards,
+        "linked_net_delta": round(linked_net, 2),
+        "linked_est_total": round(linked_est, 1),
     }

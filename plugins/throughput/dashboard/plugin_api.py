@@ -245,6 +245,21 @@ async def get_value(range: str = Query("6h")) -> Dict[str, Any]:  # noqa: A002
     return await asyncio.to_thread(cached_value, range)
 
 
+def value_item_payload(raw_id: str) -> Dict[str, Any]:
+    _services()
+    import importlib
+    vseries = importlib.import_module(pkg().__name__ + ".value_series")
+    return vseries.item_detail(_state["value_store"], raw_id, root=_state.get("root"))
+
+
+@router.get("/v1/value/item")
+async def get_value_item(id: str = Query(...)) -> Dict[str, Any]:  # noqa: A002
+    try:
+        return await asyncio.to_thread(value_item_payload, id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
 @router.post("/v1/value/override")
 async def post_value_override(body: Dict[str, Any] = Body(...)) -> Dict[str, Any]:
     try:

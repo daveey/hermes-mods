@@ -9,6 +9,7 @@
 // account changes and the burst marked. PUT/DELETE /v1/throttle/burst starts or ends a burst (budget mode only).
 // Budget pacing switch: PUT /v1/throttle/pacing {on}. Off = an explicit manual level the hub's publisher leaves alone
 // (the slider is then a plain manual cap and there is no burst); `pacing.state` is on, off, pending or unavailable.
+import * as sdk from '@hermes/plugin-sdk'
 import { useQuery, useQueryClient, STATUSBAR_AREAS, PALETTE_AREA, Popover, PopoverTrigger, PopoverContent, ContextMenu, ContextMenuTrigger, ContextMenuContent, ContextMenuItem, ContextMenuCheckboxItem, ContextMenuSeparator } from '@hermes/plugin-sdk'
 import { createElement as h, useState, useEffect, useMemo, useRef } from 'react'
 
@@ -46,6 +47,7 @@ export const validValue = (body) =>
   !!body && Array.isArray(body.gateways) && !!body.pos && !!body.neg && Array.isArray(body.net_rate_per_min) && Array.isArray(body.ticks) && !!body.summary && !!body.bucket_s
 export const seriesQueryKey = (range, by = 'gateway') => by === 'model' ? ['throughput', 'series', range, 'model'] : ['throughput', 'series', range]
 export const valueQueryKey = (range) => ['throughput', 'value', range]
+export const valueItemQueryKey = (id) => ['throughput', 'value-item', id]
 
 // A push counts toward liveness only when it carries every view this window shows (by name: a view too big to push is
 // still named in series_keys and re-read).
@@ -68,6 +70,9 @@ export function applySnapshot(client, p) {
     const body = p.value?.[range]
     if (validValue(body)) { client.setQueryData(valueQueryKey(range), body); used = true }
     else client.invalidateQueries({ queryKey: valueQueryKey(range), exact: true })
+  }
+  if (Array.isArray(p.value_keys) && p.value_keys.length) {
+    client.invalidateQueries({ queryKey: ['throughput', 'value-item'] })
   }
   if (p.throttle && typeof p.throttle.percent === 'number') { client.setQueryData(['throughput', 'throttle'], p.throttle); used = true }
   return used
@@ -1352,6 +1357,212 @@ export function Throughput({ ctx, placement = 'bar' }) {
       : h('div', { className: 'hermes-tp-note' }, query.error ? `Unavailable: ${String(query.error.message || query.error).slice(0, 200)}` : 'Loading\u2026')))
 }
 
+// ── per-session value pill (composer.underside) ───────────────────────────────
+
+const QUICK_SCORES = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+
+export function sessionValueSummary(detail) {
+  if (!detail || typeof detail !== 'object') return { text: 'val \u2013', tone: 'muted', title: 'Session value (click to set 0\u201310)' }
+  const item = detail.item
+  const cards = Array.isArray(detail.linked_cards) ? detail.linked_cards : []
+  if (cards.length > 0 && (!item || item.status === 'delegated' || (item.settled_value === 0 && item.scorer_model === 'deterministic'))) {
+    const n = cards.length
+    const noun = n === 1 ? 'card' : 'cards'
+    if (typeof detail.linked_net_delta === 'number' && detail.linked_net_delta !== 0) {
+      return {
+        text: `val ${fmtSigned(detail.linked_net_delta)} \u00b7 ${n} ${noun}`,
+        tone: detail.linked_net_delta > 0 ? 'pos' : 'neg',
+        title: `Value captured by ${n} spawned ${noun} (click to inspect or edit)`
+      }
+    }
+    if (typeof detail.linked_est_total === 'number' && detail.linked_est_total > 0) {
+      return {
+        text: `est ${fmt(detail.linked_est_total)} \u00b7 ${n} ${noun}`,
+        tone: 'est',
+        title: `Estimated value across ${n} open ${noun} (click to edit)`
+      }
+    }
+    return { text: `val \u2013 \u00b7 ${n} ${noun}`, tone: 'muted', title: `${n} spawned ${noun} pending scoring (click to set)` }
+  }
+  if (item?.status === 'settled' && item.settled_value != null) {
+    const net = typeof detail.net_delta === 'number' ? detail.net_delta : item.settled_value
+    const tone = net < 0 ? 'neg' : item.settled_value > 0 ? 'pos' : 'muted'
+    const text = net < 0 ? `val ${fmtSigned(net)}` : `val ${fmt(item.settled_value)}/10`
+    return { text, tone, title: item.rationale ? `${text} \u2014 ${item.rationale} (click to edit)` : `${text} (click to edit)` }
+  }
+  if (item?.status === 'estimated' && item.est_value != null) {
+    const text = `est ${fmt(item.est_value)}/10`
+    return { text, tone: 'est', title: item.rationale ? `${text} \u2014 ${item.rationale} (click to edit)` : `${text} (click to edit)` }
+  }
+  return { text: 'val \u2013', tone: 'muted', title: 'Not scored yet (auto-scored within ~1 min, or click to set 0\u201310)' }
+}
+
+const _nullAtom = { get: () => null, subscribe: () => () => {} }
+
+function useFocusedSessionId(explicit) {
+  const st = sdk.host?.state
+  const useV = typeof sdk.useValue === 'function' ? sdk.useValue : (a) => a?.get?.() ?? null
+  const stored = useV(st?.focusedStoredSessionId || _nullAtom)
+  const focused = useV(st?.focusedSessionId || _nullAtom)
+  const active = useV(st?.activeSessionId || _nullAtom)
+  if (explicit !== undefined) return explicit || null
+  return stored || focused || active || null
+}
+
+export function SessionValuePill({ ctx, sessionId }) {
+  const sid = useFocusedSessionId(sessionId)
+  const client = useQueryClient()
+  const [open, setOpen] = useState(false)
+  const [targetId, setTargetId] = useState(null)
+  const [scoreDraft, setScoreDraft] = useState('')
+  const [reasonDraft, setReasonDraft] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState(null)
+
+  useEffect(() => {
+    setOpen(false)
+    setTargetId(null)
+    setError(null)
+  }, [sid])
+
+  const query = useQuery({
+    queryKey: valueItemQueryKey(sid || '_none'),
+    queryFn: async () => {
+      const body = await ctx.rest(`/v1/value/item?id=${encodeURIComponent(sid)}`, { timeoutMs: REQUEST_TIMEOUT_MS })
+      if (!body || typeof body.item_id !== 'string') throw Error('Invalid value item response')
+      return body
+    },
+    enabled: !!sid,
+    refetchInterval: false,
+    refetchOnWindowFocus: false,
+    retry: false,
+    staleTime: 15000
+  })
+
+  if (!sid) return null
+  if (query.isError && !query.data) return null // older backend without /v1/value/item
+
+  const detail = query.data || null
+  const summary = sessionValueSummary(detail)
+  const cards = Array.isArray(detail?.linked_cards) ? detail.linked_cards : []
+  const activeTargetId = targetId || detail?.item_id || `session:${sid}`
+  const activeCard = cards.find((c) => c.item_id === activeTargetId) || null
+  const activeItem = activeCard || detail?.item || null
+
+  const openEditor = (nextOpen) => {
+    setOpen(nextOpen)
+    setError(null)
+    if (nextOpen) {
+      const initTarget = (detail?.item?.status === 'delegated' && cards.length === 1) ? cards[0].item_id : (detail?.item_id || `session:${sid}`)
+      setTargetId(initTarget)
+      const tObj = cards.find((c) => c.item_id === initTarget) || detail?.item || null
+      const cur = tObj?.settled_value ?? tObj?.est_value
+      setScoreDraft(cur != null ? String(cur) : '')
+      setReasonDraft('')
+    }
+  }
+
+  const pickTarget = (id) => {
+    setTargetId(id)
+    setError(null)
+    const tObj = cards.find((c) => c.item_id === id) || detail?.item || null
+    const cur = tObj?.settled_value ?? tObj?.est_value
+    setScoreDraft(cur != null ? String(cur) : '')
+    setReasonDraft('')
+  }
+
+  const saveScore = async (rawScore) => {
+    const num = Number(rawScore)
+    if (!Number.isFinite(num) || num < 0 || num > 10) {
+      setError('Score must be between 0 and 10')
+      return
+    }
+    setBusy(true)
+    setError(null)
+    try {
+      await ctx.rest('/v1/value/override', {
+        method: 'POST',
+        body: {
+          item_id: activeTargetId,
+          score: num,
+          reason: reasonDraft.trim(),
+          title: activeItem?.title || undefined
+        },
+        timeoutMs: REQUEST_TIMEOUT_MS
+      })
+      client.invalidateQueries({ queryKey: valueItemQueryKey(sid) })
+      client.invalidateQueries({ queryKey: ['throughput', 'value'] })
+      client.invalidateQueries({ queryKey: ['throughput', 'series'] })
+      setOpen(false)
+    } catch (e) {
+      setError(String(e?.message || e).slice(0, 200))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const onSubmit = (e) => {
+    e.preventDefault()
+    void saveScore(scoreDraft)
+  }
+
+  return h('div', { className: 'hermes-tp-svwrap', 'data-slot': 'session-value' },
+    h(Popover, { open, onOpenChange: openEditor },
+      h(PopoverTrigger, { asChild: true },
+        h('button', {
+          type: 'button',
+          className: `hermes-tp-svpill is-${summary.tone}`,
+          'data-session-value-pill': summary.tone,
+          title: summary.title,
+          'aria-label': `Session value: ${summary.text}`
+        }, summary.text)),
+      h(PopoverContent, {
+        side: 'top', align: 'start', sticky: 'always',
+        className: 'hermes-tp-svpop', 'data-slot': 'session-value-popover',
+        onFocusOutside: (e) => e.preventDefault(),
+        style: { width: 'min(340px, calc(100vw - 24px))' }
+      },
+        h('div', { className: 'hermes-tp-svhead' },
+          h('strong', null, activeCard ? activeCard.title : 'Session value'),
+          activeItem?.scorer_model ? h('span', { className: 'hermes-tp-svtag' }, activeItem.scorer_model === 'human' ? 'manual' : activeItem.status) : null),
+        activeItem?.rationale ? h('div', { className: 'hermes-tp-svwhy' }, activeItem.rationale) : null,
+        cards.length > 0 ? h('div', { className: 'hermes-tp-svtargets', role: 'group', 'aria-label': 'Value target' },
+          h('button', {
+            type: 'button',
+            className: activeTargetId === (detail?.item_id || `session:${sid}`) ? 'is-on' : '',
+            onClick: () => pickTarget(detail?.item_id || `session:${sid}`)
+          }, 'Session'),
+          cards.map((c) => h('button', {
+            key: c.item_id, type: 'button',
+            className: activeTargetId === c.item_id ? 'is-on' : '',
+            title: c.title,
+            onClick: () => pickTarget(c.item_id)
+          }, `${c.task_id.slice(0, 8)} (${c.settled_value ?? c.est_value ?? '\u2013'})`))) : null,
+        h('div', { className: 'hermes-tp-svquick', role: 'group', 'aria-label': 'Quick score 0 to 10' },
+          QUICK_SCORES.map((n) => h('button', {
+            key: n, type: 'button', disabled: busy,
+            className: Number(scoreDraft) === n && scoreDraft !== '' ? 'is-on' : '',
+            onClick: () => setScoreDraft(String(n))
+          }, String(n)))),
+        h('form', { className: 'hermes-tp-vover-row', onSubmit },
+          h('input', {
+            type: 'number', min: 0, max: 10, step: 0.5, value: scoreDraft, disabled: busy,
+            placeholder: '0–10', 'aria-label': 'Session score (0 to 10)', className: 'hermes-tp-vscore',
+            onChange: (e) => setScoreDraft(e.target.value)
+          }),
+          h('input', {
+            type: 'text', value: reasonDraft, disabled: busy,
+            placeholder: 'Why? (calibrates auto-scorer)', 'aria-label': 'Score reason', className: 'hermes-tp-vreason',
+            onChange: (e) => setReasonDraft(e.target.value)
+          }),
+          h('button', { type: 'submit', className: 'hermes-tp-btn', disabled: busy || scoreDraft === '' }, busy ? 'Saving\u2026' : 'Save')),
+        error ? h('div', { className: 'hermes-tp-note hermes-tp-warn', role: 'alert' }, error) : null,
+        !activeCard && Array.isArray(detail?.events) && detail.events.length > 0 ? h('div', { className: 'hermes-tp-svevs' },
+          detail.events.slice(0, 4).map((ev) => h('div', { key: ev.id, className: 'hermes-tp-svev' },
+            h('span', { className: ev.delta >= 0 ? 'is-pos' : 'is-neg' }, fmtSigned(ev.delta)),
+            h('span', null, ev.rationale || ev.kind)))) : null)))
+}
+
 export const CSS = `
 .hermes-tp-spark{color:var(--ui-green,#3ddc97);flex-shrink:0}
 /* Titlebar buttons size descendant SVGs as icons; this SVG is a 34px-wide chart. */
@@ -1462,6 +1673,26 @@ export const CSS = `
 .hermes-tp-vover-row{display:flex;align-items:center;gap:6px}
 .hermes-tp-vscore{width:54px;font:inherit;font-size:11.5px;padding:2px 5px;border:1px solid var(--ui-stroke-secondary);border-radius:4px;background:transparent;color:inherit}
 .hermes-tp-vreason{flex:1;min-width:0;font:inherit;font-size:11.5px;padding:2px 6px;border:1px solid var(--ui-stroke-secondary);border-radius:4px;background:transparent;color:inherit}
+.hermes-tp-svwrap{display:inline-flex;align-items:center}
+.hermes-tp-svpill{display:inline-flex;align-items:center;gap:4px;padding:1px 7px;border-radius:999px;border:1px solid var(--ui-stroke-secondary,#2a2f39);background:transparent;font:inherit;font-size:11px;font-variant-numeric:tabular-nums;color:var(--ui-text-tertiary);cursor:pointer;white-space:nowrap}
+.hermes-tp-svpill:hover{background:var(--chrome-action-hover);color:var(--ui-text-primary,inherit)}
+.hermes-tp-svpill.is-pos{color:var(--ui-green,#3ddc97);border-color:rgba(61,220,151,.35)}
+.hermes-tp-svpill.is-neg{color:var(--ui-red,#ef4444);border-color:rgba(239,68,68,.4)}
+.hermes-tp-svpill.is-est{color:var(--ui-blue,#7aa2ff);border-color:rgba(122,162,255,.35)}
+.hermes-tp-svpop{display:flex;flex-direction:column;gap:7px;padding:10px;border:1px solid var(--ui-stroke-secondary,#2a2f39);border-radius:8px;background:var(--ui-bg,#1b1b1f);color:var(--ui-text-primary,inherit);font-size:12px;box-shadow:0 4px 16px rgba(0,0,0,.35);z-index:50}
+.hermes-tp-svhead{display:flex;align-items:center;gap:6px}
+.hermes-tp-svhead strong{font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.hermes-tp-svtag{margin-left:auto;font-size:10px;padding:1px 5px;border-radius:4px;background:var(--ui-surface-secondary,rgba(127,127,127,.12));color:var(--ui-text-secondary)}
+.hermes-tp-svwhy{font-size:11px;color:var(--ui-text-secondary);line-height:1.35}
+.hermes-tp-svtargets{display:flex;flex-wrap:wrap;gap:4px}
+.hermes-tp-svtargets button,.hermes-tp-svquick button{padding:1px 6px;border:1px solid var(--ui-stroke-secondary,#2a2f39);border-radius:4px;background:transparent;color:var(--ui-text-secondary);font:inherit;font-size:10.5px;cursor:pointer}
+.hermes-tp-svtargets button.is-on,.hermes-tp-svquick button.is-on{background:var(--ui-stroke-secondary,#2a2f39);color:var(--ui-text-primary,inherit);font-weight:600}
+.hermes-tp-svquick{display:grid;grid-template-columns:repeat(11,minmax(0,1fr));gap:2px}
+.hermes-tp-svquick button{padding:2px 0;text-align:center;font-variant-numeric:tabular-nums}
+.hermes-tp-svevs{display:flex;flex-direction:column;gap:2px;border-top:1px solid var(--ui-stroke-secondary,#2a2f39);padding-top:5px;font-size:10.5px;color:var(--ui-text-tertiary)}
+.hermes-tp-svev{display:flex;gap:6px;align-items:baseline}
+.hermes-tp-svev .is-pos{color:var(--ui-green,#3ddc97);font-variant-numeric:tabular-nums}
+.hermes-tp-svev .is-neg{color:var(--ui-red,#ef4444);font-variant-numeric:tabular-nums}
 `
 
 // Additive plugin-owned area protocol, shared with lanes; no dependency on it.
@@ -1546,6 +1777,9 @@ export default {
     // Titlebar, left of the llm-split chip; the status bar keeps a fallback for when no titlebar host is mounted.
     ctx.register({ id: 'titlebar-chip', area: 'titleBar.tools.right', order: 40, data: titlebarTool(ctx) })
     ctx.register({ id: 'chip', area: STATUSBAR_AREAS.right, order: 7, render: () => h(ChipPlacement, { ctx }) })
+    if (sdk.COMPOSER_AREAS?.underside) {
+      ctx.register({ id: 'session-value', area: sdk.COMPOSER_AREAS.underside, order: 20, render: () => h(SessionValuePill, { ctx }) })
+    }
     ctx.register({
       id: 'show-throughput',
       area: PALETTE_AREA,

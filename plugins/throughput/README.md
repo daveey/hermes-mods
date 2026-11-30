@@ -499,14 +499,17 @@ card or token identically (`value_store.py`, `value_scorer.py`, `value_series.py
   sampling. Disable with `HERMES_VALUE_SCORER_OFF=1`.
 - **REST & push**: `GET /api/plugins/throughput/v1/value?range=1h|6h|24h|7d` returns per-gateway `pos`/`neg`,
   rolling `net_rate_per_min` (with pre-window lookback), cumulative `cum` equity curve, discrete `ticks` for the
-  zero-axis tick line, and `summary` (including `val_per_mtok`). `POST /v1/value/override` records a human score
-  override (`0..10`) and saves a calibration anchor. `GET /v1/series` includes a compact `value_summary` for the
-  titlebar chip, and `plugin.throughput.snapshot` pushes watched value views.
+  zero-axis tick line, and `summary` (including `val_per_mtok`). `GET /v1/value/item?id=<session_or_card_id>`
+  returns a single session's or card's current score, events, rationale, and (for sessions) spawned Kanban cards.
+  `POST /v1/value/override` records a human score override (`0..10`) and saves a calibration anchor.
+  `GET /v1/series` includes a compact `value_summary` for the titlebar chip, and `plugin.throughput.snapshot`
+  pushes watched value views.
 - **CLI**: `hermes value [status|backfill|override|history]`.
 - **Desktop**: `desktop-plugins/throughput` renders `ValueChart` (mirrored `+`/`-` flow + rolling net velocity
-  line, `Flow`/`Cumul` toggle, zero-axis tick line with hover rationales and click-to-override calibration) and
-  shows `+val/<unit>` in the titlebar chip once scored events exist. Tests: `tests/test_value.py`,
-  `desktop-plugins/throughput/tests/value-chart.test.mjs`.
+  line, `Flow`/`Cumul` toggle, zero-axis tick line with hover rationales and click-to-override calibration), shows
+  `+val/<unit>` in the titlebar chip once scored events exist, and mounts an editable `SessionValuePill` in
+  `composer.underside` showing the focused session's (or its spawned cards') score with a `0–10` quick-pick
+  popover editor. Tests: `tests/test_value.py`, `desktop-plugins/throughput/tests/value-chart.test.mjs`.
 
 ## Tests
 

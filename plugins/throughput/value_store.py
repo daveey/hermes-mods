@@ -318,6 +318,16 @@ class ValueStore:
             ).fetchall()
             return [dict(r) for r in rows]
 
+    def item_events(self, item_id: str, limit: int = 20) -> list[dict[str, Any]]:
+        lim = max(1, min(100, int(limit)))
+        with self._conn() as c:
+            rows = c.execute(
+                "SELECT event_id, item_id, item_kind, event_kind, delta, raw_score, gateway, title, rationale, created_at "
+                "FROM value_events WHERE item_id=? ORDER BY created_at DESC, event_id DESC LIMIT ?",
+                (str(item_id), lim),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
     def item_net_delta(self, item_id: str) -> float:
         with self._conn() as c:
             row = c.execute(

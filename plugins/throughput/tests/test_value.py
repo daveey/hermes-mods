@@ -345,3 +345,49 @@ def test_value_api_and_cli(tmp_path, monkeypatch):
     assert cli.handler_value(types.SimpleNamespace(value_cmd="status", range_key="24h")) == 0
     assert cli.handler_value(types.SimpleNamespace(value_cmd="history", limit=10)) == 0
     assert cli.handler_value(types.SimpleNamespace(value_cmd="override", item_id="t_abc", score=5.0, reason=["calibrated"])) == 0
+
+
+def test_value_item_detail_with_linked_cards_and_route(tmp_path, monkeypatch):
+    fastapi = pytest.importorskip("fastapi")
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    now = 1_800_000_000.0
+    rep_dir = tmp_path / "kanban" / "sync-shadow"
+    c = _make_replica(rep_dir / "default.db")
+    c.execute("INSERT INTO tasks VALUES (?,?,?,?,?,?,?,?,?)", ("t_child1", "Ship API", "", "done", now - 600, now - 100, "hub", "", 0))
+    c.execute("INSERT INTO tasks VALUES (?,?,?,?,?,?,?,?,?)", ("t_child2", "Add UI", "", "running", now - 300, None, "hub", "", 0))
+    c.execute("INSERT INTO task_chat_links(task_id, chat_session, kind) VALUES (?,?,?)", ("t_child1", "s_parent", "created"))
+    c.execute("INSERT INTO task_chat_links(task_id, chat_session, kind) VALUES (?,?,?)", ("t_child2", "s_parent", "created"))
+    c.commit()
+    c.close()
+
+    vs = value_store.ValueStore(value_store.value_path(tmp_path))
+    vs.upsert_item("session:s_parent", kind="session", title="Parent chat", gateway="macbook", created_at=now - 700, est_value=0.0, settled_value=0.0, status="delegated", scorer_model="deterministic", now=now)
+    vs.upsert_item("card:t_child1", kind="card", title="Ship API", gateway="hub", created_at=now - 600, completed_at=now - 100, est_value=7.0, settled_value=7.0, delivery_factor=1.0, status="settled", rationale="Delivered cleanly", now=now)
+    vs.record_event("settled:card:t_child1", item_id="card:t_child1", item_kind="card", event_kind="settled", delta=7.0, raw_score=7.0, gateway="hub", title="Ship API", rationale="Delivered cleanly", created_at=now - 100)
+    vs.upsert_item("card:t_child2", kind="card", title="Add UI", gateway="hub", created_at=now - 300, est_value=5.0, status="estimated", rationale="In flight", now=now)
+
+    detail = value_series.item_detail(vs, "s_parent", replica_dir=rep_dir)
+    assert detail["item_id"] == "session:s_parent"
+    assert detail["found"] is True
+    assert len(detail["linked_cards"]) == 2
+    assert detail["linked_net_delta"] == pytest.approx(7.0)
+    assert detail["linked_est_total"] == pytest.approx(5.0)
+
+    # HTTP route check
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setenv("HERMES_VALUE_SCORER_OFF", "1")
+    api_path = Path(__file__).resolve().parents[1] / "dashboard" / "plugin_api.py"
+    spec = importlib.util.spec_from_file_location("throughput_value_item_api_test", api_path)
+    api = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(api)
+
+    app = FastAPI()
+    app.include_router(api.router, prefix="/api/plugins/throughput")
+    client = TestClient(app)
+    r = client.get("/api/plugins/throughput/v1/value/item?id=s_parent")
+    assert r.status_code == 200
+    assert r.json()["item_id"] == "session:s_parent"
+    assert r.json()["item"]["status"] == "delegated"
+    assert client.get("/api/plugins/throughput/v1/value/item?id=").status_code == 400
