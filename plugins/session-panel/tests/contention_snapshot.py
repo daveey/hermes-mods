@@ -27,6 +27,24 @@ PER_CHAT_EVIDENCE_NODES = 200_000
 PER_CHAT_INPUT_BYTES = 12 * 1024 * 1024
 
 
+PRESENTATION_BASE = 1800000000.
+
+
+def harness_clock(base=PRESENTATION_BASE, monotonic=time.monotonic):
+    """Feed clock for the contention harness: a pinned epoch that advances in real time.
+
+    Feed has ONE clock for presentation reads and for every scheduler deadline
+    (source, role and projection retry_at/backoff). A constant clock keeps a
+    pinned presentation epoch but silently disables every finite retry, so a
+    capture interrupted at its deadline under contention was never retried and
+    the window ended with the scope missing. Production uses time.time, which
+    advances. Starting at a fixed base keeps the presentation epoch independent
+    of the host's wall clock; advancing with monotonic time keeps retries real.
+    """
+    start = monotonic()
+    return lambda: base + (monotonic() - start)
+
+
 def analysis_bounds(chats):
     """Bounds for the measured population: the larger of default and per-chat need."""
     from test_source_analysis import A
@@ -80,9 +98,11 @@ def run_contention(fixture, monkeypatch, root, *, chats, shared_cards=40, rounds
     remote.executemany('INSERT OR IGNORE INTO task_chat_links(uid,task_id,chat_gateway,chat_profile,chat_session,kind,released,created_at) VALUES (?,?,?,?,?,?,0,1)',
         [(links.link_uid(tid,'local-test','default',sid,'shepherd'),tid,'local-test','default',sid,'shepherd') for tid in remote_ids for sid in sessions])
     local.commit(); remote.commit()
-    # A full independent canonical reader/reducer control per chat. Pin only the
-    # presentation read clock; all scheduler/admission/receipt clocks remain real.
-    clock = lambda: 1800000000.
+    # A full independent canonical reader/reducer control per chat. The Feed
+    # clock starts at a pinned presentation epoch and advances in real time, so
+    # Feed's scheduler retries (which read the same clock) stay real; the
+    # admission/receipt clocks are monotonic and real independently.
+    clock = harness_clock()
     control = fm.Feed(r, emit=lambda _: None, clock=clock)
     bases = {sid: dict(session=sid, lineage=[sid], requests=[], outcome_json=None,
         rentals=[], processes=[], subagents=[], input_errors=[], gateway='local-test', profile='default') for sid in sessions}
