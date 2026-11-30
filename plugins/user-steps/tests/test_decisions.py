@@ -163,10 +163,12 @@ def test_api_owner_isolation_and_retry(tmp_path):
     api = load_module('decisions_api', ROOT / 'dashboard' / 'plugin_api.py')
     cards = load_module('decisions_cards_api', ROOT / 'cards.py')
     s = store(tmp_path); r = s.create(OWNER, request())
+    mirror = api._load('kanban_mirror').Mirror(api._load('core'), s, boards={})
+    mirror.remote.cards = lambda owner: []  # healthy, empty remote membership
     app = FastAPI(); app.include_router(api.create_router(
         ledger_dir=tmp_path / 'ledger', state_db=tmp_path / 'state.db', action_store=s,
         owner_resolver=lambda session: dict(OWNER, storedSessionId=session),
-        receiver=cards.DecisionInbox(tmp_path / 'inbox.db')))
+        receiver=cards.DecisionInbox(tmp_path / 'inbox.db'), kanban_mirror=mirror))
     client = TestClient(app)
     # GET /requests is the presentation view: the exact frozen body plus when it was asked (additive).
     assert client.get('/requests', params={'session':'session-a'}).json() == {

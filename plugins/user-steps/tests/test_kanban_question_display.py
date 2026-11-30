@@ -126,6 +126,7 @@ def test_rest_other_roundtrip_keeps_identity_and_never_archives_typed_archive(tm
             c.execute('UPDATE tasks SET human_request=?', (json.dumps(hr),))
     api = load_module('question_display_api', ROOT / 'dashboard' / 'plugin_api.py')
     api.RETRY_INTERVAL_S = 0
+    mirror.remote.cards = lambda owner: []  # healthy, empty remote membership
     app = FastAPI()
     app.include_router(api.create_router(ledger_dir=tmp_path / 'ledger', state_db=tmp_path / 'missing.db',
         action_store=store, owner_resolver=lambda sid: dict(OWNER, storedSessionId=sid),

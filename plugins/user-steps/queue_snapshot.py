@@ -51,10 +51,17 @@ class Queue:
         task = entry.get('dispatch_task')
         if task is not None and not task.done():
             return
+        kick = entry['kick']
         async def invoke():
             try:
-                await self.dispatch(entry['kick'])
+                await self.dispatch(kick)
             except Exception as exc:
+                # Refused admission must not pin an unscheduled registry entry.
+                # Invalidate this ticket so any delayed callback becomes inert.
+                with _LOCK:
+                    if entry.get('kick') is kick and not entry.get('submitted'):
+                        entry['running'] = False
+                        entry['kick'] = None
                 _log.warning('Queue scheduling deferred error=%s', type(exc).__name__)
         task = entry['dispatch_task'] = asyncio.create_task(invoke())
         self.pending.add(task)
@@ -99,12 +106,20 @@ class Queue:
             if entry['running']:
                 return
             entry['running'] = True
+            entry['submitted'] = False
             entry['phase'], entry['phase_at'] = 'queued', time.monotonic()
         finally:
             _LOCK.release()
         context = contextvars.copy_context()
         ticket = {'queue_ticket': uuid.uuid4().hex}
+        entry['ticket'] = ticket
+        claimed = False
         def refresh(_owner, _strict):
+            nonlocal claimed
+            with _LOCK:
+                if claimed or entry.get('ticket') is not ticket or not entry['running']:
+                    return
+                claimed = True
             started = time.monotonic()
             durations = {}
             def phase(name):
@@ -123,6 +138,8 @@ class Queue:
             except Exception as exc:
                 status = getattr(exc, 'status_code', getattr(exc, 'status', 503))
                 entry['error'] = status if status in (403, 404, 422) else 503
+                entry['detail'] = (getattr(exc, 'detail', str(exc))
+                                   if entry['error'] != 503 else None)
                 _log.warning('Queue refresh unavailable phase=%s phase_ms=%.1f total_ms=%.1f error=%s',
                     entry['phase'], (time.monotonic()-entry['phase_at'])*1000,
                     (time.monotonic()-started)*1000, type(exc).__name__)
@@ -132,7 +149,22 @@ class Queue:
                           durations, (time.monotonic()-started)*1000, entry['error'] is None)
                 entry['running'] = False
         adapter = SimpleNamespace(_reconcile_local=refresh)
-        entry['kick'] = lambda: self.scheduler._schedule(adapter, ticket, ('local',), wait=False)
+        def kick():
+            # A hint captured before publication can reach dispatch afterwards.
+            # Ticket identity and one-shot claim fence both stale schedules and
+            # duplicate callbacks without holding the lock during work.
+            with _LOCK:
+                if claimed or entry.get('ticket') is not ticket or not entry['running']:
+                    return
+            admitted = self.scheduler._schedule(adapter, ticket, ('local',), wait=False)
+            with _LOCK:
+                if entry.get('ticket') is ticket:
+                    if admitted is None:
+                        entry['running'] = False
+                        entry['kick'] = None
+                    else:
+                        entry['submitted'] = True
+        entry['kick'] = kick
         try:
             self.kick(entry)
         except BaseException:
@@ -162,7 +194,8 @@ class Queue:
                 await asyncio.sleep(min(0.005, max(0, until-time.monotonic())))
             age = time.monotonic() - entry['started']
             if entry['error'] is not None:
-                raise HTTPException(entry['error'], {'error': 'queue_unavailable', 'reason': 'refresh_failed'},
+                raise HTTPException(entry['error'], entry.get('detail') or
+                                    {'error': 'queue_unavailable', 'reason': 'refresh_failed'},
                                     headers={'Retry-After': '2'})
             if entry['data'] is None or not 0 <= age <= TTL_S:
                 raise HTTPException(503, {'error': 'queue_unavailable',

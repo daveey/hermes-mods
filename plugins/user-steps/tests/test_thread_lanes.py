@@ -148,12 +148,16 @@ def test_decision_lane_bounds_queue_and_keeps_cancelled_worker_capacity(setup):
 
 
 @pytest.fixture
-def setup(tmp_path):
+def setup(tmp_path, monkeypatch):
     api = load_module('user_steps_lanes_api', ROOT / 'dashboard' / 'plugin_api.py')
+    # The first cold queue read races the default 0.15s service window on slow runners.
+    monkeypatch.setattr(api._load('queue_snapshot'), 'SERVICE_S', 2)
     decisions = load_module('user_steps_lanes_decisions', HERE.parent / 'test_decisions.py')
     cards = load_module('user_steps_lanes_cards', ROOT / 'cards.py')
     s = decisions.store(tmp_path)
     s.create(decisions.OWNER, decisions.request())
+    mirror = api._load('kanban_mirror').Mirror(api._load('core'), s, boards={})
+    mirror.remote.cards = lambda owner: []  # healthy, empty remote membership
 
     def client():
         app = FastAPI()
@@ -161,7 +165,8 @@ def setup(tmp_path):
         app.include_router(api.create_router(
             ledger_dir=tmp_path / 'ledger', state_db=tmp_path / 'state.db', action_store=s,
             owner_resolver=lambda session: dict(decisions.OWNER, storedSessionId=session),
-            receiver=cards.DecisionInbox(tmp_path / 'inbox.db'), session_tasks=lambda ids: []))
+            receiver=cards.DecisionInbox(tmp_path / 'inbox.db'), session_tasks=lambda ids: [],
+            kanban_mirror=mirror))
         return TestClient(app)
     return api, client
 

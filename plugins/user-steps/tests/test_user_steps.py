@@ -350,7 +350,12 @@ def test_rolling_card_create_update_archive_via_rest(home):
     assert len(rows) == 1 and "(+1 more)" in rows[0][1] and all(i in rows[0][2] for i in ids)  # ONE card, updated
 
     app = FastAPI()
-    app.include_router(api.create_router(home / "user-steps", home / "state.db", cards=board),
+    # Canonical queue reads need a real Mirror with healthy empty remote membership; the FakeBoard's
+    # legacy schema is not a mirror board, so the Mirror has none.
+    mirror = api._load("kanban_mirror").Mirror(
+        api._load("core"), api._load("core").ActionStore(home / "user-steps" / "actions.sqlite3"), boards={})
+    mirror.remote.cards = lambda owner: []
+    app.include_router(api.create_router(home / "user-steps", home / "state.db", cards=board, kanban_mirror=mirror),
                        prefix="/api/plugins/user-steps")
     c = TestClient(app)
     ping = c.get("/api/plugins/user-steps/ping").json()

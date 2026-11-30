@@ -264,6 +264,7 @@ def test_cold_http_returns_ask_without_constructing_change_key(keyed, monkeypatc
     from fastapi.testclient import TestClient
     from test_withdrawal import load_module, ROOT
     k = keyed
+    monkeypatch.setattr(k.mirror.remote, 'cards', lambda owner: [])  # healthy, empty remote membership
     scheduled = []
     monkeypatch.setitem(k.mod, '_schedule', lambda m, o, passes: scheduled.append(set(passes)))
     def key_trap(*args):
@@ -295,6 +296,7 @@ def test_cold_http_reader_warmup_failure_still_returns_ask(keyed, monkeypatch, t
     from fastapi.testclient import TestClient
     from test_withdrawal import load_module, ROOT
     k = keyed
+    monkeypatch.setattr(k.mirror.remote, 'cards', lambda owner: [])  # healthy, empty remote membership
     scheduled, failed_opens = [], []
     monkeypatch.setitem(k.mod, '_schedule', lambda m, o, passes: scheduled.append(set(passes)))
     original_open = k.mod['_open_ro']
@@ -307,6 +309,8 @@ def test_cold_http_reader_warmup_failure_still_returns_ask(keyed, monkeypatch, t
 
     monkeypatch.setitem(k.mod, '_open_ro', fail_store_reader)
     api = load_module('cold_reader_failure_api', ROOT / 'dashboard/plugin_api.py')
+    # This probes optional reader failure, not the production HTTP latency bound.
+    monkeypatch.setattr(api._load('queue_snapshot'), 'SERVICE_S', 2)
     api.RETRY_INTERVAL_S = 0
     app = FastAPI()
     router = api.create_router(ledger_dir=tmp_path / 'ledger', state_db=k.state, action_store=k.store,

@@ -264,6 +264,92 @@ def test_scheduler_reload_retains_two_worker_bound(tmp_path):
     assert entered[2].is_set()
 
 
+def test_missing_remote_import_cannot_certify_queue_snapshot(tmp_path, monkeypatch):
+    api, router, app, mirror = setup(tmp_path)
+    def missing(owner):
+        raise ImportError('fixture remote adapter unavailable')
+    monkeypatch.setattr(mirror.remote, 'snapshots', missing)
+    async def scenario():
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://test') as client:
+            try:
+                response = await client.get('/requests?session=session-a')
+                assert response.status_code == 503, response.text
+                assert 'requests' not in response.json()
+                assert await asyncio.to_thread(router.queue_idle, 5)
+                assert not router.queue.scheduler._remote_fresh(
+                    router.queue.scheduler.encoded(OWNER), 60)
+                monkeypatch.setattr(mirror.remote, 'snapshots', lambda owner: [])
+                recovered = await client.get('/requests?session=session-a')
+                assert recovered.status_code == 200, recovered.text
+                assert recovered.json()['requests']
+            finally:
+                assert await asyncio.to_thread(router.queue_idle, 5)
+                await asyncio.to_thread(router.stop_delivery)
+    asyncio.run(scenario())
+
+
+def test_stale_dispatch_hint_cannot_replay_completed_capture(tmp_path, monkeypatch):
+    api, router, app, mirror = setup(tmp_path)
+    queue = router.queue
+    kicks, work, captures = [], [], []
+    async def dispatch(fn):
+        kicks.append(fn)
+    def schedule(adapter, ticket, passes, **kwargs):
+        work.append(adapter._reconcile_local)
+        return True
+    queue.dispatch = dispatch
+    monkeypatch.setattr(queue.scheduler, '_schedule', schedule)
+    def prepare(*args):
+        captures.append(True)
+        return {False: {'requests': []}, True: {'requests': []}}
+    queue.prepare = prepare
+    async def scenario():
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://test') as client:
+            await client.get('/requests?session=session-a')
+            assert len(kicks) == 1
+            kicks[0]()
+            assert len(work) == 1
+            work[0](None, False)
+            kicks[0]()  # a dispatch saved before publication arrives late
+            assert len(work) == 1
+            work[0](None, False)  # a duplicated scheduler callback is inert too
+            assert captures == [True]
+    asyncio.run(scenario())
+
+
+def test_refused_dispatch_does_not_permanently_fill_registry(tmp_path, monkeypatch):
+    api, router, app, mirror = setup(tmp_path)
+    module = api._load('queue_snapshot')
+    monkeypatch.setattr(module, '_ENTRIES', {})
+    monkeypatch.setattr(module, 'MAX_OWNERS', 2)
+    async def refused(fn):
+        raise RuntimeError('fixture dispatch admission refused')
+    router.queue.dispatch = refused
+    async def scenario():
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://test') as client:
+            for session in ('one', 'two', 'three'):
+                response = await client.get('/requests', params={'session': session})
+                assert response.status_code == 503
+                assert response.json()['detail']['reason'] != 'capacity'
+                assert not any(entry['running'] for entry in module._ENTRIES.values())
+    asyncio.run(scenario())
+
+
+def test_unknown_session_preserves_original_404_detail(tmp_path, monkeypatch):
+    from fastapi import HTTPException
+    api, router, app, mirror = setup(tmp_path)
+    def missing(*args):
+        raise HTTPException(404, 'Unknown stored session on this profile')
+    router.queue.prepare = missing
+    async def scenario():
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://test') as client:
+            response = await client.get('/requests?session=unknown')
+            assert response.status_code == 404
+            assert response.json() == {'detail': 'Unknown stored session on this profile'}
+            assert await asyncio.to_thread(router.queue_idle, 5)
+    asyncio.run(scenario())
+
+
 def test_deferred_compatibility_producer_is_unavailable(tmp_path):
     api, router, app, mirror = setup(tmp_path)
     mirror.reconcile_queue = None

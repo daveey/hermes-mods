@@ -468,10 +468,14 @@ def router_client(tmp_path, store, boards):
     api = load_module('withdrawal_api', ROOT / 'dashboard' / 'plugin_api.py')
     cards = load_module('withdrawal_cards', ROOT / 'cards.py')
     app = FastAPI()
+    # Real Mirror with no boards and a healthy empty remote membership; the real boards still reach
+    # create_router so reconcile_moot runs against them (the evidence DB is not the mirror schema).
+    mirror = api._load('kanban_mirror').Mirror(api._load('core'), store, boards={})
+    mirror.remote.cards = lambda owner: []
     app.include_router(api.create_router(
         ledger_dir=tmp_path / 'ledger', state_db=tmp_path / 'missing-state.db', action_store=store,
         owner_resolver=lambda session: dict(OWNER, storedSessionId=session),
-        receiver=cards.DecisionInbox(tmp_path / 'inbox.db'), kanban_boards=boards))
+        receiver=cards.DecisionInbox(tmp_path / 'inbox.db'), kanban_boards=boards, kanban_mirror=mirror))
     return TestClient(app)
 
 
