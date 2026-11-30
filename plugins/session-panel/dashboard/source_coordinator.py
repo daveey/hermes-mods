@@ -1215,7 +1215,8 @@ class SourceCoordinator:
                     bundle = sys.modules[type(held).__module__].canonical_overlay(
                         self.module.thaw(projection.bundle), base)
                     bundle['model'] = self.feed.reducer(bundle, now=self.feed.clock())
-                    projection = replace(projection, bundle=self.module.freeze(bundle))
+                    projection = replace(projection, bundle=getattr(
+                        self.module, 'pack', self.module.freeze)(bundle))
             else:
                 projection = self.feed.project_board(self.store, chat, canonical_base=base, pin=pin,
                                                      external_capture=captured)
@@ -1328,10 +1329,10 @@ class SourceCoordinator:
                     covered_scopes=projection.covered_scopes if projection is not None else None,
                     missing_scopes=projection.missing_scopes if projection is not None else None,
                     dependencies=projection.dependencies if projection is not None else None,
-                    projected_card_details=(len(projection.bundle.get('cards', {}))
+                    projected_card_details=(self.module.length(projection.bundle, 'cards')
                         if projection is not None else None),
-                    projected_membership_rows=(len(projection.bundle.get('tasks', ()))
-                        + len(projection.bundle.get('done', ())) if projection is not None else None),
+                    projected_membership_rows=(self.module.length(projection.bundle, 'tasks')
+                        + self.module.length(projection.bundle, 'done') if projection is not None else None),
                     io_cost=io_cost,
                     projection_stage_ns=dict(
                         pin_wait=None if pinned_at is None else pinned_at - started,

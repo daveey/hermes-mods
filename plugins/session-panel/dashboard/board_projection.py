@@ -85,7 +85,7 @@ def partial_readers(module, snapshot, admission, canonical_base):
                     # Reuse strict selection, but only for this source, avoiding
                     # its all-source coverage check without issuing new trust.
                     if 'linked' in selected and 'done' in selected:
-                        values = module.thaw(selected['done' if include_terminal else 'linked'])
+                        values = [_copy(module)(row) for row in selected['done' if include_terminal else 'linked']]
                     else:
                         values = self._membership_rows(part, demand, include_terminal)
                 else:
@@ -111,7 +111,7 @@ def partial_readers(module, snapshot, admission, canonical_base):
             for member in part.scope_memberships.get(demand.id, ()):
                 if member.session in demand.lineage and (member.role == 'created' or member.card not in roles):
                     roles[member.card] = member.role
-            return [{**module.thaw(part.rows[key]), 'via': role} for key, role in roles.items()
+            return [{**_copy(module)(part.rows[key]), 'via': role} for key, role in roles.items()
                     if key in part.rows and (terminal or part.rows[key].get('status') not in ('done', 'archived', 'cancelled'))]
 
         def card_key(self, key):
@@ -121,7 +121,7 @@ def partial_readers(module, snapshot, admission, canonical_base):
                     self.diagnostics.append(f'ambiguous detail producer for {key}')
                 return None
             source, detail = found[0]
-            detail = module.thaw(detail)
+            detail = _copy(module)(detail)
             if source in admission.missing_scopes:
                 detail['task'] = {**detail.get('task', {}), 'stale': True, 'partial_source_unknown': True}
             return {'gateway': key.gateway, 'profile': key.profile, 'board': key.board, 'detail': detail}
@@ -147,6 +147,16 @@ def partial_readers(module, snapshot, admission, canonical_base):
             return self.card_ref(card_id, board)
 
     return PartialReaders(snapshot, admission.chat)
+
+
+def _copy(module):
+    return getattr(module, 'thaw_shared', module.thaw)
+
+
+def _regroup(module, value, trusted):
+    if not trusted:
+        return module.freeze(value)
+    return module.freeze(value, _validated=dict(trusted))
 
 
 def project(feed, store, chat, *, canonical_base, pin=None, seq=None, external_capture=()):
@@ -186,10 +196,30 @@ def project(feed, store, chat, *, canonical_base, pin=None, seq=None, external_c
                       | frozenset(snapshot.parts[s].stale_scope_keys.get(d.id, ()))
                       | d.refs if s in snapshot.parts else d.refs
                     for s, d in admission.required_scopes.items()}
-    return Projection(admission, module.freeze(bundle),
-        module.freeze({s: d for s, d in admission.required_scopes.items() if s not in admission.missing_scopes}),
-        admission.missing_scopes, admission.required_versions, module.freeze(dependencies), epoch, owner, token,
-        tuple(external_capture))
+    # Demands and keys are the pinned admission's/snapshot's own already
+    # validated immutable values: regroup them without re-walking each one.
+    owned = getattr(module, 'FrozenMap', None)
+    required = admission.required_scopes
+    trusted = {}
+    if owned is not None and type(required) is owned:
+        trusted.update((id(d), d) for d in required.values())
+        trusted.update((id(s), s) for s in required)
+        for s, d in required.items():
+            trusted.update((id(k), k) for k in d.refs)
+            part = snapshot.parts.get(s)
+            if part is not None:
+                for keys in (part.scope_keys, part.stale_scope_keys):
+                    if type(keys) is owned:
+                        trusted.update((id(k), k) for k in keys.get(d.id, ()))
+    if trusted and not admission.missing_scopes:
+        covered = required
+    else:
+        covered = _regroup(module, {s: d for s, d in required.items()
+                                    if s not in admission.missing_scopes}, trusted)
+    # A saved predecessor snapshot module has no pack(); it keeps freeze().
+    return Projection(admission, getattr(module, 'pack', module.freeze)(bundle), covered,
+        admission.missing_scopes, admission.required_versions, _regroup(module, dependencies, trusted),
+        epoch, owner, token, tuple(external_capture))
 
 
 def observe(feed, store, previous, captured):
@@ -208,5 +238,5 @@ def observe(feed, store, previous, captured):
     module = importlib.import_module(type(store).__module__)
     bundle = feed.readers.advance_external(module.thaw(previous.bundle), captured)
     bundle['model'] = feed.reducer(bundle, now=feed.clock())
-    return replace(previous, bundle=module.freeze(bundle), external_capture=captured,
+    return replace(previous, bundle=getattr(module, 'pack', module.freeze)(bundle), external_capture=captured,
                    observation_parent=previous.publication_token, publication_token=object())

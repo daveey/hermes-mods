@@ -11,6 +11,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field, fields, replace
 from threading import RLock
 from types import MappingProxyType
+import json as _json
 import time
 from uuid import uuid4
 from typing import Any
@@ -21,10 +22,11 @@ _SCALAR_TYPES = frozenset((str, bytes, int, float, bool, type(None)))
 
 class FrozenMap(Mapping):
     """Owned deep-frozen mapping; unlike an arbitrary proxy it has no live backing alias."""
-    __slots__ = ('_data',)
+    __slots__ = ('_data', '_text')
 
     def __init__(self, value=(), *, _validated=None):
         validated = {} if _validated is None else _validated
+        object.__setattr__(self, '_text', None)  # thaw_shared memo only; never part of the value
         object.__setattr__(self, '_data', MappingProxyType(
             {(k if type(k) in _SCALAR_TYPES else freeze(k, _validated=validated)):
              (v if type(v) in _SCALAR_TYPES else freeze(v, _validated=validated))
@@ -46,11 +48,103 @@ class FrozenMap(Mapping):
         return len(self._data)
 
 
+class PackedMap(Mapping):
+    """Owned immutable mapping held as one JSON text, not a frozen object graph.
+
+    A projected wire bundle is plain JSON data that the next consumer thaws
+    whole. Freezing it node by node and thawing it again costs more than the
+    projection itself, so keep its exact text: a str has no live alias. Only
+    `pack` builds one, after proving the text decodes to an equal value.
+    Scalar items and container lengths are readable without decoding; any
+    other item access decodes and deep-freezes (compatibility, not a hot path).
+    """
+    __slots__ = ('_text', '_keys', '_head', '_sizes')
+
+    def __init__(self, text, keys, head, sizes):
+        object.__setattr__(self, '_text', text)
+        object.__setattr__(self, '_keys', keys)
+        object.__setattr__(self, '_head', MappingProxyType(head))
+        object.__setattr__(self, '_sizes', MappingProxyType(sizes))
+
+    def __setattr__(self, name, value):
+        raise TypeError('immutable mapping')
+
+    def __delattr__(self, name):
+        raise TypeError('immutable mapping')
+
+    def __getitem__(self, key):
+        if type(key) is not str:
+            raise KeyError(key)
+        if key in self._head:
+            return self._head[key]
+        if key not in self._sizes:
+            raise KeyError(key)
+        return freeze(_json.loads(self._text)[key])
+
+    def __iter__(self):
+        return iter(self._keys)
+
+    def __len__(self):
+        return len(self._keys)
+
+    def __contains__(self, key):
+        return type(key) is str and (key in self._head or key in self._sizes)
+
+    def __eq__(self, other):
+        if type(other) is PackedMap and other._text == self._text:
+            return True
+        if not isinstance(other, Mapping):
+            return NotImplemented
+        return _json.loads(self._text) == thaw(other)
+
+    __hash__ = None
+
+    def __reduce__(self):
+        raise TypeError('packed mapping is in-process custody, not a wire value')
+
+
+def pack(value: Any) -> Any:
+    """Immutable owned form of a plain JSON mapping; anything else is `freeze`d.
+
+    Plain means exactly what `thaw(freeze(value))` returns for it: str-keyed
+    dicts, lists and JSON scalars. A tuple, set, non-string key, NaN, bytes or
+    foreign object fails the decoded-equality proof (or the encoder) and takes
+    the validating `freeze` path unchanged, so no value is ever coerced.
+    """
+    if type(value) is PackedMap or type(value) is FrozenMap:
+        return value
+    if type(value) is not dict:
+        return freeze(value)
+    try:
+        text = _json.dumps(value, allow_nan=False, separators=(',', ':'))
+        if _json.loads(text) != value:
+            return freeze(value)
+    except (TypeError, ValueError, RecursionError):
+        return freeze(value)
+    head, sizes = {}, {}
+    for key, item in value.items():
+        if type(item) in _SCALAR_TYPES:
+            head[key] = item
+        elif type(item) in (dict, list):
+            sizes[key] = len(item)
+        else:
+            return freeze(value)
+    return PackedMap(text, tuple(value), head, sizes)
+
+
+def length(value: Any, key, default=0) -> int:
+    """Length of a top-level container item without decoding a packed mapping."""
+    if type(value) is PackedMap:
+        return value._sizes.get(key, default)
+    item = value.get(key)
+    return default if item is None else len(item)
+
+
 def freeze(value: Any, *, _validated=None) -> Any:
     if type(value) in _SCALAR_TYPES:
         return value
     validated = {} if _validated is None else _validated
-    if type(value) is FrozenMap:
+    if type(value) is FrozenMap or type(value) is PackedMap:
         return value
     if isinstance(value, Mapping):
         return FrozenMap(value, _validated=validated)
@@ -74,7 +168,7 @@ def _detached(value, validated=None):
         return
     if value is None or isinstance(value, (str, bytes, int, float, bool)):
         return
-    if type(value) is FrozenMap:
+    if type(value) is FrozenMap or type(value) is PackedMap:
         return
     if isinstance(value, MappingProxyType):
         raise TypeError('unowned mapping proxy inside frozen value')
@@ -94,6 +188,8 @@ def _detached(value, validated=None):
 def thaw(value):
     if type(value) in _SCALAR_TYPES:
         return value
+    if type(value) is PackedMap:
+        return _json.loads(value._text)
     if type(value) is FrozenMap:
         return {k: (v if type(v) in _SCALAR_TYPES else thaw(v)) for k, v in value._data.items()}
     if isinstance(value, Mapping):
@@ -103,6 +199,31 @@ def thaw(value):
     if isinstance(value, frozenset):
         return {thaw(v) for v in value}
     return value
+
+
+def thaw_shared(value):
+    """`thaw` for a frozen mapping many projections copy (shared rows/details).
+
+    The first copy walks the graph and proves its JSON text decodes to that
+    exact result; later copies decode the memoized text. A value the proof
+    rejects (set, dataclass leaf, non-string key, NaN) always takes `thaw`.
+    The memo is derived from immutable content, so a racing writer stores an
+    equal text.
+    """
+    if type(value) is not FrozenMap:
+        return thaw(value)
+    text = value._text
+    if text is None:
+        result = thaw(value)
+        try:
+            text = _json.dumps(result, allow_nan=False, separators=(',', ':'))
+            if _json.loads(text) != result:
+                text = False
+        except (TypeError, ValueError, RecursionError):
+            text = False
+        object.__setattr__(value, '_text', text)
+        return result
+    return thaw(value) if text is False else _json.loads(text)
 
 
 def empty():
