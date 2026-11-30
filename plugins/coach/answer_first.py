@@ -114,6 +114,10 @@ def enabled() -> bool:
 
 def _user_text(message) -> str:
     text = message if isinstance(message, str) else ""
+    # Multimodal turns can carry recalled memory in the hook's user_message.
+    # Apply the short-question limit to the typed ask, not to runtime augmentation.
+    text = re.sub(r"<memory-context\b[^>]*>.*?(?:</memory-context>|$)", "", text, flags=re.S | re.I)
+    text = re.sub(r"(?m)^\s*\[(?:Image attached at: [^\n]*|screenshot)\]\s*$", "", text)
     text = _DESKTOP_STOP.sub("", text).strip()
     return text
 

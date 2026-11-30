@@ -511,10 +511,18 @@ def build(store=None, checkout=None, selfheal_sync=False, selfheal_llm=None, sel
                                       wait_turns[session_id]["live"], log=store.log)
         except Exception as exc:
             log.debug("coach answer_first turn: %s", exc)
+        try:
+            _load("narrate").arm(wait_turns, session_id, wait_turns[session_id]["live"])
+        except Exception as exc:
+            log.debug("coach narrate turn: %s", exc)
+
+    def on_stream_delta(session_id="", delta="", kind="text", **_):
+        if kind == "text":
+            on_interim_message(session_id=session_id, text=delta)
 
     def on_interim_message(session_id="", text="", **_):
         coach.hint_report(session_id, text)
-        if isinstance(text, str) and text.strip() and session_id in wait_turns:
+        if _load("narrate").note_text(wait_turns, session_id, text):
             wait_turns[session_id]["replied"] = True
             try:  # live_chat_sleep: how fresh the user's last status is
                 wait_turns[session_id]["replied_at"] = _load("long_wait").now()
@@ -535,6 +543,16 @@ def build(store=None, checkout=None, selfheal_sync=False, selfheal_llm=None, sel
                 return {"action": "block", "message": steer.MESSAGE}
         except Exception as exc:
             log.debug("coach steer_receipt_guard: %s", exc)
+        try:
+            # Stop demands must keep refusing every call, including narrate's retry.
+            t = wait_turns.get(session_id, {})
+            msg = (None if t.get("af_kind") == "stop" else _load("narrate").check(
+                wait_turns, session_id, tool_name, args, store.log,
+                off=_load("answer_first")._coach_off))
+            if msg:
+                return {"action": "block", "message": msg}
+        except Exception as exc:
+            log.debug("coach narrate: %s", exc)
         try:  # the live user said stop/answer, or a question has waited too long (answer_first.py)
             msg = _load("answer_first").check(wait_turns, session_id, tool_name, args, store.log,
                                               persisted_reply=_load("long_wait").persisted_reply)
@@ -1432,7 +1450,8 @@ def build(store=None, checkout=None, selfheal_sync=False, selfheal_llm=None, sel
     hooks = {"pre_final_gate": goal_gate, "pre_final_gate:compute_envelope": envelope_gate,
              "pre_final_gate:status_fresh": status_fresh_gate,
                    "pre_tool_call": pre_tool_call, "pre_verify": pre_verify, "post_llm_call": post_llm_call, "pre_llm_call": pre_llm_call, "post_tool_call": post_tool_call,
-                   "transform_tool_result": transform_tool_result, "on_interim_message": on_interim_message}
+                   "transform_tool_result": transform_tool_result, "on_interim_message": on_interim_message,
+                   "on_stream_delta": on_stream_delta}
     # Retirement removes the registered gate, not merely its enforcement mode.
     # Existing held callbacks still preserve the unresolved fallback on recheck.
     if _load("goal_disposition").settings()['mode'] == 'retired':
