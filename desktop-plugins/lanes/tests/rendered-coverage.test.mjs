@@ -50,7 +50,9 @@ test('coverage follows committed rows, not recent candidates: project-only, coll
 
 test('synthetic owners count only when actually mounted with eligible red card evidence', async () => {
   let rendered = []
-  const synthetic = { ...session, id: 'kanban_owner_needs_you' }
+  const synthetic = { ...session, id: 'kanban_owner_needs_you', outcome: { status: {
+    ...outcome.status, identity: { ...outcome.status.identity, session_id: 'kanban_owner_needs_you' }
+  } } }
   const P = await loadPlugin({ ...ui, useSidebarSessions: () => [synthetic],
     useRenderedSidebarSessions: () => rendered })
   const ctx = {}, store = P.attentionStore(ctx)
