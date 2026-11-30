@@ -66,3 +66,19 @@ def test_tool_routes_local_ask_without_remote_courier(tmp_path, monkeypatch):
     result = json.loads(plugin.publish_action_request({'cardAsk': target}, session_id=OWNER['storedSessionId']))
     assert 'error' not in result
     assert result['request'] == store.requests(OWNER)[0]
+
+
+@pytest.mark.parametrize('exc', [OSError('no courier identity'), ImportError('no hub view')])
+@pytest.mark.parametrize('local', [True, False])
+def test_unavailable_gateway_identity_is_structured_409(tmp_path, monkeypatch, exc, local):
+    mirror, store, path, target = setup(tmp_path, monkeypatch)
+    if not local:
+        target['ownerGateway'] = 'gateway-b'
+
+    def boom():
+        raise exc
+    mirror.remote.gateway = boom
+    with pytest.raises(core.ActionError) as err:
+        native.request_for(mirror, dict(OWNER, storedSessionId='session-a'), target)
+    assert err.value.status == 409
+    assert 'Remote ask unavailable' in str(err.value)
