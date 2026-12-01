@@ -367,6 +367,13 @@ def _session_matches_profile(row: dict, profile: str) -> bool:
     return not rp or rp == profile
 
 
+_AURORA_SESS_CACHE_LOCK = threading.Lock()
+_AURORA_SESS_POS_CACHE: dict[tuple[str, str], tuple[float, tuple]] = {}
+_AURORA_SESS_LIST_CACHE: dict[str, tuple[float, dict[str, dict]]] = {}
+_AURORA_SESS_POS_TTL_S = 15.0
+_AURORA_SESS_LIST_TTL_S = 10.0
+
+
 def _present_session_ids(ids, *, home: Optional[Path] = None, db: Optional[Path] = None) -> set[str]:
     """Return the subset of *ids* present in the profile's session store (Aurora primary or SQLite)."""
     wanted = list(dict.fromkeys(str(s) for s in (ids or ()) if s))
@@ -376,25 +383,48 @@ def _present_session_ids(ids, *, home: Optional[Path] = None, db: Optional[Path]
     aurora = _aurora_sessions_module(db_path)
     if aurora is not None:
         profile = aurora.profile_name_for_state_path(db_path)
+        now = time.monotonic()
         present: set[str] = set()
-        if len(wanted) <= 8:
+        missing: list[str] = []
+        with _AURORA_SESS_CACHE_LOCK:
             for sid in wanted:
+                hit = _AURORA_SESS_POS_CACHE.get((profile, sid))
+                if hit is not None and hit[0] > now:
+                    present.add(sid)
+                else:
+                    missing.append(sid)
+        if not missing:
+            return present
+        if len(missing) <= 8:
+            for sid in missing:
                 row = aurora.get_session(sid)
                 if isinstance(row, dict) and _session_matches_profile(row, profile):
                     present.add(sid)
+                    tup = (row.get("id") or sid, row.get("parent_session_id"), row.get("end_reason"), row.get("source"))
+                    with _AURORA_SESS_CACHE_LOCK:
+                        _AURORA_SESS_POS_CACHE[(profile, sid)] = (time.monotonic() + _AURORA_SESS_POS_TTL_S, tup)
             return present
-        by_id: dict[str, dict] = {}
-        listing = aurora.list_sessions(limit=5000, archived="all", profile_name=profile)
-        if isinstance(listing, dict):
-            for r in listing.get("sessions") or ():
-                if isinstance(r, dict) and r.get("id"):
-                    by_id[str(r["id"])] = r
-        for sid in wanted:
+        with _AURORA_SESS_CACHE_LOCK:
+            lhit = _AURORA_SESS_LIST_CACHE.get(profile)
+            by_id = lhit[1] if (lhit is not None and lhit[0] > now) else None
+        if by_id is None:
+            by_id = {}
+            listing = aurora.list_sessions(limit=5000, archived="all", profile_name=profile)
+            if isinstance(listing, dict):
+                for r in listing.get("sessions") or ():
+                    if isinstance(r, dict) and r.get("id"):
+                        by_id[str(r["id"])] = r
+            with _AURORA_SESS_CACHE_LOCK:
+                _AURORA_SESS_LIST_CACHE[profile] = (time.monotonic() + _AURORA_SESS_LIST_TTL_S, by_id)
+        for sid in missing:
             row = by_id.get(sid)
             if row is None:
                 row = aurora.get_session(sid)
             if isinstance(row, dict) and _session_matches_profile(row, profile):
                 present.add(sid)
+                tup = (row.get("id") or sid, row.get("parent_session_id"), row.get("end_reason"), row.get("source"))
+                with _AURORA_SESS_CACHE_LOCK:
+                    _AURORA_SESS_POS_CACHE[(profile, sid)] = (time.monotonic() + _AURORA_SESS_POS_TTL_S, tup)
         return present
     c = _ro_connect(db_path, timeout=2)
     try:
@@ -426,12 +456,20 @@ def _row(db: Path, sid: str) -> Optional[tuple]:
     if aurora is not None:
         try:
             profile = aurora.profile_name_for_state_path(db)
+            now = time.monotonic()
+            with _AURORA_SESS_CACHE_LOCK:
+                hit = _AURORA_SESS_POS_CACHE.get((profile, sid))
+                if hit is not None and hit[0] > now:
+                    return hit[1]
             row = aurora.get_session(sid)
         except Exception:
             return None
         if not isinstance(row, dict) or not _session_matches_profile(row, profile):
             return None
-        return (row.get("id") or sid, row.get("parent_session_id"), row.get("end_reason"), row.get("source"))
+        tup = (row.get("id") or sid, row.get("parent_session_id"), row.get("end_reason"), row.get("source"))
+        with _AURORA_SESS_CACHE_LOCK:
+            _AURORA_SESS_POS_CACHE[(profile, sid)] = (time.monotonic() + _AURORA_SESS_POS_TTL_S, tup)
+        return tup
     try:
         c = _ro_connect(db, timeout=2)
         try:
@@ -1693,11 +1731,16 @@ def steps_payload(ledger: "Ledger", session: str) -> dict:
 def _load_pg_bridge():
     try:
         import importlib.util
-        spec = importlib.util.spec_from_file_location(
-            "user_steps_pg_bridge", Path(__file__).resolve().with_name("pg_bridge.py")
-        )
+        bridge_path = Path(__file__).resolve().with_name("pg_bridge.py")
+        mtime = bridge_path.stat().st_mtime_ns
+        cached = sys.modules.get("user_steps_pg_bridge")
+        if cached is not None and getattr(cached, "_pg_bridge_mtime_ns", None) == mtime:
+            return cached
+        spec = importlib.util.spec_from_file_location("user_steps_pg_bridge", bridge_path)
         if spec and spec.loader:
             mod = importlib.util.module_from_spec(spec)
+            mod._pg_bridge_mtime_ns = mtime
+            sys.modules["user_steps_pg_bridge"] = mod
             spec.loader.exec_module(mod)
             return mod
     except Exception:

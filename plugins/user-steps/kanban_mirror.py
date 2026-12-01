@@ -101,14 +101,20 @@ def _aurora_kanban_config(*, explicit_boards: bool) -> tuple[str, str] | None:
 class _AuroraKanbanClient:
     """Minimal stdlib HTTP client for Aurora control-plane `/v1/cards*` and `/v1/sessions*`."""
 
-    _LIST_TTL_S = 3.0
-    _CARD_POS_TTL_S = 5.0
+    _LIST_TTL_S = 10.0
+    _CARD_POS_TTL_S = 15.0
+    _CARD_TERMINAL_TTL_S = 300.0
     _CARD_404_TTL_S = 300.0
+    _SESSION_TTL_S = 30.0
+    _SESSION_404_TTL_S = 120.0
+    _TIP_TTL_S = 30.0
     _CACHE_MAX = 2048
 
     _CACHE_LOCK = threading.Lock()
     _LIST_CACHE: dict[tuple, tuple[float, list[dict]]] = {}
     _CARD_CACHE: dict[tuple[str, str], tuple[float, dict | None]] = {}
+    _SESSION_CACHE: dict[tuple[str, str], tuple[float, dict | None]] = {}
+    _TIP_CACHE: dict[tuple[str, str], tuple[float, str]] = {}
 
     def __init__(self, base_url: str, token: str, timeout: float = 10.0):
         self.base_url = base_url.rstrip("/")
@@ -117,6 +123,8 @@ class _AuroraKanbanClient:
         self._cache_lock = self._CACHE_LOCK
         self._list_cache = self._LIST_CACHE
         self._card_cache = self._CARD_CACHE
+        self._session_cache = self._SESSION_CACHE
+        self._tip_cache = self._TIP_CACHE
 
     def _invalidate(self, card_id: str | None = None) -> None:
         with self._cache_lock:
@@ -165,9 +173,6 @@ class _AuroraKanbanClient:
         exp = time.monotonic() + self._LIST_TTL_S
         with self._cache_lock:
             self._list_cache[key] = (exp, out)
-            for c in out:
-                if isinstance(c, dict) and c.get("id"):
-                    self._card_cache[(self.base_url, str(c["id"]))] = (time.monotonic() + self._CARD_POS_TTL_S, c)
         return [dict(c) if isinstance(c, dict) else c for c in out]
 
     def get_card(self, card_id: str) -> dict | None:
@@ -179,7 +184,12 @@ class _AuroraKanbanClient:
                 val = hit[1]
                 return dict(val) if isinstance(val, dict) else val
         res = self._req("GET", f"/v1/cards/{urllib.parse.quote(card_id, safe='')}")
-        ttl = self._CARD_404_TTL_S if res is None else self._CARD_POS_TTL_S
+        if res is None:
+            ttl = self._CARD_404_TTL_S
+        else:
+            card_obj = res.get("card") if isinstance(res, dict) and isinstance(res.get("card"), dict) else res
+            status = card_obj.get("status") if isinstance(card_obj, dict) else None
+            ttl = self._CARD_TERMINAL_TTL_S if status in ("done", "archived") else self._CARD_POS_TTL_S
         exp = time.monotonic() + ttl
         with self._cache_lock:
             if ckey not in self._card_cache and len(self._card_cache) >= self._CACHE_MAX:
@@ -209,16 +219,44 @@ class _AuroraKanbanClient:
         ) or {}
 
     def get_session(self, session_id: str) -> dict | None:
+        now = time.monotonic()
+        skey = (self.base_url, session_id)
+        with self._cache_lock:
+            hit = self._session_cache.get(skey)
+            if hit is not None and hit[0] > now:
+                val = hit[1]
+                return dict(val) if isinstance(val, dict) else val
         res = self._req("GET", f"/v1/sessions/{urllib.parse.quote(session_id, safe='')}")
-        if not isinstance(res, dict):
-            return None
-        return res.get("session") if isinstance(res.get("session"), dict) else res
+        out = (
+            (res.get("session") if isinstance(res.get("session"), dict) else res)
+            if isinstance(res, dict)
+            else None
+        )
+        ttl = self._SESSION_404_TTL_S if out is None else self._SESSION_TTL_S
+        exp = time.monotonic() + ttl
+        with self._cache_lock:
+            if skey not in self._session_cache and len(self._session_cache) >= self._CACHE_MAX:
+                oldest = min(self._session_cache, key=lambda k: self._session_cache[k][0])
+                self._session_cache.pop(oldest, None)
+            self._session_cache[skey] = (exp, out)
+        return dict(out) if isinstance(out, dict) else out
 
     def latest_descendant(self, session_id: str) -> str:
+        now = time.monotonic()
+        tkey = (self.base_url, session_id)
+        with self._cache_lock:
+            hit = self._tip_cache.get(tkey)
+            if hit is not None and hit[0] > now:
+                return hit[1]
         res = self._req("GET", f"/v1/sessions/{urllib.parse.quote(session_id, safe='')}/latest-descendant")
-        if isinstance(res, dict) and res.get("session_id"):
-            return str(res["session_id"])
-        return session_id
+        out = str(res["session_id"]) if isinstance(res, dict) and res.get("session_id") else session_id
+        exp = time.monotonic() + self._TIP_TTL_S
+        with self._cache_lock:
+            if tkey not in self._tip_cache and len(self._tip_cache) >= self._CACHE_MAX:
+                oldest = min(self._tip_cache, key=lambda k: self._tip_cache[k][0])
+                self._tip_cache.pop(oldest, None)
+            self._tip_cache[tkey] = (exp, out)
+        return out
 
 
 def _parse_iso_ts(raw) -> float | None:
@@ -1703,7 +1741,11 @@ class Mirror:
                 with self.store._read() as c:
                     version = _version(c)
                     bound = [tuple(r) for r in c.execute(
-                        "SELECT DISTINCT board, task FROM kanban_projections WHERE namespace=? ORDER BY 1, 2", (ns,))]
+                        "SELECT DISTINCT p.board, p.task FROM kanban_projections p "
+                        "LEFT JOIN requests r ON r.namespace=p.namespace AND r.id=p.request_id AND r.session=p.session "
+                        "WHERE p.namespace=? "
+                        "AND (r.state IS NULL OR r.state NOT IN ('resolved','superseded','cancelled','withdrawn')) "
+                        "ORDER BY 1, 2", (ns,))]
                 active_cards = (
                     self._aurora_kanban.list_cards(status="blocked", limit=500)
                     + self._aurora_kanban.list_cards(status="triage", limit=500)

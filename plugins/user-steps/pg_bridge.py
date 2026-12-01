@@ -12,6 +12,9 @@ import json
 import os
 import re
 import sqlite3
+import sys
+import threading
+import time
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -174,6 +177,61 @@ class PGCursor:
 _BEGIN_RE = re.compile(r"^\s*BEGIN(?:\s+(?:DEFERRED|IMMEDIATE|EXCLUSIVE))?\s*;?\s*$", re.I)
 _COMMIT_RE = re.compile(r"^\s*COMMIT\s*;?\s*$", re.I)
 _ROLLBACK_RE = re.compile(r"^\s*ROLLBACK\s*;?\s*$", re.I)
+_PRAGMA_NOOP_RE = re.compile(
+    r"^\s*PRAGMA\s+(?:synchronous|query_only|busy_timeout|foreign_keys|temp_store|cache_size|wal_checkpoint|user_version)\b",
+    re.I,
+)
+_PRAGMA_JOURNAL_RE = re.compile(r"^\s*PRAGMA\s+journal_mode\b", re.I)
+_PRAGMA_ENCODING_RE = re.compile(r"^\s*PRAGMA\s+encoding\b", re.I)
+_PRAGMA_DATA_VERSION_RE = re.compile(r"^\s*PRAGMA\s+data_version\b", re.I)
+_DDL_NOOP_RE = re.compile(
+    r"^\s*(?:CREATE\s+(?:UNIQUE\s+)?(?:TABLE|INDEX)\s+IF\s+NOT\s+EXISTS\b|ALTER\s+TABLE\s+[a-zA-Z_][a-zA-Z0-9_]*\s+ADD\s+COLUMN\b)",
+    re.I,
+)
+_STATIC_READ_RE = re.compile(
+    r"^\s*(?:PRAGMA\s+table_info\s*\(|SELECT\s+(?:name|1)\s+FROM\s+sqlite_master\b)",
+    re.I,
+)
+_SELECT_HEAD_RE = re.compile(r"^\s*(?:SELECT|WITH)\b", re.I)
+_WRITE_VERB_RE = re.compile(r"\b(?:INSERT|UPDATE|DELETE|REPLACE|CREATE|ALTER|DROP|VACUUM)\b", re.I)
+
+_SHARED_READ_STATE = sys.__dict__.setdefault("_hermes_pg_bridge_read_cache", (threading.Lock(), {}))
+_READ_CACHE_LOCK: threading.Lock = _SHARED_READ_STATE[0]
+_READ_CACHE: dict[tuple, tuple[float, tuple[list[str], list[list[Any]], int]]] = _SHARED_READ_STATE[1]
+_READ_CACHE_MAX = 1024
+_READ_TTL_S = float(os.environ.get("HERMES_USER_STEPS_PG_READ_TTL_S", "12.0"))
+_STATIC_READ_TTL_S = 300.0
+
+
+def _read_cache_ttl(sql: str) -> float:
+    if _STATIC_READ_RE.match(sql):
+        return _STATIC_READ_TTL_S
+    if _READ_TTL_S > 0 and (_PRAGMA_DATA_VERSION_RE.match(sql) or (_SELECT_HEAD_RE.match(sql) and not _WRITE_VERB_RE.search(sql))):
+        return _READ_TTL_S
+    return 0.0
+
+
+def _freeze_params(params: list[Any]) -> tuple:
+    out = []
+    for p in params:
+        if isinstance(p, (str, int, float, bool, type(None), bytes)):
+            out.append(p)
+        else:
+            out.append(("__json__", json.dumps(p, sort_keys=True, default=str)))
+    return tuple(out)
+
+
+def invalidate_pg_read_cache(base_url: Optional[str] = None, schema: Optional[str] = None) -> None:
+    with _READ_CACHE_LOCK:
+        if base_url is None and schema is None:
+            _READ_CACHE.clear()
+            return
+        to_del = [
+            k for k in _READ_CACHE
+            if (base_url is None or k[0] == base_url) and (schema is None or k[1] == schema)
+        ]
+        for k in to_del:
+            _READ_CACHE.pop(k, None)
 
 
 class CPPostgresConnection:
@@ -196,6 +254,7 @@ class CPPostgresConnection:
         self.row_factory: Any = sqlite3.Row
         self.isolation_level: Any = None
         self._tx_id: Optional[str] = None
+        self._tx_read_only: bool = read_only
         self._closed = False
         self.touched_sessions: set[str] = set()
 
@@ -233,8 +292,11 @@ class CPPostgresConnection:
         if self._tx_id is not None:
             return
         ro = self.read_only if read_only is None else read_only
+        if not ro:
+            invalidate_pg_read_cache(self.base_url, self.schema)
         res = self._post(f"/v1/stores/pg-schema/{self.schema}/tx/begin", {"read_only": ro})
         self._tx_id = res["tx_id"]
+        self._tx_read_only = ro
 
     def _track_touched(self, sql: str, params: list[Any]) -> None:
         if self.read_only or self.schema != "user_steps":
@@ -259,28 +321,62 @@ class CPPostgresConnection:
         if _ROLLBACK_RE.match(sql):
             self.rollback()
             return PGCursor([], [], 0, self._use_row_factory())
+        if _PRAGMA_NOOP_RE.match(sql) or _DDL_NOOP_RE.match(sql):
+            return PGCursor([], [], 0, self._use_row_factory())
+        if _PRAGMA_JOURNAL_RE.match(sql):
+            return PGCursor(["journal_mode"], [["wal"]], 1, self._use_row_factory())
+        if _PRAGMA_ENCODING_RE.match(sql):
+            return PGCursor(["encoding"], [["UTF-8"]], 1, self._use_row_factory())
 
         params = list(parameters) if parameters is not None else []
         self._track_touched(sql, params)
         if self._tx_id is not None:
+            if not self._tx_read_only:
+                invalidate_pg_read_cache(self.base_url, self.schema)
             res = self._post(
                 f"/v1/stores/pg-schema/{self.schema}/tx/{self._tx_id}/exec",
                 {"sql": sql, "params": params},
             )
             return PGCursor(res.get("columns", []), res.get("rows", []), res.get("rowcount", -1), self._use_row_factory())
 
-        # Single-shot fast path (no lingering server tx!)
+        # Single-shot fast path (no lingering server tx!) with short-TTL read cache
+        ttl = _read_cache_ttl(sql)
+        ckey = None
+        if ttl > 0:
+            ckey = (self.base_url, self.schema, sql, _freeze_params(params))
+            now = time.monotonic()
+            with _READ_CACHE_LOCK:
+                hit = _READ_CACHE.get(ckey)
+                if hit is not None and hit[0] > now:
+                    cols, rows, rc = hit[1]
+                    return PGCursor(cols, rows, rc, self._use_row_factory())
+        else:
+            invalidate_pg_read_cache(self.base_url, self.schema)
+
         res = self._post(
             f"/v1/stores/pg-schema/{self.schema}/exec",
             {"read_only": self.read_only, "statements": [{"sql": sql, "params": params}]},
         )
         first = (res.get("results") or [{}])[0]
-        return PGCursor(first.get("columns", []), first.get("rows", []), first.get("rowcount", -1), self._use_row_factory())
+        cols = first.get("columns", [])
+        rows = first.get("rows", [])
+        rc = first.get("rowcount", -1)
+        if ckey is not None:
+            exp = time.monotonic() + ttl
+            with _READ_CACHE_LOCK:
+                if ckey not in _READ_CACHE and len(_READ_CACHE) >= _READ_CACHE_MAX:
+                    oldest = min(_READ_CACHE, key=lambda k: _READ_CACHE[k][0])
+                    _READ_CACHE.pop(oldest, None)
+                _READ_CACHE[ckey] = (exp, (cols, rows, rc))
+        else:
+            invalidate_pg_read_cache(self.base_url, self.schema)
+        return PGCursor(cols, rows, rc, self._use_row_factory())
 
     def executemany(self, sql: str, seq_of_parameters: Iterable[Iterable[Any]]) -> PGCursor:
         plist = [list(p) for p in seq_of_parameters]
         if not plist:
             return PGCursor([], [], 0, self._use_row_factory())
+        invalidate_pg_read_cache(self.base_url, self.schema)
         if self._tx_id is not None:
             res = self._post(
                 f"/v1/stores/pg-schema/{self.schema}/tx/{self._tx_id}/exec",
@@ -301,8 +397,11 @@ class CPPostgresConnection:
     def commit(self) -> None:
         if self._tx_id is not None:
             tx_id = self._tx_id
+            was_ro = self._tx_read_only
             self._tx_id = None
             self._post(f"/v1/stores/pg-schema/{self.schema}/tx/{tx_id}/commit", {})
+            if not was_ro:
+                invalidate_pg_read_cache(self.base_url, self.schema)
 
     def rollback(self) -> None:
         if self._tx_id is not None:
