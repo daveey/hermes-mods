@@ -65,12 +65,22 @@ def active_runs() -> Optional[int]:
 def window_totals(series_db: Path, me: str, now: float) -> Optional[tuple[float, float, float]]:
     """``(tokens, busy slot-seconds, held slot-seconds)`` of gateway ``me`` over the last ``WINDOW_S`` complete
     minutes; None when the series cannot be read."""
+    from . import store as _store_mod
+    until = int(now) // 60 * 60
+    since = until - WINDOW_S
+    if _store_mod._aurora_throughput_config(Path(series_db)) is not None:
+        try:
+            sums, _ = _store_mod.Store(Path(series_db)).bucketed_sampled(since, until, WINDOW_S)
+            t_io = (sums.get((me, "tokens_io")) or [0.0])[0] or 0.0
+            busy = (sums.get((me, BUSY_METRIC)) or [0.0])[0] or 0.0
+            wait = (sums.get((me, WAIT_METRIC)) or [0.0])[0] or 0.0
+            return (float(t_io), float(busy) * 60.0, float(wait))
+        except Exception:
+            return None
     if not Path(series_db).is_file():
         return None
     import sqlite3
     from .sampler import ro_connect
-    until = int(now) // 60 * 60
-    since = until - WINDOW_S
     try:
         c = ro_connect(series_db)
     except sqlite3.Error:
