@@ -270,5 +270,53 @@ class PacingTransferTests(unittest.TestCase):
         self.assertEqual(fc.read_samples(self.home, 'anthropic', since), expected)
 
 
+class PoolBurnTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix='au-burn-')
+        self.home = Path(self.tmp.name)
+        (self.home / 'state').mkdir()
+        rows = []
+        for ts, acc, used in [(NOW - 10 * H, 'acct-a', 20.0), (NOW - 60, 'acct-a', 40.0),  # +20 over 10 h
+                              (NOW - 10 * H, 'acct-b', 100.0), (NOW - 60, 'acct-b', 100.0)]:  # spent, flat
+            rows.append({'ts': ts, 'p': 'anthropic', 'a': acc, 'u': used, 'r': NOW + 50 * H})
+        rows.append({'ts': NOW - H, 'p': 'openai-codex', 'a': 'acct-c', 'u': 5.0, 'r': None})  # 1 h: learning
+        rows.append({'ts': NOW - 40 * H, 'p': 'xai-oauth', 'a': 'acct-x', 'u': 10.0, 'r': None})  # outside 24 h
+        self.write(rows)
+
+    def write(self, rows):
+        (self.home / 'state' / fc.FILE_NAME).write_text(''.join(json.dumps(r) + '\n' for r in rows))
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_burn_runway_and_tightest_pool(self):
+        out = fc.pool_burn(self.home, now=NOW)
+        ant = out['pools']['anthropic']
+        self.assertEqual((ant['accounts'], ant['exhausted'], ant['left_pct']), (2, 1, 30.0))
+        self.assertAlmostEqual(ant['burn_pts_per_h'], 20 / 10, places=2)  # span = 10 h
+        self.assertAlmostEqual(ant['burn_pct_per_h'], 1.0, places=2)  # 2 pts/h over 2 accounts' capacity
+        self.assertAlmostEqual(ant['runway_h'], 60 / 2.0, places=0)
+        self.assertEqual(ant['next_reset_at'], NOW + 50 * H)
+        self.assertFalse(ant['stale'])
+        self.assertTrue(out['pools']['openai-codex']['learning'])
+        self.assertIsNone(out['pools']['openai-codex']['runway_h'])
+        self.assertNotIn('xai-oauth', out['pools'])
+        self.assertEqual(out['fleet']['tightest'], 'anthropic')
+        self.assertEqual(out['fleet']['runway_h'], ant['runway_h'])
+        self.assertNotIn('acct-', json.dumps(out))  # account ids never leave
+
+    def test_stale_reading_and_spent_pool(self):
+        out = fc.pool_burn(self.home, providers=('anthropic',), now=NOW + 2 * H)
+        self.assertTrue(out['pools']['anthropic']['stale'])
+        self.write([{'ts': NOW - 5 * H, 'p': 'anthropic', 'a': 'acct-a', 'u': 90.0, 'r': None},
+                    {'ts': NOW, 'p': 'anthropic', 'a': 'acct-a', 'u': 100.0, 'r': None}])
+        self.assertEqual(fc.pool_burn(self.home, providers=('anthropic',), now=NOW)['pools']['anthropic']['runway_h'], 0.0)
+
+    def test_no_history_is_empty(self):
+        out = fc.pool_burn(Path(self.tmp.name) / 'nowhere', now=NOW)
+        self.assertEqual(out['pools'], {})
+        self.assertEqual(out['fleet'], {'burn_pct_per_h': None, 'tightest': None, 'runway_h': None})
+
+
 if __name__ == '__main__':
     unittest.main()

@@ -314,3 +314,75 @@ def forecast(home: Path, provider: str, accounts: list[dict], now: Optional[floa
     return {"verdict": verdict, "left": p["left"], "burn_per_h": round(burn, 3), "history_h": round(span / 3600, 2),
             "curve": p["curve"], "gaps": p["gaps"], "runout_h": p["gaps"][0]["start_h"] if p["gaps"] else None,
             "pace": p["pace"], "resets_h": p["resets_h"]}
+
+
+# ── pool burn (read-only, for the scaler / LLM pool / collector-health panels) ──
+
+POOLS = ("anthropic", "openai-codex", "xai-oauth")
+USAGE_STALE_S = 1800  # a pool not read for 30 minutes: its burn and runway describe the past
+_BURN_CACHE: dict = {}
+BURN_CACHE_S = 30
+
+
+def pool_burn(home: Path, providers: Iterable[str] = POOLS, now: Optional[float] = None) -> dict:
+    """Per pool, from the usage history alone (no request, nothing recorded): what is left, the burn and the runway.
+
+    ``burn_pct_per_h`` is the share of the whole pool's weekly capacity (100 %-points per account) spent per hour,
+    measured like ``forecast`` over ``RATE_WINDOW_S``; ``runway_h`` = left / burn, ignoring resets (compare it with
+    ``next_reset_at``): None while learning or when nothing burns, 0 when the pool is spent. ``fleet`` sums the burn
+    over every pool's capacity and names the tightest burning pool. Account ids never leave this function. Cached
+    ``BURN_CACHE_S`` per (home, providers) while neither history file changes (the history file is megabytes).
+    """
+    providers = tuple(providers)
+    t = time.time() if now is None else now
+    sig = []
+    for f in (history_path(home), Path(home) / PACING_DB):
+        try:
+            st = f.stat()
+            sig.append((st.st_mtime_ns, st.st_size))
+        except OSError:
+            sig.append(None)
+    key = (str(home), providers)
+    hit = _BURN_CACHE.get(key)
+    if hit and hit[1] == sig and abs(t - hit[0]) < BURN_CACHE_S:
+        return hit[2]
+    pools: dict[str, dict] = {}
+    for provider in providers:
+        samples = read_samples(home, provider, t - RATE_WINDOW_S)
+        if not samples:
+            continue
+        latest: dict[str, tuple] = {}
+        for s in samples:
+            if s[1] not in latest or s[0] >= latest[s[1]][0]:
+                latest[s[1]] = s
+        n = len(latest)
+        left = sum(max(0.0, 100.0 - (s[2] or 0.0)) for s in latest.values())
+        burn, span = burn_rate(samples, t)
+        resets = [float(s[3]) for s in latest.values() if s[3] is not None and float(s[3]) > t]
+        read_at = max(s[0] for s in latest.values())
+        runway = None if burn is None else (0.0 if left <= 0 else (round(left / burn, 1) if burn > 0 else None))
+        pools[provider] = {
+            "accounts": n,
+            "exhausted": sum(1 for s in latest.values() if (s[2] or 0.0) >= 100.0),
+            "left_pct": round(left / n, 1),
+            "burn_pct_per_h": None if burn is None else round(burn / n, 3),
+            "burn_pts_per_h": None if burn is None else round(burn, 3),
+            "runway_h": runway,
+            "next_reset_at": min(resets) if resets else None,
+            "read_at": read_at,
+            "read_age_s": round(t - read_at, 1),
+            "stale": t - read_at > USAGE_STALE_S,
+            "history_h": round(span / 3600.0, 2),
+            "learning": burn is None,
+        }
+    burning = [(p, v) for p, v in pools.items() if v["runway_h"] is not None and (v["burn_pts_per_h"] or 0) > 0]
+    tight = min(burning, key=lambda pv: pv[1]["runway_h"], default=None)
+    capacity = sum(v["accounts"] for v in pools.values())
+    fleet = {
+        "burn_pct_per_h": round(sum(v["burn_pts_per_h"] or 0.0 for v in pools.values()) / capacity, 3) if capacity else None,
+        "tightest": tight[0] if tight else None,
+        "runway_h": tight[1]["runway_h"] if tight else None,
+    }
+    out = {"now": t, "window_h": RATE_WINDOW_S / 3600, "pools": pools, "fleet": fleet}
+    _BURN_CACHE[key] = (t, sig, out)
+    return out
