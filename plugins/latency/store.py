@@ -541,7 +541,7 @@ def open_store(root):
                 from .pg_store import PgStore
                 pg = PgStore(dsn, connect_timeout=2)
             except Exception as exc:
-                reason = 'missing_driver' if isinstance(exc, ModuleNotFoundError) else None
+                reason = 'missing_driver' if isinstance(exc, ImportError) else None
                 _PG_FAILURES[dsn] = (time.monotonic() + PG_RETRY_SECONDS, reason)
                 raise StoreUnavailable(reason=reason) from None
             _PG_FAILURES.pop(dsn, None)

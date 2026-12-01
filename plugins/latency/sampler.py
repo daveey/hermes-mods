@@ -11,7 +11,7 @@ import time
 
 from . import collectors, github
 from .registry import registry
-from .store import Store, open_store
+from .store import Store, StoreUnavailable, open_store
 
 _log = logging.getLogger(__name__)
 _lock = threading.Lock()
@@ -168,9 +168,12 @@ class Worker:
                         _log.info('latency collector recovered')
                         last_failure_key = None
                 except Exception as exc:
-                    reason = getattr(exc, 'reason', None)
-                    if reason is None and isinstance(exc, ModuleNotFoundError):
+                    if isinstance(exc, StoreUnavailable) and exc.reason == 'missing_driver':
                         reason = 'missing_driver'
+                    elif isinstance(exc, ImportError):
+                        reason = 'missing_driver'
+                    else:
+                        reason = None
                     failure_key = (type(exc).__name__, reason)
                     if failure_key != last_failure_key:
                         if reason == 'missing_driver':

@@ -90,6 +90,7 @@ class AuroraAndHistMinTests(unittest.TestCase):
             self.assertFalse((Path(tmp)/'cache/latency/series.sqlite').exists())
 
     def test_worker_deduplicates_repeated_missing_driver_warnings_and_logs_recovery(self):
+        from urllib.error import URLError
         from latency_aurora_fixture import store as module
         with tempfile.TemporaryDirectory() as tmp:
             worker = sampler.Worker(tmp)
@@ -97,6 +98,8 @@ class AuroraAndHistMinTests(unittest.TestCase):
             calls = [
                 module.StoreUnavailable(reason='missing_driver'),
                 module.StoreUnavailable(reason='missing_driver'),
+                URLError(OSError('secret-host-credentials')),
+                URLError(OSError('secret-host-credentials')),
                 fake,
                 module.StoreUnavailable(reason='missing_driver'),
             ]
@@ -107,14 +110,19 @@ class AuroraAndHistMinTests(unittest.TestCase):
                  patch.object(sampler, 'cycle', return_value={}) as cycle, \
                  patch.object(worker.stop_event, 'wait', side_effect=wait), \
                  patch.object(sampler._log, 'warning') as warn, \
+                 patch.object(sampler._log, 'debug') as debug, \
                  patch.object(sampler._log, 'info') as info:
                 worker.run()
-            self.assertEqual(opened.call_count, 4)
+            self.assertEqual(opened.call_count, 6)
             cycle.assert_called_once_with(worker.root, fake, include_github=True)
-            # First failure warns once; second identical failure is suppressed;
-            # recovery logs info and resets suppression so the fourth failure warns again.
-            self.assertEqual(warn.call_count, 2)
+            # 1: missing_driver warns once; 2: suppressed to debug;
+            # 3: URLError warns once (new failure key); 4: suppressed to debug without leaking .reason;
+            # 5: recovery logs info; 6: missing_driver warns again.
+            self.assertEqual(warn.call_count, 3)
             self.assertIn('psycopg is not installed', warn.call_args_list[0].args[0])
+            self.assertEqual(debug.call_count, 2)
+            for call in (*warn.call_args_list, *debug.call_args_list):
+                self.assertNotIn('secret-host-credentials', ' '.join(str(a) for a in call.args))
             info.assert_called_once_with('latency collector recovered')
 
     def test_primary_keeps_decision_collector_but_skips_sqlite_board(self):
