@@ -541,20 +541,54 @@ def _continuation_chains(home, ids):
     from hermes_state_messages import SessionMessagesMixin
     path = Path(home) / 'state.db'
     try:
-        from hermes_cli.aurora_sessions import get_session, is_aurora_primary_enabled, profile_name_for_state_path
-        if is_aurora_primary_enabled():
-            profile = profile_name_for_state_path(path)
+        from hermes_cli import aurora_sessions
+    except ImportError:
+        aurora_sessions = None  # Older cores have only SQLite.
+    try:
+        if aurora_sessions is not None and aurora_sessions.is_aurora_primary_enabled():
+            profile = aurora_sessions.profile_name_for_state_path(path)
+            def normalized(row):
+                row = dict(row)
+                cfg = row.get('model_config')
+                if isinstance(cfg, str):
+                    try:
+                        cfg = json.loads(cfg)
+                    except ValueError:
+                        raise SelectionRejected('Chat continuation metadata is unreadable') from None
+                if cfg is not None and not isinstance(cfg, dict):
+                    raise SelectionRejected('Chat continuation metadata is unreadable')
+                if isinstance(row.get('model_config'), str) and not isinstance(cfg, dict):
+                    raise SelectionRejected('Chat continuation metadata is unreadable')
+                cfg = dict(cfg or {})
+                # Desktop rows surface Aurora metadata markers at top level.
+                meta = dict(row.get('metadata') or {})
+                for key in ('_branched_from', '_reset_from', '_delegate_from'):
+                    if key in row:
+                        cfg[key] = meta[key] = row[key]
+                row['model_config'] = cfg
+                row['metadata'] = meta
+                return row
             chains = {}
             for sid in ids:
-                chain, current = [sid], get_session(sid, profile_name=profile)
+                chain, current = [sid], aurora_sessions.get_session(sid, profile_name=profile)
                 while current:
+                    current = normalized(current)
                     parent_id = current.get('parent_session_id')
                     if not parent_id or SessionMessagesMixin._is_explicit_fork_child_row(
                             None, current, include_reset=True):
                         break
-                    parent = get_session(parent_id, profile_name=profile)
+                    parent = aurora_sessions.get_session(parent_id, profile_name=profile)
                     if not parent or parent.get('end_reason') != 'compression':
                         break
+                    children = aurora_sessions.list_child_sessions(parent_id, profile_name=profile, limit=100)
+                    # A full page cannot prove uniqueness; do not alias a truncated census.
+                    if len(children) >= 100:
+                        raise SelectionRejected('Chat has ambiguous compression continuations')
+                    continuation_ids = [child['id'] for child in map(normalized, children)
+                                        if not SessionMessagesMixin._is_explicit_fork_child_row(
+                                            None, child, include_reset=True)]
+                    if continuation_ids != [current['id']]:
+                        raise SelectionRejected('Chat has ambiguous compression continuations')
                     if parent_id in chain or len(chain) >= 256:
                         raise SelectionRejected('Chat continuation metadata is ambiguous')
                     chain.append(parent_id)
@@ -564,7 +598,7 @@ def _continuation_chains(home, ids):
     except SelectionRejected:
         raise
     except Exception:
-        pass
+        raise SelectionRejected('Chat metadata is unavailable; retry') from None
     if not path.exists():
         return {sid: [sid] for sid in ids}
     with closing(_ro_connect(path, timeout=5)) as db:
@@ -629,9 +663,13 @@ def _mirror_route(home, session):
     if not key:
         raise SelectionRejected('Compute chat metadata is not ready; retry after the first turn')
     try:
-        from hermes_cli.aurora_sessions import get_session, is_aurora_primary_enabled, profile_name_for_state_path
-        if is_aurora_primary_enabled():
-            row = get_session(key, profile_name=profile_name_for_state_path(path))
+        from hermes_cli import aurora_sessions
+    except ImportError:
+        aurora_sessions = None
+    try:
+        if aurora_sessions is not None and aurora_sessions.is_aurora_primary_enabled():
+            row = aurora_sessions.get_session(
+                key, profile_name=aurora_sessions.profile_name_for_state_path(path))
             if not row:
                 raise SelectionRejected('Compute chat metadata is unavailable')
             config = row.get('model_config') or {}
@@ -645,7 +683,7 @@ def _mirror_route(home, session):
     except SelectionRejected:
         raise
     except Exception:
-        pass
+        raise SelectionRejected('Compute chat metadata is unavailable; retry') from None
     if not path.exists():
         raise SelectionRejected('Compute chat metadata is not ready; retry after the first turn')
     with closing(_ro_connect(path, timeout=5)) as db:
