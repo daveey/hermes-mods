@@ -16,6 +16,26 @@ Rules: a negative counter delta (reset, deleted rows) counts 0. A minute without
 reported a metric has no rows, and the API returns `null` for it. Retention: 8 days, in
 `<hermes root>/cache/throughput/series.sqlite`.
 
+### Stateless worker token sources
+
+The native host sampler also reads token/model counters from active isolated run
+homes under `HERMES_WORKER_WORK_ROOT` (default `/tmp/hermes-work`). It admits only
+same-UID regular databases in non-symlink run homes with a daemon-held
+`.worker.lock`; unlocked fixtures and finished directories are not sources. This
+is token sampling only: the legacy session-count backfill is unchanged. An
+isolated run or custom non-native Hermes home never scans its peers.
+
+The resulting scalar/model deltas are attributed to the host's gateway name and
+use the existing Store backend (Aurora CP when enabled). Aurora-primary refusal
+of the host's obsolete `state.db` remains intact. A cold start or late discovery
+of an old run establishes a baseline, not a historical spike; a run whose lifetime
+lock was created after the previous sample has a known zero baseline. Unreadable
+sources produce missing samples, not fabricated zeros.
+
+This remains a minute sampler, not an exact per-call billing ledger: a run that
+starts and is cleaned up between samples, or usage written after its last sample
+before cleanup, can be missed. There is no retrospective backfill of the outage.
+
 ### Model series (`by=model`)
 
 History starts at deployment: model rows are never backfilled, and the API never re-attributes earlier scalar
