@@ -550,7 +550,7 @@ _HIGH_RISK_BOUNDARIES = (
         "security-auth",
         re.compile(
             r"(?:^|[/_.-])(?:"
-            r"auth[nz]?|oauth2?|oidc|saml|sso|jwt|jwks|rbac|acl|iam|mfa|totp|webauthn|passkey|"
+            r"auth[nz]?|authenticat\w*|authoriz\w*|oauth2?|oidc|saml|sso|jwt|jwks|rbac|acl|iam|mfa|totp|webauthn|passkey|"
             r"security|secrets?|credentials?|passwords?|passwd|kms|hsm|crypto(?:graphy)?|cipher|"
             r"encrypt(?:ion)?|decrypt(?:ion)?|signing|signer|signatures?|vault|keychain|keystore|"
             r"private[_-]?key|public[_-]?key|pubkey|ssh[_-]?key|api[_-]?key|secret[_-]?key|signing[_-]?key|"
@@ -597,7 +597,7 @@ _HIGH_RISK_BOUNDARIES = (
         re.compile(
             r"^\.github/"
             r"|(?:^|/)(?:deploy|infra|terraform|ansible|helm|k8s|kubernetes|pulumi|cloudformation|"
-            r"systemd|launchd|LaunchAgents|LaunchDaemons|hosts)/"
+            r"systemd|launchd|launch[_-]?agents|launch[_-]?daemons|hosts)/"
             r"|(?:^|/)scripts/ci/"
             r"|^scripts/(?:ci-|pre-push|test-all|deploy|release|install)"
             r"|^install\.sh$"
@@ -630,6 +630,10 @@ _HIGH_RISK_BOUNDARIES = (
         ),
     ),
 )
+
+
+def _normalize_risk_path(path):
+    return re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1_\2", path))
 
 
 def _valid_risk_path(path):
@@ -669,8 +673,9 @@ def classify_pr_risk(files, cap=None):
             paths.append(p)
     reasons = []
     for p in paths:
+        norm = _normalize_risk_path(p)
         for category, pattern in _HIGH_RISK_BOUNDARIES:
-            if pattern.search(p):
+            if pattern.search(norm):
                 reasons.append(f"{category}:{p}")
                 break
     return {"high_risk": bool(reasons), "reasons": reasons, "files": paths}
