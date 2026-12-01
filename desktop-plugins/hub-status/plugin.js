@@ -78,6 +78,8 @@ const CSS = `
 .hs-ev .hs-w{color:var(--muted-foreground);font-size:11px}
 .hs-ev .hs-t{font-family:ui-monospace,Menlo,monospace;font-size:11px;color:var(--muted-foreground);text-align:right}
 .hs-ftr{display:flex;justify-content:space-between;margin-top:8px;color:var(--muted-foreground);font-size:11px}
+.hs-warn{color:var(--hs-r);border:1px solid var(--hs-r);border-radius:4px;font-size:11px;font-weight:600;padding:4px 6px;margin:6px 0}
+.hs-lastexit{color:var(--muted-foreground);font-size:11px;padding:2px 0}
 .hs-empty{color:var(--muted-foreground);font-size:11px;padding:6px 0}
 .hs-version{margin-top:12px;padding-top:10px;border-top:1px solid var(--border)}
 .hs-ver-hd{display:flex;align-items:baseline;justify-content:space-between;gap:8px;margin-bottom:6px}
@@ -782,8 +784,24 @@ export function VersionSection({ store }) {
   ] })
 }
 
+/** Sampler + last-exit notes for the popover. A missing sampler is a loud warning, never silence. */
+export function statusNotes(status, now) {
+  if (!status) return { samplerDown: false, samplerText: null, lastExit: null }
+  const down = status.sampler === false
+  const age = Number(status.sampler_heartbeat_age_s)
+  const samplerText = down
+    ? `History sampler is NOT running${status.sampler_heartbeat_age_s != null && Number.isFinite(age) ? ` (last heartbeat ${fmtSpan(age * 1000)} ago)` : ''}: restarts and outages are not being recorded.`
+    : null
+  const x = status.last_exit
+  const lastExit = x && x.text
+    ? `Last gateway exit: ${x.text}${Number(x.ts) > 0 ? ` · ${fmtTime(Number(x.ts) * 1000, now)}` : ''}`
+    : null
+  return { samplerDown: down, samplerText, lastExit }
+}
+
 function Popup({ store, cur, now }) {
   const ev = useValue(store.$events)
+  const notes = statusNotes(useValue(store.$poll).status, now)
   const spans = useValue(store.$spans)
   const range = ev.range
   const span = range === '7d' ? 7 * DAY_MS : DAY_MS
@@ -845,6 +863,8 @@ function Popup({ store, cur, now }) {
         className: 'hs-legend',
         children: [UP, RESTARTING, DOWN].map(s => jsxs('span', { children: [jsx('i', { style: { background: COLOR[s] } }), WORD[s]] }, s))
       }),
+      notes.samplerDown ? jsx('div', { className: 'hs-warn', role: 'alert', 'data-slot': 'hub-sampler-warning', children: notes.samplerText }) : null,
+      notes.lastExit ? jsx('div', { className: 'hs-w hs-lastexit', 'data-slot': 'hub-last-exit', children: notes.lastExit }) : null,
       ev.error && !ev.data ? jsx('div', { className: 'hs-empty', children: `Couldn't load history: ${ev.error}` }) : null,
       jsx('div', {
         className: 'hs-list',

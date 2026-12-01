@@ -274,6 +274,64 @@ def sample(home: Path, now: Optional[float] = None,
             "gateway_state": rt.get("gateway_state") if rt else None, "now": now}
 
 
+SAMPLER_FRESH_S = 3 * SAMPLE_S  # a heartbeat younger than this means some sampler is alive
+_EXIT_TAGS = ("asyncio.run.SystemExit", "asyncio.run.exception", "gateway.exit_clean",
+              "gateway.exit_deadline", "gateway.previous_unclean_exit")
+
+
+def sampler_info(home: Path, now: float) -> Dict[str, Any]:
+    """Is *any* sampler (this backend's thread or the independent service) recording?
+
+    The heartbeat is written every SAMPLE_S by whichever sampler holds the flock, so its age is the
+    truth; ``_SAMPLER.running`` only describes this process.
+    """
+    beat = EventLog(home / "hub-status").last_beat()
+    age = None if beat is None else max(0.0, now - beat)
+    alive = _SAMPLER.running or (age is not None and age <= SAMPLER_FRESH_S)
+    return {"sampler": bool(alive), "sampler_heartbeat_age_s": None if age is None else round(age, 1)}
+
+
+def _parse_ts(v: Any) -> Optional[float]:
+    try:
+        from datetime import datetime
+        return datetime.fromisoformat(str(v)).timestamp()
+    except (ValueError, TypeError):
+        return None
+
+
+def last_exit(home: Path, tail_bytes: int = 400_000) -> Optional[Dict[str, Any]]:
+    """Newest gateway exit record from ``logs/gateway-exit-diag.log`` (why the gateway last stopped)."""
+    path = home / "logs" / "gateway-exit-diag.log"
+    try:
+        with path.open("rb") as f:
+            f.seek(0, os.SEEK_END)
+            f.seek(max(0, f.tell() - tail_bytes))
+            lines = f.read().decode("utf-8", "replace").splitlines()
+    except OSError:
+        return None
+    for line in reversed(lines):
+        try:
+            d = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(d, dict) or d.get("tag") not in _EXIT_TAGS:
+            continue
+        tag, code = d["tag"], d.get("code")
+        if tag == "asyncio.run.SystemExit":
+            text = ("restart requested (exit 75)" if str(code) == "75" else
+                    "clean stop (exit 0)" if str(code) in ("0", "None") else f"exit code {code}")
+        elif tag == "asyncio.run.exception":
+            text = f"crashed: {d.get('exc_repr') or d.get('exc_type') or 'exception'}"
+        elif tag == "gateway.exit_deadline":
+            text = f"stop hit its deadline ({d.get('reason') or 'stop'}, {d.get('elapsed_s')}s of {d.get('budget_s')}s)"
+        elif tag == "gateway.previous_unclean_exit":
+            text = "previous run ended uncleanly (no exit record)"
+        else:
+            text = "clean exit"
+        return {"ts": _parse_ts(d.get("ts")), "tag": tag, "code": code, "pid": d.get("pid"), "text": text[:300]}
+    return None
+
+
 def status(home: Optional[Path] = None, now: Optional[float] = None,
            unit_fn: Callable[[], Optional[str]] = unit_state) -> Dict[str, Any]:
     home = home or hermes_home()
@@ -292,7 +350,8 @@ def status(home: Optional[Path] = None, now: Optional[float] = None,
     else:
         since = s["now"]
     return {"api": 1, "state": state, "reason": reason, "since": since, "now": s["now"], "pid": s["pid"],
-            "gateway_state": s["gateway_state"], "sampler": _SAMPLER.running}
+            "gateway_state": s["gateway_state"], **sampler_info(home, s["now"]),
+            "last_exit": last_exit(home)}
 
 
 def events(range_s: int, home: Optional[Path] = None, now: Optional[float] = None) -> Dict[str, Any]:

@@ -164,3 +164,58 @@ def test_parse_etime():
     assert core._parse_etime("05:07") == 307
     assert core._parse_etime("02:05:07") == 7507
     assert core._parse_etime("3-02:05:07") == 3 * 86400 + 7507
+
+
+# ── sampler liveness (service heartbeat) + last exit reason ────────────────────
+
+def _home_with_beat(home, age, now=2_000_000.0):
+    root = home / "hub-status"
+    root.mkdir(parents=True, exist_ok=True)
+    if age is not None:
+        (root / "heartbeat").write_text(f"{now - age:.0f}\n")
+    return home
+
+
+def test_sampler_true_when_service_heartbeat_fresh_even_without_local_thread(tmp_path):
+    now = 2_000_000.0
+    assert not core._SAMPLER.running
+    info = core.sampler_info(_home_with_beat(tmp_path, 4, now), now)
+    assert info["sampler"] is True and info["sampler_heartbeat_age_s"] == 4
+
+
+def test_sampler_false_when_heartbeat_stale_or_missing(tmp_path):
+    now = 2_000_000.0
+    assert core.sampler_info(_home_with_beat(tmp_path / "a", 600, now), now)["sampler"] is False
+    info = core.sampler_info(_home_with_beat(tmp_path / "b", None, now), now)
+    assert info == {"sampler": False, "sampler_heartbeat_age_s": None}
+
+
+def _diag(tmp_path, *records):
+    (tmp_path / "logs").mkdir(exist_ok=True)
+    (tmp_path / "logs" / "gateway-exit-diag.log").write_text(
+        "\n".join(json.dumps(r) if isinstance(r, dict) else r for r in records) + "\n")
+
+
+def test_last_exit_reports_restart_request_and_skips_start_and_garbage(tmp_path):
+    _diag(tmp_path,
+          {"ts": "2026-12-01T18:27:06+00:00", "tag": "asyncio.run.SystemExit", "code": 75, "pid": 1},
+          {"ts": "2026-12-01T18:27:50+00:00", "tag": "gateway.start", "pid": 2}, "not json")
+    e = core.last_exit(tmp_path)
+    assert e["tag"] == "asyncio.run.SystemExit" and e["code"] == 75 and "restart requested" in e["text"]
+    assert abs(e["ts"] - 1796149626) < 2
+
+
+def test_last_exit_reports_crash_reason(tmp_path):
+    _diag(tmp_path, {"ts": "2026-11-30T16:48:27+00:00", "tag": "asyncio.run.exception",
+                     "exc_repr": "RuntimeError('boom')"})
+    assert core.last_exit(tmp_path)["text"] == "crashed: RuntimeError('boom')"
+
+
+def test_last_exit_none_without_log(tmp_path):
+    assert core.last_exit(tmp_path) is None
+
+
+def test_status_carries_sampler_and_last_exit(tmp_path):
+    _diag(tmp_path, {"ts": "2026-11-30T16:48:27+00:00", "tag": "gateway.exit_clean"})
+    st = core.status(tmp_path, now=2_000_000.0, unit_fn=lambda: None)
+    assert st["sampler"] is False and st["last_exit"]["tag"] == "gateway.exit_clean"

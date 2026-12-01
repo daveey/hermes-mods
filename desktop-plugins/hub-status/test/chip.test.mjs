@@ -603,3 +603,16 @@ test('Waiting on rows never show git hashes from chat or card titles, even when 
   assert.match(shown, /Pause & update/)
   assert.match(shown, /Skip wait/)
 })
+
+test('statusNotes: missing sampler is a loud warning; last exit reason is surfaced', () => {
+  const off = m.statusNotes({ sampler: false, sampler_heartbeat_age_s: 7200, last_exit: { text: 'restart requested (exit 75)', ts: NOW / 1000 - 600 } }, NOW)
+  assert.equal(off.samplerDown, true)
+  assert.match(off.samplerText, /NOT running.*2h 0m ago/)
+  assert.match(off.lastExit, /Last gateway exit: restart requested \(exit 75\)/)
+  const noHb = m.statusNotes({ sampler: false, sampler_heartbeat_age_s: null }, NOW)
+  assert.equal(noHb.samplerDown, true)
+  assert.doesNotMatch(noHb.samplerText, /heartbeat/)
+  const on = m.statusNotes({ sampler: true, last_exit: null }, NOW)
+  assert.deepEqual(on, { samplerDown: false, samplerText: null, lastExit: null })
+  assert.equal(m.statusNotes(null, NOW).samplerDown, false)
+})
