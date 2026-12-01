@@ -669,6 +669,11 @@ class Sampler:
         from . import slotgate
         slotgate.sample(self.root, self.store, me, now, running=self.running())
 
+    def sample_errors(self, me: str, now: float) -> None:
+        """Rate-limited model calls per minute (errors.py), metric ``err:429``."""
+        from . import errors
+        errors.sample(self.root, self.store, me, now)
+
     def write_fleet_limit(self, now: float) -> None:
         """The throttle facts the hub's worker autoscaler reads (slotgate.write_fleet_limit)."""
         from . import slotgate, throttle
@@ -690,7 +695,7 @@ class Sampler:
         me = self.me(reg)
         for step in (lambda: self.sample_local_tokens(me, minute), lambda: self.sample_local_sessions(me, minute),
                      lambda: self.sample_registry(reg, me, minute), lambda: self.sample_slots(me, now),
-                     lambda: self.write_fleet_limit(now)):
+                     lambda: self.sample_errors(me, now), lambda: self.write_fleet_limit(now)):
             try:
                 step()
             except Exception:

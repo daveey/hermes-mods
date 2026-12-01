@@ -244,6 +244,66 @@ export function chipNumbers(payload, view) {
   }
 }
 
+// ── churn: failures / retries / 429s beside cards done (GET /v1/churn → control plane /v1/churn) ─────────
+
+export const CHURN_POLL_MS = 60000
+export const CHURN_KINDS = [
+  { key: 'lease_failures', label: 'Failed runs', short: 'fail' },
+  { key: 'retries', label: 'Retries', short: 'retry' },
+  { key: 'rate_limits', label: '429 / quota', short: '429' }
+]
+
+export function validChurn(body) {
+  return !!body && typeof body === 'object' && (body.available === false ||
+    (body.rates_per_min && typeof body.rates_per_min === 'object' && body.series && typeof body.series === 'object'))
+}
+
+/** What the chip and panel say about churn: the 15-min rates in `unit`, the spike verdict and its words. */
+export function churnModel(churn, unit = 'm') {
+  if (!churn || churn.available === false || !churn.rates_per_min) return null
+  const per = UNIT_S[unit] / 60
+  const rates = Object.fromEntries(CHURN_KINDS.map((k) => [k.key, (Number(churn.rates_per_min[k.key]) || 0) * per]))
+  const errors = (Number(churn.error_rate_per_min) || 0) * per
+  const loops = Number(churn.crash_loops?.count) || 0
+  const parts = CHURN_KINDS.filter((k) => (churn.recent?.[k.key] || 0) > 0)
+    .map((k) => `${fmt(churn.recent[k.key])} ${k.short}`)
+  const window = churn.rate_window_min || 15
+  return {
+    rates, errors, loops, spike: !!churn.spike, reason: churn.spike_reason || null,
+    failureRatio: Number(churn.failure_ratio) || 0,
+    baseline: (Number(churn.baseline_error_rate_per_min) || 0) * per,
+    title: churn.spike
+      ? `Churn spike: ${churn.spike_reason}`
+      : `Churn (${window} min): ${parts.length ? parts.join(', ') : 'no failures, retries or 429s'}${loops ? ` \u00b7 ${loops} crash-looping card${loops === 1 ? '' : 's'}` : ''}`,
+    spark: CHURN_KINDS.reduce((acc, k) => {
+      const s = churn.series?.[k.key] || []
+      s.forEach((v, i) => { acc[i] = (acc[i] || 0) + (Number(v) || 0) })
+      return acc
+    }, []).slice(-24)
+  }
+}
+
+export function ChurnTiles({ churn, unit }) {
+  const m = churnModel(churn, unit)
+  if (!m) {
+    return churn?.available === false
+      ? h('div', { className: 'hermes-tp-note', 'data-slot': 'throughput-churn' }, `Failures/retries unavailable: ${churn.reason || 'no control plane'}`)
+      : null
+  }
+  const loops = churn.crash_loops?.cards || []
+  return h('div', { className: 'hermes-tp-churn', 'data-slot': 'throughput-churn', 'data-spike': m.spike ? 'true' : 'false', title: m.title },
+    h('div', { className: 'hermes-tp-churn-hd' },
+      h('b', null, 'Failures \u00b7 retries \u00b7 429s'),
+      h('span', null, m.spike ? m.reason : `${fmt(m.errors)}/${unit} now \u00b7 ${fmt(m.baseline)}/${unit} over 6 h`)),
+    h('div', { className: 'hermes-tp-tiles' },
+      CHURN_KINDS.map((k) => h('div', { key: k.key, className: 'hermes-tp-tile', 'data-tile': k.key },
+        h('div', { className: 'hermes-tp-tlabel' }, k.label),
+        h('div', { className: 'hermes-tp-tbig' }, `${fmt(m.rates[k.key])}/${unit}`),
+        h('div', { className: 'hermes-tp-tnote' }, `${fmt(churn.recent?.[k.key] ?? 0)} in ${churn.rate_window_min || 15} min`)))),
+    loops.length ? h('div', { className: 'hermes-tp-churn-loops' },
+      `${m.loops} crash-looping: `, loops.slice(0, 3).map((c) => `${c.title || c.id} (${c.failures}\u00d7)`).join(' \u00b7 ')) : null)
+}
+
 // ── throttle + runway (pure) ──────────────────────────────────────────────
 
 export const THROTTLE_RED = '#ef4444'
@@ -1091,7 +1151,7 @@ export function ConcurrencyGuidance({ guidance }) {
 // `payload` is the selected range's data, or null while it loads / after it failed (`status` says which); the
 // previous range's data is never drawn under the new range's label. `frame` (the last good payload, any range)
 // only supplies the gateway list for the legend, so the controls stay usable meanwhile.
-export function Panel({ payload, frame = payload, status = null, modelPayload = null, modelFrame = null, modelStatus = null, modelFilter = { solo: null, hidden: [] }, setModelFilter, view, setView, filter, setFilter, onHoverRange, throttle = null, onLimit = null, limitBusy = false, throttleError = null, budget = null, burstPick = DEFAULT_BURST, setBurstPick = () => {}, onBurst = null, onEndBurst = null, burstError = null, valuePayload = null, onOverride = null, overrideBusy = false, overrideError = null }) {
+export function Panel({ payload, frame = payload, status = null, modelPayload = null, modelFrame = null, modelStatus = null, modelFilter = { solo: null, hidden: [] }, setModelFilter, view, setView, filter, setFilter, onHoverRange, throttle = null, onLimit = null, limitBusy = false, throttleError = null, budget = null, burstPick = DEFAULT_BURST, setBurstPick = () => {}, onBurst = null, onEndBurst = null, burstError = null, valuePayload = null, onOverride = null, overrideBusy = false, overrideError = null, churn = null }) {
   const colors = useMemo(() => colorFor(frame.gateways), [frame.gateways])
   const gws = visibleGateways(frame.gateways, filter)
   const models = modelFrame?.models || []
@@ -1113,6 +1173,7 @@ export function Panel({ payload, frame = payload, status = null, modelPayload = 
         h(Seg, { label: 'Tokens', value: view.cache, options: [false, true], onPick: set('cache'), render: (c) => (c ? '+cache' : 'in+out') }))),
     throttle ? h(TokenTiles, { throttle, unit: view.unit, onLimit, busy: limitBusy, error: throttleError, budget, pick: burstPick, setPick: setBurstPick, onBurst, onEndBurst, burstError }) : null,
     concurrency ? h(ConcurrencyGuidance, { guidance: concurrency }) : null,
+    churn ? h(ChurnTiles, { churn, unit: view.unit }) : null,
     h('div', { className: 'hermes-tp-legend' },
       h('button', { type: 'button', 'data-gw': 'all', className: !filter.solo && !filter.hidden.length ? 'is-solo' : '', onClick: () => setFilter(legendClick(filter, 'all')) }, 'All gateways'),
       frame.gateways.map((g) => h('button', {
@@ -1330,6 +1391,19 @@ export function Throughput({ ctx, placement = 'bar' }) {
     enabled: open || menuOpen, refetchInterval: poll(open || menuOpen),
     refetchIntervalInBackground: false, refetchOnWindowFocus: false, retry: false, staleTime: 5000
   })
+  // Failures / retries / 429s: polled while the window is visible (it tints the chip), once a minute.
+  const churnQuery = useQuery({
+    queryKey: ['throughput', 'churn'],
+    queryFn: async () => {
+      const body = await ctx.rest('/v1/churn?minutes=60', { timeoutMs: REQUEST_TIMEOUT_MS })
+      if (!validChurn(body)) throw Error('Invalid churn response')
+      return body
+    },
+    refetchInterval: visible ? CHURN_POLL_MS : false,
+    refetchIntervalInBackground: false, refetchOnWindowFocus: false, retry: false, staleTime: 15000
+  })
+  const churn = churnQuery.data || null
+  const cm = churnModel(churn, view.unit)
   const [throttleError, setThrottleError] = useState(null)
   // Budget / Limit / No limit onto the backend: a limit is PUT /v1/throttle {cap_per_min}; Budget clears an own cap
   // and switches budget pacing on; No limit clears it and switches pacing off (PUT /v1/throttle/pacing).
@@ -1449,12 +1523,14 @@ export function Throughput({ ctx, placement = 'bar' }) {
     : 'Throughput: tokens, cards done and value per ' + { s: 'second', m: 'minute', h: 'hour' }[view.unit] + ' (rate now) \u00b7 right-click: limit and raise'
   // In the titlebar the chip sits inside the titlebar tool's own <button>: render a span trigger, not a nested button.
   const inTitlebar = placement === 'titlebar'
-  const chip = h(inTitlebar ? 'span' : 'button', { ref: triggerRef, ...(inTitlebar ? {} : { type: 'button' }), className: inTitlebar ? TB_CHIP : BAR, 'data-slot': 'throughput-chip', 'aria-label': `Show throughput: ${label}`, title: chipTitle },
+  const chipTip = chipTitle + (cm ? `\n${cm.title}` : '')
+  const chip = h(inTitlebar ? 'span' : 'button', { ref: triggerRef, ...(inTitlebar ? {} : { type: 'button' }), className: inTitlebar ? TB_CHIP : BAR, 'data-slot': 'throughput-chip', 'data-churn': cm?.spike ? 'spike' : 'ok', 'aria-label': `Show throughput: ${label}${cm?.spike ? ` \u00b7 ${cm.title}` : ''}`, title: chipTip },
     n ? h(Spark, { values: n.spark, kind: 'tokens' }) : null,
     n ? h('span', { className: 'hermes-tp-chiptext' }, `${fmt(n.tok)} tok/${view.unit}`) : null,
     n ? h('span', { className: 'hermes-tp-chipsep', 'aria-hidden': true }, ' \u00b7 ') : null,
     n ? h(Spark, { values: n.cardsSpark, kind: 'cards', className: 'hermes-tp-spark-cards' }) : null,
     n ? h('span', { className: 'hermes-tp-chiptext', 'data-chip-cards': '' }, `${fmt(n.cards)} ${cardNoun}/${view.unit}`) : h('span', { className: 'hermes-tp-chiptext' }, label),
+    n && cm?.spike ? h('span', { className: 'hermes-tp-chiptext hermes-tp-churntext', 'data-slot': 'throughput-churn-rate' }, ` ${fmt(cm.errors)} err/${view.unit}`) : null,
     n && n.val != null ? h('span', { className: 'hermes-tp-chipsep', 'aria-hidden': true }, ' \u00b7 ') : null,
     n && n.val != null && n.valSpark ? h(Spark, { values: n.valSpark, kind: 'value', className: n.val < 0 ? 'hermes-tp-spark-val is-neg' : 'hermes-tp-spark-val' }) : null,
     n && n.val != null ? h('span', { className: 'hermes-tp-chiptext' }, `${fmtSigned(n.val)} val/${view.unit}`) : null,
@@ -1505,7 +1581,7 @@ export function Throughput({ ctx, placement = 'bar' }) {
       onFocusOutside: (e) => e.preventDefault(),
       style: { width: 'min(680px, calc(100vw - 24px))', maxHeight: '80vh', overflowY: 'auto' }
     }, frame
-      ? h(Panel, { payload, frame, status, modelPayload, modelFrame: lastModel.current, modelStatus, modelFilter, setModelFilter, view, setView, filter, setFilter, onHoverRange: prefetch, throttle: throttleQuery.data || null, onLimit, limitBusy, throttleError, budget, burstPick, setBurstPick, onBurst, onEndBurst, burstError, valuePayload, onOverride, overrideBusy, overrideError })
+      ? h(Panel, { payload, frame, status, modelPayload, modelFrame: lastModel.current, modelStatus, modelFilter, setModelFilter, view, setView, filter, setFilter, onHoverRange: prefetch, throttle: throttleQuery.data || null, onLimit, limitBusy, throttleError, budget, burstPick, setBurstPick, onBurst, onEndBurst, burstError, valuePayload, onOverride, overrideBusy, overrideError, churn })
       : h('div', { className: 'hermes-tp-note' }, query.error ? `Unavailable: ${String(query.error.message || query.error).slice(0, 200)}` : 'Loading\u2026')))
 }
 
@@ -1731,6 +1807,14 @@ export const CSS = `
 /* Titlebar buttons size descendant SVGs as icons; this SVG is a 34px-wide chart. */
 .hermes-tp-tool .hermes-tp-spark{width:34px!important;height:14px!important}
 .hermes-tp-chiptext{white-space:nowrap;font-variant-numeric:tabular-nums}
+[data-churn=spike].hermes-tp-tbchip,[data-churn=spike][data-slot=throughput-chip]{box-shadow:inset 0 -2px 0 color-mix(in srgb,var(--ui-orange,#d9822b) 70%,transparent)}
+.hermes-tp-churntext{color:var(--ui-orange,#d9822b)}
+.hermes-tp-churn{display:flex;flex-direction:column;gap:6px;margin:0 0 14px}
+.hermes-tp-churn-hd{display:flex;justify-content:space-between;gap:8px;font-size:11px;color:var(--ui-text-secondary)}
+.hermes-tp-churn-hd b{color:var(--ui-text-primary,inherit);font-weight:600}
+.hermes-tp-churn[data-spike=true] .hermes-tp-tile{box-shadow:inset 0 0 0 1px var(--ui-orange,#d9822b)}
+.hermes-tp-churn[data-spike=true] .hermes-tp-churn-hd span{color:var(--ui-orange,#d9822b)}
+.hermes-tp-churn-loops{font-size:11px;color:var(--ui-text-secondary);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .hermes-tp-chipsep{color:var(--ui-text-quaternary,currentColor);opacity:.6;flex-shrink:0}
 .hermes-tp-tool{padding:0!important}
 .hermes-tp-tbchip{display:inline-flex;align-items:center;justify-content:flex-end;gap:5px;width:100%;height:100%;padding:0 6px;font-size:11px;color:var(--ui-text-tertiary);overflow:hidden}

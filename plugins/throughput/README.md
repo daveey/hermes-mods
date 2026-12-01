@@ -79,6 +79,21 @@ it as sampled. Decisions:
 Until every gateway's registry metrics carry the token/session counters, tokens and sessions cover the local
 gateway only; cards cover every gateway.
 
+## Churn and pool burn
+
+- **429s / rate limits** (`errors.py`): every Hermes process registers an `api_request_error` hook that counts model
+  calls refused with 429 or a rate/quota limit per minute in `cache/throughput/api-errors.json` (counts only). The
+  sampler stores the last 5 complete minutes as `err:429` (a colon metric: never charted); with
+  `HERMES_AURORA_THROUGHPUT` it reaches Aurora, where the control plane adds it to churn's `rate_limits`.
+- `GET /v1/churn?minutes=60` (15-1440): the control plane's `GET /v1/churn` (failed runs, retries, 429/quota events
+  and completions per minute, 15-min rates, 6 h baseline, `spike` + `spike_reason`, crash-looping cards), with
+  `available: true`; `{available: false, reason}` when the control plane is not configured or unreachable. Cached
+  15 s. The Desktop panel shows three tiles (Failed runs, Retries, 429 / quota); a spike adds `N err/m` beside
+  `cards/m` on the chip and an orange underline.
+- `GET /v1/throttle` carries `burn`: account-usage's `forecast.pool_burn` (per pool `burn_pct_per_h` of its weekly
+  capacity, `runway_h` = left / burn ignoring resets, `learning`, `stale`; `fleet.tightest`), or null without that
+  plugin. The Runners panel shows it under Min/Max workers with the runway projected at the Max setting.
+
 ## Throttle and runway
 
 `GET /v1/throttle` returns `{percent, reference_per_s, cap_per_s, rate_per_s, holding, set_at, set_by, mode, budget,

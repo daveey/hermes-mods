@@ -365,6 +365,7 @@ def throttle_payload(now: float | None = None, interest: bool = True) -> Dict[st
     out["concurrency_guidance"] = _concurrency_guidance(now=now, throttle_status=out)
     out["now"] = now
     out["feed"] = FEED_ID
+    out["burn"] = pool_burn(root, now)
     return out
 
 
@@ -383,6 +384,63 @@ async def get_concurrency() -> Dict[str, Any]:
         return await asyncio.to_thread(concurrency_payload)
     except Exception as exc:
         raise HTTPException(status_code=503, detail=str(exc))
+
+
+def _sibling(name: str, rel: str):
+    """A file from a sibling plugin (``aurora_cp.py``, account-usage's ``forecast.py``) loaded by path, or None."""
+    mod = sys.modules.get(name)
+    if mod is None:
+        path = Path(__file__).resolve().parents[2] / rel
+        if not path.is_file():
+            return None
+        spec = importlib.util.spec_from_file_location(name, path)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        mod = sys.modules.setdefault(name, mod)
+    return mod
+
+
+def pool_burn(root: Path, now: float | None = None) -> Dict[str, Any] | None:
+    """Each subscription pool's burn (%/h of its weekly capacity) and runway, from account-usage's usage history
+    (``forecast.pool_burn``: read-only, no usage request). None without that plugin or on any failure: the scaler
+    and LLM pool panels then show no runway rather than a wrong one."""
+    try:
+        fc = _sibling("_throughput_au_forecast", "account-usage/forecast.py")
+        return fc.pool_burn(Path(root), now=now) if fc is not None and hasattr(fc, "pool_burn") else None
+    except Exception:
+        return None
+
+
+CHURN_CACHE_S = 15
+_churn_cache: Dict[str, Any] = {}
+
+
+def churn_payload(minutes: int = 60, getter=None, now: float | None = None) -> Dict[str, Any]:
+    """Failure / retry / rate-limit churn beside completions: the control plane's ``GET /v1/churn`` (Aurora is the
+    one place every worker's runs and every gateway's 429 counts meet). ``available: false`` with a reason when the
+    control plane is not configured or cannot be reached; never a guess."""
+    sampler, _ = _services()
+    now_m = time.monotonic() if now is None else now
+    hit = _churn_cache.get(str(minutes))
+    if getter is None and hit and now_m - hit[0] < CHURN_CACHE_S:
+        return hit[1]
+    aurora = _sibling("_throughput_aurora_cp", "aurora_cp.py")
+    cfg = aurora.config(Path(_state["root"])) if aurora is not None else None
+    if not cfg:
+        out: Dict[str, Any] = {"available": False, "reason": "control plane not configured on this host"}
+    else:
+        try:
+            out = (getter or aurora.get)(cfg[0], cfg[1], "/v1/churn", {"minutes": int(minutes)}, timeout=5.0)
+            out = dict(out, available=True)
+        except Exception as exc:
+            out = {"available": False, "reason": f"control plane unreachable: {type(exc).__name__}"}
+    _churn_cache[str(minutes)] = (now_m, out)
+    return out
+
+
+@router.get("/v1/churn")
+async def get_churn(minutes: int = Query(60, ge=15, le=1440)) -> Dict[str, Any]:
+    return await asyncio.to_thread(churn_payload, minutes)
 
 
 def set_cap(cap_per_min: Any) -> Dict[str, Any]:

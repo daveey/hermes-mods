@@ -188,7 +188,7 @@ def test_register_adds_the_execution_middleware_and_the_auxiliary_hold(tmp_path,
                                     register_hook=lambda name, fn: hooks.append((name, fn))))
     assert [kind for kind, _ in registered] == ["llm_execution"]
     assert registered[0][1](next_call=lambda request: ("sent", request), request={"m": 1}) == ("sent", {"m": 1})
-    assert [name for name, _ in hooks] == ["kanban_start_gate", "pre_auxiliary_call"]
+    assert [name for name, _ in hooks] == ["kanban_start_gate", "pre_auxiliary_call", "api_request_error"]
     assert hooks[0][1](task_id="t_1", lane="ready", assignee="default", board=None) is None  # off: the card starts
     assert hooks[1][1].hermes_hook_timeout == T.AUX_HOOK_TIMEOUT_S  # core reads the budget off the callback
     assert hooks[1][1](aux_task="title_generation", provider="p", model="m") is None  # off: returns at once
@@ -198,8 +198,8 @@ def test_register_adds_the_execution_middleware_and_the_auxiliary_hold(tmp_path,
     plugin.register(SimpleNamespace(register_middleware=lambda kind, fn: registered.append((kind, fn)),
                                     register_hook=lambda name, fn: hooks.append((name, fn))))
     assert [kind for kind, _ in registered] == ["llm_execution"]
-    assert [name for name, _ in hooks] == ["kanban_start_gate"]  # the dispatcher lives here; no auxiliary hold in
-    # a server process (never block its event loop)
+    assert [name for name, _ in hooks] == ["kanban_start_gate", "api_request_error"]  # the dispatcher lives here; no
+    # auxiliary hold in a server process (never block its event loop); every process counts its 429s
 
     def refuse(name, fn):
         raise ValueError(f"unknown hook {name}")

@@ -47,6 +47,18 @@ def _stop_advisory():
     _advisory_lifecycle("stop")
 
 
+def _register_error_counter(ctx):
+    """Every Hermes process counts its rate-limited model calls (errors.py); the sampler stores them per minute."""
+    register_hook = getattr(ctx, "register_hook", None)
+    if not callable(register_hook):
+        return
+    from . import errors, sampler
+    try:
+        register_hook("api_request_error", errors.hook(sampler.hermes_root()))
+    except Exception:  # a core without the hook: churn still counts quota_exhausted runs
+        log.info("throughput: this core has no api_request_error hook; 429s are not counted")
+
+
 def register(ctx):
     from . import sampler
     _advisory_lifecycle("start")
@@ -57,6 +69,10 @@ def register(ctx):
         _register_throttle(ctx)
     except Exception:  # never break plugin loading
         log.exception("throughput: throttle failed to register")
+    try:
+        _register_error_counter(ctx)
+    except Exception:  # never break plugin loading
+        log.exception("throughput: error counter failed to register")
     register_cli = getattr(ctx, "register_cli_command", None)
     if callable(register_cli):
         try:
