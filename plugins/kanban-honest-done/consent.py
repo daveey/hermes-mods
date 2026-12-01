@@ -169,7 +169,8 @@ def record(tool_name: str, args: Any, result: Any, session_id: str, env=None,
     msg = is_consent_denial(result)
     if not msg or not session_id:
         return None
-    own = env.get("HERMES_KANBAN_TASK") or env.get("HERMES_KANBAN_WORKER_TASK") or ""
+    own = (env.get("HERMES_KANBAN_TASK") or env.get("HERMES_KANBAN_WORKER_TASK")
+           or (env.get("HERMES_CONTROL_PLANE_CARD_ID") if env.get("HERMES_CONTROL_PLANE_RUN_ID") else "") or "")
     targets = _targets([args, write_texts(tool_name, args)], exclude=[own] if own else [])
     if not targets:  # nothing card-scoped to carry: the stop text in the result already governs this chat
         return None

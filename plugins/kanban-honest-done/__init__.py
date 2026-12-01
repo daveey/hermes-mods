@@ -77,7 +77,7 @@ def _strip(name: str) -> str:
 
 def _in_worker(env=None) -> bool:
     env = os.environ if env is None else env
-    if not env.get("HERMES_KANBAN_TASK"):
+    if not core.own_task_id(env):
         return False
     if env is not os.environ:
         return True
@@ -255,7 +255,7 @@ _NOT_DELIVERY_RE = re.compile(r"^\s*(not a defect|duplicate|investigat|no change
 def receipt_hint(tool_name: str, args: Any, result: Any, env=None) -> Optional[str]:
     """The tool result with the receipt hint appended, or None to leave it unchanged."""
     env = os.environ if env is None else env
-    own = env.get("HERMES_KANBAN_TASK")
+    own = core.own_task_id(env)
     if not own or _strip(str(tool_name or "")) not in COMPLETE_TOOLS or not isinstance(result, str):
         return None
     args = args if isinstance(args, dict) else {}

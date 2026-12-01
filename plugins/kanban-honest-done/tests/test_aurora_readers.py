@@ -194,3 +194,24 @@ def test_plain_review_and_bare_owner_origin_are_supported(remote):
     data[OWN]['card']['body'] = 'Origin @session:origin-chat'
     assert plugin.classify('kanban_complete', dict(summary='All verified.'), OWN) is None
     assert plugin.classify('kanban_request_review', dict(summary='All verified.'), OWN) is None
+
+
+def test_native_aurora_worker_identity_reaches_real_safety_hook(remote, monkeypatch):
+    import sys
+    from types import ModuleType
+    monkeypatch.delenv('HERMES_KANBAN_TASK', raising=False)
+    monkeypatch.setenv('HERMES_CONTROL_PLANE_CARD_ID', OWN)
+    monkeypatch.setenv('HERMES_CONTROL_PLANE_RUN_ID', 'test-run')
+    assert core.own_task_id() == OWN
+    assert plugin._in_worker()
+    assert plugin._pre_tool_call('kanban_complete', dict(summary='The live check was not run.'), 'worker')['action'] == 'block'
+    # Preserve delegated/non-dispatcher exclusion even with inherited native IDs.
+    agent = ModuleType('agent')
+    ctx = ModuleType('agent.delegation_context')
+    ctx.is_dispatcher_owned_worker_context = lambda: False
+    monkeypatch.setitem(sys.modules, 'agent', agent)
+    monkeypatch.setitem(sys.modules, 'agent.delegation_context', ctx)
+    assert not plugin._in_worker()
+    assert plugin._pre_tool_call('kanban_complete', dict(summary='The live check was not run.'), 'child') is None
+    monkeypatch.delenv('HERMES_CONTROL_PLANE_RUN_ID')
+    assert core.own_task_id() is None

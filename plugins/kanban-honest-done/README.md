@@ -15,7 +15,10 @@ When the runtime selects Aurora (`HERMES_AURORA_PRIMARY` or the canonical
 Aurora Kanban adapter), an implicit board inventory contains no SQLite files.
 This is not permission to skip enforcement. Completion, review, acceptance-body
 edits and inherited consent use fresh CP card details; unreadable, malformed or
-missing enforcement evidence produces an explicit refusal. Literal CLI/Python
+missing enforcement evidence produces an explicit refusal. Native worker identity
+(`HERMES_CONTROL_PLANE_CARD_ID` plus `HERMES_CONTROL_PLANE_RUN_ID`) is recognized
+as well as `HERMES_KANBAN_TASK`, while delegated/non-dispatcher contexts remain
+excluded. Literal CLI/Python
 and deferred-tool paths use the same readers. Explicit `HERMES_KANBAN_DB` remains
 a deliberate local selection, without default/named-board/replica fallback;
 a missing card there refuses rather than silently losing its body/origin checks.
