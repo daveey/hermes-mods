@@ -51,6 +51,18 @@ async function render(view, now = NOW) {
   return mount(React.createElement(P.Panel, { view, now }))
 }
 
+test('hidden probes and long-stopped counts remain visible without off-machine rows', async () => {
+  const body = fleet()
+  body.gateways.hidden_probes = 6
+  body.gateways.hidden_stopped = 2
+  const view = P.merge([{ route, body, at: NOW }], NOW)
+  const ui = await render(view)
+  const note = ui.container.querySelector('.hermes-fleet-stopped')
+  assert.match(note.textContent, /6 probes and 2 long-stopped machines hidden/)
+  assert.equal(note.dataset.stopped, '0')
+  await ui.close()
+})
+
 test('registry: gateway machines show fixed slots, flags and unset slot counts', async () => {
   const view = P.merge([{ route, body: fleet(), at: NOW }], NOW)
   const ui = await render(view)

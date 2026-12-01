@@ -96,6 +96,39 @@ def worker_events(ledger_path, since_s, now_s, limit=EVENTS_LIMIT):
     return out
 
 
+STOPPED_TTL_MS = 24 * 3600 * 1000
+
+
+def is_probe(name, entry=None):
+    entry = entry or {}
+    name = str(name or '').lower()
+    return (entry.get('host_type') == 'probe' or name.startswith(('probe-', 'canary-'))
+            or '-probe' in name or any(str(label).lower().startswith(('probe:', 'canary:'))
+                                         for label in entry.get('labels') or ()))
+
+
+def visible_gateways(section, now_ms):
+    """Display hygiene only: retain registry/lease data; count omitted probes and old stopped rows.
+
+    ASG rows have no authoritative desired-set evidence here, so use the same TTL.
+    Never age out a running, local, unknown-age or stale-registry machine.
+    """
+    rows, probes, stopped = [], 0, 0
+    for row in section.get('machines', []):
+        if is_probe(row.get('name'), row):
+            probes += 1
+        elif (section.get('state') == 'ready' and row.get('state') == 'stopped'
+              and not row.get('running') and not row.get('me')
+              and isinstance(row.get('last_seen'), (int, float))
+              and now_ms - row['last_seen'] > STOPPED_TTL_MS):
+            stopped += 1
+        else:
+            rows.append(row)
+    return dict(section, machines=rows,
+                hidden_probes=section.get('hidden_probes', 0) + probes,
+                hidden_stopped=section.get('hidden_stopped', 0) + stopped)
+
+
 def with_worker_events(section, ledger_path, now_s):
     """The gateway section plus ``events`` (last EVENTS_WINDOW_S) and ``events_since`` (epoch seconds)."""
     since = now_s - EVENTS_WINDOW_S
@@ -110,8 +143,9 @@ def with_worker_events(section, ledger_path, now_s):
         enrolling = m.get('state') == 'draining' and str(m.get('hold_reason', '')).startswith('worker-scaler: enrolling ')
         machines.append(dict(m, launched_at=event['at'])
                         if enrolling and event.get('kind') == 'launched' else m)
-    return dict(section, machines=[*machines, *launching],
-                events=events, events_since=since, launch_ready_s=typical)
+    return visible_gateways(dict(section, machines=[*machines, *launching],
+                events=[e for e in events if not is_probe(e['worker'])],
+                events_since=since, launch_ready_s=typical), now_s * 1000)
 
 
 def launching_workers(machines, events):
@@ -595,6 +629,7 @@ def gateway_workers(registry, leases, now_ms, *, local_cap=None, registry_age_s=
                     ineligible_note = 'pool:worker cards run on workers'
         row = dict(
             name=name, me=name == me, state=state, reason=reason, last_seen=seen,
+            host_type=entry.get('host_type') if entry else None,
             # Registry hold metadata (ms epoch like last_seen); only a current hold reports it.
             hold_reason=(entry.get('hold_reason') or None) if held_machine else None,
             hold_by=(entry.get('hold_by') or None) if held_machine else None,

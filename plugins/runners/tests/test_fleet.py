@@ -7,6 +7,28 @@ NOW = 1_800_000_000_000
 MIN = 60_000
 
 
+def test_gateway_hygiene_counts_probes_and_long_stopped_without_hiding_live_work(tmp_path):
+    def row(name, **kw):
+        return dict(name=name, state=kw.pop('state', 'stopped'), running=kw.pop('running', []),
+                    slots=2, last_seen=kw.pop('last_seen', NOW - 25 * 3600_000), **kw)
+    machines = [row('probe-a'), row('canary-a'), row('smoke-probe-a'),
+                row('synthetic-a', host_type='probe'), row('synthetic-b', labels=['probe:smoke']),
+                row('synthetic-c', labels=['canary:smoke']),
+                row('old-static'), row('old-worker', host_type='ec2-asg'),
+                row('recent', last_seen=NOW - 3600_000), row('unknown-age', last_seen=None),
+                row('busy', running=[{'task': 'work'}]), row('local', me=True),
+                row('sleeping', state='asleep')]
+    section = dict(state='ready', source='aurora', machines=machines, waiting=3)
+    out = fleet.with_worker_events(section, tmp_path / 'absent.db', NOW / 1000)
+    assert [m['name'] for m in out['machines']] == ['recent', 'unknown-age', 'busy', 'local', 'sleeping']
+    assert out['hidden_probes'] == 6 and out['hidden_stopped'] == 2
+    assert out['source'] == 'aurora' and out['waiting'] == 3
+    assert len(section['machines']) == 13  # projection never mutates authority
+    stale = fleet.visible_gateways(dict(section, state='stale'), NOW)
+    assert stale['hidden_stopped'] == 0
+
+
+
 def _registry(**machines):
     base = dict(state='active', labels=[], pinned_only=False, max_card_runs=None, hold=False, last_seen=NOW - 1000)
     return dict(me='hub', machines={k: dict(base, name=k, **v) for k, v in machines.items()})
@@ -462,7 +484,7 @@ def test_gateway_section_carries_events_and_the_window_start(tmp_path):
     out = fleet.with_worker_events(section, path, NOW_S)
     assert out['events_since'] == NOW_S - fleet.EVENTS_WINDOW_S == NOW_S - 24 * HOUR
     assert out['events'] == [dict(at=NOW_S - 60, worker='worker-1', kind='draining', reason='idle for 20 min', instance='i-0a')]
-    assert {k: v for k, v in out.items() if k not in ('events', 'events_since', 'launch_ready_s')} == section  # nothing else changes
+    assert {k: v for k, v in out.items() if k not in ('events', 'events_since', 'launch_ready_s', 'hidden_probes', 'hidden_stopped')} == section  # nothing else changes
     assert 'events' not in section  # a new dict, not a mutation
     none = fleet.with_worker_events(section, tmp_path / 'absent.db', NOW_S)
     assert (none['events'], none['events_since']) == ([], NOW_S - 24 * HOUR)

@@ -1062,10 +1062,11 @@ export function Timeline({ events, now }) {
 
 // Machines that were shut down on purpose get one line under the grid, not a row each: a row of
 // dotted slots and hours-old CPU/RAM numbers for a machine that is off reads as "still there".
-function StoppedNote({ machines, now }) {
-  if (!machines.length) return null
+function StoppedNote({ machines, now, hiddenProbes = 0, hiddenStopped = 0 }) {
+  if (!machines.length && !hiddenProbes && !hiddenStopped) return null
   return h('div', { className: 'hermes-fleet-note hermes-fleet-stopped', 'data-stopped': machines.length },
-    `${machines.length} off: `,
+    hiddenProbes || hiddenStopped ? `${hiddenProbes} probes and ${hiddenStopped} long-stopped machines hidden. ` : null,
+    machines.length ? `${machines.length} off: ` : '',
     ...machines.flatMap((m, i) => [i ? ', ' : null, h('span', {
       key: m.name, 'data-machine': m.name,
       title: `stopped: ${m.hold_reason ? text(m.hold_reason) : 'no reason recorded'} (held by ${m.hold_owner ? text(m.hold_owner) : m.hold_by ? text(m.hold_by) : 'unknown'}, ${typeof m.hold_at === 'number' ? ago(now - m.hold_at) : 'time unknown'}); machine is off (${text(m.reason)})`
@@ -1208,7 +1209,7 @@ export function Panel({ view, now, repairClient, throttle = null, onThrottle, th
       h(GatewayHead),
       ...view.gateways.machines.filter((m) => m.state !== 'stopped').map((m) => h(GatewayRow, { key: m.name, m, now, limit: limitRow(throttle, m.name) }))),
     h(Timeline, { events: view.gateways.events, now }),
-    h(StoppedNote, { machines: stopped, now }),
+    h(StoppedNote, { machines: stopped, now, hiddenProbes: view.gateways.hidden_probes, hiddenStopped: view.gateways.hidden_stopped }),
     h('div', { className: 'hermes-fleet-foot' }, `Updated ${ago(now - view.at)} · every ${POLL_OPEN_MS / 1000}s`)
   )
 }
