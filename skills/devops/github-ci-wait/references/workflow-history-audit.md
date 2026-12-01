@@ -5,6 +5,7 @@ Use this for a green-window soak or deciding whether a lane can become a require
 ## Collect a complete, bounded window
 
 Define the branch, workflow, event scope, inclusive start/end timestamps and acceptance policy before querying.
+Resolve the original incident's actual `created_at` with the run API before setting the inclusive start; an alert or completion timestamp can omit the very run being audited. Require its exact run ID in the collected rows. For workflow-wide recovery, use an aggregate predicate over complete history plus a refreshed tail, not a newest-run wake alone; keep later failures visible and distinguish recovered CI from a proven root-cause repair.
 Keep API timestamps with their offsets; convert to the reader's timezone when reporting. Freeze the end time
 so new pushes cannot shift pagination. `gh run list -L N` alone cannot prove a time window is complete.
 
