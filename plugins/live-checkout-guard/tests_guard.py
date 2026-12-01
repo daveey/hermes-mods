@@ -143,7 +143,7 @@ def test_git_after_cd_and_compound(env):
 
 def test_git_read_fetch_worktree_allowed(env):
     for c in ["git status", "git log --oneline", "git diff", "git fetch origin", "git show HEAD",
-              "git branch -a", "git stash list", "git add -A",
+              "git branch -a", "git stash list", "git config --get remote.origin.url", "git config --list",
               f"git worktree add --detach {env.tmp}/n origin/main", "git rev-parse HEAD", "ls -la", "cat a.txt"]:
         assert not term(c, env.live), c
 

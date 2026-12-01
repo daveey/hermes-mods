@@ -115,24 +115,28 @@ Before telling the user a UI or plugin API change is live:
 
 ## PR landings are a separate gate
 
-The normal fast-forward direct-push exception below does **not** authorize unreviewed PR merges.
-A PR landing requires independent approval of its exact current head and successful configured required
-checks; when no required checks are configured, **all** checks and commit statuses on that head must
-succeed. Missing, pending, failed, cancelled, skipped/neutral, unreadable or stale evidence holds landing.
-An independently completed Kanban review with verified execution/session custody is valid when the
-GitHub account cannot approve its own PR; a COMMENT review or a pasted verdict is not approval.
+The normal fast-forward direct-push exception below does **not** authorize unreviewed high-risk PR merges.
+PR landing uses a **high-risk-only review policy** (fail-closed):
+
+- **Routine PRs** (bug fixes, UI tweaks, docs, tests, ordinary plugin/skill edits whose changed files match none of the high-risk boundaries) may land directly once CI is green (all configured required checks succeed, or all checks/statuses succeed when none are configured), with no unresolved review threads, no unanswered review-body points, and no active `CHANGES_REQUESTED` verdict — without requiring `--review-task`, a Kanban review card, or a GitHub `APPROVED` review.
+- **High-risk PRs** STILL require independent exact-head approval (GitHub `APPROVED` review or verified Kanban review receipt) plus green CI. Any PR touching one or more of these boundaries — or whose changed-file inventory is unreadable, empty, malformed, or truncated (fail-closed) — is high-risk:
+  1. **Security / Auth**: auth/authn/authz, OAuth/OIDC/JWT, KMS, secrets, crypto, signing, vault, token broker, permissions, `.env`, key/cert files.
+  2. **Money / Spend**: billing, budget, cost, pricing, payment, invoices, Stripe, subscriptions, quota, compute/GPU rentals, rate-limiting/pacing.
+  3. **DB Schema / Cutover**: SQL/DDL, migrations, Alembic/Flyway/Prisma, schema/cutover/backfill, Aurora/RDS/Postgres, persistence schema.
+  4. **Live-Deploy / Infra / CI**: `.github/`, `deploy/`, `infra/`, `hosts/`, Terraform/Docker/systemd/launchd, `hermes-sync`, `update_*`, `scripts/ci/`, `core/patches/`, plugin enable lists.
+  5. **Policy / Review / Checkout Guards**: `ship-only-guard`, `push-guard`, `live-checkout-guard`, `kanban_selfwork_risk`, `hermes-core-wt-land`, `.githooks/`.
 
 Use `python3 plugins/push-guard/land.py --pr <number> --head <full-sha>` from the deployed checkout
 (or its absolute path); add `--review-task <done-card> --implementation-task <implementation-card>`
-for the installed Kanban review validator. The helper merges immediately with an exact-head REST pin
+for the installed Kanban review validator when landing a high-risk PR without GitHub approval. The helper merges immediately with an exact-head REST pin
 and reads the PR back. Raw CLI/REST/GraphQL/auto-merge calls are held by push-guard, even without a
 local push-guards.json. No server permissions change; the hook is agent-tool defense in depth, not
 an OS sandbox or an atomic server-side review/base lock. Direct pushes retain existing local suite
 gates and green-main-CI obligations. See `plugins/push-guard/README.md` for limits and tests.
 
 Interactive Claude Code and Antigravity sessions (exempt from Hermes-worker ship-only gates) may land
-a `hermes-mods` PR directly after: (1) an independent subagent review of the exact head posted as a PR
-comment noting an agent wrote it, (2) all CI checks green on that exact head (including waiting for any
+a `hermes-mods` PR directly after: (1) for high-risk PRs, an independent subagent review of the exact head posted as a PR
+comment noting an agent wrote it (routine PRs need green CI only), (2) all CI checks green on that exact head (including waiting for any
 flaky reruns to finish), and (3) `gh pr merge --squash --delete-branch --match-head-commit <head>`.
 
 ## Plugin & skill efficiency budgets

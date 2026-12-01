@@ -388,13 +388,212 @@ def _head_verdicts(data, head):
     return verdicts
 
 
+_HIGH_RISK_BOUNDARIES = (
+    (
+        "security-auth",
+        re.compile(
+            r"(?:^|[/_.-])(?:"
+            r"auth[nz]?|authenticat\w*|authoriz\w*|oauth2?|oidc|saml|sso|jwt|jwks|rbac|acl|iam|mfa|totp|webauthn|passkey|"
+            r"security|secrets?|credentials?|passwords?|passwd|kms|hsm|crypto(?:graphy)?|cipher|"
+            r"encrypt(?:ion)?|decrypt(?:ion)?|signing|signer|signatures?|vault|keychain|keystore|"
+            r"private[_-]?key|public[_-]?key|pubkey|ssh[_-]?key|api[_-]?key|secret[_-]?key|signing[_-]?key|"
+            r"token[_-]?broker|(?:access|refresh|auth|bearer|session|github|oauth|api)[_-]?tokens?|"
+            r"token[_-]?(?:store|vault|auth|refresh|mint|sign|exchange|revok\w*|rotat\w*|secret|cred\w*)|"
+            r"tls|ssl|mtls|certs?|certificates?|x509|gpg|pgp|csrf|xsrf|cors|csp|sandbox|"
+            r"permissions?|privileges?|sudoers|gitleaks|denylist"
+            r")(?:[/_.-]|$)"
+            r"|(?:^|/)\.env(?:\.[^/]+)?$"
+            r"|(?:^|/)auth\.json$"
+            r"|\.(?:pem|key|p12|pfx|jks)$",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "money-spend",
+        re.compile(
+            r"(?:^|[/_.-])(?:"
+            r"money|spend(?:ing)?|bill(?:ing|able)|invoices?|budgets?|costs?|costing|"
+            r"pricing|prices?|payments?|payouts?|stripe|subscriptions?|quotas?|credits?|"
+            r"wallet|charges?|refunds?|rentals?|compute[_-]?rentals?|gpu[_-]?rentals?|"
+            r"vast[_-]?ai|runpod|lambda[_-]?labs|metering|usage[_-]?bill\w*|pacer|pacing|rate[_-]?limit\w*"
+            r")(?:[/_.-]|$)",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "db-schema",
+        re.compile(
+            r"\.(?:sql|ddl)$"
+            r"|(?:^|[/_.-])(?:"
+            r"migrations?|alembic|flyway|liquibase|prisma|drizzle|ddl|cutover|backfill|"
+            r"schemas?|aurora|rds|postgres(?:ql)?|"
+            r"sqlite[_-]?(?:migrat\w*|schema|cutover|wal|lock)|"
+            r"db[_-]?(?:migrat\w*|schema|cutover|init|bootstrap)|"
+            r"database[_-]?(?:migrat\w*|schema|cutover)|"
+            r"persistence[_-]?(?:schema|migrat\w*|cutover)"
+            r")(?:[/_.-]|$)",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "deploy-infra",
+        re.compile(
+            r"^\.github/"
+            r"|(?:^|/)(?:deploy|infra|terraform|ansible|helm|k8s|kubernetes|pulumi|cloudformation|"
+            r"systemd|launchd|launch[_-]?agents|launch[_-]?daemons|hosts)/"
+            r"|(?:^|/)scripts/ci/"
+            r"|^scripts/(?:ci-|pre-push|test-all|deploy|release|install)"
+            r"|^install\.sh$"
+            r"|(?:^|/)Dockerfile(?:\.[^/]+)?$"
+            r"|(?:^|/)(?:docker-)?compose[^/]*\.ya?ml$"
+            r"|\.(?:tf|tfvars|hcl|service|timer|socket|plist)$"
+            r"|(?:^|/)hermes[-_]sync(?:$|[./_-])"
+            r"|(?:^|/)update_[a-z0-9_.-]+"
+            r"|(?:^|/)hermes[-_]core[-_]update"
+            r"|(?:^|/)core/patches/"
+            r"|(?:^|/)home/plugins-(?:enabled|every-host)\.txt$",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "policy-guards",
+        re.compile(
+            r"^\.githooks/"
+            r"|(?:^|/)ship[-_]only[-_]guard(?:/|$|\.)"
+            r"|(?:^|/)push[-_]guard(?:/|$|\.)"
+            r"|(?:^|/)live[-_]checkout[-_]guard(?:/|$|\.)"
+            r"|(?:^|/)kanban[_-]selfwork[_-]risk"
+            r"|(?:^|/)hermes[-_]core[-_]wt[-_]land"
+            r"|(?:^|/)hermes[-_]core[-_]wt(?:$|\.)"
+            r"|(?:^|/)commit[-_]scope[-_]guard"
+            r"|(?:^|/)risk[-_]policy"
+            r"|(?:^|/)review[-_](?:gate|policy|validator|chain)"
+            r"|(?:^|/)gh[-_]shim(?:$|\.)",
+            re.IGNORECASE,
+        ),
+    ),
+)
+
+
+def _normalize_risk_path(path):
+    return re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1_\2", path))
+
+
+def _valid_risk_path(path):
+    return (
+        isinstance(path, str) and bool(path) and not path.startswith("/")
+        and "\\" not in path
+        and all(ord(c) >= 32 and ord(c) != 127 for c in path)
+        and all(part not in {"", ".", ".."} for part in path.split("/"))
+    )
+
+
+def classify_pr_risk(files, cap=None):
+    """Fail-closed high-risk boundary classifier over a PR's changed file inventory.
+
+    Returns dict {"high_risk": bool, "reasons": list[str], "files": list[str]}.
+    Missing, empty, malformed, or potentially truncated file lists fail closed as high-risk.
+    """
+    if not isinstance(files, list) or not files:
+        return {"high_risk": True, "reasons": ["unreadable or empty PR file inventory"], "files": []}
+    if cap is not None and len(files) >= cap:
+        return {"high_risk": True, "reasons": [f"PR file inventory reached cap ({len(files)} >= {cap})"], "files": []}
+    paths = []
+    for entry in files:
+        if isinstance(entry, str):
+            cands = [entry]
+        elif isinstance(entry, dict):
+            primary = entry.get("filename") if "filename" in entry else entry.get("path")
+            cands = [primary]
+            prev = entry.get("previous_filename") or entry.get("previous_path")
+            if prev is not None:
+                cands.append(prev)
+        else:
+            return {"high_risk": True, "reasons": ["malformed PR file entry"], "files": []}
+        for p in cands:
+            if not _valid_risk_path(p):
+                return {"high_risk": True, "reasons": ["invalid or missing PR file path"], "files": []}
+            paths.append(p)
+    reasons = []
+    for p in paths:
+        norm = _normalize_risk_path(p)
+        for category, pattern in _HIGH_RISK_BOUNDARIES:
+            if pattern.search(norm):
+                reasons.append(f"{category}:{p}")
+                break
+    return {"high_risk": bool(reasons), "reasons": reasons, "files": paths}
+
+
+def _comment_verdict_any(body):
+    """Verdict ('approve', 'block', or None) from a PR comment with a VERDICT line or first-line commit review."""
+    text = str(body or "")
+    verdict = _body_verdict(text, first_line_ok=False)
+    if verdict is None:
+        first = next((_flat(line) for line in text.splitlines() if line.strip()), "")
+        if (re.search(r"(?<![0-9a-f])[0-9a-f]{10,40}\b", first) and _REVIEW_NOUN.search(first)
+                and not _REPLY_LINE.search(first)):
+            verdict = _body_verdict(first)
+    return verdict
+
+
+def _prior_blocking_verdict(data):
+    """Refusal reason if any non-bot reviewer has an active un-superseded blocking verdict from an earlier
+    commit, or if reviews/comments are unreadable, capped (>=100), or lack readable timestamps; else None."""
+    reviews, comments = data.get("reviews"), data.get("comments")
+    if (not isinstance(reviews, list) or not isinstance(comments, list)
+            or len(reviews) >= 100 or len(comments) >= 100
+            or not all(isinstance(x, dict) for x in reviews + comments)):
+        return "reviews/comments are unreadable or reached the 100-entry cap, so prior blocking verdicts cannot be ruled out"
+    latest = {}
+    for r in reviews:
+        if _is_bot(r.get("author"), r.get("authorAssociation")):
+            continue
+        state = r.get("state")
+        if state in {"PENDING", "DISMISSED"}:
+            continue
+        verdict = _review_verdict(r)
+        if not verdict:
+            continue
+        at = _when(r.get("submittedAt"))
+        if at is None:
+            return "a prior review verdict has no readable timestamp, so active change requests cannot be ruled out"
+        author = r.get("author")
+        login = str(author.get("login") or "").lower() if isinstance(author, dict) else ""
+        key = login or "_anon"
+        prev = latest.get(key)
+        if prev is None or at > prev[0] or (at == prev[0] and verdict == "block"):
+            latest[key] = (at, verdict)
+    for c in comments:
+        if _is_bot(c.get("author"), c.get("authorAssociation")):
+            continue
+        verdict = _comment_verdict_any(c.get("body"))
+        if not verdict:
+            continue
+        at = _when(c.get("createdAt"))
+        if at is None:
+            return "a prior comment verdict has no readable timestamp, so active change requests cannot be ruled out"
+        author = c.get("author")
+        login = str(author.get("login") or "").lower() if isinstance(author, dict) else ""
+        key = login or "_anon"
+        prev = latest.get(key)
+        if prev is None or at > prev[0] or (at == prev[0] and verdict == "block"):
+            latest[key] = (at, verdict)
+    if any(verdict == "block" for _, verdict in latest.values()):
+        return "an active earlier review/verdict requested changes and has not been superseded by an approval"
+    return None
+
+
 def _approval_refusal(number, data, repo=None, cwd=None, env=None):
-    """Refusal text unless the latest non-bot verdict on the exact head approves; else None.
+    """Refusal text unless the latest non-bot verdict on the exact head approves, OR all changed files
+    are routine (non-high-risk) with no active blocking verdict; else None.
 
     Evidence is a review whose commit is the head (state APPROVED/CHANGES_REQUESTED, a VERDICT line, or a
     first line that approves), or a PR comment naming the head (its first 10+ hex) with a VERDICT line.
     It proves an approval record exists, not that its author was independent (every agent posts as one
     account): independence stays the landing owner's duty.
+    Routine PRs (whose changed files are readable, under the file cap, and match none of the high-risk
+    boundaries) waive the independent approval requirement once CI is green, provided no reviewer has an
+    active un-superseded blocking verdict on the exact head or an earlier commit.
     With no verdict on the head at all and a `repo`, an exact-head approval of an earlier head carries when
     the new head only merged the base into it and the PR's patch is unchanged (`_carried_approval`).
     Why: #2413 merged 16 min after its head was pushed with no review or verdict at all; 19 state PRs merged
@@ -408,15 +607,33 @@ def _approval_refusal(number, data, repo=None, cwd=None, env=None):
     verdicts.sort()
     if verdicts and verdicts[-1][1] == "approve":
         return None
+    risk = None
+    prior_block = None
+    if not verdicts:
+        risk = classify_pr_risk(data.get("files"), cap=_PR_FILES_CAP)
+        if not risk["high_risk"]:
+            prior_block = _prior_blocking_verdict(data)
+            if prior_block is None:
+                return None
     carried = ""
-    if not verdicts and repo is not None:
+    if not verdicts and prior_block is None and repo is not None:
         ok, carried = _carried_approval(head, data, repo, cwd, env or {})
         if ok:
             return None
-    why = ("its latest exact-head verdict requests changes" if verdicts
-           else "it has no approval of its exact head (no review on that commit and no comment naming it "
-                "with a VERDICT line)" + (f"; {carried}" if carried else ""))
-    return (f"[ship-only-guard] Refused state merge of PR #{number}: {why}. A state PR lands only after an "
+    if verdicts:
+        why = "its latest exact-head verdict requests changes"
+    elif prior_block is not None:
+        why = prior_block
+    else:
+        risk_note = ""
+        if risk and risk["reasons"]:
+            shown = ", ".join(risk["reasons"][:4])
+            if len(risk["reasons"]) > 4:
+                shown += f" (+{len(risk['reasons']) - 4} more)"
+            risk_note = f" [high-risk: {shown}]"
+        why = ("it has no approval of its exact head (no review on that commit and no comment naming it "
+               "with a VERDICT line)" + risk_note + (f"; {carried}" if carried else ""))
+    return (f"[ship-only-guard] Refused state merge of PR #{number}: {why}. A high-risk state PR lands only after an "
             f"independent exact-head review of {head}: file a review card for that sha (its reviewer posts a "
             "review on that commit whose first line says approve, or `VERDICT: APPROVE`), fix any requested "
             "changes, then rerun the same merge command. A review of an earlier head counts only when the "
@@ -2173,13 +2390,17 @@ def peer_eligibility(rec, data):
         raise _Unreadable(f"cannot order verdicts for turn #{rec['pr']}")
     if verdicts and sorted(verdicts)[-1][1] == "block":
         return False
-    if (head != rec.get("head") and not verdicts
+    routine_ok = False
+    if head != rec.get("head") and not verdicts:
+        risk = classify_pr_risk(data.get("files"), cap=_PR_FILES_CAP)
+        routine_ok = (not risk["high_risk"]) and (_prior_blocking_verdict(data) is None)
+    if (head != rec.get("head") and not verdicts and not routine_ok
             and not any(not blocked for _, blocked in _earlier_approvals(data, head))):
         return False  # no possible approval carry, including for a changed waiting record
     if rec.get("waiting") is True and head != rec.get("head"):
         return _Undecided("its original admitted patch identity needs the carry content walk; a new exact-head "
                           "approval does not establish that identity")
-    if head != rec.get("head") and not verdicts:
+    if head != rec.get("head") and not verdicts and not routine_ok:
         # `_carried_approval` refuses without any read when no unblocked earlier approval exists.
         if not any(not blocked for _, blocked in _earlier_approvals(data, head)):
             return False
