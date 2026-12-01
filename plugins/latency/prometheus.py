@@ -20,8 +20,7 @@ def render(store, definitions, now=None):
     allowed = {d['id'] for d in definitions}
     groups, recent = defaultdict(lambda: defaultdict(int)), defaultdict(lambda: defaultdict(int))
     lower = math.floor((now-86400)/3600)*3600
-    with store._connection() as db:
-        rows = db.execute('SELECT metric,host,hour,bucket,n FROM hist WHERE hour+3600>? AND hour<?', (now-90*86400,now)).fetchall()
+    rows = store.hist_rows_since(now-90*86400, now)
     for metric, host, hour, bucket, n in rows:
         if metric not in allowed:
             continue

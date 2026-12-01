@@ -108,7 +108,7 @@ test('Ledger browser acceptance and Desktop span batching', { timeout: 90000 }, 
     const empty = page.locator('[data-metric="ui.session_switch"]')
     assert.match(await empty.innerText(), /not measured yet/)
     assert.equal(await empty.locator('svg').count(), 0)
-    for (const range of ['24h', '30d', '90d', '7d']) {
+    for (const range of ['10m', '24h', '30d', '90d', '7d', '1h']) {
       await Promise.all([page.waitForResponse(r => r.url().includes('range='+range)), page.getByRole('button', { name: range, exact: true }).click()])
     }
     assert(requests.some(p => p.includes('range=90d')))

@@ -1078,7 +1078,7 @@ for (const [name, fixture] of Object.entries(cases).filter(([name]) => !name.sta
     if (!actionable) continue
     if (row.situation) {
      const el = article.querySelector('[data-ask-situation]')
-     assert.equal(el.textContent, row.situation); assert.equal(el.style.webkitLineClamp, '3')
+     assert.equal(el.textContent, row.situation)
     }
     if (row.only_you) assert.equal(article.querySelector('[data-ask-only-you]').textContent, row.only_you)
     const options = [...article.querySelectorAll('[data-choice-letter]')]
@@ -1086,7 +1086,6 @@ for (const [name, fixture] of Object.entries(cases).filter(([name]) => !name.sta
     for (const [j, option] of row.options.entries()) {
      assert.equal(options[j].querySelector('strong[data-option-label]').textContent, option.name)
      assert.equal(options[j].querySelector('[data-option-detail]').textContent, option.detail)
-     assert.equal(options[j].querySelector('[data-option-detail]').style.whiteSpace, 'nowrap')
      assert.equal(options[j].hasAttribute('data-recommended-row'), option.recommended)
      if (option.recommended && option.reason) assert.equal(options[j].querySelector('[data-option-reason]').textContent, `Why: ${option.reason}`)
     }

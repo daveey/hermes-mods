@@ -74,7 +74,9 @@ test('boolean permissionRequired (the backend contract since 4affdc54) is valid 
  await React.act(async () => { await m.refreshRequests(); await flush() })
  assert.doesNotMatch(el().textContent, /Action queue unavailable/)
  assert.match(el().textContent, /Grow the disk further\?/)
- await show(React.createElement(m.DecisionRow, { request: freshRequest({ limits: [{ key: 'size', value: '600 GiB', permissionRequired: true }, { key: 'cost', value: '+$16', permissionRequired: false }] }), route, call: async () => ({}) }))
+ const coveredReq = freshRequest({ limits: [{ key: 'size', value: '600 GiB', permissionRequired: true }, { key: 'cost', value: '+$16', permissionRequired: false }] })
+ const covered = { state: 'presented', collapsed: false, drawn: { [m.requestKey(coveredReq)]: coveredReq.revision }, counted: {} }
+ await show(React.createElement(m.DecisionRow, { request: coveredReq, route, coverage: covered, call: async () => ({}) }))
  assert.deepEqual([...el().querySelectorAll('button')].map(b => b.textContent), ['Request changes'], 'valid boolean limits retain the companion text path')
  assert.ok(el().querySelector('[data-action-limits]') === null)
  await show(null); delete window.hermesDesktop
@@ -346,7 +348,8 @@ test('incomplete external steps await agent completion; complete steps retain on
  await show(React.createElement(m.DecisionRow,{key:pending.requestId,request:pending,route,call:async()=>assert.fail('no submission')}))
  assert.deepEqual([...el().querySelectorAll('button')].map(b=>b.textContent),['Ask agent for the full step','Dismiss'])
  const done=freshRequest({kind:'external_step',choices:[{id:'did',label:'I did it',effect:'approve'},{id:'edit',label:'Change it',effect:'revise'}]})
- await show(React.createElement(m.DecisionRow,{key:done.requestId,request:done,route,call:async()=>assert.fail('no submission')}))
+ const drawn={state:'presented',collapsed:false,drawn:{[m.requestKey(done)]:done.revision},counted:{}}
+ await show(React.createElement(m.DecisionRow,{key:done.requestId,request:done,route,coverage:drawn,call:async()=>assert.fail('no submission')}))
  assert.deepEqual([...el().querySelectorAll('button')].map(b=>b.textContent),['Change it'])
  assert.ok(el().querySelector('[data-agent-completion-pending]') === null)
 })
@@ -428,7 +431,8 @@ test('backfilled legacy rows retain typed answers and agent-plan requests, not p
  const step=freshRequest({kind:'external_step',title:'Record your voice',revision:2,scope:{complete:true,markdown:'Record your voice, then say ready.',sourceRefs:[]},outcomes:{answer:'Tell the agent. This does not grant execution permission.'},choices:[{id:'answer-done',label:'Done',effect:'answer'},{id:'answer-text',label:"Can't do it / reply in your own words",effect:'answer'}]})
  const ap=freshRequest({kind:'approval',title:'Consent to a disconnect',revision:2,state:'needs_context',scope:{complete:false,markdown:'That disruption needs consent.',sourceRefs:[]},outcomes:{revise:'Waiting for the agent to publish the full exact plan.'},choices:[{id:'revise',label:'Request changes',effect:'revise'}]})
  window.hermesDesktop={api:async()=>({requests:[diplo,step,ap]})}
- await show(React.createElement(m.ActionQueue,{key:'backfilled'}))
+ const drawn={state:'presented',collapsed:false,drawn:{[m.requestKey(diplo)]:diplo.revision,[m.requestKey(step)]:step.revision},counted:{}}
+ await show(React.createElement(m.ActionQueue,{key:'backfilled',coverage:drawn}))
  assert.doesNotMatch(el().textContent,/Request complete action/)
  assert.ok(el().querySelector('h2') === null)
  const labels=[...el().querySelectorAll('button')].map(b=>b.textContent)
@@ -600,7 +604,7 @@ test('Not needed withdraws once through the owner route even on double click, th
  const tile = [...el().querySelectorAll('article')].find(a => a.getAttribute('aria-label') === 'Stale ask')
  const button = [...tile.querySelectorAll('button')].find(b => b.textContent === 'Not needed')
  assert.ok(button, 'an open ask offers Not needed')
- assert.deepEqual([...button.parentElement.children].map(b => b.textContent), ['Request changes', 'Not needed'], 'after the decision buttons')
+ assert.deepEqual([...button.parentElement.children].map(b => b.textContent), ['Approve Stage A', 'Decline', 'Request changes', 'Not needed'], 'after the decision buttons')
  assert.equal(button.style.minHeight, '44px'); assert.equal(button.style.whiteSpace, 'normal')
  assert.equal(button.title, 'Remove this ask without deciding; nothing is sent to the agent')
  button.focus()

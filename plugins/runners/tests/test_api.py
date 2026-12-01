@@ -1018,3 +1018,159 @@ def test_synced_boards_reads_core_board_paths_under_kanban_home(api, monkeypatch
         assert hc.get_hermes_home() == tmp_path / 'profiles' / 'other'
     finally:
         hc.reset_hermes_home_override(token)
+
+
+def test_t01a22a04cf933352_fleet_route_reconciles_scheduled_paced_paused_and_hub_note(disk_api, monkeypatch, tmp_path):
+    """t_01a22a04cf933352 end-to-end through GET /v1/fleet: scheduled -> parked, paced -> held with reason,
+    paused lane -> held, leased/running -> not waiting, and hub explains pool:worker placement."""
+    import sqlite3, time
+    module, client, _, _, _, _ = disk_api
+    module.FLEET_CACHE_S = 0
+    module.FLEET_STALE_MAX_S = 0
+    replicas = tmp_path / 'replicas'
+    replicas.mkdir()
+    lease_until = int(time.time() * 1000) + 600_000
+    db = sqlite3.connect(replicas / 'default.db')
+    db.execute(
+        'CREATE TABLE tasks (id TEXT, title TEXT, status TEXT, assignee TEXT, started_at INTEGER, '
+        'lease_holder TEXT, lease_expires INTEGER, runs_on TEXT, created_on TEXT, workspace_kind TEXT, tenant TEXT)'
+    )
+    db.executemany('INSERT INTO tasks VALUES (?,?,?,?,?,?,?,?,?,?,?)', [
+        ('t_claimable', 'Ready pool card', 'ready', 'default', None, None, None, '["pool:worker"]', 'hub', 'scratch', 'default'),
+        ('t_sched', 'Scheduled card', 'scheduled', 'default', None, None, None, '["pool:worker"]', 'hub', 'scratch', 'default'),
+        ('t_paced', 'Paced card', 'ready', 'default', None, None, None, '["pool:worker"]', 'hub', 'scratch', 'default'),
+        ('t_paused', 'Paused lane card', 'ready', 'default', None, None, None, '["pool:worker"]', 'hub', 'scratch', 'hermes'),
+        ('t_running', 'Running on a2', 'running', 'default', 100, 'worker-a2', lease_until, '["pool:worker"]', 'hub', 'scratch', 'default'),
+    ])
+    db.commit()
+    db.close()
+
+    gov_path = tmp_path / 'kanban.db.governors.json'
+    gov_path.write_text(json.dumps({
+        'version': 1,
+        'cards': {
+            't_paced': {'governor': 'llm_pool', 'status': 'ready', 'detail': {'reason': 'reserve'}},
+        },
+    }))
+
+    ksc = types.ModuleType('hermes_cli.kanban_sync_client')
+    ksc.shadow_path = lambda board: replicas / f'{board}.db'
+    ksc.board_paths = lambda: [('default', tmp_path / 'kanban.db')]
+
+    node = types.ModuleType('hermes_cli.kanban_worker_node')
+    now_ms = time.time() * 1000
+    node.registry = lambda: dict(
+        me='hub',
+        machines=dict(
+            hub=dict(name='hub', state='active', last_seen=now_ms, labels=['linux', 'machine:hub'], max_card_runs=7),
+            **{'worker-a2': dict(name='worker-a2', state='active', last_seen=now_ms, labels=['linux', 'pool:worker'], max_card_runs=16)},
+        ),
+    )
+    node._REGISTRY = dict(at=time.monotonic())
+    fleet_mod = module._fleet()
+    node.eligible = lambda card, name, pool: (
+        None if set(fleet_mod._parse_runs_on(card.get('runs_on')) or []) <= set(pool[name]['labels']) else 'labels_mismatch'
+    )
+
+    kdb = types.ModuleType('hermes_cli.kanban_db')
+    kdb.kanban_home = lambda: tmp_path
+    dispatch = types.ModuleType('hermes_cli.kanban_db_dispatch')
+    dispatch._profile_exists_fn = lambda: (lambda p: p == 'default')
+    lanes = types.ModuleType('hermes_cli.kanban_lanes')
+    lanes.policy = lambda: types.SimpleNamespace(
+        lanes={'default': types.SimpleNamespace(paused=False), 'hermes': types.SimpleNamespace(paused=True)},
+        lane_of=lambda tenant: tenant if tenant in ('default', 'hermes') else 'default',
+    )
+    govs = types.ModuleType('hermes_cli.kanban_governors')
+    govs.SUFFIX = '.governors.json'
+    govs._read = lambda p: json.loads(p.read_text()) if p.is_file() else None
+
+    consts = types.ModuleType('hermes_constants')
+    consts.set_hermes_home_override = lambda home: home
+    consts.reset_hermes_home_override = lambda token: None
+    core = types.ModuleType('hermes_cli')
+    core.__path__ = []
+    for name, fake in (
+        ('hermes_cli', core),
+        ('hermes_constants', consts),
+        ('hermes_cli.kanban_db', kdb),
+        ('hermes_cli.kanban_db_dispatch', dispatch),
+        ('hermes_cli.kanban_sync_client', ksc),
+        ('hermes_cli.kanban_worker_node', node),
+        ('hermes_cli.kanban_lanes', lanes),
+        ('hermes_cli.kanban_governors', govs),
+    ):
+        monkeypatch.setitem(sys.modules, name, fake)
+    core.kanban_sync_client = ksc
+    core.kanban_worker_node = node
+    core.kanban_db = kdb
+    core.kanban_db_dispatch = dispatch
+    core.kanban_lanes = lanes
+    core.kanban_governors = govs
+    monkeypatch.setattr(module, '_local_cap', lambda: 7)
+
+    resp = client.get(PREFIX + '/fleet', headers=TOKEN)
+    assert resp.status_code == 200
+    gw = resp.json()['gateways']
+    assert gw['waiting'] == 1
+    assert gw['parked'] == 1
+    assert gw['parked_cards'][0]['task'] == 't_sched'
+    assert gw['parked_cards'][0]['label'] == 'parked'
+    assert gw['held'] == 2
+    held_reasons = {h['task']: h['hold_reason'] for h in gw['held_cards']}
+    assert held_reasons == {'t_paced': 'llm_paced', 't_paused': 'lane_paused'}
+
+    by_name = {m['name']: m for m in gw['machines']}
+    assert by_name['worker-a2']['waiting'] == 1
+    assert by_name['worker-a2']['ineligible'] == 0
+    assert [r['task'] for r in by_name['worker-a2']['running']] == ['t_running']
+    assert by_name['hub']['waiting'] == 0
+    assert by_name['hub']['ineligible'] == 1
+    assert by_name['hub']['ineligible_note'] == 'pool:worker cards run on workers, not the hub'
+
+
+def test_fleet_route_aurora_kanban_mode_delegates_to_aurora_adapter(disk_api, monkeypatch, tmp_path):
+    """Stage B toggle: HERMES_AURORA_KANBAN=1 serves gateways from hermes_cli.aurora_kanban."""
+    module, client, _, _, _, _ = disk_api
+    module.FLEET_CACHE_S = 0
+    module.FLEET_STALE_MAX_S = 0
+    monkeypatch.setenv('HERMES_AURORA_KANBAN', '1')
+    monkeypatch.setenv('HERMES_WORKER_SCALER_LEDGER', str(tmp_path / 'absent.db'))
+
+    ak = types.ModuleType('hermes_cli.aurora_kanban')
+    ak.build_fleet_gateway_section = lambda: {
+        'state': 'ready',
+        'source': 'aurora',
+        'machines': [
+            {
+                'name': 'worker-a1',
+                'me': False,
+                'state': 'active',
+                'reason': None,
+                'slots': 16,
+                'slots_source': 'aurora',
+                'waiting': 2,
+                'ineligible': 0,
+                'running': [{'board': 'default', 'task': 't_1', 'title': 'Aurora card', 'started_at': 100}],
+            }
+        ],
+        'waiting': 2,
+        'parked': 1,
+        'parked_cards': [{'board': 'default', 'task': 't_p', 'label': 'parked', 'wait': 'scheduled'}],
+        'held': 0,
+        'held_cards': [],
+    }
+    core = types.ModuleType('hermes_cli')
+    core.__path__ = []
+    core.aurora_kanban = ak
+    monkeypatch.setitem(sys.modules, 'hermes_cli', core)
+    monkeypatch.setitem(sys.modules, 'hermes_cli.aurora_kanban', ak)
+
+    resp = client.get(PREFIX + '/fleet', headers=TOKEN)
+    assert resp.status_code == 200
+    gw = resp.json()['gateways']
+    assert gw['source'] == 'aurora'
+    assert gw['waiting'] == 2
+    assert gw['parked'] == 1
+    assert gw['machines'][0]['name'] == 'worker-a1'
+    assert gw['machines'][0]['slots'] == 16

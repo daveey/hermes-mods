@@ -7,7 +7,8 @@ import json
 
 
 def collect(us, session_id, legacy):
-    if not (us.home() / 'user-steps' / 'actions.sqlite3').is_file():
+    is_aurora = getattr(us, 'is_aurora_actions', None)
+    if not (is_aurora and is_aurora()) and not (us.home() / 'user-steps' / 'actions.sqlite3').is_file():
         return legacy, []
     store = us.ActionStore(read_only=True)
     owner = us.server_owner(session_id)

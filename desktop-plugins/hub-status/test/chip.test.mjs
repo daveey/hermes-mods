@@ -603,3 +603,21 @@ test('Waiting on rows never show git hashes from chat or card titles, even when 
   assert.match(shown, /Pause & update/)
   assert.match(shown, /Skip wait/)
 })
+
+test('hub-status panel exposes 10m and 1h ranges and defaults to 1h', async () => {
+  assert.deepEqual(m.RANGES, ['10m', '1h', '24h', '7d'])
+  assert.equal(m.DEFAULT_RANGE, '1h')
+  host.state.gateways = { get: () => [{ id: 'hermes-hub', kind: 'ssh' }] }
+  const calls = []
+  const store = m.createStore({ rest: async p => { calls.push(p); return { events: [] } }, storage: { get: (k, f) => f, set: () => {} } })
+  assert.equal(store.$events.get().range, '1h')
+  await store.loadEvents()
+  assert.deepEqual(calls, ['/events?range=1h'])
+  calls.length = 0
+  await store.loadEvents('10m')
+  assert.equal(store.$events.get().range, '10m')
+  assert.deepEqual(calls, ['/events?range=10m'])
+  calls.length = 0
+  await m.refreshHistory(store)
+  assert.deepEqual(calls.sort(), ['/events?range=10m', '/events?range=24h'])
+})

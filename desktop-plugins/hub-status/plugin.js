@@ -258,9 +258,15 @@ export function fmtTime(ms, now = Date.now()) {
 
 const isHidden = () => typeof document !== 'undefined' && !!document.hidden
 
+export const RANGES = ['10m', '1h', '24h', '7d']
+export const DEFAULT_RANGE = '1h'
+const RANGE_MS = { '10m': 10 * 60_000, '1h': 60 * 60_000, '24h': DAY_MS, '7d': 7 * DAY_MS }
+const RANGE_EMPTY_LABEL = { '10m': '10 min', '1h': '1 h', '24h': '24 h', '7d': '7 days' }
+const RANGE_SHORT_LABEL = { '10m': '10 m', '1h': '1 h', '24h': '24 h', '7d': '7 d' }
+
 export function createStore(ctx) {
   const $poll = atom({ status: null, fails: 0, lastOkAt: 0, firstFailAt: 0 })
-  const $events = atom({ range: '24h', data: null, error: null })
+  const $events = atom({ range: DEFAULT_RANGE, data: null, error: null })
   // The chip's strip always reads the last 24 h, whatever range the popover shows.
   const $day = atom(null)
   const $now = atom(Date.now())
@@ -786,7 +792,7 @@ function Popup({ store, cur, now }) {
   const ev = useValue(store.$events)
   const spans = useValue(store.$spans)
   const range = ev.range
-  const span = range === '7d' ? 7 * DAY_MS : DAY_MS
+  const span = RANGE_MS[range] || RANGE_MS[DEFAULT_RANGE]
   const start = now - span
   const segs = buildSegments(ev.data?.events, spans, start, now)
   const sum = summarize(segs, start, now)
@@ -796,8 +802,8 @@ function Popup({ store, cur, now }) {
     : 'Hub status'
   const setRange = r => { if (r !== range) store.loadEvents(r) }
 
-  const axis = range === '24h'
-    ? [0, 6, 12, 18].map(h => fmtTime(start + h * 3_600_000, now)).concat('now')
+  const axis = range !== '7d'
+    ? [0, 0.25, 0.5, 0.75].map(frac => fmtTime(start + frac * span, now)).concat('now')
     : null
 
   let days = null
@@ -834,11 +840,11 @@ function Popup({ store, cur, now }) {
             className: 'hs-seg',
             role: 'group',
             'aria-label': 'Range',
-            children: ['24h', '7d'].map(r => jsx('button', { type: 'button', 'aria-pressed': range === r, onClick: () => setRange(r), children: r }, r))
+            children: RANGES.map(r => jsx('button', { type: 'button', 'aria-pressed': range === r, onClick: () => setRange(r), children: r }, r))
           })
         ]
       }),
-      range === '24h' ? jsx(Band, { segments: segs, start, end: now, now }) : null,
+      range !== '7d' ? jsx(Band, { segments: segs, start, end: now, now }) : null,
       axis ? jsx('div', { className: 'hs-axis', children: axis.map((t, i) => jsx('span', { children: t }, i)) }) : null,
       days,
       jsxs('div', {
@@ -862,12 +868,12 @@ function Popup({ store, cur, now }) {
               jsx('div', { className: 'hs-t', children: fmtTime(s.start, now) })
             ]
           }, i))
-          : jsx('div', { className: 'hs-empty', children: ev.data ? `No restarts or outages in the last ${range === '7d' ? '7 days' : '24 h'}.` : 'Loading…' })
+          : jsx('div', { className: 'hs-empty', children: ev.data ? `No restarts or outages in the last ${RANGE_EMPTY_LABEL[range] || '1 h'}.` : 'Loading…' })
       }),
       jsxs('div', {
         className: 'hs-ftr',
         children: [
-          jsx('span', { children: `${range === '7d' ? '7 d' : '24 h'} · ${fmtPct(sum.pct)} up · ${sum.restarts} restart${sum.restarts === 1 ? '' : 's'} · ${sum.outages} outage${sum.outages === 1 ? '' : 's'}` }),
+          jsx('span', { children: `${RANGE_SHORT_LABEL[range] || range} · ${fmtPct(sum.pct)} up · ${sum.restarts} restart${sum.restarts === 1 ? '' : 's'} · ${sum.outages} outage${sum.outages === 1 ? '' : 's'}` }),
           cur && cur.reason ? jsx('span', { children: cur.reason }) : null
         ]
       }),

@@ -45,14 +45,53 @@ REGISTRY_COUNTERS = {
 THREAD_NAME = "throughput-sampler"
 
 
+_AURORA_TRUTHY = frozenset({"1", "true", "yes", "on"})
+_AURORA_FALSY = frozenset({"0", "false", "no", "off"})
+
+
+def _aurora_primary_enabled_for(root: Path) -> bool:
+    """True when HERMES_AURORA_PRIMARY disables local SQLite state.db reads for `root`."""
+    explicit = os.environ.get("HERMES_AURORA_PRIMARY", "").strip().lower()
+    if explicit in _AURORA_FALSY:
+        return False
+    resolved = Path(root).expanduser().resolve()
+    live_roots = {hermes_root().expanduser().resolve(), (Path.home() / ".hermes").resolve()}
+    if explicit in _AURORA_TRUTHY:
+        # Respect explicit HERMES_AURORA_PRIMARY=1 for live roots (or when forced in tests).
+        if resolved in live_roots or os.environ.get("HERMES_AURORA_STORES_FORCE", "").strip().lower() in _AURORA_TRUTHY:
+            return True
+    if resolved not in live_roots:
+        return False
+    env_file = resolved / ".env"
+    try:
+        for line in env_file.read_text(encoding="utf-8").splitlines():
+            s = line.strip()
+            if not s or s.startswith("#") or "=" not in s:
+                continue
+            k, v = s.split("=", 1)
+            if k.strip() == "HERMES_AURORA_PRIMARY":
+                return v.strip().strip('"').strip("'").lower() in _AURORA_TRUTHY
+    except OSError:
+        pass
+    return False
+
+
 def ro_connect(path: str | Path) -> sqlite3.Connection:
     """Read-only open that works on a WAL db whose -wal/-shm are gone: mode=rw + query_only (never creates)."""
-    c = sqlite3.connect(Path(path).resolve().as_uri() + "?mode=rw", uri=True, timeout=1)
+    p = Path(path)
+    if p.name == "state.db":
+        parent = p.expanduser().resolve().parent
+        cand_root = parent.parent.parent if parent.parent.name == "profiles" else parent
+        if _aurora_primary_enabled_for(cand_root):
+            raise sqlite3.OperationalError("aurora_primary_sqlite_disabled")
+    c = sqlite3.connect(p.resolve().as_uri() + "?mode=rw", uri=True, timeout=1)
     c.execute("PRAGMA query_only=ON")
     return c
 
 
 def state_dbs(root: Path) -> list[Path]:
+    if _aurora_primary_enabled_for(root):
+        return []
     out = [root / "state.db"] + [Path(p) for p in sorted(glob.glob(str(root / "profiles" / "*" / "state.db")))]
     return [p for p in out if p.is_file()]
 

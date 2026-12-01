@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import glob
 import json
+import os
 import sqlite3
 import threading
 import time
@@ -31,12 +32,52 @@ from pathlib import Path
 from typing import Callable, Iterable, Optional
 
 from .sampler import ro_connect
-from .store import RETENTION_S, batch_rows, minute_of
+from .store import RETENTION_S, _aurora_throughput_config, _cp_request, _read_env_file, batch_rows, minute_of
 
 EPHEMERAL = "ephemeral"
 UNATTRIBUTED = "unattributed"
 CACHE_S = 30
 BOOT_AGREEMENT = 0.8
+_TRUTHY = frozenset({"1", "true", "yes", "on"})
+_FALSY = frozenset({"0", "false", "no", "off"})
+
+
+def _aurora_cards_config(root: Path) -> Optional[tuple[str, str]]:
+    """Return ``(cp_url, token)`` when Aurora control-plane should supply card throughput."""
+    cfg = _aurora_throughput_config(root / "cache" / "throughput" / "series.sqlite")
+    if cfg is not None:
+        return cfg[0], cfg[1]
+    explicit_tp = os.environ.get("HERMES_AURORA_THROUGHPUT", "").strip().lower()
+    if explicit_tp in _FALSY:
+        return None
+    if os.environ.get("HERMES_AURORA_KANBAN", "").strip().lower() not in _TRUTHY:
+        return None
+    cp_url = (
+        os.environ.get("HERMES_AURORA_CP_URL", "").strip()
+        or "http://127.0.0.1:8780"
+    ).rstrip("/")
+    token = (
+        os.environ.get("HERMES_AURORA_CP_TOKEN", "").strip()
+        or os.environ.get("HERMES_CP_API_TOKEN", "").strip()
+        or os.environ.get("HERMES_CONTROL_PLANE_TOKEN", "").strip()
+    )
+    if not token:
+        cp_env = _read_env_file(root / "aurora-cp.env")
+        token = (
+            cp_env.get("HERMES_AURORA_CP_TOKEN", "")
+            or cp_env.get("HERMES_CP_API_TOKEN", "")
+            or cp_env.get("HERMES_CONTROL_PLANE_TOKEN", "")
+        )
+    return cp_url, token
+
+
+def _classify_aurora_gw(name: Optional[str]) -> str:
+    if not name:
+        return UNATTRIBUTED
+    s = str(name).strip()
+    if s.startswith("hermes-"):
+        s = s[len("hermes-"):]
+    return classify(s)
 
 
 def replica_paths(root: Path) -> list[Path]:
@@ -166,8 +207,42 @@ class Cards:
         finally:
             self._lock.release()
 
+    def _build_aurora(self, base_url: str, token: str, now: float, known: Optional[set[str]]) -> dict:
+        since = now - RETENTION_S
+        resp = _cp_request(
+            base_url,
+            token,
+            "GET",
+            "/v1/cards/throughput",
+            params={"since_seconds": int(RETENTION_S)},
+            timeout=5.0,
+        )
+        created_out = [
+            (float(ts), _classify_aurora_gw(gw))
+            for ts, gw in (resp.get("created") or ())
+            if ts is not None and float(ts) >= since
+        ]
+        done_out = [
+            (float(ts), _classify_aurora_gw(gw))
+            for ts, gw in (resp.get("done") or ())
+            if ts is not None and float(ts) >= since
+        ]
+        self._advisory_known = None if known is None else frozenset(known)
+        return {
+            "created": created_out,
+            "done": done_out,
+            "boot_map": {},
+        }
+
     def _build(self, now: float) -> dict:
         known = self.known()
+        if self.replica_dir is None:
+            aurora = _aurora_cards_config(self.root)
+            if aurora is not None:
+                try:
+                    return self._build_aurora(aurora[0], aurora[1], now, known)
+                except Exception:
+                    pass
         since = now - RETENTION_S
         created, done_raw, votes = [], [], []
         dbs = sorted(self.replica_dir.glob("*.db")) if self.replica_dir else replica_paths(self.root)

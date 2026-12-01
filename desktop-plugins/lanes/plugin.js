@@ -1070,6 +1070,7 @@ export function Lanes({ ctx, totalsOnly = false }) {
   }
   const [snap, setSnap] = useState()
   const [live, setLive] = useState(false)
+  const lastGoodStatus = useRef(null)
   const tabHosted = useTabTotalsHosted()
   const tabTotals = useRef(null)
   // Hand the latest totals to the Sessions tab strip after every render; clear them when the strip stops showing.
@@ -1183,10 +1184,15 @@ export function Lanes({ ctx, totalsOnly = false }) {
   const anySelected = picked.length > 0 || statusPicked.length > 0 || noCards
   const noCardsCount = sidebarSessions && snap?.sessions ? sidebarSessions.filter((s) => !sessionCards(s, snap.sessions).length).length : null
   const toggle = () => setOpen((value) => !value)
+  const rawStatus = selectedStatus(snap, picked)
+  const hasStatusCounts = !!rawStatus && STATUS.some(([key]) => (rawStatus[key] || 0) > 0)
+  if (hasStatusCounts && snap?.flow_complete !== false && !picked.length) lastGoodStatus.current = rawStatus
+  const stableStatus = (snap?.flow_complete === false && !hasStatusCounts && !picked.length && lastGoodStatus.current)
+    ? lastGoodStatus.current : rawStatus
   const totals = [
     h(StatusTotals, {
       key: 'totals',
-      status: selectedStatus(snap, picked), gates: snap?.gates, scope: picked.length ? picked.join(', ') : '', picked: statusPicked, noCards,
+      status: stableStatus, gates: snap?.gates, scope: picked.length ? picked.join(', ') : '', picked: statusPicked, noCards,
       noCardsCount: SESSION_FILTER_AREA ? noCardsCount : null, anySelected, onToggle: toggleStatus, onNoCards: toggleNoCards, onAll: clearAll
     }),
     !live ? h('small', { key: 'live', className: 'hermes-lanes-dim', title: 'Push unavailable; refreshing every 60 seconds' }, 'not live') : null,

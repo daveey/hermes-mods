@@ -141,23 +141,40 @@ def history(series_db: Path, now: float, span_s: int = HISTORY_S) -> dict:
     since = (until - span_s) // BUCKET_S * BUCKET_S
     starts = list(range(since, until, BUCKET_S))
     out = {"bucket_s": BUCKET_S, "since": since, "until": until, "t": starts, "providers": {}}
-    if not starts or not Path(series_db).is_file():
+    from . import store as _store_mod
+    if not starts:
         return out
-    from .sampler import ro_connect
-    try:
-        c = ro_connect(series_db)
-    except sqlite3.Error:
-        return out
-    try:
-        rows = c.execute(
-            "SELECT (minute - ?) / ?, substr(metric, 11), SUM(value) FROM minutes "
-            "WHERE gateway IN (SELECT DISTINCT gateway FROM minutes) AND metric >= 'tokens_io:' AND metric < "
-            "'tokens_io;' AND minute >= ? AND minute < ? AND value IS NOT NULL GROUP BY 1, 2",
-            (since, BUCKET_S, since, until)).fetchall()
-    except sqlite3.Error:
-        return out
-    finally:
-        c.close()
+    if _store_mod._aurora_throughput_config(Path(series_db)) is not None:
+        try:
+            io = _store_mod.Store(Path(series_db)).model_minutes(since, until).get("tokens_io", {})
+        except Exception:
+            return out
+        rows = []
+        for model, per_m in io.items():
+            buckets: dict[int, float] = {}
+            for m, v in per_m.items():
+                idx = (int(m) - since) // BUCKET_S
+                buckets[idx] = buckets.get(idx, 0.0) + float(v)
+            for idx, val in buckets.items():
+                rows.append((idx, model, val))
+    else:
+        if not Path(series_db).is_file():
+            return out
+        from .sampler import ro_connect
+        try:
+            c = ro_connect(series_db)
+        except sqlite3.Error:
+            return out
+        try:
+            rows = c.execute(
+                "SELECT (minute - ?) / ?, substr(metric, 11), SUM(value) FROM minutes "
+                "WHERE gateway IN (SELECT DISTINCT gateway FROM minutes) AND metric >= 'tokens_io:' AND metric < "
+                "'tokens_io;' AND minute >= ? AND minute < ? AND value IS NOT NULL GROUP BY 1, 2",
+                (since, BUCKET_S, since, until)).fetchall()
+        except sqlite3.Error:
+            return out
+        finally:
+            c.close()
     sampled = [False] * len(starts)
     totals: dict[str, list[float]] = {}
     providers: dict[str, str] = {}

@@ -369,3 +369,30 @@ test('older snapshot is ignored while live, reset to after transport expires', a
  assert.equal(calls.at(-1).body.epoch, null)
  assert.equal(m.cachedModel(route()).revision, 'older')
 })
+test('ingestBundle publishes live NEEDS YOU ask count and clears when resolved', () => {
+ const events = []
+ const origDispatch = globalThis.window.dispatchEvent
+ const origCustomEvent = globalThis.CustomEvent
+ globalThis.CustomEvent = class CustomEvent { constructor(type, init) { this.type = type; this.detail = init?.detail } }
+ globalThis.window.dispatchEvent = e => { if (e?.type === m.NEEDS_YOU_EVENT) events.push(e.detail) }
+ try {
+  const b1 = bundle('20261130_005748_84cb50', 'r1')
+  b1.lineage = ['root-1', '20261130_005748_84cb50']
+  b1.model.header.counts.needs_you = 1
+  b1.model.sections.needs_you = [{ key: 'ask:1', title: 'NEEDS YOUR DECISION: Panel fix PR #4901', detail: 'approve?' }]
+  m.ingestBundle('hermes-hub', 'default', b1)
+  assert.deepEqual(events.at(-1), {
+   connectionId: 'hermes-hub', profile: 'default', session: '20261130_005748_84cb50',
+   lineage: ['root-1', '20261130_005748_84cb50'], count: 1, questions: ['NEEDS YOUR DECISION: Panel fix PR #4901']
+  })
+  const b2 = bundle('20261130_005748_84cb50', 'r2')
+  b2.model.header.counts.needs_you = 0
+  b2.model.sections.needs_you = []
+  m.ingestBundle('hermes-hub', 'default', b2)
+  assert.equal(events.at(-1).count, 0)
+  assert.deepEqual(events.at(-1).questions, [])
+ } finally {
+  globalThis.window.dispatchEvent = origDispatch
+  globalThis.CustomEvent = origCustomEvent
+ }
+})

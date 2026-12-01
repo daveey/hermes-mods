@@ -7,8 +7,16 @@ const require = createRequire(process.env.HERMES_DESKTOP_PACKAGE || new URL('./p
 export const React = require('react')
 const { JSDOM } = require('jsdom')
 const dom = new JSDOM('<html><body></body></html>', { url: 'http://localhost/', pretendToBeVisual: true })
+if (typeof dom.window.PointerEvent !== 'function') {
+  dom.window.PointerEvent = class PointerEvent extends dom.window.MouseEvent {
+    constructor(type, init = {}) {
+      super(type, init)
+      this.pointerType = init.pointerType ?? 'mouse'
+    }
+  }
+}
 for (const key of ['window', 'document', 'HTMLElement', 'Element', 'Node', 'MutationObserver', 'getComputedStyle',
-  'CustomEvent', 'NodeFilter', 'HTMLInputElement', 'HTMLButtonElement', 'MouseEvent', 'KeyboardEvent', 'DOMRect'])
+  'CustomEvent', 'NodeFilter', 'HTMLInputElement', 'HTMLButtonElement', 'MouseEvent', 'PointerEvent', 'KeyboardEvent', 'DOMRect'])
   globalThis[key] = dom.window[key]
 globalThis.localStorage = dom.window.localStorage
 Object.defineProperty(globalThis, 'navigator', { value: dom.window.navigator, configurable: true })
@@ -17,7 +25,8 @@ globalThis.requestAnimationFrame = (callback) => setTimeout(callback, 0)
 globalThis.cancelAnimationFrame = clearTimeout
 const { createRoot } = require('react-dom/client')
 const query = require('@tanstack/react-query')
-const { Popover: P, ContextMenu: C } = require('radix-ui')
+const { Popover: P, ContextMenu: C, Tooltip } = require('radix-ui')
+export { Tooltip }
 const sdk = {
   useQuery: query.useQuery,
   useQueryClient: query.useQueryClient,
@@ -28,10 +37,10 @@ const sdk = {
   useValue: (atom) => (atom && typeof atom.get === 'function' ? atom.get() : null),
   Popover: P.Root,
   PopoverTrigger: P.Trigger,
-  PopoverContent: P.Content,
+  PopoverContent: React.forwardRef((props, ref) => React.createElement(P.Portal, null, React.createElement(P.Content, { ...props, ref }))),
   ContextMenu: C.Root,
   ContextMenuTrigger: C.Trigger,
-  ContextMenuContent: C.Content,
+  ContextMenuContent: React.forwardRef((props, ref) => React.createElement(C.Portal, null, React.createElement(C.Content, { ...props, ref }))),
   ContextMenuItem: C.Item,
   ContextMenuCheckboxItem: C.CheckboxItem,
   ContextMenuSeparator: C.Separator

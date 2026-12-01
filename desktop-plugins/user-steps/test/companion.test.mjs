@@ -47,9 +47,10 @@ test('runtime source contains no unreachable legacy view or test-only exports', 
  assert.doesNotMatch(source, /!companion|companion\s*[=:]|data-action-queue-header|Filter decisions/)
 })
 
-test('companion row draws no plan, options or card tiles, only the text-needing choice', async () => {
+test('companion row draws no plan or card tiles; when panel covers the ask it keeps only the text-needing choice', async () => {
  const r = approval()
- await show(React.createElement(m.DecisionRow, { key: r.requestId, request: r, route, call: async () => ({}) }))
+ const drawn = { state: 'presented', collapsed: false, drawn: { [m.requestKey(r)]: r.revision }, counted: {} }
+ await show(React.createElement(m.DecisionRow, { key: r.requestId, request: r, route, coverage: drawn, call: async () => ({}) }))
  const text = el().textContent
  for (const s of ['EXACT-PLAN-TEXT', 'LIMIT-4-HOURS', 'EXCLUDED-SPEND', 'Stage A only']) assert.ok(!text.includes(s), s)
  assert.deepEqual(labels(), ['Request changes'])
@@ -74,12 +75,15 @@ test('companion: revise text is edited and posted unchanged', async () => {
  assert.deepEqual(payload, { session: 'S1', expectedRevision: 1, choiceId: 'edit', revisionText: 'Add a rollback step' })
 })
 
-test('companion: a card question keeps Other (type your answer) and posts the typed text; plain options are the panel\'s', async () => {
+test('companion: a card question keeps Other (type your answer) when panel covers it, and renders plain options immediately when panel has not loaded', async () => {
  const r = question(), calls = []
  const call = async (path, opts = {}) => { calls.push([path, opts]); return { request: r, operation: { operationId: 'op-other', dispatchState: 'pending' } } }
- await show(React.createElement(m.DecisionRow, { key: r.requestId, request: r, route, call }))
+ const drawn = { state: 'presented', collapsed: false, drawn: { [m.requestKey(r)]: r.revision }, counted: {} }
+ await show(React.createElement(m.DecisionRow, { key: `${r.requestId}-covered`, request: r, route, coverage: drawn, call }))
  assert.deepEqual(labels(), ['Other'])
  assert.ok(!el().textContent.includes('CARD-DETAILS'))
+ await show(React.createElement(m.DecisionRow, { key: `${r.requestId}-loading`, request: r, route, coverage: { state: 'loading', collapsed: false, drawn: {}, counted: {} }, call }))
+ assert.deepEqual(labels(), ['Red', 'Green', 'Other'])
  await click('Other'); await type('Use purple'); await click('Send answer')
  const posts = calls.filter(([, o]) => o.method === 'POST'); assert.equal(posts.length, 1)
  const post = posts[0]
@@ -262,11 +266,11 @@ test('companion: a plain open ask with nothing only this plugin can do draws no 
  await React.act(async () => { await flush(); await flush() })
  assert.ok(el().querySelector('[data-action-request]') === null)
  assert.equal(el().textContent.includes('Which color?'), false)
- // Negative control: without that exact coverage the same ask explains itself instead of vanishing or
- // standing as a bare title.
+ // Negative control: without that exact coverage the same ask renders its options locally immediately
+ // instead of vanishing or standing as a bare title.
  await show(React.createElement(m.ActionQueue, { key: 'uncovered' }))
  await React.act(async () => { await flush(); await flush() })
- assert.equal(el().querySelector('[data-ask-coverage]')?.getAttribute('data-ask-coverage'), 'unmounted')
+ assert.deepEqual([...el().querySelectorAll('[data-local-option]')].map(b => b.textContent), ['Red', 'Green'])
  delete window.hermesDesktop
 })
 

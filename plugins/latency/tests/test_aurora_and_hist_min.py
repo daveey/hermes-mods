@@ -1,0 +1,225 @@
+import importlib.util
+import json
+import os
+from pathlib import Path
+import sqlite3
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[1]
+spec = importlib.util.spec_from_file_location('latency_aurora_fixture', ROOT/'__init__.py', submodule_search_locations=[str(ROOT)])
+pkg = importlib.util.module_from_spec(spec)
+sys.modules[spec.name] = pkg
+spec.loader.exec_module(pkg)
+from latency_aurora_fixture import collectors, sampler
+from latency_aurora_fixture.store import Store
+
+
+def definition(id, start, end, source='state', **extra):
+    return dict(id=id, start=start, end=end, source=source, **extra)
+
+
+class AuroraAndHistMinTests(unittest.TestCase):
+    def test_reconcile_bounds_hist_min_to_2h_window_and_agrees_with_prune(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = Store(Path(tmp)/'series.sqlite')
+            now = 1_800_000_000.0
+            old_samples = [
+                dict(id=f'old-{i}', metric='card_queue', start=now - 86400 * (1 + i % 10) - i * 60,
+                     dur_ms=500 + i, host='hub', gateway='hub', attrs={'card': f't_old_{i}'})
+                for i in range(50)
+            ]
+            recent_samples = [
+                dict(id=f'new-{i}', metric='card_queue', start=now - 600 - i * 120,
+                     dur_ms=250 + i, host='hub', gateway='hub', attrs={'card': f't_new_{i}'})
+                for i in range(4)
+            ]
+            store.reconcile(old_samples + recent_samples, ['card_queue'], 'kanban:test', {'at': now}, [], now=now)
+            with sqlite3.connect(store.path) as db:
+                contrib_count = db.execute('SELECT COUNT(*) FROM contributions WHERE metric=?', ('card_queue',)).fetchone()[0]
+                hist_min_count = db.execute('SELECT COUNT(*) FROM hist_min WHERE metric=?', ('card_queue',)).fetchone()[0]
+            self.assertEqual(contrib_count, 54)
+            self.assertEqual(hist_min_count, 4, 'hist_min must only hold the 2h window, not all-time contributions')
+
+            # prune(now) must leave hist_min intact so the next reconcile() sees zero drift.
+            store.prune(now)
+            with sqlite3.connect(store.path) as db:
+                after_prune = db.execute('SELECT COUNT(*) FROM hist_min WHERE metric=?', ('card_queue',)).fetchone()[0]
+            self.assertEqual(after_prune, 4)
+
+            # Spy on DELETE FROM hist_min during a steady-state reconcile: must not rewrite hist_min.
+            deletes = []
+            real_connect = sqlite3.connect
+
+            class Cursor(sqlite3.Cursor):
+                def execute(self, sql, parameters=()):
+                    if 'DELETE FROM hist_min WHERE metric=?' == sql.strip():
+                        deletes.append(sql)
+                    return super().execute(sql, parameters)
+
+            class Connection(sqlite3.Connection):
+                def execute(self, sql, parameters=()):
+                    return self.cursor(factory=Cursor).execute(sql, parameters)
+
+            with patch.object(sys.modules[Store.__module__].sqlite3, 'connect',
+                              side_effect=lambda *a, **kw: real_connect(*a, factory=Connection, **kw)):
+                changed = store.reconcile([], ['card_queue'], 'kanban:test', {'at': now}, [], now=now)
+            self.assertEqual(changed, 0)
+            self.assertEqual(deletes, [], 'steady-state reconcile must not wipe and rewrite hist_min')
+
+    def test_sub_hour_view_does_not_bleed_older_hour_samples_when_hist_min_is_empty_for_10m(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = Store(Path(tmp)/'series.sqlite')
+            # Place one sample 40 minutes ago in the same UTC hour, and another metric's sample 50m ago
+            # so hist_min covers the window.
+            base_hour = 1_800_000_000 // 3600 * 3600
+            now = base_hour + 3000.0  # :50 past the hour
+            store.ingest([
+                dict(id='m1', metric='card_queue', start=base_hour + 600, dur_ms=500, host='h', gateway='g', attrs={}),
+                dict(id='m2', metric='other', start=base_hour + 300, dur_ms=100, host='h', gateway='g', attrs={}),
+            ])
+            v10 = store.view('card_queue', now - 600, now)
+            self.assertEqual(v10['n'], 0, '40m-old sample must not leak into 10m view via hourly hist fallback')
+            v1h = store.view('card_queue', now - 3600, now)
+            self.assertEqual(v1h['n'], 1)
+
+    def test_collect_aurora_state_handles_list_tool_calls_iso_timestamps_and_sqlite_dedupe(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = Store(Path(tmp)/'series.sqlite')
+            state_db = Path(tmp)/'state.db'
+            db = sqlite3.connect(state_db)
+            db.executescript('''CREATE TABLE sessions(id TEXT,source TEXT);
+                INSERT INTO sessions VALUES ('s1','desktop');
+                CREATE TABLE messages(id INTEGER PRIMARY KEY,session_id TEXT,role TEXT,content TEXT,
+                tool_call_id TEXT,tool_calls TEXT,tool_name TEXT,timestamp REAL,finish_reason TEXT,
+                display_kind TEXT,message_uid TEXT);''')
+            # Seed s1 turn 1 in SQLite with the same message_uid Aurora has.
+            t0 = 1796054400.0  # 2026-11-30T16:00:00Z
+            db.execute(
+                'INSERT INTO messages VALUES (1,"s1","user","hello",NULL,NULL,NULL,?,NULL,NULL,"uid-u1")',
+                (t0,),
+            )
+            db.execute(
+                'INSERT INTO messages VALUES (2,"s1","assistant","hi",NULL,NULL,NULL,?,"stop",NULL,"uid-a1")',
+                (t0 + 2.0,),
+            )
+            db.commit()
+            db.close()
+
+            defs = [
+                definition('turn_first', 'typed_user', 'first_assistant'),
+                definition('turn_final', 'typed_user', 'explicit_final'),
+                definition('tool_kanban_show', 'kanban_show', 'tool_result'),
+            ]
+            now = t0 + 1800.0
+            collectors.collect_state(state_db, store, defs, t0 - 3600, now, 'hub', 'hub', 'default')
+            self.assertEqual(store.view('turn_first', t0 - 3600, now)['n'], 1)
+
+            # Aurora has BOTH the SQLite turn (same message_uid) AND a brand-new Aurora-only turn with list tool_calls.
+            aurora_data = {
+                '/v1/sessions?source=desktop&order=recent&min_messages=1&limit=200&include_archived=true': {
+                    'sessions': [
+                        {'id': 's1', 'source': 'desktop', 'last_activity_at': '2026-11-30T16:10:00+00:00', 'message_count': 5},
+                    ]
+                },
+                '/v1/sessions/s1/messages?order=latest&limit=2000&channel=chat': {
+                    'messages': [
+                        {'id': 10, 'session_id': 's1', 'role': 'user', 'content': 'hello', 'created_at': '2026-11-30T16:00:00+00:00', 'message_uid': 'uid-u1'},
+                        {'id': 11, 'session_id': 's1', 'role': 'assistant', 'content': 'hi', 'created_at': '2026-11-30T16:00:02+00:00', 'finish_reason': 'stop', 'message_uid': 'uid-a1'},
+                        {'id': 12, 'session_id': 's1', 'role': 'user', 'content': 'show card', 'created_at': '2026-11-30T16:05:00+00:00', 'message_uid': 'uid-u2'},
+                        {'id': 13, 'session_id': 's1', 'role': 'assistant', 'content': '', 'created_at': '2026-11-30T16:05:03+00:00',
+                         'tool_calls': [{'id': 'tc-1', 'function': {'name': 'kanban_show'}}], 'finish_reason': 'tool_calls', 'message_uid': 'uid-a2'},
+                        {'id': 14, 'session_id': 's1', 'role': 'tool', 'content': '{}', 'tool_call_id': 'tc-1', 'tool_name': 'kanban_show',
+                         'created_at': '2026-11-30T16:05:04+00:00', 'message_uid': 'uid-t2'},
+                        {'id': 15, 'session_id': 's1', 'role': 'assistant', 'content': 'done', 'created_at': '2026-11-30T16:05:06+00:00',
+                         'finish_reason': 'stop', 'message_uid': 'uid-a3'},
+                    ]
+                },
+            }
+            calls = []
+            def fake_fetch(path):
+                calls.append(path)
+                return aurora_data[path]
+
+            shared_src = 'state:' + str(state_db.resolve())
+            inserted = collectors.collect_aurora_state(
+                'http://127.0.0.1:8780', 'tok', store, defs, t0 - 3600, now,
+                'hub', 'hub', 'default', source_id=shared_src, fetch=fake_fetch,
+            )
+            self.assertGreater(inserted, 0)
+            # s1 turn 1 was deduplicated (NOT double-counted), s1 turn 2 was added -> total 2 turns + 1 tool_kanban_show.
+            self.assertEqual(store.view('turn_first', t0 - 3600, now)['n'], 2)
+            self.assertEqual(store.view('turn_final', t0 - 3600, now)['n'], 2)
+            self.assertEqual(store.view('tool_kanban_show', t0 - 3600, now)['n'], 1)
+            self.assertEqual(store.view('tool_kanban_show', now - 3600, now)['n'], 1)
+
+            # Second run with unchanged session watermark skips fetching /messages.
+            calls.clear()
+            inserted2 = collectors.collect_aurora_state(
+                'http://127.0.0.1:8780', 'tok', store, defs, t0 - 3600, now,
+                'hub', 'hub', 'default', source_id=shared_src, fetch=fake_fetch,
+            )
+            self.assertEqual(inserted2, 0)
+            self.assertEqual(len(calls), 1, 'unchanged session must not re-fetch /messages')
+
+    def test_collect_aurora_board_populates_card_queue_and_card_create_done(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = Store(Path(tmp)/'series.sqlite')
+            now = 1796056200.0  # 2026-11-30T16:30:00Z
+            defs = [
+                definition('card_queue', 'created', 'claimed', source='kanban'),
+                definition('card_create_done', 'created', 'completed', source='kanban'),
+            ]
+            cards_resp = {
+                'cards': [
+                    {
+                        'id': 't_aurora_1',
+                        'status': 'done',
+                        'created_at': '2026-11-30T16:10:00+00:00',
+                        'started_at': '2026-11-30T16:10:15+00:00',
+                        'completed_at': '2026-11-30T16:15:00+00:00',
+                    },
+                    {
+                        'id': 't_aurora_2',
+                        'status': 'running',
+                        'created_at': '2026-11-30T16:20:00+00:00',
+                        'started_at': '2026-11-30T16:20:30+00:00',
+                        'completed_at': None,
+                    },
+                ]
+            }
+            changed = collectors.collect_aurora_board(
+                'http://127.0.0.1:8780', 'tok', store, defs, now - 3600, now,
+                'hub', 'hub', 'default', 'default', fetch=lambda p: cards_resp,
+            )
+            self.assertEqual(changed, 3)
+            q = store.view('card_queue', now - 3600, now)
+            d = store.view('card_create_done', now - 3600, now)
+            self.assertEqual(q['n'], 2)
+            self.assertEqual(d['n'], 1)
+            self.assertGreaterEqual(d['p50'], 300_000)
+
+    def test_sampler_cycle_wires_aurora_collectors_when_env_flags_enabled(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            env = {
+                'HERMES_AURORA_SESSIONS': '1',
+                'HERMES_AURORA_KANBAN': '1',
+                'HERMES_AURORA_CP_URL': 'http://127.0.0.1:8780',
+                'HERMES_AURORA_CP_TOKEN': 'secret',
+            }
+            with patch.dict(os.environ, env, clear=False), \
+                 patch.object(collectors, 'collect_aurora_state', return_value=3) as mock_state, \
+                 patch.object(collectors, 'collect_aurora_board', return_value=2) as mock_board:
+                result = sampler.cycle(root, now=1796056200.0, include_github=False)
+            self.assertEqual(mock_state.call_count, 1)
+            self.assertEqual(mock_board.call_count, 1)
+            self.assertEqual(result['counts']['aurora_state'], 3)
+            self.assertEqual(result['counts']['aurora_kanban'], 2)
+            self.assertEqual(result['errors'], {})
+
+
+if __name__ == '__main__':
+    unittest.main()

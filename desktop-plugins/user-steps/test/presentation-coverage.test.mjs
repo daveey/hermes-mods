@@ -33,9 +33,13 @@ let serial = 0
 const ask = extra => ({ schemaVersion: 2, owner, requestId: `00000000-0000-4000-8000-${String(++serial).padStart(12, '0')}`, revision: 1, kind: 'choice', title: `Which color ${serial}?`,
   scope: { complete: true, markdown: 'Pick a color.', sourceRefs: [] }, limits: [], exclusions: [], outcomes: { answer: 'Record answer' },
   choices: [{ id: 'c0', label: 'Red', effect: 'answer' }, { id: 'c1', label: 'Green', effect: 'answer' }], aliases: [], state: 'open', ...extra })
-const askRow = (r, { gatewayId = r.owner.gatewayId, revision = r.revision } = {}) => ({ key: `ask:${gatewayId}:${r.requestId}`, kind: 'ask', source: 'question', id: '', title: r.title, detail: '', details: [],
-  options: [{ letter: 'A', label: 'Red', choice_id: 'c0', detail: '' }, { letter: 'B', label: 'Green', choice_id: 'c1', detail: '' }],
-  actions: [{ kind: 'decide', owner: { ...r.owner, gatewayId }, request_id: r.requestId, revision }], request_id: r.requestId, request_revision: revision })
+const askRow = (r, { gatewayId = r.owner.gatewayId, revision = r.revision, extra = {} } = {}) => ({ key: `ask:${gatewayId}:${r.requestId}`, kind: 'ask', source: 'question', id: '', title: r.title, detail: '', details: [],
+  options: [{ letter: 'A', label: 'Red', name: 'Red', detail: '', consequence: '', choice_id: 'c0' }, { letter: 'B', label: 'Green', name: 'Green', detail: '', consequence: '', choice_id: 'c1' }],
+  actions: [
+    { kind: 'withdraw', owner: { ...r.owner, gatewayId }, request_id: r.requestId, revision, source_owner: true },
+    { kind: 'decide', owner: { ...r.owner, gatewayId }, request_id: r.requestId, revision, source_owner: true, admission: { state: 'open', resolved: false, scope_complete: true, choices: r.choices } }
+  ],
+  request_id: r.requestId, request_revision: revision, ...extra })
 const lineRow = key => ({ key, kind: 'card', id: key, title: `Card ${key}`, detail: 'running', details: [], actions: [], options: [] })
 const SECTIONS = ['needs_you', 'stuck', 'running', 'waiting', 'ready', 'done']
 let modelRev = 0
@@ -96,62 +100,99 @@ test('open plain-choice ask drawn by the panel: one frame hosts rows and the com
   assert.ok(el().querySelector('[data-user-steps-panel-missing]') === null)
 })
 
-test('withdraw supported: covered ask keeps only Not needed, inside the panel body', async () => {
+test('withdraw supported: unified ask card renders Not needed directly inside session-panel with zero duplicate companion row', async () => {
   const r = ask()
   backend.requests.S1 = [r]
   seed('S1', model({ needs_you: [askRow(r)] }))
   await show(composerTop()); await settle()
-  const row = el().querySelector('[data-action-request]')
-  assert.ok(row, 'withdraw-only companion row')
-  assert.ok(row.closest('[data-panel-body]'), 'companion lives in the panel body, not a second composer block')
-  assert.deepEqual([...row.querySelectorAll('button')].map(b => b.textContent), ['Not needed'])
+  assert.equal(el().querySelectorAll('[data-action-request]').length, 0, 'no duplicate companion row when unified panel covers ask')
+  const card = el().querySelector('[data-ask-row]')
+  assert.ok(card, 'unified ask card rendered by session-panel')
+  const withdrawBtn = card.querySelector('[data-ask-withdraw]')
+  assert.ok(withdrawBtn, 'Not needed wired directly on the unified red card')
+  assert.equal(withdrawBtn.textContent, 'Not needed')
   assert.deepEqual(coverageOf(), [], 'covered: no explanation line')
   assert.equal(el().querySelectorAll('[data-action-queue]').length, 1)
 })
 
-test('omitted request in a nonempty model explains itself instead of a title + Not needed row', async () => {
+test('omitted request in a nonempty model renders local clickable options immediately instead of hiding them', async () => {
   const r = ask()
   backend.requests.S1 = [r]
   seed('S1', model({ running: [lineRow('t1')] }))
   await show(composerTop()); await settle()
-  assert.deepEqual(coverageOf(), ['omitted'])
-  assert.match(el().querySelector('[data-ask-coverage]').textContent, /hasn.t shown this ask yet.*Nothing has been decided/)
+  assert.deepEqual(coverageOf(), [])
+  const opts = [...el().querySelectorAll('[data-local-option]')].map(b => b.textContent)
+  assert.deepEqual(opts, ['Red', 'Green'])
+  assert.doesNotMatch(el().textContent, /Loading this ask|hasn.t shown this ask yet/)
 })
 
-test('empty model: bounded bare frame still hosts the companion and says why options are absent', async () => {
+test('empty model: bounded bare frame hosts the companion and renders local clickable options immediately', async () => {
   const r = ask()
   backend.requests.S1 = [r]
   seed('S1', model())
   await show(composerTop()); await settle()
   assert.equal(el().querySelector('[data-panel-frame]')?.getAttribute('data-panel-frame'), 'bare')
-  assert.deepEqual(coverageOf(), ['empty'])
+  assert.deepEqual(coverageOf(), [])
+  assert.deepEqual([...el().querySelectorAll('[data-local-option]')].map(b => b.textContent), ['Red', 'Green'])
 })
 
-test('cold load: pending model plus explicit loading state, never actionable title-only rows', async () => {
+test('cold load: renders local clickable options immediately while panel loads, then hands off without duplication', async () => {
   const r = ask()
   backend.requests.S1 = [r]
   await show(composerTop()); await settle()
   assert.ok(el().querySelector('[data-hub-model-pending]'))
-  assert.deepEqual(coverageOf(), ['loading'])
-  // The model arrives: exactly one ask, drawn by the panel, and the explanation clears.
+  assert.deepEqual(coverageOf(), [])
+  assert.doesNotMatch(el().textContent, /Loading this ask/)
+  assert.deepEqual([...el().querySelectorAll('[data-local-option]')].map(b => b.textContent), ['Red', 'Green'])
+  // The model arrives: exactly one ask, drawn by the panel, and user-steps drops its local options with zero duplication.
   seed('S1', model({ needs_you: [askRow(r)] }))
   await settle()
   assert.equal(el().querySelectorAll('[data-ask-binding]').length, 1)
+  assert.equal(el().querySelectorAll('[data-local-option]').length, 0)
   assert.deepEqual(coverageOf(), [])
 })
 
-test('unsupported backend/profile: alert plus explicit unavailable state; recovery to exactly one ask', async () => {
+test('cold load: clicking a local option before session-panel loads posts the canonical decision immediately', async () => {
+  const r = ask(), posts = []
+  backend.requests.S1 = [r]
+  const api = window.hermesDesktop.api
+  window.hermesDesktop.api = async req => {
+    if (req.method === 'POST' && req.path.endsWith('/decisions')) {
+      posts.push(req)
+      return { request: { ...r, resolution: { operationId: 'op-fast', choiceId: req.body.choiceId, revision: 1 } }, operation: { operationId: 'op-fast', dispatchState: 'pending' } }
+    }
+    if (req.path.includes('/operations/op-fast')) {
+      return { request: { ...r, state: 'resolved', resolution: { operationId: 'op-fast', choiceId: 'c0', revision: 1 } }, operation: { operationId: 'op-fast', dispatchState: 'delivered' } }
+    }
+    return api(req)
+  }
+  try {
+    await show(composerTop()); await settle()
+    const red = [...el().querySelectorAll('[data-local-option]')].find(b => b.textContent === 'Red')
+    assert.ok(red, 'Red option rendered locally while panel is loading')
+    await React.act(async () => { red.click(); await flush() })
+    await settle()
+    assert.equal(posts.length, 1)
+    assert.equal(posts[0].path, `/api/plugins/user-steps/requests/${r.requestId}/decisions`)
+    assert.equal(posts[0].body.choiceId, 'c0')
+    assert.equal(posts[0].body.revisionText, 'Red')
+  } finally { window.hermesDesktop.api = api }
+})
+
+test('unsupported backend/profile: alert plus immediate local options; recovery hands off to exactly one ask', async () => {
   const r = ask()
   backend.requests.S1 = [r]; backend.feed = '404'
   await show(composerTop()); await settle()
   await panel.feedCatchUp({ connectionId: 'C1', profile: 'default', sessions: ['S1'] }); await settle()
   assert.ok(el().querySelector('[data-session-panel-error][role=alert]'))
-  assert.deepEqual(coverageOf(), ['unsupported'])
+  assert.deepEqual(coverageOf(), [])
+  assert.deepEqual([...el().querySelectorAll('[data-local-option]')].map(b => b.textContent), ['Red', 'Green'])
   assert.ok(el().querySelector('[data-session-panel-error]').closest('[data-panel-body]'), 'error in the bounded body too')
   panel.resetFeedForTests(); backend.feed = 'ok'
   seed('S1', model({ needs_you: [askRow(r)] }))
   await settle()
   assert.equal(el().querySelectorAll('[data-ask-binding]').length, 1, 'recovered: exactly one ask')
+  assert.equal(el().querySelectorAll('[data-local-option]').length, 0, 'handed off to panel without duplication')
   assert.deepEqual(coverageOf(), [])
   assert.ok(el().querySelectorAll('[data-action-queue]').length <= 1)
 })
@@ -177,12 +218,12 @@ test('unmounted panel contribution: no queue anywhere and an explicit error, not
   } finally { steps.panelWait.ms = wait }
 })
 
-test('owner qualification: the same request id drawn for another gateway is not coverage', async () => {
+test('owner qualification: the same request id drawn for another gateway is not coverage, so local options render', async () => {
   const r = ask()
   backend.requests.S1 = [r]
   seed('S1', model({ needs_you: [askRow(r, { gatewayId: 'G2' })] }))
   await show(composerTop()); await settle()
-  assert.deepEqual(coverageOf(), ['omitted'])
+  assert.deepEqual([...el().querySelectorAll('[data-local-option]')].map(b => b.textContent), ['Red', 'Green'])
 })
 
 test('session switch: coverage is per exact route, never carried to another chat', async () => {
@@ -190,14 +231,15 @@ test('session switch: coverage is per exact route, never carried to another chat
   backend.requests.S1 = [a]; backend.requests.S2 = [b]
   seed('S1', model({ needs_you: [askRow(a)] }))
   await show(composerTop()); await settle()
-  assert.deepEqual(coverageOf(), [])
+  assert.equal(el().querySelectorAll('[data-local-option]').length, 0)
   focus('S2')
   await show(composerTop()); await settle()
-  assert.deepEqual(coverageOf(), ['loading'], 'S2 has no model yet')
+  assert.deepEqual([...el().querySelectorAll('[data-local-option]')].map(b => b.textContent), ['Red', 'Green'], 'S2 has no model yet, so options render immediately locally')
   assert.equal(panel.hostsQueue({ connectionId: 'C1', profile: 'default', session: 'S1' }), false)
   assert.equal(panel.hostsQueue({ connectionId: 'C1', profile: 'default', session: 'S2' }), true)
   seed('S2', model({ needs_you: [askRow(b)] }))
   await settle()
+  assert.equal(el().querySelectorAll('[data-local-option]').length, 0, 'S2 model arrived: handed off')
   assert.deepEqual(coverageOf(), [])
 })
 
@@ -206,9 +248,10 @@ test('newer revision: an older drawn revision is not coverage until the model ca
   backend.requests.S1 = [r]
   seed('S1', model({ needs_you: [askRow(r, { revision: 1 })] }))
   await show(composerTop()); await settle()
-  assert.deepEqual(coverageOf(), ['omitted'])
+  assert.deepEqual([...el().querySelectorAll('[data-local-option]')].map(b => b.textContent), ['Red', 'Green'])
   seed('S1', model({ needs_you: [askRow(r)] }))
   await settle()
+  assert.equal(el().querySelectorAll('[data-local-option]').length, 0)
   assert.deepEqual(coverageOf(), [])
 })
 
@@ -220,7 +263,8 @@ test('collapse removes rows and counted asks; the header toggle stays; expanding
   backend.requests.S1 = [r, stray]
   seed('S1', model({ needs_you: [askRow(r), askRow(stray)] }))
   await show(composerTop()); await settle()
-  assert.equal(el().querySelectorAll('[data-action-request]').length, 2, 'withdraw rows while expanded')
+  assert.equal(el().querySelectorAll('[data-panel-row]').length, 2, 'two unified ask cards while expanded')
+  assert.equal(el().querySelectorAll('[data-action-request]').length, 0, 'zero duplicate companion rows')
   await collapse()
   const body = el().querySelector('[data-panel-body]')
   assert.ok(body.hasAttribute('data-body-collapsed'))
@@ -231,7 +275,7 @@ test('collapse removes rows and counted asks; the header toggle stays; expanding
   assert.equal(el().querySelectorAll('[data-action-queue]').length, 1, 'companion stays mounted for recovery')
   await collapse()
   assert.equal(el().querySelector('[data-panel-body]').hasAttribute('data-body-collapsed'), false)
-  assert.equal(el().querySelectorAll('[data-action-request]').length, 2)
+  assert.equal(el().querySelectorAll('[data-action-request]').length, 0)
   assert.equal(el().querySelectorAll('[data-panel-row]').length, 2)
 })
 
@@ -255,7 +299,7 @@ test('collapsed panel keeps recorded-delivery Check status / Retry visible', asy
   } finally { window.hermesDesktop.api = api }
 })
 
-test('collapsed panel keeps an open ask the model omits visible, with its explanation', async () => {
+test('collapsed panel keeps an open ask the model omits visible, with local clickable options', async () => {
   const counted = ask()
   backend.requests.S1 = [counted]
   seed('S1', model({ needs_you: [askRow(counted)], running: [lineRow('t1')] }))
@@ -268,7 +312,7 @@ test('collapsed panel keeps an open ask the model omits visible, with its explan
   assert.equal(rows.length, 1, 'only the uncounted ask is drawn')
   assert.ok(rows[0].textContent.includes(omitted.title))
   assert.equal(hiddenNode(rows[0]), false)
-  assert.deepEqual(coverageOf(), ['omitted'])
+  assert.deepEqual([...rows[0].querySelectorAll('[data-local-option]')].map(b => b.textContent), ['Red', 'Green'])
   assert.ok(el().querySelector('[data-session-panel]').hasAttribute('data-collapsed'), 'the panel stays collapsed')
 })
 
@@ -286,21 +330,21 @@ test('collapsed panel keeps a queue read error visible', async () => {
   } finally { window.hermesDesktop.api = api }
 })
 
-test('collapsed panel keeps a counted ask\'s failed-withdraw error visible (not quiet, so not hidden)', async () => {
+test('collapsed panel keeps an omitted ask\'s failed-withdraw error visible (not quiet, so not hidden)', async () => {
   const r = ask()
   backend.requests.S1 = [r]
   const api = window.hermesDesktop.api
   window.hermesDesktop.api = async req => { if (req.path.endsWith('/withdraw')) throw Error('503: backend down'); return api(req) }
   try {
-    seed('S1', model({ needs_you: [askRow(r)] }))
+    seed('S1', model({ running: [lineRow('t1')] }))
     await show(composerTop()); await settle()
     await React.act(async () => { el().querySelector('[data-withdraw-request]').click(); await flush() }); await settle()
     assert.ok(el().querySelector('[data-withdraw-error]'), 'withdraw failed while expanded')
     await collapse(); await settle()
     assert.ok(el().querySelector('[data-session-panel]').hasAttribute('data-collapsed'))
-    assert.equal(el().querySelectorAll('[data-panel-row]').length, 0, 'the counted ask row is gone with the canonical rows')
+    assert.equal(el().querySelectorAll('[data-panel-row]').length, 0, 'canonical rows are gone')
     const error = el().querySelector('[data-action-request] [data-withdraw-error]')
-    assert.ok(error, 'the counted ask keeps its unresolved withdraw error while collapsed')
+    assert.ok(error, 'failed withdraw error remains visible while collapsed')
     assert.equal(hiddenNode(error), false)
   } finally { window.hermesDesktop.api = api }
 })
@@ -335,11 +379,11 @@ test('idle chat: an empty model and no requests paint nothing, and a later ask s
   assert.equal(frame.style.padding, '0px')
   assert.ok(!/1px/.test(frame.style.borderBottom), `no border: ${frame.style.borderBottom}`)
   assert.equal(frame.querySelectorAll('[data-action-queue]').length, 0)
-  // The companion is still mounted (polling): a new ask shows up in a real frame.
+  // The companion is still mounted (polling): a new ask shows up in a real frame with immediate local options.
   const r = ask(); backend.requests.S1 = [r]
   await React.act(async () => { await steps.refreshRequests() }); await settle()
   assert.equal(el().querySelector('[data-session-panel]').getAttribute('data-panel-frame'), 'bare')
-  assert.deepEqual(coverageOf(), ['empty'])
+  assert.deepEqual([...el().querySelectorAll('[data-local-option]')].map(b => b.textContent), ['Red', 'Green'])
 })
 
 test('mixed-version: an older panel without hostsQueue keeps its quiet queue, no false "not showing" line', async () => {
@@ -397,4 +441,140 @@ test('late registration and hot reload attach exactly one companion', async () =
   await show(composerTop()); await settle()
   assert.equal(el().querySelectorAll('[data-action-queue]').length, 1, 'exactly one queue after reload')
   assert.equal(el().querySelectorAll('[data-session-panel]').length, 1)
+})
+
+test('unified question card: input-only ask renders Needs your answer, inline context, numbered questions, inline reply input, and Not needed — zero Choose A and zero duplicate companion row', async () => {
+  const r = ask({
+    kind: 'input',
+    title: 'Confirm weekly digest settings',
+    choices: [{ id: 'answer-text', label: 'Answer in your own words', effect: 'answer' }]
+  })
+  backend.requests.S1 = [r]
+  const posts = []
+  const api = window.hermesDesktop.api
+  window.hermesDesktop.api = async req => {
+    if (req.method === 'POST') {
+      posts.push(req)
+      if (req.path.endsWith('/decisions')) {
+        return {
+          request: { ...r, state: 'resolved', resolution: { operationId: 'op-q1', choiceId: req.body.choiceId, revision: 1 } },
+          operation: { operationId: 'op-q1', dispatchState: 'delivered', idempotencyKey: req.body.idempotencyKey }
+        }
+      }
+      if (req.path.endsWith('/withdraw')) {
+        return { request: { ...r, state: 'withdrawn' } }
+      }
+    }
+    return api(req)
+  }
+  try {
+    seed('S1', model({
+      needs_you: [askRow(r, {
+        extra: {
+          ask_kind: 'question',
+          options: [],
+          situation: 'We finished building the weekly digest pipeline and need two settings before enabling it.',
+          questions: ['What title should appear at the top?', 'Which Slack channel should receive it?'],
+          why_you: 'Only you can pick the target Slack channel.',
+          if_skipped: 'Digest remains paused until configured.',
+          allow_free_text: true,
+          free_text_choice_id: 'answer-text',
+          free_text_label: 'Answer in your own words',
+          details: []
+        }
+      })]
+    }))
+    await show(composerTop()); await settle()
+    // Zero duplicate companion row from user-steps.
+    assert.equal(el().querySelectorAll('[data-action-request]').length, 0)
+    const card = el().querySelector('[data-ask-row]')
+    assert.ok(card)
+    assert.equal(card.querySelector('[data-ask-kind]').textContent, 'Needs your answer')
+    assert.equal(card.querySelector('[data-ask-situation]').textContent, 'We finished building the weekly digest pipeline and need two settings before enabling it.')
+    assert.deepEqual([...card.querySelectorAll('[data-ask-question-item]')].map(n => n.textContent), [
+      'What title should appear at the top?',
+      'Which Slack channel should receive it?'
+    ])
+    assert.match(card.querySelector('[data-ask-if-skipped]').textContent, /Digest remains paused/)
+    assert.equal(card.querySelectorAll('[data-choice-letter]').length, 0, 'never renders fake [A] Answer in your own words | Choose A')
+    assert.equal(card.querySelector('[data-ask-details]'), null, 'no collapsed Details when details[] is empty')
+    assert.ok(card.querySelector('[data-ask-withdraw]'), 'Not needed button rendered on card')
+    const textarea = card.querySelector('[data-ask-reply-input]')
+    assert.ok(textarea, 'inline reply textarea is immediately open for question cards')
+    await React.act(async () => {
+      Object.getOwnPropertyDescriptor(dom.window.HTMLTextAreaElement.prototype, 'value').set.call(textarea, 'Monday Digest in #ops')
+      textarea.dispatchEvent(new dom.window.Event('input', { bubbles: true }))
+      await flush()
+    })
+    await React.act(async () => { card.querySelector('[data-ask-reply-send]').click(); await flush() })
+    await settle()
+    const decidePost = posts.find(p => p.path.endsWith('/decisions'))
+    assert.ok(decidePost, 'inline reply submitted canonical decision POST')
+    assert.equal(decidePost.body.choiceId, 'answer-text')
+    assert.equal(decidePost.body.revisionText, 'Monday Digest in #ops')
+  } finally { window.hermesDesktop.api = api }
+})
+
+test('unified decision card: renders Needs your decision, inline context, per-option consequences, Recommended badge + reason, Not needed, and Or reply toggle — zero duplicate companion row', async () => {
+  const r = ask({
+    kind: 'choice',
+    title: 'Pick rollout strategy',
+    choices: [
+      { id: 'c0', label: 'Canary first', effect: 'answer' },
+      { id: 'c1', label: 'Full fleet', effect: 'answer' },
+      { id: 'answer-text', label: 'Answer in your own words', effect: 'answer' }
+    ]
+  })
+  backend.requests.S1 = [r]
+  const withdrawPosts = []
+  const api = window.hermesDesktop.api
+  window.hermesDesktop.api = async req => {
+    if (req.method === 'POST' && req.path.endsWith('/withdraw')) {
+      withdrawPosts.push(req)
+      return { request: { ...r, state: 'withdrawn' } }
+    }
+    return api(req)
+  }
+  try {
+    seed('S1', model({
+      needs_you: [askRow(r, {
+        extra: {
+          ask_kind: 'decision',
+          situation: 'Staging checks are green; choose the production blast radius.',
+          tried: 'Verified p95 latency < 20ms on staging.',
+          why_you: 'Only you can approve production rollout risk.',
+          allow_free_text: true,
+          free_text_choice_id: 'answer-text',
+          free_text_label: 'Answer in your own words',
+          options: [
+            { letter: 'A', name: 'Canary first', choice_id: 'c0', consequence: '10% traffic for 15m; instant rollback.', detail: '10% traffic for 15m; instant rollback.', recommended: true, reason: 'Minimal blast radius.' },
+            { letter: 'B', name: 'Full fleet', choice_id: 'c1', consequence: '100% traffic immediately.', detail: '100% traffic immediately.', recommended: false, reason: '' }
+          ]
+        }
+      })]
+    }))
+    await show(composerTop()); await settle()
+    assert.equal(el().querySelectorAll('[data-action-request]').length, 0, 'zero duplicate companion row')
+    const card = el().querySelector('[data-ask-row]')
+    assert.equal(card.querySelector('[data-ask-kind]').textContent, 'Needs your decision')
+    assert.equal(card.querySelector('[data-ask-situation]').textContent, 'Staging checks are green; choose the production blast radius.')
+    assert.match(card.querySelector('[data-ask-tried]').textContent, /Verified p95 latency/)
+    const optA = card.querySelector('[data-choice-letter="A"]')
+    assert.ok(optA.hasAttribute('data-recommended-row'))
+    assert.match(optA.textContent, /Recommended/)
+    assert.equal(optA.querySelector('[data-option-detail]').textContent, '10% traffic for 15m; instant rollback.')
+    assert.equal(optA.querySelector('[data-option-reason]').textContent, 'Why: Minimal blast radius.')
+    // Free-text input starts collapsed behind the subtle toggle on decision cards, and opens on click.
+    assert.equal(card.querySelector('[data-ask-reply-input]'), null)
+    const toggle = card.querySelector('[data-ask-reply-toggle]')
+    assert.ok(toggle, 'decision card offers Or reply in your own words toggle')
+    await React.act(async () => { toggle.click(); await flush() })
+    assert.ok(card.querySelector('[data-ask-reply-input]'), 'clicking toggle opens inline reply input')
+    // Clicking Not needed posts directly to /withdraw.
+    await React.act(async () => { card.querySelector('[data-ask-withdraw]').click(); await flush() })
+    await settle()
+    assert.equal(withdrawPosts.length, 1)
+    assert.equal(withdrawPosts[0].path, `/api/plugins/user-steps/requests/${r.requestId}/withdraw`)
+    assert.equal(withdrawPosts[0].body.expectedRevision, 1)
+  } finally { window.hermesDesktop.api = api }
 })

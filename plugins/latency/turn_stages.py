@@ -82,35 +82,11 @@ def join(rows):
 def ingest(store, samples, now):
     """Bounded separate projection; never inflate existing turn histograms."""
     admitted = [r for r in samples if r['metric'] in METRICS]
-    inserted = 0
-    with store._connection() as db:
-        db.execute('CREATE TABLE IF NOT EXISTS turn_spans '
-                   '(trace TEXT, span TEXT, start REAL, sample TEXT, PRIMARY KEY(trace,span,sample))')
-        for row in admitted:
-            if not valid(row):
-                raise ValueError('invalid turn stage')
-            inserted += db.execute('INSERT OR IGNORE INTO turn_spans VALUES (?,?,?,?)',
-                                   (row['trace_id'], row['span_id'], row['start'], json.dumps(row, sort_keys=True))).rowcount
-        db.execute('DELETE FROM turn_spans WHERE start<?', (now-RETENTION,))
-        # Keep whole traces, not arbitrary stage rows. Five stages per trace in
-        # ordinary operation; malformed/conflicting inputs also have a hard cap.
-        db.execute('DELETE FROM turn_spans WHERE trace NOT IN '
-                   '(SELECT trace FROM turn_spans GROUP BY trace ORDER BY MAX(start) DESC,trace LIMIT ?)', (MAX_TRACES,))
-        db.execute('DELETE FROM turn_spans WHERE rowid NOT IN '
-                   '(SELECT rowid FROM turn_spans ORDER BY start DESC,rowid DESC LIMIT ?)', (MAX_TRACES*10,))
-    return inserted
+    for row in admitted:
+        if not valid(row):
+            raise ValueError('invalid turn stage')
+    return store.ingest_turn_spans(admitted, now, RETENTION, MAX_TRACES)
 
 
 def latest(store, since, until):
-    with store._connection() as db:
-        exists = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='turn_spans'").fetchone()
-        if not exists:
-            return join([])
-        # Select a root, then load ALL rows of that trace to detect ambiguity.
-        roots = db.execute('SELECT trace,sample FROM turn_spans WHERE start>=? AND start<=? '
-                           'ORDER BY start DESC,trace,span', (since, until))
-        trace = next((t for t, raw in roots if json.loads(raw)['metric'] == 'turn.send'), None)
-        if trace is None:
-            return join([])
-        rows = [json.loads(raw) for (raw,) in db.execute('SELECT sample FROM turn_spans WHERE trace=?', (trace,))]
-    return join(rows)
+    return join(store.latest_turn_span_rows(since, until))

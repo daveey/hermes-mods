@@ -19,6 +19,7 @@ import time
 from .collector import ident, iso, readiness, operational_evidence, readiness_evidence
 from .health import State, project, Policy
 from .models import validate
+from .pg_client import CPHTTPError, RunnersCPClient, aurora_runners_config
 
 try:
     import msgspec
@@ -460,8 +461,36 @@ class Service:
     def _read(self):
         """The decoded snapshot and maintenance overlay, re-read only when the state file's key moved."""
         path = str(self.path)
-        key = _file_key(path)  # before the read: a write racing it moves the key again
         now = time.monotonic()
+        aurora = aurora_runners_config(self.path)
+        if aurora is not None:
+            cp = RunnersCPClient(*aurora)
+            with _MEMO_LOCK:
+                memo = _READS.get(path)
+            if memo is not None and isinstance(memo.key, tuple) and memo.key and memo.key[0] == 'aurora' and 0 <= now - memo.read_at < 2.0:
+                return memo
+            prev_etag = memo.key[1] if (memo is not None and isinstance(memo.key, tuple) and len(memo.key) >= 2 and memo.key[0] == 'aurora') else None
+            res = cp.get_cache('snapshot', if_none_match=prev_etag, include_maintenance=True)
+            etag = res.get('etag') or ''
+            maint_rows = res.get('maintenance')
+            overlay = tuple((r[0], r[1]) for r in maint_rows) if maint_rows is not None else None
+            if res.get('unchanged') and memo is not None:
+                text, snapshot, generation = memo.text, memo.snapshot, memo.generation
+            else:
+                text = res.get('payload')
+                if memo is not None and memo.text == text:
+                    snapshot, generation = memo.snapshot, memo.generation
+                else:
+                    snapshot, generation = (_decode_snapshot(text) if text else None), next(_GENERATION)
+            fresh = _Read(('aurora', etag), now, text, snapshot, generation, overlay)
+            with _MEMO_LOCK:
+                if path not in _READS and len(_READS) >= MEMO_PATHS_MAX:
+                    oldest = next(iter(_READS))
+                    del _READS[oldest]
+                    _RESULTS.pop(oldest, None)
+                _READS[path] = fresh
+            return fresh
+        key = _file_key(path)  # before the read: a write racing it moves the key again
         with _MEMO_LOCK:
             memo = _READS.get(path)
         if memo is not None and memo.key == key and 0 <= now - memo.read_at < REUSE_MAX_S:
@@ -748,17 +777,41 @@ class Service:
         inventory=self._inventory(snap)
         runner=next((r for r in inventory['data']['runners'] if r['id']==runner_id),None)
         if runner is None: raise KeyError('not_found')
-        db=connect(self.path)
-        try:
-            # JSON filtering occurs before LIMIT; do not silently lose older matching rows.
-            observations=[json.loads(r[0]) for r in db.execute(OBSERVATION_HISTORY_SQL,(runner_id,history_limit))]
-            incidents=[json.loads(r[0]) for r in db.execute(INCIDENT_HISTORY_SQL,(runner_id,100))]
-            repairs=[]
-            if principal and self.config['features']['repair_sessions'] and db.execute("SELECT 1 FROM sqlite_master WHERE name='repair_domain_records'").fetchone():
-                scope='host:'+runner['host_id'] if runner.get('host_id') else 'runner:'+runner_id
-                owner=json.dumps(inventory['meta']['owner'],sort_keys=True,separators=(',',':'),ensure_ascii=True)
-                repairs=[json.loads(r[0]) for r in db.execute('SELECT payload FROM repair_domain_records WHERE scope=? AND principal=? AND owner=? ORDER BY rowid DESC LIMIT 100',(scope,principal,owner))]
-        finally: db.close()
+        aurora = aurora_runners_config(self.path)
+        if aurora is not None:
+            cp = RunnersCPClient(*aurora)
+            observations = cp.request(
+                "GET",
+                "/v1/stores/runners/records/by-entity",
+                params={"namespace": cp.namespace, "kind": "Observation", "entity_id": runner_id, "limit": history_limit},
+            ).get("records", [])
+            incidents = cp.request(
+                "GET",
+                "/v1/stores/runners/records/by-entity",
+                params={"namespace": cp.namespace, "kind": "Incident", "entity_id": runner_id, "limit": 100},
+            ).get("records", [])
+            repairs = []
+            if principal and self.config['features']['repair_sessions']:
+                scope = 'host:' + runner['host_id'] if runner.get('host_id') else 'runner:' + runner_id
+                owner = json.dumps(inventory['meta']['owner'], sort_keys=True, separators=(',', ':'), ensure_ascii=True)
+                qres = cp.request(
+                    "POST",
+                    "/v1/stores/runners/repairs/records/query",
+                    payload={"namespace": cp.namespace, "mode": "by_scope", "scope": scope, "principal": principal, "owner": owner, "limit": 100},
+                )
+                repairs = [json.loads(p) for p in qres.get("rows", [])]
+        else:
+            db=connect(self.path)
+            try:
+                # JSON filtering occurs before LIMIT; do not silently lose older matching rows.
+                observations=[json.loads(r[0]) for r in db.execute(OBSERVATION_HISTORY_SQL,(runner_id,history_limit))]
+                incidents=[json.loads(r[0]) for r in db.execute(INCIDENT_HISTORY_SQL,(runner_id,100))]
+                repairs=[]
+                if principal and self.config['features']['repair_sessions'] and db.execute("SELECT 1 FROM sqlite_master WHERE name='repair_domain_records'").fetchone():
+                    scope='host:'+runner['host_id'] if runner.get('host_id') else 'runner:'+runner_id
+                    owner=json.dumps(inventory['meta']['owner'],sort_keys=True,separators=(',',':'),ensure_ascii=True)
+                    repairs=[json.loads(r[0]) for r in db.execute('SELECT payload FROM repair_domain_records WHERE scope=? AND principal=? AND owner=? ORDER BY rowid DESC LIMIT 100',(scope,principal,owner))]
+            finally: db.close()
         monitoring, jobs = self._job_evidence(snap, runner, history_limit)
         return dict(meta=inventory['meta'],data=dict(runner=runner,observations=observations,incidents=incidents,repairs=repairs,jobs=[],job_monitoring=monitoring,observed_jobs=jobs))
 
@@ -797,6 +850,18 @@ class Service:
         allowed={s['id'] for s in c['scopes']}|{h['resource_id'] for h in c['hosts']}|{r['id'] for r in inv['data']['runners']}
         if not set(request['target_ids'])<=allowed: raise ValueError('unsafe_target')
         targets=json.dumps(sorted(request['target_ids'])); now=self.clock()
+        aurora = aurora_runners_config(self.path)
+        if aurora is not None:
+            cp = RunnersCPClient(*aurora)
+            try:
+                res = cp.refresh_request(request['idempotency_key'], targets, ident('collection'), now)
+            except CPHTTPError as exc:
+                if exc.status == 409:
+                    raise ValueError(exc.detail or 'idempotency_conflict') from exc
+                if exc.status == 429:
+                    raise RuntimeError(exc.detail or 'rate_limited') from exc
+                raise
+            return dict(meta=inv['meta'], data=dict(id=res['id'], state=res['state'], target_ids=request['target_ids']))
         db=connect(self.path,write=True)
         try:
             db.execute('BEGIN IMMEDIATE')

@@ -13,10 +13,129 @@ from __future__ import annotations
 import contextlib
 import json
 import math
+import os
 import sqlite3
 import threading
+import urllib.error
+import urllib.parse
+import urllib.request
 from pathlib import Path
 from typing import Iterable, Iterator, Optional
+
+_TRUTHY = frozenset({"1", "true", "yes", "on"})
+_FALSY = frozenset({"0", "false", "no", "off"})
+_DEFAULT_CP_URL = "http://127.0.0.1:8780"
+_ENV_FILE_CACHE: dict[str, tuple[int, dict[str, str]]] = {}
+
+
+def _read_env_file(path: Path) -> dict[str, str]:
+    key = str(path)
+    try:
+        st = path.stat()
+    except OSError:
+        return {}
+    cached = _ENV_FILE_CACHE.get(key)
+    if cached is not None and cached[0] == st.st_mtime_ns:
+        return cached[1]
+    parsed: dict[str, str] = {}
+    try:
+        with path.open("r", encoding="utf-8") as fh:
+            for line in fh:
+                s = line.strip()
+                if not s or s.startswith("#") or "=" not in s:
+                    continue
+                k, v = s.split("=", 1)
+                k = k.strip()
+                v = v.strip().strip('"').strip("'")
+                if k and v:
+                    parsed[k] = v
+    except OSError:
+        return {}
+    _ENV_FILE_CACHE[key] = (st.st_mtime_ns, parsed)
+    return parsed
+
+
+def _is_live_throughput_path(path: Path) -> tuple[bool, str]:
+    resolved = path.expanduser().resolve()
+    roots: list[Path] = []
+    env_home = os.environ.get("HERMES_HOME", "").strip()
+    if env_home:
+        roots.append(Path(env_home).expanduser().resolve())
+    default_home = (Path.home() / ".hermes").resolve()
+    if default_home not in roots:
+        roots.append(default_home)
+    for root in roots:
+        if resolved == root / "cache" / "throughput" / "series.sqlite":
+            return True, "default"
+        try:
+            rel = resolved.relative_to(root / "profiles")
+        except ValueError:
+            continue
+        if len(rel.parts) == 4 and rel.parts[1:] == ("cache", "throughput", "series.sqlite"):
+            return True, f"profile:{rel.parts[0]}"
+    return False, "default"
+
+
+def _aurora_throughput_config(path: Path) -> Optional[tuple[str, str, str]]:
+    explicit = os.environ.get("HERMES_AURORA_THROUGHPUT", "").strip().lower()
+    if explicit in _FALSY:
+        return None
+    force = (
+        explicit in _TRUTHY
+        or os.environ.get("HERMES_AURORA_STORES_FORCE", "").strip().lower() in _TRUTHY
+    )
+    is_live, namespace = _is_live_throughput_path(path)
+    if not force and not is_live:
+        return None
+    custom_ns = os.environ.get("HERMES_AURORA_STORE_NAMESPACE", "").strip()
+    if custom_ns:
+        namespace = custom_ns
+    hermes_root = Path(os.environ.get("HERMES_HOME", "").strip() or (Path.home() / ".hermes")).expanduser()
+    dot_env = _read_env_file(hermes_root / ".env") if is_live else {}
+    primary_raw = (
+        os.environ.get("HERMES_AURORA_PRIMARY", "").strip().lower()
+        or os.environ.get("HERMES_AURORA_STORES", "").strip().lower()
+        or dot_env.get("HERMES_AURORA_PRIMARY", "").strip().lower()
+        or dot_env.get("HERMES_AURORA_STORES", "").strip().lower()
+    )
+    if not force and primary_raw not in _TRUTHY:
+        return None
+    cp_url = (
+        os.environ.get("HERMES_AURORA_CP_URL", "").strip()
+        or dot_env.get("HERMES_AURORA_CP_URL", "").strip()
+        or _DEFAULT_CP_URL
+    ).rstrip("/")
+    token = (
+        os.environ.get("HERMES_AURORA_CP_TOKEN", "").strip()
+        or os.environ.get("HERMES_CP_API_TOKEN", "").strip()
+        or os.environ.get("HERMES_CONTROL_PLANE_TOKEN", "").strip()
+    )
+    if not token:
+        cp_env = _read_env_file(hermes_root / "aurora-cp.env")
+        token = (
+            cp_env.get("HERMES_AURORA_CP_TOKEN", "")
+            or cp_env.get("HERMES_CP_API_TOKEN", "")
+            or cp_env.get("HERMES_CONTROL_PLANE_TOKEN", "")
+            or dot_env.get("HERMES_AURORA_CP_TOKEN", "")
+            or dot_env.get("HERMES_CP_API_TOKEN", "")
+        )
+    return cp_url, token, namespace
+
+
+def _cp_request(base_url: str, token: str, method: str, endpoint: str, payload=None, params=None, timeout: float = 15.0):
+    url = f"{base_url}{endpoint}"
+    if params:
+        url = f"{url}?{urllib.parse.urlencode(params)}"
+    headers = {"Accept": "application/json"}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    data = None
+    if payload is not None:
+        data = json.dumps(payload).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8"))
 
 RETENTION_S = 8 * 24 * 3600
 SPREAD_MAX_MIN = 5  # a gap of up to this many minutes is spread evenly; longer gaps are stored as missing
@@ -176,8 +295,11 @@ def counter_delta(prev: float, cur: float) -> float:
 class Store:
     def __init__(self, path: Path):
         self.path = Path(path)
-        self.path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.Lock()
+        self._aurora = _aurora_throughput_config(self.path)
+        if self._aurora is not None:
+            return
+        self.path.parent.mkdir(parents=True, exist_ok=True)
         with self._conn() as c:
             # WAL is persistent in the db file: set it once, and read the row it returns. An unread row leaves the
             # statement active until its cursor is freed, and a COMMIT on that connection then fails with
@@ -200,6 +322,22 @@ class Store:
         """Write minute rows. ``replace=False`` keeps an existing non-NULL value (a gap fill never erases data)."""
         rows = list(rows)
         if not rows:
+            return
+        if self._aurora is not None:
+            base_url, token, ns = self._aurora
+            _cp_request(
+                base_url,
+                token,
+                "POST",
+                "/v1/stores/throughput/put",
+                payload={
+                    "namespace": ns,
+                    "gateway": gateway,
+                    "metric": metric,
+                    "rows": [[int(m), v] for m, v in rows],
+                    "replace": bool(replace),
+                },
+            )
             return
         sql = ("INSERT INTO minutes(gateway, metric, minute, value) VALUES (?,?,?,?) "
                "ON CONFLICT(gateway, metric, minute) DO UPDATE SET value=excluded.value"
@@ -237,6 +375,24 @@ class Store:
         None/empty when the machine reports no model map). A model baseline is used only when taken at the scalar's
         previous baseline minute, so a model that is new, came back after being absent, or follows a period without
         a map starts from a baseline (its tokens stay in ``unreported``) instead of a stale cumulative."""
+        if self._aurora is not None:
+            base_url, token, ns = self._aurora
+            _cp_request(
+                base_url,
+                token,
+                "POST",
+                "/v1/stores/throughput/observe-token-counter",
+                payload={
+                    "namespace": ns,
+                    "gateway": gateway,
+                    "kind": kind,
+                    "minute": int(minute),
+                    "value": float(value),
+                    "at": at,
+                    "models": dict(models) if models else None,
+                },
+            )
+            return
         normalized = {}
         for key, cumulative in list((models or {}).items())[:MAX_MODELS]:
             name = model_name(key)
@@ -281,6 +437,23 @@ class Store:
         """Feed one cumulative counter reading. The first reading is only a baseline (no row). A reading whose
         report time ``at`` equals the baseline's is stale (the machine stopped reporting): nothing is written now,
         and the gap logic decides on the next fresh reading."""
+        if self._aurora is not None:
+            base_url, token, ns = self._aurora
+            _cp_request(
+                base_url,
+                token,
+                "POST",
+                "/v1/stores/throughput/observe-counter",
+                payload={
+                    "namespace": ns,
+                    "gateway": gateway,
+                    "metric": metric,
+                    "minute": int(minute),
+                    "value": float(value),
+                    "at": at,
+                },
+            )
+            return
         with self._lock, self._conn() as c:
             row = c.execute("SELECT minute, value, at FROM counters WHERE gateway=? AND metric=?",
                             (gateway, metric)).fetchone()
@@ -296,22 +469,62 @@ class Store:
                       "at=excluded.at", (gateway, metric, int(minute), float(value), at))
 
     def get_meta(self, key: str) -> Optional[str]:
+        if self._aurora is not None:
+            base_url, token, ns = self._aurora
+            res = _cp_request(
+                base_url,
+                token,
+                "GET",
+                f"/v1/stores/throughput/meta/{urllib.parse.quote(key, safe='')}",
+                params={"namespace": ns},
+            )
+            return res.get("value")
         with self._conn() as c:
             row = c.execute("SELECT value FROM meta WHERE key=?", (key,)).fetchone()
         return row[0] if row else None
 
     def set_meta(self, key: str, value: str):
+        if self._aurora is not None:
+            base_url, token, ns = self._aurora
+            _cp_request(
+                base_url,
+                token,
+                "PUT",
+                f"/v1/stores/throughput/meta/{urllib.parse.quote(key, safe='')}",
+                payload={"namespace": ns, "value": str(value)},
+            )
+            return
         with self._lock, self._conn() as c:
             c.execute("INSERT INTO meta(key, value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
                       (key, str(value)))
 
     def prune(self, now: float):
+        if self._aurora is not None:
+            base_url, token, ns = self._aurora
+            _cp_request(
+                base_url,
+                token,
+                "POST",
+                "/v1/stores/throughput/prune",
+                payload={"namespace": ns, "cutoff": int(now) - RETENTION_S},
+            )
+            return
         with self._lock, self._conn() as c:
             c.execute("DELETE FROM minutes WHERE minute < ?", (int(now) - RETENTION_S,))
 
     # --- reads --------------------------------------------------------------------------------------
     def reporters(self, now: float) -> set[tuple[str, str]]:
         """(gateway, metric) pairs with any row in the retention window."""
+        if self._aurora is not None:
+            base_url, token, ns = self._aurora
+            res = _cp_request(
+                base_url,
+                token,
+                "GET",
+                "/v1/stores/throughput/reporters",
+                params={"namespace": ns, "cutoff": int(now) - RETENTION_S},
+            )
+            return {(g, m) for g, m in res.get("reporters", [])}
         with self._conn() as c:
             return {(g, m) for g, m in c.execute(
                 "SELECT DISTINCT gateway, metric FROM minutes WHERE minute >= ?", (int(now) - RETENTION_S,))}
@@ -330,11 +543,22 @@ class Store:
         n = (until - since) // bucket_s
         out: dict[tuple[str, str], list[Optional[float]]] = {}
         cover: dict[tuple[str, str], list[int]] = {}
-        with self._conn() as c:
-            rows = batch_rows(
-                c, "SELECT gateway, metric, (minute - ?) / ?, SUM(value), COUNT(value) FROM minutes "
-                "WHERE minute >= ? AND minute < ? AND metric NOT GLOB '*:*' GROUP BY 1, 2, 3", 5,
-                (since, bucket_s, since, until))
+        if self._aurora is not None:
+            base_url, token, ns = self._aurora
+            res = _cp_request(
+                base_url,
+                token,
+                "GET",
+                "/v1/stores/throughput/bucketed-sampled",
+                params={"namespace": ns, "since": int(since), "until": int(until), "bucket_s": int(bucket_s)},
+            )
+            rows = res.get("rows", [])
+        else:
+            with self._conn() as c:
+                rows = batch_rows(
+                    c, "SELECT gateway, metric, (minute - ?) / ?, SUM(value), COUNT(value) FROM minutes "
+                    "WHERE minute >= ? AND minute < ? AND metric NOT GLOB '*:*' GROUP BY 1, 2, 3", 5,
+                    (since, bucket_s, since, until))
         for g, m, b, total, sampled in rows:
             arr = out.setdefault((g, m), [None] * n)
             cov = cover.setdefault((g, m), [0] * n)
@@ -347,6 +571,23 @@ class Store:
         """``{kind: {model: {minute: tokens summed over gateways}}}`` over ``[since, until)`` for the model rows
         (``unreported`` included: it marks the sampled minutes). Minutes where every gateway's row is NULL are
         absent."""
+        if self._aurora is not None:
+            base_url, token, ns = self._aurora
+            res = _cp_request(
+                base_url,
+                token,
+                "GET",
+                "/v1/stores/throughput/model-minutes",
+                params={"namespace": ns, "since": int(since), "until": int(until)},
+            )
+            kinds = res.get("kinds", {})
+            return {
+                k: {
+                    model: {int(minute): float(total) for minute, total in mins.items()}
+                    for model, mins in kinds.get(k, {}).items()
+                }
+                for k in MODEL_KINDS
+            }
         out: dict = {k: {} for k in MODEL_KINDS}
         with self._conn() as c:
             for kind in MODEL_KINDS:

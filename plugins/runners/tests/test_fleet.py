@@ -534,3 +534,116 @@ def test_unsynced_board_replica_is_not_waiting_or_running(tmp_path):
     # An unreadable replica of an unsynced board no longer blanks the count.
     (tmp_path / 'broken.db').write_bytes(b'not a sqlite database')
     assert [w['task'] for w in fleet.waiting_cards(tmp_path, lambda p: True, boards={'default'})] == ['t_live']
+
+
+def test_t01a22a04cf933352_reconciles_board_status_leases_and_unmet_parents(tmp_path):
+    """t_01a22a04cf933352: hub-replica 'ready' cards already running/done on the Board, leased elsewhere,
+    or blocked on open parents must not count as waiting for a free worker slot."""
+    db = sqlite3.connect(tmp_path / 'default.db')
+    db.execute(
+        'CREATE TABLE tasks (id TEXT, title TEXT, assignee TEXT, status TEXT, lease_holder TEXT, '
+        'lease_expires INTEGER, runs_on TEXT, created_on TEXT, workspace_kind TEXT, tenant TEXT, block_kind TEXT)'
+    )
+    db.execute('CREATE TABLE task_links (parent_id TEXT, child_id TEXT)')
+    db.executemany('INSERT INTO tasks VALUES (?,?,?,?,?,?,?,?,?,?,?)', [
+        ('t_board_running', 'Running on worker-a2', 'default', 'ready', None, None, '["pool:worker"]', 'hub', 'scratch', 'default', None),
+        ('t_board_done', 'Done on worker-a2', 'default', 'ready', None, None, '["pool:worker"]', 'hub', 'scratch', 'default', None),
+        ('t_leased', 'Active lease in shadow', 'default', 'ready', None, None, '["pool:worker"]', 'hub', 'scratch', 'default', None),
+        ('t_parent_open', 'Open parent', 'default', 'running', 'worker-a2', NOW + MIN, '["pool:worker"]', 'hub', 'scratch', 'default', None),
+        ('t_child_blocked', 'Waiting on open parent', 'default', 'ready', None, None, '["pool:worker"]', 'hub', 'scratch', 'default', None),
+        ('t_parent_done', 'Done parent', 'default', 'done', None, None, '["pool:worker"]', 'hub', 'scratch', 'default', None),
+        ('t_claimable', 'Actually claimable now', 'default', 'ready', None, None, '["pool:worker"]', 'hub', 'scratch', 'default', None),
+    ])
+    db.executemany('INSERT INTO task_links VALUES (?,?)', [
+        ('t_parent_open', 't_child_blocked'),
+        ('t_parent_done', 't_claimable'),
+    ])
+    db.commit()
+    db.close()
+
+    leases = [
+        dict(board='default', task='t_leased', title='Active lease in shadow', holder='worker-a2', started_at=100),
+        dict(board='default', task='t_parent_open', title='Open parent', holder='worker-a2', started_at=90),
+    ]
+    board_statuses = {
+        't_board_running': 'running',
+        't_board_done': 'done',
+    }
+    q = fleet.classify_queue(
+        tmp_path,
+        lambda p: p == 'default',
+        boards={'default'},
+        now_ms=NOW,
+        leases=leases,
+        board_statuses=board_statuses,
+    )
+    assert [w['task'] for w in q['waiting']] == ['t_claimable']
+    assert [p['task'] for p in q['parked']] == ['t_child_blocked']
+    assert q['parked'][0]['label'] == 'parked'
+    assert q['parked'][0]['wait'] == 'dependency_wait'
+
+
+def test_t01a22a04cf933352_scheduled_parked_paused_lane_and_governor_holds(tmp_path):
+    """t_01a22a04cf933352: scheduled cards are labelled 'parked' with their wait; paced/refusal/paused-lane
+    cards are 'held' with explicit hold_reason and excluded from WAITING."""
+    db = sqlite3.connect(tmp_path / 'default.db')
+    db.execute(
+        'CREATE TABLE tasks (id TEXT, title TEXT, assignee TEXT, status TEXT, lease_holder TEXT, '
+        'lease_expires INTEGER, runs_on TEXT, created_on TEXT, workspace_kind TEXT, tenant TEXT, block_kind TEXT)'
+    )
+    db.execute('CREATE TABLE task_wake_checks (task_id TEXT, kind TEXT, next_check_at INTEGER)')
+    db.executemany('INSERT INTO tasks VALUES (?,?,?,?,?,?,?,?,?,?,?)', [
+        ('t_sched', 'Scheduled CI watch', 'default', 'scheduled', None, None, '["pool:worker"]', 'hub', 'scratch', 'default', None),
+        ('t_paced', 'LLM paced card', 'default', 'ready', None, None, '["pool:worker"]', 'hub', 'scratch', 'default', None),
+        ('t_refusal', 'Refusal exhausted card', 'default', 'ready', None, None, '["pool:worker"]', 'hub', 'scratch', 'default', None),
+        ('t_paused_lane', 'Paused lane card', 'default', 'ready', None, None, '["pool:worker"]', 'hub', 'scratch', 'hermes', None),
+        ('t_ready_ok', 'Ready to run', 'default', 'ready', None, None, '["pool:worker"]', 'hub', 'scratch', 'default', None),
+    ])
+    db.execute("INSERT INTO task_wake_checks VALUES ('t_sched', 'ci', ?)", (int(NOW / 1000) + 300,))
+    db.commit()
+    db.close()
+
+    holds = {
+        't_paced': {'governor': 'llm_pool', 'detail': {'reason': 'reserve reached'}},
+        't_refusal': {'governor': 'refusal_fallback', 'detail': {'reason': 'all providers refused'}},
+    }
+    q = fleet.classify_queue(
+        tmp_path,
+        lambda p: p == 'default',
+        boards={'default'},
+        now_ms=NOW,
+        paused_lanes={'hermes'},
+        holds=holds,
+    )
+    assert [w['task'] for w in q['waiting']] == ['t_ready_ok']
+    assert len(q['parked']) == 1
+    assert q['parked'][0]['task'] == 't_sched'
+    assert q['parked'][0]['label'] == 'parked'
+    assert 'ci' in q['parked'][0]['wait']
+
+    held_by_id = {h['task']: h for h in q['held']}
+    assert set(held_by_id) == {'t_paced', 't_refusal', 't_paused_lane'}
+    assert held_by_id['t_paced']['hold_reason'] == 'llm_paced'
+    assert held_by_id['t_refusal']['hold_reason'] == 'refusal_exhausted'
+    assert held_by_id['t_paused_lane']['hold_reason'] == 'lane_paused'
+
+    reg = _registry(
+        hub=dict(labels=['linux', 'machine:hub'], max_card_runs=7),
+        **{'worker-a1': dict(labels=['linux', 'pool:worker'], max_card_runs=16)},
+    )
+    out = fleet.gateway_workers(
+        reg, [], NOW,
+        waiting=q['waiting'],
+        parked=q['parked'],
+        held=q['held'],
+        eligible=lambda card, name, pool: None if set(fleet._parse_runs_on(card.get('runs_on')) or []) <= set(pool[name]['labels']) else 'labels_mismatch',
+    )
+    m = {r['name']: r for r in out['machines']}
+    assert out['waiting'] == 1
+    assert out['parked'] == 1
+    assert out['held'] == 3
+    assert m['worker-a1']['waiting'] == 1 and m['worker-a1']['ineligible'] == 0
+    assert m['hub']['waiting'] == 0 and m['hub']['ineligible'] == 1
+    assert m['hub']['ineligible_pool_worker'] == 1
+    assert 'pool:worker cards run on workers, not the hub' in m['hub']['ineligible_note']
+    assert m['worker-a1']['ineligible_note'] is None

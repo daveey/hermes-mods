@@ -40,6 +40,19 @@ except ImportError:  # standalone plugin/spec loading
     preceding_plan = _confirmations.preceding_plan
     structured_confirmation = _confirmations.structured_confirmation
 
+try:
+    from . import brief_contract as _brief_contract
+except ImportError:  # standalone plugin/spec loading
+    import importlib.util
+    _brief_spec = importlib.util.spec_from_file_location(
+        'user_steps_brief_contract', Path(__file__).with_name('brief_contract.py'))
+    _brief_contract = importlib.util.module_from_spec(_brief_spec)
+    _brief_spec.loader.exec_module(_brief_contract)
+
+build_brief = _brief_contract.build_brief
+validate_brief = _brief_contract.validate_brief
+brief_allows_collapse = _brief_contract.brief_allows_collapse
+
 KINDS = ("approve", "do", "choose", "input")
 MAX_NEW_PER_REPLY = 5
 MAX_NEW_PER_HOUR = 12
@@ -290,6 +303,12 @@ def _step_sessions(*docs) -> set:
 def _ro_connect(path, timeout=10):
     """Read-only open. mode=ro fails on a WAL db while its -wal/-shm is absent (writers delete them on last close),
     so fall back to mode=rw + query_only, which reads the same data and never writes rows."""
+    if Path(path).name == 'actions.sqlite3':
+        bridge = _pg_bridge()
+        if bridge is not None:
+            pg = bridge.open_user_steps_pg(path, read_only=True, timeout=timeout)
+            if pg is not None:
+                return pg
     c = None
     try:
         c = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=timeout)
@@ -625,7 +644,14 @@ SYSTEM = """You read an AI assistant's final chat reply to its user and list wha
 or decide right now. Also say which previously-open steps are now resolved.
 
 Return ONLY JSON:
-{"steps":[{"text":"...","kind":"approve|do|choose|input","verbatim_span":"...","options":["..."]}],
+{"steps":[{"text":"...","kind":"approve|do|choose|input","verbatim_span":"...",
+  "context":"1-2 plain sentences on what happened, what is blocked, and what is at stake",
+  "tried":"what the assistant already checked/tried (omit if none)",
+  "why_you":"why only the user can decide or answer (omit if obvious)",
+  "questions":["exact literal question 1?", ...],
+  "options":[{"label":"...","consequence":"what happens if chosen (cost, time, reversible?)","recommended":true}],
+  "recommend_reason":"1-line reason why the recommended option is preferred (omit if none)",
+  "if_skipped":"what happens if skipped or left unanswered (omit if unstated)"}],
  "resolved":["<open step id>", ...],
  "repeats":[{"id":"<open step id>","verbatim_span":"..."}],
  "elsewhere":[{"title":"<exact ELSEWHERE title>","verbatim_span":"..."}]}
@@ -634,20 +660,28 @@ Kinds:
 - approve: the assistant proposes an action and waits for a go/no ("Want me to deploy it?", "OK to delete X?").
 - do: the user must perform something outside the chat (click, plug in, sign in, buy, test on a device),
   then tell the assistant it is done.
-- choose: the user must pick one of 2-4 named options. Put the options in "options", recommended first, each
-  under 40 characters. With more than 4 options use kind "input" with an empty "options" list instead (never
-  drop options to fit); the verbatim_span must still contain the whole question and its options.
-- input: the user must type information or an open answer (a name, a value, a free-form decision).
+- choose: the user must pick one of 2-4 named options. Put the options in "options" (as objects
+  {"label","consequence","recommended":true|false} or plain strings), recommended first, each label
+  under 40 characters. Copy each option's stated consequence from the reply (never invent one).
+  With more than 4 options use kind "input" with an empty "options" list instead (never drop options
+  to fit); the verbatim_span must still contain the whole question and its options.
+- input: the user must type information or an open answer (a name, a value, a free-form decision). Copy the
+  exact literal questions from the reply into "questions" — never summarize them as "the two questions".
 
 Rules:
 - Extract requests, never invent them. A recommendation or implementation plan is NOT a request to choose
-  or approve it. Do not add an "another option" choice that the reply never offered.
+  or approve it. Do not add an "another option" choice that the reply never offered. Never invent context,
+  consequences, or recommendations that are not grounded in the reply.
 - Only LIVE asks addressed to the user in THIS reply. Not: mentions of what the user could do someday,
   hypotheticals ("if you ever want...", "unless you..."), past asks, things already answered, asks to third
   parties, text inside code blocks or quotes, rhetorical questions, or the assistant's own next steps.
 - "text": one short imperative line for the user (<= 120 chars), e.g. "Approve deploying build 412 to prod".
 - "verbatim_span": an EXACT substring copied from the reply (one sentence or line) where the ask is made.
 - One step per distinct ask; at most 5.
+- A recap that only mentions questions or steps without stating them ("needs your two answers about X",
+  "answer the two questions", "steps are in the last step cards", "see above") is NOT a new standalone ask:
+  if an OPEN STEP already holds those questions/options, put it in "repeats"; otherwise omit it if it is only
+  a status report.
 - The user already sees every OPEN STEP as a tile. A sentence that only restates, reminds about or points at an
   OPEN STEP (the same decision, even reworded or summarised: "X is still waiting for your approval", "they stay in
   your list until you answer them", or the approve/change/decline menu of an open approval) is NOT a new step: put
@@ -1112,7 +1146,26 @@ def validate(raw_steps: Any, reply: str, open_steps: list[dict], dropped: Option
         kind = str(s.get("kind") or "").strip().lower()
         # Options keep their full text: migration only turns ones literally present in the
         # source into buttons, so a cut-off label would never match (or would show mid-word).
-        opts = [re.sub(r"\s+", " ", str(o)).strip()[:OPTION_MAX] for o in (s.get("options") or []) if str(o).strip()]
+        # Accept both rich option objects ({label, consequence, recommended}) and plain strings.
+        opts: list[str] = []
+        option_details: list[dict] = []
+        for raw_opt in (s.get("options") or []):
+            if isinstance(raw_opt, dict):
+                lbl = re.sub(r"\s+", " ", str(raw_opt.get("label") or raw_opt.get("text") or raw_opt.get("name") or "")).strip()[:OPTION_MAX]
+                if not lbl:
+                    continue
+                opts.append(lbl)
+                detail = {"label": lbl}
+                cons = re.sub(r"\s+", " ", str(raw_opt.get("consequence") or raw_opt.get("explain") or raw_opt.get("detail") or "")).strip()[:OPTION_EXPLAIN_MAX]
+                if cons:
+                    detail["consequence"] = cons
+                if raw_opt.get("recommended") is True:
+                    detail["recommended"] = True
+                option_details.append(detail)
+            else:
+                lbl = re.sub(r"\s+", " ", str(raw_opt)).strip()[:OPTION_MAX]
+                if lbl:
+                    opts.append(lbl)
         if _RELEASE_COMMAND.search(text + '\n' + span):
             why("native_release_required", text)
             continue  # Done cannot authenticate a release command in another chat
@@ -1130,6 +1183,7 @@ def validate(raw_steps: Any, reply: str, open_steps: list[dict], dropped: Option
             kind = "input"
         if kind != "choose":
             opts = []
+            option_details = []
         if _NOT_ASK.search(span):
             why("not_an_ask", text)
             continue  # hypothetical / mention-only, whatever the model said
@@ -1169,6 +1223,16 @@ def validate(raw_steps: Any, reply: str, open_steps: list[dict], dropped: Option
         if fence:
             text = payload_title(text, fence)
         candidate = {"text": text, "kind": kind, "verbatim_span": span, "options": opts}
+        if option_details:
+            candidate["option_details"] = option_details
+        for bkey in ("context", "tried", "why_you", "recommend_reason", "if_skipped"):
+            bval = re.sub(r"\s+", " ", str(s.get(bkey) or "")).strip()
+            if bval:
+                candidate[bkey] = bval[:600]
+        if isinstance(s.get("questions"), list):
+            qs = [re.sub(r"\s+", " ", str(q)).strip()[:300] for q in s.get("questions") if str(q or "").strip()]
+            if qs:
+                candidate["questions"] = qs[:8]
         if fence:
             candidate["payload"] = fence
         key = action_identity(candidate) if continuity else _norm(text)
@@ -1404,6 +1468,10 @@ def frame(reply: str, steps: list[dict], session_id: str, reserve: Optional[dict
     (see ``_frame_base``)."""
     by_block: dict[tuple, dict] = {}
     for s in steps:
+        if s.get("collapse") is False:
+            continue
+        if isinstance(s.get("request"), dict) and not _brief_contract.brief_allows_collapse(s["request"]):
+            continue
         b = locate(reply, s["verbatim_span"])
         if b is None:
             continue
@@ -1513,9 +1581,42 @@ def steps_payload(ledger: "Ledger", session: str) -> dict:
     return {"root": root, "steps": [public_step(s) for s in opened], "card": d.get("card"), "own_cards": own[-50:]}
 
 
+def _load_pg_bridge():
+    try:
+        import importlib.util
+        spec = importlib.util.spec_from_file_location(
+            "user_steps_pg_bridge", Path(__file__).resolve().with_name("pg_bridge.py")
+        )
+        if spec and spec.loader:
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            return mod
+    except Exception:
+        return None
+    return None
+
+
+_PG_BRIDGE = None
+
+
+def _pg_bridge():
+    global _PG_BRIDGE
+    if _PG_BRIDGE is None:
+        _PG_BRIDGE = _load_pg_bridge() or False
+    return _PG_BRIDGE if _PG_BRIDGE is not False else None
+
+
+def is_aurora_actions(path=None) -> bool:
+    bridge = _pg_bridge()
+    if bridge is None:
+        return False
+    target = Path(path) if path else home() / "user-steps" / "actions.sqlite3"
+    return bridge.aurora_user_steps_config(target) is not None
+
+
 def _canonical_open(step: dict) -> bool:
     """False only when the step's canonical request is provably decided or retired; any doubt keeps it open."""
-    if not (home() / "user-steps" / "actions.sqlite3").is_file():
+    if not is_aurora_actions() and not (home() / "user-steps" / "actions.sqlite3").is_file():
         return True
     try:
         owner = server_owner(step.get("session") or "")
@@ -1556,7 +1657,7 @@ def _open_canonical_only(session_id: str, lg: "Ledger", opened: list[dict]) -> l
     retired the ledger step of a backfilled request while the request itself stayed open), the chat's outcome must
     follow what the user sees: a ``decision``, not unresolved{no_summary} (hub 20261030_071719_cde14c). Any error
     adds nothing."""
-    if not (home() / "user-steps" / "actions.sqlite3").is_file():
+    if not is_aurora_actions() and not (home() / "user-steps" / "actions.sqlite3").is_file():
         return []
     mirrored_rids = {s.get("requestId") for s in opened if s.get("requestId")}
     mirrored_steps = {s.get("id") for s in opened}
@@ -2006,6 +2107,7 @@ def _process_reply(reply: str, session_id: str, *, user_msg: str, llm: Optional[
             hit_ids.add(e['id'])
             restated.append(({"text": None, "verbatim_span": rep.get("verbatim_span")}, e))
     published, resolved = [], []
+    no_collapse_ids: set[str] = set()
     text = reply
     changed = False
     # Ids that may share one block's directive: every located step and repeat sentence (an upper bound of the
@@ -2101,9 +2203,33 @@ def _process_reply(reply: str, session_id: str, *, user_msg: str, llm: Optional[
                 # the paragraph, or its single line when over the attr budget, never the whole list around it.
                 shown = _frame_choice(block, candidate["verbatim_span"],
                                       _frame_base([], session_id, reserve.get(block["start"], 1)))[3]
+                # Hollow meta-reference guard: if the reply only mentions questions/steps without stating them
+                # ("needs your two answers about X", "answer the two questions", "see above"), check whether
+                # an open or recent step in this session already holds the real questions/options.
+                hydrated_extra = ""
+                if _brief_contract.is_hollow_meta_reference(
+                    candidate.get("text", ""), candidate.get("verbatim_span", ""), shown, candidate.get("questions")
+                ):
+                    prior_hit = _brief_contract.find_prior_for_meta_ref(
+                        {**candidate, "paragraph": shown}, d["steps"], asks
+                    )
+                    if prior_hit is not None:
+                        hit_mode, hit_target = prior_hit
+                        if hit_mode == "open_repeat":
+                            drop("hollow_meta_reference_repeat", candidate)
+                            continue
+                        if hit_mode == "hydrate":
+                            prior_para = str(hit_target.get("paragraph") or hit_target.get("verbatim_span") or "").strip()
+                            prior_qs = hit_target.get("questions") or _brief_contract.extract_questions(prior_para)
+                            if prior_qs:
+                                candidate = {**candidate, "questions": list(prior_qs)}
+                            if hit_target.get("context") and not candidate.get("context"):
+                                candidate = {**candidate, "context": hit_target["context"]}
+                            if prior_para and prior_para.casefold() not in shown.casefold():
+                                hydrated_extra = "\n\n" + prior_para
                 step = {**candidate, "id": new_step_id(), "status": "open", "created": now,
                         "session": session_id,
-                        "paragraph": shown + ("\n\n" + candidate["payload"] if candidate.get("payload") else "")}
+                        "paragraph": shown + hydrated_extra + ("\n\n" + candidate["payload"] if candidate.get("payload") else "")}
                 if (fresh_confirmation and step.get('kind') == 'approve'
                         and candidate['verbatim_span'] == dec(parsed_confirmation['ask']['attrs']['t'])):
                     step['confirmation_plan'] = parsed_confirmation['plan']
@@ -2116,6 +2242,8 @@ def _process_reply(reply: str, session_id: str, *, user_msg: str, llm: Optional[
                     canonical = action_store.migrate_step(action_owner, step)
                     step.update(requestId=canonical["requestId"], requestOwner=canonical["owner"],
                                 requestRevision=canonical["revision"])
+                    if canonical.get("kind") != "approval" and not _brief_contract.brief_allows_collapse(canonical):
+                        no_collapse_ids.add(step["id"])
                     made = {'id': canonical['requestId'], 'kind': canonical['kind'], 'title': canonical['title'],
                             'step': step, 'fresh': True}
                     asks.append(made)
@@ -2136,9 +2264,17 @@ def _process_reply(reply: str, session_id: str, *, user_msg: str, llm: Optional[
                     and locate(text, r["verbatim_span"]) is not None \
                     and repeat_corroborated(r["verbatim_span"], _paragraph(text, r["verbatim_span"]), tile_texts(step)) \
                     and ask_key(r.get("verbatim_span")) not in mapped_spans:
+                try:
+                    linked = action_store.get(action_owner, step["requestId"])
+                    if linked.get("kind") != "approval" and not _brief_contract.brief_allows_collapse(linked):
+                        continue
+                except ActionError:
+                    pass
                 published.append({**step, "verbatim_span": r["verbatim_span"]})
     if published and framed:
-        text = frame(text, published, session_id, reserve=reserve if text == reply else None)
+        collapsible = [p for p in published if p.get("id") not in no_collapse_ids]
+        if collapsible:
+            text = frame(text, collapsible, session_id, reserve=reserve if text == reply else None)
     if changed or resolved:
         sync_card(ledger, root, session_id, session_ref or f"@session:default/{session_id}", cards)
     return {"text": text if text != reply else None, "steps": published, "resolved": resolved, "source": res["source"],
@@ -2832,7 +2968,8 @@ def _json(value):
 
 def validate_action(value):
     _object(value, ('schemaVersion', 'owner', 'requestId', 'revision', 'kind', 'title', 'scope',
-                    'limits', 'exclusions', 'outcomes', 'choices', 'aliases', 'state'), ('resolution',))
+                    'limits', 'exclusions', 'outcomes', 'choices', 'aliases', 'state'),
+            ('resolution', 'brief', 'brief_gaps'))
     if type(value['schemaVersion']) is not int or value['schemaVersion'] != 2:
         raise ActionError('schemaVersion must be 2')
     validate_owner(value['owner'])
@@ -2894,6 +3031,17 @@ def validate_action(value):
         r = value['resolution']; _object(r, ('choiceId', 'operationId', 'revision', 'recordedAt'))
         for key in ('choiceId', 'operationId', 'recordedAt'): _string(r[key])
         if type(r['revision']) is not int or r['revision'] < 1: raise ActionError('Invalid resolution revision')
+    if 'brief' in value:
+        try:
+            _brief_contract.validate_brief_dict(value['brief'])
+        except ValueError as exc:
+            raise ActionError(str(exc)) from exc
+    if 'brief_gaps' in value:
+        gaps = value['brief_gaps']
+        if not isinstance(gaps, list):
+            raise ActionError('brief_gaps must be an array')
+        for g in gaps:
+            _string(g)
     return json.loads(_json(value))
 
 
@@ -3041,6 +3189,11 @@ class ActionStore:
         self.path = Path(path) if path else home() / 'user-steps' / 'actions.sqlite3'
         self.timeout = timeout
         self.read_only = read_only
+        bridge = _pg_bridge()
+        self._aurora = bridge.aurora_user_steps_config(self.path) if bridge is not None else None
+        self.is_aurora = self._aurora is not None
+        if self.is_aurora:
+            return
         if read_only:
             return  # presentation never initializes or migrates a producer's store
         mkdir_live(self.path.parent)
@@ -3106,6 +3259,12 @@ class ActionStore:
             c.close()
 
     def _connect(self):
+        if getattr(self, 'is_aurora', False):
+            bridge = _pg_bridge()
+            return bridge.CPPostgresConnection(
+                self._aurora[0], self._aurora[1], schema='user_steps',
+                read_only=self.read_only, timeout=self.timeout,
+            )
         if self.read_only:
             c = _ro_connect(self.path, timeout=self.timeout)
             c.row_factory = sqlite3.Row
@@ -3118,6 +3277,17 @@ class ActionStore:
 
     @contextmanager
     def _read(self):
+        if getattr(self, 'is_aurora', False):
+            bridge = _pg_bridge()
+            c = bridge.CPPostgresConnection(
+                self._aurora[0], self._aurora[1], schema='user_steps',
+                read_only=True, timeout=self.timeout,
+            )
+            try:
+                yield c
+            finally:
+                c.close()
+            return
         # Rollback-journal readers must not request RESERVED/PENDING writer locks:
         # even a no-op BEGIN IMMEDIATE commit waits for every other shared reader,
         # then blocks new polls at schema/PRAGMA reads for the full busy timeout.
@@ -3167,6 +3337,22 @@ class ActionStore:
 
     @contextmanager
     def _tx(self):
+        if getattr(self, 'is_aurora', False):
+            c = self._connect()
+            touched = []
+            try:
+                c.begin(read_only=False)
+                yield c
+                touched = sorted(c.touched_sessions)
+                c.commit()
+            except BaseException:
+                touched = []
+                c.rollback(); raise
+            finally:
+                c.close()
+            if touched:
+                queue_controls_refresh(self.path.parent.parent / 'state.db', touched)
+            return
         c = self._connect()
         touched = []
         try:
@@ -3226,6 +3412,9 @@ class ActionStore:
 
     def create(self, owner, value, *, bind=None, created_at=None, bind_transaction=None):
         r = validate_action(value); ns = self._ns(owner)
+        if 'brief' not in r:
+            r['brief'] = _brief_contract.build_brief_from_request(r)
+            r = validate_action(r)
         if r['owner'] != owner: raise ActionError('Owner mismatch', 403)
         if r['revision'] != 1 or 'resolution' in r or r['state'] not in ('open', 'needs_context'):
             raise ActionError('New request must be unresolved revision 1')
@@ -3266,6 +3455,9 @@ class ActionStore:
             if r.get('owner') != owner or r.get('requestId') != rid or 'resolution' in r:
                 raise ActionError('Replacement identity mismatch')
             r = validate_action(r)
+            if 'brief' not in r:
+                r['brief'] = _brief_contract.build_brief_from_request(r)
+                r = validate_action(r)
             if r['state'] not in ('open', 'needs_context'): raise ActionError('Replacement must require a fresh decision')
             # Provenance associations cannot be reassigned or silently removed.
             if not {_json(x) for x in old['aliases']} <= {_json(x) for x in r['aliases']}:
@@ -3968,6 +4160,8 @@ class ActionStore:
             body['createdAt'] = _iso(life['created_at'])
         if body['state'] == 'withdrawn' and life is not None and life['withdrawal']:
             body['withdrawal'] = json.loads(life['withdrawal'])
+        if 'brief' not in body:
+            body['brief'] = _brief_contract.build_brief_from_request(body)
         return body
 
     def view(self, owner, rid):
@@ -3984,6 +4178,8 @@ class ActionStore:
             body['createdAt'] = _iso(row['created_at'])
         if body['state'] == 'withdrawn' and row['withdrawal']:
             body['withdrawal'] = json.loads(row['withdrawal'])
+        if 'brief' not in body:
+            body['brief'] = _brief_contract.build_brief_from_request(body)
         return body
 
     def views(self, owner, *, include_withdrawn=False):
@@ -4031,6 +4227,20 @@ class ActionStore:
         """[(request, lifecycle row or None)] for this session's undecided requests with no bound decision card,
         in ONE deferred read with a 2 s busy timeout: the best-effort pass that runs on every queue read and
         agent turn takes no write lock and never waits long behind a writer."""
+        if getattr(self, 'is_aurora', False):
+            with self._read() as c:
+                ns = self._ns(owner)
+                rows = c.execute("SELECT id FROM requests WHERE namespace=? AND session=? AND state IN ('open','needs_context') "
+                                 'AND resolution IS NULL ORDER BY rowid', (ns, owner['storedSessionId'])).fetchall()
+                out = []
+                for row in rows:
+                    r = self._get(c, owner, row['id'])
+                    if any(a.get('type') == 'kanban' for a in r.get('aliases', [])):
+                        continue
+                    life = c.execute('SELECT created_at, asked_revision FROM lifecycle WHERE namespace=? AND id=?',
+                                     (ns, row['id'])).fetchone()
+                    out.append((r, dict(life) if life is not None else None))
+                return out
         c = sqlite3.connect(self.path, timeout=2)
         c.row_factory = sqlite3.Row
         try:
@@ -4505,6 +4715,20 @@ def explained_choices(labels: list[str], step: dict, *, boards=None) -> list[dic
             if c['label'].startswith(f'({rec}) '):
                 c['recommended'] = True
                 break
+    # Propagate rich extracted option details (consequence/recommended) when present.
+    details = _brief_contract._normalize_extracted_options(step.get('option_details'))
+    if details:
+        has_rec = any(c.get('recommended') for c in out)
+        for c in out:
+            _, clean_lbl, _ = _brief_contract._clean_choice_label(c['label'])
+            hit = details.get(clean_lbl.casefold()) or details.get(c['label'].casefold())
+            if not hit:
+                continue
+            if hit.get('consequence') and 'explain' not in c:
+                c['explain'] = hit['consequence'][:OPTION_EXPLAIN_MAX]
+            if hit.get('recommended') is True and not has_rec:
+                c['recommended'] = True
+                has_rec = True
     return out
 
 # Run/timing questions and imperative action questions ("Run X now?") have go answers.
@@ -4606,6 +4830,29 @@ def legacy_request(owner: dict, step: dict, ref: dict) -> dict:
         r['choices'] = [{'id': 'revise', 'label': 'Request changes', 'effect': 'revise'}]
         r['outcomes'] = {'revise': 'Waiting for the agent to publish the full exact plan. Nothing can be '
                                    'approved yet and no permission is granted.'}
+    brief = _brief_contract.build_brief(
+        kind=r['kind'],
+        title=r['title'],
+        scope_markdown=r['scope']['markdown'],
+        choices=r['choices'],
+        span=str(step.get('verbatim_span') or ''),
+        reply=str(step.get('reply') or ''),
+        extracted=step,
+    )
+    all_gaps, blocking_gaps = _brief_contract.validate_brief(
+        brief,
+        r['kind'],
+        r['scope']['markdown'],
+        choices=r['choices'],
+        text=r['title'],
+        span=str(step.get('verbatim_span') or ''),
+    )
+    r['brief'] = brief
+    if all_gaps:
+        r['brief_gaps'] = all_gaps
+    if blocking_gaps and r['kind'] in ('input', 'choice', 'external_step'):
+        r['scope']['complete'] = False
+        r['state'] = 'needs_context'
     return r
 
 # ---- moot-ask lifecycle: retire asks whose work settled, or that their chat/user withdrew -------------

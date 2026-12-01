@@ -816,6 +816,13 @@ class CoreReaders:
 
     # files
     def boards(self) -> list[tuple[str, Path]]:
+        if self._explicit_home() is None:
+            try:
+                from hermes_cli import aurora_kanban as _ak
+                if _ak.is_enabled():
+                    return []
+            except Exception:
+                pass
         with self._boards_lock:
             if not self._boards_at:
                 if self._explicit_home() is not None:
@@ -856,6 +863,26 @@ class CoreReaders:
         self._describe_memo.close()
 
     def conn(self, path: Path) -> Optional[sqlite3.Connection]:
+        try:
+            from hermes_cli.aurora_sessions import is_aurora_primary_enabled, is_sqlite_session_db_path
+            if is_aurora_primary_enabled() and is_sqlite_session_db_path(path):
+                return None
+        except Exception:
+            pass
+        if Path(path).name == 'actions.sqlite3':
+            try:
+                import importlib.util
+                bridge_path = Path(__file__).resolve().parents[2] / 'user-steps' / 'pg_bridge.py'
+                if bridge_path.is_file():
+                    spec = importlib.util.spec_from_file_location('user_steps_pg_bridge', bridge_path)
+                    if spec and spec.loader:
+                        mod = importlib.util.module_from_spec(spec)
+                        spec.loader.exec_module(mod)
+                        pg = mod.open_user_steps_pg(path, read_only=True, timeout=5.0)
+                        if pg is not None:
+                            return pg
+            except Exception:
+                pass
         ctx = self._explicit_home()
         if ctx is not None and not Path(path).resolve().is_relative_to(ctx.home.resolve()):
             self._refuse('outside_home_store')
@@ -902,7 +929,14 @@ class CoreReaders:
                 except OSError:
                     out.append(None)
             return tuple(out)
-        return tuple((str(p), data_stamp(p) or stat(p)) for p in self.files() + [self.state_db()]) + self.external_stamps()
+        targets = list(self.files())
+        try:
+            from hermes_cli.aurora_sessions import is_aurora_primary_enabled
+            if not is_aurora_primary_enabled():
+                targets.append(self.state_db())
+        except Exception:
+            targets.append(self.state_db())
+        return tuple((str(p), data_stamp(p) or stat(p)) for p in targets) + self.external_stamps()
 
     @staticmethod
     def snapshot_modules():
@@ -1421,6 +1455,12 @@ class CoreReaders:
     def _session_tasks(self, ids, statuses):
         if self._explicit_home() is not None:
             return self._explicit_session_tasks(ids, statuses)
+        try:
+            from hermes_cli import aurora_kanban as _ak
+            if _ak.is_enabled():
+                return _ak.session_tasks_for_panel(list(ids), tuple(statuses))
+        except Exception:
+            log.debug('session-panel aurora_kanban _session_tasks fallback to SQLite', exc_info=True)
         self.require_scope('local_card_scope')
         from hermes_cli import kanban_session_activity as ksa
         scope = self._batch_scope()
@@ -1766,10 +1806,71 @@ class CoreReaders:
     def reconcile_user_steps(self, session, lineage):
         return self._user_step_requests(session, lineage, reconcile=True)
 
+    @staticmethod
+    def _parse_outcome_dict(raw):
+        if isinstance(raw, dict):
+            return raw
+        if isinstance(raw, str) and raw.strip():
+            try:
+                parsed = json.loads(raw)
+                return parsed if isinstance(parsed, dict) else {}
+            except (TypeError, ValueError):
+                return {}
+        return {}
+
+    def _aurora_session_outcomes(self, session_ids):
+        """Fetch {session_id: outcome_dict} for existing sessions from Aurora, or None if Aurora is inactive."""
+        if self._explicit_home() is not None:
+            return None
+        try:
+            from hermes_cli import aurora_sessions as _as
+            if not _as.is_aurora_primary_enabled():
+                return None
+        except Exception:
+            return None
+        wanted = list(dict.fromkeys(session_ids))
+        if not wanted:
+            return {}
+        outcomes = {}
+        if len(wanted) == 1:
+            row = _as.get_session(wanted[0])
+            if row is not None:
+                outcomes[wanted[0]] = self._parse_outcome_dict(
+                    row.get('outcome_json') if row.get('outcome_json') is not None else row.get('outcome')
+                )
+            return outcomes
+        try:
+            listing = _as.list_sessions(limit=5000, archived='all')
+            by_id = {
+                str(r.get('id')): r
+                for r in (listing.get('sessions') or [])
+                if isinstance(r, dict) and r.get('id')
+            }
+        except Exception:
+            by_id = {}
+        for sid in wanted:
+            row = by_id.get(sid)
+            if row is None:
+                try:
+                    row = _as.get_session(sid)
+                except Exception:
+                    row = None
+            if row is not None:
+                outcomes[sid] = self._parse_outcome_dict(
+                    row.get('outcome_json') if row.get('outcome_json') is not None else row.get('outcome')
+                )
+        return outcomes
+
     def decision_inputs(self, session, lineage):
         """Read authoritative owner-scoped decisions, with no unrelated board reconciliation."""
         if self._explicit_home() is None:
             self.require_scope('user_steps')
+        aurora_outcomes = self._aurora_session_outcomes([session])
+        if aurora_outcomes is not None:
+            if session not in aurora_outcomes:
+                return {'outcome_json': {}, 'requests': []}
+            return {'outcome_json': aurora_outcomes[session],
+                    'requests': self._user_step_requests(session, lineage, reconcile=False)}
         c = self.conn(self.state_db())
         if c is None:
             raise RuntimeError('session outcome unavailable')
@@ -1779,11 +1880,7 @@ class CoreReaders:
             # own stored row and correctly rejects that request with 404. Do not
             # call it for a known-deleted recent chat or infer an ancestor owner.
             return {'outcome_json': {}, 'requests': []}
-        try:
-            outcome = json.loads(row['outcome_json'] or '{}')
-        except (TypeError, ValueError):
-            outcome = {}
-        return {'outcome_json': outcome if isinstance(outcome, dict) else {},
+        return {'outcome_json': self._parse_outcome_dict(row['outcome_json']),
                 'requests': self._user_step_requests(session, lineage, reconcile=False)}
 
     def decision_inputs_many(self, lineages):
@@ -1803,22 +1900,18 @@ class CoreReaders:
             if not ident.get('install_id'):
                 self._refuse('user_steps')
             options = dict(install_id=ident['install_id'], profile=ident.get('profile'), bound=True)
-        try:
-            c = self.conn(self.state_db())
-            if c is None:
-                raise RuntimeError('session outcome unavailable')
-            rows = c.execute('SELECT id, outcome_json FROM sessions '
-                             'WHERE id IN (SELECT value FROM json_each(?))',
-                             (json.dumps(list(lineages)),)).fetchall()
-        finally:
-            self.release()
-        outcomes = {}
-        for row in rows:
+        outcomes = self._aurora_session_outcomes(lineages.keys())
+        if outcomes is None:
             try:
-                outcome = json.loads(row['outcome_json'] or '{}')
-            except (TypeError, ValueError):
-                outcome = {}
-            outcomes[row['id']] = outcome if isinstance(outcome, dict) else {}
+                c = self.conn(self.state_db())
+                if c is None:
+                    raise RuntimeError('session outcome unavailable')
+                rows = c.execute('SELECT id, outcome_json FROM sessions '
+                                 'WHERE id IN (SELECT value FROM json_each(?))',
+                                 (json.dumps(list(lineages)),)).fetchall()
+            finally:
+                self.release()
+            outcomes = {row['id']: self._parse_outcome_dict(row['outcome_json']) for row in rows}
         scopes = {s: ids for s, ids in lineages.items() if s in outcomes}
         requests = self._user_step_api().panel_requests_many(self.state_db().parent, scopes, **options) if scopes else {}
         result = {}
@@ -2028,6 +2121,13 @@ class CoreReaders:
 
     def _card(self, card_id: str, board: str):
         """A slim `/api/plugins/kanban/tasks/<id>` answer: `{detail, board}`, or None when no board has it."""
+        if self._explicit_home() is None:
+            try:
+                from hermes_cli import aurora_kanban as _ak
+                if _ak.is_enabled():
+                    return _ak.session_card_detail_for_panel(card_id, board=board or 'default')
+            except Exception:
+                log.debug('session-panel aurora_kanban _card fallback to SQLite for %s', card_id, exc_info=True)
         paths = dict(self.boards())
         for slug in dict.fromkeys([board or 'default', 'default']):
             for path, replica in ((paths.get(slug), False), (self._shadow_path(slug), True)):
