@@ -108,22 +108,44 @@ def test_seen_notices_and_followups_filtered_before_detail(monkeypatch):
 
 def test_latest_500_is_unknown_not_missed(monkeypatch):
     # An actual notice is on page two, which the capped public response omits.
-    history = [{"content": "noise", "timestamp": NOW} for _ in range(500)]
+    history = [{"id": 1, "content": "noise", "created_at": NOW} for _ in range(500)]
     history.append({"content": f"Kanban {card()['id']} done", "timestamp": NOW - 50})
     core, _, _, _ = setup_scan(monkeypatch, [card()], history[:500])
     assert scan(core) == []
 
 
 def test_full_window_before_completion_proves_missing(monkeypatch):
-    history = [{"content": "noise", "timestamp": NOW - 101} for _ in range(500)]
+    history = [{"id": 1, "content": "noise", "created_at": NOW - 101} for _ in range(500)]
     core, _, _, _ = setup_scan(monkeypatch, [card()], history)
     assert scan(core)[0]["missed_notice"] is True
 
 
-@pytest.mark.parametrize("response", [None, {}, {"messages": "bad"}])
+@pytest.mark.parametrize("response", [None, {}, {"messages": "bad"}, {"messages": [{}]},
+                                                  {"messages": [{"id": "invalid"}]}])
 def test_malformed_history_is_unknown(monkeypatch, response):
     core, _, sessions, _ = setup_scan(monkeypatch, [card()])
     sessions.get_messages = lambda *a, **kw: response
+    assert scan(core) == []
+
+
+def test_missing_session_history_is_unknown(monkeypatch):
+    core, _, sessions, _ = setup_scan(monkeypatch, [card()])
+    sessions.get_messages = lambda *a, **kw: {"messages": [], "session_found": False}
+    assert scan(core) == []
+
+
+@pytest.mark.parametrize("row", [{}, "bad"])
+def test_malformed_admission_row_is_unknown(monkeypatch, row):
+    core, _, _, _ = setup_scan(monkeypatch, [card()], admissions=[row])
+    assert scan(core) == []
+
+
+@pytest.mark.parametrize("detail", [{}, {"card": None}, {"comments": ["bad"]},
+                                   {"comments": [{}]}, {"runs": "bad"}])
+def test_malformed_detail_is_unknown(monkeypatch, detail):
+    c = card()
+    core, _, _, client = setup_scan(monkeypatch, [c])
+    client.get_card = lambda *a: (dict(card=c, comments=[], runs=[]) | detail) if detail else {}
     assert scan(core) == []
 
 
@@ -145,7 +167,7 @@ def test_lineage_messages_once_with_admissions_per_key(monkeypatch):
 def test_seen_and_queued_notices_suppress_missing(monkeypatch):
     cards = [card(0), card(1)]
     core, _, _, _ = setup_scan(monkeypatch, cards,
-        messages=[{"content": f"Kanban {cards[0]['id']} done"}],
+        messages=[{"id": 1, "content": f"Kanban {cards[0]['id']} done"}],
         admissions=[{"seq": 42, "payload": f"Kanban {cards[1]['id']} done"}])
     assert scan(core) == []
 
@@ -154,7 +176,7 @@ def test_unknown_notice_window_keeps_explicit_obligation(monkeypatch):
     c = card()
     c["body"] = "Do NOT send it yourself; parent session sends it."
     core, _, _, _ = setup_scan(monkeypatch, [c],
-        [{"content": "noise", "timestamp": NOW} for _ in range(500)])
+        [{"id": 1, "content": "noise", "created_at": NOW} for _ in range(500)])
     items = scan(core)
     assert items[0]["undelivered"] is True
     assert items[0]["missed_notice"] is False
@@ -173,6 +195,28 @@ def test_request_budget_applies_to_discovery_and_scan(monkeypatch):
     # requests can be started after discovery has consumed the deadline/cap.
     core.open_followups(home, None, "s1", now=NOW)
     assert sum(calls.values()) <= core.AURORA_SCAN_CALLS
+
+
+@pytest.mark.parametrize("owner", ["chat:key", "parent"])
+def test_raw_metadata_session_routing(monkeypatch, owner):
+    c = card()
+    c["owning_session_id"] = owner
+    core, _, sessions, _ = setup_scan(monkeypatch, [c])
+    sessions.get_session = lambda sid: {"id": sid, "metadata": (
+        {"session_key": "chat:key", "parent_session_id": "parent"} if sid == "s1" else {})}
+    monkeypatch.setattr(core, "_use_aurora_kanban", lambda _: True)
+    items = core.open_followups(core._hermes_home(), None, "s1", now=NOW)
+    assert items and items[0]["missed_notice"] is True
+
+
+def test_metadata_alias_queued_notice(monkeypatch):
+    c = card()
+    core, calls, sessions, _ = setup_scan(monkeypatch, [c])
+    sessions.get_session = lambda sid: {"id": sid, "metadata": {"session_key": "chat:key"}}
+    sessions.list_admissions = lambda sid, **kw: (
+        [{"seq": 1, "payload": f"Kanban {c['id']} done"}] if sid == "chat:key" else [])
+    monkeypatch.setattr(core, "_use_aurora_kanban", lambda _: True)
+    assert core.open_followups(core._hermes_home(), None, "s1", now=NOW) == []
 
 
 def test_scan_deadline_stops_new_requests(monkeypatch):

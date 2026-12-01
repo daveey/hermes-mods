@@ -33,7 +33,7 @@ def test_open_followups_reads_aurora_with_zero_sqlite(monkeypatch):
     as_mod.get_session = lambda sid, **kw: {
         "id": sid, "session_key": "chat:key1", "parent_session_id": None, "_lineage_ids": [sid],
     }
-    as_mod.get_messages = lambda sid, **kw: {"session_id": sid, "messages": [{"role": "user", "content": "hi"}]}
+    as_mod.get_messages = lambda sid, **kw: {"session_id": sid, "messages": [{"id": 1, "role": "user", "content": "hi"}]}
     as_mod.list_admissions = lambda sid, **kw: []
 
     class Response:
