@@ -47,3 +47,57 @@ def test_broken_receipt_bridge_never_falls_back(tmp_path, monkeypatch):
     monkeypatch.setattr(sqlite3, 'connect', lambda *a, **k: pytest.fail('stale SQLite fallback'))
     with pytest.raises(sqlite3.OperationalError, match='receipt_bridge_unavailable'):
         receipts._ro_connect(tmp_path/'actions.sqlite3')
+
+
+def _no_bridge(monkeypatch):
+    real = Path.is_file
+    monkeypatch.setattr(Path, 'is_file', lambda p: False if p.name == 'pg_bridge.py' else real(p))
+
+
+def _profile_store(tmp_path, monkeypatch, env_text=None, name='worker'):
+    home, user = tmp_path / 'hermes', tmp_path / 'user'
+    store = home / 'profiles' / name / 'user-steps' / 'actions.sqlite3'
+    store.parent.mkdir(parents=True)
+    sqlite3.connect(store).close()
+    for k in ('HERMES_AURORA_USER_STEPS', 'HERMES_AURORA_STORES_FORCE', 'HERMES_AURORA_PRIMARY', 'HERMES_AURORA_STORES'):
+        monkeypatch.delenv(k, raising=False)
+    monkeypatch.setenv('HERMES_HOME', str(home))
+    monkeypatch.setenv('HOME', str(user))
+    monkeypatch.setattr(Path, 'home', classmethod(lambda cls: user))
+    if env_text is not None:
+        (store.parent.parent / '.env').write_text(env_text)
+    _no_bridge(monkeypatch)
+    return store
+
+
+@pytest.mark.parametrize('where', ['process_env', 'profile_dotenv', 'root_dotenv'])
+def test_named_profile_missing_bridge_fails_closed_with_aurora_primary(tmp_path, monkeypatch, where):
+    store = _profile_store(tmp_path, monkeypatch, 'HERMES_AURORA_PRIMARY=1\n' if where == 'profile_dotenv' else None)
+    if where == 'process_env':
+        monkeypatch.setenv('HERMES_AURORA_PRIMARY', '1')
+    if where == 'root_dotenv':
+        (tmp_path / 'hermes' / '.env').write_text('HERMES_AURORA_STORES=true\n')
+    monkeypatch.setattr(sqlite3, 'connect', lambda *a, **k: pytest.fail('stale SQLite fallback'))
+    with pytest.raises(sqlite3.OperationalError, match='receipt_bridge_unavailable'):
+        receipts._ro_connect(store)
+    result = receipts.verify_receipt('00000000-0000-4000-8000-000000000001', store_path=store, owner_profile='worker', subject_names=['runner'])
+    assert result['verified'] is False and result['reason'] == 'receipt_store_unavailable'
+
+
+def test_named_profile_without_aurora_keeps_sqlite_control(tmp_path, monkeypatch):
+    store = _profile_store(tmp_path, monkeypatch)
+    con = receipts._ro_connect(store)
+    con.close()
+    explicit_off = _profile_store(tmp_path / 'off', monkeypatch, 'HERMES_AURORA_PRIMARY=1\n', name='other')
+    monkeypatch.setenv('HERMES_AURORA_USER_STEPS', '0')
+    receipts._ro_connect(explicit_off).close()
+
+
+def test_outside_live_path_keeps_sqlite_control_with_aurora_primary(tmp_path, monkeypatch):
+    _profile_store(tmp_path, monkeypatch)
+    monkeypatch.setenv('HERMES_AURORA_PRIMARY', '1')
+    for rel in ('elsewhere/user-steps/actions.sqlite3', 'hermes/profiles/a/b/user-steps/actions.sqlite3'):
+        outside = tmp_path / rel
+        outside.parent.mkdir(parents=True)
+        sqlite3.connect(outside).close()
+        receipts._ro_connect(outside).close()
