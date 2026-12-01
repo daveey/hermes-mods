@@ -23,6 +23,20 @@ os.environ['HERMES_HOME'] = tempfile.mkdtemp(prefix='session-panel-test-home-')
 import pytest
 
 
+@pytest.fixture(autouse=True)
+def _offline_aurora(monkeypatch):
+    """Ambient worker/hub credentials must never select a production CP in tests.
+
+    Aurora tests explicitly install fake clients and opt in after this fixture.
+    Pin false as well as clearing URLs: core can otherwise discover an env file.
+    """
+    for key in tuple(os.environ):
+        if key.startswith('HERMES_AURORA_') or key.startswith('HERMES_CP_'):
+            monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv('HERMES_AURORA_PRIMARY', '0')
+    monkeypatch.setenv('HERMES_AURORA_KANBAN', '0')
+
+
 class EmptyBoardTemplate:
     """Copy only a closed, empty real-core schema; never connections or task data.
 

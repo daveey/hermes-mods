@@ -99,9 +99,15 @@ def read(reader, session, lineage):
     home = reader.state_db().parent
     known_absent = False
     try:
-        row = db.execute('SELECT outcome_json FROM sessions WHERE id=?', (session,)).fetchone() if db else None
-        known_absent = db is not None and row is None
-        out['outcome_json'] = _obj(row['outcome_json']) if row else {}
+        if db is None and hasattr(reader, '_aurora_session_outcomes'):
+            aurora_outcomes = reader._aurora_session_outcomes([session])
+            if aurora_outcomes is not None:
+                known_absent = session not in aurora_outcomes
+                out['outcome_json'] = _obj(aurora_outcomes.get(session))
+        else:
+            row = db.execute('SELECT outcome_json FROM sessions WHERE id=?', (session,)).fetchone() if db else None
+            known_absent = db is not None and row is None
+            out['outcome_json'] = _obj(row['outcome_json']) if row else {}
     except Exception:
         out['input_errors'].append('session outcome unavailable')
         log.debug('panel outcome unavailable', exc_info=True)
@@ -184,13 +190,23 @@ def read(reader, session, lineage):
                 out['input_errors'].append(f'{kind} inventory unknown: {obs.get("unknown_reason") or "missing identity"}')
             item = {'id': wid or f'{kind}-unknown', 'work_id': wid, 'gateway': identity.get('gateway'),
                     'profile': identity.get('profile'), 'execution_observations': [obs]}
-            if kind == 'subagent' and db is not None:
-                try:
-                    row = db.execute('SELECT title FROM sessions WHERE id=?', (wid,)).fetchone()
-                except Exception:
-                    row = None
-                    out['input_errors'].append('subagent title unavailable')
-                item['title'] = row['title'] if row and row['title'] else 'Sub-agent'
+            if kind == 'subagent':
+                title = None
+                if db is not None:
+                    try:
+                        row = db.execute('SELECT title FROM sessions WHERE id=?', (wid,)).fetchone()
+                        title = row['title'] if row and row['title'] else None
+                    except Exception:
+                        out['input_errors'].append('subagent title unavailable')
+                elif wid:
+                    try:
+                        from hermes_cli import aurora_sessions as _as
+                        if _as.is_aurora_primary_enabled():
+                            srow = _as.get_session(wid)
+                            title = srow.get('title') if isinstance(srow, dict) else None
+                    except Exception:
+                        out['input_errors'].append('subagent title unavailable')
+                item['title'] = title or 'Sub-agent'
             else:
                 item['title'] = processes.get(wid, {}).get('command') or 'Background process'
             out['subagents' if kind == 'subagent' else 'processes'].append(item)
