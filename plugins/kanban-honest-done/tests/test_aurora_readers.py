@@ -1,5 +1,8 @@
 """Aurora is an authority, not an empty SQLite board inventory."""
 import copy
+import json
+import sqlite3
+
 import importlib.util
 import time
 from pathlib import Path
@@ -215,3 +218,99 @@ def test_native_aurora_worker_identity_reaches_real_safety_hook(remote, monkeypa
     assert plugin._pre_tool_call('kanban_complete', dict(summary='The live check was not run.'), 'child') is None
     monkeypatch.delenv('HERMES_CONTROL_PLANE_RUN_ID')
     assert core.own_task_id() is None
+
+
+@pytest.mark.parametrize('bad_kind', [None, 7, '', [], {}])
+def test_malformed_event_kind_refuses_real_acceptance_hook(remote, monkeypatch, tmp_path, bad_kind):
+    _acceptance_timestamp_probe(remote, monkeypatch, tmp_path, bad_kind=bad_kind)
+
+
+@pytest.mark.parametrize('field', ['event', 'creation'])
+@pytest.mark.parametrize('bad_time', [float('nan'), float('inf'), float('-inf'), 10**400, -1, True])
+def test_invalid_event_time_refuses_real_acceptance_hook(remote, monkeypatch, tmp_path, bad_time, field):
+    _acceptance_timestamp_probe(remote, monkeypatch, tmp_path, bad_time=bad_time, field=field)
+
+
+def _acceptance_timestamp_probe(remote, monkeypatch, tmp_path, bad_kind='card.updated', bad_time='2026-06-01T00:00:00+00:00', field='event'):
+    data, _ = remote
+    reader = core._sibling('aurora')
+    db = sqlite3.connect(tmp_path / 'state.db')
+    db.executescript('CREATE TABLE sessions(id TEXT, source TEXT, parent_session_id TEXT, end_reason TEXT);'
+                     'CREATE TABLE messages(id INTEGER, session_id TEXT, role TEXT, content TEXT, timestamp REAL);')
+    db.execute('INSERT INTO sessions VALUES (?,?,?,?)', ('chat', 'desktop', None, None))
+    db.execute('INSERT INTO messages VALUES (?,?,?,?,?)',
+               (770, 'chat', 'user', 'close it now as NO_PROOF', reader.timestamp('2026-03-01T00:00:00+00:00')))
+    db.commit()
+    db.close()
+    monkeypatch.setattr(plugin, '_in_worker', lambda: False)
+    command = f'hermes kanban edit {OWN} --body "ACCEPTANCE AMENDED: DONE NOW = complete as NO_PROOF. user message 770"'
+    # Positive control: a real same-chat user turn after initial body is authority.
+    assert plugin._pre_tool_call('terminal', dict(command=command), 'chat') is None
+    data[OWN]['events'] = [dict(kind=bad_kind, payload={'body': 'Verify every check.'}, created_at=bad_time)]
+    if field == 'creation':
+        data[OWN]['events'] = []
+        data[OWN]['card']['created_at'] = bad_time
+    result = plugin._pre_tool_call('terminal', dict(command=command), 'chat')
+    assert result and result['action'] == 'block'
+
+
+@pytest.mark.parametrize('bad_stops', [[{'at': 'bad', 'targets': [NEXT]}], 42,
+                                     [{'at': float('nan'), 'targets': [NEXT]}],
+                                     [{'at': time.time(), 'targets': 'bad'}]])
+def test_malformed_unrelated_consent_cannot_skip_later_batch_gate(remote, monkeypatch, bad_stops):
+    monkeypatch.setattr(plugin, '_in_worker', lambda: True)
+    monkeypatch.setattr(core, 'own_task_id', lambda *a: OWN)
+    args = dict(calls=[dict(name='kanban_comment', arguments=dict(task_id=NEXT, body='note')),
+                       dict(name='kanban_complete', arguments=dict(summary='The live check was not run.'))])
+    assert plugin._pre_tool_call('tool_call', args, 'worker')['action'] == 'block'
+    path = plugin.consent_mod.store_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({'unrelated-chat': bad_stops}))
+    result = plugin._pre_tool_call('tool_call', args, 'worker')
+    assert result and result['action'] == 'block'
+    # Invalid consent must not grant even a standalone relay permission.
+    result = plugin._pre_tool_call('kanban_comment', dict(task_id=NEXT, body='note'), 'worker')
+    assert result and result['action'] == 'block'
+
+
+@pytest.mark.parametrize('raw', ['{', '[]', '{"unrelated": null}', '{"unrelated": {}}'])
+def test_corrupt_consent_store_holds_writes_without_erasing_bytes(remote, monkeypatch, raw):
+    monkeypatch.setattr(plugin, '_in_worker', lambda: True)
+    monkeypatch.setattr(core, 'own_task_id', lambda *a: OWN)
+    path = plugin.consent_mod.store_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(raw)
+    result = plugin._pre_tool_call('kanban_comment', dict(task_id=NEXT, body='note'), 'worker')
+    assert result and result['action'] == 'block'
+    assert path.read_text() == raw
+
+
+def test_real_veto_survives_unrelated_corruption_and_clear(remote, monkeypatch):
+    monkeypatch.setattr(plugin, '_in_worker', lambda: True)
+    monkeypatch.setattr(core, 'own_task_id', lambda *a: OWN)
+    args = dict(task_id=NEXT, body='relay')
+    plugin.consent_mod.record('kanban_comment', args,
+        'BLOCKED: The user has NOT consented. Silence is not consent.', 'worker')
+    path = plugin.consent_mod.store_path()
+    healthy = path.read_text()
+    data = json.loads(healthy)
+    data['unrelated'] = [{'at': 'bad', 'targets': [OWN]}]
+    path.write_text(json.dumps(data))
+    assert plugin._pre_tool_call('kanban_comment', args, 'worker')['action'] == 'block'
+    path.write_text(healthy)
+    assert plugin._pre_tool_call('kanban_comment', args, 'worker')['action'] == 'block'
+    plugin.consent_mod.clear('worker')
+    assert plugin._pre_tool_call('kanban_comment', args, 'worker') is None
+
+
+def test_valid_event_time_blocks_old_citation(remote, monkeypatch, tmp_path):
+    _acceptance_timestamp_probe(remote, monkeypatch, tmp_path)
+
+
+def test_missing_kind_and_unknown_body_kind_are_unavailable(remote):
+    data, _ = remote
+    reader = core._sibling('aurora')
+    for event in [dict(payload={'body': 'changed'}), dict(kind='unknown', payload={'body': 'changed'})]:
+        data[OWN]['events'] = [event]
+        with pytest.raises(reader.Unavailable):
+            reader.task_with_body_time(OWN)

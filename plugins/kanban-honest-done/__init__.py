@@ -197,9 +197,11 @@ def classify_consent(tool_name: str, args: Any, session_id: str, own: Optional[s
             # owner reassignment; never mistake mutable ownership for consent.
             sessions += consent_mod.live_sessions()
             sessions = list(dict.fromkeys(sessions))
+        return consent_mod.check_relay(tool_name, args, sessions)
     except core._sibling("aurora").Unavailable:
         return core._sibling("aurora").REFUSAL
-    return consent_mod.check_relay(tool_name, args, sessions)
+    except consent_mod.Unavailable:
+        return consent_mod.REFUSAL
 
 
 def _pre_tool_call(tool_name: str = "", args: Any = None, session_id: str = "", **_: Any) -> Optional[dict]:
