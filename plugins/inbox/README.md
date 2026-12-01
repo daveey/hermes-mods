@@ -265,6 +265,34 @@ create/refresh processes, independent state/sidecar writers, archive/accept/edit
 invalid conditions, snapshot readback and injected rollback. It invokes the plugin's registered
 argparse/CLI implementation without loading unrelated plugins from a live profile.
 
+## Aurora-primary homes
+
+With `HERMES_AURORA_PRIMARY` on, core's `SessionDB` keeps sessions and messages in the Aurora
+control plane and `state.db` has no `sessions`/`messages` tables (the store detects this by the
+SessionDB's `_aurora_primary` flag). Every session read and write then goes through the SessionDB
+API (`get_session`, `get_messages`, `create_session`, `append_message`, `set_session_*`,
+`update_session_cwd`); no raw SQL touches `state.db`. Homes without the flag keep the SQLite path above.
+
+What replaces the cross-file `BEGIN IMMEDIATE` for conditional post, settle and outcome:
+- `_atomic` opens an in-memory `main`, attaches only `inbox.db` and takes `BEGIN IMMEDIATE` on it.
+  That still serializes every Inbox read-check-write on the home across processes, so two Inbox
+  writers cannot both pass the same `expected`/`if_absent` check or settle twice.
+- Control-plane writes run inside that block; the sidecar commits last. A failed call rolls the
+  sidecar back: a created session may be left hidden with no item (never listed), and a retried
+  refresh/settle may repeat an Update message. There is no cross-store atomicity.
+- Writers outside the Inbox (Desktop archive/unhide, a user turn) are not fenced: the revision check
+  is read-then-write against the control plane. Refresh and settle refuse a session whose
+  `active_turn_state` is not idle (`ActiveTurn`), the counterpart of core's turn-lease guard.
+- The revision hashes the sidecar row plus stored session fields (`id, title, archived, hidden,
+  pinned, last_read_at, ended_at, cwd`) and message `id, role, content, active`, never API-derived
+  fields such as `is_active`. A token from a SQLite home is not valid on an Aurora home.
+
+On SQLite homes the transaction-bound writer (`_txn_writer`) is a subclass instance of the
+SessionDB's own class, not a plain proxy: core's mixins call `super().append_message(...)`, which
+raises `TypeError` on a proxy.
+
+Tests: `tests/test_aurora_primary.py` (fake Aurora SessionDB; asserts `state.db` is never created).
+
 ## Posting
 
 | Door | Commands |

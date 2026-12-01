@@ -409,6 +409,57 @@ def policy_module():
     return mod
 
 
+# Aurora-primary rows are dicts from the control plane; the revision token hashes only these stored
+# fields (the API adds derived ones such as is_active that change with the clock).
+_AURORA_SESSION_KEYS = ("id", "title", "archived", "hidden", "pinned", "last_read_at", "ended_at", "cwd")
+_AURORA_MESSAGE_KEYS = ("id", "role", "content", "active")
+
+
+def _aurora(db) -> bool:
+    """True when *db* is an Aurora-primary SessionDB: no local sessions/messages tables exist, so
+    every session read/write must use the SessionDB API instead of raw SQL on state.db."""
+    return db is not None and getattr(db, "_aurora_primary", False) is True
+
+
+class ActiveTurn(RuntimeError):
+    """An agent turn is running in the session: the Inbox must not append to its transcript."""
+
+
+def _aurora_refuse_active_turn(db, sid: str, session: Optional[dict] = None) -> None:
+    """Aurora counterpart of core's reject_active_turn_lease write guard (control-plane turn state)."""
+    session = session if session is not None else db.get_session(sid)
+    state = (session or {}).get("active_turn_state") or "idle"
+    if state != "idle":
+        raise ActiveTurn(f"session {sid} has an active turn lease ({state}); not appending")
+
+
+def _aurora_move_cwd(db, sid: str, seen: dict, target: str, include_archived: bool) -> int:
+    """backfill_social's conditional cwd move without SQL: re-read and compare, then write."""
+    now = db.get_session(sid) or {}
+    if (now.get("ended_at") != seen.get("ended_at") or now.get("cwd") != seen.get("cwd")
+            or (now.get("archived") and not include_archived)):
+        return 0
+    return 1 if db.update_session_cwd(sid, target) else 0
+
+
+def _txn_writer(db, conn, *, read_sessions: bool = False):
+    """*db* with every write (and optionally session reads) bound to the caller's open transaction
+    *conn*, so core's encoding, counters and guards run inside the Inbox's ``_atomic`` block.
+
+    An instance of a subclass of ``type(db)``, not a plain proxy: core's mixin overrides call
+    ``super().append_message(...)``, which needs a real instance. Instance state is delegated to *db*."""
+    def get_session(self, sid):
+        r = conn.execute("SELECT * FROM sessions WHERE id=?", (sid,)).fetchone()
+        return dict(r) if r else None
+
+    ns = {"__init__": lambda self: None, "__del__": lambda self: None,  # db owns close(), never the view
+          "__getattr__": lambda self, name: getattr(db, name),
+          "_execute_write": lambda self, fn, **kwargs: fn(conn)}
+    if read_sessions:
+        ns["get_session"] = get_session
+    return type("_InboxTxnWriter", (type(db),), ns)()
+
+
 class Inbox:
     """``db_factory`` returns a SessionDB (injectable for tests); ``home`` holds the sidecar."""
 
@@ -534,7 +585,8 @@ class Inbox:
                     if apply:
                         # Recheck lifecycle + cwd in the write transaction: a concurrent resume
                         # or cwd change must not be overwritten after the eligibility read.
-                        changed = db._execute_write(lambda c, sid=r["session_id"]: c.execute(
+                        changed = _aurora_move_cwd(db, r["session_id"], s, target, include_archived) if (
+                            _aurora(db)) else db._execute_write(lambda c, sid=r["session_id"]: c.execute(
                             "UPDATE sessions SET cwd=? WHERE id=? AND ended_at=? AND cwd IS ? "
                             "AND (? OR COALESCE(archived, 0)=0)",
                             (target, sid, s["ended_at"], s.get("cwd"), include_archived)).rowcount)
@@ -741,6 +793,19 @@ class Inbox:
         approximation or a process-local lock. WAL gives concurrency atomicity and exception
         rollback, but SQLite does NOT promise cross-file power-loss atomicity in WAL mode.
         Keep SessionDB open for its schema setup and WAL generation guard.
+
+        Aurora-primary (``HERMES_AURORA_PRIMARY``; the SessionDB reports ``_aurora_primary``):
+        there is no local sessions/messages table, so ``main`` is an empty in-memory database
+        and only inbox.db is attached and reserved. Sessions and messages go through the
+        SessionDB API (HTTP to the control plane), which no SQLite transaction can span:
+        - BEGIN IMMEDIATE on inbox.db still serializes every Inbox read-check-write on this
+          home (conditional post, settle, outcome) across processes, so two Inbox writers can
+          never both pass the same revision check. Writers outside the Inbox (Desktop
+          archive/unhide, a user turn) are not fenced: the revision check is read-then-write.
+        - Control-plane writes happen inside the block and the sidecar commits last. A
+          failure rolls the sidecar back; at worst a created session is left hidden with no
+          item (never listed), or an appended Update is repeated by the retry.
+        See README "Aurora-primary homes".
         """
         with _lock:
             side = self._side()
@@ -748,7 +813,8 @@ class Inbox:
             db = self._sessions()
             conn = None
             try:
-                conn = sqlite3.connect(str(db.db_path), timeout=30, isolation_level=None)
+                conn = sqlite3.connect(":memory:" if _aurora(db) else str(db.db_path),
+                                       timeout=30, isolation_level=None)
                 conn.row_factory = sqlite3.Row
                 conn.execute("PRAGMA foreign_keys=ON")
                 conn.execute("ATTACH DATABASE ? AS inbox", (str(self.path),))
@@ -765,16 +831,31 @@ class Inbox:
                 self._close(db)
 
     @staticmethod
-    def _snapshot(conn, key):
+    def _session_row(conn, db, sid) -> Optional[dict[str, Any]]:
+        """The session row inside an ``_atomic`` block: the attached state.db, or the SessionDB API
+        when Aurora is primary (no local sessions table)."""
+        if _aurora(db):
+            return db.get_session(sid)
+        row = conn.execute("SELECT * FROM sessions WHERE id=?", (sid,)).fetchone()
+        return dict(row) if row else None
+
+    @classmethod
+    def _snapshot(cls, conn, key, db=None):
         row = conn.execute("SELECT * FROM inbox.items WHERE key=? ORDER BY updated_at DESC, "
                            "created_at DESC, rowid DESC LIMIT 1", (key,)).fetchone()
         if row is None:
             return None
         item = dict(row)
-        row = conn.execute("SELECT * FROM sessions WHERE id=?", (item["session_id"],)).fetchone()
-        session = dict(row) if row else None
-        messages = [dict(r) for r in conn.execute(
-            "SELECT * FROM messages WHERE session_id=? ORDER BY id", (item["session_id"],))]
+        if _aurora(db):
+            raw = db.get_session(item["session_id"])
+            # Hash only stored fields: API rows also carry derived, clock-dependent ones (is_active).
+            session = {k: raw.get(k) for k in _AURORA_SESSION_KEYS} if raw else None
+            messages = [{k: m.get(k) for k in _AURORA_MESSAGE_KEYS}
+                        for m in (db.get_messages(item["session_id"]) if raw else [])]
+        else:
+            session = cls._session_row(conn, db, item["session_id"])
+            messages = [dict(r) for r in conn.execute(
+                "SELECT * FROM messages WHERE session_id=? ORDER BY id", (item["session_id"],))]
         # Full content, not merely a count/timestamp: edits and deletes also invalidate the token.
         revision = hashlib.sha256(json.dumps([item, session, messages], sort_keys=True,
                                              default=repr).encode()).hexdigest()
@@ -805,27 +886,22 @@ class Inbox:
                           if_absent, expected, ask, origin=None):
         with self._atomic() as (conn, db):
             self._check_junk_mute(conn, poster, key, title, body)
-            current = self._snapshot(conn, key)
+            current = self._snapshot(conn, key, db)
             conflict = (current is not None) if if_absent else (
                 current is None or current["state"] != "open" or current["item_state"] != "open" or
                 any(current[k] != expected[k] for k in ("key", "session_id", "revision")))
             if conflict:
                 return {"applied": False, "reason": "exists" if if_absent else "changed",
                         "snapshot": current}
+            if _aurora(db):
+                return self._conditional_apply_aurora(
+                    conn, db, current, title=title, body=body, accept_prompt=accept_prompt, key=key,
+                    poster=poster, named=named, cwd=cwd, inherited_cwd=inherited_cwd, model=model,
+                    prompt_label=prompt_label, snap=snap, fvals=fvals, legacy=legacy, now=now, ask=ask,
+                    origin=origin)
             # Reuse core message encoding/counters/guards on THIS transaction, never a nested
             # SessionDB commit. All helper calls receive conn explicitly.
-            class Writer:
-                def __getattr__(self, name):
-                    return getattr(db, name)
-
-                def _execute_write(self, fn, **kwargs):
-                    return fn(conn)
-
-                def get_session(self, sid):
-                    r = conn.execute("SELECT * FROM sessions WHERE id=?", (sid,)).fetchone()
-                    return dict(r) if r else None
-
-            writer: Any = Writer()
+            writer: Any = _txn_writer(db, conn, read_sessions=True)
             if current is None:
                 self._check_mute(conn, writer, poster, named, title, body, now)
                 from hermes_state_ids import new_session_id
@@ -876,6 +952,54 @@ class Inbox:
                                  "WHERE session_id=?", (item["session_id"],))
             return {"applied": True, "session_id": sid, "updated": current is not None,
                     "snapshot": self._snapshot(conn, key)}
+
+    def _conditional_apply_aurora(self, conn, db, current, *, title, body, accept_prompt, key, poster,
+                                  named, cwd, inherited_cwd, model, prompt_label, snap, fvals, legacy,
+                                  now, ask, origin):
+        """The write half of a conditional post on an Aurora-primary home (see ``_atomic``):
+        session/message writes through the SessionDB API, the sidecar row in ``conn`` (committed last)."""
+        if current is None:
+            self._check_mute(conn, db, poster, named, title, body, now)
+            from hermes_state_ids import new_session_id
+            sid = new_session_id()
+            rt = routing_module()
+            routed = rt.route_cwd(self.home, explicit=cwd, inherited=inherited_cwd,
+                                  social=rt.is_social(key=key, type=snap["name"], title=title,
+                                                      body=body, poster=named),
+                                  poster=named)
+            db.create_session(sid, "desktop", model=model, cwd=routed or str(Path.home()))
+            db.set_session_hidden(sid, True)
+            conn.execute("INSERT INTO inbox.items(session_id,key,title,poster,accept_prompt,"
+                         "created_at,updated_at,state,type,fields_json,actions_json,cwd_explicit,ask_json,"
+                         "origin_session) VALUES (?,?,?,?,?,?,?,'open',?,?,?,?,?,?)",
+                         (sid, key, title, poster, accept_prompt, now, now, snap["name"],
+                          json.dumps(fvals), json.dumps(snap), int(cwd is not None),
+                          json.dumps(ask) if ask else None, origin))
+            text = (_post_text(title, body, accept_prompt, poster, prompt_label) if legacy else
+                    _typed_post_text(title, body, poster, snap, fvals, sid))
+        else:
+            sid = current["session_id"]
+            _aurora_refuse_active_turn(db, sid)
+            conn.execute("UPDATE inbox.items SET title=?,poster=COALESCE(?,poster),accept_prompt=?,"
+                         "updated_at=?,type=?,fields_json=?,actions_json=?,ask_json=?,"
+                         "origin_session=COALESCE(origin_session,?) WHERE session_id=?",
+                         (title, poster, accept_prompt, now, snap["name"], json.dumps(fvals),
+                          json.dumps(snap), json.dumps(ask) if ask else None, origin, sid))
+            text = (_update_text(body, accept_prompt, now, prompt_label) if legacy else
+                    _typed_update_text(body, snap, fvals, now, sid))
+        db.append_message(sid, "assistant", text)
+        _set_title(db, sid, title)
+        db.set_session_read(sid, False)
+        if current is None:
+            items = self._open_items(conn, db)
+            extra = max(0, len(items) - MAX_OPEN)
+            read = sorted((i for i in items if not i["unread"]), key=lambda i: i["updated_at"])
+            for item in read[:extra]:
+                db.set_session_archived(item["session_id"], True)
+                conn.execute("UPDATE inbox.items SET state='archived',outcome=COALESCE(outcome,'archived') "
+                             "WHERE session_id=?", (item["session_id"],))
+        return {"applied": True, "session_id": sid, "updated": current is not None,
+                "snapshot": self._snapshot(conn, key, db)}
 
     def _check_junk_mute(self, side, poster, key, title, body) -> None:
         """Refuse a Junk-muted family/prefix. Every mute refusal has an owner card (here the Junk card)."""
@@ -1348,7 +1472,7 @@ class Inbox:
                 raise SettlementError("key_mismatch")
             if item["poster"] != poster:
                 raise SettlementError("poster_mismatch")
-            session = conn.execute("SELECT * FROM sessions WHERE id=?", (session_id,)).fetchone()
+            session = self._session_row(conn, db, session_id)
             if session is None:
                 raise SettlementError("session_missing")
             actor = "producer:" + poster
@@ -1386,22 +1510,25 @@ class Inbox:
 
             # Core transcript encoding, counters and mutation guards must run on our
             # transaction, not a separately committed SessionDB connection.
-            class Writer:
-                def __getattr__(self, name):
-                    return getattr(db, name)
-
-                def _execute_write(self, fn, **kwargs):
-                    return fn(conn)
-
-            db._check_transcript_write_guards(conn, session_id, None, reject_active_turn_lease=True)
+            aurora = _aurora(db)
+            if aurora:
+                _aurora_refuse_active_turn(db, session_id, session)
+            else:
+                db._check_transcript_write_guards(conn, session_id, None, reject_active_turn_lease=True)
             now = self.clock()
             stamp = time.strftime("%Y-%m-%d %H:%M", time.localtime(now))
-            type(db).append_message(Writer(), session_id, "assistant",
-                                    f"**Update {stamp}**\n\n{body}")
+            text = f"**Update {stamp}**\n\n{body}"
+            if aurora:
+                db.append_message(session_id, "assistant", text)
+            else:
+                type(db).append_message(_txn_writer(db, conn), session_id, "assistant", text)
             # Preserve accepted/visible conversations. A hidden open decision can
             # retire its session; producer corrections preserve its current visibility.
             if not producer_resolved and item["state"] == "open" and session["hidden"]:
-                conn.execute("UPDATE sessions SET archived=1 WHERE id=?", (session_id,))
+                if aurora:
+                    db.set_session_archived(session_id, True)
+                else:
+                    conn.execute("UPDATE sessions SET archived=1 WHERE id=?", (session_id,))
             conn.execute("UPDATE inbox.items SET state='resolved',outcome=?,resolved_by=?,"
                          "resolved_at=?,updated_at=?,outcome_value=NULL,outcome_task=NULL WHERE session_id=?",
                          (outcome, actor, now, now, session_id))
@@ -1414,8 +1541,8 @@ class Inbox:
         too (archived from the sidebar = archived). None when no card ever had that key."""
         if not key or not self.exists():
             return None
-        with self._atomic() as (conn, _db):
-            return self._snapshot(conn, str(key))
+        with self._atomic() as (conn, db):
+            return self._snapshot(conn, str(key), db)
 
     def on_user_turn(self, session_id: str) -> bool:
         """A user turn started in *session_id*: if it is an open message, accept it."""
