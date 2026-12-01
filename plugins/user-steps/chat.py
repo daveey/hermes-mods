@@ -7,8 +7,30 @@ import hashlib
 import json
 import re
 import sqlite3
+from pathlib import Path
+
+try:
+    from . import brief_contract as _brief_contract
+except ImportError:  # standalone plugin/spec loading
+    import importlib.util
+    _brief_spec = importlib.util.spec_from_file_location(
+        'user_steps_brief_contract', Path(__file__).with_name('brief_contract.py'))
+    _brief_contract = importlib.util.module_from_spec(_brief_spec)
+    _brief_spec.loader.exec_module(_brief_contract)
 
 _UNMATCHED = set()
+
+
+def can_collapse_reply_block(request) -> bool:
+    """True only when ``request`` carries a complete inline brief (questions/options + context).
+
+    Chat prose must never be collapsed into a passive 'Decision reference' box when the
+    linked request lacks a complete brief.
+    """
+    return _brief_contract.brief_allows_collapse(request)
+
+
+brief_supports_passive_reference = can_collapse_reply_block
 
 
 SYSTEM = '''Determine whether a user's reply settles this exact clarification.

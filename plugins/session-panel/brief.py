@@ -17,6 +17,225 @@ _OPTION = re.compile(
     r"(?:[A-F](?:\)|\.(?=\s)|:|[ \t]+[-—–](?=\s))|[1-9](?:\)|\.(?=\s)))(?:\*\*)?")
 _RECOMMENDED = re.compile(r"\(recommended\)", re.I)
 _OWN_LETTER = re.compile(r"^\s*(?:option\s+)?\(?([A-Za-z])(?:\)|:|\.(?=\s)|\s+[-–—](?=\s))\s*", re.I)
+_FREE_TEXT_LABEL = re.compile(
+    r"^\s*(?:answer\s+in\s+your\s+own\s+words|can'?t\s+do\s+it\s*/\s*reply\s+in\s+your\s+own\s+words|reply\s+in\s+your\s+own\s+words)\s*$",
+    re.I,
+)
+_LIST_QUESTION = re.compile(r"^\s*(?:[-*•]|\d+[.)])\s+(.+\?)\s*$")
+_TRAILING_SECTION = re.compile(
+    r"(?:^|\n)[ \t]*(?:#{1,6}[ \t]*)?(?:\*\*|__)?(?:options?|recommend(?:ation|ed)?|tried|why[ \t]+you|only[ \t]+you[ \t]+can|if[ \t]+skipped)(?:\*\*|__)?[ \t]*:.*",
+    re.I | re.S,
+)
+
+
+def is_free_text_choice(choice: dict) -> bool:
+    """True for synthetic free-text reply choices (`answer-text` or literal own-words labels)."""
+    if not isinstance(choice, dict):
+        return False
+    cid = str(choice.get("id") or "").strip()
+    label = str(choice.get("label") or "").strip()
+    return cid == "answer-text" or bool(_FREE_TEXT_LABEL.match(label))
+
+
+def extract_questions(markdown: str) -> list[str]:
+    """Deterministically extract numbered/bulleted `?` lines from prose scope markdown."""
+    if not isinstance(markdown, str) or not markdown.strip():
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    for raw in _clean(markdown).splitlines():
+        m = _LIST_QUESTION.match(raw)
+        if not m:
+            continue
+        q = _flat(m.group(1))
+        if q and q.lower() not in seen:
+            seen.add(q.lower())
+            out.append(q)
+    return out
+
+
+def synthesize_situation(markdown: str, title: str = "", *, strip_questions: bool = False) -> str:
+    """Derive readable inline context from scope markdown when no explicit `Situation:` section exists."""
+    if not isinstance(markdown, str) or not markdown.strip():
+        return ""
+    body = _clean(markdown)
+    # Stop before contract metadata or trailing Options:/Recommend: blocks.
+    contract = _CONTRACT_LINE.search(body)
+    if contract:
+        body = body[:contract.start()]
+    body = _TRAILING_SECTION.sub("", body)
+    norm_title = re.sub(r"[^a-z0-9]+", " ", _flat(title or "").lower()).strip()
+    kept: list[str] = []
+    for raw in body.splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        if strip_questions and _LIST_QUESTION.match(raw):
+            continue
+        # Strip leading markdown heading markers for comparison & display.
+        plain = re.sub(r"^#{1,6}\s+", "", line).strip()
+        plain = re.sub(r"^\s*(?:\*\*|__)?situation(?:\*\*|__)?\s*:\s*", "", plain, flags=re.I).strip()
+        if not plain:
+            continue
+        if not kept and norm_title:
+            norm_line = re.sub(r"[^a-z0-9]+", " ", _flat(plain).lower()).strip()
+            if norm_line == norm_title:
+                continue
+        kept.append(_flat(plain))
+    return " ".join(kept).strip()
+
+
+def project_brief(request: dict | None, hr: dict | None, title: str = "") -> dict:
+    """Project a canonical request (preferring structured `request.brief`) with legacy `parse_brief` fallback.
+
+    Strips synthetic free-text choices (`answer-text` / "Answer in your own words") out of `options`
+    into `allow_free_text` / `free_text_choice_id` / `free_text_label` so input-only asks never
+    render fake `[A] Answer in your own words | Choose A` decision rows.
+    """
+    request = request if isinstance(request, dict) else {}
+    hr = hr if isinstance(hr, dict) else {}
+    raw_choices = request.get("choices") or hr.get("choices") or []
+    all_choices = [c for c in raw_choices if isinstance(c, dict)] if isinstance(raw_choices, list) else []
+
+    free_text_choice = next((c for c in all_choices if is_free_text_choice(c)), None)
+    real_choices = [c for c in all_choices if not is_free_text_choice(c)]
+
+    hr_reply_only = not real_choices and str(hr.get("interaction") or "").strip().lower() == "reply"
+    allow_free_text = free_text_choice is not None or str(request.get("kind") or "") == "input" or hr_reply_only
+    free_text_choice_id = (
+        str(free_text_choice.get("id") or "")
+        if free_text_choice is not None
+        else ("answer-text" if (str(request.get("kind") or "") == "input" or hr_reply_only) else None)
+    ) or None
+    free_text_label = (
+        str(free_text_choice.get("label") or "").strip()
+        if free_text_choice is not None
+        else ("Answer in your own words" if allow_free_text else "")
+    )
+
+    brief_obj = request.get("brief") if isinstance(request.get("brief"), dict) else None
+    has_structured = bool(
+        brief_obj
+        and (
+            brief_obj.get("version") == 1
+            or any(brief_obj.get(k) for k in ("context", "options", "questions", "ask_kind", "why_you", "tried", "if_skipped"))
+        )
+    )
+
+    # Parse legacy hr with real (non-free-text) choices so letter badges stay contiguous.
+    hr_for_parse = {**hr, "choices": real_choices} if all_choices else hr
+    parsed = parse_brief(hr_for_parse)
+    scope_markdown = str((request.get("scope") or {}).get("markdown") if isinstance(request.get("scope"), dict) else "" or hr.get("scope") or "")
+
+    # Resolve options: structured brief.options first, else legacy parse_brief(hr_for_parse).
+    projected_options: list[dict] = []
+    recommend_letter = ""
+    reason = ""
+    if has_structured and isinstance(brief_obj.get("options"), list) and brief_obj["options"]:
+        rec_obj = brief_obj.get("recommendation") if isinstance(brief_obj.get("recommendation"), dict) else {}
+        rec_cid = str(rec_obj.get("choice_id") or "").strip()
+        rec_let = str(rec_obj.get("letter") or "").strip().upper()
+        rec_reason = _flat(str(rec_obj.get("reason") or ""))
+        choices_by_id = {str(c.get("id") or ""): c for c in real_choices if c.get("id")}
+        raw_brief_opts = [o for o in brief_obj["options"] if isinstance(o, dict) and not is_free_text_choice({"id": o.get("choice_id"), "label": o.get("label")})]
+        for idx, opt in enumerate(raw_brief_opts):
+            cid = str(opt.get("choice_id") or "").strip() or (
+                str(real_choices[idx].get("id") or "") if idx < len(real_choices) else ""
+            )
+            letter = str(opt.get("letter") or "").strip().upper() or chr(65 + idx)
+            label = str(opt.get("label") or "").strip() or str(choices_by_id.get(cid, {}).get("label") or "").strip()
+            if not label:
+                continue
+            consequence = _flat(str(opt.get("consequence") or opt.get("detail") or choices_by_id.get(cid, {}).get("explain") or ""))
+            is_rec = bool(opt.get("recommended") is True or (rec_cid and cid == rec_cid) or (rec_let and letter == rec_let))
+            if is_rec and not recommend_letter:
+                recommend_letter = letter
+                reason = rec_reason or _flat(str(opt.get("reason") or ""))
+            projected_options.append({
+                "letter": letter,
+                "name": label[:1].upper() + label[1:],
+                "detail": consequence,
+                "consequence": consequence,
+                "recommended": is_rec,
+                "reason": (rec_reason or _flat(str(opt.get("reason") or ""))) if is_rec else "",
+                "choice_id": cid if request and cid else (cid or None),
+            })
+        if not reason and rec_reason:
+            reason = rec_reason
+    else:
+        recommend_letter = parsed["recommend_letter"]
+        reason = parsed["reason"]
+        for i, option in enumerate(parsed["options"]):
+            choice = real_choices[i] if i < len(real_choices) else {}
+            recommended = option["letter"] == recommend_letter and bool(recommend_letter)
+            detail = option.get("detail", "")
+            projected_options.append({
+                **option,
+                "consequence": detail,
+                "recommended": recommended,
+                "reason": reason if recommended else "",
+                "choice_id": choice.get("id") if request else None,
+            })
+
+    # Questions: explicit brief.questions first, else deterministic extraction from scope markdown.
+    brief_questions = (
+        [_flat(q) for q in brief_obj.get("questions") or [] if isinstance(q, str) and _flat(q)]
+        if has_structured and isinstance(brief_obj.get("questions"), list)
+        else []
+    )
+    extracted_questions = extract_questions(scope_markdown) if not brief_questions else []
+
+    # Determine truthful ask_kind.
+    req_kind = str(request.get("kind") or "").strip().lower()
+    brief_kind = str(brief_obj.get("ask_kind") or "").strip().lower() if has_structured else ""
+    if brief_kind in ("decision", "question", "action"):
+        ask_kind = brief_kind
+    elif req_kind in ("do", "external_step") or str(hr.get("interaction") or "").strip().lower() == "do":
+        ask_kind = "action"
+    elif req_kind == "input" or ((brief_questions or extracted_questions) and len(projected_options) < 2):
+        ask_kind = "question"
+    elif len(projected_options) >= 2 or (req_kind in ("choice", "approval") and len(projected_options) >= 1):
+        ask_kind = "decision"
+    elif allow_free_text:
+        ask_kind = "question"
+    else:
+        ask_kind = "decision" if projected_options else "action"
+
+    questions = brief_questions if brief_questions else (extracted_questions if ask_kind == "question" else [])
+
+    # Context / Situation: brief.context -> parsed['situation'] -> synthesized inline context from scope.markdown.
+    brief_context = _flat(str(brief_obj.get("context") or "")) if has_structured else ""
+    situation = brief_context or parsed["situation"]
+    if not situation and scope_markdown:
+        situation = synthesize_situation(scope_markdown, title=title, strip_questions=bool(questions))
+        if not situation and questions:
+            # All non-title lines were the questions themselves; keep situation empty rather than duplicating them.
+            situation = ""
+
+    brief_why = _flat(str(brief_obj.get("why_you") or "")) if has_structured else ""
+    brief_tried = _flat(str(brief_obj.get("tried") or "")) if has_structured else ""
+    brief_if_skipped = _flat(str(brief_obj.get("if_skipped") or "")) if has_structured else ""
+
+    only_you = brief_why or parsed["only_you"]
+    tried = brief_tried or parsed["tried"]
+
+    return {
+        "ask_kind": ask_kind,
+        "situation": situation,
+        "why_you": only_you,
+        "only_you": only_you,
+        "tried": tried,
+        "if_skipped": brief_if_skipped,
+        "questions": questions,
+        "options": projected_options,
+        "recommend_letter": recommend_letter,
+        "reason": reason,
+        "allow_free_text": allow_free_text,
+        "free_text_choice_id": free_text_choice_id,
+        "free_text_label": free_text_label,
+        "details": parsed["details"],
+        "structured": has_structured,
+    }
 
 
 def panel_letters(rows: list[str], extra: int) -> list[str]:

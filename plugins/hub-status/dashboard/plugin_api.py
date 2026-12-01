@@ -32,7 +32,7 @@ if not os.environ.get("HUB_STATUS_NO_SAMPLER"):  # tests load the router without
     except Exception:  # never block the backend from loading
         pass
 
-RANGES = {"24h": 86400, "7d": 7 * 86400, "30d": 30 * 86400}
+RANGES = {"10m": 600, "1h": 3600, "24h": 86400, "7d": 7 * 86400, "30d": 30 * 86400}
 
 
 @router.get("/ping")
@@ -49,5 +49,5 @@ def status() -> Dict[str, Any]:
 
 
 @router.get("/events")
-def events(range: str = "24h") -> Dict[str, Any]:  # noqa: A002 - query name
-    return _core().events(RANGES.get(range, RANGES["24h"]))
+def events(range: str = "1h") -> Dict[str, Any]:  # noqa: A002 - query name
+    return _core().events(RANGES.get(range, RANGES["1h"]))

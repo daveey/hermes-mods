@@ -985,24 +985,34 @@ export function DecisionRow({ request, route, call = api, unavailable = false, c
   const recommended = shown.find(c => c.recommended === true)
   const ordered = recommended ? [recommended, ...shown.filter(c => c !== recommended)] : shown
   const own = ordered.filter(needsText)
+  const plain = ordered.filter(c => !needsText(c))
   const choiceDisabled = c => unavailable || dismissal.busy || (['approve','answer'].includes(c.effect) && (!r.scope?.complete || !r.scope?.markdown?.trim() || r.state !== 'open'))
   // Nothing for this plugin to draw under the panel: the panel already shows the ask and posts its plain options.
   if (remoteRetiring(r, state.operation)) return jsx('div', { 'data-remote-retiring': '', role: 'status', children: r.delivery?.text || 'Delivering…' })
   const cover = locked ? { covered: true } : askCoverage(coverage, r)
+  const unifiedPanel = !!(coverage?.unified || (typeof window !== 'undefined' && window.__sessionPanel?.unifiedAskCard))
+  // Render plain options locally whenever session-panel has not drawn them yet (loading, empty, omitted,
+  // unsupported, unmounted). Once session-panel presents the exact revision (`cover.covered`), hand off
+  // cleanly with zero duplication.
+  const localOptions = !locked && !approvalPending && !cover.covered && !cover.counted ? plain : []
   const quiet = state.phase === 'idle' && !editing && !state.error && !dismissal.note && !dismissal.error
   // A collapsed panel still counts this ask in its header; the user minimized it, so nothing is drawn here.
   if (!locked && quiet && cover.counted) return null
+  // Unified session-panel ask card already renders options, inline free-text reply, and Not needed withdraw:
+  // when it covers this exact undecided revision and no recovery banner is needed, suppress the duplicate row.
+  if (!locked && quiet && cover.covered && unifiedPanel) return null
   if (!locked && quiet && cover.covered && !own.length && !approvalPending && !canWithdraw) return null
   return jsxs('article', { ref: article, 'data-action-request': requestKey(r), 'data-decision-audience': agentPending(r) ? 'agent' : 'human', tabIndex: -1, 'aria-label': r.title, style: { ...rowStyle, minWidth: 0 }, children: [
     jsx('h3', { style: { margin: '2px 0 4px', fontSize: 14, fontWeight: 600, lineHeight: 1.4, overflowWrap: 'anywhere', minWidth: 0 }, children: r.title }),
-    // Never an apparently actionable title-only row: say why this ask's options are not on screen.
-    !locked && !cover.covered && !cover.counted && jsx('div', { 'data-ask-coverage': cover.reason, role: 'status', style: { color: 'var(--muted-foreground)', fontSize: 12, padding: '2px 0 4px', overflowWrap: 'anywhere' }, children: COVERAGE_TEXT[cover.reason] || COVERAGE_TEXT.unmounted }),
+    // Never an apparently actionable title-only row: when no local options can be drawn, say why.
+    !locked && !cover.covered && !cover.counted && !localOptions.length && jsx('div', { 'data-ask-coverage': cover.reason, role: 'status', style: { color: 'var(--muted-foreground)', fontSize: 12, padding: '2px 0 4px', overflowWrap: 'anywhere' }, children: COVERAGE_TEXT[cover.reason] || COVERAGE_TEXT.unmounted }),
     !locked && approvalReason && jsx('div', { 'data-approval-blocked': '', 'data-agent-completion-pending': '', style: { color: AMBER, padding: '8px 0', fontSize: 12 }, children: approvalReason }),
     jsx('div', { role: 'status', 'aria-live': 'polite', style: delivering ? { color: 'var(--muted-foreground)' } : undefined, children: delivering ? `Delivering to chat… ${phaseText}` : phaseText }),
     state.phase === 'confirmed' && jsx('div', { 'data-owner-phase': ownerPhase(state.consumer), children: ownerPhaseText(state.consumer) }),
     selected && locked && jsx('div', { children: `${state.operation || r.resolution ? 'Recorded choice' : 'Submitted choice'}: ${selected.label}. ${state.phase === 'cancelled' ? 'Cancelled before delivery.' : explainOf(selected)}` }),
     state.error && jsx('div', { role: delivering ? 'status' : 'alert', style: delivering ? { color: 'var(--muted-foreground)' } : undefined, children: state.error }),
     !locked && jsxs('div', { style: flowStyle, children: [
+      ...localOptions.map(c => jsx('button', { type: 'button', 'data-local-option': c.id, 'data-decision-effect': c.effect, title: explainOf(c) || c.label, style: c.recommended === true || c.effect === 'approve' ? { ...actionStyle, fontWeight: 600, background: 'var(--primary)', color: 'var(--primary-foreground)', borderColor: 'var(--primary)' } : actionStyle, disabled: choiceDisabled(c), onClick: () => void send(c), children: choiceLabel(c, choices, r.kind) }, c.id)),
       ...own.map(c => jsx('button', { type: 'button', 'data-decision-effect': c.effect, title: explainOf(c) || c.label, style: { ...actionStyle, fontSize: 12.5, borderColor: 'transparent', background: 'transparent', color: 'var(--muted-foreground)' }, disabled: choiceDisabled(c), onClick: e => { trigger.current = e.currentTarget; setEditing(c) }, children: choiceLabel(c, choices, r.kind) }, c.id)),
       ...(approvalPending ? [
         jsx('button', { type: 'button', 'data-ask-plan': '', style: actionStyle, onClick: () => askAgentForPlan(r, route), children: r.kind === 'approval' ? 'Ask agent for the plan' : 'Ask agent for the full step' }, 'ask-plan'),

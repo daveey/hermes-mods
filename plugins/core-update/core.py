@@ -51,23 +51,18 @@ def _read_json(path: Path) -> Dict[str, Any]:
         return {}
 
 
+_custody_spec = importlib.util.spec_from_file_location("core_update_custody", Path(__file__).with_name("custody.py"))
+custody = importlib.util.module_from_spec(_custody_spec)
+_custody_spec.loader.exec_module(custody)
+
 _waiter_spec = importlib.util.spec_from_file_location("core_update_waiter", Path(__file__).with_name("waiter.py"))
 waiter = importlib.util.module_from_spec(_waiter_spec)
 _waiter_spec.loader.exec_module(waiter)
 
 
 def _read_state(path: Path) -> Dict[str, Any]:
-    """Check the opened inode and parse it once; never stat then reopen."""
-    try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-        with os.fdopen(fd, "r") as stream:
-            info = os.fstat(stream.fileno())
-            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o022:
-                return {}
-            data = json.loads(stream.read())
-            return data if isinstance(data, dict) else {}
-    except (OSError, ValueError):
-        return {}
+    """Check parent chain and opened inode and parse once; never stat then reopen."""
+    return custody.read_checked_json(path)
 
 
 def _waiter_available() -> bool:
@@ -153,7 +148,7 @@ def status(home: Optional[Path] = None, checkout: Optional[Path] = None,
 def _status(st: Dict[str, Any], home: Optional[Path], checkout: Optional[Path],
             git: Callable[..., Optional[str]]) -> Dict[str, Any]:
     d = state_dir(home)
-    waiter_state = _read_json(d / "waiter.json")
+    waiter_state = _read_state(d / "waiter.json")
     root = checkout or running_checkout()
     running = git(root, "rev-parse", "HEAD")
     sha = st.get("sha") if isinstance(st.get("sha"), str) else None
@@ -190,14 +185,26 @@ def _status(st: Dict[str, Any], home: Optional[Path], checkout: Optional[Path],
     if s == "building":
         if _pid_alive(st.get("pid")) or _age_s(st.get("updated_at")) < BUILD_STALE_S:
             out["state"] = "building"
-    elif s == "ready" and st.get("app_path") and Path(str(st["app_path"])).is_dir():
+    elif s == "ready" and _app_path_contained(st.get("app_path"), home, d):
         out["state"] = "ready"
         out["can_restart"] = _waiter_available()
         if not out["can_restart"]:
-            out["reason"] = "installed updater is unavailable or not attested"
+            out["reason"] = "installed updater is unavailable or failed local custody checks"
     elif s == "failed":
         out["state"] = "failed"
     return out
+
+
+def _app_path_contained(app_path: Any, home: Optional[Path], cu_dir: Path) -> bool:
+    """Allow CU_DIR/stage or CU_DIR/builds/<sha40> under either profile state_dir or installation root."""
+    if custody.is_contained_app_path(app_path, cu_dir):
+        return True
+    resolved_home = home if home is not None else hermes_home()
+    if resolved_home.parent.name == "profiles":
+        root_cu = state_dir(resolved_home.parent.parent)
+        if root_cu != cu_dir and custody.is_contained_app_path(app_path, root_cu):
+            return True
+    return False
 
 
 def _age_s(iso: Any) -> float:
@@ -240,11 +247,12 @@ def restart(home: Optional[Path] = None, *, popen: Callable[..., Any] = subproce
     s = _status(st, home, checkout, git)
     if s["state"] != "ready" or not s["can_restart"]:
         return {"ok": False, "reason": f"no update ready (state {s['state']})"}
+    resolved_home = home if home is not None else hermes_home()
     try:
-        _write_restart_force_request(home if home is not None else hermes_home())
+        _write_restart_force_request(resolved_home)
     except Exception as exc:
         return {"ok": False, "reason": f"could not write restart request: {exc}"}
-    cmd = ["/usr/bin/python3", "-I", str(Path(__file__).resolve().with_name("waiter.py"))]
+    cmd = [*custody.managed_waiter_python(resolved_home), str(Path(__file__).resolve().with_name("waiter.py"))]
     detached = dict(stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                     start_new_session=True, close_fds=True)
     popen(cmd, **detached)

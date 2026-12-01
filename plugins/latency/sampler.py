@@ -11,11 +11,34 @@ import time
 
 from . import collectors, github
 from .registry import registry
-from .store import Store
+from .store import Store, open_store
 
 _log = logging.getLogger(__name__)
 _lock = threading.Lock()
 _worker = None
+
+
+_TRUTHY = frozenset({'1', 'true', 'yes', 'on'})
+
+
+def _aurora_enabled(flag):
+    if os.environ.get('HERMES_AURORA_PRIMARY', '').strip().lower() in _TRUTHY:
+        return True
+    return os.environ.get(flag, '').strip().lower() in _TRUTHY
+
+
+def _aurora_cp_url():
+    raw = (os.environ.get('HERMES_AURORA_CP_URL') or os.environ.get('HERMES_CONTROL_PLANE_URL') or '').strip()
+    return (raw or 'http://127.0.0.1:8780').rstrip('/')
+
+
+def _aurora_cp_token():
+    return (
+        os.environ.get('HERMES_AURORA_CP_TOKEN', '').strip()
+        or os.environ.get('HERMES_CP_API_TOKEN', '').strip()
+        or os.environ.get('HERMES_CONTROL_PLANE_TOKEN', '').strip()
+        or None
+    )
 
 
 def home():
@@ -29,7 +52,8 @@ def home():
 def cycle(root, store=None, now=None, include_github=True):
     root = Path(root)
     now = time.time() if now is None else now
-    store = store or Store(root/'cache/latency/series.sqlite')
+    store = store or open_store(root)
+    aurora_primary = os.environ.get('HERMES_AURORA_PRIMARY', '').strip().lower() in _TRUTHY
     definitions = registry(root)
     for d in definitions:
         key = 'measured_since:' + d['id']
@@ -52,17 +76,25 @@ def cycle(root, store=None, now=None, include_github=True):
             _log.warning('latency source %s failed (%s)', name, type(error).__name__)
     since = now-30*86400
     selected = [d for d in definitions if d['source'] == 'state']
-    if (root/'state.db').exists() and selected:
-        collect('state', lambda: collectors.collect_state(root/'state.db', store, selected, since, now, host, config.get('gateway', 'unknown'), profile))
+    state_path = root/'state.db'
+    if not aurora_primary and state_path.exists() and selected:
+        collect('state', lambda: collectors.collect_state(state_path, store, selected, since, now, host, config.get('gateway', 'unknown'), profile))
+    if selected and _aurora_enabled('HERMES_AURORA_SESSIONS'):
+        cp_url, cp_token = _aurora_cp_url(), _aurora_cp_token()
+        shared_state_src = ('state:' + str(state_path.resolve())) if state_path.exists() else None
+        collect('aurora_state', lambda: collectors.collect_aurora_state(
+            cp_url, cp_token, store, selected, since, now, host, config.get('gateway', 'unknown'), profile,
+            source_id=shared_state_src))
     boards = config.get('boards')
     if boards is None:
         boards = [root/'kanban.db']
     paths = {}
-    for entry in boards:
-        settings = entry if isinstance(entry, dict) else {'path': entry}
-        path = Path(settings['path']).expanduser().resolve()
-        if path.exists():
-            paths.setdefault(path, settings)
+    if not aurora_primary:
+        for entry in boards:
+            settings = entry if isinstance(entry, dict) else {'path': entry}
+            path = Path(settings['path']).expanduser().resolve()
+            if path.exists():
+                paths.setdefault(path, settings)
     selected_board = [d for d in definitions if d['source'] == 'kanban']
     from . import decisions
     selected_decisions = decisions.definitions_for(definitions)
@@ -79,6 +111,15 @@ def cycle(root, store=None, now=None, include_github=True):
             collect('decisions.'+str(i), lambda p=path, g=owner_gateway, pr=owner_profile, b=decision_board:
                     decisions.collect(root/'user-steps/actions.sqlite3', p, b, store,
                                       selected_decisions, now, host, g, pr))
+    if selected_board and _aurora_enabled('HERMES_AURORA_KANBAN'):
+        cp_url, cp_token = _aurora_cp_url(), _aurora_cp_token()
+        local_kanban = (root/'kanban.db').resolve()
+        has_local_kanban = local_kanban in paths
+        collect('aurora_kanban', lambda: collectors.collect_aurora_board(
+            cp_url, cp_token, store, selected_board, since, now, host,
+            config.get('gateway', 'unknown'), profile, 'default',
+            source_id=('kanban:' + str(local_kanban)) if (has_local_kanban or local_kanban.exists()) else None,
+            use_reconcile=not has_local_kanban))
     selected_journal = [d for d in definitions if d['source'] in ('request-stages', 'desktop') or d['kind'] == 'span']
     # Turn points are internal trace telemetry, not opt-in registry metrics.
     # Native gateways journal them even when no request-stage watch is defined.
@@ -112,7 +153,7 @@ class Worker:
                     self.stop_event.wait(self.lock_retry_seconds)
             else:
                 return
-            store = Store(folder/'series.sqlite')
+            store = open_store(self.root)
             last_github = float('-inf')
             while not self.stop_event.is_set():
                 try:

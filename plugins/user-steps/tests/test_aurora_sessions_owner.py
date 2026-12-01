@@ -1,0 +1,189 @@
+"""Regression tests for Aurora-primary session lookups in user-steps.
+
+Under ``HERMES_AURORA_PRIMARY=1`` / ``HERMES_AURORA_SESSIONS=1``, the hub's
+``~/.hermes/state.db`` no longer contains a ``sessions`` table (only
+``hosted_room*`` tables).  ``_panel_owners_many``, ``_row``, ``_all_session_ids``,
+``linked_release.requests``, and ``stale_watch.chat_facts`` must resolve
+sessions from ``hermes_cli.aurora_sessions`` instead of crashing with
+``sqlite3.OperationalError: no such table: sessions``.
+"""
+from __future__ import annotations
+
+import importlib.util
+import sqlite3
+import sys
+import types
+from pathlib import Path
+
+import pytest
+
+PLUGIN_ROOT = Path(__file__).resolve().parents[1]
+
+
+def _load(name: str, rel: str):
+    spec = importlib.util.spec_from_file_location(name, PLUGIN_ROOT / rel)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _make_hosted_rooms_only_db(path: Path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    con = sqlite3.connect(path)
+    con.execute("CREATE TABLE hosted_rooms (id TEXT PRIMARY KEY)")
+    con.commit()
+    con.close()
+
+
+def _install_fake_aurora(monkeypatch, sessions: dict[str, dict], *, fail_on_list=False):
+    fake_pkg = types.ModuleType("hermes_cli")
+    fake_mod = types.ModuleType("hermes_cli.aurora_sessions")
+    fake_mod.is_aurora_primary_enabled = lambda: True
+
+    def profile_name_for_state_path(path):
+        p = Path(path)
+        if p.name == "state.db":
+            p = p.parent
+        if p.parent.name == "profiles":
+            return p.name
+        return "default"
+
+    def get_session(sid):
+        return sessions.get(sid)
+
+    def list_sessions(*, limit=5000, archived="all", profile_name=None):
+        if fail_on_list:
+            raise RuntimeError("aurora unreachable")
+        rows = [
+            s for s in sessions.values()
+            if not profile_name or (s.get("profile_name") or "default") == profile_name
+        ]
+        return {"sessions": rows[:limit], "total": len(rows)}
+
+    fake_mod.profile_name_for_state_path = profile_name_for_state_path
+    fake_mod.get_session = get_session
+    fake_mod.list_sessions = list_sessions
+    fake_pkg.aurora_sessions = fake_mod
+    monkeypatch.setitem(sys.modules, "hermes_cli", fake_pkg)
+    monkeypatch.setitem(sys.modules, "hermes_cli.aurora_sessions", fake_mod)
+    return fake_mod
+
+
+def test_panel_owners_many_uses_aurora_when_state_db_lacks_sessions_table(tmp_path, monkeypatch):
+    home = tmp_path / "hermes-home"
+    _make_hosted_rooms_only_db(home / "state.db")
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    _install_fake_aurora(
+        monkeypatch,
+        {
+            "sess-1": {
+                "id": "sess-1",
+                "parent_session_id": None,
+                "end_reason": None,
+                "source": "desktop",
+                "profile_name": "default",
+                "title": "Ask Eve",
+                "last_activity_at": 1796096000.0,
+            },
+            "sess-other-profile": {
+                "id": "sess-other-profile",
+                "parent_session_id": None,
+                "end_reason": None,
+                "source": "desktop",
+                "profile_name": "other",
+                "title": "Other profile",
+                "last_activity_at": 1796096000.0,
+            },
+        },
+    )
+
+    core = _load("_us_test_core_aurora", "core.py")
+    api = _load("_us_test_api_aurora", "dashboard/plugin_api.py")
+    monkeypatch.setattr(
+        api,
+        "_server_owner",
+        lambda _core, sid, install_id=None, profile=None: {
+            "gatewayId": "install:test-gw",
+            "profile": profile or "default",
+            "storedSessionId": sid,
+        },
+    )
+
+    res = api._panel_owners_many(
+        core,
+        {
+            "sess-1": ["sess-1"],
+            "sess-missing": ["sess-missing"],
+            "sess-other-profile": ["sess-other-profile"],
+        },
+        home=home,
+    )
+    assert isinstance(res["sess-1"], list)
+    assert res["sess-1"][0]["storedSessionId"] == "sess-1"
+    assert isinstance(res["sess-missing"], core.ActionError)
+    assert res["sess-missing"].status == 404
+    assert isinstance(res["sess-other-profile"], core.ActionError)
+    assert res["sess-other-profile"].status == 404
+
+    assert core._row(home / "state.db", "sess-1") == ("sess-1", None, None, "desktop")
+    assert core._row(home / "state.db", "sess-other-profile") is None
+    assert core._all_session_ids(home / "state.db") == ["sess-1"]
+
+
+def test_present_session_ids_fails_closed_when_aurora_errors(tmp_path, monkeypatch):
+    home = tmp_path / "hermes-home"
+    _make_hosted_rooms_only_db(home / "state.db")
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    _install_fake_aurora(monkeypatch, {}, fail_on_list=True)
+
+    core = _load("_us_test_core_aurora_err", "core.py")
+    with pytest.raises(RuntimeError, match="aurora unreachable"):
+        core._present_session_ids([f"sess-{i}" for i in range(10)], home=home)
+
+
+def test_isolated_tmp_state_db_stays_on_sqlite_even_when_aurora_primary_enabled(tmp_path, monkeypatch):
+    live_home = tmp_path / "live-home"
+    live_home.mkdir()
+    monkeypatch.setenv("HERMES_HOME", str(live_home))
+    _install_fake_aurora(monkeypatch, {}, fail_on_list=True)
+
+    isolated = tmp_path / "isolated-fixture"
+    isolated.mkdir()
+    con = sqlite3.connect(isolated / "state.db")
+    con.execute("CREATE TABLE sessions (id TEXT PRIMARY KEY, parent_session_id TEXT, end_reason TEXT, source TEXT)")
+    con.execute("INSERT INTO sessions VALUES ('local-1', NULL, NULL, 'cli')")
+    con.commit()
+    con.close()
+
+    core = _load("_us_test_core_isolated", "core.py")
+    assert core._present_session_ids(["local-1", "missing"], home=isolated) == {"local-1"}
+    assert core._row(isolated / "state.db", "local-1") == ("local-1", None, None, "cli")
+
+
+def test_stale_watch_chat_facts_uses_aurora(tmp_path, monkeypatch):
+    home = tmp_path / "hermes-home"
+    _make_hosted_rooms_only_db(home / "state.db")
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    _install_fake_aurora(
+        monkeypatch,
+        {
+            "sess-1": {
+                "id": "sess-1",
+                "profile_name": "default",
+                "title": "Update Metta-AI references to softmax",
+                "last_activity_at": 1796096123.5,
+            }
+        },
+    )
+
+    core = _load("_us_test_core_sw", "core.py")
+    sw = _load("_us_test_stale_watch", "stale_watch.py")
+    owner = {"gatewayId": "install:gw", "profile": "default", "storedSessionId": "sess-1"}
+    facts = sw.chat_facts(core, owner, local_gateway="install:gw", owner_db=lambda _o: home / "state.db")
+    assert facts == {
+        "status": "found",
+        "title": "Update Metta-AI references to softmax",
+        "lastTurnAt": 1796096123.5,
+    }

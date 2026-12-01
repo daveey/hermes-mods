@@ -466,6 +466,15 @@ def unchanged(previous, current):
 def for_remote(remote, owner, *, now, view):
     """Production adapter, resolving stores from trusted local installation state."""
     try:
+        from hermes_cli import aurora_kanban as _ak
+
+        if _ak.is_primary() or _ak.is_enabled():
+            return None
+    except Exception:
+        import os as _os
+        if _os.environ.get('HERMES_AURORA_PRIMARY', '').strip().lower() in ('1', 'true', 'yes', 'on'):
+            return None
+    try:
         from hermes_cli import kanban_db_sync
         shadow_paths, shadow_window, display_cards = None, 180.0, None
         gateway = remote.gateway()

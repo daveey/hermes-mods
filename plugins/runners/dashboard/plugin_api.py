@@ -218,6 +218,72 @@ def _waiting_cards(fleet, shadow_dir, boards=None):
         reset_hermes_home_override(token)
 
 
+_DEFAULT_WAITING_CARDS = _waiting_cards
+
+
+def _queue_context(boards=None):
+    """Best-effort paused lanes and per-card governor holds from core kanban_lanes / kanban_governors."""
+    paused_lanes = set()
+    lane_of = None
+    holds = {}
+    try:
+        from hermes_constants import set_hermes_home_override, reset_hermes_home_override
+        from hermes_cli.kanban_db import kanban_home
+        token = set_hermes_home_override(kanban_home())
+    except Exception:
+        return paused_lanes, lane_of, holds
+    try:
+        try:
+            from hermes_cli import kanban_lanes
+            pol = kanban_lanes.policy()
+            if pol is not None and getattr(pol, 'lanes', None):
+                paused_lanes = {name for name, lane in pol.lanes.items() if getattr(lane, 'paused', False)}
+                lane_of = pol.lane_of
+        except Exception:
+            pass
+        try:
+            from hermes_cli import kanban_governors, kanban_sync_client as ksc
+            for slug, db_path in ksc.board_paths():
+                if boards is not None and slug not in boards:
+                    continue
+                snap_path = Path(str(db_path) + getattr(kanban_governors, 'SUFFIX', '.governors.json'))
+                doc = kanban_governors._read(snap_path) if hasattr(kanban_governors, '_read') else None
+                if not isinstance(doc, dict):
+                    continue
+                cards = doc.get('cards')
+                if isinstance(cards, dict):
+                    for tid, entry in cards.items():
+                        if isinstance(entry, dict):
+                            holds[(slug, tid)] = entry
+        except Exception:
+            pass
+    finally:
+        reset_hermes_home_override(token)
+    return paused_lanes, lane_of, holds
+
+
+def _classify_queue(fleet, shadow_dir, boards=None, *, now_ms=None, leases=None):
+    """Classify claimable waiting, parked (scheduled/deps), and held (paced/refusal/paused-lane) cards."""
+    from hermes_constants import set_hermes_home_override, reset_hermes_home_override
+    from hermes_cli.kanban_db import kanban_home
+    from hermes_cli.kanban_db_dispatch import _profile_exists_fn
+    paused_lanes, lane_of, holds = _queue_context(boards)
+    token = set_hermes_home_override(kanban_home())
+    try:
+        return fleet.classify_queue(
+            shadow_dir,
+            _profile_exists_fn(),
+            boards=boards,
+            now_ms=now_ms,
+            leases=leases,
+            paused_lanes=paused_lanes,
+            lane_of=lane_of,
+            holds=holds,
+        )
+    finally:
+        reset_hermes_home_override(token)
+
+
 def _synced_boards():
     """Slugs this gateway syncs (core ``board_paths``, under the Kanban home), or None when unknown.
 
@@ -243,16 +309,47 @@ def _synced_boards():
 def _gateway_section():
     import time
     fleet = _fleet()
+    aurora_primary = os.environ.get('HERMES_AURORA_PRIMARY', '').strip().lower() in ('1', 'true', 'yes', 'on')
+    use_aurora = aurora_primary or os.environ.get('HERMES_AURORA_KANBAN') == '1'
+    if not use_aurora:
+        try:
+            from hermes_cli import aurora_kanban as _ak_check
+            use_aurora = bool(_ak_check.is_primary() or _ak_check.is_enabled())
+        except Exception:
+            use_aurora = False
+    if use_aurora:
+        try:
+            from hermes_cli import aurora_kanban
+            section = aurora_kanban.build_fleet_gateway_section()
+            return fleet.with_worker_events(section, fleet.scaler_ledger_path(), time.time())
+        except Exception as exc:
+            if aurora_primary:
+                logging.getLogger(__name__).error('runners fleet: aurora_kanban failed under HERMES_AURORA_PRIMARY=1 (no SQLite fallback): %s', exc)
+                raise
+            logging.getLogger(__name__).warning('runners fleet: aurora_kanban failed, falling back: %s', exc)
     from hermes_cli import kanban_sync_client as ksc, kanban_worker_node as node
     now_ms = int(time.time() * 1000)
     boards = _synced_boards()
-    leases = fleet.live_leases(ksc.shadow_path('x').parent, now_ms, boards=boards)
+    shadow_dir = ksc.shadow_path('x').parent
+    leases = fleet.live_leases(shadow_dir, now_ms, boards=boards)
     registry = node.registry()  # core caches it for REGISTRY_TTL_S; a failed read keeps the last value
     read_at = node._REGISTRY.get('at')
     age = time.monotonic() - read_at if registry is not None and read_at is not None else None
+    parked = None
+    held = None
+    if _waiting_cards is not _DEFAULT_WAITING_CARDS:
+        waiting = _waiting_cards(fleet, shadow_dir, boards)
+    else:
+        classified = _classify_queue(fleet, shadow_dir, boards, now_ms=now_ms, leases=leases)
+        if classified is None:
+            waiting = None
+        else:
+            waiting = classified['waiting']
+            parked = classified['parked']
+            held = classified['held']
     section = fleet.gateway_workers(registry, leases, now_ms, registry_age_s=age,
                                     local_cap=_local_cap(), eligible=node.eligible,
-                                    waiting=_waiting_cards(fleet, ksc.shadow_path('x').parent, boards))
+                                    waiting=waiting, parked=parked, held=held)
     # Worker lifecycle events for the panel's timeline: a read-only look at the autoscaler's ledger,
     # [] on every host that has none.
     return fleet.with_worker_events(section, fleet.scaler_ledger_path(), now_ms / 1000)

@@ -330,8 +330,49 @@ LIMIT 1
 """
 
 
-def _run_live(env, task: str, run_id: int):
+def _use_aurora_kanban(env) -> bool:
+    if not base._aurora_kanban_enabled():
+        return False
+    pinned = (env.get("HERMES_KANBAN_DB") or "").strip()
+    if pinned and not base._is_default_or_aurora_board(pinned):
+        return False
+    home = (env.get("HERMES_KANBAN_HOME") or "").strip()
+    if home:
+        try:
+            if Path(home).expanduser().resolve() != base._default_kanban_root():
+                return False
+        except Exception:
+            return False
+    return True
+
+
+def _run_live_aurora(task: str, run_id: str):
+    """True live, False not, None when Aurora cannot be reached."""
+    try:
+        from hermes_cli import aurora_kanban as _ak  # type: ignore
+        raw = _ak.AuroraKanbanClient(timeout_s=2.0).get_card(task)
+    except Exception as exc:  # noqa: BLE001
+        if getattr(exc, "status", None) == 404:
+            return False
+        return None
+    card = (raw or {}).get("card") if isinstance(raw, dict) else None
+    if not isinstance(card, dict):
+        return False
+    if str(card.get("status") or "") != "running":
+        return False
+    if str(card.get("current_run_id") or "") != str(run_id):
+        return False
+    runs = (raw or {}).get("runs") or []
+    for r in runs:
+        if isinstance(r, dict) and str(r.get("id") or "") == str(run_id):
+            return str(r.get("status") or "") == "running" and r.get("ended_at") is None
+    return True
+
+
+def _run_live(env, task: str, run_id: int | str):
     """True live, False not, None when the board cannot be read. Same rule as Hermes startup."""
+    if _use_aurora_kanban(env):
+        return _run_live_aurora(task, str(run_id))
     import sqlite3
     db = _board_db(env)
     try:
@@ -359,9 +400,10 @@ def without_finished_identity(env):
     """
     task = (env.get("HERMES_KANBAN_TASK") or "").strip()
     raw = (env.get("HERMES_KANBAN_RUN_ID") or "").strip()
-    if not task or not raw.isdigit():
+    use_aurora = _use_aurora_kanban(env)
+    if not task or (not raw if use_aurora else not raw.isdigit()):
         return env
-    live = _run_live(env, task, int(raw))
+    live = _run_live(env, task, raw if use_aurora else int(raw))
     if live is None or live:
         return env
     base._log(

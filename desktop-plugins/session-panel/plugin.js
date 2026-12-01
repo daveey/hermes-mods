@@ -187,6 +187,24 @@ export function feedVouches(route, nowMs = Date.now()) {
 const modelVersions = new Map()
 export const resetFeedForTests = () => { feeds.clear(); feedFlights.clear(); feedQueued.clear(); modelCache.clear(); modelVersions.clear(); decisionTimings.clear(); provisionalDecisions.clear() }
 
+export const NEEDS_YOU_EVENT = 'hermes:session-panel-needs-you'
+
+/** Publish live PanelModel needs_you count so Desktop sidebar surfaces never paint green while NEEDS YOU is open. */
+export function publishNeedsYou(connectionId, profile, session, lineage, model) {
+  if (typeof window === 'undefined' || typeof window.dispatchEvent !== 'function') return
+  const EventCtor = window.CustomEvent || (typeof CustomEvent === 'function' ? CustomEvent : null)
+  if (!EventCtor) return
+  const valid = validModel(model)
+  const items = valid && Array.isArray(model.sections?.needs_you) ? model.sections.needs_you : []
+  const count = valid ? Math.max(Number(model.header?.counts?.needs_you) || 0, items.length) : 0
+  const questions = items.map(item => plain(item?.title || item?.detail || '')).filter(Boolean).slice(0, 5)
+  try {
+    window.dispatchEvent(new EventCtor(NEEDS_YOU_EVENT, {
+      detail: { connectionId, profile: profile || 'default', session, lineage: Array.isArray(lineage) ? lineage : [], count, questions }
+    }))
+  } catch {}
+}
+
 /** Cache only the model. Missing/unsupported models invalidate this exact scope; raw cards are never a fallback. */
 export function ingestBundle(connectionId, profile, b, version = null) {
   if (!connectionId || !b?.session) return false
@@ -204,6 +222,7 @@ export function ingestBundle(connectionId, profile, b, version = null) {
     modelCache.set(scope, b.model)
     if (modelCache.size > MODEL_CACHE_MAX) modelCache.delete(modelCache.keys().next().value)
   }
+  publishNeedsYou(connectionId, profile, b.session, b.lineage, b.model)
   // Card chips consume the same final display model; raw tasks provide identity only.
   tasksBridge()?.ingestFeed?.({ connectionId, profile, session: b.session,
     lineage: b.lineage, tasks: b.tasks, model: b.model, trusted: true })
@@ -412,10 +431,13 @@ export function watchSidebar(rowsAtom = host?.sessions?.rows, { pass = feedPass,
   })
   return () => { if (timer != null) clearTimer(timer); if (typeof off === 'function') off() }
 }
-/** A focused chat painted from cache while its feed does not vouch for it (no pushes reach this window, or the
- *  gateway has not confirmed it): read it once in the background. The paint never waits for this. */
+/** A focused chat painted from cache while its feed does not vouch for it — or whose cached snapshot
+ *  has aged past its freshness TTL — is read once in the background. The paint never waits for this. */
 export function feedReconcile(route) {
-  if (!route?.connectionId || !route?.session || !cachedModel(route) || feedVouches(route)) return null
+  const cached = cachedModel(route)
+  if (!route?.connectionId || !route?.session || !cached) return null
+  const vouched = feedVouches(route)
+  if (vouched && !modelFreshness(cached, { vouched }).stale) return null
   return feedPeek({ connectionId: route.connectionId, profile: route.profile || 'default', sessions: [route.session] })
 }
 export const FEED_FOCUS = { delays: [0, 250, 750], retryMs: [2_000, 5_000, 10_000, 15_000] }
@@ -631,7 +653,10 @@ export function modelFreshness(model, { now = Date.now() / 1000, vouched = null 
 export function expireNativeWaits(model, now, vouched) {
   if (!modelFreshness(model, { now, vouched }).stale) return model
   const sections = Object.fromEntries(Object.entries(model.sections).map(([key, rows]) => [key, []]))
-  for (const [key, rows] of Object.entries(model.sections)) for (const row of rows) {
+  // Walk in MODEL_SECTIONS priority order so downgraded needs_you / stuck rows stay at the top of WAITING.
+  const orderedKeys = [...MODEL_SECTIONS.map(([k]) => k).filter(k => k in model.sections),
+    ...Object.keys(model.sections).filter(k => !MODEL_SECTIONS.some(([ms]) => ms === k))]
+  for (const key of orderedKeys) for (const row of model.sections[key] || []) {
     if (key === 'done' || row.kind !== 'card' || row.non_running_reason) {
       const { attention: _stale, ...kept } = row  // a stale snapshot never claims fresh operational red
       sections[key].push(row.attention === 'triage_overdue' ? kept : row)
@@ -720,7 +745,7 @@ function companionFrame(companion) {
   return jsx('div', { 'data-session-panel': '', 'data-panel-frame': 'idle', onMouseDown: keepTextSelectable, style: { ...frameStyle, borderBottom: 0, padding: 0 },
     children: jsx('div', { 'data-panel-body': '', style: bodyStyle, children: queue }) })
 }
-export function renderModel(model, { onChoose, onAction, decisionStatus = () => null, onCheck, collapsed = false, onToggle, now = Date.now() / 1000, vouched = null, currentSession = null, companion = null } = {}) {
+export function renderModel(model, { onChoose, onReply, onWithdraw, onAction, decisionStatus = () => null, onCheck, onRefresh, collapsed = false, onToggle, now = Date.now() / 1000, vouched = null, currentSession = null, companion = null } = {}) {
   if (!validModel(model)) return companionFrame(companion)
   model = expireNativeWaits(expireDiagnostics(model, now), now, vouched)
   // Spec: hidden when there is neither open work nor finished history.
@@ -793,25 +818,67 @@ export function renderModel(model, { onChoose, onAction, decisionStatus = () => 
     const bound = boundAsk(row)
     if (bound && !hidden) drawn[bound] = row.request_revision
     const status = decisionStatus(row)
-    const enabled = option => !!onChoose && !!row.request_id && !!option.choice_id && row.actions.some(a => a.kind === 'decide' && a.owner && a.request_id === row.request_id && a.revision === row.request_revision) && !status?.locked
-    const decision = row.options.length > 0
-    const hasEnabledReleaseChoice = decision && row.options.some(o => enabled(o) && /release/i.test(str(o.name) || str(o.label)))
+    const decideAction = row.actions.find(a => a.kind === 'decide' && a.owner && a.request_id === row.request_id && a.revision === row.request_revision)
+    const withdrawAction = row.actions.find(a => a.kind === 'withdraw' && a.owner && a.request_id === row.request_id && a.revision === row.request_revision)
+    const enabled = option => !!onChoose && !!row.request_id && !!option.choice_id && !!decideAction && !status?.locked
+    const options = Array.isArray(row.options) ? row.options : []
+    const questions = Array.isArray(row.questions) ? row.questions.filter(q => typeof q === 'string' && q.trim()) : []
+    const decision = options.length > 0
+    const askKind = row.kind === 'overdue'
+      ? 'overdue'
+      : ['decision', 'question', 'action'].includes(row.ask_kind)
+        ? row.ask_kind
+        : (options.length >= 2 || decision)
+          ? 'decision'
+          : (questions.length > 0 || row.allow_free_text)
+            ? 'question'
+            : 'needs_you'
+    const kindLabel = askKind === 'overdue'
+      ? 'Parked too long · decide'
+      : askKind === 'decision'
+        ? 'Needs your decision'
+        : askKind === 'question'
+          ? 'Needs your answer'
+          : askKind === 'action'
+            ? 'Needs your action'
+            : 'Needs you'
+    const canReply = !!onReply && !!row.request_id && !!decideAction && !status?.locked && !row.needs_context && (
+      askKind === 'question' || !!row.allow_free_text || !!row.free_text_choice_id
+      || !!decideAction.admission?.choices?.some(c => c?.id === 'answer-text' || c?.effect === 'revise')
+    )
+    const canWithdraw = !!onWithdraw && !!withdrawAction && !status?.locked
+    const hasEnabledReleaseChoice = decision && options.some(o => enabled(o) && /release/i.test(str(o.name) || str(o.label)))
     const fallbackOps = !hasEnabledReleaseChoice ? operatorButtons(row, 'needs_you') : []
-    return withMenu(row, jsxs('article', { 'data-panel-row': row.key, 'data-ask-row': row.source, 'data-ask-binding': bound || undefined,
+    const whyYou = str(row.why_you || row.only_you).trim()
+    const triedInline = str(row.tried).trim()
+    const ifSkipped = str(row.if_skipped).trim()
+    const gaps = Array.isArray(row.brief_gaps) ? row.brief_gaps.filter(g => typeof g === 'string' && g.trim()) : []
+    const showMissingContext = !!row.needs_context || (gaps.length > 0 && !str(row.situation).trim() && !decision && !questions.length)
+    return withMenu(row, jsxs('article', { 'data-panel-row': row.key, 'data-ask-row': row.source, 'data-ask-binding': bound || undefined, 'data-ask-kind-value': askKind,
       style: { border: '1px solid var(--border)', borderLeft: `3px solid ${SECTION_COLOR.needs_you}`, borderRadius: 8, padding: '10px 12px', marginBottom: 8, minWidth: 0, display: 'grid', gap: 8 }, children: [
-      jsxs('div', { style: { display: 'flex', alignItems: 'baseline', gap: 8, minWidth: 0 }, children: [
-        jsx('span', { 'data-ask-kind': '', style: { fontSize: 10.5, fontWeight: 700, letterSpacing: 0.5, textTransform: 'uppercase', color: ALERT_TEXT, whiteSpace: 'nowrap' }, children: row.kind === 'overdue' ? 'Parked too long · decide' : decision ? 'Needs your decision' : 'Needs you' }),
-        // The card id is a link that opens the card, never text to retype.
-        row.id && (row.source === 'card' && ownCard(row) && onAction
-          ? jsx('button', { type: 'button', 'data-ask-card': '', 'data-card-link': '', title: 'Open card', onClick: () => onAction(row, ownCard(row)), style: { ...askLinkBtn, marginLeft: 'auto', fontSize: 10.5, fontFamily: 'var(--font-mono, ui-monospace, monospace)', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis', minWidth: 0 }, children: row.id })
-          : jsx('span', { 'data-ask-card': '', style: { ...muted, marginLeft: 'auto', fontSize: 10.5, fontFamily: 'var(--font-mono, ui-monospace, monospace)', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis', minWidth: 0 }, children: row.source === 'card' ? row.id : 'question' }))
+      jsxs('div', { style: { display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }, children: [
+        jsx('span', { 'data-ask-kind': '', style: { fontSize: 10.5, fontWeight: 700, letterSpacing: 0.5, textTransform: 'uppercase', color: ALERT_TEXT, whiteSpace: 'nowrap' }, children: kindLabel }),
+        jsxs('span', { style: { marginLeft: 'auto', display: 'inline-flex', alignItems: 'center', gap: 8, minWidth: 0 }, children: [
+          // The card id is a link that opens the card, never text to retype.
+          row.id && (row.source === 'card' && ownCard(row) && onAction
+            ? jsx('button', { type: 'button', 'data-ask-card': '', 'data-card-link': '', title: 'Open card', onClick: () => onAction(row, ownCard(row)), style: { ...askLinkBtn, fontSize: 10.5, fontFamily: 'var(--font-mono, ui-monospace, monospace)', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis', minWidth: 0 }, children: row.id })
+            : jsx('span', { 'data-ask-card': '', style: { ...muted, fontSize: 10.5, fontFamily: 'var(--font-mono, ui-monospace, monospace)', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis', minWidth: 0 }, children: row.source === 'card' ? row.id : 'question' })),
+          canWithdraw && jsx('button', { type: 'button', 'data-ask-withdraw': '', title: 'Remove this ask without deciding; nothing is sent to the agent',
+            onClick: () => onWithdraw(row, withdrawAction),
+            style: { ...askLinkBtn, fontSize: 11, color: 'var(--muted-foreground)', whiteSpace: 'nowrap', padding: '1px 4px', cursor: 'pointer' }, children: 'Not needed' })
+        ] })
       ] }),
       jsx('strong', { 'data-ask-title': '', style: { fontWeight: 600, fontSize: 14, lineHeight: 1.35, overflowWrap: 'anywhere', marginTop: -4 }, children: plain(row.title) || row.id }),
       row.detail && jsx('div', { style: { ...modelSmall, ...muted }, children: row.detail }),
       row.decision?.text && jsx('div', { 'data-decision-status': row.decision.request_id || '', role: 'status', style: { ...muted, overflowWrap: 'anywhere' }, children: row.decision.text }),
-      row.situation && jsx('div', { 'data-ask-situation': '', title: row.situation, style: { ...modelSmall, fontSize: 12.5, ...clamp(3) }, children: row.situation }),
-      decision && jsx('div', { 'data-ask-options': '', style: { display: 'grid', gap: 6 }, children: row.options.map(option => {
+      row.situation && jsx('div', { 'data-ask-situation': '', style: { ...modelSmall, fontSize: 12.5, lineHeight: 1.5, whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }, children: row.situation }),
+      showMissingContext && !row.situation && jsx('div', { 'data-ask-needs-context': '', role: 'status', style: { ...modelSmall, fontSize: 12, color: 'var(--muted-foreground)', overflowWrap: 'anywhere' }, children: 'Waiting for agent to provide full context/options.' }),
+      questions.length > 0 && jsx('ol', { 'data-ask-questions': '', style: { margin: 0, paddingLeft: 20, display: 'grid', gap: 4, fontSize: 12.5, lineHeight: 1.45 }, children: questions.map((q, idx) =>
+        jsx('li', { 'data-ask-question-item': '', style: { overflowWrap: 'anywhere' }, children: q }, idx)
+      ) }),
+      decision && jsx('div', { 'data-ask-options': '', style: { display: 'grid', gap: 6 }, children: options.map(option => {
         const rec = !!option.recommended, on = enabled(option)
+        const consequence = str(option.consequence || option.detail).trim()
         return jsxs('button', { type: 'button', 'data-choice-letter': option.letter, ...(rec ? { 'data-recommended-row': '' } : {}), disabled: !on,
           'aria-label': `Choose option ${option.letter}: ${option.name}`, onClick: () => onChoose?.(row, option),
           style: { textAlign: 'left', font: 'inherit', color: 'inherit', border: `1px solid ${rec ? ACCENT_FILL : 'var(--border)'}`, borderRadius: 6, padding: '8px 10px',
@@ -822,13 +889,16 @@ export function renderModel(model, { onChoose, onAction, decisionStatus = () => 
               jsx('strong', { 'data-option-label': '', style: { fontWeight: 600, fontSize: 13 }, children: option.name }),
               rec && jsx('span', { style: pill(ACCENT_TEXT), children: 'Recommended' })
             ] }),
-            jsx('span', { 'data-option-detail': '', title: option.detail, style: { display: 'block', fontSize: 12, lineHeight: 1.45, marginTop: 2, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis', color: 'var(--muted-foreground)' }, children: option.detail }),
-            rec && option.reason && jsx('span', { 'data-option-reason': '', style: { display: 'block', fontSize: 12, lineHeight: 1.45, marginTop: 3, color: ACCENT_TEXT }, children: `Why: ${option.reason}` })
+            jsx('span', { 'data-option-detail': '', title: consequence, style: { display: 'block', fontSize: 12, lineHeight: 1.45, marginTop: consequence ? 2 : 0, overflowWrap: 'anywhere', color: 'var(--muted-foreground)' }, children: consequence }),
+            rec && option.reason && jsx('span', { 'data-option-reason': '', style: { display: 'block', fontSize: 12, lineHeight: 1.45, marginTop: 3, color: ACCENT_TEXT, overflowWrap: 'anywhere' }, children: `Why: ${option.reason}` })
           ] }),
           jsx('span', { 'aria-hidden': true, style: { ...ghostBtn, alignSelf: 'center', display: 'inline-flex', alignItems: 'center', ...(rec ? { background: ACCENT_FILL, borderColor: ACCENT_FILL, color: '#fff', fontWeight: 600 } : {}) }, children: `Choose ${option.letter}` })
         ] }, option.letter)
       }) }),
-      row.only_you && jsx('div', { 'data-ask-only-you': '', style: { ...modelSmall, ...muted }, children: row.only_you }),
+      canReply && jsx(AskReplyBox, { row, alwaysOpen: askKind === 'question', disabled: !!status?.locked, onReply }),
+      triedInline && triedInline.length <= 160 && jsx('div', { 'data-ask-tried': '', style: { ...modelSmall, ...muted, fontSize: 11.5 }, children: /^tried\s*:/i.test(triedInline) ? triedInline : `Tried: ${triedInline}` }),
+      whyYou && jsx('div', { 'data-ask-only-you': '', style: { ...modelSmall, ...muted }, children: whyYou }),
+      ifSkipped && jsx('div', { 'data-ask-if-skipped': '', style: { ...modelSmall, ...muted, fontSize: 11.5 }, children: `If skipped: ${ifSkipped}` }),
       row.source === 'card' && !row.request_id && decision && jsx('div', { role: 'status', style: { ...muted, fontSize: 11 }, children: 'Answer unavailable until the exact owner ask is mirrored. Open the card for details.' }),
       status?.text && jsx('div', { role: 'status', style: { ...modelSmall, color: status.locked ? 'var(--foreground)' : ALERT_TEXT }, children: status.text }),
       status?.locked && onCheck && jsx('button', { type: 'button', style: { ...ghostBtn, justifySelf: 'start', cursor: 'pointer' }, onClick: () => onCheck(row), children: status.retry ? 'Retry decision' : 'Check status' }),
@@ -854,6 +924,10 @@ export function renderModel(model, { onChoose, onAction, decisionStatus = () => 
     const action = url && ((row.actions || []).find(a => a.kind === 'open_url' && a.url === url) || {kind: 'open_url', url, label: 'Open blocker'})
     const token = { minWidth: 0, overflowWrap: 'anywhere' }
     const checks = b.checks
+    const eta = !historical && deliveryWait(row) && renderWaitEta({ ...row.wait_eta, wait_kind: row.wait_kind }, now, {
+      ...(own ? { 'data-open-own-card': '', onDoubleClick: () => onAction?.(row, own) } : {}),
+      style: { gridColumn: '2 / 4', justifySelf: 'start', marginTop: 1 }
+    })
     return withMenu(row, jsxs('article', { 'data-panel-row': row.key, 'data-line-row': '', 'data-waiting-row': b.kind,
       'data-last-known': historical ? '' : undefined, title: hover,
       style: { display: 'grid', gridTemplateColumns: '12px minmax(0,1fr) 64px', columnGap: 8, rowGap: 2, alignItems: 'start', padding: '3px 4px', fontSize: 13, minWidth: 0 }, children: [
@@ -885,6 +959,7 @@ export function renderModel(model, { onChoose, onAction, decisionStatus = () => 
           b.then.status?.word && jsx('span', { 'data-blocker-leaf-status': '', children: b.then.status.clock_text?.text ? formatClockText(b.then.status.clock_text.text, displayNow) : b.then.status.word })] }),
         action && jsx('button', { type: 'button', 'data-open-url': '', 'data-blocker-link': '', title: url, 'aria-label': 'Open blocker', disabled: !onAction,
           style: {...askLinkBtn, fontSize: 12}, onClick: () => onAction?.(row, action), children: '↗' })] }),
+      eta,
       row.decision?.text && jsx('div', { 'data-decision-status': row.decision.request_id || '', role: 'status', style: { ...muted, gridColumn: '2 / 4', overflowWrap: 'anywhere' }, children: row.decision.text })
     ] }, row.key))
   }
@@ -901,6 +976,15 @@ export function renderModel(model, { onChoose, onAction, decisionStatus = () => 
     const own = ownCard(row)
     const eta = section === 'waiting' && deliveryWait(row) && renderWaitEta({ ...row.wait_eta, wait_kind: row.wait_kind }, now,
       own ? { 'data-open-own-card': '', onDoubleClick: () => onAction?.(row, own) } : {})
+    const readyAge = section === 'ready' && Number.isFinite(row.ready_since) && row.ready_since > 0 && row.ready_since <= now
+      ? formatClockText([{ timestamp: row.ready_since, format: 'elapsed' }], now)
+      : ''
+    const readyBadge = readyAge && jsx('span', {
+      'data-ready-age': '',
+      title: `Waiting in ready state for ${readyAge}`,
+      style: { ...muted, fontSize: 12, fontVariantNumeric: 'tabular-nums', whiteSpace: 'nowrap' },
+      children: `waiting ${readyAge}`
+    })
     // The backend names the word of the detail that opens a link (`inline: "CI"`): that word is the link, no button.
     const word = action => {
       const w = str(action.inline).replace(/[^A-Za-z0-9 ]/g, '')
@@ -933,7 +1017,7 @@ export function renderModel(model, { onChoose, onAction, decisionStatus = () => 
         // An answered ask: one status line on its own card ("Done · delivers when this turn ends"); gone once delivered.
         row.decision?.text && jsx('div', { 'data-decision-status': row.decision.request_id || '', role: 'status', style: { ...muted, overflowWrap: 'anywhere' }, children: row.decision.text })
       ] }),
-      jsxs('span', { style: { display: 'flex', gap: 8, paddingTop: 2, alignItems: 'center' }, children: [eta, ...operatorButtons(row, section), ...openLinks(row, own, hit ? linked : null)] })
+      jsxs('span', { style: { display: 'flex', gap: 8, paddingTop: 2, alignItems: 'center' }, children: [eta, readyBadge, ...operatorButtons(row, section), ...openLinks(row, own, hit ? linked : null)] })
     ] }, row.key))
   }
   // The backend owns parent/depth. Keep classification/counts on the original
@@ -994,6 +1078,8 @@ export function renderModel(model, { onChoose, onAction, decisionStatus = () => 
       ] }),
       jsx('span', { 'data-session-status': '', title: STATE_LABEL[state] || state, style: { color: statusColor }, children: label }),
       jsx('span', { 'data-panel-freshness': '', title: dated ? `Source snapshot ${ageText} old` : 'Source snapshot age unavailable', style: { ...muted, marginLeft: 'auto', fontSize: 11 }, children: dated ? `data ${Math.floor(freshness.age / 60)}m old` : 'data age unknown' }),
+      freshness.stale && onRefresh && jsx('button', { type: 'button', 'data-panel-refresh': '', title: 'Refresh stale panel snapshot', onClick: onRefresh,
+        style: { ...askLinkBtn, fontSize: 11, color: 'var(--muted-foreground)', padding: '0 4px', cursor: 'pointer' }, children: 'Refresh' }),
       // Header counts are numbered card squares (the Desktop's shared look); the section words are the tooltip.
       ...model.header.pips.map((pip, i) => jsx('span', { 'data-model-pip': pip.section, 'data-pip-category': pipCategory(pip), title: `${pip.count} ${pip.label}`, 'aria-label': `${pip.count} ${pip.label}`,
         style: { display: 'inline-flex' }, children: jsx(CountSquare, { category: pipCategory(pip), count: pip.count }) }, i)),
@@ -1018,7 +1104,7 @@ export function renderModel(model, { onChoose, onAction, decisionStatus = () => 
       return jsxs('div', { 'data-model-section': section, children: [jsx('div', { style: { margin: '12px 0 6px' }, children: heading }), ...rows] }, section)
     }),
     // Evaluated after the sections above (array order), so `drawn` holds exactly the asks this render drew.
-    companion?.({ state: 'presented', collapsed: !!collapsed, drawn: collapsed ? {} : { ...drawn }, counted: modelAsks(model) }) || null
+    companion?.({ state: 'presented', collapsed: !!collapsed, unified: true, drawn: collapsed ? {} : { ...drawn }, counted: modelAsks(model) }) || null
     ] })
   ] })
 }
@@ -1088,11 +1174,50 @@ export async function modelRequestRoute(action, sourceRoute, call, { delays = MO
   const why = String((sourceError || anyError)?.message || '').replace(/^Error invoking remote method '[^']*':\s*/, '').slice(0, 160)
   throw Error(`Couldn't reach the gateway that holds this question${why ? ` (${why})` : ''}. Nothing was sent; try again in a moment.`)
 }
+function AskReplyBox({ row, alwaysOpen = false, disabled = false, onReply }) {
+  const [open, setOpen] = useState(alwaysOpen)
+  const [text, setText] = useState('')
+  const shown = alwaysOpen || open
+  const submit = () => {
+    const trimmed = text.trim()
+    if (!trimmed || disabled) return
+    onReply?.(row, trimmed)
+  }
+  if (!shown) {
+    return jsx('div', { style: { display: 'flex', alignItems: 'center' }, children:
+      jsx('button', { type: 'button', 'data-ask-reply-toggle': '', disabled,
+        onClick: () => setOpen(true),
+        style: { ...askLinkBtn, fontSize: 12, color: 'var(--muted-foreground)', padding: '2px 0', cursor: disabled ? 'default' : 'pointer' },
+        children: 'Or reply in your own words\u2026' })
+    })
+  }
+  return jsxs('div', { 'data-ask-reply-box': '', style: { display: 'grid', gap: 6 },
+    onKeyDown: e => {
+      e.stopPropagation()
+      if (e.key === 'Escape' && !alwaysOpen) { e.preventDefault(); setOpen(false) }
+      else if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) { e.preventDefault(); submit() }
+    }, children: [
+    jsx('textarea', { 'data-ask-reply-input': '', 'aria-label': row.free_text_label || 'Your answer',
+      placeholder: 'Type your answer\u2026', value: text, disabled, rows: alwaysOpen ? 2 : 3,
+      onChange: e => setText(e.target.value),
+      style: { width: '100%', boxSizing: 'border-box', font: 'inherit', fontSize: 12.5, lineHeight: 1.45, padding: '6px 8px', borderRadius: 6, border: '1px solid var(--border)', background: 'var(--card, transparent)', color: 'var(--foreground)', resize: 'vertical', minWidth: 0 } }),
+    jsxs('div', { style: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }, children: [
+      jsx('button', { type: 'button', 'data-ask-reply-send': '', disabled: disabled || !text.trim(), onClick: submit,
+        style: { ...ghostBtn, fontWeight: 600, background: ACCENT_FILL, borderColor: ACCENT_FILL, color: '#fff', cursor: disabled || !text.trim() ? 'default' : 'pointer', opacity: disabled || !text.trim() ? 0.55 : 1 },
+        children: 'Send answer' }),
+      !alwaysOpen && jsx('button', { type: 'button', 'data-ask-reply-cancel': '', onClick: () => setOpen(false),
+        style: { ...ghostBtn, cursor: 'pointer' }, children: 'Cancel' })
+    ] })
+  ] })
+}
+
 const modelApi = (path, opts) => window.hermesDesktop.api({ path, timeoutMs: 10_000, ...opts })
-export async function chooseModelOption(row, option, sourceRoute, { call = modelApi } = {}) {
+export async function chooseModelOption(row, option, sourceRoute, { call = modelApi, replyText = null } = {}) {
   const clicked = performance.now()
   const action = row.actions.find(a => a.kind === 'decide')
-  if (!row.request_id || !action?.owner || !['gatewayId', 'profile', 'storedSessionId'].every(k => typeof action.owner[k] === 'string' && action.owner[k]) || !Number.isSafeInteger(action.revision) || action.revision < 0 || action.request_id !== row.request_id || action.revision !== row.request_revision || !option.choice_id) throw Error('No canonical decision binding')
+  const trimmedReply = typeof replyText === 'string' ? replyText.trim() : null
+  const choiceId = option?.choice_id || (trimmedReply ? (row.free_text_choice_id || 'answer-text') : '')
+  if (!row.request_id || !action?.owner || !['gatewayId', 'profile', 'storedSessionId'].every(k => typeof action.owner[k] === 'string' && action.owner[k]) || !Number.isSafeInteger(action.revision) || action.revision < 0 || action.request_id !== row.request_id || action.revision !== row.request_revision || !choiceId) throw Error('No canonical decision binding')
   const key = modelDecisionKey(row)
   if (modelDecisionStatus(row)?.locked) return
   modelDecisions.set(key, { locked: true, text: 'Checking decision owner…' }); modelChanged()
@@ -1121,12 +1246,13 @@ export async function chooseModelOption(row, option, sourceRoute, { call = model
       scopeComplete = !!request.scope?.complete && !!request.scope.markdown?.trim()
     }
     feedLog(`decision owner-ready elapsed_ms=${(performance.now()-clicked).toFixed(1)}`)
-    const choice = choices?.find(c => c.id === option.choice_id)
+    const choice = choices?.find(c => c.id === choiceId)
+      || (trimmedReply ? choices?.find(c => c.id === 'answer-text' || c.effect === 'revise') : null)
     if (revision !== action.revision || state !== 'open' || resolved || !choice || !['approve', 'answer', 'revise', 'decline'].includes(choice.effect)) throw Error('Request changed. Refresh the panel before choosing.')
     if (['approve', 'answer'].includes(choice.effect) && !scopeComplete) throw Error('The complete scope is not available. No decision posted.')
-    if (['revise'].includes(choice.effect) || choice.id === 'answer-text') throw Error('This choice needs text. Answer from the existing decision queue.')
-    const decision = { session: route.session, expectedRevision: action.revision, choiceId: option.choice_id,
-      ...(choice.effect === 'answer' ? { revisionText: choice.label } : {}), idempotencyKey: globalThis.crypto.randomUUID() }
+    if (!trimmedReply && (['revise'].includes(choice.effect) || choice.id === 'answer-text')) throw Error('This choice needs text. Answer from the existing decision queue.')
+    const decision = { session: route.session, expectedRevision: action.revision, choiceId: choice.id,
+      ...(trimmedReply ? { revisionText: trimmedReply } : choice.effect === 'answer' ? { revisionText: choice.label } : {}), idempotencyKey: globalThis.crypto.randomUUID() }
     // Retain BEFORE POST. A timeout or reload must not permit a second choice or new key.
     window.localStorage.setItem(MODEL_INTENT_PREFIX + key, JSON.stringify({ route, sourceRoute, owner: action.owner, requestId: action.request_id, decision }))
     modelDecisions.set(key, { locked: true, text: 'Submitting decision…' }); modelChanged()
@@ -1149,10 +1275,44 @@ export async function chooseModelOption(row, option, sourceRoute, { call = model
         modelChanged()
       }
       void refreshDecisionPanel(intent, call, { operationId })
+      try { if (typeof window !== 'undefined' && typeof window.Event === 'function') window.dispatchEvent?.(new window.Event('hermes:user-steps-changed')) } catch {}
     }
     else await checkModelDecision(row, { call }) // mixed-version owner
   } catch (e) {
     decisionFailed(key, e, true)
+  }
+}
+
+export async function submitModelReply(row, text, sourceRoute, { call = modelApi } = {}) {
+  const trimmed = typeof text === 'string' ? text.trim() : ''
+  if (!trimmed) return
+  const choiceId = row.free_text_choice_id || 'answer-text'
+  return chooseModelOption(row, { choice_id: choiceId }, sourceRoute, { call, replyText: trimmed })
+}
+
+export async function withdrawModelAsk(row, action, sourceRoute, { call = modelApi } = {}) {
+  const withdrawAction = action || row.actions?.find(a => a.kind === 'withdraw')
+  if (!row.request_id || !withdrawAction?.owner || !['gatewayId', 'profile', 'storedSessionId'].every(k => typeof withdrawAction.owner[k] === 'string' && withdrawAction.owner[k]) || !Number.isSafeInteger(withdrawAction.revision)) {
+    throw Error('No canonical withdraw binding')
+  }
+  const key = modelDecisionKey(row)
+  if (modelDecisionStatus(row)?.locked) return
+  modelDecisions.set(key, { locked: true, text: 'Removing\u2026' }); modelChanged()
+  try {
+    const route = withdrawAction.source_owner === true
+      ? { connectionId: sourceRoute.connectionId, profile: withdrawAction.owner.profile, session: withdrawAction.owner.storedSessionId }
+      : (await modelRequestRoute(withdrawAction, sourceRoute, call)).route
+    if (!route.connectionId) throw Error('The gateway that holds this question is not connected. Nothing was sent.')
+    await call(`/api/plugins/user-steps/requests/${encodeURIComponent(withdrawAction.request_id)}/withdraw`, {
+      ...route,
+      method: 'POST',
+      body: { session: route.session, expectedRevision: withdrawAction.revision, reason: 'Dismissed in Desktop as not needed' }
+    })
+    modelDecisions.set(key, { locked: true, text: 'Removed.' }); modelChanged()
+    void feedReconcile(sourceRoute)
+    try { if (typeof window !== 'undefined' && typeof window.Event === 'function') window.dispatchEvent?.(new window.Event('hermes:user-steps-changed')) } catch {}
+  } catch (e) {
+    modelDecisions.set(key, { locked: false, text: `Couldn\u2019t remove this ask: ${e?.message || e}` }); modelChanged()
   }
 }
 function decisionFailed(key, e, admission = false, operationId = null) {
@@ -1409,6 +1569,12 @@ export function Panel() {
     return () => { active = false }
   }, [scope, retry])
   const model = decisionPresentation(cachedModel(route), route)
+  const vouched = feedVouches(route)
+  const stale = !!model && modelFreshness(model, { vouched }).stale
+  useEffect(() => {
+    if (!stale || !route.connectionId || !route.session) return
+    void feedReconcile(route)
+  }, [scope, stale])
   useEffect(() => { observeDecisionRender(route, model) })
   if (!route.session) return null
   if (unsupportedFeed(route)) return bodyFrame(jsx('div', { role: 'alert', 'data-session-panel-error': '',
@@ -1420,11 +1586,14 @@ export function Panel() {
   const panel = renderModel(model, {
     companion: companionFor,
     // Cold/legacy cache has no source clock: absence of a heartbeat is not a voucher.
-    vouched: feedVouches(route),
+    vouched,
+    onRefresh: () => { void feedReconcile(route) },
     collapsed,
     currentSession: route.session,
     onToggle: () => { writeCollapsed(scope, collapsed ? null : attentionKeys(model)); tick(v => v + 1) },
     onChoose: (row, option) => void chooseModelOption(row, option, route),
+    onReply: (row, text) => void submitModelReply(row, text, route),
+    onWithdraw: (row, action) => void withdrawModelAsk(row, action, route),
     decisionStatus: modelDecisionStatus, onCheck: row => void checkModelDecision(row),
     onAction: (row, action) => {
       if (action.kind === 'open_url') { void openUrl(action.url); return }
@@ -1474,7 +1643,7 @@ export default {
   name: 'Session Panel',
   register(ctx) {
     osApi = ctx?.os || null
-    if (typeof window !== 'undefined') window.__sessionPanel = { active: true, version: VERSION, covers, ownsProgress, feedVouches, feedIsLive, cachedModel, showsDecision, clockRow, hostsQueue }
+    if (typeof window !== 'undefined') window.__sessionPanel = { active: true, unifiedAskCard: true, version: VERSION, covers, ownsProgress, feedVouches, feedIsLive, cachedModel, showsDecision, clockRow, hostsQueue }
     ctx.register({ id: 'panel', area: COMPOSER_AREAS.top, order: -30, render: () => jsx(Panel, {}) })
     const subscribe = typeof ctx.onEvent === 'function' ? ctx.onEvent : host?.onEvent
     const offFeed = typeof subscribe === 'function' ? subscribe(FEED_EVENT, onFeedEvent) : null

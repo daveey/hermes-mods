@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import importlib.util
 import json
+import math
 import re
 from datetime import datetime
 from pathlib import Path
@@ -601,6 +602,9 @@ def waiting_blocker(row, view, bundle, now, *, wire=False, chain=True, requests=
         result.update(kind='UNKNOWN', target={'label': view['retained_disposition']['text']})
         status['word'] = 'stopped'
         status.pop('since', None)
+    elif view.get('kind') == 'decision':
+        result.update(kind='AGENT', target={'label': 'decision delivery'})
+        status['word'] = 'pending'
     elif current_human:
         result.update(kind='YOU', target={'label': 'your decision'})
         status['word'] = 'pending'
@@ -1061,32 +1065,64 @@ def ask(row, request=None):
     # Canonical choices control ordering/IDs; descriptions remain joined by their OWN letters.
     if request.get('choices'):
         hr = {**hr, 'choices': request['choices']}
-    parsed = parse_brief(hr)
     out = row_view(row, 'card' if row.get('id') else 'question')
     if not row.get('id'):
         out['key'] = 'question:' + ':'.join(str(obj(request.get('owner')).get(k) or '') for k in ('gatewayId', 'profile', 'storedSessionId')) + ':' + str(request.get('requestId') or '')
     action = text(hr.get('action'))
     title = re.split(r'\b(?:unblock|yes)\s*(?:\([^)]*\))?\s*=', action, maxsplit=1, flags=re.I)[0].strip()
-    out.update(source='card' if row.get('id') else 'question', id=row.get('id') or request.get('requestId'),
-               title=clean(title or request.get('title')) or 'The exact step isn’t shown here.',
-               situation=parsed['situation'], only_you=parsed['only_you'], options=[],
-               details=[s for s in (parsed.get('tried'), text(hr.get('evidence')), text(hr.get('scope'))) if s])
+    resolved_title = clean(title or request.get('title')) or 'The exact step isn’t shown here.'
+    projected = _brief.project_brief(request, hr, title=resolved_title)
+
+    situation = projected['situation']
+    tried = projected['tried']
+    details: list[str] = []
+    if tried and len(tried) > 160:
+        details.append(tried)
+    evidence = text(hr.get('evidence'))
+    if evidence:
+        details.append(evidence)
+    hr_scope = text(hr.get('scope'))
+    if hr_scope and flat(hr_scope) != flat(situation) and flat(hr_scope) != flat(resolved_title):
+        details.append(hr_scope)
+
+    brief_gaps = [text(g).strip() for g in (request.get('brief_gaps') or []) if isinstance(g, str) and text(g).strip()]
+    out.update(
+        source='card' if row.get('id') else 'question',
+        id=row.get('id') or request.get('requestId'),
+        title=resolved_title,
+        ask_kind=projected['ask_kind'],
+        situation=situation,
+        only_you=projected['only_you'],
+        why_you=projected['why_you'],
+        tried=tried,
+        if_skipped=projected['if_skipped'],
+        questions=projected['questions'],
+        allow_free_text=projected['allow_free_text'],
+        free_text_choice_id=projected['free_text_choice_id'],
+        free_text_label=projected['free_text_label'],
+        brief_gaps=brief_gaps,
+        needs_context=request.get('state') == 'needs_context',
+        options=projected['options'],
+        details=details,
+    )
     choices = request.get('choices') or hr.get('choices') or []
-    for i, option in enumerate(parsed['options']):
-        choice = choices[i] if i < len(choices) else {}
-        recommended = option['letter'] == parsed['recommend_letter']
-        out['options'].append({**option, 'recommended': recommended,
-                               'reason': parsed['reason'] if recommended else '',
-                               'choice_id': choice.get('id') if request else None})
     if request.get('state') == 'needs_context':
-        # An approval asked without a written plan: user-steps offers only "Request changes" (a text reply), and
-        # nothing can be approved. Drawing that lone revise choice as "A · Request changes / Choose A" under an
-        # "Approve ..." title read as a one-button approve/reject card. Show no choices and say what is missing.
+        # Incomplete ask (plan-less approval, or hollow/contextless card or chat ask): hide misleading
+        # fallback buttons (e.g. lone "Request changes" or generic Unblock/Archive when the text asks A/B/C)
+        # and explain clearly what is missing.
         out['options'] = []
-        parsed = {**parsed, 'recommend_letter': '', 'reason': ''}
-        out['situation'] = ('The agent asked for your approval but posted no plan, so there is nothing to approve '
-                            'yet. Ask it for the plan in the chat, or ignore this if the work no longer needs it.')
-    out['recommend_letter'], out['reason'] = parsed['recommend_letter'], parsed['reason']
+        projected = {**projected, 'recommend_letter': '', 'reason': ''}
+        if request.get('kind') == 'approval' and not brief_gaps:
+            out['situation'] = ('The agent asked for your approval but posted no plan, so there is nothing to approve '
+                                'yet. Ask it for the plan in the chat, or ignore this if the work no longer needs it.')
+        elif 'mismatched_fallback_choices' in brief_gaps or 'hollow_meta_reference' in brief_gaps:
+            out['situation'] = ('This ask is missing its inline context and options (it points elsewhere instead of '
+                                'stating the situation, options, and recommendation). Ask the agent to restate the '
+                                'decision clearly in chat, or open the card details.')
+        else:
+            out['situation'] = ('This ask is missing the context or choices needed to answer from the panel. '
+                                'Ask the agent to restate the question and options in chat, or dismiss it if no longer needed.')
+    out['recommend_letter'], out['reason'] = projected['recommend_letter'], projected['reason']
     out['request_id'] = request.get('requestId')
     out['request_revision'] = request.get('revision')
     if request:
@@ -1094,7 +1130,9 @@ def ask(row, request=None):
         # consent boundary in the single model, including card-backed requests
         # whose human_request.scope differs from the canonical plan.
         full_scope = text(scope.get('markdown'))
-        if full_scope and full_scope not in out['details']:
+        if (full_scope and full_scope not in out['details']
+                and flat(full_scope) != flat(out['situation'])
+                and flat(full_scope) != flat(resolved_title)):
             out['details'].append(full_scope)
         for limit in request.get('limits') or []:
             limit = obj(limit)
@@ -1111,6 +1149,14 @@ def ask(row, request=None):
             if text(obj(choice).get('explain')):
                 out['details'].append(text(choice.get('label')) + ': ' + text(choice.get('explain')))
         out['gateway'] = obj(request.get('owner')).get('gatewayId') or out['gateway']
+        can_withdraw = (
+            request.get('state') in ('open', 'needs_context')
+            and not request.get('resolution')
+            and not any(isinstance(a, dict) and a.get('type') == 'kanban' for a in (request.get('aliases') or []))
+        )
+        if can_withdraw:
+            out['actions'].append({'kind': 'withdraw', 'label': 'Not needed', 'request_id': request['requestId'],
+                                   'revision': request.get('revision'), 'owner': request.get('owner')})
         out['actions'].append({'kind': 'decide', 'label': 'Answer', 'request_id': request['requestId'],
                                'revision': request.get('revision'), 'owner': request.get('owner'),
                                'admission': {'state': request.get('state'), 'resolved': bool(request.get('resolution')),
@@ -1156,9 +1202,21 @@ def _matches(row, alias, same_gateway=()):
     this the card and its own mirrored request both show as separate asks."""
     def gw(value):
         return 'self' if value and value in same_gateway else value
-    return str(alias.get('id')) == str(row.get('id')) and all(
-        bool(row.get(field)) and (gw(row[field]) if field == 'gateway' else row[field]) == (gw(alias.get(other)) if field == 'gateway' else alias.get(other))
-        for field, other in (('gateway', 'gatewayId'), ('profile', 'profile'), ('board', 'board')))
+    def board_matches(row_board, alias_board):
+        if row_board == alias_board:
+            return True
+        # Aurora cards carry their lane (e.g. 'babybear') as board while user-steps mirrors stamp
+        # local kanban sourceRefs with board='default'. Aurora card IDs are globally unique across
+        # lanes, so equate lane <-> 'default' on the same gateway/profile.
+        if row.get('source') == 'aurora' and alias_board == 'default' and row_board:
+            return True
+        return False
+    return (
+        str(alias.get('id')) == str(row.get('id'))
+        and bool(row.get('gateway')) and gw(row['gateway']) == gw(alias.get('gatewayId'))
+        and bool(row.get('profile')) and row['profile'] == alias.get('profile')
+        and bool(row.get('board')) and board_matches(row['board'], alias.get('board'))
+    )
 
 
 def _parked(row, on):
@@ -1183,6 +1241,67 @@ def diagnostic(row, now):
     except ImportError:
         return None  # older core; no invented reason or execution identity
     return select(row.get('execution_observations'), row, now=now)
+
+
+def _epoch(value):
+    if type(value) in (int, float) and math.isfinite(value) and value > 0:
+        return float(value)
+    if isinstance(value, str) and value.strip():
+        try:
+            ts = datetime.fromisoformat(value.strip().replace('Z', '+00:00')).timestamp()
+            if math.isfinite(ts) and ts > 0:
+                return float(ts)
+        except ValueError:
+            return None
+    return None
+
+
+def ready_entry(row, bundle, now):
+    """Epoch timestamp when a ready card entered the ready state, or None."""
+    detail = obj(owned_card(row, bundle).get('detail'))
+    task = obj(detail.get('task'))
+    for candidate in (
+        row.get('ready_since'),
+        row.get('ready_at'),
+        task.get('ready_since'),
+        task.get('ready_at'),
+        row.get('status_changed_at'),
+        task.get('status_changed_at'),
+    ):
+        ts = _epoch(candidate)
+        if ts is not None and ts <= now:
+            return ts
+    for event in reversed(card_events(row, bundle)):
+        if not isinstance(event, dict):
+            continue
+        kind = text(event.get('kind')).lower()
+        payload = obj(event.get('payload'))
+        to_state = text(payload.get('to') or payload.get('status') or payload.get('new_status')).lower()
+        if (
+            kind in ('ready', 'unblocked', 'released', 'promoted', 'requeued')
+            or to_state == 'ready'
+            or (kind == 'created' and to_state in ('', 'ready'))
+        ):
+            ts = _epoch(event.get('created_at') or event.get('at') or event.get('ts') or event.get('timestamp'))
+            if ts is not None and ts <= now:
+                return ts
+    if text(row.get('activity_kind')).lower() in ('ready', 'unblocked', 'released', 'promoted', 'requeued'):
+        ts = _epoch(row.get('activity_at'))
+        if ts is not None and ts <= now:
+            return ts
+    for candidate in (row.get('updated_at'), task.get('updated_at'), row.get('created_at'), task.get('created_at')):
+        ts = _epoch(candidate)
+        if ts is not None and ts <= now:
+            return ts
+    return None
+
+
+def _stamp_ready(view, row, bundle, now):
+    if row.get('status') == 'ready':
+        ts = ready_entry(row, bundle, now)
+        if ts is not None:
+            view['ready_since'] = ts
+    return view
 
 
 def _ready(row, detail, now, *, wire=False):
@@ -1452,7 +1571,10 @@ def reduce_panel(bundle, *, now, requests=None, subagents=None, processes=None, 
                 v['detail'] += f' · as of {pacific(synced_row)}, {gw} not synced for {max(1, age_s // 60)} min'
                 v['details'].append('Historical board status: the owner has not synced recently; this does not establish current execution.')
             v['details'].append(f"Reported by {gw}'s board; no live run evidence reached this gateway.")
-            sections['ready' if state == 'ready' or queued else 'waiting'].append(v)
+            if state == 'ready' or queued:
+                sections['ready'].append(_stamp_ready(v, row, bundle, now))
+            else:
+                sections['waiting'].append(v)
             continue
         if row.get('stale') or row.get('partial_source_unknown'):
             _withdraw_wait(v, preserve_category=preserve_wait_category)
@@ -1529,10 +1651,10 @@ def reduce_panel(bundle, *, now, requests=None, subagents=None, processes=None, 
                 blocked = why.get('disposition') == 'blocked'
                 v.update(reason='admission-blocked' if blocked else 'admission-wait',
                          detail=f'{"blocked" if blocked else "ready"} · {why["summary"]}')
-                sections['stuck' if blocked else 'ready'].append(v)
+                sections['stuck' if blocked else 'ready'].append(v if blocked else _stamp_ready(v, row, bundle, now))
             else:
                 v.update(reason='reason-unknown', detail='ready · execution reason unknown')
-                sections['ready'].append(v)
+                sections['ready'].append(_stamp_ready(v, row, bundle, now))
             # Panel acquisition and dispatcher diagnosis have independent clocks.
             # Even a current diagnosis cannot make an old panel snapshot fresh.
             # Wire freshness is rendered from its source timestamp in the client;
@@ -1574,7 +1696,11 @@ def reduce_panel(bundle, *, now, requests=None, subagents=None, processes=None, 
                 v['detail'] += f' · as of {pacific(read_at)} (panel data {age} old)'
                 v['details'].append('Historical board status: the panel data is over 60 seconds old; this does not establish current execution or producer liveness.')
             v['queued'] = queued
-            sections['ready' if state == 'ready' or queued else 'waiting'].append(v); continue
+            if state == 'ready' or queued:
+                sections['ready'].append(_stamp_ready(v, row, bundle, now))
+            else:
+                sections['waiting'].append(v)
+            continue
         if unknown:
             _withdraw_wait(v)
             _drop_park(v, park_lines)
@@ -1590,7 +1716,7 @@ def reduce_panel(bundle, *, now, requests=None, subagents=None, processes=None, 
             sections['running'].append(v)
         elif state in ('ready', 'todo'):
             v.update(detail=_ready(row, detail, now, wire=wire) if state == 'ready' else 'not started', queued=state == 'todo')
-            sections['ready'].append(v)
+            sections['ready'].append(_stamp_ready(v, row, bundle, now))
         else:
             v['detail'] = on or state or 'status unknown'
             sections['waiting'].append(v)
@@ -1607,12 +1733,12 @@ def reduce_panel(bundle, *, now, requests=None, subagents=None, processes=None, 
             sections['needs_you'].append(ask({}, r))
     for view in sections['needs_you'] + [v for v in sections['stuck'] if v.get('kind') == 'overdue']:
         for action in view['actions']:
-            if action.get('kind') == 'decide':
+            if action.get('kind') in ('decide', 'withdraw'):
                 # The adapter supplies install-id aliases from trusted local identity.
                 # Never equate a foreign request owner to the serving connection.
                 if same_gateway:
                     action['source_owner'] = obj(action.get('owner')).get('gatewayId') in same_gateway
-                else:
+                elif action.get('kind') == 'decide':
                     # Unenrolled/older readers have no trusted route identity.
                     # Keep their existing verified owner GET, not an ambient route.
                     action.pop('admission', None)

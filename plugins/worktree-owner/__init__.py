@@ -140,9 +140,11 @@ def _wt_path(gd: str) -> str | None:
 
 
 def owner_from_env(env) -> dict:
+    raw_db = env.get('HERMES_KANBAN_DB')
+    board_db = (raw_db if str(raw_db).startswith('aurora:') else os.path.realpath(raw_db)) if raw_db else None
     return {k: v for k, v in dict(task_id=env.get("HERMES_KANBAN_TASK") or None,
                                     session_id=env.get("HERMES_SESSION_ID") or None,
-                                    board_db=os.path.realpath(env['HERMES_KANBAN_DB']) if env.get('HERMES_KANBAN_DB') else None,
+                                    board_db=board_db,
                                     run_id=env.get('HERMES_KANBAN_RUN_ID') or None,
                                     profile=env.get("HERMES_PROFILE") or None).items() if v}
 
@@ -285,12 +287,83 @@ KANBAN_ROOT = H / ".hermes"  # holds kanban.db + kanban/boards/<slug>/kanban.db 
 OPEN_SQL = "status not in ('done','archived') and coalesce(workspace_path,'') != ''"
 
 
+def _aurora_kanban_enabled() -> bool:
+    try:
+        from hermes_cli import aurora_kanban as _ak  # type: ignore
+        return bool(_ak.is_primary() or _ak.is_enabled())
+    except Exception:
+        return os.environ.get("HERMES_AURORA_PRIMARY", "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _default_kanban_root() -> Path:
+    return Path(os.environ.get("HERMES_HOME") or H / ".hermes").expanduser().resolve()
+
+
+def _is_default_or_aurora_board(db: str | None) -> bool:
+    """True when *db* is None/empty, an 'aurora:...' ref, or points to the default ~/.hermes board layout
+    (i.e. not an explicit non-default SQLite path passed by unit tests)."""
+    if not db:
+        return True
+    s = str(db).strip()
+    if s.startswith("aurora:"):
+        return True
+    default_root = _default_kanban_root()
+    try:
+        if Path(KANBAN_ROOT).expanduser().resolve() != default_root:
+            return False
+        p = Path(s).expanduser().resolve()
+        return p == (default_root / "kanban.db") or p.is_relative_to(default_root / "kanban" / "boards")
+    except Exception:
+        return False
+
+
+def _use_aurora_kanban(db: str | None = None) -> bool:
+    return _aurora_kanban_enabled() and _is_default_or_aurora_board(db)
+
+
+def _aurora_card_workspace_path(card: dict) -> str:
+    ws = card.get("workspace_path")
+    if isinstance(ws, str) and ws.strip():
+        return ws.strip()
+    meta = card.get("metadata") if isinstance(card.get("metadata"), dict) else {}
+    mws = meta.get("workspace_path")
+    return mws.strip() if isinstance(mws, str) and mws.strip() else ""
+
+
+def _open_workspaces_aurora(skip: str | None = None) -> tuple[dict[str, list[tuple[str, str]]], list[str]]:
+    found: dict[str, list[tuple[str, str]]] = {}
+    try:
+        from hermes_cli import aurora_kanban as _ak  # type: ignore
+        client = _ak.AuroraKanbanClient(timeout_s=5.0)
+        cards = client.list_cards(include_terminal=False, limit=500)
+    except Exception as exc:  # noqa: BLE001
+        return found, [f"aurora: {exc}"]
+    for card in cards:
+        if not isinstance(card, dict):
+            continue
+        if str(card.get("status") or "") in ("done", "archived", "cancelled"):
+            continue
+        ws = _aurora_card_workspace_path(card)
+        if not ws:
+            continue
+        tid = str(card.get("id") or "")
+        if not tid:
+            continue
+        board_ref = f"aurora:{card.get('lane') or 'default'}"
+        if skip and skip == board_ref:
+            continue
+        found.setdefault(_ws_key(ws), []).append((tid, board_ref))
+    return found, []
+
+
 def _ws_key(p: str) -> str:
     """A workspace_path as the tree it names: rows may store `~` or a symlinked spelling."""
     return os.path.realpath(os.path.expanduser(p))
 
 
 def _board_root(db: str) -> Path:
+    if str(db).startswith("aurora:"):
+        return _default_kanban_root()
     p = Path(db).expanduser().resolve()
     if p.parent.parent.name == "boards" and p.parent.parent.parent.name == "kanban":
         return p.parent.parent.parent.parent
@@ -318,6 +391,8 @@ def board_dbs(db: str | None = None) -> list[str]:
 def open_workspaces(db: str | None = None, skip: str | None = None) -> tuple[dict[str, list[tuple[str, str]]], list[str]]:
     """({tree realpath: [(task_id, board_db), ...]} of open cards on every board (minus board *skip*),
     [boards that could not be read]). An unreadable board means "maybe in use": callers keep the tree."""
+    if _use_aurora_kanban(db):
+        return _open_workspaces_aurora(skip=skip)
     found: dict[str, list[tuple[str, str]]] = {}
     bad = []
     try:
@@ -354,8 +429,23 @@ def _workspace_card(path: str, owner: dict) -> dict | None:
     marker (any run of the card passes the teardown fence; no run => legacy, the GC's)."""
     found, _ = open_workspaces(owner.get("board_db"))
     for task, b in found.get(_ws_key(path), []):
-        if task == owner.get("task_id") and b == owner.get("board_db"):
+        if task == owner.get("task_id") and (b == owner.get("board_db") or str(b).startswith("aurora:")):
             return None
+        if str(b).startswith("aurora:") or _use_aurora_kanban(b):
+            run_id: str | None = None
+            try:
+                from hermes_cli import aurora_kanban as _ak  # type: ignore
+                detail = _ak.get_card_detail(task)
+                runs = detail.get("runs") or []
+                if runs:
+                    latest = max(runs, key=lambda r: (r.get("ended_at") or r.get("started_at") or 0, str(r.get("id") or "")))
+                    run_id = str(latest.get("id") or "") or None
+                if not run_id:
+                    cid = (detail.get("task") or {}).get("current_run_id")
+                    run_id = str(cid) if cid else None
+            except Exception:  # noqa: BLE001
+                run_id = None
+            return {k: v for k, v in dict(task_id=task, board_db=b, run_id=run_id).items() if v}
         try:
             with closing(_ro_connect(b, timeout=10)) as c:
                 run = c.execute("select id from task_runs where task_id=? order by id desc limit 1", (task,)).fetchone()
@@ -647,10 +737,20 @@ def teardown_clones(task_id: str, env, ws: str, live: set[str], runs: set[str], 
     candidates = _scratch_clones(ws, task_id, db)
     if not any((p / '.git' / MARKER).exists() for p in candidates):
         return []
-    with closing(_ro_connect(db)) as c:
-        row = c.execute('select workspace_kind from tasks where id=?', (task_id,)).fetchone()
-    if not row or row[0] != 'scratch':
-        return []
+    if _use_aurora_kanban(db):
+        try:
+            from hermes_cli import aurora_kanban as _ak  # type: ignore
+            raw = _ak.AuroraKanbanClient(timeout_s=5.0).get_card(task_id)
+            ws_kind = ((raw or {}).get('card') or {}).get('workspace_kind')
+        except Exception:  # noqa: BLE001
+            ws_kind = None
+        if ws_kind != 'scratch':
+            return []
+    else:
+        with closing(_ro_connect(db)) as c:
+            row = c.execute('select workspace_kind from tasks where id=?', (task_id,)).fetchone()
+        if not row or row[0] != 'scratch':
+            return []
     results = []
     for p in _scratch_clones(ws, task_id, db):
         gd = p / '.git'
@@ -697,12 +797,82 @@ def teardown_clones(task_id: str, env, ws: str, live: set[str], runs: set[str], 
 def teardown(task_id: str, env) -> list[dict]:
     """Completion path: the worker that just completed *task_id* in run HERMES_KANBAN_RUN_ID tears its trees down."""
     db, run = env.get('HERMES_KANBAN_DB'), env.get('HERMES_KANBAN_RUN_ID')
-    if not db or not run:
+    if not run:
+        return []
+    if _use_aurora_kanban(db):
+        board_ref = db or f"aurora:{env.get('HERMES_KANBAN_BOARD') or 'default'}"
+        return _teardown_aurora(task_id, str(run), db=board_ref)
+    if not db:
         return []
     return _teardown(task_id, db, str(run))
 
 
 RUN_SETTLED = (('done', 'completed'), ('completed', 'completed'))  # worker kanban_complete; operator/CLI close
+
+
+def _latest_aurora_run(runs: list[dict]) -> dict | None:
+    if not runs:
+        return None
+    return max(runs, key=lambda r: (r.get('ended_at') or r.get('started_at') or 0, str(r.get('id') or '')))
+
+
+def _teardown_aurora(task_id: str, run: str | None, min_age_s: float = 0.0,
+                     declined: list[str] | None = None, db: str | None = None) -> list[dict]:
+    from hermes_cli import aurora_kanban as _ak  # type: ignore
+    client = _ak.AuroraKanbanClient(timeout_s=5.0)
+    detail = _ak.get_card_detail(task_id, client=client)
+    task_d = detail.get('task') or {}
+    if task_d.get('status') != 'done' or task_d.get('current_run_id') is not None:
+        if declined is not None and task_d.get('status') == 'done':
+            declined.append(f"card has a current run {task_d.get('current_run_id')}")
+        return []
+    runs_list = detail.get('runs') or []
+    ended = _latest_aurora_run(runs_list)
+    if (not ended or (run is not None and str(ended.get('id') or '') != run)
+            or (ended.get('status'), ended.get('outcome')) not in RUN_SETTLED
+            or ended.get('ended_at') is None):
+        if declined is not None and ended and run is None:
+            declined.append(f"latest run {ended.get('id')} is {ended.get('status')}/{ended.get('outcome')}"
+                            + ('' if ended.get('ended_at') is not None else ', not ended'))
+        return []
+    if min_age_s and time.time() - float(ended['ended_at']) < min_age_s:
+        return []
+    ws = _aurora_card_workspace_path(task_d)
+    # Check for open child cards referencing task_id as a dependency.
+    try:
+        open_cards = client.list_cards(include_terminal=False, limit=500)
+        unreadable: list[str] = []
+    except Exception as exc:  # noqa: BLE001
+        open_cards = []
+        unreadable = [f"aurora: {exc}"]
+    kids = []
+    for c in open_cards:
+        if not isinstance(c, dict):
+            continue
+        if str(c.get('status') or '') in ('done', 'archived', 'failed', 'cancelled'):
+            continue
+        meta = c.get('metadata') if isinstance(c.get('metadata'), dict) else {}
+        deps = list(c.get('depends_on') or ()) + list(meta.get('depends_on') or ())
+        if task_id in deps and c.get('id'):
+            kids.append(str(c['id']))
+    if kids:
+        for path in _marked_paths(task_id, ws):
+            _log(f"KEEP {path} (registered to {task_id}): open child card(s) {', '.join(kids[:5])}; "
+                 "torn down when they finish")
+        return []
+    live: set[str] = set()
+    for c in open_cards:
+        if not isinstance(c, dict) or str(c.get('id') or '') == task_id:
+            continue
+        if str(c.get('status') or '') in ('done', 'archived', 'cancelled'):
+            continue
+        cws = _aurora_card_workspace_path(c)
+        if cws:
+            live.add(_ws_key(cws))
+    runs = {str(r.get('id')) for r in runs_list if r.get('id')}
+    board_ref = db or f"aurora:{task_d.get('lane') or 'default'}"
+    env = {'HERMES_KANBAN_DB': board_ref, 'HERMES_KANBAN_RUN_ID': str(ended['id'])}
+    return _teardown_locked(task_id, env, ws, live, runs, unreadable)
 
 
 def _teardown(task_id: str, db: str, run: str | None, min_age_s: float = 0.0,
@@ -711,6 +881,8 @@ def _teardown(task_id: str, db: str, run: str | None, min_age_s: float = 0.0,
     done/completed and equal to *run*, or any id when *run* is None, no open child), then remove its trees.
     Every decline that has trees at stake is logged as a KEEP line; the sweep passes *declined* to get the
     reason for the checks below, which return before any tree is looked at."""
+    if _use_aurora_kanban(db):
+        return _teardown_aurora(task_id, run, min_age_s=min_age_s, declined=declined, db=db)
     # mode=rw never creates a missing board. Hold the writer reservation through
     # filesystem removal so reopen/reassignment cannot race our authorization.
     with closing(sqlite3.connect(Path(db).resolve().as_uri() + '?mode=rw', uri=True, timeout=10)) as c:
@@ -793,14 +965,39 @@ def sweep(min_age_s: float = SWEEP_MIN_AGE_S, max_age_s: float = SWEEP_MAX_AGE_S
     results = []
     seen = set()
     for _, rec, path in list(_markers()):
-        task, db = rec.get('task_id'), rec.get('board_db')
-        legacy = not db or rec.get('run_id') is None
-        db = db or str(DEFAULT_BOARD)
-        if not task or (not legacy and (db, task) in seen) or not path or not os.path.isdir(path) \
-                or not os.path.isfile(db):
+        task, raw_db = rec.get('task_id'), rec.get('board_db')
+        legacy = not raw_db or rec.get('run_id') is None
+        db = raw_db or str(DEFAULT_BOARD)
+        use_aurora = _use_aurora_kanban(db)
+        if use_aurora and not raw_db:
+            db = 'aurora:default'
+        if not task or (not legacy and (db, task) in seen) or not path or not os.path.isdir(path):
+            continue
+        if not use_aurora and not os.path.isfile(db):
             continue
         seen.add((db, task))
         try:
+            if use_aurora:
+                from hermes_cli import aurora_kanban as _ak  # type: ignore
+                detail = _ak.get_card_detail(task)
+                st_val = (detail.get('task') or {}).get('status')
+                latest = _latest_aurora_run(detail.get('runs') or [])
+                ended_at = latest.get('ended_at') if latest else None
+                if st_val != 'done' or ended_at is None or \
+                        time.time() - float(ended_at) > max_age_s or time.time() - float(ended_at) < min_age_s:
+                    continue
+                if legacy:
+                    _log(f"KEEP {path} (registered to {task}): legacy marker without a board/run id; "
+                         f"{ARCHIVE_KEEP_SUFFIX}")
+                    results.append(dict(path=path, action='kept: legacy marker'))
+                    continue
+                declined: list[str] = []
+                results += _teardown_aurora(task, None, min_age_s, declined, db=db)
+                for why in declined:
+                    for p in _marked_paths(task, ''):
+                        _log(f"KEEP {p} (registered to {task}): {why}")
+                        results.append(dict(path=p, action=f'kept: {why}'))
+                continue
             with closing(_ro_connect(db)) as c:
                 ended = c.execute('select status, outcome, ended_at from task_runs where task_id=? order by id desc limit 1',
                                   (task,)).fetchone()
@@ -815,7 +1012,7 @@ def sweep(min_age_s: float = SWEEP_MIN_AGE_S, max_age_s: float = SWEEP_MAX_AGE_S
                      f"{ARCHIVE_KEEP_SUFFIX}")
                 results.append(dict(path=path, action='kept: legacy marker'))
                 continue
-            declined: list[str] = []
+            declined = []
             results += _teardown(task, db, None, min_age_s, declined)
             for why in declined:
                 for p in _marked_paths(task, ''):
@@ -848,8 +1045,13 @@ def _overlap(a: str, b: str) -> bool:
 
 def _marker_fence(rec: dict, task_id: str, env, runs: set[str] | None) -> str | None:
     """None when marker *rec* proves this card made the tree (this board, one of its runs); else why not."""
-    if rec.get('board_db') != os.path.realpath(env['HERMES_KANBAN_DB']):
-        return f"marker board {rec.get('board_db')} is not this board"
+    env_db = env['HERMES_KANBAN_DB']
+    rec_db = rec.get('board_db')
+    if str(env_db).startswith('aurora:'):
+        if rec_db != env_db and not _is_default_or_aurora_board(rec_db):
+            return f"marker board {rec_db} is not this board"
+    elif rec_db != os.path.realpath(env_db):
+        return f"marker board {rec_db} is not this board"
     run = rec.get('run_id')
     if run is None:
         return 'legacy marker without a run id'

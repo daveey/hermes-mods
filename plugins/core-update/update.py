@@ -45,9 +45,9 @@ def monitor(core, run=subprocess.run, wait=None, clock=time.monotonic):
     wait = wait or threading.Event().wait
     try:
         record("updating")
-        # The attested updater fetches latest main even without a pending build.
+        # The locally checked updater fetches latest main even without a pending build.
         with (directory / "hub-update.log").open("a") as log:
-            run([sys.executable, "-I", str(Path(__file__).with_name("waiter.py")), "--update"],
+            run([*core.custody.managed_waiter_python(root), str(Path(__file__).with_name("waiter.py")), "--update"],
                 check=True, stdout=log, stderr=subprocess.STDOUT)
         deadline = clock() + 1800
         while clock() < deadline:

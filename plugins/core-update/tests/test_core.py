@@ -31,9 +31,10 @@ def repo(tmp_path, monkeypatch):
     ahead = _git(root, "rev-parse", "HEAD")
     _git(root, "checkout", "-q", running)
     home = tmp_path / "home"
-    (home / "cache/core-update").mkdir(parents=True)
-    app = tmp_path / "Hermes.app"
+    (home / "cache/core-update/stage").mkdir(parents=True)
+    app = home / "cache/core-update/stage/Hermes.app"
     app.mkdir()
+    app.chmod(0o700)
     return root, home, running, ahead, app
 
 
