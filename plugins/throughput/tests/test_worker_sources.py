@@ -123,3 +123,25 @@ def test_invalid_lock_and_unreadable_db_are_not_fresh_samples(tmp_path, monkeypa
         assert rows(store, 'worker-1', 'tokens_io') == []
     finally:
         lock.close()
+
+
+def test_cleanup_after_incremental_read_keeps_delta_baseline(tmp_path, monkeypatch):
+    import shutil
+    root, work = setup_host(tmp_path, monkeypatch)
+    db, lock = held_run(work)
+    store = Store(tmp_path / 'series.sqlite')
+    clock = Clock(M + 2)
+    smp = S.Sampler(root, store, registry=lambda: {}, clock=clock)
+    smp.sample_local_tokens('worker-1', M)
+    smp._cursors[str(db)] = object()
+    def read_then_cleanup(*args):
+        shutil.rmtree(db.parent.parent)
+        return {'s1': (160, 25)}, None
+    monkeypatch.setattr(S, 'read_incremental', read_then_cleanup)
+    try:
+        clock.t += 60
+        smp.sample_local_tokens('worker-1', M + 60)
+        assert rows(store, 'worker-1', 'tokens_io') == [(M, 60.0)]
+        assert rows(store, 'worker-1', 'tokens_cache') == [(M, 15.0)]
+    finally:
+        lock.close()

@@ -575,7 +575,7 @@ class Sampler:
         # Run ids are unique; once a run directory has been removed its baseline
         # cannot return. Keep temporarily unreadable live homes, but not an
         # ever-growing map of every completed ephemeral run.
-        gone = {d for d in prev_dbs if not Path(d).parent.parent.exists()}
+        gone = {d for d in prev_dbs - readable if not Path(d).parent.parent.exists()}
         snap = {d: v for d, v in prev_s.items() if d not in gone}
         snap.update(new)
         msnap = {d: v for d, v in prev_m.items() if d not in gone}
