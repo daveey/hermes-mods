@@ -29,10 +29,113 @@ import threading
 import time
 from collections import Counter, defaultdict
 from pathlib import Path
-from typing import Callable, Iterable, Optional
+from typing import Any, Callable, Iterable, Optional
 
+from .overhead import classify_overhead_card, normalize_lane
 from .sampler import ro_connect
 from .store import RETENTION_S, _aurora_throughput_config, _cp_request, _read_env_file, batch_rows, minute_of
+
+
+class CardEvent(tuple):
+    """Backward-compatible ``(t, gw)`` tuple carrying overhead classification metadata."""
+
+    def __new__(
+        cls,
+        t: float,
+        gw: str,
+        *,
+        is_overhead: bool = False,
+        lane: Optional[str] = None,
+        overhead_reason: str = "",
+    ):
+        obj = super().__new__(cls, (t, gw))
+        obj.is_overhead = bool(is_overhead)
+        obj.lane = normalize_lane(lane)
+        obj.overhead_reason = str(overhead_reason or "")
+        return obj
+
+    @property
+    def t(self) -> float:
+        return self[0]
+
+    @property
+    def gw(self) -> str:
+        return self[1]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "t": self[0],
+            "gw": self[1],
+            "is_overhead": self.is_overhead,
+            "lane": self.lane,
+            "overhead_reason": self.overhead_reason,
+        }
+
+
+def _unpack_event(ev: Any) -> tuple[float, str, bool]:
+    if isinstance(ev, CardEvent):
+        return float(ev[0]), str(ev[1]), bool(ev.is_overhead)
+    if isinstance(ev, dict):
+        t = ev.get("t", ev.get("ts"))
+        gw = ev.get("gw", ev.get("gateway", UNATTRIBUTED))
+        if "is_overhead" in ev:
+            is_ov = bool(ev["is_overhead"])
+        else:
+            is_ov, _ = classify_overhead_card(
+                str(ev.get("title") or ""),
+                str(ev.get("body") or ""),
+                lane=ev.get("lane"),
+                tags=ev.get("tags") or ev.get("labels"),
+            )
+        return float(t), str(gw), is_ov
+    t, gw = ev[0], ev[1]
+    is_ov = bool(getattr(ev, "is_overhead", False))
+    if not is_ov and len(ev) >= 3 and isinstance(ev[2], bool):
+        is_ov = ev[2]
+    return float(t), str(gw), is_ov
+
+
+def _parse_aurora_row(row: Any, since: float) -> tuple[Optional[CardEvent], bool]:
+    """Parse an Aurora ``/v1/cards/throughput`` row; returns ``(CardEvent | None, had_classification_metadata)``."""
+    if isinstance(row, dict):
+        ts = row.get("t", row.get("ts", row.get("created_at", row.get("completed_at"))))
+        if ts is None:
+            return None, False
+        t = float(ts)
+        if t < since:
+            return None, False
+        gw = _classify_aurora_gw(row.get("gw", row.get("gateway")))
+        lane = row.get("lane")
+        tags = row.get("tags") or row.get("labels")
+        title = str(row.get("title") or "")
+        body = str(row.get("body") or "")
+        has_meta = any(k in row for k in ("is_overhead", "lane", "title", "tags", "labels", "overhead_reason"))
+        if "is_overhead" in row and row["is_overhead"] is not None:
+            is_ov = bool(row["is_overhead"])
+            reason = str(row.get("overhead_reason") or ("Overhead/meta card" if is_ov else ""))
+        else:
+            is_ov, reason = classify_overhead_card(title, body, lane=lane, tags=tags)
+        return CardEvent(t, gw, is_overhead=is_ov, lane=lane, overhead_reason=reason), has_meta
+    if isinstance(row, (list, tuple)) and len(row) >= 2:
+        ts, gw_raw = row[0], row[1]
+        if ts is None:
+            return None, False
+        t = float(ts)
+        if t < since:
+            return None, False
+        gw = _classify_aurora_gw(gw_raw)
+        if len(row) >= 3:
+            third = row[2]
+            lane = row[3] if len(row) >= 4 else None
+            title = str(row[4] or "") if len(row) >= 5 else ""
+            if isinstance(third, bool):
+                is_ov = third
+                reason = "Overhead/meta card" if is_ov else ""
+            else:
+                is_ov, reason = classify_overhead_card(title or str(third or ""), lane=lane)
+            return CardEvent(t, gw, is_overhead=is_ov, lane=lane, overhead_reason=reason), True
+        return CardEvent(t, gw, is_overhead=False), False
+    return None, False
 
 EPHEMERAL = "ephemeral"
 UNATTRIBUTED = "unattributed"
@@ -179,6 +282,16 @@ def _last_claims(conn: sqlite3.Connection, task_ids: list[str]) -> dict[str, Opt
     return out
 
 
+_TASK_META_VARIANTS: tuple[tuple[str, str, str, str, bool], ...] = (
+    ("title", "body", "lane", "tags", True),
+    ("title", "body", "lane", "labels", True),
+    ("title", "body", "lane", "NULL", True),
+    ("title", "body", "NULL", "NULL", True),
+    ("title", "NULL", "NULL", "NULL", True),
+    ("NULL", "NULL", "NULL", "NULL", False),
+)
+
+
 class Cards:
     """Per-minute created/done events for the retention window, cached for CACHE_S."""
 
@@ -192,6 +305,7 @@ class Cards:
         self._cache: Optional[tuple[float, dict]] = None
         self._advisory_known = None
         self._claims: dict[tuple[str, str, float], tuple[Optional[str], Optional[str]]] = {}
+        self._schema_variant: dict[str, int] = {}
 
     def events(self) -> dict:
         """``{"created": [(t, gw)], "done": [(t, gw)], "boot_map": {...}}`` for the last RETENTION_S."""
@@ -226,20 +340,40 @@ class Cards:
             params={"since_seconds": int(RETENTION_S)},
             timeout=5.0,
         )
-        created_out = [
-            (float(ts), _classify_aurora_gw(gw))
-            for ts, gw in (resp.get("created") or ())
-            if ts is not None and float(ts) >= since
-        ]
-        done_out = [
-            (float(ts), _classify_aurora_gw(gw))
-            for ts, gw in (resp.get("done") or ())
-            if ts is not None and float(ts) >= since
-        ]
+        created_out: list[CardEvent] = []
+        done_out: list[CardEvent] = []
+        has_classification = False
+        for row in (resp.get("created") or ()):
+            ev, had_meta = _parse_aurora_row(row, since)
+            if ev is not None:
+                created_out.append(ev)
+                has_classification = has_classification or had_meta
+        for row in (resp.get("done") or ()):
+            ev, had_meta = _parse_aurora_row(row, since)
+            if ev is not None:
+                done_out.append(ev)
+                has_classification = has_classification or had_meta
+        # Also honor explicit pre-split arrays if the Aurora CP exposes them.
+        if isinstance(resp.get("product_done"), list) or isinstance(resp.get("overhead_done"), list):
+            has_classification = True
+            if not done_out:
+                for row in (resp.get("product_done") or ()):
+                    ev, _ = _parse_aurora_row(row, since)
+                    if ev is not None:
+                        done_out.append(CardEvent(ev.t, ev.gw, is_overhead=False, lane=ev.lane))
+                for row in (resp.get("overhead_done") or ()):
+                    ev, _ = _parse_aurora_row(row, since)
+                    if ev is not None:
+                        done_out.append(CardEvent(ev.t, ev.gw, is_overhead=True, lane=ev.lane, overhead_reason=ev.overhead_reason or "Overhead/meta card"))
         self._advisory_known = None if known is None else frozenset(known)
         return {
             "created": created_out,
             "done": done_out,
+            "product_created": [e for e in created_out if not e.is_overhead],
+            "overhead_created": [e for e in created_out if e.is_overhead],
+            "product_done": [e for e in done_out if not e.is_overhead],
+            "overhead_done": [e for e in done_out if e.is_overhead],
+            "has_classification": has_classification,
             "boot_map": {},
         }
 
@@ -256,6 +390,7 @@ class Cards:
                     pass
         since = now - RETENTION_S
         created, done_raw, votes = [], [], []
+        has_classification = False
         dbs = sorted(self.replica_dir.glob("*.db")) if self.replica_dir else replica_paths(self.root)
         for db in dbs:
             try:
@@ -266,36 +401,89 @@ class Cards:
             # (its created rows, done rows and new claim memos), and the other replicas still count.
             try:
                 c.execute("BEGIN")  # one read snapshot: the done rows and the claims looked up for them
-                rows = batch_rows(c, "SELECT created_at, created_on FROM tasks WHERE created_at >= ?", 2, (since,))
-                done = batch_rows(c, "SELECT id, completed_at, created_on FROM tasks WHERE completed_at >= ? "
-                                     "AND status IN ('done','archived')", 3, (since,))
-                fresh = _last_claims(c, [tid for tid, t, _ in done if (str(db), tid, float(t)) not in self._claims])
+                db_key = str(db)
+                start_idx = self._schema_variant.get(db_key, 0)
+                rows = None
+                done = None
+                for v_idx in range(start_idx, len(_TASK_META_VARIANTS)):
+                    title_col, body_col, lane_col, tags_col, variant_classifies = _TASK_META_VARIANTS[v_idx]
+                    try:
+                        rows = batch_rows(
+                            c,
+                            f"SELECT created_at, created_on, {title_col}, {body_col}, {lane_col}, {tags_col} "
+                            "FROM tasks WHERE created_at >= ?",
+                            6,
+                            (since,),
+                        )
+                        done = batch_rows(
+                            c,
+                            f"SELECT id, completed_at, created_on, {title_col}, {body_col}, {lane_col}, {tags_col} "
+                            "FROM tasks WHERE completed_at >= ? AND status IN ('done','archived')",
+                            7,
+                            (since,),
+                        )
+                        self._schema_variant[db_key] = v_idx
+                        if variant_classifies:
+                            has_classification = True
+                        break
+                    except sqlite3.OperationalError as exc:
+                        if "no such column" in str(exc).lower() and v_idx + 1 < len(_TASK_META_VARIANTS):
+                            continue
+                        raise
+                if rows is None or done is None:
+                    continue
+                fresh = _last_claims(c, [tid for tid, t, *_ in done if (db_key, tid, float(t)) not in self._claims])
             except sqlite3.Error:
                 continue
             finally:
                 c.close()
-            created.extend((t, on) for t, on in rows)
-            for tid, t, on in done:
+            for t, on, title, body, lane, tags in rows:
+                is_ov, reason = classify_overhead_card(str(title or ""), str(body or ""), lane=lane, tags=tags)
+                created.append((t, on, is_ov, lane, reason))
+            for tid, t, on, title, body, lane, tags in done:
                 key = (str(db), tid, float(t))
                 claim = self._claims.get(key)
                 if claim is None:
                     claim = self._claims[key] = parse_claim(fresh.get(tid))
-                done_raw.append((t, claim))
+                is_ov, reason = classify_overhead_card(str(title or ""), str(body or ""), lane=lane, tags=tags)
+                done_raw.append((t, claim, is_ov, lane, reason))
                 if boot_uuid(claim[1]) and not claim[0]:
                     votes.append((boot_uuid(claim[1]), on))
         self._claims = {k: v for k, v in self._claims.items() if k[2] >= since}  # drop cards out of the window
         bmap = learn_boot_map(votes, known)
         self._advisory_known = None if known is None else frozenset(known)
+        created_events = [
+            CardEvent(t, classify(on), is_overhead=is_ov, lane=lane, overhead_reason=reason)
+            for t, on, is_ov, lane, reason in created
+        ]
+        done_events = [
+            CardEvent(t, attribute(h, lk, bmap, known), is_overhead=is_ov, lane=lane, overhead_reason=reason)
+            for t, (h, lk), is_ov, lane, reason in done_raw
+        ]
         return {
-            "created": [(t, classify(on)) for t, on in created],
-            "done": [(t, attribute(h, lk, bmap, known)) for t, (h, lk) in done_raw],
+            "created": created_events,
+            "done": done_events,
+            "product_created": [e for e in created_events if not e.is_overhead],
+            "overhead_created": [e for e in created_events if e.is_overhead],
+            "product_done": [e for e in done_events if not e.is_overhead],
+            "overhead_done": [e for e in done_events if e.is_overhead],
+            "has_classification": has_classification,
             "boot_map": bmap,
         }
 
 
-def per_minute(events: Iterable[tuple[float, str]], since: int, until: int) -> dict[str, dict[int, int]]:
+def per_minute(
+    events: Iterable[Any],
+    since: int,
+    until: int,
+    *,
+    overhead: Optional[bool] = None,
+) -> dict[str, dict[int, int]]:
     out: dict[str, dict[int, int]] = defaultdict(dict)
-    for t, gw in events:
+    for ev in events:
+        t, gw, is_ov = _unpack_event(ev)
+        if overhead is not None and is_ov is not overhead:
+            continue
         if since <= t < until:
             m = minute_of(t)
             out[gw][m] = out[gw].get(m, 0) + 1

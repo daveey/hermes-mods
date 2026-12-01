@@ -111,6 +111,42 @@ def _known_machines():
 BYS = ("gateway", "model")
 
 
+def _concurrency_guidance(
+    *,
+    now: float | None = None,
+    throttle_status: Dict[str, Any] | None = None,
+    value_summary: Dict[str, Any] | None = None,
+    product_summary: Dict[str, Any] | None = None,
+) -> Dict[str, Any] | None:
+    try:
+        import importlib
+        sampler, _ = _services()
+        concurrency = importlib.import_module(pkg().__name__ + ".concurrency")
+        slotgate = importlib.import_module(pkg().__name__ + ".slotgate")
+        throttle = importlib.import_module(pkg().__name__ + ".throttle")
+        root = _state["root"]
+        series_db = sampler.series_path(root)
+        cur_now = time.time() if now is None else now
+        hub_db = throttle.hub_db_path()
+        st = throttle_status
+        if st is None:
+            st = throttle.status(root, series_db, cur_now, hub_db)
+        sg_cap = slotgate.fleet_allowance(root, st.get("cap_per_s"), cur_now)
+        return concurrency.evaluate(
+            root,
+            series_db,
+            hub_db=hub_db,
+            now=cur_now,
+            throttle_status=st,
+            value_summary=value_summary,
+            product_summary=product_summary,
+            slotgate_allowed=sg_cap,
+            persist=False,
+        )
+    except Exception:
+        return None
+
+
 def build(range_key: str, by: str = "gateway") -> Dict[str, Any]:
     sampler, series = _services()
     try:
@@ -126,18 +162,25 @@ def build(range_key: str, by: str = "gateway") -> Dict[str, Any]:
     reg = _registry()
     machines = list(((reg or {}).get("machines") or {}).keys())
     local = (reg or {}).get("me") or _state["store"].get_meta("me") or "local"
-    if by != "gateway":
-        out = series.build(_state["store"], _state["cards"].events(), machines, local, range_key, by=by)
-    else:
-        out = series.build(_state["store"], _state["cards"].events(), machines, local, range_key)
+    value_summary = None
     try:
         import importlib
         vseries = importlib.import_module(pkg().__name__ + ".value_series")
         vs = _state.get("value_store")
         if vs is not None:
-            out["value_summary"] = vseries.chip_summary(vs, token_store=_state.get("store"))
+            value_summary = vseries.chip_summary(vs, token_store=_state.get("store"))
     except Exception:
         pass
+    card_events = _state["cards"].events()
+    if by != "gateway":
+        out = series.build(_state["store"], card_events, machines, local, range_key, by=by, value_summary=value_summary)
+    else:
+        out = series.build(_state["store"], card_events, machines, local, range_key, value_summary=value_summary)
+    if value_summary is not None:
+        out["value_summary"] = value_summary
+    cg = _concurrency_guidance(value_summary=value_summary, product_summary=out.get("product_summary"))
+    if cg is not None:
+        out["concurrency_guidance"] = cg
     return out
 
 
@@ -153,7 +196,7 @@ def value_build(range_key: str, now: float | None = None) -> Dict[str, Any]:
     reg = _registry()
     machines = list(((reg or {}).get("machines") or {}).keys())
     local = (reg or {}).get("me") or _state["store"].get_meta("me") or "local"
-    return vseries.build(
+    out = vseries.build(
         _state["value_store"],
         range_key,
         machines=machines,
@@ -161,6 +204,10 @@ def value_build(range_key: str, now: float | None = None) -> Dict[str, Any]:
         token_store=_state.get("store"),
         now=now,
     )
+    cg = _concurrency_guidance(now=now, value_summary=out.get("summary"))
+    if cg is not None:
+        out["concurrency_guidance"] = cg
+    return out
 
 
 def cached_value(range_key: str, now: float | None = None) -> Dict[str, Any]:
@@ -315,9 +362,27 @@ def throttle_payload(now: float | None = None, interest: bool = True) -> Dict[st
                            cost_source=gate["source"])
     except Exception:
         out["slot_gate"] = None
+    out["concurrency_guidance"] = _concurrency_guidance(now=now, throttle_status=out)
     out["now"] = now
     out["feed"] = FEED_ID
     return out
+
+
+def concurrency_payload(now: float | None = None) -> Dict[str, Any]:
+    _services()
+    cg = _concurrency_guidance(now=now)
+    if cg is None:
+        raise RuntimeError("concurrency guidance unavailable")
+    return cg
+
+
+@router.get("/v1/concurrency")
+async def get_concurrency() -> Dict[str, Any]:
+    note_interest()
+    try:
+        return await asyncio.to_thread(concurrency_payload)
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail=str(exc))
 
 
 def set_cap(cap_per_min: Any) -> Dict[str, Any]:

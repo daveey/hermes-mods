@@ -140,15 +140,17 @@ export function sampledSeconds(payload, metric, gw) {
 }
 
 // Counts per bucket for one metric, or null when the gateway doesn't report it. `tokens` combines
-// tokens_io with tokens_cache when cache is on (missing only if both are).
+// tokens_io with tokens_cache when cache is on (missing only if both are). Product/overhead card
+// series live at top-level payload keys (`product_cards_out`, `overhead_cards_out`, …) with fallback
+// to `payload.series`.
 export function counts(payload, metric, gw, cache) {
   const s = payload?.series || {}
-  if (metric !== 'tokens') return s[metric]?.[gw] ?? null
+  if (metric !== 'tokens') return s[metric]?.[gw] ?? payload?.[metric]?.[gw] ?? null
   return combine(s.tokens_io?.[gw], cache ? s.tokens_cache?.[gw] : undefined)
 }
 export function recent(payload, metric, gw, cache) {
   const s = payload?.recent || {}
-  if (metric !== 'tokens') return s[metric]?.[gw] ?? null
+  if (metric !== 'tokens') return s[metric]?.[gw] ?? payload?.[`recent_${metric}`]?.[gw] ?? null
   return combine(s.tokens_io?.[gw], cache ? s.tokens_cache?.[gw] : undefined)
 }
 function combine(a, b) {
@@ -205,7 +207,8 @@ export function layers(payload, metric, gws, view) {
 
 export function notReporting(payload, metric, gws) {
   const key = metric === 'tokens' ? 'tokens_io' : metric
-  return gws.filter((g) => (payload?.series?.[key] || {})[g] == null)
+  const map = payload?.series?.[key] || payload?.[key] || {}
+  return gws.filter((g) => map[g] == null)
 }
 
 export function timeLabel(t, range) {
@@ -218,13 +221,27 @@ export function chipNumbers(payload, view) {
   if (!payload?.gateways) return null
   const gws = payload.gateways
   const tok = rateNow(payload, 'tokens', gws, view)
-  const cards = rateNow(payload, 'cards_out', gws, view)
+  const hasProductSplit = Boolean(payload.product_cards_out || payload.product_summary)
+  const cardMetric = payload.product_cards_out ? 'product_cards_out' : 'cards_out'
+  const cards = rateNow(payload, cardMetric, gws, view)
+  const overheadCards = payload.overhead_cards_out ? rateNow(payload, 'overhead_cards_out', gws, view) : null
   const { total } = layers(payload, 'tokens', gws, view)
-  const { total: cardsTotal } = layers(payload, 'cards_out', gws, view)
+  const { total: cardsTotal } = layers(payload, cardMetric, gws, view)
   const vs = payload.value_summary
+  const ps = payload.product_summary
   const val = vs?.has_data && typeof vs.rate_per_min === 'number' ? valueRateInUnit(vs.rate_per_min, view.unit) : null
   const valSpark = vs?.has_data && Array.isArray(vs.spark) ? vs.spark : null
-  return { tok, cards, spark: total.slice(-24), cardsSpark: cardsTotal.slice(-24), val, valSpark, valPerMtok: vs?.val_per_mtok ?? null }
+  const valPerMtok = typeof vs?.val_per_mtok === 'number' ? vs.val_per_mtok : (typeof ps?.val_per_mtok === 'number' ? ps.val_per_mtok : null)
+  const overheadRatioPct = typeof ps?.overhead_ratio_pct === 'number'
+    ? ps.overhead_ratio_pct
+    : (typeof vs?.overhead_ratio_pct === 'number' ? vs.overhead_ratio_pct : null)
+  return {
+    tok, cards, overheadCards, hasProductSplit,
+    spark: total.slice(-24), cardsSpark: cardsTotal.slice(-24),
+    val, valSpark, valPerMtok, overheadRatioPct,
+    productCardsTotal: ps?.product_cards ?? vs?.product_cards ?? null,
+    overheadCardsTotal: ps?.overhead_cards ?? vs?.overhead_cards ?? null
+  }
 }
 
 // ── throttle + runway (pure) ──────────────────────────────────────────────
@@ -486,10 +503,11 @@ function Seg({ value, options, onPick, onHover, label, render = (o) => o }) {
 }
 
 const W = 620
-function Chart({ id, title, up, down, upLabel, downLabel, payload, view, gws, colors, cap = null, children = null }) {
+function Chart({ id, title, up, down, upLabel, downLabel, payload, view, gws, colors, cap = null, overheadMetric = null, overheadSummary = null, children = null }) {
   const [hover, setHover] = useState(null)
   const U = layers(payload, up, gws, view)
   const D = down ? layers(payload, down, gws, view) : null
+  const O = overheadMetric ? layers(payload, overheadMetric, gws, view) : null
   const H = down ? 120 : 84
   const mid = down ? H * 0.55 : H - 14
   const len = Math.max(U.len, D?.len ?? 0, 2)
@@ -549,6 +567,13 @@ function Chart({ id, title, up, down, upLabel, downLabel, payload, view, gws, co
       down ? h('span', { className: 'hermes-tp-now' },
         h('span', { className: 'hermes-tp-big is-down', 'data-now': down }, fmt(nowDown)),
         h('span', { className: 'hermes-tp-lbl' }, `${downLabel}/${view.unit}`)) : null,
+      overheadSummary && typeof overheadSummary.overhead_ratio_pct === 'number'
+        ? h('span', {
+            className: `hermes-tp-ovbadge${overheadSummary.overhead_ratio_pct >= 75 ? ' is-warn' : ''}`,
+            'data-cards-overhead': '',
+            title: `Hermes/meta overhead excluded from headline product cards (${overheadSummary.overhead_cards ?? 0} overhead, ${overheadSummary.product_cards ?? 0} product)`
+          }, `meta ${Math.round(overheadSummary.overhead_ratio_pct)}% (${overheadSummary.overhead_cards ?? 0} ov / ${overheadSummary.product_cards ?? 0} prod)`)
+        : null,
       missing.length ? h('span', {
         className: 'hermes-tp-info', tabIndex: 0, role: 'note', 'data-tip': `Not reported by ${missing.join(', ')}. ${NOREP}.`,
         'aria-label': `Not reported by ${missing.join(', ')}`
@@ -573,7 +598,9 @@ function Chart({ id, title, up, down, upLabel, downLabel, payload, view, gws, co
         h('div', { className: 'hermes-tp-tiptime' }, `${timeLabel(t0 + hover.i * bs, view.range)} \u00b7 per ${view.unit}`),
         h('div', { className: 'hermes-tp-tiphead' }, `${upLabel} ${fmt(U.total[hover.i])}`), tipRows(U, hover.i),
         D ? h('div', { className: 'hermes-tp-tiphead is-down' }, `${downLabel} ${fmt(D.total[hover.i])}`) : null,
-        D ? tipRows(D, hover.i) : null) : null),
+        D ? tipRows(D, hover.i) : null,
+        O && O.total[hover.i] != null ? h('div', { className: 'hermes-tp-tiphead is-down hermes-tp-tipov', 'data-tip-overhead': '' }, `meta overhead ${fmt(O.total[hover.i])}`) : null,
+        O && O.total[hover.i] > 0 ? tipRows(O, hover.i) : null) : null),
     children)
 }
 
@@ -755,7 +782,18 @@ export function ValueChart({ value, view, gws, colors, onOverride = null, overri
         ' / ',
         h('span', { className: 'is-neg' }, `-${fmt(lostVis)}`)),
       unfiltered && s.val_per_mtok != null
-        ? h('span', { className: 'hermes-tp-veff', 'data-value-eff': '', title: 'Net useful value delivered per 1M input+output tokens' }, `${fmtSigned(s.val_per_mtok)} val/Mtok`)
+        ? h('span', {
+            className: `hermes-tp-veff ${s.val_per_mtok > 0 ? 'is-pos' : s.val_per_mtok < 0 ? 'is-neg' : ''}`.trim(),
+            'data-value-eff': '',
+            title: 'Net product value delivered per 1M input+output tokens (Hermes/meta overhead excluded)'
+          }, `${fmtSigned(s.val_per_mtok)} val/Mtok`)
+        : null,
+      unfiltered && typeof s.overhead_ratio_pct === 'number'
+        ? h('span', {
+            className: `hermes-tp-ovbadge${s.overhead_ratio_pct >= 75 ? ' is-warn' : ''}`,
+            'data-value-overhead': '',
+            title: `Hermes/meta overhead share (${s.overhead_cards ?? s.overhead_items ?? 0} meta vs ${s.product_cards ?? s.scored_items ?? 0} product)`
+          }, `meta ${Math.round(s.overhead_ratio_pct)}%`)
         : null,
       h('span', { className: 'hermes-tp-vmode' },
         h(Seg, { label: 'Value view', value: mode, options: VALUE_MODES.map(([k]) => k), onPick: setMode, render: (k) => VALUE_MODES.find(([id]) => id === k)?.[1] || k }))),
@@ -824,7 +862,9 @@ export function ValueChart({ value, view, gws, colors, onOverride = null, overri
     h('div', { className: 'hermes-tp-vfoot' },
       `rolling ${value.rolling_min || 15}m · ${s.scored_items ?? 0} scored` +
       (s.avg_score != null ? ` (avg ${s.avg_score}/10)` : '') +
-      (s.overhead_items > 0 ? ` · ${s.overhead_items} overhead` : '') +
+      (typeof s.product_cards === 'number' && typeof s.overhead_cards === 'number' && (s.product_cards + s.overhead_cards) > 0
+        ? ` · ${s.product_cards} product · ${s.overhead_cards} meta` + (typeof s.overhead_ratio_pct === 'number' ? ` (${Math.round(s.overhead_ratio_pct)}%)` : '')
+        : (s.overhead_items > 0 ? ` · ${s.overhead_items} overhead` : '')) +
       (s.pending_scores > 0 ? ` · ${s.pending_scores} pending` : '') +
       (s.inflight_items > 0 ? ` · ${s.inflight_items} in-flight (~${fmt(s.inflight_value)} val)` : '')))
 }
@@ -993,6 +1033,60 @@ export function TokenTiles({ throttle, unit, onLimit, busy = false, error, budge
       })) : null)
 }
 
+const CONCURRENCY_STATE_META = {
+  expand: { label: 'Expand', tone: 'pos' },
+  steady: { label: 'Steady', tone: 'neutral' },
+  cap_high_overhead: { label: 'Capped (high meta)', tone: 'warn' },
+  contract_low_headroom: { label: 'Contract (tight pool)', tone: 'warn' },
+  contract_negative_value: { label: 'Contract (val/Mtok ≤ 0)', tone: 'neg' },
+  contract_critical_headroom: { label: 'Contract (critical pool)', tone: 'neg' },
+  hold_zero_cap: { label: 'Hold (cap 0)', tone: 'neg' }
+}
+
+// Fleet concurrency guidance card: shows recommended max_in_progress steered by live pool-llm headroom,
+// net product val/Mtok, and meta overhead ratio (with anti-oscillation hysteresis).
+export function ConcurrencyGuidance({ guidance }) {
+  if (!guidance || typeof guidance.recommended_max_in_progress !== 'number') return null
+  const meta = CONCURRENCY_STATE_META[guidance.state] || { label: String(guidance.state || 'Steady'), tone: 'neutral' }
+  const hr = guidance.pool_llm_headroom || {}
+  const hrPct = typeof hr.headroom_pct === 'number' && Number.isFinite(hr.headroom_pct) ? hr.headroom_pct : null
+  const vpm = typeof guidance.val_per_mtok === 'number' && Number.isFinite(guidance.val_per_mtok) ? guidance.val_per_mtok : null
+  const ovPct = typeof guidance.overhead_ratio_pct === 'number' && Number.isFinite(guidance.overhead_ratio_pct) ? guidance.overhead_ratio_pct : null
+  const routes = typeof hr.total_routes === 'number' && hr.total_routes > 0
+    ? ` (${hr.healthy_routes ?? 0}/${hr.total_routes} healthy)`
+    : ''
+  return h('section', {
+    className: `hermes-tp-cg is-${meta.tone}`,
+    'data-slot': 'concurrency-guidance',
+    'data-concurrency-state': guidance.state || 'steady'
+  },
+    h('div', { className: 'hermes-tp-cg-head' },
+      h('span', { className: 'hermes-tp-cg-title' }, 'Fleet Concurrency'),
+      h('span', { className: 'hermes-tp-cg-target', 'data-concurrency-target': String(guidance.recommended_max_in_progress) },
+        `max_in_progress ${guidance.recommended_max_in_progress}`),
+      h('span', { className: 'hermes-tp-lbl' }, `(${guidance.min_slots ?? 2}–${guidance.max_slots ?? 16})`),
+      guidance.hysteresis_applied
+        ? h('span', { className: 'hermes-tp-cg-pill is-neutral', 'data-concurrency-hysteresis': '' }, 'damped')
+        : null,
+      h('span', { className: `hermes-tp-cg-pill is-${meta.tone}`, 'data-concurrency-badge': '' }, meta.label)),
+    h('div', { className: 'hermes-tp-cg-signals' },
+      h('span', { 'data-concurrency-headroom': '' },
+        `pool-llm headroom: ${hrPct == null ? 'n/a' : `${Math.round(hrPct)}%`}${routes}`),
+      h('span', {
+        className: vpm == null ? '' : vpm > 0 ? 'is-pos' : 'is-neg',
+        'data-concurrency-val-mtok': ''
+      }, `val/Mtok: ${vpm == null ? 'n/a' : fmtSigned(vpm)}`),
+      ovPct != null
+        ? h('span', {
+            className: ovPct >= 75 ? 'is-warn' : '',
+            'data-concurrency-overhead': ''
+          }, `meta: ${Math.round(ovPct)}%`)
+        : null),
+    guidance.reason
+      ? h('div', { className: 'hermes-tp-cg-reason', 'data-concurrency-reason': '' }, guidance.reason)
+      : null)
+}
+
 // `payload` is the selected range's data, or null while it loads / after it failed (`status` says which); the
 // previous range's data is never drawn under the new range's label. `frame` (the last good payload, any range)
 // only supplies the gateway list for the legend, so the controls stay usable meanwhile.
@@ -1006,6 +1100,8 @@ export function Panel({ payload, frame = payload, status = null, modelPayload = 
   // The limit counts in+out tokens over every gateway: it is only comparable with the unfiltered in+out chart.
   const filtered = view.by === 'model' ? !!modelFilter.solo || modelFilter.hidden.length > 0 : !!filter.solo || filter.hidden.length > 0
   const cap = view.cache || filtered ? null : capRate(throttle, view.unit)
+  const concurrency = throttle?.concurrency_guidance || payload?.concurrency_guidance || valuePayload?.concurrency_guidance || null
+  const hasProductCards = Boolean(payload?.product_cards_out)
   return h('div', { className: 'hermes-tp' },
     h('div', { className: 'hermes-tp-top' },
       h('h2', null, 'Throughput'),
@@ -1015,6 +1111,7 @@ export function Panel({ payload, frame = payload, status = null, modelPayload = 
         h(Seg, { label: 'Range', value: view.range, options: RANGES, onPick: set('range'), onHover: onHoverRange }),
         h(Seg, { label: 'Tokens', value: view.cache, options: [false, true], onPick: set('cache'), render: (c) => (c ? '+cache' : 'in+out') }))),
     throttle ? h(TokenTiles, { throttle, unit: view.unit, onLimit, busy: limitBusy, error: throttleError, budget, pick: burstPick, setPick: setBurstPick, onBurst, onEndBurst, burstError }) : null,
+    concurrency ? h(ConcurrencyGuidance, { guidance: concurrency }) : null,
     h('div', { className: 'hermes-tp-legend' },
       h('button', { type: 'button', 'data-gw': 'all', className: !filter.solo && !filter.hidden.length ? 'is-solo' : '', onClick: () => setFilter(legendClick(filter, 'all')) }, 'All gateways'),
       frame.gateways.map((g) => h('button', {
@@ -1037,7 +1134,18 @@ export function Panel({ payload, frame = payload, status = null, modelPayload = 
     ] : [h(Chart, { key: 'tokens', id: 'tokens', title: 'Tokens', up: 'tokens', upLabel: view.cache ? 'in+out+cache' : 'in+out', payload, view, gws, colors, cap })]),
     budget ? h(ForecastSection, { key: 'forecast', budget, throttle, pick: burstPick }) : null,
     h(Chart, { key: 'sessions', id: 'sessions', title: 'Sessions', up: 'sess_in', down: 'sess_out', upLabel: 'new', downLabel: 'ended', payload, view, gws, colors }),
-    h(Chart, { key: 'cards', id: 'cards', title: 'Cards', up: 'cards_in', down: 'cards_out', upLabel: 'created', downLabel: 'done', payload, view, gws, colors }),
+    h(Chart, {
+      key: 'cards',
+      id: 'cards',
+      title: hasProductCards ? 'Product Cards' : 'Cards',
+      up: hasProductCards ? 'product_cards_in' : 'cards_in',
+      down: hasProductCards ? 'product_cards_out' : 'cards_out',
+      upLabel: hasProductCards ? 'product created' : 'created',
+      downLabel: hasProductCards ? 'product done' : 'done',
+      overheadMetric: hasProductCards ? 'overhead_cards_out' : null,
+      overheadSummary: hasProductCards ? payload.product_summary : null,
+      payload, view, gws, colors
+    }),
     h('div', { className: 'hermes-tp-foot', key: 'foot' }, `Big numbers = average over the last ${nowWindow(view.range)} min; buckets of ${payload.bucket_s / 60} min.`)
     ] : [h('div', { className: 'hermes-tp-note hermes-tp-pending', key: 'pending', role: 'status' }, status || `Loading ${view.range}\u2026`)]))
 }
@@ -1325,22 +1433,38 @@ export function Throughput({ ctx, placement = 'bar' }) {
     : `Loading ${view.range}\u2026`
   const valuePayload = valueQuery.data && !valueQuery.isPlaceholderData && valueQuery.data.range === view.range ? valueQuery.data : null
   const n = frame ? chipNumbers(frame, view) : null
+  const cardNoun = n?.hasProductSplit ? 'prod cards' : 'cards'
+  const valMtokPart = n && n.valPerMtok != null ? ` (${fmtSigned(n.valPerMtok)}/Mtok)` : ''
+  const metaPart = n && n.overheadRatioPct != null && n.overheadRatioPct > 0 ? ` \u00b7 meta ${Math.round(n.overheadRatioPct)}%` : ''
   const label = n
     ? (n.val != null
-        ? `${fmt(n.tok)} tok/${view.unit} \u00b7 ${fmt(n.cards)} cards/${view.unit} \u00b7 ${fmtSigned(n.val)} val/${view.unit}`
-        : `${fmt(n.tok)} tok/${view.unit} \u00b7 ${fmt(n.cards)} cards/${view.unit}`)
+        ? `${fmt(n.tok)} tok/${view.unit} \u00b7 ${fmt(n.cards)} ${cardNoun}/${view.unit} \u00b7 ${fmtSigned(n.val)} val/${view.unit}${valMtokPart}${metaPart}`
+        : `${fmt(n.tok)} tok/${view.unit} \u00b7 ${fmt(n.cards)} ${cardNoun}/${view.unit}${n.valPerMtok != null ? ` \u00b7 ${fmtSigned(n.valPerMtok)} val/Mtok` : ''}${metaPart}`)
     : 'Throughput \u2026'
+  const chipTitle = n?.hasProductSplit
+    ? `Net product value/Mtok, product cards done (Hermes/meta overhead excluded), and meta overhead ratio per ${{ s: 'second', m: 'minute', h: 'hour' }[view.unit]} (rate now)` +
+      (n.overheadRatioPct != null ? ` \u00b7 meta overhead: ${Math.round(n.overheadRatioPct)}% (${n.overheadCardsTotal ?? 0} ov / ${n.productCardsTotal ?? 0} prod)` : '') +
+      ' \u00b7 right-click: limit and raise'
+    : 'Throughput: tokens, cards done and value per ' + { s: 'second', m: 'minute', h: 'hour' }[view.unit] + ' (rate now) \u00b7 right-click: limit and raise'
   // In the titlebar the chip sits inside the titlebar tool's own <button>: render a span trigger, not a nested button.
   const inTitlebar = placement === 'titlebar'
-  const chip = h(inTitlebar ? 'span' : 'button', { ref: triggerRef, ...(inTitlebar ? {} : { type: 'button' }), className: inTitlebar ? TB_CHIP : BAR, 'data-slot': 'throughput-chip', 'aria-label': `Show throughput: ${label}`, title: 'Throughput: tokens, cards done and value per ' + { s: 'second', m: 'minute', h: 'hour' }[view.unit] + ' (rate now) \u00b7 right-click: limit and raise' },
+  const chip = h(inTitlebar ? 'span' : 'button', { ref: triggerRef, ...(inTitlebar ? {} : { type: 'button' }), className: inTitlebar ? TB_CHIP : BAR, 'data-slot': 'throughput-chip', 'aria-label': `Show throughput: ${label}`, title: chipTitle },
     n ? h(Spark, { values: n.spark, kind: 'tokens' }) : null,
     n ? h('span', { className: 'hermes-tp-chiptext' }, `${fmt(n.tok)} tok/${view.unit}`) : null,
     n ? h('span', { className: 'hermes-tp-chipsep', 'aria-hidden': true }, ' \u00b7 ') : null,
     n ? h(Spark, { values: n.cardsSpark, kind: 'cards', className: 'hermes-tp-spark-cards' }) : null,
-    n ? h('span', { className: 'hermes-tp-chiptext' }, `${fmt(n.cards)} cards/${view.unit}`) : h('span', { className: 'hermes-tp-chiptext' }, label),
+    n ? h('span', { className: 'hermes-tp-chiptext', 'data-chip-cards': '' }, `${fmt(n.cards)} ${cardNoun}/${view.unit}`) : h('span', { className: 'hermes-tp-chiptext' }, label),
     n && n.val != null ? h('span', { className: 'hermes-tp-chipsep', 'aria-hidden': true }, ' \u00b7 ') : null,
     n && n.val != null && n.valSpark ? h(Spark, { values: n.valSpark, kind: 'value', className: n.val < 0 ? 'hermes-tp-spark-val is-neg' : 'hermes-tp-spark-val' }) : null,
-    n && n.val != null ? h('span', { className: 'hermes-tp-chiptext' }, `${fmtSigned(n.val)} val/${view.unit}`) : null)
+    n && n.val != null ? h('span', { className: 'hermes-tp-chiptext' }, `${fmtSigned(n.val)} val/${view.unit}`) : null,
+    n && n.valPerMtok != null ? h('span', {
+      className: `hermes-tp-chip-valmtok ${n.valPerMtok > 0 ? 'is-pos' : n.valPerMtok < 0 ? 'is-neg' : ''}`.trim(),
+      'data-chip-val-mtok': ''
+    }, n.val != null ? ` (${fmtSigned(n.valPerMtok)}/Mtok)` : ` \u00b7 ${fmtSigned(n.valPerMtok)} val/Mtok`) : null,
+    n && n.overheadRatioPct != null && n.overheadRatioPct > 0 ? h('span', {
+      className: `hermes-tp-chip-meta${n.overheadRatioPct >= 75 ? ' is-warn' : ''}`,
+      'data-chip-overhead': ''
+    }, ` \u00b7 meta ${Math.round(n.overheadRatioPct)}%`) : null)
   // Portaled panel/menu events bubble through the titlebar button's React tree, not its DOM tree: stop them so
   // moving or acting inside the panel/menu never triggers the outer titlebar Tooltip or button handlers.
   const stop = (e) => e.stopPropagation()
@@ -1700,6 +1824,32 @@ export const CSS = `
 .hermes-tp-vchart .is-neg{color:var(--ui-red,#ef4444)}
 .hermes-tp-vsplit{font-size:11px;font-variant-numeric:tabular-nums;color:var(--ui-text-secondary)}
 .hermes-tp-veff{font-size:10.5px;font-variant-numeric:tabular-nums;padding:1px 6px;border-radius:4px;background:var(--ui-surface-secondary,rgba(127,127,127,.12));color:var(--ui-text-secondary)}
+.hermes-tp-veff.is-pos{color:var(--ui-green,#3ddc97)}
+.hermes-tp-veff.is-neg{color:var(--ui-red,#ef4444)}
+.hermes-tp-ovbadge{font-size:10.5px;font-variant-numeric:tabular-nums;padding:1px 6px;border-radius:4px;background:var(--ui-surface-secondary,rgba(127,127,127,.12));color:var(--ui-text-secondary)}
+.hermes-tp-ovbadge.is-warn{color:var(--ui-orange,#f59e0b);background:rgba(245,158,11,.14)}
+.hermes-tp-tipov{color:var(--ui-orange,#f59e0b)}
+.hermes-tp-chip-valmtok{white-space:nowrap;font-variant-numeric:tabular-nums;font-weight:500}
+.hermes-tp-chip-valmtok.is-pos{color:var(--ui-green,#3ddc97)}
+.hermes-tp-chip-valmtok.is-neg{color:var(--ui-red,#ef4444)}
+.hermes-tp-chip-meta{white-space:nowrap;font-variant-numeric:tabular-nums;color:var(--ui-text-tertiary)}
+.hermes-tp-chip-meta.is-warn{color:var(--ui-orange,#f59e0b)}
+.hermes-tp-cg{display:flex;flex-direction:column;gap:4px;padding:8px 10px;border-radius:8px;background:var(--ui-surface-secondary,rgba(127,127,127,.08));border:1px solid var(--ui-stroke-secondary,#2a2f39);margin:2px 0 8px}
+.hermes-tp-cg.is-pos{border-color:rgba(61,220,151,.35)}
+.hermes-tp-cg.is-warn{border-color:rgba(245,158,11,.4)}
+.hermes-tp-cg.is-neg{border-color:rgba(239,68,68,.45)}
+.hermes-tp-cg-head{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.hermes-tp-cg-title{font-size:11px;font-weight:600;color:var(--ui-text-secondary)}
+.hermes-tp-cg-target{font-size:12.5px;font-weight:600;font-variant-numeric:tabular-nums}
+.hermes-tp-cg-pill{margin-left:auto;font-size:10px;font-weight:600;padding:1px 6px;border-radius:999px;background:var(--ui-surface-secondary,rgba(127,127,127,.14));color:var(--ui-text-secondary)}
+.hermes-tp-cg-pill.is-pos{color:var(--ui-green,#3ddc97);background:rgba(61,220,151,.14)}
+.hermes-tp-cg-pill.is-warn{color:var(--ui-orange,#f59e0b);background:rgba(245,158,11,.15)}
+.hermes-tp-cg-pill.is-neg{color:var(--ui-red,#ef4444);background:rgba(239,68,68,.15)}
+.hermes-tp-cg-signals{display:flex;flex-wrap:wrap;gap:4px 12px;font-size:11px;color:var(--ui-text-secondary);font-variant-numeric:tabular-nums}
+.hermes-tp-cg-signals .is-pos{color:var(--ui-green,#3ddc97)}
+.hermes-tp-cg-signals .is-neg{color:var(--ui-red,#ef4444)}
+.hermes-tp-cg-signals .is-warn{color:var(--ui-orange,#f59e0b)}
+.hermes-tp-cg-reason{font-size:10.5px;color:var(--ui-text-tertiary);line-height:1.35}
 .hermes-tp-vmode{margin-left:auto}
 .hermes-tp-vtip{max-width:300px}
 .hermes-tp-vticks{margin-top:4px;display:flex;flex-direction:column;gap:3px;border-top:1px solid var(--ui-stroke-secondary,#2a2f39);padding-top:4px}
@@ -1810,7 +1960,7 @@ export default {
   description: 'Titlebar chip + panel: tokens, sessions and cards per gateway over time.',
   register(ctx) {
     const style = document.createElement('style')
-    style.textContent = CSS + `.hermes-tp-tool{width:max-content!important;min-width:calc(${TITLEBAR_SPAN}*var(--titlebar-control-size,24px))!important;max-width:min(440px,45vw)!important}`
+    style.textContent = CSS + `.hermes-tp-tool{width:max-content!important;min-width:calc(${TITLEBAR_SPAN}*var(--titlebar-control-size,24px))!important;max-width:min(540px,52vw)!important}`
     document.head.append(style)
     ctx.onDispose(() => style.remove())
     // Titlebar, left of the llm-split chip; the status bar keeps a fallback for when no titlebar host is mounted.

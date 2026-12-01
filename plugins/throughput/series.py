@@ -111,10 +111,16 @@ def model_token_series(store: Store, since: int, until: int, bucket_s: int, r_si
 
 
 def build(store: Store, card_events: dict, machines: Iterable[str], local: str, range_key: str,
-          now: Optional[float] = None, by: str = "gateway") -> dict:
+          now: Optional[float] = None, by: str = "gateway",
+          value_summary: Optional[Mapping] = None) -> dict:
     """``by="gateway"`` (default): the payload described above. ``by="model"``: same keys, plus ``by: "model"`` and
     ``models`` (ordered); ``series``/``sampled``/``recent`` of ``tokens_io``/``tokens_cache`` are then keyed by model
-    (aggregated across gateways, see ``model_token_series``) while sessions, cards and ``gateways`` are unchanged."""
+    (aggregated across gateways, see ``model_token_series``) while sessions, cards and ``gateways`` are unchanged.
+
+    Also includes top-level ``product_cards_in`` / ``product_cards_out`` and ``overhead_cards_in`` /
+    ``overhead_cards_out`` per-gateway bucketed series (plus ``recent_*`` counterparts) and ``product_summary``
+    separating real product throughput from Hermes/meta overhead.
+    """
     if range_key not in RANGES:
         raise ValueError(f"range must be one of {', '.join(RANGES)}")
     if by not in BYS:
@@ -127,14 +133,40 @@ def build(store: Store, card_events: dict, machines: Iterable[str], local: str, 
     reporting = store.reporters(until)
     stored, cover = store.bucketed_sampled(since, until, bucket_s)
     recent_stored = store.bucketed(r_since, until, 60)
-    created = per_minute(card_events.get("created", []), min(since, r_since), until)
-    done = per_minute(card_events.get("done", []), min(since, r_since), until)
+    win_start = min(since, r_since)
+    raw_created = card_events.get("created", [])
+    raw_done = card_events.get("done", [])
+    created = per_minute(raw_created, win_start, until)
+    done = per_minute(raw_done, win_start, until)
+
+    if "product_created" in card_events or "overhead_created" in card_events:
+        prod_created = per_minute(card_events.get("product_created", []), win_start, until)
+        over_created = per_minute(card_events.get("overhead_created", []), win_start, until)
+    else:
+        prod_created = per_minute(raw_created, win_start, until, overhead=False)
+        over_created = per_minute(raw_created, win_start, until, overhead=True)
+
+    if "product_done" in card_events or "overhead_done" in card_events:
+        prod_done = per_minute(card_events.get("product_done", []), win_start, until)
+        over_done = per_minute(card_events.get("overhead_done", []), win_start, until)
+    else:
+        prod_done = per_minute(raw_done, win_start, until, overhead=False)
+        over_done = per_minute(raw_done, win_start, until, overhead=True)
 
     gateways = order_gateways([*machines, local, *(g for g, _ in reporting), *created, *done,
+                               *prod_created, *over_created, *prod_done, *over_done,
                                EPHEMERAL, UNATTRIBUTED])
     series: dict = {m: {} for m in METRICS}
     recent: dict = {m: {} for m in METRICS}
     sampled: dict = {m: {} for m in STORE_METRICS}
+    product_cards_in: dict = {}
+    product_cards_out: dict = {}
+    overhead_cards_in: dict = {}
+    overhead_cards_out: dict = {}
+    recent_product_cards_in: dict = {}
+    recent_product_cards_out: dict = {}
+    recent_overhead_cards_in: dict = {}
+    recent_overhead_cards_out: dict = {}
     nb = minutes * 60 // bucket_s
     for g in gateways:
         for m in STORE_METRICS:
@@ -147,9 +179,67 @@ def build(store: Store, card_events: dict, machines: Iterable[str], local: str, 
         for m, src in (("cards_in", created), ("cards_out", done)):
             series[m][g] = bucket_counts(src.get(g, {}), since, until, bucket_s, True)
             recent[m][g] = bucket_counts(src.get(g, {}), r_since, until, 60, True)
+        product_cards_in[g] = bucket_counts(prod_created.get(g, {}), since, until, bucket_s, True)
+        product_cards_out[g] = bucket_counts(prod_done.get(g, {}), since, until, bucket_s, True)
+        overhead_cards_in[g] = bucket_counts(over_created.get(g, {}), since, until, bucket_s, True)
+        overhead_cards_out[g] = bucket_counts(over_done.get(g, {}), since, until, bucket_s, True)
+        recent_product_cards_in[g] = bucket_counts(prod_created.get(g, {}), r_since, until, 60, True)
+        recent_product_cards_out[g] = bucket_counts(prod_done.get(g, {}), r_since, until, 60, True)
+        recent_overhead_cards_in[g] = bucket_counts(over_created.get(g, {}), r_since, until, 60, True)
+        recent_overhead_cards_out[g] = bucket_counts(over_done.get(g, {}), r_since, until, 60, True)
+
+    prod_total = int(sum(sum(v or 0 for v in arr) for arr in product_cards_out.values()))
+    over_total = int(sum(sum(v or 0 for v in arr) for arr in overhead_cards_out.values()))
+    total_cards = prod_total + over_total
+    overhead_ratio_pct = round(100.0 * over_total / total_cards, 1) if total_cards > 0 else None
+    prod_per_min = round(prod_total / float(minutes), 4)
+    over_per_min = round(over_total / float(minutes), 4)
+
+    net_value = None
+    val_per_mtok = None
+    if isinstance(value_summary, Mapping):
+        if value_summary.get("net_product_value") is not None:
+            net_value = value_summary.get("net_product_value")
+        elif value_summary.get("net") is not None:
+            net_value = value_summary.get("net")
+        if value_summary.get("val_per_mtok") is not None:
+            val_per_mtok = value_summary.get("val_per_mtok")
+        # Fallback to value_summary's overhead ratio when card events lacked per-card metadata.
+        if card_events.get("has_classification") is False and over_total == 0:
+            vs_ov = value_summary.get("overhead_cards")
+            vs_pr = value_summary.get("product_cards")
+            if isinstance(vs_ov, int) and isinstance(vs_pr, int) and (vs_ov + vs_pr) > 0:
+                prod_total = vs_pr
+                over_total = vs_ov
+                total_cards = vs_pr + vs_ov
+                overhead_ratio_pct = round(100.0 * vs_ov / total_cards, 1)
+                win_m = float(value_summary.get("window_min") or minutes)
+                prod_per_min = round(vs_pr / win_m, 4)
+                over_per_min = round(vs_ov / win_m, 4)
+
+    product_summary = {
+        "product_cards": prod_total,
+        "overhead_cards": over_total,
+        "total_cards": total_cards,
+        "overhead_ratio_pct": overhead_ratio_pct,
+        "product_cards_per_min": prod_per_min,
+        "overhead_cards_per_min": over_per_min,
+        "net_value": net_value,
+        "val_per_mtok": val_per_mtok,
+    }
+
     out = {"now": until, "since": since, "bucket_s": bucket_s, "range": range_key, "local": local,
            "gateways": gateways, "series": series, "sampled": sampled, "recent": recent,
-           "recent_minutes": RECENT_MIN}
+           "recent_minutes": RECENT_MIN,
+           "product_cards_in": product_cards_in,
+           "product_cards_out": product_cards_out,
+           "overhead_cards_in": overhead_cards_in,
+           "overhead_cards_out": overhead_cards_out,
+           "recent_product_cards_in": recent_product_cards_in,
+           "recent_product_cards_out": recent_product_cards_out,
+           "recent_overhead_cards_in": recent_overhead_cards_in,
+           "recent_overhead_cards_out": recent_overhead_cards_out,
+           "product_summary": product_summary}
     if by == "model":
         models, m_series, m_sampled, m_recent = model_token_series(store, since, until, bucket_s, r_since)
         for kind in MODEL_KINDS:

@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any, Iterable, Optional
 
 from . import cards as cards_mod
+from .overhead import is_overhead_card
 from .sampler import ro_connect
 from .series import RANGES, order_gateways
 from .store import Store, minute_of
@@ -79,6 +80,47 @@ def _total_tokens_io(token_store: Optional[Store], since: int, until: int) -> Op
     return total if any_row else None
 
 
+def _event_is_overhead(event: dict[str, Any]) -> bool:
+    """True when a value event belongs to a Hermes/meta overhead card (human overrides opt out)."""
+    if str(event.get("event_kind") or "") == "human_override":
+        return False
+    if str(event.get("item_kind") or "") != "card":
+        return False
+    return is_overhead_card(str(event.get("title") or ""))
+
+
+def _merge_card_counts(
+    value_store: ValueStore,
+    window_events: list[dict[str, Any]],
+    since: float,
+    until: float,
+) -> tuple[int, int, Optional[float]]:
+    """Return ``(product_cards, overhead_cards, overhead_ratio_pct)`` for ``[since, until)``."""
+    breakdown = value_store.card_breakdown(since, until)
+    product_cards = int(breakdown["product_cards"])
+    overhead_cards = int(breakdown["overhead_cards"])
+    if product_cards == 0 and overhead_cards == 0:
+        # Fallback when callers recorded events directly without value_items rows.
+        prod_ids: set[str] = set()
+        over_ids: set[str] = set()
+        for e in window_events:
+            if str(e.get("item_kind") or "") != "card":
+                continue
+            iid = str(e.get("item_id") or "")
+            if not iid:
+                continue
+            if _event_is_overhead(e):
+                over_ids.add(iid)
+            else:
+                prod_ids.add(iid)
+        over_ids -= prod_ids
+        product_cards = len(prod_ids)
+        overhead_cards = len(over_ids)
+    total = product_cards + overhead_cards
+    ratio = round(100.0 * overhead_cards / total, 1) if total > 0 else None
+    return product_cards, overhead_cards, ratio
+
+
 def build(
     value_store: ValueStore,
     range_key: str,
@@ -101,8 +143,10 @@ def build(
 
     # Read extra lookback before `since` so rolling net velocity is warm at bucket 0.
     lookback_since = since - roll_s
-    all_events = value_store.events_in(lookback_since, until)
+    raw_all_events = value_store.events_in(lookback_since, until)
+    all_events = [e for e in raw_all_events if not _event_is_overhead(e)]
 
+    raw_window_events = [e for e in raw_all_events if since <= float(e["created_at"]) < until]
     window_events = [e for e in all_events if since <= float(e["created_at"]) < until]
     event_gws = {str(e["gateway"]) for e in window_events if e.get("gateway")}
     gateways = order_gateways(set(machines) | {local} | event_gws)
@@ -161,6 +205,9 @@ def build(
     tokens_io = _total_tokens_io(token_store, since, until)
     val_per_mtok = round(net_total / (tokens_io / 1e6), 2) if (tokens_io is not None and tokens_io > 0) else None
     stats = value_store.stats(since)
+    product_cards, overhead_cards, overhead_ratio_pct = _merge_card_counts(value_store, raw_window_events, since, until)
+    if overhead_ratio_pct is None and (stats["scored_items"] + stats["overhead_items"]) > 0:
+        overhead_ratio_pct = round(100.0 * stats["overhead_items"] / (stats["scored_items"] + stats["overhead_items"]), 1)
 
     return {
         "now": until,
@@ -180,11 +227,15 @@ def build(
             "gross": round(gross, 2),
             "lost": round(lost, 2),
             "net": net_total,
+            "net_product_value": net_total,
             "rate_per_min": rate_per_min,
             "rate_per_hour": rate_per_hour,
             "window_min": roll_min,
             "tokens_io": None if tokens_io is None else round(tokens_io),
             "val_per_mtok": val_per_mtok,
+            "product_cards": product_cards,
+            "overhead_cards": overhead_cards,
+            "overhead_ratio_pct": overhead_ratio_pct,
             **stats,
         },
     }
@@ -201,9 +252,11 @@ def chip_summary(
     # 6h span in 15 buckets (24 min each) for a smooth sparkline; trailing 60m for the live rate readout.
     span_s = 6 * 3600
     since = until - span_s
-    events = value_store.events_in(since - CHIP_WINDOW_MIN * 60, until)
+    raw_events = value_store.events_in(since - CHIP_WINDOW_MIN * 60, until)
+    events = [e for e in raw_events if not _event_is_overhead(e)]
     has_data = len(events) > 0
     trailing_since = until - CHIP_WINDOW_MIN * 60
+    raw_trailing = [e for e in raw_events if trailing_since <= float(e["created_at"]) < until]
     gross = sum(float(e["delta"]) for e in events if trailing_since <= float(e["created_at"]) < until and float(e["delta"]) >= 0)
     lost = sum(abs(float(e["delta"])) for e in events if trailing_since <= float(e["created_at"]) < until and float(e["delta"]) < 0)
     net_1h = gross - lost
@@ -222,15 +275,23 @@ def chip_summary(
 
     tokens_io = _total_tokens_io(token_store, trailing_since, until)
     val_per_mtok = round(net_1h / (tokens_io / 1e6), 2) if (tokens_io is not None and tokens_io > 0) else None
+    product_cards, overhead_cards, overhead_ratio_pct = _merge_card_counts(value_store, raw_trailing, trailing_since, until)
+    if product_cards == 0 and overhead_cards == 0:
+        # Look across the 6h sparkline span when the last 60m had no newly settled cards.
+        product_cards, overhead_cards, overhead_ratio_pct = _merge_card_counts(value_store, raw_events, since, until)
     return {
         "has_data": has_data,
         "window_min": CHIP_WINDOW_MIN,
         "gross": round(gross, 2),
         "lost": round(lost, 2),
         "net": round(net_1h, 2),
+        "net_product_value": round(net_1h, 2),
         "rate_per_min": rate_per_min,
         "rate_per_hour": rate_per_hour,
         "val_per_mtok": val_per_mtok,
+        "product_cards": product_cards,
+        "overhead_cards": overhead_cards,
+        "overhead_ratio_pct": overhead_ratio_pct,
         "spark": spark,
     }
 
