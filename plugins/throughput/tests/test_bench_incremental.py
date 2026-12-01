@@ -141,6 +141,23 @@ def replay(tmp_path, incremental: bool, monkeypatch):
     return cpu, rows  # live accounting includes initial/reload baselines
 
 
+def timing_skip_reason():
+    """Why the CPU-time asserts cannot mean anything here, or None to run them.
+
+    Same convention as plugins/runners/INVENTORY-BUDGET.md: hosted GitHub runners (GITHUB_ACTIONS=true exactly;
+    generic CI=true does not skip) and the pre-push gate are contended hosts. In plugin-suites this suite runs
+    beside 3 other suites (-j4) on a 4-vCPU runner; on 2026-12-01 three runs of a PR that did not touch throughput
+    failed the ratios (0.091 vs 0.0845, 0.0797 vs 0.0738, median 0.0215 vs 0.0188) while the row-count work
+    checks passed. THROUGHPUT_BENCH_REQUIRE_TIMING=1 always runs them (hardware proof)."""
+    if os.environ.get("THROUGHPUT_BENCH_REQUIRE_TIMING") == "1":
+        return None
+    if os.environ.get("GITHUB_ACTIONS") == "true":
+        return "CPU-time budget needs quiet hardware (hosted runner is not); row-count work checks passed"
+    if os.environ.get("HERMES_MODS_PUSH_GATE") == "1":
+        return "CPU-time budget needs quiet hardware (pre-push gate host is not); row-count work checks passed"
+    return None
+
+
 def test_sample_local_tokens_replay_budget(tmp_path, monkeypatch):
     inc, inc_rows = replay(tmp_path, True, monkeypatch)
     full, full_rows = replay(tmp_path, False, monkeypatch)
@@ -161,9 +178,31 @@ def test_sample_local_tokens_replay_budget(tmp_path, monkeypatch):
     # (median incremental 23.6 ms vs full/10 22.3 ms), on a change that did not touch the sampler. Thread CPU per
     # small operation rises on a contended host, so the timing numbers mean nothing there; the row counts above
     # still gate the work. THROUGHPUT_BENCH_REQUIRE_TIMING=1 runs them anyway (hardware proof).
-    if os.environ.get("HERMES_MODS_PUSH_GATE") == "1" and os.environ.get("THROUGHPUT_BENCH_REQUIRE_TIMING") != "1":
+    # Hosted GitHub runners are skipped for the same reason (timing_skip_reason).
+    reason = timing_skip_reason()
+    if reason:
         import pytest
-        pytest.skip("CPU-time budget needs quiet hardware (pre-push gate host is not); row-count work checks passed")
+        pytest.skip(reason)
     assert mean_inc / 60 <= BUDGET_CORE
     assert steady <= mean_full / 10  # the change-keyed pass is O(change), not O(state)
     assert mean_inc <= mean_full / 3  # including the FULL_EVERY_S ceiling reads
+
+
+def test_timing_skip_policy(monkeypatch):
+    # Synthetic environments only: the policy, not a benchmark. Require mode always wins; generic CI=true never skips.
+    cases = [
+        ({}, False),
+        ({"CI": "true"}, False),
+        ({"GITHUB_ACTIONS": "false"}, False),
+        ({"GITHUB_ACTIONS": "TRUE"}, False),
+        ({"GITHUB_ACTIONS": "true"}, True),
+        ({"HERMES_MODS_PUSH_GATE": "1"}, True),
+        ({"GITHUB_ACTIONS": "true", "THROUGHPUT_BENCH_REQUIRE_TIMING": "1"}, False),
+        ({"HERMES_MODS_PUSH_GATE": "1", "THROUGHPUT_BENCH_REQUIRE_TIMING": "1"}, False),
+    ]
+    for env, skips in cases:
+        for k in ("CI", "GITHUB_ACTIONS", "HERMES_MODS_PUSH_GATE", "THROUGHPUT_BENCH_REQUIRE_TIMING"):
+            monkeypatch.delenv(k, raising=False)
+        for k, v in env.items():
+            monkeypatch.setenv(k, v)
+        assert bool(timing_skip_reason()) is skips, env
