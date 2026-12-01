@@ -857,24 +857,37 @@ class JobDomain:
                 record['state'] = 'tracked'
                 record['history'].append(dict(at=self.clock(), state='tracked'))
         if json.dumps(record, sort_keys=True) != before:
+            # Optimistic: discard this pass if anyone else wrote the record meanwhile. Both backends
+            # treat a lost race the same way (no error): report the record as it now stands.
+            lost_race = False
             if self._cp is not None:
                 import urllib.parse
-                self._cp.request(
-                    "PUT",
-                    f"/v1/stores/runners/jobs/{urllib.parse.quote(job['id'], safe='')}",
-                    payload={
-                        "namespace": self._cp.namespace,
-                        "payload": json.dumps(record),
-                        "state": record['state'],
-                        "updated_at": self.clock(),
-                        "expect_updated_at": loaded_at,
-                    },
-                )
+                try:
+                    res = self._cp.request(
+                        "PUT",
+                        f"/v1/stores/runners/jobs/{urllib.parse.quote(job['id'], safe='')}",
+                        payload={
+                            "namespace": self._cp.namespace,
+                            "payload": json.dumps(record),
+                            "state": record['state'],
+                            "updated_at": self.clock(),
+                            "expect_updated_at": loaded_at,
+                        },
+                    )
+                except CPHTTPError as exc:
+                    if exc.status != 409:
+                        raise
+                    lost_race = True
+                else:
+                    # The control plane answers a stale expect_updated_at with {"updated": 0}.
+                    lost_race = res.get('updated') == 0
             else:
                 with self._db() as db:
-                    # Optimistic: discard this pass if anyone else wrote the record meanwhile.
-                    db.execute('UPDATE jobs_domain_requests SET payload=?, state=?, updated_at=? WHERE id=? AND updated_at=?',
-                               (json.dumps(record), record['state'], self.clock(), job['id'], loaded_at))
+                    lost_race = db.execute(
+                        'UPDATE jobs_domain_requests SET payload=?, state=?, updated_at=? WHERE id=? AND updated_at=?',
+                        (json.dumps(record), record['state'], self.clock(), job['id'], loaded_at)).rowcount == 0
+            if lost_race:
+                return self._response(self._load(job['id']))
         return self._response(record)
 
     def _collect_artifacts(self, record):

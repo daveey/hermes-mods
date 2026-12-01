@@ -8,16 +8,12 @@ from __future__ import annotations
 
 import json
 import os
+import runpy
 from pathlib import Path
 from typing import Any, Optional
 import urllib.error
 import urllib.parse
 import urllib.request
-
-_TRUTHY = frozenset({"1", "true", "yes", "on"})
-_FALSY = frozenset({"0", "false", "no", "off"})
-_DEFAULT_CP_URL = "http://127.0.0.1:8780"
-_ENV_FILE_CACHE: dict[str, tuple[int, dict[str, str]]] = {}
 
 
 class CPHTTPError(RuntimeError):
@@ -27,31 +23,20 @@ class CPHTTPError(RuntimeError):
         super().__init__(detail or f"HTTP {status}")
 
 
-def _read_env_file(path: Path) -> dict[str, str]:
-    key = str(path)
-    try:
-        st = path.stat()
-    except OSError:
-        return {}
-    cached = _ENV_FILE_CACHE.get(key)
-    if cached is not None and cached[0] == st.st_mtime_ns:
-        return cached[1]
-    parsed: dict[str, str] = {}
-    try:
-        with path.open("r", encoding="utf-8") as fh:
-            for line in fh:
-                s = line.strip()
-                if not s or s.startswith("#") or "=" not in s:
-                    continue
-                k, v = s.split("=", 1)
-                k = k.strip()
-                v = v.strip().strip('"').strip("'")
-                if k and v:
-                    parsed[k] = v
-    except OSError:
-        return {}
-    _ENV_FILE_CACHE[key] = (st.st_mtime_ns, parsed)
-    return parsed
+_SHARED: Optional[dict[str, Any]] = None
+
+
+def _shared() -> dict[str, Any]:
+    """Load the sibling ``plugins/aurora_cp.py`` helper (env-file parsing, token keys, flags).
+
+    Same ``runpy`` loading the other Aurora consumers use, so no ``sys.path`` change and it
+    works in ``-I`` isolated interpreters. Not duplicated here: one definition of what counts
+    as a truthy flag, which token variables exist and how ``aurora-cp.env`` is parsed.
+    """
+    global _SHARED
+    if _SHARED is None:
+        _SHARED = runpy.run_path(str(Path(__file__).resolve().parents[1] / "aurora_cp.py"))
+    return _SHARED
 
 
 def is_live_runners_path(path: Path) -> tuple[bool, str]:
@@ -77,13 +62,21 @@ def is_live_runners_path(path: Path) -> tuple[bool, str]:
 
 
 def aurora_runners_config(path: Path | str) -> Optional[tuple[str, str, str]]:
-    """Return (base_url, token, namespace) when runners should use Postgres via control plane."""
+    """Return (base_url, token, namespace) when runners should use Postgres via control plane.
+
+    Like ``aurora_cp.config`` this is enabled only with a bearer token: without one it
+    returns ``None`` (runners keep their local store) instead of building a client whose
+    every request would be refused by the control plane.
+    """
+    shared = _shared()
+    truthy, falsy = shared["TRUTHY"], shared["FALSY"]
+    read_env_file = shared["read_env_file"]
     explicit = os.environ.get("HERMES_AURORA_RUNNERS", "").strip().lower()
-    if explicit in _FALSY:
+    if explicit in falsy:
         return None
     force = (
-        explicit in _TRUTHY
-        or os.environ.get("HERMES_AURORA_STORES_FORCE", "").strip().lower() in _TRUTHY
+        explicit in truthy
+        or os.environ.get("HERMES_AURORA_STORES_FORCE", "").strip().lower() in truthy
     )
     is_live, namespace = is_live_runners_path(Path(path))
     if not force and not is_live:
@@ -93,35 +86,31 @@ def aurora_runners_config(path: Path | str) -> Optional[tuple[str, str, str]]:
         namespace = custom_ns
 
     hermes_root = Path(os.environ.get("HERMES_HOME", "").strip() or (Path.home() / ".hermes")).expanduser()
-    dot_env = _read_env_file(hermes_root / ".env") if is_live else {}
+    dot_env = read_env_file(hermes_root / ".env") if is_live else {}
     primary_raw = (
         os.environ.get("HERMES_AURORA_PRIMARY", "").strip().lower()
         or os.environ.get("HERMES_AURORA_STORES", "").strip().lower()
         or dot_env.get("HERMES_AURORA_PRIMARY", "").strip().lower()
         or dot_env.get("HERMES_AURORA_STORES", "").strip().lower()
     )
-    if not force and primary_raw not in _TRUTHY:
+    if not force and primary_raw not in truthy:
         return None
 
+    cp_env = read_env_file(hermes_root / "aurora-cp.env")
+
+    def _first(source: Any, keys: tuple[str, ...]) -> str:
+        return next((v for v in ((source.get(k) or "").strip() for k in keys) if v), "")
+
+    token_keys = tuple(shared["TOKEN_KEYS"])
+    token = _first(os.environ, token_keys) or _first(cp_env, token_keys) or _first(dot_env, token_keys)
+    if not token:
+        return None
     cp_url = (
         os.environ.get("HERMES_AURORA_CP_URL", "").strip()
         or dot_env.get("HERMES_AURORA_CP_URL", "").strip()
-        or _DEFAULT_CP_URL
+        or cp_env.get("HERMES_AURORA_CP_URL", "").strip()
+        or shared["DEFAULT_CP_URL"]
     ).rstrip("/")
-    token = (
-        os.environ.get("HERMES_AURORA_CP_TOKEN", "").strip()
-        or os.environ.get("HERMES_CP_API_TOKEN", "").strip()
-        or os.environ.get("HERMES_CONTROL_PLANE_TOKEN", "").strip()
-    )
-    if not token:
-        cp_env = _read_env_file(hermes_root / "aurora-cp.env")
-        token = (
-            cp_env.get("HERMES_AURORA_CP_TOKEN", "")
-            or cp_env.get("HERMES_CP_API_TOKEN", "")
-            or cp_env.get("HERMES_CONTROL_PLANE_TOKEN", "")
-            or dot_env.get("HERMES_AURORA_CP_TOKEN", "")
-            or dot_env.get("HERMES_CP_API_TOKEN", "")
-        )
     return cp_url, token, namespace
 
 

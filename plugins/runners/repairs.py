@@ -34,9 +34,11 @@ from __future__ import annotations
 from contextlib import contextmanager
 from datetime import datetime
 import json
+import os
 from pathlib import Path
 import sqlite3
 import threading
+import time
 import uuid
 
 import urllib.parse
@@ -51,6 +53,8 @@ MAX_ACTIVE = 100
 # Two absent core reads this far apart retire an old-revision reservation.
 ABSENT_GRACE_SECONDS = 60
 MAX_AUDIT = 10000
+# Bound on waiting for the cross-process repair lock in control-plane mode (sqlite's busy timeout is 10s).
+CP_LOCK_WAIT_SECONDS = 30.0
 _DOMAINS = {}
 _DOMAINS_LOCK = threading.RLock()
 
@@ -133,6 +137,7 @@ class RepairService:
         self._core_gateway = core_gateway
         self._registrations = {}
         self._lock = threading.RLock()
+        self._cp_lock_state = threading.local()
         aurora = aurora_runners_config(self.path)
         self._cp: RunnersCPClient | None = RunnersCPClient(*aurora) if aurora is not None else None
         if self._cp is not None:
@@ -157,9 +162,62 @@ class RepairService:
         self.path.chmod(0o600)
 
     @contextmanager
+    def _cp_serialized(self):
+        """Cross-process stand-in for sqlite's BEGIN IMMEDIATE in control-plane mode.
+
+        The control plane has no compare-and-swap for repair record/verification payloads
+        (`records/update` and `verification/update` overwrite unconditionally), so every
+        read-modify-write of them must not interleave with another writer. Writers for one
+        repair always share an owner gateway/profile, i.e. one host, exactly the scope the
+        sqlite transaction covered. An exclusive flock on a sidecar file gives the same
+        guarantee. Fail closed: if the lock cannot be taken in time (or at all) the
+        operation raises instead of writing unserialized.
+        """
+        state = self._cp_lock_state
+        depth = getattr(state, 'depth', 0)
+        if depth:  # re-entrant on this thread (flock itself is not)
+            state.depth = depth + 1
+            try:
+                yield
+            finally:
+                state.depth -= 1
+            return
+        try:
+            import fcntl
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            fd = os.open(self.path.parent / 'repairs-cp.lock', os.O_CREAT | os.O_RDWR, 0o600)
+        except (ImportError, OSError) as exc:
+            raise RuntimeError('repair_serialization_unavailable') from exc
+        try:
+            deadline = time.monotonic() + CP_LOCK_WAIT_SECONDS
+            while True:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if time.monotonic() >= deadline:
+                        raise RuntimeError('repair_serialization_timeout') from None
+                    time.sleep(0.02)
+                except OSError as exc:
+                    raise RuntimeError('repair_serialization_unavailable') from exc
+            state.depth = 1
+            try:
+                yield
+            finally:
+                state.depth = 0
+        finally:
+            os.close(fd)  # releases the flock
+
+    @contextmanager
     def _db(self, *, transaction=False):
         if self._cp is not None:
-            yield None
+            # No sqlite connection. Read-modify-write sections ask for transaction=True and
+            # are serialized across processes; plain reads and single atomic calls are not.
+            if transaction:
+                with self._cp_serialized():
+                    yield None
+            else:
+                yield None
             return
         db = sqlite3.connect(self.path, timeout=10)
         db.row_factory = sqlite3.Row
@@ -678,30 +736,33 @@ class RepairService:
         key = (_dump(self._owner()), principal, request['idempotency_key'])
         with self._lock:
             if self._cp is not None:
-                row = self._row(None, request['repair_id'], principal)
-                repair = json.loads(row['payload'])
-                now = self.service.clock()
-                repair_next = dict(repair, state='verifying')
-                try:
-                    vres = self._cp.request(
-                        "POST",
-                        "/v1/stores/runners/repairs/verification/request",
-                        payload={
-                            "namespace": self._cp.namespace,
-                            "owner": key[0],
-                            "principal": key[1],
-                            "key": key[2],
-                            "repair_id": repair['id'],
-                            "requested_at": now,
-                            "verification_payload": _dump({'bundles': []}),
-                            "repair_payload": _dump(repair_next) if row['active'] else None,
-                            "max_audit": MAX_AUDIT,
-                        },
-                    )
-                except CPHTTPError as exc:
-                    if exc.status == 429:
-                        raise RuntimeError('rate_limited') from exc
-                    raise
+                # The repair payload written below derives from this read: do not interleave
+                # with another process's reconcile/verification update of the same record.
+                with self._db(transaction=True):
+                    row = self._row(None, request['repair_id'], principal)
+                    repair = json.loads(row['payload'])
+                    now = self.service.clock()
+                    repair_next = dict(repair, state='verifying')
+                    try:
+                        vres = self._cp.request(
+                            "POST",
+                            "/v1/stores/runners/repairs/verification/request",
+                            payload={
+                                "namespace": self._cp.namespace,
+                                "owner": key[0],
+                                "principal": key[1],
+                                "key": key[2],
+                                "repair_id": repair['id'],
+                                "requested_at": now,
+                                "verification_payload": _dump({'bundles': []}),
+                                "repair_payload": _dump(repair_next) if row['active'] else None,
+                                "max_audit": MAX_AUDIT,
+                            },
+                        )
+                    except CPHTTPError as exc:
+                        if exc.status == 429:
+                            raise RuntimeError('rate_limited') from exc
+                        raise
                 if vres.get('status') == 'existing':
                     old = vres['row']
                     if old['repair_id'] != repair['id']:

@@ -300,6 +300,7 @@ class Store:
             snap_records = dict(self._tx_records)
             snap_health = dict(self._tx_health)
             snap_cache = dict(self._tx_cache)
+            snap_prefetch = deepcopy(self._health_prefetch)
             self._depth += 1
             try:
                 yield self
@@ -314,6 +315,7 @@ class Store:
                     self._tx_records = snap_records
                     self._tx_health = snap_health
                     self._tx_cache = snap_cache
+                self._health_prefetch = snap_prefetch
                 raise
             finally:
                 self._depth -= 1
@@ -458,7 +460,7 @@ class Store:
         stamp = _timestamp(at)
         if self.is_aurora:
             if self._depth > 0:
-                self._flush_aurora_tx()
+                raise StoreError('aurora_transaction_retire_unsupported')
             try:
                 res = self.cp.request(
                     "POST",
@@ -510,7 +512,7 @@ class Store:
                 raise StoreError('invalid_retention')
         if self.is_aurora:
             if self._depth > 0:
-                self._flush_aurora_tx()
+                raise StoreError('aurora_transaction_prune_unsupported')
             res = self.cp.request(
                 "POST",
                 "/v1/stores/runners/prune",

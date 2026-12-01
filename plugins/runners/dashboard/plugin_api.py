@@ -218,9 +218,6 @@ def _waiting_cards(fleet, shadow_dir, boards=None):
         reset_hermes_home_override(token)
 
 
-_DEFAULT_WAITING_CARDS = _waiting_cards
-
-
 def _queue_context(boards=None):
     """Best-effort paused lanes and per-card governor holds from core kanban_lanes / kanban_governors."""
     paused_lanes = set()
@@ -306,7 +303,7 @@ def _synced_boards():
         return None
 
 
-def _gateway_section():
+def _gateway_section(*, queue_classifier=None):
     import time
     fleet = _fleet()
     aurora_primary = os.environ.get('HERMES_AURORA_PRIMARY', '').strip().lower() in ('1', 'true', 'yes', 'on')
@@ -337,16 +334,14 @@ def _gateway_section():
     age = time.monotonic() - read_at if registry is not None and read_at is not None else None
     parked = None
     held = None
-    if _waiting_cards is not _DEFAULT_WAITING_CARDS:
-        waiting = _waiting_cards(fleet, shadow_dir, boards)
+    classify = queue_classifier or _classify_queue
+    classified = classify(fleet, shadow_dir, boards, now_ms=now_ms, leases=leases)
+    if classified is None:
+        waiting = None
     else:
-        classified = _classify_queue(fleet, shadow_dir, boards, now_ms=now_ms, leases=leases)
-        if classified is None:
-            waiting = None
-        else:
-            waiting = classified['waiting']
-            parked = classified['parked']
-            held = classified['held']
+        waiting = classified['waiting']
+        parked = classified['parked']
+        held = classified['held']
     section = fleet.gateway_workers(registry, leases, now_ms, registry_age_s=age,
                                     local_cap=_local_cap(), eligible=node.eligible,
                                     waiting=waiting, parked=parked, held=held)

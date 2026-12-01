@@ -852,16 +852,9 @@ class Service:
         targets=json.dumps(sorted(request['target_ids'])); now=self.clock()
         aurora = aurora_runners_config(self.path)
         if aurora is not None:
-            cp = RunnersCPClient(*aurora)
-            try:
-                res = cp.refresh_request(request['idempotency_key'], targets, ident('collection'), now)
-            except CPHTTPError as exc:
-                if exc.status == 409:
-                    raise ValueError(exc.detail or 'idempotency_conflict') from exc
-                if exc.status == 429:
-                    raise RuntimeError(exc.detail or 'rate_limited') from exc
-                raise
-            return dict(meta=inv['meta'], data=dict(id=res['id'], state=res['state'], target_ids=request['target_ids']))
+            # CP cannot atomically finish refresh state with the observation batch.
+            # Refuse before enqueueing work that the collector cannot safely finish.
+            raise RuntimeError('aurora_transaction_refresh_unsupported')
         db=connect(self.path,write=True)
         try:
             db.execute('BEGIN IMMEDIATE')
