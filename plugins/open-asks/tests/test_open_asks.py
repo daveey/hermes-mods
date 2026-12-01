@@ -56,6 +56,8 @@ def test_status_report_is_not_an_ask():
 def env(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     monkeypatch.delenv("HERMES_KANBAN_TASK", raising=False)
+    monkeypatch.delenv("HERMES_AURORA_PRIMARY", raising=False)
+    monkeypatch.delenv("HERMES_OPEN_ASKS_OFF", raising=False)
     db = tmp_path / "kanban.db"
     c = sqlite3.connect(db)
     c.execute("create table tasks (id text primary key, status text)")
@@ -128,6 +130,65 @@ def test_next_turn_reminds_until_card_is_closed(env):
     assert ctx and tid in ctx["context"] and "archive" in ctx["context"]
     c = sqlite3.connect(db); c.execute("update tasks set status='archived' where id=?", (tid,)); c.commit(); c.close()
     assert plugin.pre_llm_call(session_id="s5", platform="tui") is None
+
+
+@pytest.mark.parametrize("flag", ["1", "TRUE", "yes", " on "])
+def test_aurora_disables_all_hooks_without_touching_state(env, monkeypatch, flag):
+    root, _, made = env
+    plugin.pre_llm_call(session_id="s5", platform="tui")
+    plugin.transform_llm_output(response_text=ASKED2, session_id="s5", platform="tui")
+    tid = made[0][0]
+    state = root / "cache" / "open-asks" / "state.json"
+    before = state.read_bytes()
+    monkeypatch.setenv("HERMES_AURORA_PRIMARY", flag)
+    assert plugin._boards() == []
+    assert plugin.pre_llm_call(session_id="s5", platform="tui") is None
+    assert state.read_bytes() == before
+    plugin.transform_tool_result(tool_name="kanban_block", session_id="s5")
+    assert state.read_bytes() == before
+    # The local card is still blocked. Aurora cannot be deduped via SQLite;
+    # disable creation entirely rather than treating no boards as no blocked cards.
+    text = f"Card {tid} still needs your yes or no."
+    assert plugin.transform_llm_output(response_text=text, session_id="s5", platform="tui") is None
+    assert plugin.transform_llm_output(response_text=ASKED2, session_id="new", platform="tui") is None
+    assert len(made) == 1
+    assert state.read_bytes() == before
+    # No SQLite read or state creation is allowed on this disabled path.
+    def unexpected(*args, **kwargs):
+        pytest.fail("Aurora-disabled hook accessed legacy state or boards")
+    with monkeypatch.context() as m:
+        m.setattr(plugin, "_state", unexpected)
+        m.setattr(plugin, "_boards", unexpected)
+        assert plugin.pre_llm_call(session_id="new", platform="tui") is None
+        plugin.transform_tool_result(tool_name="kanban_create", args={"initial_status": "blocked"}, session_id="new")
+        assert plugin.transform_llm_output(response_text=text, session_id="new", platform="tui") is None
+    monkeypatch.delenv("HERMES_AURORA_PRIMARY")
+    assert tid in plugin.pre_llm_call(session_id="s5", platform="tui")["context"]
+
+
+@pytest.mark.parametrize("flag", [None, "", "0", "false", "no", "off", "unknown"])
+def test_non_aurora_keeps_creation_reminders_and_blocked_card_dedupe(env, monkeypatch, flag):
+    _, db, made = env
+    if flag is not None:
+        monkeypatch.setenv("HERMES_AURORA_PRIMARY", flag)
+    assert plugin._boards() == [db]
+    plugin.pre_llm_call(session_id="off", platform="tui")
+    assert plugin.transform_llm_output(response_text=ASKED2, session_id="off", platform="tui")
+    tid = made[0][0]
+    assert tid in plugin.pre_llm_call(session_id="off", platform="tui")["context"]
+    assert plugin.transform_llm_output(response_text=f"Card {tid} still needs your yes or no.", session_id="off", platform="tui") is None
+    assert len(made) == 1
+
+
+def test_aurora_does_not_duplicate_an_existing_blocked_card(env, monkeypatch):
+    _, db, made = env
+    with sqlite3.connect(db) as conn:
+        conn.execute("insert into tasks values ('t_8fa00be7', 'blocked')")
+    monkeypatch.setenv("HERMES_AURORA_PRIMARY", "1")
+    plugin.pre_llm_call(session_id="duplicate", platform="tui")
+    text = "Card t_8fa00be7 still needs your yes or no."
+    assert plugin.transform_llm_output(response_text=text, session_id="duplicate", platform="tui") is None
+    assert made == []
 
 
 def test_rate_limit(env):
