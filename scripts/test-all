@@ -149,7 +149,15 @@ SUITE_OVERRIDES: dict[str, dict] = {
 # follows repo/core imports. Isolated override environments opt out via no_core_path.
 # Env that marks "this process is an agent worker": a test that builds its own temp Kanban board
 # or hermes home must not inherit it (core fences Kanban writes of delegated children).
-SCRUB_ENV_PREFIXES = ("HERMES_KANBAN", "HERMES_DELEGATED", "HERMES_SUPERVISED", "HERMES_ORIGIN")
+SCRUB_ENV_PREFIXES = (
+    "HERMES_KANBAN",
+    "HERMES_DELEGATED",
+    "HERMES_SUPERVISED",
+    "HERMES_ORIGIN",
+    "HERMES_AURORA",
+    "HERMES_CP_",
+    "HERMES_CONTROL_PLANE",
+)
 TEST_SITE = Path.home() / ".cache" / "hermes-mods-test-site"  # must be outside the Hermes home
 # Fallback only when selected core has no exact SDK pin. New major SDKs
 # change the HTTP transport and cannot be substituted into real-wire tests.
@@ -579,6 +587,8 @@ def run_suite(s: dict, py: str, core: Path | None, timeout: int, root: Path = RO
         return res
     site = site or test_site(py)
     env = {k: v for k, v in os.environ.items() if not k.startswith(SCRUB_ENV_PREFIXES)}
+    env["HERMES_AURORA_KANBAN"] = "0"  # never let unit tests fall through to ~/.hermes/aurora-cp.env
+    env["HERMES_AURORA_PRIMARY"] = "0"
     env["HERMES_DISABLE_LAZY_INSTALLS"] = "1"  # core's bootstrap otherwise re-execs the interpreter: silent exit 1
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     # cwd is the repo root (as in CI), so `from plugins.<name> import ...` resolves; each suite

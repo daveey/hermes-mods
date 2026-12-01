@@ -164,6 +164,29 @@ class TestAll(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn('core=None', result.stdout)
 
+    def test_aurora_env_is_scrubbed_and_disabled_for_suites(self):
+        make_tree(self.root, {'aurora_check': '''
+            import os
+            def test_no_live_aurora():
+                assert os.environ.get('HERMES_AURORA_KANBAN') == '0'
+                assert os.environ.get('HERMES_AURORA_PRIMARY') == '0'
+                for k in ('HERMES_AURORA_CP_URL', 'HERMES_AURORA_CP_TOKEN', 'HERMES_CP_API_TOKEN',
+                          'HERMES_CONTROL_PLANE_URL', 'HERMES_CONTROL_PLANE_TOKEN'):
+                    assert k not in os.environ, f'leaked {k}'
+        '''})
+        poisoned = {
+            'HERMES_AURORA_KANBAN': '1',
+            'HERMES_AURORA_PRIMARY': '1',
+            'HERMES_AURORA_CP_URL': 'http://127.0.0.1:8780',
+            'HERMES_AURORA_CP_TOKEN': 'tok-a',
+            'HERMES_CP_API_TOKEN': 'tok-b',
+            'HERMES_CONTROL_PLANE_URL': 'http://127.0.0.1:8780',
+            'HERMES_CONTROL_PLANE_TOKEN': 'tok-c',
+        }
+        with patch.dict(os.environ, poisoned):
+            result = run(self.root, '--no-core', '--exact', '-k', 'plugins/aurora_check')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
     def test_session_outcome_reports_real_core_results_even_on_success(self):
         make_tree(self.root, {"session-outcome": """
             import os
