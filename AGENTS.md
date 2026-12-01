@@ -86,6 +86,31 @@ A new guard also belongs in private `home/plugins-every-host.txt`; export must n
   execute_code, tool, REST, Desktop...) needs a test for that path listed under `## Tests`. Don't widen a claim
   ("terminal or execute_code") without adding the test for the new path; mark an untested path "untested".
 
+## Live self-testing (Desktop + gateway)
+
+Unit tests and local `curl` probes do **not** prove a Desktop plugin or backend route works for the user.
+Before telling the user a UI or plugin API change is live:
+
+1. **Check the gateway Desktop is actually connected to.** Read `host.activeConnectionId()` in the renderer;
+   verify that gateway's `hermes-mods` checkout actually fast-forwarded (`git log -1 HEAD` vs `origin/main`,
+   not stuck on dirty collisions), that its dashboard/serve restarted after the commit and answers HTTP 200 on
+   the new routes, and that it reads the live data store in production (e.g. Control Plane / Aurora when
+   enabled, not only legacy SQLite).
+2. **Inspect the live packaged Desktop renderer read-only** (never relaunch the user's app, never dispatch
+   clicks/keystrokes/navigation into their window; full contract in skill `inspecting-hermes-desktop-dom`):
+   - Record the main `Hermes` process PID and `lstart`, send `kill -USR1 <pid>`, and poll `127.0.0.1:9229/json/list`.
+   - From the main-process inspector, run read-only `webContents.executeJavaScript(...)` to check rendered DOM
+     selectors, text, bounding rects, `window.__HERMES_PLUGIN_SDK__.host.state`, and `window.hermesDesktop.api`
+     GET responses against the active connection, plus `webContents.capturePage()` to inspect the real PNG.
+   - Always close the inspector via `Runtime.evaluate` of `process._debugEnd()` on the **main-process**
+     websocket, then verify `lsof -nP -iTCP:9229 -sTCP:LISTEN` exits 1 and the app PID/`lstart` is unchanged.
+3. **Need synthetic clicks, typing, or navigation?** Run them only in an isolated probe instance with its own
+   `--user-data-dir`, `HERMES_HOME`, `HERMES_GATEWAY_LOCK_DIR`, and CDP port (`apps/desktop/scripts/isolated-probe.md`)
+   — never against the user's live window.
+4. **Report unobserved surfaces honestly.** If the user's window is on `#/` (no session open) or another route
+   that hides a session-scoped element, report that element as unobserved in the screenshot rather than claiming
+   visual verification.
+
 ## PR landings are a separate gate
 
 The normal fast-forward direct-push exception below does **not** authorize unreviewed PR merges.
