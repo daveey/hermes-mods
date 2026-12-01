@@ -53,7 +53,7 @@ def core():
 def read(hours: float, now: Optional[float] = None) -> Dict[str, Any]:
     if _aurora_enabled():
         from hermes_cli import aurora_kanban as _ak
-        return _ak.get_lanes_view(hours=float(hours), window="6h", expanded=False)
+        return _aurora_view(hours, "6h", False)
     mods = core()
     if mods is None:
         return {"configured": False, "reason": "this Hermes core has no lanes support yet"}
@@ -239,7 +239,7 @@ def lane_view(hours: float = 6.0, window: str = "6h", expanded: bool = False):
     _validate_view(hours, window, expanded)
     if _aurora_enabled():
         from hermes_cli import aurora_kanban as _ak
-        return _ak.get_lanes_view(hours=float(hours), window=str(window), expanded=bool(expanded))
+        return _aurora_view(hours, window, expanded)
     mods = core()
     if mods is not None and 'evidence' not in inspect.signature(mods[2].snapshot).parameters:
         # Legacy read/flow already own their expiry. An outer cache would
@@ -262,10 +262,10 @@ def _lane_view(hours, window, expanded, *, variants=False):
         from hermes_cli import aurora_kanban as _ak
         if variants:
             return {
-                'collapsed': _ak.get_lanes_view(hours=float(hours), window=str(window), expanded=False),
-                'expanded': _ak.get_lanes_view(hours=float(hours), window=str(window), expanded=True),
+                'collapsed': _aurora_view(hours, window, False),
+                'expanded': _aurora_view(hours, window, True),
             }
-        return _ak.get_lanes_view(hours=float(hours), window=str(window), expanded=bool(expanded))
+        return _aurora_view(hours, window, expanded)
     mods = core()
     if mods is not None and 'evidence' in inspect.signature(mods[2].snapshot).parameters:
         return _current_view(mods, hours, window, expanded, variants=variants)
@@ -579,10 +579,64 @@ def _aurora_enabled() -> bool:
         return False
 
 
+# Bounded stopgap until core exposes an Aurora revision feed: one full fetch
+# per exact view key/process/30s bucket, shared by REST and every stream.
+AURORA_REFRESH_S = 30.
+_aurora_lock = threading.Lock()
+_aurora_cache = {}
+_aurora_generation = 0
+
+
+def _aurora_invalidate():
+    global _aurora_generation
+    with _aurora_lock:
+        _aurora_generation += 1
+        _aurora_cache.clear()
+
+
+def _aurora_view(hours, window, expanded):
+    from copy import deepcopy
+    from hermes_cli import aurora_kanban as _ak
+    _validate_view(hours, window, expanded)
+    key = (float(hours), str(window), bool(expanded))
+    with _aurora_lock:
+        bucket = int(time.monotonic() // AURORA_REFRESH_S)
+        cached = _aurora_cache.get(key)
+        if cached is None or cached[0] != bucket:
+            value = _ak.get_lanes_view(hours=key[0], window=key[1], expanded=key[2])
+            if len(_aurora_cache) >= 32:
+                _aurora_cache.clear()
+            _aurora_cache[key] = (bucket, deepcopy(value))
+        return deepcopy(_aurora_cache[key][1])
+
+
+def _aurora_change(lane, body):
+    from hermes_cli import aurora_kanban as _ak
+    unsupported = sorted(set(body) - {'share', 'paused', 'admit_per_day'})
+    if unsupported:
+        raise HTTPException(status_code=422, detail=f"unsupported Aurora field(s): {', '.join(unsupported)}")
+    if 'paused' in body and type(body['paused']) is not bool:
+        raise HTTPException(status_code=422, detail='paused must be true or false')
+    if 'share' in body and (type(body['share']) is not int or not 0 <= body['share'] <= 100):
+        raise HTTPException(status_code=422, detail='Aurora share must be an integer from 0 to 100')
+    cap = body.get('admit_per_day')
+    if cap is not None and (type(cap) is not int or cap < 0):
+        raise HTTPException(status_code=422, detail='admit_per_day must be a nonnegative integer or null')
+    try:
+        _ak.update_lane_from_plugin(lane, body)
+    finally:
+        # A failed/unknown write outcome must not leave a success cache behind.
+        _aurora_invalidate()
+    after = _ak.get_lanes_view(hours=6., window='6h', expanded=False)
+    actual = after.get('lanes', {}).get(lane)
+    if actual is None or any(actual.get(key) != value for key, value in body.items()):
+        raise HTTPException(status_code=409, detail='Aurora lane change did not match read-back')
+    return after
+
+
 def change(lane: str, body: Dict[str, Any]) -> Dict[str, Any]:
     if _aurora_enabled():
-        from hermes_cli import aurora_kanban as _ak
-        return _ak.update_lane_from_plugin(lane, body)
+        return _aurora_change(lane, body)
     _kbc, _lanes, cli = _need_core()
     unknown = sorted(set(body) - {"share", "paused", "admit_per_day", *LIMIT_FIELDS})
     if unknown:
@@ -625,8 +679,23 @@ def held(lane: Optional[str]) -> Dict[str, Any]:
 def admit(card: str, reason: str) -> Dict[str, Any]:
     if _aurora_enabled():
         from hermes_cli import aurora_kanban as _ak
-        _ak.perform_card_action(card, "approve", actor="user (lanes panel)", note=reason)
-        return {"admitted": True, "source": "aurora"}
+        # CP approve is a human gate approval (no planner budget debit), not
+        # a paused-lane override. Its server handler can revoke a live lease;
+        # never expose that broad override for already-approved/running cards.
+        task = _ak.get_card_detail(card).get('task', {})
+        if (task.get('current_run_id') or task.get('human_approved') is not False
+                or task.get('status') not in ('triage', 'todo', 'ready')):
+            return {'admitted': False, 'source': 'aurora', 'reason': 'not awaiting lane approval'}
+        try:
+            result = _ak.perform_card_action(card, "approve", actor="user (lanes panel)", note=reason)
+        except _ak.AuroraKanbanError as exc:
+            raise HTTPException(status_code=exc.status_code or 502, detail=str(exc)) from exc
+        finally:
+            _aurora_invalidate()
+        admitted = result.get('admitted', result.get('ok', False)) is True
+        if admitted:
+            admitted = not any(row.get('id') == card for row in _ak.get_lanes_held(None).get('cards', []))
+        return {"admitted": admitted, "source": "aurora", "result": result}
     kbc, lanes, _cli = _need_core()
     with kbc.connect_closing() as conn:
         done = lanes.admit(conn, card, actor="user (lanes panel)", reason=reason, budget=False)  # the user's own admit
@@ -638,7 +707,7 @@ def _delivery_view(hours, window, expanded):
     """All background/REST producers use the stream's bounded child owner."""
     if _aurora_enabled():
         from hermes_cli import aurora_kanban as _ak
-        return _ak.get_lanes_view(hours=float(hours), window=str(window), expanded=bool(expanded))
+        return _aurora_view(hours, window, expanded)
     global _delivery_child_cursor
     if _projector_enabled:
         supervisor = _projector()
@@ -667,7 +736,7 @@ def rest_view(hours, window, expanded):
     _validate_view(hours, window, expanded)
     if _aurora_enabled():
         from hermes_cli import aurora_kanban as _ak
-        return _ak.get_lanes_view(hours=float(hours), window=str(window), expanded=bool(expanded))
+        return _aurora_view(hours, window, expanded)
     with _lock:
         generation = _generation
     view = _shared_views().get_stale(
@@ -785,7 +854,7 @@ def _ws_upgrade_authorized(ws):
 def change_cursor():
     """Native source admission, followed by semantic—not WAL—revision comparison."""
     if _aurora_enabled():
-        return ['aurora', int(time.time() // 5), ()]
+        return ['aurora', int(time.monotonic() // AURORA_REFRESH_S), _aurora_generation]
     enabled = os.environ.get('HERMES_LANES_CHANGE_ONLY', '1').lower() not in ('0', 'false', 'off', 'no')
     source = _change_source.read(_capture_cursor) if enabled else _capture_cursor()[0]
     observation = _observations().cursor() if _observations.cache_info().currsize else None
