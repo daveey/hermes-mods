@@ -398,3 +398,34 @@ test('late registration and hot reload attach exactly one companion', async () =
   assert.equal(el().querySelectorAll('[data-action-queue]').length, 1, 'exactly one queue after reload')
   assert.equal(el().querySelectorAll('[data-session-panel]').length, 1)
 })
+
+test('uncovered open ask (omitted/empty) nudges window.__sessionPanel.requestRefresh once and clears when panel updates', async () => {
+  const r = ask()
+  backend.requests.S1 = [r]
+  const nudges = []
+  const origRefresh = window.__sessionPanel.requestRefresh
+  window.__sessionPanel.requestRefresh = route => { nudges.push(route); return false }
+  try {
+    // Omitted ask in a non-empty model nudges once.
+    seed('S1', model({ running: [lineRow('t1')] }))
+    await show(composerTop()); await settle()
+    assert.deepEqual(coverageOf(), ['omitted'])
+    assert.equal(nudges.length, 1)
+    assert.equal(nudges[0].session, 'S1')
+    // Re-rendering the same omitted ask revision does not nudge again.
+    await show(composerTop()); await settle()
+    assert.equal(nudges.length, 1)
+    // Empty model nudges once on transition from omitted -> empty.
+    seed('S1', model())
+    await show(composerTop()); await settle()
+    assert.deepEqual(coverageOf(), ['empty'])
+    assert.equal(nudges.length, 2)
+    // Once the panel draws the ask, coverage clears and no further nudge occurs.
+    seed('S1', model({ needs_you: [askRow(r)] }))
+    await show(composerTop()); await settle()
+    assert.deepEqual(coverageOf(), [])
+    assert.equal(nudges.length, 2)
+  } finally {
+    window.__sessionPanel.requestRefresh = origRefresh
+  }
+})
