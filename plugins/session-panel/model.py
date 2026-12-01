@@ -1104,13 +1104,21 @@ def ask(row, request=None):
     )
     choices = request.get('choices') or hr.get('choices') or []
     if request.get('state') == 'needs_context':
-        # An approval asked without a written plan: user-steps offers only "Request changes" (a text reply), and
-        # nothing can be approved. Drawing that lone revise choice as "A · Request changes / Choose A" under an
-        # "Approve ..." title read as a one-button approve/reject card. Show no choices and say what is missing.
+        # Incomplete ask (plan-less approval, or hollow/contextless card or chat ask): hide misleading
+        # fallback buttons (e.g. lone "Request changes" or generic Unblock/Archive when the text asks A/B/C)
+        # and explain clearly what is missing.
         out['options'] = []
         projected = {**projected, 'recommend_letter': '', 'reason': ''}
-        out['situation'] = ('The agent asked for your approval but posted no plan, so there is nothing to approve '
-                            'yet. Ask it for the plan in the chat, or ignore this if the work no longer needs it.')
+        if request.get('kind') == 'approval' and not brief_gaps:
+            out['situation'] = ('The agent asked for your approval but posted no plan, so there is nothing to approve '
+                                'yet. Ask it for the plan in the chat, or ignore this if the work no longer needs it.')
+        elif 'mismatched_fallback_choices' in brief_gaps or 'hollow_meta_reference' in brief_gaps:
+            out['situation'] = ('This ask is missing its inline context and options (it points elsewhere instead of '
+                                'stating the situation, options, and recommendation). Ask the agent to restate the '
+                                'decision clearly in chat, or open the card details.')
+        else:
+            out['situation'] = ('This ask is missing the context or choices needed to answer from the panel. '
+                                'Ask the agent to restate the question and options in chat, or dismiss it if no longer needed.')
     out['recommend_letter'], out['reason'] = projected['recommend_letter'], projected['reason']
     out['request_id'] = request.get('requestId')
     out['request_revision'] = request.get('revision')
@@ -1191,9 +1199,21 @@ def _matches(row, alias, same_gateway=()):
     this the card and its own mirrored request both show as separate asks."""
     def gw(value):
         return 'self' if value and value in same_gateway else value
-    return str(alias.get('id')) == str(row.get('id')) and all(
-        bool(row.get(field)) and (gw(row[field]) if field == 'gateway' else row[field]) == (gw(alias.get(other)) if field == 'gateway' else alias.get(other))
-        for field, other in (('gateway', 'gatewayId'), ('profile', 'profile'), ('board', 'board')))
+    def board_matches(row_board, alias_board):
+        if row_board == alias_board:
+            return True
+        # Aurora cards carry their lane (e.g. 'babybear') as board while user-steps mirrors stamp
+        # local kanban sourceRefs with board='default'. Aurora card IDs are globally unique across
+        # lanes, so equate lane <-> 'default' on the same gateway/profile.
+        if row.get('source') == 'aurora' and alias_board == 'default' and row_board:
+            return True
+        return False
+    return (
+        str(alias.get('id')) == str(row.get('id'))
+        and bool(row.get('gateway')) and gw(row['gateway']) == gw(alias.get('gatewayId'))
+        and bool(row.get('profile')) and row['profile'] == alias.get('profile')
+        and bool(row.get('board')) and board_matches(row['board'], alias.get('board'))
+    )
 
 
 def _parked(row, on):

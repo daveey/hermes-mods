@@ -806,3 +806,38 @@ def test_answered_overdue_card_falls_back_to_the_plain_overdue_row():
     b['requests'] = [overdue_request(state='answered')]
     m = model.reduce_panel(b, now=NOW)
     assert all(v['kind'] != 'overdue' for v in m['sections']['stuck'] + m['sections']['needs_you'])
+
+
+def test_aurora_card_deduplicates_against_default_board_user_steps_mirror_and_surfaces_needs_context():
+    # Aurora card carries board='babybear' (lane) while user-steps mirror stamps board='default'.
+    aurora_row = task(
+        't_aurora_dup',
+        status='blocked',
+        board='babybear',
+        source='aurora',
+        block_kind='needs_input',
+        human_request={
+            'action': '1) Read the Situation and Options on this card (or comments 21321 and 21454).',
+            'why_human': 'Only you can: review and unblock or rescope this card.',
+            'scope': '1) Read the Situation and Options on this card (or comments 21321 and 21454).',
+            'interaction': 'reply',
+        },
+        wait={'wait_state': 'human'},
+    )
+    mirrored_req = request(state='needs_context')
+    mirrored_req['scope']['sourceRefs'][0]['id'] = 't_aurora_dup'
+    mirrored_req['brief_gaps'] = ['hollow_meta_reference', 'mismatched_fallback_choices']
+    mirrored_req['choices'] = [
+        {'id': 'card-0', 'label': 'Unblock', 'effect': 'answer'},
+        {'id': 'card-1', 'label': 'Archive', 'effect': 'answer'},
+    ]
+    b = bundle(aurora_row, requests=[mirrored_req])
+    m = model.reduce_panel(b, now=NOW)
+    # Deduplicated into ONE needs_you entry, not two!
+    assert len(m['sections']['needs_you']) == 1
+    ask_item = m['sections']['needs_you'][0]
+    assert ask_item['id'] == 't_aurora_dup'
+    assert ask_item['needs_context'] is True
+    # Bogus fallback Unblock/Archive buttons are hidden when demoted to needs_context.
+    assert ask_item['options'] == []
+    assert 'missing its inline context and options' in ask_item['situation']
