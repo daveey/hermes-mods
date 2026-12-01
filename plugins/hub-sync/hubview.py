@@ -96,9 +96,14 @@ def db_path() -> Path:
     return Path(base).expanduser() / "hub.db"
 
 
+def aurora_primary() -> bool:
+    """Use the effective process env loaded by Hermes, inherited by the read child."""
+    return os.environ.get("HERMES_AURORA_PRIMARY", "").strip().lower() in ("1", "true", "yes", "on")
+
+
 def ro_connect(path: Path) -> Optional[sqlite3.Connection]:
     """Open hub.db for reading without ever creating it (rw + query_only works with a WAL db missing -wal/-shm)."""
-    if os.environ.get("HERMES_AURORA_PRIMARY", "").strip().lower() in ("1", "true", "yes", "on"):
+    if aurora_primary():
         try:
             if Path(path).resolve() == db_path().resolve():
                 return None
@@ -445,6 +450,8 @@ def open_view(now: Optional[float] = None) -> Optional[View]:
 def _unavailable(**empty) -> dict:
     out = {"available": False, "gateway": None, "client": str(client_path()),
            "installed": client_path().is_file(), "db": str(db_path())}
+    if aurora_primary():
+        out["reason"] = "aurora_primary"
     out.update(empty)
     return out
 
@@ -993,6 +1000,8 @@ def _send_now(client, path: Path, wait_s: float) -> Optional[bool]:
 
 
 def request(body: Dict[str, Any], wait_s: float = SEND_WAIT_S) -> dict:
+    if aurora_primary():
+        raise RequestError(503, "hub-sync disabled: aurora_primary (legacy hub.db is retired)")
     client = load_client()
     if client is None:
         raise RequestError(503, "hermes-hub is not installed on this gateway")

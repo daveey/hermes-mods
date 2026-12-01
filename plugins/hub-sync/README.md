@@ -8,6 +8,22 @@ built on it show nothing extra.
 
 No agent hooks or tools: `register()` is a no-op; everything is `dashboard/plugin_api.py` → `hubview.py`.
 
+When the effective process environment has `HERMES_AURORA_PRIMARY=1` (also `true`,
+`yes`, `on`, case-insensitive with surrounding whitespace ignored), the legacy
+replica is deliberately disabled: GET views return `available: false` and
+`reason: "aurora_primary"`; POST `/request` returns 503 with
+`hub-sync disabled: aurora_primary (legacy hub.db is retired)`, without queuing.
+The gate compares resolved paths, including symlinked `HERMES_HUB_STATE`; unrelated
+SQLite paths such as the worker census ledger remain readable/query-only.
+
+This plugin consumes `os.environ`, not `.env` directly. Hermes CLI/dashboard startup
+loads its configured dotenv files via `hermes_cli.env_loader.load_hermes_dotenv`
+before serving plugins; the read subprocess inherits that effective environment.
+Standalone embedders must export the flag themselves. Throughput also supports
+standalone per-root/offline sampling and therefore reparses per-root `.env`; that
+fallback is not used here. An unloaded `.env` does not override this process
+environment. Restart the serving process after changing its startup environment.
+
 ## Endpoints (`/api/plugins/hub-sync`)
 
 | Method | Path | Answer |
