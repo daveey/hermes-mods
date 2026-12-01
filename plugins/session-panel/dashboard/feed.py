@@ -482,11 +482,17 @@ class Feed:
             return self._current().changes_packet(sessions, since=since, epoch=epoch,
                                                   subscriber=subscriber, visible_session=visible_session)
         if subscriber:
-            self._panel_updates.put((subscriber, visible_session, self.clock() + 75.0))
+            now = self.clock()
+            self._panel_updates.put((subscriber, visible_session, now + 75.0))
             self._board.set()
             lane = getattr(self, '_board_lane', None)
             if lane is not None:
                 lane.service_wake.set()
+            if visible_session:
+                with self.lock:
+                    held = self.bundles.get(visible_session)
+                    if held is None or visible_session in self._carried or now - held['bundle']['computed_at'] >= self.full_every_s * .75:
+                        self._wake.set()
         wanted = tuple(dict.fromkeys(sessions))[:MAX_REQUEST]
         self._board_demands.put((wanted, self.clock() + 75.0))
         lane = getattr(self, '_board_lane', None)
@@ -1685,6 +1691,29 @@ class Feed:
                                        min(o['valid_until'] for o in observations) - 60))
         return deadlines
 
+    def _visible_deadlines(self, now: Optional[float] = None) -> dict[str, float]:
+        """Keep mounted visible panels with open work fresh before client TTL expiry.
+
+        Without this, a focused chat whose cards are blocked/triage (no running
+        observations) ages past `full_every_s` (60 s), causing the Desktop panel to
+        downgrade its live red `needs_you`/`stuck` cards into stale grey `WAITING`
+        rows while the sidebar stays red. Bounded strictly to currently visible
+        panels with active leases; background sidebar chats never poll.
+        """
+        now = self.clock() if now is None else now
+        with self.lock:
+            visible = {s for s, expires in self._panel_subscribers.values() if expires > now}
+            if not visible:
+                return {}
+            held = [(s, h['bundle']) for s, h in self.bundles.items()
+                    if s in visible and s in self.interest
+                    and s not in self.failures and not h.get('source_stale')]
+        deadlines = {}
+        for s, b in held:
+            if any(b.get(k) for k in OPEN_KEYS):
+                deadlines[s] = b['computed_at'] + self.full_every_s * .75
+        return deadlines
+
     def _due(self, now: float) -> tuple:
         """Cold registration, bounded retries and held live-run expiry admit reads.
 
@@ -1718,8 +1747,10 @@ class Feed:
             retry_wait = 0.0  # producer work a budgeted pass did not reach runs next, not on a source write
         decide_at = getattr(self, '_decision_retry_at', None)
         running = self._running_deadlines()
-        if running:
-            wait = max(0., min(running.values()) - now)
+        visible_due = self._visible_deadlines(now)
+        if running or visible_due:
+            nearest = min([*running.values(), *visible_due.values()])
+            wait = max(0., nearest - now)
             retry_wait = wait if retry_wait is None else min(wait, retry_wait)
         return (0.0 if missing else retry_wait), (None if decide_at is None else max(0.0, decide_at - now))
 
@@ -2074,7 +2105,8 @@ class Feed:
         producer_due = scoped and bool(redo or timed_producer or any(s not in self._reconcile_stamps for s in watched)
                                        or source_seen != self._producer_seen)
         running_due = {s for s, at in self._running_deadlines().items() if at <= now}
-        if stamps == self._stamps and not full and not retry and not panel_dirty and not missing and not producer_due and not running_due:
+        visible_due = {s for s, at in self._visible_deadlines(now).items() if at <= now}
+        if stamps == self._stamps and not full and not retry and not panel_dirty and not missing and not producer_due and not running_due and not visible_due:
             self._publish({}, heartbeat=True)
             return 0
         # Board events are read only when a board file moved (or on the safety-net pass): state.db is written all
@@ -2152,6 +2184,7 @@ class Feed:
         dirty.update(retry)
         dirty.update(panel_dirty)
         dirty.update(running_due)
+        dirty.update(visible_due)
         if scoped:
             dirty.update(self._producer_admission(watched, source_seen, redo, source_dirty, panel_dirty, now))
         if not dirty:

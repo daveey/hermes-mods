@@ -814,8 +814,49 @@ class CoreReaders:
             self._refuse('outside_home_store')
         return selected
 
+    @staticmethod
+    def _aurora_primary() -> bool:
+        try:
+            from hermes_cli import aurora_kanban as _ak
+
+            return bool(_ak.is_primary())
+        except Exception:
+            return os.environ.get('HERMES_AURORA_PRIMARY', '').strip().lower() in ('1', 'true', 'yes', 'on')
+
+    @staticmethod
+    def _aurora_kanban_active() -> bool:
+        try:
+            from hermes_cli import aurora_kanban as _ak
+
+            return bool(_ak.is_primary() or _ak.is_enabled())
+        except Exception:
+            if os.environ.get('HERMES_AURORA_PRIMARY', '').strip().lower() in ('1', 'true', 'yes', 'on'):
+                raise
+            return False
+
+    @staticmethod
+    def _is_legacy_kanban_sqlite_path(path: Path) -> bool:
+        p = Path(path)
+        name = p.name
+        if name in ('kanban.db', 'origin-ledger.db', 'origin-work.db', 'hub.db'):
+            return True
+        if name.endswith('.db') and p.parent.name in ('sync-shadow', 'sync-links'):
+            return True
+        return False
+
     # files
     def boards(self) -> list[tuple[str, Path]]:
+        if self._explicit_home() is None:
+            primary = self._aurora_primary()
+            try:
+                from hermes_cli import aurora_kanban as _ak
+                if _ak.is_primary() or _ak.is_enabled():
+                    return []
+            except Exception:
+                if primary:
+                    log.error('session-panel aurora_kanban boards check failed under HERMES_AURORA_PRIMARY=1', exc_info=True)
+                    raise
+                pass
         with self._boards_lock:
             if not self._boards_at:
                 if self._explicit_home() is not None:
@@ -856,6 +897,29 @@ class CoreReaders:
         self._describe_memo.close()
 
     def conn(self, path: Path) -> Optional[sqlite3.Connection]:
+        if self._explicit_home() is None and self._is_legacy_kanban_sqlite_path(path):
+            if self._aurora_kanban_active():
+                return None
+        try:
+            from hermes_cli.aurora_sessions import is_aurora_primary_enabled, is_sqlite_session_db_path
+            if is_aurora_primary_enabled() and is_sqlite_session_db_path(path):
+                return None
+        except Exception:
+            pass
+        if Path(path).name == 'actions.sqlite3':
+            try:
+                import importlib.util
+                bridge_path = Path(__file__).resolve().parents[2] / 'user-steps' / 'pg_bridge.py'
+                if bridge_path.is_file():
+                    spec = importlib.util.spec_from_file_location('user_steps_pg_bridge', bridge_path)
+                    if spec and spec.loader:
+                        mod = importlib.util.module_from_spec(spec)
+                        spec.loader.exec_module(mod)
+                        pg = mod.open_user_steps_pg(path, read_only=True, timeout=5.0)
+                        if pg is not None:
+                            return pg
+            except Exception:
+                pass
         ctx = self._explicit_home()
         if ctx is not None and not Path(path).resolve().is_relative_to(ctx.home.resolve()):
             self._refuse('outside_home_store')
@@ -902,7 +966,14 @@ class CoreReaders:
                 except OSError:
                     out.append(None)
             return tuple(out)
-        return tuple((str(p), data_stamp(p) or stat(p)) for p in self.files() + [self.state_db()]) + self.external_stamps()
+        targets = list(self.files())
+        try:
+            from hermes_cli.aurora_sessions import is_aurora_primary_enabled
+            if not is_aurora_primary_enabled():
+                targets.append(self.state_db())
+        except Exception:
+            targets.append(self.state_db())
+        return tuple((str(p), data_stamp(p) or stat(p)) for p in targets) + self.external_stamps()
 
     @staticmethod
     def snapshot_modules():
@@ -988,6 +1059,11 @@ class CoreReaders:
         """
         if self._explicit_home() is not None:
             return self._explicit_external_capture(held, include_inventory=include_inventory)
+        if self._aurora_kanban_active():
+            empty = {s: () for s in held}
+            if include_inventory:
+                return empty, {'origin': [], 'history': [], 'replica': None, 'gateway': None, 'profile': None}
+            return empty
         self.require_scope('external_inventory')
         if not held:
             return {}  # hidden panels do not admit a global ledger projection
@@ -1421,6 +1497,16 @@ class CoreReaders:
     def _session_tasks(self, ids, statuses):
         if self._explicit_home() is not None:
             return self._explicit_session_tasks(ids, statuses)
+        primary = self._aurora_primary()
+        try:
+            from hermes_cli import aurora_kanban as _ak
+            if _ak.is_primary() or _ak.is_enabled():
+                return _ak.session_tasks_for_panel(list(ids), tuple(statuses))
+        except Exception:
+            if primary:
+                log.error('session-panel aurora_kanban _session_tasks failed under HERMES_AURORA_PRIMARY=1 (no SQLite fallback)', exc_info=True)
+                raise
+            log.debug('session-panel aurora_kanban _session_tasks fallback to SQLite', exc_info=True)
         self.require_scope('local_card_scope')
         from hermes_cli import kanban_session_activity as ksa
         scope = self._batch_scope()
@@ -1568,12 +1654,20 @@ class CoreReaders:
         The third value moves when the chat's row appears, disappears or changes parent: a lineage
         change (attach, detach, deleted ancestor) moves no outcome and no request of the held lineage."""
         c = self.conn(self.state_db())
-        try:
-            row = c.execute('SELECT outcome_json,parent_session_id FROM sessions WHERE id=?', (session,)).fetchone() if c else None
-            outcome = row['outcome_json'] if row else None
-            member = (row['parent_session_id'] or '') if row else None
-        except sqlite3.Error:
-            outcome = member = None
+        outcome = member = None
+        if c is None:
+            aurora = self._aurora_session_outcomes([session])
+            if aurora is not None and session in aurora:
+                raw_out = aurora[session]
+                outcome = json.dumps(raw_out, sort_keys=True, separators=(',', ':')) if raw_out else None
+                member = ''
+        else:
+            try:
+                row = c.execute('SELECT outcome_json,parent_session_id FROM sessions WHERE id=?', (session,)).fetchone()
+                outcome = row['outcome_json'] if row else None
+                member = (row['parent_session_id'] or '') if row else None
+            except sqlite3.Error:
+                outcome = member = None
         c = self.conn(self.state_db().parent / 'user-steps' / 'actions.sqlite3')
         try:
             requests = tuple(tuple(r) for r in c.execute('SELECT id,revision,state,resolution FROM requests WHERE session=? ORDER BY id', (session,))) if c else ()
@@ -1590,6 +1684,12 @@ class CoreReaders:
         requests: dict = {s: [] for s in ids}
         state = self.conn(self.state_db())
         actions = self.conn(self.state_db().parent / 'user-steps' / 'actions.sqlite3')
+        if state is None:
+            aurora = self._aurora_session_outcomes(ids)
+            if aurora is not None:
+                for s, raw_out in aurora.items():
+                    outcomes[s] = json.dumps(raw_out, sort_keys=True, separators=(',', ':')) if raw_out else None
+                    members[s] = ''
         for at in range(0, len(ids), 400):
             part = ids[at:at + 400]
             marks = ','.join('?' * len(part))
@@ -1631,6 +1731,8 @@ class CoreReaders:
         if self._explicit_home() is not None:
             home = self._explicit_home().home
             return [home / 'kanban' / 'origin-ledger.db', home / 'origin-work.db']
+        if self._aurora_kanban_active():
+            return []
         from hermes_constants import get_hermes_home
         from hermes_cli.kanban_db import kanban_home
         from hermes_cli.kanban_capability_registry import hub_db_path
@@ -1643,10 +1745,18 @@ class CoreReaders:
         # its cache-only arrivals are covered by the existing 30s reconciliation.
         if self._explicit_home() is not None:
             return {self._explicit_home().home / 'origin-work.db'}
+        if self._aurora_kanban_active():
+            return set()
         from hermes_cli.kanban_db import kanban_home
         return {kanban_home() / 'origin-work.db'}
 
     def watch_directories(self):
+        if self._explicit_home() is None and self._aurora_kanban_active():
+            profiles = self.state_db().parent / 'profiles'
+            roots = [self.state_db().parent, profiles]
+            if profiles.is_dir():
+                roots.extend(p for p in profiles.iterdir() if p.is_dir())
+            return roots
         from hermes_cli import kanban_db, kanban_db_sync
         if self._explicit_home() is not None:
             root = self._explicit_home().home
@@ -1668,6 +1778,13 @@ class CoreReaders:
 
     def panel_files_stamp(self):
         """Moves with every committed write to either file `panel_stamps` reads (stat only, nothing opened)."""
+        if self._explicit_home() is None:
+            try:
+                from hermes_cli.aurora_sessions import is_aurora_primary_enabled
+                if is_aurora_primary_enabled():
+                    return None
+            except Exception:
+                pass
         from hermes_cli.session_list_flight import data_stamp
         return (data_stamp(self.state_db()) or self._stat(self.state_db()), self.decision_store_stamp())
 
@@ -1766,10 +1883,71 @@ class CoreReaders:
     def reconcile_user_steps(self, session, lineage):
         return self._user_step_requests(session, lineage, reconcile=True)
 
+    @staticmethod
+    def _parse_outcome_dict(raw):
+        if isinstance(raw, dict):
+            return raw
+        if isinstance(raw, str) and raw.strip():
+            try:
+                parsed = json.loads(raw)
+                return parsed if isinstance(parsed, dict) else {}
+            except (TypeError, ValueError):
+                return {}
+        return {}
+
+    def _aurora_session_outcomes(self, session_ids):
+        """Fetch {session_id: outcome_dict} for existing sessions from Aurora, or None if Aurora is inactive."""
+        if self._explicit_home() is not None:
+            return None
+        try:
+            from hermes_cli import aurora_sessions as _as
+            if not _as.is_aurora_primary_enabled():
+                return None
+        except Exception:
+            return None
+        wanted = list(dict.fromkeys(session_ids))
+        if not wanted:
+            return {}
+        outcomes = {}
+        if len(wanted) == 1:
+            row = _as.get_session(wanted[0])
+            if row is not None:
+                outcomes[wanted[0]] = self._parse_outcome_dict(
+                    row.get('outcome_json') if row.get('outcome_json') is not None else row.get('outcome')
+                )
+            return outcomes
+        try:
+            listing = _as.list_sessions(limit=5000, archived='all')
+            by_id = {
+                str(r.get('id')): r
+                for r in (listing.get('sessions') or [])
+                if isinstance(r, dict) and r.get('id')
+            }
+        except Exception:
+            by_id = {}
+        for sid in wanted:
+            row = by_id.get(sid)
+            if row is None:
+                try:
+                    row = _as.get_session(sid)
+                except Exception:
+                    row = None
+            if row is not None:
+                outcomes[sid] = self._parse_outcome_dict(
+                    row.get('outcome_json') if row.get('outcome_json') is not None else row.get('outcome')
+                )
+        return outcomes
+
     def decision_inputs(self, session, lineage):
         """Read authoritative owner-scoped decisions, with no unrelated board reconciliation."""
         if self._explicit_home() is None:
             self.require_scope('user_steps')
+        aurora_outcomes = self._aurora_session_outcomes([session])
+        if aurora_outcomes is not None:
+            if session not in aurora_outcomes:
+                return {'outcome_json': {}, 'requests': []}
+            return {'outcome_json': aurora_outcomes[session],
+                    'requests': self._user_step_requests(session, lineage, reconcile=False)}
         c = self.conn(self.state_db())
         if c is None:
             raise RuntimeError('session outcome unavailable')
@@ -1779,11 +1957,7 @@ class CoreReaders:
             # own stored row and correctly rejects that request with 404. Do not
             # call it for a known-deleted recent chat or infer an ancestor owner.
             return {'outcome_json': {}, 'requests': []}
-        try:
-            outcome = json.loads(row['outcome_json'] or '{}')
-        except (TypeError, ValueError):
-            outcome = {}
-        return {'outcome_json': outcome if isinstance(outcome, dict) else {},
+        return {'outcome_json': self._parse_outcome_dict(row['outcome_json']),
                 'requests': self._user_step_requests(session, lineage, reconcile=False)}
 
     def decision_inputs_many(self, lineages):
@@ -1803,22 +1977,18 @@ class CoreReaders:
             if not ident.get('install_id'):
                 self._refuse('user_steps')
             options = dict(install_id=ident['install_id'], profile=ident.get('profile'), bound=True)
-        try:
-            c = self.conn(self.state_db())
-            if c is None:
-                raise RuntimeError('session outcome unavailable')
-            rows = c.execute('SELECT id, outcome_json FROM sessions '
-                             'WHERE id IN (SELECT value FROM json_each(?))',
-                             (json.dumps(list(lineages)),)).fetchall()
-        finally:
-            self.release()
-        outcomes = {}
-        for row in rows:
+        outcomes = self._aurora_session_outcomes(lineages.keys())
+        if outcomes is None:
             try:
-                outcome = json.loads(row['outcome_json'] or '{}')
-            except (TypeError, ValueError):
-                outcome = {}
-            outcomes[row['id']] = outcome if isinstance(outcome, dict) else {}
+                c = self.conn(self.state_db())
+                if c is None:
+                    raise RuntimeError('session outcome unavailable')
+                rows = c.execute('SELECT id, outcome_json FROM sessions '
+                                 'WHERE id IN (SELECT value FROM json_each(?))',
+                                 (json.dumps(list(lineages)),)).fetchall()
+            finally:
+                self.release()
+            outcomes = {row['id']: self._parse_outcome_dict(row['outcome_json']) for row in rows}
         scopes = {s: ids for s, ids in lineages.items() if s in outcomes}
         requests = self._user_step_api().panel_requests_many(self.state_db().parent, scopes, **options) if scopes else {}
         result = {}
@@ -1958,6 +2128,8 @@ class CoreReaders:
         if self._explicit_home() is not None:
             history = self._origin_rows()
             return _load_feed().with_terminal_history(tasks, history, ids)
+        if self._aurora_kanban_active():
+            return tasks
         # The terminal origin-history reader resolves the ambient origin ledger.
         self.require_scope('origin_history')
         reader = getattr(ksa, 'remote_links_and_origin_rows', None)
@@ -2028,6 +2200,17 @@ class CoreReaders:
 
     def _card(self, card_id: str, board: str):
         """A slim `/api/plugins/kanban/tasks/<id>` answer: `{detail, board}`, or None when no board has it."""
+        if self._explicit_home() is None:
+            primary = self._aurora_primary()
+            try:
+                from hermes_cli import aurora_kanban as _ak
+                if _ak.is_primary() or _ak.is_enabled():
+                    return _ak.session_card_detail_for_panel(card_id, board=board or 'default')
+            except Exception:
+                if primary:
+                    log.error('session-panel aurora_kanban _card failed under HERMES_AURORA_PRIMARY=1 for %s (no SQLite fallback)', card_id, exc_info=True)
+                    raise
+                log.debug('session-panel aurora_kanban _card fallback to SQLite for %s', card_id, exc_info=True)
         paths = dict(self.boards())
         for slug in dict.fromkeys([board or 'default', 'default']):
             for path, replica in ((paths.get(slug), False), (self._shadow_path(slug), True)):
