@@ -19,6 +19,7 @@ from pathlib import Path
 import sqlite3
 import sys
 import threading
+import time
 from urllib.parse import urlsplit
 
 from fastapi import APIRouter, Depends, HTTPException, Request
@@ -225,21 +226,28 @@ def _waiting_cards(fleet, shadow_dir, boards=None):
 def _queue_context(boards=None):
     """Best-effort paused lanes and per-card governor holds from core kanban_lanes / kanban_governors."""
     paused_lanes = set()
-    lane_of = None
+    lane_for = None
     holds = {}
     try:
         from hermes_constants import set_hermes_home_override, reset_hermes_home_override
         from hermes_cli.kanban_db import kanban_home
         token = set_hermes_home_override(kanban_home())
     except Exception:
-        return paused_lanes, lane_of, holds
+        return paused_lanes, lane_for, holds
     try:
         try:
             from hermes_cli import kanban_lanes
             pol = kanban_lanes.policy()
-            if pol is not None and getattr(pol, 'lanes', None):
+            if pol is not None and not pol.shadow and getattr(pol, 'lanes', None):
+                from hermes_cli.kanban_admission_score import _alarm_key
                 paused_lanes = {name for name, lane in pol.lanes.items() if getattr(lane, 'paused', False)}
-                lane_of = pol.lane_of
+                def effective_lane(card):
+                    # Match core drop_paused: marked/alarm cards bypass a pause;
+                    # unknown or absent tenants resolve through the policy default.
+                    if card.get('admission_class') in ('capacity', 'urgent') or _alarm_key(card.get('idempotency_key')):
+                        return None
+                    return pol.lane_of(card.get('tenant'))
+                lane_for = effective_lane
         except Exception:
             pass
         try:
@@ -251,6 +259,12 @@ def _queue_context(boards=None):
                 doc = kanban_governors._read(snap_path) if hasattr(kanban_governors, '_read') else None
                 if not isinstance(doc, dict):
                     continue
+                try:
+                    age = time.time() - float(doc.get('tick_at') or 0)
+                    if not 0 <= age <= kanban_governors.freshness_bound(doc):
+                        continue
+                except (ValueError, TypeError):
+                    continue
                 cards = doc.get('cards')
                 if isinstance(cards, dict):
                     for tid, entry in cards.items():
@@ -260,7 +274,7 @@ def _queue_context(boards=None):
             pass
     finally:
         reset_hermes_home_override(token)
-    return paused_lanes, lane_of, holds
+    return paused_lanes, lane_for, holds
 
 
 def _classify_queue(fleet, shadow_dir, boards=None, *, now_ms=None, leases=None):
@@ -268,7 +282,7 @@ def _classify_queue(fleet, shadow_dir, boards=None, *, now_ms=None, leases=None)
     from hermes_constants import set_hermes_home_override, reset_hermes_home_override
     from hermes_cli.kanban_db import kanban_home
     from hermes_cli.kanban_db_dispatch import _profile_exists_fn
-    paused_lanes, lane_of, holds = _queue_context(boards)
+    paused_lanes, lane_for, holds = _queue_context(boards)
     token = set_hermes_home_override(kanban_home())
     try:
         return fleet.classify_queue(
@@ -278,7 +292,7 @@ def _classify_queue(fleet, shadow_dir, boards=None, *, now_ms=None, leases=None)
             now_ms=now_ms,
             leases=leases,
             paused_lanes=paused_lanes,
-            lane_of=lane_of,
+            lane_for=lane_for,
             holds=holds,
         )
     finally:

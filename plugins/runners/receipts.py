@@ -81,13 +81,18 @@ def _ro_connect(path, timeout=5):
         else:
             # Do not authorize against stale local receipts while #684's bridge
             # is absent on an Aurora host. Ordinary SQLite installations need no bridge.
-            from .pg_client import _shared
+            from .pg_client import _shared, is_live_runners_path
             shared = _shared()
             root = Path(os.environ.get('HERMES_HOME') or Path.home() / '.hermes')
-            live = Path(path).resolve() in {
-                (root / 'user-steps/actions.sqlite3').resolve(),
-                (Path.home() / '.hermes/user-steps/actions.sqlite3').resolve()}
-            env = shared['read_env_file'](root / '.env') if live else {}
+            # Reuse the supported live-path discovery: <home>/user-steps/actions.sqlite3 is live when
+            # <home>/runners/state.sqlite is (default home, HERMES_HOME, or a named profiles/<name> home).
+            store = Path(path).expanduser().resolve()
+            home = store.parent.parent
+            live = store.name == 'actions.sqlite3' and store.parent.name == 'user-steps' \
+                and is_live_runners_path(home / 'runners' / 'state.sqlite')[0]
+            env = {}
+            if live:
+                env = {**shared['read_env_file'](root / '.env'), **shared['read_env_file'](home / '.env')}
             explicit = os.environ.get('HERMES_AURORA_USER_STEPS', '').strip().lower()
             force = any(os.environ.get(k, '').strip().lower() in shared['TRUTHY']
                         for k in ('HERMES_AURORA_USER_STEPS', 'HERMES_AURORA_STORES_FORCE'))

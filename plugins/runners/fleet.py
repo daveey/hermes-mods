@@ -290,7 +290,7 @@ def _format_wake_wait(wake_row, now_ms):
 
 
 def classify_queue(shadow_dir, profile_dispatchable, boards=None, *, now_ms=None, leases=None,
-                   board_statuses=None, paused_lanes=None, lane_of=None, holds=None):
+                   board_statuses=None, paused_lanes=None, lane_of=None, holds=None, lane_for=None):
     """Classify synced replica cards into ``{waiting, parked, held}`` (or None when unknown).
 
     Only cards a worker could claim *now* go into ``waiting``:
@@ -336,7 +336,7 @@ def classify_queue(shadow_dir, profile_dispatchable, boards=None, *, now_ms=None
                 continue  # legacy replica: no evidence of a dispatchable assignment
             opt_cols = ('title', 'runs_on', 'created_on', 'workspace_kind', 'tenant',
                         'lease_holder', 'lease_expires', 'claim_lock', 'claim_expires',
-                        'block_kind', 'ready_since')
+                        'block_kind', 'ready_since', 'admission_class', 'idempotency_key')
             optional = ', '.join(k if k in columns else f'NULL AS {k}' for k in opt_cols)
             db.row_factory = sqlite3.Row
             rows = db.execute(
@@ -425,7 +425,12 @@ def classify_queue(shadow_dir, profile_dispatchable, boards=None, *, now_ms=None
                 continue
 
             # Paused lane holds the card out of waiting.
-            lane = lane_of(card.get('tenant')) if callable(lane_of) else (card.get('tenant') or 'default')
+            # lane_for supplies core's effective lane and pause exemptions (None).
+            # Keep the tenant-only hook for existing standalone callers.
+            if callable(lane_for):
+                lane = lane_for(card)
+            else:
+                lane = lane_of(card.get('tenant')) if callable(lane_of) else (card.get('tenant') or 'default')
             if paused and lane in paused:
                 held.append(dict(base, hold_reason='lane_paused', lane=lane))
                 continue
@@ -434,6 +439,10 @@ def classify_queue(shadow_dir, profile_dispatchable, boards=None, *, now_ms=None
             raw_hold = holds_map.get((board, tid))
             if raw_hold is None:
                 raw_hold = holds_map.get(tid)
+            # Recorded snapshots only describe the status observed at their tick.
+            # A changed/unknown status is not evidence of a current hold.
+            if isinstance(raw_hold, dict) and raw_hold.get('status') != effective_status:
+                raw_hold = None
             bucket, reason = _normalize_hold(raw_hold)
             if bucket == 'parked':
                 parked.append(dict(base, label='parked', wait=reason))
@@ -447,7 +456,7 @@ def classify_queue(shadow_dir, profile_dispatchable, boards=None, *, now_ms=None
 
 
 def waiting_cards(shadow_dir, profile_dispatchable, boards=None, *, now_ms=None, leases=None,
-                  board_statuses=None, paused_lanes=None, lane_of=None, holds=None):
+                  board_statuses=None, paused_lanes=None, lane_of=None, holds=None, lane_for=None):
     """Unleased, claimable ready cards assigned to profiles the gateway dispatcher can spawn.
 
     Retain placement fields for the core's eligibility predicate. Old replicas
@@ -457,7 +466,7 @@ def waiting_cards(shadow_dir, profile_dispatchable, boards=None, *, now_ms=None,
     classified = classify_queue(
         shadow_dir, profile_dispatchable, boards=boards,
         now_ms=now_ms, leases=leases, board_statuses=board_statuses,
-        paused_lanes=paused_lanes, lane_of=lane_of, holds=holds,
+        paused_lanes=paused_lanes, lane_of=lane_of, holds=holds, lane_for=lane_for,
     )
     return None if classified is None else classified['waiting']
 
