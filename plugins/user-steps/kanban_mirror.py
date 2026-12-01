@@ -169,6 +169,44 @@ class _AuroraKanbanClient:
             return None
         return res.get("session") if isinstance(res.get("session"), dict) else res
 
+    def get_sessions_batch(self, session_ids: list[str]) -> dict[str, dict]:
+        wanted = list(dict.fromkeys(str(s) for s in (session_ids or ()) if s))
+        if not wanted:
+            return {}
+        out: dict[str, dict] = {}
+        fallback = False
+        for offset in range(0, len(wanted), 500):
+            chunk = wanted[offset:offset + 500]
+            if fallback:
+                for sid in chunk:
+                    row = self.get_session(sid)
+                    if isinstance(row, dict):
+                        out[sid] = row
+                continue
+            try:
+                res = self._req("POST", "/v1/sessions/batch", body={"session_ids": chunk})
+            except OSError as exc:
+                cause = exc.__cause__
+                if (
+                    (isinstance(cause, urllib.error.HTTPError) and cause.code in (404, 405))
+                    or str(exc).startswith(("Aurora HTTP 404 ", "Aurora HTTP 405 "))
+                ):
+                    fallback = True
+                    for sid in chunk:
+                        row = self.get_session(sid)
+                        if isinstance(row, dict):
+                            out[sid] = row
+                    continue
+                raise
+            sessions = res.get("sessions") if isinstance(res, dict) else None
+            if not isinstance(sessions, dict):
+                raise ValueError("Aurora POST /v1/sessions/batch returned invalid sessions payload")
+            for sid in chunk:
+                row = sessions.get(sid)
+                if isinstance(row, dict):
+                    out[sid] = row
+        return out
+
     def latest_descendant(self, session_id: str) -> str:
         res = self._req("GET", f"/v1/sessions/{urllib.parse.quote(session_id, safe='')}/latest-descendant")
         if isinstance(res, dict) and res.get("session_id"):
@@ -1917,7 +1955,8 @@ class Mirror:
         if self._aurora_kanban is not None:
             try:
                 pass_cache = _AURORA_PASS_CACHE.get()
-                akey = ("active_cards", id(self._aurora_kanban), self._aurora_kanban.base_url, _token_hash(self._aurora_kanban.token))
+                tok_hash = _token_hash(self._aurora_kanban.token)
+                akey = ("active_cards", id(self._aurora_kanban), self._aurora_kanban.base_url, tok_hash)
                 if pass_cache is not None and akey in pass_cache:
                     active_cards = pass_cache[akey]
                 else:
@@ -1927,6 +1966,33 @@ class Mirror:
                     )
                     if pass_cache is not None:
                         pass_cache[akey] = active_cards
+                if pass_cache is not None:
+                    batch_fn = getattr(self._aurora_kanban, "get_sessions_batch", None)
+                    if callable(batch_fn):
+                        sids_to_prefetch = []
+                        for card in active_cards:
+                            if not isinstance(card, dict):
+                                continue
+                            for field in ("owning_session_id", "session_id"):
+                                sid = card.get(field)
+                                if isinstance(sid, str) and sid:
+                                    skey = ("session", id(self._aurora_kanban), self._aurora_kanban.base_url, tok_hash, sid)
+                                    if skey not in pass_cache:
+                                        sids_to_prefetch.append(sid)
+                        sids_to_prefetch = list(dict.fromkeys(sids_to_prefetch))
+                        if sids_to_prefetch:
+                            fetched = batch_fn(sids_to_prefetch)
+                            if not isinstance(fetched, dict):
+                                raise ValueError("get_sessions_batch returned non-dict payload")
+                            for sid in sids_to_prefetch:
+                                s = fetched.get(sid)
+                                row = (
+                                    (s.get("id"), s.get("parent_session_id"), s.get("end_reason"), s.get("source"))
+                                    if isinstance(s, dict) and s.get("id")
+                                    else None
+                                )
+                                skey = ("session", id(self._aurora_kanban), self._aurora_kanban.base_url, tok_hash, sid)
+                                pass_cache[skey] = row
                 snapshots = [self._aurora_snapshot(card, owner) for card in active_cards]
             except (OSError, ValueError, TypeError) as exc:
                 clean = False
