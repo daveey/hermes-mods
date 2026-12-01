@@ -8,6 +8,7 @@ import json
 import os
 import re
 import sqlite3
+import time as _time
 from pathlib import Path
 
 UNSEEN_MS = 10 * 60 * 1000
@@ -737,20 +738,51 @@ def ci_identity(name, ephemeral, labels, group=None):
     return dict(os=os_name, provider=provider, size=size)
 
 
-def ci_workers(inventory, loads=None):
+# An elastic (Blacksmith/Namespace/per-instance) runner is one-shot: if no enumeration has confirmed it for
+# this long it is gone. Its scope may simply never complete (shared GitHub request cap), so absence is never
+# recorded as ``missing``; without this the last 'online' snapshot would count as a live runner forever.
+ELASTIC_AGE_OUT_S = 6 * 3600
+
+
+def _epoch(iso_s):
+    try:
+        from datetime import datetime
+        return datetime.fromisoformat(str(iso_s).replace('Z', '+00:00')).timestamp()
+    except (ValueError, TypeError):
+        return None
+
+
+def _aged_out(row, observed_at, now):
+    """A non-fresh elastic runner last confirmed longer ago than ELASTIC_AGE_OUT_S (never-dated rows stay as unobserved)."""
+    if row.get('freshness') == 'fresh':
+        return False
+    name = row.get('display_name')
+    ephemeral = machine_of(name)[1]
+    if not ephemeral and ci_identity(name, False, list(row.get('labels') or []))['provider'] is None:
+        return False  # a fixed machine stays visible, as unobserved
+    at = _epoch(observed_at)
+    return at is not None and now - at > ELASTIC_AGE_OUT_S
+
+
+def ci_workers(inventory, loads=None, now=None):
     """Group the collector inventory into machines; one GitHub runner = one slot.
 
-    Deregistered (``missing``) runners are history, not slots: only their count is kept.
+    Deregistered (``missing``) runners are history, not slots: only their count is kept. Elastic runners
+    not confirmed for ELASTIC_AGE_OUT_S are likewise dropped (counted in ``aged_out``).
     """
+    now = _time.time() if now is None else now
     meta, data = inventory['meta'], inventory['data']
     fresh = meta.get('freshness') == 'fresh'
     # Service.inventory keeps per-runner source times in provenance. The top-level
     # observation time is a collector tick, not when every GitHub scope was read.
     observations = {p['source_id']: p.get('observed_at') for p in meta.get('provenance', [])}
-    groups, hidden = {}, 0
+    groups, hidden, aged_out = {}, 0, 0
     for row in data.get('runners') or []:
         if row.get('registration') == 'missing':
             hidden += 1
+            continue
+        if _aged_out(row, observations.get(row.get('id')) or row.get('observed_at'), now):
+            aged_out += 1
             continue
         key, ephemeral = machine_of(row.get('display_name'))
         g = groups.setdefault(key, dict(name=key, ephemeral=ephemeral, slots=[], warnings=[], load=None))
@@ -773,4 +805,4 @@ def ci_workers(inventory, loads=None):
         g['labels'] = sorted(l for l in common if l.lower() not in _PLATFORM and not _SLOT_LABEL.match(l))
     return dict(state='ready' if fresh else 'stale', observed_at=meta.get('observed_at'),
                 machines=sorted(groups.values(), key=lambda g: (g['ephemeral'], g['name'])),
-                hidden_deregistered=hidden)
+                hidden_deregistered=hidden, aged_out=aged_out)

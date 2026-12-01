@@ -8,7 +8,7 @@ import { React, loadPlugin, mount } from './sdk-mock.mjs'
 export function backendCi(inventory) {
   const fleet = new URL('../../../plugins/runners/fleet.py', import.meta.url)
   return JSON.parse(execFileSync(process.env.PYTHON || 'python3', ['-c',
-    'import json, runpy, sys; print(json.dumps(runpy.run_path(sys.argv[1])["ci_workers"](json.load(sys.stdin))))', fleet.pathname],
+    'import json, runpy, sys; m = runpy.run_path(sys.argv[1]); inv = json.load(sys.stdin); print(json.dumps(m["ci_workers"](inv, now=m["_epoch"](inv["meta"].get("observed_at"))))) ', fleet.pathname],
     { input: JSON.stringify(inventory), encoding: 'utf8' }))
 }
 
@@ -241,4 +241,44 @@ test('registration and commands keep CI separate from gateway workers', () => {
   assert.equal(contributions.find((c) => c.id === 'show-ci').data.label, 'Show CI')
   assert.ok(!contributions.find((c) => c.id === 'show-runners').data.keywords.includes('ci'))
   dispose.forEach((fn) => fn())
+})
+
+test('ancient historical slots are dropped: not counted, not unobserved, do not age the chip', async () => {
+  const H = 3600000, MIN = 60000
+  const slot = (id, state, ageMs) => ({ id, runner: id, state: 'unknown', labels: [], warning: false,
+    last_observed: { state, observed_at: new Date(NOW - ageMs).toISOString() } })
+  const ci = { state: 'ready', observed_at: new Date(NOW).toISOString(), hidden_deregistered: 0, machines: [
+    { name: 'nsc-gone', ephemeral: true, os: 'linux', provider: 'namespace', size: null, labels: [], warnings: [],
+      slots: [slot('nsc-a', 'busy', 31 * 24 * H), slot('nsc-b', 'busy', 26 * H), slot('nsc-c', 'busy', 5 * MIN)] }
+  ] }
+  const model = P.ciModel(ci, NOW)
+  assert.equal(model.sections[1].running, 1, 'only the 5-minute-old observation counts')
+  assert.equal(model.sections[1].unobserved, 0)
+  assert.equal(model.dropped, 2)
+  assert.equal(model.minutes, 5, 'age comes from retained data, not the month-old slot')
+  assert.equal(model.expired, false)
+  assert.match(model.title, /2 runners not seen for over 1 h hidden/)
+  ci.machines[0].slots = ci.machines[0].slots.slice(0, 2)
+  const only = P.ciModel(ci, NOW)
+  assert.equal(only.total, 0)
+  assert.equal(only.stale, false)
+})
+
+test('stale CI data renders the chip as "CI stale" with no numbers or pips, tooltip states the age', async () => {
+  const ci = { state: 'ready', observed_at: new Date(NOW - 3 * 3600000).toISOString(), hidden_deregistered: 0, machines: [
+    { name: 'nsc-x', ephemeral: true, os: 'linux', provider: 'namespace', size: null, labels: [], warnings: [],
+      slots: [{ id: 'x', runner: 'x', state: 'busy', labels: [], warning: false }] },
+    { name: 'mini', os: 'mac', provider: null, labels: [], warnings: [], slots: [{ id: 'm', runner: 'mini-1', state: 'busy', labels: [] }] }
+  ] }
+  const model = P.ciModel(ci, NOW)
+  assert.equal(model.expired, true)
+  assert.match(model.title, /CI data 180 min old/)
+  const ui = await mount(React.createElement(P.CiChip, { model }))
+  try {
+    assert.equal(ui.container.querySelector('.hermes-ci-label').textContent, 'CI stale')
+    assert.equal(ui.container.querySelectorAll('.hermes-ci-number').length, 0)
+    assert.equal(ui.container.querySelectorAll('.hermes-ci-pip').length, 0)
+    assert.ok(ui.container.querySelector('.hermes-ci-chip.is-stale'))
+    assert.equal(ui.container.querySelector('[data-ci-tone]').dataset.ciTone, 'warn')
+  } finally { await ui.close() }
 })

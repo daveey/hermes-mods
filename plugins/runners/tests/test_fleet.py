@@ -281,7 +281,8 @@ def test_ci_stale_display_history_does_not_restore_authoritative_state():
                 ('unmeasured', 'online', 'unknown', 'stale'),
                 ('blacksmith-4vcpu-live', 'online', 'busy', 'stale')]]
     for freshness in ('fresh', 'stale'):
-        out = fleet.ci_workers(dict(meta=dict(freshness=freshness), data=dict(runners=rows)))
+        out = fleet.ci_workers(dict(meta=dict(freshness=freshness), data=dict(runners=rows)),
+                               now=_epoch_of('2026-11-20T04:23:25Z'))
         slots = {s['runner']: s for m in out['machines'] for s in m['slots']}
         assert slots['mini-1']['last_observed']['state'] == 'busy'
         assert slots['mini-2']['last_observed']['state'] == 'idle'
@@ -556,3 +557,31 @@ def test_unsynced_board_replica_is_not_waiting_or_running(tmp_path):
     # An unreadable replica of an unsynced board no longer blanks the count.
     (tmp_path / 'broken.db').write_bytes(b'not a sqlite database')
     assert [w['task'] for w in fleet.waiting_cards(tmp_path, lambda p: True, boards={'default'})] == ['t_live']
+
+
+def _epoch_of(iso_s):
+    return fleet._epoch(iso_s)
+
+
+def test_ci_ages_out_stale_elastic_runners_but_keeps_fixed_machines():
+    now = _epoch_of('2026-12-01T22:00:00Z')
+
+    def row(name, freshness, at, **kw):
+        return dict(id='r_' + name, display_name=name, registration='online', activity='busy',
+                    freshness=freshness, observed_at=at, labels=[], **kw)
+    rows = [
+        row('nsc-runner-dead', 'stale', '2026-10-30T10:00:00Z'),        # month-old namespace runner: gone
+        row('nsc-runner-recent', 'stale', '2026-12-01T20:00:00Z'),      # 2 h: still plausible, kept as history
+        row('blacksmith-4vcpu-old', 'stale', '2026-11-25T10:00:00Z'),   # gone
+        row('nsc-runner-undated', 'unknown', None),                     # never read: unobserved, not aged
+        row('nsc-runner-live', 'fresh', '2026-12-01T21:59:00Z'),        # fresh never ages out
+        row('mac-mini-1', 'stale', '2026-11-20T00:00:00Z'),             # fixed machine stays, as unknown
+    ]
+    out = fleet.ci_workers(dict(meta=dict(freshness='fresh', observed_at='2026-12-01T22:00:00Z'),
+                                data=dict(runners=rows)), now=now)
+    names = {s['runner']: s for m in out['machines'] for s in m['slots']}
+    assert set(names) == {'nsc-runner-recent', 'nsc-runner-live', 'mac-mini-1', 'nsc-runner-undated'}
+    assert out['aged_out'] == 2
+    assert names['nsc-runner-live']['state'] == 'busy'
+    assert names['nsc-runner-recent']['state'] == 'unknown'
+    assert names['mac-mini-1']['state'] == 'unknown'

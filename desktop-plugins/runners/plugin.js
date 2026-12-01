@@ -799,6 +799,8 @@ export function groupCi(machines) {
 
 const CI_PROVIDERS = { blacksmith: 'Blacksmith', namespace: 'Namespace', 'hub-ci': 'hub CI VMs' }
 export const CI_STALE_MS = 5 * 60000
+// A runner last read longer ago than this is gone: never shown, counted, or allowed to age the chip.
+export const CI_HISTORY_MAX_MS = 60 * 60000
 
 // The backend supplies dimensions. Fallbacks keep older connected gateways usable during rollout.
 function ciDimensions(m) {
@@ -813,13 +815,20 @@ function ciDimensions(m) {
 
 export function ciModel(ci, now = Date.now()) {
   const sections = ['mac', 'linux'].map((os) => ({ os, name: os === 'mac' ? 'Mac' : 'Linux', fixed: [], elastic: [], unobserved: 0, readinessWarnings: [] }))
-  let hidden = 0, historical = false
+  let hidden = 0, historical = false, dropped = 0
   const historicalTimes = []
   const displaySlot = (slot) => {
     // Source age applies to live slots too. A transport heartbeat or collector
     // tick cannot renew the GitHub observation behind them.
-    if (slot.last_observed) historicalTimes.push(Date.parse(slot.last_observed.observed_at))
-    if (slot.state !== 'unknown' || !['busy', 'idle', 'offline'].includes(slot.last_observed?.state)) return slot
+    if (slot.state !== 'unknown' || !['busy', 'idle', 'offline'].includes(slot.last_observed?.state)) {
+      if (slot.last_observed) historicalTimes.push(Date.parse(slot.last_observed.observed_at))
+      return slot
+    }
+    // A runner not read for longer than the bound is gone, not capacity: drop it from display and from
+    // the staleness age, so one dead ephemeral runner cannot pin the chip stale or inflate its number.
+    const seen = Date.parse(slot.last_observed.observed_at)
+    if (Number.isFinite(seen) && now - seen > CI_HISTORY_MAX_MS) { dropped++; return { ...slot, state: 'dropped' } }
+    historicalTimes.push(seen)
     historical = true
     return { ...slot, state: slot.last_observed.state, authoritativeSlot: slot }
   }
@@ -831,7 +840,7 @@ export function ciModel(ci, now = Date.now()) {
       if (!pool) section.elastic.push(pool = { id: dim.provider, name: CI_PROVIDERS[dim.provider] || dim.provider, busy: 0, sizes: {} })
       for (const raw of m.slots || []) {
         const slot = displaySlot(raw)
-        if (!['busy', 'idle', 'offline'].includes(slot.state)) { section.unobserved++; continue }
+        if (!['busy', 'idle', 'offline'].includes(slot.state)) { if (slot.state !== 'dropped') section.unobserved++; continue }
         // Idle/offline, current or last observed, is finished history; only a slot never read is unobserved.
         if (slot.state !== 'busy') { hidden++; continue }
         pool.busy++
@@ -839,7 +848,7 @@ export function ciModel(ci, now = Date.now()) {
       }
     } else for (const raw of m.slots || []) {
       const slot = displaySlot(raw)
-      if (!['busy', 'idle', 'offline'].includes(slot.state)) { section.unobserved++; continue }
+      if (!['busy', 'idle', 'offline'].includes(slot.state)) { if (slot.state !== 'dropped') section.unobserved++; continue }
       const warning = slot.warning ?? (m.warnings || []).some((w) => w.startsWith(`${slot.runner}:`))
       section.fixed.push({ ...slot, machine: m.name, labels: m.labels || slot.labels || [], warning })
     }
@@ -867,10 +876,13 @@ export function ciModel(ci, now = Date.now()) {
   const at = times.every(Number.isFinite) ? Math.min(...times) : NaN
   const age = Number.isFinite(at) ? Math.max(0, now - at) : null
   const stale = historical || !['ready', 'not_configured'].includes(ci.state) || (age != null && age > CI_STALE_MS)
+  // Data really old (or unknown): the chip says so and shows no number or pips, so nothing old reads as live.
+  const expired = age == null || age > CI_HISTORY_MAX_MS
   const minutes = age == null ? null : Math.round(age / 60000)
-  return { sections, stale, minutes, age, hidden, total: sections.reduce((n, s) => n + s.busy + s.running, 0),
+  return { sections, stale, expired, dropped, minutes, age, hidden, total: sections.reduce((n, s) => n + s.busy + s.running, 0),
     tone: sections.some((s) => s.warnings.length || s.readinessWarnings.length) ? 'bad' : stale ? 'warn' : null,
-    title: sections.map((s) => s.title).join('\n') + (stale ? `\nCI data ${minutes == null ? 'age unknown' : `${minutes} min old`}` : '') }
+    title: sections.map((s) => s.title).join('\n') + (stale ? `\nCI data ${minutes == null ? 'age unknown' : `${minutes} min old`}` : '')
+      + (dropped ? `\n${dropped} runner${dropped === 1 ? '' : 's'} not seen for over ${CI_HISTORY_MAX_MS / 3600000} h hidden` : '') }
 }
 
 function CiPips({ section }) {
@@ -882,9 +894,9 @@ function CiPips({ section }) {
 
 export function CiChip({ model }) {
   return h('span', { className: `hermes-ci-chip${model.stale ? ' is-stale' : ''}`, title: model.title },
-    h('span', { className: 'hermes-ci-label' }, 'CI'),
+    h('span', { className: 'hermes-ci-label' }, model.expired ? 'CI stale' : 'CI'),
     model.tone ? h('span', { className: `hermes-ci-dot is-${model.tone}`, 'data-ci-tone': model.tone }) : null,
-    ...model.sections.flatMap((s, i) => [i ? h('span', { key: 'divider', className: 'hermes-ci-divider' }) : null,
+    ...(model.expired ? [] : model.sections).flatMap((s, i) => [i ? h('span', { key: 'divider', className: 'hermes-ci-divider' }) : null,
       h('span', { key: s.os, className: 'hermes-ci-section', 'data-ci-os': s.os }, h(CiPips, { section: s }),
         s.running ? h('span', { className: 'hermes-ci-number' }, s.running) : null)]))
 }
