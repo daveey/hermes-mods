@@ -108,6 +108,10 @@ def token_state_dbs(root: Path) -> list[Path]:
     out = state_dbs(root)
     if root.expanduser().resolve() != (Path.home() / ".hermes").resolve():
         return out
+    if os.environ.get("HERMES_AURORA_KANBAN", "").strip().lower() in _AURORA_TRUTHY:
+        # Stateless card execution no longer updates the native host's old DB.
+        # Its readable-but-frozen zero counters must not mask missing run usage.
+        out = []
     work = Path(os.environ.get("HERMES_WORKER_WORK_ROOT") or "/tmp/hermes-work")
     try:
         if not work.is_dir() or work.is_symlink() or work.stat().st_uid != os.getuid():

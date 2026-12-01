@@ -26,7 +26,10 @@ is token sampling only: the legacy session-count backfill is unchanged. An
 isolated run or custom non-native Hermes home never scans its peers.
 
 The resulting scalar/model deltas are attributed to the host's gateway name and
-use the existing Store backend (Aurora CP when enabled). Aurora-primary refusal
+use the existing Store backend. On the native host, `HERMES_AURORA_KANBAN=1`
+selects Aurora CP for throughput even when session-primary mode is off; an
+explicit `HERMES_AURORA_THROUGHPUT=0` still opts out. In that stateless mode the
+frozen legacy host DB is excluded as a token source. Aurora-primary refusal
 of the host's obsolete `state.db` remains intact. A cold start or late discovery
 of an old run establishes a baseline, not a historical spike; a run whose lifetime
 lock was created after the previous sample has a known zero baseline. Unreadable

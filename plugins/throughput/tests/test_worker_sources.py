@@ -4,6 +4,7 @@ import sqlite3
 from pathlib import Path
 
 from throughput_under_test import sampler as S
+from throughput_under_test import store as ST
 from throughput_under_test.store import Store
 from test_sampler import M, Clock, make_state_db, rows
 
@@ -123,6 +124,21 @@ def test_invalid_lock_and_unreadable_db_are_not_fresh_samples(tmp_path, monkeypa
         assert rows(store, 'worker-1', 'tokens_io') == []
     finally:
         lock.close()
+
+
+def test_stateless_host_uses_aurora_sink_without_session_primary(tmp_path, monkeypatch):
+    root, work = setup_host(tmp_path, monkeypatch)
+    monkeypatch.setenv('HERMES_AURORA_PRIMARY', '0')
+    monkeypatch.setenv('HERMES_AURORA_KANBAN', '1')
+    monkeypatch.setenv('HERMES_AURORA_CP_URL', 'https://example.invalid')
+    monkeypatch.setenv('HERMES_HOME', str(root))
+    monkeypatch.delenv('HERMES_AURORA_THROUGHPUT', raising=False)
+    path = root / 'cache/throughput/series.sqlite'
+    assert ST._aurora_throughput_config(path)[0] == 'https://example.invalid'
+    make_state_db(root / 'state.db', [('legacy', 'local', M, None, 999999, 0, 0, 0)])
+    assert S.token_state_dbs(root) == []  # frozen legacy counters cannot report healthy zeros
+    monkeypatch.setenv('HERMES_AURORA_THROUGHPUT', '0')
+    assert ST._aurora_throughput_config(path) is None  # explicit backend opt-out retained
 
 
 def test_cleanup_after_incremental_read_keeps_delta_baseline(tmp_path, monkeypatch):
