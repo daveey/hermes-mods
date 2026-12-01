@@ -1065,10 +1065,11 @@ export function ConcurrencyGuidance({ guidance }) {
       h('span', { className: 'hermes-tp-cg-target', 'data-concurrency-target': String(guidance.recommended_max_in_progress) },
         `max_in_progress ${guidance.recommended_max_in_progress}`),
       h('span', { className: 'hermes-tp-lbl' }, `(${guidance.min_slots ?? 2}–${guidance.max_slots ?? 16})`),
-      guidance.hysteresis_applied
-        ? h('span', { className: 'hermes-tp-cg-pill is-neutral', 'data-concurrency-hysteresis': '' }, 'damped')
-        : null,
-      h('span', { className: `hermes-tp-cg-pill is-${meta.tone}`, 'data-concurrency-badge': '' }, meta.label)),
+      h('span', { className: 'hermes-tp-cg-pills' },
+        guidance.hysteresis_applied
+          ? h('span', { className: 'hermes-tp-cg-pill is-neutral', 'data-concurrency-hysteresis': '' }, 'damped')
+          : null,
+        h('span', { className: `hermes-tp-cg-pill is-${meta.tone}`, 'data-concurrency-badge': '' }, meta.label))),
     h('div', { className: 'hermes-tp-cg-signals' },
       h('span', { 'data-concurrency-headroom': '' },
         `pool-llm headroom: ${hrPct == null ? 'n/a' : `${Math.round(hrPct)}%`}${routes}`),
@@ -1841,7 +1842,8 @@ export const CSS = `
 .hermes-tp-cg-head{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
 .hermes-tp-cg-title{font-size:11px;font-weight:600;color:var(--ui-text-secondary)}
 .hermes-tp-cg-target{font-size:12.5px;font-weight:600;font-variant-numeric:tabular-nums}
-.hermes-tp-cg-pill{margin-left:auto;font-size:10px;font-weight:600;padding:1px 6px;border-radius:999px;background:var(--ui-surface-secondary,rgba(127,127,127,.14));color:var(--ui-text-secondary)}
+.hermes-tp-cg-pills{margin-left:auto;display:inline-flex;align-items:center;gap:5px}
+.hermes-tp-cg-pill{font-size:10px;font-weight:600;padding:1px 6px;border-radius:999px;background:var(--ui-surface-secondary,rgba(127,127,127,.14));color:var(--ui-text-secondary)}
 .hermes-tp-cg-pill.is-pos{color:var(--ui-green,#3ddc97);background:rgba(61,220,151,.14)}
 .hermes-tp-cg-pill.is-warn{color:var(--ui-orange,#f59e0b);background:rgba(245,158,11,.15)}
 .hermes-tp-cg-pill.is-neg{color:var(--ui-red,#ef4444);background:rgba(239,68,68,.15)}

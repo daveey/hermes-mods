@@ -147,7 +147,8 @@ def value_status_lines(range_key: str = "24h", now: Optional[float] = None) -> l
     root = sampler.hermes_root()
     vs = value_store.ValueStore(value_store.value_path(root))
     series_db = sampler.series_path(root)
-    ts = store.Store(series_db) if series_db.is_file() else None
+    has_ts = store._aurora_throughput_config(series_db) is not None or series_db.is_file()
+    ts = store.Store(series_db) if has_ts else None
     data = value_series.build(vs, range_key, token_store=ts, now=now)
     s = data["summary"]
     eff = "n/a" if s["val_per_mtok"] is None else f"{s['val_per_mtok']:+.2f} val/Mtok"

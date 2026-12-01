@@ -23,9 +23,13 @@ import runpy
 import time
 from pathlib import Path
 from typing import Any, Mapping, Optional
+from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 from . import runway, throttle
+
+_AURORA_CP_CACHE: Optional[dict[str, Any]] = None
+_AURORA_CP_CHECKED = False
 
 GUIDANCE_FILE = "concurrency-guidance.json"
 SUBSCRIPTION_PROVIDERS = ("anthropic", "openai-codex", "xai-oauth")
@@ -93,27 +97,43 @@ def _probe_pool_llm_http(root: Path, timeout: float = HTTP_TIMEOUT_S) -> Optiona
     if token:
         headers["Authorization"] = f"Bearer {token}"
         headers["x-api-key"] = token
-    for path in ("/v1/router/status", "/v1/status", "/status"):
+    for path in ("/v1/router/status", "/status"):
         try:
             req = Request(base_url + path, headers=headers)
             with urlopen(req, timeout=timeout) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
                 if isinstance(data, dict) and isinstance(data.get("pools"), dict):
                     return data
+        except HTTPError as exc:
+            if exc.code == 404:
+                continue
+            break
         except Exception:
-            continue
+            break
     return None
+
+
+def _load_aurora_cp() -> Optional[dict[str, Any]]:
+    global _AURORA_CP_CACHE, _AURORA_CP_CHECKED
+    if not _AURORA_CP_CHECKED:
+        _AURORA_CP_CHECKED = True
+        cp_file = Path(__file__).resolve().parents[1] / "aurora_cp.py"
+        if cp_file.is_file():
+            try:
+                _AURORA_CP_CACHE = runpy.run_path(str(cp_file))
+            except Exception:
+                _AURORA_CP_CACHE = None
+    return _AURORA_CP_CACHE
 
 
 def _probe_aurora_cooldowns(root: Path, timeout: float = HTTP_TIMEOUT_S) -> Optional[dict[str, Any]]:
     """Optionally read Aurora Control Plane ``/v1/routes/cooldowns`` if Aurora is enabled."""
     if os.environ.get("HERMES_AURORA_COOLDOWNS", "1").strip().lower() in ("0", "false", "no", "off"):
         return None
-    cp_file = Path(__file__).resolve().parents[1] / "aurora_cp.py"
-    if not cp_file.is_file():
+    cp = _load_aurora_cp()
+    if cp is None:
         return None
     try:
-        cp = runpy.run_path(str(cp_file))
         cfg = cp["config"](root)
         if cfg is None:
             return None
@@ -611,7 +631,10 @@ def _read_value_signals(root: Path, series_db: Optional[Path], now: float) -> tu
         if not vpath.is_file():
             return None, None
         vs = value_store.ValueStore(vpath)
-        ts = store_mod.Store(series_db) if (series_db is not None and Path(series_db).is_file()) else None
+        has_ts = series_db is not None and (
+            store_mod._aurora_throughput_config(Path(series_db)) is not None or Path(series_db).is_file()
+        )
+        ts = store_mod.Store(series_db) if has_ts else None
         chip = value_series.chip_summary(vs, token_store=ts, now=now)
         return chip.get("val_per_mtok"), chip.get("overhead_ratio_pct")
     except Exception:

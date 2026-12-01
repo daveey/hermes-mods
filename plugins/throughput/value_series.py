@@ -81,8 +81,14 @@ def _total_tokens_io(token_store: Optional[Store], since: int, until: int) -> Op
 
 
 def _event_is_overhead(event: dict[str, Any]) -> bool:
-    """True when a value event belongs to a Hermes/meta overhead card (human overrides opt out)."""
-    if str(event.get("event_kind") or "") == "human_override":
+    """True only for positive settlement events booked on a Hermes/meta overhead card.
+
+    Never filters human overrides, rework/failure/clawback penalties, or negative deltas
+    (e.g. non-converging replan ``-1.5`` rework penalties targeting product cards).
+    """
+    if str(event.get("event_kind") or "") != "settled":
+        return False
+    if float(event.get("delta") or 0.0) < 0.0:
         return False
     if str(event.get("item_kind") or "") != "card":
         return False
@@ -275,13 +281,18 @@ def chip_summary(
 
     tokens_io = _total_tokens_io(token_store, trailing_since, until)
     val_per_mtok = round(net_1h / (tokens_io / 1e6), 2) if (tokens_io is not None and tokens_io > 0) else None
+    card_window_min = CHIP_WINDOW_MIN
     product_cards, overhead_cards, overhead_ratio_pct = _merge_card_counts(value_store, raw_trailing, trailing_since, until)
     if product_cards == 0 and overhead_cards == 0:
-        # Look across the 6h sparkline span when the last 60m had no newly settled cards.
-        product_cards, overhead_cards, overhead_ratio_pct = _merge_card_counts(value_store, raw_events, since, until)
+        # Look across the exact 6h sparkline span (excluding pre-window lookback) when trailing 60m had none.
+        raw_span = [e for e in raw_events if since <= float(e["created_at"]) < until]
+        product_cards, overhead_cards, overhead_ratio_pct = _merge_card_counts(value_store, raw_span, since, until)
+        if product_cards > 0 or overhead_cards > 0:
+            card_window_min = span_s // 60
     return {
         "has_data": has_data,
         "window_min": CHIP_WINDOW_MIN,
+        "card_window_min": card_window_min,
         "gross": round(gross, 2),
         "lost": round(lost, 2),
         "net": round(net_1h, 2),

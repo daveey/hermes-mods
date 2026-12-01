@@ -213,7 +213,7 @@ def build(store: Store, card_events: dict, machines: Iterable[str], local: str, 
                 over_total = vs_ov
                 total_cards = vs_pr + vs_ov
                 overhead_ratio_pct = round(100.0 * vs_ov / total_cards, 1)
-                win_m = float(value_summary.get("window_min") or minutes)
+                win_m = float(value_summary.get("card_window_min") or value_summary.get("window_min") or minutes)
                 prod_per_min = round(vs_pr / win_m, 4)
                 over_per_min = round(vs_ov / win_m, 4)
 

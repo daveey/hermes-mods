@@ -19,6 +19,7 @@ product cards that do not match pure meta ceremony) stays classified as **Produc
 """
 from __future__ import annotations
 
+from functools import lru_cache
 import json
 import re
 from typing import Any, Iterable, Optional
@@ -106,14 +107,22 @@ OVERHEAD_TAG_PREFIXES = (
 
 # Ordered (label, regex) patterns matching pure meta/ceremony card titles.
 OVERHEAD_TITLE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
-    ("exact-head review", re.compile(r"\b(?:independent\s+)?exact-head\s+review\b", re.I)),
+    (
+        "exact-head review",
+        re.compile(
+            r"\b(?:independent\s+)?exact-head\s+(?:(?:re-|delta\s+|source\s+)?review)s?\b"
+            r"|\bindependent\s+delta\s+review\b"
+            r"|\bretro\s+exact-head\s+reviews?\b",
+            re.I,
+        ),
+    ),
     ("delta re-review", re.compile(r"\bdelta\s+re-?review\b", re.I)),
     (
         "PR review",
         re.compile(
-            r"(?:^(?:\[[^\]]+\]\s*)?(?:pr\s+)?review(?:\s*[:\-]|\s+#?\d+|\s+pr\b|\s+for\s+pr\b)"
+            r"(?:^(?:\[[^\]]+\]\s*)?(?:independent\s+(?:code\s+)?review(?:\s*[:\-]|\s+for\b|\s+of\b|\s+pr\b|\s+#?\d+|\b)"
+            r"|(?:pr\s+)?review(?:\s*[:\-]|\s+#?\d+|\s+pr\b|\s+for\s+pr\b))"
             r"|\bpr\s+#?\d+\s+review\b"
-            r"|\bindependent\s+(?:code\s+)?review\b"
             r"|\bcode\s+review\s+(?:for|of)\s+(?:pr|commit|head)\b"
             r"|\bpost-merge\s+review\b"
             r"|\breview[- ]only\b)",
@@ -134,6 +143,7 @@ OVERHEAD_TITLE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
         "alarm/alert",
         re.compile(
             r"(?:^(?:\[[^\]]+\]\s*)?(?:alarm|alert)(?:\s*[:\-]|\b)"
+            r"|^(?:\[[^\]]+\]\s*)?pickup\s+(?:stalled|queue\s+full)\b"
             r"|\b(?:cloudwatch|pager|ops|fleet|worker|hub|gateway|disk|cpu|memory|quota|board|sync)\s+(?:alarm|alert)\b"
             r"|\b(?:alarm|alert)\s*:\s*)",
             re.I,
@@ -147,7 +157,7 @@ OVERHEAD_TITLE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
             r"(?:^(?:\[[^\]]+\]\s*)?(?:probe|canary|health[_-]?check)\b"
             r"|\b(?:health|liveness|readiness|canary|smoke|synthetic)[_-]?(?:check|probe)\b"
             r"|\bcanary\s+(?:card|check|run|probe)\b"
-            r"|\bworker-scaler:(?:drain-stuck|canary)\b)",
+            r"|\bworker-scaler[:\s]+(?:drain-stuck|canary)\b)",
             re.I,
         ),
     ),
@@ -180,14 +190,24 @@ OVERHEAD_TITLE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ),
 )
 
-# Unambiguous automated meta/ceremony markers in card body text.
+# Strictly unambiguous machine-generated marker tokens in card body text.
+# Avoid generic landing-checklist phrases ("independent exact-head review", "ship-only-guard")
+# that appear in normal product/engineering card bodies.
 OVERHEAD_BODY_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("auto_replan_prerequisite", re.compile(r"\bauto_replan_prerequisite\b", re.I)),
     ("desktop-probe", re.compile(r"\bhermes-desktop-probe\b", re.I)),
     ("selfheal-probe", re.compile(r"\bselfheal-probe\b", re.I)),
-    ("exact-head review", re.compile(r"\bindependent\s+exact-head\s+review\b", re.I)),
-    ("ship-only-guard", re.compile(r"\bship-only-guard\b", re.I)),
-    ("worker-scaler", re.compile(r"\bworker-scaler:(?:drain-stuck|canary)\b", re.I)),
+    ("worker-scaler", re.compile(r"\bworker-scaler[:\s]+(?:drain-stuck|canary)\b", re.I)),
+)
+
+# Combined single-pass fast-path matchers so classifying thousands of cards per request is O(1) regex calls.
+_OVERHEAD_TITLE_ANY = re.compile(
+    "|".join(f"(?:{pat.pattern})" for _, pat in OVERHEAD_TITLE_PATTERNS),
+    re.I,
+)
+_OVERHEAD_BODY_ANY = re.compile(
+    "|".join(f"(?:{pat.pattern})" for _, pat in OVERHEAD_BODY_PATTERNS),
+    re.I,
 )
 
 
@@ -226,6 +246,23 @@ def parse_tags(raw: Any) -> tuple[str, ...]:
     return ()
 
 
+@lru_cache(maxsize=16384)
+def _classify_text(title: str, body: str) -> tuple[bool, str]:
+    t = title.strip()
+    if t and _OVERHEAD_TITLE_ANY.search(t):
+        for label, pat in OVERHEAD_TITLE_PATTERNS:
+            if pat.search(t):
+                return True, f"Overhead/housekeeping card ({label})"
+
+    b = body.strip()
+    if b and _OVERHEAD_BODY_ANY.search(b):
+        for label, pat in OVERHEAD_BODY_PATTERNS:
+            if pat.search(b):
+                return True, f"Overhead/meta body ({label})"
+
+    return False, ""
+
+
 def classify_overhead_card(
     title: str = "",
     body: str = "",
@@ -238,23 +275,12 @@ def classify_overhead_card(
     if norm_lane in OVERHEAD_LANES:
         return True, f"Overhead/meta lane ({norm_lane})"
 
-    for tag in parse_tags(tags):
-        if tag in OVERHEAD_TAGS or tag.startswith(OVERHEAD_TAG_PREFIXES):
-            return True, f"Overhead/meta tag ({tag})"
+    if tags is not None:
+        for tag in parse_tags(tags):
+            if tag in OVERHEAD_TAGS or tag.startswith(OVERHEAD_TAG_PREFIXES):
+                return True, f"Overhead/meta tag ({tag})"
 
-    t = (title or "").strip()
-    if t:
-        for label, pat in OVERHEAD_TITLE_PATTERNS:
-            if pat.search(t):
-                return True, f"Overhead/housekeeping card ({label})"
-
-    b = (body or "").strip()
-    if b:
-        for label, pat in OVERHEAD_BODY_PATTERNS:
-            if pat.search(b):
-                return True, f"Overhead/meta body ({label})"
-
-    return False, ""
+    return _classify_text(title or "", body or "")
 
 
 def is_overhead_card(

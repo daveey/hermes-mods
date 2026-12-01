@@ -282,11 +282,13 @@ def _last_claims(conn: sqlite3.Connection, task_ids: list[str]) -> dict[str, Opt
     return out
 
 
+_BODY_PREFIX_SQL = "SUBSTR(COALESCE(body, ''), 1, 256)"
+
 _TASK_META_VARIANTS: tuple[tuple[str, str, str, str, bool], ...] = (
-    ("title", "body", "lane", "tags", True),
-    ("title", "body", "lane", "labels", True),
-    ("title", "body", "lane", "NULL", True),
-    ("title", "body", "NULL", "NULL", True),
+    ("title", _BODY_PREFIX_SQL, "lane", "tags", True),
+    ("title", _BODY_PREFIX_SQL, "lane", "labels", True),
+    ("title", _BODY_PREFIX_SQL, "lane", "NULL", True),
+    ("title", _BODY_PREFIX_SQL, "NULL", "NULL", True),
     ("title", "NULL", "NULL", "NULL", True),
     ("NULL", "NULL", "NULL", "NULL", False),
 )
@@ -342,29 +344,44 @@ class Cards:
         )
         created_out: list[CardEvent] = []
         done_out: list[CardEvent] = []
-        has_classification = False
+        created_had_meta = False
+        done_had_meta = False
         for row in (resp.get("created") or ()):
             ev, had_meta = _parse_aurora_row(row, since)
             if ev is not None:
                 created_out.append(ev)
-                has_classification = has_classification or had_meta
+                created_had_meta = created_had_meta or had_meta
         for row in (resp.get("done") or ()):
             ev, had_meta = _parse_aurora_row(row, since)
             if ev is not None:
                 done_out.append(ev)
-                has_classification = has_classification or had_meta
-        # Also honor explicit pre-split arrays if the Aurora CP exposes them.
-        if isinstance(resp.get("product_done"), list) or isinstance(resp.get("overhead_done"), list):
-            has_classification = True
-            if not done_out:
-                for row in (resp.get("product_done") or ()):
-                    ev, _ = _parse_aurora_row(row, since)
-                    if ev is not None:
-                        done_out.append(CardEvent(ev.t, ev.gw, is_overhead=False, lane=ev.lane))
-                for row in (resp.get("overhead_done") or ()):
-                    ev, _ = _parse_aurora_row(row, since)
-                    if ev is not None:
-                        done_out.append(CardEvent(ev.t, ev.gw, is_overhead=True, lane=ev.lane, overhead_reason=ev.overhead_reason or "Overhead/meta card"))
+                done_had_meta = done_had_meta or had_meta
+        # Honor explicit pre-split arrays whenever the Aurora CP exposes them and raw rows lacked classification.
+        if (isinstance(resp.get("product_created"), list) or isinstance(resp.get("overhead_created"), list)) and not created_had_meta:
+            split_created: list[CardEvent] = []
+            for row in (resp.get("product_created") or ()):
+                ev, _ = _parse_aurora_row(row, since)
+                if ev is not None:
+                    split_created.append(CardEvent(ev.t, ev.gw, is_overhead=False, lane=ev.lane))
+            for row in (resp.get("overhead_created") or ()):
+                ev, _ = _parse_aurora_row(row, since)
+                if ev is not None:
+                    split_created.append(CardEvent(ev.t, ev.gw, is_overhead=True, lane=ev.lane, overhead_reason=ev.overhead_reason or "Overhead/meta card"))
+            created_out = split_created
+            created_had_meta = True
+        if (isinstance(resp.get("product_done"), list) or isinstance(resp.get("overhead_done"), list)) and not done_had_meta:
+            split_done: list[CardEvent] = []
+            for row in (resp.get("product_done") or ()):
+                ev, _ = _parse_aurora_row(row, since)
+                if ev is not None:
+                    split_done.append(CardEvent(ev.t, ev.gw, is_overhead=False, lane=ev.lane))
+            for row in (resp.get("overhead_done") or ()):
+                ev, _ = _parse_aurora_row(row, since)
+                if ev is not None:
+                    split_done.append(CardEvent(ev.t, ev.gw, is_overhead=True, lane=ev.lane, overhead_reason=ev.overhead_reason or "Overhead/meta card"))
+            done_out = split_done
+            done_had_meta = True
+        has_classification = bool(created_had_meta or done_had_meta)
         self._advisory_known = None if known is None else frozenset(known)
         return {
             "created": created_out,

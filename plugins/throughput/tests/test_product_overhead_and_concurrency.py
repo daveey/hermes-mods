@@ -35,14 +35,23 @@ END = int(NOW) // 60 * 60
         {"title": "Cleanup task", "lane": "meta"},
         {"title": "Infra maintenance", "lane": "system"},
         {"title": "Independent exact-head review PR #42 @abcdef"},
+        {"title": "Independent exact-head re-review PR #42"},
+        {"title": "Independent exact-head delta review PR #42"},
+        {"title": "Independent exact-head source review PR #42"},
+        {"title": "Independent delta review PR #42"},
+        {"title": "Retro exact-head reviews for sprint"},
         {"title": "PR #128 review: check diff"},
         {"title": "Delta re-review for PR #99"},
         {"title": "Replan nonconverging card t_01a1b2c3"},
         {"title": "auto_replan_prerequisite for t_999"},
         {"title": "Alarm: worker-3 disk utilization > 90%"},
         {"title": "Alert: hub gateway latency spike"},
+        {"title": "pickup stalled on worker-2"},
+        {"title": "pickup queue full on hub"},
         {"title": "hermes-desktop-probe live UI check"},
         {"title": "selfheal-probe worker-a1"},
+        {"title": "worker-scaler drain-stuck on worker-a2"},
+        {"title": "worker-scaler:canary on worker-a1"},
         {"title": "Heartbeat check for worker-2"},
         {"title": "Ship ceremony for PR #420"},
         {"title": "Merge gate verification"},
@@ -80,6 +89,24 @@ def test_classify_overhead_catches_hermes_meta_ceremony(kwargs):
         {"title": "Build value ledger and REST API", "body": "Ship SQLite ledger + tests"},
         {"title": "Optimize query planner for large tables", "tags": ["perf", "sql"]},
         {"title": "Revert broken cache invalidation from t_feat"},
+        # Regression #1: product cards whose bodies mention landing checklists (exact-head review / ship-only-guard)
+        {
+            "title": "coglet: M1 hello coglet",
+            "body": "Checklist:\n- Run independent exact-head review before merge\n- Comply with ship-only-guard",
+        },
+        {
+            "title": "coglet: full LLM gateway",
+            "body": "Landing rules: independent exact-head review and ship-only-guard verified.",
+        },
+        {
+            "title": "Land softmax-universe/babybear PR #389",
+            "body": "Requires independent exact-head review on exact head commit.",
+        },
+        # Regression #1b: implementation cards revising work per independent review
+        {
+            "title": "coglet: revise ADR0016 PR80 per independent review (runtime extension catalog + renumber)",
+            "body": "Address feedback from independent review.",
+        },
     ],
 )
 def test_classify_overhead_preserves_real_product_cards(kwargs):
@@ -597,3 +624,171 @@ def test_api_endpoints_and_cli_expose_product_split_and_concurrency_guidance(tmp
     v_lines = "\n".join(CLI.value_status_lines("1h", now=NOW))
     assert "product split:" in v_lines
     assert "concurrency:" in v_lines
+
+
+# ── 5. Review regressions (SQL body truncation, rework penalties, Aurora pre-split, HTTP probe, 6h fallback) ──
+
+def test_cards_sql_truncates_body_with_substr(tmp_path, monkeypatch):
+    """Regression #2: Cards._build must truncate body in SQL via SUBSTR rather than transferring full bodies."""
+    rep_dir = tmp_path / "sync-shadow"
+    c = _make_rich_replica(rep_dir / "default.db")
+    huge_body = ("x" * 2000) + " auto_replan_prerequisite"
+    c.execute(
+        "INSERT INTO tasks VALUES (?,?,?,?,?,?,?,?,?)",
+        ("t_big", "BabyBear feature", huge_body, "babybear", "[]", "done", END - 120, "hub", END - 60),
+    )
+    c.commit()
+    c.close()
+
+    seen_sql: list[str] = []
+    real_batch = C.batch_rows
+
+    def spy_batch(conn, sql, width, params=()):
+        seen_sql.append(sql)
+        return real_batch(conn, sql, width, params)
+
+    monkeypatch.setattr(C, "batch_rows", spy_batch)
+    ev = C.Cards(tmp_path, clock=lambda: NOW, replica_dir=rep_dir).events()
+    assert any("SUBSTR(COALESCE(body, ''), 1, 256)" in s for s in seen_sql)
+    # Marker past byte 256 was not transferred, and the product card stays product.
+    assert len(ev["product_done"]) == 1 and len(ev["overhead_done"]) == 0
+
+
+def test_nonconverging_replan_rework_penalty_preserved_in_net_value(tmp_path):
+    """Regression #3: -1.5 rework penalty booked on a product card with a 'Replan nonconverging card' title must NOT be dropped."""
+    vs = VST.ValueStore(tmp_path / "value.sqlite")
+    ts = ST.Store(tmp_path / "series.sqlite")
+    ts.put("hub", "tokens_io", [(END - 300, 1_000_000.0)])
+
+    vs.upsert_item(
+        "card:t_prod", kind="card", title="BabyBear feature", gateway="hub",
+        created_at=NOW - 1200, completed_at=NOW - 300,
+        est_value=6.0, settled_value=6.0, delivery_factor=1.0,
+        status="settled", scorer_model="fake-fast", now=NOW,
+    )
+    vs.record_event(
+        "settled:card:t_prod", item_id="card:t_prod", item_kind="card", event_kind="settled",
+        delta=6.0, raw_score=6.0, gateway="hub", title="BabyBear feature",
+        rationale="Delivered", created_at=NOW - 300,
+    )
+    # Non-converging replan penalty targeting the product card t_prod (booked by value_scorer.py).
+    vs.record_event(
+        "rework:card:t_prod:nonconverging:t_replan",
+        item_id="card:t_prod", item_kind="card", event_kind="rework",
+        delta=-1.5, raw_score=1.5, gateway="hub",
+        title="Replan nonconverging card t_prod",
+        rationale="Non-converging card triggered replan (t_replan)",
+        created_at=NOW - 240,
+    )
+
+    out = VSER.build(vs, "1h", machines=["hub"], local="hub", token_store=ts, now=NOW)
+    assert out["summary"]["gross"] == pytest.approx(6.0)
+    assert out["summary"]["lost"] == pytest.approx(1.5)
+    assert out["summary"]["net"] == pytest.approx(4.5)
+    assert out["summary"]["net_product_value"] == pytest.approx(4.5)
+    assert out["summary"]["val_per_mtok"] == pytest.approx(4.5)
+
+    chip = VSER.chip_summary(vs, token_store=ts, now=NOW)
+    assert chip["lost"] == pytest.approx(1.5)
+    assert chip["net_product_value"] == pytest.approx(4.5)
+    assert chip["val_per_mtok"] == pytest.approx(4.5)
+
+
+def test_aurora_presplit_arrays_honored_alongside_bare_done(tmp_path, monkeypatch):
+    """Regression #4: when /v1/cards/throughput returns bare done/created PLUS product_*/overhead_*, use the pre-split arrays."""
+    monkeypatch.setenv("HERMES_AURORA_KANBAN", "1")
+    monkeypatch.setenv("HERMES_AURORA_CP_URL", "http://127.0.0.1:8780")
+    monkeypatch.setenv("HERMES_AURORA_CP_TOKEN", "tok")
+
+    def fake_cp(base_url, token, method, endpoint, payload=None, params=None, timeout=15.0):
+        return {
+            "created": [[END - 180, "hub"], [END - 170, "hub"]],
+            "done": [[END - 120, "worker-1"], [END - 110, "hub"], [END - 100, "hub"]],
+            "product_created": [[END - 180, "hub"]],
+            "overhead_created": [[END - 170, "hub"]],
+            "product_done": [[END - 120, "worker-1"]],
+            "overhead_done": [[END - 110, "hub"], [END - 100, "hub"]],
+        }
+
+    monkeypatch.setattr(C, "_cp_request", fake_cp)
+    ev = C.Cards(tmp_path, clock=lambda: NOW).events()
+    assert ev["has_classification"] is True
+    assert len(ev["product_created"]) == 1
+    assert len(ev["overhead_created"]) == 1
+    assert len(ev["product_done"]) == 1 and ev["product_done"][0].gw == "worker-1"
+    assert len(ev["overhead_done"]) == 2 and all(e.is_overhead for e in ev["overhead_done"])
+
+
+def test_chip_summary_6h_fallback_reports_360m_card_window_and_series_uses_it(tmp_path):
+    """6h fallback in chip_summary reports card_window_min=360 and excludes pre-6h lookback events."""
+    vs = VST.ValueStore(tmp_path / "value.sqlite")
+    # Put 1 product card 3 hours ago (outside 60m trailing, inside 6h span) and 1 overhead card 6.5h ago (outside 6h span).
+    vs.upsert_item(
+        "card:t_3h", kind="card", title="BabyBear feature", gateway="hub",
+        created_at=NOW - 4 * 3600, completed_at=NOW - 3 * 3600,
+        est_value=5.0, settled_value=5.0, delivery_factor=1.0,
+        status="settled", scorer_model="fake", now=NOW,
+    )
+    vs.upsert_item(
+        "card:t_3h_ov", kind="card", title="Independent exact-head review PR #9", gateway="hub",
+        created_at=NOW - 4 * 3600, completed_at=NOW - 3 * 3600,
+        est_value=0.0, settled_value=0.0, delivery_factor=1.0,
+        status="settled", scorer_model="deterministic", now=NOW,
+    )
+    vs.upsert_item(
+        "card:t_65h_ov", kind="card", title="Independent exact-head review PR #1", gateway="hub",
+        created_at=NOW - 7 * 3600, completed_at=NOW - int(6.5 * 3600),
+        est_value=0.0, settled_value=0.0, delivery_factor=1.0,
+        status="settled", scorer_model="deterministic", now=NOW,
+    )
+
+    chip = VSER.chip_summary(vs, now=NOW)
+    assert chip["product_cards"] == 1
+    assert chip["overhead_cards"] == 1
+    assert chip["card_window_min"] == 360
+
+    st = ST.Store(tmp_path / "series.sqlite")
+    bare_events = {"created": [], "done": [(END - 60, "hub")], "has_classification": False}
+    payload = SE.build(st, bare_events, ["hub"], "hub", "1h", now=NOW, value_summary=chip)
+    assert payload["product_summary"]["product_cards_per_min"] == pytest.approx(round(1 / 360.0, 4))
+    assert payload["product_summary"]["overhead_cards_per_min"] == pytest.approx(round(1 / 360.0, 4))
+
+
+def test_pool_llm_http_probe_fast_breaks_on_connection_error_and_retries_only_on_404(tmp_path, monkeypatch):
+    from urllib.error import HTTPError
+
+    monkeypatch.setenv("HERMES_POOL_LLM_URL", "http://127.0.0.1:18765")
+    seen_urls: list[str] = []
+
+    def fail_conn(req, timeout=0.5):
+        seen_urls.append(req.full_url)
+        raise ConnectionRefusedError("refused")
+
+    monkeypatch.setattr(CG, "urlopen", fail_conn)
+    assert CG._probe_pool_llm_http(tmp_path) is None
+    assert seen_urls == ["http://127.0.0.1:18765/v1/router/status"]
+
+    # On 404 from /v1/router/status, falls through to /status (never /v1/status).
+    seen_urls.clear()
+
+    class _Resp:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def read(self):
+            return json.dumps({"pools": {"anthropic": {"headroom_pct": 70.0, "stale": False}}}).encode()
+
+    def four_oh_four_then_ok(req, timeout=0.5):
+        seen_urls.append(req.full_url)
+        if req.full_url.endswith("/v1/router/status"):
+            raise HTTPError(req.full_url, 404, "not found", {}, None)
+        return _Resp()
+
+    monkeypatch.setattr(CG, "urlopen", four_oh_four_then_ok)
+    res = CG._probe_pool_llm_http(tmp_path)
+    assert res is not None and "pools" in res
+    assert seen_urls == ["http://127.0.0.1:18765/v1/router/status", "http://127.0.0.1:18765/status"]
+
