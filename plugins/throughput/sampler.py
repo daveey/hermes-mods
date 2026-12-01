@@ -489,14 +489,18 @@ class Sampler:
         self._last_prune = 0.0
 
     def me(self, reg: Optional[Mapping]) -> str:
+        host = socket.gethostname().split(".")[0]
+        # Aurora metadata is fleet-shared, unlike the old per-host SQLite meta.
+        # A registry outage must not attribute this host's tokens to whichever
+        # peer most recently wrote the global `me` key.
+        key = "me:" + host if getattr(self.store, "_aurora", None) is not None else "me"
         name = (reg or {}).get("me")
         if name:
-            self.store.set_meta("me", name)
+            self.store.set_meta(key, name)
             return str(name)
-        name = self.store.get_meta("me")
+        name = self.store.get_meta(key)
         if name:
             return name
-        host = socket.gethostname().split(".")[0]
         return host[len("hermes-"):] if host.startswith("hermes-") else host
 
     def sample_local_tokens(self, me: str, minute: int) -> None:

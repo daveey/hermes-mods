@@ -141,6 +141,20 @@ def test_stateless_host_uses_aurora_sink_without_session_primary(tmp_path, monke
     assert ST._aurora_throughput_config(path) is None  # explicit backend opt-out retained
 
 
+def test_aurora_gateway_identity_cache_is_host_scoped(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    meta = {'me': 'worker-2'}
+    store = SimpleNamespace(_aurora=('unused', '', 'default'), get_meta=meta.get,
+                            set_meta=lambda k, v: meta.__setitem__(k, v))
+    monkeypatch.setattr(S.socket, 'gethostname', lambda: 'hermes-worker-1')
+    smp = S.Sampler(tmp_path, store=store)
+    assert smp.me(None) == 'worker-1'
+    assert smp.me({'me': 'worker-1'}) == 'worker-1'
+    meta['me'] = 'worker-9'
+    assert smp.me(None) == 'worker-1'
+    assert meta['me:hermes-worker-1'] == 'worker-1'
+
+
 def test_cleanup_after_incremental_read_keeps_delta_baseline(tmp_path, monkeypatch):
     import shutil
     root, work = setup_host(tmp_path, monkeypatch)
