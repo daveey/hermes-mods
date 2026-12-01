@@ -121,6 +121,54 @@ def normalize_machine(raw, provider):
 WORKLOAD_KINDS = ('allocation', 'queued_job', 'container')
 
 
+MAX_WORKLOADS = 10000  # bounded_list's cache-load limit
+STALE_WORKLOAD_KEEP_S = 24 * 3600
+TERMINAL_WORKLOAD_STATUSES = ('stopped', 'completed', 'failed', 'cancelled', 'terminated', 'exited', 'error')
+
+
+def _seen(w):
+    try:
+        return datetime.fromisoformat(str(w.get('observed_at')).replace('Z', '+00:00')).timestamp()
+    except (TypeError, ValueError):
+        return None
+
+
+def carryover_workloads(previous, current):
+    """Workloads a partial/failed refresh keeps from the last snapshot, marked stale: only ones that may still be
+    live (not in a terminal status), observed within ``STALE_WORKLOAD_KEEP_S`` of the provider's newest
+    observation. Before this, a provider that never refreshed ``ok`` (one host down) kept every container it ever
+    saw: a 4.7 MB cache row of 6,338 workloads, 4,583 stale, heading for the 10,000 cap past which the cache no
+    longer loads."""
+    seen = [t for t in map(_seen, [*(previous or {}).values(), *(current or {}).values()]) if t is not None]
+    cutoff = max(seen) - STALE_WORKLOAD_KEEP_S if seen else None
+    out = {}
+    for key, w in (previous or {}).items():
+        if str(w.get('status') or '').lower() in TERMINAL_WORKLOAD_STATUSES:
+            continue
+        t = _seen(w)
+        if t is None or (cutoff is not None and t < cutoff):
+            continue
+        out[key] = dict(w, stale=True)
+    return out
+
+
+def compact_if_sparse(connect, min_pages=256):
+    """VACUUM the registry when free pages are over a quarter of it (rewritten cache rows leave them behind).
+    Best effort: a busy database is skipped and tried again after the next write."""
+    try:
+        with connect(timeout=0.1) as db:
+            pages = db.execute('PRAGMA page_count').fetchone()[0]
+            free = db.execute('PRAGMA freelist_count').fetchone()[0]
+        if pages < min_pages or free * 4 < pages:
+            return False
+        with connect(timeout=0.1) as db:
+            db.isolation_level = None
+            db.execute('VACUUM')
+        return True
+    except Exception:
+        return False
+
+
 def bounded_list(value, limit):
     if not isinstance(value, list) or len(value) > limit:
         raise ValueError('expected bounded list')
@@ -281,9 +329,12 @@ class InventoryService:
             old = {k:dict(v, stale=True) for k,v in self._machines.get(provider,{}).items()}
             current = {m['key']:m for m in items}
             self._machines[provider] = current if status == 'ok' else {**old, **current}
-            old_workloads = {k:dict(v, stale=True) for k,v in self._workloads.get(provider, {}).items()}
             current_workloads = {w['key']:w for w in workloads}
-            self._workloads[provider] = current_workloads if status == 'ok' else {**old_workloads, **current_workloads}
+            old_workloads = carryover_workloads(self._workloads.get(provider, {}), current_workloads)
+            merged = current_workloads if status == 'ok' else {**old_workloads, **current_workloads}
+            if len(merged) > MAX_WORKLOADS:  # the cache loader refuses more; keep the newest observations
+                merged = dict(sorted(merged.items(), key=lambda kv: kv[1].get('observed_at') or '', reverse=True)[:MAX_WORKLOADS])
+            self._workloads[provider] = merged
             self._states[provider] = state
             payload = json.dumps(dict(machines=list(self._machines[provider].values()), workloads=list(self._workloads[provider].values()), state=state))
         # Publish the snapshot before persistence; external SQLite writers must not
@@ -292,6 +343,7 @@ class InventoryService:
             with self.ownership.connect(timeout=0.1) as db:
                 db.execute('INSERT OR REPLACE INTO inventory_cache VALUES (?,?)', (provider,payload))
             persistence_error = None
+            compact_if_sparse(self.ownership.connect)
         except Exception:
             persistence_error = 'Inventory cache write failed'
         with self._lock:
