@@ -30,16 +30,14 @@ import json
 import logging
 import os
 import re
+import runpy
 import sqlite3
 import sys
 import threading
 import time
 import unicodedata
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Optional
-from urllib.parse import urlencode
-from urllib.request import Request, urlopen
 
 from . import cards as cards_mod
 from .sampler import hermes_root, ro_connect, state_dbs
@@ -52,6 +50,8 @@ from .value_store import (
     make_item_id,
     value_path,
 )
+
+_AURORA_CP = runpy.run_path(str(Path(__file__).resolve().parents[1] / "aurora_cp.py"))
 
 log = logging.getLogger("hermes.plugins.throughput.value")
 
@@ -82,99 +82,24 @@ HARD_FAILURE_RUN_STATUSES = frozenset({
     "failed",
 })
 REWORK_RUN_STATUSES = frozenset({"review_requested"})
-_TRUTHY = frozenset({"1", "true", "yes", "on"})
-_FALSY = frozenset({"0", "false", "no", "off"})
-
-
-def _read_env_file(path: Path) -> dict[str, str]:
-    out: dict[str, str] = {}
-    try:
-        text = path.read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        return out
-    for raw in text.splitlines():
-        line = raw.strip()
-        if not line or line.startswith("#") or "=" not in line:
-            continue
-        if line.startswith("export "):
-            line = line[len("export "):].strip()
-        k, v = line.split("=", 1)
-        k = k.strip()
-        v = v.strip()
-        if len(v) >= 2 and v[0] == v[-1] and v[0] in ("'", '"'):
-            v = v[1:-1]
-        if k:
-            out[k] = v
-    return out
+_read_env_file = _AURORA_CP["read_env_file"]
+aurora_get = _AURORA_CP["get"]
+parse_ts = _AURORA_CP["parse_ts"]
 
 
 def aurora_config(root: Optional[Path]) -> Optional[tuple[str, str]]:
     """Return ``(cp_url, token)`` when Aurora Control Plane is enabled for this Hermes root."""
-    if os.environ.get("HERMES_AURORA_VALUE", "").strip().lower() in _FALSY:
-        return None
-    env_file = _read_env_file(Path(root) / "aurora-cp.env") if root else {}
-
-    def _get(key: str) -> str:
-        return (os.environ.get(key) or env_file.get(key) or "").strip()
-
-    if _get("HERMES_AURORA_KANBAN").lower() not in _TRUTHY and _get("HERMES_AURORA_THROUGHPUT").lower() not in _TRUTHY:
-        return None
-    token = _get("HERMES_AURORA_CP_TOKEN") or _get("HERMES_CP_API_TOKEN") or _get("HERMES_CONTROL_PLANE_TOKEN")
-    if not token:
-        return None
-    cp_url = (_get("HERMES_AURORA_CP_URL") or "http://127.0.0.1:8780").rstrip("/")
-    return cp_url, token
-
-
-def aurora_get(
-    base_url: str,
-    token: str,
-    path: str,
-    params: Optional[dict[str, Any]] = None,
-    timeout: float = 5.0,
-) -> dict[str, Any]:
-    url = base_url.rstrip("/") + path
-    if params:
-        qs = urlencode({k: v for k, v in params.items() if v is not None})
-        if qs:
-            url = f"{url}?{qs}"
-    req = Request(url, headers={"Authorization": f"Bearer {token}", "Accept": "application/json"})
-    with urlopen(req, timeout=timeout) as resp:
-        data = json.loads(resp.read().decode("utf-8"))
-        return data if isinstance(data, dict) else {}
-
-
-def parse_ts(value: Any) -> Optional[float]:
-    """Parse epoch seconds or an ISO-8601 timestamp string into float UTC epoch seconds."""
-    if value is None or isinstance(value, bool):
-        return None
-    if isinstance(value, (int, float)):
-        return float(value)
-    s = str(value).strip()
-    if not s:
-        return None
-    try:
-        return float(s)
-    except ValueError:
-        pass
-    try:
-        if s.endswith("Z"):
-            s = s[:-1] + "+00:00"
-        dt = datetime.fromisoformat(s)
-        if dt.tzinfo is None:
-            dt = dt.replace(tzinfo=timezone.utc)
-        return dt.timestamp()
-    except ValueError:
-        return None
+    return _AURORA_CP["config"](
+        root,
+        enable_keys=("HERMES_AURORA_KANBAN", "HERMES_AURORA_THROUGHPUT"),
+        opt_out_env="HERMES_AURORA_VALUE",
+    )
 
 
 def _classify_aurora_gw(name: Optional[str], known: Optional[set[str]] = None) -> str:
     if not name:
         return "hub"
-    s = str(name).strip()
-    if s.startswith("hermes-"):
-        s = s[len("hermes-"):]
-    return cards_mod.classify(s, known)
+    return cards_mod.classify(_AURORA_CP["normalize_gateway"](name), known)
 
 # Pure overhead / housekeeping patterns that always settle at 0 without spending an LLM call.
 _OVERHEAD_TITLE_PATTERNS = (

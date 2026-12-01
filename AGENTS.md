@@ -98,7 +98,9 @@ Before telling the user a UI or plugin API change is live:
    enabled, not only legacy SQLite).
 2. **Inspect the live packaged Desktop renderer read-only** (never relaunch the user's app, never dispatch
    clicks/keystrokes/navigation into their window; full contract in skill `inspecting-hermes-desktop-dom`):
-   - Record the main `Hermes` process PID and `lstart`, send `kill -USR1 <pid>`, and poll `127.0.0.1:9229/json/list`.
+   - Prefer `~/.hermes/bin/hermes-desktop-probe --selector <css> --api <path> --shot <png>`, which wraps the
+     full read-only sequence and self-verifies cleanup (`inspectorClosed: true`, `sameLstart: true`).
+   - Or manually: record the main `Hermes` process PID and `lstart`, send `kill -USR1 <pid>`, and poll `127.0.0.1:9229/json/list`.
    - From the main-process inspector, run read-only `webContents.executeJavaScript(...)` to check rendered DOM
      selectors, text, bounding rects, `window.__HERMES_PLUGIN_SDK__.host.state`, and `window.hermesDesktop.api`
      GET responses against the active connection, plus `webContents.capturePage()` to inspect the real PNG.

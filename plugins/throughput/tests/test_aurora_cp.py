@@ -1,0 +1,159 @@
+"""Unit tests for the shared sibling helper ``plugins/aurora_cp.py``."""
+from __future__ import annotations
+
+import json
+import runpy
+import threading
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, urlparse
+
+import pytest
+
+AURORA_CP_PATH = Path(__file__).resolve().parents[2] / "aurora_cp.py"
+
+
+def _load_aurora_cp():
+    return runpy.run_path(str(AURORA_CP_PATH))
+
+
+def test_read_env_file_parses_exports_quotes_and_comments(tmp_path):
+    mod = _load_aurora_cp()
+    env_file = tmp_path / "aurora-cp.env"
+    env_file.write_text(
+        "# comment line\n"
+        "\n"
+        "HERMES_AURORA_KANBAN=1\n"
+        "export HERMES_AURORA_CP_TOKEN='tok-quoted'\n"
+        'HERMES_AURORA_CP_URL="http://127.0.0.1:9999/"\n'
+        "MALFORMED_LINE_WITHOUT_EQ\n",
+        encoding="utf-8",
+    )
+    parsed = mod["read_env_file"](env_file)
+    assert parsed == {
+        "HERMES_AURORA_KANBAN": "1",
+        "HERMES_AURORA_CP_TOKEN": "tok-quoted",
+        "HERMES_AURORA_CP_URL": "http://127.0.0.1:9999/",
+    }
+    assert mod["read_env_file"](tmp_path / "missing.env") == {}
+
+
+def test_config_resolution_and_opt_out(tmp_path, monkeypatch):
+    mod = _load_aurora_cp()
+    for k in (
+        "HERMES_AURORA_KANBAN",
+        "HERMES_AURORA_THROUGHPUT",
+        "HERMES_AURORA_SESSIONS",
+        "HERMES_AURORA_CP_TOKEN",
+        "HERMES_CP_API_TOKEN",
+        "HERMES_CONTROL_PLANE_TOKEN",
+        "HERMES_AURORA_CP_URL",
+        "HERMES_AURORA_VALUE",
+    ):
+        monkeypatch.delenv(k, raising=False)
+
+    # Disabled without env file or env vars.
+    assert mod["config"](tmp_path) is None
+
+    # Reads aurora-cp.env when enabled + token present.
+    (tmp_path / "aurora-cp.env").write_text(
+        "HERMES_AURORA_KANBAN=true\n"
+        "HERMES_CP_API_TOKEN=file-token\n"
+        "HERMES_AURORA_CP_URL=http://127.0.0.1:8899/\n",
+        encoding="utf-8",
+    )
+    assert mod["config"](tmp_path) == ("http://127.0.0.1:8899", "file-token")
+
+    # Process env overrides env file.
+    monkeypatch.setenv("HERMES_AURORA_CP_TOKEN", "env-token")
+    assert mod["config"](tmp_path) == ("http://127.0.0.1:8899", "env-token")
+
+    # Explicit opt-out disables even when enabled in env file.
+    monkeypatch.setenv("HERMES_AURORA_VALUE", "0")
+    assert mod["config"](tmp_path, opt_out_env="HERMES_AURORA_VALUE") is None
+
+
+def test_parse_ts_and_normalize_gateway():
+    mod = _load_aurora_cp()
+    parse_ts = mod["parse_ts"]
+    assert parse_ts(None) is None
+    assert parse_ts(True) is None
+    assert parse_ts("") is None
+    assert parse_ts("not-a-date") is None
+    assert parse_ts(1700000000) == 1700000000.0
+    assert parse_ts("1700000000.5") == 1700000000.5
+    assert parse_ts("2026-01-01T00:00:00Z") == 1767225600.0
+    assert parse_ts("2026-01-01T00:00:00") == 1767225600.0
+
+    norm = mod["normalize_gateway"]
+    assert norm(None) == "hub"
+    assert norm("") == "hub"
+    assert norm("hermes-worker-1") == "worker-1"
+    assert norm("hermes-hub") == "hub"
+    assert norm("edge-node") == "edge-node"
+
+
+def test_http_get_and_resource_helpers():
+    mod = _load_aurora_cp()
+    seen: list[tuple[str, dict[str, list[str]], str]] = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, format, *args):  # noqa: A002
+            return
+
+        def do_GET(self):
+            parsed = urlparse(self.path)
+            qs = parse_qs(parsed.query)
+            auth = self.headers.get("Authorization", "")
+            seen.append((parsed.path, qs, auth))
+            if parsed.path == "/v1/cards":
+                payload = {"cards": [{"id": "t_1", "title": "Ship helper"}]}
+            elif parsed.path == "/v1/cards/t_1":
+                payload = {"card": {"id": "t_1"}, "runs": [{"id": "r_1"}], "comments": []}
+            elif parsed.path == "/v1/sessions":
+                payload = {"sessions": [{"id": "s_1", "source": "desktop"}]}
+            elif parsed.path == "/v1/sessions/s_1":
+                payload = {"session": {"id": "s_1", "title": "Focus chat"}}
+            elif parsed.path == "/v1/sessions/s_1/messages":
+                payload = {"messages": [{"role": "user", "content": "Hello"}]}
+            else:
+                self.send_response(404)
+                self.end_headers()
+                return
+            raw = json.dumps(payload).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+    server = HTTPServer(("127.0.0.1", 0), Handler)
+    port = server.server_address[1]
+    t = threading.Thread(target=server.serve_forever, daemon=True)
+    t.start()
+    try:
+        base = f"http://127.0.0.1:{port}"
+        tok = "test-secret-token"
+
+        cards = mod["list_cards"](base, tok, status="done", include_terminal=True, limit=25)
+        assert cards == [{"id": "t_1", "title": "Ship helper"}]
+
+        detail = mod["get_card"](base, tok, "t_1")
+        assert detail["runs"] == [{"id": "r_1"}]
+
+        sessions = mod["list_sessions"](base, tok, sources=["tui", "desktop"], limit=10)
+        assert sessions == [{"id": "s_1", "source": "desktop"}]
+
+        sess = mod["get_session"](base, tok, "s_1")
+        assert sess == {"id": "s_1", "title": "Focus chat"}
+
+        msgs = mod["session_messages"](base, tok, "s_1", limit=5)
+        assert msgs == [{"role": "user", "content": "Hello"}]
+    finally:
+        server.shutdown()
+        server.server_close()
+
+    assert len(seen) == 5
+    assert all(auth == "Bearer test-secret-token" for _, _, auth in seen)
+    assert seen[0][1] == {"limit": ["25"], "status": ["done"], "include_terminal": ["true"]}
+    assert seen[2][1] == {"order": ["last_activity"], "limit": ["10"], "sources": ["desktop,tui"]}
