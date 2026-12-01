@@ -470,8 +470,9 @@ PG_RETRY_SECONDS = 60
 
 
 class StoreUnavailable(RuntimeError):
-    def __init__(self):
+    def __init__(self, *, reason=None):
         super().__init__('latency PostgreSQL unavailable')
+        self.reason = reason
 _TRUTHY = frozenset({'1', 'true', 'yes', 'on'})
 
 
@@ -531,14 +532,18 @@ def open_store(root):
             cached = _PG_STORES.get(dsn)
             if cached is not None and not getattr(cached, '_closed', False):
                 return cached
-            if time.monotonic() < _PG_FAILURES.get(dsn, 0):
-                raise StoreUnavailable()
+            failure = _PG_FAILURES.get(dsn)
+            deadline = failure[0] if isinstance(failure, tuple) else (failure or 0)
+            if time.monotonic() < deadline:
+                reason = failure[1] if isinstance(failure, tuple) else None
+                raise StoreUnavailable(reason=reason)
             try:
                 from .pg_store import PgStore
                 pg = PgStore(dsn, connect_timeout=2)
-            except Exception:
-                _PG_FAILURES[dsn] = time.monotonic() + PG_RETRY_SECONDS
-                raise StoreUnavailable() from None
+            except Exception as exc:
+                reason = 'missing_driver' if isinstance(exc, ImportError) else None
+                _PG_FAILURES[dsn] = (time.monotonic() + PG_RETRY_SECONDS, reason)
+                raise StoreUnavailable(reason=reason) from None
             _PG_FAILURES.pop(dsn, None)
             _PG_STORES[dsn] = pg
             return pg

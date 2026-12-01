@@ -11,7 +11,7 @@ import time
 
 from . import collectors, github
 from .registry import registry
-from .store import Store, open_store
+from .store import Store, StoreUnavailable, open_store
 
 _log = logging.getLogger(__name__)
 _lock = threading.Lock()
@@ -154,6 +154,7 @@ class Worker:
             else:
                 return
             last_github = float('-inf')
+            last_failure_key = None
             while not self.stop_event.is_set():
                 try:
                     store = open_store(self.root)
@@ -163,8 +164,34 @@ class Worker:
                         # turn the ten-minute remote scan into a minute loop.
                         last_github = time.monotonic()
                     result = cycle(self.root, store, include_github=due)
-                except Exception:
-                    _log.warning('latency collector cycle failed; retrying in 60s')
+                    if last_failure_key is not None:
+                        _log.info('latency collector recovered')
+                        last_failure_key = None
+                except Exception as exc:
+                    if isinstance(exc, StoreUnavailable) and exc.reason == 'missing_driver':
+                        reason = 'missing_driver'
+                    elif isinstance(exc, ImportError):
+                        reason = 'missing_driver'
+                    else:
+                        reason = None
+                    failure_key = (type(exc).__name__, reason)
+                    if failure_key != last_failure_key:
+                        if reason == 'missing_driver':
+                            _log.warning(
+                                'latency collector disabled: psycopg is not installed in this Python environment; '
+                                'retrying in 60s (further identical failures suppressed)'
+                            )
+                        else:
+                            _log.warning(
+                                'latency collector cycle failed; retrying in 60s '
+                                '(further identical failures suppressed)'
+                            )
+                        last_failure_key = failure_key
+                    else:
+                        _log.debug(
+                            'latency collector cycle still failing (%s); retrying in 60s',
+                            reason or type(exc).__name__,
+                        )
                 self.stop_event.wait(60)
 
     def stop(self):
