@@ -130,6 +130,15 @@ local push-guards.json. No server permissions change; the hook is agent-tool def
 an OS sandbox or an atomic server-side review/base lock. Direct pushes retain existing local suite
 gates and green-main-CI obligations. See `plugins/push-guard/README.md` for limits and tests.
 
+## Plugin & skill efficiency budgets
+
+Before adding a plugin, hook, watcher, or skill here, follow these budgets (zero always-on token bloat):
+
+- **No uncached per-turn LLM hooks.** Plugins must not fire an LLM call on every turn, tool call, or high-frequency timer; use deterministic logic, or gate on an explicit user/event trigger.
+- **No autonomous card-filing watchers.** Monitors log, alert, or emit a digest — never auto-create Kanban cards that spawn unbounded LLM runs. Fix root causes instead of stacking guard plugins.
+- **Keep auto-loaded `SKILL.md` ≤ 4.5 KB (~1,100 tokens).** Put detailed edge cases, checklists, and historical runbooks in on-demand `references/*.md` files.
+- **Keep polling bounded.** Dashboard/plugin pollers must avoid N+1 per-card/per-session loops and respect the active data store without duplicating legacy SQLite queries.
+
 ## Never
 
 - Commit secrets, tokens, `auth.json`/`.env` content, or anything matched by the private denylist.
