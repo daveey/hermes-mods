@@ -1127,6 +1127,45 @@ class TestAll(unittest.TestCase):
             result = runner['run_suite'](suite, sys.executable, None, 10, self.root, self.root / 'test-site')
         self.assertEqual(result['tail'], 'None')  # no core found: those suites keep skipping with their reason
 
+    def test_run_suite_scrubs_aurora_and_control_plane_env(self):
+        runner = runpy.run_path(str(RUNNER))
+        probe = (
+            'import json, os; '
+            'keys = ("HERMES_AURORA_KANBAN", "HERMES_AURORA_PRIMARY", '
+            '"HERMES_AURORA_CP_URL", "HERMES_AURORA_CP_TOKEN", "HERMES_AURORA_DB_URL", '
+            '"HERMES_CP_API_TOKEN", "HERMES_CP_URL", '
+            '"HERMES_CONTROL_PLANE_URL", "HERMES_CONTROL_PLANE_TOKEN"); '
+            'print(json.dumps({k: os.environ.get(k) for k in keys}))'
+        )
+        suite = dict(name='aurora-env', cmd=[sys.executable, '-c', probe])
+        injected = {
+            'HERMES_AURORA_KANBAN': '1',
+            'HERMES_AURORA_PRIMARY': '1',
+            'HERMES_AURORA_CP_URL': 'http://127.0.0.1:9999',
+            'HERMES_AURORA_CP_TOKEN': 'fixture-aurora-val',
+            'HERMES_AURORA_DB_URL': 'fixture-db-url',
+            'HERMES_CP_API_TOKEN': 'fixture-cp-val',
+            'HERMES_CP_URL': 'http://127.0.0.1:9998',
+            'HERMES_CONTROL_PLANE_URL': 'http://127.0.0.1:9997',
+            'HERMES_CONTROL_PLANE_TOKEN': 'fixture-control-plane-val',
+        }
+        with patch.dict(os.environ, injected):
+            result = runner['run_suite'](suite, sys.executable, None, 10, self.root, self.root / 'test-site')
+        self.assertEqual(result['status'], 'PASS', result)
+        seen = json.loads(result['tail'])
+        self.assertEqual(seen['HERMES_AURORA_KANBAN'], '0')
+        self.assertEqual(seen['HERMES_AURORA_PRIMARY'], '0')
+        for key in (
+            'HERMES_AURORA_CP_URL',
+            'HERMES_AURORA_CP_TOKEN',
+            'HERMES_AURORA_DB_URL',
+            'HERMES_CP_API_TOKEN',
+            'HERMES_CP_URL',
+            'HERMES_CONTROL_PLANE_URL',
+            'HERMES_CONTROL_PLANE_TOKEN',
+        ):
+            self.assertIsNone(seen[key], f'{key} leaked into test suite env')
+
     def test_default_core_checkout_is_discovered(self):
         runner = runpy.run_path(str(RUNNER))
         core = self.root / '.hermes' / 'hermes-agent'
