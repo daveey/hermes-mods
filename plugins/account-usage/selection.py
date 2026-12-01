@@ -563,8 +563,17 @@ def _continuation_chains(home, ids):
                 # Desktop rows surface Aurora metadata markers at top level.
                 meta = dict(row.get('metadata') or {})
                 for key in ('_branched_from', '_reset_from', '_delegate_from'):
-                    if key in row:
-                        cfg[key] = meta[key] = row[key]
+                    if row.get(key) is not None:
+                        # Projection nulls are not evidence that a parsed marker
+                        # vanished. Keep cfg and metadata as independent inputs
+                        # to the core's parent-bound classifier.
+                        meta[key] = row[key]
+                if (row.get('is_internal_child')
+                        and not any(d.get('_delegate_from') is not None for d in (cfg, meta))):
+                    # Desktop projection can drop metadata-only delegate binding.
+                    # The boolean alone cannot distinguish a delegate edge from
+                    # its compressed continuation; do not infer either boundary.
+                    raise SelectionRejected('Chat delegate binding is unavailable; retry')
                 row['model_config'] = cfg
                 row['metadata'] = meta
                 return row

@@ -44,6 +44,70 @@ def cp(monkeypatch, selection):
     return module
 
 
+@pytest.fixture
+def projected_cp(cp):
+    # Load the actual core converter; replace only its CP transport below.
+    import importlib
+    spec = importlib.util.find_spec('hermes_cli')
+    converter_path = Path(next(iter(spec.submodule_search_locations))) / 'aurora_sessions.py'
+    if not converter_path.exists():
+        pytest.skip('Aurora converter unavailable on this core')
+    converter_spec = importlib.util.spec_from_file_location('real_aurora_projection', converter_path)
+    converter = importlib.util.module_from_spec(converter_spec)
+    converter_spec.loader.exec_module(converter)
+    def project(row):
+        return converter.aurora_session_to_desktop_row(copy.deepcopy(row), full=True)
+    cp.get_session.side_effect = lambda sid, **kw: project(cp.rows[sid]) if sid in cp.rows else None
+    cp.list_child_sessions.side_effect = lambda sid, **kw: [project(row)
+        for row in cp.rows.values() if row.get('parent_session_id') == sid]
+    return cp
+
+
+@pytest.mark.parametrize('marker', ['_branched_from', '_reset_from', '_delegate_from'])
+@pytest.mark.parametrize('encoding', ['object', 'string', 'metadata'])
+@pytest.mark.parametrize('target', ['P', 'older'])
+def test_real_projection_marker_binding(selection, projected_cp, tmp_path, marker, encoding, target):
+    import json
+    cfg = {marker: target}
+    projected_cp.rows['A']['metadata'] = ({marker: target} if encoding == 'metadata' else {
+        'model_config': json.dumps(cfg) if encoding == 'string' else cfg})
+    if marker == '_delegate_from' and encoding == 'metadata':
+        # The desktop projection loses the binding. Reject, never invent one
+        # from is_internal_child (which also describes inherited delegates).
+        with pytest.raises(selection.SelectionRejected, match='delegate binding'):
+            selection._continuation_chains(tmp_path, ['A'])
+    else:
+        expected = ['A'] if target == 'P' else ['A', 'P']
+        assert selection._continuation_chains(tmp_path, ['A']) == {'A': expected}
+
+
+@pytest.mark.parametrize('marker', ['_branched_from', '_reset_from'])
+def test_real_projection_fork_owner(selection, projected_cp, tmp_path, marker):
+    import json
+    import threading
+    from types import SimpleNamespace
+    projected_cp.rows['A']['metadata'] = {'model_config': json.dumps({marker: 'P'})}
+    agent = SimpleNamespace(session_id='A', provider='fixture', model='fixture', base_url='https://example.com')
+    record = {'agent': agent, 'session_key': 'A', 'source': 'desktop', 'profile_home': tmp_path}
+    server = SimpleNamespace(_sessions={'runtime': record}, _sessions_lock=threading.RLock(), _hermes_home=tmp_path)
+    assert selection.resolve_owner('runtime', profile_home=tmp_path, server=server).conversation_id == 'A'
+
+
+def test_real_delegate_insert_rejects_lost_binding(selection, projected_cp, tmp_path):
+    from hermes_state_sessions_aurora import _session_insert_metadata
+    metadata = _session_insert_metadata(git_repo_root=None, user_id=None, session_key=None,
+        chat_id=None, chat_type=None, thread_id=None, display_name=None, model_config={'_delegate_from': 'P'})
+    assert metadata == {'_delegate_from': 'P'}
+    projected_cp.rows['A'].update(source='subagent', metadata=metadata)
+    with pytest.raises(selection.SelectionRejected, match='delegate binding'):
+        selection._continuation_chains(tmp_path, ['A'])
+
+
+def test_top_level_marker_does_not_erase_config_binding(selection, cp, tmp_path):
+    cp.rows['A'].update(model_config={'_branched_from': 'P'}, _branched_from='older')
+    assert selection._continuation_chains(tmp_path, ['A']) == {'A': ['A']}
+
+
 def test_unique_continuation(selection, cp, tmp_path):
     assert selection._continuation_chains(tmp_path, ['A']) == {'A': ['A', 'P']}
     cp.list_child_sessions.assert_called_once()
@@ -68,7 +132,8 @@ def test_ambiguous_siblings_rejected(selection, cp, tmp_path):
         selection._continuation_chains(tmp_path, ['A'])
 
 
-@pytest.mark.parametrize('operation', ['get_session', 'list_child_sessions'])
+@pytest.mark.parametrize('operation', ['is_aurora_primary_enabled', 'profile_name_for_state_path',
+                                      'get_session', 'list_child_sessions'])
 def test_cp_outage_never_uses_legacy(selection, cp, tmp_path, operation):
     (tmp_path / 'state.db').touch()
     getattr(cp, operation).side_effect = RuntimeError('CP offline')
@@ -110,9 +175,10 @@ def test_mirror_malformed_config_is_rejected(selection, cp, tmp_path, bad):
     selection._ro_connect.assert_not_called()
 
 
-def test_mirror_outage_never_uses_legacy(selection, cp, tmp_path):
+@pytest.mark.parametrize('operation', ['is_aurora_primary_enabled', 'profile_name_for_state_path', 'get_session'])
+def test_mirror_outage_never_uses_legacy(selection, cp, tmp_path, operation):
     (tmp_path / 'state.db').touch()
-    cp.get_session.side_effect = RuntimeError('CP offline')
+    getattr(cp, operation).side_effect = RuntimeError('CP offline')
     with pytest.raises(selection.SelectionRejected, match='metadata is unavailable'):
         selection._mirror_route(tmp_path, mirror_session())
     selection._ro_connect.assert_not_called()
