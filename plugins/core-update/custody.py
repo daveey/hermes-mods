@@ -119,8 +119,10 @@ def is_contained_app_path(value, cu_dir: Path) -> bool:
                 (parts[:1] == ("builds",) and len(parts) in (2, 3)
                  and _SHA40.fullmatch(parts[1]))):
             return False
-        with checked_directory(canonical.parent) as parent:
-            fd = os.open(canonical.name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+        # Preserve the supplied lexical ancestry too: resolving first must not
+        # hide a writable alias parent that can redirect a later runner use.
+        with checked_directory(raw.parent) as parent:
+            fd = os.open(raw.name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
             try:
                 info = os.fstat(fd)
                 return (stat.S_ISDIR(info.st_mode) and info.st_uid == os.getuid()
