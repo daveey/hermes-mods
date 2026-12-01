@@ -38,9 +38,15 @@ def test_status_and_events_routes(client):
     assert client.get("/api/plugins/hub-status/ping").json() == {"ok": True, "api": 1}
     s = client.get("/api/plugins/hub-status/status").json()
     assert s["state"] == "up" and s["pid"] == os.getpid() and s["since"] > 0
+    d = client.get("/api/plugins/hub-status/events").json()
+    assert d["start"] == pytest.approx(d["now"] - 3600)
+    m10 = client.get("/api/plugins/hub-status/events", params={"range": "10m"}).json()
+    assert m10["start"] == pytest.approx(m10["now"] - 600)
+    h1 = client.get("/api/plugins/hub-status/events", params={"range": "1h"}).json()
+    assert h1["start"] == pytest.approx(h1["now"] - 3600)
     e = client.get("/api/plugins/hub-status/events", params={"range": "7d"}).json()
     assert e["start"] == pytest.approx(e["now"] - 7 * 86400)
     # both events are older than 7 d (ts 1, 2): the window leads with the state in force
     assert [(x["state"], x.get("clipped")) for x in e["events"]] == [("up", True)]
     bad = client.get("/api/plugins/hub-status/events", params={"range": "nope"}).json()
-    assert bad["start"] == pytest.approx(bad["now"] - 86400)
+    assert bad["start"] == pytest.approx(bad["now"] - 3600)
