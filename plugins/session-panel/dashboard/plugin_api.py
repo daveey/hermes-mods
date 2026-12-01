@@ -1941,22 +1941,44 @@ class CoreReaders:
             return None
         if not _as.is_aurora_primary_enabled():
             return None
+        unique_ids = list(dict.fromkeys(session_ids))
         rows = {}
+        missing_ids = []
         with self._aurora_sessions_lock:
-            for sid in dict.fromkeys(session_ids):
-                now = time.monotonic()
+            now = time.monotonic()
+            for sid in unique_ids:
                 cached = self._aurora_sessions_cache.get(sid)
                 if cached is not None and now - cached[0] < 3.0:
                     row = cached[1]
                     self._aurora_sessions_cache.move_to_end(sid)
+                    if row is not None:
+                        rows[sid] = copy.deepcopy(row)
                 else:
-                    row = _as.get_session(sid)
-                    self._aurora_sessions_cache[sid] = (time.monotonic(), copy.deepcopy(row))
-                    self._aurora_sessions_cache.move_to_end(sid)
-                    while len(self._aurora_sessions_cache) > 512:
-                        self._aurora_sessions_cache.popitem(last=False)
-                if row is not None:
-                    rows[sid] = copy.deepcopy(row)
+                    missing_ids.append(sid)
+            if missing_ids:
+                batch_fn = getattr(_as, 'get_sessions_batch', None)
+                if callable(batch_fn):
+                    fetched = batch_fn(missing_ids)
+                    if not isinstance(fetched, dict):
+                        fetched = {}
+                    fetched_at = time.monotonic()
+                    for sid in missing_ids:
+                        row = fetched.get(sid)
+                        self._aurora_sessions_cache[sid] = (fetched_at, copy.deepcopy(row))
+                        self._aurora_sessions_cache.move_to_end(sid)
+                        while len(self._aurora_sessions_cache) > 512:
+                            self._aurora_sessions_cache.popitem(last=False)
+                        if row is not None:
+                            rows[sid] = copy.deepcopy(row)
+                else:
+                    for sid in missing_ids:
+                        row = _as.get_session(sid)
+                        self._aurora_sessions_cache[sid] = (time.monotonic(), copy.deepcopy(row))
+                        self._aurora_sessions_cache.move_to_end(sid)
+                        while len(self._aurora_sessions_cache) > 512:
+                            self._aurora_sessions_cache.popitem(last=False)
+                        if row is not None:
+                            rows[sid] = copy.deepcopy(row)
         return rows
 
     def _aurora_session_outcomes(self, session_ids):

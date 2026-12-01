@@ -307,3 +307,69 @@ def test_aurora_single_pass_dedup_cooldown_gating_and_races(monkeypatch):
         km._clear_aurora_poll(ckey)
         km._mark_aurora_poll_clean(ckey, older_start)
         assert ckey not in km._AURORA_POLL_COOLDOWN
+
+
+def test_kanban_mirror_batch_prefetch_single_pass_and_404_fallback(monkeypatch):
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    import threading
+
+    km = _load("_test_cp_throttle_km_batch", "kanban_mirror.py")
+    state = {"posts": [], "gets": [], "batch_status": 200}
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def respond(self, code, body):
+            raw = json.dumps(body).encode()
+            self.send_response(code)
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            state["posts"].append((self.path, body))
+            if state["batch_status"] != 200:
+                return self.respond(state["batch_status"], {"detail": "not supported"})
+            sids = body.get("session_ids") or []
+            return self.respond(200, {
+                "sessions": {
+                    sid: {"id": sid, "parent_session_id": None, "end_reason": None, "source": "desktop"}
+                    for sid in sids if sid != "missing"
+                }
+            })
+
+        def do_GET(self):
+            state["gets"].append(self.path)
+            sid = self.path.rsplit("/", 1)[-1]
+            if sid == "missing":
+                return self.respond(404, {})
+            return self.respond(200, {
+                "session": {"id": sid, "parent_session_id": None, "end_reason": None, "source": "desktop"}
+            })
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        client = km._AuroraKanbanClient(f"http://127.0.0.1:{server.server_port}", "tok-batch")
+        # 1. Batch endpoint fetches N sessions in 1 POST with 0 individual GETs.
+        got = client.get_sessions_batch(["s1", "s2", "missing", "s1"])
+        assert set(got.keys()) == {"s1", "s2"}
+        assert len(state["posts"]) == 1
+        assert state["posts"][0] == ("/v1/sessions/batch", {"session_ids": ["s1", "s2", "missing"]})
+        assert state["gets"] == []
+
+        # 2. Clean fallback to per-ID GET on 404/405.
+        state["posts"].clear()
+        state["gets"].clear()
+        state["batch_status"] = 404
+        got_fb = client.get_sessions_batch(["s1", "missing", "s2"])
+        assert set(got_fb.keys()) == {"s1", "s2"}
+        assert len(state["posts"]) == 1
+        assert state["gets"] == ["/v1/sessions/s1", "/v1/sessions/missing", "/v1/sessions/s2"]
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join()

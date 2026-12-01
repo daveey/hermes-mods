@@ -187,3 +187,35 @@ def test_stale_watch_chat_facts_uses_aurora(tmp_path, monkeypatch):
         "title": "Rename project references",
         "lastTurnAt": 1796096123.5,
     }
+
+
+def test_present_session_ids_uses_batch_when_available(tmp_path, monkeypatch):
+    home = tmp_path / "hermes-home"
+    _make_hosted_rooms_only_db(home / "state.db")
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    sessions = {
+        "sess-1": {"id": "sess-1", "profile_name": "default"},
+        "sess-2": {"id": "sess-2", "profile_name": "default"},
+        "sess-other": {"id": "sess-other", "profile_name": "other"},
+    }
+    fake_mod = _install_fake_aurora(monkeypatch, sessions)
+    batch_calls = []
+
+    def get_sessions_batch(ids, *, profile_name=None):
+        batch_calls.append((list(ids), profile_name))
+        return {
+            sid: sessions[sid]
+            for sid in ids
+            if sid in sessions and (not profile_name or sessions[sid]["profile_name"] == profile_name)
+        }
+
+    fake_mod.get_sessions_batch = get_sessions_batch
+    fake_mod.get_session = lambda sid: pytest.fail("must use get_sessions_batch when available")
+    fake_mod.list_sessions = lambda **kw: pytest.fail("must not scan list_sessions when batch is available")
+
+    core = _load("_us_test_core_batch_present", "core.py")
+    assert core._present_session_ids(["sess-1", "sess-missing", "sess-2", "sess-other"], home=home) == {
+        "sess-1",
+        "sess-2",
+    }
+    assert batch_calls == [(["sess-1", "sess-missing", "sess-2", "sess-other"], "default")]

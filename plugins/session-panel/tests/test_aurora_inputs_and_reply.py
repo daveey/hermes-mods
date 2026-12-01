@@ -178,3 +178,37 @@ def test_enabled_pg_bridge_failure_never_falls_back_to_sqlite(tmp_path, monkeypa
     monkeypatch.setattr(api.sqlite3, 'connect', lambda *a, **kw: pytest.fail('stale SQLite fallback'))
     with pytest.raises(RuntimeError, match='bridge unavailable'):
         reader.conn(tmp_path / 'actions.sqlite3')
+
+
+def test_aurora_session_rows_uses_batch_fetch_and_propagates_failure(tmp_path, monkeypatch):
+    api, r, rows, calls = _fake_aurora_readers(tmp_path, monkeypatch)
+    fake = sys.modules['hermes_cli.aurora_sessions']
+    rows['s3'] = {'id': 's3', 'parent_session_id': None, 'outcome': {'kind': 'waiting'}}
+    batch_calls = []
+
+    def fake_batch(ids):
+        batch_calls.append(list(ids))
+        return {sid: rows[sid] for sid in ids if sid in rows}
+
+    monkeypatch.setattr(fake, 'get_sessions_batch', fake_batch, raising=False)
+    monkeypatch.setattr(fake, 'get_session', lambda sid: pytest.fail('must use get_sessions_batch when available'))
+    clock = [10.0]
+    monkeypatch.setattr(api.time, 'monotonic', lambda: clock[0])
+
+    # 3 uncached IDs (+ duplicate + missing) -> 1 single batch HTTP call.
+    out = r._aurora_session_outcomes(['s1', 's2', 's3', 'missing', 's1'])
+    assert out == {'s1': {'kind': 'done'}, 's2': {}, 's3': {'kind': 'waiting'}}
+    assert batch_calls == [['s1', 's2', 's3', 'missing']]
+
+    # Warm cache hit within 3s -> 0 additional calls.
+    assert r._aurora_session_outcomes(['s3', 's1', 'missing']) == {'s1': {'kind': 'done'}, 's3': {'kind': 'waiting'}}
+    assert len(batch_calls) == 1
+
+    # Batch read failure propagates and is never cached as deletion.
+    clock[0] += 4.0
+    def fail_batch(ids):
+        raise RuntimeError('batch unavailable')
+    monkeypatch.setattr(fake, 'get_sessions_batch', fail_batch)
+    with pytest.raises(RuntimeError, match='batch unavailable'):
+        r._aurora_session_outcomes(['s1', 's4'])
+    assert 's4' not in r._aurora_sessions_cache

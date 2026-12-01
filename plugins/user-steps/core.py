@@ -376,6 +376,15 @@ def _present_session_ids(ids, *, home: Optional[Path] = None, db: Optional[Path]
     aurora = _aurora_sessions_module(db_path)
     if aurora is not None:
         profile = aurora.profile_name_for_state_path(db_path)
+        batch_fn = getattr(aurora, "get_sessions_batch", None)
+        if callable(batch_fn):
+            fetched = batch_fn(wanted, profile_name=profile)
+            if not isinstance(fetched, dict):
+                fetched = {}
+            return {
+                sid for sid in wanted
+                if isinstance(fetched.get(sid), dict) and _session_matches_profile(fetched[sid], profile)
+            }
         present: set[str] = set()
         if len(wanted) <= 8:
             for sid in wanted:
@@ -5318,6 +5327,12 @@ def _absent_owner_sessions(owner: dict, sessions) -> set:
         if _aurora_sessions_active():
             from hermes_cli import aurora_sessions
 
+            batch_fn = getattr(aurora_sessions, "get_sessions_batch", None)
+            if callable(batch_fn):
+                found = batch_fn(sessions, profile_name=owner['profile'])
+                if not isinstance(found, dict):
+                    found = {}
+                return {sid for sid in sessions if sid not in found}
             absent = set()
             for sid in sessions:
                 if aurora_sessions.get_session(sid, profile_name=owner['profile']) is None:
