@@ -7,6 +7,7 @@ few seconds and can be re-run safely at any time.
 from __future__ import annotations
 
 import argparse
+import json
 import math
 import os
 from pathlib import Path
@@ -62,6 +63,7 @@ def migrate(sqlite_path: Path, dsn: str, *, now: float | None = None) -> dict[st
     try:
         with pg._connection() as conn:
             with conn.cursor() as cur:
+                cur.execute('SELECT pg_advisory_xact_lock(%s)', (pg_mod._RECONCILE_LOCK_KEY,))
                 for src_table, dst_table, cols, where_sql, params in specs:
                     if src_table not in existing_tables:
                         summary[dst_table] = {'source': 0, 'inserted': 0, 'pg_total': 0}
@@ -85,6 +87,20 @@ def migrate(sqlite_path: Path, dsn: str, *, now: float | None = None) -> dict[st
                     cur.execute(f'SELECT COUNT(*) FROM {dst_table}')
                     pg_total = int(cur.fetchone()[0])
                     summary[dst_table] = {'source': len(rows), 'inserted': inserted, 'pg_total': pg_total}
+                # Constructor's empty-target marker must not hide an older
+                # source's incomplete minute coverage. Missing legacy metadata
+                # is unknown coverage, never an invented complete history.
+                marker = now
+                if 'metadata' in existing_tables:
+                    row = sdb.execute("SELECT value FROM metadata WHERE key='hist_min_since'").fetchone()
+                    if row:
+                        marker = max(0, float(json.loads(row[0])))
+                cur.execute("SELECT value FROM latency_metadata WHERE key='hist_min_since'")
+                row = cur.fetchone()
+                marker = max(marker, float(json.loads(row[0])) if row else 0)
+                cur.execute('INSERT INTO latency_metadata (key,value) VALUES (%s,%s) '
+                            'ON CONFLICT (key) DO UPDATE SET value=EXCLUDED.value',
+                            ('hist_min_since', json.dumps(marker)))
     finally:
         sdb.close()
         pg.close()

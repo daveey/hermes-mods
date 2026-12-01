@@ -5,6 +5,33 @@ Desktop panel is separate. `span(metric, **identifier_attrs)` uses monotonic
 elapsed time and appends a private bounded JSONL journal. No bodies, tool
 arguments, queries or credentials are accepted in client spans.
 
+## PostgreSQL / Aurora opt-in and outages
+
+Storage stays in `cache/latency/series.sqlite` unless explicitly opted in via
+`HERMES_LATENCY_DATABASE_URL` or `HERMES_AURORA_DATABASE_URL` (environment first,
+then `$HERMES_HOME/aurora-cp.env`), or `HERMES_AURORA_PRIMARY=1` (local default
+`postgresql://127.0.0.1:5432/hermes_local`). Bare `DATABASE_URL` and
+`HERMES_CP_DATABASE_URL` never redirect latency writes. Install psycopg v3 for
+PostgreSQL. Invalid explicit URLs fail closed, not back to SQLite.
+
+Unavailable PostgreSQL never falls back to stale SQLite. The collector retries
+every 60 seconds; store initialization failures have a 60-second cooldown and
+single-flight admission. Connections use a two-second timeout in `open_store`;
+SQL statements and lock waits have two-second limits. HTTP reads/writes return a
+sanitized 503 with `Retry-After: 60` when storage is unavailable; the router can
+start and `/ping` remains available without PostgreSQL. Existing report caches
+may remain visible for their ordinary 15-second TTL, not as a SQLite fallback.
+Aurora-primary replaces state/board collection but retains receipt-joined local
+decision instrumentation; missing receipt sources cannot invent decisions.
+
+On upgrade, old ingest-only samples have hourly aggregates, not reconstructible
+minute timestamps. Short windows may have partial minute data during warm-up
+(up to about one hour for the supported windows; minute retention is two hours).
+SQLite and PostgreSQL expose `minute_coverage: {since, complete}` in short-window
+views and the API labels incomplete metrics `Partial minute coverage after upgrade`.
+Long-window hourly history is unaffected. Migrating both histogram tables preserves
+available minute data; no fake minute distribution is synthesized.
+
 ## Setup
 
 Install/link and enable `latency` with the normal Hermes plugin commands. The

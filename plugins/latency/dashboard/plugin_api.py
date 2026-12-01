@@ -57,20 +57,42 @@ def services():
     registry = importlib.import_module(package+'.registry')
     store = importlib.import_module(package+'.store')
     root = sampler.home()
-    return sampler, registry, store.open_store(root), root
+    try:
+        backend = store.open_store(root)
+    except Exception:
+        raise HTTPException(503, 'latency storage unavailable', headers={'Retry-After': '60'}) from None
+    return sampler, registry, backend, root
 
 
 @asynccontextmanager
 async def lifespan(app):
-    sampler, _, _, root = services()
-    sampler.start(root)
+    # Starting the retrying worker must not require a working database.
+    sampler = importlib.import_module(pkg().__name__+'.sampler')
+    sampler.start(sampler.home())
     try:
         yield
     finally:
         await asyncio.to_thread(sampler.stop)
 
 
-router = APIRouter(lifespan=lifespan)
+from fastapi.routing import APIRoute
+
+
+class StorageRoute(APIRoute):
+    def get_route_handler(self):
+        handler = super().get_route_handler()
+        async def guarded(request):
+            try:
+                return await handler(request)
+            except RuntimeError as error:
+                store = importlib.import_module(pkg().__name__+'.store')
+                if not isinstance(error, store.StoreUnavailable):
+                    raise
+                raise HTTPException(503, 'latency storage unavailable', headers={'Retry-After': '60'}) from None
+        return guarded
+
+
+router = APIRouter(lifespan=lifespan, route_class=StorageRoute)
 
 
 def build(range_key, metric=None, now=None):
@@ -101,6 +123,8 @@ def build(range_key, metric=None, now=None):
         row['collection_label'] = watch.collection_label(row, now)
         if row['collection_label'] and range_key != '90d' and store.view(definition['id'], now-90*86400, now)['n']:
             row['collection_label'] = None  # data outside the selected range is not uninstrumented
+        if not view.get('minute_coverage', {}).get('complete', True):
+            row['collection_label'] = 'Partial minute coverage after upgrade'
         row = links.enrich(row, sources)
         row['components'] = store.components(definition['id'], now-({'8d': 8*86400}.get(range_key) or RANGES[range_key]), now)
         if definition['id'] == 'turn_first':
@@ -282,6 +306,8 @@ async def ledger_events(ws: WebSocket):
                 await asyncio.wait_for(ws.receive_text(), timeout=15)
             except asyncio.TimeoutError:
                 pass
+    except HTTPException:
+        await ws.close(code=1013)
     except (WebSocketDisconnect, RuntimeError):
         return
 

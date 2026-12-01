@@ -89,12 +89,11 @@ def cycle(root, store=None, now=None, include_github=True):
     if boards is None:
         boards = [root/'kanban.db']
     paths = {}
-    if not aurora_primary:
-        for entry in boards:
-            settings = entry if isinstance(entry, dict) else {'path': entry}
-            path = Path(settings['path']).expanduser().resolve()
-            if path.exists():
-                paths.setdefault(path, settings)
+    for entry in boards:
+        settings = entry if isinstance(entry, dict) else {'path': entry}
+        path = Path(settings['path']).expanduser().resolve()
+        if path.exists():
+            paths.setdefault(path, settings)
     selected_board = [d for d in definitions if d['source'] == 'kanban']
     from . import decisions
     selected_decisions = decisions.definitions_for(definitions)
@@ -104,8 +103,9 @@ def cycle(root, store=None, now=None, include_github=True):
         owner_gateway = settings.get('gateway', config.get('gateway', 'unknown') if local else 'unknown')
         owner_profile = settings.get('profile', profile if local else None)
         board = settings.get('board')
-        collect('kanban.'+str(i), lambda p=path, g=owner_gateway, pr=owner_profile, b=board:
-                collectors.collect_board(p, store, selected_board, since, now, host, g, pr, b))
+        if not aurora_primary:
+            collect('kanban.'+str(i), lambda p=path, g=owner_gateway, pr=owner_profile, b=board:
+                    collectors.collect_board(p, store, selected_board, since, now, host, g, pr, b))
         decision_board = board or ('default' if local else None)
         if selected_decisions and decision_board:
             collect('decisions.'+str(i), lambda p=path, g=owner_gateway, pr=owner_profile, b=decision_board:
@@ -114,7 +114,7 @@ def cycle(root, store=None, now=None, include_github=True):
     if selected_board and _aurora_enabled('HERMES_AURORA_KANBAN'):
         cp_url, cp_token = _aurora_cp_url(), _aurora_cp_token()
         local_kanban = (root/'kanban.db').resolve()
-        has_local_kanban = local_kanban in paths
+        has_local_kanban = not aurora_primary and local_kanban in paths
         collect('aurora_kanban', lambda: collectors.collect_aurora_board(
             cp_url, cp_token, store, selected_board, since, now, host,
             config.get('gateway', 'unknown'), profile, 'default',
@@ -153,10 +153,10 @@ class Worker:
                     self.stop_event.wait(self.lock_retry_seconds)
             else:
                 return
-            store = open_store(self.root)
             last_github = float('-inf')
             while not self.stop_event.is_set():
                 try:
+                    store = open_store(self.root)
                     due = time.monotonic()-last_github >= 600
                     if due:
                         # Bound failed attempts too; a source error must not
@@ -164,7 +164,7 @@ class Worker:
                         last_github = time.monotonic()
                     result = cycle(self.root, store, include_github=due)
                 except Exception:
-                    _log.exception('latency collector cycle failed')
+                    _log.warning('latency collector cycle failed; retrying in 60s')
                 self.stop_event.wait(60)
 
     def stop(self):

@@ -34,6 +34,41 @@ class API(unittest.TestCase):
         self.mock.stop()
         self.temp.cleanup()
 
+    def test_cached_pg_query_failure_is_503(self):
+        import importlib
+        from unittest.mock import Mock
+        store = importlib.import_module(api.pkg().__name__+'.store')
+        backend = Mock()
+        backend.meta_get.side_effect = store.StoreUnavailable()
+        with patch.object(store, 'open_store', return_value=backend):
+            response = self.client.get('/v1/series')
+        self.assertEqual(response.status_code, 503)
+        self.assertEqual(response.headers.get('retry-after'), '60')
+
+    def test_lifespan_does_not_open_database(self):
+        import importlib
+        store = importlib.import_module(api.pkg().__name__+'.store')
+        app = FastAPI()
+        app.include_router(api.router)
+        with patch.object(store, 'open_store', side_effect=RuntimeError('private')), \
+             patch.object(self.sampler, 'start') as start, patch.object(self.sampler, 'stop') as stop:
+            with TestClient(app) as client:
+                self.assertEqual(client.get('/ping').status_code, 200)
+                self.assertEqual(client.get('/v1/series').status_code, 503)
+            start.assert_called_once_with(self.root)
+            stop.assert_called_once()
+
+    def test_pg_unavailable_is_retryable_503_without_sqlite_fallback(self):
+        import importlib
+        store = importlib.import_module(api.pkg().__name__+'.store')
+        with patch.object(store, 'open_store', side_effect=RuntimeError('private DSN')):
+            for route in ('/v1/series', '/v1/ledger', '/v1/metrics'):
+                response = self.client.get(route)
+                self.assertEqual(response.status_code, 503)
+                self.assertEqual(response.headers.get('retry-after'), '60')
+                self.assertNotIn('private', response.text)
+        self.assertFalse((self.root/'cache/latency/series.sqlite').exists())
+
     def test_all_registry_metrics_nulls_post_and_retry(self):
         response = self.client.get('/v1/series?range=7d')
         self.assertEqual(response.status_code,200,response.text)
