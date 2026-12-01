@@ -161,6 +161,7 @@ def test_kanban_receipt_pr_and_points(monkeypatch, tmp_path, case):
     path = tmp_path / '.hermes/lib/core-tools/hermes-core-wt-land'
     path.parent.mkdir(parents=True)
     path.write_text('# fixture validator')
+    path.chmod(0o600)
     receipt = {'verdict': 'approve', 'reviewed_sha': HEAD,
                'reviewed_pr': f'https://github.com/{land.REPO}/pull/7',
                'completed_at': 1767312000, 'non_blocking': []}
@@ -169,7 +170,8 @@ def test_kanban_receipt_pr_and_points(monkeypatch, tmp_path, case):
     if case == 'outstanding-points':
         receipt['non_blocking'] = ['Explain the remaining review point']
     monkeypatch.setattr(land.runpy, 'run_path', lambda *a, **k: {
-        'review_gate': lambda *a, **k: receipt})
+        'review_gate': lambda *a, **k: receipt,
+        'review_reply_guard': lambda *a, **k: (None, '')})
     api = GitHub()
     api.reviews = []  # Only the Kanban receipt supplies approval.
     if case == 'valid':
@@ -196,11 +198,13 @@ def points_fixture(monkeypatch, tmp_path, comments, completed_at=DONE, extra=Non
     path = tmp_path / '.hermes/lib/core-tools/hermes-core-wt-land'
     path.parent.mkdir(parents=True)
     path.write_text('# fixture validator')
+    path.chmod(0o600)
     receipt = {'verdict': 'approve', 'reviewed_sha': HEAD, 'completed_at': completed_at,
                'reviewed_pr': f'https://github.com/{land.REPO}/pull/7',
                'non_blocking': ['Nit (non-blocking): rename the helper'] if points is None else points}
     monkeypatch.setattr(land.runpy, 'run_path', lambda *a, **k: {
-        'review_gate': lambda *a, **k: receipt, **(extra or {})})
+        'review_gate': lambda *a, **k: receipt,
+        'review_reply_guard': lambda *a, **k: (None, ''), **(extra or {})})
     api = GitHub()
     api.reviews = []
     api.comments = comments
@@ -377,6 +381,7 @@ def test_kanban_adapter_requires_validator_and_exact_receipt(monkeypatch, tmp_pa
     path = tmp_path / '.hermes/lib/core-tools/hermes-core-wt-land'
     path.parent.mkdir(parents=True)
     path.write_text('# fixture validator')
+    path.chmod(0o600)
     calls = []
 
     def validate(reader, repo, pr, head, branch, base, task, **kwargs):
@@ -385,12 +390,14 @@ def test_kanban_adapter_requires_validator_and_exact_receipt(monkeypatch, tmp_pa
         return {'verdict': 'approve', 'reviewed_sha': head,
                 'reviewed_pr': f'https://github.com/{repo}/pull/7'}
 
-    monkeypatch.setattr(land.runpy, 'run_path', lambda *a, **k: {'review_gate': validate})
+    monkeypatch.setattr(land.runpy, 'run_path', lambda *a, **k: {
+        'review_gate': validate, 'review_reply_guard': lambda *a, **k: (None, '')})
     assert land.land(7, HEAD, 'review', 'implementation', read=api)['merged']
     assert calls[0][-1] == {'impl_task': 'implementation', 'approved_sha': '', 'pr_reuse_s': 0.0}
     api = GitHub()
-    monkeypatch.setattr(land.runpy, 'run_path', lambda *a, **k: {'review_gate': lambda *a, **k: {
-        'verdict': 'approve', 'reviewed_sha': 'c' * 40}})
+    monkeypatch.setattr(land.runpy, 'run_path', lambda *a, **k: {
+        'review_gate': lambda *a, **k: {'verdict': 'approve', 'reviewed_sha': 'c' * 40},
+        'review_reply_guard': lambda *a, **k: (None, '')})
     with pytest.raises(land.Refused): land.land(7, HEAD, 'review', 'implementation', read=api)
     assert not api.writes
 
