@@ -175,7 +175,42 @@ def _use_aurora_kanban(home: Optional[Path]) -> bool:
         return os.environ.get("HERMES_AURORA_PRIMARY", "").strip().lower() in ("1", "true", "yes", "on")
 
 
-def session_keys(state_db: Optional[Path], session_id: str) -> set[str]:
+# No new HTTP work after this shared deadline. Each request also gets the remaining
+# timeout; fixed call/detail limits bound work even on a very fast server.
+AURORA_SCAN_SECONDS = 2.0
+AURORA_SCAN_CALLS = 24
+AURORA_SCAN_DETAILS = 12
+
+
+class _ScanBudget:
+    def __init__(self):
+        self.deadline = time.monotonic() + AURORA_SCAN_SECONDS
+        self.calls = 0
+
+    def take(self):
+        remaining = self.deadline - time.monotonic()
+        if remaining <= 0 or self.calls >= AURORA_SCAN_CALLS:
+            raise TimeoutError("follow-through scan budget exhausted")
+        self.calls += 1
+        return remaining
+
+    def expired(self):
+        return time.monotonic() >= self.deadline or self.calls >= AURORA_SCAN_CALLS
+
+
+def _session_json(path, params, budget):
+    # The public session wrappers have no per-call timeout argument. Use their
+    # authenticated client without mutating its shared timeout or process env.
+    from hermes_cli import aurora_sessions as _as
+    response = _as._get_client().get(path, params=params, timeout=budget.take())
+    response.raise_for_status()
+    data = response.json()
+    if not isinstance(data, dict):
+        raise ValueError("invalid session response")
+    return data
+
+
+def session_keys(state_db: Optional[Path], session_id: str, _budget=None) -> set[str]:
     """The ids a chat's kanban subscriptions may carry: its own id, its stored session_key and its ancestors
     (compression can rotate the agent session id under one chat)."""
     keys = {session_id} if session_id else set()
@@ -188,7 +223,13 @@ def session_keys(state_db: Optional[Path], session_id: str) -> set[str]:
             seen = 0
             while cur and seen < 20:
                 seen += 1
-                row = _as.get_session(cur)
+                if _budget is None:
+                    row = _as.get_session(cur)
+                else:
+                    data = _session_json(f"/v1/sessions/{cur}", {}, _budget)
+                    row = data.get("session")
+                    if isinstance(row, dict):
+                        row = dict(row, _lineage_ids=data.get("lineage_ids") or [])
                 if not isinstance(row, dict):
                     break
                 if row.get("session_key"):
@@ -363,16 +404,85 @@ def _in_flight(sub, ev, now: float) -> bool:
     return now - float(sub["inflight_at"] or ev["created_at"] or 0) < NOTICE_CLAIM_STALE_S
 
 
-def _open_followups_aurora(state_db: Optional[Path], keys: set[str], now: float, max_age_s: float) -> list[dict]:
+class _NoticeWindow:
+    """One shared set of reads; absence is proven only by a complete window."""
+    def __init__(self, keys, budget, session_id=None):
+        self.histories = []
+        self.admissions = []
+        self.admissions_complete = True
+        self.complete = True
+        # All discovery keys are ancestors or routing aliases of session_id.
+        # include_ancestors covers those histories in one request; admissions
+        # are addressed by each target key and must be read separately.
+        for key in ([session_id] if session_id else sorted(keys)):
+            try:
+                data = _session_json(f"/v1/sessions/{key}/messages", dict(
+                    limit=500, offset=0, order="latest", channel="all",
+                    include_ancestors="true"), budget)
+                rows = data.get("messages")
+                if not isinstance(rows, list) or not all(isinstance(r, dict) for r in rows):
+                    raise ValueError("invalid messages")
+                self.histories.append(rows)
+            except Exception:
+                self.complete = False
+        for key in sorted(keys):
+            try:
+                data = _session_json(f"/v1/sessions/{key}/admissions", dict(
+                    pending_only="true", status="queued", limit=100), budget)
+                rows = data.get("admissions")
+                if not isinstance(rows, list) or len(rows) >= 100:
+                    raise ValueError("incomplete admissions")
+                self.admissions.extend(rows)
+            except Exception:
+                self.admissions_complete = False
+            if budget.expired():
+                self.complete = False
+                self.admissions_complete = False
+                break
+
+    def seen_or_unknown(self, tid, completed_at, parse_time):
+        needles = _completion_notices(tid)
+        if not self.complete or not self.admissions_complete:
+            return True
+        for rows in self.histories:
+            if any(any(n in str(r.get("content") or "") for n in needles) for r in rows):
+                return True
+            if len(rows) >= 500:
+                # No cursor/has_more is exposed by the public wrapper. A full
+                # latest page cannot prove absence unless it reaches completion.
+                stamps = [parse_time(r.get("timestamp") or r.get("created_at")) for r in rows]
+                if not stamps or any(s is None for s in stamps) or min(stamps) > completed_at:
+                    return True
+        return False
+
+    def queued(self, tid):
+        for row in self.admissions:
+            if isinstance(row, dict):
+                hit = _match_admission_row(row, tid, _completion_notices(tid))
+                if hit is not None:
+                    return hit
+        return None
+
+
+def _open_followups_aurora(state_db: Optional[Path], keys: set[str], now: float, max_age_s: float,
+                           _budget=None, _session_id=None) -> list[dict]:
     found: list[dict] = []
-    if not keys:
+    budget = _budget or _ScanBudget()
+    if not keys or budget.expired():
         return found
     try:
         from hermes_cli import aurora_kanban as _ak  # type: ignore
-        client = _ak.AuroraKanbanClient(timeout_s=5.0)
+        client = _ak.AuroraKanbanClient(timeout_s=budget.take())
         cards = client.list_cards(include_terminal=True, limit=500)
     except Exception:
         return found
+    # The current cards API has no offset/cursor. A saturated inventory is
+    # unknown: an omitted successor/follow-up could suppress any reminder.
+    # Never turn a partial board into a false absence claim.
+    if not isinstance(cards, list) or len(cards) >= 500 or budget.expired():
+        return found
+    notices = None
+    details = 0
     known_tasks = {str(c.get("id") or "") for c in cards if isinstance(c, dict) and c.get("id")}
     followup_parents: set[str] = set()
     for c in cards:
@@ -393,7 +503,7 @@ def _open_followups_aurora(state_db: Optional[Path], keys: set[str], now: float,
         if not isinstance(c, dict) or c.get("status") != "done":
             continue
         tid = str(c.get("id") or "")
-        if not tid:
+        if not tid or tid in followup_parents:
             continue
         linked = set(_ak._card_linked_sessions(c))
         if not (linked & keys):
@@ -401,10 +511,18 @@ def _open_followups_aurora(state_db: Optional[Path], keys: set[str], now: float,
         completed_at = _ak._parse_iso_epoch_s(c.get("completed_at")) or _ak._parse_iso_epoch_s(c.get("updated_at"))
         if not completed_at or now - completed_at > max_age_s:
             continue
+        if budget.expired() or details >= AURORA_SCAN_DETAILS:
+            break
+        if notices is None:
+            notices = _NoticeWindow(keys, budget, _session_id)
         try:
+            client.timeout_s = budget.take()
+            details += 1
             raw_detail = client.get_card(tid)
         except Exception:
-            raw_detail = {}
+            continue  # unknown detail may contain a resolved marker
+        if budget.expired():
+            break
         card_full = (raw_detail.get("card") if isinstance(raw_detail, dict) else None) or c
         runs_raw = (raw_detail.get("runs") if isinstance(raw_detail, dict) else None) or []
         comments_raw = (raw_detail.get("comments") if isinstance(raw_detail, dict) else None) or []
@@ -434,8 +552,8 @@ def _open_followups_aurora(state_db: Optional[Path], keys: set[str], now: float,
         owning_in_keys = str(card_full.get("owning_session_id") or "") in keys
         owed_notice = owning_in_keys or (linked_at is None and created_at <= completed_at) or (
             linked_at is not None and linked_at <= completed_at)
-        missed = owed_notice and not any(_seen_in_chat(state_db, keys, text) for text in _completion_notices(tid))
-        queued = _queued_admission(state_db, keys, tid) if missed else None
+        missed = owed_notice and not notices.seen_or_unknown(tid, completed_at, _ak._parse_iso_epoch_s)
+        queued = notices.queued(tid) if missed else None
         if queued is not None:
             missed = False
         if resolved or followup or not (undelivered or missed or unresolved_successor):
@@ -456,9 +574,11 @@ def open_followups(home: Path, state_db: Optional[Path], session_id: str, now: O
     has delivered yet, plus completions whose notice never reached this chat (only when the chat was already
     subscribed at completion). Newest first."""
     now = time.time() if now is None else now
-    keys = session_keys(state_db, session_id)
     if _use_aurora_kanban(home):
-        return _open_followups_aurora(state_db, keys, now, max_age_s)
+        budget = _ScanBudget()
+        keys = session_keys(state_db, session_id, _budget=budget)
+        return _open_followups_aurora(state_db, keys, now, max_age_s, _budget=budget, _session_id=session_id)
+    keys = session_keys(state_db, session_id)
     found: list[dict] = []
     dbs = kanban_dbs(home)
     # Include every readable board, independent of subscriptions and task state.
