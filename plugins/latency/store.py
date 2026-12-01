@@ -11,11 +11,14 @@ from contextlib import contextmanager
 from datetime import datetime
 import json
 import math
+import os
 from pathlib import Path
 import sqlite3
+import threading
 from zoneinfo import ZoneInfo
 
 RETENTION_SECONDS = 90 * 86400
+MIN_RETENTION_SECONDS = 7200
 _LOG_RATIO = math.log(1.005)
 _ZERO = -1000000
 
@@ -111,6 +114,9 @@ class Store:
                 CREATE TABLE IF NOT EXISTS hist(metric TEXT, host TEXT, hour INTEGER,
                     bucket INTEGER, n INTEGER NOT NULL, PRIMARY KEY(metric,host,hour,bucket));
                 CREATE INDEX IF NOT EXISTS hist_hour ON hist(hour);
+                CREATE TABLE IF NOT EXISTS hist_min(metric TEXT, host TEXT, minute INTEGER,
+                    bucket INTEGER, n INTEGER NOT NULL, PRIMARY KEY(metric,host,minute,bucket));
+                CREATE INDEX IF NOT EXISTS hist_min_minute ON hist_min(minute);
                 CREATE TABLE IF NOT EXISTS slow(id TEXT PRIMARY KEY, metric TEXT, day INTEGER,
                     start REAL, dur REAL, sample TEXT);
                 CREATE INDEX IF NOT EXISTS slow_group ON slow(metric,day,dur);
@@ -143,10 +149,15 @@ class Store:
                     continue
                 inserted += 1
                 hour = math.floor(sample['start'] / 3600) * 3600
+                minute = math.floor(sample['start'] / 60) * 60
                 day = math.floor(sample['start'] / 86400) * 86400
+                bucket = _bucket(sample['dur_ms'])
                 db.execute('''INSERT INTO hist VALUES (?,?,?,?,1)
                     ON CONFLICT(metric,host,hour,bucket) DO UPDATE SET n=n+1''',
-                           (sample['metric'], sample['host'], hour, _bucket(sample['dur_ms'])))
+                           (sample['metric'], sample['host'], hour, bucket))
+                db.execute('''INSERT INTO hist_min VALUES (?,?,?,?,1)
+                    ON CONFLICT(metric,host,minute,bucket) DO UPDATE SET n=n+1''',
+                           (sample['metric'], sample['host'], minute, bucket))
                 db.execute('INSERT INTO slow VALUES (?,?,?,?,?,?)',
                            (sample['id'], sample['metric'], day, sample['start'],
                             sample['dur_ms'], json.dumps(sample, allow_nan=False)))
@@ -159,7 +170,7 @@ class Store:
                 db.execute('INSERT OR REPLACE INTO cursors VALUES (?,?)', (source, encoded_cursor))
         return inserted
 
-    def reconcile(self, samples, metrics, source, cursor, observed_ids):
+    def reconcile(self, samples, metrics, source, cursor, observed_ids, now=None):
         """Replace mutable logical observations, atomically migrating legacy metrics.
 
         Unlike append-only spans, board completions and Actions reruns can change.
@@ -174,6 +185,18 @@ class Store:
         encoded = json.dumps(cursor, allow_nan=False)
         incoming = {s['id']: s for s in samples}
         observed_ids = set(observed_ids) | incoming.keys()
+        ref_now = now
+        if ref_now is None and isinstance(cursor, dict):
+            at = cursor.get('at')
+            if isinstance(at, (int, float)) and not isinstance(at, bool) and math.isfinite(at):
+                ref_now = at
+        if ref_now is None and samples:
+            ref_now = max(s['start'] for s in samples)
+        min_cutoff = (
+            math.floor((_number(ref_now, 'now') - MIN_RETENTION_SECONDS) / 60) * 60
+            if ref_now is not None
+            else None
+        )
         changed, groups = 0, set()
         with self._connection() as db:
             db.execute('BEGIN IMMEDIATE')
@@ -183,18 +206,28 @@ class Store:
             for metric in metrics:
                 marker = 'event-semantics-v2:' + metric
                 if db.execute('SELECT 1 FROM metadata WHERE key=?', (marker,)).fetchone() is None:
-                    for table in ('hist', 'slow', 'contributions'):
+                    for table in ('hist', 'hist_min', 'slow', 'contributions'):
                         db.execute(f'DELETE FROM {table} WHERE metric=?', (metric,))
                     db.execute('INSERT INTO metadata VALUES (?,?)', (marker, 'true'))
             def adjust(s, delta):
                 hour = math.floor(s['start']/3600)*3600
-                key = (s['metric'], s['host'], hour, _bucket(s['dur_ms']))
+                b = _bucket(s['dur_ms'])
+                key = (s['metric'], s['host'], hour, b)
                 if delta < 0:
                     db.execute('UPDATE hist SET n=n-1 WHERE metric=? AND host=? AND hour=? AND bucket=?', key)
                     db.execute('DELETE FROM hist WHERE metric=? AND host=? AND hour=? AND bucket=? AND n=0', key)
                 else:
                     db.execute('''INSERT INTO hist VALUES (?,?,?,?,1)
                         ON CONFLICT(metric,host,hour,bucket) DO UPDATE SET n=n+1''', key)
+                minute = math.floor(s['start']/60)*60
+                if min_cutoff is None or minute >= min_cutoff:
+                    mkey = (s['metric'], s['host'], minute, b)
+                    if delta < 0:
+                        db.execute('UPDATE hist_min SET n=n-1 WHERE metric=? AND host=? AND minute=? AND bucket=?', mkey)
+                        db.execute('DELETE FROM hist_min WHERE metric=? AND host=? AND minute=? AND bucket=? AND n=0', mkey)
+                    else:
+                        db.execute('''INSERT INTO hist_min VALUES (?,?,?,?,1)
+                            ON CONFLICT(metric,host,minute,bucket) DO UPDATE SET n=n+1''', mkey)
                 groups.add((s['metric'], math.floor(s['start']/86400)*86400))
             for identity in observed_ids:
                 old = db.execute('SELECT sample FROM contributions WHERE id=?', (identity,)).fetchone()
@@ -223,12 +256,19 @@ class Store:
             # can later win the process-shared lock and append new/attempt IDs
             # via legacy ingest. Heal ALL hours, including legacy-only hours and
             # unchanged replays, rather than leaving silent 90-day double counts.
+            # Keep hist_min strictly bounded to the 2h retention window so
+            # reconcile() and prune() agree and never thrash all-time rows.
             for metric in metrics:
                 expected = defaultdict(int)
+                expected_min = defaultdict(int)
                 days = set()
                 for host, start, dur in db.execute(
                         'SELECT host,start,dur FROM contributions WHERE metric=?', (metric,)):
-                    expected[(host,math.floor(start/3600)*3600,_bucket(dur))] += 1
+                    b = _bucket(dur)
+                    expected[(host,math.floor(start/3600)*3600,b)] += 1
+                    minute = math.floor(start/60)*60
+                    if min_cutoff is None or minute >= min_cutoff:
+                        expected_min[(host,minute,b)] += 1
                     days.add(math.floor(start/86400)*86400)
                 actual = {(host,hour,bucket):n for host,hour,bucket,n in db.execute(
                     'SELECT host,hour,bucket,n FROM hist WHERE metric=?', (metric,))}
@@ -238,6 +278,14 @@ class Store:
                     db.executemany('INSERT INTO hist VALUES (?,?,?,?,?)',
                                    [(metric,host,hour,bucket,n) for (host,hour,bucket),n in expected.items()])
                     groups.update((metric,day) for day in days)
+                if min_cutoff is not None:
+                    db.execute('DELETE FROM hist_min WHERE metric=? AND minute<?', (metric, min_cutoff))
+                actual_min = {(host,minute,bucket):n for host,minute,bucket,n in db.execute(
+                    'SELECT host,minute,bucket,n FROM hist_min WHERE metric=?', (metric,))}
+                if actual_min != expected_min:
+                    db.execute('DELETE FROM hist_min WHERE metric=?', (metric,))
+                    db.executemany('INSERT INTO hist_min VALUES (?,?,?,?,?)',
+                                   [(metric,host,minute,bucket,n) for (host,minute,bucket),n in expected_min.items()])
             # Remove every old group before any refill: the same identity can
             # move between days, regardless of hash-dependent set iteration order.
             for metric, day in groups:
@@ -265,13 +313,16 @@ class Store:
             db.execute('INSERT OR REPLACE INTO metadata VALUES (?,?)', (key, encoded))
 
     def prune(self, now):
-        cutoff = _number(now, 'now') - RETENTION_SECONDS
+        now_num = _number(now, 'now')
+        cutoff = now_num - RETENTION_SECONDS
+        min_cutoff = math.floor((now_num - MIN_RETENTION_SECONDS) / 60) * 60
         with self._connection() as db:
             db.execute('BEGIN IMMEDIATE')
             for table, field in (('identities', 'start'), ('slow', 'start'), ('contributions', 'start')):
                 db.execute(f'DELETE FROM {table} WHERE {field} < ?', (cutoff,))
             # Keep the boundary hour: it can contain observations newer than cutoff.
             db.execute('DELETE FROM hist WHERE hour + 3600 <= ?', (cutoff,))
+            db.execute('DELETE FROM hist_min WHERE minute < ?', (min_cutoff,))
 
     def components(self, parent, since, until):
         """Per-turn parts of `parent` (metrics named `parent~part`) for [since, until).
@@ -281,12 +332,21 @@ class Store:
         edges, so shares carry the same 0.5% bound as quantiles).
         """
         since, until = _number(since, 'since'), _number(until, 'until')
+        sub_hour = until - since <= 3600
         lower = math.floor(since / 3600) * 3600
+        lower_min = math.floor(since / 60) * 60
         with self._connection() as db:
-            encoded = db.execute('''SELECT json_group_array(json_array(metric,bucket,n)) FROM
-                (SELECT metric,bucket,SUM(n) n FROM hist WHERE metric>? AND metric<? AND hour>=? AND hour<?
-                 GROUP BY metric,bucket)''',
-                (parent + '~', parent + '\x7f', lower, until if until > since else lower)).fetchone()[0]
+            encoded = '[]'
+            if sub_hour:
+                encoded = db.execute('''SELECT json_group_array(json_array(metric,bucket,n)) FROM
+                    (SELECT metric,bucket,SUM(n) n FROM hist_min WHERE metric>? AND metric<? AND minute>=? AND minute<?
+                     GROUP BY metric,bucket)''',
+                    (parent + '~', parent + '\x7f', lower_min, until if until > since else lower_min)).fetchone()[0]
+            if encoded == '[]':
+                encoded = db.execute('''SELECT json_group_array(json_array(metric,bucket,n)) FROM
+                    (SELECT metric,bucket,SUM(n) n FROM hist WHERE metric>? AND metric<? AND hour>=? AND hour<?
+                     GROUP BY metric,bucket)''',
+                    (parent + '~', parent + '\x7f', lower, until if until > since else lower)).fetchone()[0]
         hists = defaultdict(lambda: defaultdict(int))
         for metric, bucket, n in json.loads(encoded):
             hists[metric[len(parent) + 1:]][bucket] += n
@@ -306,25 +366,155 @@ class Store:
         if until < since:
             raise ValueError('until must not precede since')
         zone = ZoneInfo(timezone)
+        sub_hour = until - since <= 3600
         lower = math.floor(since / 3600) * 3600
+        lower_min = math.floor(since / 60) * 60
         with self._connection() as db:
             # sqlite3_step drops/reacquires the GIL for every returned row.
             # Under CPU contention thousands of histogram rows can therefore
             # take seconds despite milliseconds of reader CPU. Materialize the
             # same triples inside SQLite and cross into Python once; json.loads
             # preserves integer counts (including those above 2**53) exactly.
+            min_rows = []
+            use_min = False
+            if sub_hour:
+                min_encoded = db.execute('''SELECT json_group_array(json_array(minute,bucket,n))
+                    FROM hist_min WHERE metric=? AND minute>=? AND minute<?''',
+                    (metric, lower_min, until if until > since else lower_min)).fetchone()[0]
+                min_rows = json.loads(min_encoded)
+                if min_rows:
+                    use_min = True
+                else:
+                    oldest_min = db.execute('SELECT MIN(minute) FROM hist_min').fetchone()[0]
+                    if oldest_min is not None and oldest_min <= lower_min:
+                        use_min = True
             encoded = db.execute('''SELECT json_group_array(json_array(hour,bucket,n))
                 FROM hist WHERE metric=? AND hour>=? AND hour<?''',
                 (metric, lower, until if until > since else lower)).fetchone()[0]
             rows = json.loads(encoded)
             slow = db.execute('''SELECT sample FROM slow WHERE metric=? AND start>=? AND start<?
                 ORDER BY dur DESC,id LIMIT 20''', (metric, since, until)).fetchall()
-        total, days, hours = defaultdict(int), defaultdict(lambda: defaultdict(int)), defaultdict(lambda: defaultdict(int))
-        for hour, bucket, n in rows:
-            total[bucket] += n
-            days[datetime.fromtimestamp(hour, zone).date().isoformat()][bucket] += n
-            hours[hour][bucket] += n
-        return {**_stats(total),
-                'series': [{'day': day, **_stats(hist)} for day, hist in sorted(days.items())],
-                'hours': [{'hour': hour, **_stats(hist)} for hour, hist in sorted(hours.items())],
-                'slowest': [json.loads(row[0]) for row in slow]}
+        total, days, hours, minutes = (
+            defaultdict(int),
+            defaultdict(lambda: defaultdict(int)),
+            defaultdict(lambda: defaultdict(int)),
+            defaultdict(lambda: defaultdict(int)),
+        )
+        if use_min:
+            for minute, bucket, n in min_rows:
+                hour = math.floor(minute / 3600) * 3600
+                total[bucket] += n
+                days[datetime.fromtimestamp(minute, zone).date().isoformat()][bucket] += n
+                hours[hour][bucket] += n
+                minutes[minute][bucket] += n
+        else:
+            for hour, bucket, n in rows:
+                total[bucket] += n
+                days[datetime.fromtimestamp(hour, zone).date().isoformat()][bucket] += n
+                hours[hour][bucket] += n
+        result = {**_stats(total),
+                  'series': [{'day': day, **_stats(hist)} for day, hist in sorted(days.items())],
+                  'hours': [{'hour': hour, **_stats(hist)} for hour, hist in sorted(hours.items())],
+                  'slowest': [json.loads(row[0]) for row in slow]}
+        if sub_hour:
+            result['minutes'] = [{'minute': minute, **_stats(hist)} for minute, hist in sorted(minutes.items())]
+        return result
+
+    def hist_rows_since(self, since_hour_end, until):
+        with self._connection() as db:
+            return db.execute(
+                'SELECT metric,host,hour,bucket,n FROM hist WHERE hour+3600>? AND hour<?',
+                (since_hour_end, until),
+            ).fetchall()
+
+    def ingest_turn_spans(self, admitted, now, retention, max_traces):
+        inserted = 0
+        with self._connection() as db:
+            db.execute('CREATE TABLE IF NOT EXISTS turn_spans '
+                       '(trace TEXT, span TEXT, start REAL, sample TEXT, PRIMARY KEY(trace,span,sample))')
+            for row in admitted:
+                inserted += db.execute('INSERT OR IGNORE INTO turn_spans VALUES (?,?,?,?)',
+                                       (row['trace_id'], row['span_id'], row['start'], json.dumps(row, sort_keys=True))).rowcount
+            db.execute('DELETE FROM turn_spans WHERE start<?', (now - retention,))
+            db.execute('DELETE FROM turn_spans WHERE trace NOT IN '
+                       '(SELECT trace FROM turn_spans GROUP BY trace ORDER BY MAX(start) DESC,trace LIMIT ?)', (max_traces,))
+            db.execute('DELETE FROM turn_spans WHERE rowid NOT IN '
+                       '(SELECT rowid FROM turn_spans ORDER BY start DESC,rowid DESC LIMIT ?)', (max_traces * 10,))
+        return inserted
+
+    def latest_turn_span_rows(self, since, until):
+        with self._connection() as db:
+            exists = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='turn_spans'").fetchone()
+            if not exists:
+                return []
+            roots = db.execute('SELECT trace,sample FROM turn_spans WHERE start>=? AND start<=? '
+                               'ORDER BY start DESC,trace,span', (since, until))
+            trace = next((t for t, raw in roots if json.loads(raw)['metric'] == 'turn.send'), None)
+            if trace is None:
+                return []
+            return [json.loads(raw) for (raw,) in db.execute('SELECT sample FROM turn_spans WHERE trace=?', (trace,))]
+
+
+_PG_CACHE_LOCK = threading.Lock()
+_PG_STORES = {}
+_TRUTHY = frozenset({'1', 'true', 'yes', 'on'})
+
+
+def _read_env_file(path):
+    values = {}
+    try:
+        text = Path(path).read_text(encoding='utf-8')
+    except OSError:
+        return values
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith('#'):
+            continue
+        if line.startswith('export '):
+            line = line[7:].strip()
+        if '=' not in line:
+            continue
+        k, v = line.split('=', 1)
+        k = k.strip()
+        v = v.strip().strip('"').strip("'")
+        if k and v:
+            values[k] = v
+    return values
+
+
+def resolve_pg_dsn(root=None):
+    """Resolve PostgreSQL DSN for latency storage (env first, then root/aurora-cp.env)."""
+    for key in ('HERMES_LATENCY_DATABASE_URL', 'HERMES_AURORA_DATABASE_URL', 'DATABASE_URL', 'HERMES_CP_DATABASE_URL'):
+        val = (os.environ.get(key) or '').strip()
+        if val.startswith(('postgres://', 'postgresql://')):
+            return val
+    if root is not None:
+        env_vals = _read_env_file(Path(root) / 'aurora-cp.env')
+        for key in ('HERMES_LATENCY_DATABASE_URL', 'HERMES_AURORA_DATABASE_URL', 'DATABASE_URL', 'HERMES_CP_DATABASE_URL'):
+            val = (env_vals.get(key) or '').strip()
+            if val.startswith(('postgres://', 'postgresql://')):
+                return val
+    if os.environ.get('HERMES_AURORA_PRIMARY', '').strip().lower() in _TRUTHY:
+        return 'postgresql://127.0.0.1:5432/hermes_local'
+    return None
+
+
+def open_store(root):
+    """Return PgStore when Postgres/Aurora is configured (zero SQLite), else SQLite Store."""
+    root = Path(root)
+    dsn = resolve_pg_dsn(root)
+    if dsn:
+        with _PG_CACHE_LOCK:
+            cached = _PG_STORES.get(dsn)
+            if cached is not None and not getattr(cached, '_closed', False):
+                return cached
+        from .pg_store import PgStore
+        pg = PgStore(dsn)
+        with _PG_CACHE_LOCK:
+            existing = _PG_STORES.get(dsn)
+            if existing is not None and not getattr(existing, '_closed', False):
+                pg.close()
+                return existing
+            _PG_STORES[dsn] = pg
+            return pg
+    return Store(root / 'cache/latency/series.sqlite')

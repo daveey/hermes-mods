@@ -49,8 +49,20 @@ class API(unittest.TestCase):
         self.assertEqual(metric['n'],1)
         self.assertGreaterEqual(metric['p90'],123)
         self.assertLess(metric['p90'],124)
-        for value in ('24h','7d','30d','90d'):
-            self.assertEqual(self.client.get('/v1/series?range='+value).status_code,200)
+        for value in ('10m','1h','24h','7d','30d','90d'):
+            r = self.client.get('/v1/series?range='+value)
+            self.assertEqual(r.status_code,200)
+            self.assertEqual(r.json()['range'], value)
+        # Default range is 1h, and sub-hour ranges (10m, 1h) return minute-bucketed series
+        default_series = self.client.get('/v1/series').json()
+        self.assertEqual(default_series['range'], '1h')
+        self.assertEqual(default_series['bucket_seconds'], 60)
+        default_ledger = self.client.get('/v1/ledger').json()
+        self.assertEqual(default_ledger['range'], '1h')
+        m10 = self.client.get('/v1/series?range=10m&metric=ui.session_switch').json()
+        self.assertEqual(m10['bucket_seconds'], 60)
+        self.assertEqual(m10['metrics'][0]['n'], 1)
+        self.assertEqual(len(m10['metrics'][0]['minutes']), 1)
 
     def test_malformed_spans_are_400_and_write_nothing(self):
         for body in ({},[],{'spans':[]},{'spans':[{}]}, {'spans':[{'metric':'turn_first'}]}, {'spans':[{'metric':'ui.session_switch','body':'private'}]}):

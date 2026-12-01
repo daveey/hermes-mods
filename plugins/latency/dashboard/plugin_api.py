@@ -29,7 +29,7 @@ def invalidate_cache():
         _cache_generation += 1
         _cache.clear()
         _gateway_cache = None
-RANGES = {'24h': 86400, '7d': 7*86400, '30d': 30*86400, '90d': 90*86400}
+RANGES = {'10m': 600, '1h': 3600, '24h': 86400, '7d': 7*86400, '30d': 30*86400, '90d': 90*86400}
 MAX_BODY = 256*1024
 
 
@@ -57,7 +57,7 @@ def services():
     registry = importlib.import_module(package+'.registry')
     store = importlib.import_module(package+'.store')
     root = sampler.home()
-    return sampler, registry, store.Store(root/'cache/latency/series.sqlite'), root
+    return sampler, registry, store.open_store(root), root
 
 
 @asynccontextmanager
@@ -109,7 +109,8 @@ def build(range_key, metric=None, now=None):
             row.update(turn_trace=trace, stages=trace['stages'])
         rows.append(row)
     return dict(api=1, range=range_key, at=now, timezone='America/Los_Angeles',
-                quantile_relative_error=0.005, bucket_seconds=3600, metrics=rows,
+                quantile_relative_error=0.005,
+                bucket_seconds=60 if RANGES.get(range_key, 86400) <= 3600 else 3600, metrics=rows,
                 collection=store.meta_get('last_cycle'))
 
 
@@ -187,7 +188,7 @@ async def async_ledger(range_key):
 
 
 @router.get('/v1/ledger')
-async def get_ledger(range: str = Query('7d')):
+async def get_ledger(range: str = Query('1h')):
     if range not in RANGES:
         raise HTTPException(400, 'invalid range')
     return await async_ledger(range)
@@ -262,7 +263,7 @@ async def ledger_events(ws: WebSocket):
         authorized = _ws_auth_ok(ws)
     except Exception:
         authorized = False
-    range_key = ws.query_params.get('range', '7d')
+    range_key = ws.query_params.get('range', '1h')
     if not authorized or range_key not in RANGES:
         await ws.close(code=1008)
         return
@@ -291,9 +292,9 @@ async def ping():
 
 
 @router.get('/v1/series')
-async def series(range: str = Query('7d'), metric: str | None = Query(None)):
+async def series(range: str = Query('1h'), metric: str | None = Query(None)):
     if range not in RANGES:
-        raise HTTPException(400, 'range must be 24h, 7d, 30d or 90d')
+        raise HTTPException(400, 'range must be 10m, 1h, 24h, 7d, 30d or 90d')
     try:
         return await async_cached(range, metric)
     except ValueError as error:

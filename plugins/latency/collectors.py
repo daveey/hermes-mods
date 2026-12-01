@@ -6,11 +6,15 @@ changed tasks, including old tasks that finish after the initial backfill.
 """
 from collections import defaultdict
 from contextlib import closing
+from datetime import datetime
 import hashlib
 import json
+import math
 from pathlib import Path
 import re
 import sqlite3
+import urllib.parse
+import urllib.request
 
 NOTICES = {'kanban_notice', 'internal_notification', 'process_complete',
            'async_delegation_complete', 'loop_tick', 'auto_continue'}
@@ -62,10 +66,14 @@ def state_samples(rows, definitions, source_id='state', host='local', gateway='l
         pending = {}
         for m in clean:
             if m['role'] == 'assistant' and m.get('tool_calls'):
-                try:
-                    calls = json.loads(m['tool_calls'])
-                except (TypeError, ValueError):
-                    calls = []
+                raw_calls = m['tool_calls']
+                if isinstance(raw_calls, list):
+                    calls = raw_calls
+                else:
+                    try:
+                        calls = json.loads(raw_calls)
+                    except (TypeError, ValueError):
+                        calls = []
                 for call in calls if isinstance(calls, list) else []:
                     if not isinstance(call, dict):
                         continue
@@ -210,7 +218,162 @@ def collect_board(path, store, definitions, since, until, host='local', gateway=
     # A recently archived old card is not an authoritative deletion of its retained
     # observation merely because its creation falls outside this backfill window.
     return store.reconcile(samples, [d['id'] for d in definitions], cursor_key,
-                           {'id': ceiling, 'at': until}, [])
+                           {'id': ceiling, 'at': until}, [], now=until)
+
+
+def _iso_to_epoch(val):
+    if val is None or val == '' or isinstance(val, bool):
+        return None
+    if isinstance(val, (int, float)):
+        ts = float(val)
+        if not math.isfinite(ts):
+            return None
+        return ts / 1000.0 if ts > 1e12 else ts
+    if isinstance(val, str):
+        raw = val.strip()
+        if not raw:
+            return None
+        try:
+            ts = datetime.fromisoformat(raw.replace('Z', '+00:00')).timestamp()
+            return float(ts) if math.isfinite(ts) else None
+        except ValueError:
+            return None
+    return None
+
+
+def _aurora_get(cp_url, cp_token, path, timeout=10.0):
+    url = cp_url.rstrip('/') + path
+    headers = {'Accept': 'application/json'}
+    if cp_token:
+        headers['Authorization'] = 'Bearer ' + str(cp_token)
+    req = urllib.request.Request(url, headers=headers)
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode('utf-8'))
+
+
+def collect_aurora_state(cp_url, cp_token, store, definitions, since, until,
+                         host='local', gateway='local', profile=None,
+                         source_id=None, fetch=None):
+    """Collect interactive desktop turn/tool latencies from Aurora control-plane."""
+    base = str(cp_url).rstrip('/')
+    source = source_id or ('aurora-state:' + base)
+    from .registry import fingerprint
+    cursor_key = 'aurora-state:' + base + ':' + fingerprint(definitions) + ':components-v1'
+    previous = store.cursor(cursor_key) or {}
+    prev_sessions = previous.get('sessions') if isinstance(previous.get('sessions'), dict) else {}
+    get = fetch or (lambda path: _aurora_get(base, cp_token, path))
+
+    listing = get('/v1/sessions?source=desktop&order=recent&min_messages=1&limit=200&include_archived=true')
+    sessions = listing.get('sessions') if isinstance(listing, dict) else []
+    next_sessions = dict(prev_sessions)
+    samples = []
+
+    for sess in sessions if isinstance(sessions, list) else []:
+        if not isinstance(sess, dict):
+            continue
+        sid = sess.get('id') or sess.get('session_id')
+        if not sid:
+            continue
+        activity_at = _iso_to_epoch(
+            sess.get('last_activity_at') or sess.get('updated_at') or sess.get('last_active') or sess.get('started_at')
+        )
+        if activity_at is not None and activity_at < since:
+            continue
+        msg_count = int(sess.get('message_count') or 0)
+        mark = [activity_at, msg_count]
+        prev_mark = prev_sessions.get(sid)
+        # Skip completely unchanged sessions once already captured past their last activity.
+        if prev_mark == mark and activity_at is not None and until - activity_at > 120:
+            continue
+        qs = urllib.parse.urlencode({'order': 'latest', 'limit': 2000, 'channel': 'chat'})
+        payload = get(f'/v1/sessions/{urllib.parse.quote(str(sid), safe="")}/messages?{qs}')
+        raw_msgs = payload.get('messages') if isinstance(payload, dict) else []
+        rows = []
+        for m in raw_msgs if isinstance(raw_msgs, list) else []:
+            if not isinstance(m, dict):
+                continue
+            ts = _iso_to_epoch(m.get('created_at') or m.get('timestamp'))
+            if ts is None or ts < since or ts > until:
+                continue
+            role = m.get('role')
+            content = m.get('content')
+            if role == 'assistant' and isinstance(content, str):
+                content = content[:400]
+            elif role == 'tool':
+                content = None
+            meta = m.get('metadata') if isinstance(m.get('metadata'), dict) else {}
+            rows.append({
+                'id': m.get('id') or 0,
+                'session_id': m.get('session_id') or sid,
+                'role': role,
+                'content': content,
+                'tool_call_id': m.get('tool_call_id'),
+                'tool_calls': m.get('tool_calls'),
+                'tool_name': m.get('tool_name'),
+                'timestamp': ts,
+                'finish_reason': m.get('finish_reason'),
+                'display_kind': m.get('display_kind') or meta.get('display_kind'),
+                'message_uid': m.get('message_uid'),
+            })
+        if rows:
+            samples.extend(state_samples(rows, definitions, source, host, gateway, profile))
+        next_sessions[sid] = mark
+
+    # Keep cursor bounded to the 500 most recently active sessions.
+    if len(next_sessions) > 500:
+        ordered = sorted(
+            next_sessions.items(),
+            key=lambda kv: kv[1][0] if isinstance(kv[1], list) and kv[1] and kv[1][0] is not None else 0,
+            reverse=True,
+        )[:500]
+        next_sessions = dict(ordered)
+    return store.ingest(samples, cursor_key, {'sessions': next_sessions, 'at': until})
+
+
+def collect_aurora_board(cp_url, cp_token, store, definitions, since, until,
+                         host='local', gateway='local', profile=None, board=None,
+                         source_id=None, use_reconcile=True, fetch=None):
+    """Collect kanban card_queue and card_create_done latencies from Aurora control-plane."""
+    base = str(cp_url).rstrip('/')
+    source = source_id or ('aurora-kanban:' + base)
+    from .registry import fingerprint
+    cursor_key = 'aurora-kanban:' + base + ':' + fingerprint(definitions) + ':events-v2'
+    get = fetch or (lambda path: _aurora_get(base, cp_token, path))
+
+    payload = get('/v1/cards?include_terminal=true&limit=500')
+    cards = payload.get('cards') if isinstance(payload, dict) else []
+    tasks, events = [], []
+    ev_id = 1
+    for card in cards if isinstance(cards, list) else []:
+        if not isinstance(card, dict):
+            continue
+        cid = card.get('id') or card.get('card_id')
+        if not cid:
+            continue
+        created_at = _iso_to_epoch(card.get('created_at'))
+        if created_at is None or created_at > until:
+            continue
+        started_at = _iso_to_epoch(card.get('started_at'))
+        completed_at = _iso_to_epoch(card.get('completed_at'))
+        tasks.append({'id': cid})
+        events.append({'id': ev_id, 'task_id': cid, 'kind': 'created', 'created_at': created_at})
+        ev_id += 1
+        if started_at is not None and started_at <= until:
+            events.append({'id': ev_id, 'task_id': cid, 'kind': 'claimed', 'created_at': started_at})
+            ev_id += 1
+        if completed_at is not None and completed_at <= until:
+            events.append({'id': ev_id, 'task_id': cid, 'kind': 'completed', 'created_at': completed_at})
+            ev_id += 1
+
+    from .store import RETENTION_SECONDS
+    samples = [
+        s for s in board_samples(tasks, events, definitions, source, host, gateway, profile, board)
+        if min(since, until - RETENTION_SECONDS) <= s['start'] <= until
+    ]
+    if use_reconcile:
+        return store.reconcile(samples, [d['id'] for d in definitions], cursor_key,
+                               {'at': until}, [], now=until)
+    return store.ingest(samples, cursor_key, {'at': until})
 
 
 def collect_journals(paths, store, definitions, until, host='local', gateway='local'):
