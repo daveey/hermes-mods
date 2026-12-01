@@ -30,6 +30,11 @@ acceptance citation cutoff. CP ownership is mutable and is not consent: Aurora
 workers conservatively inherit all live local consent vetoes on the same target,
 in addition to current/original owning sessions and explicit origins. An unrelated
 target is unaffected; the normal real-user-message clear and expiry still apply.
+Malformed event kinds and nonfinite/out-of-calendar chronology are unavailable
+rather than silently skipped authority. Malformed or unreadable local consent
+state holds writes explicitly without modifying the stored bytes or bypassing
+later completion gates. Restore its evidence without discarding live vetoes;
+missing consent storage alone remains the normal empty initial state.
 
 Known evidence limits are fail-closed, not waivers: a creator-only follow-up with
 no dependency edge, supervisor-only delivery evidence, or a scoped origin requiring

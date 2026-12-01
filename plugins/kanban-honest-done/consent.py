@@ -24,6 +24,7 @@ after 24 h. Every record / refusal / clear is a JSON line in ``$HERMES_HOME/logs
 from __future__ import annotations
 
 import json
+import math
 try:
     import fcntl
 except ImportError:  # Native Windows: keep the plugin loadable, but no unlocked writes.
@@ -72,12 +73,24 @@ def telemetry(event: str, env=None, **fields: Any) -> None:
         pass
 
 
+class Unavailable(RuntimeError):
+    """Unreadable consent must hold writes rather than skip later safety gates."""
+
+
+REFUSAL = ('[kanban-honest-done] Refused: local consent evidence is malformed or unreadable. '
+           'Restore the consent store without discarding live vetoes and retry.')
+
+
 def _load(env=None) -> dict:
     try:
         data = json.loads(store_path(env).read_text(encoding="utf-8"))
-        return data if isinstance(data, dict) else {}
-    except (OSError, ValueError):
+        if not isinstance(data, dict):
+            raise ValueError('invalid consent store')
+        return data
+    except FileNotFoundError:
         return {}
+    except (OSError, ValueError) as exc:
+        raise Unavailable(REFUSAL) from exc
 
 
 def _save(data: dict, env=None) -> None:
@@ -106,7 +119,21 @@ def _transaction(env=None):
 
 
 def _live(stops: Iterable[dict], now: float) -> list[dict]:
-    return [s for s in stops if isinstance(s, dict) and now - float(s.get("at") or 0) < TTL_S]
+    if not isinstance(stops, list):
+        raise Unavailable(REFUSAL)
+    live = []
+    for stop in stops:
+        if not isinstance(stop, dict):
+            raise Unavailable(REFUSAL)
+        at, targets = stop.get('at'), stop.get('targets')
+        if (isinstance(at, bool) or not isinstance(at, (int, float))
+                or not math.isfinite(at) or not 0 <= at <= 253402300799
+                or not isinstance(targets, list)
+                or not all(isinstance(t, str) and TASK_ID_RE.fullmatch(t) for t in targets)):
+            raise Unavailable(REFUSAL)
+        if now - at < TTL_S:
+            live.append(stop)
+    return live
 
 
 def live_sessions(env=None, now: Optional[float] = None) -> list[str]:
@@ -117,13 +144,13 @@ def live_sessions(env=None, now: Optional[float] = None) -> list[str]:
     check_relay; unrelated card writes are unaffected. No network polling.
     """
     now = time.time() if now is None else now
-    return [sid for sid, stops in _load(env).items() if _live(stops or [], now)]
+    return [sid for sid, stops in _load(env).items() if _live(stops, now)]
 
 
 def active_stops(session_id: str, env=None, now: Optional[float] = None) -> list[dict]:
     if not session_id:
         return []
-    return _live(_load(env).get(session_id) or [], time.time() if now is None else now)
+    return _live(_load(env).get(session_id, []), time.time() if now is None else now)
 
 
 # --- record -----------------------------------------------------------------------------------------------------
@@ -179,9 +206,9 @@ def record(tool_name: str, args: Any, result: Any, session_id: str, env=None,
             "outcome": "timeout" if re.search(r"timed out|Silence", msg, re.I) else "denied"}
     with _transaction(env):
         data = _load(env)
-        data[session_id] = (_live(data.get(session_id) or [], now) + [stop])[-MAX_PER_SESSION:]
+        data[session_id] = (_live(data.get(session_id, []), now) + [stop])[-MAX_PER_SESSION:]
         for sid in list(data):
-            if not _live(data[sid] or [], now):
+            if not _live(data[sid], now):
                 data.pop(sid, None)
         _save(data, env)
     telemetry("consent_stop_recorded", env, session=session_id, targets=targets, tool=stop["tool"],

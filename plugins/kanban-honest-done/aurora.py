@@ -6,6 +6,7 @@ receipts. Do not manufacture that evidence from owning_session_id or local DBs.
 """
 from datetime import datetime
 import os
+import math
 import time
 
 TRUTH = {'1', 'true', 'yes', 'on'}
@@ -64,17 +65,35 @@ def detail(task_id):
             raise ValueError('invalid dependencies')
         if not all(isinstance(e, dict) and isinstance(e.get('payload'), dict) for e in raw['events']):
             raise ValueError('invalid events')
+        for event in raw['events']:
+            if not isinstance(event.get('kind'), str) or not event['kind'].strip():
+                raise ValueError('invalid event kind')
+            if 'body' in event['payload'] and event['kind'] not in ('card.created', 'card.updated'):
+                raise ValueError('unknown body event')
         return raw
     except Exception as exc:
         raise Unavailable(REFUSAL) from exc
 
 
 def timestamp(value):
-    if isinstance(value, (int, float)):
-        return value
     try:
-        return datetime.fromisoformat(str(value).replace('Z', '+00:00')).timestamp()
-    except (ValueError, TypeError) as exc:
+        if isinstance(value, bool):
+            raise ValueError('boolean timestamp')
+        if isinstance(value, (int, float)):
+            result = float(value)
+        elif isinstance(value, str):
+            parsed = datetime.fromisoformat(value.replace('Z', '+00:00'))
+            if parsed.tzinfo is None:
+                raise ValueError('timezone missing')
+            result = parsed.timestamp()
+        else:
+            raise ValueError('invalid timestamp type')
+        # Keep authority cutoffs finite and within the supported UTC calendar.
+        # NaN comparisons and overflow must never escape into Gate F's fail-open handler.
+        if not math.isfinite(result) or not 0 <= result <= 253402300799:
+            raise ValueError('timestamp out of range')
+        return result
+    except (ValueError, TypeError, OverflowError, OSError) as exc:
         raise Unavailable(REFUSAL) from exc
 
 
