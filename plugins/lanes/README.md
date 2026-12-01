@@ -20,11 +20,13 @@ When core enables Aurora, reads and steering use its adapter instead of legacy
 SQLite. PUT supports only integer `share` (0–100), boolean `paused`, and
 nonnegative integer/null `admit_per_day`; unsupported limits/invalid values
 return 422 before writing. Every PUT verifies a fresh lane readback (409 on
-mismatch). Approval preserves the CP result and checks held-state readback;
-missing/negative receipts never become success. It is a human approval with no
-planner budget debit, not a blanket paused-lane bypass: paused cards can remain
-held. Already-approved, running, or terminal cards are not sent to CP's broad
-human override. Transport errors are not successful admissions.
+mismatch). Aurora panel admission fails closed with HTTP 409 and
+`aurora_admission_unavailable` / `admitted: false`, without any CP operation.
+CP's available `approve` is a broad human root override, not equivalent to
+legacy `budget=False`: it can revoke a run claimed after a client-side check,
+and does not bypass lane pause. Re-enable panel admission only when an atomic
+conditional/narrow server API exists; another GET cannot fence that race.
+Legacy panel admission remains unchanged.
 
 Until core exposes a revision feed, Aurora streaming is a bounded polling
 stopgap, not change-driven: a monotonic 30-second cursor and a single-flight

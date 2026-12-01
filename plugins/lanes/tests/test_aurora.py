@@ -80,22 +80,18 @@ def test_change_missing_lane(aurora):
     assert exc.value.status_code == 409
 
 
-@pytest.mark.parametrize('result', [{'ok': False, 'reason': 'held'}, {'ok': True, 'card': {'human_approved': True}}, {'admitted': False}, {}])
-def test_admit_preserves_actual_result(aurora, result):
+def test_admit_fails_closed_without_atomic_api(aurora):
     api, fake = aurora
-    calls = []
-    state = {'human_approved': False, 'status': 'triage', 'lane': 'work'}
-    fake.get_card_detail = lambda card: {'task': dict(state)}
-    def action(*args, **kw):
-        calls.append((args, kw))
-        state.update(human_approved=True, status='ready')
-        return result
-    fake.perform_card_action = action
-    fake.get_lanes_held = lambda lane: {'cards': []}
-    response = api.admit('t_1', 'explicit user admit')
-    assert response['result'] == result
-    assert response['admitted'] is (result.get('ok') is True or result.get('admitted') is True)
-    assert calls == [(('t_1', 'approve'), {'actor': 'user (lanes panel)', 'note': 'explicit user admit'})]
+    def forbidden(*a, **kw):
+        pytest.fail('unsafe CP operation or racy precheck attempted')
+    fake.perform_card_action = forbidden
+    fake.get_card_detail = forbidden
+    fake.get_lanes_held = forbidden
+    with pytest.raises(HTTPException) as exc:
+        api.admit('target', 'reason')
+    assert exc.value.status_code == 409
+    assert exc.value.detail['admitted'] is False
+    assert exc.value.detail['code'] == 'aurora_admission_unavailable'
 
 
 def test_shared_bounded_poll(aurora, monkeypatch):
@@ -118,44 +114,6 @@ def test_shared_bounded_poll(aurora, monkeypatch):
     api.change('work', {'share': 25})
     api.lane_view(6, '6h', False)
     assert len(fake.calls) == 4
-
-
-@pytest.mark.parametrize('task', [
-    {'human_approved': True, 'status': 'ready'},
-    {'human_approved': False, 'status': 'running', 'current_run_id': 'run'},
-    {'human_approved': False, 'status': 'done'}, {},
-])
-def test_admit_refuses_broad_override(aurora, task):
-    api, fake = aurora
-    fake.get_card_detail = lambda card: {'task': task}
-    fake.perform_card_action = lambda *a, **kw: pytest.fail('must not approve')
-    assert api.admit('t_1', 'reason')['admitted'] is False
-
-
-def test_admit_still_held_and_error(aurora):
-    api, fake = aurora
-    fake.perform_card_action = lambda *a, **kw: {'ok': True}
-    assert api.admit('t_1', 'reason')['admitted'] is False
-    def refused(*a, **kw):
-        raise fake.AuroraKanbanError('refused')
-    fake.perform_card_action = refused
-    with pytest.raises(HTTPException) as exc:
-        api.admit('t_1', 'reason')
-    assert exc.value.status_code == 409
-
-
-@pytest.mark.parametrize('lane_state', [{'paused': True}, {}, {'paused': None}])
-def test_admit_no_false_absence_from_capped_held_list(aurora, lane_state):
-    api, fake = aurora
-    state = {'human_approved': False, 'status': 'ready', 'lane': 'work'}
-    fake.get_card_detail = lambda card: {'task': dict(state)}
-    fake.view['lanes']['work'] = lane_state
-    fake.get_lanes_held = lambda lane: {'cards': []}  # target may be beyond 200
-    def approve(*a, **kw):
-        state['human_approved'] = True
-        return {'ok': True}
-    fake.perform_card_action = approve
-    assert api.admit('t_1', 'reason')['admitted'] is False
 
 
 def test_cache_singleflight_and_copies(aurora):
@@ -184,3 +142,7 @@ def test_http_validation(aurora):
         assert client.put('/v1/lanes/work', json={'share': 'bad'}).status_code == 422
         assert client.put('/v1/lanes/work', json={'share': 30}).status_code == 409
         assert client.put('/v1/lanes/work', json={'share': 25}).status_code == 200
+        fake.perform_card_action = lambda *a, **kw: pytest.fail('unsafe broad override')
+        response = client.post('/v1/held/target/admit', json={'reason': 'explicit admit'})
+        assert response.status_code == 409
+        assert response.json()['detail']['admitted'] is False
