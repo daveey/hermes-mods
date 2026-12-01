@@ -987,8 +987,16 @@ export function DecisionRow({ request, route, call = api, unavailable = false, c
   const own = ordered.filter(needsText)
   const choiceDisabled = c => unavailable || dismissal.busy || (['approve','answer'].includes(c.effect) && (!r.scope?.complete || !r.scope?.markdown?.trim() || r.state !== 'open'))
   // Nothing for this plugin to draw under the panel: the panel already shows the ask and posts its plain options.
-  if (remoteRetiring(r, state.operation)) return jsx('div', { 'data-remote-retiring': '', role: 'status', children: r.delivery?.text || 'Delivering…' })
-  const cover = locked ? { covered: true } : askCoverage(coverage, r)
+  const scope = routeKey(route)
+  const reqKey = requestKey(r)
+  const retiring = remoteRetiring(r, state.operation)
+  const cover = locked || retiring ? { covered: true } : askCoverage(coverage, r)
+  useEffect(() => {
+    if (!locked && !retiring && (cover.reason === 'empty' || cover.reason === 'omitted') && typeof window !== 'undefined') {
+      void window.__sessionPanel?.requestRefresh?.(route)
+    }
+  }, [scope, reqKey, r.revision, cover.reason, locked, retiring])
+  if (retiring) return jsx('div', { 'data-remote-retiring': '', role: 'status', children: r.delivery?.text || 'Delivering…' })
   const quiet = state.phase === 'idle' && !editing && !state.error && !dismissal.note && !dismissal.error
   // A collapsed panel still counts this ask in its header; the user minimized it, so nothing is drawn here.
   if (!locked && quiet && cover.counted) return null

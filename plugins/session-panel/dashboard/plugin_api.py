@@ -3870,7 +3870,13 @@ async def decision_refresh(body: DecisionRefreshBody):
             b = result['bundle']
             # Decision repaint must not enqueue megabytes of historical raw card
             # details on the same Desktop tunnel as the next interactive click.
-            result['bundle'] = f.decision_projection(b)
+            projected = f.decision_projection(b)
+            if isinstance(projected.get('model'), dict):
+                fresh = f._bundle_fresh(body.session, f.clock())
+                projected = {**projected, 'model': {**projected['model'],
+                    'freshness': {'trusted': bool(fresh), 'computed_at': b['computed_at'],
+                                  'ttl_s': f.full_every_s}}}
+            result['bundle'] = projected
             return json_safe({'feed': FEED_ID, 'profile': LAUNCH_PROFILE, **result})
         except ValueError as exc:
             raise HTTPException(409, str(exc)) from exc

@@ -123,6 +123,7 @@ class BoardLane:
                 return
             now = f.clock()
             requested_now = set()
+            visible_now = set()
             while True:
                 try:
                     subscriber, session, expires = f._panel_updates.get_nowait()
@@ -131,6 +132,7 @@ class BoardLane:
                 if session and expires > now:
                     f._panel_subscribers[subscriber] = (session, expires)
                     requested_now.add(session)
+                    visible_now.add(session)
                 else:
                     f._panel_subscribers.pop(subscriber, None)
             f._panel_subscribers = {k: v for k, v in f._panel_subscribers.items() if v[1] > now}
@@ -143,11 +145,15 @@ class BoardLane:
                 if expires > now:
                     f._board_requested.update({s: expires for s in sessions})
                     requested_now.update(sessions)
+                    if 0 < len(sessions) <= 4:
+                        visible_now.update(sessions)
             f._board_requested = {s: expires for s, expires in f._board_requested.items() if expires > now}
             demanded = visible | set(f._board_requested)
             # Old/restored bundles need a real board read, even without a new delta.
             f._board_dirty.update(s for s in requested_now if s in f.bundles and
-                (s in f._carried or now - f.bundles[s]['bundle']['computed_at'] > f.full_every_s)
+                (s in f._carried or now - f.bundles[s]['bundle']['computed_at'] > f.full_every_s
+                 or (s in visible_now and (not f._bundle_fresh(s, now)
+                     or now - f.bundles[s]['bundle']['computed_at'] >= f.full_every_s * 0.75)))
                 and s not in self.active and s not in self.pending)
             f._board_dirty.intersection_update(f.interest)
             for session in f._board_dirty & demanded:
@@ -432,7 +438,7 @@ class BoardLane:
             bundle['computed_at'] = read_at
             # No shared flights: joining a sweep could adopt a pre-event snapshot.
             # Publication and interest-token validation share the writer fence.
-            changed = f._publish({session: bundle}, watch_tokens={session: token})
+            changed = f._publish({session: bundle}, watch_tokens={session: token}, board_lane=self)
             with f.lock:
                 error = bool(f.bundles.get(session, {}).get('source_stale'))
                 if not error and session not in self.pending and session not in f._board_dirty:

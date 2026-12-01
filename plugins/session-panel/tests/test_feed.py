@@ -852,3 +852,149 @@ def test_a_plugin_reload_right_after_a_restore_still_reissues_the_restored_chats
     new.tick()
     out = new.changes(['S1'], since=client_rev, epoch=first['epoch'])
     assert set(out['bundles']) == {'S1'}, 'still re-issued after the reload'
+
+
+def test_stale_blocked_chat_clicked_via_visible_session_wakes_and_pushes_immediately():
+    f, r, pushed, t = make()
+    f.changes(['S1'])
+    f.tick()
+    assert not f._wake.is_set()
+    # Chat stays blocked with no card events past the 60s client TTL.
+    t['now'] += feedmod.FULL_EVERY_S + 10
+    assert not f._bundle_fresh('S1', t['now'])
+    pushed.clear()
+    rev_before = f.rev
+    # Clicking the chat sends watchPanel(visible_session='S1') with no new card stamps.
+    f.changes_packet([], subscriber='panel-1', visible_session='S1')
+    assert f._wake.is_set(), 'stale visible_session must wake the producer'
+    assert f.tick() == 1
+    assert f.rev == rev_before + 1, 'refreshing a stale visible chat bumps rev to push fresh computed_at'
+    bundle_pushes = [p for p in pushed if p.get('bundles')]
+    assert len(bundle_pushes) == 1
+    push = bundle_pushes[-1]
+    assert 'S1' in push['bundles']
+    assert 'S1' in push['fresh']
+    assert push['bundles']['S1']['model']['freshness'] == {
+        'trusted': True, 'computed_at': t['now'], 'ttl_s': feedmod.FULL_EVERY_S,
+    }
+
+
+def test_stale_chat_focused_peek_wakes_and_pushes_without_waking_on_sidebar_catchup():
+    f, r, pushed, t = make()
+    many = [f'M{i}' for i in range(6)]
+    for s in many:
+        r.lineages[s] = [s]
+    f.changes(['S1', *many])
+    f.tick()
+    t['now'] += feedmod.FULL_EVERY_S + 10
+    assert not f._bundle_fresh('S1', t['now'])
+    # A sidebar-wide catch-up (>4 chats) must NOT force-refresh every stale background chat.
+    f.changes_packet(many, since=0, epoch=f.epoch)
+    assert not f._wake.is_set()
+    # A focused peek (<=4 chats) on stale S1 wakes the feed, recomputes, and pushes immediately.
+    pushed.clear()
+    rev_before = f.rev
+    f.changes_packet(['S1'], since=0, epoch=f.epoch)
+    assert f._wake.is_set()
+    assert f.tick() == 1
+    assert f.rev == rev_before + 1
+    bundle_pushes = [p for p in pushed if p.get('bundles')]
+    assert len(bundle_pushes) == 1 and 'S1' in bundle_pushes[-1]['bundles'] and 'S1' in bundle_pushes[-1]['fresh']
+    assert bundle_pushes[-1]['bundles']['S1']['model']['freshness']['trusted'] is True
+
+
+def test_visible_open_work_chat_refreshes_before_ttl_and_excludes_failed_or_expired():
+    f, r, pushed, t = make()
+    r.lineages['Q1'] = ['Q1']  # quiet chat (no OPEN_KEYS)
+    f.changes(['S1', 'Q1'])
+    f.tick()
+    f.changes_packet([], subscriber='panel-1', visible_session='S1')
+    f.changes_packet([], subscriber='panel-q', visible_session='Q1')
+    f._drain_panel_updates(t['now'])
+    # Only S1 has open work; Q1 has no OPEN_KEYS and is excluded.
+    assert f._visible_deadlines(t['now']) == {'S1': 1000.0 + feedmod.FULL_EVERY_S * 0.75}
+    assert f._due(t['now'])[0] == feedmod.FULL_EVERY_S * 0.75
+    # Advance to 45s (before the 60s TTL expires): beat wakes feed, tick recomputes and pushes fresh computed_at.
+    t['now'] += feedmod.FULL_EVERY_S * 0.75
+    pushed.clear()
+    rev_before = f.rev
+    f.beat()
+    assert f._wake.is_set()
+    assert f.tick() == 1
+    assert f.rev == rev_before + 1
+    bundle_pushes = [p for p in pushed if p.get('bundles')]
+    assert len(bundle_pushes) == 1 and 'S1' in bundle_pushes[-1]['bundles'] and 'S1' in bundle_pushes[-1]['fresh']
+    assert bundle_pushes[-1]['bundles']['S1']['model']['freshness'] == {
+        'trusted': True, 'computed_at': t['now'], 'ttl_s': feedmod.FULL_EVERY_S,
+    }
+    # Failed chats, source_stale chats, or expired subscriber leases are excluded from _visible_deadlines.
+    f.failures['S1'] = {'count': 1, 'error': 'boom', 'at': t['now']}
+    assert f._visible_deadlines(t['now']) == {}
+    f.failures.pop('S1')
+    f.bundles['S1']['source_stale'] = True
+    assert f._visible_deadlines(t['now']) == {}
+    f.bundles['S1']['source_stale'] = False
+    t['now'] += 100.0  # past the 75s subscriber lease
+    assert f._visible_deadlines(t['now']) == {}
+
+
+def test_board_lane_stale_visible_session_click_pushes_trusted_and_fresh_immediately(monkeypatch):
+    monkeypatch.setenv('HERMES_PANEL_BOARD_VISIBLE_ONLY', '1')
+    f, r, pushed, t = make()
+    f.changes(['S1'])
+    lane = feedmod.BoardLane(f, lambda: r)
+    try:
+        # Simulate an earlier hidden delta + TTL expiry: S1 is dirty, unvouched, and stale.
+        lane._admit({'S1'}, t['now'])
+        t['now'] += feedmod.FULL_EVERY_S + 10
+        assert not f._bundle_fresh('S1', t['now'])
+        pushed.clear()
+        rev_before = f.rev
+        # Click S1: changes_packet wakes BoardLane without waking Feed._tick to duplicate the read.
+        f._wake.clear()
+        f.changes_packet([], subscriber='panel-1', visible_session='S1')
+        assert not f._wake.is_set(), 'BoardLane owns warm stale visible reads; Feed._tick must not race it'
+        # _drain_panel_updates does not steal _panel_updates from BoardLane.
+        assert f._drain_panel_updates(t['now']) == set()
+        lane.service()
+        for worker in list(lane.active.values()):
+            worker.join(2)
+            assert not worker.is_alive()
+        lane.service()
+        assert f.rev == rev_before + 1
+        bundle_pushes = [p for p in pushed if p.get('bundles')]
+        assert len(bundle_pushes) == 1
+        push = bundle_pushes[-1]
+        assert 'S1' in push['bundles'] and 'S1' in push['fresh']
+        assert push['bundles']['S1']['model']['freshness'] == {
+            'trusted': True, 'computed_at': t['now'], 'ttl_s': feedmod.FULL_EVERY_S,
+        }
+        assert 'S1' not in f._board_failures
+    finally:
+        lane.close()
+
+
+def test_refresh_targets_survive_resume_make_due_immediate_and_source_coordinator_stays_guarded():
+    old, r, pushed, t = make()
+    old.changes(['S1'])
+    old.tick()
+    t['now'] += feedmod.FULL_EVERY_S + 10
+    old.changes_packet(['S1'], since=0, epoch=old.epoch)
+    old._drain()
+    assert 'S1' in old._refresh_targets
+    assert old._due(t['now'])[0] == 0.0, 'pending refresh target must make _due return 0.0 (keyed_only safety)'
+    # Resume carries _refresh_requests and _refresh_targets into the successor.
+    old.stopped.set()
+    new = feedmod.Feed(r, emit=pushed.append, clock=lambda: t['now']).resume(old)
+    assert 'S1' in new._refresh_targets
+    assert new._due(t['now'])[0] == 0.0
+    # SourceCoordinator guard: _visible_deadlines returns {}, _drain_panel_updates is a no-op, changes_packet does not wake _wake.
+    new._panel_subscribers['panel-1'] = ('S1', t['now'] + 75.0)
+    new._source_coordinator = object()
+    assert new._visible_deadlines(t['now']) == {}
+    new._wake.clear()
+    new.changes_packet([], subscriber='panel-2', visible_session='S1')
+    assert not new._wake.is_set()
+    assert new._drain_panel_updates(t['now']) == set()
+
+

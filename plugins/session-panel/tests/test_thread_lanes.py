@@ -90,9 +90,19 @@ def test_decision_refresh_route_publishes_compact_canonical_model_and_releases_r
     assert set(payload['bundle']) == {'session', 'lineage', 'model', 'tasks'}
     assert payload['bundle']['session'] == 'S1'
     assert payload['bundle']['model']['version'] == 1
+    assert payload['bundle']['model']['freshness'] == {
+        'trusted': True, 'computed_at': before, 'ttl_s': feed.full_every_s,
+    }
     assert set(payload['bundle']['tasks'][0]) <= {'id', 'gateway', 'profile', 'board'}
     assert feed.bundles['S1']['bundle']['computed_at'] == before
-    assert released == [True]
+    # When the board snapshot is stale (> TTL), /decision-refresh reports trusted=False and keeps the real computed_at.
+    feed.clock = lambda: before + feed.full_every_s + 10
+    stale_resp = _client(api).post('/api/plugins/session-panel/decision-refresh', json={'session': 'S1'})
+    assert stale_resp.status_code == 200
+    assert stale_resp.json()['bundle']['model']['freshness'] == {
+        'trusted': False, 'computed_at': before, 'ttl_s': feed.full_every_s,
+    }
+    assert released == [True, True]
     cold = _client(api).post('/api/plugins/session-panel/decision-refresh', json={'session': 'not-hydrated'})
     assert cold.status_code == 409
-    assert released == [True, True]
+    assert released == [True, True, True]
