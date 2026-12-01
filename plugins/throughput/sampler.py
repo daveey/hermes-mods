@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import fcntl
 import glob
+import json
 import logging
 import math
 import os
@@ -28,6 +29,7 @@ import sqlite3
 import stat
 import threading
 import time
+from datetime import datetime
 from pathlib import Path
 from typing import Callable, Mapping, Optional
 
@@ -664,6 +666,57 @@ class Sampler:
                     continue
                 self.store.observe_counter(name, metric, minute, float(value), at_f)
 
+    def sample_aurora(self, me: str, minute: int) -> None:
+        """Sample an explicitly assigned Aurora session store, never a fleet total by accident.
+
+        Aurora sessions have no execution-host column. An operator must establish
+        that this CP's session store belongs to this gateway before opting in.
+        Missing ownership, failed reads and malformed replies produce no sample.
+        """
+        from . import store as store_mod
+        source = self.root / "throughput-aurora-source.json"
+        try:
+            owner = json.loads(source.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return
+        if owner != {"gateway": me, "scope": "aurora_sessions"}:
+            raise ValueError("Aurora throughput session-store ownership mismatch")
+        config = store_mod._aurora_throughput_config(self.store.path)
+        if config is None:
+            raise RuntimeError("Aurora sampling requires the Aurora throughput store")
+        url, token, _namespace = config
+        data = store_mod._cp_request(url, token, "GET", "/v1/usage/counters")
+        if data.get("scope", "aurora_sessions") != "aurora_sessions" or data.get("profile_name") is not None:
+            raise ValueError("Aurora usage counters returned a different source scope")
+        # This endpoint aggregates only sessions, unlike /v1/workers/usage.
+        # Require the deployed CP's fresh, timezone-qualified observation stamp.
+        try:
+            observed = datetime.fromisoformat(data["at"])
+            age = self.clock() - observed.timestamp()
+            if observed.tzinfo is None or not -5 <= age <= INTERVAL_S:
+                raise ValueError("stale or timezone-less observation")
+        except (KeyError, TypeError, ValueError, OverflowError) as exc:
+            raise ValueError("Invalid Aurora usage observation timestamp") from exc
+        for field in REGISTRY_COUNTERS:
+            value = data.get(field)
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
+                raise ValueError("Invalid Aurora usage counter: " + field)
+        models = data.get("tokens_by_model")
+        if not isinstance(models, dict):
+            raise ValueError("Aurora usage counters missing model breakdown")
+        for pair in models.values():
+            if not isinstance(pair, list) or len(pair) != 2 or any(
+                    isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) or v < 0
+                    for v in pair):
+                raise ValueError("Invalid Aurora model usage counter")
+        for axis, field in enumerate(("tokens_io_total", "tokens_cache_total")):
+            if sum(pair[axis] for pair in models.values()) != data[field]:
+                raise ValueError("Aurora model/scalar counters disagree")
+        # Reuse persisted counter/reset/gap/model semantics. An empty skip-name
+        # allows the local owner through the otherwise remote-only registry path.
+        metrics = {**data, "at": self.clock()}
+        self.sample_registry({"machines": {me: {"metrics": metrics}}}, "", minute)
+
     def sample_slots(self, me: str, now: float) -> None:
         """Busy and throttle-held card slot time for the slot gate's tokens-per-slot estimate (slotgate.py)."""
         from . import slotgate
@@ -688,8 +741,9 @@ class Sampler:
             log.info("throughput: registry unavailable: %s", exc)
             reg = None
         me = self.me(reg)
-        for step in (lambda: self.sample_local_tokens(me, minute), lambda: self.sample_local_sessions(me, minute),
-                     lambda: self.sample_registry(reg, me, minute), lambda: self.sample_slots(me, now),
+        local_steps = ((lambda: self.sample_aurora(me, minute),) if _aurora_primary_enabled_for(self.root) else
+                       (lambda: self.sample_local_tokens(me, minute), lambda: self.sample_local_sessions(me, minute)))
+        for step in (*local_steps, lambda: self.sample_registry(reg, me, minute), lambda: self.sample_slots(me, now),
                      lambda: self.write_fleet_limit(now)):
             try:
                 step()
