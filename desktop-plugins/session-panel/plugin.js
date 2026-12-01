@@ -854,6 +854,9 @@ export function renderModel(model, { onChoose, onAction, decisionStatus = () => 
     const action = url && ((row.actions || []).find(a => a.kind === 'open_url' && a.url === url) || {kind: 'open_url', url, label: 'Open blocker'})
     const token = { minWidth: 0, overflowWrap: 'anywhere' }
     const checks = b.checks
+    // Producer-expired execution evidence (model word "status unknown · last known: running") is not a live run; client
+    // feed-lag expiry alone keeps the running facts (t_ac5b75b41785415c).
+    const runUnknown = b.kind === 'RUNNING' && /^status unknown\b/.test(str(status.word))
     return withMenu(row, jsxs('article', { 'data-panel-row': row.key, 'data-line-row': '', 'data-waiting-row': b.kind,
       'data-last-known': historical ? '' : undefined, title: hover,
       style: { display: 'grid', gridTemplateColumns: '12px minmax(0,1fr) 64px', columnGap: 8, rowGap: 2, alignItems: 'start', padding: '3px 4px', fontSize: 13, minWidth: 0 }, children: [
@@ -863,9 +866,9 @@ export function renderModel(model, { onChoose, onAction, decisionStatus = () => 
       jsx('strong', { 'data-ask-title': '', title: hover, style: { minWidth: 0, fontWeight: 400, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }, children: title }),
       jsxs('span', { 'data-wait-age': '', style: { gridColumn: 3, gridRow: '1 / 3', textAlign: 'right', color: historical ? 'var(--muted-foreground)' : 'var(--foreground)', fontVariantNumeric: 'tabular-nums', fontSize: 13, minWidth: 0 }, children: [
         jsx('span', { style: {display: 'block'}, children: age(b.kind === 'RUNNING' ? status.since : row.waiting_since) }),
-        jsx('span', { style: {display: 'block', fontSize: 10.5, ...muted}, children: b.kind === 'RUNNING' ? 'running' : 'waiting' })] }),
+        jsx('span', { style: {display: 'block', fontSize: 10.5, ...muted}, children: b.kind === 'RUNNING' ? (runUnknown ? 'last known' : 'running') : 'waiting' })] }),
       jsxs('div', { 'data-row-detail': '', 'data-blocker-line': '', style: { ...muted, gridColumn: 2, gridRow: 2, display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '3px 7px', minWidth: 0, fontVariantNumeric: 'tabular-nums' }, children: [
-        jsx('span', { 'data-blocker-kind': '', style: {fontSize: 10, fontWeight: 600, color, border: '1px solid currentColor', borderRadius: 3, padding: '0 4px'}, children: b.kind }),
+        jsx('span', { 'data-blocker-kind': '', style: {fontSize: 10, fontWeight: 600, color, border: '1px solid currentColor', borderRadius: 3, padding: '0 4px'}, children: runUnknown ? 'UNKNOWN' : b.kind }),
         jsx('span', { 'data-blocker-target': '', style: token, children: b.target?.label }),
         jsxs('span', { 'data-blocker-status': '', style: {...token, display: 'inline-flex', alignItems: 'baseline', flexWrap: 'wrap', gap: 4}, children: [
           jsx('span', { 'data-blocker-dot': historical ? 'hollow' : 'solid', 'aria-hidden': true, style: {display: 'inline-block', width: 6, height: 6, borderRadius: '50%', border: `1px solid ${statusColor}`, background: historical ? 'transparent' : statusColor, flex: 'none'}, children: null }),
