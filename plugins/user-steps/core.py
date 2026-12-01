@@ -1731,6 +1731,7 @@ def steps_payload(ledger: "Ledger", session: str) -> dict:
 def _load_pg_bridge():
     try:
         import importlib.util
+        import sys
         bridge_path = Path(__file__).resolve().with_name("pg_bridge.py")
         mtime = bridge_path.stat().st_mtime_ns
         cached = sys.modules.get("user_steps_pg_bridge")
@@ -4384,8 +4385,19 @@ class ActionStore:
                 ns = self._ns(owner)
                 rows = c.execute("SELECT id FROM requests WHERE namespace=? AND session=? AND state IN ('open','needs_context') "
                                  'AND resolution IS NULL ORDER BY rowid', (ns, owner['storedSessionId'])).fetchall()
+                projected = set()
+                try:
+                    projected = {
+                        row[0] for row in c.execute(
+                            'SELECT request_id FROM kanban_projections WHERE namespace=? AND session=?',
+                            (ns, owner['storedSessionId'])).fetchall()
+                    }
+                except sqlite3.OperationalError:
+                    pass
                 out = []
                 for row in rows:
+                    if row['id'] in projected:
+                        continue  # kanban_mirror owns card-projection lifecycle; orphan sweep must not strand the card
                     r = self._get(c, owner, row['id'])
                     if any(a.get('type') == 'kanban' for a in r.get('aliases', [])):
                         continue
@@ -4400,8 +4412,19 @@ class ActionStore:
             ns = self._ns(owner)
             rows = c.execute("SELECT id FROM requests WHERE namespace=? AND session=? AND state IN ('open','needs_context') "
                              'AND resolution IS NULL ORDER BY rowid', (ns, owner['storedSessionId'])).fetchall()
+            projected = set()
+            try:
+                projected = {
+                    row[0] for row in c.execute(
+                        'SELECT request_id FROM kanban_projections WHERE namespace=? AND session=?',
+                        (ns, owner['storedSessionId']))
+                }
+            except sqlite3.OperationalError:
+                pass
             out = []
             for row in rows:
+                if row['id'] in projected:
+                    continue  # kanban_mirror owns card-projection lifecycle; orphan sweep must not strand the card
                 r = self._get(c, owner, row['id'])
                 if any(a.get('type') == 'kanban' for a in r.get('aliases', [])):
                     continue  # decided on its own decision card; withdrawing it would strand that card
