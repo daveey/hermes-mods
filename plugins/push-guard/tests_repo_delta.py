@@ -4,6 +4,7 @@ import runpy
 import subprocess
 
 import pytest
+from validator_fixtures import safe_validator_home, secure_validator_path
 from tests_landing import GitHub, land
 
 INSTALLED = Path.home() / '.hermes/lib/core-tools/hermes-core-wt-land'
@@ -15,8 +16,8 @@ def git(wt, *args):
 
 
 @pytest.fixture
-def history(tmp_path):
-    wt = tmp_path / 'checkout'
+def history(safe_validator_home):
+    wt = safe_validator_home / 'checkout'
     wt.mkdir()
     git(wt, 'init', '-b', 'main')
     git(wt, 'config', 'user.name', 'Fixture')
@@ -41,20 +42,20 @@ def history(tmp_path):
 @pytest.mark.skipif(not INSTALLED.is_file(), reason='installed authoritative validator absent')
 @pytest.mark.parametrize('case', ['valid', 'missing-worktree', 'outside-root', 'missing-base',
                                   'current-origin', 'stale-origin', 'failed-fetch'])
-def test_delta_chain_through_landing(history, tmp_path, monkeypatch, case):
+def test_delta_chain_through_landing(history, safe_validator_home, monkeypatch, case):
     wt, full, head = history
     if case in ('current-origin', 'stale-origin', 'failed-fetch'):
         (wt / 'upstream-file').write_text('delta changes upstream file\n')
         git(wt, 'commit', '-am', 'outside original PR coverage')
         head = git(wt, 'rev-parse', 'HEAD')
         if case == 'stale-origin':
-            mirror = tmp_path / 'stale-mirror.git'
+            mirror = safe_validator_home / 'stale-mirror.git'
             git(wt, 'clone', '--bare', str(wt), str(mirror))
             git(mirror, 'update-ref', 'refs/heads/main', git(wt, 'rev-parse', 'main~1'))
             git(wt, 'remote', 'set-url', 'origin', str(mirror))
         elif case == 'failed-fetch':
             git(wt, 'update-ref', 'refs/remotes/origin/main', git(wt, 'rev-parse', 'main~1'))
-            git(wt, 'remote', 'set-url', 'origin', str(tmp_path / 'missing-origin'))
+            git(wt, 'remote', 'set-url', 'origin', str(safe_validator_home / 'missing-origin'))
     if case == 'outside-root':
         (wt / 'uncovered').write_text('not reviewed\n')
         git(wt, 'add', '.')
@@ -73,11 +74,12 @@ def test_delta_chain_through_landing(history, tmp_path, monkeypatch, case):
         return {'verdict': 'approve', 'review_kind': 'full'}
     g['kanban_review'] = base_review
     g['done_review_card'] = lambda *a: ''
-    monkeypatch.setattr(land.runpy, 'run_path', lambda *a, **k: {'review_gate': real['review_gate']})
-    monkeypatch.setattr(land.Path, 'home', lambda: tmp_path)
-    marker = tmp_path / '.hermes/lib/core-tools/hermes-core-wt-land'
+    monkeypatch.setattr(land, '_exec_validator', lambda *a, **k: {'review_gate': real['review_gate'], 'review_reply_guard': lambda *a, **k: (None, '')})
+    monkeypatch.setattr(land.Path, 'home', lambda: safe_validator_home)
+    marker = safe_validator_home / '.hermes/lib/core-tools/hermes-core-wt-land'
     marker.parent.mkdir(parents=True)
     marker.write_text('# fixture validator location')
+    secure_validator_path(marker, safe_validator_home)
     api = GitHub()
     api.pr['head']['sha'] = head
     api.pr['base']['sha'] = git(wt, 'rev-parse', 'main')
@@ -100,14 +102,14 @@ def test_delta_chain_through_landing(history, tmp_path, monkeypatch, case):
 
 
 @pytest.mark.parametrize('case', ['wrong-head', 'not-git', 'missing'])
-def test_bad_worktree_refused_before_merge(history, tmp_path, case):
+def test_bad_worktree_refused_before_merge(history, safe_validator_home, case):
     wt, full, head = history
     if case == 'wrong-head':
         git(wt, 'checkout', '--detach', full)
     elif case == 'not-git':
-        wt = tmp_path
+        wt = safe_validator_home
     else:
-        wt = tmp_path / 'missing'
+        wt = safe_validator_home / 'missing'
     api = GitHub()
     with pytest.raises(land.Refused, match='worktree'):
         land.land(7, head, read=api, worktree=str(wt))

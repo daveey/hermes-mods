@@ -2,6 +2,7 @@
 from pathlib import Path
 import runpy
 import pytest
+from validator_fixtures import safe_validator_home, secure_validator_path
 from tests_repo_landing import configured, REPO
 from tests_landing import GitHub, HEAD, land
 
@@ -38,11 +39,12 @@ def test_authoritative_validator_through_land(configured, monkeypatch, case):
     g['board_landing_sessions'] = lambda *a, **k: {'implementation-session'}
     g['board_cross_check'] = lambda *a: None
     g['board_review_record'] = unavailable
-    monkeypatch.setattr(land.runpy, 'run_path', lambda *a, **k: {'review_gate': real['review_gate']})
+    monkeypatch.setattr(land, '_exec_validator', lambda *a, **k: {'review_gate': real['review_gate'], 'review_reply_guard': lambda *a, **k: (None, '')})
     monkeypatch.setattr(land.Path, 'home', lambda: configured)
     marker = configured / '.hermes/lib/core-tools/hermes-core-wt-land'
     marker.parent.mkdir(parents=True)
     marker.write_text('# fixture location')
+    secure_validator_path(marker, configured)
     api = GitHub()
     api.pr['base']['repo']['full_name'] = REPO
     api.reviews = []

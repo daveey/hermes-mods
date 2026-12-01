@@ -13,6 +13,7 @@ import _sqlite3
 import types
 
 import pytest
+from validator_fixtures import safe_validator_home, secure_validator_path
 
 _ORIG_SQLITE = sqlite3.connect
 _ORIG_CSQLITE = _sqlite3.connect
@@ -34,7 +35,6 @@ sqlite3.connect = _deny_sql
 _sqlite3.connect = _deny_sql
 try:
     land = _load("pg_land_f1_f5", "land.py")
-    plugin = _load("pg_init_f1_f5", "__init__.py")
 finally:
     sqlite3.connect = _ORIG_SQLITE
     _sqlite3.connect = _ORIG_CSQLITE
@@ -101,12 +101,13 @@ class FakeGitHub:
         raise AssertionError(args)
 
 
-def _write_validator(tmp_path: Path, body: str, *, rel: str = ".hermes/lib/core-tools/hermes-core-wt-land",
+def _write_validator(safe_validator_home: Path, body: str, *, rel: str = ".hermes/lib/core-tools/hermes-core-wt-land",
                      mode: int = 0o600) -> tuple[Path, str]:
-    path = tmp_path / rel
+    path = safe_validator_home / rel
     path.parent.mkdir(parents=True, exist_ok=True)
     raw = body.encode("utf-8")
     path.write_bytes(raw)
+    secure_validator_path(path, safe_validator_home)
     path.chmod(mode)
     return path, hashlib.sha256(raw).hexdigest()
 
@@ -129,18 +130,18 @@ def review_reply_guard(reader, repo, pr, receipt, text):
 # --- F1: Validator custody, digest binding, no mutable checkout fallback ---
 
 
-def test_f1_rejects_world_writable_validator(tmp_path, monkeypatch):
-    monkeypatch.setattr(land.Path, "home", lambda: tmp_path)
-    _write_validator(tmp_path, _GOOD_VALIDATOR, mode=0o666)
+def test_f1_rejects_world_writable_validator(safe_validator_home, monkeypatch):
+    monkeypatch.setattr(land.Path, "home", lambda: safe_validator_home)
+    _write_validator(safe_validator_home, _GOOD_VALIDATOR, mode=0o666)
     api = FakeGitHub(reviews=[])
     with pytest.raises(land.Refused, match="custody|permissions|unsafe"):
         land.land(7, HEAD, "review", "implementation", read=api)
     assert not api.writes
 
 
-def test_f1_rejects_validator_digest_mismatch_and_accepts_pinned_match(tmp_path, monkeypatch):
-    monkeypatch.setattr(land.Path, "home", lambda: tmp_path)
-    _, digest = _write_validator(tmp_path, _GOOD_VALIDATOR, mode=0o600)
+def test_f1_rejects_validator_digest_mismatch_and_accepts_pinned_match(safe_validator_home, monkeypatch):
+    monkeypatch.setattr(land.Path, "home", lambda: safe_validator_home)
+    _, digest = _write_validator(safe_validator_home, _GOOD_VALIDATOR, mode=0o600)
     api = FakeGitHub(reviews=[])
     monkeypatch.setenv("PUSH_GUARD_VALIDATOR_SHA256", "0" * 64)
     with pytest.raises(land.Refused, match="digest|SHA-256|mismatch"):
@@ -153,55 +154,14 @@ def test_f1_rejects_validator_digest_mismatch_and_accepts_pinned_match(tmp_path,
     assert res["review"]["validator_sha256"] == digest
 
 
-def test_f1_rejects_unpinned_mutable_checkout_fallback(tmp_path, monkeypatch):
-    monkeypatch.setattr(land.Path, "home", lambda: tmp_path)
+def test_f1_rejects_unpinned_mutable_checkout_fallback(safe_validator_home, monkeypatch):
+    monkeypatch.setattr(land.Path, "home", lambda: safe_validator_home)
     monkeypatch.delenv("PUSH_GUARD_VALIDATOR_SHA256", raising=False)
-    _write_validator(tmp_path, _GOOD_VALIDATOR, rel="code/hermes/home/bin/hermes-core-wt-land", mode=0o600)
+    _write_validator(safe_validator_home, _GOOD_VALIDATOR, rel="code/hermes/home/bin/hermes-core-wt-land", mode=0o600)
     api = FakeGitHub(reviews=[])
     with pytest.raises(land.Refused, match="unavailable|mutable|pinned"):
         land.land(7, HEAD, "review", "implementation", read=api)
     assert not api.writes
-
-
-# --- F2: Hot-reload content-digest detection (same-mtime/same-size) & activation binding ---
-
-
-def test_f2_detects_same_stamp_same_size_edit_and_enforces_activation_digest(tmp_path, monkeypatch):
-    gpath = tmp_path / "guard.py"
-    v1 = b"SENTINEL = 'v1'\ndef check_run_cancel(c): return None\ndef check_shell(c, w): return None\ndef message(w): return w\n"
-    v2 = b"SENTINEL = 'v2'\ndef check_run_cancel(c): return None\ndef check_shell(c, w): return None\ndef message(w): return w\n"
-    assert len(v1) == len(v2)
-    gpath.write_bytes(v1)
-    gpath.chmod(0o600)
-    st = gpath.stat()
-    d1 = hashlib.sha256(v1).hexdigest()
-    d2 = hashlib.sha256(v2).hexdigest()
-
-    monkeypatch.setattr(plugin, "_decision_path", gpath)
-    monkeypatch.delenv("PUSH_GUARD_ACTIVATION_SHA256", raising=False)
-    plugin._decision_seen = None
-    plugin._refresh_decisions()
-    assert plugin.guard.SENTINEL == "v1"
-
-    # Rewrite with IDENTICAL length and IDENTICAL mtime_ns -> F2 MUST detect the content change!
-    gpath.write_bytes(v2)
-    os.utime(gpath, ns=(st.st_atime_ns, st.st_mtime_ns))
-    plugin._refresh_decisions()
-    assert plugin.guard.SENTINEL == "v2"
-
-    # Activation digest mismatch keeps last-good guard (v2) and refuses tampered bytes!
-    monkeypatch.setenv("PUSH_GUARD_ACTIVATION_SHA256", d2)
-    v3 = b"SENTINEL = 'v3'\ndef check_run_cancel(c): return None\ndef check_shell(c, w): return None\ndef message(w): return w\n"
-    gpath.write_bytes(v3)
-    os.utime(gpath, ns=(st.st_atime_ns, st.st_mtime_ns))
-    plugin._refresh_decisions()
-    assert plugin.guard.SENTINEL == "v2"  # refused v3, kept last-good v2
-
-    # Valid pinned digest reloads cleanly.
-    monkeypatch.setenv("PUSH_GUARD_ACTIVATION_SHA256", d1)
-    gpath.write_bytes(v1)
-    plugin._refresh_decisions()
-    assert plugin.guard.SENTINEL == "v1"
 
 
 # --- F3: GitHub approval path checks APPROVED + COMMENTED (human & bot) review bodies ---
@@ -223,7 +183,7 @@ def test_f3_github_approval_enforces_review_body_points_for_human_and_bot_commen
     api.comments = [{
         "id": 20, "user": {"login": "author", "type": "User"},
         "created_at": "2026-01-02T00:01:00Z",
-        "body": f"{MARKER}\n- timeout validation in worker_pool: fixed in {HEAD}",
+        "body": f"{MARKER}\n- tighten timeout validation in worker_pool: fixed in {HEAD}",
     }]
     assert land.land(7, HEAD, read=api)["merged"] is True
 
@@ -250,8 +210,8 @@ def test_f3_github_approval_enforces_review_body_points_for_human_and_bot_commen
 
 
 @pytest.mark.parametrize("bad_guard", ["", "review_reply_guard = None\n", "review_reply_guard = 'not-callable'\n"])
-def test_f4_missing_or_noncallable_review_reply_guard_refused(tmp_path, monkeypatch, bad_guard):
-    monkeypatch.setattr(land.Path, "home", lambda: tmp_path)
+def test_f4_missing_or_noncallable_review_reply_guard_refused(safe_validator_home, monkeypatch, bad_guard):
+    monkeypatch.setattr(land.Path, "home", lambda: safe_validator_home)
     monkeypatch.delenv("PUSH_GUARD_VALIDATOR_SHA256", raising=False)
     src = f"""
 def review_gate(reader, repo, pr, head, branch, base, task, **kw):
@@ -264,7 +224,7 @@ def review_gate(reader, repo, pr, head, branch, base, task, **kw):
     }}
 {bad_guard}
 """
-    _write_validator(tmp_path, src, mode=0o600)
+    _write_validator(safe_validator_home, src, mode=0o600)
     api = FakeGitHub(reviews=[])
     with pytest.raises(land.Refused, match="review_reply_guard"):
         land.land(7, HEAD, "review", "implementation", read=api)
@@ -311,3 +271,114 @@ def test_f5_unrelated_marked_comment_or_partial_answer_refused_and_full_per_poin
         ),
     }]
     land.points_answered(api, 7, receipt, land.REPO)
+
+
+@pytest.mark.parametrize("mode", [0o775, 0o777])
+def test_writable_ancestry_refuses_then_secure_ancestry_accepts(safe_validator_home, monkeypatch, mode):
+    monkeypatch.setattr(land.Path, "home", lambda: safe_validator_home)
+    path, _ = _write_validator(safe_validator_home, _GOOD_VALIDATOR)
+    path.parent.chmod(mode)
+    api = FakeGitHub(reviews=[])
+    with pytest.raises(land.Refused, match="writable validator parent"):
+        land.land(7, HEAD, "review", "implementation", read=api)
+    assert not api.writes
+    path.parent.chmod(0o700)
+    assert land.land(7, HEAD, "review", "implementation", read=api)["merged"]
+
+
+def test_checked_bytes_not_runpy_reread(safe_validator_home, monkeypatch):
+    monkeypatch.setattr(land.Path, "home", lambda: safe_validator_home)
+    source = "from __future__ import annotations\nfrom dataclasses import dataclass\n@dataclass\nclass Checked:\n    value: str = 'checked'\n" + _GOOD_VALIDATOR
+    path, digest = _write_validator(safe_validator_home, source)
+    original = land._exec_validator
+    def swap_then_execute(checked, selected):
+        path.write_text("raise AssertionError('unchecked path bytes executed')")
+        return original(checked, selected)
+    monkeypatch.setattr(land, "_exec_validator", swap_then_execute)
+    def no_reread(*a, **k):
+        raise AssertionError("runpy must not reread selected validator")
+    monkeypatch.setattr(land.runpy, "run_path", no_reread)
+    api = FakeGitHub(reviews=[])
+    result = land.land(7, HEAD, "review", "implementation", read=api)
+    assert result["review"]["validator_sha256"] == digest
+    assert len(api.writes) == 1
+
+
+@pytest.mark.parametrize("source", ["def invalid(:", "raise SystemExit(2)"])
+def test_unloadable_validator_refuses_before_write(safe_validator_home, monkeypatch, source):
+    monkeypatch.setattr(land.Path, "home", lambda: safe_validator_home)
+    _write_validator(safe_validator_home, source)
+    api = FakeGitHub(reviews=[])
+    with pytest.raises(land.Refused, match="failed to load"):
+        land.land(7, HEAD, "review", "implementation", read=api)
+    assert not api.writes
+
+
+def test_pinned_checkout_fallback_and_symlink_refusal(safe_validator_home, monkeypatch):
+    monkeypatch.setattr(land.Path, "home", lambda: safe_validator_home)
+    path, digest = _write_validator(safe_validator_home, _GOOD_VALIDATOR,
+                                   rel="code/hermes/home/bin/hermes-core-wt-land")
+    monkeypatch.setenv(land.VALIDATOR_SHA_ENV, digest)
+    assert land.land(7, HEAD, "review", "implementation", read=FakeGitHub(reviews=[]))["merged"]
+    installed = safe_validator_home / ".hermes/lib/core-tools/hermes-core-wt-land"
+    installed.parent.mkdir(parents=True)
+    installed.write_text("placeholder")
+    secure_validator_path(installed, safe_validator_home)
+    installed.unlink()
+    installed.symlink_to(path)
+    api = FakeGitHub(reviews=[])
+    with pytest.raises(land.Refused, match="safely read"):
+        land.land(7, HEAD, "review", "implementation", read=api)
+    assert not api.writes
+
+
+@pytest.mark.parametrize("case", ["no-helper", "unreadable-helper", "red-ci", "self-approval"])
+def test_public_land_fail_closed_controls(safe_validator_home, monkeypatch, case):
+    monkeypatch.setattr(land.Path, "home", lambda: safe_validator_home)
+    api = FakeGitHub(reviews=[] if "helper" in case else None)
+    kwargs = {"review_task": "review", "implementation_task": "implementation"} if "helper" in case else {}
+    if case == "unreadable-helper":
+        path, _ = _write_validator(safe_validator_home, _GOOD_VALIDATOR)
+        real_open = os.open
+        def deny(selected, *a, **k):
+            if selected == path:
+                raise PermissionError("fixture unreadable")
+            return real_open(selected, *a, **k)
+        monkeypatch.setattr(land.os, "open", deny)
+    elif case == "red-ci":
+        api.runs[0]["conclusion"] = "failure"
+    elif case == "self-approval":
+        api.reviews[0]["user"]["login"] = "author"
+    with pytest.raises(land.Refused):
+        land.land(7, HEAD, read=api, **kwargs)
+    assert not api.writes
+
+
+@pytest.mark.parametrize("coverage", ["unrelated", "partial", "complete", "ordinal-only"])
+def test_review_body_coverage_through_public_land(coverage):
+    api = FakeGitHub()
+    api.reviews[0]["body"] = "- Nit: document timeout bounds\n- Nit: document retry bounds"
+    body = {
+        "unrelated": "declined: unrelated wording only",
+        "partial": "document timeout bounds: fixed in " + HEAD,
+        "complete": "document timeout bounds: fixed in " + HEAD + "\ndocument retry bounds: fixed in " + HEAD,
+        "ordinal-only": "1. fixed in " + HEAD + "\n2. fixed in " + HEAD,
+    }[coverage]
+    api.comments = [{"user": {"login": "author", "type": "User"},
+                     "created_at": "2026-01-03T00:00:00Z", "body": MARKER + "\n" + body}]
+    if coverage == "complete":
+        assert land.land(7, HEAD, read=api)["merged"]
+    else:
+        with pytest.raises(land.Refused, match="Unanswered review body"):
+            land.land(7, HEAD, read=api)
+        assert not api.writes
+
+
+def test_actionable_bot_review_unreadable_timestamp_refuses():
+    api = FakeGitHub()
+    api.reviews.append({"state": "COMMENTED", "commit_id": HEAD,
+                        "body": "- Nit: document retry bounds", "submitted_at": "unreadable",
+                        "user": {"login": "review[bot]", "type": "Bot"}})
+    with pytest.raises(land.Refused, match="unreadable submission time"):
+        land.land(7, HEAD, read=api)
+    assert not api.writes

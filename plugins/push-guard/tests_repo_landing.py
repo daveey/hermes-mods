@@ -6,6 +6,7 @@ import sys
 from pathlib import Path
 
 import pytest
+from validator_fixtures import safe_validator_home
 from tests_landing import GitHub, HEAD, guard, land
 
 # Override only in private acceptance runs; public fixtures carry no private slug.
@@ -13,7 +14,8 @@ REPO = os.environ.get('LANDING_TEST_REPO', 'example/service')
 
 
 @pytest.fixture
-def configured(monkeypatch, tmp_path):
+def configured(monkeypatch, safe_validator_home):
+    tmp_path = safe_validator_home
     monkeypatch.setenv('HERMES_HOME', str(tmp_path))
     (tmp_path / 'ship-only-guard.json').write_text(json.dumps({'pr_landing_repos': [REPO]}))
     return tmp_path

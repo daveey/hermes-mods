@@ -69,8 +69,20 @@ No worktree is inferred from cwd; omitted worktree or a broken/unreadable chain 
 delta approval. Full reviews and GitHub approvals do not require this optional argument.
 A review card listing non-blocking points is held until a non-bot PR comment containing
 `<!-- hermes-review-reply -->` is posted after the review completed ("fixed in <sha>", "declined: <reason>",
-"follow-up <card>" or "refuted: <evidence>"), the same rule as `hermes-core-wt-land`'s `review_reply_guard`.
-That installed guard also runs (it never posts), so points in GitHub review bodies need the same answer.
+"follow-up <card>" or "refuted: <evidence>"). Put each point's text and its disposition on one line:
+all distinctive words must match, not just a common word or an ambiguous ordinal. The same local
+accounting covers actionable current-head APPROVED/CHANGES_REQUESTED/COMMENTED review bodies,
+including bots, on both GitHub and Kanban approval routes. Unreadable actionable-review timestamps
+hold landing. This is deterministic coverage accounting, not a semantic judgment of the answer.
+The installed `review_reply_guard` must be callable and also runs (it never posts).
+
+The selected Kanban validator is opened without following a final symlink, must be a regular
+current-user-owned file without group/world writes, and must have root/current-user-owned safe
+ancestry (only sticky writable directories are permitted). Only the bytes read from that checked
+file descriptor are executed; the receipt includes their SHA-256. Optional
+`PUSH_GUARD_VALIDATOR_SHA256` pins those bytes. The mutable `code/hermes/home/bin` fallback is
+unavailable without that pin. Unsafe ancestry is refused, not silently repaired by the gate.
+These checks do not change activation or the repository's decision-reload contract.
 
 Raw `gh pr merge`, REST PUT (gh/curl/Python), GraphQL merge and auto-merge requests are refused even with
 no `push-guards.json`; `PUSH_GUARD=off` does not bypass this PR-only policy. Cancel-auto and GET remain reads.
