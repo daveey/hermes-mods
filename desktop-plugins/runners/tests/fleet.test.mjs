@@ -761,3 +761,58 @@ test('timeline: events come from the gateway that has them, whichever gateway an
   assert.deepEqual(none.gateways.events, [])
   assert.equal('events' in P.merge([{ route, body: fleet(), at: NOW }], NOW).gateways, false)
 })
+
+test('merge: Aurora gateways stay authoritative over fresher legacy SQLite replies', () => {
+  const hubRoute = { connectionId: 'hub', targetProfile: 'default' }
+  const peerRoute = { connectionId: 'other', targetProfile: 'default' }
+  const aurora = fleet()
+  aurora.gateways = {
+    ...aurora.gateways,
+    source: 'aurora',
+    waiting: 0,
+    machines: [
+      {
+        name: 'worker-1', me: false, state: 'active', reason: null, last_seen: NOW - 1000,
+        labels: ['pool:worker'], pinned_only: false, slots: 16, slots_source: 'aurora',
+        running: [{ board: 'default', task: 't_1', title: 'Live Aurora card', started_at: NOW_S - 60 }]
+      }
+    ]
+  }
+  const legacy = fleet()
+  legacy.gateways = {
+    ...legacy.gateways,
+    waiting: 7,
+    machines: legacy.gateways.machines.map((m) => ({ ...m, running: [] }))
+  }
+
+  // Fresher legacy reply must never overwrite Aurora running allocations.
+  const view = P.merge([
+    { route: hubRoute, body: aurora, at: NOW - 10000 },
+    { route: peerRoute, body: legacy, at: NOW }
+  ], NOW)
+  assert.equal(view.gateways.connectionId, 'hub')
+  assert.equal(view.gateways.source, 'aurora')
+  assert.equal(view.gateways.machines[0].running.length, 1)
+  // CI selection stays independent of gateways.source.
+  assert.equal(view.ci.connectionId, 'other')
+
+  // Transient error on Aurora stays stale on Aurora instead of flashing legacy 0-busy data.
+  const errored = P.merge([
+    { route: hubRoute, body: aurora, at: NOW - 10000, error: 'timeout' },
+    { route: peerRoute, body: legacy, at: NOW }
+  ], NOW)
+  assert.equal(errored.gateways.connectionId, 'hub')
+  assert.equal(errored.gateways.state, 'stale')
+  assert.match(errored.gateways.reason, /timeout/)
+
+  // Among two Aurora sources, a healthy route beats a failing one even if slightly older.
+  const aurora2 = structuredClone(aurora)
+  aurora2.gateways.machines[0].name = 'worker-2'
+  const dual = P.merge([
+    { route: hubRoute, body: aurora, at: NOW - 1000, error: 'timeout' },
+    { route: peerRoute, body: aurora2, at: NOW - 5000 }
+  ], NOW)
+  assert.equal(dual.gateways.connectionId, 'other')
+  assert.equal(dual.gateways.state, 'ready')
+  assert.equal(dual.gateways.machines[0].name, 'worker-2')
+})

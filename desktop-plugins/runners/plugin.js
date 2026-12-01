@@ -404,12 +404,20 @@ export function createRepairClient(ctx, hostRef = host) {
 }
 
 // Each section comes from the route that has the best view of it (ready > stale > ...).
+// For gateways, an Aurora control-plane view (source === 'aurora', ready or stale) is authoritative
+// over legacy SQLite replicas, which stay 'ready' with frozen 0-busy counts after cutover.
+const gatewayAuthority = (s) => (s?.source === 'aurora' && (s.state === 'ready' || s.state === 'stale') ? 0 : 1)
+const effectiveRank = (s) => (s.error ? Math.max(RANK[s.state] ?? 9, RANK.stale) : (RANK[s.state] ?? 9))
+
 export function merge(sources, now = Date.now()) {
   const pick = (name) => {
     const options = sources
       .filter((s) => s.body?.[name])
       .map((s) => ({ ...s.body[name], connectionId: s.route.connectionId, route: { ...s.route }, at: s.at, error: s.error }))
-      .sort((a, b) => (RANK[a.state] ?? 9) - (RANK[b.state] ?? 9) || b.at - a.at)
+      .sort((a, b) =>
+        (name === 'gateways' ? gatewayAuthority(a) - gatewayAuthority(b) : 0) ||
+        effectiveRank(a) - effectiveRank(b) ||
+        b.at - a.at)
     const best = options[0]
     if (!best) {
       const err = sources.find((s) => s.error)?.error
@@ -426,7 +434,9 @@ export function merge(sources, now = Date.now()) {
 // the freshest route that has any, so the timeline does not come and go with whichever gateway answered last.
 function withEvents(section, sources) {
   const has = (g) => Array.isArray(g?.events) && g.events.length > 0
-  const from = sources.filter((s) => has(s.body?.gateways)).sort((a, b) => (b.at || 0) - (a.at || 0))[0]
+  const from = sources
+    .filter((s) => has(s.body?.gateways))
+    .sort((a, b) => gatewayAuthority(a.body.gateways) - gatewayAuthority(b.body.gateways) || (b.at || 0) - (a.at || 0))[0]
   if (!from) return section
   const g = from.body.gateways
   const machines = section.machines.filter((m) => m.state !== 'launching')
