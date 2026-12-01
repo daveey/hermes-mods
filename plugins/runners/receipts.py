@@ -66,8 +66,20 @@ def _names_subject(markdown, names):
 
 
 def _ro_connect(path, timeout=5):
-    """Read-only open of a live WAL db. mode=ro fails (Apple SQLite) once writers deleted -wal/-shm, so fall back
-    to mode=rw + PRAGMA query_only: same data, never writes, and mode=rw never creates a missing db."""
+    """Read-only open of a live WAL db (or Postgres CP bridge when Aurora user-steps is active)."""
+    try:
+        import importlib.util
+        bridge_path = Path(__file__).resolve().parents[1] / "user-steps" / "pg_bridge.py"
+        if bridge_path.is_file():
+            spec = importlib.util.spec_from_file_location("user_steps_pg_bridge", bridge_path)
+            if spec and spec.loader:
+                mod = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(mod)
+                pg = mod.open_user_steps_pg(path, read_only=True, timeout=timeout)
+                if pg is not None:
+                    return pg
+    except Exception:
+        pass
     uri = Path(path).resolve().as_posix()
     con = None
     try:

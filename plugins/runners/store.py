@@ -37,6 +37,7 @@ backup before each migration; backup_path exposes it. Unknown future
 schemas refuse writers, including already-open instances. No automatic downgrade.
 """
 from contextlib import contextmanager
+from copy import deepcopy
 from datetime import datetime, timezone
 import fcntl
 import json
@@ -45,9 +46,11 @@ import os
 from pathlib import Path
 import sqlite3
 import time
+import urllib.parse
 import uuid
 
 from .models import validate
+from .pg_client import CPHTTPError, RunnersCPClient, aurora_runners_config
 
 SCHEMA_VERSION = 2
 DAY = 86400
@@ -82,6 +85,19 @@ class Store:
         self.backup_path = None
         self._depth = 0
         self._serial = 0
+        self._tx_records: dict[tuple[str, str], dict] = {}
+        self._tx_health: dict[str, dict] = {}
+        self._tx_cache: dict[str, str] = {}
+        self._health_prefetch: dict[str, dict | None] | None = None
+        self._tombstone_cache: dict[str, dict | None] = {}
+        aurora = aurora_runners_config(self.path)
+        if aurora is not None:
+            self.cp: RunnersCPClient | None = RunnersCPClient(*aurora)
+            self.is_aurora = True
+            self.connection = None
+            return
+        self.cp = None
+        self.is_aurora = False
         self.path.parent.mkdir(parents=True, exist_ok=True)
         lock = os.open(str(self.path) + '.migration.lock', os.O_CREAT | os.O_RDWR, 0o600)
         try:
@@ -168,8 +184,41 @@ class Store:
 
     def active(self, kind):
         """Every active record of a kind, oldest put first; unbounded, unlike list()."""
+        if self.is_aurora:
+            res = self.cp.request("GET", "/v1/stores/runners/records/active", params={"namespace": self.cp.namespace, "kind": kind})
+            items = list(res.get("records", []))
+            if self._tx_records:
+                by_key = {doc.get("id"): (i, doc) for i, doc in enumerate(items) if isinstance(doc, dict) and "id" in doc}
+                for (k, rkey), rec in self._tx_records.items():
+                    if k != kind:
+                        continue
+                    if rec["active"]:
+                        if rkey in by_key:
+                            items[by_key[rkey][0]] = deepcopy(rec["payload"])
+                        else:
+                            items.append(deepcopy(rec["payload"]))
+                    elif rkey in by_key:
+                        items[by_key[rkey][0]] = None
+                items = [x for x in items if x is not None]
+            return items
         return [json.loads(row[0]) for row in self.connection.execute(
             'SELECT payload FROM runner_records WHERE kind=? AND active=1 ORDER BY updated_at, record_key', (kind,))]
+
+    def preload_health(self, runner_ids):
+        """Prefetch health states in a single batch call (Aurora mode optimization)."""
+        if not self.is_aurora:
+            return
+        ids = list(dict.fromkeys(runner_ids))
+        if not ids:
+            self._health_prefetch = {}
+            return
+        res = self.cp.request(
+            "POST",
+            "/v1/stores/runners/health/batch-get",
+            payload={"namespace": self.cp.namespace, "runner_ids": ids},
+        )
+        states = res.get("states", {})
+        self._health_prefetch = {rid: states.get(rid) for rid in ids}
 
     def save_health(self, runner_id, state):
         from dataclasses import asdict
@@ -177,17 +226,46 @@ class Store:
         validate('OpaqueID', runner_id)
         if not isinstance(state, State):
             raise StoreError('invalid_health_state')
+        if self.is_aurora:
+            payload = json.loads(json.dumps(asdict(state), allow_nan=False))
+            if self._depth > 0:
+                self._tx_health[runner_id] = payload
+            else:
+                self.cp.request(
+                    "PUT",
+                    f"/v1/stores/runners/health/{urllib.parse.quote(runner_id, safe='')}",
+                    payload={"namespace": self.cp.namespace, "payload": payload},
+                )
+            if self._health_prefetch is not None:
+                self._health_prefetch[runner_id] = payload
+            return
         with self.transaction():
             self.connection.execute('INSERT INTO health_states VALUES (?,?) ON CONFLICT(runner_id) DO UPDATE SET payload=excluded.payload',
                                     (runner_id, json.dumps(asdict(state), allow_nan=False)))
 
     def load_health(self, runner_id):
         from .health import State
+        if self.is_aurora:
+            if runner_id in self._tx_health:
+                return State(**self._tx_health[runner_id])
+            if self._health_prefetch is not None and runner_id in self._health_prefetch:
+                val = self._health_prefetch[runner_id]
+                return State(**val) if val else State()
+            res = self.cp.request(
+                "GET",
+                f"/v1/stores/runners/health/{urllib.parse.quote(runner_id, safe='')}",
+                params={"namespace": self.cp.namespace},
+            )
+            val = res.get("payload")
+            if self._health_prefetch is not None:
+                self._health_prefetch[runner_id] = val
+            return State(**val) if val else State()
         row = self.connection.execute('SELECT payload FROM health_states WHERE runner_id=?', (runner_id,)).fetchone()
         return State(**json.loads(row[0])) if row else State()
 
     def close(self):
-        self.connection.close()
+        if self.connection is not None:
+            self.connection.close()
 
     def __enter__(self):
         return self
@@ -195,9 +273,54 @@ class Store:
     def __exit__(self, *_):
         self.close()
 
+    def _flush_aurora_tx(self):
+        if not (self._tx_records or self._tx_health or self._tx_cache):
+            return
+        payload = {
+            "namespace": self.cp.namespace,
+            "records": list(self._tx_records.values()),
+            "health": [{"runner_id": rid, "payload": p} for rid, p in self._tx_health.items()],
+            "cache": [{"key": k, "payload": v} for k, v in self._tx_cache.items()],
+        }
+        try:
+            self.cp.request("POST", "/v1/stores/runners/records/batch-commit", payload=payload, timeout=60.0)
+        except CPHTTPError as exc:
+            if exc.status == 409 and exc.detail:
+                raise StoreError(exc.detail) from exc
+            raise
+        self._tx_records.clear()
+        self._tx_health.clear()
+        self._tx_cache.clear()
+
     @contextmanager
     def transaction(self):
         """BEGIN IMMEDIATE outer write transaction; inner scopes are savepoints."""
+        if self.is_aurora:
+            outer = self._depth == 0
+            snap_records = dict(self._tx_records)
+            snap_health = dict(self._tx_health)
+            snap_cache = dict(self._tx_cache)
+            self._depth += 1
+            try:
+                yield self
+                if outer:
+                    self._flush_aurora_tx()
+            except BaseException:
+                if outer:
+                    self._tx_records.clear()
+                    self._tx_health.clear()
+                    self._tx_cache.clear()
+                else:
+                    self._tx_records = snap_records
+                    self._tx_health = snap_health
+                    self._tx_cache = snap_cache
+                raise
+            finally:
+                self._depth -= 1
+                if outer:
+                    self._health_prefetch = None
+                    self._tombstone_cache.clear()
+            return
         self._serial += 1
         savepoint = f'nested_{self._serial}'
         outer = self._depth == 0
@@ -233,6 +356,38 @@ class Store:
         else:
             validate('OpaqueID', key)
         stamp = _timestamp(at)
+        if self.is_aurora:
+            serialized = json.loads(json.dumps(value, allow_nan=False))
+            active_flag = bool(_active(kind, value))
+            if self._depth > 0:
+                if kind == 'Runner' and self.tombstone(key) is not None:
+                    raise StoreError('retired_identity')
+                self._tx_records[(kind, key)] = {
+                    "kind": kind,
+                    "key": key,
+                    "payload": serialized,
+                    "updated_at": float(stamp),
+                    "active": active_flag,
+                }
+                return value
+            try:
+                self.cp.request(
+                    "POST",
+                    "/v1/stores/runners/records/put",
+                    payload={
+                        "namespace": self.cp.namespace,
+                        "kind": kind,
+                        "key": key,
+                        "payload": serialized,
+                        "updated_at": float(stamp),
+                        "active": active_flag,
+                    },
+                )
+            except CPHTTPError as exc:
+                if exc.status == 409 and exc.detail:
+                    raise StoreError(exc.detail) from exc
+                raise
+            return value
         with self.transaction():
             if kind == 'Runner' and self.tombstone(key) is not None:
                 raise StoreError('retired_identity')
@@ -243,25 +398,82 @@ class Store:
         return value
 
     def get(self, kind, key):
+        if self.is_aurora:
+            if (kind, key) in self._tx_records:
+                return deepcopy(self._tx_records[(kind, key)]["payload"])
+            res = self.cp.request(
+                "GET",
+                "/v1/stores/runners/records/get",
+                params={"namespace": self.cp.namespace, "kind": kind, "key": key},
+            )
+            return res.get("payload")
         row = self.connection.execute('SELECT payload FROM runner_records WHERE kind=? AND record_key=?', (kind, key)).fetchone()
         return json.loads(row[0]) if row else None
 
     def list(self, kind, *, limit=1000):
         if type(limit) is not int or not 0 <= limit <= 10000:
             raise StoreError('invalid_limit')
+        if self.is_aurora:
+            res = self.cp.request(
+                "GET",
+                "/v1/stores/runners/records/list",
+                params={"namespace": self.cp.namespace, "kind": kind, "limit": limit},
+            )
+            return list(res.get("records", []))
         return [json.loads(row[0]) for row in self.connection.execute(
             'SELECT payload FROM runner_records WHERE kind=? ORDER BY record_key LIMIT ?', (kind, limit))]
 
     def put_times(self, kind):
+        if self.is_aurora:
+            res = self.cp.request(
+                "GET",
+                "/v1/stores/runners/records/put-times",
+                params={"namespace": self.cp.namespace, "kind": kind},
+            )
+            times = dict(res.get("times", {}))
+            for (k, rkey), rec in self._tx_records.items():
+                if k == kind:
+                    times[rkey] = float(rec["updated_at"])
+            return times
         return dict(self.connection.execute(
             'SELECT record_key, updated_at FROM runner_records WHERE kind=?', (kind,)))
 
     def tombstone(self, runner_id):
+        if self.is_aurora:
+            if self._depth > 0 and runner_id in self._tombstone_cache:
+                return deepcopy(self._tombstone_cache[runner_id])
+            res = self.cp.request(
+                "GET",
+                f"/v1/stores/runners/tombstones/{urllib.parse.quote(runner_id, safe='')}",
+                params={"namespace": self.cp.namespace},
+            )
+            val = res.get("payload")
+            if self._depth > 0:
+                self._tombstone_cache[runner_id] = val
+            return val
         row = self.connection.execute('SELECT payload FROM runner_tombstones WHERE record_key=?', (runner_id,)).fetchone()
         return json.loads(row[0]) if row else None
 
     def retire_runner(self, runner_id, *, at=None):
         stamp = _timestamp(at)
+        if self.is_aurora:
+            if self._depth > 0:
+                self._flush_aurora_tx()
+            try:
+                res = self.cp.request(
+                    "POST",
+                    "/v1/stores/runners/retire",
+                    payload={"namespace": self.cp.namespace, "runner_id": runner_id, "at": float(stamp)},
+                )
+            except CPHTTPError as exc:
+                if exc.status in (404, 409) and exc.detail:
+                    raise StoreError(exc.detail) from exc
+                raise
+            marker = res["marker"]
+            self._tx_records.pop(('Runner', runner_id), None)
+            if self._depth > 0:
+                self._tombstone_cache[runner_id] = marker
+            return marker
         with self.transaction():
             runner = self.get('Runner', runner_id)
             if runner is None:
@@ -296,6 +508,24 @@ class Store:
         for value in (observations_days, audit_days, retired_days, raw_observation_days, churn_days):
             if type(value) is not int or value < 1:
                 raise StoreError('invalid_retention')
+        if self.is_aurora:
+            if self._depth > 0:
+                self._flush_aurora_tx()
+            res = self.cp.request(
+                "POST",
+                "/v1/stores/runners/prune",
+                payload={
+                    "namespace": self.cp.namespace,
+                    "now": float(stamp),
+                    "observations_days": observations_days,
+                    "audit_days": audit_days,
+                    "retired_days": retired_days,
+                    "raw_observation_days": raw_observation_days,
+                    "churn_days": churn_days,
+                },
+                timeout=60.0,
+            )
+            return int(res.get("removed", 0))
         with self.transaction():
             removed = 0
             # A context any Repair (store record or repair-domain row) names is kept.

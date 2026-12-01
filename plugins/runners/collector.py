@@ -171,6 +171,8 @@ def readiness_evidence(config, row, host_results, now, checks, *, snapshot_curre
 
 def initialize(store):
     # Additive extension, independent of the foundation's schema version.
+    if getattr(store, 'is_aurora', False):
+        return
     with store.transaction():
         store.connection.execute('CREATE TABLE IF NOT EXISTS collector_cache (key TEXT PRIMARY KEY, payload TEXT NOT NULL)')
         store.connection.execute('CREATE TABLE IF NOT EXISTS collector_refresh (id TEXT PRIMARY KEY, targets TEXT NOT NULL, state TEXT NOT NULL, created REAL NOT NULL)')
@@ -202,10 +204,17 @@ class Collector:
         self.refresh_progress = {}
         self.next_scope_lane = 'active'
         initialize(store)
-        budget = store.connection.execute("SELECT payload FROM collector_cache WHERE key='provider_budget'").fetchone()
-        if budget and hasattr(adapter, 'restore_state'):
-            adapter.restore_state(json.loads(budget[0]))
-        cached = store.connection.execute("SELECT payload FROM collector_cache WHERE key='snapshot'").fetchone()
+        if getattr(store, 'is_aurora', False):
+            budget_payload = store.cp.get_cache('provider_budget').get('payload')
+            if budget_payload and hasattr(adapter, 'restore_state'):
+                adapter.restore_state(json.loads(budget_payload))
+            cached_payload = store.cp.get_cache('snapshot').get('payload')
+            cached = (cached_payload,) if cached_payload else None
+        else:
+            budget = store.connection.execute("SELECT payload FROM collector_cache WHERE key='provider_budget'").fetchone()
+            if budget and hasattr(adapter, 'restore_state'):
+                adapter.restore_state(json.loads(budget[0]))
+            cached = store.connection.execute("SELECT payload FROM collector_cache WHERE key='snapshot'").fetchone()
         if cached:
             cached = json.loads(cached[0])
             prior, owner = cached.get('owner'), self.owner()
@@ -227,6 +236,13 @@ class Collector:
             adapter.state_sink = self._save_budget
 
     def _save_budget(self, state):
+        if getattr(self.store, 'is_aurora', False):
+            payload = json.dumps(state)
+            if self.store._depth > 0:
+                self.store._tx_cache['provider_budget'] = payload
+            else:
+                self.store.cp.put_cache('provider_budget', payload)
+            return
         with self.store.transaction():
             self.store.connection.execute(
                 'INSERT INTO collector_cache VALUES (?,?) ON CONFLICT(key) DO UPDATE SET payload=excluded.payload',
@@ -338,9 +354,12 @@ class Collector:
         scopes = self.config['scopes']
         # Claim the current batch before I/O. Requests arriving during collection
         # remain pending for the NEXT tick rather than falsely completing.
-        with self.store.transaction():
-            claimed = list(self.store.connection.execute("SELECT id,targets,created,state FROM collector_refresh WHERE state IN ('pending','running') ORDER BY created"))
-            self.store.connection.executemany("UPDATE collector_refresh SET state='running' WHERE id=?", ((r[0],) for r in claimed))
+        if getattr(self.store, 'is_aurora', False):
+            claimed = [(r['id'], r['targets'], r['created'], r['state']) for r in self.store.cp.refresh_claim()]
+        else:
+            with self.store.transaction():
+                claimed = list(self.store.connection.execute("SELECT id,targets,created,state FROM collector_refresh WHERE state IN ('pending','running') ORDER BY created"))
+                self.store.connection.executemany("UPDATE collector_refresh SET state='running' WHERE id=?", ((r[0],) for r in claimed))
         wanted, forced_hosts = set(), set()
         if self.repair_service is not None:
             targets = self.repair_service.verification_targets()
@@ -455,6 +474,8 @@ class Collector:
                     error_class=None if evidence['management']=='reachable' else 'network'), at=now)
                 evidence['observation_ids'] = [oid]
             old = self._runners()
+            if getattr(self.store, 'is_aurora', False):
+                self.store.preload_health([r['id'] for r in old])
             identities = {(r['scope_id'], r['provider_runner_id']): r for r in old}
             listed_at = self.store.put_times('Runner')
             retire = []
@@ -550,6 +571,7 @@ class Collector:
                             job_monitoring_scopes=sorted(sid for sid,repos in self.job_repositories.items() if repos),
                             coverage=coverage, provenance=provenance, source_errors=errors,
                             runners=rows, states={r['id']:asdict(self.store.load_health(r['id'])) for r in rows})
+            refresh_updates = {}
             for key, targets, created, status in claimed:
                 ss, hh=self._targets(json.loads(targets))
                 progress=self.refresh_progress[key]
@@ -557,15 +579,26 @@ class Collector:
                 if not attempted:
                     # A missing probe implementation is a failed refresh, not an endless queue.
                     if hh and self.host_probe is None:
-                        self.store.connection.execute("UPDATE collector_refresh SET state='partial' WHERE id=?",(key,))
+                        if getattr(self.store, 'is_aurora', False):
+                            refresh_updates[key] = 'partial'
+                        else:
+                            self.store.connection.execute("UPDATE collector_refresh SET state='partial' WHERE id=?",(key,))
                         self.refresh_progress.pop(key,None)
                     continue
                 ok=all(self.scope_results[s]['complete'] for s in ss)
                 ok &= all(self.host_results[h]['management']=='reachable' for h in hh)
-                self.store.connection.execute('UPDATE collector_refresh SET state=? WHERE id=?',('complete' if ok else 'partial',key))
+                state_val = 'complete' if ok else 'partial'
+                if getattr(self.store, 'is_aurora', False):
+                    refresh_updates[key] = state_val
+                else:
+                    self.store.connection.execute('UPDATE collector_refresh SET state=? WHERE id=?',(state_val,key))
                 self.refresh_progress.pop(key,None)
             snapshot['refresh_progress']=deepcopy(self.refresh_progress)
-            self.store.connection.execute('INSERT INTO collector_cache VALUES (?,?) ON CONFLICT(key) DO UPDATE SET payload=excluded.payload', ('snapshot',json.dumps(snapshot)))
-            self.store.connection.execute('DELETE FROM collector_request_keys WHERE created < ?', (now-86400,))
-            self.store.connection.execute("DELETE FROM collector_refresh WHERE created < ? AND state NOT IN ('pending','running')",(now-86400,))
+            if getattr(self.store, 'is_aurora', False):
+                self.store._flush_aurora_tx()
+                self.store.cp.refresh_finish(refresh_updates, json.dumps(snapshot), now)
+            else:
+                self.store.connection.execute('INSERT INTO collector_cache VALUES (?,?) ON CONFLICT(key) DO UPDATE SET payload=excluded.payload', ('snapshot',json.dumps(snapshot)))
+                self.store.connection.execute('DELETE FROM collector_request_keys WHERE created < ?', (now-86400,))
+                self.store.connection.execute("DELETE FROM collector_refresh WHERE created < ? AND state NOT IN ('pending','running')",(now-86400,))
         return snapshot
