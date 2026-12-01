@@ -326,7 +326,8 @@ def comment(body, at="2026-11-13T15:22:00Z", login="you", association="MEMBER", 
 def state_check(monkeypatch, data, argv=STATE_CMD):
     calls = []
     # The base-drift compare (tests_state.py) sees the base the PR's CI tested is the state tip.
-    data = {"baseRefOid": "3" * 40, "files": [{"path": "tests/test_x.py"}], **data}
+    # Default to a high-risk path so existing exact-head approval tests exercise the review gate.
+    data = {"baseRefOid": "3" * 40, "files": [{"path": "hosts/mini-1/service.py"}], **data}
     def run(cmd, **kwargs):
         calls.append(cmd)
         if cmd[:2] == ["gh", "api"]:
