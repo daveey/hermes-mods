@@ -96,3 +96,15 @@ def test_withdrawal_between_selection_and_publish_fails_closed(tmp_path):
     with pytest.raises(mirror.core.ActionError, match='withdrawn source ask'):
         mirror._publish(OWNER, 'default', snap, candidate)
     assert not store.requests(OWNER)
+
+
+def test_mechanical_chat_gone_withdrawal_reprojects_live_blocked_card(tmp_path):
+    mirror, store, path, hr = fixture(tmp_path)
+    mirror.reconcile(OWNER)
+    original = store.requests(OWNER)[0]
+    store.withdraw(OWNER, original['requestId'], by='system', reason='its chat no longer exists')
+    mirror.reconcile(OWNER)
+    active = store.requests(OWNER)
+    assert len(active) == 1
+    assert active[0]['requestId'] != original['requestId']
+    assert active[0]['state'] == 'open'
