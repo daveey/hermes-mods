@@ -277,6 +277,11 @@ _AURORA_POLL_COOLDOWN_MAX = 256
 _AURORA_PASS_CACHE: contextvars.ContextVar[dict | None] = contextvars.ContextVar(
     "user_steps_aurora_pass_cache", default=None
 )
+# True only inside _drain_remote()'s background local pass; preserves the 2-arg
+# mirror._reconcile_local(owner, strict) call signature for test doubles.
+_BACKGROUND_LOCAL_PASS: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "user_steps_background_local_pass", default=False
+)
 
 
 def _token_hash(token: str | None) -> str:
@@ -455,8 +460,14 @@ def _drain_remote():
                     except Exception:  # a failed pass stays stale: the next poll queues another
                         log.warning('Background remote card pass failed', exc_info=True)
                 if 'local' in passes:
+                    def _run_bg_local():
+                        tok = _BACKGROUND_LOCAL_PASS.set(True)
+                        try:
+                            return mirror._reconcile_local(owner, False)
+                        finally:
+                            _BACKGROUND_LOCAL_PASS.reset(tok)
                     try:
-                        ctx.run(mirror._reconcile_local, owner, False, allow_cooldown=True)
+                        ctx.run(_run_bg_local)
                     except Exception:  # the store keeps the last good requests; the next poll queues another
                         log.warning('Background local card pass failed', exc_info=True)
             finally:
@@ -1692,7 +1703,7 @@ class Mirror:
                     _MEMO.pop(okey, None)
                 if aurora_ckey is not None:
                     _clear_aurora_poll(aurora_ckey)
-            elif allow_cooldown and aurora_ckey is not None and not strict and default_resolvers:
+            elif (allow_cooldown or _BACKGROUND_LOCAL_PASS.get()) and aurora_ckey is not None and not strict and default_resolvers:
                 cooldown = _aurora_key_cooldown_s()
                 if cooldown > 0:
                     now = time.monotonic()
