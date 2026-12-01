@@ -94,7 +94,13 @@ export function createSource(ctx, hostRef = host, clock = () => Date.now()) {
   async function candidates() {
     let list = []
     try { list = ((await hostRef.profileRoutes()) || []).filter(validRoute) } catch { list = [] }
+    let activeId = null
+    try { activeId = (await hostRef.activeConnectionId?.()) || null } catch { activeId = null }
     const ids = [...new Set(list.map((r) => r.connectionId))]
+    if (activeId && ids.includes(activeId)) {
+      ids.splice(ids.indexOf(activeId), 1)
+      ids.unshift(activeId)
+    }
     return ids.length ? ids.map((connectionId) => ({ connectionId })) : [{ connectionId: null }]
   }
   async function discover(path) {

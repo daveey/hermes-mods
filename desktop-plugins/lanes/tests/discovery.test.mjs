@@ -134,3 +134,28 @@ for (const ids of [['hub', 'mac'], ['mac', 'hub']]) {
     assert.deepEqual(calls.filter(c => c[1] === 'PUT'), [['hub', 'PUT']])
   })
 }
+
+test('activeConnectionId is probed before secondary gateways that also advertise a planner', async () => {
+  const probed = []
+  const localSnap = { ...steering, totals: { running: 0, not_ready: 0 } }
+  const hubSnap = { ...steering, totals: { running: 5, not_ready: 114 } }
+  const source = P.createSource(
+    {
+      rest: async (_path, opts) => {
+        probed.push(opts.connectionId)
+        return opts.connectionId === 'hermes-hub' ? hubSnap : localSnap
+      },
+    },
+    {
+      profileRoutes: async () => [
+        { connectionId: 'local', targetProfile: 'default' },
+        { connectionId: 'hermes-hub', targetProfile: 'default' },
+      ],
+      activeConnectionId: () => 'hermes-hub',
+    },
+  )
+  const res = await source.read(6)
+  assert.equal(source.target().connectionId, 'hermes-hub')
+  assert.deepEqual(res.totals, { running: 5, not_ready: 114 })
+  assert.deepEqual(probed, ['hermes-hub'])
+})
