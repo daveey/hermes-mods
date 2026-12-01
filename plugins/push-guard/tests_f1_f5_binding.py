@@ -397,3 +397,55 @@ def test_short_review_point_remains_answerable(answered):
         with pytest.raises(land.Refused, match="Unanswered review body"):
             land.land(7, HEAD, read=api)
         assert not api.writes
+
+
+@pytest.mark.parametrize("route", ["github", "kanban"])
+@pytest.mark.parametrize("body,held", [
+    ("Non-blocking: none.", False),
+    ("Non-blocking: n/a", False),
+    ("Nits: none.", False),
+    ("No non-blocking findings.", False),
+    ("No blocking or non-blocking findings.", False),
+    ("Nits: rename helper", True),
+    ("- **Nits:** rename helper", True),
+    ("Non-blocking: none.\n- One nit: rename helper", True),
+    ("No test for the 404 path (non-blocking).", True),
+    ("1.0 non-blocking findings: rename helper", True),
+])
+def test_review_label_and_clean_verdict_parity(safe_validator_home, monkeypatch, route, body, held):
+    api = FakeGitHub()
+    api.reviews[0]["body"] = body
+    kwargs = {}
+    if route == "kanban":
+        monkeypatch.setattr(land.Path, "home", lambda: safe_validator_home)
+        _write_validator(safe_validator_home, _GOOD_VALIDATOR)
+        kwargs = dict(review_task="review", implementation_task="implementation")
+    if held:
+        with pytest.raises(land.Refused, match="Unanswered review body"):
+            land.land(7, HEAD, read=api, **kwargs)
+        assert not api.writes
+        points = [point for _, point in land.extract_review_body_points(api.reviews, HEAD)]
+        api.comments = [{"user": {"login": "author", "type": "User"},
+                         "created_at": "2026-01-03T00:00:00Z",
+                         "body": MARKER + "\n" + "\n".join(p + ": fixed in " + HEAD for p in points)}]
+    assert land.land(7, HEAD, read=api, **kwargs)["merged"]
+    assert len(api.writes) == 1
+
+
+@pytest.mark.parametrize("route", ["github", "kanban"])
+def test_short_identifiers_cannot_cross_discharge(safe_validator_home, monkeypatch, route):
+    api = FakeGitHub()
+    api.reviews[0]["body"] = "- Nit: validate uid\n- Nit: validate gid"
+    api.comments = [{"user": {"login": "author", "type": "User"},
+                     "created_at": "2026-01-03T00:00:00Z",
+                     "body": MARKER + "\nvalidate uid: fixed in " + HEAD}]
+    kwargs = {}
+    if route == "kanban":
+        monkeypatch.setattr(land.Path, "home", lambda: safe_validator_home)
+        _write_validator(safe_validator_home, _GOOD_VALIDATOR)
+        kwargs = dict(review_task="review", implementation_task="implementation")
+    with pytest.raises(land.Refused, match="validate gid"):
+        land.land(7, HEAD, read=api, **kwargs)
+    assert not api.writes
+    api.comments[0]["body"] += "\nvalidate gid: fixed in " + HEAD
+    assert land.land(7, HEAD, read=api, **kwargs)["merged"]
