@@ -24,35 +24,81 @@ logger = logging.getLogger(__name__)
 # Keep this boundary in the activation module, not in the code it reloads.
 # Each guard currently has exactly one sibling decision module: guard.py.
 from functools import wraps as _wraps
+import hashlib as _hashlib
+import hmac as _hmac
 import importlib.machinery as _machinery
 import importlib.util as _import_util
+import re as _re
+import stat as _stat
 from pathlib import Path as _Path
 from threading import RLock as _RLock
 
+_SHA64_RE = _re.compile(r"^[0-9a-f]{64}$")
+_ACTIVATION_SHA_ENV = "PUSH_GUARD_ACTIVATION_SHA256"
 
-class _DecisionSourceLoader(_machinery.SourceFileLoader):
+
+class _VerifiedBytesLoader(_machinery.SourceFileLoader):
+    def __init__(self, fullname, path, data: bytes):
+        super().__init__(fullname, path)
+        self._verified_data = data
+
+    def get_data(self, path):
+        return self._verified_data
+
     def get_code(self, fullname):
-        # Timestamp pyc files have only second precision: never reuse stale code
-        # for a same-size edit within a second, and never write runtime bytecode.
-        return self.source_to_code(self.get_data(self.path), self.path)
+        # Never touch pyc caches or re-read mutable paths: compile the exact verified fd bytes.
+        return self.source_to_code(self._verified_data, self.path)
 
 
 _decision_path = _Path(__file__).with_name("guard.py")
 _decision_lock = _RLock()
 
 
-def _decision_stamp():
-    try:
-        st = _decision_path.stat()
-        return (st.st_mtime_ns, st.st_size)
-    except OSError as exc:
-        return ("unavailable", exc.errno)
+def _verify_safe_parents(path: _Path) -> None:
+    uid = os.getuid()
+    checked: set[_Path] = set()
+    for base in (path.parent, path.parent.resolve()):
+        cur = base
+        while True:
+            if cur not in checked:
+                checked.add(cur)
+                st = os.lstat(cur)
+                if _stat.S_ISLNK(st.st_mode):
+                    if st.st_uid not in (0, uid):
+                        raise ValueError(f"foreign owner on parent symlink {cur}")
+                    st = os.stat(cur)
+                if not _stat.S_ISDIR(st.st_mode) or st.st_uid not in (0, uid):
+                    raise ValueError(f"unsafe parent directory {cur}")
+                if (st.st_mode & 0o022) and not (st.st_mode & _stat.S_ISVTX):
+                    raise ValueError(f"writable parent directory {cur}")
+            if cur.parent == cur:
+                break
+            cur = cur.parent
 
 
-def _load_decision():
-    # No relative-import cache or timestamp pyc, including on initial activation.
+def _read_decision_snapshot() -> tuple[bytes, str]:
+    """Read decision source once via O_NOFOLLOW + fstat + parent checks and return (bytes, sha256)."""
+    _verify_safe_parents(_decision_path)
+    fd = os.open(_decision_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as stream:
+        info = os.fstat(stream.fileno())
+        if not _stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or (info.st_mode & 0o022):
+            raise ValueError("unsafe guard.py ownership or permissions")
+        data = stream.read()
+    digest = _hashlib.sha256(data).hexdigest()
+    pinned = os.environ.get(_ACTIVATION_SHA_ENV)
+    if pinned is not None:
+        if not isinstance(pinned, str) or not _SHA64_RE.fullmatch(pinned):
+            raise ValueError("malformed PUSH_GUARD_ACTIVATION_SHA256 pin")
+        if not _hmac.compare_digest(digest, pinned):
+            raise ValueError("guard.py SHA-256 does not match activation digest")
+    return data, digest
+
+
+def _load_decision_bytes(data: bytes):
+    # Compile and execute the exact verified bytes read from the checked fd.
     name = __name__ + ".guard"
-    loader = _DecisionSourceLoader(name, str(_decision_path))
+    loader = _VerifiedBytesLoader(name, str(_decision_path), data)
     spec = _import_util.spec_from_file_location(name, _decision_path, loader=loader)
     assert spec is not None and spec.loader is not None
     fresh = _import_util.module_from_spec(spec)
@@ -60,28 +106,29 @@ def _load_decision():
     return fresh
 
 
-# Stamp BEFORE loading: an edit racing initial activation is retried next call.
-_decision_seen = _decision_stamp()
-guard = _load_decision()
+_init_data, _decision_seen = _read_decision_snapshot()
+guard = _load_decision_bytes(_init_data)
+del _init_data
 
 
 def _refresh_decisions():
     global guard, _decision_seen
     with _decision_lock:
-        stamp = _decision_stamp()
-        if stamp == _decision_seen:
-            return
-        # Remember failures too: warn once per changed fingerprint, not per call.
-        _decision_seen = stamp
         try:
-            fresh = _load_decision()
-            if _decision_stamp() != stamp:
-                raise RuntimeError("decision source changed during reload")
+            data, digest = _read_decision_snapshot()
+        except Exception:
+            logger.warning("push-guard: decision custody/digest check failed; keeping last good guard.py", exc_info=True)
+            return
+        if digest == _decision_seen:
+            return
+        try:
+            fresh = _load_decision_bytes(data)
         except Exception:
             logger.warning("push-guard: decision reload failed; keeping last good guard.py", exc_info=True)
             return
         guard = fresh
-        logger.info("push-guard: reloaded guard.py")
+        _decision_seen = digest
+        logger.info("push-guard: reloaded guard.py (sha256=%s)", digest[:12])
 
 
 def _with_decisions(fn):

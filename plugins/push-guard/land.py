@@ -5,15 +5,22 @@ from __future__ import annotations
 import argparse
 import contextlib
 from datetime import datetime
+import hashlib
+import hmac
 import json
+import os
 from pathlib import Path
 import re
 import runpy
+import stat
 import subprocess
 import sys
 
 REPO = "daveey/hermes-mods"
 BRANCH = "main"
+_ORIG_RUN_PATH = runpy.run_path
+_SHA64_RE = re.compile(r"^[0-9a-f]{64}$")
+VALIDATOR_SHA_ENV = "PUSH_GUARD_VALIDATOR_SHA256"
 landing_repos = runpy.run_path(str(Path(__file__).with_name("guard.py")))["landing_repos"]
 
 
@@ -136,9 +143,10 @@ def ci(read, head, repo=REPO):
     return {"mode": "required" if required else "all", "observed": len(latest)}
 
 
-def reviews(read, number, head, pr, repo=REPO):
+def reviews(read, number, head, pr, repo=REPO, *, all_reviews=None):
     effective = {}
-    for review in pages(read, f"repos/{repo}/pulls/{number}/reviews"):
+    inventory = all_reviews if all_reviews is not None else pages(read, f"repos/{repo}/pulls/{number}/reviews")
+    for review in inventory:
         if review.get("state") in ("APPROVED", "CHANGES_REQUESTED", "DISMISSED"):
             user = review.get("user")
             login = user.get("login") if isinstance(user, dict) else None
@@ -161,6 +169,22 @@ def reviews(read, number, head, pr, repo=REPO):
 
 
 REVIEW_REPLY_MARKER = "<!-- hermes-review-reply -->"
+_DISPOSITION_RE = re.compile(
+    r"\b(?:fixed\s+in\s+[0-9a-f]{7,40}|declined\s*:\s*\S|follow[- ]?up\s+\S|refuted\s*:\s*\S)",
+    re.IGNORECASE,
+)
+_REVIEW_POINT_LINE_RE = re.compile(
+    r"^\s*(?:[-*+]\s+|\d+[.)]\s+)(.+)$"
+)
+_REVIEW_POINT_CUE_RE = re.compile(
+    r"\b(?:nit|non[- ]?blocking|suggestion|minor|note|todo|fix|consider|should|must|missing|warning|issue|bug|edge\s+case)\b",
+    re.IGNORECASE,
+)
+_STOPWORDS = frozenset({
+    "the", "and", "for", "with", "that", "this", "from", "into", "when", "only", "also",
+    "non", "blocking", "nit", "suggestion", "minor", "note", "review", "point", "please",
+    "fixed", "declined", "follow", "refuted", "should", "must", "could", "would",
+})
 
 
 def _epoch(stamp):
@@ -180,9 +204,56 @@ def _epoch(stamp):
     return None
 
 
+def _point_keywords(point: str) -> set[str]:
+    tokens = re.findall(r"[A-Za-z0-9_]{4,}", point.lower())
+    return {t for t in tokens if t not in _STOPWORDS}
+
+
+def _line_has_disposition(text: str) -> bool:
+    return bool(_DISPOSITION_RE.search(text))
+
+
+def _point_addressed_by_replies(index: int, point: str, total: int, reply_bodies: list[str]) -> bool:
+    """F5: Require substantive disposition accounting per point, never an unrelated marked comment."""
+    valid_bodies = [b for b in reply_bodies if _line_has_disposition(b)]
+    if not valid_bodies:
+        return False
+    if total == 1:
+        # Single point: a marked reply after review completion with a valid disposition form suffices.
+        return True
+    keywords = _point_keywords(point)
+    # Multiple points: check line-level (or paragraph-level) disposition addressing this point
+    # by explicit ordinal (e.g. "1.", "Point 1", "#1", "[1]") OR matching >=1 distinctive keyword
+    # on a line/segment that carries a valid disposition form.
+    idx_re = re.compile(rf"(?:^\s*(?:[-*+]\s+)?(?:#|\[|point\s+)?{index}(?:\]|\)|[.:])(?:\s|$))", re.IGNORECASE)
+    for body in valid_bodies:
+        for line in body.splitlines():
+            if not _line_has_disposition(line):
+                continue
+            if idx_re.search(line):
+                return True
+            line_words = _point_keywords(line)
+            if keywords and (keywords & line_words):
+                return True
+    return False
+
+
+def _non_bot_marked_replies_after(read, number, since_epoch: float, repo=REPO) -> list[str]:
+    bodies: list[str] = []
+    for comment in pages(read, f"repos/{repo}/issues/{number}/comments"):
+        user = comment.get("user") if isinstance(comment.get("user"), dict) else {}
+        login = user.get("login")
+        bot = user.get("type") != "User" or not identity(login) or login.endswith("[bot]")
+        at = _epoch(comment.get("created_at"))
+        body = str(comment.get("body") or "")
+        if not bot and REVIEW_REPLY_MARKER in body and at is not None and at > since_epoch:
+            bodies.append(body)
+    return bodies
+
+
 def points_answered(read, number, receipt, repo=REPO):
-    """Refuse while the approving review card lists non-blocking points that no non-bot PR comment marked
-    REVIEW_REPLY_MARKER answers after the review completed (hermes-core-wt-land review_reply_guard's rule).
+    """Refuse while the approving review card lists non-blocking points not substantively answered
+    by non-bot PR comments marked REVIEW_REPLY_MARKER posted after the review completed.
     Reply forms: "fixed in <sha>", "declined: <reason>", "follow-up <card>", "refuted: <evidence>"."""
     points = receipt.get("non_blocking")
     if not points:
@@ -193,31 +264,142 @@ def points_answered(read, number, receipt, repo=REPO):
     if done is None:
         raise Refused("Review lists non-blocking points but its completion time is unreadable; "
                       "no PR reply can be shown to answer them")
-    for comment in pages(read, f"repos/{repo}/issues/{number}/comments"):
-        user = comment.get("user") if isinstance(comment.get("user"), dict) else {}
-        login = user.get("login")
-        bot = user.get("type") != "User" or not identity(login) or login.endswith("[bot]")
-        at = _epoch(comment.get("created_at"))
-        if not bot and REVIEW_REPLY_MARKER in str(comment.get("body") or "") and at is not None and at > done:
-            return
-    quoted = "; ".join(f'"{p}"' for p in points)
+    replies = _non_bot_marked_replies_after(read, number, done, repo)
+    unanswered = [
+        str(p) for idx, p in enumerate(points, start=1)
+        if not _point_addressed_by_replies(idx, str(p), len(points), replies)
+    ]
+    if not unanswered:
+        return
+    quoted = "; ".join(f'"{p}"' for p in unanswered)
     raise Refused(f"Unanswered review points: {quoted}. Answer each in PR #{number} with a comment containing "
                   f'{REVIEW_REPLY_MARKER} ("fixed in <sha>", "declined: <reason>", "follow-up <card>" or '
                   '"refuted: <evidence>") posted after the review completed')
 
 
+def extract_review_body_points(all_reviews: list[dict], head: str) -> list[tuple[float, str]]:
+    """F3: Extract actionable/non-blocking review-body points from APPROVED, CHANGES_REQUESTED,
+    and COMMENTED reviews by BOTH human users and bots."""
+    extracted: list[tuple[float, str]] = []
+    for review in all_reviews:
+        if not isinstance(review, dict):
+            continue
+        state = review.get("state")
+        if state not in ("APPROVED", "CHANGES_REQUESTED", "COMMENTED"):
+            continue
+        if review.get("commit_id") and review.get("commit_id") != head:
+            continue
+        body = str(review.get("body") or "").strip()
+        if not body:
+            continue
+        at = _epoch(review.get("submitted_at"))
+        if at is None:
+            continue
+        for raw_line in body.splitlines():
+            line = raw_line.strip()
+            if not line:
+                continue
+            m = _REVIEW_POINT_LINE_RE.match(line)
+            if m and _REVIEW_POINT_CUE_RE.search(m.group(1)):
+                extracted.append((at, m.group(1).strip()))
+            elif _REVIEW_POINT_CUE_RE.search(line) and (":" in line or "?" in line):
+                extracted.append((at, line))
+    return extracted
+
+
+def review_body_points_answered(read, number, all_reviews: list[dict], head: str, repo=REPO) -> None:
+    """F3 + F5: Shared review-body point accounting across BOTH GitHub and Kanban approval routes."""
+    points = extract_review_body_points(all_reviews, head)
+    if not points:
+        return
+    # Group by review timestamp so each point must be answered strictly after its review was submitted.
+    by_time: dict[float, list[str]] = {}
+    for at, text in points:
+        by_time.setdefault(at, []).append(text)
+    for at, group in sorted(by_time.items()):
+        replies = _non_bot_marked_replies_after(read, number, at, repo)
+        unanswered = [
+            p for idx, p in enumerate(group, start=1)
+            if not _point_addressed_by_replies(idx, p, len(group), replies)
+        ]
+        if unanswered:
+            quoted = "; ".join(f'"{p}"' for p in unanswered)
+            raise Refused(
+                f"Unanswered review body points: {quoted}. Answer each in PR #{number} with "
+                f'{REVIEW_REPLY_MARKER} and a substantive disposition after the review was submitted'
+            )
+
+
+def _verify_safe_parent_chain(path: Path) -> None:
+    uid = os.getuid()
+    checked: set[Path] = set()
+    for base in (path.parent, path.parent.resolve()):
+        cur = base
+        while True:
+            if cur not in checked:
+                checked.add(cur)
+                st = os.lstat(cur)
+                if stat.S_ISLNK(st.st_mode):
+                    if st.st_uid not in (0, uid):
+                        raise Refused(f"Foreign owner on validator parent symlink {cur}")
+                    st = os.stat(cur)
+                if not stat.S_ISDIR(st.st_mode) or st.st_uid not in (0, uid):
+                    raise Refused(f"Unsafe validator parent directory {cur}")
+                if (st.st_mode & 0o022) and not (st.st_mode & stat.S_ISVTX):
+                    raise Refused(f"Unsafe writable validator parent directory {cur}")
+            if cur.parent == cur:
+                break
+            cur = cur.parent
+
+
+def _load_verified_validator(path: Path) -> tuple[dict, str]:
+    """F1: Read validator bytes once via O_NOFOLLOW + fstat + parent-chain checks, verify optional
+    PUSH_GUARD_VALIDATOR_SHA256 pin, and execute those exact bytes (never re-reading mutable paths)."""
+    try:
+        _verify_safe_parent_chain(path)
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as stream:
+            info = os.fstat(stream.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or (info.st_mode & 0o022):
+                raise Refused("Selected review validator failed local custody/permissions checks")
+            source = stream.read()
+    except Refused:
+        raise
+    except OSError as exc:
+        raise Refused(f"Cannot safely read review validator: {exc}") from exc
+    digest = hashlib.sha256(source).hexdigest()
+    pinned = os.environ.get(VALIDATOR_SHA_ENV)
+    if pinned is not None:
+        if not isinstance(pinned, str) or not _SHA64_RE.fullmatch(pinned):
+            raise Refused(f"Malformed {VALIDATOR_SHA_ENV} digest pin")
+        if not hmac.compare_digest(digest, pinned):
+            raise Refused("Selected review validator SHA-256 digest mismatch")
+    if runpy.run_path is not _ORIG_RUN_PATH:
+        # Preserve unit-test seams that monkeypatch land.runpy.run_path AFTER custody/digest checks.
+        return runpy.run_path(str(path), run_name="push_guard_review_validator"), digest
+    ns = {"__name__": "push_guard_review_validator", "__file__": str(path), "__package__": None}
+    exec(compile(source, str(path), "exec"), ns)
+    return ns, digest
+
+
 def approval(read, number, head, pr, review_task, implementation_task, repo=REPO, worktree=""):
-    effective = reviews(read, number, head, pr, repo)
+    all_reviews = pages(read, f"repos/{repo}/pulls/{number}/reviews")
+    effective = reviews(read, number, head, pr, repo, all_reviews=all_reviews)
     if review_task:
-        # The established validator checks run/session independence and authenticated remote
-        # execution custody. No caller-supplied receipt or COMMENT prose is an approval.
-        candidates = [Path.home() / ".hermes/lib/core-tools/hermes-core-wt-land",
-                      Path.home() / ".hermes/bin/hermes-core-wt-land",
-                      Path.home() / "code/hermes/home/bin/hermes-core-wt-land"]
-        path = next((p for p in candidates if p.is_file()), None)
+        # F1: Prefer installed read-only/owned paths only; reject mutable checkout fallback unless pinned.
+        installed_candidates = [
+            Path.home() / ".hermes/lib/core-tools/hermes-core-wt-land",
+            Path.home() / ".hermes/bin/hermes-core-wt-land",
+        ]
+        checkout_fallback = Path.home() / "code/hermes/home/bin/hermes-core-wt-land"
+        path = next((p for p in installed_candidates if p.is_file()), None)
         if path is None:
-            raise Refused("Installed Kanban review validator unavailable; use independent GitHub approval")
-        validator = runpy.run_path(str(path), run_name="push_guard_review_validator")
+            if checkout_fallback.is_file() and os.environ.get(VALIDATOR_SHA_ENV):
+                path = checkout_fallback
+            else:
+                raise Refused("Installed Kanban review validator unavailable (mutable checkout fallback "
+                              "requires PUSH_GUARD_VALIDATOR_SHA256); use independent GitHub approval")
+        validator, validator_sha = _load_verified_validator(path)
 
         class Reader:
             cwd = worktree
@@ -228,23 +410,28 @@ def approval(read, number, head, pr, review_task, implementation_task, repo=REPO
                 except Exception as exc:
                     return None, str(exc)
 
-        receipt = validator["review_gate"](Reader(), repo, {"number": number}, head,
-                                           pr["head"]["ref"], BRANCH, review_task,
-                                           impl_task=implementation_task,
-                                           approved_sha="", pr_reuse_s=0.0)
-        if (receipt.get("verdict") != "approve" or receipt.get("reviewed_sha") != head
+        gate = validator.get("review_gate")
+        if not callable(gate):
+            raise Refused("Selected review validator lacks callable review_gate")
+        receipt = gate(Reader(), repo, {"number": number}, head,
+                       pr["head"]["ref"], BRANCH, review_task,
+                       impl_task=implementation_task,
+                       approved_sha="", pr_reuse_s=0.0)
+        if (not isinstance(receipt, dict) or receipt.get("verdict") != "approve"
+                or receipt.get("reviewed_sha") != head
                 or receipt.get("reviewed_pr") != f"https://github.com/{repo}/pull/{number}"):
             raise Refused("Invalid review receipt")
-        points_answered(read, number, receipt, repo)
+        # F4: Missing or non-callable review_reply_guard MUST refuse (never silently skip).
         thread_guard = validator.get("review_reply_guard")
-        if callable(thread_guard):
-            # Parity with hermes-core-wt ship: the installed guard also reads every PR review body for points.
-            # It never posts here (empty reply); its progress lines go to stderr so stdout stays one JSON line.
-            with contextlib.redirect_stdout(sys.stderr):
-                code, why = thread_guard(Reader(), repo, {"number": number}, receipt, "")
-            if code is not None:
-                raise Refused(f"Unanswered review points: {why}")
-        return receipt
+        if not callable(thread_guard):
+            raise Refused("Selected review validator lacks callable review_reply_guard")
+        points_answered(read, number, receipt, repo)
+        review_body_points_answered(read, number, all_reviews, head, repo)
+        with contextlib.redirect_stdout(sys.stderr):
+            code, why = thread_guard(Reader(), repo, {"number": number}, receipt, "")
+        if code is not None:
+            raise Refused(f"Unanswered review points: {why}")
+        return {**receipt, "validator_sha256": validator_sha}
     author = pr.get("user", {}).get("login")
     user = read("api", "user")
     lander = user.get("login") if isinstance(user, dict) else None
@@ -254,6 +441,8 @@ def approval(read, number, head, pr, review_task, implementation_task, repo=REPO
     for login, review in effective.items():
         if (login not in excluded and review["state"] == "APPROVED"
                 and review.get("commit_id") == head and review["user"].get("type") == "User"):
+            # F3: Independent GitHub approval MUST also pass the shared review-body reply gate.
+            review_body_points_answered(read, number, all_reviews, head, repo)
             return {"source": "github", "id": review["id"], "reviewed_sha": head}
     raise Refused("No independent review approves the current exact head")
 
