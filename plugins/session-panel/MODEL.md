@@ -589,6 +589,16 @@ cards attach to the nearest displayed dependency in any section. Walks are bound
 to 80 visits; cycles and inconclusive bounded walks remain flat. Overflow at depth
 five starts a new root rather than hiding a row or inventing a shortcut edge.
 
+Hydration from the serving gateway's own board counts as owned by it: card
+detail `source` `live` (local SQLite) or `aurora` (Aurora-primary board, whose
+detail has `links.parents` but no `link_tasks`, owner or row `upstream`). A
+todo card whose hydrated parent is unfinished therefore waits on it (Waiting,
+`waiting on: <title> (<status>)`, `Blocking card: <id> (<status>)`), never Ready
+`not started`. When every waiting row waits on running/review card work
+(`wait_kind: card`) and the derived header is plain `waiting`, the header label
+is `waiting on card`; client expiry withdraws it back to `waiting` with the
+rows' live wait kinds.
+
 `groups` is an optional top-level array of non-counted `kind="blocker"` row nodes
 for at least two dependents sharing the nearest off-list blocker. They carry its
 hydrated title, status, gateway/location, exact open-card action and backend-authored

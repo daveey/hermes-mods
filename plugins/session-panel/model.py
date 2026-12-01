@@ -666,7 +666,7 @@ def wait_target(row, bundle, detail):
         owner = hydration.get('owner')
         dep['gateway'] = (dep.get('home_gateway') or dep.get('gateway') or
                           (owner if isinstance(owner, str) else None) or
-                          (bundle.get('gateway') if hydration.get('source') == 'live' else None))
+                          (bundle.get('gateway') if own_store(hydration) else None))
         dep['profile'] = dep.get('profile') or rec.get('profile') or row.get('profile') or bundle.get('profile')
         if dep.get('gateway') and dep.get('profile'):
             return dep
@@ -698,7 +698,7 @@ def wait_parents(dep, bundle, *, primary=True):
         task.update(id=pid, board=task.get('board') or rec.get('board') or dep.get('board'),
                     gateway=task.get('home_gateway') or task.get('gateway') or
                     (owner if isinstance(owner, str) else None) or
-                    (bundle.get('gateway') if detail.get('source') == 'live' else None),
+                    (bundle.get('gateway') if own_store(detail) else None),
                     profile=task.get('profile') or rec.get('profile') or dep.get('profile'))
         if task.get('gateway') and task.get('profile'):
             result.append(task)
@@ -722,6 +722,16 @@ def wait_leaf(dependency, bundle):
     return best
 
 
+def own_store(detail):
+    """Hydration read from the serving gateway's own authoritative board.
+
+    `live` is its local SQLite board; `aurora` is its Aurora-primary board (the
+    adapter's card detail carries no owner and no `link_tasks`). A replica or a
+    remote detail is never equated to the serving gateway.
+    """
+    return obj(detail).get('source') in ('live', 'aurora')
+
+
 def owned_card(row, bundle):
     """Reject contradictory owner coordinates before using id-keyed hydration.
 
@@ -734,7 +744,7 @@ def owned_card(row, bundle):
     owner = detail.get('owner')
     gateway = (task.get('home_gateway') or task.get('gateway') or
                (owner if isinstance(owner, str) else None) or
-               (bundle.get('gateway') if detail.get('source') == 'live' else None))
+               (bundle.get('gateway') if own_store(detail) else None))
     aliases = {bundle.get('gateway'), *(bundle.get('gateway_aliases') or [])} - {None, ''}
     coordinates = {'gateway': gateway, 'board': task.get('board') or rec.get('board'),
                    'profile': task.get('profile') or rec.get('profile') or bundle.get('profile')}
@@ -1778,6 +1788,9 @@ def reduce_panel(bundle, *, now, requests=None, subagents=None, processes=None, 
         header['label'] = 'overdue triage · ' + label
     if delivery and state == 'waiting' and not (counts['needs_you'] or counts['stuck'] or counts['running']):
         header['wait_kind'] = wait_kind
+        # Every waiting row waits on running/review card work: say so, not a bare "waiting".
+        if all(v.get('wait_kind') == 'card' for v in sections['waiting']) and header['label'] == 'waiting':
+            header['label'] = 'waiting on card'
     result = {'version': 1, 'header': header, 'sections': sections,
               'groups': groups, 'diagnostics': list(bundle.get('input_errors') or [])}
     if wire:

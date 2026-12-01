@@ -77,6 +77,12 @@ for name, row in f.retiring_owner_cases().items():
         cases[f'owner_delivery_{name}_{unconfirmed}'] = f.bundle(row, requests=[r])
         cases[f'owner_baseline_{name}'] = f.bundle(row)
 cases['overdue_triage_card'] = f.overdue_bundle()
+_aurora_spec = importlib.util.spec_from_file_location('aurora_dependency_fixture', path.parent / 'test_aurora_dependency_wait.py')
+assert _aurora_spec is not None and _aurora_spec.loader is not None
+_aurora = importlib.util.module_from_spec(_aurora_spec)
+sys.modules.setdefault('test_model', f)
+_aurora_spec.loader.exec_module(_aurora)
+cases['aurora_dependency_wait'] = _aurora.aurora_bundle()
 cases['relative_clock'] = f.bundle(f.observed(f.task('t_clock', status='running',
     current_run_started_at=f.NOW - 36 * 60, activity_at=f.NOW - 60,
     run_machine='worker', run_model='example-model', activity_kind='tool')))
