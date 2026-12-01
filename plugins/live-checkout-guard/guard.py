@@ -1511,15 +1511,28 @@ def _git_config_mutates(rest: list[str]) -> bool:
     return (not read_mode) and len(positionals) >= 2
 
 
-def _git_worktree_remove_target(rest: list[str], cwd: str) -> Optional[str]:
+def _git_worktree_remove_target(rest: list[str], cwd: str, *, in_live: bool = False) -> Optional[str]:
     if not rest or rest[0] != "remove":
         return None
+    operands = []
+    opts_done = False
     for a in rest[1:]:
-        if a == "--":
+        if not opts_done and a == "--":
+            opts_done = True
             continue
-        if not a.startswith("-"):
-            if base := root_of(a, cwd):
-                return f"git worktree remove targeting {_where(base)} ({a})"
+        if not opts_done and a.startswith("-"):
+            continue
+        operands.append(a)
+    if not operands:
+        return "git worktree remove with no target path inside a live checkout" if in_live else None
+    for a in operands:
+        resolved = _resolve(a, cwd)
+        if resolved is None:
+            if in_live:
+                return f"git worktree remove with unresolvable target ({a}) inside a live checkout"
+            continue
+        if base := _match_root(resolved):
+            return f"git worktree remove targeting {_where(base)} ({a})"
     return None
 
 
@@ -1550,14 +1563,17 @@ def _check_git(args: list[str], cwd: str, git_env: Optional[dict] = None) -> Opt
     if i >= len(args):
         return None
     sub, rest = args[i], args[i + 1:]
-    if sub == "worktree" and (why := _git_worktree_remove_target(rest, d)):
-        return why
     via = ""
+    base = None
     if git_dir and (base := root_of(git_dir)):
         via = " (via --git-dir/GIT_DIR)"
     elif work_tree and (base := root_of(work_tree)):
         via = " (via --work-tree/GIT_WORK_TREE)"
-    elif git_dir or work_tree or not (base := root_of(d)):
+    elif not git_dir and not work_tree:
+        base = root_of(d)
+    if sub == "worktree" and (why := _git_worktree_remove_target(rest, d, in_live=base is not None)):
+        return why
+    if base is None:
         return None  # an explicit git dir / work tree elsewhere wins over the cwd
     if base != root():
         return _check_core_git(sub, rest, _where(base) + via)
@@ -1578,8 +1594,6 @@ def _check_git(args: list[str], cwd: str, git_env: Optional[dict] = None) -> Opt
         return f"mutating git branch in the live checkout{via}"
     if sub == "config" and _git_config_mutates(rest):
         return f"mutating git config in the live checkout{via}"
-    if sub == "worktree" and rest and rest[0] == "remove":
-        return f"git worktree remove in the live checkout{via}"
     if sub == "stash":
         return None if rest and rest[0] in GIT_STASH_READ else f"git stash in the live checkout{via}"
     if sub == "pull":  # only a clean `git merge --ff-only origin/main` may update the live checkout
@@ -1610,8 +1624,6 @@ def _check_core_git(sub: str, rest: list[str], where: str) -> Optional[str]:
         return f"mutating git branch in {where}"
     if sub == "config" and _git_config_mutates(rest):
         return f"mutating git config in {where}"
-    if sub == "worktree" and rest and rest[0] == "remove":
-        return f"git worktree remove in {where}"
     if sub == "stash":
         return None if rest and rest[0] in GIT_STASH_READ else f"git stash in {where}"
     if sub in GIT_BLOCKED:
@@ -1799,7 +1811,7 @@ def _check_words(words: list[str], cwd: str, git_env: dict) -> tuple[Optional[st
         patch_ops = []
         i, opts_done = 0, False
         val_opts = {
-            "-p", "--strip", "-i", "--input", "-r", "--reject-file", "-b", "-B", "--prefix",
+            "-p", "--strip", "-i", "--input", "-r", "--reject-file", "-B", "--prefix",
             "-Y", "--basename-prefix", "-z", "--suffix", "-V", "--version-control",
             "-F", "--fuzz", "-g", "--get", "-D", "--ifdef", "--read-only", "--quoting-style",
         }
@@ -1829,7 +1841,7 @@ def _check_words(words: list[str], cwd: str, git_env: dict) -> tuple[Optional[st
                 patch_ops.append(a)
             i += 1
         if out_file is not None:
-            if where := write_where(out_file, cwd):
+            if where := write_where(out_file, patch_dir):
                 return f"patch writes {out_file}, inside {where}", cwd
             return None, cwd
         if patch_ops:

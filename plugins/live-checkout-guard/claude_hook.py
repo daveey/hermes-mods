@@ -64,7 +64,8 @@ def main(argv=None) -> int:
         if not isinstance(payload, dict):
             raise ValueError("payload must be a JSON object")
         tool = payload.get("tool_name") or "Bash"
-        ti = payload.get("tool_input", {}) or {}
+        raw_ti = payload.get("tool_input")
+        ti = {} if raw_ti is None else raw_ti
         if not isinstance(ti, dict):
             raise ValueError("tool_input must be a JSON object")
         cwd = ti.get("workdir") or payload.get("cwd") or None

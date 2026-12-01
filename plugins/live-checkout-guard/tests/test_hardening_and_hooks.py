@@ -105,7 +105,11 @@ def env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     "git config --edit",
     "git config set user.name foo",
     "git config unset user.name",
-    "git worktree remove /tmp/some-wt",
+    "git worktree remove",
+    "git worktree remove -f",
+    "git worktree remove .",
+    "git worktree remove -- .",
+    "git worktree remove $UNKNOWN_WT",
     "git update-ref HEAD refs/remotes/origin/main",
     "git update-ref refs/heads/main refs/remotes/origin/main",
     "git update-ref -d refs/heads/topic",
@@ -155,9 +159,17 @@ def test_git_mutations_allowed_in_worktree_except_removing_live(env):
         "git reflog expire --expire=now HEAD",
     ]:
         assert guard.check_shell(cmd, str(env.wt)) is None, cmd
-    # Removing a live checkout itself is refused even when invoked from an external worktree.
+    # Canonical cleanup: removing an external worktree via `git -C <live> worktree remove <ext>` is ALLOWED.
+    assert guard.check_shell(f"git -C {env.live} worktree remove {env.wt2}", str(env.other)) is None
+    assert guard.check_shell(f"git -C {env.core} worktree remove {env.wt2}", str(env.other)) is None
+    assert guard.check_shell(f"git worktree remove {env.wt2}", str(env.live)) is None
+    # Removing a live checkout itself (or missing/unresolvable target in live) is refused.
     assert guard.check_shell(f"git worktree remove {env.live}", str(env.wt)) is not None
     assert guard.check_shell(f"git worktree remove {env.core}", str(env.wt)) is not None
+    assert guard.check_shell(f"git -C {env.live} worktree remove {env.live}", str(env.other)) is not None
+    assert guard.check_shell(f"git -C {env.live} worktree remove .", str(env.other)) is not None
+    assert guard.check_shell(f"git -C {env.live} worktree remove -- .", str(env.other)) is not None
+    assert guard.check_shell(f"git -C {env.live} worktree remove $UNKNOWN_WT", str(env.other)) is not None
 
 
 # ---- patch, dd, package managers ----------------------------------------------------------------
@@ -167,12 +179,15 @@ def test_unix_patch_blocked_on_live_and_allowed_elsewhere(env):
     assert guard.check_shell(f"patch -d {env.live} -p1 < /tmp/fix.diff", str(env.other)) is not None
     assert guard.check_shell(f"patch --directory={env.live} -p1 < /tmp/fix.diff", str(env.other)) is not None
     assert guard.check_shell(f"patch {env.live}/a.txt /tmp/fix.diff", str(env.other)) is not None
+    assert guard.check_shell(f"patch -b {env.live}/a.txt /tmp/fix.diff", str(env.other)) is not None
     assert guard.check_shell(f"patch -o {env.live}/a.txt /tmp/orig /tmp/fix.diff", str(env.other)) is not None
+    assert guard.check_shell(f"patch -d {env.live} -o a.txt /tmp/orig /tmp/fix.diff", str(env.other)) is not None
     assert guard.check_shell("patch -p1 < /tmp/fix.diff", str(env.core)) is not None
     # Allowed in worktree or when writing output outside live checkout
     assert guard.check_shell("patch -p1 < /tmp/fix.diff", str(env.wt)) is None
     assert guard.check_shell(f"patch -d {env.wt} -p1 < /tmp/fix.diff", str(env.other)) is None
     assert guard.check_shell(f"patch -o {env.other}/out.txt {env.live}/a.txt /tmp/fix.diff", str(env.other)) is None
+    assert guard.check_shell(f"patch -d {env.live} -o {env.other}/out.txt a.txt /tmp/fix.diff", str(env.other)) is None
 
 
 def test_dd_of_blocked_on_live_and_allowed_elsewhere(env):
@@ -251,6 +266,10 @@ def test_claude_hook_checks_terminal_env_hermes_home(env):
         "cwd": str(env.other),
     }, env)
     assert ok.returncode == 0, ok.stderr
+    # Malformed non-dict tool_input (e.g. []) must fail closed, never coerce to {}
+    bad = _run_hook("claude_hook.py", {"tool_name": "Bash", "tool_input": [], "cwd": str(env.other)}, env)
+    assert bad.returncode == 2
+    assert "classification failed" in bad.stderr
 
 
 def test_codex_hook_compatibility_and_install(env, tmp_path: Path):
