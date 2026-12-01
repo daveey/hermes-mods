@@ -1113,7 +1113,39 @@ export function createScalerClient(ctx, hostRef = host) {
   }
 }
 
-export function ScalerControls({ client }) {
+const POOL_NAME = { anthropic: 'Claude', 'openai-codex': 'GPT', 'xai-oauth': 'Grok' }
+const fmtH = (h) => (h == null || !Number.isFinite(h) ? '–' : h >= 72 ? `${(h / 24).toFixed(1)}d` : `${h.toFixed(h < 10 ? 1 : 0)}h`)
+
+// Pool burn beside the worker limits (GET /api/plugins/throughput/v1/throttle `burn`: account-usage's usage history).
+// The projection assumes the pools burn in proportion to running workers: runway x active / workers, for the
+// tightest pool. An estimate, labelled as one; no burn data = no line.
+export function runwayModel(burn, limits) {
+  const pools = Object.entries(burn?.pools || {}).filter(([, v]) => v && typeof v === 'object')
+  if (!pools.length) return null
+  const rows = pools.map(([p, v]) => ({ pool: p, name: POOL_NAME[p] || p, burn: v.burn_pct_per_h, runway: v.runway_h,
+    learning: !!v.learning, stale: !!v.stale, left: v.left_pct }))
+  const tight = rows.filter((r) => r.runway != null && r.burn > 0).sort((a, b) => a.runway - b.runway)[0] || null
+  const active = Number(limits?.active)
+  const at = (n) => (tight && active > 0 && n > 0 ? tight.runway * active / n : null)
+  return { rows, tight, active, atMax: limits ? at(Number(limits.max)) : null, at }
+}
+
+function RunwayLine({ burn, limits }) {
+  const m = runwayModel(burn, limits)
+  if (!m) return null
+  const parts = m.rows.map((r) => r.learning ? `${r.name} learning`
+    : `${r.name} ${r.burn == null ? '–' : r.burn.toFixed(2)}%/h · ${r.runway == null ? 'idle' : fmtH(r.runway)}${r.stale ? ' (stale)' : ''}`)
+  const short = m.tight && m.atMax != null && m.atMax < 24
+  return h('div', { className: 'hermes-fleet-runway', 'data-slot': 'scaler-runway', 'data-tight': short ? 'true' : 'false',
+    title: 'Weekly subscription pool burn (% of the pool per hour) and runway at this pace (ignores resets). ' +
+      'The Max projection assumes burn grows with running workers.' },
+    h('span', null, `Pool runway: ${parts.join(' · ')}`),
+    m.tight && m.atMax != null && Number(limits.max) !== m.active
+      ? h('span', { className: 'hermes-fleet-runway-proj' }, ` → at ${limits.max} workers ≈ ${fmtH(m.atMax)} ${m.tight.name}`)
+      : null)
+}
+
+export function ScalerControls({ client, burn = null }) {
   const [source, setSource] = useState(null)
   const [draft, setDraft] = useState(null)
   const [error, setError] = useState(null)
@@ -1190,10 +1222,11 @@ export function ScalerControls({ client }) {
         onChange: (e) => change(key, e.target.value), onPointerUp: commit, onKeyUp: commit, onBlur: commit }),
       h('output', null, String(limits[key])))) : null,
     source ? h('span', { role: 'status' }, `ACTIVE ${source.limits.active}${saving ? ' · Saving…' : ''}`) : null,
-    error ? h('span', { role: 'alert', className: 'hermes-fleet-warning' }, error) : null)
+    error ? h('span', { role: 'alert', className: 'hermes-fleet-warning' }, error) : null,
+    source ? h(RunwayLine, { burn, limits: { ...source.limits, ...(draft || {}) } }) : null)
 }
 
-export function Panel({ view, now, repairClient, throttle = null, onThrottle, throttleError, scalerClient }) {
+export function Panel({ view, now, repairClient, throttle = null, onThrottle, throttleError, scalerClient, burn = throttle?.burn ?? null }) {
   const s = summarize(view, throttle)
   const stopped = view.gateways.machines.filter((m) => m.state === 'stopped')
   return h('div', { className: 'hermes-fleet' },
@@ -1203,7 +1236,7 @@ export function Panel({ view, now, repairClient, throttle = null, onThrottle, th
         s.gWaiting != null ? h('span', { title: 'Unleased ready cards assigned to gateway-dispatched profiles, counted once across board replicas. Excludes non-dispatched assignees; some cards cannot run on every machine.' }, ` · ${s.gWaiting} waiting`) : null)),
     h(SectionNote, { section: view.gateways }),
     h(ThrottleBar, { throttle, onThrottle, error: throttleError }),
-    scalerClient ? h(ScalerControls, { client: scalerClient }) : null,
+    scalerClient ? h(ScalerControls, { client: scalerClient, burn }) : null,
     h('div', { className: 'hermes-fleet-gw' },
       h(GatewayHead),
       ...view.gateways.machines.filter((m) => m.state !== 'stopped').map((m) => h(GatewayRow, { key: m.name, m, now, limit: limitRow(throttle, m.name) }))),
@@ -1364,7 +1397,7 @@ export function Runners({ ctx }) {
       side: 'top', align: 'end', sticky: 'always', 'aria-label': 'Runners',
       className: 'hermes-fleet-popover',
       style: { width: 'max-content', minWidth: 'min(680px, calc(100vw - 24px))', maxWidth: 'calc(100vw - 24px)', maxHeight: '70vh', overflowY: 'auto', overflowX: 'auto', scrollbarGutter: 'stable' }
-    }, view ? h(Panel, { view, now, repairClient, scalerClient }) : h('div', { className: 'hermes-fleet-note' }, query.error ? `Unavailable: ${text(query.error.message)}` : 'Loading…'))
+    }, view ? h(Panel, { view, now, repairClient, scalerClient, burn: throttle?.burn ?? null }) : h('div', { className: 'hermes-fleet-note' }, query.error ? `Unavailable: ${text(query.error.message)}` : 'Loading…'))
   )
 }
 
@@ -1400,6 +1433,8 @@ export const CSS = `
 .hermes-fleet-scaler label{display:flex;align-items:center;gap:6px;white-space:nowrap}
 .hermes-fleet-scaler input{width:110px;accent-color:var(--ui-text-secondary)}
 .hermes-fleet-scaler output{min-width:1ch;font-variant-numeric:tabular-nums}
+.hermes-fleet-runway{flex-basis:100%;font-variant-numeric:tabular-nums;color:var(--ui-text-secondary)}
+.hermes-fleet-runway[data-tight=true] .hermes-fleet-runway-proj{color:var(--ui-orange,#d9822b)}
 .hermes-ci-chip{display:inline-flex;align-items:center;gap:6px;color:var(--ui-text-tertiary,#8b8b94);font-size:10px;line-height:1;white-space:nowrap}
 .hermes-ci-chip.is-stale{opacity:.45}
 .hermes-ci-label{font-size:10px;font-weight:600;color:#a9a9b2;letter-spacing:.03em;margin-right:1px}
