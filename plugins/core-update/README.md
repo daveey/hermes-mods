@@ -26,7 +26,7 @@ subjects with:
 
 **Update now** works even without a pending prebuild. It writes the standard
 30-minute `hermes_cli.core_update_force.write_force_request(..., by="hub panel")`
-intent and invokes the installed attested updater's `core` command to fetch latest.
+intent and invokes the installed locally checked updater's `core` command to fetch latest.
 Busy or unknown running-turn counts require confirmation in the panel; cancel
 writes nothing. All version/update/blocker requests target the Desktop machine's
 **local** backend, independently of the selected gateway; hub history still targets
@@ -57,13 +57,40 @@ Prefix `/api/plugins/core-update`:
 
 The installation root is `$HERMES_HOME`, or its grandparent for `profiles/<name>`.
 The updater is always `~/.hermes/sync-runner/hermes-sync`, opened and checked as a
-regular current-uid file without group/other write permission. No browser/state
+regular current-uid file without group/other write permission. Both lexical and
+canonical parent chains must have root/current-uid ownership and no group/other
+write; only root-owned sticky shared ancestors (such as `/tmp`) are exempt.
+Canonical directories are opened component-by-component with no-follow directory
+fds; the final inode is opened relative to the pinned parent and its checked
+bytes are compiled directly, never reopened by pathname. No browser/state
 value chooses code or arguments. `waiter.py --update` runs the fixed `core` command;
 without that flag it runs fixed `core-waiter`. The plugin never edits the checkout
 itself, and state `waiter_cmd` is ignored.
 
-`state.json` is advisory and must be a regular, non-symlink, current-uid file with
-no group/other write permission. Ready/same-HEAD offers follow installed Desktop
+`state.json` and advisory `waiter.json` use the same checked-parent/final-inode
+boundary. Ready apps must be real directories at `cache/core-update/stage[/app]`
+or `cache/core-update/builds/<sha40>[/app]`, under the profile or installation
+root. A leaf symlink or storage alias escaping that canonical core-update root
+is refused. These are admission checks, not recursive validation of app contents
+or an atomic authorization over the runner's later app-path use.
+
+A present `HERMES_CORE_UPDATE_SNAPSHOT_SHA256` must be lowercase 64-hex and
+match the exact bytes about to execute (empty/malformed/mismatched pins refuse).
+The waiter removes inherited `HERMES_SYNC_YAML_PATH`/`HERMES_SYNC_REPO`, exports
+the actual snapshot hash/path, and retains the existing isolated Python launch.
+Owner/mode checks are local custody, NOT independent source approval. Exporting
+a hash does NOT prove that an older runner verifies it across its own reexec or
+detach. Parser-cache/helper/managed-runtime closure and runner deployment remain
+separate; no inert F2/F3 helper is presented as runtime protection here.
+
+Writable ancestors and umask-002 files deliberately fail closed: this plugin
+does not chmod host paths, accept private groups, migrate writers, or claim
+healthy operation on unsafe installed shapes. A ready record rejected by custody
+is not restartable; absence and unsafe state both retain the legacy idle result.
+The `/update` and `/restart` APIs have no blanket Linux refusal, so these checks
+must not be dismissed as unused on Linux.
+
+Ready/same-HEAD offers follow installed Desktop
 stamps/build inputs, not just checkout equality. Stale/dead waiter records are not
 presented as active deferrals. The reference updater owns draining and safety gates.
 
