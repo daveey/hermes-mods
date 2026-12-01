@@ -262,6 +262,11 @@ class Collector:
 
     def _retire(self, ids, now):
         from .store import StoreError
+        # The supported Aurora batch cannot atomically retire records. Retain
+        # missing registrations (and their incidents), without stalling unrelated
+        # observations. Explicit Store retirement in a transaction still refuses.
+        if getattr(self.store, 'is_aurora', False):
+            return []
         retired = []
         for rid in ids:
             try:
@@ -355,7 +360,10 @@ class Collector:
         # Claim the current batch before I/O. Requests arriving during collection
         # remain pending for the NEXT tick rather than falsely completing.
         if getattr(self.store, 'is_aurora', False):
-            claimed = [(r['id'], r['targets'], r['created'], r['state']) for r in self.store.cp.refresh_claim()]
+            # Refresh completion is unsupported by the atomic batch. Do not claim
+            # legacy pending requests and then wedge every observation tick; leave
+            # their state untouched until the server supports atomic completion.
+            claimed = []
         else:
             with self.store.transaction():
                 claimed = list(self.store.connection.execute("SELECT id,targets,created,state FROM collector_refresh WHERE state IN ('pending','running') ORDER BY created"))

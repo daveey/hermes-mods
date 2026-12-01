@@ -84,12 +84,37 @@ def test_rmw_state_write_is_refused_not_interleaved_while_another_writer_holds_t
     assert json.loads(cp.store['rows'][cp.repair['id']]['payload'])['state'] == 'unknown_outcome'
 
 
-def test_verify_reads_and_derives_repair_payload_under_the_lock(cp):
+def test_verify_refuses_before_writing_intent_or_repair_state(cp):
     request = dict(repair_id=cp.repair['id'], expected_owner=cp.a._owner(), idempotency_key=cp.repair['idempotency_key'])
+    before = copy.deepcopy(cp.store)
+    with pytest.raises(RuntimeError, match='aurora_transaction_refresh_unsupported'):
+        cp.b.verify(request, principal=PRINCIPAL)
+    assert cp.store == before
+
+
+def test_real_child_process_cannot_write_while_parent_holds_lock(cp):
+    import subprocess
+    import sys
+    code = '''
+import sys, threading
+from pathlib import Path
+from plugins.runners import repairs as R
+R.CP_LOCK_WAIT_SECONDS = 0.1
+s = R.RepairService.__new__(R.RepairService)
+s.path = Path(sys.argv[1])
+s._cp_lock_state = threading.local()
+try:
+    with s._cp_serialized():
+        print('entered')
+except RuntimeError as exc:
+    print(str(exc))
+'''
+    def contender():
+        return subprocess.run([sys.executable, '-c', code, str(cp.b.path)],
+                              text=True, capture_output=True, timeout=10, check=True).stdout.strip()
     with cp.a._db(transaction=True):
-        with pytest.raises(RuntimeError, match='repair_serialization_timeout'):
-            cp.b.verify(request, principal=PRINCIPAL)
-    assert cp.store['verify_requests'] == []  # no stale 'verifying' payload was written
+        assert contender() == 'repair_serialization_timeout'
+    assert contender() == 'entered'
 
 
 def test_fails_closed_when_the_lock_cannot_be_created(cp, tmp_path):

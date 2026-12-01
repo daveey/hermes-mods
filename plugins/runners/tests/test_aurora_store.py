@@ -118,14 +118,44 @@ def test_collector_commits_snapshot_with_records(aurora):
     assert batch['records'] and batch['health']
     assert json.loads(aurora.cp.cache['snapshot']) == snapshot
 
-def test_collector_refresh_fails_without_partial_commit(aurora):
+def test_collector_leaves_unsupported_refresh_unclaimed(aurora):
     class Adapter:
         def enumerate(self, scope):
             return ProviderResult((F['Runner'],), True, None, 1000, 1)
     cfg = normalize(dict(schema_version=1, owner_gateway_id=F['Owner']['gateway_id'], owner_profile='example', scopes=[F['Scope']]))
     c = Collector(aurora, cfg, Adapter(), clock=lambda: 1000)
-    aurora.cp.claims = [dict(id='refresh', targets='[]', created=1000, state='running')]
+    aurora.cp.claims = [dict(id='refresh', targets='[]', created=1000, state='pending')]
+    def refuse_claim():
+        raise AssertionError('unsupported refresh must not be claimed')
+    aurora.cp.refresh_claim = refuse_claim
+    c._tick()
+    c._tick()
+    assert len(writes(aurora)) == 2
+    assert aurora.cp.claims[0]['state'] == 'pending'
+
+
+def test_collector_retains_missing_runner_without_stalling_observations(aurora):
+    class Adapter:
+        def enumerate(self, scope):
+            return ProviderResult((), True, None, 10000, 1)
+    cfg = normalize(dict(schema_version=1, owner_gateway_id=F['Owner']['gateway_id'], owner_profile='example', scopes=[F['Scope']]))
+    c = Collector(aurora, cfg, Adapter(), clock=lambda: 10000)
+    rid = F['Runner']['id']
+    aurora.cp.records['Runner', rid] = deepcopy(F['Runner'])
+    # Isolate the retirement decision: every tick has an eligible missing runner.
+    c._retirable = lambda *args: True
+    c._tick()
+    c._tick()
+    assert ('Runner', rid) in aurora.cp.records
+    assert len(writes(aurora)) == 2
+    assert all(call[1].endswith('/batch-commit') for call in writes(aurora))
+
+
+def test_service_refresh_refuses_before_any_cp_call(tmp_path, monkeypatch):
+    from plugins.runners import service
+    monkeypatch.setattr(service, 'aurora_runners_config', lambda p: ('http://example.com', 'test', 'test'))
+    monkeypatch.setattr(service, 'RunnersCPClient', lambda *a: pytest.fail('must refuse before contacting CP'))
+    cfg = normalize(dict(schema_version=1, owner_gateway_id=F['Owner']['gateway_id'], owner_profile='example', scopes=[F['Scope']]))
+    backend = service.Service(tmp_path / 'state.sqlite', cfg, clock=lambda: 1000)
     with pytest.raises(RuntimeError, match='aurora_transaction_refresh_unsupported'):
-        c.tick()
-    assert writes(aurora) == []
-    assert c.scope_results == {}
+        backend.refresh(F['RefreshRequest'])

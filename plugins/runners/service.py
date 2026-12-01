@@ -844,17 +844,18 @@ class Service:
             if len(rows)>=limit: break
         return monitoring, rows if limit else []
 
+    def supports_refresh(self):
+        return aurora_runners_config(self.path) is None
+
     def refresh(self,request):
         request=validate('RefreshRequest',request)
+        if not self.supports_refresh():
+            # Refuse before even a CP read: the atomic completion is unsupported.
+            raise RuntimeError('aurora_transaction_refresh_unsupported')
         inv=self.inventory(); c=self.config
         allowed={s['id'] for s in c['scopes']}|{h['resource_id'] for h in c['hosts']}|{r['id'] for r in inv['data']['runners']}
         if not set(request['target_ids'])<=allowed: raise ValueError('unsafe_target')
         targets=json.dumps(sorted(request['target_ids'])); now=self.clock()
-        aurora = aurora_runners_config(self.path)
-        if aurora is not None:
-            # CP cannot atomically finish refresh state with the observation batch.
-            # Refuse before enqueueing work that the collector cannot safely finish.
-            raise RuntimeError('aurora_transaction_refresh_unsupported')
         db=connect(self.path,write=True)
         try:
             db.execute('BEGIN IMMEDIATE')
