@@ -17,7 +17,12 @@ PostgreSQL. Invalid explicit URLs fail closed, not back to SQLite.
 Unavailable PostgreSQL never falls back to stale SQLite. The collector retries
 every 60 seconds; store initialization failures have a 60-second cooldown and
 single-flight admission. Connections use a two-second timeout in `open_store`;
-SQL statements and lock waits have two-second limits. HTTP reads/writes return a
+SQL statements and lock waits have two-second limits for online operations.
+The explicit offline `migrate_to_pg.py` import keeps the two-second lock wait
+but uses a transaction-local five-minute statement budget for bulk COPY/INSERT;
+commit or rollback restores the online limit. Imports remain atomic and
+idempotent, and an expired bulk budget rolls back the whole import.
+HTTP reads/writes return a
 sanitized 503 with `Retry-After: 60` when storage is unavailable; the router can
 start and `/ping` remains available without PostgreSQL. Existing report caches
 may remain visible for their ordinary 15-second TTL, not as a SQLite fallback.

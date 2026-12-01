@@ -64,6 +64,10 @@ def migrate(sqlite_path: Path, dsn: str, *, now: float | None = None) -> dict[st
         with pg._connection() as conn:
             with conn.cursor() as cur:
                 cur.execute('SELECT pg_advisory_xact_lock(%s)', (pg_mod._RECONCILE_LOCK_KEY,))
+                # Offline COPY / staging INSERT can legitimately exceed the
+                # online 2s query budget. Keep lock waits bounded, and scope
+                # this bulk budget to this transaction (commit or rollback).
+                cur.execute("SET LOCAL statement_timeout = '5min'")
                 for src_table, dst_table, cols, where_sql, params in specs:
                     if src_table not in existing_tables:
                         summary[dst_table] = {'source': 0, 'inserted': 0, 'pg_total': 0}
