@@ -187,9 +187,7 @@ class ControlsRefresher:
             try:
                 sids = [sid for _, sid in batch]
                 if None in sids:
-                    from contextlib import closing
-                    with closing(_ro_connect(db)) as conn:
-                        sids = [r[0] for r in conn.execute('SELECT id FROM sessions')]
+                    sids = _all_session_ids(Path(db))
                 self._refresh(Path(db), sids)
                 self.stats["refreshed"] += len(batch)
             except Exception:
@@ -322,7 +320,118 @@ def _ro_connect(path, timeout=10):
         return c
 
 
+def _is_live_state_db(path: Optional[Path]) -> bool:
+    """Return True when *path* targets the live Hermes home/profile state.db (never a test tmp_path)."""
+    if path is None:
+        return True
+    try:
+        resolved = Path(path).expanduser().resolve()
+    except OSError:
+        return False
+    roots: list[Path] = []
+    env_home = os.environ.get("HERMES_HOME", "").strip()
+    if env_home:
+        roots.append(Path(env_home).expanduser().resolve())
+    default_home = (Path.home() / ".hermes").resolve()
+    if default_home not in roots:
+        roots.append(default_home)
+    for root in roots:
+        if resolved == root / "state.db":
+            return True
+        if resolved.name == "state.db" and resolved.parent.parent == root / "profiles":
+            return True
+    return False
+
+
+def _aurora_sessions_module(db: Optional[Path] = None):
+    """Return ``hermes_cli.aurora_sessions`` when Aurora primary sessions own *db*, else None."""
+    if db is not None and not _is_live_state_db(db):
+        return None
+    try:
+        from hermes_cli import aurora_sessions as _as
+    except Exception:
+        return None
+    if _as.is_aurora_primary_enabled():
+        return _as
+    bridge = _pg_bridge()
+    if bridge is not None:
+        hermes_root = Path(os.environ.get("HERMES_HOME", "").strip() or (Path.home() / ".hermes")).expanduser()
+        dot_env = bridge._read_env_file(hermes_root / ".env")
+        if dot_env.get("HERMES_AURORA_PRIMARY", "").strip().lower() in ("1", "true", "yes", "on"):
+            return _as
+    return None
+
+
+def _session_matches_profile(row: dict, profile: str) -> bool:
+    rp = str(row.get("profile_name") or row.get("profile") or "").strip()
+    return not rp or rp == profile
+
+
+def _present_session_ids(ids, *, home: Optional[Path] = None, db: Optional[Path] = None) -> set[str]:
+    """Return the subset of *ids* present in the profile's session store (Aurora primary or SQLite)."""
+    wanted = list(dict.fromkeys(str(s) for s in (ids or ()) if s))
+    if not wanted:
+        return set()
+    db_path = Path(db) if db is not None else _state_db(home)
+    aurora = _aurora_sessions_module(db_path)
+    if aurora is not None:
+        profile = aurora.profile_name_for_state_path(db_path)
+        present: set[str] = set()
+        if len(wanted) <= 8:
+            for sid in wanted:
+                row = aurora.get_session(sid)
+                if isinstance(row, dict) and _session_matches_profile(row, profile):
+                    present.add(sid)
+            return present
+        by_id: dict[str, dict] = {}
+        listing = aurora.list_sessions(limit=5000, archived="all", profile_name=profile)
+        if isinstance(listing, dict):
+            for r in listing.get("sessions") or ():
+                if isinstance(r, dict) and r.get("id"):
+                    by_id[str(r["id"])] = r
+        for sid in wanted:
+            row = by_id.get(sid)
+            if row is None:
+                row = aurora.get_session(sid)
+            if isinstance(row, dict) and _session_matches_profile(row, profile):
+                present.add(sid)
+        return present
+    c = _ro_connect(db_path, timeout=2)
+    try:
+        c.execute("PRAGMA query_only=ON")
+        rows = c.execute(
+            "SELECT id FROM sessions WHERE id IN (SELECT value FROM json_each(?))",
+            (json.dumps(wanted),),
+        ).fetchall()
+    finally:
+        c.close()
+    return {row[0] for row in rows}
+
+
+def _all_session_ids(db: Path) -> list[str]:
+    aurora = _aurora_sessions_module(db)
+    if aurora is not None:
+        profile = aurora.profile_name_for_state_path(db)
+        listing = aurora.list_sessions(limit=5000, archived="all", profile_name=profile)
+        if isinstance(listing, dict):
+            return [str(r["id"]) for r in (listing.get("sessions") or ()) if isinstance(r, dict) and r.get("id")]
+        return []
+    from contextlib import closing
+    with closing(_ro_connect(db)) as conn:
+        return [r[0] for r in conn.execute("SELECT id FROM sessions")]
+
+
 def _row(db: Path, sid: str) -> Optional[tuple]:
+    aurora = _aurora_sessions_module(db)
+    if aurora is not None:
+        try:
+            profile = aurora.profile_name_for_state_path(db)
+            row = aurora.get_session(sid)
+        except Exception:
+            return None
+        if not isinstance(row, dict) or not _session_matches_profile(row, profile):
+            return None
+        return (row.get("id") or sid, row.get("parent_session_id"), row.get("end_reason"), row.get("source"))
     try:
         c = _ro_connect(db, timeout=2)
         try:

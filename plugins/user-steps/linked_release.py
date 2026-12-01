@@ -9,7 +9,7 @@ import json
 
 def requests(core, store, home, owners, *, presenter):
     out = {o['storedSessionId']: [] for o in owners}
-    if not owners or not store.path.exists():
+    if not owners or (not getattr(store, 'is_aurora', False) and not store.path.exists()):
         return out
     namespaces = {store._ns(o) for o in owners}
     # First capture only immutable candidates. Do not hold the store while
@@ -38,13 +38,7 @@ def requests(core, store, home, owners, *, presenter):
             continue  # corrupt optional binding is not authority
     if not candidates:
         return out
-    c = core._ro_connect(core._state_db(home), timeout=2)
-    try:
-        present = {r[0] for r in c.execute('SELECT id FROM sessions WHERE id IN '
-                   '(SELECT value FROM json_each(?))',
-                   (json.dumps([o['storedSessionId'] for _, _, o in candidates]),))}
-    finally:
-        c.close()
+    present = core._present_session_ids([o['storedSessionId'] for _, _, o in candidates], home=home)
     candidates = [item for item in candidates if item[2]['storedSessionId'] in present]
     boards = dict(core.kanban_boards(home))
     selected = {}

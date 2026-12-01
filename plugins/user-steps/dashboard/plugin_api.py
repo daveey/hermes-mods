@@ -243,14 +243,7 @@ def _panel_owners_many(core, lineages, *, home=None, install_id=None, profile=No
     ids = list(dict.fromkeys(s for lineage in scopes.values() for s in lineage))
     if not ids:
         return {}
-    c = core._ro_connect(core._state_db(home), timeout=2)
-    try:
-        c.execute('PRAGMA query_only=ON')
-        rows = c.execute('SELECT id FROM sessions WHERE id IN (SELECT value FROM json_each(?))',
-                         (json.dumps(ids),)).fetchall()
-    finally:
-        c.close()
-    present = {row[0] for row in rows}
+    present = core._present_session_ids(ids, home=home)
     valid = [sid for sid in scopes if sid in present]
     identity = (_server_owner(core, valid[0], install_id=install_id, profile=profile) if valid else None)
     owners = {sid: dict(identity, storedSessionId=sid) for sid in ids if sid in present} if identity else {}
@@ -294,7 +287,7 @@ def panel_requests_many(home: Path, lineages, *, install_id=None, profile=None, 
     store_path = Path(home) / 'user-steps' / 'actions.sqlite3' if bound else None
     st = core.ActionStore(path=store_path, read_only=True) if store_path is not None else core.ActionStore(read_only=True)
     by_session = {sid: [] for sid in owners}
-    if owners and st.path.exists():
+    if owners and (getattr(st, 'is_aurora', False) or st.path.exists()):
         producer = _panel_presenter(core, st, bound=bound)
         for row in producer.views(list(owners.values()), include_withdrawn=True):
             by_session[row['owner']['storedSessionId']].append(row)
@@ -381,7 +374,7 @@ def panel_requests(home: Path, session: str, lineage, *, reconcile=True,
         st = core.ActionStore(path=store_path) if reconcile else core.ActionStore(path=store_path, read_only=True)
     else:
         st = core.ActionStore() if reconcile else core.ActionStore(read_only=True)
-    if not reconcile and not st.path.exists():
+    if not reconcile and not getattr(st, 'is_aurora', False) and not st.path.exists():
         return []  # a fresh profile has no producer store; readers must not create it
     producer = _panel_presenter(core, st, bound=bound)
     for own in owners:

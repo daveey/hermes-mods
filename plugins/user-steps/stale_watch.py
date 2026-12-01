@@ -603,6 +603,16 @@ def chat_facts(core, owner, *, local_gateway, owner_db):
     db = owner_db(owner)
     if db is None:
         return {'status': 'unknown profile (not read)'}
+    aurora = core._aurora_sessions_module(db) if hasattr(core, '_aurora_sessions_module') else None
+    if aurora is not None:
+        try:
+            profile = aurora.profile_name_for_state_path(db)
+            row = aurora.get_session(owner['storedSessionId'])
+        except Exception as exc:
+            return {'status': f'unreadable ({type(exc).__name__})'}
+        if not isinstance(row, dict) or not core._session_matches_profile(row, profile):
+            return {'status': 'not found in the owner store'}
+        return {'status': 'found', 'title': row.get('title'), 'lastTurnAt': row.get('last_activity_at')}
     try:
         c = core._ro_connect(db, timeout=2)
         try:
