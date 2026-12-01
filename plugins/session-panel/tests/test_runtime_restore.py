@@ -121,3 +121,42 @@ def test_failing_decision_read_without_runtime_work_publishes_nothing():
     run_lanes(f, t, 3, tick=False)
     assert f.bundles['S1']['rev'] == rev, 'a decision failure alone never publishes carried inputs'
     assert 'S1' in f._decision_failures
+
+
+def test_first_failed_decision_read_on_runtime_path_is_never_pushed_trusted():
+    """Without restore: a watched, trusted chat whose decision read starts failing in the same pass as a
+    runtime capture must publish that revision unvouched, not list it as fresh."""
+    f, r, pushed, t = make()
+    p = Runtime(r, t)
+    f.changes(['S1', 'S2'])
+    f._panel_subscribers['window'] = ('S1', t['now'] + 1000)
+    f.refresh_decisions()
+    assert 'S1' not in f._decision_failures
+    good = r.decision_inputs
+    def decisions(session, lineage):
+        if session == 'S1':
+            raise OSError('storage_unavailable')
+        return good(session, lineage)
+    r.decision_inputs = decisions
+    p.write(S1=['proc_a'])
+    del pushed[:]
+    f.refresh_decisions()
+    assert held(f, 'S1') == ['proc_a'], 'the runtime capture still publishes'
+    assert 'S1' in f._decision_failures
+    assert all('S1' not in (push.get('fresh') or ()) for push in pushed), pushed
+    wire = json.loads(f.changes_bytes(['S1']))['bundles']['S1']['model']['freshness']
+    assert wire['trusted'] is False
+
+
+def test_flapping_lane_failures_stay_rate_limited(caplog):
+    """A source alternating failure and success warns at most once per LANE_WARN_EVERY_S, and only a
+    streak that warned logs its recovery."""
+    f, r, p, t = make()[0], None, None, None
+    with caplog.at_level(logging.INFO):
+        for _ in range(20):
+            f._note_lane_failure('decision', 'S1', OSError('database is locked'))
+            f._note_lane_recovered('decision', 'S1')
+    mine = [rec for rec in caplog.records if 'S1' in rec.getMessage()]
+    assert [rec.levelno for rec in mine] == [logging.WARNING, logging.INFO]
+    f._forget('S1')
+    assert not any(k[1] == 'S1' for k in f.__dict__.get('_lane_warned', {}))
