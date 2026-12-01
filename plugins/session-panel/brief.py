@@ -125,7 +125,8 @@ def project_brief(request: dict | None, hr: dict | None, title: str = "") -> dic
     # Parse legacy hr with real (non-free-text) choices so letter badges stay contiguous.
     hr_for_parse = {**hr, "choices": real_choices} if all_choices else hr
     parsed = parse_brief(hr_for_parse)
-    scope_markdown = str((request.get("scope") or {}).get("markdown") if isinstance(request.get("scope"), dict) else "" or hr.get("scope") or "")
+    scope = request.get("scope")
+    scope_markdown = str((scope.get("markdown") if isinstance(scope, dict) else None) or hr.get("scope") or "")
 
     # Resolve options: structured brief.options first, else legacy parse_brief(hr_for_parse).
     projected_options: list[dict] = []

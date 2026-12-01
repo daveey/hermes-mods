@@ -64,6 +64,40 @@ EVENTS_KEPT = 40   # newest events per card record (heartbeats left out): the pa
 log = logging.getLogger(PLUGIN_ID)
 
 
+_PG_BRIDGE_LOCK = threading.Lock()
+_PG_BRIDGE_MODULES = {}
+
+
+def _load_pg_bridge(path):
+    """Load the optional sibling once per source generation, never per connection."""
+    path = Path(path)
+    if not path.is_file():
+        return None
+    with _PG_BRIDGE_LOCK:
+        stamp = (path.stat().st_mtime_ns, path.stat().st_size)
+        key = str(path)
+        hit = _PG_BRIDGE_MODULES.get(key)
+        if hit is not None and hit[0] == stamp:
+            return hit[1]
+        name = '_session_panel_pg_bridge_' + hashlib.sha256(key.encode()).hexdigest()
+        spec = importlib.util.spec_from_file_location(name, path)
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        # Register before executing: bridge dataclasses can resolve their module.
+        previous = sys.modules.get(name)
+        sys.modules[name] = mod
+        try:
+            exec(compile(path.read_bytes(), str(path), 'exec'), mod.__dict__)
+        except BaseException:
+            if previous is None:
+                sys.modules.pop(name, None)
+            else:
+                sys.modules[name] = previous
+            raise
+        _PG_BRIDGE_MODULES[key] = (stamp, mod)
+        return mod
+
+
 _FEED_KEY = '_session_panel_feed_core'
 _FEED_PATH = Path(__file__).resolve().parent / 'feed.py'
 # Process-wide (not per plugin_api generation: a hot reload re-imports this file while the old generation's threads
@@ -714,6 +748,8 @@ class CoreReaders:
         self._boards: list[tuple[str, Path]] = []
         self._boards_at = 0.0
         self._boards_lock = threading.Lock()
+        self._aurora_sessions_lock = threading.Lock()
+        self._aurora_sessions_cache = collections.OrderedDict()
         self.home_context = home_context
         self.installation = installation
         self._unavailable_lock = threading.Lock()
@@ -897,32 +933,26 @@ class CoreReaders:
         self._describe_memo.close()
 
     def conn(self, path: Path) -> Optional[sqlite3.Connection]:
-        if self._explicit_home() is None and self._is_legacy_kanban_sqlite_path(path):
+        ctx = self._explicit_home()
+        if ctx is not None and not Path(path).resolve().is_relative_to(ctx.home.resolve()):
+            self._refuse('outside_home_store')
+        if ctx is None and self._is_legacy_kanban_sqlite_path(path):
             if self._aurora_kanban_active():
                 return None
         try:
             from hermes_cli.aurora_sessions import is_aurora_primary_enabled, is_sqlite_session_db_path
-            if is_aurora_primary_enabled() and is_sqlite_session_db_path(path):
+            if ctx is None and is_aurora_primary_enabled() and is_sqlite_session_db_path(path):
                 return None
         except Exception:
             pass
-        if Path(path).name == 'actions.sqlite3':
-            try:
-                import importlib.util
-                bridge_path = Path(__file__).resolve().parents[2] / 'user-steps' / 'pg_bridge.py'
-                if bridge_path.is_file():
-                    spec = importlib.util.spec_from_file_location('user_steps_pg_bridge', bridge_path)
-                    if spec and spec.loader:
-                        mod = importlib.util.module_from_spec(spec)
-                        spec.loader.exec_module(mod)
-                        pg = mod.open_user_steps_pg(path, read_only=True, timeout=5.0)
-                        if pg is not None:
-                            return pg
-            except Exception:
-                pass
-        ctx = self._explicit_home()
-        if ctx is not None and not Path(path).resolve().is_relative_to(ctx.home.resolve()):
-            self._refuse('outside_home_store')
+        if ctx is None and Path(path).name == 'actions.sqlite3':
+            bridge_path = Path(__file__).resolve().parents[2] / 'user-steps' / 'pg_bridge.py'
+            mod = _load_pg_bridge(bridge_path)
+            if mod is not None:
+                # An enabled bridge failure is unavailable, never stale SQLite success.
+                pg = mod.open_user_steps_pg(path, read_only=True, timeout=5.0)
+                if pg is not None:
+                    return pg
         conns = getattr(self._local, 'conns', None)
         if conns is None:
             conns = self._local.conns = {}
@@ -1656,11 +1686,12 @@ class CoreReaders:
         c = self.conn(self.state_db())
         outcome = member = None
         if c is None:
-            aurora = self._aurora_session_outcomes([session])
+            aurora = self._aurora_session_rows([session])
             if aurora is not None and session in aurora:
-                raw_out = aurora[session]
+                row = aurora[session]
+                raw_out = self._parse_outcome_dict(row.get('outcome_json') if row.get('outcome_json') is not None else row.get('outcome'))
                 outcome = json.dumps(raw_out, sort_keys=True, separators=(',', ':')) if raw_out else None
-                member = ''
+                member = row.get('parent_session_id') or ''
         else:
             try:
                 row = c.execute('SELECT outcome_json,parent_session_id FROM sessions WHERE id=?', (session,)).fetchone()
@@ -1685,11 +1716,12 @@ class CoreReaders:
         state = self.conn(self.state_db())
         actions = self.conn(self.state_db().parent / 'user-steps' / 'actions.sqlite3')
         if state is None:
-            aurora = self._aurora_session_outcomes(ids)
+            aurora = self._aurora_session_rows(ids)
             if aurora is not None:
-                for s, raw_out in aurora.items():
+                for s, row in aurora.items():
+                    raw_out = self._parse_outcome_dict(row.get('outcome_json') if row.get('outcome_json') is not None else row.get('outcome'))
                     outcomes[s] = json.dumps(raw_out, sort_keys=True, separators=(',', ':')) if raw_out else None
-                    members[s] = ''
+                    members[s] = row.get('parent_session_id') or ''
         for at in range(0, len(ids), 400):
             part = ids[at:at + 400]
             marks = ','.join('?' * len(part))
@@ -1895,48 +1927,46 @@ class CoreReaders:
                 return {}
         return {}
 
-    def _aurora_session_outcomes(self, session_ids):
-        """Fetch {session_id: outcome_dict} for existing sessions from Aurora, or None if Aurora is inactive."""
+    def _aurora_session_rows(self, session_ids):
+        """Read only watched sessions; a bounded 3s cache coalesces stamps and decisions.
+
+        Failure propagates to the feed's retry fence rather than becoming deletion.
+        Explicit-home readers never consult global Aurora configuration or caches.
+        """
         if self._explicit_home() is not None:
             return None
         try:
             from hermes_cli import aurora_sessions as _as
-            if not _as.is_aurora_primary_enabled():
-                return None
-        except Exception:
+        except ImportError:
             return None
-        wanted = list(dict.fromkeys(session_ids))
-        if not wanted:
-            return {}
-        outcomes = {}
-        if len(wanted) == 1:
-            row = _as.get_session(wanted[0])
-            if row is not None:
-                outcomes[wanted[0]] = self._parse_outcome_dict(
-                    row.get('outcome_json') if row.get('outcome_json') is not None else row.get('outcome')
-                )
-            return outcomes
-        try:
-            listing = _as.list_sessions(limit=5000, archived='all')
-            by_id = {
-                str(r.get('id')): r
-                for r in (listing.get('sessions') or [])
-                if isinstance(r, dict) and r.get('id')
-            }
-        except Exception:
-            by_id = {}
-        for sid in wanted:
-            row = by_id.get(sid)
-            if row is None:
-                try:
+        if not _as.is_aurora_primary_enabled():
+            return None
+        rows = {}
+        with self._aurora_sessions_lock:
+            for sid in dict.fromkeys(session_ids):
+                now = time.monotonic()
+                cached = self._aurora_sessions_cache.get(sid)
+                if cached is not None and now - cached[0] < 3.0:
+                    row = cached[1]
+                    self._aurora_sessions_cache.move_to_end(sid)
+                else:
                     row = _as.get_session(sid)
-                except Exception:
-                    row = None
-            if row is not None:
-                outcomes[sid] = self._parse_outcome_dict(
-                    row.get('outcome_json') if row.get('outcome_json') is not None else row.get('outcome')
-                )
-        return outcomes
+                    self._aurora_sessions_cache[sid] = (time.monotonic(), copy.deepcopy(row))
+                    self._aurora_sessions_cache.move_to_end(sid)
+                    while len(self._aurora_sessions_cache) > 512:
+                        self._aurora_sessions_cache.popitem(last=False)
+                if row is not None:
+                    rows[sid] = copy.deepcopy(row)
+        return rows
+
+    def _aurora_session_outcomes(self, session_ids):
+        """Existing sessions' outcomes, or None when Aurora is inactive."""
+        rows = self._aurora_session_rows(session_ids)
+        if rows is None:
+            return None
+        return {sid: self._parse_outcome_dict(
+            row.get('outcome_json') if row.get('outcome_json') is not None else row.get('outcome')
+        ) for sid, row in rows.items()}
 
     def decision_inputs(self, session, lineage):
         """Read authoritative owner-scoped decisions, with no unrelated board reconciliation."""
