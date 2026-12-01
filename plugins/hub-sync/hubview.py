@@ -98,6 +98,12 @@ def db_path() -> Path:
 
 def ro_connect(path: Path) -> Optional[sqlite3.Connection]:
     """Open hub.db for reading without ever creating it (rw + query_only works with a WAL db missing -wal/-shm)."""
+    if os.environ.get("HERMES_AURORA_PRIMARY", "").strip().lower() in ("1", "true", "yes", "on"):
+        try:
+            if Path(path).resolve() == db_path().resolve():
+                return None
+        except OSError:
+            return None
     if not path.is_file():
         return None
     try:
