@@ -406,7 +406,11 @@ def complete_refusal(task_id: str, hits: list[tuple[str, str]], named: list[str]
 
 def own_task_id(env=None) -> Optional[str]:
     env = os.environ if env is None else env
-    return env.get("HERMES_KANBAN_TASK") or None
+    if env.get("HERMES_KANBAN_TASK"):
+        return env["HERMES_KANBAN_TASK"]
+    if env.get("HERMES_CONTROL_PLANE_RUN_ID") and _sibling("aurora").enabled(env):
+        return env.get("HERMES_CONTROL_PLANE_CARD_ID") or None
+    return None
 
 
 def check_complete(task_id: str, summary: str, paths: list[Path], title: Optional[str] = None,
