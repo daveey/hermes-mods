@@ -117,15 +117,16 @@ def read(reader, session, lineage):
     # Like the fast lane, a successfully queried absent own row has no
     # request authority. Do not resurrect surviving store rows for deleted chats.
     canonical = [] if known_absent else None
+    direct_aurora = bool(getattr(reader, '_use_direct_aurora_asks', lambda: False)())
     if not known_absent and hasattr(reader, 'user_step_requests'):
         try:
             canonical = reader.user_step_requests(session, lineage)
         except Exception:
             if getattr(reader, 'home_context', None) is not None:
                 raise  # explicit refusal cannot become a raw-store fallback
-            out['input_errors'].append('user-steps requests unavailable')
+            out['input_errors'].append('aurora asks unavailable' if direct_aurora else 'user-steps requests unavailable')
             log.debug('panel canonical requests unavailable', exc_info=True)
-    store = reader.conn(home / 'user-steps' / 'actions.sqlite3') if canonical is None else None
+    store = reader.conn(home / 'user-steps' / 'actions.sqlite3') if (canonical is None and not direct_aurora) else None
     out['profile'] = profile
     explicit = getattr(reader, 'home_context', None) is not None
     if explicit:

@@ -818,6 +818,12 @@ def human_owned(row):
     # become current merely because core can still validate its stored request.
     if row.get('stale') or row.get('partial_source_unknown'):
         return False
+    if row.get('source') == 'aurora':
+        state = row.get('status')
+        if state in TERMINAL:
+            return False
+        if row.get('red') is True or (state == 'blocked' and row.get('block_kind') in ('human', 'needs_input')):
+            return True
     try:
         from hermes_cli.kanban_open_asks import needs_you
     except ImportError:
@@ -1057,6 +1063,14 @@ def retained_disposition(row, detail):
     return {'text': RETAINED_TEXT, 'episode_uid': stop['episode_uid'], 'event_uid': stop['event_uid']}
 
 
+def _is_aurora_ask(row, request):
+    return (
+        obj(request).get('target') == 'aurora'
+        or obj(request).get('source') == 'aurora'
+        or obj(row).get('source') == 'aurora'
+    )
+
+
 def _legacy_ask(row, request=None):
     request = request or {}
     hr = obj(row.get('human_request'))
@@ -1133,11 +1147,10 @@ def _legacy_ask(row, request=None):
     return out
 
 
-
 def ask(row, request=None):
     # Keep the shared core/SQLite presentation contract unchanged. The new
-    # brief schema is an Aurora cutover projection, not a legacy classifier fork.
-    if row.get('source') != 'aurora' and (request or {}).get('source') != 'aurora':
+    # brief schema and direct Aurora decide binding apply only to Aurora asks.
+    if not _is_aurora_ask(row, request):
         return _legacy_ask(row, request)
     request = request or {}
     hr = obj(row.get('human_request'))
@@ -1147,22 +1160,47 @@ def ask(row, request=None):
         # Pure/keyed by the card: no request is posted again on each probe tick.
         hr = {'action': step, 'why_human': 'Only you can: confirm device access or correct this wait.',
               'scope': 'The card was scheduled on device availability without a visible owner step.'}
+    if not hr and not request and (row.get('blocking_question') or row.get('blocking_choices') or row.get('title')):
+        hr = {'action': text(row.get('title') or row.get('blocking_question')),
+              'scope': text(row.get('blocking_question') or row.get('last_error') or row.get('title')),
+              'choices': row.get('blocking_choices') or [],
+              'why_human': ''}
     scope = obj(request.get('scope'))
     if not hr:
-        markdown = text(scope.get('markdown'))
+        markdown = text(scope.get('markdown') or request.get('question'))
         why = re.search(r'(?:^|\n)(Tried:[\s\S]*?)(?=\n\s*\n|\n\s*Situation:|$)', markdown, re.I)
-        hr = {'action': request.get('title'), 'scope': markdown, 'choices': request.get('choices') or [],
+        hr = {'action': request.get('title') or request.get('question'), 'scope': markdown,
+              'choices': request.get('choices') or [],
               'why_human': why[1] if why else ''}
     # Canonical choices control ordering/IDs; descriptions remain joined by their OWN letters.
     if request.get('choices'):
         hr = {**hr, 'choices': request['choices']}
-    out = row_view(row, 'card' if row.get('id') else 'question')
+    elif row.get('blocking_choices') and not hr.get('choices'):
+        hr = {**hr, 'choices': row['blocking_choices']}
+    aurora_card_id = row.get('id') or request.get('card_id')
+    is_card = bool(aurora_card_id)
+    out = row_view(row, 'card' if is_card else 'question')
     if not row.get('id'):
-        out['key'] = 'question:' + ':'.join(str(obj(request.get('owner')).get(k) or '') for k in ('gatewayId', 'profile', 'storedSessionId')) + ':' + str(request.get('requestId') or '')
+        if aurora_card_id:
+            own = obj(request.get('owner'))
+            board = next((a.get('board') for a in _aliases(request) if a.get('board')), None) or 'default'
+            out['key'] = 'card:' + ':'.join(str(x or '') for x in (own.get('gatewayId') or 'aurora', own.get('profile') or 'default', board, aurora_card_id))
+            out['status'] = 'blocked'
+            out['board'] = board
+            out['profile'] = own.get('profile') or 'default'
+            out['gateway'] = own.get('gatewayId') or 'aurora'
+            if not any(a.get('kind') == 'open_card' for a in out['actions']):
+                out['actions'].append({'kind': 'open_card', 'label': 'Open card', 'target': {
+                    'id': aurora_card_id, 'gateway': out['gateway'], 'profile': out['profile'], 'board': board}})
+        else:
+            out['key'] = 'question:' + ':'.join(str(obj(request.get('owner')).get(k) or '') for k in ('gatewayId', 'profile', 'storedSessionId')) + ':' + str(request.get('requestId') or request.get('ask_id') or '')
     action = text(hr.get('action'))
     title = re.split(r'\b(?:unblock|yes)\s*(?:\([^)]*\))?\s*=', action, maxsplit=1, flags=re.I)[0].strip()
-    resolved_title = clean(title or request.get('title')) or 'The exact step isn’t shown here.'
-    projected = _brief.project_brief(request, hr, title=resolved_title)
+    resolved_title = clean(title or request.get('title') or request.get('question')) or 'The exact step isn’t shown here.'
+    # Pass choices via synthetic request shim when card-only Aurora row has blocking_choices
+    # so brief.project_brief preserves real choice_ids on the projected options.
+    brief_req = request if request else ({'choices': hr.get('choices') or []} if hr.get('choices') else {})
+    projected = _brief.project_brief(brief_req, hr, title=resolved_title)
 
     situation = projected['situation']
     tried = projected['tried']
@@ -1176,10 +1214,23 @@ def ask(row, request=None):
     if hr_scope and flat(hr_scope) != flat(situation) and flat(hr_scope) != flat(resolved_title):
         details.append(hr_scope)
 
+    choices = request.get('choices') or hr.get('choices') or []
+    choices_by_id = {str(obj(c).get('id') or ''): obj(c) for c in choices if obj(c).get('id')}
+    raw_options = [*projected['options'], *([projected['legacy_free_text_option']] if projected.get('legacy_free_text_option') else [])]
+    enriched_options = []
+    for opt in raw_options:
+        entry = dict(opt)
+        cid = str(entry.get('choice_id') or '')
+        c_meta = choices_by_id.get(cid, {})
+        c_action = c_meta.get('action') or c_meta.get('choice_action')
+        if c_action:
+            entry['choice_action'] = c_action
+        enriched_options.append(entry)
+
     brief_gaps = [text(g).strip() for g in (request.get('brief_gaps') or []) if isinstance(g, str) and text(g).strip()]
     out.update(
-        source='card' if row.get('id') else 'question',
-        id=row.get('id') or request.get('requestId'),
+        source='card' if is_card else 'question',
+        id=aurora_card_id or request.get('requestId') or request.get('ask_id'),
         title=resolved_title,
         ask_kind=projected['ask_kind'],
         situation=situation,
@@ -1194,10 +1245,9 @@ def ask(row, request=None):
         brief_gaps=brief_gaps,
         needs_context=request.get('state') == 'needs_context',
         # Legacy desktop compatibility: keep the free-text choice as the trailing option (see brief.py).
-        options=[*projected['options'], *([projected['legacy_free_text_option']] if projected.get('legacy_free_text_option') else [])],
+        options=enriched_options,
         details=details,
     )
-    choices = request.get('choices') or hr.get('choices') or []
     if request.get('state') == 'needs_context':
         # Incomplete ask (plan-less approval, or hollow/contextless card or chat ask): hide misleading
         # fallback buttons (e.g. lone "Request changes" or generic Unblock/Archive when the text asks A/B/C)
@@ -1215,45 +1265,92 @@ def ask(row, request=None):
             out['situation'] = ('This ask is missing the context or choices needed to answer from the panel. '
                                 'Ask the agent to restate the question and options in chat, or dismiss it if no longer needed.')
     out['recommend_letter'], out['reason'] = projected['recommend_letter'], projected['reason']
-    out['request_id'] = request.get('requestId')
-    out['request_revision'] = request.get('revision')
-    if request:
-        # The Desktop no longer renders a second full request. Preserve every
-        # consent boundary in the single model, including card-backed requests
-        # whose human_request.scope differs from the canonical plan.
-        full_scope = text(scope.get('markdown'))
-        if (full_scope and full_scope not in out['details']
-                and flat(full_scope) != flat(out['situation'])
-                and flat(full_scope) != flat(resolved_title)):
-            out['details'].append(full_scope)
-        for limit in request.get('limits') or []:
-            limit = obj(limit)
-            flag = limit.get('permissionRequired')
-            out['details'].append('Limit: ' + text(limit.get('key')) + ': ' + str(limit.get('value', '')) + (
-                ' · permission: granted if you approve' if flag is True else
-                ' · permissionRequired: ' + json.dumps(flag, ensure_ascii=False)))
-        for exclusion in request.get('exclusions') or []:
-            out['details'].append('Not included: ' + text(exclusion))
-        for effect, outcome in obj(request.get('outcomes')).items():
-            if text(outcome):
-                out['details'].append(str(effect) + ': ' + text(outcome))
-        for choice in choices:
-            if text(obj(choice).get('explain')):
-                out['details'].append(text(choice.get('label')) + ': ' + text(choice.get('explain')))
-        out['gateway'] = obj(request.get('owner')).get('gatewayId') or out['gateway']
-        can_withdraw = (
-            request.get('state') in ('open', 'needs_context')
-            and not request.get('resolution')
-            and not any(isinstance(a, dict) and a.get('type') == 'kanban' for a in (request.get('aliases') or []))
-        )
-        if can_withdraw:
-            out['actions'].append({'kind': 'withdraw', 'label': 'Not needed', 'request_id': request['requestId'],
-                                   'revision': request.get('revision'), 'owner': request.get('owner')})
-        out['actions'].append({'kind': 'decide', 'label': 'Answer', 'request_id': request['requestId'],
-                               'revision': request.get('revision'), 'owner': request.get('owner'),
-                               'admission': {'state': request.get('state'), 'resolved': bool(request.get('resolution')),
-                                             'scope_complete': scope.get('complete') is True and bool(full_scope.strip()),
-                                             'choices': [{k: obj(c).get(k) for k in ('id', 'effect', 'label')} for c in choices]}})
+
+    raw_ask_id = request.get('ask_id')
+    if raw_ask_id is None and request.get('requestId') and not str(request.get('requestId')).startswith('card:'):
+        raw_ask_id = request.get('requestId')
+    aurora_session_id = (
+        request.get('session_id')
+        or obj(request.get('owner')).get('storedSessionId')
+        or row.get('owning_session_id')
+        or row.get('session')
+        or ''
+    )
+    req_id = request.get('requestId') or raw_ask_id or (f'card:{aurora_card_id}' if aurora_card_id else None)
+    req_rev = request.get('revision') if isinstance(request.get('revision'), int) and not isinstance(request.get('revision'), bool) else 1
+    out['request_id'] = req_id
+    out['request_revision'] = req_rev
+    out['ask_id'] = raw_ask_id
+    out['card_id'] = aurora_card_id
+    out['session_id'] = aurora_session_id or None
+
+    full_scope = text(scope.get('markdown') or request.get('question') or row.get('blocking_question'))
+    if (full_scope and full_scope not in out['details']
+            and flat(full_scope) != flat(out['situation'])
+            and flat(full_scope) != flat(resolved_title)):
+        out['details'].append(full_scope)
+    for limit in request.get('limits') or []:
+        limit = obj(limit)
+        flag = limit.get('permissionRequired')
+        out['details'].append('Limit: ' + text(limit.get('key')) + ': ' + str(limit.get('value', '')) + (
+            ' · permission: granted if you approve' if flag is True else
+            ' · permissionRequired: ' + json.dumps(flag, ensure_ascii=False)))
+    for exclusion in request.get('exclusions') or []:
+        out['details'].append('Not included: ' + text(exclusion))
+    for effect, outcome in obj(request.get('outcomes')).items():
+        if text(outcome):
+            out['details'].append(str(effect) + ': ' + text(outcome))
+    for choice in choices:
+        if text(obj(choice).get('explain')):
+            out['details'].append(text(obj(choice).get('label')) + ': ' + text(obj(choice).get('explain')))
+
+    owner = obj(request.get('owner')) or {
+        'gatewayId': row.get('gateway') or out.get('gateway') or 'aurora',
+        'profile': row.get('profile') or out.get('profile') or 'default',
+        'storedSessionId': aurora_session_id,
+    }
+    out['gateway'] = owner.get('gatewayId') or out['gateway']
+    action_choices = [
+        {k: obj(c).get(k) for k in ('id', 'effect', 'label', 'action', 'choice_action') if obj(c).get(k) is not None}
+        for c in choices
+    ]
+    can_withdraw = (
+        bool(raw_ask_id)
+        and (request.get('state') or 'open') in ('open', 'needs_context')
+        and not request.get('resolution')
+        and not any(isinstance(a, dict) and a.get('type') == 'kanban' for a in (request.get('aliases') or []))
+    )
+    if can_withdraw:
+        out['actions'].append({
+            'kind': 'withdraw',
+            'label': 'Not needed',
+            'target': 'aurora',
+            'ask_id': raw_ask_id,
+            'card_id': aurora_card_id,
+            'session_id': aurora_session_id or None,
+            'request_id': req_id,
+            'revision': req_rev,
+            'owner': owner,
+        })
+    out['actions'].append({
+        'kind': 'decide',
+        'label': 'Answer',
+        'target': 'aurora',
+        'ask_id': raw_ask_id,
+        'card_id': aurora_card_id,
+        'session_id': aurora_session_id or None,
+        'choices': action_choices,
+        'request_id': req_id,
+        'revision': req_rev,
+        'owner': owner,
+        'source_owner': True,
+        'admission': {
+            'state': request.get('state') or 'open',
+            'resolved': bool(request.get('resolution')),
+            'scope_complete': True if (not request or scope.get('complete') is not False) else False,
+            'choices': [{k: obj(c).get(k) for k in ('id', 'effect', 'label')} for c in choices],
+        },
+    })
     return out
 
 
@@ -1292,6 +1389,12 @@ def _matches(row, alias, same_gateway=()):
     """`same_gateway`: other names of the serving gateway (its `install:<id>` owner id). user-steps
     stamps local card refs with the install id while board rows carry the hub gateway name; without
     this the card and its own mirrored request both show as separate asks."""
+    if str(alias.get('id')) != str(row.get('id')):
+        return False
+    if row.get('source') == 'aurora' or alias.get('source') == 'aurora' or alias.get('target') == 'aurora':
+        # Aurora card IDs are globally unique across lanes; match regardless of lane vs 'default'
+        # or 'aurora' gateway label vs local hub gateway name.
+        return bool(row.get('id'))
     def gw(value):
         return 'self' if value and value in same_gateway else value
     def board_matches(row_board, alias_board):
@@ -1826,6 +1929,9 @@ def reduce_panel(bundle, *, now, requests=None, subagents=None, processes=None, 
     for view in sections['needs_you'] + [v for v in sections['stuck'] if v.get('kind') == 'overdue']:
         for action in view['actions']:
             if action.get('kind') in ('decide', 'withdraw'):
+                if action.get('target') == 'aurora':
+                    action['source_owner'] = True
+                    continue
                 # The adapter supplies install-id aliases from trusted local identity.
                 # Never equate a foreign request owner to the serving connection.
                 if same_gateway:

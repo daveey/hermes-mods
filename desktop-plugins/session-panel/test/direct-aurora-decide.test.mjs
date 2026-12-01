@@ -1,0 +1,269 @@
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import { register } from 'node:module'
+
+// Lightweight stub DOM/window (no jsdom or desktop checkout required).
+const storage = new Map()
+globalThis.window = {
+  localStorage: {
+    getItem: k => (storage.has(k) ? storage.get(k) : null),
+    setItem: (k, v) => { storage.set(k, String(v)) },
+    removeItem: k => { storage.delete(k) },
+    clear: () => { storage.clear() },
+  },
+  addEventListener: () => {},
+  removeEventListener: () => {},
+  dispatchEvent: () => true,
+  Event: class FakeEvent { constructor(type) { this.type = type } },
+}
+globalThis.document = { hidden: false, addEventListener: () => {}, removeEventListener: () => {} }
+
+register('data:text/javascript,' + encodeURIComponent(`
+export async function resolve(s, c, n) {
+  const m = {
+    'react': 'export const useState=(v)=>[v,()=>{}],useEffect=()=>{},useRef=(v)=>({current:v})',
+    'react/jsx-runtime': 'export const jsx=(t,p)=>({type:t,props:p}),jsxs=(t,p)=>({type:t,props:p})',
+    '@hermes/plugin-sdk': 'export const host={},Codicon=()=>null,DisclosureCaret=()=>null,COMPOSER_AREAS={top:"composer.top"},useValue=a=>a?.get?.()',
+  }
+  return m[s] ? { url: 'data:text/javascript,' + encodeURIComponent(m[s]), shortCircuit: true } : n(s, c)
+}
+export async function load(u, c, n) {
+  if (u.endsWith('/plugin.js')) {
+    const fs = await import('node:fs/promises')
+    return { format: 'module', source: await fs.readFile(new URL(u), 'utf8'), shortCircuit: true }
+  }
+  return n(u, c)
+}
+`))
+
+const panel = await import('../plugin.js')
+
+const emptyModel = session => ({
+  version: 1,
+  header: { state: 'idle', label: 'Idle', counts: { needs_you: 0, stuck: 0, running: 0, waiting: 0, ready: 0, done: 0 }, pips: [] },
+  sections: { needs_you: [], stuck: [], running: [], waiting: [], ready: [], done: [] },
+  diagnostics: [],
+  freshness: { trusted: true, computed_at: Date.now() / 1000, ttl_s: 60 },
+  session,
+})
+
+test('chooseModelOption routes target=aurora directly to /session-panel/decide + decision-refresh with zero user-steps calls', async () => {
+  storage.clear()
+  const calls = []
+  const row = {
+    key: 'question:aurora:default:sess-1:ask_1',
+    source: 'question',
+    id: 'ask_1',
+    title: 'Deploy v2?',
+    request_id: 'ask_1',
+    request_revision: 1,
+    ask_id: 'ask_1',
+    card_id: null,
+    session_id: 'sess-1',
+    options: [
+      { letter: 'A', name: 'Deploy now', choice_id: 'opt_a', choice_action: 'release' },
+      { letter: 'B', name: 'Hold', choice_id: 'opt_b' },
+    ],
+    actions: [
+      {
+        kind: 'decide',
+        target: 'aurora',
+        ask_id: 'ask_1',
+        card_id: null,
+        session_id: 'sess-1',
+        request_id: 'ask_1',
+        revision: 1,
+        owner: { gatewayId: 'aurora', profile: 'default', storedSessionId: 'sess-1' },
+        choices: [
+          { id: 'opt_a', label: 'Deploy now', effect: 'approve', action: 'release' },
+          { id: 'opt_b', label: 'Hold', effect: 'decline' },
+        ],
+      },
+    ],
+  }
+  const sourceRoute = { connectionId: 'hub-1', profile: 'default', session: 'sess-1' }
+  const call = async (path, opts) => {
+    calls.push({ path, opts })
+    if (path === '/api/plugins/session-panel/decide') {
+      return { ok: true, state: 'delivered', ask_id: 'ask_1', card_id: null, session: 'sess-1', idempotency_key: opts.body.idempotencyKey }
+    }
+    if (path === '/api/plugins/session-panel/decision-refresh') {
+      return {
+        feed: 'session-panel',
+        epoch: 'ep-1',
+        rev: 2,
+        bundle: { session: 'sess-1', computed_at: Date.now() / 1000, model: emptyModel('sess-1') },
+      }
+    }
+    throw Error(`Unexpected path: ${path}`)
+  }
+
+  await panel.chooseModelOption(row, row.options[0], sourceRoute, { call })
+  await new Promise(r => setTimeout(r, 20))
+
+  assert.equal(calls.filter(c => c.path.includes('user-steps')).length, 0, 'must make zero user-steps calls')
+  const decideCall = calls.find(c => c.path === '/api/plugins/session-panel/decide')
+  assert.ok(decideCall, 'must POST /api/plugins/session-panel/decide')
+  assert.equal(decideCall.opts.method, 'POST')
+  assert.equal(decideCall.opts.body.session, 'sess-1')
+  assert.equal(decideCall.opts.body.askId, 'ask_1')
+  assert.equal(decideCall.opts.body.choiceId, 'opt_a')
+  assert.equal(decideCall.opts.body.choiceAction, 'release')
+  assert.equal(decideCall.opts.body.answerText, 'Deploy now')
+
+  const refreshCall = calls.find(c => c.path === '/api/plugins/session-panel/decision-refresh')
+  assert.ok(refreshCall, 'must follow up with POST /api/plugins/session-panel/decision-refresh')
+  assert.equal(refreshCall.opts.body.session, 'sess-1')
+
+  assert.equal(panel.modelDecisionStatus(row)?.text, 'Decision delivered.')
+})
+
+test('chooseModelOption routes card_id action without explicit target directly to Aurora decide and checkModelDecision polls /asks', async () => {
+  storage.clear()
+  const calls = []
+  const row = {
+    key: 'card:aurora:default:babybear:t_card_9',
+    source: 'card',
+    id: 't_card_9',
+    title: 'Unblock build?',
+    card_id: 't_card_9',
+    session_id: 'sess-2',
+    options: [{ letter: 'A', name: 'Release', choice_id: 'rel', choice_action: 'release' }],
+    actions: [
+      {
+        kind: 'decide',
+        card_id: 't_card_9',
+        session_id: 'sess-2',
+        choices: [{ id: 'rel', label: 'Release', effect: 'approve', action: 'release' }],
+      },
+    ],
+  }
+  const sourceRoute = { connectionId: 'hub-1', profile: 'default', session: 'sess-2' }
+  let failOnce = true
+  const call = async (path, opts) => {
+    calls.push({ path, opts })
+    if (path === '/api/plugins/session-panel/decide' && failOnce) {
+      failOnce = false
+      throw Error('network timeout')
+    }
+    if (path === '/api/plugins/session-panel/asks?session=sess-2') {
+      return { ok: true, session_id: 'sess-2', asks: [], counts: { needs_you: 0 } }
+    }
+    if (path === '/api/plugins/session-panel/decision-refresh') {
+      return {
+        feed: 'session-panel',
+        epoch: 'ep-1',
+        rev: 3,
+        bundle: { session: 'sess-2', computed_at: Date.now() / 1000, model: emptyModel('sess-2') },
+      }
+    }
+    throw Error(`Unexpected path: ${path}`)
+  }
+
+  await panel.chooseModelOption(row, row.options[0], sourceRoute, { call })
+  assert.match(panel.modelDecisionStatus(row)?.text || '', /Outcome unknown/)
+
+  await panel.checkModelDecision(row, { call })
+  assert.equal(calls.filter(c => c.path.includes('user-steps')).length, 0, 'checkModelDecision must never hit user-steps')
+  assert.ok(calls.some(c => c.path === '/api/plugins/session-panel/asks?session=sess-2'))
+  assert.equal(panel.modelDecisionStatus(row)?.text, 'Decision delivered.')
+})
+
+test('companionFor returns null safely when window.__userSteps is absent', () => {
+  delete globalThis.window.__userSteps
+  assert.equal(panel.companionFor({ state: 'empty', collapsed: false, drawn: {}, counted: {} }), null)
+})
+
+test('checkModelDecision fails closed when /asks returns ok=false or missing asks array', async () => {
+  storage.clear()
+  const row = {
+    key: 'question:aurora:default:sess-err:ask_err',
+    source: 'question',
+    id: 'ask_err',
+    title: 'Confirm?',
+    request_id: 'ask_err',
+    request_revision: 1,
+    ask_id: 'ask_err',
+    card_id: null,
+    session_id: 'sess-err',
+    options: [{ letter: 'A', name: 'Yes', choice_id: 'yes' }],
+    actions: [
+      {
+        kind: 'decide',
+        target: 'aurora',
+        ask_id: 'ask_err',
+        session_id: 'sess-err',
+        choices: [{ id: 'yes', label: 'Yes', effect: 'approve' }],
+      },
+    ],
+  }
+  const sourceRoute = { connectionId: 'hub-1', profile: 'default', session: 'sess-err' }
+  const callFailPost = async () => { throw Error('timeout') }
+  await panel.chooseModelOption(row, row.options[0], sourceRoute, { call: callFailPost })
+  assert.match(panel.modelDecisionStatus(row)?.text || '', /Outcome unknown/)
+
+  // Non-ok response with missing asks must NOT be mistaken for delivered!
+  const callBadStatus = async () => ({ ok: false, detail: 'Aurora CP unavailable' })
+  await panel.checkModelDecision(row, { call: callBadStatus })
+  assert.match(panel.modelDecisionStatus(row)?.text || '', /Outcome unknown.*Aurora CP unavailable/)
+  assert.notEqual(panel.modelDecisionStatus(row)?.text, 'Decision delivered.')
+  assert.equal(panel.modelDecisionStatus(row)?.locked, true)
+})
+
+test('decision-refresh and requestRefresh reject bundles carrying aurora asks unavailable diagnostic', async () => {
+  storage.clear()
+  const row = {
+    key: 'question:aurora:default:sess-diag:ask_diag',
+    source: 'question',
+    id: 'ask_diag',
+    title: 'Deploy?',
+    request_id: 'ask_diag',
+    request_revision: 1,
+    ask_id: 'ask_diag',
+    card_id: null,
+    session_id: 'sess-diag',
+    options: [{ letter: 'A', name: 'Go', choice_id: 'go' }],
+    actions: [
+      {
+        kind: 'decide',
+        target: 'aurora',
+        ask_id: 'ask_diag',
+        session_id: 'sess-diag',
+        choices: [{ id: 'go', label: 'Go', effect: 'approve' }],
+      },
+    ],
+  }
+  const sourceRoute = { connectionId: 'hub-1', profile: 'default', session: 'sess-diag' }
+  const diagModel = { ...emptyModel('sess-diag'), diagnostics: ['aurora asks unavailable'] }
+  const call = async (path, opts) => {
+    if (path === '/api/plugins/session-panel/decide') {
+      return { ok: true, state: 'delivered', ask_id: 'ask_diag', card_id: null, session: 'sess-diag', idempotency_key: opts.body.idempotencyKey }
+    }
+    if (path === '/api/plugins/session-panel/decision-refresh') {
+      return {
+        feed: 'session-panel',
+        epoch: 'ep-1',
+        rev: 9,
+        bundle: { session: 'sess-diag', computed_at: Date.now() / 1000, model: diagModel },
+      }
+    }
+    throw Error(`Unexpected path: ${path}`)
+  }
+
+  await panel.chooseModelOption(row, row.options[0], sourceRoute, { call })
+  await new Promise(r => setTimeout(r, 20))
+  // refreshDecisionPanel must reject the partial model with 'Canonical decision status unavailable'
+  assert.match(panel.modelDecisionStatus(row)?.text || '', /Canonical decision status unavailable/)
+
+  // requestRefresh must also refuse to ingest a model carrying 'aurora asks unavailable'
+  globalThis.window.hermesDesktop = {
+    api: async () => ({
+      feed: 'session-panel',
+      epoch: 'ep-1',
+      rev: 10,
+      bundle: { session: 'sess-diag', computed_at: Date.now() / 1000, model: diagModel },
+    }),
+  }
+  const applied = await panel.requestRefresh(sourceRoute)
+  assert.equal(applied, false)
+})

@@ -450,7 +450,7 @@ export async function requestRefresh(route, { nowMs = Date.now(), call = null } 
       body: { session: route.session }
     })
     if (data?.bundle?.session !== route.session || !validModel(data.bundle.model) || typeof data.feed !== 'string' || typeof data.epoch !== 'string' || !Number.isSafeInteger(data.rev)) return false
-    if (data.bundle.model.diagnostics?.includes('user-steps requests unavailable')) return false
+    if (isAsksUnavailableDiagnostic(data.bundle.model.diagnostics)) return false
     const cur = feeds.get(key)
     if (cur && (cur.unsupported || cur.feed !== data.feed || cur.epoch !== data.epoch)) return false
     const prev = cachedModel({ connectionId: route.connectionId, profile, session: route.session })
@@ -776,7 +776,8 @@ const emptyCoverage = state => ({ state, collapsed: false, drawn: {}, counted: {
 /** No rows to show: the companion stays mounted (it keeps polling for a new ask) inside a frame that paints nothing
  *  (no padding, no border) until the companion has something to draw. */
 function companionFrame(companion) {
-  const queue = companion?.(emptyCoverage('empty'))
+  let queue = null
+  try { queue = companion?.(emptyCoverage('empty')) } catch { return null }
   if (!queue) return null
   const us = typeof window !== 'undefined' ? window.__userSteps : null
   if (typeof us?.queueVisible !== 'function' || us.queueVisible()) return bodyFrame(queue)
@@ -857,7 +858,11 @@ export function renderModel(model, { onChoose, onAction, decisionStatus = () => 
     const bound = boundAsk(row)
     if (bound && !hidden) drawn[bound] = row.request_revision
     const status = decisionStatus(row)
-    const enabled = option => !!onChoose && !!row.request_id && !!option.choice_id && row.actions.some(a => a.kind === 'decide' && a.owner && a.request_id === row.request_id && a.revision === row.request_revision) && !status?.locked
+    const auroraAction = (row.actions || []).find(isAuroraAction)
+    const enabled = option => !!onChoose && !!option.choice_id && !status?.locked && (
+      (!!auroraAction && !!(auroraAction.ask_id || auroraAction.card_id || row.ask_id || row.card_id || row.request_id))
+      || (!!row.request_id && row.actions.some(a => a.kind === 'decide' && a.owner && a.request_id === row.request_id && a.revision === row.request_revision))
+    )
     const decision = row.options.length > 0
     const hasEnabledReleaseChoice = decision && row.options.some(o => enabled(o) && /release/i.test(str(o.name) || str(o.label)))
     const fallbackOps = !hasEnabledReleaseChoice ? operatorButtons(row, 'needs_you') : []
@@ -893,7 +898,7 @@ export function renderModel(model, { onChoose, onAction, decisionStatus = () => 
         ] }, option.letter)
       }) }),
       row.only_you && jsx('div', { 'data-ask-only-you': '', style: { ...modelSmall, ...muted }, children: row.only_you }),
-      row.source === 'card' && !row.request_id && decision && jsx('div', { role: 'status', style: { ...muted, fontSize: 11 }, children: 'Answer unavailable until the exact owner ask is mirrored. Open the card for details.' }),
+      row.source === 'card' && !row.request_id && !auroraAction && decision && jsx('div', { role: 'status', style: { ...muted, fontSize: 11 }, children: 'Answer unavailable until the exact owner ask is mirrored. Open the card for details.' }),
       status?.text && jsx('div', { role: 'status', style: { ...modelSmall, color: status.locked ? 'var(--foreground)' : ALERT_TEXT }, children: status.text }),
       status?.locked && onCheck && jsx('button', { type: 'button', style: { ...ghostBtn, justifySelf: 'start', cursor: 'pointer' }, onClick: () => onCheck(row), children: status.retry ? 'Retry decision' : 'Check status' }),
       (row.details?.length > 0 || row.actions.some(a => a.kind === 'open_card') || fallbackOps.length > 0) && jsxs('div', { style: { display: 'flex', alignItems: 'center', gap: 8, minWidth: 0, flexWrap: 'wrap' }, children: [
@@ -1116,7 +1121,20 @@ export function decisionPresentation(model, route) {
   return { ...model, sections, header: { ...model.header, counts, pips,
     ...(counts.needs_you === 0 ? { label: 'Decision recorded' } : {}) } }
 }
-const modelDecisionKey = row => JSON.stringify([row.actions.find(a => a.kind === 'decide')?.owner, row.request_id, row.request_revision])
+const isAuroraAction = a => !!a && a.kind === 'decide' && (a.target === 'aurora' || (!!(a.ask_id || a.card_id) && a.target !== 'user-steps'))
+const modelDecisionKey = row => {
+  const a = (row.actions || []).find(x => x.kind === 'decide')
+  if (isAuroraAction(a)) {
+    return JSON.stringify([
+      'aurora',
+      a.session_id || a.owner?.storedSessionId || row.session_id || '',
+      a.ask_id || row.ask_id || '',
+      a.card_id || row.card_id || '',
+      row.request_revision ?? a.revision ?? 1,
+    ])
+  }
+  return JSON.stringify([a?.owner, row.request_id, row.request_revision])
+}
 export function modelDecisionStatus(row) {
   const key = modelDecisionKey(row)
   if (modelDecisions.has(key)) return modelDecisions.get(key)
@@ -1156,9 +1174,56 @@ export async function modelRequestRoute(action, sourceRoute, call, { delays = MO
   throw Error(`Couldn't reach the gateway that holds this question${why ? ` (${why})` : ''}. Nothing was sent; try again in a moment.`)
 }
 const modelApi = (path, opts) => window.hermesDesktop.api({ path, timeoutMs: 10_000, ...opts })
+async function chooseAuroraOption(row, option, action, sourceRoute, { call, clicked }) {
+  const rawAskId = action.ask_id ?? row.ask_id ?? (row.request_id && !String(row.request_id).startsWith('card:') ? row.request_id : null)
+  const cardId = action.card_id ?? row.card_id ?? (row.source === 'card' ? row.id : null)
+  const session = action.session_id || row.session_id || action.owner?.storedSessionId || sourceRoute?.session
+  if ((!rawAskId && !cardId) || !session || !option?.choice_id) throw Error('No canonical decision binding')
+  const key = modelDecisionKey(row)
+  if (modelDecisionStatus(row)?.locked) return
+  const choices = Array.isArray(action.choices) ? action.choices : (Array.isArray(action.admission?.choices) ? action.admission.choices : [])
+  const choiceMeta = choices.find(c => c?.id === option.choice_id)
+  const choiceAction = option.choice_action || option.action || choiceMeta?.choice_action || choiceMeta?.action || undefined
+  const answerText = option.answer_text ?? choiceMeta?.label ?? option.name ?? option.label ?? undefined
+  const idempotencyKey = globalThis.crypto?.randomUUID ? globalThis.crypto.randomUUID() : `aurora-${Date.now()}-${Math.random().toString(36).slice(2)}`
+  const route = {
+    connectionId: sourceRoute?.connectionId,
+    profile: action.owner?.profile || sourceRoute?.profile || 'default',
+    session,
+  }
+  const body = {
+    session,
+    ...(rawAskId ? { askId: rawAskId } : {}),
+    ...(cardId ? { cardId } : {}),
+    choiceId: option.choice_id,
+    ...(choiceAction ? { choiceAction } : {}),
+    ...(answerText != null ? { answerText: String(answerText) } : {}),
+    idempotencyKey,
+  }
+  const intent = { target: 'aurora', key, route, sourceRoute: sourceRoute || route, session, askId: rawAskId || null, cardId: cardId || null, body, decision: body }
+  try {
+    // Retain BEFORE POST. A timeout or reload must not permit a second choice or new key.
+    window.localStorage.setItem(MODEL_INTENT_PREFIX + key, JSON.stringify(intent))
+    modelDecisions.set(key, { locked: true, text: 'Submitting decision…' }); modelChanged()
+    const posted = performance.now()
+    const data = await call('/api/plugins/session-panel/decide', { ...route, method: 'POST', body })
+    feedLog(`aurora decision response state=${data?.state || 'unknown'} post_ms=${(performance.now() - posted).toFixed(1)} elapsed_ms=${(performance.now() - clicked).toFixed(1)}`)
+    if (!data?.ok) throw Error(data?.detail || data?.error || 'Decision delivery failed')
+    const operationId = data.idempotency_key || idempotencyKey
+    modelDecisions.set(key, { locked: true, text: 'Decision delivered.' })
+    provisionalDecisions.set(operationId, { ...intent, operationId })
+    modelChanged()
+    void refreshDecisionPanel(intent, call, { operationId })
+  } catch (e) {
+    decisionFailed(key, e, true)
+  }
+}
 export async function chooseModelOption(row, option, sourceRoute, { call = modelApi } = {}) {
   const clicked = performance.now()
-  const action = row.actions.find(a => a.kind === 'decide')
+  const action = (row.actions || []).find(a => a.kind === 'decide')
+  if (isAuroraAction(action)) {
+    return await chooseAuroraOption(row, option, action, sourceRoute, { call, clicked })
+  }
   if (!row.request_id || !action?.owner || !['gatewayId', 'profile', 'storedSessionId'].every(k => typeof action.owner[k] === 'string' && action.owner[k]) || !Number.isSafeInteger(action.revision) || action.revision < 0 || action.request_id !== row.request_id || action.revision !== row.request_revision || !option.choice_id) throw Error('No canonical decision binding')
   const key = modelDecisionKey(row)
   if (modelDecisionStatus(row)?.locked) return
@@ -1252,7 +1317,7 @@ function applyDecisionReceipt(row, intent, data) {
 const decisionTimings = new Map()
 export function reportDecisionTiming(call, route, t) {
   try {
-    if (!t?.operationId) return
+    if (!t?.operationId || t.target === 'aurora') return
     const r = n => Math.round(n * 10) / 10
     const body = { session: route.session, operation: String(t.operationId),
       posted_ms: r(t.posted - t.clicked), responded_ms: r(t.responded - t.clicked),
@@ -1264,6 +1329,11 @@ export function reportDecisionTiming(call, route, t) {
 // Observe the model actually committed by a mounted Panel, not a response bundle
 // or a speculative render. No record if the chat is unfocused/unmounted. Bounded,
 // ephemeral tracking only; no retries or persistent telemetry queue.
+const isAsksUnavailableDiagnostic = diagnostics =>
+  Array.isArray(diagnostics) && (
+    diagnostics.includes('user-steps requests unavailable') ||
+    diagnostics.includes('aurora asks unavailable')
+  )
 function observeDecisionRender(route, model) {
   const now = performance.now()
   for (const [id, t] of decisionTimings) {
@@ -1271,7 +1341,7 @@ function observeDecisionRender(route, model) {
     if (routeKey(route) !== routeKey(t.sourceRoute) || !model) continue
     // Missing canonical requests can empty needs_you during an outage. That is
     // not authoritative departure; retain the timing until a known model commits.
-    if (!Array.isArray(model.diagnostics) || model.diagnostics.includes('user-steps requests unavailable')) continue
+    if (!Array.isArray(model.diagnostics) || isAsksUnavailableDiagnostic(model.diagnostics)) continue
     if (model.sections.needs_you.some(row => row.request_id === t.requestId &&
         row.actions.some(a => a.kind === 'decide' && sameModelOwner(a.owner, t.owner)))) continue
     if (t.painted == null) {
@@ -1292,13 +1362,17 @@ async function refreshDecisionPanel(intent, call, timing = null) {
   // A background response belongs to one frozen intent, not every same-ID ask
   // in this panel. Another owner/revision may have been answered in the meantime.
   const ownReceipt = (id, p) => id === timing?.operationId &&
-    routeKey(p.sourceRoute) === routeKey(route) && sameModelOwner(p.owner, intent.owner) &&
-    p.requestId === intent.requestId && p.decision.expectedRevision === intent.decision.expectedRevision &&
-    p.decision.idempotencyKey === intent.decision.idempotencyKey
+    routeKey(p.sourceRoute) === routeKey(route) && (
+      p.target === 'aurora'
+        ? p.key === intent.key
+        : (sameModelOwner(p.owner, intent.owner) &&
+           p.requestId === intent.requestId && p.decision.expectedRevision === intent.decision.expectedRevision &&
+           p.decision.idempotencyKey === intent.decision.idempotencyKey)
+    )
   try {
     const data = await call('/api/plugins/session-panel/decision-refresh', { ...route, method: 'POST', body: { session: route.session } })
     if (data?.bundle?.session !== route.session || !validModel(data.bundle.model) || typeof data.epoch !== 'string' || !Number.isSafeInteger(data.rev)) throw Error('Panel refresh unavailable')
-    if (data.bundle.model.diagnostics?.includes('user-steps requests unavailable')) throw Error('Canonical decision status unavailable')
+    if (isAsksUnavailableDiagnostic(data.bundle.model.diagnostics)) throw Error('Canonical decision status unavailable')
     const cur = feeds.get(connKey(route.connectionId, route.profile))
     if (cur && (cur.feed !== data.feed || cur.epoch !== data.epoch)) throw Error('Panel feed changed; check status')
     // An unrelated chat may have advanced the connection cursor. The per-scope
@@ -1320,6 +1394,50 @@ export async function checkModelDecision(row, { call = modelApi } = {}) {
   const key = modelDecisionKey(row)
   const intent = JSON.parse(window.localStorage.getItem(MODEL_INTENT_PREFIX + key) || 'null')
   if (!intent) return
+  const action = (row.actions || []).find(a => a.kind === 'decide')
+  if (intent.target === 'aurora' || isAuroraAction(action)) {
+    let retryPost = false
+    try {
+      const route = intent.route || intent.sourceRoute
+      if (intent.notStarted) {
+        delete intent.notStarted
+        window.localStorage.setItem(MODEL_INTENT_PREFIX + key, JSON.stringify(intent))
+        modelDecisions.set(key, { locked: true, text: 'Submitting decision…' }); modelChanged()
+        retryPost = true
+        const data = await call('/api/plugins/session-panel/decide', { ...route, method: 'POST', body: intent.body })
+        if (!data?.ok) throw Error(data?.detail || data?.error || 'Decision delivery failed')
+        const operationId = data.idempotency_key || intent.body?.idempotencyKey
+        modelDecisions.set(key, { locked: true, text: 'Decision delivered.' })
+        provisionalDecisions.set(operationId, { ...intent, key, operationId })
+        modelChanged()
+        await refreshDecisionPanel(intent, call, { operationId })
+        return
+      }
+      const session = intent.session || route?.session
+      const statusData = await call(`/api/plugins/session-panel/asks?session=${encodeURIComponent(session)}`, route)
+      if (!statusData?.ok || !Array.isArray(statusData.asks)) {
+        throw Error(statusData?.detail || statusData?.error || 'Aurora asks status check failed')
+      }
+      const asks = statusData.asks
+      const stillOpen = asks.some(a =>
+        (intent.askId && (a.id === intent.askId || a.ask_id === intent.askId)) ||
+        (intent.cardId && a.card_id === intent.cardId)
+      )
+      if (!stillOpen) {
+        const operationId = intent.body?.idempotencyKey || key
+        modelDecisions.set(key, { locked: true, text: 'Decision delivered.' })
+        provisionalDecisions.set(operationId, { ...intent, key, operationId })
+        modelChanged()
+        await refreshDecisionPanel(intent, call, { operationId })
+      } else {
+        window.localStorage.removeItem(MODEL_INTENT_PREFIX + key)
+        modelDecisions.set(key, { locked: false, text: 'Decision was not recorded yet; you can choose again.' })
+        modelChanged()
+      }
+    } catch (e) { decisionFailed(key, e, retryPost) }
+    modelChanged()
+    return
+  }
   let retryPost = false
   try {
     const { route, request } = await modelRequestRoute({ request_id: intent.requestId, owner: intent.owner }, intent.route, call)
@@ -1406,8 +1524,12 @@ export function hostsQueue(route) {
 /** The user-steps companion inside the panel body. Read at every render (the panel ticks each second), so a
  *  late-registered or hot-reloaded user-steps attaches without a reload; keyed by version, so exactly one mounts. */
 export function companionFor(coverage) {
-  const us = typeof window !== 'undefined' ? window.__userSteps : null
-  return typeof us?.ActionQueue === 'function' ? jsx(us.ActionQueue, { coverage }, `user-steps:${str(us.version)}`) : null
+  try {
+    const us = typeof window !== 'undefined' ? window.__userSteps : null
+    return typeof us?.ActionQueue === 'function' ? jsx(us.ActionQueue, { coverage }, `user-steps:${str(us.version)}`) : null
+  } catch {
+    return null
+  }
 }
 export function watchPanel(route) {
   const subscriber = `panel-${Math.random().toString(36).slice(2)}-${Date.now()}`
