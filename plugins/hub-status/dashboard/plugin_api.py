@@ -51,3 +51,9 @@ def status() -> Dict[str, Any]:
 @router.get("/events")
 def events(range: str = "1h") -> Dict[str, Any]:  # noqa: A002 - query name
     return _core().events(RANGES.get(range, RANGES["1h"]))
+
+
+@router.get("/collector-health")
+def collector_health() -> Dict[str, Any]:
+    """The control plane's collector health (or this hub's local rows when it cannot be reached); see collectors.py."""
+    return _core().collector_health()

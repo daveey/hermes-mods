@@ -6,6 +6,20 @@ Backend half of the **Hub** status-bar chip (`desktop-plugins/hub-status`).
   `since` is the gateway process start when up, else the start of the current restart/outage.
 - `GET /api/plugins/hub-status/events?range=24h|7d|30d` → transitions in the window, led by the state in
   force at its start (`clipped: true`).
+- `GET /api/plugins/hub-status/collector-health` → the control plane's `GET /v1/collector-health` (Aurora latency,
+  `worker-a*` heartbeats, token ingest, CI runner collector, account-usage refresh, plus the hub-reported rows below);
+  when the control plane is unreachable, this hub's own rows led by an `aurora` error row (`source: "local"`).
+
+## Collector health (`collectors.py`)
+
+The sampler (whichever process holds the flock, normally `hub-status-sampler.service`) reports, at most once a minute
+and never blocking sampling, `POST /v1/collector-health/report` with the collectors only the hub can see:
+`hub_status_sampler` (its own heartbeat; the control plane marks it stale once reports stop), `hub_sync` (the
+hermes-hub replica's `last_ok` lag and last error) and `oauth_usage` (non-critical: newest account-usage reading and
+each pool's burn/runway from `account-usage/forecast.pool_burn`). The Desktop popover lists every collector with
+status, detail and last-good age; the Hub chip text turns amber (never red: the hub itself is up) when a critical
+collector is in error or stale for over 10 minutes. Control-plane config: `aurora_cp.config(<HERMES_HOME>)`
+(`aurora-cp.env`). Manual check: `python3 collectors.py [--report]`.
 
 State rules (`core.classify` / `core.escalate`):
 

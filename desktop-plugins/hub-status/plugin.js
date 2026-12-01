@@ -115,6 +115,17 @@ const CSS = `
 .hs-confirm{margin-top:8px;padding:7px 8px;border:1px solid color-mix(in srgb,var(--hs-y) 50%,var(--border));border-radius:6px;font-size:11px;line-height:1.38}
 .hs-upd-msg{margin-top:5px;font-size:11px;color:var(--muted-foreground)}
 .hs-upd-msg[data-phase=error]{color:#f85149}
+.hs-tb[data-collectors=warn] .hs-label,.hs-tb[data-collectors=warn] .hs-dur{color:var(--hs-y)}
+.hs-cols{margin-top:10px;padding-top:8px;border-top:1px solid var(--border)}
+.hs-cols-hd{display:flex;align-items:baseline;justify-content:space-between;gap:8px;margin-bottom:4px}
+.hs-cols-hd b{font-size:12px;font-weight:600}
+.hs-col{display:grid;grid-template-columns:8px minmax(0,1fr) auto;gap:2px 8px;align-items:start;padding:3px 0}
+.hs-col .hs-m{width:7px;height:7px;border-radius:50%;margin-top:4px}
+.hs-col-name{font-size:11.5px;line-height:1.3}
+.hs-col-det{color:var(--muted-foreground);font-size:10.5px;line-height:1.3;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.hs-col-age{font-family:ui-monospace,Menlo,monospace;font-size:10.5px;color:var(--muted-foreground);text-align:right}
+.hs-col[data-status=stale] .hs-col-age,.hs-col[data-status=error] .hs-col-age{color:var(--hs-y)}
+.hs-col[data-status=error] .hs-col-age{color:var(--hs-r)}
 `
 
 // ── pure helpers (exported for tests) ─────────────────────────────────────
@@ -254,6 +265,57 @@ export function fmtTime(ms, now = Date.now()) {
   return new Date(now).toDateString() === d.toDateString() ? hm : `${DAYS[d.getDay()]} ${hm}`
 }
 
+// ── collector health (GET /collector-health: plugins/hub-status/collectors.py → control plane /v1/collector-health) ──
+
+export const HEALTH_POLL_MS = 60_000
+export const COLLECTOR_STALE_S = 600
+const COL_COLOR = { ok: 'var(--hs-g)', stale: 'var(--hs-y)', error: 'var(--hs-r)' }
+
+/** Critical collectors that need attention: any error, or stale for over 10 minutes (never reported counts). */
+export function collectorAlerts(health) {
+  const list = Array.isArray(health?.collectors) ? health.collectors : []
+  return list.filter(c => c && c.critical !== false && (c.status === 'error' ||
+    (c.status === 'stale' && (c.age_s == null || Number(c.age_s) > COLLECTOR_STALE_S))))
+}
+
+/** "12m ago", "never". */
+export const collectorAge = c => (c?.age_s == null ? 'never' : `${fmtSpan(Number(c.age_s) * 1000)} ago`)
+
+export function collectorSummary(health) {
+  const list = Array.isArray(health?.collectors) ? health.collectors : []
+  const alerts = collectorAlerts(health)
+  const ok = list.filter(c => c.status === 'ok').length
+  return {
+    warn: alerts.length > 0,
+    alerts,
+    text: list.length ? `${ok} of ${list.length} ok` : '',
+    tooltip: alerts.length ? `${alerts.length} collector${alerts.length === 1 ? '' : 's'} stalled: ${alerts.map(c => c.label || c.name).join(', ')}` : null
+  }
+}
+
+export function CollectorSection({ health }) {
+  if (!health || !Array.isArray(health.collectors)) return null
+  const sum = collectorSummary(health)
+  return jsxs('section', { className: 'hs-cols', 'aria-label': 'Collector health', 'data-slot': 'hub-collectors', children: [
+    jsxs('div', { className: 'hs-cols-hd', children: [
+      jsx('b', { children: 'Collector health' }),
+      jsx('span', { className: 'hs-sub', children: health.source === 'local' ? `${sum.text} · control plane unreachable, hub view` : sum.text })
+    ] }),
+    ...health.collectors.map(c => jsxs('div', {
+      className: 'hs-col', 'data-status': c.status, 'data-collector': c.name,
+      title: `${c.label || c.name}: ${c.status}${c.critical === false ? ' (informational)' : ''}\n${c.detail || ''}\nlast good ${collectorAge(c)}`,
+      children: [
+        jsx('span', { className: 'hs-m', style: { background: COL_COLOR[c.status] || COL_COLOR.error, opacity: c.critical === false && c.status !== 'ok' ? 0.6 : 1 } }),
+        jsxs('div', { children: [
+          jsx('div', { className: 'hs-col-name', children: c.label || c.name }),
+          c.detail ? jsx('div', { className: 'hs-col-det', children: c.detail }) : null
+        ] }),
+        jsx('span', { className: 'hs-col-age', children: c.status === 'ok' ? collectorAge(c) : `${c.status} · ${collectorAge(c)}` })
+      ]
+    }, c.name))
+  ] })
+}
+
 // ── store ─────────────────────────────────────────────────────────────────
 
 const isHidden = () => typeof document !== 'undefined' && !!document.hidden
@@ -322,8 +384,19 @@ export function createStore(ctx) {
       .catch(() => {})
   }
 
+  // An older hub backend without the route (404) or a failed read keeps the last answer; no answer = no section.
+  const $health = atom(null)
+  const loadHealth = () => {
+    const connectionId = conn()
+    if (!connectionId) return Promise.resolve()
+    return Promise.resolve()
+      .then(() => ctx.rest('/collector-health', { connectionId, passive: true }))
+      .then(h => { if (h && Array.isArray(h.collectors)) $health.set(h) })
+      .catch(() => {})
+  }
+
   const version = createVersionStore()
-  return { $poll, $events, $day, $now, $spans, refresh, loadEvents, loadDay, conn, version }
+  return { $poll, $events, $day, $now, $spans, $health, refresh, loadEvents, loadDay, loadHealth, conn, version }
 }
 
 // ── view ──────────────────────────────────────────────────────────────────
@@ -871,9 +944,14 @@ function Popup({ store, cur, now }) {
           cur && cur.reason ? jsx('span', { children: cur.reason }) : null
         ]
       }),
+      store.$health ? jsx(HealthSlot, { store }) : null,
       jsx(VersionSection, { store: store.version })
     ]
   })
+}
+
+function HealthSlot({ store }) {
+  return jsx(CollectorSection, { health: useValue(store.$health) })
 }
 
 /** Minute refresh: the popover's selected range, plus the strip's 24 h when the popover shows another range. */
@@ -905,17 +983,19 @@ function Chip({ store, placement = 'titlebar' }) {
   const day = useValue(store.$day)
   const spans = useValue(store.$spans)
   const now = useValue(store.$now)
+  const health = useValue(store.$health || NULL_ATOM)
   const [open, setOpen] = useOpen()
   if (!store.conn()) return null
   const m = chipModel(poll, day, spans, now)
   if (!m) return null
+  const cols = collectorSummary(health)
   const durColor = m.cur.state === UP ? undefined : COLOR[m.cur.state]
   const inTitlebar = placement === 'titlebar'
   // Events inside the portaled popover still bubble through React's tree to the titlebar button: stop them there.
   const stop = e => e.stopPropagation()
   return jsxs(Popover, {
     open,
-    onOpenChange: v => { setOpen(v); if (v) store.loadEvents() },
+    onOpenChange: v => { setOpen(v); if (v) { store.loadEvents(); store.loadHealth?.() } },
     children: [
       jsx(PopoverTrigger, {
         asChild: true,
@@ -924,11 +1004,12 @@ function Chip({ store, placement = 'titlebar' }) {
           className: cn(inTitlebar ? TB_CHIP : cn(BAR_CLASS, 'hs-root'), open && 'text-foreground'),
           'data-slot': 'hub-status-chip',
           'data-state': m.cur.state,
-          'aria-label': m.label,
-          title: [updateTooltip(version), m.title].filter(Boolean).join('\n'),
+          'data-collectors': cols.warn ? 'warn' : 'ok',
+          'aria-label': cols.warn ? `${m.label}, ${cols.tooltip}` : m.label,
+          title: [updateTooltip(version), m.title, cols.tooltip].filter(Boolean).join('\n'),
           children: [
             jsx(Strip, { slots: m.slots }),
-            jsx('span', { children: 'Hub' }),
+            jsx('span', { className: 'hs-label', style: cols.warn ? { color: 'var(--hs-y)' } : undefined, children: 'Hub' }),
             updatePending(version) ? jsx('span', { className: 'codicon codicon-arrow-up', 'data-slot': 'hub-update-arrow', 'aria-label': updateTooltip(version) }) : null,
             jsx('span', { className: 'hs-dur', style: durColor ? { color: durColor } : undefined, children: m.counter })
           ]
@@ -956,6 +1037,7 @@ function Chip({ store, placement = 'titlebar' }) {
 // Popover open state without importing React hooks into the test shim: an atom per chip instance is fine
 // (there is one chip).
 const $open = atom(false)
+const NULL_ATOM = { get: () => null, set: () => {}, subscribe: () => () => {} }
 function useOpen() {
   const v = useValue($open)
   return [v, x => $open.set(!!x)]
@@ -984,7 +1066,7 @@ export function titlebarTool(store) {
     onSelect: event => {
       if (!event || event.detail === 0 || (event.currentTarget && event.target === event.currentTarget)) {
         $open.set(!$open.get())
-        if ($open.get()) store.loadEvents()
+        if ($open.get()) { store.loadEvents(); store.loadHealth?.() }
       }
     }
   }
@@ -1011,6 +1093,9 @@ export default {
     }, 2_000)
     store.refresh()
     store.loadDay()
+    store.loadHealth()
+    // Collector health tints the chip amber, so it is read every minute (popover open or not).
+    ctx.setInterval(() => { if (!isHidden()) store.loadHealth() }, HEALTH_POLL_MS)
     ctx.setInterval(() => { if (!isHidden() || store.$poll.get().fails > 0) store.refresh() }, POLL_MS)
     // The popover's history (any range) refreshes too; a 24 h load also feeds the strip.
     ctx.setInterval(() => { if (!isHidden()) refreshHistory(store) }, EVENTS_POLL_MS)

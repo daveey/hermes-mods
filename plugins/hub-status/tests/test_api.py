@@ -50,3 +50,19 @@ def test_status_and_events_routes(client):
     assert [(x["state"], x.get("clipped")) for x in e["events"]] == [("up", True)]
     bad = client.get("/api/plugins/hub-status/events", params={"range": "nope"}).json()
     assert bad["start"] == pytest.approx(bad["now"] - 3600)
+
+
+def test_collector_health_route_serves_the_merged_view(client, monkeypatch):
+    import sys as _sys
+    core = _sys.modules["_hub_status_core"]
+    col = core.collectors()
+    seen = {}
+
+    def fake(home, now, beat, getter=None):
+        seen.update(home=home, beat=beat)
+        return {"api": 1, "warn": True, "collectors": [{"name": "token_ingest", "status": "stale"}], "source": "aurora"}
+
+    monkeypatch.setattr(col, "health", fake)
+    body = client.get("/api/plugins/hub-status/collector-health").json()
+    assert body["warn"] is True and body["collectors"][0]["name"] == "token_ingest"
+    assert seen["home"] == core.hermes_home()

@@ -110,6 +110,25 @@ def get(
         return data if isinstance(data, dict) else {}
 
 
+def post(
+    base_url: str,
+    token: str,
+    path: str,
+    body: Any,
+    timeout: float = 5.0,
+) -> dict[str, Any]:
+    """Perform an authenticated JSON ``POST`` against the Aurora Control Plane."""
+    req = Request(
+        base_url.rstrip("/") + path,
+        data=json.dumps(body, default=str).encode("utf-8"),
+        method="POST",
+        headers={"Authorization": f"Bearer {token}", "Accept": "application/json", "Content-Type": "application/json"},
+    )
+    with urlopen(req, timeout=timeout) as resp:
+        data = json.loads(resp.read().decode("utf-8") or "{}")
+        return data if isinstance(data, dict) else {}
+
+
 def parse_ts(value: Any) -> Optional[float]:
     """Parse epoch seconds or an ISO-8601 timestamp string into float UTC epoch seconds."""
     if value is None or isinstance(value, bool):

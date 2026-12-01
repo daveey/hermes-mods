@@ -17,6 +17,7 @@ RETAIN_S are trimmed (the last one before the cutoff is kept so the window start
 """
 from __future__ import annotations
 
+import importlib.util
 import json
 import os
 import shutil
@@ -332,18 +333,41 @@ class _Sampler:
 
     def _loop(self, home: Path) -> None:
         log = EventLog(home / "hub-status")
+        reporter = None
+        try:
+            reporter = collectors().Reporter(home)
+        except Exception:  # never let the collector report stop transition sampling
+            reporter = None
         first = True
         while True:
             try:
                 s = sample(home)
                 observe(log, s["now"], s["state"], s["reason"], s["pid"], s["started"], first=first)
                 first = False
+                if reporter is not None:
+                    reporter.maybe(s["now"], log.last_beat())
             except Exception:
                 pass
             time.sleep(SAMPLE_S)
 
 
 _SAMPLER = _Sampler()
+
+
+def collectors():
+    """The sibling ``collectors.py`` (loaded by path: this module runs as ``-m core`` and as a private name)."""
+    mod = sys.modules.get("_hub_status_collectors")
+    if mod is None:
+        spec = importlib.util.spec_from_file_location("_hub_status_collectors", Path(__file__).resolve().parent / "collectors.py")
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        sys.modules["_hub_status_collectors"] = mod
+    return mod
+
+
+def collector_health(home: Optional[Path] = None, now: Optional[float] = None) -> Dict[str, Any]:
+    home = home or hermes_home()
+    return collectors().health(home, now, EventLog(home / "hub-status").last_beat())
 
 
 def main() -> None:
