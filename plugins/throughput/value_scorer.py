@@ -24,6 +24,7 @@ Accounting rules:
 """
 from __future__ import annotations
 
+from collections import OrderedDict
 import fcntl
 import importlib.util
 import json
@@ -58,6 +59,22 @@ log = logging.getLogger("hermes.plugins.throughput.value")
 INTERVAL_S = 60
 THREAD_NAME = "throughput-value-scorer"
 DEFAULT_LOOKBACK_S = 48 * 3600
+MAX_DETAIL_FETCHES_PER_PASS = 30
+MAX_CARD_DETAIL_CACHE = 512
+
+
+def _card_detail_stamp(card: dict[str, Any]) -> tuple[Any, ...]:
+    """Fingerprint of a card list row used to skip redundant ``GET /v1/cards/{tid}`` calls."""
+    return (
+        card.get("version"),
+        card.get("state_version"),
+        card.get("updated_at"),
+        card.get("status"),
+        card.get("completed_at"),
+        int(card.get("consecutive_failures") or 0),
+        str(card.get("result") or "").strip(),
+        card.get("lease_owner"),
+    )
 MAX_LLM_PER_PASS = 8
 MAX_ESTIMATES_PER_PASS = 4
 LLM_MAX_TOKENS = 260
@@ -399,6 +416,35 @@ class ValueScorer:
         self.max_llm_per_pass = max_llm_per_pass
         self.aurora_fetcher = aurora_fetcher
         self._last_prune = 0.0
+        # Bounded LRU cache: card_id -> (card_detail_stamp, runs, comments) so unchanged cards
+        # do not re-trigger N+1 ``GET /v1/cards/{tid}`` fetches on every scoring tick.
+        self._card_detail_cache: OrderedDict[
+            str, tuple[tuple[Any, ...], list[dict[str, Any]], list[dict[str, Any]]]
+        ] = OrderedDict()
+
+    def _get_cached_card_detail(
+        self, tid: str, stamp: tuple[Any, ...]
+    ) -> Optional[tuple[list[dict[str, Any]], list[dict[str, Any]]]]:
+        hit = self._card_detail_cache.get(tid)
+        if hit is not None and hit[0] == stamp:
+            self._card_detail_cache.move_to_end(tid)
+            return hit[1], hit[2]
+        return None
+
+    def _fetch_card_detail(
+        self, tid: str, stamp: tuple[Any, ...]
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        try:
+            det = self._aurora_get(f"/v1/cards/{tid}") or {}
+        except Exception:
+            return [], []
+        runs = list(det.get("runs") or [])
+        comments = list(det.get("comments") or [])
+        self._card_detail_cache[tid] = (stamp, runs, comments)
+        self._card_detail_cache.move_to_end(tid)
+        while len(self._card_detail_cache) > MAX_CARD_DETAIL_CACHE:
+            self._card_detail_cache.popitem(last=False)
+        return runs, comments
 
     def _aurora_get(self, path: str, params: Optional[dict[str, Any]] = None) -> Optional[dict[str, Any]]:
         if self.aurora_fetcher is not None:
@@ -441,7 +487,17 @@ class ValueScorer:
         existing_items = self.store.get_items(make_item_id("card", tid) for tid in raw_by_id)
         detail_fetches = 0
 
-        for tid, card in raw_by_id.items():
+        # Prioritize most recently updated cards so bounded detail fetches always inspect fresh changes first.
+        ordered_cards = sorted(
+            raw_by_id.items(),
+            key=lambda kv: (
+                parse_ts(kv[1].get("updated_at")) or parse_ts(kv[1].get("completed_at")) or parse_ts(kv[1].get("created_at")) or 0.0,
+                kv[0],
+            ),
+            reverse=True,
+        )
+
+        for tid, card in ordered_cards:
             owner_sid = card.get("owning_session_id")
             if owner_sid:
                 delegated_sessions.add(str(owner_sid))
@@ -461,25 +517,23 @@ class ValueScorer:
             item_id = make_item_id("card", tid)
             ex = existing_items.get(item_id)
 
-            # Lazily inspect card detail when we need run worker/summary or failure run records (bounded).
-            need_detail = (
-                detail_fetches < 30
-                and (
-                    cons_fail > 0
-                    or (completed_at is not None and status in ("done", "archived") and (not result_txt or not gw_raw)
-                        and (not ex or ex["status"] not in ("settled", "skipped")))
-                )
+            # Lazily inspect card detail when we need run worker/summary or failure run records.
+            # Unchanged cards reuse the stamp-keyed detail cache so they never re-poll /v1/cards/{tid}.
+            wants_detail = (
+                cons_fail > 0
+                or (completed_at is not None and status in ("done", "archived") and (not result_txt or not gw_raw)
+                    and (not ex or ex["status"] not in ("settled", "skipped")))
             )
             runs: list[dict[str, Any]] = []
             comments: list[dict[str, Any]] = []
-            if need_detail:
-                detail_fetches += 1
-                try:
-                    det = self._aurora_get(f"/v1/cards/{tid}") or {}
-                    runs = det.get("runs") or []
-                    comments = det.get("comments") or []
-                except Exception:
-                    runs, comments = [], []
+            if wants_detail:
+                stamp = _card_detail_stamp(card)
+                cached_det = self._get_cached_card_detail(tid, stamp)
+                if cached_det is not None:
+                    runs, comments = cached_det
+                elif detail_fetches < MAX_DETAIL_FETCHES_PER_PASS:
+                    detail_fetches += 1
+                    runs, comments = self._fetch_card_detail(tid, stamp)
 
             if not gw_raw and runs:
                 gw_raw = runs[0].get("worker_id")
