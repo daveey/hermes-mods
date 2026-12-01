@@ -213,10 +213,13 @@ def board_paths(env=None, *, reuse_validated: bool = False) -> list[Path]:
 
     ``reuse_validated`` (path listings only, see ``kanban_inventory.board_db_files``): a named board whose file
     was already schema-validated is listed without opening it again."""
-    env_passed = env is not None
+    remote = _sibling("aurora").enabled(env)
     env = os.environ if env is None else env
-    if not env_passed and env.get("HERMES_AURORA_PRIMARY", "").strip().lower() in ("1", "true", "yes", "on"):
-        return []
+    if remote:
+        # Explicit DBs are deliberate local callers/fixtures. Do not append
+        # stale default, named-board or replica inventory under Aurora.
+        own = env.get("HERMES_KANBAN_DB")
+        return [Path(own)] if own else []
     out: list[Path] = []
     own = env.get("HERMES_KANBAN_DB")
     if own:
@@ -325,6 +328,8 @@ def valid_followups(task_id: str, text: str, paths: list[Path],
 
 def replica_paths(paths: Iterable[Path]) -> list[Path]:
     """Board replicas (``<kanban home>/kanban/sync-shadow/*.db``) next to the given live boards."""
+    if _sibling("aurora").enabled():
+        return []  # an explicit local DB never authorizes stale replica reads
     dirs: list[Path] = []
     for p in paths:
         p = Path(p)
@@ -435,7 +440,11 @@ def check_complete(task_id: str, summary: str, paths: list[Path], title: Optiona
         receipt_hits = dropped_work("\n".join(item["scope"] + "\n" + item.get("superseded_by", "")
                                              for item in receipt["items"]))
         metadata = {key: value for key, value in metadata.items() if key != "completion_receipt"}
+    if not paths and _sibling("aurora").active():
+        return _sibling("aurora").check_handoff(self_module(), task_id, summary, metadata, title, receipt_hits)
     found = find_task(task_id, paths)
+    if found is None and _sibling("aurora").enabled():
+        return _sibling("aurora").REFUSAL + ' The explicitly selected DB does not contain this card.'
     if title is None:
         title = found[1].get("title") if found else ""
     handoff = "\n".join(x for x in (summary or "", metadata_text(metadata) if metadata else "") if x)
@@ -466,7 +475,8 @@ def _threshold_refusal(task_id: str, summary: str, metadata: Any, found) -> Opti
 def _delivery_refusal(task_id: str, handoff: str, paths: list[Path]) -> Optional[str]:
     """I, isolated: a delivery-gate bug fails open for I only."""
     try:
-        why = _sibling("delivery").check_deliveries(task_id, handoff, list(paths), ro_connect)
+        why = _sibling("delivery").check_deliveries(task_id, handoff, list(paths), ro_connect,
+                                                     include_shadow=not _sibling("aurora").enabled())
     except Exception:
         return None
     if why:
@@ -475,6 +485,13 @@ def _delivery_refusal(task_id: str, handoff: str, paths: list[Path]) -> Optional
         except Exception:
             pass
     return why
+
+
+def self_module():
+    # Plugin fallbacks may exec this module before inserting it in sys.modules.
+    # Pass a view of the actual function globals, never import a second core.
+    from types import SimpleNamespace
+    return SimpleNamespace(**globals())
 
 
 def _sibling(name: str):
@@ -502,7 +519,12 @@ def _load_sibling(name: str):
 
 def check_review(task_id: str, summary: str, paths: list[Path], metadata: Any = None) -> Optional[str]:
     """G for ``kanban_request_review``: a review handoff can't waive a failed threshold or guess a pass either."""
-    return _threshold_refusal(task_id, summary, metadata, find_task(task_id, paths))
+    if not paths and _sibling("aurora").active():
+        return _sibling("aurora").check_review(self_module(), task_id, summary, metadata)
+    found = find_task(task_id, paths)
+    if found is None and _sibling("aurora").enabled():
+        return _sibling("aurora").REFUSAL + ' The explicitly selected DB does not contain this card.'
+    return _threshold_refusal(task_id, summary, metadata, found)
 
 
 def _thresholds_mod():
@@ -1081,6 +1103,8 @@ def needs_attention(card: dict[str, Any], paths: Optional[list[Path]] = None) ->
 
     One call shares one connection per database (``attention_pass``); core opens the pass around all its calls
     when it knows ``needs_attention.attention_pass``."""
+    if paths is None and _sibling("aurora").active():
+        return _sibling("aurora").needs_attention(self_module(), card)
     with attention_pass():
         return _needs_attention(card, paths)
 
@@ -1090,11 +1114,15 @@ def attention_watch_paths() -> list[Path]:
     Named boards are schema-validated when first seen (and again when their file is replaced); no task rows are
     read here. Core calls this on every board event, so an unchanged board set opens no database."""
     boards = board_paths(reuse_validated=True)
+    if _sibling("aurora").enabled():
+        return boards  # explicit DB only; never discover stale replicas
     return boards + replica_paths(boards)
 
 
-def attention_next_deadline() -> None:
-    """``needs_attention`` reads no clock: its answer moves only when a watched file does."""
+def attention_next_deadline() -> Optional[float]:
+    """Aurora has no file events; remote checks get a bounded refresh."""
+    if _sibling("aurora").active():
+        return _sibling("aurora").next_deadline()
     return None
 
 
@@ -1128,13 +1156,17 @@ def _needs_attention(card: dict[str, Any], paths: Optional[list[Path]]) -> bool:
         boards = state.get("boards")
         if boards is None:
             boards = state["boards"] = board_paths()
-        own = [Path(card["board_path"])] if card.get("board_path") else []
+        own = [Path(card["board_path"])] if card.get("board_path") and not _sibling("aurora").enabled() else []
         paths = own + [p for p in boards if str(p) not in {str(x) for x in own}]
+    if not paths:
+        return False  # no readable authority is unknown, never an amber flag
     for p in paths[:1]:
         try:
             conn, release = _open(p)
         except sqlite3.Error:
-            break
+            if _sibling("aurora").enabled():
+                return False
+            break  # preserve legacy transient-open retry behavior
         try:
             if _acked(conn, tid):
                 return False
@@ -1178,8 +1210,12 @@ _RAW_BODY_SUBST = re.compile(r"--body(?:=|\s+)\"?(\$\(\s*(?:cat\s+(?:--\s+)?|<\s
 
 def _task_with_body_time(task_id: str, paths) -> Optional[dict]:
     """The card plus ``body_set_at``: its newest body edit event, else its creation time."""
+    if not paths and _sibling("aurora").active():
+        return _sibling("aurora").task_with_body_time(task_id)
     hit = find_task(task_id, paths)
     if not hit:
+        if _sibling("aurora").enabled():
+            raise _sibling("aurora").Unavailable(_sibling("aurora").REFUSAL)
         return None
     board, row = hit
     row = dict(row)

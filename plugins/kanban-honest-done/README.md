@@ -9,6 +9,44 @@ A goal-mode card couldn't run its live acceptance (the target machine was offlin
 "… (shipped; …run split to follow-up)", and completed 10 s later. No follow-up card existed. The goal judge accepted
 the narrowed body, every card in the chat was done, and the chat went green while the work wasn't done.
 
+## Aurora authority and conservative unknowns
+
+When the runtime selects Aurora (`HERMES_AURORA_PRIMARY` or the canonical
+Aurora Kanban adapter), an implicit board inventory contains no SQLite files.
+This is not permission to skip enforcement. Completion, review, acceptance-body
+edits and inherited consent use fresh CP card details; unreadable, malformed or
+missing enforcement evidence produces an explicit refusal. Literal CLI/Python
+and deferred-tool paths use the same readers. Explicit `HERMES_KANBAN_DB` remains
+a deliberate local selection, without default/named-board/replica fallback;
+a missing card there refuses rather than silently losing its body/origin checks.
+
+The CP detail endpoint exposes all comments/events and dependent-to-prerequisite
+edges. Named linked follow-ups, threshold checks and comment/dependency delivery
+evidence work without reading a local board. Only body-update events advance the
+acceptance citation cutoff. CP ownership is mutable and is not consent: Aurora
+workers conservatively inherit all live local consent vetoes on the same target,
+in addition to current/original owning sessions and explicit origins. An unrelated
+target is unaffected; the normal real-user-message clear and expiry still apply.
+
+Known evidence limits are fail-closed, not waivers: a creator-only follow-up with
+no dependency edge, supervisor-only delivery evidence, or a scoped origin requiring
+an authenticated notification binding cannot be established by this endpoint.
+Use verifiable dependency/comment evidence where appropriate; scoped-origin cards
+remain held until an authoritative scoped-binding reader is available. Never
+remove an acceptance obligation or truthful origin to make a refusal disappear.
+
+The sidebar requires a complete reverse/creator graph to prove no follow-up exists.
+CP does not expose that graph, so Aurora returns `False` (unknown, no amber flag),
+not a false dropped-work finding. It does not issue an N+1 remote scan for this
+unknown verdict, and ignores stale `card.board_path`. SQLite watch paths remain
+unchanged outside Aurora; remote mode declares a bounded 30-second refresh so a
+change in storage selection is re-evaluated without an always-on watcher.
+
+`tests/test_aurora_readers.py` exercises fake CP routing, consent timeout/reassignment,
+missing/malformed authority, explicit DB selection, acceptance timestamps, linked
+follow-ups, delivery evidence, and wrapper/CLI/Python classifications. These are
+transport-isolated hook tests, not a claim of live gateway deployment.
+
 ## Structured completion receipts
 
 Optional `metadata.completion_receipt` is validated by the canonical core validator

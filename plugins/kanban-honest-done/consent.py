@@ -109,6 +109,17 @@ def _live(stops: Iterable[dict], now: float) -> list[dict]:
     return [s for s in stops if isinstance(s, dict) and now - float(s.get("at") or 0) < TTL_S]
 
 
+def live_sessions(env=None, now: Optional[float] = None) -> list[str]:
+    """Local veto owners, for Aurora whose creating-session custody is unavailable.
+
+    A worker cannot evade a target's local consent stop by changing CP ownership.
+    This is deliberately conservative across sessions, but still target-scoped by
+    check_relay; unrelated card writes are unaffected. No network polling.
+    """
+    now = time.time() if now is None else now
+    return [sid for sid, stops in _load(env).items() if _live(stops or [], now)]
+
+
 def active_stops(session_id: str, env=None, now: Optional[float] = None) -> list[dict]:
     if not session_id:
         return []

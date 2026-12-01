@@ -162,6 +162,8 @@ def classify_acceptance(tool_name: str, args: Any, session_id: str, paths_fn=Non
 def _origin_chats(own: str, paths_fn=None) -> list[str]:
     """Chats a worker card came from: the creating session (``tasks.session_id``) and any ``origin @session:`` its
     body names. Their consent stops bind the worker too (H)."""
+    if paths_fn is None and core._sibling("aurora").active():
+        return core._sibling("aurora").origins(core, own)
     out: list[str] = []
     for p in (paths_fn or core.board_paths)():
         try:
@@ -178,6 +180,8 @@ def _origin_chats(own: str, paths_fn=None) -> list[str]:
             out += [str(row[0])] if row[0] else []
             out += core.origin_sessions(row[1] or "")
             break
+    if not out and core._sibling("aurora").enabled():
+        raise core._sibling("aurora").Unavailable(core._sibling("aurora").REFUSAL)
     return list(dict.fromkeys(out))
 
 
@@ -185,7 +189,16 @@ def classify_consent(tool_name: str, args: Any, session_id: str, own: Optional[s
     """H: a write naming a card under this chat's (or, for a worker, its origin chat's) consent stop."""
     if not consent_mod.write_texts(tool_name, args):
         return None
-    sessions = [session_id] + (_origin_chats(own) if own else [])
+    try:
+        sessions = [session_id] + (_origin_chats(own) if own else [])
+        if own and core._sibling("aurora").enabled():
+            # CP has no immutable creating-session field. Until it does, retain
+            # every local live veto on the named target across delegation and
+            # owner reassignment; never mistake mutable ownership for consent.
+            sessions += consent_mod.live_sessions()
+            sessions = list(dict.fromkeys(sessions))
+    except core._sibling("aurora").Unavailable:
+        return core._sibling("aurora").REFUSAL
     return consent_mod.check_relay(tool_name, args, sessions)
 
 
@@ -199,6 +212,8 @@ def _pre_tool_call(tool_name: str = "", args: Any = None, session_id: str = "", 
                or classify_create(tool_name, args) or classify_acceptance(tool_name, args, session_id or ""))
         if not why and own:
             why = classify(tool_name, args, own)
+    except core._sibling("aurora").Unavailable:
+        return {"action": "block", "message": core._sibling("aurora").REFUSAL}
     except Exception:  # never let this plugin break a tool call
         logger.debug("kanban-honest-done classify failed", exc_info=True)
         return None

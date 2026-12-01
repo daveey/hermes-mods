@@ -1,0 +1,185 @@
+"""Fresh Aurora reads for enforcement; unknown is a refusal, not missing SQLite.
+
+The CP detail endpoint returns all comments, events and outgoing dependencies.
+It does not expose the complete reverse/creator graph or scoped notification
+receipts. Do not manufacture that evidence from owning_session_id or local DBs.
+"""
+from datetime import datetime
+import os
+import time
+
+TRUTH = {'1', 'true', 'yes', 'on'}
+REFUSAL = ('[kanban-honest-done] Refused: authoritative Aurora evidence is unavailable or '
+           'unsupported for this check. No stale SQLite fallback was used. Restore the '
+           'control-plane reader/evidence and retry; do not weaken consent or acceptance.')
+
+
+class Unavailable(RuntimeError):
+    pass
+
+
+def enabled(env=None):
+    src = os.environ if env is None else env
+    if any(str(src.get(k, '')).strip().lower() in TRUTH
+           for k in ('HERMES_AURORA_PRIMARY', 'HERMES_AURORA_KANBAN')):
+        return True
+    # Respect runtime env-file selection too, without requiring core in no-core installs.
+    if env is None:
+        try:
+            from hermes_cli import aurora_kanban
+            return aurora_kanban.is_primary() or aurora_kanban.is_enabled()
+        except ImportError:
+            pass
+    return False
+
+
+def active(env=None):
+    src = os.environ if env is None else env
+    return not src.get('HERMES_KANBAN_DB') and enabled(env)
+
+
+def client():
+    from hermes_cli.aurora_kanban import AuroraKanbanClient
+    # get_card is uncached outside core's explicitly scoped poller reads.
+    return AuroraKanbanClient(timeout_s=3)
+
+
+def detail(task_id):
+    try:
+        raw = client().get_card(task_id)
+        card = raw['card']
+        if not isinstance(card, dict) or card.get('id') != task_id:
+            raise ValueError('wrong card')
+        if not all(k in card for k in ('body', 'title', 'status', 'owning_session_id')):
+            raise ValueError('incomplete card')
+        if not all(card[k] is None or isinstance(card[k], str)
+                   for k in ('body', 'title', 'status', 'owning_session_id')):
+            raise ValueError('invalid card fields')
+        for key in ('comments', 'events', 'dependencies'):
+            if not isinstance(raw.get(key), list):
+                raise ValueError('incomplete detail')
+        if not all(isinstance(c, dict) and isinstance(c.get('body'), str) for c in raw['comments']):
+            raise ValueError('invalid comments')
+        if not all(isinstance(d, str) for d in raw['dependencies']):
+            raise ValueError('invalid dependencies')
+        if not all(isinstance(e, dict) and isinstance(e.get('payload'), dict) for e in raw['events']):
+            raise ValueError('invalid events')
+        return raw
+    except Exception as exc:
+        raise Unavailable(REFUSAL) from exc
+
+
+def timestamp(value):
+    if isinstance(value, (int, float)):
+        return value
+    try:
+        return datetime.fromisoformat(str(value).replace('Z', '+00:00')).timestamp()
+    except (ValueError, TypeError) as exc:
+        raise Unavailable(REFUSAL) from exc
+
+
+def task_with_body_time(task_id):
+    raw = detail(task_id)
+    card = dict(raw['card'])
+    times = [timestamp(card.get('created_at'))]
+    for ev in raw['events']:
+        if ev.get('kind') == 'card.updated' and 'body' in ev['payload']:
+            times.append(timestamp(ev.get('created_at')))
+    card['body_set_at'] = max(times)
+    return card
+
+
+def origins(core, task_id):
+    raw = detail(task_id)
+    card = raw['card']
+    text = '\n'.join([card['body'] or ''] + [c['body'] for c in raw['comments']])
+    sessions = [card['owning_session_id']] if card['owning_session_id'] else []
+    for event in raw['events']:
+        if event.get('kind') == 'card.created':
+            original = event['payload'].get('owning_session_id')
+            if isinstance(original, str) and original:
+                sessions.append(original)
+    return list(dict.fromkeys(sessions + core.origin_sessions(text)))
+
+
+def related(left_id, left, right_id, right):
+    # CP stores dependent -> prerequisite; either direction counts, as with Gate B.
+    return right_id in left['dependencies'] or left_id in right['dependencies']
+
+
+def check_handoff(core, task_id, summary, metadata, title=None, receipt_hits=()):
+    try:
+        raw = detail(task_id)
+        card = raw['card']
+        handoff = '\n'.join([summary or '', core.metadata_text(metadata) if metadata else ''])
+        hits = list(receipt_hits) + core.dropped_work_in_handoff(handoff, title or card['title'])
+        named = [t for t in dict.fromkeys(core.TASK_ID_RE.findall(handoff)) if t != task_id]
+        others = {}
+        def read(tid):
+            if tid not in others:
+                if len(others) >= 8:
+                    raise Unavailable(REFUSAL + ' Cross-card evidence read budget reached.')
+                others[tid] = detail(tid)
+            return others[tid]
+        if hits:
+            valid = False
+            for t in named:
+                try:
+                    candidate = read(t)
+                except Unavailable as exc:
+                    if getattr(exc.__cause__, 'status', None) == 404:
+                        continue  # a historical/missing id cannot hide a later real follow-up
+                    raise
+                if (candidate['card']['status'] in core.ACCEPTED_STATUSES
+                        and related(task_id, raw, t, candidate)):
+                    valid = True
+                    break
+            if not valid:
+                return core.complete_refusal(task_id, hits, named)
+        delivery = core._sibling('delivery')
+        for target, sentence in delivery.claimed_deliveries(handoff, task_id):
+            dest = read(target)
+            since = timestamp(card.get('created_at'))
+            if not (related(task_id, raw, target, dest)
+                    or any(timestamp(c.get('created_at')) >= since for c in dest['comments'])):
+                return REFUSAL + f' Delivery to {target} is not verified by a CP comment or dependency; '
+                # Supervisor receipts are not exposed by this endpoint. Do not
+                # claim they do not exist, or advise removing a truthful claim.
+
+        why = core._thresholds_mod().check_thresholds(task_id, summary, metadata, card['body'] or '')
+        if why:
+            return why
+        text = '\n'.join([card['body'] or ''] + [c['body'] for c in raw['comments']])
+        wanted = core.origin_refs(text)
+        # A bare owning SID is supported. Scoped refs need authenticated scoped
+        # binding evidence not supplied by this API; hold rather than infer scope.
+        if any(gw or profile or sid != card['owning_session_id'] for gw, profile, sid in wanted):
+            return REFUSAL + ' Scoped origin notification binding cannot be verified by this endpoint.'
+        return None
+    except Unavailable:
+        return REFUSAL
+    except Exception:
+        return REFUSAL
+
+
+def check_review(core, task_id, summary, metadata):
+    try:
+        raw = detail(task_id)
+        return core._thresholds_mod().check_thresholds(task_id, summary, metadata, raw['card']['body'] or '')
+    except Exception:
+        return REFUSAL
+
+
+def needs_attention(core, card):
+    # The detail API has no complete reverse/creator graph. Even a successful
+    # read cannot prove *absence* of a live unmentioned follow-up. Unknown must
+    # not paint an amber false positive. Never trust a stale card['board_path'].
+    # No network N+1 for a display verdict that cannot be established. The
+    # file/deadline declarations still allow core to refresh storage selection.
+    return False
+
+
+def next_deadline():
+    # Remote changes have no filesystem event. Bound freshness without an
+    # always-on watcher or per-card network polling loop.
+    return time.time() + 30
