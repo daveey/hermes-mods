@@ -382,3 +382,18 @@ def test_actionable_bot_review_unreadable_timestamp_refuses():
     with pytest.raises(land.Refused, match="unreadable submission time"):
         land.land(7, HEAD, read=api)
     assert not api.writes
+
+
+@pytest.mark.parametrize("answered", [False, True])
+def test_short_review_point_remains_answerable(answered):
+    api = FakeGitHub()
+    api.reviews[0]["body"] = "- Fix: CI"
+    api.comments = [{"user": {"login": "author", "type": "User"},
+                     "created_at": "2026-01-03T00:00:00Z",
+                     "body": MARKER + "\n" + ("Fix: CI: fixed in " + HEAD if answered else "unrelated: fixed in " + HEAD)}]
+    if answered:
+        assert land.land(7, HEAD, read=api)["merged"]
+    else:
+        with pytest.raises(land.Refused, match="Unanswered review body"):
+            land.land(7, HEAD, read=api)
+        assert not api.writes

@@ -205,7 +205,7 @@ def _epoch(stamp):
 
 
 def _point_keywords(point: str) -> set[str]:
-    tokens = re.findall(r"[A-Za-z0-9_]{4,}", point.lower())
+    tokens = re.findall(r"[A-Za-z0-9_]+", point.lower())
     return {t for t in tokens if t not in _STOPWORDS}
 
 
