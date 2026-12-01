@@ -821,8 +821,19 @@ def _adopt_hint(card: str, board: str = "default") -> str:
         return ""
 
 
+def _aurora_kanban_enabled() -> bool:
+    try:
+        from hermes_cli import aurora_kanban as _ak
+
+        return bool(_ak.is_primary() or _ak.is_enabled())
+    except Exception:
+        return os.environ.get("HERMES_AURORA_PRIMARY", "").strip().lower() in ("1", "true", "yes", "on")
+
+
 def _remote_wait_bindings(session_id: str) -> dict[str, str]:
     """Read accepted origin bindings, including released cards, in this profile only."""
+    if _aurora_kanban_enabled():
+        return {}
     from hermes_constants import get_hermes_home
     from hermes_cli.kanban_origin_adapter import _gateway
     from hermes_cli.kanban_origin_ledger import obligations
@@ -841,6 +852,29 @@ def _link_wait_cards(session_id: str, cards: list[str]) -> tuple[list[str], list
     card ids (already linked ones included) and one note per card it could not link. Never raises."""
     linked: list[str] = []
     notes: list[str] = []
+    if _aurora_kanban_enabled():
+        try:
+            from hermes_cli import aurora_kanban as _ak
+
+            client = _ak.AuroraKanbanClient(timeout_s=5.0)
+            for card in dict.fromkeys(cards):
+                try:
+                    resp = client.get_card(card)
+                    cobj = (resp or {}).get("card") if isinstance(resp, dict) else None
+                    if not isinstance(cobj, dict):
+                        notes.append(f"{card}: not found in Aurora")
+                        continue
+                    meta = cobj.get("metadata") if isinstance(cobj.get("metadata"), dict) else {}
+                    existing = list(meta.get("linked_sessions") or [])
+                    if session_id and session_id not in existing and cobj.get("owning_session_id") != session_id:
+                        existing.append(session_id)
+                        client.update_card(card, {"metadata": {"linked_sessions": existing}, "actor": "session-outcome"})
+                    linked.append(card)
+                except Exception as exc:
+                    notes.append(f"{card}: Aurora link failed ({type(exc).__name__}: {exc})")
+        except Exception as exc:
+            return [], [f"{c}: not linked (Aurora unavailable: {type(exc).__name__})" for c in cards]
+        return linked, notes
     try:
         from hermes_cli import kanban_db as kb  # type: ignore
         from hermes_cli import kanban_db_boards as kbb  # type: ignore
