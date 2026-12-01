@@ -17,7 +17,10 @@ Aurora Kanban decision delivery is currently unavailable: it returns 503 before 
 write. The separate comment/action adapter has no atomic operation-keyed committed-effect receipt;
 comment presence, card status and a successful transport response do not prove a particular decision
 committed. This is deliberate containment, not a claim of restored Aurora action support. Existing
-SQLite transactional delivery remains supported. Unsupported Aurora Replan is not offered.
+SQLite transactional Release / Archive / Keep parked delivery remains supported. Automated Replan is
+not offered in either store: SQLite's partial create/link fallback is removed rather than reporting a
+false success. Non-converging stops recommend Keep parked pending an owner-prepared bounded plan;
+physical stops keep their human-step recommendation. Stale Replan bindings fail 409 before any effect.
 
 Mutable card/session/descendant reads are fresh, including action validation/readback. Long terminal,
 missing-session, tip and positive-session caches from the live overlay are superseded, not deployed:

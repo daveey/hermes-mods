@@ -24,7 +24,7 @@ import sqlite3
 import time
 
 VERSION = 1
-CHOICES = ('release', 'replan', 'archive', 'keep_parked')
+CHOICES = ('release', 'archive', 'keep_parked')
 _REASON_KEYS = ('summary', 'reason', 'next_step', 'message', 'error')
 _MAX_REASON = 220
 _STOP_ON_RE = re.compile(r'\[stop_on=([a-z_]+)\]')
@@ -359,31 +359,27 @@ def ask(title, info, no_release, runs):
                        'and hides this red for 24 h; free.')
         choices.append(dict(label='A: Keep parked until done (recommended)', value='keep_parked', recommended=True,
                             explain='Keeps it parked while you do the physical step; hides red for 24 h.'))
-        options.append('B) Replan: spawns a replan pass to split out or work around the physical blocker.')
-        choices.append(dict(label='B: Replan', value='replan',
-                            explain='Creates a replan task to adjust the plan around the physical step.'))
-        options.append('C) Archive: stops the card for good; no more runs or cost; reopen the card to undo.')
-        choices.append(dict(label='C: Archive', value='archive', explain='Stops the card; nothing more runs.'))
-        rel_text, rel_choice = _release_opt('D')
+        options.append('B) Archive: stops the card for good; no more runs or cost; reopen the card to undo.')
+        choices.append(dict(label='B: Archive', value='archive', explain='Stops the card; nothing more runs.'))
+        rel_text, rel_choice = _release_opt('C')
         rel_choice['explain'] = 'Only use if you already completed the physical step and an agent can now proceed.'
         options.append(rel_text)
         choices.append(rel_choice)
         recommend = ('A - this card stopped for a physical step only David can do; releasing an agent before it is '
                      'done will only stop again.')
     elif mode == 'replan':
-        options.append('A) Replan: creates a replan task to diagnose why it stopped and write a bounded plan before '
-                       'running again.')
-        choices.append(dict(label='A: Replan (recommended)', value='replan', recommended=True,
-                            explain='Diagnoses the stall and writes a new bounded plan instead of repeating the loop.'))
+        # There is no atomic create+link+receipt adapter here. Do not offer a
+        # button whose partial failure can orphan work or certify a false effect.
+        options.append('A) Keep parked: changes nothing and hides this red for 24 h or until the card changes; free.')
+        choices.append(dict(label='A: Keep parked (recommended)', value='keep_parked', recommended=True,
+                            explain='Leaves it parked while its owner prepares a bounded replacement plan.'))
         options.append('B) Archive: stops the card for good; no more runs or cost; reopen the card to undo.')
         choices.append(dict(label='B: Archive', value='archive', explain='Stops the card; nothing more runs.'))
-        options.append('C) Keep parked: changes nothing and hides this red for 24 h or until the card changes; free.')
-        choices.append(dict(label='C: Keep parked', value='keep_parked',
-                            explain='Leaves it parked; the red returns in 24 h if nothing changes.'))
-        rel_text, rel_choice = _release_opt('D')
+        rel_text, rel_choice = _release_opt('C')
         options.append(rel_text)
         choices.append(rel_choice)
-        recommend = 'A - replan with a bounded approach; releasing unchanged after this stop is unlikely to converge.'
+        recommend = ('A - a bounded replan is needed, but automated Replan is unavailable here; '
+                     'keep parked while its owner prepares it. Releasing unchanged is unlikely to converge.')
     else:
         rel_text, rel_choice = _release_opt('A')
         rel_choice['label'] += ' (recommended)'
@@ -400,7 +396,7 @@ def ask(title, info, no_release, runs):
     scope = '\n'.join([f'Situation: {situation}' + (f' {extra_note}' if extra_note else ''), 'Options:', *options,
                        f'Recommend: {recommend}'])
     tried = ('Tried: nothing acts on a parked card by itself; its holder has not moved it since it was parked. '
-             'Only you can: decide whether to replan, archive, keep parked, or release it.')
+             'Only you can: archive, keep parked, or release it. Automated Replan is unavailable here.')
     return dict(action=f'Decide what happens to the parked card “{title}”.', interaction='approval',
                 why_human=tried, scope=scope, choices=[dict(c) for c in choices], overdue=True)
 
@@ -450,7 +446,7 @@ def deliver(mirror, api, c, binding, op):
         raise core.ActionError('Unknown card choice', 409)
     operation = op['operationId']
     task = binding['task']
-    label = {'release': 'Release', 'replan': 'Replan', 'archive': 'Archive', 'keep_parked': 'Keep parked'}[value]
+    label = {'release': 'Release', 'archive': 'Archive', 'keep_parked': 'Keep parked'}[value]
     comment = f'{label} chosen in Desktop for this overdue parked card.\nOperation: {operation}'
     receipt = dict(destination='kanban_ask', board=binding['board'], task=task,
                    operationId=operation, value=value, executionStarted=False,
@@ -485,41 +481,6 @@ def deliver(mirror, api, c, binding, op):
     if value == 'archive':
         api.archive_task(c, task, precondition=fence, comment=('user-steps', comment),
                          event_extra={'user_steps_projection': receipt})
-    elif value == 'replan':
-        replan_task = None
-        if fence(c):
-            raise changed()
-        try:
-            from hermes_cli import kanban_db as kb
-            src = kb.get_task(c, task)
-            replan_title = f'Replan: {(src.title if src else snap.get("title") or task)[:100]}'
-            replan_body = (
-                f'Diagnose why {task} stopped ({snap["overdue"].get("reason") or "non-converging stop"}) '
-                f'and write a bounded replacement plan back onto {task}, split into child cards, '
-                f'or archive if obsolete.\nOperation: {operation}'
-            )
-            replan_task = kb.create_task(
-                c,
-                title=replan_title,
-                body=replan_body,
-                assignee=(src.assignee if src and src.assignee else 'default'),
-                idempotency_key=f'replan:desktop:{task}:{operation}',
-                session_id=(src.session_id if src else None),
-            )
-            kb.link_tasks(c, replan_task, task)
-            with api.write_txn(c):
-                c.execute("UPDATE tasks SET status='todo' WHERE id=? AND status='triage'", (task,))
-                c.execute('INSERT INTO task_events(task_id,kind,payload,created_at) VALUES (?,?,?,?)',
-                          (task, 'replan_requested',
-                           encoded(dict(by='desktop', operation=operation, replan_task=replan_task)),
-                           int(time.time())))
-        except Exception:
-            replan_task = None
-            with api.write_txn(c):
-                c.execute('INSERT INTO task_events(task_id,kind,payload,created_at) VALUES (?,?,?,?)',
-                          (task, 'replan_requested', encoded(dict(by='desktop', operation=operation)), int(time.time())))
-        extra = dict(outcome='replan_requested', **({'replan_task': replan_task} if replan_task else {}))
-        return record(extra, comment + (f'\nReplan card: {replan_task}' if replan_task else '\nReplan requested.'))
     elif value == 'keep_parked':
         attention = _attention()
         with api.write_txn(c):

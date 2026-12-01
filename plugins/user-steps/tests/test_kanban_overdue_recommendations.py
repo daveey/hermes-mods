@@ -138,11 +138,11 @@ def test_needs_david_physically_never_recommends_release(tmp_path, monkeypatch):
     assert rec["value"] != "release", f"needs_david_physically must NOT recommend Release: {snap['ask']}"
     assert rec["value"] == "keep_parked"
     assert snap["ask"]["choices"][0]["value"] == "keep_parked"
-    assert any(c["value"] == "replan" for c in snap["ask"]["choices"])
+    assert all(c["value"] != "replan" for c in snap["ask"]["choices"])
     assert "needs_david_physically" in snap["overdue"]["reason"] or "David" in snap["ask"]["scope"]
 
 
-def test_scope_stopped_recommends_replan_not_release(tmp_path, monkeypatch):
+def test_scope_stopped_keeps_parked_pending_supported_replan(tmp_path, monkeypatch):
     _install_fake_core(monkeypatch, held_ids={"t_scope"})
     mod = _load_overdue()
     db = _make_db(tmp_path)
@@ -167,8 +167,9 @@ def test_scope_stopped_recommends_replan_not_release(tmp_path, monkeypatch):
     snap = mod.snapshot(_fake_mirror(), db, row, "t_scope", OWNER, now=now)
     assert snap is not None
     rec = _recommended_choice(snap["ask"])
-    assert rec["value"] == "replan"
-    assert snap["ask"]["choices"][0]["label"].startswith("A: Replan")
+    assert rec["value"] == "keep_parked"
+    assert all(c["value"] != "replan" for c in snap["ask"]["choices"])
+    assert "replan" in snap["ask"]["scope"].lower()
     assert all(not (c["value"] == "release" and c.get("recommended")) for c in snap["ask"]["choices"])
 
 
@@ -201,7 +202,7 @@ def test_provider_safety_refusal_never_recommends_release(tmp_path, monkeypatch)
     assert rec["value"] == "keep_parked"
 
 
-def test_two_consecutive_non_converging_stops_recommend_replan_not_release(tmp_path, monkeypatch):
+def test_two_consecutive_non_converging_stops_keep_parked_not_release(tmp_path, monkeypatch):
     _install_fake_core(monkeypatch, held_ids={"t_loop"})
     mod = _load_overdue()
     db = _make_db(tmp_path)
@@ -223,8 +224,8 @@ def test_two_consecutive_non_converging_stops_recommend_replan_not_release(tmp_p
     snap = mod.snapshot(_fake_mirror(), db, row, "t_loop", OWNER, now=now)
     assert snap is not None
     rec = _recommended_choice(snap["ask"])
-    assert rec["value"] == "replan", f"repeated non-converging stops must recommend Replan, got {rec}"
-    assert snap["ask"]["choices"][0]["value"] == "replan"
+    assert rec["value"] == "keep_parked"
+    assert all(c["value"] != "replan" for c in snap["ask"]["choices"])
 
 
 def test_genuine_first_time_ordinary_park_still_recommends_release(tmp_path, monkeypatch):
@@ -250,76 +251,63 @@ def test_genuine_first_time_ordinary_park_still_recommends_release(tmp_path, mon
     assert snap["ask"]["choices"][0]["label"] == "A: Release (recommended)"
 
 
-def test_replan_choice_delivers_replan_event_and_receipt(tmp_path, monkeypatch):
-    from contextlib import contextmanager
-
-    _install_fake_core(monkeypatch, held_ids={"t_scope2"})
+@pytest.mark.parametrize("failure", ["healthy", "create", "link", "import"])
+def test_stale_replan_binding_is_rejected_before_effects(tmp_path, monkeypatch, failure):
+    """Even a frozen pre-upgrade Replan choice cannot create an orphan or receipt."""
+    _install_fake_core(monkeypatch)
     mod = _load_overdue()
     db = _make_db(tmp_path)
-    now = int(time.time())
-    db.execute(
-        "INSERT INTO tasks VALUES (?,?,?,?,?,?,?,?)",
-        ("t_scope2", "Looping card", "Body", "triage", None, None, "default", "sess-1"),
-    )
-    db.execute(
-        "INSERT INTO task_events(task_id, kind, payload, run_id, created_at) VALUES (?,?,?,?,?)",
-        ("t_scope2", "spend_budget_triaged", json.dumps({"cause": "scope_stopped", "reason": "blocked on design"}), 1, now - 7200),
-    )
+    db.execute("INSERT INTO tasks VALUES (?,?,?,?,?,?,?,?)",
+               ("t_stale", "Example task", "Body", "triage", None, None, "default", "sess-1"))
     db.commit()
+    calls = []
+    kb = types.ModuleType("hermes_cli.kanban_db")
+    kb.get_task = lambda *a: types.SimpleNamespace(title="Example task", assignee="default", session_id="sess-1")
 
-    row = dict(db.execute("SELECT * FROM tasks WHERE id='t_scope2'").fetchone())
-    mirror_base = _fake_mirror()
-    snap = mod.snapshot(mirror_base, db, row, "t_scope2", OWNER, now=now)
-    assert snap is not None
-    replan_idx = next(i for i, c in enumerate(snap["ask"]["choices"]) if c["value"] == "replan")
-    assert replan_idx == 0 and snap["ask"]["choices"][0]["recommended"] is True
+    def create(conn, **kwargs):
+        calls.append("create")
+        if failure == "create":
+            raise RuntimeError("injected create failure")
+        conn.execute("INSERT INTO tasks VALUES (?,?,?,?,?,?,?,?)",
+                     ("t_orphan", "Replan", "Body", "ready", None, None, "default", "sess-1"))
+        return "t_orphan"
 
-    class FakeActionError(Exception):
-        def __init__(self, msg, code=409):
-            super().__init__(msg)
+    def link(conn, parent, child):
+        calls.append("link")
+        if failure == "link":
+            raise RuntimeError("injected link failure")
+        conn.execute("INSERT INTO task_links VALUES (?,?)", (parent, child))
+
+    kb.create_task, kb.link_tasks = create, link
+    if failure != "import":
+        monkeypatch.setitem(sys.modules, "hermes_cli.kanban_db", kb)
+        monkeypatch.setattr(sys.modules["hermes_cli"], "kanban_db", kb, raising=False)
+    else:
+        monkeypatch.delitem(sys.modules, "hermes_cli.kanban_db", raising=False)
+
+    class ActionError(Exception):
+        def __init__(self, message, code=409):
+            super().__init__(message)
             self.code = code
 
-    def _receipt(conn, binding, op):
-        r = conn.execute(
-            "SELECT payload FROM task_events WHERE task_id=? AND kind='user_steps_answer' ORDER BY id DESC LIMIT 1",
-            (binding["task"],),
-        ).fetchone()
-        return json.loads(r[0])["user_steps_projection"] if r else None
-
-    mirror = types.SimpleNamespace(
-        core=types.SimpleNamespace(ActionError=FakeActionError),
-        _receipt=_receipt,
-        _snapshot=lambda conn, task, owner, presentation=False: snap,
-    )
+    snap = dict(title="Example task", overdue={"route": "release", "reason": "scope stopped"},
+                ask={"choices": [{"value": "replan"}]})
+    binding = dict(board="default", task="t_stale", snapshot=mod._encoded(snap),
+                   request=json.dumps({"choices": [{"id": "card-0"}]}))
+    op = dict(operationId="stale-replan", owner=OWNER, intent={}, decision={"choiceId": "card-0"})
+    from contextlib import contextmanager
 
     @contextmanager
     def write_txn(conn):
-        yield
-        conn.commit()
+        with conn:
+            yield
 
-    api = types.SimpleNamespace(
-        write_txn=write_txn,
-        add_comment=lambda conn, tid, author, body: conn.execute(
-            "INSERT INTO task_comments(task_id, author, body, created_at) VALUES (?,?,?,?)",
-            (tid, author, body, int(time.time())),
-        ),
-    )
-
-    binding = {
-        "board": "default",
-        "task": "t_scope2",
-        "snapshot": mod._encoded(snap),
-        "request": json.dumps({"choices": [{"id": f"card-{i}"} for i in range(len(snap["ask"]["choices"]))]}),
-    }
-    op = {
-        "operationId": "op-replan-1",
-        "owner": OWNER,
-        "intent": {"kind": "decide"},
-        "decision": {"choiceId": f"card-{replan_idx}"},
-    }
-    rec = mod.deliver(mirror, api, db, binding, op)
-    assert rec["value"] == "replan"
-    assert rec["outcome"] == "replan_requested"
-    ev = db.execute("SELECT 1 FROM task_events WHERE task_id='t_scope2' AND kind='replan_requested'").fetchone()
-    assert ev is not None
-
+    api = types.SimpleNamespace(write_txn=write_txn, add_comment=lambda conn, *args: None)
+    mirror = types.SimpleNamespace(core=types.SimpleNamespace(ActionError=ActionError),
+                                   _receipt=lambda *a: None, _snapshot=lambda *a, **kw: snap)
+    before = list(db.iterdump())
+    with pytest.raises(ActionError) as err:
+        mod.deliver(mirror, api, db, binding, op)
+    assert err.value.code == 409
+    assert calls == []
+    assert list(db.iterdump()) == before  # no child, link, status, comment, event or receipt
