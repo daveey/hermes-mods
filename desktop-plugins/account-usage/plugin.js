@@ -721,7 +721,19 @@ export function createSelectionStore(ctx) {
       throw new Error('Invalid selection response; refresh before trying again')
     return row
   }
-  const explain = e => String(e?.message || e || 'Account selection unavailable')
+  const explain = e => {
+    let msg = String(e?.message || e || 'Account selection unavailable')
+    const jsonIdx = msg.indexOf('{')
+    if (jsonIdx >= 0) {
+      try {
+        const parsed = JSON.parse(msg.slice(jsonIdx))
+        if (typeof parsed?.detail === 'string' && parsed.detail.trim()) return parsed.detail.trim()
+      } catch { /* fall through to regex cleanup */ }
+    }
+    msg = msg.replace(/^Error invoking remote method '[^']+':\s*/i, '').replace(/^Error:\s*\d{3}:\s*/i, '')
+    return msg || 'Account selection unavailable'
+  }
+  const isUnattached = msg => /not owned by this runtime|requires a live main chat/i.test(msg || '')
   const refresh = async () => {
     const s = sync(), e = epoch
     if (disposed || locks.has(s.key)) return
@@ -732,7 +744,10 @@ export function createSelectionStore(ctx) {
       const row = check(await ctx.rest(path(s)), s)
       if (current(s, e) && read === r) $state.set({ ...empty(), selection: row, error: row.error || (row.state === 'rejected' ? 'Selection rejected; choose an available account again.' : null) })
     } catch (err) {
-      if (current(s, e) && read === r) $state.set({ ...empty(), error: explain(err) })
+      if (current(s, e) && read === r) {
+        const msg = explain(err)
+        $state.set(isUnattached(msg) ? { ...empty(), notice: 'No live chat attached — reconnect or focus a chat to pick a next account.' } : { ...empty(), error: msg })
+      }
     }
   }
   const mutate = async (provider, account) => {
@@ -1507,7 +1522,7 @@ function UsageBar({ store, selectionStore, reconnectStore, disableStore }) {
         jsx('div', { style: { borderTop: '1px solid var(--border)' } }),
         jsxs('div', { role: 'status', 'aria-live': 'polite', style: { fontSize: 10.5, opacity: 0.75 },
           title: 'Click an account for this chat’s next request only. Provider and model stay unchanged; other chats and global priority are unaffected. In use / last used is a provider-global observation, not this chat’s queued account.', children: [
-          selectionState.busy ? 'Saving selection…' : selectionState.loading ? 'Loading selection…' : selectionState.selection ? `${selectionState.selection.provider} · ${selectionState.selection.model}` : 'Selection not loaded.',
+          selectionState.busy ? 'Saving selection…' : selectionState.loading ? 'Loading selection…' : selectionState.selection ? `${selectionState.selection.provider} · ${selectionState.selection.model}` : (selectionState.notice || 'Selection not loaded.'),
           selectionState.selection?.state === 'pending' ? jsx('button', { type: 'button', 'aria-label': 'Cancel next account', disabled: selectionState.busy || selectionState.loading, onClick: () => selectionStore.cancel(), style: { marginLeft: 8, textDecoration: 'underline' }, children: 'Cancel next account' }) : null,
           jsx('button', { type: 'button', disabled: selectionState.busy || selectionState.loading, onClick: () => selectionStore.refresh(), style: { marginLeft: 8, textDecoration: 'underline' }, children: 'Refresh selection' })
         ] }),

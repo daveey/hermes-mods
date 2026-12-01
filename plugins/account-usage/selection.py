@@ -540,6 +540,31 @@ def _continuation_chains(home, ids):
     from contextlib import closing
     from hermes_state_messages import SessionMessagesMixin
     path = Path(home) / 'state.db'
+    try:
+        from hermes_cli.aurora_sessions import get_session, is_aurora_primary_enabled, profile_name_for_state_path
+        if is_aurora_primary_enabled():
+            profile = profile_name_for_state_path(path)
+            chains = {}
+            for sid in ids:
+                chain, current = [sid], get_session(sid, profile_name=profile)
+                while current:
+                    parent_id = current.get('parent_session_id')
+                    if not parent_id or SessionMessagesMixin._is_explicit_fork_child_row(
+                            None, current, include_reset=True):
+                        break
+                    parent = get_session(parent_id, profile_name=profile)
+                    if not parent or parent.get('end_reason') != 'compression':
+                        break
+                    if parent_id in chain or len(chain) >= 256:
+                        raise SelectionRejected('Chat continuation metadata is ambiguous')
+                    chain.append(parent_id)
+                    current = parent
+                chains[sid] = chain
+            return chains
+    except SelectionRejected:
+        raise
+    except Exception:
+        pass
     if not path.exists():
         return {sid: [sid] for sid in ids}
     with closing(_ro_connect(path, timeout=5)) as db:
@@ -601,7 +626,27 @@ def _mirror_route(home, session):
     mirror = session.get('_metadata_mirror') or {}
     key = str(session.get('session_key') or '')
     path = Path(home) / 'state.db'
-    if not key or not path.exists():
+    if not key:
+        raise SelectionRejected('Compute chat metadata is not ready; retry after the first turn')
+    try:
+        from hermes_cli.aurora_sessions import get_session, is_aurora_primary_enabled, profile_name_for_state_path
+        if is_aurora_primary_enabled():
+            row = get_session(key, profile_name=profile_name_for_state_path(path))
+            if not row:
+                raise SelectionRejected('Compute chat metadata is unavailable')
+            config = row.get('model_config') or {}
+            if isinstance(config, str):
+                config = json.loads(config or '{}')
+            if (not isinstance(config, dict) or not config.get('base_url')
+                    or mirror.get('provider') != config.get('provider') or mirror.get('model') != row.get('model')):
+                raise SelectionRejected('Compute chat route is changing; retry after metadata settles')
+            return SimpleNamespace(session_id=key, provider=mirror['provider'], model=mirror['model'],
+                                   base_url=config['base_url'])
+    except SelectionRejected:
+        raise
+    except Exception:
+        pass
+    if not path.exists():
         raise SelectionRejected('Compute chat metadata is not ready; retry after the first turn')
     with closing(_ro_connect(path, timeout=5)) as db:
         row = db.execute('SELECT model,model_config FROM sessions WHERE id=?', (key,)).fetchone()
