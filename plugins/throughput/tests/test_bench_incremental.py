@@ -3,6 +3,7 @@ cost <= 0.3% of one core (180 ms of thread CPU per 60 s tick, averaged over a re
 FULL_EVERY_S fallback reads), and the incremental passes must cost a small fraction of a full read."""
 import os
 import random
+import shutil
 import sqlite3
 import time
 import threading
@@ -29,14 +30,12 @@ def build(path):
               "input_tokens INTEGER DEFAULT 0, output_tokens INTEGER DEFAULT 0, cache_read_tokens INTEGER DEFAULT 0, "
               "cache_write_tokens INTEGER DEFAULT 0)")
     c.execute("CREATE TABLE messages (id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL, content TEXT)")
-    c.execute("CREATE INDEX idx_messages_session_id ON messages(session_id, id)")
     c.execute("""CREATE TABLE session_model_usage (session_id TEXT NOT NULL, model TEXT NOT NULL,
         billing_provider TEXT NOT NULL DEFAULT '', billing_base_url TEXT NOT NULL DEFAULT '',
         billing_mode TEXT NOT NULL DEFAULT '', task TEXT NOT NULL DEFAULT '', input_tokens INTEGER NOT NULL DEFAULT 0,
         output_tokens INTEGER NOT NULL DEFAULT 0, cache_read_tokens INTEGER NOT NULL DEFAULT 0,
         cache_write_tokens INTEGER NOT NULL DEFAULT 0,
         PRIMARY KEY (session_id, model, billing_provider, billing_base_url, billing_mode, task))""")
-    c.execute("CREATE INDEX idx_session_model_usage_session ON session_model_usage(session_id)")
     c.executemany("INSERT INTO sessions VALUES (?, 'cli', 0, NULL, ?, ?, ?, 0)",
                   ((f"s{i}", rng.randint(0, 10**6), rng.randint(0, 10**5), rng.randint(0, 10**6))
                    for i in range(SESSIONS)))
@@ -46,6 +45,8 @@ def build(path):
                    for i in range(SESSIONS) for k in range(1 + (i % 100 < 38)) for p in ("a",)))
     c.executemany("INSERT INTO messages(session_id, content) VALUES (?, 'x')",
                   ((f"s{rng.randrange(SESSIONS)}",) for _ in range(MESSAGES)))
+    c.execute("CREATE INDEX idx_messages_session_id ON messages(session_id, id)")
+    c.execute("CREATE INDEX idx_session_model_usage_session ON session_model_usage(session_id)")
     c.commit()
     return c
 
@@ -101,10 +102,17 @@ def busy_readers(path):
         assert not errors, errors
 
 
-def replay(tmp_path, incremental: bool, monkeypatch):
+def replay(tmp_path, incremental: bool, monkeypatch, seed_db=None):
     root = tmp_path / ("inc" if incremental else "full") / "home"
     root.mkdir(parents=True)
-    c = build(root / "state.db")
+    db_path = root / "state.db"
+    if seed_db is not None:
+        shutil.copy2(seed_db, db_path)
+        c = sqlite3.connect(db_path)
+        c.execute("PRAGMA journal_mode=WAL")
+        c.execute("PRAGMA synchronous=OFF")
+    else:
+        c = build(db_path)
     clock = [M + 2.0]
     store = Store(root.parent / "s.sqlite")
     if not incremental:
@@ -142,8 +150,12 @@ def replay(tmp_path, incremental: bool, monkeypatch):
 
 
 def test_sample_local_tokens_replay_budget(tmp_path, monkeypatch):
-    inc, inc_rows = replay(tmp_path, True, monkeypatch)
-    full, full_rows = replay(tmp_path, False, monkeypatch)
+    seed_db = tmp_path / "seed.db"
+    seed_conn = build(seed_db)
+    seed_conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    seed_conn.close()
+    inc, inc_rows = replay(tmp_path, True, monkeypatch, seed_db=seed_db)
+    full, full_rows = replay(tmp_path, False, monkeypatch, seed_db=seed_db)
     mean_inc, mean_full = sum(inc) / len(inc), sum(full) / len(full)
     steady = sorted(inc)[len(inc) // 2]  # the median pass is incremental
     steady_rows = sorted(inc_rows)[len(inc_rows) // 2]
