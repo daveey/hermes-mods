@@ -15,6 +15,7 @@ Three failure points it watches (all seen in one real incident, see README):
 3. A send tool returned success but the readback shows nothing -> the result says delivery is NOT verified.
 """
 from __future__ import annotations
+import os
 import unicodedata
 
 import json
@@ -128,11 +129,81 @@ def _table_cols(conn, table) -> set:
     return {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}
 
 
+def _hermes_home() -> Path:
+    try:
+        from hermes_constants import get_hermes_home  # type: ignore
+        return Path(get_hermes_home())
+    except Exception:
+        return Path(os.environ.get("HERMES_HOME") or Path.home() / ".hermes")
+
+
+def _is_default_home(home: Optional[Path]) -> bool:
+    if home is None:
+        return True
+    try:
+        return Path(home).expanduser().resolve() == _hermes_home().expanduser().resolve()
+    except Exception:
+        return False
+
+
+def _is_default_state_db(state_db: Optional[Path]) -> bool:
+    if state_db is None:
+        return True
+    try:
+        return Path(state_db).expanduser().resolve() == (_hermes_home() / "state.db").expanduser().resolve()
+    except Exception:
+        return False
+
+
+def _use_aurora_sessions(state_db: Optional[Path]) -> bool:
+    if not _is_default_state_db(state_db):
+        return False
+    try:
+        from hermes_cli import aurora_sessions as _as  # type: ignore
+        return bool(_as.is_aurora_primary_enabled())
+    except Exception:
+        return os.environ.get("HERMES_AURORA_PRIMARY", "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _use_aurora_kanban(home: Optional[Path]) -> bool:
+    if not _is_default_home(home):
+        return False
+    try:
+        from hermes_cli import aurora_kanban as _ak  # type: ignore
+        return bool(_ak.is_primary() or _ak.is_enabled())
+    except Exception:
+        return os.environ.get("HERMES_AURORA_PRIMARY", "").strip().lower() in ("1", "true", "yes", "on")
+
+
 def session_keys(state_db: Optional[Path], session_id: str) -> set[str]:
     """The ids a chat's kanban subscriptions may carry: its own id, its stored session_key and its ancestors
     (compression can rotate the agent session id under one chat)."""
     keys = {session_id} if session_id else set()
-    if not state_db or not state_db.is_file() or not session_id:
+    if not session_id:
+        return keys
+    if _use_aurora_sessions(state_db):
+        try:
+            from hermes_cli import aurora_sessions as _as  # type: ignore
+            cur: Optional[str] = session_id
+            seen = 0
+            while cur and seen < 20:
+                seen += 1
+                row = _as.get_session(cur)
+                if not isinstance(row, dict):
+                    break
+                if row.get("session_key"):
+                    keys.add(str(row["session_key"]))
+                for lid in (row.get("_lineage_ids") or ()):
+                    if lid:
+                        keys.add(str(lid))
+                nxt = row.get("parent_session_id")
+                cur = str(nxt) if nxt and str(nxt) != cur else None
+                if cur:
+                    keys.add(cur)
+        except Exception:
+            pass
+        return keys
+    if not state_db or not state_db.is_file():
         return keys
     try:
         with _ro(state_db) as conn:
@@ -154,15 +225,29 @@ def session_keys(state_db: Optional[Path], session_id: str) -> set[str]:
 
 
 def _seen_in_chat(state_db: Optional[Path], keys: Iterable[str], needle: str) -> bool:
+    key_list = [k for k in keys if k]
+    if not key_list:
+        return True
+    if _use_aurora_sessions(state_db):
+        try:
+            from hermes_cli import aurora_sessions as _as  # type: ignore
+            for k in key_list:
+                resp = _as.get_messages(k, limit=500, order="latest", channel="all", include_ancestors=True)
+                if not isinstance(resp, dict):
+                    continue
+                for m in resp.get("messages") or ():
+                    content = m.get("content")
+                    if isinstance(content, str) and needle in content:
+                        return True
+            return False
+        except Exception:
+            return True  # can't tell: don't claim a notice was missed
     if not state_db or not state_db.is_file():
         return True  # can't tell: don't claim a notice was missed
-    keys = [k for k in keys if k]
-    if not keys:
-        return True
     try:
         with _ro(state_db) as conn:
-            q = "SELECT 1 FROM messages WHERE session_id IN (%s) AND content LIKE ? LIMIT 1" % ",".join("?" * len(keys))
-            return conn.execute(q, (*keys, f"%{needle}%")).fetchone() is not None
+            q = "SELECT 1 FROM messages WHERE session_id IN (%s) AND content LIKE ? LIMIT 1" % ",".join("?" * len(key_list))
+            return conn.execute(q, (*key_list, f"%{needle}%")).fetchone() is not None
     except sqlite3.Error:
         return True
 
@@ -179,40 +264,79 @@ def _automation_descriptor(payload: dict) -> dict:
     return desc if isinstance(desc, dict) else {}
 
 
+def _match_admission_row(row: dict, tid: str, needles: tuple[str, str]) -> Optional[int]:
+    raw_val = row.get("payload_json") if "payload_json" in row else row.get("payload")
+    payload: Optional[dict] = None
+    if isinstance(raw_val, dict):
+        payload = raw_val
+        try:
+            raw = json.dumps(raw_val, ensure_ascii=False)
+        except Exception:
+            raw = str(raw_val)
+    else:
+        raw = str(raw_val or "")
+    seq = row.get("seq")
+    seq_val = int(seq) if isinstance(seq, int) or (isinstance(seq, str) and seq.isdigit()) else 0
+    if any(text in raw for text in needles):
+        return seq_val
+    if payload is None:
+        try:
+            parsed = json.loads(raw)
+            payload = parsed if isinstance(parsed, dict) else None
+        except ValueError:
+            payload = None
+    if not isinstance(payload, dict):
+        return None
+    desc = _automation_descriptor(payload)
+    if any(text in str(desc.get("display_text") or "") for text in needles):
+        return seq_val
+    cards = desc.get("kanban_cards")
+    for card in cards if isinstance(cards, list) else []:
+        if isinstance(card, dict) and card.get("task_id") == tid and "completed" in (card.get("kinds") or []):
+            return seq_val
+    return None
+
+
 def _queued_admission(state_db: Optional[Path], keys: Iterable[str], tid: str) -> Optional[int]:
     """The seq of a still-queued admission for this chat that carries ``tid``'s completion: a Kanban wake (often a
     batch that later wakes folded into, gateway/kanban_wake_fold.py) waiting behind the running turn. Such a notice
     is in flight, not missed. A cancelled ``[folded into a later completion batch]`` row does not count by itself;
     the queued batch it folded into does. Fails open: no table (an older state.db) or an unreadable one returns
     None, i.e. no suppression."""
-    keys = [k for k in keys if k]
-    if not state_db or not state_db.is_file() or not keys:
+    key_list = [k for k in keys if k]
+    if not key_list:
         return None
     needles = _completion_notices(tid)
+    if _use_aurora_sessions(state_db):
+        try:
+            from hermes_cli import aurora_sessions as _as  # type: ignore
+        except Exception:
+            return None
+        for k in key_list:
+            try:
+                rows = _as.list_admissions(k, pending_only=True, status="queued", limit=100)
+            except Exception:
+                continue
+            for row in rows:
+                if not isinstance(row, dict):
+                    continue
+                hit = _match_admission_row(row, tid, needles)
+                if hit is not None:
+                    return hit
+        return None
+    if not state_db or not state_db.is_file():
+        return None
     try:
         with _ro(state_db) as conn:
             rows = conn.execute(
                 "SELECT seq, payload_json FROM session_admissions WHERE status='queued' AND target_session_id IN (%s) "
-                "ORDER BY seq" % ",".join("?" * len(keys)), keys).fetchall()
+                "ORDER BY seq" % ",".join("?" * len(key_list)), key_list).fetchall()
     except sqlite3.Error:
         return None
     for row in rows:
-        raw = row["payload_json"] or ""
-        if any(text in raw for text in needles):
-            return row["seq"]
-        try:
-            payload = json.loads(raw)
-        except ValueError:
-            continue
-        if not isinstance(payload, dict):
-            continue
-        desc = _automation_descriptor(payload)
-        if any(text in str(desc.get("display_text") or "") for text in needles):
-            return row["seq"]
-        cards = desc.get("kanban_cards")
-        for card in cards if isinstance(cards, list) else []:
-            if isinstance(card, dict) and card.get("task_id") == tid and "completed" in (card.get("kinds") or []):
-                return row["seq"]
+        hit = _match_admission_row(dict(row), tid, needles)
+        if hit is not None:
+            return hit
     return None
 
 
@@ -239,6 +363,93 @@ def _in_flight(sub, ev, now: float) -> bool:
     return now - float(sub["inflight_at"] or ev["created_at"] or 0) < NOTICE_CLAIM_STALE_S
 
 
+def _open_followups_aurora(state_db: Optional[Path], keys: set[str], now: float, max_age_s: float) -> list[dict]:
+    found: list[dict] = []
+    if not keys:
+        return found
+    try:
+        from hermes_cli import aurora_kanban as _ak  # type: ignore
+        client = _ak.AuroraKanbanClient(timeout_s=5.0)
+        cards = client.list_cards(include_terminal=True, limit=500)
+    except Exception:
+        return found
+    known_tasks = {str(c.get("id") or "") for c in cards if isinstance(c, dict) and c.get("id")}
+    followup_parents: set[str] = set()
+    for c in cards:
+        if not isinstance(c, dict):
+            continue
+        idem = str(c.get("idempotency_key") or "")
+        title_l = str(c.get("title") or "").lower()
+        if not (idem.startswith(FOLLOWUP_KEY_PREFIX) or title_l.startswith("follow-up")):
+            continue
+        meta = c.get("metadata") if isinstance(c.get("metadata"), dict) else {}
+        for dep in (*list(c.get("depends_on") or ()), *list(c.get("parents") or ()),
+                    *list(meta.get("depends_on") or ()), *list(meta.get("parents") or ())):
+            if isinstance(dep, str) and dep:
+                followup_parents.add(dep)
+            elif isinstance(dep, dict) and dep.get("id"):
+                followup_parents.add(str(dep["id"]))
+    for c in cards:
+        if not isinstance(c, dict) or c.get("status") != "done":
+            continue
+        tid = str(c.get("id") or "")
+        if not tid:
+            continue
+        linked = set(_ak._card_linked_sessions(c))
+        if not (linked & keys):
+            continue
+        completed_at = _ak._parse_iso_epoch_s(c.get("completed_at")) or _ak._parse_iso_epoch_s(c.get("updated_at"))
+        if not completed_at or now - completed_at > max_age_s:
+            continue
+        try:
+            raw_detail = client.get_card(tid)
+        except Exception:
+            raw_detail = {}
+        card_full = (raw_detail.get("card") if isinstance(raw_detail, dict) else None) or c
+        runs_raw = (raw_detail.get("runs") if isinstance(raw_detail, dict) else None) or []
+        comments_raw = (raw_detail.get("comments") if isinstance(raw_detail, dict) else None) or []
+        completed_runs = [
+            r for r in runs_raw
+            if isinstance(r, dict) and (r.get("outcome") == "completed" or r.get("status") in ("done", "completed"))
+        ]
+        completed_runs.sort(
+            key=lambda r: (_ak._parse_iso_epoch_s(r.get("ended_at") or r.get("started_at")) or 0, str(r.get("id") or ""))
+        )
+        run_summary = next((str(r.get("summary") or "") for r in reversed(completed_runs) if r.get("summary")), None)
+        summary = run_summary or str(card_full.get("result") or "")
+        body = str(card_full.get("body") or "")
+        comments = [str(cm.get("body") or "") for cm in comments_raw if isinstance(cm, dict)]
+        resolved = any(_RESOLVED_MARKER.search(cm) for cm in comments)
+        followup = tid in followup_parents
+        kept = kept_obligation(body) or any(kept_obligation(cm) for cm in comments)
+        successors = {value for match in _SUCCESSOR.findall(summary) for value in match if value}
+        successors.discard(tid)
+        has_successor = bool(successors & known_tasks)
+        unresolved_successor = bool(successors) and not has_successor and bool(
+            re.search(r"\bsuperseded\b", summary, re.I) or undelivered_handoff(summary))
+        undelivered = kept or (undelivered_handoff(summary) and not has_successor)
+        created_at = _ak._parse_iso_epoch_s(card_full.get("created_at")) or 0
+        meta = card_full.get("metadata") if isinstance(card_full.get("metadata"), dict) else {}
+        linked_at = _ak._parse_iso_epoch_s(meta.get("linked_at"))
+        owning_in_keys = str(card_full.get("owning_session_id") or "") in keys
+        owed_notice = owning_in_keys or (linked_at is None and created_at <= completed_at) or (
+            linked_at is not None and linked_at <= completed_at)
+        missed = owed_notice and not any(_seen_in_chat(state_db, keys, text) for text in _completion_notices(tid))
+        queued = _queued_admission(state_db, keys, tid) if missed else None
+        if queued is not None:
+            missed = False
+        if resolved or followup or not (undelivered or missed or unresolved_successor):
+            continue
+        authority = [s.strip() for s in [body, *comments] if kept_obligation(s or "")]
+        lane = str(card_full.get("lane") or "default")
+        found.append(dict(task_id=tid, title=str(card_full.get("title") or ""), completed_at=completed_at, event_id=0,
+                          summary=summary, undelivered=undelivered, missed_notice=missed,
+                          unresolved_successor=unresolved_successor, queued_admission=queued,
+                          authority=[_excerpt(a) for a in authority[-2:]], db=f"aurora:{lane}"))
+    found.sort(key=lambda r: -(r["completed_at"] or 0))
+    return found
+
+
 def open_followups(home: Path, state_db: Optional[Path], session_id: str, now: Optional[float] = None,
                    max_age_s: float = 7 * 86400) -> list[dict]:
     """Completed child cards this chat subscribed to whose handoff is explicitly undelivered and that nothing
@@ -246,6 +457,8 @@ def open_followups(home: Path, state_db: Optional[Path], session_id: str, now: O
     subscribed at completion). Newest first."""
     now = time.time() if now is None else now
     keys = session_keys(state_db, session_id)
+    if _use_aurora_kanban(home):
+        return _open_followups_aurora(state_db, keys, now, max_age_s)
     found: list[dict] = []
     dbs = kanban_dbs(home)
     # Include every readable board, independent of subscriptions and task state.
