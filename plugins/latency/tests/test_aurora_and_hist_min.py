@@ -83,10 +83,39 @@ class AuroraAndHistMinTests(unittest.TestCase):
             'HERMES_LATENCY_DATABASE_URL': 'postgresql://127.0.0.1/failure_test',
         }, clear=True), patch.object(pg_store, 'PgStore', side_effect=ModuleNotFoundError('private DSN')) as pg:
             for _ in range(2):
-                with self.assertRaisesRegex(RuntimeError, '^latency PostgreSQL unavailable$'):
+                with self.assertRaisesRegex(RuntimeError, '^latency PostgreSQL unavailable$') as cm:
                     module.open_store(tmp)
+                self.assertEqual(getattr(cm.exception, 'reason', None), 'missing_driver')
             self.assertEqual(pg.call_count, 1)
             self.assertFalse((Path(tmp)/'cache/latency/series.sqlite').exists())
+
+    def test_worker_deduplicates_repeated_missing_driver_warnings_and_logs_recovery(self):
+        from latency_aurora_fixture import store as module
+        with tempfile.TemporaryDirectory() as tmp:
+            worker = sampler.Worker(tmp)
+            fake = object()
+            calls = [
+                module.StoreUnavailable(reason='missing_driver'),
+                module.StoreUnavailable(reason='missing_driver'),
+                fake,
+                module.StoreUnavailable(reason='missing_driver'),
+            ]
+            def wait(seconds):
+                if opened.call_count >= len(calls):
+                    worker.stop_event.set()
+            with patch.object(sampler, 'open_store', side_effect=calls) as opened, \
+                 patch.object(sampler, 'cycle', return_value={}) as cycle, \
+                 patch.object(worker.stop_event, 'wait', side_effect=wait), \
+                 patch.object(sampler._log, 'warning') as warn, \
+                 patch.object(sampler._log, 'info') as info:
+                worker.run()
+            self.assertEqual(opened.call_count, 4)
+            cycle.assert_called_once_with(worker.root, fake, include_github=True)
+            # First failure warns once; second identical failure is suppressed;
+            # recovery logs info and resets suppression so the fourth failure warns again.
+            self.assertEqual(warn.call_count, 2)
+            self.assertIn('psycopg is not installed', warn.call_args_list[0].args[0])
+            info.assert_called_once_with('latency collector recovered')
 
     def test_primary_keeps_decision_collector_but_skips_sqlite_board(self):
         from latency_aurora_fixture import decisions
