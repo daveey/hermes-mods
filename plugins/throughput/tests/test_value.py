@@ -502,3 +502,125 @@ def test_scorer_aurora_cards_sessions_and_ondemand_focus(tmp_path):
     assert scorer.score_session_now("s_focus") is True
     focused = vs.get_item("session:s_focus")
     assert focused is not None and focused["status"] == "estimated" and focused["est_value"] == 6.0
+
+
+def test_scorer_aurora_card_detail_cache_skips_unchanged_and_refetches_on_version_change(tmp_path):
+    now = value_scorer.parse_ts("2027-01-15T08:00:00+00:00")
+    iso_t1 = "2027-01-15T07:50:00+00:00"
+    iso_t2 = "2027-01-15T07:55:00+00:00"
+    detail_calls: list[str] = []
+
+    card_state = {
+        "id": "t_flaky_1",
+        "title": "Flaky worker card",
+        "body": "Needs retry",
+        "status": "blocked",
+        "version": 3,
+        "created_at": iso_t1,
+        "updated_at": iso_t1,
+        "lease_owner": "worker-a2",
+        "consecutive_failures": 1,
+    }
+    runs_state = [
+        {"id": "run_1", "worker_id": "worker-a2", "status": "failed", "outcome": "crashed", "started_at": iso_t1, "ended_at": iso_t1},
+    ]
+
+    def fake_aurora(path: str, params=None):
+        params = params or {}
+        if path == "/v1/cards":
+            if params.get("include_terminal") == "false":
+                return {"cards": [dict(card_state)]}
+            return {"cards": []}
+        if path == "/v1/cards/t_flaky_1":
+            detail_calls.append(path)
+            return {"card": dict(card_state), "runs": list(runs_state), "comments": []}
+        if path == "/v1/sessions":
+            return {"sessions": []}
+        return {}
+
+    def fake_llm(system: str, user: str):
+        return json.dumps({"score": 4, "rationale": "Flaky card"}), "fake"
+
+    vs = value_store.ValueStore(tmp_path / "value.sqlite")
+    scorer = value_scorer.ValueScorer(
+        tmp_path, store=vs, llm=fake_llm, local_gateway=lambda: "hub",
+        clock=lambda: now, max_llm_per_pass=10, aurora_fetcher=fake_aurora,
+    )
+
+    # First pass fetches card detail once and records run_1 failure penalty.
+    r1 = scorer.tick(lookback_s=3600)
+    assert r1["penalties"] == 1
+    assert len(detail_calls) == 1
+
+    # 5 subsequent ticks with unchanged version/updated_at must make ZERO /v1/cards/{tid} calls.
+    for _ in range(5):
+        r_repeat = scorer.tick(lookback_s=3600)
+        assert r_repeat["penalties"] == 0
+    assert len(detail_calls) == 1
+
+    # Mutating version/updated_at/consecutive_failures invalidates the stamp immediately.
+    card_state["version"] = 4
+    card_state["updated_at"] = iso_t2
+    card_state["consecutive_failures"] = 2
+    runs_state.append(
+        {"id": "run_2", "worker_id": "worker-a2", "status": "failed", "outcome": "timed_out", "started_at": iso_t2, "ended_at": iso_t2}
+    )
+    r_changed = scorer.tick(lookback_s=3600)
+    assert r_changed["penalties"] == 1
+    assert len(detail_calls) == 2
+
+    # Next tick with new stamp stable again makes zero detail calls.
+    scorer.tick(lookback_s=3600)
+    assert len(detail_calls) == 2
+
+
+def test_scorer_aurora_card_detail_fetches_bounded_and_drains_without_starvation(tmp_path):
+    now = value_scorer.parse_ts("2027-01-15T08:00:00+00:00")
+    iso_base = "2027-01-15T07:50:00+00:00"
+    total_cards = value_scorer.MAX_DETAIL_FETCHES_PER_PASS + 12
+    cards = [
+        {
+            "id": f"t_many_{i:03d}",
+            "title": f"Card {i}",
+            "body": "Work item",
+            "status": "blocked",
+            "version": 1,
+            "created_at": iso_base,
+            "updated_at": f"2027-01-15T07:{(i % 50) + 10:02d}:00+00:00",
+            "lease_owner": "worker-a1",
+            "consecutive_failures": 1,
+        }
+        for i in range(total_cards)
+    ]
+    detail_calls: list[str] = []
+
+    def fake_aurora(path: str, params=None):
+        params = params or {}
+        if path == "/v1/cards":
+            if params.get("include_terminal") == "false":
+                return {"cards": [dict(c) for c in cards]}
+            return {"cards": []}
+        if path.startswith("/v1/cards/t_many_"):
+            detail_calls.append(path)
+            return {"card": {"id": path.rsplit("/", 1)[-1]}, "runs": [], "comments": []}
+        if path == "/v1/sessions":
+            return {"sessions": []}
+        return {}
+
+    vs = value_store.ValueStore(tmp_path / "value.sqlite")
+    scorer = value_scorer.ValueScorer(
+        tmp_path, store=vs, llm=lambda s, u: (json.dumps({"score": 3, "rationale": "ok"}), "fake"),
+        local_gateway=lambda: "hub", clock=lambda: now, max_llm_per_pass=0, aurora_fetcher=fake_aurora,
+    )
+
+    # Pass 1 fetches at most MAX_DETAIL_FETCHES_PER_PASS (30) cards.
+    scorer.tick(lookback_s=3600)
+    assert len(detail_calls) == value_scorer.MAX_DETAIL_FETCHES_PER_PASS
+
+    # Pass 2 hits cache for the first 30 and fetches ONLY the remaining 12.
+    scorer.tick(lookback_s=3600)
+    assert len(detail_calls) == total_cards
+
+    # Pass 3 makes ZERO detail fetches (all 42 cards cached).
+    scorer.tick(lookback_s=3600)
+    assert len(detail_calls) == total_cards
