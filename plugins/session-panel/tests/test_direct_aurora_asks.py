@@ -1,0 +1,559 @@
+"""Direct Aurora Control Plane ask read/resolve tests for session-panel.
+
+Proves that when HERMES_AURORA_PRIMARY=1 or plugins/user-steps is disabled/absent:
+- session-panel never imports plugins/user-steps;
+- panel_reconcile / reconcile_sources are zero-LLM no-ops;
+- active asks are read directly from Aurora CP (/v1/state/sessions/{id} and /v1/state);
+- model.ask() / reduce_panel() emit needs_you rows with target='aurora' decide actions,
+  lettered choices A/B/C, and card metadata preserving Release/Archive fallback buttons;
+- GET /asks, POST /decide, POST /withdraw, and POST /decision-refresh operate with
+  zero user-steps imports, zero LLM calls, and zero 404s.
+"""
+from __future__ import annotations
+
+import collections
+import http.server
+import importlib.util
+import json
+import sys
+import threading
+import urllib.parse
+from pathlib import Path
+
+import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
+PANEL_ROOT = Path(__file__).resolve().parents[1]
+
+
+def _load(name: str, rel: str):
+    path = PANEL_ROOT / rel
+    spec = importlib.util.spec_from_file_location(name, path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+class FakeAuroraCP:
+    """In-process stdlib HTTP server mocking Aurora Control Plane /v1/state/* routes."""
+
+    def __init__(self, *, token: str = 'secret-aurora-token'):
+        self.token = token
+        self.requests_log: list[dict] = []
+        self.sessions: dict[str, dict] = {}
+        self.fail_include_lineage_404 = False
+        self.fail_asks_endpoint_404 = False
+        self.fail_all_state_404 = False
+
+        outer = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format, *args):  # noqa: A002
+                return
+
+            def _send(self, code: int, payload: dict):
+                raw = json.dumps(payload).encode('utf-8')
+                self.send_response(code)
+                self.send_header('Content-Type', 'application/json')
+                self.send_header('Content-Length', str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def _check_auth(self) -> bool:
+                if outer.token:
+                    auth = self.headers.get('Authorization', '')
+                    if auth != f'Bearer {outer.token}':
+                        self._send(401, {'detail': 'Unauthorized'})
+                        return False
+                return True
+
+            def do_GET(self):
+                if not self._check_auth():
+                    return
+                parsed = urllib.parse.urlsplit(self.path)
+                qs = urllib.parse.parse_qs(parsed.query)
+                outer.requests_log.append({
+                    'method': 'GET',
+                    'path': parsed.path,
+                    'query': {k: v[0] for k, v in qs.items()},
+                    'auth': self.headers.get('Authorization'),
+                })
+                if parsed.path == '/v1/state':
+                    if outer.fail_all_state_404:
+                        self._send(404, {'detail': 'Not found'})
+                        return
+                    self._send(200, {
+                        'cursor': 42,
+                        'sessions': list(outer.sessions.values()),
+                        'open_cards': [],
+                        'lanes': [],
+                    })
+                    return
+                if parsed.path.startswith('/v1/state/sessions/'):
+                    sid = urllib.parse.unquote(parsed.path[len('/v1/state/sessions/'):])
+                    if qs.get('include_lineage') and outer.fail_include_lineage_404:
+                        self._send(404, {'detail': 'include_lineage unsupported'})
+                        return
+                    entry = outer.sessions.get(sid)
+                    if entry is None:
+                        self._send(404, {'detail': f'Session {sid} not found'})
+                        return
+                    self._send(200, entry)
+                    return
+                if parsed.path.startswith('/v1/sessions/') and parsed.path.endswith('/asks'):
+                    sid = urllib.parse.unquote(parsed.path[len('/v1/sessions/'):-len('/asks')])
+                    if outer.fail_asks_endpoint_404:
+                        self._send(404, {'detail': 'Not found'})
+                        return
+                    entry = outer.sessions.get(sid)
+                    if entry is None:
+                        self._send(404, {'detail': f'Session {sid} not found'})
+                        return
+                    self._send(200, {'asks': entry.get('asks', []), 'cards': entry.get('cards', [])})
+                    return
+                self._send(404, {'detail': f'Unknown path {parsed.path}'})
+
+            def do_POST(self):
+                if not self._check_auth():
+                    return
+                length = int(self.headers.get('Content-Length') or '0')
+                body = json.loads(self.rfile.read(length).decode('utf-8')) if length else {}
+                outer.requests_log.append({
+                    'method': 'POST',
+                    'path': self.path,
+                    'body': body,
+                    'auth': self.headers.get('Authorization'),
+                })
+                if self.path == '/v1/state/actions':
+                    action = body.get('action')
+                    sid = body.get('session_id')
+                    ask_id = body.get('ask_id')
+                    card_id = body.get('card_id')
+                    if action == 'answer':
+                        if ask_id and str(ask_id).startswith('card:'):
+                            self._send(404, {'detail': f'Ask {ask_id} not found'})
+                            return
+                        if sid and sid in outer.sessions:
+                            entry = outer.sessions[sid]
+                            entry['asks'] = [
+                                a for a in entry.get('asks', [])
+                                if not ((ask_id and a.get('id') == ask_id) or (card_id and a.get('card_id') == card_id))
+                            ]
+                            for card in entry.get('cards', []):
+                                if card_id and card.get('id') == card_id:
+                                    card['status'] = 'ready'
+                                    card['red'] = False
+                        self._send(200, {'ok': True, 'action': 'answer', 'session': outer.sessions.get(sid)})
+                        return
+                    if action == 'withdraw':
+                        if sid and sid in outer.sessions:
+                            entry = outer.sessions[sid]
+                            entry['asks'] = [a for a in entry.get('asks', []) if a.get('id') != ask_id]
+                        self._send(200, {'ok': True, 'action': 'withdraw', 'session': outer.sessions.get(sid)})
+                        return
+                    self._send(400, {'detail': f'Unsupported action {action}'})
+                    return
+                self._send(404, {'detail': f'Unknown path {self.path}'})
+
+        self._server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+        self.url = f'http://127.0.0.1:{self._server.server_port}'
+        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+        self._thread.start()
+
+    def close(self):
+        self._server.shutdown()
+        self._server.server_close()
+
+
+@pytest.fixture
+def fake_cp(monkeypatch, tmp_path):
+    cp = FakeAuroraCP()
+    monkeypatch.setenv('HERMES_HOME', str(tmp_path))
+    monkeypatch.setenv('HERMES_AURORA_PRIMARY', '1')
+    monkeypatch.setenv('HERMES_AURORA_CP_URL', cp.url)
+    monkeypatch.setenv('HERMES_CONTROL_PLANE_TOKEN', cp.token)
+    try:
+        yield cp
+    finally:
+        cp.close()
+
+
+def _sample_session_state(sid: str = 'local-sess-1') -> dict:
+    return {
+        'identity': {'id': sid, 'profile_name': 'default', 'title': 'Deploy PR'},
+        'header': {'status': 'needs_you', 'colour': 'red', 'counts': {'needs_you': 2}},
+        'cards': [
+            {
+                'id': 't_deadbeef01',
+                'title': 'Approve prod rollout',
+                'lane': 'babybear',
+                'status': 'blocked',
+                'block_kind': 'human',
+                'blocking_question': 'Ship release v2 to production?',
+                'blocking_choices': [
+                    {'id': 'ship', 'label': 'Ship now', 'effect': 'approve', 'action': 'release'},
+                    {'id': 'hold', 'label': 'Archive card', 'effect': 'decline', 'action': 'archive'},
+                ],
+                'owning_session_id': sid,
+                'red': True,
+            }
+        ],
+        'asks': [
+            {
+                'id': 'ask_chat_01',
+                'session_id': sid,
+                'card_id': None,
+                'question': 'Which region should we target?\nOptions:\nA) us-west-2 (Recommended)\nB) us-east-1',
+                'choices': [
+                    {'id': 'opt_a', 'label': 'us-west-2', 'effect': 'answer'},
+                    {'id': 'opt_b', 'label': 'us-east-1', 'effect': 'answer'},
+                ],
+                'state': 'open',
+                'available_actions': ['answer', 'withdraw'],
+            },
+            {
+                'id': 'card:t_deadbeef01',
+                'session_id': sid,
+                'card_id': 't_deadbeef01',
+                'question': 'Ship release v2 to production?',
+                'choices': [
+                    {'id': 'ship', 'label': 'Ship now', 'effect': 'approve', 'action': 'release'},
+                    {'id': 'hold', 'label': 'Archive card', 'effect': 'decline', 'action': 'archive'},
+                ],
+                'state': 'open',
+                'available_actions': ['answer', 'release', 'archive'],
+            },
+        ],
+    }
+
+
+def _make_reader(api, home: Path):
+    """Build a CoreReaders instance usable in both no-core CI and real-core runs."""
+    r = api.CoreReaders.__new__(api.CoreReaders)
+    r.ksc = None
+    r._local = threading.local()
+    r._boards = []
+    r._boards_at = 0.0
+    r._boards_lock = threading.Lock()
+    r._aurora_sessions_lock = threading.Lock()
+    r._aurora_sessions_cache = collections.OrderedDict()
+    r.home_context = None
+    r.installation = None
+    r._unavailable_lock = threading.Lock()
+    r._unavailable_hits = set()
+    r._describe_memo = api._DescribeMemo()
+    r._state_db = Path(home) / 'state.db'
+    return r
+
+
+def test_aurora_primary_never_imports_user_steps_and_panel_reconcile_is_noop(fake_cp, tmp_path):
+    api = _load('_sp_direct_api_1', 'dashboard/plugin_api.py')
+    # Ensure no cached user-steps module exists before check.
+    for key in [k for k in sys.modules if 'user_steps' in k or 'user-steps' in k]:
+        sys.modules.pop(key, None)
+
+    assert api.CoreReaders._user_step_api() is None
+    assert api.panel_reconcile(tmp_path, 'local-sess-1', ['local-sess-1']) == []
+
+    readers = _make_reader(api, tmp_path)
+    assert readers._use_direct_aurora_asks() is True
+    assert readers.reconcile_sources(['local-sess-1']) == set()
+    assert readers.reconcile_unreached == []
+    assert readers.panel_files_stamp() is None
+    assert readers.decision_store_stamp() is None
+    assert not any('user_steps' in k or 'user-steps' in k for k in sys.modules)
+    assert fake_cp.requests_log == []
+
+
+def test_user_steps_disabled_in_config_returns_none_without_aurora_primary(monkeypatch, tmp_path):
+    monkeypatch.setenv('HERMES_HOME', str(tmp_path))
+    monkeypatch.setenv('HERMES_AURORA_PRIMARY', '0')
+    monkeypatch.delenv('HERMES_AURORA_CP_URL', raising=False)
+    monkeypatch.delenv('HERMES_CONTROL_PLANE_URL', raising=False)
+    monkeypatch.delenv('HERMES_CONTROL_PLANE_TOKEN', raising=False)
+    (tmp_path / 'config.yaml').write_text('plugins:\n  disabled:\n    - user-steps\n', encoding='utf-8')
+
+    aa = _load('_sp_direct_aa_cfg', 'aurora_asks.py')
+    assert aa.user_steps_disabled(home=tmp_path) is True
+
+    api = _load('_sp_direct_api_cfg', 'dashboard/plugin_api.py')
+    assert api.CoreReaders._user_step_api() is None
+    readers = _make_reader(api, tmp_path)
+    assert readers.user_step_requests('sess-x', ['sess-x']) == []
+    assert readers.reconcile_sources(['sess-x']) == set()
+
+
+def test_absent_user_steps_directory_on_disk_disables_import(monkeypatch, tmp_path):
+    monkeypatch.setenv('HERMES_HOME', str(tmp_path))
+    monkeypatch.setenv('HERMES_AURORA_PRIMARY', '0')
+    aa = _load('_sp_direct_aa_absent', 'aurora_asks.py')
+    empty_plugins_root = tmp_path / 'plugins-without-user-steps'
+    empty_plugins_root.mkdir()
+    assert aa.user_steps_disabled(home=tmp_path, plugins_root=empty_plugins_root) is True
+
+
+def test_named_profile_inherits_parent_aurora_env_file(monkeypatch, tmp_path):
+    monkeypatch.delenv('HERMES_AURORA_PRIMARY', raising=False)
+    monkeypatch.delenv('HERMES_AURORA_CP_URL', raising=False)
+    monkeypatch.delenv('HERMES_CONTROL_PLANE_URL', raising=False)
+    monkeypatch.delenv('HERMES_CONTROL_PLANE_TOKEN', raising=False)
+    monkeypatch.delenv('HERMES_AURORA_CP_TOKEN', raising=False)
+    monkeypatch.delenv('HERMES_CP_API_TOKEN', raising=False)
+    (tmp_path / 'aurora-cp.env').write_text(
+        'HERMES_AURORA_PRIMARY=1\nHERMES_AURORA_CP_URL=http://198.51.100.10:8780\nHERMES_CONTROL_PLANE_TOKEN=parent-tok\n',
+        encoding='utf-8',
+    )
+    profile_home = tmp_path / 'profiles' / 'work'
+    profile_home.mkdir(parents=True)
+
+    aa = _load('_sp_direct_aa_profile_env', 'aurora_asks.py')
+    assert aa.is_aurora_primary(home=profile_home) is True
+    assert aa.control_plane_url(home=profile_home) == 'http://198.51.100.10:8780'
+    assert aa.control_plane_token(home=profile_home) == 'parent-tok'
+
+
+def test_direct_aurora_asks_read_and_reduce_model(fake_cp, tmp_path):
+    sid = 'local-sess-1'
+    fake_cp.sessions[sid] = _sample_session_state(sid)
+
+    api = _load('_sp_direct_api_2', 'dashboard/plugin_api.py')
+    model = _load('_sp_direct_model_2', 'model.py')
+
+    readers = _make_reader(api, tmp_path)
+    # Works even with NO state.db and NO actions.sqlite3 on disk!
+    inputs = readers.decision_inputs(sid, [sid])
+    assert len(inputs['requests']) == 2
+    assert all(r['target'] == 'aurora' for r in inputs['requests'])
+
+    # Verify HTTP call hit /v1/state/sessions/{sid}?include_lineage=true with Bearer token.
+    assert any(
+        entry['method'] == 'GET'
+        and entry['path'] == f'/v1/state/sessions/{sid}'
+        and entry['query'].get('include_lineage') == 'true'
+        and entry['auth'] == f'Bearer {fake_cp.token}'
+        for entry in fake_cp.requests_log
+    )
+
+    # Batch decision_inputs_many hits /v1/state once.
+    many = readers.decision_inputs_many({sid: [sid]})
+    assert len(many[sid]['requests']) == 2
+    assert any(entry['method'] == 'GET' and entry['path'] == '/v1/state' for entry in fake_cp.requests_log)
+
+    # Reduce into Desktop panel model: both asks render in needs_you with target='aurora'
+    # and lettered options A/B; card-backed ask preserves source='card' and deduplicates with task row.
+    bundle = {
+        'session': sid,
+        'lineage': [sid],
+        'profile': 'default',
+        'gateway': 'hermes-hub',
+        'tasks': [
+            {
+                'id': 't_deadbeef01',
+                'source': 'aurora',
+                'title': 'Approve prod rollout',
+                'board': 'babybear',
+                'status': 'blocked',
+                'block_kind': 'human',
+                'red': True,
+                'owning_session_id': sid,
+                'blocking_question': 'Ship release v2 to production?',
+                'blocking_choices': [
+                    {'id': 'ship', 'label': 'Ship now', 'effect': 'approve', 'action': 'release'},
+                    {'id': 'hold', 'label': 'Archive card', 'effect': 'decline', 'action': 'archive'},
+                ],
+            }
+        ],
+        'requests': inputs['requests'],
+    }
+    reduced = model.reduce_panel(bundle, now=1_700_000_000.0)
+    needs_you = reduced['sections']['needs_you']
+    assert len(needs_you) == 2
+
+    card_row = next(r for r in needs_you if r['source'] == 'card')
+    assert card_row['id'] == 't_deadbeef01'
+    assert [o['letter'] for o in card_row['options']] == ['A', 'B']
+    assert [o['choice_id'] for o in card_row['options']] == ['ship', 'hold']
+    assert card_row['options'][0]['choice_action'] == 'release'
+    card_decide = next(a for a in card_row['actions'] if a['kind'] == 'decide')
+    assert card_decide['target'] == 'aurora'
+    assert card_decide['card_id'] == 't_deadbeef01'
+    assert card_decide['ask_id'] is None
+    assert card_decide['session_id'] == sid
+    assert len(card_decide['choices']) == 2
+
+    chat_row = next(r for r in needs_you if r['source'] == 'question')
+    assert chat_row['id'] == 'ask_chat_01'
+    assert [o['letter'] for o in chat_row['options']] == ['A', 'B']
+    assert [o['choice_id'] for o in chat_row['options']] == ['opt_a', 'opt_b']
+    chat_decide = next(a for a in chat_row['actions'] if a['kind'] == 'decide')
+    assert chat_decide['target'] == 'aurora'
+    assert chat_decide['ask_id'] == 'ask_chat_01'
+    assert chat_decide['card_id'] is None
+    assert chat_decide['session_id'] == sid
+    assert any(a['kind'] == 'withdraw' and a['target'] == 'aurora' and a['ask_id'] == 'ask_chat_01' for a in chat_row['actions'])
+
+
+def test_http_routes_asks_decide_withdraw_and_fallbacks(fake_cp, tmp_path):
+    sid = 'local-sess-http'
+    fake_cp.sessions[sid] = _sample_session_state(sid)
+
+    api = _load('_sp_direct_api_http', 'dashboard/plugin_api.py')
+    app = FastAPI()
+    app.include_router(api.router, prefix='/api/plugins/session-panel')
+
+    with TestClient(app) as client:
+        # 1. GET /asks -> primary /v1/state/sessions/{sid}?include_lineage=true
+        r = client.get(f'/api/plugins/session-panel/asks?session={sid}')
+        assert r.status_code == 200
+        body = r.json()
+        assert body['ok'] is True
+        assert body['session_id'] == sid
+        assert len(body['asks']) == 2
+        assert body['counts']['needs_you'] == 2
+
+        # 2. Fallback to /v1/sessions/{sid}/asks when include_lineage returns 404
+        fake_cp.fail_include_lineage_404 = True
+        r2 = client.get(f'/api/plugins/session-panel/asks?session={sid}')
+        assert r2.status_code == 200
+        assert len(r2.json()['asks']) == 2
+        assert any(e['path'] == f'/v1/sessions/{sid}/asks' for e in fake_cp.requests_log)
+
+        # 3. Fallback to /v1/state/sessions/{sid} (without query) when /asks returns 404
+        fake_cp.fail_asks_endpoint_404 = True
+        r3 = client.get(f'/api/plugins/session-panel/asks?session={sid}')
+        assert r3.status_code == 200
+        assert len(r3.json()['asks']) == 2
+        fake_cp.fail_include_lineage_404 = False
+        fake_cp.fail_asks_endpoint_404 = False
+
+        # 4. Absent session returns clean empty asks (no 404 in Desktop UI)
+        r_missing = client.get('/api/plugins/session-panel/asks?session=nonexistent-session')
+        assert r_missing.status_code == 200
+        assert r_missing.json() == {
+            'ok': True,
+            'session_id': 'nonexistent-session',
+            'asks': [],
+            'counts': {'needs_you': 0},
+        }
+
+        # 5. POST /decide for a chat ask -> Aurora CP POST /v1/state/actions
+        dec = client.post('/api/plugins/session-panel/decide', json={
+            'session': sid,
+            'askId': 'ask_chat_01',
+            'choiceId': 'opt_a',
+            'answerText': 'us-west-2',
+            'idempotencyKey': 'idem-1',
+        })
+        assert dec.status_code == 200
+        dec_body = dec.json()
+        assert dec_body['ok'] is True
+        assert dec_body['state'] == 'delivered'
+        assert dec_body['ask_id'] == 'ask_chat_01'
+        assert dec_body['session'] == sid
+
+        post_call = [e for e in fake_cp.requests_log if e['method'] == 'POST' and e['path'] == '/v1/state/actions'][-1]
+        assert post_call['body'] == {
+            'action': 'answer',
+            'session_id': sid,
+            'ask_id': 'ask_chat_01',
+            'card_id': None,
+            'choice_id': 'opt_a',
+            'choice_action': None,
+            'answer_text': 'us-west-2',
+            'idempotency_key': 'idem-1',
+            'actor': 'desktop',
+        }
+
+        # 6. POST /decide for synthesized card ask ('card:t_deadbeef01') -> normalizes ask_id=None, card_id='t_deadbeef01'
+        dec_card = client.post('/api/plugins/session-panel/decide', json={
+            'session': sid,
+            'askId': 'card:t_deadbeef01',
+            'cardId': 't_deadbeef01',
+            'choiceId': 'ship',
+            'choiceAction': 'release',
+            'answerText': 'Ship now',
+            'idempotencyKey': 'idem-2',
+        })
+        assert dec_card.status_code == 200
+        dec_card_body = dec_card.json()
+        assert dec_card_body['ok'] is True
+        assert dec_card_body['state'] == 'delivered'
+        assert dec_card_body['ask_id'] is None
+        assert dec_card_body['card_id'] == 't_deadbeef01'
+
+        post_card = [e for e in fake_cp.requests_log if e['method'] == 'POST' and e['path'] == '/v1/state/actions'][-1]
+        assert post_card['body']['ask_id'] is None
+        assert post_card['body']['card_id'] == 't_deadbeef01'
+        assert post_card['body']['choice_action'] == 'release'
+
+        # 7. POST /withdraw -> Aurora CP POST /v1/state/actions with action='withdraw'
+        wd = client.post('/api/plugins/session-panel/withdraw', json={
+            'session': sid,
+            'askId': 'ask_chat_99',
+        })
+        assert wd.status_code == 200
+        assert wd.json()['ok'] is True
+        assert wd.json()['state'] == 'withdrawn'
+        post_wd = [e for e in fake_cp.requests_log if e['method'] == 'POST' and e['path'] == '/v1/state/actions'][-1]
+        assert post_wd['body'] == {
+            'action': 'withdraw',
+            'session_id': sid,
+            'ask_id': 'ask_chat_99',
+            'actor': 'desktop',
+        }
+
+        # 8. Validation errors return 400
+        assert client.post('/api/plugins/session-panel/decide', json={'session': sid}).status_code == 400
+        assert client.post('/api/plugins/session-panel/withdraw', json={'session': sid}).status_code == 400
+
+
+def test_decision_refresh_uses_local_on_decision_without_user_steps(fake_cp, tmp_path, monkeypatch):
+    api = _load('_sp_direct_api_refresh', 'dashboard/plugin_api.py')
+    # Verify CoreReaders._user_step_api() is None and never called during /decision-refresh.
+    called_user_steps = []
+    monkeypatch.setattr(api.CoreReaders, '_user_step_api', staticmethod(lambda: called_user_steps.append(True) or None))
+    stub_reader = _make_reader(api, tmp_path)
+    monkeypatch.setattr(api, 'CoreReaders', lambda: stub_reader)
+
+    # Provide a minimal fake PROCESS_FEED so /decision-refresh runs through local _on_decision.
+    class FakeFeed:
+        full_every_s = 60.0
+        stopped = threading.Event()
+        _facts_mode = False
+
+        @staticmethod
+        def clock():
+            return 100.0
+
+        @staticmethod
+        def _bundle_fresh(session, now):
+            return True
+
+        @staticmethod
+        def refresh_decision(session, readers=None):
+            return {
+                'epoch': 'ep-1',
+                'rev': 7,
+                'bundle': {'session': session, 'computed_at': 100.0, 'model': {'header': {}, 'sections': {}}},
+            }
+
+        @staticmethod
+        def decision_projection(bundle):
+            return dict(bundle)
+
+    feed_mod = type(sys)('_session_panel_feed_core')
+    feed_mod.PROCESS_FEED = FakeFeed()
+    monkeypatch.setitem(sys.modules, api._FEED_KEY, feed_mod)
+
+    app = FastAPI()
+    app.include_router(api.router, prefix='/api/plugins/session-panel')
+    with TestClient(app) as client:
+        resp = client.post('/api/plugins/session-panel/decision-refresh', json={'session': 'local-sess-1'})
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data['rev'] == 7
+        assert data['bundle']['session'] == 'local-sess-1'
+        assert called_user_steps == []

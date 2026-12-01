@@ -31,7 +31,7 @@ def _offline_aurora(monkeypatch):
     Pin false as well as clearing URLs: core can otherwise discover an env file.
     """
     for key in tuple(os.environ):
-        if key.startswith('HERMES_AURORA_') or key.startswith('HERMES_CP_'):
+        if key.startswith('HERMES_AURORA_') or key.startswith('HERMES_CP_') or key.startswith('HERMES_CONTROL_PLANE_'):
             monkeypatch.delenv(key, raising=False)
     monkeypatch.setenv('HERMES_AURORA_PRIMARY', '0')
     monkeypatch.setenv('HERMES_AURORA_KANBAN', '0')

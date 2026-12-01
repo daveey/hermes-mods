@@ -9,6 +9,7 @@ Production starts on the serving process, never by computing on a request.
 """
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import dataclasses
 import errno
@@ -30,13 +31,16 @@ import sys
 import threading
 import time
 import types
+import weakref
 from pathlib import Path
 from runpy import run_path as _inventory_run_path
 from typing import Any, Optional
 
+import anyio
+
 _board_db_files = _inventory_run_path(str(Path(__file__).resolve().parents[2] / "kanban_inventory.py"))["board_db_files"]
 
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, HTTPException, Query, Request
 from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
 from starlette.responses import Response
@@ -55,6 +59,73 @@ async def _on_lane(lane, fn, *args, request=None, deadline=None, **kwargs):
     if _run_in_lane is None:
         return await run_in_threadpool(functools.partial(fn, *args, **kwargs))
     return await _run_in_lane(lane, fn, *args, request=request, deadline=deadline, **kwargs)
+
+
+# Separate bounded capacity for interactive decision reads/writes/refreshes,
+# owned directly by session-panel (no dependency on plugins/user-steps).
+_DECISION_LIMITERS = weakref.WeakKeyDictionary()
+
+
+async def _on_decision(fn, *args):
+    """Admit at most four decision workers per loop; caller cancellation cannot free a running slot."""
+    loop = asyncio.get_running_loop()
+    gate, runner = _DECISION_LIMITERS.setdefault(loop, (asyncio.BoundedSemaphore(4), anyio.CapacityLimiter(4)))
+    try:
+        async with asyncio.timeout(0.75):
+            await gate.acquire()
+    except TimeoutError:
+        raise HTTPException(503, 'Decision not started: capacity busy', headers={'Retry-After': '1'})
+    work = asyncio.create_task(anyio.to_thread.run_sync(functools.partial(fn, *args), limiter=runner))
+
+    def finished(task):
+        gate.release()
+        if not task.cancelled():
+            task.exception()  # retrieve errors even if the HTTP caller left
+
+    work.add_done_callback(finished)
+    return await asyncio.shield(work)
+
+
+_AURORA_ASKS_LOCK = threading.Lock()
+_AURORA_ASKS_CACHE: dict[str, tuple[tuple[int, int], Any]] = {}
+
+
+def _aurora_asks_module():
+    path = Path(__file__).resolve().parents[1] / 'aurora_asks.py'
+    key = str(path)
+    with _AURORA_ASKS_LOCK:
+        st = path.stat()
+        stamp = (st.st_mtime_ns, st.st_size)
+        hit = _AURORA_ASKS_CACHE.get(key)
+        if hit is not None and hit[0] == stamp:
+            return hit[1]
+        name = '_session_panel_aurora_asks_' + hashlib.sha256(key.encode()).hexdigest()[:12]
+        spec = importlib.util.spec_from_file_location(name, path)
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        previous = sys.modules.get(name)
+        sys.modules[name] = mod
+        try:
+            exec(compile(path.read_bytes(), str(path), 'exec'), mod.__dict__)
+        except BaseException:
+            if previous is None:
+                sys.modules.pop(name, None)
+            else:
+                sys.modules[name] = previous
+            raise
+        _AURORA_ASKS_CACHE[key] = (stamp, mod)
+        return mod
+
+
+def panel_reconcile(home=None, session=None, lineage=None):
+    """Zero-LLM no-op when Aurora primary or user-steps is disabled/absent."""
+    aa = _aurora_asks_module()
+    if aa.user_steps_disabled(home=home):
+        return []
+    api = CoreReaders._user_step_api()
+    if api is None:
+        return []
+    return api.panel_reconcile(home, session, lineage)
 
 PLUGIN_ID = 'session-panel'
 TICK_S = float(os.environ.get('HERMES_SESSION_PANEL_FEED_TICK_S', '1'))
@@ -1678,6 +1749,57 @@ class CoreReaders:
         return preserve_origin_obligations(selected, origin, gateway=gateway, profile=profile,
                                            ids=ids, statuses=statuses)
 
+    def _use_direct_aurora_asks(self) -> bool:
+        if self._explicit_home() is not None:
+            return False
+        return bool(_aurora_asks_module().user_steps_disabled(home=self.state_db().parent))
+
+    def _aurora_profile_gateway(self) -> tuple[str, str]:
+        home = self.state_db().parent
+        profile = home.name if home.parent.name == 'profiles' else 'default'
+        gateway = 'aurora'
+        try:
+            gateway = self.ksc.load_identity().gateway or 'aurora'
+        except Exception:
+            gateway = 'aurora'
+        return profile, gateway
+
+    def _aurora_requests_for_session(self, session, lineage):
+        aa = _aurora_asks_module()
+        if not aa.is_aurora_cp_configured(home=self.state_db().parent):
+            return []
+        profile, gateway = self._aurora_profile_gateway()
+        return aa.panel_requests(session, lineage, profile=profile, gateway=gateway, home=self.state_db().parent)
+
+    def _aurora_requests_many(self, lineages):
+        if not lineages:
+            return {}
+        aa = _aurora_asks_module()
+        if not aa.is_aurora_cp_configured(home=self.state_db().parent):
+            return {s: [] for s in lineages}
+        profile, gateway = self._aurora_profile_gateway()
+        return aa.panel_requests_many(lineages, profile=profile, gateway=gateway, home=self.state_db().parent)
+
+    def _aurora_asks_stamps(self, sessions):
+        ids = list(dict.fromkeys(str(s) for s in sessions))
+        if not ids:
+            return {}
+        try:
+            by_sid = self._aurora_requests_many({s: [s] for s in ids})
+        except Exception:
+            return {s: None for s in ids}
+        out = {}
+        for s in ids:
+            reqs = by_sid.get(s)
+            if not isinstance(reqs, list):
+                out[s] = None
+            else:
+                out[s] = tuple(
+                    (r.get('requestId'), r.get('revision'), r.get('state'), r.get('card_id'))
+                    for r in reqs
+                )
+        return out
+
     def panel_stamp(self, session):
         """Cheap per-session outcome/request/membership invalidation; no board hydration.
 
@@ -1699,6 +1821,9 @@ class CoreReaders:
                 member = (row['parent_session_id'] or '') if row else None
             except sqlite3.Error:
                 outcome = member = None
+        if self._use_direct_aurora_asks():
+            requests = self._aurora_asks_stamps([session]).get(session)
+            return (outcome, requests, member)
         c = self.conn(self.state_db().parent / 'user-steps' / 'actions.sqlite3')
         try:
             requests = tuple(tuple(r) for r in c.execute('SELECT id,revision,state,resolution FROM requests WHERE session=? ORDER BY id', (session,))) if c else ()
@@ -1712,9 +1837,10 @@ class CoreReaders:
         ids = list(dict.fromkeys(str(s) for s in sessions))
         outcomes: dict = {}
         members: dict = {}
+        direct_aurora = self._use_direct_aurora_asks()
         requests: dict = {s: [] for s in ids}
         state = self.conn(self.state_db())
-        actions = self.conn(self.state_db().parent / 'user-steps' / 'actions.sqlite3')
+        actions = None if direct_aurora else self.conn(self.state_db().parent / 'user-steps' / 'actions.sqlite3')
         if state is None:
             aurora = self._aurora_session_rows(ids)
             if aurora is not None:
@@ -1734,15 +1860,19 @@ class CoreReaders:
                 for s in part:
                     outcomes.pop(s, None)
                     members.pop(s, None)
-            try:
-                if actions:
-                    for row in actions.execute('SELECT session,id,revision,state,resolution FROM requests '
-                                               f'WHERE session IN ({marks}) ORDER BY id', part):
-                        row = tuple(row)
-                        requests[row[0]].append(row[1:])
-            except sqlite3.Error:
-                for s in part:
-                    requests[s] = None
+            if not direct_aurora:
+                try:
+                    if actions:
+                        for row in actions.execute('SELECT session,id,revision,state,resolution FROM requests '
+                                                   f'WHERE session IN ({marks}) ORDER BY id', part):
+                            row = tuple(row)
+                            requests[row[0]].append(row[1:])
+                except sqlite3.Error:
+                    for s in part:
+                        requests[s] = None
+        if direct_aurora:
+            aurora_stamps = self._aurora_asks_stamps(ids)
+            return {s: (outcomes.get(s), aurora_stamps.get(s), members.get(s)) for s in ids}
         return {s: (outcomes.get(s), None if requests[s] is None else tuple(requests[s]), members.get(s)) for s in ids}
 
     def board_stamps(self):
@@ -1755,7 +1885,8 @@ class CoreReaders:
         # Every profile's process checkpoint, as core's process inventory reads them (a write wakes the lane).
         checkpoints = [home / 'processes.json'] + [p / 'processes.json' for p in
             sorted((home / 'profiles').glob('*')) if p.is_dir()]
-        return self.board_paths() + [self.state_db(), home / 'user-steps' / 'actions.sqlite3'] + checkpoints \
+        decision_files = [] if self._use_direct_aurora_asks() else [home / 'user-steps' / 'actions.sqlite3']
+        return self.board_paths() + [self.state_db()] + decision_files + checkpoints \
             + self.external_paths()
 
     def external_paths(self) -> list[Path]:
@@ -1810,6 +1941,8 @@ class CoreReaders:
 
     def panel_files_stamp(self):
         """Moves with every committed write to either file `panel_stamps` reads (stat only, nothing opened)."""
+        if self._use_direct_aurora_asks():
+            return None
         if self._explicit_home() is None:
             try:
                 from hermes_cli.aurora_sessions import is_aurora_primary_enabled
@@ -1833,6 +1966,8 @@ class CoreReaders:
 
     def decision_store_stamp(self):
         """Moves with every committed write to the user-steps store (requests, operations, deliveries)."""
+        if self._use_direct_aurora_asks():
+            return None
         return self._stat(self.state_db().parent / 'user-steps' / 'actions.sqlite3')
 
     def user_step_requests(self, session, lineage):
@@ -1849,6 +1984,10 @@ class CoreReaders:
         return self._stamps_of(self.board_paths() + [self.state_db()] + self.external_paths())
 
     reconcile_budgeted = True  # reconcile_sources honours a deadline and names the chats it did not reach
+
+    def panel_reconcile(self, home=None, session=None, lineage=None):
+        """Zero-LLM no-op under Aurora primary / disabled user-steps."""
+        return panel_reconcile(home if home is not None else self.state_db().parent, session, lineage)
 
     def reconcile_sources(self, sessions, deadline=None):
         """Run the canonical writer only for source-admitted sessions, before reads.
@@ -1868,8 +2007,17 @@ class CoreReaders:
             self.reconcile_unreached = list(sessions)
             self.reconcile_timings = []
             return set(self.reconcile_unreached)
+        if self._use_direct_aurora_asks():
+            # Aurora CP owns asks directly; panel_reconcile is a zero-LLM no-op.
+            self.reconcile_unreached = []
+            self.reconcile_timings = []
+            return set()
         self.require_scope('user_steps')
         api = self._user_step_api()
+        if api is None:
+            self.reconcile_unreached = []
+            self.reconcile_timings = []
+            return set()
         deferred = set()
         timings = []
         sessions = list(sessions)
@@ -1992,6 +2140,22 @@ class CoreReaders:
 
     def decision_inputs(self, session, lineage):
         """Read authoritative owner-scoped decisions, with no unrelated board reconciliation."""
+        if self._explicit_home() is None and self._use_direct_aurora_asks():
+            aurora_outcomes = self._aurora_session_outcomes([session])
+            if aurora_outcomes is not None:
+                outcome = aurora_outcomes.get(session, {})
+            else:
+                outcome = {}
+                c = self.conn(self.state_db())
+                if c is not None:
+                    try:
+                        row = c.execute('SELECT outcome_json FROM sessions WHERE id=?', (session,)).fetchone()
+                        if row is not None:
+                            outcome = self._parse_outcome_dict(row['outcome_json'])
+                    except (sqlite3.Error, TypeError, ValueError):
+                        outcome = {}
+            return {'outcome_json': outcome,
+                    'requests': self._aurora_requests_for_session(session, lineage)}
         if self._explicit_home() is None:
             self.require_scope('user_steps')
         aurora_outcomes = self._aurora_session_outcomes([session])
@@ -2021,6 +2185,29 @@ class CoreReaders:
         if not lineages:
             return {}
         explicit = self._explicit_home() is not None
+        if not explicit and self._use_direct_aurora_asks():
+            outcomes = self._aurora_session_outcomes(lineages.keys())
+            if outcomes is None:
+                outcomes = {}
+                try:
+                    c = self.conn(self.state_db())
+                    if c is not None:
+                        rows = c.execute('SELECT id, outcome_json FROM sessions '
+                                         'WHERE id IN (SELECT value FROM json_each(?))',
+                                         (json.dumps(list(lineages)),)).fetchall()
+                        for row in rows:
+                            outcomes[row['id']] = self._parse_outcome_dict(row['outcome_json'])
+                except sqlite3.Error:
+                    pass
+                finally:
+                    self.release()
+            requests = self._aurora_requests_many(lineages)
+            result = {}
+            for session in lineages:
+                value = requests.get(session, [])
+                result[session] = value if isinstance(value, Exception) else {
+                    'outcome_json': outcomes.get(session, {}), 'requests': copy.deepcopy(value)}
+            return result
         if not explicit:
             self.require_scope('user_steps')
         options = {}
@@ -2042,7 +2229,8 @@ class CoreReaders:
                 self.release()
             outcomes = {row['id']: self._parse_outcome_dict(row['outcome_json']) for row in rows}
         scopes = {s: ids for s, ids in lineages.items() if s in outcomes}
-        requests = self._user_step_api().panel_requests_many(self.state_db().parent, scopes, **options) if scopes else {}
+        api = self._user_step_api() if scopes else None
+        requests = api.panel_requests_many(self.state_db().parent, scopes, **options) if (scopes and api is not None) else {s: [] for s in scopes}
         result = {}
         for session in lineages:
             if session not in outcomes:
@@ -2055,7 +2243,12 @@ class CoreReaders:
 
     @staticmethod
     def _user_step_api():
+        aa = _aurora_asks_module()
+        if aa.user_steps_disabled():
+            return None
         path = Path(__file__).resolve().parents[2] / 'user-steps' / 'dashboard' / 'plugin_api.py'
+        if not path.is_file():
+            return None
         key = '_session_panel_user_steps_api_' + str(path) + ':' + str(path.stat().st_mtime_ns)
         mod = sys.modules.get(key)
         if mod is None:
@@ -2072,11 +2265,30 @@ class CoreReaders:
             if not ident.get('install_id'):
                 self._refuse('user_steps')
             mod = self._user_step_api()
+            if mod is None:
+                return []
             return mod.panel_requests(
                 self.state_db().parent, session, lineage, reconcile=reconcile,
                 install_id=ident['install_id'], profile=ident.get('profile'), bound=True)
+        if self._use_direct_aurora_asks():
+            scope = getattr(self._local, 'batch', None)
+            if not reconcile and scope is not None and scope['lineages'].get(session) == lineage:
+                if 'request_capture' not in scope:
+                    groups = {s: ids for s, ids in scope['lineages'].items() if isinstance(ids, list)}
+                    try:
+                        scope['request_capture'] = self._aurora_requests_many(groups)
+                    except Exception as exc:
+                        scope['request_capture'] = exc
+                captured = scope['request_capture']
+                value = captured if isinstance(captured, Exception) else captured.get(session, [])
+                if isinstance(value, Exception):
+                    raise value
+                return copy.deepcopy(value)
+            return self._aurora_requests_for_session(session, lineage)
         self.require_scope('user_steps')
         mod = self._user_step_api()
+        if mod is None:
+            return []
         if reconcile:
             return mod.panel_requests(self.state_db().parent, session, lineage)
         scope = getattr(self._local, 'batch', None)
@@ -4117,4 +4329,124 @@ async def decision_refresh(body: DecisionRefreshBody):
             raise HTTPException(409, str(exc)) from exc
         finally:
             readers.release()
-    return await CoreReaders._user_step_api()._on_decision(read)
+    return await _on_decision(read)
+
+
+class DecideBody(BaseModel):
+    session: str = Field(min_length=1, max_length=512)
+    askId: Optional[str] = Field(default=None, max_length=256)
+    ask_id: Optional[str] = Field(default=None, max_length=256)
+    cardId: Optional[str] = Field(default=None, max_length=256)
+    card_id: Optional[str] = Field(default=None, max_length=256)
+    choiceId: Optional[str] = Field(default=None, max_length=256)
+    choice_id: Optional[str] = Field(default=None, max_length=256)
+    choiceAction: Optional[str] = Field(default=None, max_length=64)
+    choice_action: Optional[str] = Field(default=None, max_length=64)
+    answerText: Optional[str] = Field(default=None, max_length=16384)
+    answer_text: Optional[str] = Field(default=None, max_length=16384)
+    revisionText: Optional[str] = Field(default=None, max_length=16384)
+    revision_text: Optional[str] = Field(default=None, max_length=16384)
+    idempotencyKey: Optional[str] = Field(default=None, max_length=256)
+    idempotency_key: Optional[str] = Field(default=None, max_length=256)
+
+
+class WithdrawBody(BaseModel):
+    session: str = Field(min_length=1, max_length=512)
+    askId: Optional[str] = Field(default=None, max_length=256)
+    ask_id: Optional[str] = Field(default=None, max_length=256)
+
+
+@router.get('/asks')
+async def get_asks(session: str = Query(..., min_length=1, max_length=512)):
+    """Zero-LLM direct read of active asks from Aurora Control Plane."""
+    aa = _aurora_asks_module()
+
+    def _read():
+        try:
+            res = aa.get_session_asks(session, include_lineage=True)
+        except aa.AuroraAsksError as exc:
+            code = exc.status if (exc.status is not None and 400 <= exc.status < 500) else 502
+            raise HTTPException(code, str(exc)) from exc
+        return json_safe({
+            'ok': True,
+            'session_id': res['session_id'],
+            'asks': res['asks'],
+            'counts': res['counts'],
+        })
+
+    return await _on_decision(_read)
+
+
+@router.post('/decide')
+async def post_decide(body: DecideBody):
+    """Zero-LLM direct decision delivery to Aurora Control Plane POST /v1/state/actions."""
+    aa = _aurora_asks_module()
+    ask_id = body.askId or body.ask_id
+    card_id = body.cardId or body.card_id
+    choice_id = body.choiceId or body.choice_id
+    choice_action = body.choiceAction or body.choice_action
+    answer_text = (
+        body.answerText if body.answerText is not None
+        else (body.answer_text if body.answer_text is not None
+              else (body.revisionText if body.revisionText is not None else body.revision_text))
+    )
+    idempotency_key = body.idempotencyKey or body.idempotency_key
+    if not ask_id and not card_id:
+        raise HTTPException(400, 'decide requires askId or cardId')
+
+    def _submit():
+        try:
+            res = aa.decide(
+                session_id=body.session,
+                ask_id=ask_id,
+                card_id=card_id,
+                choice_id=choice_id,
+                choice_action=choice_action,
+                answer_text=answer_text,
+                idempotency_key=idempotency_key,
+                actor='desktop',
+            )
+        except aa.AuroraAsksError as exc:
+            code = exc.status if (exc.status is not None and 400 <= exc.status < 500) else 502
+            raise HTTPException(code, str(exc)) from exc
+        norm_ask_id, norm_card_id = aa.normalize_decide_ids(ask_id, card_id)
+        return json_safe({
+            'ok': True,
+            'state': 'delivered',
+            'ask_id': norm_ask_id,
+            'card_id': norm_card_id,
+            'session': body.session,
+            'idempotency_key': idempotency_key,
+            'result': res,
+        })
+
+    return await _on_decision(_submit)
+
+
+@router.post('/withdraw')
+async def post_withdraw(body: WithdrawBody):
+    """Zero-LLM direct ask withdrawal to Aurora Control Plane POST /v1/state/actions."""
+    aa = _aurora_asks_module()
+    ask_id = body.askId or body.ask_id
+    if not ask_id:
+        raise HTTPException(400, 'withdraw requires askId')
+
+    def _submit():
+        try:
+            res = aa.withdraw(
+                session_id=body.session,
+                ask_id=ask_id,
+                actor='desktop',
+            )
+        except aa.AuroraAsksError as exc:
+            code = exc.status if (exc.status is not None and 400 <= exc.status < 500) else 502
+            raise HTTPException(code, str(exc)) from exc
+        return json_safe({
+            'ok': True,
+            'state': 'withdrawn',
+            'ask_id': ask_id,
+            'session': body.session,
+            'result': res,
+        })
+
+    return await _on_decision(_submit)
