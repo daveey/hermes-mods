@@ -100,6 +100,7 @@ def _takes_deadline(readers: Any) -> bool:
 RETRY_STEPS = 3              # failed work is retried this many times without a source event (0.1, 0.2, 0.4 s)
 RUNTIME_REPROBE_S = 45       # a chat holding live processes is re-probed this often; a failing capture's backoff cap
 RUNTIME_SUPERSEDED_S = 1     # a capture that lost its publication race is retried this soon
+LANE_WARN_EVERY_S = 600      # a chat's continuing decision/runtime read failure is re-logged at WARNING this often
 OPEN_KEYS = ('tasks', 'requests', 'subagents', 'processes', 'rentals')  # a bundle with any of these ages
 SNAPSHOT_VERSION = 1         # the on-disk shape of Feed.snapshot()
 RESTORE_REV_GAP = 1_000_000  # a restored feed's revisions start this far past the snapshot's (see Feed.restore)
@@ -1012,26 +1013,46 @@ class Feed:
                     break
                 stamp = stamps.get(s)
                 seq = sequences[s]
+                decision_error = None
                 try:
-                    inputs = captured[s] if captured is not None else read(s, base['lineage'])
-                    if isinstance(inputs, Exception):
-                        raise inputs
-                    if not isinstance(inputs, dict) or any(k not in inputs for k in ('outcome_json', 'requests')):
-                        raise ValueError('incomplete canonical decision inputs')
+                    try:
+                        inputs = captured[s] if captured is not None else read(s, base['lineage'])
+                        if isinstance(inputs, Exception):
+                            raise inputs
+                        if not isinstance(inputs, dict) or any(k not in inputs for k in ('outcome_json', 'requests')):
+                            raise ValueError('incomplete canonical decision inputs')
+                    except Exception as exc:
+                        if s not in runtime_due:
+                            raise
+                        # [t_ac5b75b41785415c] The runtime capture is an independent producer. A chat
+                        # whose user-steps read failed kept a dead process "running" and a stale green
+                        # outcome for 40 min: every retry raised here before the process re-probe. Keep
+                        # the carried requests (unvouched: the decision failure stands) and publish the
+                        # fresh process inventory and outcome.
+                        decision_error = exc
+                        inputs = {'outcome_json': base.get('outcome_json'), 'requests': base.get('requests', [])}
                     if s in runtime_due:
                         fresh = runtime(s, base['lineage'])
                         if not isinstance(fresh, dict) or not isinstance(fresh.get('processes'), list) or 'outcome_json' not in fresh:
                             raise ValueError('incomplete runtime inputs')
                         inputs = {**inputs, **fresh}
-                    with self.lock:
-                        if self._decision_result(s, base, seq, failed=False):
-                            self._decision_seen[s] = (stamp, now)
+                    if decision_error is None:
+                        with self.lock:
+                            if self._decision_result(s, base, seq, failed=False):
+                                self._decision_seen[s] = (stamp, now)
                     update = {k: inputs[k] for k in ('outcome_json', 'requests')}
                     if 'processes' in inputs:
                         update['processes'] = inputs['processes']
                     carried = {k: v for k, v in base.items() if k != 'processes'}
                     count += len(self._publish({s: {**carried, **update, 'canonical_seq': seq}}, canonical_only=True))
+                    if decision_error is not None:
+                        with self.lock:
+                            self._decision_result(s, base, seq, failed=True)
+                        self._note_lane_failure('decision', s, decision_error)
+                    else:
+                        self._note_lane_recovered('decision', s)
                     if s in runtime_due:
+                        self._note_lane_recovered('runtime', s)
                         with self.lock:
                             current = self.bundles.get(s)
                             if (s in self.interest and current is not None
@@ -1046,13 +1067,13 @@ class Feed:
                                 else:
                                     # This chat alone retries soon; its failure count is kept, others advance.
                                     retry[s] = (retry.get(s, (0, 0))[0], now + RUNTIME_SUPERSEDED_S)
-                except Exception:
+                except Exception as exc:
                     with self.lock:
                         self._decision_result(s, base, seq, failed=True)
                         if s in runtime_due:
                             attempts = retry.get(s, (0, 0))[0] + 1
                             retry[s] = (attempts, now + min(RUNTIME_REPROBE_S, 0.1 * 2 ** min(attempts - 1, 16)))
-                    log.debug('session-panel canonical refresh failed: %s', s, exc_info=True)
+                    self._note_lane_failure('runtime' if s in runtime_due else 'decision', s, exc)
             if not self.stopped.is_set():
                 self._decision_files = moved if stamps else None
                 with self.lock:
@@ -1108,6 +1129,31 @@ class Feed:
             self._runtime_fp_retry_at = now + min(RUNTIME_REPROBE_S, 2 ** min(attempts - 1, 16))
             log.debug('session-panel runtime fingerprints failed', exc_info=True)
             return None
+
+    def _note_lane_failure(self, lane: str, session: str, exc: BaseException) -> None:
+        """A per-chat canonical/runtime read failure: WARNING once per streak (then every LANE_WARN_EVERY_S).
+
+        [t_ac5b75b41785415c] These failures were logged at DEBUG only, so a chat whose process evidence
+        stayed frozen for 40 minutes left no trace in errors.log. Unknown, never silent."""
+        now = time.monotonic()
+        with self.lock:
+            streaks = self.__dict__.setdefault('_lane_failures', {})
+            count, warned = streaks.get((lane, session), (0, None))
+            loud = warned is None or now - warned >= LANE_WARN_EVERY_S
+            streaks[(lane, session)] = (count + 1, now if loud else warned)
+        if loud:
+            log.warning('session-panel %s capture failed for %s (%d in a row): %s', lane, session, count + 1,
+                        f'{type(exc).__name__}: {exc}'[:300])
+        log.debug('session-panel %s capture failed: %s', lane, session, exc_info=exc)
+
+    def _note_lane_recovered(self, lane: str, session: str) -> None:
+        streaks = self.__dict__.get('_lane_failures')
+        if not streaks:
+            return
+        with self.lock:
+            streak = streaks.pop((lane, session), None)
+        if streak is not None:
+            log.info('session-panel %s capture recovered for %s after %d failures', lane, session, streak[0])
 
     def _settle_runtime_clocks(self, now: float) -> None:
         """Arm the runtime lane's next wake from per-chat state. Caller holds self.lock.
