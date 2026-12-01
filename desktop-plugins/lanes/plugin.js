@@ -947,7 +947,13 @@ export function MiniPill({ row, onToggle, selected, dimmed, scale = 1 }) {
 
 const plural = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`
 
-const GATE_KIND = { lane_gate: 'lane gate', 'limit:cards_per_day': 'cards/day limit', 'limit:usd_per_day': '$/day limit' }
+const GATE_KIND = {
+  lane_gate: 'lane gate',
+  lane_cap: 'daily card cap',
+  lane_paused: 'paused',
+  'limit:cards_per_day': 'cards/day limit',
+  'limit:usd_per_day': '$/day limit',
+}
 /** The pill word: the one gate holding cards ("held at hermes lane gate"), or a count of gates. */
 export function gateWord(gates, scope = '') {
   const names = scope ? scope.split(', ') : []
@@ -959,7 +965,7 @@ export function gateWord(gates, scope = '') {
 export function gateLines(gates, scope = []) {
   return (gates || []).filter((g) => !scope.length || scope.includes(g.lane)).map((g) => {
     const kind = GATE_KIND[g.kind] || g.kind
-    const budget = g.kind === 'lane_gate' && g.admitted_today != null ? `${g.admitted_today}${g.admit_per_day == null ? '' : `/${g.admit_per_day}`} admitted today` : ''
+    const budget = (g.kind === 'lane_gate' || g.kind === 'lane_cap') && g.admitted_today != null ? `${g.admitted_today}${g.admit_per_day == null ? '' : `/${g.admit_per_day}`} admitted today` : ''
     const top = Object.entries(g.unlinked || {}).slice(0, 3).map(([who, n]) => `${n} ${who}`).join(', ')
     const unlinked = Object.values(g.unlinked || {}).reduce((a, n) => a + n, 0)
     const orphans = unlinked ? `${unlinked} not linked to a chat${top ? `: ${top}` : ''}` : ''
