@@ -367,3 +367,19 @@ def test_core_backed_admit_per_day_clear_reads_back(api, tmp_path, monkeypatch):
     cli.set_lane("product", admit_per_day=9)
     api.change("product", {"admit_per_day": None})  # clear alone
     assert lanes.policy().lanes["product"].admit_per_day is None
+
+
+def test_aurora_env_isolated_by_conftest():
+    import os
+
+    assert os.environ.get("HERMES_AURORA_KANBAN") == "0"
+    assert os.environ.get("HERMES_AURORA_PRIMARY") == "0"
+    for var in (
+        "HERMES_CP_API_TOKEN",
+        "HERMES_AURORA_CP_TOKEN",
+        "HERMES_CONTROL_PLANE_TOKEN",
+        "HERMES_AURORA_CP_URL",
+        "HERMES_CONTROL_PLANE_URL",
+    ):
+        assert var not in os.environ
+
