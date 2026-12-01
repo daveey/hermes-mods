@@ -40,9 +40,13 @@ def process_inputs(session, lineage, profile):
         wid = identity.get('work_id')
         if not wid:
             raise ValueError('process inventory identity unavailable')
-        items.append({'id': wid, 'work_id': wid, 'gateway': identity.get('gateway'),
-                      'profile': identity.get('profile'), 'execution_observations': [obs],
-                      'title': details.get(wid, {}).get('command') or 'Background process'})
+        proc = details.get(wid) or {}
+        item = {'id': wid, 'work_id': wid, 'gateway': identity.get('gateway'),
+                'profile': identity.get('profile'), 'execution_observations': [obs],
+                'title': proc.get('command') or 'Background process'}
+        if proc.get('started_at') is not None:
+            item['started_at'] = proc['started_at']
+        items.append(item)
     return items
 
 
@@ -240,7 +244,10 @@ def read(reader, session, lineage):
                         title = subagent_titles.get(wid)
                 item['title'] = title or 'Sub-agent'
             else:
-                item['title'] = processes.get(wid, {}).get('command') or 'Background process'
+                proc = processes.get(wid) or {}
+                item['title'] = proc.get('command') or 'Background process'
+                if proc.get('started_at') is not None:
+                    item['started_at'] = proc['started_at']
             out['subagents' if kind == 'subagent' else 'processes'].append(item)
         # Reuse the rentals API's shared service/snapshot, not another cloud collector.
         try:

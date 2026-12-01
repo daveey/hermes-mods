@@ -1570,6 +1570,7 @@ def reduce_panel(bundle, *, now, requests=None, subagents=None, processes=None, 
     """Return JSON-safe PanelModel v1. Inputs are snapshots, and are never mutated."""
     sections = {s: [] for s in SECTIONS}
     rows_by_key = {}
+    runtime_rows_by_key = {}
     diagnostic_rows = {}
     dependency_prefixes = {}
     human_dependency_waits = {}
@@ -1972,6 +1973,7 @@ def reduce_panel(bundle, *, now, requests=None, subagents=None, processes=None, 
             if v['key'] in seen:
                 continue
             seen.add(v['key'])
+            runtime_rows_by_key[v['key']] = row
             ev = observation(row, now, kind, projector) if kind != 'machine' else {'state': 'running'}
             if kind == 'process' and row.get('work_id') and bundle.get('session') and row.get('gateway') and row.get('profile'):
                 v['actions'].append({'kind': 'open_process', 'label': 'Open process',
@@ -2074,6 +2076,8 @@ def reduce_panel(bundle, *, now, requests=None, subagents=None, processes=None, 
     # Running rows carry the same facts for a later client-side last-known demotion.
     for view in sections['waiting'] + sections['running'] + [g for g in groups if g.get('section') == 'waiting']:
         source_row = rows_by_key.get(view['key'])
+        if source_row is None and view['key'] in runtime_rows_by_key:
+            source_row = {**runtime_rows_by_key[view['key']], **view}
         if source_row is None:
             detail = obj(owned_card(view, bundle).get('detail')) if view.get('kind') == 'blocker' else {}
             source_row = {**obj(detail.get('task')), **view}
