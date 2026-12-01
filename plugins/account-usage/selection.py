@@ -563,11 +563,13 @@ def _continuation_chains(home, ids):
                 # Desktop rows surface Aurora metadata markers at top level.
                 meta = dict(row.get('metadata') or {})
                 for key in ('_branched_from', '_reset_from', '_delegate_from'):
-                    if row.get(key) is not None:
-                        # Projection nulls are not evidence that a parsed marker
-                        # vanished. Keep cfg and metadata as independent inputs
-                        # to the core's parent-bound classifier.
-                        meta[key] = row[key]
+                    markers = [d.get(key) for d in (cfg, meta, row) if d.get(key) is not None]
+                    if markers:
+                        # Preserve every source's parent-bound evidence, including
+                        # parsed JSON when desktop projection supplies nulls. Older
+                        # classifiers read cfg only, so fold the binding there too.
+                        parent_id = row.get('parent_session_id')
+                        cfg[key] = parent_id if parent_id in markers else markers[0]
                 if (row.get('is_internal_child')
                         and not any(d.get('_delegate_from') is not None for d in (cfg, meta))):
                     # Desktop projection can drop metadata-only delegate binding.
