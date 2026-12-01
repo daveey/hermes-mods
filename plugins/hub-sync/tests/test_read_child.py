@@ -68,6 +68,15 @@ def test_reads_run_in_a_child_process_and_match_the_in_process_view(api, env):
         os.kill(pid, 0)  # alive
 
 
+def test_primary_cutover_is_inherited_by_read_child(api, env, monkeypatch):
+    monkeypatch.setenv("HERMES_AURORA_PRIMARY", "1")
+    result = json.loads(api._READER.call("status", []))
+    assert result["available"] is False
+    assert result["reason"] == "aurora_primary"
+    assert _child_pids(api._READER)
+    assert api._READER.failures == 0
+
+
 def test_endpoint_relays_child_bytes_without_reencoding(api, env, monkeypatch):
     from fastapi import FastAPI
     from fastapi.testclient import TestClient

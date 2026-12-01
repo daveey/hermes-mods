@@ -80,6 +80,12 @@ def build_db(path: Path, schema: str, last_ok=NOW - 30, offline_since=None):
     db.close()
 
 
+@pytest.fixture(autouse=True)
+def isolated_primary_flag(monkeypatch):
+    """Legacy fixtures must not inherit the launch host's cutover mode."""
+    monkeypatch.delenv("HERMES_AURORA_PRIMARY", raising=False)
+
+
 @pytest.fixture
 def fake_client(monkeypatch):
     fake = _load(HERE / "fake_hermes_hub.py", "fake_hermes_hub")
