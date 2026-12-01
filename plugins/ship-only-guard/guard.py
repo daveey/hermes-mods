@@ -393,7 +393,7 @@ _HIGH_RISK_BOUNDARIES = (
         "security-auth",
         re.compile(
             r"(?:^|[/_.-])(?:"
-            r"auth[nz]?|oauth2?|oidc|saml|sso|jwt|jwks|rbac|acl|iam|mfa|totp|webauthn|passkey|"
+            r"auth[nz]?|authenticat\w*|authoriz\w*|oauth2?|oidc|saml|sso|jwt|jwks|rbac|acl|iam|mfa|totp|webauthn|passkey|"
             r"security|secrets?|credentials?|passwords?|passwd|kms|hsm|crypto(?:graphy)?|cipher|"
             r"encrypt(?:ion)?|decrypt(?:ion)?|signing|signer|signatures?|vault|keychain|keystore|"
             r"private[_-]?key|public[_-]?key|pubkey|ssh[_-]?key|api[_-]?key|secret[_-]?key|signing[_-]?key|"
@@ -440,7 +440,7 @@ _HIGH_RISK_BOUNDARIES = (
         re.compile(
             r"^\.github/"
             r"|(?:^|/)(?:deploy|infra|terraform|ansible|helm|k8s|kubernetes|pulumi|cloudformation|"
-            r"systemd|launchd|LaunchAgents|LaunchDaemons|hosts)/"
+            r"systemd|launchd|launch[_-]?agents|launch[_-]?daemons|hosts)/"
             r"|(?:^|/)scripts/ci/"
             r"|^scripts/(?:ci-|pre-push|test-all|deploy|release|install)"
             r"|^install\.sh$"
@@ -473,6 +473,10 @@ _HIGH_RISK_BOUNDARIES = (
         ),
     ),
 )
+
+
+def _normalize_risk_path(path):
+    return re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1_\2", path))
 
 
 def _valid_risk_path(path):
@@ -512,24 +516,84 @@ def classify_pr_risk(files, cap=None):
             paths.append(p)
     reasons = []
     for p in paths:
+        norm = _normalize_risk_path(p)
         for category, pattern in _HIGH_RISK_BOUNDARIES:
-            if pattern.search(p):
+            if pattern.search(norm):
                 reasons.append(f"{category}:{p}")
                 break
     return {"high_risk": bool(reasons), "reasons": reasons, "files": paths}
 
 
+def _comment_verdict_any(body):
+    """Verdict ('approve', 'block', or None) from a PR comment with a VERDICT line or first-line commit review."""
+    text = str(body or "")
+    verdict = _body_verdict(text, first_line_ok=False)
+    if verdict is None:
+        first = next((_flat(line) for line in text.splitlines() if line.strip()), "")
+        if (re.search(r"(?<![0-9a-f])[0-9a-f]{10,40}\b", first) and _REVIEW_NOUN.search(first)
+                and not _REPLY_LINE.search(first)):
+            verdict = _body_verdict(first)
+    return verdict
+
+
+def _prior_blocking_verdict(data):
+    """Refusal reason if any non-bot reviewer has an active un-superseded blocking verdict from an earlier
+    commit, or if reviews/comments are unreadable, capped (>=100), or lack readable timestamps; else None."""
+    reviews, comments = data.get("reviews"), data.get("comments")
+    if (not isinstance(reviews, list) or not isinstance(comments, list)
+            or len(reviews) >= 100 or len(comments) >= 100
+            or not all(isinstance(x, dict) for x in reviews + comments)):
+        return "reviews/comments are unreadable or reached the 100-entry cap, so prior blocking verdicts cannot be ruled out"
+    latest = {}
+    for r in reviews:
+        if _is_bot(r.get("author"), r.get("authorAssociation")):
+            continue
+        state = r.get("state")
+        if state in {"PENDING", "DISMISSED"}:
+            continue
+        verdict = _review_verdict(r)
+        if not verdict:
+            continue
+        at = _when(r.get("submittedAt"))
+        if at is None:
+            return "a prior review verdict has no readable timestamp, so active change requests cannot be ruled out"
+        author = r.get("author")
+        login = str(author.get("login") or "").lower() if isinstance(author, dict) else ""
+        key = login or "_anon"
+        prev = latest.get(key)
+        if prev is None or at > prev[0] or (at == prev[0] and verdict == "block"):
+            latest[key] = (at, verdict)
+    for c in comments:
+        if _is_bot(c.get("author"), c.get("authorAssociation")):
+            continue
+        verdict = _comment_verdict_any(c.get("body"))
+        if not verdict:
+            continue
+        at = _when(c.get("createdAt"))
+        if at is None:
+            return "a prior comment verdict has no readable timestamp, so active change requests cannot be ruled out"
+        author = c.get("author")
+        login = str(author.get("login") or "").lower() if isinstance(author, dict) else ""
+        key = login or "_anon"
+        prev = latest.get(key)
+        if prev is None or at > prev[0] or (at == prev[0] and verdict == "block"):
+            latest[key] = (at, verdict)
+    if any(verdict == "block" for _, verdict in latest.values()):
+        return "an active earlier review/verdict requested changes and has not been superseded by an approval"
+    return None
+
+
 def _approval_refusal(number, data, repo=None, cwd=None, env=None):
     """Refusal text unless the latest non-bot verdict on the exact head approves, OR all changed files
-    are routine (non-high-risk) with no blocking exact-head verdict; else None.
+    are routine (non-high-risk) with no active blocking verdict; else None.
 
     Evidence is a review whose commit is the head (state APPROVED/CHANGES_REQUESTED, a VERDICT line, or a
     first line that approves), or a PR comment naming the head (its first 10+ hex) with a VERDICT line.
     It proves an approval record exists, not that its author was independent (every agent posts as one
     account): independence stays the landing owner's duty.
     Routine PRs (whose changed files are readable, under the file cap, and match none of the high-risk
-    boundaries) waive the independent approval requirement once CI is green, provided no reviewer
-    explicitly requested changes on the exact head.
+    boundaries) waive the independent approval requirement once CI is green, provided no reviewer has an
+    active un-superseded blocking verdict on the exact head or an earlier commit.
     With no verdict on the head at all and a `repo`, an exact-head approval of an earlier head carries when
     the new head only merged the base into it and the PR's patch is unchanged (`_carried_approval`).
     Why: #2413 merged 16 min after its head was pushed with no review or verdict at all; 19 state PRs merged
@@ -544,17 +608,22 @@ def _approval_refusal(number, data, repo=None, cwd=None, env=None):
     if verdicts and verdicts[-1][1] == "approve":
         return None
     risk = None
+    prior_block = None
     if not verdicts:
         risk = classify_pr_risk(data.get("files"), cap=_PR_FILES_CAP)
         if not risk["high_risk"]:
-            return None
+            prior_block = _prior_blocking_verdict(data)
+            if prior_block is None:
+                return None
     carried = ""
-    if not verdicts and repo is not None:
+    if not verdicts and prior_block is None and repo is not None:
         ok, carried = _carried_approval(head, data, repo, cwd, env or {})
         if ok:
             return None
     if verdicts:
         why = "its latest exact-head verdict requests changes"
+    elif prior_block is not None:
+        why = prior_block
     else:
         risk_note = ""
         if risk and risk["reasons"]:
@@ -2321,13 +2390,17 @@ def peer_eligibility(rec, data):
         raise _Unreadable(f"cannot order verdicts for turn #{rec['pr']}")
     if verdicts and sorted(verdicts)[-1][1] == "block":
         return False
-    if (head != rec.get("head") and not verdicts
+    routine_ok = False
+    if head != rec.get("head") and not verdicts:
+        risk = classify_pr_risk(data.get("files"), cap=_PR_FILES_CAP)
+        routine_ok = (not risk["high_risk"]) and (_prior_blocking_verdict(data) is None)
+    if (head != rec.get("head") and not verdicts and not routine_ok
             and not any(not blocked for _, blocked in _earlier_approvals(data, head))):
         return False  # no possible approval carry, including for a changed waiting record
     if rec.get("waiting") is True and head != rec.get("head"):
         return _Undecided("its original admitted patch identity needs the carry content walk; a new exact-head "
                           "approval does not establish that identity")
-    if head != rec.get("head") and not verdicts:
+    if head != rec.get("head") and not verdicts and not routine_ok:
         # `_carried_approval` refuses without any read when no unblocked earlier approval exists.
         if not any(not blocked for _, blocked in _earlier_approvals(data, head)):
             return False

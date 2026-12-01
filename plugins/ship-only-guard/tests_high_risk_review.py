@@ -17,7 +17,11 @@ def _no_land_turn(monkeypatch):
     ("home/bin/token-broker", "security-auth"),
     ("home/config/secrets.yaml", "security-auth"),
     ("home/scripts/kms_signing.py", "security-auth"),
+    ("src/AuthProvider.tsx", "security-auth"),
+    ("src/AuthenticationService.ts", "security-auth"),
+    ("src/AuthorizationPolicy.ts", "security-auth"),
     ("home/scripts/billing_budget.py", "money-spend"),
+    ("src/BillingManager.ts", "money-spend"),
     ("home/scripts/gpu_rentals.py", "money-spend"),
     ("home/scripts/pricing_quota.py", "money-spend"),
     ("db/migrations/001_init.sql", "db-schema"),
@@ -120,3 +124,88 @@ def test_fail_closed_on_missing_empty_or_capped_files_without_approval(monkeypat
     assert g.classify_pr_risk(None)["high_risk"] is True
     assert g.classify_pr_risk([{"path": "../secret.txt"}])["high_risk"] is True
     assert g.classify_pr_risk([{"path": "docs/a.md"}], cap=1)["high_risk"] is True
+    # Routine controls for camelCase / author
+    assert g.classify_pr_risk([{"path": "src/author.py"}, {"path": "src/AuthorBio.tsx"}])["high_risk"] is False
+
+
+def test_routine_state_pr_refuses_active_changes_requested_from_earlier_commit(monkeypatch):
+    earlier_sha = "b" * 40
+    prior_block = {
+        "id": "PRR_prior_block", "author": {"login": "reviewer"}, "authorAssociation": "MEMBER",
+        "state": "CHANGES_REQUESTED", "submittedAt": "2026-11-13T15:00:00Z",
+        "commit": {"oid": earlier_sha}, "body": "Please fix the edge case.",
+    }
+    probe(monkeypatch, payload(
+        reviews=[prior_block], comments=[],
+        files=[{"path": "home/scripts/format_digest.py"}],
+    ))
+    why = check()
+    assert why and "earlier review/verdict requested changes" in why
+
+    # Prior blocking comment verdict on an earlier commit also blocks routine waiver
+    prior_comment_block = {
+        "id": "IC_prior_block", "author": {"login": "reviewer"}, "authorAssociation": "MEMBER",
+        "createdAt": "2026-11-13T15:00:00Z",
+        "body": f"Review at {earlier_sha}\n\nVERDICT: REQUEST_CHANGES",
+    }
+    probe(monkeypatch, payload(
+        reviews=[], comments=[prior_comment_block],
+        files=[{"path": "home/scripts/format_digest.py"}],
+    ))
+    why_c = check()
+    assert why_c and "earlier review/verdict requested changes" in why_c
+
+    # Once superseded by an exact-head approval, it lands
+    probe(monkeypatch, payload(
+        reviews=[prior_block, APPROVAL], comments=[],
+        files=[{"path": "home/scripts/format_digest.py"}],
+    ), IDENTICAL)
+    assert check() is None
+
+    # Unreadable timestamp or >=100 reviews/comments fails closed
+    bad_ts = dict(prior_block, submittedAt=None)
+    probe(monkeypatch, payload(
+        reviews=[bad_ts], comments=[],
+        files=[{"path": "home/scripts/format_digest.py"}],
+    ))
+    why_ts = check()
+    assert why_ts and "no readable timestamp" in why_ts
+
+    capped = [{"id": f"IC_{i}", "author": {"login": "u"}, "authorAssociation": "MEMBER",
+               "createdAt": "2026-11-13T15:00:00Z", "body": "ok"} for i in range(100)]
+    probe(monkeypatch, payload(
+        reviews=[], comments=capped,
+        files=[{"path": "home/scripts/format_digest.py"}],
+    ))
+    why_cap = check()
+    assert why_cap and "100-entry cap" in why_cap
+
+
+def test_peer_eligibility_consistent_with_routine_waiver(monkeypatch):
+    monkeypatch.setattr(g, "_now", lambda: 1000.0)
+    rec = {"pr": 99, "head": "b" * 40, "acquired": 950.0, "expires": 2000.0, "files": ["home/scripts/format_digest.py"]}
+    routine_data = {
+        "headRefOid": SHA, "reviews": [], "comments": [],
+        "files": [{"path": "home/scripts/format_digest.py"}],
+    }
+    # Routine peer whose head moved with no blocking review still holds its turn (matches _turn_yielded_uncached == False)
+    assert g.peer_eligibility(rec, routine_data) is True
+
+    # High-risk peer whose head moved with no earlier approval yields (False)
+    high_risk_data = {
+        "headRefOid": SHA, "reviews": [], "comments": [],
+        "files": [{"path": "home/scripts/auth_oauth.py"}],
+    }
+    assert g.peer_eligibility(rec, high_risk_data) is False
+
+    # Routine peer with active earlier CHANGES_REQUESTED yields (False)
+    blocked_routine = {
+        "headRefOid": SHA,
+        "reviews": [{"id": "PRR_1", "author": {"login": "r"}, "authorAssociation": "MEMBER",
+                     "state": "CHANGES_REQUESTED", "submittedAt": "2026-11-13T15:00:00Z",
+                     "commit": {"oid": "b" * 40}, "body": "fix"}],
+        "comments": [],
+        "files": [{"path": "home/scripts/format_digest.py"}],
+    }
+    assert g.peer_eligibility(rec, blocked_routine) is False
+
