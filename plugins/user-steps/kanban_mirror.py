@@ -101,30 +101,10 @@ def _aurora_kanban_config(*, explicit_boards: bool) -> tuple[str, str] | None:
 class _AuroraKanbanClient:
     """Minimal stdlib HTTP client for Aurora control-plane `/v1/cards*` and `/v1/sessions*`."""
 
-    _LIST_TTL_S = 3.0
-    _CARD_POS_TTL_S = 5.0
-    _CARD_404_TTL_S = 300.0
-    _CACHE_MAX = 2048
-
-    _CACHE_LOCK = threading.Lock()
-    _LIST_CACHE: dict[tuple, tuple[float, list[dict]]] = {}
-    _CARD_CACHE: dict[tuple[str, str], tuple[float, dict | None]] = {}
-
     def __init__(self, base_url: str, token: str, timeout: float = 10.0):
         self.base_url = base_url.rstrip("/")
         self.token = token
         self.timeout = timeout
-        self._cache_lock = self._CACHE_LOCK
-        self._list_cache = self._LIST_CACHE
-        self._card_cache = self._CARD_CACHE
-
-    def _invalidate(self, card_id: str | None = None) -> None:
-        with self._cache_lock:
-            self._list_cache.clear()
-            if card_id:
-                self._card_cache.pop((self.base_url, card_id), None)
-            else:
-                self._card_cache.clear()
 
     def _req(self, method: str, path: str, *, query: dict | None = None, body: dict | None = None):
         url = f"{self.base_url}{path}"
@@ -145,7 +125,7 @@ class _AuroraKanbanClient:
                 raw = resp.read()
                 return json.loads(raw.decode("utf-8")) if raw else {}
         except urllib.error.HTTPError as exc:
-            if exc.code == 404:
+            if exc.code == 404 and method == "GET":
                 return None
             detail = exc.read().decode("utf-8", errors="replace") if exc.fp else str(exc.reason)
             raise OSError(f"Aurora HTTP {exc.code} {method} {path}: {detail}") from exc
@@ -153,40 +133,15 @@ class _AuroraKanbanClient:
             raise OSError(f"Aurora request failed {method} {path}: {exc}") from exc
 
     def list_cards(self, *, status: str | None = None, limit: int = 500) -> list[dict]:
-        key = (self.base_url, status, int(limit))
-        now = time.monotonic()
-        with self._cache_lock:
-            hit = self._list_cache.get(key)
-            if hit is not None and hit[0] > now:
-                return [dict(c) if isinstance(c, dict) else c for c in hit[1]]
+        # Mutable reads are deliberately uncached: authorization, source generation,
+        # newly-created sessions and compressed descendants must be fresh.
         res = self._req("GET", "/v1/cards", query={"status": status, "limit": limit}) or {}
         cards = res.get("cards")
         out = list(cards) if isinstance(cards, list) else []
-        exp = time.monotonic() + self._LIST_TTL_S
-        with self._cache_lock:
-            self._list_cache[key] = (exp, out)
-            for c in out:
-                if isinstance(c, dict) and c.get("id"):
-                    self._card_cache[(self.base_url, str(c["id"]))] = (time.monotonic() + self._CARD_POS_TTL_S, c)
         return [dict(c) if isinstance(c, dict) else c for c in out]
 
     def get_card(self, card_id: str) -> dict | None:
-        now = time.monotonic()
-        with self._cache_lock:
-            ckey = (self.base_url, card_id)
-            hit = self._card_cache.get(ckey)
-            if hit is not None and hit[0] > now:
-                val = hit[1]
-                return dict(val) if isinstance(val, dict) else val
-        res = self._req("GET", f"/v1/cards/{urllib.parse.quote(card_id, safe='')}")
-        ttl = self._CARD_404_TTL_S if res is None else self._CARD_POS_TTL_S
-        exp = time.monotonic() + ttl
-        with self._cache_lock:
-            if ckey not in self._card_cache and len(self._card_cache) >= self._CACHE_MAX:
-                oldest = min(self._card_cache, key=lambda k: self._card_cache[k][0])
-                self._card_cache.pop(oldest, None)
-            self._card_cache[ckey] = (exp, res)
-        return dict(res) if isinstance(res, dict) else res
+        return self._req("GET", f"/v1/cards/{urllib.parse.quote(card_id, safe='')}")
 
     def add_comment(self, card_id: str, author: str, body: str) -> dict:
         out = self._req(
@@ -194,11 +149,9 @@ class _AuroraKanbanClient:
             f"/v1/cards/{urllib.parse.quote(card_id, safe='')}/comments",
             body={"author": author, "body": body},
         ) or {}
-        self._invalidate(card_id)
         return out
 
     def card_action(self, card_id: str, action: str, *, actor: str = "user-steps", note: str | None = None) -> dict:
-        self._invalidate(card_id)
         payload = {"actor": actor}
         if note is not None:
             payload["note"] = note
@@ -689,9 +642,6 @@ class Mirror:
         self._aurora_kanban: _AuroraKanbanClient | None = (
             _AuroraKanbanClient(*aurora_cfg) if aurora_cfg is not None else None
         )
-        self._aurora_card_cache: dict[str, dict | None] = {}
-        self._aurora_session_cache: dict[str, tuple | None] = {}
-        self._aurora_tip_cache: dict[str, str] = {}
         if self._aurora_kanban is not None and boards is None:
             self.boards = {"default": Path("/dev/null")}
         else:
@@ -729,15 +679,12 @@ class Mirror:
     def _session_row(self, sid):
         # Read failure is not evidence that a card lost its owner.
         if self._aurora_kanban is not None:
-            if sid in self._aurora_session_cache:
-                return self._aurora_session_cache[sid]
             s = self._aurora_kanban.get_session(sid)
             row = (
                 (s.get("id"), s.get("parent_session_id"), s.get("end_reason"), s.get("source"))
                 if isinstance(s, dict) and s.get("id")
                 else None
             )
-            self._aurora_session_cache[sid] = row
             return row
         with _kept(self.core._state_db()) as c:
             return c.execute(
@@ -754,11 +701,7 @@ class Mirror:
 
     def _tip(self, sid):
         if self._aurora_kanban is not None:
-            if sid in self._aurora_tip_cache:
-                return self._aurora_tip_cache[sid]
-            tip_id = self._aurora_kanban.latest_descendant(sid)
-            self._aurora_tip_cache[sid] = tip_id
-            return tip_id
+            return self._aurora_kanban.latest_descendant(sid)
         # Core alone owns continuation classification (branches/resets/delegates
         # are NOT continuations). Never use the plugin's legacy substring walk.
         try:
@@ -911,27 +854,18 @@ class Mirror:
         return encoded(current) == encoded(self._source_snapshot(json.loads(frozen)))
 
     def _aurora_get_card_full(self, task_id: str) -> dict | None:
-        if task_id in self._aurora_card_cache:
-            cached = self._aurora_card_cache[task_id]
-            if cached is None or "comments" in cached:
-                return cached
         resp = self._aurora_kanban.get_card(task_id)
         if resp is None:
-            self._aurora_card_cache[task_id] = None
             return None
         card = resp.get("card") if isinstance(resp, dict) else None
         if not isinstance(card, dict):
-            self._aurora_card_cache[task_id] = None
             return None
         merged = dict(card)
         merged["comments"] = list(resp.get("comments") or [])
         merged["runs"] = list(resp.get("runs") or [])
-        self._aurora_card_cache[task_id] = merged
         return merged
 
     def _aurora_get_card(self, task_id: str) -> dict | None:
-        if task_id in self._aurora_card_cache:
-            return self._aurora_card_cache[task_id]
         return self._aurora_get_card_full(task_id)
 
     @staticmethod
@@ -1005,23 +939,17 @@ class Mirror:
         short_title = title if len(title) <= 96 else title[:95].rstrip() + "…"
         choices = [
             {
-                "label": "A: Replan (recommended)",
-                "value": "replan",
-                "recommended": True,
-                "explain": "Diagnoses the stall and writes a new bounded plan instead of repeating the loop.",
-            },
-            {
-                "label": "B: Release",
+                "label": "A: Release",
                 "value": "release",
                 "explain": "Moves the card back to ready so a worker can run it.",
             },
             {
-                "label": "C: Archive",
+                "label": "B: Archive",
                 "value": "archive",
                 "explain": "Stops the card; nothing more runs.",
             },
             {
-                "label": "D: Keep parked",
+                "label": "C: Keep parked",
                 "value": "keep_parked",
                 "explain": "Leaves the card in triage.",
             },
@@ -1705,14 +1633,15 @@ class Mirror:
                 with self.store._read() as c:
                     version = _version(c)
                     bound = [tuple(r) for r in c.execute(
-                        "SELECT DISTINCT board, task FROM kanban_projections WHERE namespace=? ORDER BY 1, 2", (ns,))]
+                        "SELECT DISTINCT p.board, p.task FROM kanban_projections p "
+                        "LEFT JOIN requests r ON r.namespace=p.namespace AND r.id=p.request_id AND r.session=p.session "
+                        "WHERE p.namespace=? "
+                        "AND (r.state IS NULL OR r.state NOT IN ('resolved','superseded','cancelled','withdrawn')) "
+                        "ORDER BY 1, 2", (ns,))]
                 active_cards = (
                     self._aurora_kanban.list_cards(status="blocked", limit=500)
                     + self._aurora_kanban.list_cards(status="triage", limit=500)
                 )
-                for card in active_cards:
-                    if isinstance(card, dict) and card.get("id"):
-                        self._aurora_card_cache[card["id"]] = card
                 active_sig = sorted(
                     (c.get("id"), c.get("status"), c.get("updated_at"), c.get("owning_session_id"), c.get("blocking_question"))
                     for c in active_cards if isinstance(c, dict)
@@ -1823,15 +1752,11 @@ class Mirror:
         """One full pass. False when anything was deferred (the next pass must not be skipped)."""
         clean = True
         if self._aurora_kanban is not None:
-            self._aurora_card_cache.clear()
             try:
                 active_cards = (
                     self._aurora_kanban.list_cards(status="blocked", limit=500)
                     + self._aurora_kanban.list_cards(status="triage", limit=500)
                 )
-                for card in active_cards:
-                    if isinstance(card, dict) and card.get("id"):
-                        self._aurora_card_cache[card["id"]] = card
                 snapshots = [self._aurora_snapshot(card, owner) for card in active_cards]
             except (OSError, ValueError, TypeError) as exc:
                 clean = False
@@ -1940,21 +1865,10 @@ class Mirror:
         return clean
 
     def _aurora_receipt(self, binding, op):
-        card = self._aurora_get_card_full(binding["task"])
-        if not isinstance(card, dict):
-            return None
-        marker = f"Operation: {op['operationId']}"
-        for cm in card.get("comments") or []:
-            body = str(cm.get("body") or "")
-            if marker in body:
-                return {
-                    "destination": "kanban_ask",
-                    "board": binding["board"],
-                    "task": binding["task"],
-                    "operationId": op["operationId"],
-                    "executionStarted": False,
-                    "fingerprint": hashlib.sha256(encoded([op["intent"], op["decision"]]).encode()).hexdigest(),
-                }
+        # Existing CP comments record intent only. No supported endpoint exposes
+        # an operation-bound, committed effect receipt, so none can be recovered.
+        # Read fresh source state but never infer success from status or prose.
+        self._aurora_get_card_full(binding["task"])
         return None
 
     def _reconcile_binding(self, owner, binding):
@@ -2303,6 +2217,15 @@ class Mirror:
         snapshot = json.loads(binding['snapshot'])
         if snapshot.get('remote'):
             return self.remote.deliver(op, binding)
+        if self._aurora_kanban is not None:
+            # The available CP endpoints are separate comment and lifecycle writes,
+            # with no atomic, operation-keyed effect receipt or idempotency contract.
+            # A timeout/500 can follow a commit; a comment cannot prove that commit.
+            # Refuse before ALL writes (including Other and local-authority adapters)
+            # rather than replaying an ambiguous mutation or fabricating success.
+            raise self.core.ActionError(
+                "Aurora delivery requires an atomic idempotent effect receipt; adapter unavailable", 503
+            )
         # Authority-bearing local offers must never fall through to plain unblock,
         # including on a core version that does not implement this adapter.
         # A stamp naming another card is not an offer on this one (core's `granting` and its
@@ -2324,49 +2247,6 @@ class Mirror:
                 return kanban_selfwork_local.deliver(op['operationId'])
             except (ValueError, RuntimeError) as exc:
                 raise self.core.ActionError('Local authority delivery refused: ' + str(exc), 409) from exc
-        if self._aurora_kanban is not None:
-            old = self._aurora_receipt(binding, op)
-            if old:
-                return old
-            current = self._read_snapshot(binding["board"], binding["task"], op["owner"], presentation=False)
-            if current is None or not self._matches_snapshot(current, binding["snapshot"]):
-                raise self.core.ActionError("Source card ask changed or transition refused", 409)
-            request = json.loads(binding["request"])
-            selected = next(
-                (i for i, ch in enumerate(request["choices"]) if ch["id"] == op["decision"]["choiceId"]),
-                None,
-            )
-            other = op["decision"]["choiceId"] == "answer-text"
-            if other and (
-                op.get("provenance") != dict(type="kanban_other", version=1)
-                or op["intent"].get("executionAuthorized") is not False
-                or op["intent"].get("permissionGrants") != []
-            ):
-                raise self.core.ActionError("Bound informational answer required", 409)
-            if selected is None and not other:
-                raise self.core.ActionError("Unknown card choice", 409)
-            hr = snapshot["ask"]
-            options = hr.get("choices") or [
-                dict(label="Unblock", value="unblock"),
-                dict(label="Archive", value="archive"),
-            ]
-            choice = dict(label="Other", value=op["intent"]["revisionText"]) if other else options[selected]
-            comment = "Choice recorded in Desktop: " + encoded(choice) + "\nOperation: " + op["operationId"]
-            self._aurora_kanban.add_comment(binding["task"], "user-steps", comment)
-            val = str(choice.get("value") or "")
-            if val == "archive":
-                self._aurora_kanban.card_action(binding["task"], "archive", actor="user-steps", note=comment)
-            elif val == "keep_parked":
-                pass  # leave parked in triage; comment records the human decision
-            elif val == "release":
-                self._aurora_kanban.card_action(binding["task"], "release", actor="user-steps", note=comment)
-            else:
-                self._aurora_kanban.card_action(binding["task"], "unblock", actor="user-steps", note=comment)
-            self._aurora_card_cache.pop(binding["task"], None)
-            recorded = self._aurora_receipt(binding, op)
-            if not recorded:
-                raise self.core.ActionError("Source card ask changed or transition refused", 409)
-            return recorded
         api = self._api()
         c = api.connect(self._path(binding["board"]))
         try:
@@ -2458,8 +2338,8 @@ class Mirror:
         if json.loads(binding['snapshot']).get('remote'):
             return self.remote.deliver(op, binding) == receipt
         if self._aurora_kanban is not None:
-            self._aurora_card_cache.pop(binding["task"], None)
-            return self._aurora_receipt(binding, op) == receipt
+            recorded = self._aurora_receipt(binding, op)
+            return recorded is not None and recorded == receipt
         c = self.core._ro_connect(self._path(binding["board"]))
         try:
             return self._receipt(c, binding, op) == receipt

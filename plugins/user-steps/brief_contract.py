@@ -384,9 +384,15 @@ def _match_option_def(
     label: str,
     defs: list[dict[str, Any]],
     extracted_details: dict[str, dict[str, Any]],
+    *,
+    claimed: set[int] | None = None,
 ) -> dict[str, Any]:
     """Find best matching consequence/recommended metadata for one choice, merging
-    extracted details with markdown-parsed option definitions."""
+    extracted details with markdown-parsed option definitions.
+
+    ``letter`` is the choice's own source identity (an explicit "A —" prefix or a bare-letter label), never a
+    display letter invented from the choice order. ``claimed`` collects the indexes of ``defs`` already bound
+    to a choice. The result carries ``source_letter``/``def_index`` of the matched definition, if any."""
     low = label.casefold().strip()
     ext_hit: dict[str, Any] = {}
     if low in extracted_details:
@@ -398,16 +404,23 @@ def _match_option_def(
                 break
 
     def_hit: dict[str, Any] = {}
+    def_index = -1
     if letter:
-        for d in defs:
+        for i, d in enumerate(defs):
             if d.get("letter") == letter or d.get("code") == letter:
-                def_hit = d
+                def_hit, def_index = d, i
                 break
-    if not def_hit:
-        for d in defs:
-            dl = str(d.get("label") or "").casefold().strip()
-            if dl and (dl == low or dl in low or low in dl):
-                def_hit = d
+    if not def_hit and not _is_bare_code_label(label):
+        # Exact label identity beats containment, so "Keep" cannot claim "Keep backups and logs".
+        for exact in (True, False):
+            for i, d in enumerate(defs):
+                if claimed is not None and i in claimed:
+                    continue
+                dl = str(d.get("label") or "").casefold().strip()
+                if dl and (dl == low if exact else (dl in low or low in dl)):
+                    def_hit, def_index = d, i
+                    break
+            if def_hit:
                 break
 
     if not ext_hit and not def_hit:
@@ -416,7 +429,22 @@ def _match_option_def(
         "label": ext_hit.get("label") or def_hit.get("label") or label,
         "consequence": ext_hit.get("consequence") or def_hit.get("consequence") or "",
         "recommended": bool(ext_hit.get("recommended") is True or def_hit.get("recommended") is True),
+        "source_letter": str(def_hit.get("letter") or "") if def_hit else "",
+        "def_index": def_index,
     }
+
+
+def _option_for_letter(
+    options: list[dict[str, Any]],
+    letter: str,
+    source_letters: dict[str, str] | None,
+) -> dict[str, Any] | None:
+    """The option a source letter ("Recommend: A") names. With parsed source definitions (``source_letters`` is a
+    dict, possibly empty) only an option bound to that source option qualifies; a display letter is layout and
+    never stands in. Without source definitions (None) the display letter is all there is."""
+    if source_letters is None:
+        return next((o for o in options if o["letter"] == letter), None)
+    return next((o for o in options if source_letters.get(o["choice_id"]) == letter), None)
 
 
 def extract_recommendation(
@@ -425,8 +453,12 @@ def extract_recommendation(
     *,
     explicit_reason: str = "",
     sections: dict[str, str] | None = None,
+    source_letters: dict[str, str] | None = None,
 ) -> dict[str, str] | None:
-    """Resolve recommendation {choice_id, letter, reason} and mark options[].recommended consistently."""
+    """Resolve recommendation {choice_id, letter, reason} and mark options[].recommended consistently.
+
+    ``source_letters`` maps choice_id to the letter of the source option definition that choice matched, so a
+    source "Recommend: A" follows that option through any reordering/relettering of the displayed choices."""
     secs = sections if sections is not None else extract_sections(text)
     rec_text = _flat(re.split(r"\n[ \t]*\n", secs.get("recommend", ""), maxsplit=1)[0]) if secs.get("recommend") else ""
     reason = _flat(explicit_reason)
@@ -452,13 +484,13 @@ def extract_recommendation(
         )
         if m:
             cand_letter = m.group(1).upper()
-            if any(o["letter"] == cand_letter for o in options):
+            if _option_for_letter(options, cand_letter, source_letters) is not None:
                 rec_letter = cand_letter
                 if not reason:
                     reason = _flat(m.group(2) or m.group(3) or "").strip(" .:-—–")
 
     if rec_letter:
-        rec_opt = next((o for o in options if o["letter"] == rec_letter), None)
+        rec_opt = _option_for_letter(options, rec_letter, source_letters)
 
     if rec_opt is None:
         marked = [o for o in options if o.get("recommended") is True]
@@ -685,11 +717,33 @@ def build_brief(
     hr_choices = hr.get("choices") if isinstance(hr.get("choices"), list) else []
 
     brief_options: list[dict[str, Any]] = []
+    source_letters: dict[str, str] = {}
     pickable = [c for c in choices_list if c.get("id") != "answer-text"]
-    for idx, ch in enumerate(pickable):
+    # Source identity first: an explicit letter on the choice, a bare-letter label, or the option's own label.
+    # The display letter below is only layout; it must never select a source definition, or reordering the
+    # canonical choices would attach another option's consequence and recommendation.
+    parsed_choices: list[tuple[str, str, bool, str]] = []
+    for ch in pickable:
         own_letter, clean_label, tag_rec = _clean_choice_label(str(ch.get("label") or ""))
+        bare = _BARE_CODE.match(_flat(clean_label))
+        ident = own_letter or (bare.group(1).upper() if bare and bare.group(1).isalpha() else "")
+        parsed_choices.append((own_letter, clean_label, tag_rec, ident))
+    matches: list[dict[str, Any]] = []
+    claimed: set[int] = set()
+    for own_letter, clean_label, _tag_rec, ident in parsed_choices:
+        if not ident and _is_bare_code_label(clean_label):
+            m: dict[str, Any] = {}  # a bare number names no option label
+        else:
+            m = _match_option_def(ident, clean_label, defs, extracted_details, claimed=claimed)
+        if m.get("def_index", -1) >= 0:
+            claimed.add(m["def_index"])
+        matches.append(m)
+    for idx, ch in enumerate(pickable):
+        own_letter, clean_label, tag_rec, _ident = parsed_choices[idx]
         letter = own_letter or chr(65 + idx) if idx < 26 else str(idx + 1)
-        matched = _match_option_def(letter, clean_label, defs, extracted_details)
+        matched = matches[idx]
+        if matched.get("source_letter"):
+            source_letters[str(ch.get("id") or f"answer-{idx}")] = matched["source_letter"]
         hr_opt = hr_choices[idx] if idx < len(hr_choices) and isinstance(hr_choices[idx], dict) else {}
         consequence = _flat(
             ch.get("explain")
@@ -718,6 +772,7 @@ def build_brief(
         brief_options,
         explicit_reason=str(ext.get("recommend_reason") or ""),
         sections=secs,
+        source_letters=source_letters if any(d.get("letter") for d in defs) else None,
     )
 
     # 5. Context

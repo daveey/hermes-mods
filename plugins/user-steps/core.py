@@ -2381,6 +2381,19 @@ def _process_reply(reply: str, session_id: str, *, user_msg: str, llm: Optional[
                     pass
                 published.append({**step, "verbatim_span": r["verbatim_span"]})
     if published and framed:
+        # Every published request is checked, not only freshly minted ones: a reused open ask whose canonical
+        # brief is still incomplete (needs_context) must stay prose, and frame() cannot resolve a step that
+        # carries only a requestId.
+        if action_store is not None:
+            for p in published:
+                if p.get("id") in no_collapse_ids or not p.get("requestId"):
+                    continue
+                try:
+                    pub_req = action_store.get(action_owner, p["requestId"])
+                except ActionError:
+                    continue
+                if pub_req.get("kind") != "approval" and not _brief_contract.brief_allows_collapse(pub_req):
+                    no_collapse_ids.add(p.get("id"))
         collapsible = [p for p in published if p.get("id") not in no_collapse_ids]
         if collapsible:
             text = frame(text, collapsible, session_id, reserve=reserve if text == reply else None)

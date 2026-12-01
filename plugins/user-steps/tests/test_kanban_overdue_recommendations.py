@@ -110,7 +110,7 @@ def test_needs_david_physically_never_recommends_release(tmp_path, monkeypatch):
     now = int(time.time())
     db.execute(
         "INSERT INTO tasks VALUES (?,?,?,?,?,?,?,?)",
-        ("t_phys", "BB-212 drop-in part 5b", "Body", "triage", None, None, "default", "sess-1"),
+        ("t_phys", "Example task", "Body", "triage", None, None, "default", "sess-1"),
     )
     db.execute(
         "INSERT INTO task_events(task_id, kind, payload, run_id, created_at) VALUES (?,?,?,?,?)",

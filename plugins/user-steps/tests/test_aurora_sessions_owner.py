@@ -172,7 +172,7 @@ def test_stale_watch_chat_facts_uses_aurora(tmp_path, monkeypatch):
             "sess-1": {
                 "id": "sess-1",
                 "profile_name": "default",
-                "title": "Update Metta-AI references to softmax",
+                "title": "Rename project references",
                 "last_activity_at": 1796096123.5,
             }
         },
@@ -184,6 +184,6 @@ def test_stale_watch_chat_facts_uses_aurora(tmp_path, monkeypatch):
     facts = sw.chat_facts(core, owner, local_gateway="install:gw", owner_db=lambda _o: home / "state.db")
     assert facts == {
         "status": "found",
-        "title": "Update Metta-AI references to softmax",
+        "title": "Rename project references",
         "lastTurnAt": 1796096123.5,
     }
