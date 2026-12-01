@@ -5,6 +5,33 @@ composer. This extends the existing user-steps ledger; it does not add a competi
 queue. Transcript directives are passive receipts retaining their original text.
 Agent progress remains separate and collapsed.
 
+## Aurora compatibility and safety limits
+
+Aurora session and user-step SQL reads use the supported `pg_bridge.open_user_steps_pg(path,
+read_only=True, timeout=...)` contract. The bridge forwards fresh reads with the caller's authorization;
+it does not share SQL results between tokens or cache action/CAS reads. Session-panel and runners can
+consume this bridge without creating a local actions database. SQLite compatibility PRAGMAs/DDL still
+go to the server's existing compatibility handler rather than a new client shortcut.
+
+Aurora Kanban decision delivery is currently unavailable: it returns 503 before any comment or lifecycle
+write. The separate comment/action adapter has no atomic operation-keyed committed-effect receipt;
+comment presence, card status and a successful transport response do not prove a particular decision
+committed. This is deliberate containment, not a claim of restored Aurora action support. Existing
+SQLite transactional Release / Archive / Keep parked delivery remains supported. Automated Replan is
+not offered in either store: SQLite's partial create/link fallback is removed rather than reporting a
+false success. Non-converging stops recommend Keep parked pending an owner-prepared bounded plan;
+physical stops keep their human-step recommendation. Stale Replan bindings fail 409 before any effect.
+
+Mutable card/session/descendant reads are fresh, including action validation/readback. Long terminal,
+missing-session, tip and positive-session caches from the live overlay are superseded, not deployed:
+reopen, new-session, compression and auth changes must not wait for a TTL. Reconciliation retains its
+version/signature skip and filters terminal canonical bindings before polling bound cards; this limits
+avoidable work without putting cached source rows on the authorization path.
+
+Tests: `tests/test_kanban_aurora_safety.py`, `tests/test_pg_bridge_read_contract.py` and
+`tests/test_brief_option_identity.py` exercise these boundaries with disposable state and a loopback fake
+CP, not production writes or a live Desktop.
+
 ## Event-driven outcome controls
 
 Committed ledger/request changes enqueue a stored-outcome refresh; retry-only operation metadata does not.
