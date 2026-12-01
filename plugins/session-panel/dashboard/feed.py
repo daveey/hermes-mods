@@ -346,6 +346,7 @@ class Feed:
         self._refresh_requests = queue.SimpleQueue()
         self._refresh_targets: set[str] = set()
         self._active_refresh: set[str] = set()
+        self._vouched_sessions: set[str] = set()
         # [daveey 2026-11-22] "no polling. Update only when the data changes": the producer threads sleep on these.
         self._wake = threading.Event()       # a pass is due: a source file changed, or a read found no bundle
         self._cold = threading.Event()       # ...the latter: a reader is waiting, skip the write-burst debounce
@@ -485,15 +486,16 @@ class Feed:
         if self._successor is not None:
             return self._current().changes_packet(sessions, since=since, epoch=epoch,
                                                   subscriber=subscriber, visible_session=visible_session)
+        coordinator = getattr(self, '_source_coordinator', None)
+        lane = getattr(self, '_board_lane', None)
         now = self.clock()
         refresh = []
         if subscriber:
             self._panel_updates.put((subscriber, visible_session, now + 75.0))
             self._board.set()
-            lane = getattr(self, '_board_lane', None)
             if lane is not None:
                 lane.service_wake.set()
-            if visible_session:
+            if visible_session and coordinator is None and lane is None:
                 held = self.bundles.get(visible_session)
                 if (held is None or visible_session in self._carried
                         or not self._bundle_fresh(visible_session, now)
@@ -501,7 +503,6 @@ class Feed:
                     refresh.append(visible_session)
         wanted = tuple(dict.fromkeys(sessions))[:MAX_REQUEST]
         self._board_demands.put((wanted, now + 75.0))
-        lane = getattr(self, '_board_lane', None)
         if lane is not None:
             lane.service_wake.set()
         self._registrations.put(wanted)
@@ -512,7 +513,7 @@ class Feed:
             self._wake.set()  # interest renewal/demand is background-only
         current, rev, entries, header = self._wire
         reset = epoch != current
-        if 0 < len(wanted) <= 4:
+        if coordinator is None and lane is None and 0 < len(wanted) <= 4:
             for s in wanted:
                 if s in self.bundles and not self._bundle_fresh(s, now):
                     refresh.append(s)
@@ -585,6 +586,7 @@ class Feed:
             self._registrations = getattr(prev, '_registrations', self._registrations)
             self._refresh_requests = getattr(prev, '_refresh_requests', self._refresh_requests)
             self._refresh_targets = set(getattr(prev, '_refresh_targets', ())) & set(self.interest)
+            self._vouched_sessions = set()
             self._panel_updates = getattr(prev, '_panel_updates', self._panel_updates)
             self._board_demands = getattr(prev, '_board_demands', self._board_demands)
             self._board_requested = dict(getattr(prev, '_board_requested', {}))
@@ -698,6 +700,7 @@ class Feed:
         self._reissue.discard(s)
         self._refresh_targets.discard(s)
         self._active_refresh.discard(s)
+        self._vouched_sessions.discard(s)
         for lane in (getattr(self, '_budgets', None) or {}).values():
             lane.pop(s, None)
 
@@ -1428,8 +1431,9 @@ class Feed:
             visible = any(s == session and expires > now for s, expires in self._panel_subscribers.values())
             requested = session in getattr(self, '_active_refresh', ())
             age_refreshed = bundle['computed_at'] - prev['bundle']['computed_at'] >= self.full_every_s * 0.5
+            not_yet_vouched = session not in getattr(self, '_vouched_sessions', ())
             repush = (board_refresh and not source_stale and (visible or requested)
-                      and (not prev_was_fresh or age_refreshed))
+                      and (not prev_was_fresh or not_yet_vouched or age_refreshed))
             if not repush:
                 prev.update(bundle=bundle, refs=refs, lineage=set(bundle['lineage']), source_stale=source_stale)
                 return False
@@ -1441,7 +1445,8 @@ class Feed:
 
     def _publish(self, computed: dict[str, dict], *, heartbeat: bool = False, canonical_only: bool = False,
                  age_only: bool = False, observations: Optional[dict] = None, watch_tokens=None,
-                 _projections=None, _snapshot_store=None, _results=None, authoritative: bool = False) -> dict[str, dict]:
+                 board_lane=None, _projections=None, _snapshot_store=None, _results=None,
+                 authoritative: bool = False) -> dict[str, dict]:
         """Store what was computed and push one batch (or a heartbeat when nothing changed and one is due)."""
         owner = getattr(self, '_source_coordinator', None)
         if owner is not None and not canonical_only and not age_only and _projections is None:
@@ -1499,6 +1504,12 @@ class Feed:
                         if flight is not None and flight.bundle is b:
                             self._flights.pop(s)
                     changed = {s: self.bundles[s]['bundle'] for s, b in computed.items() if s in self.interest and self._store(s, b, canonical_only=canonical_only, authoritative=authoritative)}
+                    if board_lane is not None:
+                        for s in computed:
+                            held_s = self.bundles.get(s)
+                            if (held_s is not None and not held_s.get('source_stale')
+                                    and s not in board_lane.pending and s not in self._board_dirty):
+                                self._board_failures.discard(s)
                     for s, projection in (_projections or {}).items():
                         with _snapshot_store.publication(projection.admission) as current:
                             held_projection = (self.bundles.get(s) or {}).get('board_projection')
@@ -1577,6 +1588,8 @@ class Feed:
                                      == self.receipt_module.encode(json.loads(receipt_entries[p['session']][2]))],
                                 callback_completed)
                     self.last_emit = now
+                    with self.lock:
+                        self._vouched_sessions = set(fresh)
                     if _results is not None:
                         for s in changed:
                             if s in _results:
@@ -1649,7 +1662,9 @@ class Feed:
                         self._refresh_targets.add(s)
 
     def _drain_panel_updates(self, now: float) -> set[str]:
-        """Take in mounted-panel leases from HTTP handlers without colliding with BoardLane."""
+        """Take in mounted-panel leases when no BoardLane or SourceCoordinator owns them."""
+        if getattr(self, '_source_coordinator', None) is not None or getattr(self, '_board_lane', None) is not None:
+            return set()
         requested: set[str] = set()
         with self.lock:
             while True:
@@ -1663,15 +1678,6 @@ class Feed:
                 else:
                     self._panel_subscribers.pop(subscriber, None)
             self._panel_subscribers = {k: v for k, v in self._panel_subscribers.items() if v[1] > now}
-            lane = getattr(self, '_board_lane', None)
-            if lane is not None and requested:
-                active = getattr(lane, 'active', ())
-                pending = getattr(lane, 'pending', ())
-                self._board_dirty.update(
-                    s for s in requested if s in self.interest and s in self.bundles
-                    and (s in self._carried or now - self.bundles[s]['bundle']['computed_at'] > self.full_every_s)
-                    and s not in active and s not in pending
-                )
         return requested
 
     def _panel_dirty(self, watched: list[str]) -> set[str]:
@@ -1752,13 +1758,15 @@ class Feed:
 
     def _visible_deadlines(self, now: float) -> dict[str, float]:
         """Keep mounted visible panels with open work fresh before the 60s client TTL expires."""
+        if getattr(self, '_source_coordinator', None) is not None:
+            return {}
         with self.lock:
             visible = {s for s, expires in self._panel_subscribers.values() if expires > now}
             if not visible:
                 return {}
             deadlines: dict[str, float] = {}
             for s in visible:
-                if s not in self.interest or s in self.failures:
+                if s not in self.interest or s in self.failures or s in self._board_dirty or s in self._board_failures:
                     continue
                 held = self.bundles.get(s)
                 if held is None or held.get('source_stale'):
@@ -1780,6 +1788,8 @@ class Feed:
         # Time-derived presentation is reduced from held inputs by beat().
         with self.lock:
             missing = any(s not in self.bundles and s not in self.failures for s in self.interest)
+            refresh_pending = (getattr(self, '_source_coordinator', None) is None
+                               and any(s in self.interest for s in self._refresh_targets))
         ats = [at for at in (getattr(self, n, None) for n in
                              ('_admission_retry_at', '_hydrate_retry_at', '_reconcile_retry_at')) if at is not None]
         retry_wait = max(0.0, min(ats) - now) if ats else None
@@ -1808,7 +1818,7 @@ class Feed:
         if visible:
             wait = max(0., min(visible.values()) - now)
             retry_wait = wait if retry_wait is None else min(wait, retry_wait)
-        return (0.0 if missing else retry_wait), (None if decide_at is None else max(0.0, decide_at - now))
+        return (0.0 if (missing or refresh_pending) else retry_wait), (None if decide_at is None else max(0.0, decide_at - now))
 
     def idle_wait(self) -> float:
         """How long the event-driven loop sleeps when no file is written: to the liveness heartbeat, or sooner when
