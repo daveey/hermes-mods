@@ -1,0 +1,794 @@
+"""Tests for Net Product Value / overhead separation and pool-llm headroom + val/Mtok concurrency guidance."""
+from __future__ import annotations
+
+import importlib.util
+import json
+import sqlite3
+from pathlib import Path
+
+import pytest
+
+from throughput_under_test import (
+    cards as C,
+    cli as CLI,
+    concurrency as CG,
+    overhead as OV,
+    series as SE,
+    slotgate as SG,
+    store as ST,
+    throttle as T,
+    value_scorer as VSCR,
+    value_series as VSER,
+    value_store as VST,
+)
+
+NOW = 1_800_000_030.0
+END = int(NOW) // 60 * 60
+
+
+# ── 1. Overhead classification ────────────────────────────────────────────────────────────────────
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"title": "Fix anything", "lane": "hermes"},
+        {"title": "Cleanup task", "lane": "meta"},
+        {"title": "Infra maintenance", "lane": "system"},
+        {"title": "Independent exact-head review PR #42 @abcdef"},
+        {"title": "Independent exact-head re-review PR #42"},
+        {"title": "Independent exact-head delta review PR #42"},
+        {"title": "Independent exact-head source review PR #42"},
+        {"title": "Independent delta review PR #42"},
+        {"title": "Retro exact-head reviews for sprint"},
+        {"title": "PR #128 review: check diff"},
+        {"title": "Delta re-review for PR #99"},
+        {"title": "Replan nonconverging card t_01a1b2c3"},
+        {"title": "auto_replan_prerequisite for t_999"},
+        {"title": "Alarm: worker-3 disk utilization > 90%"},
+        {"title": "Alert: hub gateway latency spike"},
+        {"title": "pickup stalled on worker-2"},
+        {"title": "pickup queue full on hub"},
+        {"title": "hermes-desktop-probe live UI check"},
+        {"title": "selfheal-probe worker-a1"},
+        {"title": "worker-scaler drain-stuck on worker-a2"},
+        {"title": "worker-scaler:canary on worker-a1"},
+        {"title": "Heartbeat check for worker-2"},
+        {"title": "Ship ceremony for PR #420"},
+        {"title": "Merge gate verification"},
+        {"title": "Stash recovery on worker-4"},
+        {"title": "Sync recovery for hermes-mods"},
+        {"title": "Housekeeping: prune stale worktrees"},
+        {"title": "Board triage: unblock stalled queue"},
+        {"title": "Canary run on worker-a2"},
+        {"title": "Healthcheck gateway"},
+        {"title": "Self-heal stalled runner"},
+        {"title": "Coach rule violation audit"},
+        {"title": "Guard check: pre-merge"},
+        {"title": "Routine task", "tags": ["auto_replan_prerequisite"]},
+        {"title": "Routine task", "tags": '["desktop-probe", "ops"]'},
+        {"title": "Routine task", "tags": "worker-scaler:drain-stuck,ops"},
+        {"title": "Routine task", "body": "Triggered by auto_replan_prerequisite hook"},
+    ],
+)
+def test_classify_overhead_catches_hermes_meta_ceremony(kwargs):
+    is_ov, reason = OV.classify_overhead_card(**kwargs)
+    assert is_ov is True, f"expected overhead for {kwargs!r}"
+    assert reason
+    # value_scorer re-exports the unified classifier.
+    assert VSCR.classify_overhead_card(**kwargs)[0] is True
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"title": "BabyBear: add checkout discount banner", "lane": "babybear"},
+        {"title": "Coglet: fix audio replay glitch on mobile", "lane": "coglet"},
+        {"title": "AskEve: improve onboarding questionnaire", "lane": "askeve"},
+        {"title": "Research: benchmark MoE routing latency", "lane": "research"},
+        {"title": "Games: add daily chess puzzle mode", "lane": "games"},
+        {"title": "Build value ledger and REST API", "body": "Ship SQLite ledger + tests"},
+        {"title": "Optimize query planner for large tables", "tags": ["perf", "sql"]},
+        {"title": "Revert broken cache invalidation from t_feat"},
+        # Regression #1: product cards whose bodies mention landing checklists (exact-head review / ship-only-guard)
+        {
+            "title": "coglet: M1 hello coglet",
+            "body": "Checklist:\n- Run independent exact-head review before merge\n- Comply with ship-only-guard",
+        },
+        {
+            "title": "coglet: full LLM gateway",
+            "body": "Landing rules: independent exact-head review and ship-only-guard verified.",
+        },
+        {
+            "title": "Land softmax-universe/babybear PR #389",
+            "body": "Requires independent exact-head review on exact head commit.",
+        },
+        # Regression #1b: implementation cards revising work per independent review
+        {
+            "title": "coglet: revise ADR0016 PR80 per independent review (runtime extension catalog + renumber)",
+            "body": "Address feedback from independent review.",
+        },
+    ],
+)
+def test_classify_overhead_preserves_real_product_cards(kwargs):
+    is_ov, reason = OV.classify_overhead_card(**kwargs)
+    assert is_ov is False, f"product card misclassified as overhead ({reason}): {kwargs!r}"
+    assert reason == ""
+
+
+# ── 2. Cards, series.build, value_series separation ───────────────────────────────────────────────
+
+def _make_rich_replica(path: Path) -> sqlite3.Connection:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    c = sqlite3.connect(str(path))
+    c.executescript(
+        """
+        CREATE TABLE tasks (
+            id TEXT PRIMARY KEY,
+            title TEXT,
+            body TEXT,
+            lane TEXT,
+            tags TEXT,
+            status TEXT,
+            created_at REAL,
+            created_on TEXT,
+            completed_at REAL
+        );
+        CREATE TABLE task_events (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            task_id TEXT,
+            kind TEXT,
+            payload TEXT,
+            created_at REAL
+        );
+        CREATE INDEX idx_events_task ON task_events(task_id, created_at);
+        """
+    )
+    return c
+
+
+def test_cards_and_series_separate_product_from_overhead(tmp_path):
+    rep_dir = tmp_path / "sync-shadow"
+    c = _make_rich_replica(rep_dir / "default.db")
+    t_base = END - 600
+    rows = [
+        # 2 real product cards
+        ("t_p1", "BabyBear: add checkout flow", "", "babybear", "[]", "done", t_base, "hub", t_base + 60),
+        ("t_p2", "Coglet: fix audio sync", "", "coglet", "[]", "done", t_base + 10, "worker-1", t_base + 120),
+        # 8 Hermes/meta overhead cards (80% overhead!)
+        ("t_o1", "Independent exact-head review PR #42", "", "hermes", "[]", "done", t_base + 5, "hub", t_base + 65),
+        ("t_o2", "Replan nonconverging card t_p1", "", None, '["auto_replan_prerequisite"]', "done", t_base + 15, "hub", t_base + 70),
+        ("t_o3", "Alarm: worker-1 disk high", "", None, "[]", "done", t_base + 20, "hub", t_base + 75),
+        ("t_o4", "hermes-desktop-probe smoke test", "", None, "[]", "done", t_base + 25, "hub", t_base + 80),
+        ("t_o5", "Ship ceremony for PR #99", "", None, "[]", "done", t_base + 30, "hub", t_base + 85),
+        ("t_o6", "Heartbeat check worker-2", "", None, "[]", "done", t_base + 35, "hub", t_base + 90),
+        ("t_o7", "Housekeeping: clean worktrees", "", "hermes", "[]", "done", t_base + 40, "hub", t_base + 95),
+        ("t_o8", "Guard check: pre-merge", "", None, "[]", "done", t_base + 45, "hub", t_base + 100),
+    ]
+    c.executemany("INSERT INTO tasks VALUES (?,?,?,?,?,?,?,?,?)", rows)
+    for tid, *_ in rows:
+        gw = "worker-1" if tid == "t_p2" else "hub"
+        c.execute(
+            "INSERT INTO task_events(task_id, kind, payload, created_at) VALUES (?,?,?,?)",
+            (tid, "claimed", json.dumps({"holder": gw}), t_base + 50),
+        )
+    c.commit()
+    c.close()
+
+    cards = C.Cards(tmp_path, known=lambda: {"hub", "worker-1"}, clock=lambda: NOW, replica_dir=rep_dir)
+    ev = cards.events()
+    assert ev["has_classification"] is True
+    assert len(ev["done"]) == 10
+    assert len(ev["product_done"]) == 2
+    assert len(ev["overhead_done"]) == 8
+    # Tuple unpacking compatibility + metadata attributes on CardEvent.
+    t0, gw0 = ev["done"][0]
+    assert isinstance(t0, float) and isinstance(gw0, str)
+    assert any(e.is_overhead and e.lane == "hermes" and e.overhead_reason for e in ev["done"])
+    assert any((not e.is_overhead) and e.lane == "babybear" for e in ev["done"])
+
+    st = ST.Store(tmp_path / "series.sqlite")
+    st.put("hub", "tokens_io", [(END - 60, 1_000_000.0)])
+    val_sum = {"net": 8.0, "net_product_value": 8.0, "val_per_mtok": 8.0}
+    payload = SE.build(st, ev, ["hub", "worker-1"], "hub", "1h", now=NOW, value_summary=val_sum)
+
+    # Preserve exact 6 legacy keys in payload["series"].
+    assert set(payload["series"]) == {"tokens_io", "tokens_cache", "sess_in", "sess_out", "cards_in", "cards_out"}
+    assert sum(payload["series"]["cards_out"]["hub"]) + sum(payload["series"]["cards_out"]["worker-1"]) == 10
+    assert sum(payload["product_cards_out"]["hub"]) == 1
+    assert sum(payload["product_cards_out"]["worker-1"]) == 1
+    assert sum(payload["overhead_cards_out"]["hub"]) == 8
+    assert sum(payload["overhead_cards_out"]["worker-1"]) == 0
+
+    ps = payload["product_summary"]
+    assert ps["product_cards"] == 2
+    assert ps["overhead_cards"] == 8
+    assert ps["total_cards"] == 10
+    assert ps["overhead_ratio_pct"] == pytest.approx(80.0)
+    assert ps["product_cards_per_min"] == pytest.approx(2 / 60.0, rel=1e-3)
+    assert ps["overhead_cards_per_min"] == pytest.approx(8 / 60.0, rel=1e-3)
+    assert ps["net_value"] == pytest.approx(8.0)
+    assert ps["val_per_mtok"] == pytest.approx(8.0)
+
+
+def test_value_series_excludes_overhead_from_headline_and_reports_ratio(tmp_path):
+    vs = VST.ValueStore(tmp_path / "value.sqlite")
+    ts = ST.Store(tmp_path / "series.sqlite")
+    ts.put("hub", "tokens_io", [(END - 300, 2_000_000.0)])
+
+    # 3 product cards + 22 overhead cards => 88.0% overhead (matches live audit evidence).
+    for i in range(3):
+        iid = f"card:t_prod_{i}"
+        vs.upsert_item(
+            iid, kind="card", title=f"BabyBear feature #{i}", gateway="hub",
+            created_at=NOW - 1200, completed_at=NOW - 300 + i,
+            est_value=4.0, settled_value=4.0, delivery_factor=1.0,
+            status="settled", scorer_model="fake-fast", now=NOW,
+        )
+        vs.record_event(
+            f"settled:{iid}", item_id=iid, item_kind="card", event_kind="settled",
+            delta=4.0, raw_score=4.0, gateway="hub", title=f"BabyBear feature #{i}",
+            rationale="Delivered", created_at=NOW - 300 + i,
+        )
+    for i in range(22):
+        iid = f"card:t_meta_{i}"
+        title = f"Independent exact-head review PR #{100 + i}"
+        vs.upsert_item(
+            iid, kind="card", title=title, gateway="hub",
+            created_at=NOW - 1100, completed_at=NOW - 200 + i,
+            est_value=0.0, settled_value=0.0, delivery_factor=1.0,
+            status="settled", scorer_model="deterministic", now=NOW,
+        )
+    # Even if an old overhead card had a stray positive event, value_series must exclude it from product value!
+    vs.record_event(
+        "stray:card:t_meta_0", item_id="card:t_meta_0", item_kind="card", event_kind="settled",
+        delta=9.0, raw_score=9.0, gateway="hub", title="Independent exact-head review PR #100",
+        rationale="Stray legacy event", created_at=NOW - 200,
+    )
+
+    out = VSER.build(vs, "1h", machines=["hub"], local="hub", token_store=ts, now=NOW)
+    s = out["summary"]
+    assert s["net"] == pytest.approx(12.0)  # 3 * 4.0, stray overhead 9.0 excluded!
+    assert s["net_product_value"] == pytest.approx(12.0)
+    assert s["val_per_mtok"] == pytest.approx(6.0)  # 12.0 / 2.0 Mtok
+    assert s["product_cards"] == 3
+    assert s["overhead_cards"] == 22
+    assert s["overhead_ratio_pct"] == pytest.approx(88.0)
+
+    chip = VSER.chip_summary(vs, token_store=ts, now=NOW)
+    assert chip["net_product_value"] == pytest.approx(12.0)
+    assert chip["val_per_mtok"] == pytest.approx(6.0)
+    assert chip["product_cards"] == 3
+    assert chip["overhead_cards"] == 22
+    assert chip["overhead_ratio_pct"] == pytest.approx(88.0)
+
+
+def test_aurora_enriched_cards_and_bare_fallback(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_AURORA_KANBAN", "1")
+    monkeypatch.setenv("HERMES_AURORA_CP_URL", "http://127.0.0.1:8780")
+    monkeypatch.setenv("HERMES_AURORA_CP_TOKEN", "tok")
+
+    def fake_cp(base_url, token, method, endpoint, payload=None, params=None, timeout=15.0):
+        return {
+            "created": [
+                {"t": END - 120, "gw": "hub", "lane": "babybear", "title": "Ship feature"},
+                {"t": END - 110, "gw": "hub", "lane": "hermes", "title": "PR #10 review"},
+            ],
+            "done": [
+                {"t": END - 60, "gw": "worker-1", "lane": "babybear", "title": "Ship feature"},
+                {"t": END - 55, "gw": "hub", "lane": "hermes", "title": "PR #10 review"},
+            ],
+        }
+
+    monkeypatch.setattr(C, "_cp_request", fake_cp)
+    ev = C.Cards(tmp_path, clock=lambda: NOW).events()
+    assert ev["has_classification"] is True
+    assert len(ev["product_done"]) == 1
+    assert len(ev["overhead_done"]) == 1
+    assert ev["product_done"][0].gw == "worker-1"
+    assert ev["overhead_done"][0].is_overhead is True
+
+
+# ── 3. Concurrency steering regimes + live pool-llm headroom + hysteresis ─────────────────────────
+
+def _hr(pct: float | None, healthy: int = 2, cooled: int = 0, total: int = 2, source: str = "llm_pacing_v2") -> dict:
+    return {
+        "headroom_pct": pct,
+        "healthy_routes": healthy,
+        "cooled_down_routes": cooled,
+        "total_routes": total,
+        "providers": {},
+        "source": source,
+    }
+
+
+def test_concurrency_expand_healthy_headroom_and_positive_value():
+    g = CG.compute_guidance(
+        pool_llm_headroom=_hr(85.0),
+        val_per_mtok=4.5,
+        overhead_ratio_pct=20.0,
+        now=NOW,
+    )
+    assert g["state"] == "expand"
+    assert 10 <= g["recommended_max_in_progress"] <= 16
+    assert g["hysteresis_applied"] is False
+
+
+def test_concurrency_contracts_on_zero_or_negative_val_per_mtok():
+    g_neg = CG.compute_guidance(
+        pool_llm_headroom=_hr(90.0),
+        val_per_mtok=-2.5,
+        overhead_ratio_pct=10.0,
+        now=NOW,
+    )
+    assert g_neg["state"] == "contract_negative_value"
+    assert g_neg["recommended_max_in_progress"] == 2
+
+    g_zero = CG.compute_guidance(
+        pool_llm_headroom=_hr(90.0),
+        val_per_mtok=0.0,
+        overhead_ratio_pct=10.0,
+        now=NOW,
+    )
+    assert g_zero["state"] == "contract_negative_value"
+    assert g_zero["recommended_max_in_progress"] <= 4
+
+
+def test_concurrency_contracts_on_critical_or_low_pool_llm_headroom():
+    g_crit = CG.compute_guidance(
+        pool_llm_headroom=_hr(10.0, healthy=1, cooled=1, total=2),
+        val_per_mtok=6.0,
+        overhead_ratio_pct=10.0,
+        now=NOW,
+    )
+    assert g_crit["state"] == "contract_critical_headroom"
+    assert g_crit["recommended_max_in_progress"] == 2
+
+    g_all_cooled = CG.compute_guidance(
+        pool_llm_headroom=_hr(50.0, healthy=0, cooled=2, total=2),
+        val_per_mtok=6.0,
+        overhead_ratio_pct=10.0,
+        now=NOW,
+    )
+    assert g_all_cooled["state"] == "contract_critical_headroom"
+    assert g_all_cooled["recommended_max_in_progress"] == 2
+
+    g_low = CG.compute_guidance(
+        pool_llm_headroom=_hr(22.0),
+        val_per_mtok=6.0,
+        overhead_ratio_pct=10.0,
+        now=NOW,
+    )
+    assert g_low["state"] == "contract_low_headroom"
+    assert g_low["recommended_max_in_progress"] == 4
+
+
+def test_concurrency_caps_expansion_on_high_overhead_ratio():
+    # 88.2% Hermes/meta overhead (audit baseline) must NOT scale to 16 slots even with ample headroom!
+    g_88 = CG.compute_guidance(
+        pool_llm_headroom=_hr(85.0),
+        val_per_mtok=5.0,
+        overhead_ratio_pct=88.2,
+        now=NOW,
+    )
+    assert g_88["state"] == "cap_high_overhead"
+    assert g_88["recommended_max_in_progress"] == 4
+
+    g_78 = CG.compute_guidance(
+        pool_llm_headroom=_hr(85.0),
+        val_per_mtok=5.0,
+        overhead_ratio_pct=78.0,
+        now=NOW,
+    )
+    assert g_78["state"] == "cap_high_overhead"
+    assert g_78["recommended_max_in_progress"] == 6
+
+
+def test_concurrency_respects_zero_cap_and_slotgate_allowance():
+    g_zero_cap = CG.compute_guidance(
+        pool_llm_headroom=_hr(90.0),
+        val_per_mtok=5.0,
+        overhead_ratio_pct=10.0,
+        cap_per_s=0.0,
+        prev_state={"recommended": 12, "at": NOW - 60},
+        now=NOW,
+    )
+    assert g_zero_cap["state"] == "hold_zero_cap"
+    assert g_zero_cap["recommended_max_in_progress"] == 0
+
+    g_sg = CG.compute_guidance(
+        pool_llm_headroom=_hr(90.0),
+        val_per_mtok=5.0,
+        overhead_ratio_pct=10.0,
+        slotgate_allowed=5,
+        now=NOW,
+    )
+    assert g_sg["recommended_max_in_progress"] == 5
+    assert g_sg["slotgate_cap"] == 5
+
+
+def test_concurrency_hysteresis_prevents_4_to_16_oscillation():
+    # Starting from 4 slots with a strong expand signal (raw_target >= 14), must ramp smoothly by +2/step.
+    steps = []
+    prev = {"recommended": 4, "at": NOW - 60}
+    for tick in range(6):
+        g = CG.compute_guidance(
+            pool_llm_headroom=_hr(95.0),
+            val_per_mtok=6.0,
+            overhead_ratio_pct=10.0,
+            prev_state=prev,
+            now=NOW + tick * 60,
+        )
+        steps.append(g["recommended_max_in_progress"])
+        prev = {"recommended": g["recommended_max_in_progress"], "at": NOW + tick * 60}
+    assert steps == [6, 8, 10, 12, 14, 16]
+
+    # Deadband: 1-slot difference stays put when not a critical contraction.
+    g_dead = CG.compute_guidance(
+        pool_llm_headroom=_hr(35.0),  # steady raw_target=6
+        val_per_mtok=2.0,
+        overhead_ratio_pct=20.0,
+        prev_state={"recommended": 7, "at": NOW - 60},
+        now=NOW,
+    )
+    assert g_dead["recommended_max_in_progress"] == 7
+    assert g_dead["hysteresis_applied"] is True
+
+
+def test_read_pool_llm_headroom_v2_and_runway_and_aurora_cooldowns(tmp_path, monkeypatch):
+    pacing_path = tmp_path / "llm_pacing.json"
+    # v2 format: anthropic (u7=20, u5=10 -> 0.8*0.9=72%), openai-codex (u7=50, u5=0 -> 50%) => avg 61.0%
+    pacing_path.write_text(
+        json.dumps(
+            {
+                "v2": {
+                    "computed_at": NOW - 30,
+                    "pools": {
+                        "anthropic": {
+                            "read_at": NOW - 30,
+                            "at_reserve": False,
+                            "accounts": [
+                                {"id": "a1", "kind": "seven_day", "used": 20.0},
+                                {"id": "a1", "kind": "five_hour", "used": 10.0},
+                            ],
+                        },
+                        "openai-codex": {
+                            "read_at": NOW - 30,
+                            "at_reserve": False,
+                            "accounts": [
+                                {"id": "o1", "kind": "seven_day", "used": 50.0},
+                                {"id": "o1", "kind": "five_hour", "used": 0.0},
+                            ],
+                        },
+                    },
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    hr = CG.read_pool_llm_headroom(tmp_path, NOW, probe_http=False, pacing_file=pacing_path)
+    assert hr["source"] == "llm_pacing_v2"
+    assert hr["headroom_pct"] == pytest.approx(61.0)
+    assert hr["healthy_routes"] == 2
+    assert hr["cooled_down_routes"] == 0
+
+    # Apply Aurora cooldown marking anthropic cooled down -> 1 healthy, 1 cooled, headroom drops to 25.0%
+    cooled = CG._apply_aurora_cooldowns(
+        hr,
+        {"cooldowns": [{"provider": "anthropic", "until": NOW + 300, "active": True}]},
+        NOW,
+    )
+    assert cooled["healthy_routes"] == 1
+    assert cooled["cooled_down_routes"] == 1
+    assert cooled["headroom_pct"] == pytest.approx(25.0)
+
+    # HTTP /v1/router/status parser handles open circuit breaker.
+    parsed_http = CG._parse_pool_llm_status(
+        {
+            "pools": {
+                "anthropic": {"headroom_pct": 80.0, "stale": False, "accounts": 2, "at_reserve": False},
+                "openai-codex": {"headroom_pct": 60.0, "stale": False, "accounts": 2, "at_reserve": False},
+            },
+            "circuit_breaker": {"anthropic": {"open": True, "remaining_s": 120.0}},
+        }
+    )
+    assert parsed_http["source"] == "pool_llm_http"
+    assert parsed_http["healthy_routes"] == 1
+    assert parsed_http["cooled_down_routes"] == 1
+    assert parsed_http["headroom_pct"] == pytest.approx(30.0)
+
+
+# ── 4. fleet-limit.json compatibility, API endpoints, and CLI ─────────────────────────────────────
+
+def test_fleet_limit_preserves_v1_keys_and_adds_concurrency_guidance(tmp_path):
+    st = ST.Store(tmp_path / "series.sqlite")
+    st.set_meta("me", "hub")
+    for k in range(1, 16):
+        st.put("hub", "tokens_io", [(END - 60 * k, 60_000.0)])
+    (tmp_path / "llm_pacing.json").write_text(
+        json.dumps(
+            {
+                "v2": {
+                    "computed_at": NOW - 20,
+                    "pools": {
+                        "anthropic": {
+                            "read_at": NOW - 20,
+                            "at_reserve": False,
+                            "accounts": [{"id": "a1", "kind": "seven_day", "used": 20.0}],
+                        }
+                    },
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    vs = VST.ValueStore(VST.value_path(tmp_path))
+    vs.upsert_item(
+        "card:t_1", kind="card", title="BabyBear checkout", gateway="hub",
+        created_at=NOW - 600, completed_at=NOW - 120,
+        est_value=6.0, settled_value=6.0, delivery_factor=1.0,
+        status="settled", scorer_model="fake", now=NOW,
+    )
+    vs.record_event(
+        "settled:card:t_1", item_id="card:t_1", item_kind="card", event_kind="settled",
+        delta=6.0, raw_score=6.0, gateway="hub", title="BabyBear checkout",
+        rationale="Shipped", created_at=NOW - 120,
+    )
+
+    out = SG.write_fleet_limit(tmp_path, st.path, None, NOW)
+    saved = json.loads(SG.fleet_limit_path(tmp_path).read_text())
+    assert saved == out
+    # Backward-compatible v1 keys for hermes_worker_scaler.py:
+    for key in ("version", "at", "cap_per_s", "rate_per_s", "holding", "mode", "pacing"):
+        assert key in out
+    assert out["version"] == 1
+    assert out["cap_per_s"] is None
+    # New concurrency guidance fields:
+    assert out["concurrency_state"] == "expand"
+    assert out["recommended_max_in_progress"] > CG.DEFAULT_BASE_SLOTS
+    assert out["pool_llm_headroom_pct"] == pytest.approx(80.0)
+    assert out["val_per_mtok"] > 0
+    assert out["overhead_ratio_pct"] == pytest.approx(0.0)
+    assert CG.guidance_path(tmp_path).is_file()
+
+
+def test_api_endpoints_and_cli_expose_product_split_and_concurrency_guidance(tmp_path, monkeypatch):
+    pytest.importorskip("fastapi")
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setenv("HERMES_VALUE_SCORER_OFF", "1")
+    monkeypatch.setattr(SG, "active_runs", lambda: 2)
+
+    (tmp_path / "llm_pacing.json").write_text(
+        json.dumps(
+            {
+                "v2": {
+                    "computed_at": NOW - 20,
+                    "pools": {
+                        "anthropic": {
+                            "read_at": NOW - 20,
+                            "at_reserve": False,
+                            "accounts": [{"id": "a1", "kind": "seven_day", "used": 25.0}],
+                        }
+                    },
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    api_path = Path(__file__).resolve().parents[1] / "dashboard" / "plugin_api.py"
+    spec = importlib.util.spec_from_file_location("throughput_net_val_api_test", api_path)
+    api = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(api)
+    # Prevent background sampler thread from racing with the read-only API assertion.
+    sampler_mod, _ = api._services()
+    monkeypatch.setattr(sampler_mod, "start", lambda *a, **k: None)
+
+    app = FastAPI()
+    app.include_router(api.router, prefix="/api/plugins/throughput")
+    client = TestClient(app)
+
+    r_series = client.get("/api/plugins/throughput/v1/series?range=1h")
+    assert r_series.status_code == 200
+    s_body = r_series.json()
+    assert "product_summary" in s_body
+    assert "product_cards_out" in s_body
+    assert "overhead_cards_out" in s_body
+    assert "concurrency_guidance" in s_body
+
+    r_val = client.get("/api/plugins/throughput/v1/value?range=1h")
+    assert r_val.status_code == 200
+    v_body = r_val.json()
+    assert "concurrency_guidance" in v_body
+    assert "product_cards" in v_body["summary"]
+    assert "overhead_cards" in v_body["summary"]
+
+    r_thr = client.get("/api/plugins/throughput/v1/throttle")
+    assert r_thr.status_code == 200
+    assert "concurrency_guidance" in r_thr.json()
+
+    r_cg = client.get("/api/plugins/throughput/v1/concurrency")
+    assert r_cg.status_code == 200
+    cg_body = r_cg.json()
+    assert isinstance(cg_body["recommended_max_in_progress"], int)
+    assert cg_body["pool_llm_headroom"]["source"] in ("llm_pacing_v2", "llm_pacing_runway", "unavailable")
+
+    # Read-only UI API requests must NOT write/advance persisted hysteresis state!
+    assert not CG.guidance_path(tmp_path).exists()
+
+    # CLI output includes concurrency + product split.
+    t_lines = "\n".join(CLI.status_lines(now=NOW))
+    assert "concurrency:" in t_lines
+    v_lines = "\n".join(CLI.value_status_lines("1h", now=NOW))
+    assert "product split:" in v_lines
+    assert "concurrency:" in v_lines
+
+
+# ── 5. Review regressions (SQL body truncation, rework penalties, Aurora pre-split, HTTP probe, 6h fallback) ──
+
+def test_cards_sql_truncates_body_with_substr(tmp_path, monkeypatch):
+    """Regression #2: Cards._build must truncate body in SQL via SUBSTR rather than transferring full bodies."""
+    rep_dir = tmp_path / "sync-shadow"
+    c = _make_rich_replica(rep_dir / "default.db")
+    huge_body = ("x" * 2000) + " auto_replan_prerequisite"
+    c.execute(
+        "INSERT INTO tasks VALUES (?,?,?,?,?,?,?,?,?)",
+        ("t_big", "BabyBear feature", huge_body, "babybear", "[]", "done", END - 120, "hub", END - 60),
+    )
+    c.commit()
+    c.close()
+
+    seen_sql: list[str] = []
+    real_batch = C.batch_rows
+
+    def spy_batch(conn, sql, width, params=()):
+        seen_sql.append(sql)
+        return real_batch(conn, sql, width, params)
+
+    monkeypatch.setattr(C, "batch_rows", spy_batch)
+    ev = C.Cards(tmp_path, clock=lambda: NOW, replica_dir=rep_dir).events()
+    assert any("SUBSTR(COALESCE(body, ''), 1, 256)" in s for s in seen_sql)
+    # Marker past byte 256 was not transferred, and the product card stays product.
+    assert len(ev["product_done"]) == 1 and len(ev["overhead_done"]) == 0
+
+
+def test_nonconverging_replan_rework_penalty_preserved_in_net_value(tmp_path):
+    """Regression #3: -1.5 rework penalty booked on a product card with a 'Replan nonconverging card' title must NOT be dropped."""
+    vs = VST.ValueStore(tmp_path / "value.sqlite")
+    ts = ST.Store(tmp_path / "series.sqlite")
+    ts.put("hub", "tokens_io", [(END - 300, 1_000_000.0)])
+
+    vs.upsert_item(
+        "card:t_prod", kind="card", title="BabyBear feature", gateway="hub",
+        created_at=NOW - 1200, completed_at=NOW - 300,
+        est_value=6.0, settled_value=6.0, delivery_factor=1.0,
+        status="settled", scorer_model="fake-fast", now=NOW,
+    )
+    vs.record_event(
+        "settled:card:t_prod", item_id="card:t_prod", item_kind="card", event_kind="settled",
+        delta=6.0, raw_score=6.0, gateway="hub", title="BabyBear feature",
+        rationale="Delivered", created_at=NOW - 300,
+    )
+    # Non-converging replan penalty targeting the product card t_prod (booked by value_scorer.py).
+    vs.record_event(
+        "rework:card:t_prod:nonconverging:t_replan",
+        item_id="card:t_prod", item_kind="card", event_kind="rework",
+        delta=-1.5, raw_score=1.5, gateway="hub",
+        title="Replan nonconverging card t_prod",
+        rationale="Non-converging card triggered replan (t_replan)",
+        created_at=NOW - 240,
+    )
+
+    out = VSER.build(vs, "1h", machines=["hub"], local="hub", token_store=ts, now=NOW)
+    assert out["summary"]["gross"] == pytest.approx(6.0)
+    assert out["summary"]["lost"] == pytest.approx(1.5)
+    assert out["summary"]["net"] == pytest.approx(4.5)
+    assert out["summary"]["net_product_value"] == pytest.approx(4.5)
+    assert out["summary"]["val_per_mtok"] == pytest.approx(4.5)
+
+    chip = VSER.chip_summary(vs, token_store=ts, now=NOW)
+    assert chip["lost"] == pytest.approx(1.5)
+    assert chip["net_product_value"] == pytest.approx(4.5)
+    assert chip["val_per_mtok"] == pytest.approx(4.5)
+
+
+def test_aurora_presplit_arrays_honored_alongside_bare_done(tmp_path, monkeypatch):
+    """Regression #4: when /v1/cards/throughput returns bare done/created PLUS product_*/overhead_*, use the pre-split arrays."""
+    monkeypatch.setenv("HERMES_AURORA_KANBAN", "1")
+    monkeypatch.setenv("HERMES_AURORA_CP_URL", "http://127.0.0.1:8780")
+    monkeypatch.setenv("HERMES_AURORA_CP_TOKEN", "tok")
+
+    def fake_cp(base_url, token, method, endpoint, payload=None, params=None, timeout=15.0):
+        return {
+            "created": [[END - 180, "hub"], [END - 170, "hub"]],
+            "done": [[END - 120, "worker-1"], [END - 110, "hub"], [END - 100, "hub"]],
+            "product_created": [[END - 180, "hub"]],
+            "overhead_created": [[END - 170, "hub"]],
+            "product_done": [[END - 120, "worker-1"]],
+            "overhead_done": [[END - 110, "hub"], [END - 100, "hub"]],
+        }
+
+    monkeypatch.setattr(C, "_cp_request", fake_cp)
+    ev = C.Cards(tmp_path, clock=lambda: NOW).events()
+    assert ev["has_classification"] is True
+    assert len(ev["product_created"]) == 1
+    assert len(ev["overhead_created"]) == 1
+    assert len(ev["product_done"]) == 1 and ev["product_done"][0].gw == "worker-1"
+    assert len(ev["overhead_done"]) == 2 and all(e.is_overhead for e in ev["overhead_done"])
+
+
+def test_chip_summary_6h_fallback_reports_360m_card_window_and_series_uses_it(tmp_path):
+    """6h fallback in chip_summary reports card_window_min=360 and excludes pre-6h lookback events."""
+    vs = VST.ValueStore(tmp_path / "value.sqlite")
+    # Put 1 product card 3 hours ago (outside 60m trailing, inside 6h span) and 1 overhead card 6.5h ago (outside 6h span).
+    vs.upsert_item(
+        "card:t_3h", kind="card", title="BabyBear feature", gateway="hub",
+        created_at=NOW - 4 * 3600, completed_at=NOW - 3 * 3600,
+        est_value=5.0, settled_value=5.0, delivery_factor=1.0,
+        status="settled", scorer_model="fake", now=NOW,
+    )
+    vs.upsert_item(
+        "card:t_3h_ov", kind="card", title="Independent exact-head review PR #9", gateway="hub",
+        created_at=NOW - 4 * 3600, completed_at=NOW - 3 * 3600,
+        est_value=0.0, settled_value=0.0, delivery_factor=1.0,
+        status="settled", scorer_model="deterministic", now=NOW,
+    )
+    vs.upsert_item(
+        "card:t_65h_ov", kind="card", title="Independent exact-head review PR #1", gateway="hub",
+        created_at=NOW - 7 * 3600, completed_at=NOW - int(6.5 * 3600),
+        est_value=0.0, settled_value=0.0, delivery_factor=1.0,
+        status="settled", scorer_model="deterministic", now=NOW,
+    )
+
+    chip = VSER.chip_summary(vs, now=NOW)
+    assert chip["product_cards"] == 1
+    assert chip["overhead_cards"] == 1
+    assert chip["card_window_min"] == 360
+
+    st = ST.Store(tmp_path / "series.sqlite")
+    bare_events = {"created": [], "done": [(END - 60, "hub")], "has_classification": False}
+    payload = SE.build(st, bare_events, ["hub"], "hub", "1h", now=NOW, value_summary=chip)
+    assert payload["product_summary"]["product_cards_per_min"] == pytest.approx(round(1 / 360.0, 4))
+    assert payload["product_summary"]["overhead_cards_per_min"] == pytest.approx(round(1 / 360.0, 4))
+
+
+def test_pool_llm_http_probe_fast_breaks_on_connection_error_and_retries_only_on_404(tmp_path, monkeypatch):
+    from urllib.error import HTTPError
+
+    monkeypatch.setenv("HERMES_POOL_LLM_URL", "http://127.0.0.1:18765")
+    seen_urls: list[str] = []
+
+    def fail_conn(req, timeout=0.5):
+        seen_urls.append(req.full_url)
+        raise ConnectionRefusedError("refused")
+
+    monkeypatch.setattr(CG, "urlopen", fail_conn)
+    assert CG._probe_pool_llm_http(tmp_path) is None
+    assert seen_urls == ["http://127.0.0.1:18765/v1/router/status"]
+
+    # On 404 from /v1/router/status, falls through to /status (never /v1/status).
+    seen_urls.clear()
+
+    class _Resp:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def read(self):
+            return json.dumps({"pools": {"anthropic": {"headroom_pct": 70.0, "stale": False}}}).encode()
+
+    def four_oh_four_then_ok(req, timeout=0.5):
+        seen_urls.append(req.full_url)
+        if req.full_url.endswith("/v1/router/status"):
+            raise HTTPError(req.full_url, 404, "not found", {}, None)
+        return _Resp()
+
+    monkeypatch.setattr(CG, "urlopen", four_oh_four_then_ok)
+    res = CG._probe_pool_llm_http(tmp_path)
+    assert res is not None and "pools" in res
+    assert seen_urls == ["http://127.0.0.1:18765/v1/router/status", "http://127.0.0.1:18765/status"]
+

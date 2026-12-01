@@ -188,12 +188,50 @@ def fleet_limit_path(root: Path) -> Path:
     return Path(root) / "cache" / "throughput" / FLEET_FILE
 
 
+def fleet_allowance(root: Path, cap_per_s: Optional[float], now: float) -> Optional[int]:
+    """Fleet-wide slot cap implied by ``cap_per_s`` and the measured tokens-per-slot estimate (None when unmeasured or uncapped)."""
+    if cap_per_s is None:
+        return None
+    if cap_per_s <= 0:
+        return 0
+    est = read_estimate(root, now)
+    if est is None:
+        return None
+    return allowance(cap_per_s, 1.0, est["per_s"])
+
+
 def write_fleet_limit(root: Path, series_db: Path, hub_db: Optional[Path], now: Optional[float] = None) -> dict:
-    """Write the throttle facts the worker autoscaler reads: ``{version, at, cap_per_s, rate_per_s, holding, mode,
-    pacing}`` (``cap_per_s`` None = no cap; ``pacing`` is ``status()["pacing"]["state"]``). Returns what it wrote."""
+    """Write the throttle + concurrency guidance facts the worker autoscaler reads:
+    ``{version, at, cap_per_s, rate_per_s, holding, mode, pacing, recommended_max_in_progress,
+    pool_llm_headroom_pct, val_per_mtok, overhead_ratio_pct, concurrency_state, concurrency_reason,
+    concurrency}`` (``cap_per_s`` None = no cap; ``pacing`` is ``status()["pacing"]["state"]``).
+    Returns what it wrote."""
     now = time.time() if now is None else now
     st = throttle.status(root, series_db, now, hub_db)
     out = {"version": 1, "at": now, "cap_per_s": st["cap_per_s"], "rate_per_s": st["rate_per_s"],
            "holding": bool(st["holding"]), "mode": st["mode"], "pacing": (st.get("pacing") or {}).get("state")}
+    try:
+        from . import concurrency
+
+        guidance = concurrency.evaluate(
+            root,
+            series_db,
+            hub_db=hub_db,
+            now=now,
+            throttle_status=st,
+            slotgate_allowed=fleet_allowance(root, st["cap_per_s"], now),
+            persist=True,
+        )
+        out.update(
+            recommended_max_in_progress=guidance["recommended_max_in_progress"],
+            pool_llm_headroom_pct=(guidance.get("pool_llm_headroom") or {}).get("headroom_pct"),
+            val_per_mtok=guidance.get("val_per_mtok"),
+            overhead_ratio_pct=guidance.get("overhead_ratio_pct"),
+            concurrency_state=guidance.get("state"),
+            concurrency_reason=guidance.get("reason"),
+            concurrency=guidance,
+        )
+    except Exception:
+        pass
     throttle._write_json(fleet_limit_path(root), out)
     return out

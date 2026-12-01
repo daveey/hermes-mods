@@ -111,3 +111,13 @@ test('older Desktop without the filter hook: pills still toggle, nothing registe
   assert.equal(filters.length, 0)
   assert.equal(view.container.querySelector('[data-status="nocards"]'), null)
 })
+
+test('gateWord and gateLines format lane_cap and lane_paused with daily cap progress', () => {
+  const capGate = [{ lane: 'babybear', kind: 'lane_cap', count: 10, admitted_today: 74, admit_per_day: 17, unlinked: {} }]
+  assert.equal(P.gateWord(capGate), 'held at babybear daily card cap')
+  assert.deepEqual(P.gateLines(capGate), ['babybear daily card cap: 10 (74/17 admitted today)'])
+
+  const pausedGate = [{ lane: 'hermes', kind: 'lane_paused', count: 3, admitted_today: 0, admit_per_day: null, unlinked: {} }]
+  assert.equal(P.gateWord(pausedGate), 'held at hermes paused')
+  assert.deepEqual(P.gateLines(pausedGate), ['hermes paused: 3'])
+})

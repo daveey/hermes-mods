@@ -178,3 +178,110 @@ def test_enabled_pg_bridge_failure_never_falls_back_to_sqlite(tmp_path, monkeypa
     monkeypatch.setattr(api.sqlite3, 'connect', lambda *a, **kw: pytest.fail('stale SQLite fallback'))
     with pytest.raises(RuntimeError, match='bridge unavailable'):
         reader.conn(tmp_path / 'actions.sqlite3')
+
+
+def test_aurora_session_rows_uses_batch_fetch_and_propagates_failure(tmp_path, monkeypatch):
+    api, r, rows, calls = _fake_aurora_readers(tmp_path, monkeypatch)
+    fake = sys.modules['hermes_cli.aurora_sessions']
+    rows['s3'] = {'id': 's3', 'parent_session_id': None, 'outcome': {'kind': 'waiting'}}
+    batch_calls = []
+
+    def fake_batch(ids):
+        batch_calls.append(list(ids))
+        return {sid: rows[sid] for sid in ids if sid in rows}
+
+    monkeypatch.setattr(fake, 'get_sessions_batch', fake_batch, raising=False)
+    monkeypatch.setattr(fake, 'get_session', lambda sid: pytest.fail('must use get_sessions_batch when available'))
+    clock = [10.0]
+    monkeypatch.setattr(api.time, 'monotonic', lambda: clock[0])
+
+    # 3 uncached IDs (+ duplicate + missing) -> 1 single batch HTTP call.
+    out = r._aurora_session_outcomes(['s1', 's2', 's3', 'missing', 's1'])
+    assert out == {'s1': {'kind': 'done'}, 's2': {}, 's3': {'kind': 'waiting'}}
+    assert batch_calls == [['s1', 's2', 's3', 'missing']]
+
+    # Warm cache hit within 3s -> 0 additional calls.
+    assert r._aurora_session_outcomes(['s3', 's1', 'missing']) == {'s1': {'kind': 'done'}, 's3': {'kind': 'waiting'}}
+    assert len(batch_calls) == 1
+
+    # Batch read failure propagates and is never cached as deletion.
+    clock[0] += 4.0
+    def fail_batch(ids):
+        raise RuntimeError('batch unavailable')
+    monkeypatch.setattr(fake, 'get_sessions_batch', fail_batch)
+    with pytest.raises(RuntimeError, match='batch unavailable'):
+        r._aurora_session_outcomes(['s1', 's4'])
+    assert 's4' not in r._aurora_sessions_cache
+
+    # Malformed non-dict batch return also fails closed rather than caching deletion.
+    monkeypatch.setattr(fake, 'get_sessions_batch', lambda ids: None)
+    with pytest.raises(TypeError, match='expected dict'):
+        r._aurora_session_outcomes(['s5'])
+    assert 's5' not in r._aurora_sessions_cache
+
+
+def test_inputs_read_batches_subagent_titles_and_isolates_fallback_errors(tmp_path, monkeypatch):
+    inputs = _load('_sp_test_inputs_subagent_batch', 'inputs.py')
+
+    def _fake_annotate(rows):
+        rows[0]['execution_observations'] = [
+            {'identity': {'kind': 'subagent', 'work_id': 'sub-1', 'gateway': 'gw', 'profile': 'default'}},
+            {'identity': {'kind': 'subagent', 'work_id': 'sub-2', 'gateway': 'gw', 'profile': 'default'}},
+        ]
+
+    sub_mod = types.ModuleType('hermes_cli.subagent_session_activity')
+    sub_mod.annotate_subagent_activity = _fake_annotate
+    proc_mod = types.ModuleType('hermes_cli.process_session_activity')
+    proc_mod.annotate_background_activity = lambda rows: rows
+    parent = sys.modules.get('hermes_cli') or types.ModuleType('hermes_cli')
+    monkeypatch.setitem(sys.modules, 'hermes_cli', parent)
+    monkeypatch.setitem(sys.modules, 'hermes_cli.subagent_session_activity', sub_mod)
+    monkeypatch.setitem(sys.modules, 'hermes_cli.process_session_activity', proc_mod)
+
+    fake_as = types.ModuleType('hermes_cli.aurora_sessions')
+    fake_as.is_aurora_primary_enabled = lambda: True
+    batch_calls = []
+    fake_as.get_sessions_batch = lambda ids: batch_calls.append(list(ids)) or {
+        'sub-1': {'id': 'sub-1', 'title': 'Alpha'},
+        'sub-2': {'id': 'sub-2', 'title': 'Beta'},
+    }
+    monkeypatch.setitem(sys.modules, 'hermes_cli.aurora_sessions', fake_as)
+    monkeypatch.setattr(parent, 'aurora_sessions', fake_as, raising=False)
+
+    class FakeReader:
+        home_context = None
+
+        def state_db(self):
+            return tmp_path / 'state.db'
+
+        def conn(self, _path):
+            return None
+
+        def _aurora_session_outcomes(self, ids):
+            return {'sess-1': {}} if 'sess-1' in ids else {}
+
+        def user_step_requests(self, _session, _lineage):
+            return []
+
+    # 1. Happy path: 1 batch call for both subagents.
+    out = inputs.read(FakeReader(), 'sess-1', ['sess-1'])
+    assert [s['title'] for s in out['subagents']] == ['Alpha', 'Beta']
+    assert batch_calls == [['sub-1', 'sub-2']]
+    assert 'subagent title unavailable' not in out['input_errors']
+
+    # 2. Malformed non-dict batch return records error and falls back to default title.
+    fake_as.get_sessions_batch = lambda ids: None
+    out_err = inputs.read(FakeReader(), 'sess-1', ['sess-1'])
+    assert [s['title'] for s in out_err['subagents']] == ['Sub-agent', 'Sub-agent']
+    assert out_err['input_errors'].count('subagent title unavailable') == 2
+
+    # 3. Fallback when get_sessions_batch is absent isolates per-subagent errors.
+    delattr(fake_as, 'get_sessions_batch')
+    def get_one(wid):
+        if wid == 'sub-2':
+            raise RuntimeError('boom')
+        return {'id': wid, 'title': 'Alpha'}
+    fake_as.get_session = get_one
+    out_fb = inputs.read(FakeReader(), 'sess-1', ['sess-1'])
+    assert [s['title'] for s in out_fb['subagents']] == ['Alpha', 'Sub-agent']
+    assert out_fb['input_errors'].count('subagent title unavailable') == 1

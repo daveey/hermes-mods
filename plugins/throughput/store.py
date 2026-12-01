@@ -98,7 +98,13 @@ def _aurora_throughput_config(path: Path) -> Optional[tuple[str, str, str]]:
         or dot_env.get("HERMES_AURORA_PRIMARY", "").strip().lower()
         or dot_env.get("HERMES_AURORA_STORES", "").strip().lower()
     )
-    if not force and primary_raw not in _TRUTHY:
+    # Native stateless-worker gateways advertise the card cutover, not the
+    # session-primary flag: their run homes intentionally still use local state.
+    native_worker = (
+        path.expanduser().resolve() == (Path.home() / ".hermes/cache/throughput/series.sqlite").resolve()
+        and os.environ.get("HERMES_AURORA_KANBAN", "").strip().lower() in _TRUTHY
+    )
+    if not force and primary_raw not in _TRUTHY and not native_worker:
         return None
     cp_url = (
         os.environ.get("HERMES_AURORA_CP_URL", "").strip()

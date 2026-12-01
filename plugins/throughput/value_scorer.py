@@ -41,6 +41,7 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 
 from . import cards as cards_mod
+from .overhead import OVERHEAD_TITLE_PATTERNS as _OVERHEAD_TITLE_PATTERNS, classify_overhead_card
 from .sampler import hermes_root, ro_connect, state_dbs
 from .store import batch_rows
 from .value_store import (
@@ -118,19 +119,6 @@ def _classify_aurora_gw(name: Optional[str], known: Optional[set[str]] = None) -
         return "hub"
     return cards_mod.classify(_AURORA_CP["normalize_gateway"](name), known)
 
-# Pure overhead / housekeeping patterns that always settle at 0 without spending an LLM call.
-_OVERHEAD_TITLE_PATTERNS = (
-    re.compile(r"\bindependent\s+exact-head\s+review\b", re.I),
-    re.compile(r"\bexact-head\s+review\b", re.I),
-    re.compile(r"\bdelta\s+re-?review\b", re.I),
-    re.compile(r"\breconcile\s+retained\b", re.I),
-    re.compile(r"\breconcile\s+.*\bskill\b", re.I),
-    re.compile(r"\buncommitted\s+hermes-mods\s+edits\b", re.I),
-    re.compile(r"\bskills\s+sync\s+needs\s+attention\b", re.I),
-    re.compile(r"\bselfheal-probe\b", re.I),
-    re.compile(r"\breplan\s+nonconverging\s+card\b", re.I),
-    re.compile(r"\bheartbeat\s+check\b", re.I),
-)
 _NONCONVERGING_RE = re.compile(r"replan\s+nonconverging\s+card\s+(t_[0-9a-f]+)", re.I)
 _OOB_STEER_RE = re.compile(r"^\[(?:OOB\s+steer|User\s+steer|Steer)[^\]]*\]\s*", re.I)
 
@@ -200,15 +188,6 @@ def is_human_message(content: Optional[str], display_kind: Optional[str] = None)
         if rest.startswith("["):
             return False, ""
     return True, text
-
-
-def classify_overhead_card(title: str, body: str = "") -> tuple[bool, str]:
-    """Fast-path 0-value classifier for pure meta/housekeeping cards (saves LLM calls)."""
-    t = (title or "").strip()
-    for pat in _OVERHEAD_TITLE_PATTERNS:
-        if pat.search(t):
-            return True, f"Overhead/housekeeping card ({pat.pattern.replace(chr(92) + 'b', '').replace(chr(92) + 's+', ' ')})"
-    return False, ""
 
 
 def _load_pool_llm():
@@ -513,6 +492,8 @@ class ValueScorer:
             result_txt = str(card.get("result") or "").strip()
             cons_fail = int(card.get("consecutive_failures") or 0)
             meta = card.get("metadata") if isinstance(card.get("metadata"), dict) else {}
+            lane = card.get("lane") or meta.get("lane")
+            tags = card.get("tags") or card.get("labels") or meta.get("tags") or meta.get("labels")
             gw_raw = card.get("lease_owner") or meta.get("worker_id") or meta.get("created_on")
             item_id = make_item_id("card", tid)
             ex = existing_items.get(item_id)
@@ -552,6 +533,8 @@ class ValueScorer:
                 "kind": "card",
                 "title": title,
                 "body": body,
+                "lane": lane,
+                "tags": tags,
                 "status": status,
                 "created_at": created_at,
                 "completed_at": completed_at if status in ("done", "archived") else None,
@@ -581,7 +564,7 @@ class ValueScorer:
 
             # Abandoned failed card.
             if status == "archived" and cons_fail >= 2 and completed_at is not None:
-                is_ov, _ = classify_overhead_card(title, body)
+                is_ov, _ = classify_overhead_card(title, body, lane=lane, tags=tags)
                 if not is_ov:
                     base = float(ex["est_value"]) if (ex and ex.get("est_value") is not None) else 3.0
                     pen = -min(5.0, max(1.5, round(0.6 * base, 1)))
@@ -601,7 +584,7 @@ class ValueScorer:
 
             # Run-level failure/rework penalties from card detail runs.
             if runs:
-                is_ov, _ = classify_overhead_card(title, body)
+                is_ov, _ = classify_overhead_card(title, body, lane=lane, tags=tags)
                 if not is_ov:
                     for run in runs:
                         rid = str(run.get("id") or "")
@@ -967,7 +950,9 @@ class ValueScorer:
                     "SELECT id, title, COALESCE(body, ''), status, created_at, completed_at, "
                     f"{'created_on' if 'created_on' in tcols else 'NULL'}, "
                     f"{'result' if 'result' in tcols else 'NULL'}, "
-                    f"{'consecutive_failures' if 'consecutive_failures' in tcols else '0'} "
+                    f"{'consecutive_failures' if 'consecutive_failures' in tcols else '0'}, "
+                    f"{'lane' if 'lane' in tcols else 'NULL'}, "
+                    f"{'tags' if 'tags' in tcols else ('labels' if 'labels' in tcols else 'NULL')} "
                     "FROM tasks WHERE created_at >= ? OR (completed_at IS NOT NULL AND completed_at >= ?)",
                     (since, since),
                 ).fetchall()
@@ -987,7 +972,7 @@ class ValueScorer:
 
                 existing_items = self.store.get_items(make_item_id("card", r[0]) for r in rows)
 
-                for tid, title, body, status, created_at, completed_at, created_on, result_col, cons_fail in rows:
+                for tid, title, body, status, created_at, completed_at, created_on, result_col, cons_fail, lane, tags in rows:
                     item_id = make_item_id("card", tid)
                     if tid in parsed_claims:
                         h, lk = parsed_claims[tid]
@@ -1006,6 +991,8 @@ class ValueScorer:
                         "kind": "card",
                         "title": str(title or ""),
                         "body": str(body or "")[:800],
+                        "lane": lane,
+                        "tags": tags,
                         "status": str(status or ""),
                         "created_at": float(created_at or now),
                         "completed_at": None if completed_at is None else float(completed_at),
@@ -1036,7 +1023,7 @@ class ValueScorer:
 
                     # Abandoned card after repeated failures.
                     if status == "archived" and int(cons_fail or 0) >= 2 and completed_at is not None:
-                        is_ov, _ = classify_overhead_card(str(title or ""), str(body or ""))
+                        is_ov, _ = classify_overhead_card(str(title or ""), str(body or ""), lane=lane, tags=tags)
                         if not is_ov:
                             ex = existing_items.get(item_id)
                             base = float(ex["est_value"]) if (ex and ex.get("est_value") is not None) else 3.0
@@ -1064,21 +1051,23 @@ class ValueScorer:
                         marks = ",".join("?" * len(all_statuses))
                         run_rows = c.execute(
                             f"SELECT r.id, r.task_id, r.status, COALESCE(r.{ts_col}, t.created_at), "
-                            f"t.title, {'t.created_on' if 'created_on' in tcols else 'NULL'}, r.claim_lock "
+                            f"t.title, {'t.created_on' if 'created_on' in tcols else 'NULL'}, r.claim_lock, "
+                            f"{'t.lane' if 'lane' in tcols else 'NULL'}, "
+                            f"{'t.tags' if 'tags' in tcols else ('t.labels' if 'labels' in tcols else 'NULL')} "
                             f"FROM task_runs r JOIN tasks t ON t.id = r.task_id "
                             f"WHERE r.status IN ({marks}) AND COALESCE(r.{ts_col}, t.created_at) >= ?",
                             (*all_statuses, since),
                         ).fetchall()
                         if run_rows:
                             run_ev_ids = []
-                            for rid, tid, rstat, rts, title, created_on, lock in run_rows:
+                            for rid, tid, rstat, rts, title, created_on, lock, _lane, _tags in run_rows:
                                 ev_kind = "failure" if rstat in HARD_FAILURE_RUN_STATUSES else "rework"
                                 run_ev_ids.append(f"{ev_kind}:card:{tid}:run:{rid}")
                             already = self.store.existing_event_ids(run_ev_ids)
-                            for (rid, tid, rstat, rts, title, created_on, lock), ev_id in zip(run_rows, run_ev_ids):
+                            for (rid, tid, rstat, rts, title, created_on, lock, r_lane, r_tags), ev_id in zip(run_rows, run_ev_ids):
                                 if ev_id in already:
                                     continue
-                                is_ov, _ = classify_overhead_card(str(title or ""))
+                                is_ov, _ = classify_overhead_card(str(title or ""), lane=r_lane, tags=r_tags)
                                 if is_ov:
                                     continue
                                 item_id = make_item_id("card", tid)
@@ -1434,7 +1423,9 @@ class ValueScorer:
 
             # Deterministic 0-value overhead fast-path for cards.
             if it["kind"] == "card":
-                is_ov, ov_reason = classify_overhead_card(it["title"], it.get("body", ""))
+                is_ov, ov_reason = classify_overhead_card(
+                    it["title"], it.get("body", ""), lane=it.get("lane"), tags=it.get("tags")
+                )
                 if is_ov:
                     self.store.upsert_item(
                         it["item_id"],

@@ -307,3 +307,127 @@ def test_aurora_single_pass_dedup_cooldown_gating_and_races(monkeypatch):
         km._clear_aurora_poll(ckey)
         km._mark_aurora_poll_clean(ckey, older_start)
         assert ckey not in km._AURORA_POLL_COOLDOWN
+
+
+def test_kanban_mirror_batch_prefetch_single_pass_and_404_fallback(monkeypatch):
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    import threading
+
+    km = _load("_test_cp_throttle_km_batch", "kanban_mirror.py")
+    state = {"posts": [], "gets": [], "batch_status": 200}
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def respond(self, code, body):
+            raw = json.dumps(body).encode()
+            self.send_response(code)
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            state["posts"].append((self.path, body))
+            if state["batch_status"] != 200:
+                return self.respond(state["batch_status"], {"detail": "not supported"})
+            if state.get("malformed"):
+                return self.respond(200, {"unexpected": True})
+            sids = body.get("session_ids") or []
+            return self.respond(200, {
+                "sessions": {
+                    sid: {"id": sid, "parent_session_id": None, "end_reason": None, "source": "desktop"}
+                    for sid in sids if sid != "missing"
+                }
+            })
+
+        def do_GET(self):
+            state["gets"].append(self.path)
+            if self.path.startswith("/v1/cards"):
+                cards = [
+                    {"id": "t1", "status": "blocked", "updated_at": "u1", "owning_session_id": "s1"},
+                    {"id": "t2", "status": "blocked", "updated_at": "u2", "owning_session_id": "s2"},
+                ] if "status=blocked" in self.path else []
+                return self.respond(200, {"cards": cards})
+            sid = self.path.rsplit("/", 1)[-1]
+            if sid == "missing":
+                return self.respond(404, {})
+            return self.respond(200, {
+                "session": {"id": sid, "parent_session_id": None, "end_reason": None, "source": "desktop"}
+            })
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        client = km._AuroraKanbanClient(f"http://127.0.0.1:{server.server_port}", "tok-batch")
+        # 1. Batch endpoint fetches N sessions in 1 POST with 0 individual GETs.
+        got = client.get_sessions_batch(["s1", "s2", "missing", "s1"])
+        assert set(got.keys()) == {"s1", "s2"}
+        assert len(state["posts"]) == 1
+        assert state["posts"][0] == ("/v1/sessions/batch", {"session_ids": ["s1", "s2", "missing"]})
+        assert state["gets"] == []
+
+        # 2. Clean fallback to per-ID GET on both 404 and 405.
+        for code in (404, 405):
+            state["posts"].clear()
+            state["gets"].clear()
+            state["batch_status"] = code
+            got_fb = client.get_sessions_batch(["s1", "missing", "s2"])
+            assert set(got_fb.keys()) == {"s1", "s2"}
+            assert len(state["posts"]) == 1
+            assert state["gets"] == ["/v1/sessions/s1", "/v1/sessions/missing", "/v1/sessions/s2"]
+
+        # 3. HTTP 500 raises OSError WITHOUT falling back to per-ID GETs.
+        state["posts"].clear()
+        state["gets"].clear()
+        state["batch_status"] = 500
+        with pytest.raises(OSError, match="Aurora HTTP 500"):
+            client.get_sessions_batch(["s1", "s2"])
+        assert state["gets"] == []
+
+        # 4. Malformed HTTP 200 payload (missing "sessions" dict) fails closed with ValueError.
+        state["batch_status"] = 200
+        state["malformed"] = True
+        with pytest.raises(ValueError, match="invalid sessions payload"):
+            client.get_sessions_batch(["s1"])
+        state["malformed"] = False
+
+        # 5. Full Mirror._reconcile_local() prefetches active-card sessions in 1 batch POST
+        #    into _AURORA_PASS_CACHE with 0 per-ID GET /v1/sessions/* calls, and clears on exit.
+        state["posts"].clear()
+        state["gets"].clear()
+        with sqlite3.connect(":memory:") as db:
+            db.row_factory = sqlite3.Row
+            db.execute(
+                "CREATE TABLE kanban_projections(namespace, board, task, request_id, session, snapshot, request)"
+            )
+            db.execute("CREATE TABLE requests(namespace, id, session, state)")
+            m = object.__new__(km.Mirror)
+            m.core = types.SimpleNamespace(validate_owner=lambda _o: None, ActionError=RuntimeError)
+            m.store = types.SimpleNamespace(
+                path=Path("/tmp/fake-batch-actions.sqlite3"),
+                _ns=lambda _o: "ns",
+                _read=lambda: nullcontext(db),
+            )
+            m.session_exists = m._user_session
+            m.session_present = m._stored_session
+            m.tip = m._tip
+            m._fenced_core = lambda: True
+            m._aurora_kanban = client
+            seen_rows = []
+            def fake_snap(card, owner):
+                seen_rows.append(m._session_row(card["owning_session_id"]))
+                return None
+            m._aurora_snapshot = fake_snap
+            owner = {"gatewayId": "gw", "profile": "default", "storedSessionId": "s1"}
+            m._reconcile_local(owner, strict=False, force_full=True)
+            assert [r[0] for r in seen_rows] == ["s1", "s2"]
+            assert state["posts"] == [("/v1/sessions/batch", {"session_ids": ["s1", "s2"]})]
+            assert not any(p.startswith("/v1/sessions/") for p in state["gets"])
+            assert km._AURORA_PASS_CACHE.get() is None
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join()

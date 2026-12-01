@@ -32,6 +32,7 @@ class GitHub:
         self.reviews = [{'id': 1, 'state': 'APPROVED', 'commit_id': HEAD,
                          'user': {'login': 'reviewer', 'type': 'User'},
                          'submitted_at': '2026-01-01T00:00:00Z'}]
+        self.files = [{'filename': 'plugins/push-guard/land.py'}]
         self.required = []
         self.rules = []
         self.writes = []
@@ -53,6 +54,8 @@ class GitHub:
             return copy.deepcopy(self.comments)
         if '/pulls/7/reviews?' in endpoint:
             return copy.deepcopy(self.reviews)
+        if '/pulls/7/files?' in endpoint:
+            return copy.deepcopy(self.files)
         if endpoint.endswith('/pulls/7'):
             result = copy.deepcopy(self.pr)
             if self.move and self.reads.count(endpoint) > 1:

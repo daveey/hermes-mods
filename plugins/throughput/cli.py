@@ -50,8 +50,23 @@ def _paths():
     return root, sampler.series_path(root), throttle.hub_db_path()
 
 
+def _format_concurrency_line(guidance: dict) -> str:
+    rec = guidance.get("recommended_max_in_progress")
+    state = guidance.get("state") or "steady"
+    hr = (guidance.get("pool_llm_headroom") or {}).get("headroom_pct")
+    vpm = guidance.get("val_per_mtok")
+    ov = guidance.get("overhead_ratio_pct")
+    hr_s = "n/a" if hr is None else f"{hr:.0f}%"
+    vpm_s = "n/a" if vpm is None else f"{vpm:+.2f} val/Mtok"
+    ov_s = "n/a" if ov is None else f"{ov:.0f}%"
+    return (
+        f"concurrency:    target {rec} slots ({state}; pool-llm headroom {hr_s}, "
+        f"{vpm_s}, meta {ov_s})"
+    )
+
+
 def status_lines(now: Optional[float] = None) -> list[str]:
-    from . import slotgate, throttle
+    from . import concurrency, slotgate, throttle
     root, series, hub = _paths()
     now = time.time() if now is None else now
     st = throttle.status(root, series, now, hub)
@@ -60,7 +75,7 @@ def status_lines(now: Optional[float] = None) -> list[str]:
     running = slotgate.active_runs()
     allowed = "no limit" if gate["allowed"] is None else str(gate["allowed"])
     per_slot = "unmeasured" if gate["per_slot_per_s"] is None else fmt(gate["per_slot_per_s"])
-    return [
+    lines = [
         f"cap in force:   {fmt(st['cap_per_s'])}" + (" (every call held)" if st["cap_per_s"] == 0 else ""),
         f"your cap:       {fmt(st.get('user_cap_per_s'))}",
         f"budget:         {fmt(b.get('budget_per_s'))}" + (f" ({b['state']})" if b.get("state") else ""),
@@ -68,6 +83,20 @@ def status_lines(now: Optional[float] = None) -> list[str]:
         f"this gateway:   {'?' if running is None else running} running, {allowed} allowed "
         f"(share {gate['share']:.0%}, {per_slot} per slot)",
     ]
+    try:
+        guidance = concurrency.evaluate(
+            root,
+            series,
+            hub_db=hub,
+            now=now,
+            throttle_status=st,
+            slotgate_allowed=slotgate.fleet_allowance(root, st["cap_per_s"], now),
+            persist=False,
+        )
+        lines.append(_format_concurrency_line(guidance))
+    except Exception:
+        pass
+    return lines
 
 
 def set_cap(amount: str, now: Optional[float] = None) -> Optional[float]:
@@ -114,20 +143,41 @@ def setup_value(parser) -> None:
 
 
 def value_status_lines(range_key: str = "24h", now: Optional[float] = None) -> list[str]:
-    from . import sampler, store, value_series, value_store
+    from . import concurrency, sampler, slotgate, store, throttle, value_series, value_store
     root = sampler.hermes_root()
     vs = value_store.ValueStore(value_store.value_path(root))
-    ts = store.Store(sampler.series_path(root)) if sampler.series_path(root).is_file() else None
+    series_db = sampler.series_path(root)
+    has_ts = store._aurora_throughput_config(series_db) is not None or series_db.is_file()
+    ts = store.Store(series_db) if has_ts else None
     data = value_series.build(vs, range_key, token_store=ts, now=now)
     s = data["summary"]
     eff = "n/a" if s["val_per_mtok"] is None else f"{s['val_per_mtok']:+.2f} val/Mtok"
     avg = "n/a" if s["avg_score"] is None else f"{s['avg_score']:.1f}/10"
+    ov_pct = s.get("overhead_ratio_pct")
+    ov_str = "n/a" if ov_pct is None else f"{ov_pct:.1f}% meta"
     lines = [
         f"range ({range_key}):    net {s['net']:+.1f}  (gross +{s['gross']:.1f}, lost -{s['lost']:.1f})",
         f"rate ({s['window_min']}m):     {s['rate_per_min']:+.3f} val/m  ({s['rate_per_hour']:+.1f} val/h)",
         f"efficiency:     {eff}  (avg score {avg}, {s['scored_items']} scored, {s['pending_scores']} pending)",
+        f"product split:  {s.get('product_cards', 0)} product, {s.get('overhead_cards', 0)} meta/overhead ({ov_str})",
         f"in-flight:      {s['inflight_items']} items (~{s['inflight_value']:.1f} est val), {s['calibration_count']} calibrations",
     ]
+    try:
+        hub = throttle.hub_db_path()
+        st = throttle.status(root, series_db, time.time() if now is None else now, hub)
+        guidance = concurrency.evaluate(
+            root,
+            series_db,
+            hub_db=hub,
+            now=now,
+            throttle_status=st,
+            value_summary=s,
+            slotgate_allowed=slotgate.fleet_allowance(root, st["cap_per_s"], time.time() if now is None else now),
+            persist=False,
+        )
+        lines.append(_format_concurrency_line(guidance))
+    except Exception:
+        pass
     return lines
 
 

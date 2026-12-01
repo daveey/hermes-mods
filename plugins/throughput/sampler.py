@@ -26,6 +26,7 @@ import math
 import os
 import socket
 import sqlite3
+import stat
 import threading
 import time
 from datetime import datetime
@@ -96,6 +97,56 @@ def state_dbs(root: Path) -> list[Path]:
         return []
     out = [root / "state.db"] + [Path(p) for p in sorted(glob.glob(str(root / "profiles" / "*" / "state.db")))]
     return [p for p in out if p.is_file()]
+
+
+def token_state_dbs(root: Path) -> list[Path]:
+    """Include locked, ephemeral run homes on the native host sampler only.
+
+    Stateless workers keep usage in isolated run homes, not the legacy host DB.
+    A host in Aurora-primary mode must still refuse its old state.db. The run
+    lock is checked without creating/taking ownership of a workspace; unlocked
+    fixtures, stale directories, symlinks and peer reads from a run are excluded.
+    """
+    out = state_dbs(root)
+    if root.expanduser().resolve() != (Path.home() / ".hermes").resolve():
+        return out
+    if os.environ.get("HERMES_AURORA_KANBAN", "").strip().lower() in _AURORA_TRUTHY:
+        # Stateless card execution no longer updates the native host's old DB.
+        # Its readable-but-frozen zero counters must not mask missing run usage.
+        out = []
+    work = Path(os.environ.get("HERMES_WORKER_WORK_ROOT") or "/tmp/hermes-work")
+    try:
+        if not work.is_dir() or work.is_symlink() or work.stat().st_uid != os.getuid():
+            return out
+        runs = sorted(work.iterdir())
+    except OSError:
+        return out
+    for run in runs:
+        fd = None
+        try:
+            if run.is_symlink() or not run.is_dir() or run.stat().st_uid != os.getuid():
+                continue
+            db = run / ".hermes" / "state.db"
+            if (run / ".hermes").is_symlink() or db.is_symlink() or not db.is_file():
+                continue
+            if db.stat().st_uid != os.getuid():
+                continue
+            fd = os.open(run / ".worker.lock", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            lock_stat = os.fstat(fd)
+            if not stat.S_ISREG(lock_stat.st_mode) or lock_stat.st_uid != os.getuid():
+                continue
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                out.append(db)  # the daemon still owns this run
+            else:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+        except OSError:
+            pass  # cleanup raced the census, or this is not a managed run
+        finally:
+            if fd is not None:
+                os.close(fd)
+    return out
 
 
 def hermes_root() -> Path:
@@ -440,14 +491,18 @@ class Sampler:
         self._last_prune = 0.0
 
     def me(self, reg: Optional[Mapping]) -> str:
+        host = socket.gethostname().split(".")[0]
+        # Aurora metadata is fleet-shared, unlike the old per-host SQLite meta.
+        # A registry outage must not attribute this host's tokens to whichever
+        # peer most recently wrote the global `me` key.
+        key = "me:" + host if getattr(self.store, "_aurora", None) is not None else "me"
         name = (reg or {}).get("me")
         if name:
-            self.store.set_meta("me", name)
+            self.store.set_meta(key, name)
             return str(name)
-        name = self.store.get_meta("me")
+        name = self.store.get_meta(key)
         if name:
             return name
-        host = socket.gethostname().split(".")[0]
         return host[len("hermes-"):] if host.startswith("hermes-") else host
 
     def sample_local_tokens(self, me: str, minute: int) -> None:
@@ -465,7 +520,7 @@ class Sampler:
         changed: dict[str, dict[str, Optional[tuple[int, int]]]] = {}  # db -> re-read sessions
         mchanged: dict[str, dict[str, dict[str, tuple[int, int]]]] = {}
         full: list[Path] = []
-        for db in state_dbs(self.root):
+        for db in token_state_dbs(self.root):
             key = str(db)
             cur = self._cursors.get(key) if prev is not None else None
             got = read_incremental(db, cur, now, key in prev_mdbs) if cur is not None else None
@@ -506,19 +561,37 @@ class Sampler:
         # consecutive model-readable samples explain a scalar interval: a model recovery is a fresh baseline.
         last = self._snap_minute if prev is not None else None
         prev_s = prev or {}
+        legacy = {str(db) for db in state_dbs(self.root)}
+        born = set()
+        if last is not None:
+            for d in readable - prev_dbs - legacy:
+                try:
+                    # The daemon writes the immutable lifetime lock before creating
+                    # the run home. Only a run born in this interval has a known
+                    # zero baseline; late discovery of an old run stays baseline-only.
+                    if (Path(d).parent.parent / ".worker.lock").stat().st_mtime >= last:
+                        born.add(d)
+                except OSError:
+                    pass
         for d, sessions in new.items():
-            if last is not None and d in prev_dbs:
+            if last is not None and (d in prev_dbs or d in born):
                 d_io, d_cache = snapshot_delta(prev_s.get(d, {}), sessions)
                 io, cache = io + d_io, cache + d_cache
         for d, sessions in mnew.items():
-            if last is not None and d in prev_mdbs and d in prev_dbs:
+            if last is not None and ((d in prev_mdbs and d in prev_dbs) or d in born):
                 old_d = prev_m.get(d, {})
                 for sid, cur_m in sessions.items():
                     add_models(old_d.get(sid, {}), cur_m)
-        snap = dict(prev_s)
+        # Run ids are unique; once a run directory has been removed its baseline
+        # cannot return. Keep temporarily unreadable live homes, but not an
+        # ever-growing map of every completed ephemeral run.
+        gone = {d for d in prev_dbs - readable if not Path(d).parent.parent.exists()}
+        snap = {d: v for d, v in prev_s.items() if d not in gone}
         snap.update(new)
-        msnap = dict(prev_m)
+        msnap = {d: v for d, v in prev_m.items() if d not in gone}
         msnap.update(mnew)
+        for d in gone:
+            self._cursors.pop(d, None)
         rows = len(snap_f)
         for d, reread in changed.items():
             # Copy the db's map before mutating: ``snap`` shares per-db dicts with the published baseline
@@ -562,7 +635,7 @@ class Sampler:
                 self._cursors[d] = cur
             else:
                 self._cursors.pop(d, None)
-        self._snap, self._snap_minute, self._snap_dbs = snap, minute, readable | prev_dbs
+        self._snap, self._snap_minute, self._snap_dbs = snap, minute, readable | (prev_dbs - gone)
         self._msnap, self._msnap_dbs = msnap, mcapable
 
     def sample_local_sessions(self, me: str, minute: int) -> None:

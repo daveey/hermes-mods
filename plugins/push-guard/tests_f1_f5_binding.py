@@ -69,6 +69,7 @@ class FakeGitHub:
             "submitted_at": "2026-01-02T00:00:00Z", "body": "",
         }]
         self.comments = comments if comments is not None else []
+        self.files = [{"filename": "plugins/push-guard/land.py"}]
         self.writes = []
 
     def __call__(self, *args):
@@ -82,6 +83,8 @@ class FakeGitHub:
             return list(self.comments)
         if "/pulls/7/reviews?" in endpoint:
             return list(self.reviews)
+        if "/pulls/7/files?" in endpoint:
+            return list(self.files)
         if endpoint.endswith("/pulls/7"):
             return dict(self.pr)
         if "/rules/branches/" in endpoint:

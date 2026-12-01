@@ -19,6 +19,8 @@ import time
 from pathlib import Path
 from typing import Any, Iterable, Iterator, Optional
 
+from .overhead import is_overhead_card
+
 RETENTION_S = 14 * 24 * 3600  # 14 days (covers 7d charts + recent regression lookbacks)
 MAX_CALIBRATION_PROMPT = 12
 
@@ -494,6 +496,41 @@ class ValueStore:
                 "inflight_value": round(float(inflight[1] or 0.0), 1),
                 "calibration_count": int(calibrations or 0),
             }
+
+    def card_breakdown(self, since: float, until: Optional[float] = None) -> dict[str, int]:
+        """Count completed/settled product cards vs Hermes/meta overhead cards in ``[since, until)``."""
+        with self._conn() as c:
+            if until is None:
+                rows = c.execute(
+                    "SELECT item_id, title, status, settled_value, scorer_model "
+                    "FROM value_items WHERE kind='card' AND status IN ('settled', 'skipped') "
+                    "AND COALESCE(completed_at, updated_at) >= ?",
+                    (float(since),),
+                ).fetchall()
+            else:
+                rows = c.execute(
+                    "SELECT item_id, title, status, settled_value, scorer_model "
+                    "FROM value_items WHERE kind='card' AND status IN ('settled', 'skipped') "
+                    "AND COALESCE(completed_at, updated_at) >= ? AND COALESCE(completed_at, updated_at) < ?",
+                    (float(since), float(until)),
+                ).fetchall()
+        product = 0
+        overhead = 0
+        for row in rows:
+            model = str(row["scorer_model"] or "")
+            settled_val = row["settled_value"]
+            title = str(row["title"] or "")
+            if model == "human" and settled_val is not None and float(settled_val) > 0:
+                product += 1
+            elif model == "deterministic" or is_overhead_card(title):
+                overhead += 1
+            elif row["status"] == "settled":
+                product += 1
+        return {
+            "product_cards": product,
+            "overhead_cards": overhead,
+            "total_cards": product + overhead,
+        }
 
     def get_meta(self, key: str, default: Optional[str] = None) -> Optional[str]:
         with self._conn() as c:

@@ -16,6 +16,7 @@ Rules: a negative counter delta (reset, deleted rows) counts 0. A minute without
 reported a metric has no rows, and the API returns `null` for it. Retention: 8 days, in
 `<hermes root>/cache/throughput/series.sqlite`.
 
+
 ### Aurora-primary session sampling
 
 Aurora-primary gateways never read the retired `state.db` files. To sample
@@ -35,6 +36,30 @@ Archived, hidden and child sessions count. Cache totals come from session
 metadata; model attribution follows each session's recorded model, not a
 per-call ledger. Auxiliary usage absent from session summaries is not included.
 Removing sessions can lower the counters. No historical outage is backfilled.
+
+### Stateless worker token sources
+
+The native host sampler also reads token/model counters from active isolated run
+homes under `HERMES_WORKER_WORK_ROOT` (default `/tmp/hermes-work`). It admits only
+same-UID regular databases in non-symlink run homes with a daemon-held
+`.worker.lock`; unlocked fixtures and finished directories are not sources. This
+is token sampling only: the legacy session-count backfill is unchanged. An
+isolated run or custom non-native Hermes home never scans its peers.
+
+The resulting scalar/model deltas are attributed to the host's gateway name and
+use the existing Store backend. On the native host, `HERMES_AURORA_KANBAN=1`
+selects Aurora CP for throughput even when session-primary mode is off; an
+explicit `HERMES_AURORA_THROUGHPUT=0` still opts out. In that stateless mode the
+frozen legacy host DB is excluded as a token source. Aurora-primary refusal
+of the host's obsolete `state.db` remains intact. A cold start or late discovery
+of an old run establishes a baseline, not a historical spike; a run whose lifetime
+lock was created after the previous sample has a known zero baseline. Unreadable
+sources produce missing samples, not fabricated zeros.
+
+This remains a minute sampler, not an exact per-call billing ledger: a run that
+starts and is cleaned up between samples, or usage written after its last sample
+before cleanup, can be missed. There is no retrospective backfill of the outage.
+
 
 ### Model series (`by=model`)
 
