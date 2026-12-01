@@ -30,6 +30,8 @@ def owner_env(tmp_path, monkeypatch):
     with sqlite3.connect(db) as c:
         c.execute('CREATE TABLE sessions (id TEXT PRIMARY KEY)')
         c.execute('INSERT INTO sessions VALUES (?)', (OWNER['storedSessionId'],))
+    monkeypatch.delenv('HERMES_AURORA_PRIMARY', raising=False)
+    monkeypatch.delenv('HERMES_AURORA_SESSIONS', raising=False)
     monkeypatch.setattr(core, 'home', lambda: tmp_path / 'wrong-profile')
     monkeypatch.setattr(core, 'server_owner', lambda sid: dict(OWNER, storedSessionId=sid))
     monkeypatch.setattr(profiles, 'profile_exists', lambda name: name == OWNER['profile'], raising=False)
@@ -298,3 +300,51 @@ def test_pre_llm_call_for_existing_chat_retires_deleted_owner(owner_env, tmp_pat
     note = (plugin.pre_llm_call(session_id='observer', platform='desktop') or {}).get('context') or ''
     assert doomed['requestId'] not in note
     assert store.view(fixture, doomed['requestId'])['withdrawal']['reason'] == 'its chat no longer exists'
+
+
+def _install_fake_aurora_sessions(monkeypatch, lookup):
+    import hermes_cli
+
+    aurora = ModuleType('hermes_cli.aurora_sessions')
+    monkeypatch.setattr(aurora, 'is_aurora_sessions_enabled', lambda: True, raising=False)
+    monkeypatch.setattr(aurora, 'get_session', lookup, raising=False)
+    monkeypatch.setitem(sys.modules, 'hermes_cli.aurora_sessions', aurora)
+    monkeypatch.setattr(hermes_cli, 'aurora_sessions', aurora, raising=False)
+
+
+def test_aurora_present_owner_kept_when_local_sqlite_empty(owner_env, monkeypatch):
+    """Aurora-primary homes must not withdraw asks just because local state.db lacks the session."""
+    store, _, db = owner_env
+    r = store.create(OWNER, complete_request())
+    remove_owner(db)
+    monkeypatch.setenv('HERMES_AURORA_PRIMARY', '1')
+    _install_fake_aurora_sessions(
+        monkeypatch,
+        lambda sid, profile_name=None: {'id': sid, 'profile_name': profile_name} if sid == OWNER['storedSessionId'] else None,
+    )
+    assert reconcile(owner_env) == []
+    assert store.get(OWNER, r['requestId'])['state'] == 'open'
+
+
+def test_aurora_missing_owner_withdrawn_on_positive_404(owner_env, monkeypatch):
+    store, _, db = owner_env
+    r = store.create(OWNER, complete_request())
+    monkeypatch.setenv('HERMES_AURORA_PRIMARY', '1')
+    _install_fake_aurora_sessions(monkeypatch, lambda sid, profile_name=None: None)
+    result = reconcile(owner_env)
+    assert len(result) == 1
+    assert result[0]['state'] == 'withdrawn'
+    assert result[0]['withdrawal']['reason'] == 'its chat no longer exists'
+
+
+def test_aurora_read_error_keeps_ask_without_sqlite_fallback(owner_env, monkeypatch):
+    store, _, db = owner_env
+    r = store.create(OWNER, complete_request())
+    remove_owner(db)
+    monkeypatch.setenv('HERMES_AURORA_PRIMARY', '1')
+    _install_fake_aurora_sessions(
+        monkeypatch,
+        lambda sid, profile_name=None: (_ for _ in ()).throw(RuntimeError('aurora unavailable')),
+    )
+    assert reconcile(owner_env) == []
+    assert store.get(OWNER, r['requestId'])['state'] == 'open'
