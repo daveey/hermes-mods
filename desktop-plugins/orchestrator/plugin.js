@@ -24,6 +24,12 @@ const pct = (value) =>
 const money = (value) =>
   value == null ? "unknown" : `$${Number(value).toFixed(2)}`;
 const BASE = "/api/plugins/user-steps/v1";
+const SESSION_PANEL_DECIDE = "/api/plugins/session-panel/decide";
+const isAuroraRequest = (request) =>
+  !!request &&
+  (request.target === "aurora" ||
+    request.source === "aurora" ||
+    (!!(request.ask_id || request.card_id) && request.target !== "user-steps"));
 export function applyFrame(previous, frame) {
   if (frame.type === "snapshot") return frame.snapshot;
   if (frame.type !== "delta" || previous?.cursor !== frame.base_cursor)
@@ -75,6 +81,37 @@ const call = (path, route, options = {}) => {
 const decisions = new Map();
 export async function decide(ctx, row, choice) {
   const request = row.request;
+  if (isAuroraRequest(request)) {
+    const rawAskId =
+      request.ask_id ??
+      (request.requestId && !String(request.requestId).startsWith("card:")
+        ? request.requestId
+        : null);
+    const cardId = request.card_id || null;
+    if (
+      request.state !== "open" ||
+      (!rawAskId && !cardId) ||
+      !choice?.id ||
+      choice.effect === "revise" ||
+      choice.id === "answer-text"
+    )
+      throw Error("Request is not actionable; open the owning session");
+    const session =
+      request.session_id || request.owner?.storedSessionId || row.session_id;
+    const key = `decision:aurora:${session || ""}:${rawAskId || cardId}:${request.revision || 1}`;
+    if (decisions.has(key)) return decisions.get(key);
+    const pending = submitAuroraDecision(ctx, row, choice, key, {
+      session,
+      askId: rawAskId,
+      cardId,
+    });
+    decisions.set(key, pending);
+    try {
+      return await pending;
+    } finally {
+      decisions.delete(key);
+    }
+  }
   if (
     !request ||
     request.state !== "open" ||
@@ -94,6 +131,46 @@ export async function decide(ctx, row, choice) {
   } finally {
     decisions.delete(key);
   }
+}
+async function submitAuroraDecision(
+  ctx,
+  row,
+  choice,
+  key,
+  { session, askId, cardId },
+) {
+  const request = row.request;
+  let intent = await ctx.storage.get(key, null);
+  if (!intent) {
+    const choiceAction = choice.choice_action || choice.action || undefined;
+    intent = {
+      session,
+      ...(askId ? { askId } : {}),
+      ...(cardId ? { cardId } : {}),
+      choiceId: choice.id,
+      ...(choiceAction ? { choiceAction } : {}),
+      ...(choice.label ? { answerText: String(choice.label) } : {}),
+      idempotencyKey: crypto.randomUUID(),
+    };
+    await ctx.storage.set(key, intent); // fail closed before POST if durable retry storage fails
+  }
+  const route = await resolveRoute(row.route);
+  const result = await call(SESSION_PANEL_DECIDE, route, {
+    method: "POST",
+    body: intent,
+  });
+  if (!result?.ok)
+    throw Error(result?.detail || result?.error || "Decision delivery failed");
+  return {
+    ok: true,
+    state: result.state || "delivered",
+    operation: {
+      operationId: result.idempotency_key || intent.idempotencyKey,
+      dispatchState: result.state || "delivered",
+    },
+    request,
+    result,
+  };
 }
 async function submitDecision(ctx, row, choice, key) {
   const request = row.request;
@@ -749,8 +826,11 @@ export function FlightDeck({ ctx, source: supplied }) {
                             disabled:
                               busy ||
                               !!receipt ||
-                              !selected.request.scope?.complete ||
-                              ["answer", "revise"].includes(choice.effect),
+                              (isAuroraRequest(selected.request)
+                                ? choice.effect === "revise" ||
+                                  choice.id === "answer-text"
+                                : !selected.request.scope?.complete ||
+                                  ["answer", "revise"].includes(choice.effect)),
                             onClick: () =>
                               void act(() => decide(ctx, selected, choice)),
                             children: choice.label,

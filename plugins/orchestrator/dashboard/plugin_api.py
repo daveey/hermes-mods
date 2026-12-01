@@ -116,10 +116,97 @@ def read_sessions():
     return snap
 
 
+def _aurora_asks():
+    """Load session-panel's zero-LLM Aurora asks adapter if present."""
+    path = ROOT / 'session-panel' / 'aurora_asks.py'
+    if not path.is_file():
+        return None
+    key = '_orchestrator_aurora_asks'
+    with _LOAD_LOCK:
+        existing = sys.modules.get(key)
+        if existing is not None and Path(getattr(existing, '__file__', '')).resolve() == path.resolve():
+            return existing
+        spec = importlib.util.spec_from_file_location(key, path)
+        assert spec is not None and spec.loader is not None
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[key] = module
+        try:
+            spec.loader.exec_module(module)
+        except BaseException:
+            sys.modules.pop(key, None)
+            raise
+        return module
+
+
+def _serving_gateway(sessions=None):
+    """Resolve the real serving gateway ID (never hardcode 'aurora')."""
+    try:
+        from hermes_cli import kanban_sync_client as ksc
+        gw = getattr(ksc.load_identity(), 'gateway', None)
+        if gw:
+            return str(gw)
+    except Exception:
+        pass
+    env_gw = os.environ.get('HERMES_GATEWAY_ID', '').strip()
+    if env_gw:
+        return env_gw
+    for held in obj(sessions).get('bundles', {}).values():
+        bundle = obj(held.get('bundle', held))
+        gw = (
+            bundle.get('gateway')
+            or obj(bundle.get('owner')).get('gatewayId')
+            or obj(bundle.get('route')).get('gatewayId')
+        )
+        if gw:
+            return str(gw)
+    import socket
+    return socket.gethostname() or 'local'
+
+
 def read_requests(sessions):
-    lineages = {sid: held.get('bundle', held).get('lineage', [sid])
-                for sid, held in sessions.get('bundles', {}).items()}
-    value = producer('user-steps').panel_requests_many(home(), lineages)
+    bundles = obj(sessions).get('bundles', {})
+    lineages = {sid: obj(held.get('bundle', held)).get('lineage', [sid])
+                for sid, held in bundles.items()}
+    h = home()
+    aa = _aurora_asks()
+    if aa is not None and aa.user_steps_disabled(home=h, plugins_root=ROOT):
+        if not lineages:
+            return {}
+        if aa.is_aurora_cp_configured(home=h):
+            profile = h.name if h.parent.name == 'profiles' else 'default'
+            default_gateway = _serving_gateway(sessions)
+            value = aa.panel_requests_many(lineages, profile=profile, gateway=default_gateway, home=h)
+            if any(isinstance(rows, Exception) for rows in value.values()):
+                raise RuntimeError('aurora asks lookup unavailable')
+            for sid, rows in value.items():
+                if not isinstance(rows, list):
+                    continue
+                bundle = obj(obj(bundles.get(sid)).get('bundle', bundles.get(sid)))
+                sid_gw = (
+                    bundle.get('gateway')
+                    or obj(bundle.get('owner')).get('gatewayId')
+                    or obj(bundle.get('route')).get('gatewayId')
+                    or default_gateway
+                )
+                sid_profile = (
+                    bundle.get('profile')
+                    or obj(bundle.get('owner')).get('profile')
+                    or profile
+                )
+                for req in rows:
+                    if not isinstance(req, dict):
+                        continue
+                    owner = req.get('owner')
+                    if isinstance(owner, dict):
+                        owner['gatewayId'] = str(sid_gw)
+                        owner['profile'] = str(sid_profile)
+                    for alias in req.get('aliases') or []:
+                        if isinstance(alias, dict):
+                            alias['gatewayId'] = str(sid_gw)
+                            alias['profile'] = str(sid_profile)
+            return value
+        return {sid: [] for sid in lineages}
+    value = producer('user-steps').panel_requests_many(h, lineages)
     if any(isinstance(rows, Exception) for rows in value.values()):
         raise RuntimeError('user-steps ownership lookup unavailable')
     return value
