@@ -391,3 +391,114 @@ def test_value_item_detail_with_linked_cards_and_route(tmp_path, monkeypatch):
     assert r.json()["item_id"] == "session:s_parent"
     assert r.json()["item"]["status"] == "delegated"
     assert client.get("/api/plugins/throughput/v1/value/item?id=").status_code == 400
+
+
+def test_scorer_aurora_cards_sessions_and_ondemand_focus(tmp_path):
+    now = 1_800_000_000.0
+    iso_recent = "2027-01-15T07:55:00+00:00"
+    iso_start = "2027-01-15T07:40:00+00:00"
+    # Match `now` to the ISO timestamps above so lookback includes them.
+    now = value_scorer.parse_ts("2027-01-15T08:00:00+00:00")
+
+    def fake_aurora(path: str, params=None):
+        params = params or {}
+        if path == "/v1/cards":
+            if params.get("owning_session_id") == "s_focus":
+                return {"cards": []}
+            if params.get("status") == "done":
+                return {
+                    "cards": [
+                        {
+                            "id": "t_aurora_ship",
+                            "title": "Ship Aurora value integration",
+                            "body": "Wire control plane reads",
+                            "status": "done",
+                            "created_at": iso_start,
+                            "completed_at": iso_recent,
+                            "updated_at": iso_recent,
+                            "lease_owner": "worker-a2",
+                            "result": "Shipped and verified",
+                            "consecutive_failures": 1,
+                            "owning_session_id": "s_owner",
+                        }
+                    ]
+                }
+            return {"cards": []}
+        if path == "/v1/cards/t_aurora_ship":
+            return {
+                "card": {"id": "t_aurora_ship"},
+                "runs": [
+                    {"id": "run_fail_1", "worker_id": "worker-a2", "status": "failed", "outcome": "crashed", "started_at": iso_start, "ended_at": iso_start},
+                    {"id": "run_ok_2", "worker_id": "worker-a2", "status": "done", "outcome": "completed", "started_at": iso_recent, "ended_at": iso_recent},
+                ],
+                "comments": [],
+            }
+        if path == "/v1/sessions":
+            return {
+                "sessions": [
+                    {
+                        "id": "s_owner",
+                        "source": "desktop",
+                        "title": "Owner chat",
+                        "started_at": iso_start,
+                        "last_activity_at": iso_recent,
+                        "outcome": {"kind": "done", "summary": "Tracked card", "at": now - 60},
+                    },
+                    {
+                        "id": "s_aurora_chat",
+                        "source": "desktop",
+                        "title": "Debug live rendering",
+                        "started_at": iso_start,
+                        "last_activity_at": iso_recent,
+                        "outcome": {"kind": "done", "summary": "Fixed root cause", "at": now - 120},
+                        "metadata": {"preview": "Why is the badge hidden?"},
+                    },
+                ]
+            }
+        if path == "/v1/sessions/s_aurora_chat/messages":
+            return {
+                "messages": [
+                    {"role": "user", "content": "Why is the badge hidden?"},
+                    {"role": "assistant", "content": "Hub was behind; reconciled and fixed."},
+                ]
+            }
+        if path == "/v1/sessions/s_focus":
+            return {
+                "session": {
+                    "id": "s_focus",
+                    "source": "desktop",
+                    "title": "Live focused chat",
+                    "started_at": iso_start,
+                    "last_activity_at": iso_recent,
+                    "metadata": {"preview": "Build observability console"},
+                }
+            }
+        if path == "/v1/sessions/s_focus/messages":
+            return {"messages": [{"role": "user", "content": "Build observability console"}]}
+        return {}
+
+    def fake_llm(system: str, user: str):
+        if "Ship Aurora value integration" in user:
+            return json.dumps({"score": 7, "delivery_factor": 1.0, "is_self_regression": False, "caused_by": None, "rationale": "Aurora integration shipped"}), "fake"
+        if "Debug live rendering" in user:
+            return json.dumps({"score": 5, "delivery_factor": 1.0, "is_self_regression": False, "caused_by": None, "rationale": "Root-cause debug"}), "fake"
+        if "Live focused chat" in user:
+            return json.dumps({"score": 6, "rationale": "Focused feature request"}), "fake"
+        raise AssertionError(f"unexpected prompt: {user}")
+
+    vs = value_store.ValueStore(tmp_path / "value.sqlite")
+    scorer = value_scorer.ValueScorer(
+        tmp_path, store=vs, llm=fake_llm, local_gateway=lambda: "hub",
+        clock=lambda: now, max_llm_per_pass=10, aurora_fetcher=fake_aurora,
+    )
+    res = scorer.tick(lookback_s=3600)
+    assert res["settled"] == 2  # t_aurora_ship + s_aurora_chat
+    assert res["penalties"] == 1  # run_fail_1 crashed run
+    assert vs.get_item("session:s_owner")["status"] == "delegated"
+    assert vs.get_item("card:t_aurora_ship")["settled_value"] == 7.0
+    assert vs.get_item("session:s_aurora_chat")["settled_value"] == 5.0
+
+    # On-demand focus scoring for an open Aurora session not yet in value.sqlite
+    assert scorer.score_session_now("s_focus") is True
+    focused = vs.get_item("session:s_focus")
+    assert focused is not None and focused["status"] == "estimated" and focused["est_value"] == 6.0

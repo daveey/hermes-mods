@@ -249,7 +249,16 @@ def value_item_payload(raw_id: str) -> Dict[str, Any]:
     _services()
     import importlib
     vseries = importlib.import_module(pkg().__name__ + ".value_series")
-    return vseries.item_detail(_state["value_store"], raw_id, root=_state.get("root"))
+    out = vseries.item_detail(_state["value_store"], raw_id, root=_state.get("root"))
+    if out.get("kind") == "session" and not out.get("found") and not out.get("linked_cards"):
+        try:
+            vscorer = importlib.import_module(pkg().__name__ + ".value_scorer")
+            reg = _registry()
+            local = (reg or {}).get("me") or _state["store"].get_meta("me") or "local"
+            vscorer.request_score_session(_state["root"], raw_id, local_gw=local)
+        except Exception:
+            pass
+    return out
 
 
 @router.get("/v1/value/item")

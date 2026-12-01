@@ -236,10 +236,34 @@ def chip_summary(
 
 
 def _linked_cards_for_session(root: Optional[Path], session_id: str, replica_dir: Optional[Path] = None) -> list[dict[str, Any]]:
-    """Return Kanban cards created by ``session_id`` across replicas (read-only via ``ro_connect``)."""
+    """Return Kanban cards created by ``session_id`` across Aurora Control Plane and SQLite replicas."""
     import sqlite3
-    dbs = sorted(Path(replica_dir).glob("*.db")) if replica_dir else (cards_mod.replica_paths(root) if root else [])
     found: dict[str, dict[str, Any]] = {}
+    if replica_dir is None and root is not None:
+        try:
+            from . import value_scorer
+            cfg = value_scorer.aurora_config(root)
+            if cfg is not None:
+                resp = value_scorer.aurora_get(
+                    cfg[0], cfg[1], "/v1/cards",
+                    params={"owning_session_id": session_id, "include_terminal": "true", "limit": 20},
+                    timeout=3.0,
+                )
+                for card in (resp or {}).get("cards") or []:
+                    if not isinstance(card, dict) or not card.get("id"):
+                        continue
+                    t = str(card["id"])
+                    found[t] = {
+                        "task_id": t,
+                        "item_id": make_item_id("card", t),
+                        "title": str(card.get("title") or t),
+                        "task_status": str(card.get("status") or ""),
+                        "created_at": value_scorer.parse_ts(card.get("created_at")) or 0.0,
+                        "completed_at": value_scorer.parse_ts(card.get("completed_at")),
+                    }
+        except Exception:
+            pass
+    dbs = sorted(Path(replica_dir).glob("*.db")) if replica_dir else (cards_mod.replica_paths(root) if root else [])
     for db in dbs:
         try:
             c = ro_connect(db)

@@ -1418,11 +1418,13 @@ export function SessionValuePill({ ctx, sessionId }) {
   const [reasonDraft, setReasonDraft] = useState('')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState(null)
+  const pendingPolls = useRef(0)
 
   useEffect(() => {
     setOpen(false)
     setTargetId(null)
     setError(null)
+    pendingPolls.current = 0
   }, [sid])
 
   const query = useQuery({
@@ -1430,10 +1432,16 @@ export function SessionValuePill({ ctx, sessionId }) {
     queryFn: async () => {
       const body = await ctx.rest(`/v1/value/item?id=${encodeURIComponent(sid)}`, { timeoutMs: REQUEST_TIMEOUT_MS })
       if (!body || typeof body.item_id !== 'string') throw Error('Invalid value item response')
+      if (!body.found && !(body.linked_cards?.length)) pendingPolls.current += 1
+      else pendingPolls.current = 0
       return body
     },
     enabled: !!sid,
-    refetchInterval: false,
+    refetchInterval: (q) => {
+      const d = q?.state?.data
+      if (!d || d.found || (d.linked_cards?.length > 0) || pendingPolls.current >= 4) return false
+      return 3500
+    },
     refetchOnWindowFocus: false,
     retry: false,
     staleTime: 15000
@@ -1674,7 +1682,7 @@ export const CSS = `
 .hermes-tp-vscore{width:54px;font:inherit;font-size:11.5px;padding:2px 5px;border:1px solid var(--ui-stroke-secondary);border-radius:4px;background:transparent;color:inherit}
 .hermes-tp-vreason{flex:1;min-width:0;font:inherit;font-size:11.5px;padding:2px 6px;border:1px solid var(--ui-stroke-secondary);border-radius:4px;background:transparent;color:inherit}
 .hermes-tp-svwrap{display:inline-flex;align-items:center}
-.hermes-tp-svpill{display:inline-flex;align-items:center;gap:4px;padding:1px 7px;border-radius:999px;border:1px solid var(--ui-stroke-secondary,#2a2f39);background:transparent;font:inherit;font-size:11px;font-variant-numeric:tabular-nums;color:var(--ui-text-tertiary);cursor:pointer;white-space:nowrap}
+.hermes-tp-svpill{display:inline-flex;align-items:center;gap:4px;padding:2px 8px;border-radius:999px;border:1px solid var(--ui-stroke-secondary,#3b4252);background:var(--ui-surface-secondary,rgba(127,127,127,.10));font:inherit;font-size:11px;font-weight:500;font-variant-numeric:tabular-nums;color:var(--ui-text-secondary,#b5bcc9);cursor:pointer;white-space:nowrap}
 .hermes-tp-svpill:hover{background:var(--chrome-action-hover);color:var(--ui-text-primary,inherit)}
 .hermes-tp-svpill.is-pos{color:var(--ui-green,#3ddc97);border-color:rgba(61,220,151,.35)}
 .hermes-tp-svpill.is-neg{color:var(--ui-red,#ef4444);border-color:rgba(239,68,68,.4)}

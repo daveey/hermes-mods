@@ -35,8 +35,11 @@ import sys
 import threading
 import time
 import unicodedata
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Optional
+from urllib.parse import urlencode
+from urllib.request import Request, urlopen
 
 from . import cards as cards_mod
 from .sampler import hermes_root, ro_connect, state_dbs
@@ -76,8 +79,102 @@ HARD_FAILURE_RUN_STATUSES = frozenset({
     "timed_out",
     "oom_killed",
     "safety_refused",
+    "failed",
 })
 REWORK_RUN_STATUSES = frozenset({"review_requested"})
+_TRUTHY = frozenset({"1", "true", "yes", "on"})
+_FALSY = frozenset({"0", "false", "no", "off"})
+
+
+def _read_env_file(path: Path) -> dict[str, str]:
+    out: dict[str, str] = {}
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return out
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        if line.startswith("export "):
+            line = line[len("export "):].strip()
+        k, v = line.split("=", 1)
+        k = k.strip()
+        v = v.strip()
+        if len(v) >= 2 and v[0] == v[-1] and v[0] in ("'", '"'):
+            v = v[1:-1]
+        if k:
+            out[k] = v
+    return out
+
+
+def aurora_config(root: Optional[Path]) -> Optional[tuple[str, str]]:
+    """Return ``(cp_url, token)`` when Aurora Control Plane is enabled for this Hermes root."""
+    if os.environ.get("HERMES_AURORA_VALUE", "").strip().lower() in _FALSY:
+        return None
+    env_file = _read_env_file(Path(root) / "aurora-cp.env") if root else {}
+
+    def _get(key: str) -> str:
+        return (os.environ.get(key) or env_file.get(key) or "").strip()
+
+    if _get("HERMES_AURORA_KANBAN").lower() not in _TRUTHY and _get("HERMES_AURORA_THROUGHPUT").lower() not in _TRUTHY:
+        return None
+    token = _get("HERMES_AURORA_CP_TOKEN") or _get("HERMES_CP_API_TOKEN") or _get("HERMES_CONTROL_PLANE_TOKEN")
+    if not token:
+        return None
+    cp_url = (_get("HERMES_AURORA_CP_URL") or "http://127.0.0.1:8780").rstrip("/")
+    return cp_url, token
+
+
+def aurora_get(
+    base_url: str,
+    token: str,
+    path: str,
+    params: Optional[dict[str, Any]] = None,
+    timeout: float = 5.0,
+) -> dict[str, Any]:
+    url = base_url.rstrip("/") + path
+    if params:
+        qs = urlencode({k: v for k, v in params.items() if v is not None})
+        if qs:
+            url = f"{url}?{qs}"
+    req = Request(url, headers={"Authorization": f"Bearer {token}", "Accept": "application/json"})
+    with urlopen(req, timeout=timeout) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+        return data if isinstance(data, dict) else {}
+
+
+def parse_ts(value: Any) -> Optional[float]:
+    """Parse epoch seconds or an ISO-8601 timestamp string into float UTC epoch seconds."""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        return float(value)
+    s = str(value).strip()
+    if not s:
+        return None
+    try:
+        return float(s)
+    except ValueError:
+        pass
+    try:
+        if s.endswith("Z"):
+            s = s[:-1] + "+00:00"
+        dt = datetime.fromisoformat(s)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.timestamp()
+    except ValueError:
+        return None
+
+
+def _classify_aurora_gw(name: Optional[str], known: Optional[set[str]] = None) -> str:
+    if not name:
+        return "hub"
+    s = str(name).strip()
+    if s.startswith("hermes-"):
+        s = s[len("hermes-"):]
+    return cards_mod.classify(s, known)
 
 # Pure overhead / housekeeping patterns that always settle at 0 without spending an LLM call.
 _OVERHEAD_TITLE_PATTERNS = (
@@ -365,6 +462,7 @@ class ValueScorer:
         local_gateway: Optional[Callable[[], str]] = None,
         clock: Callable[[], float] = time.time,
         max_llm_per_pass: int = MAX_LLM_PER_PASS,
+        aurora_fetcher: Optional[Callable[[str, Optional[dict[str, Any]]], dict[str, Any]]] = None,
     ):
         self.root = Path(root)
         self.store = store or ValueStore(value_path(self.root))
@@ -374,7 +472,480 @@ class ValueScorer:
         self.local_gateway = local_gateway or (lambda: "local")
         self.clock = clock
         self.max_llm_per_pass = max_llm_per_pass
+        self.aurora_fetcher = aurora_fetcher
         self._last_prune = 0.0
+
+    def _aurora_get(self, path: str, params: Optional[dict[str, Any]] = None) -> Optional[dict[str, Any]]:
+        if self.aurora_fetcher is not None:
+            return self.aurora_fetcher(path, params)
+        if self.replica_dir is not None:
+            return None
+        cfg = aurora_config(self.root)
+        if cfg is None:
+            return None
+        return aurora_get(cfg[0], cfg[1], path, params=params, timeout=5.0)
+
+    def _aurora_enabled(self) -> bool:
+        if self.aurora_fetcher is not None:
+            return True
+        if self.replica_dir is not None:
+            return False
+        return aurora_config(self.root) is not None
+
+    def _read_cards_aurora(self, since: float, now: float) -> tuple[list[dict[str, Any]], set[str], int]:
+        """Read cards, links, and deterministic run penalties from Aurora Control Plane."""
+        known = self.known_machines()
+        raw_by_id: dict[str, dict[str, Any]] = {}
+        for params in (
+            {"status": "done", "limit": 500},
+            {"status": "archived", "limit": 500},
+            {"include_terminal": "false", "limit": 500},
+        ):
+            try:
+                resp = self._aurora_get("/v1/cards", params)
+            except Exception as exc:
+                log.debug("value_scorer: aurora /v1/cards failed: %s", exc)
+                continue
+            for card in (resp or {}).get("cards") or []:
+                if isinstance(card, dict) and card.get("id"):
+                    raw_by_id[str(card["id"])] = card
+
+        delegated_sessions: set[str] = set()
+        cards_out: list[dict[str, Any]] = []
+        penalties_recorded = 0
+        existing_items = self.store.get_items(make_item_id("card", tid) for tid in raw_by_id)
+        detail_fetches = 0
+
+        for tid, card in raw_by_id.items():
+            owner_sid = card.get("owning_session_id")
+            if owner_sid:
+                delegated_sessions.add(str(owner_sid))
+            created_at = parse_ts(card.get("created_at")) or now
+            completed_at = parse_ts(card.get("completed_at"))
+            updated_at = parse_ts(card.get("updated_at")) or created_at
+            if max(created_at, completed_at or 0.0, updated_at) < since:
+                continue
+
+            status = str(card.get("status") or "")
+            title = str(card.get("title") or "")
+            body = str(card.get("body") or "")[:800]
+            result_txt = str(card.get("result") or "").strip()
+            cons_fail = int(card.get("consecutive_failures") or 0)
+            meta = card.get("metadata") if isinstance(card.get("metadata"), dict) else {}
+            gw_raw = card.get("lease_owner") or meta.get("worker_id") or meta.get("created_on")
+            item_id = make_item_id("card", tid)
+            ex = existing_items.get(item_id)
+
+            # Lazily inspect card detail when we need run worker/summary or failure run records (bounded).
+            need_detail = (
+                detail_fetches < 30
+                and (
+                    cons_fail > 0
+                    or (completed_at is not None and status in ("done", "archived") and (not result_txt or not gw_raw)
+                        and (not ex or ex["status"] not in ("settled", "skipped")))
+                )
+            )
+            runs: list[dict[str, Any]] = []
+            comments: list[dict[str, Any]] = []
+            if need_detail:
+                detail_fetches += 1
+                try:
+                    det = self._aurora_get(f"/v1/cards/{tid}") or {}
+                    runs = det.get("runs") or []
+                    comments = det.get("comments") or []
+                except Exception:
+                    runs, comments = [], []
+
+            if not gw_raw and runs:
+                gw_raw = runs[0].get("worker_id")
+            gw = _classify_aurora_gw(gw_raw, known)
+
+            summary = result_txt[:800]
+            if not summary and runs:
+                summary = str(runs[0].get("summary") or runs[0].get("error") or "").strip()[:800]
+            if not summary and comments:
+                summary = str(comments[-1].get("body") or "").strip()[:800]
+
+            parent_raw = meta.get("parent_id")
+            cards_out.append({
+                "item_id": item_id,
+                "raw_id": tid,
+                "kind": "card",
+                "title": title,
+                "body": body,
+                "status": status,
+                "created_at": created_at,
+                "completed_at": completed_at if status in ("done", "archived") else None,
+                "gateway": gw,
+                "parent_id": make_item_id("card", str(parent_raw)) if parent_raw else None,
+                "summary": summary,
+                "consecutive_failures": cons_fail,
+            })
+
+            # Non-converging replan card -> rework penalty on referenced card.
+            m_nc = _NONCONVERGING_RE.search(title)
+            if m_nc:
+                ref_tid = m_nc.group(1)
+                if self.store.record_event(
+                    f"rework:card:{ref_tid}:nonconverging:{tid}",
+                    item_id=make_item_id("card", ref_tid),
+                    item_kind="card",
+                    event_kind="rework",
+                    delta=-1.5,
+                    raw_score=1.5,
+                    gateway=gw,
+                    title=title,
+                    rationale=f"Non-converging card triggered replan ({tid})",
+                    created_at=created_at,
+                ):
+                    penalties_recorded += 1
+
+            # Abandoned failed card.
+            if status == "archived" and cons_fail >= 2 and completed_at is not None:
+                is_ov, _ = classify_overhead_card(title, body)
+                if not is_ov:
+                    base = float(ex["est_value"]) if (ex and ex.get("est_value") is not None) else 3.0
+                    pen = -min(5.0, max(1.5, round(0.6 * base, 1)))
+                    if self.store.record_event(
+                        f"failure:card:{tid}:abandoned",
+                        item_id=item_id,
+                        item_kind="card",
+                        event_kind="failure",
+                        delta=pen,
+                        raw_score=abs(pen),
+                        gateway=gw,
+                        title=title,
+                        rationale=f"Archived after {cons_fail} consecutive failures",
+                        created_at=completed_at,
+                    ):
+                        penalties_recorded += 1
+
+            # Run-level failure/rework penalties from card detail runs.
+            if runs:
+                is_ov, _ = classify_overhead_card(title, body)
+                if not is_ov:
+                    for run in runs:
+                        rid = str(run.get("id") or "")
+                        rstat = str(run.get("status") or "").lower()
+                        rout = str(run.get("outcome") or "").lower()
+                        rts = parse_ts(run.get("ended_at")) or parse_ts(run.get("started_at")) or updated_at
+                        if not rid or rts < since:
+                            continue
+                        rgw = _classify_aurora_gw(run.get("worker_id") or gw_raw, known)
+                        if rstat in HARD_FAILURE_RUN_STATUSES or rout in HARD_FAILURE_RUN_STATUSES:
+                            base = float(ex["est_value"]) if (ex and ex.get("est_value") is not None) else 3.0
+                            pen = -min(4.0, max(1.0, round(0.5 * base, 1)))
+                            if self.store.record_event(
+                                f"failure:card:{tid}:run:{rid}",
+                                item_id=item_id,
+                                item_kind="card",
+                                event_kind="failure",
+                                delta=pen,
+                                raw_score=abs(pen),
+                                gateway=rgw,
+                                title=title,
+                                rationale=f"Card run failed ({rout or rstat})",
+                                created_at=rts,
+                            ):
+                                penalties_recorded += 1
+                        elif rstat in REWORK_RUN_STATUSES or rout in REWORK_RUN_STATUSES:
+                            if self.store.record_event(
+                                f"rework:card:{tid}:run:{rid}",
+                                item_id=item_id,
+                                item_kind="card",
+                                event_kind="rework",
+                                delta=-1.5,
+                                raw_score=1.5,
+                                gateway=rgw,
+                                title=title,
+                                rationale="Review requested rework on card",
+                                created_at=rts,
+                            ):
+                                penalties_recorded += 1
+
+        return cards_out, delegated_sessions, penalties_recorded
+
+    def _aurora_session_messages(self, session_id: str, preview: str = "") -> tuple[str, str, int]:
+        try:
+            resp = self._aurora_get(f"/v1/sessions/{session_id}/messages", {"limit": 40}) or {}
+        except Exception:
+            resp = {}
+        msgs = resp.get("messages") or []
+        human_msgs: list[str] = []
+        last_assistant = ""
+        for m in msgs:
+            role = str(m.get("role") or "")
+            content = m.get("content")
+            dk = m.get("display_kind") or (m.get("metadata") or {}).get("display_kind")
+            if role == "user":
+                ok, cleaned = is_human_message(content, dk)
+                if ok and cleaned:
+                    human_msgs.append(cleaned)
+            elif role == "assistant" and content and str(content).strip():
+                last_assistant = str(content).strip()
+        if not human_msgs and preview:
+            ok, cleaned = is_human_message(preview, None)
+            if ok and cleaned:
+                human_msgs.append(cleaned)
+        if not human_msgs:
+            return "", last_assistant[:500], 0
+        req = human_msgs[0][:600]
+        if len(human_msgs) > 1:
+            req = f"{req}\n[Latest user follow-up]: {human_msgs[-1][:300]}"
+        return req, last_assistant[:600], len(human_msgs)
+
+    def _read_sessions_aurora(self, since: float, now: float, delegated: set[str]) -> tuple[list[dict[str, Any]], int]:
+        """Read interactive sessions from Aurora Control Plane (ordered by last_activity)."""
+        gw = self.local_gateway()
+        sessions_out: list[dict[str, Any]] = []
+        penalties_recorded = 0
+        try:
+            resp = self._aurora_get(
+                "/v1/sessions",
+                {
+                    "sources": ",".join(sorted(INTERACTIVE_SOURCES)),
+                    "order": "last_activity",
+                    "limit": 80,
+                },
+            )
+        except Exception as exc:
+            log.debug("value_scorer: aurora /v1/sessions failed: %s", exc)
+            return sessions_out, 0
+
+        rows = (resp or {}).get("sessions") or []
+        existing_items = self.store.get_items(make_item_id("session", str(r.get("id") or "")) for r in rows if r.get("id"))
+
+        for s in rows:
+            sid_str = str(s.get("id") or "")
+            if not sid_str or sid_str.startswith("kanban_owner_"):
+                continue
+            source = str(s.get("source") or "")
+            if source not in INTERACTIVE_SOURCES:
+                continue
+            started_at = parse_ts(s.get("started_at")) or now
+            ended_at = parse_ts(s.get("ended_at"))
+            last_act = parse_ts(s.get("last_activity_at")) or ended_at or started_at
+            if max(started_at, ended_at or 0.0, last_act) < since:
+                continue
+
+            title = str(s.get("title") or "")
+            meta = s.get("metadata") if isinstance(s.get("metadata"), dict) else {}
+            outcome = s.get("outcome") if isinstance(s.get("outcome"), dict) else (meta.get("outcome") if isinstance(meta.get("outcome"), dict) else {})
+            out_kind = str(outcome.get("kind") or "") if outcome else ""
+            out_summary = str(outcome.get("summary") or "") if outcome else ""
+            out_at = parse_ts(outcome.get("at")) if outcome else None
+
+            completed_at: Optional[float] = None
+            if out_kind == "done":
+                completed_at = out_at or ended_at or last_act
+            elif ended_at is not None:
+                completed_at = ended_at
+
+            item_id = make_item_id("session", sid_str)
+
+            # Rewind rework penalties if recorded in metadata.
+            rw = min(3, int(meta.get("rewind_count") or s.get("rewind_count") or 0))
+            if rw > 0:
+                rw_ts = float(completed_at or last_act or now)
+                for idx in range(1, rw + 1):
+                    if self.store.record_event(
+                        f"rework:session:{sid_str}:rewind:{idx}",
+                        item_id=item_id,
+                        item_kind="session",
+                        event_kind="rework",
+                        delta=-1.0,
+                        raw_score=1.0,
+                        gateway=gw,
+                        title=title or sid_str,
+                        rationale=f"Session rewound by user (#{idx})",
+                        created_at=rw_ts,
+                    ):
+                        penalties_recorded += 1
+
+            if sid_str in delegated:
+                ex = existing_items.get(item_id)
+                if not ex or ex["status"] != "delegated":
+                    self.store.upsert_item(
+                        item_id,
+                        kind="session",
+                        title=title or sid_str,
+                        gateway=gw,
+                        created_at=started_at,
+                        completed_at=completed_at,
+                        est_value=0.0,
+                        settled_value=0.0,
+                        delivery_factor=1.0,
+                        rationale="Delegated to Kanban cards (value captured by spawned cards)",
+                        status="delegated",
+                        scorer_model="deterministic",
+                        now=now,
+                    )
+                continue
+
+            ex = existing_items.get(item_id)
+            if ex and ex["status"] in ("settled", "skipped", "delegated"):
+                continue
+
+            sessions_out.append({
+                "item_id": item_id,
+                "raw_id": sid_str,
+                "kind": "session",
+                "title": title or sid_str,
+                "body": str(meta.get("preview") or "")[:600],
+                "status": "done" if completed_at is not None else "open",
+                "created_at": started_at,
+                "completed_at": completed_at,
+                "gateway": gw,
+                "parent_id": None,
+                "summary": out_summary,
+                "_aurora_session": True,
+                "_preview": str(meta.get("preview") or ""),
+            })
+
+        return sessions_out, penalties_recorded
+
+    def _hydrate_aurora_session(self, item: dict[str, Any], now: float) -> bool:
+        """Lazily load human messages for an Aurora session right before LLM scoring. False = skip (notice-only)."""
+        if not item.get("_aurora_session"):
+            return True
+        req, reply, human_count = self._aurora_session_messages(item["raw_id"], item.get("_preview", ""))
+        if human_count == 0:
+            if item.get("completed_at") is not None:
+                self.store.upsert_item(
+                    item["item_id"],
+                    kind="session",
+                    title=item["title"],
+                    gateway=item["gateway"],
+                    created_at=item["created_at"],
+                    completed_at=item.get("completed_at"),
+                    est_value=0.0,
+                    settled_value=0.0,
+                    delivery_factor=0.0,
+                    rationale="No human-typed request (automated/notice-only session)",
+                    status="skipped",
+                    scorer_model="deterministic",
+                    now=now,
+                )
+            return False
+        item["body"] = req
+        if not item.get("summary"):
+            item["summary"] = reply
+        if not item.get("title") or item["title"] == item["raw_id"]:
+            item["title"] = req[:80]
+        return True
+
+    def score_session_now(self, session_id: str) -> bool:
+        """On-demand score for one focused session (called asynchronously when an unscored session is opened)."""
+        now = self.clock()
+        sid_str = str(session_id or "").strip()
+        if sid_str.startswith("session:"):
+            sid_str = sid_str[len("session:"):]
+        if not sid_str or sid_str.startswith("kanban_owner_"):
+            return False
+        item_id = make_item_id("session", sid_str)
+        ex = self.store.get_item(item_id)
+        if ex and ex["status"] in ("settled", "skipped", "delegated", "estimated"):
+            return False
+
+        # Check Aurora first if enabled.
+        gw = self.local_gateway()
+        item: Optional[dict[str, Any]] = None
+        if self._aurora_enabled():
+            try:
+                cards_resp = self._aurora_get("/v1/cards", {"owning_session_id": sid_str, "include_terminal": "true", "limit": 5}) or {}
+                if cards_resp.get("cards"):
+                    self.store.upsert_item(
+                        item_id, kind="session", title=sid_str, gateway=gw,
+                        created_at=now, est_value=0.0, settled_value=0.0, delivery_factor=1.0,
+                        rationale="Delegated to Kanban cards (value captured by spawned cards)",
+                        status="delegated", scorer_model="deterministic", now=now,
+                    )
+                    return True
+                s_resp = self._aurora_get(f"/v1/sessions/{sid_str}") or {}
+                s = s_resp.get("session") if isinstance(s_resp.get("session"), dict) else None
+                if s and str(s.get("source") or "") in INTERACTIVE_SOURCES:
+                    meta = s.get("metadata") if isinstance(s.get("metadata"), dict) else {}
+                    outcome = s.get("outcome") if isinstance(s.get("outcome"), dict) else (meta.get("outcome") if isinstance(meta.get("outcome"), dict) else {})
+                    out_kind = str(outcome.get("kind") or "") if outcome else ""
+                    out_summary = str(outcome.get("summary") or "") if outcome else ""
+                    out_at = parse_ts(outcome.get("at")) if outcome else None
+                    started_at = parse_ts(s.get("started_at")) or now
+                    ended_at = parse_ts(s.get("ended_at"))
+                    last_act = parse_ts(s.get("last_activity_at")) or ended_at or started_at
+                    completed_at = (out_at or ended_at or last_act) if out_kind == "done" else ended_at
+                    item = {
+                        "item_id": item_id,
+                        "raw_id": sid_str,
+                        "kind": "session",
+                        "title": str(s.get("title") or sid_str),
+                        "body": str(meta.get("preview") or "")[:600],
+                        "status": "done" if completed_at is not None else "open",
+                        "created_at": started_at,
+                        "completed_at": completed_at,
+                        "gateway": gw,
+                        "parent_id": None,
+                        "summary": out_summary,
+                        "_aurora_session": True,
+                        "_preview": str(meta.get("preview") or ""),
+                    }
+            except Exception as exc:
+                log.debug("value_scorer: on-demand aurora lookup failed for %s: %s", sid_str, exc)
+
+        # Fallback: look up in local SQLite state.db files.
+        if item is None:
+            for db in state_dbs(self.root):
+                try:
+                    c = ro_connect(db)
+                except sqlite3.Error:
+                    continue
+                try:
+                    scols = {r[1] for r in c.execute("PRAGMA table_info(sessions)")}
+                    if "id" not in scols:
+                        continue
+                    has_out = "outcome_json" in scols and "outcome_at" in scols
+                    src_expr = "source" if "source" in scols else "'desktop'"
+                    title_expr = "title" if "title" in scols else "''"
+                    out_expr = "outcome_json" if has_out else "NULL"
+                    out_at_expr = "outcome_at" if has_out else "NULL"
+                    row = c.execute(
+                        f"SELECT id, {src_expr}, {title_expr}, started_at, ended_at, {out_expr}, {out_at_expr} "
+                        "FROM sessions WHERE id=?",
+                        (sid_str,),
+                    ).fetchone()
+                    if not row or str(row[1] or "") not in INTERACTIVE_SOURCES:
+                        continue
+                    req, reply, human_count = _extract_session_context(c, sid_str)
+                    if human_count == 0:
+                        continue
+                    out_kind, out_summary, out_at = _parse_outcome(row[5])
+                    completed_at = float(out_at or row[6] or row[4] or now) if out_kind == "done" else (None if row[4] is None else float(row[4]))
+                    item = {
+                        "item_id": item_id,
+                        "raw_id": sid_str,
+                        "kind": "session",
+                        "title": str(row[2] or req[:80]),
+                        "body": req,
+                        "status": "done" if completed_at is not None else "open",
+                        "created_at": float(row[3] or now),
+                        "completed_at": completed_at,
+                        "gateway": gw,
+                        "parent_id": None,
+                        "summary": out_summary or reply,
+                    }
+                    break
+                except sqlite3.Error:
+                    continue
+                finally:
+                    c.close()
+
+        if item is None:
+            return False
+        if not self._hydrate_aurora_session(item, now):
+            return False
+        calibrations = self.store.calibration_examples()
+        if item.get("completed_at") is not None:
+            return self._score_settle(item, calibrations, now)
+        return self._score_estimate(item, calibrations, now)
 
     def _replica_dbs(self) -> list[Path]:
         if self.replica_dir is not None:
@@ -849,7 +1420,24 @@ class ValueScorer:
         budget = self.max_llm_per_pass if max_llm is None else max(0, int(max_llm))
 
         cards_list, delegated, card_penalties = self._read_cards_and_penalties(since, now)
+        if self._aurora_enabled():
+            a_cards, a_deleg, a_cpen = self._read_cards_aurora(since, now)
+            delegated |= a_deleg
+            card_penalties += a_cpen
+            # Aurora wins on duplicate item_id so post-cutover status/timestamps are authoritative.
+            merged_cards = {c["item_id"]: c for c in cards_list}
+            for c in a_cards:
+                merged_cards[c["item_id"]] = c
+            cards_list = list(merged_cards.values())
+
         sessions_list, sess_penalties = self._read_sessions_and_penalties(since, now, delegated)
+        if self._aurora_enabled():
+            a_sess, a_spen = self._read_sessions_aurora(since, now, delegated)
+            sess_penalties += a_spen
+            merged_sess = {s["item_id"]: s for s in sessions_list}
+            for s in a_sess:
+                merged_sess[s["item_id"]] = s
+            sessions_list = list(merged_sess.values())
 
         all_items = cards_list + sessions_list
         existing = self.store.get_items(it["item_id"] for it in all_items)
@@ -905,12 +1493,18 @@ class ValueScorer:
         for it in to_settle:
             if calls_used >= budget:
                 break
+            if not self._hydrate_aurora_session(it, now):
+                continue
             calls_used += 1
             if self._score_settle(it, calibrations, now):
                 settled_ok += 1
 
         est_cap = min(MAX_ESTIMATES_PER_PASS, max(0, budget - calls_used))
-        for it in to_estimate[:est_cap]:
+        for it in to_estimate:
+            if estimated_ok >= est_cap:
+                break
+            if not self._hydrate_aurora_session(it, now):
+                continue
             calls_used += 1
             if self._score_estimate(it, calibrations, now):
                 estimated_ok += 1
@@ -1033,3 +1627,42 @@ def stop() -> None:
     ev = _state.get("stop")
     if ev is not None:
         ev.set()
+
+
+# --- deduped on-demand scoring when the user opens an unscored session in Desktop -------------------
+
+_ondemand_lock = threading.Lock()
+_ondemand_seen: dict[str, float] = {}
+_ONDEMAND_COOLDOWN_S = 120.0
+
+
+def request_score_session(root: Path, session_id: str, local_gw: str = "local") -> bool:
+    """Kick off a non-blocking 1-item score for ``session_id`` (deduped per session for 120 s)."""
+    if os.environ.get(OFF_ENV):
+        return False
+    sid = str(session_id or "").strip()
+    if sid.startswith("session:"):
+        sid = sid[len("session:"):]
+    if not sid or sid.startswith("kanban_owner_"):
+        return False
+    now = time.monotonic()
+    with _ondemand_lock:
+        last = _ondemand_seen.get(sid)
+        if last is not None and now - last < _ONDEMAND_COOLDOWN_S:
+            return False
+        # Bound map size
+        if len(_ondemand_seen) > 256:
+            cutoff = now - _ONDEMAND_COOLDOWN_S
+            for k in [k for k, t in _ondemand_seen.items() if t < cutoff]:
+                _ondemand_seen.pop(k, None)
+        _ondemand_seen[sid] = now
+
+    def _run():
+        try:
+            scorer = ValueScorer(Path(root), local_gateway=lambda: local_gw)
+            scorer.score_session_now(sid)
+        except Exception:
+            log.debug("value_scorer: on-demand session score failed for %s", sid, exc_info=True)
+
+    threading.Thread(target=_run, name=f"throughput-value-focus-{sid[:12]}", daemon=True).start()
+    return True
