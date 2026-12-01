@@ -28,10 +28,20 @@ class KeyedHints:
         return True
 
     def sessions(self, held, profile):
+        import os
+        try:
+            from hermes_cli import aurora_kanban as _ak
+
+            if _ak.is_primary() or _ak.is_enabled():
+                return set()
+        except Exception:
+            if os.environ.get('HERMES_AURORA_PRIMARY', '').strip().lower() in ('1', 'true', 'yes', 'on'):
+                return set()
+        import json
         from contextlib import closing
         from tui_gateway.kanban_remote_notices import _ro
         from tui_gateway.kanban_remote_notices import _linked_chats
-        from tui_gateway.kanban_remote_notices_keyed import read_rows
+        from tui_gateway.kanban_remote_notices_keyed import KEY_BATCH, read_rows
         with closing(_ro(self.path)) as conn:
             if conn.execute("SELECT 1 FROM sqlite_master WHERE type='index' AND name='replica_poll_metadata'").fetchone() is None:
                 raise RuntimeError('native keyed index unavailable; retain legacy source')
@@ -40,13 +50,42 @@ class KeyedHints:
         keys = self.reader._changed_keys()
         if not keys:
             return set()
+        # Separate legacy 2-segment keys (e.g. 'default/t_xxx', count('/') < 2) from
+        # canonical 3-segment keys before calling read_rows(). read_rows() marks
+        # _ready=False whenever a legacy key is in its input; rewinding last_seq on
+        # historical legacy rows traps the cursor at seq=0 in an infinite 5x/sec loop.
+        canonical = [(gw, k) for gw, k in keys if str(k).count('/') >= 2]
+        legacy = [(gw, k) for gw, k in keys if str(k).count('/') < 2]
         try:
-            me, _ready, rows = read_rows(self.path, keys)
+            me, _ready, rows = read_rows(self.path, canonical)
             if not _ready:
                 raise RuntimeError('native keyed source incomplete; retain legacy source')
         except Exception:
             self.reader.last_seq, self.reader.source_identity = prior
             raise
+        # Still extract linked chats for any non-local legacy rows so hints never drop
+        # freshness; the fixed 30s reconcile clock retains alias-supersession coverage.
+        if legacy:
+            by_owner: dict[str, list[str]] = {}
+            for gw, k in legacy:
+                if gw != me:
+                    by_owner.setdefault(gw, []).append(k)
+            if by_owner:
+                with closing(_ro(self.path)) as conn:
+                    for owner, owned in by_owner.items():
+                        for at in range(0, len(owned), KEY_BATCH):
+                            batch = owned[at:at + KEY_BATCH]
+                            marks = ','.join('?' * len(batch))
+                            for gw, k, data in conn.execute(
+                                f"SELECT gw, key, data FROM replica WHERE coll = 'tasks' AND gw = ? AND key IN ({marks})",
+                                (owner, *batch),
+                            ).fetchall():
+                                try:
+                                    task = json.loads(data)
+                                except (TypeError, ValueError):
+                                    continue
+                                if isinstance(task, dict):
+                                    rows.append((str(gw), str(k), task))
         links = { (gw, key): {sid for p, sid in _linked_chats(task, me) if p == profile}
                   for gw, key, task in rows }
         affected = set()

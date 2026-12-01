@@ -40,6 +40,35 @@ def test_composed_owner_consumes_http_interest_without_canonical_sweep(api, boar
         f.stopped.set(); owner.close(); r.release(); conn.close()
 
 
+@pytest.mark.parametrize('visible', [True, False])
+def test_stale_http_interest_does_not_requeue_unchanged_source(api, board, monkeypatch, visible):
+    """Polling renews demand, never source authority or unchanged projections."""
+    path, conn = board
+    r = readers_for(api, path, monkeypatch)
+    monkeypatch.setattr(r, 'external_capture', strict_empty)
+    now = [1800000000.]
+    f = feedmod.Feed(r, emit=lambda _: None, clock=lambda: now[0])
+    f.watch(['S'])
+    owner = compose(f, r)
+    try:
+        f.changes(['S']); drain(owner)
+        assert not owner.pending and not owner.active
+        held = f.bundles['S']['bundle']
+        computed_at = held['computed_at']
+        now[0] += f.full_every_s * .8
+        for _ in range(3):
+            f.changes_bytes(['S'], subscriber='panel' if visible else None,
+                            visible_session='S' if visible else None)
+            owner._drain_interest()
+            assert not owner.pending, 'HTTP interest requeued unchanged stale source'
+            assert f.bundles['S']['bundle'] is held
+            assert held['computed_at'] == computed_at
+        assert 'S' in f._board_requested
+        assert bool(f._panel_subscribers) is visible
+    finally:
+        f.stopped.set(); owner.close(); r.release(); conn.close()
+
+
 @pytest.mark.parametrize('before_registration', [True, False])
 def test_saved_predecessor_existing_owner_registration_starts_service_without_current_api(
         api, board, monkeypatch, before_registration):
