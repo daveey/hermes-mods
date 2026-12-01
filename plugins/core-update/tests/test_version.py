@@ -172,10 +172,9 @@ def test_version_offers_desktop_restart_only_for_an_app_swap_end_to_end(desktop_
     monkeypatch.setattr(f.core, "_waiter_available", lambda: True)
     git(f.root, "checkout", "-q", "--detach", f.app_fix)
     f.stamp.write_text(json.dumps({"commit": getattr(f, installed)}))
-    app = f.root / "prebuilt/Hermes.app"
-    app.mkdir(parents=True)
     directory = f.core.state_dir(f.home)
-    directory.mkdir(parents=True)
+    app = directory / "stage/Hermes.app"
+    app.mkdir(parents=True)
     for name, body in (("state.json", {"status": "ready", "sha": f.target, "app_path": str(app),
                                         "updated_at": datetime.now(timezone.utc).isoformat()}),
                        ("waiter.json", {"pid": os.getpid(), "state": "waiting"})):

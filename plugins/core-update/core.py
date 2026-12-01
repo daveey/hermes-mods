@@ -20,7 +20,6 @@ from __future__ import annotations
 import json
 import os
 import subprocess
-import stat
 import importlib.util
 import time
 from pathlib import Path
@@ -51,23 +50,18 @@ def _read_json(path: Path) -> Dict[str, Any]:
         return {}
 
 
+_custody_spec = importlib.util.spec_from_file_location("core_update_custody", Path(__file__).with_name("custody.py"))
+custody = importlib.util.module_from_spec(_custody_spec)
+_custody_spec.loader.exec_module(custody)
+
 _waiter_spec = importlib.util.spec_from_file_location("core_update_waiter", Path(__file__).with_name("waiter.py"))
 waiter = importlib.util.module_from_spec(_waiter_spec)
 _waiter_spec.loader.exec_module(waiter)
 
 
 def _read_state(path: Path) -> Dict[str, Any]:
-    """Check the opened inode and parse it once; never stat then reopen."""
-    try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-        with os.fdopen(fd, "r") as stream:
-            info = os.fstat(stream.fileno())
-            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o022:
-                return {}
-            data = json.loads(stream.read())
-            return data if isinstance(data, dict) else {}
-    except (OSError, ValueError):
-        return {}
+    """Read once through checked parent descriptors and the checked final inode."""
+    return custody.read_checked_json(path)
 
 
 def _waiter_available() -> bool:
@@ -153,7 +147,7 @@ def status(home: Optional[Path] = None, checkout: Optional[Path] = None,
 def _status(st: Dict[str, Any], home: Optional[Path], checkout: Optional[Path],
             git: Callable[..., Optional[str]]) -> Dict[str, Any]:
     d = state_dir(home)
-    waiter_state = _read_json(d / "waiter.json")
+    waiter_state = _read_state(d / "waiter.json")
     root = checkout or running_checkout()
     running = git(root, "rev-parse", "HEAD")
     sha = st.get("sha") if isinstance(st.get("sha"), str) else None
@@ -190,14 +184,23 @@ def _status(st: Dict[str, Any], home: Optional[Path], checkout: Optional[Path],
     if s == "building":
         if _pid_alive(st.get("pid")) or _age_s(st.get("updated_at")) < BUILD_STALE_S:
             out["state"] = "building"
-    elif s == "ready" and st.get("app_path") and Path(str(st["app_path"])).is_dir():
+    elif s == "ready" and _app_path_contained(st.get("app_path"), home, d):
         out["state"] = "ready"
         out["can_restart"] = _waiter_available()
         if not out["can_restart"]:
-            out["reason"] = "installed updater is unavailable or not attested"
+            out["reason"] = "installed updater is unavailable or failed local custody checks"
     elif s == "failed":
         out["state"] = "failed"
     return out
+
+
+def _app_path_contained(value: Any, home: Optional[Path], directory: Path) -> bool:
+    if custody.is_contained_app_path(value, directory):
+        return True
+    resolved_home = home if home is not None else hermes_home()
+    if resolved_home.parent.name == "profiles":
+        return custody.is_contained_app_path(value, state_dir(resolved_home.parent.parent))
+    return False
 
 
 def _age_s(iso: Any) -> float:

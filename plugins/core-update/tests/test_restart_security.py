@@ -16,9 +16,8 @@ spec.loader.exec_module(core)
 def ready(tmp_path, monkeypatch):
     home = tmp_path / "home"
     directory = home / "cache/core-update"
-    directory.mkdir(parents=True)
-    app = tmp_path / "Hermes.app"
-    app.mkdir()
+    app = directory / "stage/Hermes.app"
+    app.mkdir(parents=True)
     path = directory / "state.json"
     path.write_text(json.dumps(dict(status="ready", sha="b" * 40, app_path=str(app),
                                     waiter_cmd=["/bin/sh", "-c", "touch injected"])))

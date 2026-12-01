@@ -1,39 +1,44 @@
-"""Attested reference updater entry point; state.json never selects code or argv.
+"""Checked local-custody updater entry; state never selects code or argv.
 
-Only the fixed installed runner path is used, after fd checks (regular file, current uid,
-no group/other write). No content hash: the updater changes often, and the same file is already
-run unattested by the sync launchd job. The snapshot read from the opened fd is what is compiled;
-the updater may itself re-exec on interpreters lacking its dependencies.
+Only the fixed installed runner is read through checked parent/file descriptors.
+These checks are not independent source approval. An optional inherited digest
+is enforced against the exact bytes compiled here. Exporting it does NOT prove
+that an older runner checks it across its own reexec/detach boundaries.
 """
 from __future__ import annotations
 
+import importlib.util
 import os
 from pathlib import Path
-import stat
 import sys
+
+_spec = importlib.util.spec_from_file_location("core_update_custody", Path(__file__).with_name("custody.py"))
+custody = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(custody)
 
 
 def updater_path() -> Path:
-    # This is the installed runner, not a path supplied by state.json or argv.
     return Path.home() / ".hermes" / "sync-runner" / "hermes-sync"
 
 
 def attested_source() -> bytes:
-    path = updater_path()
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    with os.fdopen(fd, "rb") as stream:
-        info = os.fstat(stream.fileno())
-        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o022:
-            raise ValueError("unsafe updater ownership or permissions")
-        source = stream.read()
+    """Legacy API name; returns locally checked bytes, NOT source attestation."""
+    source = custody.read_checked_bytes(updater_path())
+    custody.snapshot_digest(source)
     return source
 
 
 def main() -> None:
-    # Execute the snapshot read from the checked fd.
     source = attested_source()
+    # Validate even when a caller injects the legacy byte-source seam. Never
+    # branch around malformed/empty pins and never reopen the pathname to exec.
+    digest = custody.snapshot_digest(source)
     path = str(updater_path())
     command = "core" if sys.argv[1:] == ["--update"] else "core-waiter"
+    for key in custody.UNTRUSTED_LOADER_ENV_KEYS:
+        os.environ.pop(key, None)
+    os.environ[custody.SNAPSHOT_SHA_ENV] = digest
+    os.environ[custody.SNAPSHOT_PATH_ENV] = path
     sys.argv = [path, command]
     namespace = {"__name__": "__main__", "__file__": path, "__package__": None,
                  "__builtins__": __builtins__}
