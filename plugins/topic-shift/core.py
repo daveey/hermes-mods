@@ -74,7 +74,65 @@ def _lineage(con, session_id: str, depth: int = 3) -> list[str]:
     return list(reversed(ids))
 
 
+def _is_default_state_db(db_path: Optional[Path]) -> bool:
+    if db_path is None:
+        return True
+    try:
+        return Path(db_path).expanduser().resolve() == (hermes_home() / "state.db").expanduser().resolve()
+    except Exception:
+        return False
+
+
+def _use_aurora_sessions(db_path: Optional[Path] = None) -> bool:
+    if not _is_default_state_db(db_path):
+        return False
+    try:
+        from hermes_cli import aurora_sessions as _as  # type: ignore
+        return bool(_as.is_aurora_primary_enabled())
+    except Exception:
+        return os.environ.get("HERMES_AURORA_PRIMARY", "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _session_info_aurora(session_id: str) -> dict:
+    try:
+        from hermes_cli import aurora_sessions as _as  # type: ignore
+        row = _as.get_session(session_id)
+        if not row:
+            return {}
+        info = {k: row[k] for k in ("id", "title", "cwd", "git_branch", "git_repo_root", "model", "profile_name")
+                if k in row}
+        resp = _as.get_messages(session_id, limit=500, order="latest", channel="all", include_ancestors=True)
+        raw_msgs = (resp or {}).get("messages") or []
+        msgs: list[dict] = []
+        for m in raw_msgs:
+            role = m.get("role")
+            if role not in ("user", "assistant"):
+                continue
+            dk = m.get("display_kind")
+            if (dk if dk is not None else "user") not in ("user", ""):
+                continue
+            content = m.get("content")
+            if content is not None and not isinstance(content, str):
+                try:
+                    content = json.dumps(content, ensure_ascii=False)
+                except Exception:
+                    content = str(content)
+            tc = m.get("tool_calls")
+            if isinstance(tc, (list, dict)):
+                try:
+                    tc = json.dumps(tc, ensure_ascii=False)
+                except Exception:
+                    tc = None
+            msgs.append({"role": role, "content": content, "tool_calls": tc, "display_kind": dk})
+        info["messages"] = msgs
+        return info
+    except Exception:
+        return {}
+
+
 def session_info(session_id: str, db_path: Optional[Path] = None) -> dict:
+    if _use_aurora_sessions(db_path):
+        return _session_info_aurora(session_id)
     con = _db(db_path)
     try:
         row = con.execute("select * from sessions where id=?", (session_id,)).fetchone()
@@ -189,12 +247,23 @@ def classify(session_id: str, text: str, llm: LLM, db_path: Optional[Path] = Non
 def _touched_files(messages: list[dict], limit: int = 15) -> list[str]:
     seen: list[str] = []
     for m in messages:
-        for call in json.loads(m.get("tool_calls") or "[]") if m.get("tool_calls") else []:
-            fn = (call.get("function") or {})
+        raw_tc = m.get("tool_calls")
+        if isinstance(raw_tc, list):
+            calls = raw_tc
+        elif raw_tc:
+            try:
+                calls = json.loads(raw_tc) or []
+            except Exception:
+                calls = []
+        else:
+            calls = []
+        for call in calls if isinstance(calls, list) else []:
+            fn = ((call or {}).get("function") or {})
             if fn.get("name") not in ("write_file", "patch", "read_file"):
                 continue
             try:
-                path = json.loads(fn.get("arguments") or "{}").get("path")
+                args = fn.get("arguments")
+                path = (args if isinstance(args, dict) else json.loads(args or "{}")).get("path")
             except Exception:
                 path = None
             if path and path not in seen:

@@ -42,6 +42,10 @@ _TRUTHY = frozenset({"1", "true", "yes", "on"})
 _FALSY = frozenset({"0", "false", "no", "off"})
 
 
+def _is_aurora_primary() -> bool:
+    return os.environ.get("HERMES_AURORA_PRIMARY", "").strip().lower() in _TRUTHY
+
+
 def _aurora_cards_config(root: Path) -> Optional[tuple[str, str]]:
     """Return ``(cp_url, token)`` when Aurora control-plane should supply card throughput."""
     cfg = _aurora_throughput_config(root / "cache" / "throughput" / "series.sqlite")
@@ -50,7 +54,10 @@ def _aurora_cards_config(root: Path) -> Optional[tuple[str, str]]:
     explicit_tp = os.environ.get("HERMES_AURORA_THROUGHPUT", "").strip().lower()
     if explicit_tp in _FALSY:
         return None
-    if os.environ.get("HERMES_AURORA_KANBAN", "").strip().lower() not in _TRUTHY:
+    if (
+        not _is_aurora_primary()
+        and os.environ.get("HERMES_AURORA_KANBAN", "").strip().lower() not in _TRUTHY
+    ):
         return None
     cp_url = (
         os.environ.get("HERMES_AURORA_CP_URL", "").strip()
@@ -81,6 +88,8 @@ def _classify_aurora_gw(name: Optional[str]) -> str:
 
 
 def replica_paths(root: Path) -> list[Path]:
+    if _is_aurora_primary():
+        return []
     try:
         from hermes_cli import kanban_db
         base = Path(kanban_db.kanban_home()) / "kanban"
@@ -242,6 +251,8 @@ class Cards:
                 try:
                     return self._build_aurora(aurora[0], aurora[1], now, known)
                 except Exception:
+                    if _is_aurora_primary():
+                        raise
                     pass
         since = now - RETENTION_S
         created, done_raw, votes = [], [], []

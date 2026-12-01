@@ -27,6 +27,15 @@ def linked_cards(owner):
     Replica/link rows may omit the full ask or portable owner generation. Hydrate
     only those qualified targets from the courier's published owner records.
     """
+    try:
+        from hermes_cli import aurora_kanban as _ak
+
+        if _ak.is_primary() or _ak.is_enabled():
+            return []
+    except Exception:
+        import os as _os
+        if _os.environ.get('HERMES_AURORA_PRIMARY', '').strip().lower() in ('1', 'true', 'yes', 'on'):
+            return []
     # Missing core is unavailable, never evidence that a prior remote ask departed.
     # [daveey] Last good projection (stale_ok): the action queue (/user-steps/requests) must never wait on
     # ``_links_lock`` while a links rebuild runs. Strict reads queued 10-60 s behind it on the hub (2026-11-23) and

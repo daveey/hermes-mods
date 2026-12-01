@@ -679,8 +679,15 @@ def rest_view(hours, window, expanded):
 REST_REFRESH_S = 60.  # default key only; completed views still expire at 120s
 
 
+class _NoopWarm:
+    def close(self):
+        return None
+
+
 def start_legacy():
     """Keep the startup default fresh even without GET or stream demand."""
+    if _aurora_enabled():
+        return _NoopWarm()
     warmer = _identity.load(_Path(__file__).with_name('default_warm.py'), 'lanes_default_warm')
     return warmer.DefaultWarm(_shared_views(), lambda: (_generation, _observation_cursor()),
                               lambda: _delivery_view(6., '6h', False), interval=REST_REFRESH_S)

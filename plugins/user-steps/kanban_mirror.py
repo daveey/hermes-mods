@@ -1415,7 +1415,7 @@ class Mirror:
             return
         key = encoded(owner)
         passes = set()
-        if not _remote_fresh(key, fresh_s):
+        if self._aurora_kanban is None and not _remote_fresh(key, fresh_s):
             # Stale: the remote pass runs on a background worker, never on this request thread; a remote ask it
             # mirrors shows on the first poll after that pass finishes.
             passes.add('remote')
@@ -1497,6 +1497,13 @@ class Mirror:
         Keys are captured BEFORE reconciliation so a concurrent write is owed.
         """
         self.core.validate_owner(owner)
+        if self._aurora_kanban is not None:
+            # Under Aurora primary/kanban, all cards live in Aurora (zero hub.db/origin-ledger/sync-shadow opens).
+            self.panel_remote_unchanged = True
+            with _stage('local_reconcile'):
+                self._reconcile_local(owner, True)
+            _mark_local_seen(_local_key(self, owner))
+            return
         with _stage('remote_stamp'), _accounted_pass('user_steps.panel_stamp') as acct:
             stamp = self._panel_stamp(owner)
             acct.fallback(stamp is None)
@@ -1561,12 +1568,13 @@ class Mirror:
         key = encoded(owner)
         started = time.monotonic()
         deferred = None
-        try:
-            if self.remote.reconcile(owner) is False:
-                deferred = RuntimeError('Remote card reconciliation deferred')
-        except Exception as exc:  # optional remote projection must not suppress local cards
-            deferred = exc
-            logging.getLogger('user-steps').warning('Remote card reconciliation unavailable: %s', exc)
+        if self._aurora_kanban is None:
+            try:
+                if self.remote.reconcile(owner) is False:
+                    deferred = RuntimeError('Remote card reconciliation deferred')
+            except Exception as exc:  # optional remote projection must not suppress local cards
+                deferred = exc
+                logging.getLogger('user-steps').warning('Remote card reconciliation unavailable: %s', exc)
         # Local cards are mirrored whether or not the remote projection answered. A strict caller
         # learns of the deferred remote work afterwards, never instead of the local pass.
         try:

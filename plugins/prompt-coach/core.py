@@ -74,6 +74,63 @@ def _parse_json(raw: str) -> dict:
         return {}
 
 
+def _is_default_state_db(db_path: Optional[Path]) -> bool:
+    if db_path is None:
+        return True
+    try:
+        return Path(db_path).expanduser().resolve() == (hermes_home() / "state.db").expanduser().resolve()
+    except Exception:
+        return False
+
+
+def _use_aurora_sessions(db_path: Optional[Path] = None) -> bool:
+    if not _is_default_state_db(db_path):
+        return False
+    try:
+        from hermes_cli import aurora_sessions as _as  # type: ignore
+        return bool(_as.is_aurora_primary_enabled())
+    except Exception:
+        return os.environ.get("HERMES_AURORA_PRIMARY", "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _content_text(val) -> str:
+    if val is None:
+        return ""
+    if isinstance(val, str):
+        return val
+    try:
+        return json.dumps(val, ensure_ascii=False)
+    except Exception:
+        return str(val)
+
+
+def _session_context_aurora(session_id: str) -> tuple[dict, list[dict]]:
+    try:
+        from hermes_cli import aurora_sessions as _as  # type: ignore
+        row = _as.get_session(session_id)
+        info: dict = {
+            "title": str((row or {}).get("title") or ""),
+            "cwd": str((row or {}).get("cwd") or ""),
+        }
+        resp = _as.get_messages(session_id, limit=500, order="latest", channel="all", include_ancestors=False)
+        raw_msgs = (resp or {}).get("messages") or []
+        msgs: list[dict] = []
+        for m in raw_msgs:
+            role = m.get("role")
+            if role not in ("user", "assistant"):
+                continue
+            dk = m.get("display_kind")
+            if (dk if dk is not None else "user") not in ("user", ""):
+                continue
+            content = _content_text(m.get("content"))
+            if not content:
+                continue
+            msgs.append({"role": role, "content": content})
+        return info, msgs
+    except Exception:
+        return {"title": "", "cwd": ""}, []
+
+
 def _ro_connect(path, timeout=10):
     """Read-only open. mode=ro fails on a WAL db while its -wal/-shm is absent (writers delete them on last close),
     so fall back to mode=rw + query_only, which reads the same data and never writes rows."""
@@ -91,23 +148,26 @@ def session_context(session_id: str, text: str, db_path: Optional[Path] = None) 
     """Title/cwd plus user/assistant messages strictly before the just-sent `text`."""
     if not session_id:
         return {"title": "", "cwd": "", "prior_user": [], "last_assistant": ""}
-    p = db_path or hermes_home() / "state.db"
-    try:
-        con = _ro_connect(p, timeout=5)
-        con.row_factory = sqlite3.Row
-    except Exception:
-        return {"title": "", "cwd": "", "prior_user": [], "last_assistant": ""}
-    try:
-        row = con.execute("select * from sessions where id=?", (session_id,)).fetchone()
-        info: dict = {"title": (row["title"] if row else "") or "", "cwd": (row["cwd"] if row and "cwd" in row.keys() else "") or ""}
-        msgs = [dict(m) for m in con.execute(
-            """select role, content from messages where session_id=? and role in ('user','assistant')
-               and coalesce(display_kind,'user') in ('user','') and coalesce(content,'')<>'' order by id""",
-            (session_id,)).fetchall()]
-    except Exception:
-        info, msgs = {"title": "", "cwd": ""}, []
-    finally:
-        con.close()
+    if _use_aurora_sessions(db_path):
+        info, msgs = _session_context_aurora(session_id)
+    else:
+        p = db_path or hermes_home() / "state.db"
+        try:
+            con = _ro_connect(p, timeout=5)
+            con.row_factory = sqlite3.Row
+        except Exception:
+            return {"title": "", "cwd": "", "prior_user": [], "last_assistant": ""}
+        try:
+            row = con.execute("select * from sessions where id=?", (session_id,)).fetchone()
+            info = {"title": (row["title"] if row else "") or "", "cwd": (row["cwd"] if row and "cwd" in row.keys() else "") or ""}
+            msgs = [dict(m) for m in con.execute(
+                """select role, content from messages where session_id=? and role in ('user','assistant')
+                   and coalesce(display_kind,'user') in ('user','') and coalesce(content,'')<>'' order by id""",
+                (session_id,)).fetchall()]
+        except Exception:
+            info, msgs = {"title": "", "cwd": ""}, []
+        finally:
+            con.close()
     key = _norm(text)[:200]
     for i in range(len(msgs) - 1, -1, -1):
         if msgs[i]["role"] == "user" and _norm(msgs[i]["content"])[:200] == key:

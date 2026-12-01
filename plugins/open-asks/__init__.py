@@ -41,6 +41,8 @@ def _state():
 
 
 def _boards() -> list[Path]:
+    if os.environ.get("HERMES_AURORA_PRIMARY", "").strip().lower() in ("1", "true", "yes", "on"):
+        return []
     root = _home()
     paths = [root / "kanban.db"]
     paths += _board_db_files(root / "kanban" / "boards")

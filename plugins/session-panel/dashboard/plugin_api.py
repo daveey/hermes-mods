@@ -814,14 +814,48 @@ class CoreReaders:
             self._refuse('outside_home_store')
         return selected
 
+    @staticmethod
+    def _aurora_primary() -> bool:
+        try:
+            from hermes_cli import aurora_kanban as _ak
+
+            return bool(_ak.is_primary())
+        except Exception:
+            return os.environ.get('HERMES_AURORA_PRIMARY', '').strip().lower() in ('1', 'true', 'yes', 'on')
+
+    @staticmethod
+    def _aurora_kanban_active() -> bool:
+        try:
+            from hermes_cli import aurora_kanban as _ak
+
+            return bool(_ak.is_primary() or _ak.is_enabled())
+        except Exception:
+            if os.environ.get('HERMES_AURORA_PRIMARY', '').strip().lower() in ('1', 'true', 'yes', 'on'):
+                raise
+            return False
+
+    @staticmethod
+    def _is_legacy_kanban_sqlite_path(path: Path) -> bool:
+        p = Path(path)
+        name = p.name
+        if name in ('kanban.db', 'origin-ledger.db', 'origin-work.db', 'hub.db'):
+            return True
+        if name.endswith('.db') and p.parent.name in ('sync-shadow', 'sync-links'):
+            return True
+        return False
+
     # files
     def boards(self) -> list[tuple[str, Path]]:
         if self._explicit_home() is None:
+            primary = self._aurora_primary()
             try:
                 from hermes_cli import aurora_kanban as _ak
-                if _ak.is_enabled():
+                if _ak.is_primary() or _ak.is_enabled():
                     return []
             except Exception:
+                if primary:
+                    log.error('session-panel aurora_kanban boards check failed under HERMES_AURORA_PRIMARY=1', exc_info=True)
+                    raise
                 pass
         with self._boards_lock:
             if not self._boards_at:
@@ -863,6 +897,9 @@ class CoreReaders:
         self._describe_memo.close()
 
     def conn(self, path: Path) -> Optional[sqlite3.Connection]:
+        if self._explicit_home() is None and self._is_legacy_kanban_sqlite_path(path):
+            if self._aurora_kanban_active():
+                return None
         try:
             from hermes_cli.aurora_sessions import is_aurora_primary_enabled, is_sqlite_session_db_path
             if is_aurora_primary_enabled() and is_sqlite_session_db_path(path):
@@ -1022,6 +1059,11 @@ class CoreReaders:
         """
         if self._explicit_home() is not None:
             return self._explicit_external_capture(held, include_inventory=include_inventory)
+        if self._aurora_kanban_active():
+            empty = {s: () for s in held}
+            if include_inventory:
+                return empty, {'origin': [], 'history': [], 'replica': None, 'gateway': None, 'profile': None}
+            return empty
         self.require_scope('external_inventory')
         if not held:
             return {}  # hidden panels do not admit a global ledger projection
@@ -1455,11 +1497,15 @@ class CoreReaders:
     def _session_tasks(self, ids, statuses):
         if self._explicit_home() is not None:
             return self._explicit_session_tasks(ids, statuses)
+        primary = self._aurora_primary()
         try:
             from hermes_cli import aurora_kanban as _ak
-            if _ak.is_enabled():
+            if _ak.is_primary() or _ak.is_enabled():
                 return _ak.session_tasks_for_panel(list(ids), tuple(statuses))
         except Exception:
+            if primary:
+                log.error('session-panel aurora_kanban _session_tasks failed under HERMES_AURORA_PRIMARY=1 (no SQLite fallback)', exc_info=True)
+                raise
             log.debug('session-panel aurora_kanban _session_tasks fallback to SQLite', exc_info=True)
         self.require_scope('local_card_scope')
         from hermes_cli import kanban_session_activity as ksa
@@ -1671,6 +1717,8 @@ class CoreReaders:
         if self._explicit_home() is not None:
             home = self._explicit_home().home
             return [home / 'kanban' / 'origin-ledger.db', home / 'origin-work.db']
+        if self._aurora_kanban_active():
+            return []
         from hermes_constants import get_hermes_home
         from hermes_cli.kanban_db import kanban_home
         from hermes_cli.kanban_capability_registry import hub_db_path
@@ -1683,10 +1731,18 @@ class CoreReaders:
         # its cache-only arrivals are covered by the existing 30s reconciliation.
         if self._explicit_home() is not None:
             return {self._explicit_home().home / 'origin-work.db'}
+        if self._aurora_kanban_active():
+            return set()
         from hermes_cli.kanban_db import kanban_home
         return {kanban_home() / 'origin-work.db'}
 
     def watch_directories(self):
+        if self._explicit_home() is None and self._aurora_kanban_active():
+            profiles = self.state_db().parent / 'profiles'
+            roots = [self.state_db().parent, profiles]
+            if profiles.is_dir():
+                roots.extend(p for p in profiles.iterdir() if p.is_dir())
+            return roots
         from hermes_cli import kanban_db, kanban_db_sync
         if self._explicit_home() is not None:
             root = self._explicit_home().home
@@ -2051,6 +2107,8 @@ class CoreReaders:
         if self._explicit_home() is not None:
             history = self._origin_rows()
             return _load_feed().with_terminal_history(tasks, history, ids)
+        if self._aurora_kanban_active():
+            return tasks
         # The terminal origin-history reader resolves the ambient origin ledger.
         self.require_scope('origin_history')
         reader = getattr(ksa, 'remote_links_and_origin_rows', None)
@@ -2122,11 +2180,15 @@ class CoreReaders:
     def _card(self, card_id: str, board: str):
         """A slim `/api/plugins/kanban/tasks/<id>` answer: `{detail, board}`, or None when no board has it."""
         if self._explicit_home() is None:
+            primary = self._aurora_primary()
             try:
                 from hermes_cli import aurora_kanban as _ak
-                if _ak.is_enabled():
+                if _ak.is_primary() or _ak.is_enabled():
                     return _ak.session_card_detail_for_panel(card_id, board=board or 'default')
             except Exception:
+                if primary:
+                    log.error('session-panel aurora_kanban _card failed under HERMES_AURORA_PRIMARY=1 for %s (no SQLite fallback)', card_id, exc_info=True)
+                    raise
                 log.debug('session-panel aurora_kanban _card fallback to SQLite for %s', card_id, exc_info=True)
         paths = dict(self.boards())
         for slug in dict.fromkeys([board or 'default', 'default']):

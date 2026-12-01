@@ -722,6 +722,22 @@ def create_router(ledger_dir: Optional[Path] = None, state_db: Optional[Path] = 
             return {'tasks': [], 'includes': ['done', 'archived']}
         read = session_tasks
         if read is None:
+            aurora_primary = os.environ.get('HERMES_AURORA_PRIMARY', '').strip().lower() in ('1', 'true', 'yes', 'on')
+            try:
+                from hermes_cli import aurora_kanban as _ak
+
+                if _ak.is_primary() or _ak.is_enabled():
+                    from hermes_cli import kanban_session_activity as ksa
+                    return {
+                        'tasks': _ak.session_tasks_for_panel(wanted, tuple(ksa.LISTED_STATUSES) + ('done', 'archived')),
+                        'includes': ['done', 'archived'],
+                    }
+            except Exception as exc:
+                if aurora_primary:
+                    logging.getLogger('user-steps').error(
+                        'user-steps session-cards Aurora read failed under HERMES_AURORA_PRIMARY=1', exc_info=True
+                    )
+                    raise HTTPException(503, f'Aurora session cards unavailable: {exc}') from exc
             try:
                 from hermes_cli import kanban_session_activity as ksa
             except ImportError:

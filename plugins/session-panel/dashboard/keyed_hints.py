@@ -28,6 +28,15 @@ class KeyedHints:
         return True
 
     def sessions(self, held, profile):
+        import os
+        try:
+            from hermes_cli import aurora_kanban as _ak
+
+            if _ak.is_primary() or _ak.is_enabled():
+                return set()
+        except Exception:
+            if os.environ.get('HERMES_AURORA_PRIMARY', '').strip().lower() in ('1', 'true', 'yes', 'on'):
+                return set()
         import json
         from contextlib import closing
         from tui_gateway.kanban_remote_notices import _ro

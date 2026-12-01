@@ -924,6 +924,10 @@ export function renderModel(model, { onChoose, onReply, onWithdraw, onAction, de
     const action = url && ((row.actions || []).find(a => a.kind === 'open_url' && a.url === url) || {kind: 'open_url', url, label: 'Open blocker'})
     const token = { minWidth: 0, overflowWrap: 'anywhere' }
     const checks = b.checks
+    const eta = !historical && deliveryWait(row) && renderWaitEta({ ...row.wait_eta, wait_kind: row.wait_kind }, now, {
+      ...(own ? { 'data-open-own-card': '', onDoubleClick: () => onAction?.(row, own) } : {}),
+      style: { gridColumn: '2 / 4', justifySelf: 'start', marginTop: 1 }
+    })
     return withMenu(row, jsxs('article', { 'data-panel-row': row.key, 'data-line-row': '', 'data-waiting-row': b.kind,
       'data-last-known': historical ? '' : undefined, title: hover,
       style: { display: 'grid', gridTemplateColumns: '12px minmax(0,1fr) 64px', columnGap: 8, rowGap: 2, alignItems: 'start', padding: '3px 4px', fontSize: 13, minWidth: 0 }, children: [
@@ -955,6 +959,7 @@ export function renderModel(model, { onChoose, onReply, onWithdraw, onAction, de
           b.then.status?.word && jsx('span', { 'data-blocker-leaf-status': '', children: b.then.status.clock_text?.text ? formatClockText(b.then.status.clock_text.text, displayNow) : b.then.status.word })] }),
         action && jsx('button', { type: 'button', 'data-open-url': '', 'data-blocker-link': '', title: url, 'aria-label': 'Open blocker', disabled: !onAction,
           style: {...askLinkBtn, fontSize: 12}, onClick: () => onAction?.(row, action), children: '↗' })] }),
+      eta,
       row.decision?.text && jsx('div', { 'data-decision-status': row.decision.request_id || '', role: 'status', style: { ...muted, gridColumn: '2 / 4', overflowWrap: 'anywhere' }, children: row.decision.text })
     ] }, row.key))
   }

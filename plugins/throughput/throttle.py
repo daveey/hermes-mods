@@ -438,6 +438,8 @@ def published(hub_db: Path) -> dict[str, dict]:
     ``gateway/info`` record, without this gateway's own row (its level is the local file; the replica's copy of
     it can be older). ``{}`` when this host has no link, or its replica cannot be read: the gateway then obeys
     its own stored level alone."""
+    if os.environ.get("HERMES_AURORA_PRIMARY", "").strip().lower() in ("1", "true", "yes", "on"):
+        return {}
     if not Path(hub_db).is_file():
         return {}
     from .sampler import ro_connect  # mode=rw + query_only: never creates, never writes
