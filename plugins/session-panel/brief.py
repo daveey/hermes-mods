@@ -100,11 +100,12 @@ def project_brief(request: dict | None, hr: dict | None, title: str = "") -> dic
     free_text_choice = next((c for c in all_choices if is_free_text_choice(c)), None)
     real_choices = [c for c in all_choices if not is_free_text_choice(c)]
 
-    allow_free_text = free_text_choice is not None or str(request.get("kind") or "") == "input"
+    hr_reply_only = not real_choices and str(hr.get("interaction") or "").strip().lower() == "reply"
+    allow_free_text = free_text_choice is not None or str(request.get("kind") or "") == "input" or hr_reply_only
     free_text_choice_id = (
         str(free_text_choice.get("id") or "")
         if free_text_choice is not None
-        else ("answer-text" if str(request.get("kind") or "") == "input" else None)
+        else ("answer-text" if (str(request.get("kind") or "") == "input" or hr_reply_only) else None)
     ) or None
     free_text_label = (
         str(free_text_choice.get("label") or "").strip()
