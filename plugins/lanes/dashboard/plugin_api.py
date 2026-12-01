@@ -694,7 +694,13 @@ def admit(card: str, reason: str) -> Dict[str, Any]:
             _aurora_invalidate()
         admitted = result.get('admitted', result.get('ok', False)) is True
         if admitted:
-            admitted = not any(row.get('id') == card for row in _ak.get_lanes_held(None).get('cards', []))
+            after = _ak.get_card_detail(card).get('task', {})
+            policy = _ak.get_lanes_view(hours=6., window='6h', expanded=False)
+            lane_state = policy.get('lanes', {}).get(after.get('lane'), {})
+            # Held lists are capped at 200 and cannot prove target absence.
+            admitted = (after.get('human_approved') is True
+                        and after.get('status') in ('ready', 'todo', 'running')
+                        and lane_state.get('paused') is False)
         return {"admitted": admitted, "source": "aurora", "result": result}
     kbc, lanes, _cli = _need_core()
     with kbc.connect_closing() as conn:
