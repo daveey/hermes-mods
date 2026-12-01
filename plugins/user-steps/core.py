@@ -2391,6 +2391,7 @@ def _process_reply(reply: str, session_id: str, *, user_msg: str, llm: Optional[
                 try:
                     pub_req = action_store.get(action_owner, p["requestId"])
                 except ActionError:
+                    no_collapse_ids.add(p.get("id"))
                     continue
                 if pub_req.get("kind") != "approval" and not _brief_contract.brief_allows_collapse(pub_req):
                     no_collapse_ids.add(p.get("id"))
