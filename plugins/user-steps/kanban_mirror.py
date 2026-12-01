@@ -1424,7 +1424,7 @@ class Mirror:
             return
         key = encoded(owner)
         passes = set()
-        if self._aurora_kanban is None and not _remote_fresh(key, fresh_s):
+        if getattr(self, "_aurora_kanban", None) is None and not _remote_fresh(key, fresh_s):
             # Stale: the remote pass runs on a background worker, never on this request thread; a remote ask it
             # mirrors shows on the first poll after that pass finishes.
             passes.add('remote')
@@ -1577,7 +1577,7 @@ class Mirror:
         key = encoded(owner)
         started = time.monotonic()
         deferred = None
-        if self._aurora_kanban is None:
+        if getattr(self, "_aurora_kanban", None) is None:
             try:
                 if self.remote.reconcile(owner) is False:
                     deferred = RuntimeError('Remote card reconciliation deferred')
