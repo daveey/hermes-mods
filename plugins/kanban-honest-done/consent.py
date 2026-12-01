@@ -127,7 +127,7 @@ def _live(stops: Iterable[dict], now: float) -> list[dict]:
             raise Unavailable(REFUSAL)
         at, targets = stop.get('at'), stop.get('targets')
         if (isinstance(at, bool) or not isinstance(at, (int, float))
-                or not math.isfinite(at) or not 0 <= at <= 253402300799
+                or not 0 <= at <= 253402300799 or not math.isfinite(at)
                 or not isinstance(targets, list)
                 or not all(isinstance(t, str) and TASK_ID_RE.fullmatch(t) for t in targets)):
             raise Unavailable(REFUSAL)

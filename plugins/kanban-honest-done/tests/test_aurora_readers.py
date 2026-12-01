@@ -255,6 +255,7 @@ def _acceptance_timestamp_probe(remote, monkeypatch, tmp_path, bad_kind='card.up
 
 
 @pytest.mark.parametrize('bad_stops', [[{'at': 'bad', 'targets': [NEXT]}], 42,
+                                     [{'at': 10**400, 'targets': [NEXT]}],
                                      [{'at': float('nan'), 'targets': [NEXT]}],
                                      [{'at': time.time(), 'targets': 'bad'}]])
 def test_malformed_unrelated_consent_cannot_skip_later_batch_gate(remote, monkeypatch, bad_stops):
