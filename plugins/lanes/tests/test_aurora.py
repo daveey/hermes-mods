@@ -84,8 +84,11 @@ def test_change_missing_lane(aurora):
 def test_admit_preserves_actual_result(aurora, result):
     api, fake = aurora
     calls = []
+    state = {'human_approved': False, 'status': 'triage', 'lane': 'work'}
+    fake.get_card_detail = lambda card: {'task': dict(state)}
     def action(*args, **kw):
         calls.append((args, kw))
+        state.update(human_approved=True, status='ready')
         return result
     fake.perform_card_action = action
     fake.get_lanes_held = lambda lane: {'cards': []}
@@ -139,6 +142,20 @@ def test_admit_still_held_and_error(aurora):
     with pytest.raises(HTTPException) as exc:
         api.admit('t_1', 'reason')
     assert exc.value.status_code == 409
+
+
+@pytest.mark.parametrize('lane_state', [{'paused': True}, {}, {'paused': None}])
+def test_admit_no_false_absence_from_capped_held_list(aurora, lane_state):
+    api, fake = aurora
+    state = {'human_approved': False, 'status': 'ready', 'lane': 'work'}
+    fake.get_card_detail = lambda card: {'task': dict(state)}
+    fake.view['lanes']['work'] = lane_state
+    fake.get_lanes_held = lambda lane: {'cards': []}  # target may be beyond 200
+    def approve(*a, **kw):
+        state['human_approved'] = True
+        return {'ok': True}
+    fake.perform_card_action = approve
+    assert api.admit('t_1', 'reason')['admitted'] is False
 
 
 def test_cache_singleflight_and_copies(aurora):
