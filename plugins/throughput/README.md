@@ -20,8 +20,8 @@ reported a metric has no rows, and the API returns `null` for it. Retention: 8 d
 
 Aurora-primary gateways never read the retired `state.db` files. To sample
 session usage, the CP must expose `GET /v1/usage/counters` with
-`scope: aurora_sessions`, all-session scalar/cache/session totals and per-model
-counters. This is a retained-session-store aggregate, not a per-execution-host
+a timezone-qualified `at` observation timestamp, all-session
+scalar/cache/session totals and per-model counters. This is a retained-session-store aggregate, not a per-execution-host
 query. After verifying that only one gateway owns the CP session store, create
 `<hermes root>/throughput-aurora-source.json` containing
 `{"gateway": "YOUR_REGISTRY_NAME", "scope": "aurora_sessions"}` on that owner only.

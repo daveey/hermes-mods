@@ -1,5 +1,6 @@
 import json
 import sqlite3
+from datetime import datetime, timezone
 from unittest.mock import Mock
 import pytest
 from throughput_under_test import sampler as S, store as ST
@@ -11,7 +12,7 @@ def setup(tmp_path, monkeypatch):
     sampler=S.Sampler(tmp_path, store=st, registry=lambda:{'me':'owner'}, clock=lambda:M+2)
     (tmp_path/'throughput-aurora-source.json').write_text(json.dumps({'gateway':'owner','scope':'aurora_sessions'}))
     monkeypatch.setattr(ST, '_aurora_throughput_config', lambda path:('http://example.invalid','test','default'))
-    data={'scope':'aurora_sessions','profile_name':None,'tokens_io_total':100,'tokens_cache_total':20,'sessions_started_total':5,'sessions_ended_total':2,'tokens_by_model':{'model-a':[100,20]}}
+    data={'at':datetime.fromtimestamp(M+2,timezone.utc).isoformat(),'scope':'aurora_sessions','profile_name':None,'tokens_io_total':100,'tokens_cache_total':20,'sessions_started_total':5,'sessions_ended_total':2,'tokens_by_model':{'model-a':[100,20]}}
     request=Mock(return_value=data)
     monkeypatch.setattr(ST,'_cp_request',request)
     return sampler,st,data,request
@@ -25,7 +26,7 @@ def test_primary_tick_uses_cp_not_retired_sqlite(tmp_path,monkeypatch):
     sampler.tick()
     with sqlite3.connect(st.path) as c:
         assert c.execute('SELECT count(*) FROM minutes').fetchone()[0]==0
-    data.update(tokens_io_total=160,tokens_cache_total=25,tokens_by_model={'model-a':[160,25]},sessions_started_total=6)
+    data.update(at=datetime.fromtimestamp(M+62,timezone.utc).isoformat(),tokens_io_total=160,tokens_cache_total=25,tokens_by_model={'model-a':[160,25]},sessions_started_total=6)
     sampler.clock=lambda:M+62
     sampler.tick()
     with sqlite3.connect(st.path) as c:
@@ -46,7 +47,7 @@ def test_ownership_required_and_exact(tmp_path,monkeypatch):
     with pytest.raises(ValueError,match='ownership'):sampler.sample_aurora('owner',M)
     request.assert_not_called()
 
-@pytest.mark.parametrize('change',[{'scope':'fleet'},{'profile_name':'partial'},{'tokens_io_total':False},{'tokens_io_total':-1},{'tokens_cache_total':float('nan')},{'tokens_by_model':None},{'tokens_by_model':{'bad':[100]}},{'tokens_by_model':{'bad':[101,20]}}])
+@pytest.mark.parametrize('change',[{'at':None},{'at':'2000-01-01T00:00:00+00:00'},{'at':'2027-01-15T08:00:02'},{'scope':'fleet'},{'profile_name':'partial'},{'tokens_io_total':False},{'tokens_io_total':-1},{'tokens_cache_total':float('nan')},{'tokens_by_model':None},{'tokens_by_model':{'bad':[100]}},{'tokens_by_model':{'bad':[101,20]}}])
 def test_invalid_cp_response_writes_nothing(tmp_path,monkeypatch,change):
     sampler,st,data,request=setup(tmp_path,monkeypatch)
     data.update(change)
@@ -60,3 +61,10 @@ def test_cp_outage_is_not_zero_sample(tmp_path,monkeypatch):
     st.observe_counter=Mock();st.observe_token_counter=Mock()
     with pytest.raises(OSError):sampler.sample_aurora('owner',M)
     st.observe_counter.assert_not_called();st.observe_token_counter.assert_not_called()
+
+
+def test_deployed_cp_contract_without_optional_scope(tmp_path,monkeypatch):
+    sampler,st,data,request=setup(tmp_path,monkeypatch)
+    del data['scope'];del data['profile_name']
+    sampler.sample_aurora('owner',M)
+    request.assert_called_once_with('http://example.invalid','test','GET','/v1/usage/counters')

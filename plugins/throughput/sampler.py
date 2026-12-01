@@ -28,6 +28,7 @@ import socket
 import sqlite3
 import threading
 import time
+from datetime import datetime
 from pathlib import Path
 from typing import Callable, Mapping, Optional
 
@@ -612,8 +613,17 @@ class Sampler:
             raise RuntimeError("Aurora sampling requires the Aurora throughput store")
         url, token, _namespace = config
         data = store_mod._cp_request(url, token, "GET", "/v1/usage/counters")
-        if data.get("scope") != "aurora_sessions" or data.get("profile_name") is not None:
+        if data.get("scope", "aurora_sessions") != "aurora_sessions" or data.get("profile_name") is not None:
             raise ValueError("Aurora usage counters returned a different source scope")
+        # This endpoint aggregates only sessions, unlike /v1/workers/usage.
+        # Require the deployed CP's fresh, timezone-qualified observation stamp.
+        try:
+            observed = datetime.fromisoformat(data["at"])
+            age = self.clock() - observed.timestamp()
+            if observed.tzinfo is None or not -5 <= age <= INTERVAL_S:
+                raise ValueError("stale or timezone-less observation")
+        except (KeyError, TypeError, ValueError, OverflowError) as exc:
+            raise ValueError("Invalid Aurora usage observation timestamp") from exc
         for field in REGISTRY_COUNTERS:
             value = data.get(field)
             if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
