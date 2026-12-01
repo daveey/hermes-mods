@@ -2,8 +2,7 @@
 import { host, useValue, useQuery, useQueryClient, STATUSBAR_AREAS, PALETTE_AREA, TRANSCRIPT_DIRECTIVE_AREA, Popover, PopoverTrigger, PopoverContent, Dialog, DialogContent, DialogTitle } from '@hermes/plugin-sdk'
 import { createElement as h, useState, useEffect, useRef } from 'react'
 
-export const RANGES = ['10m', '1h', '24h', '7d', '30d', '90d']
-export const DEFAULT_RANGE = '1h'
+export const RANGES = ['24h', '7d', '30d', '90d']
 export const UI_METRICS = ['ui.session_switch', 'ui.new_session', 'ui.card_create', 'ui.card_read', 'ui.decision_submit']
 const SHOW = 'hermes-show-latency'
 const SAFE = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,255}$/
@@ -52,9 +51,7 @@ export function Spark({ points = [], target, width = 96, height = 22 }) {
 }
 
 function History({ row, range }) {
-  const points = (range === '10m' || range === '1h')
-    ? (row.minutes?.length ? row.minutes : row.hours || [])
-    : range === '24h' ? row.hours || [] : row.series || []
+  const points = range === '24h' ? row.hours || [] : row.series || []
   const max = Math.max(1, row.target_p90 || 0, ...points.map(p => p.p90 || 0)) * 1.1
   const y = v => 118 - v / max * 108
   return h('svg', { className: 'lat-chart', viewBox: '0 0 600 144', role: 'img', 'aria-label': `${row.label} history with target` },
@@ -64,7 +61,7 @@ function History({ row, range }) {
     h('path', { d: pathFor(points, 'p50', 592, 120, max, 48, 10), fill: 'none', stroke: 'var(--lat-muted)', strokeWidth: 1.2 }),
     h('path', { d: pathFor(points, 'p90', 592, 120, max, 48, 10), fill: 'none', stroke: 'var(--lat-cyan)', strokeWidth: 1.8 }),
     isolatedPoints(points, 'p50', 592, 120, max, 48, 10), isolatedPoints(points, 'p90', 592, 120, max, 48, 10),
-    points.length > 0 && [0, points.length - 1].map((i, n) => h('text', { key: n, x: n ? 590 : 48, y: 138, textAnchor: n ? 'end' : 'start' }, points[i].day || new Date((points[i].minute ?? points[i].hour) * 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }))))
+    points.length > 0 && [0, points.length - 1].map((i, n) => h('text', { key: n, x: n ? 590 : 48, y: 138, textAnchor: n ? 'end' : 'start' }, points[i].day || new Date(points[i].hour * 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }))))
 }
 
 function Dot({ status }) { return h('span', { className: 'lat-dot', 'data-status': status, title: { none: 'Not measured', ok: 'Within target', warn: 'Above target', bad: 'More than 2× target' }[status] }) }
@@ -102,9 +99,8 @@ function Components({ parts }) {
 function Detail({ ctx, row, range }) {
   const stages = row.turn_trace?.trace_id ? row.stages || [] : []
   const parts = row.components || []
-  const hasHistory = (row.spark || []).some(p => p.n > 0)
   return h('section', { className: 'lat-detail', id: `lat-detail-${row.id}`, 'data-testid': 'metric-detail' },
-    row.n ? h(History, { row, range }) : h('p', { className: 'lat-muted' }, row.collection_label || (hasHistory ? `no events in ${range}` : 'not measured yet')),
+    row.n ? h(History, { row, range }) : h('p', { className: 'lat-muted' }, row.collection_label || 'not measured yet'),
     h(InstrumentationLink, { ctx, ref: row.instrumentation_card }),
     h('div', { className: 'lat-legend' }, h('span', { style: { color: 'var(--lat-cyan)' } }, '— p90'), h('span', null, '— p50'), h('span', null, '-- target'), h('span', null, `n=${row.n}`)),
     parts.length > 0 && h(Components, { parts }),
@@ -328,7 +324,7 @@ export function LedgerPanel({ ctx, payload, range, setRange, selected, setSelect
           h('button', { className: 'lat-row', 'data-metric': row.id, 'aria-expanded': selected === row.id, 'aria-controls': `lat-detail-${row.id}`, onClick: () => setSelected(selected === row.id ? null : row.id) },
             h('span', { className: 'lat-name', title: row.label }, h(Dot, { status: row.status }), row.label),
             h('span', { className: 'lat-value lat-muted' }, duration(row.p50)), h('span', { className: `lat-value lat-${row.status}` }, duration(row.p90)),
-            (row.n || (row.spark || []).some(p => p.n > 0)) ? h(Spark, { points: row.spark, target: row.target_p90 }) : h('span', { className: 'lat-empty' }, row.collection_label || 'not measured yet')),
+            row.n ? h(Spark, { points: row.spark, target: row.target_p90 }) : h('span', { className: 'lat-empty' }, row.collection_label || 'not measured yet')),
           selected === row.id && h(Detail, { ctx, row, range })))))),
     h('footer', { className: 'lat-notice' }, view === 'gateway' ? 'Gateway telemetry · refreshes every 15s' : live ? 'Live · hub measurements' : 'Not live · refreshes every 30s', activePayload?.at && ` · observed ${new Date(activePayload.at * 1000).toLocaleTimeString()}`))
 }
@@ -389,21 +385,7 @@ function useLedger(ctx, range) {
   const connection = hubConnection(gateways)
   const [live, setLive] = useState(false)
   const key = ['latency', 'ledger', connection, range]
-  const query = useQuery({
-    queryKey: key,
-    queryFn: async () => {
-      try {
-        return await hubRest(ctx, `/v1/ledger?range=${range}`)
-      } catch (err) {
-        if ((range === '10m' || range === '1h') && /400|invalid range/i.test(String(err?.message || err))) {
-          return hubRest(ctx, '/v1/ledger?range=24h')
-        }
-        throw err
-      }
-    },
-    refetchInterval: live ? false : 30000,
-    refetchOnWindowFocus: true,
-  })
+  const query = useQuery({ queryKey: key, queryFn: () => hubRest(ctx, `/v1/ledger?range=${range}`), refetchInterval: live ? false : 30000, refetchOnWindowFocus: true })
   useEffect(() => {
     setLive(false)
     let alive = true, last = 0
@@ -443,7 +425,7 @@ function useGateway(ctx, enabled, targetId) {
 }
 
 export function LedgerSurface({ ctx }) {
-  const [range, setRange] = useState(DEFAULT_RANGE), [selected, setSelected] = useState(null), [panel, setPanel] = useState(false), [hover, setHover] = useState(false)
+  const [range, setRange] = useState('7d'), [selected, setSelected] = useState(null), [panel, setPanel] = useState(false), [hover, setHover] = useState(false)
   const [view, setView] = useState('ledger')
   const gateways = useValue(host.state.gateways)
   const targets = availableGatewayTargets(gateways)
