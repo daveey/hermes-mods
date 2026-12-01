@@ -595,8 +595,11 @@ class Collector:
                 self.refresh_progress.pop(key,None)
             snapshot['refresh_progress']=deepcopy(self.refresh_progress)
             if getattr(self.store, 'is_aurora', False):
-                self.store._flush_aurora_tx()
-                self.store.cp.refresh_finish(refresh_updates, json.dumps(snapshot), now)
+                # The supported batch contract includes cache, but not refresh
+                # state transitions. Never partially commit a requested refresh.
+                if refresh_updates:
+                    raise RuntimeError('aurora_transaction_refresh_unsupported')
+                self.store._tx_cache['snapshot'] = json.dumps(snapshot)
             else:
                 self.store.connection.execute('INSERT INTO collector_cache VALUES (?,?) ON CONFLICT(key) DO UPDATE SET payload=excluded.payload', ('snapshot',json.dumps(snapshot)))
                 self.store.connection.execute('DELETE FROM collector_request_keys WHERE created < ?', (now-86400,))

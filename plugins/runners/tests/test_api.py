@@ -548,7 +548,7 @@ def test_fleet_route_gateway_section_carries_worker_events_from_the_scaler_ledge
     monkeypatch.setattr(core, 'kanban_sync_client', ksc, raising=False)
     monkeypatch.setattr(core, 'kanban_worker_node', node, raising=False)
     monkeypatch.setattr(module, '_local_cap', lambda: 4)
-    monkeypatch.setattr(module, '_waiting_cards', lambda fleet, shadow_dir, boards=None: None)
+    monkeypatch.setattr(module, '_classify_queue', lambda fleet, shadow_dir, boards=None, **kw: None)
     ledger = tmp_path / 'worker-scaler.db'
     monkeypatch.setenv('HERMES_WORKER_SCALER_LEDGER', str(ledger))
     now = time.time()
@@ -618,8 +618,8 @@ def test_fleet_route_gateway_section_ignores_unsynced_board_replicas(disk_api, m
     core.kanban_sync_client, core.kanban_worker_node, core.kanban_db = ksc, node, kdb
     monkeypatch.setattr(module, '_local_cap', lambda: 4)
     seen = []
-    monkeypatch.setattr(module, '_waiting_cards', lambda fleet, shadow_dir, boards=None: seen.append(boards) or
-                        fleet.waiting_cards(shadow_dir, lambda p: True, boards=boards))
+    monkeypatch.setattr(module, '_classify_queue', lambda fleet, shadow_dir, boards=None, **kw: seen.append(boards) or
+                        fleet.classify_queue(shadow_dir, lambda p: True, boards=boards, **kw))
     gateways = client.get(PREFIX + '/fleet', headers=TOKEN).json()['gateways']
     hub = next(m for m in gateways['machines'] if m['name'] == 'hub')
     assert gateways['waiting'] == 1 and hub['waiting'] == 1

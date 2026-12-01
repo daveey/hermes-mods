@@ -24,6 +24,31 @@ the inventory service. The CI footer distinguishes GitHub observation age from
 transport receipt age; polling or push heartbeats never renew the source age.
 Unknown source timestamps remain explicitly unknown.
 
+## Aurora storage boundary
+
+Aurora selection requires a resolved bearer token. Local explicit test paths stay
+SQLite unless forced; shared environment parsing comes from `plugins/aurora_cp.py`.
+
+The supported CP `records/batch-commit` atomically commits staged records, health
+and the collector snapshot cache. Nested rollback restores staged data and health
+prefetch. CP does not support retirement, pruning or refresh completion inside
+that batch: `retire_runner` and `prune` refuse inside an Aurora transaction, and
+requested refreshes fail closed before enqueueing. Existing pending refreshes
+also refuse completion rather than partially committing a tick. A tick needing
+retirement therefore rolls back, retaining its last committed snapshot. Ordinary
+periodic collection without retirement/refresh continues; pruning after commit
+remains supported. Enabling those unsupported transactional operations requires
+a server-side atomic contract, not a midtransaction flush.
+
+Repair RMW sections retain the old same-host/process serialization boundary via
+a bounded, reentrant `flock` beside the state path. Lock failure refuses writes.
+This is not a distributed lock: moving an owner's repair writer between hosts
+requires quiescing the old writer first; multi-host writers need CP CAS support.
+
+Receipt reads depend on user-steps' read-only `pg_bridge.py` (PR #684). Missing or
+broken Aurora bridges refuse authorization, never fall back to stale SQLite.
+Landing this PR alone does not establish that #684 is installed or deployed.
+
 ## Collector and API deployment
 
 The manifest declares the collector's systemd/launchd service and

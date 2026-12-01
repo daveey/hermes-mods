@@ -78,8 +78,26 @@ def _ro_connect(path, timeout=5):
                 pg = mod.open_user_steps_pg(path, read_only=True, timeout=timeout)
                 if pg is not None:
                     return pg
-    except Exception:
-        pass
+        else:
+            # Do not authorize against stale local receipts while #684's bridge
+            # is absent on an Aurora host. Ordinary SQLite installations need no bridge.
+            from .pg_client import _shared
+            shared = _shared()
+            root = Path(os.environ.get('HERMES_HOME') or Path.home() / '.hermes')
+            live = Path(path).resolve() in {
+                (root / 'user-steps/actions.sqlite3').resolve(),
+                (Path.home() / '.hermes/user-steps/actions.sqlite3').resolve()}
+            env = shared['read_env_file'](root / '.env') if live else {}
+            explicit = os.environ.get('HERMES_AURORA_USER_STEPS', '').strip().lower()
+            force = any(os.environ.get(k, '').strip().lower() in shared['TRUTHY']
+                        for k in ('HERMES_AURORA_USER_STEPS', 'HERMES_AURORA_STORES_FORCE'))
+            primary = any((os.environ.get(k) or env.get(k) or '').strip().lower() in shared['TRUTHY']
+                          for k in ('HERMES_AURORA_PRIMARY', 'HERMES_AURORA_STORES'))
+            if explicit not in shared['FALSY'] and (force or (live and primary)):
+                raise sqlite3.OperationalError('receipt_bridge_unavailable')
+    except Exception as exc:
+        # Bridge import/network/contract failures must never fall back to SQLite.
+        raise sqlite3.OperationalError('receipt_bridge_unavailable') from exc
     uri = Path(path).resolve().as_posix()
     con = None
     try:
