@@ -1888,6 +1888,20 @@ test('real reducer running facts survive client expiry with a numeric running ag
  assert.doesNotMatch(article.textContent, /status unknown|last known|panel data/)
 })
 
+test('producer-expired process evidence renders last-known, never a bare RUNNING chip (t_ac5b75b41785415c)', async () => {
+ const {model: source, now} = cases.elapsed_layout
+ const model = structuredClone(source)
+ const row = model.sections.running.find(r => r.id === 't_elapsed')
+ row.blocker = {...row.blocker, last_known: true, status: {word: 'status unknown · last known: running'}}
+ model.sections.running = model.sections.running.filter(r => r !== row)
+ model.sections.waiting = [row, ...(model.sections.waiting || [])]
+ await paint(m.renderModel(model, {now, vouched: true}))
+ const article = document.querySelector('[data-panel-row$="t_elapsed"]')
+ assert.equal(article.querySelector('[data-blocker-kind]').textContent, 'UNKNOWN')
+ assert.match(article.querySelector('[data-wait-age]').textContent, /last known$/)
+ assert.match(article.querySelector('[data-blocker-status]').textContent, /status unknown · last known: running/)
+})
+
 test.after(async () => { await React.act(async () => root.unmount()); dom.window.close() })
 
 test('right-clicking a row offers Open session, Open card, Open dependency in that order', async () => {

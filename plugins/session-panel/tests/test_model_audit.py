@@ -597,3 +597,20 @@ def test_legacy_kind_is_not_protocol_and_rows_supply_explicit_derived_header():
     now = model.datetime.fromisoformat(answered()['resolution']['recordedAt']).timestamp() + 5
     m = model.reduce_panel(bundle(outcome_json='{"kind":"unresolved"}'), now=now, requests=[answered()])
     assert m['header']['label'] == 'waiting'  # derived section, not request detail
+
+
+# ---- t_ac5b75b41785415c: an expired process observation is last-known, never a bare RUNNING ----------------------
+
+def test_expired_process_observation_reads_last_known_not_running():
+    observed = NOW - 2400
+    obs = {'version': 1, 'identity': {'kind': 'process', 'work_id': 'proc_fc4561aeb858', 'gateway': 'hub', 'profile': 'default'},
+           'owner': {'gateway': 'hub', 'profile': 'default', 'session': 'S'}, 'state': 'running', 'source': 'process.checkpoint',
+           'source_revision': None, 'evidence_refs': [], 'observed_at': observed, 'valid_until': observed + 180,
+           'last_activity': None, 'last_progress': None, 'wait': None}
+    proc = {'id': 'proc_fc4561aeb858', 'work_id': 'proc_fc4561aeb858', 'gateway': 'hub', 'profile': 'default',
+            'execution_observations': [obs], 'title': 'npm ci'}
+    m = model.reduce_panel(bundle(processes=[proc], session='S', lineage=['S']), now=NOW, wire=True)
+    assert not m['sections']['running']
+    row, = m['sections']['waiting']
+    assert row['blocker']['last_known'] is True
+    assert row['blocker']['status']['word'] == 'status unknown · last known: running'

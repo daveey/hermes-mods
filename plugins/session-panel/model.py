@@ -613,6 +613,9 @@ def waiting_blocker(row, view, bundle, now, *, wire=False, chain=True, requests=
             status['since'] = started
         if row.get('current_run_id'):
             result['target']['run_id'] = str(row['current_run_id'])
+        if result['last_known']:
+            # Expired/unknown execution evidence is not a live run: say so instead of a bare "running" (t_ac5b75b41785415c).
+            status['word'] = f'status unknown · last known: {status["word"]}'
     elif agent_hold(row, bundle) or view.get('wait_kind') == 'agent' or view.get('last_wait_kind') == 'agent' or matched or re.match(r'owning chat\b', on, re.I):
         reason = re.sub(r'^asks origin:\s*', '', wait_reason(row, bundle))
         result.update(kind='AGENT', target={'label': ('this chat decides: ' + reason[:160]) if reason and not matched else 'agent continuation' if matched else clean(view.get('detail')) or 'agent decision'})
