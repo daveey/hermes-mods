@@ -15,10 +15,10 @@ import runpy
 import stat
 import subprocess
 import sys
+import types
 
 REPO = "daveey/hermes-mods"
 BRANCH = "main"
-_ORIG_RUN_PATH = runpy.run_path
 _SHA64_RE = re.compile(r"^[0-9a-f]{64}$")
 VALIDATOR_SHA_ENV = "PUSH_GUARD_VALIDATOR_SHA256"
 landing_repos = runpy.run_path(str(Path(__file__).with_name("guard.py")))["landing_repos"]
@@ -218,22 +218,15 @@ def _point_addressed_by_replies(index: int, point: str, total: int, reply_bodies
     valid_bodies = [b for b in reply_bodies if _line_has_disposition(b)]
     if not valid_bodies:
         return False
-    if total == 1:
-        # Single point: a marked reply after review completion with a valid disposition form suffices.
-        return True
     keywords = _point_keywords(point)
-    # Multiple points: check line-level (or paragraph-level) disposition addressing this point
-    # by explicit ordinal (e.g. "1.", "Point 1", "#1", "[1]") OR matching >=1 distinctive keyword
-    # on a line/segment that carries a valid disposition form.
-    idx_re = re.compile(rf"(?:^\s*(?:[-*+]\s+)?(?:#|\[|point\s+)?{index}(?:\]|\)|[.:])(?:\s|$))", re.IGNORECASE)
+    # Match all distinctive words on the disposition line. Ordinals alone are
+    # ambiguous across multiple review bodies/cards, each of which starts at 1.
     for body in valid_bodies:
         for line in body.splitlines():
             if not _line_has_disposition(line):
                 continue
-            if idx_re.search(line):
-                return True
             line_words = _point_keywords(line)
-            if keywords and (keywords & line_words):
+            if keywords and keywords <= line_words:
                 return True
     return False
 
@@ -293,17 +286,17 @@ def extract_review_body_points(all_reviews: list[dict], head: str) -> list[tuple
         if not body:
             continue
         at = _epoch(review.get("submitted_at"))
-        if at is None:
-            continue
         for raw_line in body.splitlines():
             line = raw_line.strip()
             if not line:
                 continue
             m = _REVIEW_POINT_LINE_RE.match(line)
-            if m and _REVIEW_POINT_CUE_RE.search(m.group(1)):
-                extracted.append((at, m.group(1).strip()))
-            elif _REVIEW_POINT_CUE_RE.search(line) and (":" in line or "?" in line):
-                extracted.append((at, line))
+            actionable = (m and _REVIEW_POINT_CUE_RE.search(m.group(1))) or (
+                _REVIEW_POINT_CUE_RE.search(line) and (":" in line or "?" in line))
+            if actionable:
+                if at is None:
+                    raise Refused("Actionable review body has unreadable submission time")
+                extracted.append((at, m.group(1).strip() if m else line))
     return extracted
 
 
@@ -374,12 +367,27 @@ def _load_verified_validator(path: Path) -> tuple[dict, str]:
             raise Refused(f"Malformed {VALIDATOR_SHA_ENV} digest pin")
         if not hmac.compare_digest(digest, pinned):
             raise Refused("Selected review validator SHA-256 digest mismatch")
-    if runpy.run_path is not _ORIG_RUN_PATH:
-        # Preserve unit-test seams that monkeypatch land.runpy.run_path AFTER custody/digest checks.
-        return runpy.run_path(str(path), run_name="push_guard_review_validator"), digest
-    ns = {"__name__": "push_guard_review_validator", "__file__": str(path), "__package__": None}
-    exec(compile(source, str(path), "exec"), ns)
-    return ns, digest
+    return _exec_validator(source, path), digest
+
+
+def _exec_validator(source: bytes, path: Path) -> dict:
+    """Execute only the checked bytes, with run_path-compatible module identity."""
+    name = "push_guard_review_validator"
+    module = types.ModuleType(name)
+    module.__file__ = str(path)
+    module.__package__ = None
+    previous = sys.modules.get(name)
+    sys.modules[name] = module
+    try:
+        exec(compile(source, str(path), "exec"), module.__dict__)
+    except (Exception, SystemExit) as exc:
+        raise Refused(f"Selected review validator failed to load: {exc}") from exc
+    finally:
+        if previous is None:
+            sys.modules.pop(name, None)
+        else:
+            sys.modules[name] = previous
+    return module.__dict__
 
 
 def approval(read, number, head, pr, review_task, implementation_task, repo=REPO, worktree=""):

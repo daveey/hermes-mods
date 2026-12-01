@@ -4,6 +4,7 @@ import importlib.util
 from pathlib import Path
 
 import pytest
+from validator_fixtures import safe_validator_home, secure_validator_path
 
 
 def load(name):
@@ -156,12 +157,12 @@ def test_configured_required_non_success_never_writes(case):
 
 
 @pytest.mark.parametrize('case', ['valid', 'different-pr', 'outstanding-points'])
-def test_kanban_receipt_pr_and_points(monkeypatch, tmp_path, case):
-    monkeypatch.setattr(land.Path, 'home', lambda: tmp_path)
-    path = tmp_path / '.hermes/lib/core-tools/hermes-core-wt-land'
+def test_kanban_receipt_pr_and_points(monkeypatch, safe_validator_home, case):
+    monkeypatch.setattr(land.Path, 'home', lambda: safe_validator_home)
+    path = safe_validator_home / '.hermes/lib/core-tools/hermes-core-wt-land'
     path.parent.mkdir(parents=True)
     path.write_text('# fixture validator')
-    path.chmod(0o600)
+    secure_validator_path(path, safe_validator_home)
     receipt = {'verdict': 'approve', 'reviewed_sha': HEAD,
                'reviewed_pr': f'https://github.com/{land.REPO}/pull/7',
                'completed_at': 1767312000, 'non_blocking': []}
@@ -169,7 +170,7 @@ def test_kanban_receipt_pr_and_points(monkeypatch, tmp_path, case):
         receipt['reviewed_pr'] = f'https://github.com/{land.REPO}/pull/8'
     if case == 'outstanding-points':
         receipt['non_blocking'] = ['Explain the remaining review point']
-    monkeypatch.setattr(land.runpy, 'run_path', lambda *a, **k: {
+    monkeypatch.setattr(land, '_exec_validator', lambda *a, **k: {
         'review_gate': lambda *a, **k: receipt,
         'review_reply_guard': lambda *a, **k: (None, '')})
     api = GitHub()
@@ -189,20 +190,20 @@ DONE = 1767312000
 MARKER = '<!-- hermes-review-reply -->'
 
 
-def reply(created_at, body=MARKER + '\ndeclined: wording only', login='implementer', kind='User'):
+def reply(created_at, body=MARKER + '\ndeclined: rename the helper is wording only', login='implementer', kind='User'):
     return {'id': 1, 'user': {'login': login, 'type': kind}, 'created_at': created_at, 'body': body}
 
 
-def points_fixture(monkeypatch, tmp_path, comments, completed_at=DONE, extra=None, points=None):
-    monkeypatch.setattr(land.Path, 'home', lambda: tmp_path)
-    path = tmp_path / '.hermes/lib/core-tools/hermes-core-wt-land'
+def points_fixture(monkeypatch, safe_validator_home, comments, completed_at=DONE, extra=None, points=None):
+    monkeypatch.setattr(land.Path, 'home', lambda: safe_validator_home)
+    path = safe_validator_home / '.hermes/lib/core-tools/hermes-core-wt-land'
     path.parent.mkdir(parents=True)
     path.write_text('# fixture validator')
-    path.chmod(0o600)
+    secure_validator_path(path, safe_validator_home)
     receipt = {'verdict': 'approve', 'reviewed_sha': HEAD, 'completed_at': completed_at,
                'reviewed_pr': f'https://github.com/{land.REPO}/pull/7',
                'non_blocking': ['Nit (non-blocking): rename the helper'] if points is None else points}
-    monkeypatch.setattr(land.runpy, 'run_path', lambda *a, **k: {
+    monkeypatch.setattr(land, '_exec_validator', lambda *a, **k: {
         'review_gate': lambda *a, **k: receipt,
         'review_reply_guard': lambda *a, **k: (None, ''), **(extra or {})})
     api = GitHub()
@@ -212,32 +213,32 @@ def points_fixture(monkeypatch, tmp_path, comments, completed_at=DONE, extra=Non
 
 
 @pytest.mark.parametrize('points', ['rename helper', {'nit': 'rename helper'}, ('rename helper',), True, 1])
-def test_malformed_points_refused_despite_valid_late_reply(monkeypatch, tmp_path, points):
-    api, read = points_fixture(monkeypatch, tmp_path, [reply('2026-01-02T00:00:01Z')], points=points)
+def test_malformed_points_refused_despite_valid_late_reply(monkeypatch, safe_validator_home, points):
+    api, read = points_fixture(monkeypatch, safe_validator_home, [reply('2026-01-02T00:00:01Z')], points=points)
     with pytest.raises(land.Refused, match='Malformed review points'):
         land.land(7, HEAD, 'review', 'implementation', read=read)
     assert not api.writes
 
 
 @pytest.mark.parametrize('login', ['', ' ', '\t\n'])
-def test_invalid_reply_identity_refused_despite_marked_late_reply(monkeypatch, tmp_path, login):
+def test_invalid_reply_identity_refused_despite_marked_late_reply(monkeypatch, safe_validator_home, login):
     # Strings keep the removed identity check from failing incidentally in endswith.
-    api, read = points_fixture(monkeypatch, tmp_path, [reply('2026-01-02T00:00:01Z', login=login)])
+    api, read = points_fixture(monkeypatch, safe_validator_home, [reply('2026-01-02T00:00:01Z', login=login)])
     with pytest.raises(land.Refused, match='Unanswered review points'):
         land.land(7, HEAD, 'review', 'implementation', read=read)
     assert not api.writes
 
 
 @pytest.mark.parametrize('completed_at', [DONE, DONE * 1000, str(DONE), '2026-01-02T00:00:00Z'])
-def test_points_answered_after_review_land(monkeypatch, tmp_path, completed_at):
-    api, read = points_fixture(monkeypatch, tmp_path, [reply('2026-01-02T00:00:01Z')], completed_at)
+def test_points_answered_after_review_land(monkeypatch, safe_validator_home, completed_at):
+    api, read = points_fixture(monkeypatch, safe_validator_home, [reply('2026-01-02T00:00:01Z')], completed_at)
     assert land.land(7, HEAD, 'review', 'implementation', read=read)['merged']
     assert len(api.writes) == 1 and any('/issues/7/comments?' in r for r in api.reads)
 
 
 @pytest.mark.parametrize('case', ['before', 'same-second', 'bot-type', 'bot-login', 'unmarked', 'no-comments',
                                   'bad-time', 'no-user', 'organization'])
-def test_points_unanswered_refused(monkeypatch, tmp_path, case):
+def test_points_unanswered_refused(monkeypatch, safe_validator_home, case):
     comment = {
         'before': reply('2026-01-01T23:59:59Z'),
         'same-second': reply('2026-01-02T00:00:00Z'),
@@ -248,29 +249,29 @@ def test_points_unanswered_refused(monkeypatch, tmp_path, case):
         'no-user': {**reply('2026-01-02T00:00:01Z'), 'user': None},
         'organization': reply('2026-01-02T00:00:01Z', kind='Organization'),
     }.get(case)
-    api, read = points_fixture(monkeypatch, tmp_path, [comment] if comment else [])
+    api, read = points_fixture(monkeypatch, safe_validator_home, [comment] if comment else [])
     with pytest.raises(land.Refused, match='Unanswered review points'):
         land.land(7, HEAD, 'review', 'implementation', read=read)
     assert not api.writes
 
 
 @pytest.mark.parametrize('completed_at', [None, '', 'soon', True, 0, '2026-01-02T00:00:00'])
-def test_points_with_unreadable_completion_refused(monkeypatch, tmp_path, completed_at):
-    api, read = points_fixture(monkeypatch, tmp_path, [reply('2030-01-01T00:00:00Z')], completed_at)
+def test_points_with_unreadable_completion_refused(monkeypatch, safe_validator_home, completed_at):
+    api, read = points_fixture(monkeypatch, safe_validator_home, [reply('2030-01-01T00:00:00Z')], completed_at)
     with pytest.raises(land.Refused, match='completion time is unreadable'):
         land.land(7, HEAD, 'review', 'implementation', read=read)
     assert not api.writes
 
 
-def test_points_with_unreadable_comments_refused(monkeypatch, tmp_path):
-    api, read = points_fixture(monkeypatch, tmp_path, [reply('2026-01-02T00:00:01Z')])
+def test_points_with_unreadable_comments_refused(monkeypatch, safe_validator_home):
+    api, read = points_fixture(monkeypatch, safe_validator_home, [reply('2026-01-02T00:00:01Z')])
     api.error = '/issues/7/comments'
     with pytest.raises(land.Refused, match='unreadable'):
         land.land(7, HEAD, 'review', 'implementation', read=read)
     assert not api.writes
 
 
-def test_installed_thread_guard_is_honored_and_never_posts(monkeypatch, tmp_path, capsys):
+def test_installed_thread_guard_is_honored_and_never_posts(monkeypatch, safe_validator_home, capsys):
     calls = []
 
     def thread_guard(gh, slug, pr, review, text, record=None):
@@ -280,12 +281,12 @@ def test_installed_thread_guard_is_honored_and_never_posts(monkeypatch, tmp_path
         return (1, 'review 9 @aaaaaaaaaa: "body point"') if len(calls) > 1 else (None, '')
 
     extra = {'review_reply_guard': thread_guard}
-    api, read = points_fixture(monkeypatch, tmp_path, [reply('2026-01-02T00:00:01Z')], extra=extra)
+    api, read = points_fixture(monkeypatch, safe_validator_home, [reply('2026-01-02T00:00:01Z')], extra=extra)
     assert land.land(7, HEAD, 'review', 'implementation', read=read)['merged']
     assert calls[0] == (land.REPO, {'number': 7}, ['Nit (non-blocking): rename the helper'], '')
     out = capsys.readouterr()
     assert 'progress line' in out.err and 'progress line' not in out.out
-    api, read = points_fixture(monkeypatch, tmp_path / 'again', [reply('2026-01-02T00:00:01Z')], extra=extra)
+    api, read = points_fixture(monkeypatch, safe_validator_home / 'again', [reply('2026-01-02T00:00:01Z')], extra=extra)
     with pytest.raises(land.Refused, match='body point'):
         land.land(7, HEAD, 'review', 'implementation', read=read)
     assert not api.writes
@@ -296,13 +297,13 @@ INSTALLED = Path.home() / '.hermes/lib/core-tools/hermes-core-wt-land'
 
 @pytest.mark.skipif(not INSTALLED.is_file(), reason='installed hermes-core-wt-land validator absent (CI: no core)')
 @pytest.mark.parametrize('case', ['after', 'before', 'bot'])
-def test_installed_review_reply_guard_parity(monkeypatch, tmp_path, case):
+def test_installed_review_reply_guard_parity(monkeypatch, safe_validator_home, case):
     """The real installed review_reply_guard agrees with points_answered on the same thread."""
     real = land.runpy.run_path(str(INSTALLED), run_name='push_guard_review_validator')
     comment = {'after': reply('2026-01-02T00:00:01Z'), 'before': reply('2026-01-01T23:59:59Z'),
                'bot': reply('2026-01-02T00:00:01Z', login='ci-review[bot]', kind='Bot')}[case]
     extra = {'review_reply_guard': real['review_reply_guard']}
-    api, read = points_fixture(monkeypatch, tmp_path, [comment], extra=extra)
+    api, read = points_fixture(monkeypatch, safe_validator_home, [comment], extra=extra)
 
     class Reader:
         def json(self, *args, **kwargs):
@@ -372,16 +373,16 @@ def test_direct_push_and_other_repo_unaffected():
     assert guard.check_shell('gh pr merge 7 -R example/other', '/', guards=[]) is None
 
 
-def test_kanban_adapter_requires_validator_and_exact_receipt(monkeypatch, tmp_path):
-    monkeypatch.setattr(land.Path, 'home', lambda: tmp_path)
+def test_kanban_adapter_requires_validator_and_exact_receipt(monkeypatch, safe_validator_home):
+    monkeypatch.setattr(land.Path, 'home', lambda: safe_validator_home)
     api = GitHub()
     with pytest.raises(land.Refused, match='unavailable'):
         land.land(7, HEAD, 'review', 'implementation', read=api)
     assert not api.writes
-    path = tmp_path / '.hermes/lib/core-tools/hermes-core-wt-land'
+    path = safe_validator_home / '.hermes/lib/core-tools/hermes-core-wt-land'
     path.parent.mkdir(parents=True)
     path.write_text('# fixture validator')
-    path.chmod(0o600)
+    secure_validator_path(path, safe_validator_home)
     calls = []
 
     def validate(reader, repo, pr, head, branch, base, task, **kwargs):
@@ -390,12 +391,12 @@ def test_kanban_adapter_requires_validator_and_exact_receipt(monkeypatch, tmp_pa
         return {'verdict': 'approve', 'reviewed_sha': head,
                 'reviewed_pr': f'https://github.com/{repo}/pull/7'}
 
-    monkeypatch.setattr(land.runpy, 'run_path', lambda *a, **k: {
+    monkeypatch.setattr(land, '_exec_validator', lambda *a, **k: {
         'review_gate': validate, 'review_reply_guard': lambda *a, **k: (None, '')})
     assert land.land(7, HEAD, 'review', 'implementation', read=api)['merged']
     assert calls[0][-1] == {'impl_task': 'implementation', 'approved_sha': '', 'pr_reuse_s': 0.0}
     api = GitHub()
-    monkeypatch.setattr(land.runpy, 'run_path', lambda *a, **k: {
+    monkeypatch.setattr(land, '_exec_validator', lambda *a, **k: {
         'review_gate': lambda *a, **k: {'verdict': 'approve', 'reviewed_sha': 'c' * 40},
         'review_reply_guard': lambda *a, **k: (None, '')})
     with pytest.raises(land.Refused): land.land(7, HEAD, 'review', 'implementation', read=api)
