@@ -936,13 +936,11 @@ class SourceCoordinator:
         # the coordinator lock while taking Feed.lock (keyed admission reverses
         # that order). Demand leases do not renew source retry/coverage authority.
         f = self.feed
-        stale_requested = set()
         with f.lock:
             if self.closed or f.stopped.is_set():
                 return
             f._drain()
             now = f.clock()
-            requested_now = set()
             while True:
                 try:
                     subscriber, session, expires = f._panel_updates.get_nowait()
@@ -950,7 +948,6 @@ class SourceCoordinator:
                     break
                 if session and expires > now:
                     f._panel_subscribers[subscriber] = (session, expires)
-                    requested_now.add(session)
                 else:
                     f._panel_subscribers.pop(subscriber, None)
             f._panel_subscribers = {k: v for k, v in f._panel_subscribers.items() if v[1] > now}
@@ -961,26 +958,7 @@ class SourceCoordinator:
                     break
                 if expires > now:
                     f._board_requested.update({s: expires for s in sessions})
-                    requested_now.update(sessions)
             f._board_requested = {s: end for s, end in f._board_requested.items() if end > now}
-            # Refresh stale/carried bundles for actively focused or demanded chats so
-            # visible panels do not remain permanently expired past `full_every_s`.
-            for s in requested_now:
-                held = f.bundles.get(s)
-                if held is not None and (
-                    s in f._carried
-                    or now - held['bundle'].get('computed_at', 0) >= f.full_every_s * .75
-                ):
-                    stale_requested.add(s)
-        if stale_requested:
-            with self.lock:
-                if not self.closed and not f.stopped.is_set():
-                    targets = [s for s in stale_requested if s in self.chats and s not in self.active and s not in self.pending]
-                    if targets:
-                        self._queue(targets)
-                        self._local_requested = self._external_requested = True
-            self.service_wake.set()
-            f._board.set()
 
     def service(self):
         self._drain_interest()
