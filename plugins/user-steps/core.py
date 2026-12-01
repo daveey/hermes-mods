@@ -1692,7 +1692,7 @@ def steps_payload(ledger: "Ledger", session: str) -> dict:
 
 
 _PG_BRIDGE_LOCK = threading.Lock()
-_PG_BRIDGE_CACHE: tuple[tuple[int, int], object] | None = None
+_PG_BRIDGE_CACHE: tuple[tuple[int, int, int], object] | None = None
 
 
 def _load_pg_bridge():
@@ -1701,11 +1701,11 @@ def _load_pg_bridge():
         import importlib.util
         import sys
         bridge_path = Path(__file__).resolve().with_name("pg_bridge.py")
-        if not bridge_path.is_file():
-            return None
-        st = bridge_path.stat()
-        stamp = (st.st_mtime_ns, st.st_size)
         with _PG_BRIDGE_LOCK:
+            if not bridge_path.is_file():
+                return None
+            st = bridge_path.stat()
+            stamp = (st.st_ino, st.st_mtime_ns, st.st_size)
             if _PG_BRIDGE_CACHE is not None and _PG_BRIDGE_CACHE[0] == stamp:
                 return _PG_BRIDGE_CACHE[1]
             name = "user_steps_pg_bridge_" + hashlib.sha256(str(bridge_path).encode()).hexdigest()[:16]
@@ -3402,6 +3402,8 @@ class ActionStore:
     def _connect(self):
         if getattr(self, 'is_aurora', False):
             bridge = _pg_bridge()
+            if bridge is None:
+                raise sqlite3.OperationalError('Aurora user-steps pg_bridge unavailable')
             return bridge.CPPostgresConnection(
                 self._aurora[0], self._aurora[1], schema='user_steps',
                 read_only=self.read_only, timeout=self.timeout,
@@ -3420,6 +3422,8 @@ class ActionStore:
     def _read(self):
         if getattr(self, 'is_aurora', False):
             bridge = _pg_bridge()
+            if bridge is None:
+                raise sqlite3.OperationalError('Aurora user-steps pg_bridge unavailable')
             c = bridge.CPPostgresConnection(
                 self._aurora[0], self._aurora[1], schema='user_steps',
                 read_only=True, timeout=self.timeout,

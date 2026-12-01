@@ -24,7 +24,7 @@ def _load(name: str, rel: str):
     return mod
 
 
-def test_pg_bridge_short_circuits_sqlite_pragmas_and_idempotent_ddl(monkeypatch):
+def test_pg_bridge_short_circuits_only_safe_sqlite_pragmas_and_ddl(monkeypatch):
     mod = _load("_test_cp_throttle_pg_bridge", "pg_bridge.py")
     conn = mod.CPPostgresConnection("http://127.0.0.1:9", "tok", read_only=False)
     calls = []
@@ -35,34 +35,51 @@ def test_pg_bridge_short_circuits_sqlite_pragmas_and_idempotent_ddl(monkeypatch)
 
     monkeypatch.setattr(conn, "_post", fake_post)
 
-    # SQLite-only PRAGMAs and idempotent CREATE IF NOT EXISTS make zero HTTP calls.
+    # SQLite-only connection PRAGMA setters and idempotent CREATE TABLE/INDEX IF NOT EXISTS make zero HTTP calls.
     for sql in (
         "PRAGMA query_only=ON",
-        "PRAGMA synchronous=FULL",
+        "PRAGMA synchronous=FULL;",
         "PRAGMA busy_timeout=5000",
         "PRAGMA foreign_keys=ON",
         "PRAGMA temp_store=MEMORY",
         "PRAGMA cache_size=-2000",
         "PRAGMA wal_checkpoint(PASSIVE)",
-        "PRAGMA user_version",
-        "CREATE TABLE IF NOT EXISTS requests (id TEXT)",
-        "CREATE UNIQUE INDEX IF NOT EXISTS idx_req ON requests(id)",
+        "CREATE TABLE IF NOT EXISTS requests (id TEXT PRIMARY KEY)",
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_req ON requests(id);",
+        "CREATE INDEX IF NOT EXISTS idx_req2 ON requests(id)",
     ):
         cur = conn.execute(sql)
         assert cur.fetchall() == []
 
     assert conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
+    assert conn.execute("PRAGMA journal_mode=WAL").fetchone()[0] == "wal"
     assert conn.execute("PRAGMA encoding").fetchone()[0] == "UTF-8"
     assert calls == []
 
-    # Mutable reads, data_version, table_info, ALTER TABLE, and writes ALWAYS hit CP fresh.
-    assert conn.execute("PRAGMA data_version").fetchone()[0] == 1
-    assert conn.execute("PRAGMA data_version").fetchone()[0] == 2
-    assert conn.execute("SELECT state FROM requests WHERE id=?", ("r1",)).fetchone()[0] == 3
-    assert conn.execute("SELECT state FROM requests WHERE id=?", ("r1",)).fetchone()[0] == 4
-    assert conn.execute("PRAGMA table_info(lifecycle)").fetchone()[0] == 5
-    assert conn.execute("ALTER TABLE lifecycle ADD COLUMN extra TEXT").fetchone()[0] == 6
-    assert len(calls) == 6
+    # PRAGMA getters, user_version, non-wal journal_mode, encoding setters, multi-statement SQL,
+    # CTAS, invalid CREATE UNIQUE TABLE, ALTER TABLE, and all mutable reads ALWAYS hit CP fresh.
+    must_forward = [
+        "PRAGMA query_only",
+        "PRAGMA synchronous",
+        "PRAGMA user_version",
+        "PRAGMA user_version=42",
+        "PRAGMA journal_mode=DELETE",
+        "PRAGMA encoding='UTF-16'",
+        "PRAGMA query_only=ON; DELETE FROM requests",
+        "CREATE TABLE IF NOT EXISTS t (id TEXT); INSERT INTO t VALUES ('x')",
+        "CREATE TABLE IF NOT EXISTS t AS SELECT * FROM requests",
+        "CREATE UNIQUE TABLE IF NOT EXISTS t (id TEXT)",
+        "PRAGMA data_version",
+        "PRAGMA data_version",
+        "SELECT state FROM requests WHERE id=?",
+        "SELECT state FROM requests WHERE id=?",
+        "PRAGMA table_info(lifecycle)",
+        "ALTER TABLE lifecycle ADD COLUMN extra TEXT",
+    ]
+    for i, sql in enumerate(must_forward, start=1):
+        params = ("r1",) if "?" in sql else ()
+        assert conn.execute(sql, params).fetchone()[0] == i
+    assert len(calls) == len(must_forward)
 
 
 def test_lineage_does_not_refetch_parent_row_twice(monkeypatch, tmp_path):
@@ -86,8 +103,10 @@ def test_lineage_does_not_refetch_parent_row_twice(monkeypatch, tmp_path):
 
     monkeypatch.setattr(core, "_row", fake_row)
     assert core.lineage("s3", db) == ["s3", "s2", "s1"]
-    # Exactly once per session in the chain (s3, s2, s1) — never re-fetching s2 or s1.
     assert calls == ["s3", "s2", "s1"]
+    calls.clear()
+    assert core.lineage("", db) == []
+    assert calls == []
 
 
 def test_aurora_key_reuses_active_cards_without_redundant_get_card():
@@ -106,7 +125,7 @@ def test_aurora_key_reuses_active_cards_without_redundant_get_card():
         db.execute("INSERT INTO kanban_projections VALUES ('ns', 'default', 't_done', 'r2', 's1')")
         db.execute("INSERT INTO requests VALUES ('ns', 'r2', 's1', 'open')")
 
-        m.store = types.SimpleNamespace(_ns=lambda _o: "ns", _read=lambda: nullcontext(db))
+        m.store = types.SimpleNamespace(path=Path("/tmp/a.sqlite3"), _ns=lambda _o: "ns", _read=lambda: nullcontext(db))
         list_calls = []
         get_card_calls = []
 
@@ -129,9 +148,18 @@ def test_aurora_key_reuses_active_cards_without_redundant_get_card():
         # t_active was already in list_cards; only t_done requires an extra GET /v1/cards/{id}.
         assert get_card_calls == ["t_done"]
 
+        # Token rotation MUST change _key() digest even with identical card signatures.
+        m._aurora_kanban.token = "tok-rotated"
+        digest2 = m._key({"storedSessionId": "s1"}, True)
+        assert digest2 is not None and digest2 != digest
 
-def test_aurora_single_pass_dedup_and_non_strict_cooldown(monkeypatch):
+
+def test_aurora_single_pass_dedup_cooldown_gating_and_races(monkeypatch):
     km = _load("_test_cp_throttle_km_pass", "kanban_mirror.py")
+    monkeypatch.setenv("HERMES_USER_STEPS_AURORA_KEY_COOLDOWN_S", "inf")
+    assert km._aurora_key_cooldown_s() == 5.0
+    monkeypatch.setenv("HERMES_USER_STEPS_AURORA_KEY_COOLDOWN_S", "nan")
+    assert km._aurora_key_cooldown_s() == 5.0
     monkeypatch.setenv("HERMES_USER_STEPS_AURORA_KEY_COOLDOWN_S", "5.0")
 
     clock = [100.0]
@@ -155,9 +183,12 @@ def test_aurora_single_pass_dedup_and_non_strict_cooldown(monkeypatch):
         db.execute("INSERT INTO requests VALUES ('ns', 'r2', 's_old', 'open')")
 
         exec_sqls = []
+        fail_read = [False]
 
         class CountingConn:
             def execute(self, sql, params=()):
+                if fail_read[0] and "SELECT p.*" in sql:
+                    raise sqlite3.OperationalError("simulated read failure")
                 exec_sqls.append(sql)
                 return db.execute(sql, params)
 
@@ -200,54 +231,79 @@ def test_aurora_single_pass_dedup_and_non_strict_cooldown(monkeypatch):
 
         m._aurora_kanban = FakeClient()
         reconciled_bindings = []
+        full_passes = [0]
 
         def fake_snapshot(card, owner):
-            # Exercise _session_row and _tip twice for the same session inside one pass.
             assert m._session_row(card["owning_session_id"])[0] == "s1"
             assert m._tip(card["owning_session_id"]) == "s1"
             return None
 
         m._aurora_snapshot = fake_snapshot
-        m._reconcile_binding = lambda owner, b: reconciled_bindings.append((owner["storedSessionId"], b["request_id"]))
+
+        def fake_reconcile_binding(owner, b):
+            reconciled_bindings.append((owner["storedSessionId"], b["request_id"]))
+
+        m._reconcile_binding = fake_reconcile_binding
+        orig_reconcile = m._reconcile
+
+        def counting_reconcile(owner, fenced):
+            full_passes[0] += 1
+            return orig_reconcile(owner, fenced)
+
+        m._reconcile = counting_reconcile
 
         owner = {"gatewayId": "gw", "profile": "default", "storedSessionId": "s1"}
 
-        # First pass: runs _key() + _reconcile().
-        # list_cards must be called ONCE per status (reused from _key() into _reconcile()).
-        # get_session / latest_descendant must be called ONCE for "s1" across both cards.
-        # kanban_projections bindings + older must be fetched in ONE SELECT query.
-        m._reconcile_local(owner, strict=False)
+        # 1. First pass: _key() + _reconcile() share active_cards, dedupe session/tip, 1 projection SELECT.
+        m._reconcile_local(owner, strict=False, allow_cooldown=True)
         assert list_calls == ["blocked", "triage"]
         assert session_calls == ["s1"]
         assert tip_calls == ["s1"]
+        assert full_passes[0] == 1
         assert reconciled_bindings == [("s1", "r1"), ("s_old", "r2")]
-        proj_selects = [s for s in exec_sqls if "SELECT p.* FROM kanban_projections" in s]
-        assert len(proj_selects) == 1
+        assert len([s for s in exec_sqls if "SELECT p.* FROM kanban_projections" in s]) == 1
 
-        # Outside _reconcile_local(), direct calls are NEVER cached.
+        # Verify plaintext bearer token is NEVER stored in cooldown dict keys.
+        assert all("tok-a" not in str(k) for k in km._AURORA_POLL_COOLDOWN)
+
+        # 2. Direct calls outside _reconcile_local() are NEVER cached.
         m._session_row("s1")
         m._tip("s1")
         assert session_calls == ["s1", "s1"]
         assert tip_calls == ["s1", "s1"]
 
-        # Non-strict poll within cooldown (2s < 5s): zero additional list_cards calls.
+        # 3. Background poll (allow_cooldown=True) within cooldown (2s < 5s) skips _key().
         clock[0] += 2.0
         list_calls.clear()
-        m._reconcile_local(owner, strict=False)
+        m._reconcile_local(owner, strict=False, allow_cooldown=True)
         assert list_calls == []
 
-        # strict=True ALWAYS bypasses the non-strict cooldown.
-        m._reconcile_local(owner, strict=True)
+        # 4. Explicit synchronous Mirror.reconcile(owner) (allow_cooldown=False) ALWAYS bypasses cooldown.
+        m._reconcile_local(owner, strict=False)
         assert list_calls == ["blocked", "triage"]
 
-        # Token rotation gets an isolated cooldown key and is never skipped by old token's cooldown.
+        # 5. Token rotation bypasses cooldown AND does NOT hit stale _MEMO from old token -> runs full pass.
         list_calls.clear()
         m._aurora_kanban.token = "tok-b"
-        m._reconcile_local(owner, strict=False)
+        m._reconcile_local(owner, strict=False, allow_cooldown=True)
         assert list_calls == ["blocked", "triage"]
+        assert full_passes[0] == 2
 
-        # After cooldown expires (6s > 5s), non-strict poll runs _key() again.
+        # 6. An unhandled exception clears cooldown AND resets _AURORA_PASS_CACHE.
         clock[0] += 6.0
         list_calls.clear()
-        m._reconcile_local(owner, strict=False)
+        fail_read[0] = True
+        with pytest.raises(sqlite3.OperationalError, match="simulated read failure"):
+            m._reconcile_local(owner, strict=False, force_full=True)
+        assert km._AURORA_PASS_CACHE.get() is None
+        fail_read[0] = False
+        list_calls.clear()
+        m._reconcile_local(owner, strict=False, allow_cooldown=True)
         assert list_calls == ["blocked", "triage"]
+
+        # 7. Concurrent clear race: an older started timestamp cannot overwrite a newer clear.
+        ckey = m._aurora_poll_key(km.encoded(owner))
+        older_start = clock[0] - 1.0
+        km._clear_aurora_poll(ckey)
+        km._mark_aurora_poll_clean(ckey, older_start)
+        assert ckey not in km._AURORA_POLL_COOLDOWN

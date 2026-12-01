@@ -10,8 +10,10 @@ Agent progress remains separate and collapsed.
 Aurora session and user-step SQL reads use the supported `pg_bridge.open_user_steps_pg(path,
 read_only=True, timeout=...)` contract. The bridge forwards fresh reads with the caller's authorization;
 it does not share SQL results between tokens or cache action/CAS reads. Session-panel and runners can
-consume this bridge without creating a local actions database. SQLite compatibility PRAGMAs/DDL still
-go to the server's existing compatibility handler rather than a new client shortcut.
+consume this bridge without creating a local actions database. SQLite-only connection PRAGMA setters,
+`journal_mode` (`wal`) / `encoding` (`UTF-8`) queries, and idempotent `CREATE TABLE/INDEX IF NOT EXISTS`
+DDL short-circuit locally in `pg_bridge.py` (matching `executescript()`); all mutable reads, PRAGMA
+getters, `PRAGMA data_version`, `PRAGMA table_info`, `ALTER TABLE`, and writes go fresh to Control Plane.
 
 Aurora Kanban decision delivery is currently unavailable: it returns 503 before any comment or lifecycle
 write. The separate comment/action adapter has no atomic operation-keyed committed-effect receipt;
