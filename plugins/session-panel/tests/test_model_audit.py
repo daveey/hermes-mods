@@ -613,4 +613,5 @@ def test_expired_process_observation_reads_last_known_not_running():
     assert not m['sections']['running']
     row, = m['sections']['waiting']
     assert row['blocker']['last_known'] is True
-    assert row['blocker']['status']['word'] == 'status unknown · last known: running'
+    # Structured: the word stays the last-known fact; the renderer words it from last_known (plugin.js waitingRow).
+    assert row['blocker']['kind'] == 'RUNNING' and row['blocker']['status']['word'] == 'running'
