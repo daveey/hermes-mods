@@ -449,3 +449,33 @@ def test_short_identifiers_cannot_cross_discharge(safe_validator_home, monkeypat
     assert not api.writes
     api.comments[0]["body"] += "\nvalidate gid: fixed in " + HEAD
     assert land.land(7, HEAD, read=api, **kwargs)["merged"]
+
+
+@pytest.mark.parametrize("route", ["github", "kanban-body", "kanban-card"])
+@pytest.mark.parametrize("reply", ["Nit: please", "unrelated"])
+def test_common_word_only_point_needs_complete_quote(safe_validator_home, monkeypatch, route, reply):
+    api = FakeGitHub()
+    kwargs = {}
+    if route != "kanban-card":
+        api.reviews[0]["body"] = "Nit: please"
+    if route.startswith("kanban"):
+        monkeypatch.setattr(land.Path, "home", lambda: safe_validator_home)
+        _write_validator(safe_validator_home, _GOOD_VALIDATOR)
+        kwargs = dict(review_task="review", implementation_task="implementation")
+        if route == "kanban-card":
+            receipt = {"verdict": "approve", "reviewed_sha": HEAD,
+                       "reviewed_pr": "https://github.com/" + land.REPO + "/pull/7",
+                       "completed_at": DONE, "non_blocking": ["Nit: please"]}
+            monkeypatch.setattr(land, "_exec_validator", lambda *_: {
+                "review_gate": lambda *a, **k: receipt,
+                "review_reply_guard": lambda *a, **k: (None, "")})
+    api.comments = [{"user": {"login": "author", "type": "User"},
+                     "created_at": "2026-01-03T00:00:00Z",
+                     "body": MARKER + "\n" + reply + ": fixed in " + HEAD}]
+    if reply == "unrelated":
+        with pytest.raises(land.Refused, match="Unanswered"):
+            land.land(7, HEAD, read=api, **kwargs)
+        assert not api.writes
+    else:
+        assert land.land(7, HEAD, read=api, **kwargs)["merged"]
+        assert len(api.writes) == 1
