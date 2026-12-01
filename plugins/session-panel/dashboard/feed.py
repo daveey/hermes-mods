@@ -343,6 +343,9 @@ class Feed:
         self._last_decision = 0.0  # clock of the last decision pass
         self._decision_lock = threading.Lock()  # cheap read lane, never board computation
         self._registrations = queue.SimpleQueue()
+        self._refresh_requests = queue.SimpleQueue()
+        self._refresh_targets: set[str] = set()
+        self._active_refresh: set[str] = set()
         # [daveey 2026-11-22] "no polling. Update only when the data changes": the producer threads sleep on these.
         self._wake = threading.Event()       # a pass is due: a source file changed, or a read found no bundle
         self._cold = threading.Event()       # ...the latter: a reader is waiting, skip the write-burst debounce
@@ -360,12 +363,13 @@ class Feed:
         self._publish_wire()
 
     def _bundle_fresh(self, session, now):
+        held = self.bundles.get(session)
         return (getattr(self, '_watching', True) and session in self.interest
-                and session in self.bundles
+                and held is not None
                 and not any(session in values for values in (self.failures, self._retry, self._carried,
                     self._decision_failures, self._board_failures, self._board_dirty, self._board_capture_failures))
-                and not self.bundles[session].get('source_stale')
-                and 0 <= now - self.bundles[session]['bundle']['computed_at'] <= self.full_every_s)
+                and not held.get('source_stale')
+                and 0 <= now - held['bundle']['computed_at'] <= self.full_every_s)
 
     def _client_bundle(self, session, bundle, fresh):
         out = wire_bundle(bundle)
@@ -481,14 +485,22 @@ class Feed:
         if self._successor is not None:
             return self._current().changes_packet(sessions, since=since, epoch=epoch,
                                                   subscriber=subscriber, visible_session=visible_session)
+        now = self.clock()
+        refresh = []
         if subscriber:
-            self._panel_updates.put((subscriber, visible_session, self.clock() + 75.0))
+            self._panel_updates.put((subscriber, visible_session, now + 75.0))
             self._board.set()
             lane = getattr(self, '_board_lane', None)
             if lane is not None:
                 lane.service_wake.set()
+            if visible_session:
+                held = self.bundles.get(visible_session)
+                if (held is None or visible_session in self._carried
+                        or not self._bundle_fresh(visible_session, now)
+                        or now - held['bundle']['computed_at'] >= self.full_every_s * 0.75):
+                    refresh.append(visible_session)
         wanted = tuple(dict.fromkeys(sessions))[:MAX_REQUEST]
-        self._board_demands.put((wanted, self.clock() + 75.0))
+        self._board_demands.put((wanted, now + 75.0))
         lane = getattr(self, '_board_lane', None)
         if lane is not None:
             lane.service_wake.set()
@@ -500,6 +512,13 @@ class Feed:
             self._wake.set()  # interest renewal/demand is background-only
         current, rev, entries, header = self._wire
         reset = epoch != current
+        if 0 < len(wanted) <= 4:
+            for s in wanted:
+                if s in self.bundles and not self._bundle_fresh(s, now):
+                    refresh.append(s)
+        if refresh:
+            self._refresh_requests.put(tuple(dict.fromkeys(refresh)))
+            self._wake.set()
         if any(s not in entries for s in wanted):
             self._cold.set()  # the producer computes it on its own thread, at once
             self._wake.set()
@@ -564,6 +583,8 @@ class Feed:
             self._watch_tokens = {s: old_tokens.get(s, object()) if predecessor is not None else object()
                                   for s in self.interest}
             self._registrations = getattr(prev, '_registrations', self._registrations)
+            self._refresh_requests = getattr(prev, '_refresh_requests', self._refresh_requests)
+            self._refresh_targets = set(getattr(prev, '_refresh_targets', ())) & set(self.interest)
             self._panel_updates = getattr(prev, '_panel_updates', self._panel_updates)
             self._board_demands = getattr(prev, '_board_demands', self._board_demands)
             self._board_requested = dict(getattr(prev, '_board_requested', {}))
@@ -675,6 +696,8 @@ class Feed:
         self._retry.discard(s)
         self._carried.discard(s)
         self._reissue.discard(s)
+        self._refresh_targets.discard(s)
+        self._active_refresh.discard(s)
         for lane in (getattr(self, '_budgets', None) or {}).values():
             lane.pop(s, None)
 
@@ -1395,13 +1418,21 @@ class Feed:
         # Recomputed: its bundle is this feed's own now. One restored from another process takes a new revision even
         # when unchanged: a client may hold a newer copy the old process pushed after it saved (a restart's
         # overlap), which a catch-up would otherwise never replace while this feed vouched for it.
+        now = self.clock()
+        prev_was_fresh = prev is not None and self._bundle_fresh(session, now)
         reissue = board_refresh and session in self._reissue
         if board_refresh:
             self._carried.discard(session)
             self._reissue.discard(session)
         if prev and prev['hash'] == h and not reissue:
-            prev.update(bundle=bundle, refs=refs, lineage=set(bundle['lineage']), source_stale=source_stale)
-            return False
+            visible = any(s == session and expires > now for s, expires in self._panel_subscribers.values())
+            requested = session in getattr(self, '_active_refresh', ())
+            age_refreshed = bundle['computed_at'] - prev['bundle']['computed_at'] >= self.full_every_s * 0.5
+            repush = (board_refresh and not source_stale and (visible or requested)
+                      and (not prev_was_fresh or age_refreshed))
+            if not repush:
+                prev.update(bundle=bundle, refs=refs, lineage=set(bundle['lineage']), source_stale=source_stale)
+                return False
         self.rev += 1
         self.bundles[session] = {'rev': self.rev, 'hash': h, 'bundle': bundle, 'refs': refs,
                                  'lineage': set(bundle['lineage']), 'source_stale': source_stale,
@@ -1608,6 +1639,40 @@ class Feed:
                 self._urgent = cold + [s for s in self._urgent if s not in cold]
                 if cold and cold[0] == wanted[0]:  # the chat its client is looking at leads the request
                     self._focus = [cold[0]] + [s for s in self._focus if s != cold[0]]
+            while True:
+                try:
+                    req = self._refresh_requests.get_nowait()
+                except queue.Empty:
+                    break
+                for s in req:
+                    if s in self.interest:
+                        self._refresh_targets.add(s)
+
+    def _drain_panel_updates(self, now: float) -> set[str]:
+        """Take in mounted-panel leases from HTTP handlers without colliding with BoardLane."""
+        requested: set[str] = set()
+        with self.lock:
+            while True:
+                try:
+                    subscriber, session, expires = self._panel_updates.get_nowait()
+                except queue.Empty:
+                    break
+                if session and expires > now:
+                    self._panel_subscribers[subscriber] = (session, expires)
+                    requested.add(session)
+                else:
+                    self._panel_subscribers.pop(subscriber, None)
+            self._panel_subscribers = {k: v for k, v in self._panel_subscribers.items() if v[1] > now}
+            lane = getattr(self, '_board_lane', None)
+            if lane is not None and requested:
+                active = getattr(lane, 'active', ())
+                pending = getattr(lane, 'pending', ())
+                self._board_dirty.update(
+                    s for s in requested if s in self.interest and s in self.bundles
+                    and (s in self._carried or now - self.bundles[s]['bundle']['computed_at'] > self.full_every_s)
+                    and s not in active and s not in pending
+                )
+        return requested
 
     def _panel_dirty(self, watched: list[str]) -> set[str]:
         """The watched chats whose outcome/request stamp moved: one batched read when the readers have one."""
@@ -1685,6 +1750,24 @@ class Feed:
                                        min(o['valid_until'] for o in observations) - 60))
         return deadlines
 
+    def _visible_deadlines(self, now: float) -> dict[str, float]:
+        """Keep mounted visible panels with open work fresh before the 60s client TTL expires."""
+        with self.lock:
+            visible = {s for s, expires in self._panel_subscribers.values() if expires > now}
+            if not visible:
+                return {}
+            deadlines: dict[str, float] = {}
+            for s in visible:
+                if s not in self.interest or s in self.failures:
+                    continue
+                held = self.bundles.get(s)
+                if held is None or held.get('source_stale'):
+                    continue
+                bundle = held['bundle']
+                if any(bundle.get(k) for k in OPEN_KEYS):
+                    deadlines[s] = bundle['computed_at'] + self.full_every_s * 0.75
+            return deadlines
+
     def _due(self, now: float) -> tuple:
         """Cold registration, bounded retries and held live-run expiry admit reads.
 
@@ -1720,6 +1803,10 @@ class Feed:
         running = self._running_deadlines()
         if running:
             wait = max(0., min(running.values()) - now)
+            retry_wait = wait if retry_wait is None else min(wait, retry_wait)
+        visible = self._visible_deadlines(now)
+        if visible:
+            wait = max(0., min(visible.values()) - now)
             retry_wait = wait if retry_wait is None else min(wait, retry_wait)
         return (0.0 if missing else retry_wait), (None if decide_at is None else max(0.0, decide_at - now))
 
@@ -1772,6 +1859,7 @@ class Feed:
         state is due (`_due`) or a pending retry wakes a pass instead."""
         self._drain()
         now = self.clock()
+        self._drain_panel_updates(now)
         triage_due = self._triage_deadline(now)
         with self.lock:
             self._expire(now)
@@ -2035,6 +2123,7 @@ class Feed:
         with self.lock:
             self._expire(now)
         self._drain()
+        self._drain_panel_updates(now)
         # Consumed here, whatever this pass goes on to do: a due retry time that outlived its chats
         # must never keep the idle loop awake.
         retry_at = getattr(self, '_reconcile_retry_at', None)
@@ -2071,10 +2160,15 @@ class Feed:
         with self.lock:
             retry = self._retry.intersection(watched)
             missing = any(s not in self.bundles for s in watched)
+            refresh_due = {s for s in self._refresh_targets if s in self.interest}
+            self._refresh_targets.clear()
         producer_due = scoped and bool(redo or timed_producer or any(s not in self._reconcile_stamps for s in watched)
                                        or source_seen != self._producer_seen)
         running_due = {s for s, at in self._running_deadlines().items() if at <= now}
-        if stamps == self._stamps and not full and not retry and not panel_dirty and not missing and not producer_due and not running_due:
+        visible_due = {s for s, at in self._visible_deadlines(now).items() if at <= now}
+        if (stamps == self._stamps and not full and not retry and not panel_dirty
+                and not missing and not producer_due and not running_due
+                and not visible_due and not refresh_due):
             self._publish({}, heartbeat=True)
             return 0
         # Board events are read only when a board file moved (or on the safety-net pass): state.db is written all
@@ -2152,6 +2246,8 @@ class Feed:
         dirty.update(retry)
         dirty.update(panel_dirty)
         dirty.update(running_due)
+        dirty.update(visible_due)
+        dirty.update(refresh_due)
         if scoped:
             dirty.update(self._producer_admission(watched, source_seen, redo, source_dirty, panel_dirty, now))
         if not dirty:
@@ -2160,27 +2256,42 @@ class Feed:
         pushed, pending, tried = 0, set(dirty), set()
         # One shared read scope for the whole pass, every chunk (readers without one keep per-chunk scopes).
         pass_scope = getattr(self.readers, 'pass_scope', None)
-        with pass_scope() if callable(pass_scope) else nullcontext():
-            pushed = self._sweep(pending, tried)
+        with self.lock:
+            self._active_refresh = set(refresh_due)
+        try:
+            with pass_scope() if callable(pass_scope) else nullcontext():
+                pushed = self._sweep(pending, tried, priority=sorted(refresh_due | visible_due))
+        finally:
+            with self.lock:
+                self._active_refresh.clear()
         self.last_tick_s = time.monotonic() - started
         return pushed
 
-    def _sweep(self, pending: set, tried: set) -> int:
+    def _sweep(self, pending: set, tried: set, priority: Iterable[str] = ()) -> int:
         pushed = 0
+        urgent_refresh = list(dict.fromkeys(priority))
         while pending and not self.stopped.is_set():
             if tried:
                 self._drain()  # a chat asked for while the last chunk computed: next, ahead of the sweep
+                self._drain_panel_updates(self.clock())
             with self.lock:
                 # Once per pass each: a chat whose compute failed is retried by the next pass, never in a loop here.
                 cold = [s for s in self._urgent if s in self.interest and s not in self.bundles and s not in tried]
+                new_refresh = [s for s in self._refresh_targets if s in self.interest and s not in tried]
+                self._refresh_targets.clear()
+                if new_refresh:
+                    self._active_refresh.update(new_refresh)
+                    urgent_refresh = new_refresh + [s for s in urgent_refresh if s not in new_refresh]
                 pending = {s for s in pending if s in self.interest}
             self._urgent = cold
             pending.update(cold)
+            pending.update(new_refresh)
             if not pending:
                 break
             self._focus = [s for s in self._focus if s in cold]
+            pri = [s for s in urgent_refresh if s in pending and s not in tried]
             # A focused chat alone (its reader waits for exactly it), then the rest asked for, then the sweep.
-            chunk = self._focus[:1] or cold[:FIRST_CHUNK] or sorted(pending)[:CHUNK]
+            chunk = self._focus[:1] or cold[:FIRST_CHUNK] or pri[:FIRST_CHUNK] or sorted(pending)[:CHUNK]
             tried.update(chunk)
             self._attempted.update(chunk)
             pending.difference_update(chunk)

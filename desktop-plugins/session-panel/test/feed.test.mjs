@@ -369,3 +369,65 @@ test('older snapshot is ignored while live, reset to after transport expires', a
  assert.equal(calls.at(-1).body.epoch, null)
  assert.equal(m.cachedModel(route()).revision, 'older')
 })
+test('feedPeek immediately vouches a trusted bundle on a live feed without waiting for a heartbeat', async () => {
+ const nowSec = Date.now() / 1000
+ const freshBundle = (session, revision, trusted = true, age = 14) => ({
+  session,
+  model: { ...model(revision), freshness: { trusted, computed_at: nowSec - age, ttl_s: 60 } },
+  tasks: []
+ })
+ await m.feedCatchUp(target(['S1']))
+ push({ heartbeat: true, rev: 3, fresh: [] }); await settle(); await settle()
+ assert.equal(m.feedIsLive(route()), true)
+ assert.equal(m.feedVouches(route()), false)
+ // Trusted bundle at rev >= cur.rev immediately adds S1 to cur.fresh.
+ reply = () => answer({ rev: 3, bundles: { S1: freshBundle('S1', 'r-fresh', true, 14) } })
+ assert.equal(await m.feedPeek(target(['S1'])), true)
+ assert.equal(m.cachedModel(route()).revision, 'r-fresh')
+ assert.equal(m.feedVouches(route()), true)
+ // Untrusted bundle does NOT add a session to cur.fresh.
+ reply = () => answer({ rev: 4, bundles: { S2: freshBundle('S2', 'r-stale', false, 90) } })
+ assert.equal(await m.feedPeek(target(['S2'])), true)
+ assert.equal(m.feedVouches(route('S2')), false)
+ // Older rev (< cur.rev) does NOT vouch a session either.
+ push({ prev: 3, rev: 5, fresh: ['S1'], bundles: {} })
+ reply = () => answer({ rev: 4, bundles: { S3: freshBundle('S3', 'r-older', true, 5) } })
+ assert.equal(await m.feedPeek(target(['S3'])), true)
+ assert.equal(m.feedVouches(route('S3')), false)
+})
+test('feedPeek on an offline feed never marks the feed live or vouched', async () => {
+ const nowSec = Date.now() / 1000
+ await m.feedCatchUp(target(['S1']))
+ assert.equal(m.feedIsLive(route()), false)
+ reply = () => answer({ rev: 3, bundles: { S1: { session: 'S1', model: { ...model('r-off'), freshness: { trusted: true, computed_at: nowSec - 5, ttl_s: 60 } }, tasks: [] } } })
+ assert.equal(await m.feedPeek(target(['S1'])), true)
+ assert.equal(m.feedIsLive(route()), false)
+ assert.equal(m.feedVouches(route()), false)
+})
+test('feedReconcile triggers a debounced decision-refresh when peek returns a stale bundle', async () => {
+ const nowSec = Date.now() / 1000
+ const staleBundle = { session: 'S1', model: { ...model('r-stale'), freshness: { trusted: false, computed_at: nowSec - 90, ttl_s: 60 } }, tasks: [] }
+ const refreshedBundle = { session: 'S1', model: { ...model('r-refreshed'), freshness: { trusted: true, computed_at: nowSec, ttl_s: 60 } }, tasks: [] }
+ reply = () => answer({ rev: 3, bundles: { S1: staleBundle } })
+ await m.feedCatchUp(target(['S1']))
+ push({ heartbeat: true, rev: 3, fresh: ['S1'] }); await settle(); await settle()
+ calls.length = 0
+ // Even though S1 was in cur.fresh, its model is expired (age 90s > 60s), so feedReconcile runs peek -> decision-refresh.
+ reply = req => {
+  if (req.path === '/api/plugins/session-panel/decision-refresh') {
+   return { feed: 'hub:1', profile: 'default', epoch: 'E1', rev: 4, bundle: refreshedBundle }
+  }
+  return answer({ rev: 3, bundles: { S1: staleBundle } })
+ }
+ assert.equal(await m.feedReconcile(route()), true)
+ assert.deepEqual(calls.map(c => c.path), ['/api/plugins/session-panel/changes', '/api/plugins/session-panel/decision-refresh'])
+ assert.equal(m.cachedModel(route()).revision, 'r-refreshed')
+ assert.equal(m.feedVouches(route()), true)
+ // Debounced per scope: calling requestRefresh again within REFRESH_COOLDOWN_MS does not fire a second POST.
+ const before = calls.length
+ assert.equal(await m.requestRefresh(route()), false)
+ assert.equal(calls.length, before)
+ // After cooldown elapses, requestRefresh fires again.
+ assert.equal(await m.requestRefresh(route(), { nowMs: Date.now() + m.REFRESH_COOLDOWN_MS + 1 }), true)
+ assert.equal(calls.length, before + 1)
+})

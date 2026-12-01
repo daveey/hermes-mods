@@ -185,7 +185,9 @@ export function feedVouches(route, nowMs = Date.now()) {
   return feedIsLive(route, nowMs) && !!st?.fresh?.includes(route.session)
 }
 const modelVersions = new Map()
-export const resetFeedForTests = () => { feeds.clear(); feedFlights.clear(); feedQueued.clear(); modelCache.clear(); modelVersions.clear(); decisionTimings.clear(); provisionalDecisions.clear() }
+export const REFRESH_COOLDOWN_MS = 3_000
+const refreshCooldowns = new Map() // scope -> last decision-refresh timestamp (ms)
+export const resetFeedForTests = () => { feeds.clear(); feedFlights.clear(); feedQueued.clear(); modelCache.clear(); modelVersions.clear(); decisionTimings.clear(); provisionalDecisions.clear(); refreshCooldowns.clear() }
 
 /** Cache only the model. Missing/unsupported models invalidate this exact scope; raw cards are never a fallback. */
 export function ingestBundle(connectionId, profile, b, version = null) {
@@ -367,9 +369,17 @@ export async function feedPeek(target, { timeoutMs = 5_000 } = {}) {
   if (!r || r.profile_unsupported || typeof r.epoch !== 'string' || r.reset || !cur || cur.unsupported || cur.epoch !== r.epoch || cur.feed !== r.feed) return null
   // Answered from a revision older than one already applied here: it may only fill chats that have no model yet.
   const older = Number(r.rev) < cur.rev
+  const live = feedIsLive(cur)
+  const vouched = []
   for (const b of Object.values(r.bundles || {})) {
     if (older && cachedModel({ connectionId: target.connectionId, profile, session: b?.session })) continue
-    ingestBundle(target.connectionId, profile, b, r)
+    if (ingestBundle(target.connectionId, profile, b, r) && !older && live && b?.model?.freshness?.trusted === true) {
+      vouched.push(b.session)
+    }
+  }
+  if (vouched.length) {
+    cur.fresh = [...new Set([...(cur.fresh || []), ...vouched])]
+    modelChanged()
   }
   cur.sessions = [...new Set([...(cur.sessions || []), ...target.sessions])]
   return true
@@ -412,11 +422,66 @@ export function watchSidebar(rowsAtom = host?.sessions?.rows, { pass = feedPass,
   })
   return () => { if (timer != null) clearTimer(timer); if (typeof off === 'function') off() }
 }
+/** Debounced per-scope interactive refresh (POST /decision-refresh).
+ *  Ingests the fresh bundle immediately and vouches it when the feed is live and the bundle is trusted.
+ *  Never loops or spams on error (REFRESH_COOLDOWN_MS per-scope cooldown). */
+export async function requestRefresh(route, { nowMs = Date.now(), call = null } = {}) {
+  if (!route?.connectionId || !route?.session) return false
+  const bridge = call || (typeof window !== 'undefined' ? window.hermesDesktop?.api : null)
+  if (!bridge) return false
+  const profile = route.profile || 'default'
+  const key = connKey(route.connectionId, profile)
+  const st = feeds.get(key)
+  if (st?.unsupported) return false
+  const scope = routeKey({ connectionId: route.connectionId, profile, session: route.session })
+  const last = refreshCooldowns.get(scope) || 0
+  if (nowMs - last < REFRESH_COOLDOWN_MS) return false
+  refreshCooldowns.set(scope, nowMs)
+  if (refreshCooldowns.size > MODEL_CACHE_MAX) refreshCooldowns.delete(refreshCooldowns.keys().next().value)
+  try {
+    const data = await bridge({
+      path: '/api/plugins/session-panel/decision-refresh',
+      method: 'POST',
+      connectionId: route.connectionId,
+      profile,
+      timeoutMs: 5_000,
+      body: { session: route.session }
+    })
+    if (data?.bundle?.session !== route.session || !validModel(data.bundle.model) || typeof data.epoch !== 'string' || !Number.isSafeInteger(data.rev)) return false
+    if (data.bundle.model.diagnostics?.includes('user-steps requests unavailable')) return false
+    const cur = feeds.get(key)
+    if (cur && (cur.unsupported || cur.feed !== data.feed || cur.epoch !== data.epoch)) return false
+    const applied = ingestBundle(route.connectionId, profile, data.bundle, data)
+    if (applied && cur && feedIsLive(cur) && data.bundle.model?.freshness?.trusted === true) {
+      cur.fresh = [...new Set([...(cur.fresh || []), data.bundle.session])]
+      modelChanged()
+    }
+    return applied
+  } catch (e) {
+    log('panel refresh failed', route.connectionId, e?.message || e)
+    return false
+  }
+}
+
 /** A focused chat painted from cache while its feed does not vouch for it (no pushes reach this window, or the
- *  gateway has not confirmed it): read it once in the background. The paint never waits for this. */
+ *  gateway has not confirmed it) or its cached model is stale: read it once in the background. The paint never
+ *  waits for this. */
 export function feedReconcile(route) {
-  if (!route?.connectionId || !route?.session || !cachedModel(route) || feedVouches(route)) return null
+  const cached = route?.connectionId && route?.session ? cachedModel(route) : null
+  if (!cached) return null
+  const vouched = feedVouches(route)
+  if (vouched && !modelFreshness(cached, { vouched }).stale) return null
   return feedPeek({ connectionId: route.connectionId, profile: route.profile || 'default', sessions: [route.session] })
+    .then(async ok => {
+      if (ok === true) {
+        const after = cachedModel(route)
+        const afterVouched = feedVouches(route)
+        if (after && modelFreshness(after, { vouched: afterVouched }).stale) {
+          await requestRefresh(route)
+        }
+      }
+      return ok
+    })
 }
 export const FEED_FOCUS = { delays: [0, 250, 750], retryMs: [2_000, 5_000, 10_000, 15_000] }
 /** Hydrate the focused model, not every warm chat. Registration is not proof of a model:
@@ -1480,7 +1545,7 @@ export default {
   name: 'Session Panel',
   register(ctx) {
     osApi = ctx?.os || null
-    if (typeof window !== 'undefined') window.__sessionPanel = { active: true, version: VERSION, covers, ownsProgress, feedVouches, feedIsLive, cachedModel, showsDecision, clockRow, hostsQueue }
+    if (typeof window !== 'undefined') window.__sessionPanel = { active: true, version: VERSION, covers, ownsProgress, feedVouches, feedIsLive, cachedModel, showsDecision, clockRow, hostsQueue, requestRefresh }
     ctx.register({ id: 'panel', area: COMPOSER_AREAS.top, order: -30, render: () => jsx(Panel, {}) })
     const subscribe = typeof ctx.onEvent === 'function' ? ctx.onEvent : host?.onEvent
     const offFeed = typeof subscribe === 'function' ? subscribe(FEED_EVENT, onFeedEvent) : null
