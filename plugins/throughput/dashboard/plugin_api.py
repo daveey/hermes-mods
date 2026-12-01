@@ -102,10 +102,58 @@ def _registry():
         return None
 
 
+_workers_lock = threading.Lock()
+_workers_cache = None  # (monotonic at, names or None)
+
+
+def _aurora_workers():
+    """Worker ids registered in the Aurora control plane (stateless EC2 workers are not in the Board machine
+    registry), probes excluded. Read at most once per 30 s; None when Aurora is off or unreadable."""
+    global _workers_cache
+    with _workers_lock:
+        now = time.monotonic()
+        if _workers_cache is not None and now - _workers_cache[0] < 30:
+            return _workers_cache[1]
+        names = None
+        try:
+            from hermes_cli import aurora_kanban
+            if aurora_kanban.is_primary() or aurora_kanban.is_enabled():
+                import importlib
+                cards = importlib.import_module(pkg().__name__ + '.cards')
+                names = {str(r['worker_id']) for r in aurora_kanban.AuroraKanbanClient().list_workers()
+                         if r.get('worker_id') and not cards.is_probe(
+                             str(r['worker_id']), dict(r, labels=r.get('capabilities') or []))}
+        except Exception:
+            names = None
+        _workers_cache = (now, names)
+        return names
+
+
 def _known_machines():
+    """Real gateways: the Board machine registry, Aurora workers and this gateway, probes excluded. None when
+    neither registry can be read (then only the actor/probe/card-id rules apply, nobody is hidden for it)."""
+    import importlib
+    cards = importlib.import_module(pkg().__name__ + '.cards')
     reg = _registry()
-    names = set(((reg or {}).get("machines") or {}).keys())
-    return names or None
+    workers = _aurora_workers()
+    if reg is None and workers is None:
+        return None
+    names = {n for n, e in ((reg or {}).get("machines") or {}).items() if not cards.is_probe(n, e or {})}
+    names |= workers or set()
+    local = (reg or {}).get('me')
+    if not local and _state.get('store') is not None:
+        local = _state['store'].get_meta('me')
+    if local:
+        names.add(local)
+    return names
+
+
+def _series_machines(reg):
+    """Gateway names offered to ``series.build``: known machines, else the registry's (unfiltered) names."""
+    known = _known_machines()
+    if known is not None:
+        return sorted(known)
+    return list(((reg or {}).get("machines") or {}).keys())
 
 
 BYS = ("gateway", "model")
@@ -160,7 +208,7 @@ def build(range_key: str, by: str = "gateway") -> Dict[str, Any]:
     except Exception:
         pass
     reg = _registry()
-    machines = list(((reg or {}).get("machines") or {}).keys())
+    machines = _series_machines(reg)
     local = (reg or {}).get("me") or _state["store"].get_meta("me") or "local"
     value_summary = None
     try:

@@ -18,6 +18,45 @@ def api(monkeypatch):
     return mod
 
 
+def test_known_machines_union_board_registry_and_aurora_workers_without_probes(api, monkeypatch):
+    import sys
+    from types import SimpleNamespace
+    calls = []
+
+    def workers():
+        calls.append(1)
+        return [{'worker_id': 'worker-a3', 'host_type': 'ec2-asg', 'capabilities': []},
+                {'worker_id': 'f340-probe', 'host_type': 'probe'},
+                {'worker_id': 'synthetic', 'capabilities': ['probe:smoke']},
+                {'worker_id': 'canary-probe', 'capabilities': []}]
+    fake = SimpleNamespace(is_primary=lambda: True, is_enabled=lambda: True,
+                           AuroraKanbanClient=lambda: SimpleNamespace(list_workers=workers))
+    try:
+        import hermes_cli
+    except ImportError:
+        hermes_cli = SimpleNamespace()
+        monkeypatch.setitem(sys.modules, 'hermes_cli', hermes_cli)
+    monkeypatch.setattr(hermes_cli, 'aurora_kanban', fake, raising=False)
+    monkeypatch.setitem(sys.modules, 'hermes_cli.aurora_kanban', fake)
+    monkeypatch.setattr(api, 'pkg', lambda: SimpleNamespace(__name__='throughput_under_test'))
+    reg = {'me': 'hub', 'machines': {'hub': {}, 'mini': {}, 'review-probe-wake': {}}}
+    monkeypatch.setattr(api, '_registry', lambda: reg)
+    monkeypatch.setattr(api, '_workers_cache', None)
+    assert api._known_machines() == {'hub', 'mini', 'worker-a3'}
+    assert api._known_machines() == {'hub', 'mini', 'worker-a3'} and len(calls) == 1  # cached 30 s
+    # Aurora down: the Board registry still names the gateways.
+    def down():
+        raise OSError('unavailable')
+    fake.AuroraKanbanClient = down
+    monkeypatch.setattr(api, '_workers_cache', None)
+    assert api._known_machines() == {'hub', 'mini'}
+    # Both down: unknown, so nothing is hidden for lack of a registry.
+    monkeypatch.setattr(api, '_registry', lambda: None)
+    monkeypatch.setattr(api, '_workers_cache', None)
+    assert api._known_machines() is None
+    assert api._series_machines({'machines': {'x': {}}}) == ['x']
+
+
 def test_api_lifespan_owns_advisory_refresh(api):
     import importlib
     from fastapi import FastAPI

@@ -1,6 +1,7 @@
 """Cards created / done per minute and gateway, from the Board replicas ``kanban/sync-shadow/*.db``.
 
-* created: ``tasks.created_at``, attributed to ``tasks.created_on``.
+* created: ``tasks.created_at``, attributed to ``tasks.created_on`` only when it is a known gateway;
+  actors/unknown creators share ``unattributed``. ``hub:gw:<name>`` normalizes to ``<name>``.
 * done: ``tasks.completed_at`` with status done/archived, attributed to the holder of the task's last
   ``claimed`` event: payload ``holder`` (a Board lease, e.g. ``worker-4``) or ``lock`` (``hermes-worker-4:<pid>``
   → ``worker-4``).
@@ -95,7 +96,7 @@ def _unpack_event(ev: Any) -> tuple[float, str, bool]:
     return float(t), str(gw), is_ov
 
 
-def _parse_aurora_row(row: Any, since: float) -> tuple[Optional[CardEvent], bool]:
+def _parse_aurora_row(row: Any, since: float, known: Optional[set] = None) -> tuple[Optional[CardEvent], bool]:
     """Parse an Aurora ``/v1/cards/throughput`` row; returns ``(CardEvent | None, had_classification_metadata)``."""
     if isinstance(row, dict):
         ts = row.get("t", row.get("ts", row.get("created_at", row.get("completed_at"))))
@@ -104,7 +105,7 @@ def _parse_aurora_row(row: Any, since: float) -> tuple[Optional[CardEvent], bool
         t = float(ts)
         if t < since:
             return None, False
-        gw = _classify_aurora_gw(row.get("gw", row.get("gateway")))
+        gw = _classify_aurora_gw(row.get("gw", row.get("gateway")), known)
         lane = row.get("lane")
         tags = row.get("tags") or row.get("labels")
         title = str(row.get("title") or "")
@@ -123,7 +124,7 @@ def _parse_aurora_row(row: Any, since: float) -> tuple[Optional[CardEvent], bool
         t = float(ts)
         if t < since:
             return None, False
-        gw = _classify_aurora_gw(gw_raw)
+        gw = _classify_aurora_gw(gw_raw, known)
         if len(row) >= 3:
             third = row[2]
             lane = row[3] if len(row) >= 4 else None
@@ -181,13 +182,13 @@ def _aurora_cards_config(root: Path) -> Optional[tuple[str, str]]:
     return cp_url, token
 
 
-def _classify_aurora_gw(name: Optional[str]) -> str:
+def _classify_aurora_gw(name: Optional[str], known: Optional[set[str]] = None) -> str:
     if not name:
         return UNATTRIBUTED
     s = str(name).strip()
     if s.startswith("hermes-"):
         s = s[len("hermes-"):]
-    return classify(s)
+    return classify(s, known)
 
 
 def replica_paths(root: Path) -> list[Path]:
@@ -221,15 +222,30 @@ def boot_uuid(lock: Optional[str]) -> Optional[str]:
     return None
 
 
+def normalize_gateway(name: str) -> str:
+    return name[len('hub:gw:'):] if name.startswith('hub:gw:') else name
+
+
+def is_probe(name: str, entry=None) -> bool:
+    entry = entry or {}
+    return (entry.get('host_type') == 'probe' or name.startswith(('probe-', 'canary-'))
+            or '-probe' in name or any(str(x).startswith(('probe:', 'canary:'))
+                                      for x in entry.get('labels') or ()))
+
+
 def classify(name: Optional[str], known: Optional[set[str]] = None) -> str:
-    """A machine-ish name → gateway label."""
+    """Attribute to registry identities, never actor names, probes or card IDs."""
     if not name:
         return UNATTRIBUTED
+    name = normalize_gateway(name.strip())
+    if (is_probe(name) or name.startswith(('t_', 'boot-'))
+            or name in {'agent', 'user', 'spin-out', 'askeve-desk-watch', 'bsky-cron'}):
+        return UNATTRIBUTED
+    if name in (EPHEMERAL, UNATTRIBUTED):
+        return name
     if name.startswith(("hwp-", "rec-")):
         return EPHEMERAL
-    if name.startswith("boot-"):
-        return UNATTRIBUTED
-    if known is not None and name not in known:
+    if known is not None and name not in {normalize_gateway(n) for n in known}:
         return UNATTRIBUTED
     return name
 
@@ -238,7 +254,7 @@ def attribute(holder: Optional[str], lock: Optional[str], boot_map: dict[str, st
               known: Optional[set[str]] = None) -> str:
     """Gateway that completed a card, from its last claim."""
     if holder:
-        return classify(holder)  # Board leases name the machine; trust them even if it left the registry
+        return classify(holder, known)
     if not lock:
         return UNATTRIBUTED
     uid = boot_uuid(lock)
@@ -347,12 +363,12 @@ class Cards:
         created_had_meta = False
         done_had_meta = False
         for row in (resp.get("created") or ()):
-            ev, had_meta = _parse_aurora_row(row, since)
+            ev, had_meta = _parse_aurora_row(row, since, known)
             if ev is not None:
                 created_out.append(ev)
                 created_had_meta = created_had_meta or had_meta
         for row in (resp.get("done") or ()):
-            ev, had_meta = _parse_aurora_row(row, since)
+            ev, had_meta = _parse_aurora_row(row, since, known)
             if ev is not None:
                 done_out.append(ev)
                 done_had_meta = done_had_meta or had_meta
@@ -360,11 +376,11 @@ class Cards:
         if (isinstance(resp.get("product_created"), list) or isinstance(resp.get("overhead_created"), list)) and not created_had_meta:
             split_created: list[CardEvent] = []
             for row in (resp.get("product_created") or ()):
-                ev, _ = _parse_aurora_row(row, since)
+                ev, _ = _parse_aurora_row(row, since, known)
                 if ev is not None:
                     split_created.append(CardEvent(ev.t, ev.gw, is_overhead=False, lane=ev.lane))
             for row in (resp.get("overhead_created") or ()):
-                ev, _ = _parse_aurora_row(row, since)
+                ev, _ = _parse_aurora_row(row, since, known)
                 if ev is not None:
                     split_created.append(CardEvent(ev.t, ev.gw, is_overhead=True, lane=ev.lane, overhead_reason=ev.overhead_reason or "Overhead/meta card"))
             created_out = split_created
@@ -372,11 +388,11 @@ class Cards:
         if (isinstance(resp.get("product_done"), list) or isinstance(resp.get("overhead_done"), list)) and not done_had_meta:
             split_done: list[CardEvent] = []
             for row in (resp.get("product_done") or ()):
-                ev, _ = _parse_aurora_row(row, since)
+                ev, _ = _parse_aurora_row(row, since, known)
                 if ev is not None:
                     split_done.append(CardEvent(ev.t, ev.gw, is_overhead=False, lane=ev.lane))
             for row in (resp.get("overhead_done") or ()):
-                ev, _ = _parse_aurora_row(row, since)
+                ev, _ = _parse_aurora_row(row, since, known)
                 if ev is not None:
                     split_done.append(CardEvent(ev.t, ev.gw, is_overhead=True, lane=ev.lane, overhead_reason=ev.overhead_reason or "Overhead/meta card"))
             done_out = split_done
@@ -470,7 +486,7 @@ class Cards:
         bmap = learn_boot_map(votes, known)
         self._advisory_known = None if known is None else frozenset(known)
         created_events = [
-            CardEvent(t, classify(on), is_overhead=is_ov, lane=lane, overhead_reason=reason)
+            CardEvent(t, classify(on, known), is_overhead=is_ov, lane=lane, overhead_reason=reason)
             for t, on, is_ov, lane, reason in created
         ]
         done_events = [

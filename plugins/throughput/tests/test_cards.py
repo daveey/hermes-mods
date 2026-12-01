@@ -9,6 +9,26 @@ NOW = 1_800_000_000
 M = NOW // 60 * 60 - 3600
 
 
+def test_source_attribution_rejects_actors_and_normalizes_gateway_aliases(tmp_path, monkeypatch):
+    names = ['agent', 'user', 'spin-out', 'askeve-desk-watch', 'bsky-cron',
+             't_abcdef0123456789', 'canary-example', 'check-probe', 'unknown-worker']
+    known = {'hub', 'worker-4'}
+    for name in names:
+        assert C.classify(name, known) == C.UNATTRIBUTED
+    assert C.classify('hub:gw:hub', known) == 'hub'
+    d = tmp_path / 'replicas'
+    replica(d / 'test.db', [('c1', 'ready', M, 'agent', None),
+                          ('c2', 'ready', M, 'hub:gw:hub', None)], [])
+    cards = C.Cards(tmp_path, known=lambda: known, clock=lambda: NOW, replica_dir=d)
+    assert cards.events()['created'] == [(M, C.UNATTRIBUTED), (M, 'hub')]
+    monkeypatch.setattr(C, '_cp_request', lambda *a, **kw: {
+        'created': [[M, name] for name in names] + [[M, 'hub:gw:hub']],
+        'done': [[M, 'hermes-worker-4'], [M, 'agent']]})
+    events = cards._build_aurora('http://localhost', '', NOW, known)
+    assert events['created'] == [(M, C.UNATTRIBUTED)] * len(names) + [(M, 'hub')]
+    assert events['done'] == [(M, 'worker-4'), (M, C.UNATTRIBUTED)]
+
+
 def test_parse_claim_forms():
     assert C.parse_claim(json.dumps({"holder": "worker-5", "run_uid": "x"})) == ("worker-5", None)
     assert C.parse_claim(json.dumps({"lock": "hermes-worker-4:22245"})) == (None, "hermes-worker-4:22245")
@@ -19,7 +39,7 @@ def test_parse_claim_forms():
 def test_attribute_each_form():
     known = {"hub", "worker-4", "mini"}
     bmap = {"0a0a0a0a-1111-4222-8333-444444444444": "mini"}
-    assert C.attribute("worker-5", None, bmap, known) == "worker-5"  # Board lease holder, even if not registered
+    assert C.attribute("worker-5", None, bmap, known) == "unattributed"  # no registry evidence
     assert C.attribute(None, "hermes-worker-4:22245", bmap, known) == "worker-4"  # lock form
     assert C.attribute(None, "hermes-hub:1", bmap, known) == "hub"
     assert C.attribute("hwp-w-c580a9", None, bmap, known) == "ephemeral"

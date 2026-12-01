@@ -14,7 +14,7 @@ from __future__ import annotations
 import time
 from typing import Iterable, Mapping, Optional
 
-from .cards import EPHEMERAL, UNATTRIBUTED, per_minute
+from .cards import EPHEMERAL, UNATTRIBUTED, CardEvent, classify, normalize_gateway, per_minute
 from .store import MODEL_KINDS, RESERVED_MODELS, Store, minute_of
 
 RANGES = {"1h": (60, 60), "6h": (360, 300), "24h": (1440, 900), "7d": (10080, 3600)}  # minutes, bucket seconds
@@ -133,6 +133,29 @@ def build(store: Store, card_events: dict, machines: Iterable[str], local: str, 
     reporting = store.reporters(until)
     stored, cover = store.bucketed_sampled(since, until, bucket_s)
     recent_stored = store.bucketed(r_since, until, 60)
+    # Registry membership, not historical actor/store rows, establishes gateway identity. Without any registry
+    # (both unreadable) the gateways that reported metrics stand in, still minus actors, probes and card ids.
+    local = normalize_gateway(local)
+    pool = machines if machines else [g for g, _ in reporting]
+    known = {normalize_gateway(n) for n in [*pool, local]
+             if classify(n) not in (EPHEMERAL, UNATTRIBUTED)}
+
+    def remap(events):
+        """Card events with their gateway reduced to a known one (aliases normalized, actors -> unattributed);
+        CardEvent overhead/lane metadata is kept."""
+        out = []
+        for ev in events or ():
+            gw = classify(ev[1], known)
+            if gw == ev[1]:
+                out.append(ev)
+            elif isinstance(ev, CardEvent):
+                out.append(CardEvent(ev[0], gw, is_overhead=ev.is_overhead, lane=ev.lane,
+                                     overhead_reason=ev.overhead_reason))
+            else:
+                out.append((ev[0], gw, *ev[2:]))
+        return out
+
+    card_events = {k: remap(v) if isinstance(v, list) else v for k, v in card_events.items()}
     win_start = min(since, r_since)
     raw_created = card_events.get("created", [])
     raw_done = card_events.get("done", [])
@@ -153,9 +176,17 @@ def build(store: Store, card_events: dict, machines: Iterable[str], local: str, 
         prod_done = per_minute(raw_done, win_start, until, overhead=False)
         over_done = per_minute(raw_done, win_start, until, overhead=True)
 
-    gateways = order_gateways([*machines, local, *(g for g, _ in reporting), *created, *done,
-                               *prod_created, *over_created, *prod_done, *over_done,
-                               EPHEMERAL, UNATTRIBUTED])
+    def canonical_rows(rows):
+        out = {}
+        # Prefer canonical observations when the alias and canonical both exist.
+        for (g, metric), values in sorted(rows.items(), key=lambda item: item[0][0].startswith('hub:gw:')):
+            name = normalize_gateway(g)
+            if name in known:
+                out.setdefault((name, metric), values)
+        return out
+    reporting = {(normalize_gateway(g), m) for g, m in reporting if normalize_gateway(g) in known}
+    stored, cover, recent_stored = map(canonical_rows, (stored, cover, recent_stored))
+    gateways = order_gateways([*known, EPHEMERAL, UNATTRIBUTED])
     series: dict = {m: {} for m in METRICS}
     recent: dict = {m: {} for m in METRICS}
     sampled: dict = {m: {} for m in STORE_METRICS}

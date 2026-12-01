@@ -8,6 +8,26 @@ NOW = 1_800_000_030  # 30 s into a minute: the current minute is excluded
 END = NOW // 60 * 60
 
 
+def test_series_registry_allowlist_and_alias_counts(tmp_path):
+    st = Store(tmp_path / 's.sqlite')
+    for g in ['hub:gw:hub', 'agent', 'probe-example', 't_abcdef0123456789', 'unknown-worker']:
+        st.put(g, 'tokens_io', [(END - 60, 10.0)])
+    events = {'created': [(END - 10, 'agent'), (END - 10, 'hub:gw:hub'),
+                          (END - 10, 'probe-example')]}
+    p = SE.build(st, events, ['hub', 'worker-1', 'probe-example'], 'hub', '1h', now=NOW)
+    assert p['gateways'] == ['hub', 'worker-1', 'ephemeral', 'unattributed']
+    assert p['series']['tokens_io']['hub'][-1] == 10.0
+    # No registry at all: reporters stand in, minus actors/probes/card ids (never only the local gateway).
+    q = SE.build(st, events, [], 'hub', '1h', now=NOW)
+    assert q['gateways'] == ['hub', 'unknown-worker', 'ephemeral', 'unattributed']
+    assert p['sampled']['tokens_io']['hub'][-1] == 1
+    assert p['recent']['tokens_io']['hub'][-1] == 10.0
+    assert p['series']['cards_in']['hub'][-1] == 1
+    assert p['series']['cards_in']['unattributed'][-1] == 2
+    for metric in SE.METRICS:
+        assert set(p['series'][metric]) == set(p['gateways'])
+
+
 def test_bucket_counts_hand_computed():
     since = END - 3600
     per_min = {since: 1, since + 60: 2, since + 299: 99, since + 300: 4, since + 3540: 5, END: 1000}
