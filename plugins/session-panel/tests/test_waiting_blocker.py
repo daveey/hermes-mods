@@ -261,3 +261,27 @@ def test_prose_never_invents_repo(why):
     out = model.reduce_panel(bundle(row), now=NOW, wire=True)
     for r in out['sections']['waiting']:
         assert 'repo' not in r['blocker']['target']
+
+
+def test_recorded_cardless_decision_projects_agent_delivery_not_unpublished():
+    req = request(
+        requestId='req-dec-1',
+        title='Release the acoustic test card for 10 more runs',
+        scope={'markdown': 'Release it?', 'sourceRefs': []},
+        choices=[{'id': 'approve', 'label': 'Release it'}],
+        resolution={
+            'choiceId': 'approve',
+            'operationId': 'op-dec-1',
+            'recordedAt': '2026-11-21T21:35:05+00:00',
+            'revision': 1,
+        },
+    )
+    _, row = painted(bundle(requests=[req]), now=NOW)
+    assert row['kind'] == 'decision'
+    assert row['blocker'] == {
+        'kind': 'AGENT',
+        'target': {'label': 'decision delivery'},
+        'status': {'word': 'pending'},
+        'last_known': False,
+    }
+    assert row['waiting_since'] is None

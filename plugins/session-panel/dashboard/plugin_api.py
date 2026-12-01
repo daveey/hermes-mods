@@ -1654,12 +1654,20 @@ class CoreReaders:
         The third value moves when the chat's row appears, disappears or changes parent: a lineage
         change (attach, detach, deleted ancestor) moves no outcome and no request of the held lineage."""
         c = self.conn(self.state_db())
-        try:
-            row = c.execute('SELECT outcome_json,parent_session_id FROM sessions WHERE id=?', (session,)).fetchone() if c else None
-            outcome = row['outcome_json'] if row else None
-            member = (row['parent_session_id'] or '') if row else None
-        except sqlite3.Error:
-            outcome = member = None
+        outcome = member = None
+        if c is None:
+            aurora = self._aurora_session_outcomes([session])
+            if aurora is not None and session in aurora:
+                raw_out = aurora[session]
+                outcome = json.dumps(raw_out, sort_keys=True, separators=(',', ':')) if raw_out else None
+                member = ''
+        else:
+            try:
+                row = c.execute('SELECT outcome_json,parent_session_id FROM sessions WHERE id=?', (session,)).fetchone()
+                outcome = row['outcome_json'] if row else None
+                member = (row['parent_session_id'] or '') if row else None
+            except sqlite3.Error:
+                outcome = member = None
         c = self.conn(self.state_db().parent / 'user-steps' / 'actions.sqlite3')
         try:
             requests = tuple(tuple(r) for r in c.execute('SELECT id,revision,state,resolution FROM requests WHERE session=? ORDER BY id', (session,))) if c else ()
@@ -1676,6 +1684,12 @@ class CoreReaders:
         requests: dict = {s: [] for s in ids}
         state = self.conn(self.state_db())
         actions = self.conn(self.state_db().parent / 'user-steps' / 'actions.sqlite3')
+        if state is None:
+            aurora = self._aurora_session_outcomes(ids)
+            if aurora is not None:
+                for s, raw_out in aurora.items():
+                    outcomes[s] = json.dumps(raw_out, sort_keys=True, separators=(',', ':')) if raw_out else None
+                    members[s] = ''
         for at in range(0, len(ids), 400):
             part = ids[at:at + 400]
             marks = ','.join('?' * len(part))
@@ -1764,6 +1778,13 @@ class CoreReaders:
 
     def panel_files_stamp(self):
         """Moves with every committed write to either file `panel_stamps` reads (stat only, nothing opened)."""
+        if self._explicit_home() is None:
+            try:
+                from hermes_cli.aurora_sessions import is_aurora_primary_enabled
+                if is_aurora_primary_enabled():
+                    return None
+            except Exception:
+                pass
         from hermes_cli.session_list_flight import data_stamp
         return (data_stamp(self.state_db()) or self._stat(self.state_db()), self.decision_store_stamp())
 

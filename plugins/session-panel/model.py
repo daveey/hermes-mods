@@ -602,6 +602,9 @@ def waiting_blocker(row, view, bundle, now, *, wire=False, chain=True, requests=
         result.update(kind='UNKNOWN', target={'label': view['retained_disposition']['text']})
         status['word'] = 'stopped'
         status.pop('since', None)
+    elif view.get('kind') == 'decision':
+        result.update(kind='AGENT', target={'label': 'decision delivery'})
+        status['word'] = 'pending'
     elif current_human:
         result.update(kind='YOU', target={'label': 'your decision'})
         status['word'] = 'pending'

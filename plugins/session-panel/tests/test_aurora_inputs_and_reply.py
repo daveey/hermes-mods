@@ -56,3 +56,33 @@ def test_inputs_read_uses_aurora_session_outcomes_when_state_db_conn_is_none(tmp
     assert out["outcome_json"] == {"kind": "decision", "items": [{"card_id": "t_1"}]}
     assert "user-steps requests unavailable" not in out["input_errors"]
     assert "session outcome unavailable" not in out["input_errors"]
+
+
+def test_panel_stamps_and_files_stamp_track_aurora_outcomes(tmp_path, monkeypatch):
+    import types
+
+    api = _load("_sp_test_plugin_api_aurora", "dashboard/plugin_api.py")
+    readers = api.CoreReaders.__new__(api.CoreReaders)
+    readers.home_context = None
+    outcomes = {"sess-1": {"kind": "decision", "status": {"revision": 10}}}
+
+    monkeypatch.setattr(readers, "state_db", lambda: tmp_path / "state.db")
+    monkeypatch.setattr(readers, "conn", lambda _path: None)
+    monkeypatch.setattr(readers, "_aurora_session_outcomes", lambda ids: {s: outcomes[s] for s in ids if s in outcomes})
+    monkeypatch.setitem(
+        sys.modules,
+        "hermes_cli.aurora_sessions",
+        types.SimpleNamespace(is_aurora_primary_enabled=lambda: True),
+    )
+
+    assert readers.panel_files_stamp() is None
+    before_one = readers.panel_stamp("sess-1")
+    before_many = readers.panel_stamps(["sess-1"])["sess-1"]
+    assert before_one == before_many
+    assert before_one[0] is not None
+
+    outcomes["sess-1"] = {"kind": "waiting", "status": {"revision": 11}}
+    after_one = readers.panel_stamp("sess-1")
+    after_many = readers.panel_stamps(["sess-1"])["sess-1"]
+    assert after_one == after_many
+    assert after_one != before_one
