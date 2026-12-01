@@ -21,7 +21,7 @@ import math
 import os
 import runpy
 import time
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Mapping, Optional
 from urllib.error import HTTPError
@@ -346,6 +346,13 @@ def _parse_pool_llm_status(data: dict[str, Any]) -> Optional[dict[str, Any]]:
     }
 
 
+def _positive_int(val: Any, default: int = 1) -> int:
+    num = _finite(val)
+    if num is None:
+        return default
+    return max(1, int(num))
+
+
 def _parse_pool_llm_live_availability(data: dict[str, Any]) -> Optional[dict[str, Any]]:
     """Fallback when ``pool-llm`` HTTP is live with ``stale=true`` pacing but exposes ``live_availability``."""
     pools = data.get("pools")
@@ -371,12 +378,16 @@ def _parse_pool_llm_live_availability(data: dict[str, Any]) -> Optional[dict[str
         if avail is None:
             continue
         hr_pct = max(0.0, min(100.0, avail * 100.0 if avail <= 1.0 else avail))
-        accounts = max(1, int(info.get("accounts") or 1))
+        accounts = _positive_int(info.get("accounts"), default=1)
         at_reserve = bool(info.get("at_reserve"))
         pace_state = str(info.get("pace_state") or "unknown").lower()
         breaker_open = prov in open_breaker_provs
         is_cooled = breaker_open or at_reserve or pace_state == "held" or hr_pct <= 0.0
-        eff_hr = 0.0 if breaker_open else (min(hr_pct, INTERACTIVE_FLOOR_PCT) if at_reserve else hr_pct)
+        eff_hr = (
+            0.0
+            if breaker_open
+            else (min(hr_pct, INTERACTIVE_FLOOR_PCT) if (at_reserve or pace_state == "held") else hr_pct)
+        )
         total += 1
         if is_cooled:
             cooled += 1
@@ -413,7 +424,10 @@ def _parse_iso_ts(val: Any) -> Optional[float]:
     if not isinstance(val, str) or not val.strip():
         return None
     try:
-        return datetime.fromisoformat(val.strip().replace("Z", "+00:00")).timestamp()
+        dt = datetime.fromisoformat(val.strip().replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.timestamp()
     except ValueError:
         return None
 
@@ -442,11 +456,12 @@ def _parse_aurora_headroom(cooldown_payload: dict[str, Any], now: float) -> Opti
             continue
         hr_pct = max(0.0, min(100.0, hr_val * 100.0 if hr_val <= 1.0 else hr_val))
         raw = item.get("raw_json") if isinstance(item.get("raw_json"), dict) else {}
-        accounts = max(1, int(raw.get("account_count") or raw.get("accounts") or 1))
+        acct_raw = raw.get("account_count") if raw.get("account_count") is not None else raw.get("accounts")
+        accounts = _positive_int(acct_raw, default=1)
         at_reserve = bool(raw.get("at_reserve"))
         pace_state = str(raw.get("pace_state") or "unknown").lower()
         is_cooled = at_reserve or pace_state == "held" or hr_pct <= 0.0
-        eff_hr = min(hr_pct, INTERACTIVE_FLOOR_PCT) if at_reserve else hr_pct
+        eff_hr = min(hr_pct, INTERACTIVE_FLOOR_PCT) if (at_reserve or pace_state == "held") else hr_pct
         total += 1
         if is_cooled:
             cooled += 1

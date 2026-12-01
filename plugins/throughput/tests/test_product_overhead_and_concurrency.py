@@ -794,39 +794,78 @@ def test_pool_llm_http_probe_fast_breaks_on_connection_error_and_retries_only_on
 
 
 def test_read_pool_llm_headroom_falls_back_to_aurora_headroom_and_live_availability(tmp_path, monkeypatch):
-    # Stale pool-llm HTTP (headroom_pct=null, live_availability=0.9091/1.0) + fresh Aurora /v1/routes/cooldowns headroom
+    from datetime import datetime, timezone
+
+    fresh_z = datetime.fromtimestamp(NOW - 30, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    fresh_offset = datetime.fromtimestamp(NOW - 20, tz=timezone.utc).isoformat()
+    fresh_naive = datetime.fromtimestamp(NOW - 10, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%S")
+    stale_z = datetime.fromtimestamp(NOW - CG.PACING_STALE_S - 60, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    # Verify naive ISO timestamps parse as UTC (matching Z / +00:00)
+    assert CG._parse_iso_ts(fresh_naive) == pytest.approx(NOW - 10, abs=1.0)
+    assert CG._parse_iso_ts(fresh_z) == pytest.approx(NOW - 30, abs=1.0)
+
+    # Stale pool-llm HTTP (headroom_pct=null, live_availability) + fresh Aurora /v1/routes/cooldowns headroom
     stale_http = {
         "pools": {
-            "anthropic": {"headroom_pct": None, "stale": True, "accounts": 10, "live_availability": 0.9091, "at_reserve": False, "pace_state": "open"},
-            "openai-codex": {"headroom_pct": None, "stale": True, "accounts": 12, "live_availability": 1.0, "at_reserve": False, "pace_state": "open"},
-            "xai-oauth": {"headroom_pct": None, "stale": True, "accounts": 1, "live_availability": 1.0, "at_reserve": True, "pace_state": "held"},
-        }
+            "anthropic": {"headroom_pct": None, "stale": True, "accounts": "bad-int", "live_availability": 0.9091, "at_reserve": False, "pace_state": "open"},
+            "openai-codex": {"headroom_pct": None, "stale": True, "accounts": 12, "live_availability": 80.0, "at_reserve": False, "pace_state": "held"},
+            "xai-oauth": {"headroom_pct": None, "stale": True, "accounts": 1, "live_availability": 1.0, "at_reserve": False, "pace_state": "open"},
+        },
+        "circuit_breaker": {"xai-oauth:primary": {"open": True}},
     }
     aurora_cd = {
         "cooldowns": [],
         "headroom": [
-            {"provider": "anthropic", "headroom": 0.098, "raw_json": {"account_count": 10, "at_reserve": False, "pace_state": "open"}},
-            {"provider": "openai-codex", "headroom": 0.381667, "raw_json": {"account_count": 12, "at_reserve": False, "pace_state": "open"}},
-            {"provider": "xai-oauth", "headroom": 0.0, "raw_json": {"account_count": 1, "at_reserve": True, "pace_state": "held"}},
+            {"provider": "anthropic", "headroom": 0.098, "updated_at": fresh_z, "raw_json": {"account_count": 10, "at_reserve": False, "pace_state": "open"}},
+            {"provider": "openai-codex", "headroom": 38.1667, "updated_at": fresh_offset, "raw_json": {"account_count": 12, "at_reserve": False, "pace_state": "open"}},
+            {"provider": "xai-oauth", "headroom": 0.9, "updated_at": fresh_naive, "raw_json": {"account_count": "not-a-num", "at_reserve": False, "pace_state": "held"}},
         ],
     }
-    monkeypatch.setattr(CG, "_probe_pool_llm_http", lambda root, timeout=0.5: stale_http)
-    monkeypatch.setattr(CG, "_probe_aurora_cooldowns", lambda root, timeout=0.5: aurora_cd)
+    http_calls = 0
+    aurora_calls = 0
+
+    def fake_http(root, timeout=0.5):
+        nonlocal http_calls
+        http_calls += 1
+        return stale_http
+
+    def fake_aurora(root, timeout=0.5):
+        nonlocal aurora_calls
+        aurora_calls += 1
+        return aurora_cd
+
+    monkeypatch.setattr(CG, "_probe_pool_llm_http", fake_http)
+    monkeypatch.setattr(CG, "_probe_aurora_cooldowns", fake_aurora)
 
     hr = CG.read_pool_llm_headroom(tmp_path, now=NOW, probe_http=True)
+    assert http_calls == 1 and aurora_calls == 1
     assert hr["source"] == "aurora_headroom"
-    assert hr["headroom_pct"] == pytest.approx(24.2, abs=0.1)
     assert hr["healthy_routes"] == 2
     assert hr["cooled_down_routes"] == 1
     assert hr["providers"]["anthropic"]["headroom_pct"] == 9.8
     assert hr["providers"]["openai-codex"]["headroom_pct"] == 38.2
+    # pace_state == "held" caps eff_hr to INTERACTIVE_FLOOR_PCT even when at_reserve is False,
+    # and malformed account_count defaults gracefully to 1.
+    assert hr["providers"]["xai-oauth"]["headroom_pct"] == CG.INTERACTIVE_FLOOR_PCT
+    assert hr["providers"]["xai-oauth"]["accounts"] == 1
+    assert hr["providers"]["xai-oauth"]["cooled_down"] is True
 
-    # When Aurora cooldowns/headroom is unavailable, fall back to pool-llm live_availability
-    monkeypatch.setattr(CG, "_probe_aurora_cooldowns", lambda root, timeout=0.5: None)
+    # Stale Aurora headroom falls through to pool-llm live_availability (open breaker -> 0.0, held -> <= 20.0)
+    stale_aurora_cd = {
+        "cooldowns": [],
+        "headroom": [
+            {"provider": "anthropic", "headroom": 0.5, "updated_at": stale_z, "raw_json": {"account_count": 10}},
+        ],
+    }
+    monkeypatch.setattr(CG, "_probe_aurora_cooldowns", lambda root, timeout=0.5: stale_aurora_cd)
     hr2 = CG.read_pool_llm_headroom(tmp_path, now=NOW, probe_http=True)
     assert hr2["source"] == "pool_llm_live_availability"
-    assert hr2["healthy_routes"] == 2
-    assert hr2["cooled_down_routes"] == 1
-    assert hr2["headroom_pct"] is not None and hr2["headroom_pct"] > 80.0
+    assert hr2["healthy_routes"] == 1
+    assert hr2["cooled_down_routes"] == 2
+    assert hr2["providers"]["anthropic"]["accounts"] == 1
+    assert hr2["providers"]["openai-codex"]["headroom_pct"] == CG.INTERACTIVE_FLOOR_PCT
+    assert hr2["providers"]["xai-oauth"]["headroom_pct"] == 0.0
+    assert hr2["providers"]["xai-oauth"]["breaker_open"] is True
 
 
