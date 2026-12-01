@@ -4872,11 +4872,26 @@ def _asked_at(store: "ActionStore", owner: dict, request: dict, life: Optional[d
     return life["created_at"]
 
 
+def _aurora_sessions_active() -> bool:
+    """True when sessions live in Aurora rather than local SQLite state.db."""
+    truthy = {'1', 'true', 'yes', 'on'}
+    if (os.environ.get('HERMES_AURORA_PRIMARY', '').strip().lower() in truthy
+            or os.environ.get('HERMES_AURORA_SESSIONS', '').strip().lower() in truthy):
+        return True
+    try:
+        from hermes_cli.aurora_sessions import is_aurora_sessions_enabled
+        return bool(is_aurora_sessions_enabled())
+    except Exception:
+        return False
+
+
 def _absent_owner_sessions(owner: dict, sessions) -> set:
-    """Subset of ``sessions`` positively missing from the local owner profile's state.db, in ONE read.
+    """Subset of ``sessions`` positively missing from the local owner profile's session store.
 
     Only the owner's own gateway counts, and only a profile that exists. A missing store/profile,
     foreign gateway, or failed/locked read is not evidence of deletion: any failure returns set().
+    On Aurora-backed homes, sessions live in Aurora (local state.db may be empty or absent), so
+    positive absence requires an Aurora 404 (``get_session(...) is None``), never a SQLite miss.
     Do not use _row: it intentionally conflates missing sessions with read failures.
     """
     sessions = list(dict.fromkeys(s for s in sessions if isinstance(s, str) and s))
@@ -4888,6 +4903,14 @@ def _absent_owner_sessions(owner: dict, sessions) -> set:
         local = server_owner(sessions[0])
         if owner['gatewayId'] != local['gatewayId'] or not profile_exists(owner['profile']):
             return set()
+        if _aurora_sessions_active():
+            from hermes_cli import aurora_sessions
+
+            absent = set()
+            for sid in sessions:
+                if aurora_sessions.get_session(sid, profile_name=owner['profile']) is None:
+                    absent.add(sid)
+            return absent
         db = _state_db(Path(get_profile_dir(owner['profile'])))
         c = _ro_connect(db, timeout=2)
         try:
