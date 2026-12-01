@@ -366,8 +366,23 @@ def snapshot(root: Path, now: Optional[float] = None) -> Dict[str, Any]:
         "updated_at": st.get("updated_at"),
         "homes": [str(h) for h in hs],
         "mixed_homes": mixed,
+        "burn": read_burn(root, pools, now),
         "now": now,
     }
+
+
+def read_burn(root: Path, pools: Iterable[str], now: float) -> Dict[str, Any]:
+    """Each pool's burn (%/h of its weekly capacity) and runway, from account-usage's history (``forecast.pool_burn``);
+    ``{}`` without it. Read-only: no usage request."""
+    try:
+        fc = _forecast_module(root)
+        if fc is None or not hasattr(fc, "pool_burn"):
+            return {}
+        keep = ("burn_pct_per_h", "runway_h", "left_pct", "learning", "stale", "next_reset_at")
+        got = fc.pool_burn(root, providers=tuple(pools), now=now).get("pools") or {}
+        return {p: {k: v.get(k) for k in keep} for p, v in got.items()}
+    except Exception:
+        return {}
 
 
 def _normalise(share: Dict[str, Any], pools: List[str]) -> Dict[str, float]:

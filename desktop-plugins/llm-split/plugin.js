@@ -21,6 +21,17 @@ const DRY = '#f85149', TIGHT = '#d29922', OK = '#7aa2f7'
 
 // ── pure helpers (exported for tests) ─────────────────────────────────────
 
+const fmtRunway = (h) => (h == null || !Number.isFinite(h) ? null : h >= 72 ? `${(h / 24).toFixed(1)}d` : `${h.toFixed(h < 10 ? 1 : 0)}h`)
+
+// One pool's burn cell: "0.29%/h · 58h left" (account-usage history via the snapshot's `burn`), or null.
+export function burnText(b) {
+  if (!b || typeof b !== 'object') return null
+  if (b.learning) return 'burn: learning'
+  if (b.burn_pct_per_h == null) return null
+  const left = fmtRunway(b.runway_h)
+  return `${Number(b.burn_pct_per_h).toFixed(2)}%/h${left ? ` \u00b7 ${left} left` : ' \u00b7 idle'}${b.stale ? ' (stale)' : ''}`
+}
+
 export const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v))
 export const pct = (v) => Math.round(Number(v) || 0)
 
@@ -177,7 +188,9 @@ export function Panel({ ctx, snap, draft, setDraft, error, setError }) {
       h('td', null, h('span', { className: 'llms-sw', style: { background: COLORS[p] } }), label),
       h('td', null, a ? `${a.n - a.out}/${a.n} ready` : ''),
       h('td', { className: 'r' }, sum.hasQuota ? `quota ${pct(sum.quota[p])}%` : ''),
-      h('td', { className: 'r' }, `traffic ${pct(sum.traffic[p])}%`))
+      h('td', { className: 'r' }, `traffic ${pct(sum.traffic[p])}%`),
+      h('td', { className: 'r llms-burn', 'data-burn': p, title: 'Weekly pool spent per hour and runway at this pace (ignores resets)' },
+        burnText(snap.burn?.[p]) || ''))
   })
   const knobLeft = sum.traffic[ANT] || 0
   return h('div', { className: `llms-panel${dragging ? ' drag' : ''}`, role: 'group', 'aria-label': 'LLM split' },

@@ -115,6 +115,21 @@ def test_quota_is_headroom_share(root):
     assert q["accounts"]["openai-codex"]["out"] == 2
 
 
+def test_snapshot_carries_each_pools_burn_and_runway(root):
+    _history(root, [(NOW - 10 * 3600, "anthropic", "c0", 20), (NOW - 60, "anthropic", "c0", 40),
+                    (NOW - 60, "openai-codex", "g0", 5)])
+    b = core.snapshot(root, NOW)["burn"]
+    assert b["anthropic"]["burn_pct_per_h"] == pytest.approx(2.0, abs=0.01)
+    assert b["anthropic"]["runway_h"] == pytest.approx(30.0, abs=0.1)
+    assert b["openai-codex"]["learning"] is True and b["openai-codex"]["runway_h"] is None
+    assert set(b["anthropic"]) == {"burn_pct_per_h", "runway_h", "left_pct", "learning", "stale", "next_reset_at"}
+
+
+def test_snapshot_burn_is_empty_without_account_usage(root, monkeypatch):
+    monkeypatch.setattr(core, "_forecast_module", lambda r: None)
+    assert core.snapshot(root, NOW)["burn"] == {}
+
+
 def test_newest_reading_per_account_wins(root):
     _history(root, [(NOW - 600, "anthropic", "c0", 0), (NOW - 60, "anthropic", "c0", 100),
                     (NOW - 60, "openai-codex", "g0", 50)])

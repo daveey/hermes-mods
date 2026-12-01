@@ -95,6 +95,24 @@ test('chip renders the split and verdict; click opens the panel with quota, traf
   assert.doesNotMatch(text, /vs quota/)
   assert.match(text, /Manual split/)
   assert.match(text, /weights 1:1:1/)
+  assert.equal(document.querySelector('[data-burn="anthropic"]').textContent, '') // older backend: no burn, empty cell
+  await m.close()
+})
+
+test('LLM pool panel shows each pool burn rate and runway beside quota and traffic', async () => {
+  assert.equal(P.burnText({ burn_pct_per_h: 0.293, runway_h: 58.4 }), '0.29%/h · 58h left')
+  assert.equal(P.burnText({ burn_pct_per_h: 0.049, runway_h: 1624, stale: true }), '0.05%/h · 67.7d left (stale)')
+  assert.equal(P.burnText({ burn_pct_per_h: 0, runway_h: null }), '0.00%/h · idle')
+  assert.equal(P.burnText({ learning: true }), 'burn: learning')
+  assert.equal(P.burnText(null), null)
+  const ctx = fakeCtx(snap({ burn: {
+    anthropic: { burn_pct_per_h: 0.293, runway_h: 58.4, learning: false, stale: false },
+    'openai-codex': { burn_pct_per_h: 0.049, runway_h: 1624, learning: false, stale: false } } }))
+  const m = await mount(h(P.Chip, { ctx }))
+  await m.click(chip())
+  assert.equal(document.querySelector('[data-burn="anthropic"]').textContent, '0.29%/h · 58h left')
+  assert.equal(document.querySelector('[data-burn="openai-codex"]').textContent, '0.05%/h · 67.7d left')
+  assert.equal(document.querySelector('[data-burn="xai-oauth"]').textContent, '')
   await m.close()
 })
 
