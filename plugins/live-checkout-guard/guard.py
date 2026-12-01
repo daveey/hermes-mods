@@ -26,8 +26,10 @@ from typing import Iterable, Optional
 DEFAULT_ROOT = "~/code/hermes-mods"
 
 GIT_BLOCKED = {"commit", "stash", "rebase", "reset", "checkout", "restore", "apply", "am", "cherry-pick",
-               "merge", "switch", "pull", "revert", "clean"}
+               "merge", "switch", "pull", "revert", "clean", "add", "rm", "mv"}
 GIT_STASH_READ = {"list", "show"}
+PKG_MANAGERS = {"npm", "pnpm", "yarn", "bun"}
+PKG_MUTATING_SUBS = {"install", "i", "ci", "add", "remove", "rm", "uninstall", "update", "up", "upgrade"}
 # commands whose every path argument is written/removed
 WRITE_ALL = {"rm", "mv", "touch", "truncate", "rmdir", "mkdir", "chmod", "unlink"}
 # wrapper -> options that take a value (as the next word, ``--opt=value`` or attached ``-nVALUE``)
@@ -1408,6 +1410,119 @@ def _join(cwd: str, p: str) -> str:
     return q if os.path.isabs(q) else os.path.join(cwd, q)
 
 
+_BRANCH_MUTATE_SHORT = set("fDdMmCcu")
+_BRANCH_MUTATE_LONG = {
+    "--delete", "--move", "--force", "--copy", "--unset-upstream", "--edit-description",
+    "--set-upstream-to", "--create-reflog",
+}
+_BRANCH_LIST_FLAGS = {"-l", "--list", "-a", "--all", "-r", "--remotes", "--show-current"}
+_BRANCH_VALUE_FLAGS = {
+    "--format", "--sort", "--contains", "--no-contains", "--points-at", "--merged", "--no-merged",
+    "--color", "--column", "--abbrev", "--recurse-submodules",
+}
+
+_CONFIG_READ_FLAGS = {
+    "-l", "--list", "--get", "--get-all", "--get-regexp", "--get-urlmatch",
+    "--get-color", "--get-colorbool",
+}
+_CONFIG_MUTATE_FLAGS = {
+    "--add", "--replace-all", "--unset", "--unset-all",
+    "--rename-section", "--remove-section", "-e", "--edit",
+}
+_CONFIG_VALUE_FLAGS = {"--default", "--type", "-f", "--file", "--blob"}
+_CONFIG_READ_SUBCMDS = {"get", "list"}
+_CONFIG_MUTATE_SUBCMDS = {"set", "unset", "rename-section", "remove-section", "edit"}
+
+
+def _git_branch_mutates(rest: list[str]) -> bool:
+    listing = False
+    positionals = []
+    i = 0
+    opts_done = False
+    while i < len(rest):
+        a = rest[i]
+        if not opts_done and a == "--":
+            opts_done = True
+            i += 1
+            continue
+        if not opts_done and a.startswith("--"):
+            flag = a.split("=", 1)[0]
+            if flag in _BRANCH_MUTATE_LONG:
+                return True
+            if flag in _BRANCH_LIST_FLAGS:
+                listing = True
+            elif flag in _BRANCH_VALUE_FLAGS:
+                if "=" not in a and i + 1 < len(rest) and not rest[i + 1].startswith("-"):
+                    i += 1
+            i += 1
+            continue
+        if not opts_done and a.startswith("-") and len(a) > 1:
+            chars = set(a[1:])
+            if chars & _BRANCH_MUTATE_SHORT:
+                return True
+            if chars & {"l", "a", "r"}:
+                listing = True
+            i += 1
+            continue
+        positionals.append(a)
+        i += 1
+    return bool(positionals) and not listing
+
+
+def _git_config_mutates(rest: list[str]) -> bool:
+    if not rest:
+        return False
+    if rest[0] in _CONFIG_MUTATE_SUBCMDS:
+        return True
+    if rest[0] in _CONFIG_READ_SUBCMDS:
+        return False
+    read_mode = False
+    positionals = []
+    i = 0
+    opts_done = False
+    while i < len(rest):
+        a = rest[i]
+        if not opts_done and a == "--":
+            opts_done = True
+            i += 1
+            continue
+        if not opts_done and a.startswith("--"):
+            flag = a.split("=", 1)[0]
+            if flag in _CONFIG_MUTATE_FLAGS:
+                return True
+            if flag in _CONFIG_READ_FLAGS:
+                read_mode = True
+            elif flag in _CONFIG_VALUE_FLAGS and "=" not in a and i + 1 < len(rest):
+                i += 1
+            i += 1
+            continue
+        if not opts_done and a.startswith("-") and len(a) > 1:
+            chars = set(a[1:])
+            if "e" in chars:
+                return True
+            if "l" in chars:
+                read_mode = True
+            if "f" in chars and len(a) == 2 and i + 1 < len(rest):
+                i += 1
+            i += 1
+            continue
+        positionals.append(a)
+        i += 1
+    return (not read_mode) and len(positionals) >= 2
+
+
+def _git_worktree_remove_target(rest: list[str], cwd: str) -> Optional[str]:
+    if not rest or rest[0] != "remove":
+        return None
+    for a in rest[1:]:
+        if a == "--":
+            continue
+        if not a.startswith("-"):
+            if base := root_of(a, cwd):
+                return f"git worktree remove targeting {_where(base)} ({a})"
+    return None
+
+
 def _check_git(args: list[str], cwd: str, git_env: Optional[dict] = None) -> Optional[str]:
     """``git_env``: GIT_DIR / GIT_WORK_TREE assignments that prefixed the command (relative to ``cwd``)."""
     git_env = git_env or {}
@@ -1435,6 +1550,8 @@ def _check_git(args: list[str], cwd: str, git_env: Optional[dict] = None) -> Opt
     if i >= len(args):
         return None
     sub, rest = args[i], args[i + 1:]
+    if sub == "worktree" and (why := _git_worktree_remove_target(rest, d)):
+        return why
     via = ""
     if git_dir and (base := root_of(git_dir)):
         via = " (via --git-dir/GIT_DIR)"
@@ -1448,13 +1565,21 @@ def _check_git(args: list[str], cwd: str, git_env: Optional[dict] = None) -> Opt
     if sub == "update-ref":
         # stdin can name arbitrary refs; never infer safety from shell input.
         if "--stdin" in rest or any(
-                a == "refs/stash" or a.startswith("refs/hermes-retire/") for a in rest):
-            return f"raw git update-ref on protected stash/retirement refs in the live checkout{via}"
+                a == "HEAD" or a.startswith("refs/heads/")
+                or a == "refs/stash" or a.startswith("refs/hermes-retire/") for a in rest):
+            return f"raw git update-ref on protected refs in the live checkout{via}"
     if sub == "reflog" and rest and rest[0] in {"delete", "expire", "drop", "write"}:
         if "--all" in rest or any(
-                a == "stash" or a.startswith("stash@{") or a == "refs/stash"
+                a == "HEAD" or a.startswith("HEAD@{") or a.startswith("refs/heads/")
+                or a == "stash" or a.startswith("stash@{") or a == "refs/stash"
                 or a.startswith("refs/stash@{") or a.startswith("refs/hermes-retire/") for a in rest[1:]):
-            return f"raw git reflog mutation on protected stash/retirement refs in the live checkout{via}"
+            return f"raw git reflog mutation on protected refs in the live checkout{via}"
+    if sub == "branch" and _git_branch_mutates(rest):
+        return f"mutating git branch in the live checkout{via}"
+    if sub == "config" and _git_config_mutates(rest):
+        return f"mutating git config in the live checkout{via}"
+    if sub == "worktree" and rest and rest[0] == "remove":
+        return f"git worktree remove in the live checkout{via}"
     if sub == "stash":
         return None if rest and rest[0] in GIT_STASH_READ else f"git stash in the live checkout{via}"
     if sub == "pull":  # only a clean `git merge --ff-only origin/main` may update the live checkout
@@ -1479,6 +1604,14 @@ def _check_core_git(sub: str, rest: list[str], where: str) -> Optional[str]:
     if sub == "update-ref" and ("--stdin" in rest or any(a == "HEAD" or a.startswith("refs/heads/")
                                                          or a == "refs/stash" for a in rest)):
         return f"git update-ref in {where}"
+    if sub == "reflog" and rest and rest[0] in {"expire", "delete", "drop", "write"}:
+        return f"git reflog {rest[0]} in {where}"
+    if sub == "branch" and _git_branch_mutates(rest):
+        return f"mutating git branch in {where}"
+    if sub == "config" and _git_config_mutates(rest):
+        return f"mutating git config in {where}"
+    if sub == "worktree" and rest and rest[0] == "remove":
+        return f"git worktree remove in {where}"
     if sub == "stash":
         return None if rest and rest[0] in GIT_STASH_READ else f"git stash in {where}"
     if sub in GIT_BLOCKED:
@@ -1660,6 +1793,90 @@ def _check_words(words: list[str], cwd: str, git_env: dict) -> tuple[Optional[st
                 return f"{cmd} on {f}, inside {where}", cwd
     if cmd in {"cp", "install", "rsync"} and files and (where := write_where(files[-1], cwd)):
         return f"{cmd} into {where} ({files[-1]})", cwd
+    if cmd == "patch":
+        patch_dir = cwd
+        out_file = None
+        patch_ops = []
+        i, opts_done = 0, False
+        val_opts = {
+            "-p", "--strip", "-i", "--input", "-r", "--reject-file", "-b", "-B", "--prefix",
+            "-Y", "--basename-prefix", "-z", "--suffix", "-V", "--version-control",
+            "-F", "--fuzz", "-g", "--get", "-D", "--ifdef", "--read-only", "--quoting-style",
+        }
+        while i < len(args):
+            a = args[i]
+            if not opts_done and a == "--":
+                opts_done = True
+            elif not opts_done and a in {"-d", "--directory"} and i + 1 < len(args):
+                patch_dir = _join(cwd, args[i + 1])
+                i += 1
+            elif not opts_done and a.startswith("--directory="):
+                patch_dir = _join(cwd, a.split("=", 1)[1])
+            elif not opts_done and a.startswith("-d") and len(a) > 2:
+                patch_dir = _join(cwd, a[2:])
+            elif not opts_done and a in {"-o", "--output"} and i + 1 < len(args):
+                out_file = args[i + 1]
+                i += 1
+            elif not opts_done and a.startswith("--output="):
+                out_file = a.split("=", 1)[1]
+            elif not opts_done and a.startswith("-o") and len(a) > 2:
+                out_file = a[2:]
+            elif not opts_done and a in val_opts and i + 1 < len(args):
+                i += 1
+            elif not opts_done and a.startswith("-"):
+                pass
+            else:
+                patch_ops.append(a)
+            i += 1
+        if out_file is not None:
+            if where := write_where(out_file, cwd):
+                return f"patch writes {out_file}, inside {where}", cwd
+            return None, cwd
+        if patch_ops:
+            if where := write_where(patch_ops[0], patch_dir):
+                return f"patch modifies {patch_ops[0]}, inside {where}", cwd
+        elif where := write_where(".", patch_dir):
+            return f"patch modifies files inside {where}", cwd
+        return None, cwd
+    if cmd == "dd":
+        for a in args:
+            if a.startswith("of="):
+                target = a[3:]
+                if target and (where := write_where(target, cwd)):
+                    return f"dd writes {target}, inside {where}", cwd
+        return None, cwd
+    if cmd in PKG_MANAGERS:
+        pkg_dir = cwd
+        explicit_dir = False
+        is_global = False
+        sub = None
+        i = 0
+        dir_opts = {"--prefix", "--dir", "--cwd", "-C"}
+        val_opts = {"--registry", "--cache", "--userconfig", "--config", "-w", "--workspace", "--filter", "-F"}
+        while i < len(args):
+            a = args[i]
+            if a == "--":
+                break
+            if a in {"-g", "--global"}:
+                is_global = True
+            elif a in dir_opts and i + 1 < len(args):
+                pkg_dir = _join(cwd, args[i + 1])
+                explicit_dir = True
+                i += 1
+            elif any(a.startswith(opt + "=") for opt in ("--prefix", "--dir", "--cwd")):
+                pkg_dir = _join(cwd, a.split("=", 1)[1])
+                explicit_dir = True
+            elif a in val_opts and i + 1 < len(args):
+                i += 1
+            elif a.startswith("-"):
+                pass
+            elif sub is None:
+                sub = a
+            i += 1
+        if sub in PKG_MUTATING_SUBS and (explicit_dir or not is_global):
+            if where := write_where(".", pkg_dir):
+                return f"{cmd} {sub} targets {where}", cwd
+        return None, cwd
     return None, cwd
 
 
