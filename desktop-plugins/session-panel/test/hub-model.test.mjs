@@ -186,6 +186,18 @@ for (const variant of ['pending', 'newer', 'human', 'missing']) {
  })
 }
 
+test('Aurora dependency wait paints the parent and "waiting on card", withdrawn on expiry', async () => {
+  const { model, now } = publicCases.aurora_dependency_wait
+  assert.equal(model.header.label, 'waiting on card')
+  await paint(m.renderModel(model, { now }))
+  assert.equal(document.querySelector('[data-session-status]').textContent, 'waiting on card')
+  const row = document.querySelector('[data-panel-row]')
+  assert.match(row.textContent + ' ' + (row.title || ''), /waiting on: Live measurement \(running\)/)
+  const shown = m.expireNativeWaits({ ...model, freshness: { computed_at: now, ttl_s: 60, trusted: true } }, now + 61, true)
+  assert.equal(shown.header.label, 'waiting')
+  assert.equal(shown.header.wait_kind, null)
+})
+
 test('overdue triage card renders Release / Archive / Keep parked in Stuck with a clickable card id', async () => {
   const { model, now } = publicCases.overdue_triage_card
   assert.equal(model.sections.needs_you.length, 0)

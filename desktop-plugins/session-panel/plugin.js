@@ -599,7 +599,9 @@ function expiryPresentation(model, sections, diagnosticExpired = false, groups =
   const withdrawnDerived = diagnosticExpired && model.header.source === 'derived' && !model.header.status &&
     !counts.needs_you && !counts.stuck && !counts.running
   const { attention, ...header } = model.header
-  const label = !overdue && attention === 'triage_overdue' ? str(header.label).replace(/^overdue triage · /, '') : header.label
+  let label = !overdue && attention === 'triage_overdue' ? str(header.label).replace(/^overdue triage · /, '') : header.label
+  // "waiting on card" is a live claim about running card work: withdraw it with the rows' wait kinds.
+  if (label === 'waiting on card' && waitKind !== 'card') label = 'waiting'
   return { ...model, sections, ...(Array.isArray(groups) ? { groups } : {}), header: { ...header, label, counts, pips, wait_kind: waitKind, wait_eta: null,
     ...(overdue && attention ? { attention } : {}),
     ...(withdrawnDerived ? { state: 'unknown', label: 'execution reason unknown' } : {}) } }
