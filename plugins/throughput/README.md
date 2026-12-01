@@ -16,6 +16,26 @@ Rules: a negative counter delta (reset, deleted rows) counts 0. A minute without
 reported a metric has no rows, and the API returns `null` for it. Retention: 8 days, in
 `<hermes root>/cache/throughput/series.sqlite`.
 
+### Aurora-primary session sampling
+
+Aurora-primary gateways never read the retired `state.db` files. To sample
+session usage, the CP must expose `GET /v1/usage/counters` with
+`scope: aurora_sessions`, all-session scalar/cache/session totals and per-model
+counters. This is a retained-session-store aggregate, not a per-execution-host
+query. After verifying that only one gateway owns the CP session store, create
+`<hermes root>/throughput-aurora-source.json` containing
+`{"gateway": "YOUR_REGISTRY_NAME", "scope": "aurora_sessions"}` on that owner only.
+Do not enable this if multiple execution hosts write sessions into that store:
+it would misattribute fleet usage. Registry sampling of other hosts is unchanged.
+
+Each minute uses one aggregate CP read, then the existing CP throughput counter
+writes. First observations establish a baseline, negative deltas count zero,
+and outages/malformed replies remain missing rather than fabricated zeroes.
+Archived, hidden and child sessions count. Cache totals come from session
+metadata; model attribution follows each session's recorded model, not a
+per-call ledger. Auxiliary usage absent from session summaries is not included.
+Removing sessions can lower the counters. No historical outage is backfilled.
+
 ### Model series (`by=model`)
 
 History starts at deployment: model rows are never backfilled, and the API never re-attributes earlier scalar
