@@ -4,6 +4,7 @@ Gateway workers come from the Board machine registry plus live Board leases in
 the local sync-shadow replicas; CI workers come from the collector inventory,
 grouped into machines by runner name. Pure functions; callers do the I/O.
 """
+import json
 import os
 import re
 import sqlite3
@@ -178,39 +179,287 @@ def live_leases(shadow_dir, now_ms, boards=None):
     return out
 
 
-def waiting_cards(shadow_dir, profile_dispatchable, boards=None):
-    """Unleased ready cards assigned to profiles the gateway dispatcher can spawn.
+_TERMINAL_STATUSES = frozenset({'done', 'archived', 'cancelled'})
+_NON_WAITING_STATUSES = frozenset({'running', 'done', 'archived', 'cancelled', 'blocked', 'triage', 'todo'})
+_HOLD_REASON_ALIASES = {
+    'llm_pool': 'llm_paced',
+    'refusal_fallback': 'refusal_exhausted',
+}
+_HOLD_GOVERNORS = frozenset({
+    'llm_pool', 'llm_paced', 'refusal_fallback', 'refusal_exhausted',
+    'provider_walls', 'review_provider_wall', 'lane_paused',
+    'spend_budget', 'no_progress', 'capsule', 'start_gate',
+    'update_fence', 'disk_floor', 'worker_resources',
+    'gateway_drain', 'core_update_drain',
+})
+_PARKED_GOVERNORS = frozenset({'scheduled_wait', 'dependency_wait'})
 
-    Retain placement fields for the core's eligibility predicate. Old replicas
-    without an assignee cannot establish slot demand and are excluded. ``boards``
-    limits the scan to synced boards (``_replicas``).
+
+def _parse_runs_on(raw):
+    """Parse a card's ``runs_on`` JSON string or list into a list of label strings (or None)."""
+    if raw is None or raw == '':
+        return None
+    if isinstance(raw, (list, tuple, set)):
+        return [str(x) for x in raw if x]
+    if isinstance(raw, str):
+        text = raw.strip()
+        if not text:
+            return None
+        try:
+            parsed = json.loads(text)
+        except ValueError:
+            return [p.strip() for p in text.split(',') if p.strip()]
+        if isinstance(parsed, list):
+            return [str(x) for x in parsed if x]
+    return None
+
+
+def _normalize_hold(raw_hold):
+    """Normalize a governor/hold record into ``('parked' | 'held' | None, reason)``.
+
+    Slot/placement governors (``host_slots``, ``max_spawn``, ``board_share``, ``placement``)
+    do NOT hold the card out of the waiting count (they mean the card is waiting for a slot
+    or belongs on another machine).
     """
-    out = []
+    if not raw_hold:
+        return None, None
+    if isinstance(raw_hold, str):
+        code = raw_hold.strip()
+        if not code:
+            return None, None
+        mapped = _HOLD_REASON_ALIASES.get(code, code)
+        if code in _PARKED_GOVERNORS:
+            return 'parked', mapped
+        if code in _HOLD_GOVERNORS or mapped in _HOLD_GOVERNORS:
+            return 'held', mapped
+        return 'held', mapped
+    if isinstance(raw_hold, dict):
+        gov = str(raw_hold.get('governor') or raw_hold.get('hold_reason') or raw_hold.get('reason') or '').strip()
+        if not gov:
+            return None, None
+        mapped = _HOLD_REASON_ALIASES.get(gov, gov)
+        if gov in _PARKED_GOVERNORS:
+            return 'parked', mapped
+        if gov in _HOLD_GOVERNORS or mapped in _HOLD_GOVERNORS:
+            return 'held', mapped
+        return None, None
+    return None, None
+
+
+def _lease_is_live(holder, expires, now_ms):
+    if not isinstance(holder, str) or not holder.strip():
+        return False
+    if now_ms is None or expires is None:
+        return True
+    try:
+        return float(expires) > float(now_ms)
+    except (TypeError, ValueError):
+        return True
+
+
+def _board_status_lookup(board_statuses, board, task_id):
+    """Return ``(status, lease_holder, lease_expires)`` from an optional authoritative Board map."""
+    if not board_statuses:
+        return None, None, None
+    raw = board_statuses.get((board, task_id))
+    if raw is None:
+        raw = board_statuses.get(task_id)
+    if raw is None:
+        return None, None, None
+    if isinstance(raw, str):
+        return raw, None, None
+    if isinstance(raw, dict):
+        return raw.get('status'), raw.get('lease_holder'), raw.get('lease_expires')
+    return None, None, None
+
+
+def _format_wake_wait(wake_row, now_ms):
+    if not wake_row:
+        return 'scheduled'
+    kind = str(wake_row.get('kind') or '').strip()
+    next_at = wake_row.get('next_check_at')
+    suffix = ''
+    if isinstance(next_at, (int, float)) and now_ms is not None:
+        delta_s = int(round(next_at - (now_ms / 1000.0)))
+        if delta_s > 0:
+            mins = max(1, (delta_s + 30) // 60)
+            suffix = f' in {mins}m' if delta_s >= 60 else f' in {delta_s}s'
+    if kind:
+        return f'{kind}{suffix}'
+    return f'scheduled{suffix}'
+
+
+def classify_queue(shadow_dir, profile_dispatchable, boards=None, *, now_ms=None, leases=None,
+                   board_statuses=None, paused_lanes=None, lane_of=None, holds=None):
+    """Classify synced replica cards into ``{waiting, parked, held}`` (or None when unknown).
+
+    Only cards a worker could claim *now* go into ``waiting``:
+    - authoritative Board status is ``ready`` (not ``running``/``done``/``scheduled``/etc.)
+    - no live lease across synced replicas or passed ``leases`` (and no active local ``claim_lock``)
+    - parents in ``task_links`` are satisfied
+    - lane is not paused and no governor hold (``llm_paced``, ``refusal_exhausted``, quota wall, etc.)
+
+    Scheduled cards and dependency-blocked cards go into ``parked`` with ``label='parked'`` and
+    their ``wait`` description. Paced/quota/refusal/paused-lane cards go into ``held`` with
+    ``hold_reason``.
+    """
     if profile_dispatchable is None:
         return None  # unknown is not zero (nor every ready card)
-    for path in _replicas(shadow_dir, boards):
+    paths = _replicas(shadow_dir, boards)
+    leased_keys = set()
+    leased_ids = set()
+    for l in (leases or ()):
+        tid = l.get('task') or l.get('id')
+        if tid:
+            leased_ids.add(tid)
+            if l.get('board'):
+                leased_keys.add((l['board'], tid))
+
+    paused = set(paused_lanes or ())
+    holds_map = holds or {}
+    # Cross-replica reconciliation: collect any non-ready status or active lease seen in any synced replica
+    # so a stale replica claiming 'ready' cannot override a fresher replica where the card is running/done.
+    replica_non_ready = {}
+    per_board_rows = []
+    for path in paths:
+        board = path.stem
         try:
             db = _ro_connect(path, timeout=1)
         except sqlite3.Error:
             return None  # an incomplete replica scan cannot establish a total
         try:
+            tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            if 'tasks' not in tables:
+                continue
             columns = {r[1] for r in db.execute('PRAGMA table_info(tasks)')}
             if 'assignee' not in columns:
                 continue  # legacy replica: no evidence of a dispatchable assignment
-            optional = ', '.join(k if k in columns else f'NULL AS {k}'
-                                 for k in ('runs_on', 'created_on', 'workspace_kind'))
+            opt_cols = ('title', 'runs_on', 'created_on', 'workspace_kind', 'tenant',
+                        'lease_holder', 'lease_expires', 'claim_lock', 'claim_expires',
+                        'block_kind', 'ready_since')
+            optional = ', '.join(k if k in columns else f'NULL AS {k}' for k in opt_cols)
             db.row_factory = sqlite3.Row
-            rows = db.execute(f"SELECT id, assignee, {optional} FROM tasks "
-                              "WHERE status = 'ready' AND lease_holder IS NULL ORDER BY id").fetchall()
+            rows = db.execute(
+                f"SELECT id, assignee, status, {optional} FROM tasks "
+                "WHERE status IN ('ready', 'scheduled') ORDER BY id"
+            ).fetchall()
+            # Record active leases and non-ready terminal/running statuses seen in this replica.
+            for r in db.execute(
+                "SELECT id, status, "
+                + ("lease_holder" if "lease_holder" in columns else "NULL AS lease_holder") + ", "
+                + ("lease_expires" if "lease_expires" in columns else "NULL AS lease_expires")
+                + " FROM tasks WHERE status != 'ready'"
+                + (" OR (lease_holder IS NOT NULL AND TRIM(lease_holder) != '')" if "lease_holder" in columns else "")
+            ).fetchall():
+                tid = r['id']
+                if _lease_is_live(r['lease_holder'], r['lease_expires'], now_ms):
+                    leased_keys.add((board, tid))
+                    leased_ids.add(tid)
+                st = r['status']
+                if st in _NON_WAITING_STATUSES:
+                    replica_non_ready[tid] = st
+            unmet_parents = {}
+            if 'task_links' in tables:
+                for lr in db.execute(
+                    "SELECT l.child_id, l.parent_id FROM task_links l "
+                    "JOIN tasks p ON p.id = l.parent_id "
+                    "WHERE p.status NOT IN ('done', 'archived', 'cancelled')"
+                ).fetchall():
+                    unmet_parents.setdefault(lr['child_id'], []).append(lr['parent_id'])
+            wake_by_task = {}
+            if 'task_wake_checks' in tables:
+                wcols = {r[1] for r in db.execute('PRAGMA table_info(task_wake_checks)')}
+                if 'task_id' in wcols:
+                    kcol = 'kind' if 'kind' in wcols else 'NULL AS kind'
+                    ncol = 'next_check_at' if 'next_check_at' in wcols else 'NULL AS next_check_at'
+                    for wr in db.execute(f"SELECT task_id, {kcol}, {ncol} FROM task_wake_checks").fetchall():
+                        wake_by_task[wr['task_id']] = dict(wr)
         except sqlite3.Error:
             return None
         finally:
             db.close()
-        for row in rows:
-            card = dict(row)
-            if card['assignee'] and profile_dispatchable(card['assignee']):
-                out.append(dict(card, board=path.stem, task=card['id']))
-    return out
+        per_board_rows.append((board, [dict(r) for r in rows], unmet_parents, wake_by_task))
+
+    waiting, parked, held = [], [], []
+    for board, rows, unmet_parents, wake_by_task in per_board_rows:
+        for card in rows:
+            if not (card['assignee'] and profile_dispatchable(card['assignee'])):
+                continue
+            tid = card['id']
+            auth_status, auth_holder, auth_expires = _board_status_lookup(board_statuses, board, tid)
+            effective_status = auth_status or card['status']
+
+            # Reconcile authoritative Board status / cross-replica status.
+            if effective_status in _NON_WAITING_STATUSES:
+                continue
+            if auth_status is None and card['status'] == 'ready' and tid in replica_non_ready:
+                continue
+
+            # Reconcile live leases and active claim locks.
+            if (board, tid) in leased_keys or tid in leased_ids:
+                continue
+            if _lease_is_live(auth_holder, auth_expires, now_ms):
+                continue
+            if _lease_is_live(card.get('lease_holder'), card.get('lease_expires'), now_ms):
+                continue
+            if _lease_is_live(card.get('claim_lock'), card.get('claim_expires'), now_ms):
+                continue
+
+            base = dict(card, board=board, task=tid)
+
+            # Scheduled cards are parked, never waiting for a worker slot.
+            if effective_status == 'scheduled':
+                parked.append(dict(base, status='scheduled', label='parked',
+                                   wait=_format_wake_wait(wake_by_task.get(tid), now_ms)))
+                continue
+
+            # Ready cards with non-empty block_kind are not claimable.
+            if card.get('block_kind'):
+                held.append(dict(base, hold_reason=str(card['block_kind'])))
+                continue
+
+            # Ready cards whose parents are not yet satisfied are parked on dependencies.
+            open_parents = unmet_parents.get(tid)
+            if open_parents:
+                parked.append(dict(base, label='parked', wait='dependency_wait', unmet_parents=open_parents))
+                continue
+
+            # Paused lane holds the card out of waiting.
+            lane = lane_of(card.get('tenant')) if callable(lane_of) else (card.get('tenant') or 'default')
+            if paused and lane in paused:
+                held.append(dict(base, hold_reason='lane_paused', lane=lane))
+                continue
+
+            # Governor holds (llm_paced, refusal_exhausted, provider_walls, spend_budget, etc.).
+            raw_hold = holds_map.get((board, tid))
+            if raw_hold is None:
+                raw_hold = holds_map.get(tid)
+            bucket, reason = _normalize_hold(raw_hold)
+            if bucket == 'parked':
+                parked.append(dict(base, label='parked', wait=reason))
+                continue
+            if bucket == 'held':
+                held.append(dict(base, hold_reason=reason))
+                continue
+
+            waiting.append(base)
+    return dict(waiting=waiting, parked=parked, held=held)
+
+
+def waiting_cards(shadow_dir, profile_dispatchable, boards=None, *, now_ms=None, leases=None,
+                  board_statuses=None, paused_lanes=None, lane_of=None, holds=None):
+    """Unleased, claimable ready cards assigned to profiles the gateway dispatcher can spawn.
+
+    Retain placement fields for the core's eligibility predicate. Old replicas
+    without an assignee cannot establish slot demand and are excluded. ``boards``
+    limits the scan to synced boards (``_replicas``).
+    """
+    classified = classify_queue(
+        shadow_dir, profile_dispatchable, boards=boards,
+        now_ms=now_ms, leases=leases, board_statuses=board_statuses,
+        paused_lanes=paused_lanes, lane_of=lane_of, holds=holds,
+    )
+    return None if classified is None else classified['waiting']
 
 
 def _offered(card, name, entry):
@@ -227,14 +476,16 @@ def _offered(card, name, entry):
 
 
 def gateway_workers(registry, leases, now_ms, *, local_cap=None, registry_age_s=None, waiting=None,
-                    eligible=None):
+                    parked=None, held=None, eligible=None):
     """One row per registered machine (and per unregistered lease holder).
 
     registry: ``{me, machines: {name: entry}}`` or None when the Board is unreachable.
     Slots are the registry's ``max_card_runs``; this gateway falls back to its own
     dispatcher cap. None means no fixed slot count is set. A registry older than
     REGISTRY_STALE_S keeps its slots and labels but says nothing about who is up.
-    waiting: profile-filtered ``waiting_cards()``; counted once in the header.
+    waiting: profile-filtered claimable ``waiting_cards()``; counted once in the header.
+    parked: optional list of scheduled / dependency-parked cards (not waiting for a slot).
+    held: optional list of governor/paused-lane held cards with ``hold_reason``.
     eligible: core ``kanban_worker_node.eligible`` (None means a card fits).
     A held machine is ``draining`` while the Board still sees it or it still holds a card, and
     ``stopped`` once it holds none and has been unseen for UNSEEN_MS.
@@ -246,8 +497,39 @@ def gateway_workers(registry, leases, now_ms, *, local_cap=None, registry_age_s=
     machines = dict((registry or {}).get('machines') or {})
     me = (registry or {}).get('me')
     by_holder = {}
+    leased_keys, leased_ids = set(), set()
     for lease in leases:
         by_holder.setdefault(lease['holder'], []).append(lease)
+        tid = lease.get('task') or lease.get('id')
+        if tid:
+            leased_ids.add(tid)
+            if lease.get('board'):
+                leased_keys.add((lease['board'], tid))
+
+    # Defensive reconciliation: never count a live-leased, non-ready, scheduled, or held card as WAITING.
+    parked_list = list(parked) if parked is not None else []
+    held_list = list(held) if held is not None else []
+    claimable = None
+    if waiting is not None:
+        claimable = []
+        for card in waiting:
+            tid = card.get('task') or card.get('id')
+            board = card.get('board')
+            if tid and ((board, tid) in leased_keys or tid in leased_ids):
+                continue
+            if _lease_is_live(card.get('lease_holder'), card.get('lease_expires'), now_ms):
+                continue
+            status = card.get('status')
+            if status == 'scheduled':
+                parked_list.append(dict(card, label='parked', wait=card.get('wait') or 'scheduled'))
+                continue
+            if status is not None and status != 'ready':
+                continue
+            if card.get('hold_reason'):
+                held_list.append(dict(card))
+                continue
+            claimable.append(card)
+
     rows = []
     for name in sorted(set(machines) | set(by_holder)):
         entry = machines.get(name)
@@ -282,28 +564,53 @@ def gateway_workers(registry, leases, now_ms, *, local_cap=None, registry_age_s=
             reason = f'not seen for {int((now_ms - seen) / 60000)} min'
         else:
             state, reason = 'active', None
-        held = state in ('draining', 'stopped')
+        held_machine = state in ('draining', 'stopped')
+        labels = list(entry.get('labels') or []) if entry else []
         fit = None
-        if waiting is not None and eligible is not None and entry is not None:
+        ineligible_pool_worker = 0
+        ineligible_note = None
+        if claimable is not None and eligible is not None and entry is not None:
             placement = dict(machines, **{name: dict(entry, hold=False)})
-            fit = sum(eligible(w, name, placement) is None and _offered(w, name, entry) for w in waiting)
-        rows.append(dict(
+            fit = 0
+            for w in claimable:
+                if eligible(w, name, placement) is None and _offered(w, name, entry):
+                    fit += 1
+                else:
+                    req = _parse_runs_on(w.get('runs_on')) or []
+                    if 'pool:worker' in req and 'pool:worker' not in labels:
+                        ineligible_pool_worker += 1
+            if ineligible_pool_worker > 0:
+                if name == 'hub' or 'machine:hub' in labels:
+                    ineligible_note = 'pool:worker cards run on workers, not the hub'
+                else:
+                    ineligible_note = 'pool:worker cards run on workers'
+        row = dict(
             name=name, me=name == me, state=state, reason=reason, last_seen=seen,
             # Registry hold metadata (ms epoch like last_seen); only a current hold reports it.
-            hold_reason=(entry.get('hold_reason') or None) if held else None,
-            hold_by=(entry.get('hold_by') or None) if held else None,
+            hold_reason=(entry.get('hold_reason') or None) if held_machine else None,
+            hold_by=(entry.get('hold_by') or None) if held_machine else None,
             # The card/session the holder declared (Board hold_owner); hold_by is the authenticated principal.
-            hold_owner=(entry.get('hold_owner') or None) if held else None,
-            hold_at=entry.get('hold_at') if held and isinstance(entry.get('hold_at'), (int, float)) else None,
-            labels=list(entry.get('labels') or []) if entry else [],
+            hold_owner=(entry.get('hold_owner') or None) if held_machine else None,
+            hold_at=entry.get('hold_at') if held_machine and isinstance(entry.get('hold_at'), (int, float)) else None,
+            labels=labels,
             pinned_only=bool(entry and entry.get('pinned_only')),
             slots=slots, slots_source=slots_source,
-            waiting=fit, ineligible=None if fit is None else len(waiting) - fit,
+            waiting=fit, ineligible=None if fit is None else len(claimable) - fit,
+            ineligible_pool_worker=ineligible_pool_worker if fit is not None else None,
+            ineligible_note=ineligible_note,
             load=_load(entry.get('metrics'), now_ms) if entry else None,
             running=[dict(board=l['board'], task=l['task'], title=l['title'], started_at=l['started_at'])
-                     for l in running]))
-    return dict(state='unknown' if registry is None else ('stale' if stale else 'ready'), machines=rows,
-                waiting=None if waiting is None else len(waiting))
+                     for l in running])
+        rows.append(row)
+    section = dict(state='unknown' if registry is None else ('stale' if stale else 'ready'), machines=rows,
+                   waiting=None if claimable is None else len(claimable))
+    if parked is not None or parked_list:
+        section['parked'] = len(parked_list)
+        section['parked_cards'] = parked_list
+    if held is not None or held_list:
+        section['held'] = len(held_list)
+        section['held_cards'] = held_list
+    return section
 
 
 def machine_of(display_name):

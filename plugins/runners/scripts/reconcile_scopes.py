@@ -441,8 +441,12 @@ def _run(args, source, config, runtime, github, discovery):
         last_apply = maintenance.get('last_apply')
         apply_due = not (type(last_apply) in (int, float) and math.isfinite(last_apply)
                          and now - min(now, last_apply) < REVISIT)
-        row = store.connection.execute("SELECT payload FROM collector_cache WHERE key='snapshot'").fetchone()
-        snapshot = json.loads(row[0]) if row else None
+        if getattr(store, 'is_aurora', False):
+            cached = store.cp.get_cache('snapshot').get('payload')
+            snapshot = json.loads(cached) if cached else None
+        else:
+            row = store.connection.execute("SELECT payload FROM collector_cache WHERE key='snapshot'").fetchone()
+            snapshot = json.loads(row[0]) if row else None
         candidate, report = reconcile(config, runtime, adapter.transport, resolver, adapter=adapter,
             evidence=evidence, snapshot=snapshot, interval=args.confirmation_interval, discover_org=discovery,
             schedule=maintenance['visits'], now=now, apply_due=apply_due)
