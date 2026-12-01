@@ -12,9 +12,11 @@ import inspect
 import itertools
 import json
 import logging
+import math
 import os
 import re
 import sqlite3
+import sys
 import threading
 import time
 import urllib.error
@@ -266,6 +268,57 @@ _EVENT_KINDS = ("created", "blocked", "block_loop_detected", "unblocked", "archi
 _MEMO: dict = {}  # owner key -> (inputs key, monotonic time of the full pass that produced it)
 _MEMO_LOCK = threading.Lock()
 _MEMO_MAX = 256
+# Short cooldown for background Aurora _key() polls (default 5s; 0 disables).
+# Keyed by (owner_key, store_path, base_url, token_hash) so distinct stores/auth never collide.
+_AURORA_POLL_COOLDOWN: dict = {}
+_AURORA_POLL_CLEARED: dict = {}
+_AURORA_POLL_COOLDOWN_MAX = 256
+# Per-pass scratch memo active ONLY during a single _reconcile_local() call and cleared on exit.
+_AURORA_PASS_CACHE: contextvars.ContextVar[dict | None] = contextvars.ContextVar(
+    "user_steps_aurora_pass_cache", default=None
+)
+# True only inside _drain_remote()'s background local pass; preserves the 2-arg
+# mirror._reconcile_local(owner, strict) call signature for test doubles.
+_BACKGROUND_LOCAL_PASS: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "user_steps_background_local_pass", default=False
+)
+
+
+def _token_hash(token: str | None) -> str:
+    return hashlib.sha256((token or "").encode("utf-8")).hexdigest()
+
+
+def _mark_aurora_poll_clean(ckey, started):
+    with _MEMO_LOCK:
+        if started < _AURORA_POLL_CLEARED.get(ckey, float("-inf")):
+            return
+        if started >= _AURORA_POLL_COOLDOWN.get(ckey, float("-inf")):
+            _AURORA_POLL_COOLDOWN.pop(ckey, None)
+            _AURORA_POLL_COOLDOWN[ckey] = started
+        while len(_AURORA_POLL_COOLDOWN) > _AURORA_POLL_COOLDOWN_MAX:
+            del _AURORA_POLL_COOLDOWN[next(iter(_AURORA_POLL_COOLDOWN))]
+
+
+def _clear_aurora_poll(ckey):
+    with _MEMO_LOCK:
+        _AURORA_POLL_COOLDOWN.pop(ckey, None)
+        _AURORA_POLL_CLEARED.pop(ckey, None)
+        _AURORA_POLL_CLEARED[ckey] = time.monotonic()
+        while len(_AURORA_POLL_CLEARED) > _AURORA_POLL_COOLDOWN_MAX:
+            del _AURORA_POLL_CLEARED[next(iter(_AURORA_POLL_CLEARED))]
+
+
+def _aurora_key_cooldown_s() -> float:
+    raw = os.environ.get("HERMES_USER_STEPS_AURORA_KEY_COOLDOWN_S", "").strip()
+    if not raw:
+        return 5.0
+    try:
+        val = float(raw)
+    except ValueError:
+        return 5.0
+    if not math.isfinite(val):
+        return 5.0
+    return max(0.0, val)
 _REMOTE_FRESH: dict = {}  # owner key -> monotonic start of its last clean strict pass (``Mirror.reconcile``)
 _REMOTE_CLEARED: dict = {}  # owner key -> monotonic time a failed strict pass last cleared its fresh mark
 _REMOTE_FRESH_LOCK = threading.Lock()
@@ -407,8 +460,14 @@ def _drain_remote():
                     except Exception:  # a failed pass stays stale: the next poll queues another
                         log.warning('Background remote card pass failed', exc_info=True)
                 if 'local' in passes:
+                    def _run_bg_local():
+                        tok = _BACKGROUND_LOCAL_PASS.set(True)
+                        try:
+                            return mirror._reconcile_local(owner, False)
+                        finally:
+                            _BACKGROUND_LOCAL_PASS.reset(tok)
                     try:
-                        ctx.run(mirror._reconcile_local, owner, False)
+                        ctx.run(_run_bg_local)
                     except Exception:  # the store keeps the last good requests; the next poll queues another
                         log.warning('Background local card pass failed', exc_info=True)
             finally:
@@ -436,20 +495,48 @@ _GEN = itertools.count(1)
 _SCHEMA_READY: set = set()  # (store path, dev, ino) whose kanban_projections table exists
 
 
+_PG_BRIDGE_RO_LOCK = threading.Lock()
+_PG_BRIDGE_RO_CACHE: tuple[tuple[str, int, int, int], object] | None = None
+
+
+def _load_pg_bridge_cached(bridge_path: Path):
+    global _PG_BRIDGE_RO_CACHE
+    with _PG_BRIDGE_RO_LOCK:
+        if not bridge_path.is_file():
+            return None
+        st = bridge_path.stat()
+        stamp = (str(bridge_path), st.st_ino, st.st_mtime_ns, st.st_size)
+        if _PG_BRIDGE_RO_CACHE is not None and _PG_BRIDGE_RO_CACHE[0] == stamp:
+            return _PG_BRIDGE_RO_CACHE[1]
+        name = "user_steps_pg_bridge_km_" + hashlib.sha256(str(bridge_path).encode()).hexdigest()[:16]
+        spec = importlib.util.spec_from_file_location(name, bridge_path)
+        if not spec or not spec.loader:
+            return None
+        mod = importlib.util.module_from_spec(spec)
+        prev = sys.modules.get(name)
+        sys.modules[name] = mod
+        try:
+            spec.loader.exec_module(mod)
+        except BaseException:
+            if prev is None:
+                sys.modules.pop(name, None)
+            else:
+                sys.modules[name] = prev
+            raise
+        _PG_BRIDGE_RO_CACHE = (stamp, mod)
+        return mod
+
+
 def _open_ro(path):
     """``core._ro_connect`` for a connection kept across threads (each use holds the entry's lock)."""
     if Path(path).name == "actions.sqlite3":
         try:
-            import importlib.util
             bridge_path = Path(__file__).resolve().with_name("pg_bridge.py")
-            if bridge_path.is_file():
-                spec = importlib.util.spec_from_file_location("user_steps_pg_bridge", bridge_path)
-                if spec and spec.loader:
-                    mod = importlib.util.module_from_spec(spec)
-                    spec.loader.exec_module(mod)
-                    pg = mod.open_user_steps_pg(path, read_only=True, timeout=10.0)
-                    if pg is not None:
-                        return pg
+            mod = _load_pg_bridge_cached(bridge_path)
+            if mod is not None:
+                pg = mod.open_user_steps_pg(path, read_only=True, timeout=10.0)
+                if pg is not None:
+                    return pg
         except Exception:
             pass
     try:
@@ -679,12 +766,19 @@ class Mirror:
     def _session_row(self, sid):
         # Read failure is not evidence that a card lost its owner.
         if self._aurora_kanban is not None:
+            pass_cache = _AURORA_PASS_CACHE.get()
+            if pass_cache is not None:
+                skey = ("session", id(self._aurora_kanban), self._aurora_kanban.base_url, _token_hash(self._aurora_kanban.token), sid)
+                if skey in pass_cache:
+                    return pass_cache[skey]
             s = self._aurora_kanban.get_session(sid)
             row = (
                 (s.get("id"), s.get("parent_session_id"), s.get("end_reason"), s.get("source"))
                 if isinstance(s, dict) and s.get("id")
                 else None
             )
+            if pass_cache is not None:
+                pass_cache[skey] = row
             return row
         with _kept(self.core._state_db()) as c:
             return c.execute(
@@ -701,7 +795,15 @@ class Mirror:
 
     def _tip(self, sid):
         if self._aurora_kanban is not None:
-            return self._aurora_kanban.latest_descendant(sid)
+            pass_cache = _AURORA_PASS_CACHE.get()
+            if pass_cache is not None:
+                tkey = ("tip", id(self._aurora_kanban), self._aurora_kanban.base_url, _token_hash(self._aurora_kanban.token), sid)
+                if tkey in pass_cache:
+                    return pass_cache[tkey]
+            tip = self._aurora_kanban.latest_descendant(sid)
+            if pass_cache is not None:
+                pass_cache[tkey] = tip
+            return tip
         # Core alone owns continuation classification (branches/resets/delegates
         # are NOT continuations). Never use the plugin's legacy substring walk.
         try:
@@ -1579,48 +1681,90 @@ class Mirror:
         if strict:  # both halves clean (a strict local pass raises when it is not)
             _mark_remote_fresh(key, started)
 
-    def _reconcile_local(self, owner, strict, *, force_full=False):
+    def _aurora_poll_key(self, okey):
+        client = self._aurora_kanban
+        if client is None:
+            return None
+        return (okey, str(getattr(self.store, "path", "")), client.base_url, _token_hash(client.token))
+
+    def _reconcile_local(self, owner, strict, *, force_full=False, allow_cooldown=False):
         with _accounted_pass("user_steps.mirror_reconcile") as acct:
             okey = encoded(owner)
+            aurora_ckey = self._aurora_poll_key(okey)
+            default_resolvers = (
+                self.session_exists == self._user_session
+                and self.session_present == self._stored_session
+                and self.tip == self._tip
+            )
             if force_full:
                 # The local-seen LRU may evict an owner whose keyed memo survives.
                 # Clear it before work, including when the cold full pass raises.
                 with _MEMO_LOCK:
                     _MEMO.pop(okey, None)
-            with _stage('local_fence'):
-                fenced = self._fenced_core()
-            with _stage('local_key'):
-                key = None if force_full else self._key(owner, fenced)
-            if force_full:
-                # _key also established this idle retained reader. Keep that
-                # lifetime benefit without its namespace-wide digest: otherwise
-                # the full pass's short ActionStore reads repeatedly become the
-                # last WAL connection (schema/open/close work for every binding).
-                # Release the entry lock BEFORE reconciliation; no global pass lock.
-                try:
-                    with _stage('local_store_reader'), _kept(self.store.path):
-                        pass
-                except (sqlite3.Error, OSError):
-                    pass  # Optional warming must never skip the full reconciliation.
-            now = time.monotonic()
-            with _MEMO_LOCK:
-                memo = _MEMO.get(okey)
-            if key is not None and memo is not None and memo[0] == key and now - memo[1] < FULL_EVERY_S:
-                acct.skip()
-                return
-            acct.change(memo is None or memo[0] != key)
-            acct.fallback(key is None or (memo is not None and memo[0] == key))  # unkeyable, or the ceiling
-            with _stage('local_full_pass'):
-                clean = self._reconcile(owner, fenced)
-            if strict and not clean:
-                raise RuntimeError('Card reconciliation deferred')
-            with _MEMO_LOCK:
-                if key is None or not clean:
-                    _MEMO.pop(okey, None)
+                if aurora_ckey is not None:
+                    _clear_aurora_poll(aurora_ckey)
+            elif (allow_cooldown or _BACKGROUND_LOCAL_PASS.get()) and aurora_ckey is not None and not strict and default_resolvers:
+                cooldown = _aurora_key_cooldown_s()
+                if cooldown > 0:
+                    now = time.monotonic()
+                    with _MEMO_LOCK:
+                        last_clean = _AURORA_POLL_COOLDOWN.get(aurora_ckey)
+                    if last_clean is not None and 0 <= now - last_clean < cooldown:
+                        acct.skip()
+                        return
+            pass_started = time.monotonic()
+            pass_tok = _AURORA_PASS_CACHE.set({}) if aurora_ckey is not None else None
+            try:
+                with _stage('local_fence'):
+                    fenced = self._fenced_core()
+                with _stage('local_key'):
+                    key = None if force_full else self._key(owner, fenced)
+                if force_full:
+                    # _key also established this idle retained reader. Keep that
+                    # lifetime benefit without its namespace-wide digest: otherwise
+                    # the full pass's short ActionStore reads repeatedly become the
+                    # last WAL connection (schema/open/close work for every binding).
+                    # Release the entry lock BEFORE reconciliation; no global pass lock.
+                    try:
+                        with _stage('local_store_reader'), _kept(self.store.path):
+                            pass
+                    except (sqlite3.Error, OSError):
+                        pass  # Optional warming must never skip the full reconciliation.
+                now = time.monotonic()
+                with _MEMO_LOCK:
+                    memo = _MEMO.get(okey)
+                if key is not None and memo is not None and memo[0] == key and now - memo[1] < FULL_EVERY_S:
+                    if aurora_ckey is not None and default_resolvers:
+                        _mark_aurora_poll_clean(aurora_ckey, pass_started)
+                    acct.skip()
                     return
-                if okey not in _MEMO and len(_MEMO) >= _MEMO_MAX:
-                    del _MEMO[min(_MEMO, key=lambda k: _MEMO[k][1])]
-                _MEMO[okey] = (key, now)
+                acct.change(memo is None or memo[0] != key)
+                acct.fallback(key is None or (memo is not None and memo[0] == key))  # unkeyable, or the ceiling
+                with _stage('local_full_pass'):
+                    clean = self._reconcile(owner, fenced)
+                if strict and not clean:
+                    if aurora_ckey is not None:
+                        _clear_aurora_poll(aurora_ckey)
+                    raise RuntimeError('Card reconciliation deferred')
+                if key is None or not clean:
+                    with _MEMO_LOCK:
+                        _MEMO.pop(okey, None)
+                    if aurora_ckey is not None:
+                        _clear_aurora_poll(aurora_ckey)
+                    return
+                with _MEMO_LOCK:
+                    if okey not in _MEMO and len(_MEMO) >= _MEMO_MAX:
+                        del _MEMO[min(_MEMO, key=lambda k: _MEMO[k][1])]
+                    _MEMO[okey] = (key, now)
+                if aurora_ckey is not None and default_resolvers:
+                    _mark_aurora_poll_clean(aurora_ckey, pass_started)
+            except BaseException:
+                if aurora_ckey is not None:
+                    _clear_aurora_poll(aurora_ckey)
+                raise
+            finally:
+                if pass_tok is not None:
+                    _AURORA_PASS_CACHE.reset(pass_tok)
 
     def _key(self, owner, fenced):
         """Digest of everything a pass reads for ``owner``, or None when a pass must run (see FULL_EVERY_S)."""
@@ -1642,15 +1786,34 @@ class Mirror:
                     self._aurora_kanban.list_cards(status="blocked", limit=500)
                     + self._aurora_kanban.list_cards(status="triage", limit=500)
                 )
+                tok_hash = _token_hash(self._aurora_kanban.token)
+                pass_cache = _AURORA_PASS_CACHE.get()
+                if pass_cache is not None:
+                    akey = ("active_cards", id(self._aurora_kanban), self._aurora_kanban.base_url, tok_hash)
+                    pass_cache[akey] = active_cards
+                active_by_id = {
+                    c["id"]: c for c in active_cards if isinstance(c, dict) and c.get("id")
+                }
                 active_sig = sorted(
                     (c.get("id"), c.get("status"), c.get("updated_at"), c.get("owning_session_id"), c.get("blocking_question"))
                     for c in active_cards if isinstance(c, dict)
                 )
                 bound_sig = []
                 for board, task in bound:
-                    card = self._aurora_get_card(task)
+                    card = active_by_id.get(task)
+                    if card is None:
+                        card = self._aurora_get_card(task)
                     bound_sig.append((board, task, card.get("status") if card else None, card.get("updated_at") if card else None))
-                return _digest([encoded(owner), "aurora", version, active_sig, bound_sig])
+                return _digest([
+                    encoded(owner),
+                    "aurora",
+                    str(getattr(self.store, "path", "")),
+                    self._aurora_kanban.base_url,
+                    tok_hash,
+                    version,
+                    active_sig,
+                    bound_sig,
+                ])
             except (sqlite3.Error, OSError, ValueError, TypeError):
                 return None
         try:
@@ -1753,10 +1916,17 @@ class Mirror:
         clean = True
         if self._aurora_kanban is not None:
             try:
-                active_cards = (
-                    self._aurora_kanban.list_cards(status="blocked", limit=500)
-                    + self._aurora_kanban.list_cards(status="triage", limit=500)
-                )
+                pass_cache = _AURORA_PASS_CACHE.get()
+                akey = ("active_cards", id(self._aurora_kanban), self._aurora_kanban.base_url, _token_hash(self._aurora_kanban.token))
+                if pass_cache is not None and akey in pass_cache:
+                    active_cards = pass_cache[akey]
+                else:
+                    active_cards = (
+                        self._aurora_kanban.list_cards(status="blocked", limit=500)
+                        + self._aurora_kanban.list_cards(status="triage", limit=500)
+                    )
+                    if pass_cache is not None:
+                        pass_cache[akey] = active_cards
                 snapshots = [self._aurora_snapshot(card, owner) for card in active_cards]
             except (OSError, ValueError, TypeError) as exc:
                 clean = False
@@ -1818,16 +1988,19 @@ class Mirror:
         # This is candidate selection only: _reconcile_binding re-reads current
         # authority, and _reconcile_local retains its pre-work invalidation key.
         with self.store._read() as c:
-            bindings = [
+            all_bindings = [
                 dict(r)
                 for r in c.execute(
                     "SELECT p.* FROM kanban_projections p LEFT JOIN requests r "
                     "ON r.namespace=p.namespace AND r.id=p.request_id AND r.session=p.session "
-                    "WHERE p.namespace=? AND p.session=? "
+                    "WHERE p.namespace=? "
                     "AND (r.state IS NULL OR r.state NOT IN ('resolved','superseded','cancelled','withdrawn'))",
-                    (self.store._ns(owner), owner["storedSessionId"]),
+                    (self.store._ns(owner),),
                 )
             ]
+        current_sid = owner["storedSessionId"]
+        bindings = [b for b in all_bindings if b.get("session") == current_sid]
+        older = [b for b in all_bindings if b.get("session") != current_sid]
         for binding in bindings:
             try:
                 self._reconcile_binding(owner, binding)
@@ -1840,17 +2013,6 @@ class Mirror:
                 )
         # Older owners may never reconcile again. Even an unchanged source ask
         # needs its request checked against the frozen binding before work can linger.
-        with self.store._read() as c:
-            older = [
-                dict(r)
-                for r in c.execute(
-                    "SELECT p.* FROM kanban_projections p LEFT JOIN requests r "
-                    "ON r.namespace=p.namespace AND r.id=p.request_id AND r.session=p.session "
-                    "WHERE p.namespace=? AND p.session!=? "
-                    "AND (r.state IS NULL OR r.state NOT IN ('resolved','superseded','cancelled','withdrawn'))",
-                    (self.store._ns(owner), owner["storedSessionId"]),
-                )
-            ]
         for binding in older:
             previous = dict(owner, storedSessionId=binding["session"])
             try:

@@ -174,6 +174,26 @@ class PGCursor:
 _BEGIN_RE = re.compile(r"^\s*BEGIN(?:\s+(?:DEFERRED|IMMEDIATE|EXCLUSIVE))?\s*;?\s*$", re.I)
 _COMMIT_RE = re.compile(r"^\s*COMMIT\s*;?\s*$", re.I)
 _ROLLBACK_RE = re.compile(r"^\s*ROLLBACK\s*;?\s*$", re.I)
+_PRAGMA_NOOP_RE = re.compile(
+    r"^\s*PRAGMA\s+(?:"
+    r"(?:synchronous|query_only|busy_timeout|foreign_keys|temp_store|cache_size)\s*=\s*[^;]+"
+    r"|wal_checkpoint\s*\([^;)]*\)"
+    r")\s*;?\s*$",
+    re.I,
+)
+_PRAGMA_JOURNAL_RE = re.compile(
+    r"""^\s*PRAGMA\s+journal_mode(?:\s*=\s*['"]?wal['"]?)?\s*;?\s*$""",
+    re.I,
+)
+_PRAGMA_ENCODING_RE = re.compile(r"^\s*PRAGMA\s+encoding\s*;?\s*$", re.I)
+_DDL_NOOP_RE = re.compile(
+    r"^\s*CREATE\s+(?:"
+    r"TABLE\s+IF\s+NOT\s+EXISTS\s+[A-Za-z_][A-Za-z0-9_]*\s*\([^;]+\)"
+    r"|(?:UNIQUE\s+)?INDEX\s+IF\s+NOT\s+EXISTS\s+[A-Za-z_][A-Za-z0-9_]*\s+ON\s+[A-Za-z_][A-Za-z0-9_]*\s*\([^;]+\)"
+    r")\s*;?\s*$",
+    re.I | re.S,
+)
+_CTAS_RE = re.compile(r"\bAS\s+(?:SELECT|WITH)\b", re.I)
 
 
 class CPPostgresConnection:
@@ -259,6 +279,12 @@ class CPPostgresConnection:
         if _ROLLBACK_RE.match(sql):
             self.rollback()
             return PGCursor([], [], 0, self._use_row_factory())
+        if _PRAGMA_NOOP_RE.match(sql) or (_DDL_NOOP_RE.match(sql) and not _CTAS_RE.search(sql)):
+            return PGCursor([], [], 0, self._use_row_factory())
+        if _PRAGMA_JOURNAL_RE.match(sql):
+            return PGCursor(["journal_mode"], [["wal"]], 1, self._use_row_factory())
+        if _PRAGMA_ENCODING_RE.match(sql):
+            return PGCursor(["encoding"], [["UTF-8"]], 1, self._use_row_factory())
 
         params = list(parameters) if parameters is not None else []
         self._track_touched(sql, params)

@@ -448,8 +448,8 @@ def lineage(session_id: str, db: Optional[Path] = None) -> list[str]:
     db = db or _state_db()
     out = [session_id] if session_id else []
     cur = session_id
+    r = _row(db, cur) if cur else None
     for _ in range(24):
-        r = _row(db, cur)
         parent = r[1] if r else None
         if not parent or parent in out:
             break
@@ -480,6 +480,7 @@ def lineage(session_id: str, db: Optional[Path] = None) -> list[str]:
             break
         out.append(parent)
         cur = parent
+        r = pr
     return out
 
 
@@ -1690,29 +1691,46 @@ def steps_payload(ledger: "Ledger", session: str) -> dict:
     return {"root": root, "steps": [public_step(s) for s in opened], "card": d.get("card"), "own_cards": own[-50:]}
 
 
+_PG_BRIDGE_LOCK = threading.Lock()
+_PG_BRIDGE_CACHE: tuple[tuple[int, int, int], object] | None = None
+
+
 def _load_pg_bridge():
+    global _PG_BRIDGE_CACHE
     try:
         import importlib.util
-        spec = importlib.util.spec_from_file_location(
-            "user_steps_pg_bridge", Path(__file__).resolve().with_name("pg_bridge.py")
-        )
-        if spec and spec.loader:
-            mod = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(mod)
-            return mod
+        import sys
+        bridge_path = Path(__file__).resolve().with_name("pg_bridge.py")
+        with _PG_BRIDGE_LOCK:
+            if not bridge_path.is_file():
+                return None
+            st = bridge_path.stat()
+            stamp = (st.st_ino, st.st_mtime_ns, st.st_size)
+            if _PG_BRIDGE_CACHE is not None and _PG_BRIDGE_CACHE[0] == stamp:
+                return _PG_BRIDGE_CACHE[1]
+            name = "user_steps_pg_bridge_" + hashlib.sha256(str(bridge_path).encode()).hexdigest()[:16]
+            spec = importlib.util.spec_from_file_location(name, bridge_path)
+            if spec and spec.loader:
+                mod = importlib.util.module_from_spec(spec)
+                prev = sys.modules.get(name)
+                sys.modules[name] = mod
+                try:
+                    spec.loader.exec_module(mod)
+                except BaseException:
+                    if prev is None:
+                        sys.modules.pop(name, None)
+                    else:
+                        sys.modules[name] = prev
+                    raise
+                _PG_BRIDGE_CACHE = (stamp, mod)
+                return mod
     except Exception:
         return None
     return None
 
 
-_PG_BRIDGE = None
-
-
 def _pg_bridge():
-    global _PG_BRIDGE
-    if _PG_BRIDGE is None:
-        _PG_BRIDGE = _load_pg_bridge() or False
-    return _PG_BRIDGE if _PG_BRIDGE is not False else None
+    return _load_pg_bridge()
 
 
 def is_aurora_actions(path=None) -> bool:
@@ -3384,6 +3402,8 @@ class ActionStore:
     def _connect(self):
         if getattr(self, 'is_aurora', False):
             bridge = _pg_bridge()
+            if bridge is None:
+                raise sqlite3.OperationalError('Aurora user-steps pg_bridge unavailable')
             return bridge.CPPostgresConnection(
                 self._aurora[0], self._aurora[1], schema='user_steps',
                 read_only=self.read_only, timeout=self.timeout,
@@ -3402,6 +3422,8 @@ class ActionStore:
     def _read(self):
         if getattr(self, 'is_aurora', False):
             bridge = _pg_bridge()
+            if bridge is None:
+                raise sqlite3.OperationalError('Aurora user-steps pg_bridge unavailable')
             c = bridge.CPPostgresConnection(
                 self._aurora[0], self._aurora[1], schema='user_steps',
                 read_only=True, timeout=self.timeout,
