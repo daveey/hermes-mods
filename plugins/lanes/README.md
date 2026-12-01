@@ -293,7 +293,11 @@ extends the gap deadline; it is discarded on expiry or replacement, and fallback
 results are never retained. Generation AND cursor digest must match; no mutable
 SQLite evidence/history survives the job.
 
-Startup/job failure bounds are 5/10 s, not latency promises. Enabled child failures
+Startup/job failure bounds are 5/10 s, not latency promises. Initial manifest
+transfer and the ready reply share the same five-second startup deadline: a cold
+child can import before draining a config larger than the pipe buffer. Subsequent
+command writes retain their one-second bound. A stalled startup is terminated and
+reaped, without retaining or logging child stderr. Enabled child failures
 stay unavailable (REST retains its bounded stale/warming behavior), never moving
 projection back into the backend. Only old cores without projector support use the
 bounded in-process compatibility slot, held through actual completion with no
