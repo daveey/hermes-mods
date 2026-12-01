@@ -130,6 +130,11 @@ local push-guards.json. No server permissions change; the hook is agent-tool def
 an OS sandbox or an atomic server-side review/base lock. Direct pushes retain existing local suite
 gates and green-main-CI obligations. See `plugins/push-guard/README.md` for limits and tests.
 
+Interactive Claude Code and Antigravity sessions (exempt from Hermes-worker ship-only gates) may land
+a `hermes-mods` PR directly after: (1) an independent subagent review of the exact head posted as a PR
+comment noting an agent wrote it, (2) all CI checks green on that exact head (including waiting for any
+flaky reruns to finish), and (3) `gh pr merge --squash --delete-branch --match-head-commit <head>`.
+
 ## Plugin & skill efficiency budgets
 
 Before adding a plugin, hook, watcher, or skill here, follow these budgets (zero always-on token bloat):

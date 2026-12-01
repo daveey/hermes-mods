@@ -85,7 +85,7 @@ it opened (`gh pr list --state all --search "<file or error text>"`; main's comm
 `gh api "repos/O/R/commits?sha=main&path=<file>&since=<createdAt>"`), and read each open one's reviews and commit
 statuses (`gh api repos/O/R/commits/<head>/statuses`): a second chat often opened, or already landed, the same fix.
 A landed one makes this PR moot (verify that one instead and tell this PR's owner); an open one with an exact-head
-approval or a `claude-code/reviewed-merge` status lands by its owner's own route, so the ask is moot. Agree with that owner which PR lands; the other then conflicts and keeps only its extra parts.
+approval or a `claude-code/reviewed-merge` / `antigravity/reviewed-merge` status lands by its owner's own route, so the ask is moot. Agree with that owner which PR lands; the other then conflicts and keeps only its extra parts.
 
 ## Telling the user when it merges
 
