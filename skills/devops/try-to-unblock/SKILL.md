@@ -68,6 +68,11 @@ Desktop can reach") only means the message didn't arrive; the owner is not dead.
 `last_activity_at` in `~/.hermes/state.db` and the card's newest events before filing anything: an owner who is
 still active often renews within minutes of its own stop notice.
 
+For a dirty/frozen live checkout (`~/code/hermes-mods`, stalled `mods-pull`, disabled `hermes-core-update.timer`),
+check open Aurora cards and open PRs (`gh pr list`, e.g. `hub-overlay/*`) first; if an active card or PR series
+already owns publishing/cleaning the diff, attach via `kanban_schedule` (`wake_on_card`) instead of filing a
+duplicate A/B decision ask.
+
 For an authorized continuation, run `hermes kanban release <id> --runs <allowance> --note '<goal and boundaries>' --json`
 from the owning chat; it records the mandate, renews applicable scope/budget and promotes. Read the stop and ledger
 first, preserve historical usage, and verify the resulting state. Do not escalate to a human terminal merely because
