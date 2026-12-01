@@ -182,11 +182,23 @@ def test_other_deleted_owner_decided_and_card_bound_kept(owner_env):
     store, _, _ = owner_env
     ref = dict(gatewayId=OWNER['gatewayId'], profile=OWNER['profile'], type='kanban', id='t_87654321', board='default')
     bound = ask(store, GONE, aliases=[ref])
+    projected = ask(store, GONE, refs=[ref])
+    with store._tx() as c:
+        c.execute(
+            'CREATE TABLE IF NOT EXISTS kanban_projections ('
+            'namespace TEXT NOT NULL, request_id TEXT NOT NULL, session TEXT NOT NULL, '
+            'board TEXT NOT NULL, task TEXT NOT NULL, snapshot TEXT NOT NULL, request TEXT NOT NULL, '
+            'PRIMARY KEY(namespace,request_id))'
+        )
+        c.execute(
+            'INSERT INTO kanban_projections VALUES (?,?,?,?,?,?,?)',
+            (store._ns(GONE), projected['requestId'], GONE['storedSessionId'], 'default', 't_87654321', '{}', '{}'),
+        )
     decided = ask(store, GONE)
     store.decide(GONE, decision(decided))
-    before = [store.view(GONE, r['requestId']) for r in (bound, decided)]
+    before = [store.view(GONE, r['requestId']) for r in (bound, projected, decided)]
     assert reconcile(owner_env) == []
-    assert [store.view(GONE, r['requestId']) for r in (bound, decided)] == before
+    assert [store.view(GONE, r['requestId']) for r in (bound, projected, decided)] == before
 
 
 @pytest.mark.parametrize('field,value', [('profile', 'other-profile'), ('gatewayId', 'another-gateway')])

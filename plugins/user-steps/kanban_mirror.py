@@ -923,10 +923,12 @@ class Mirror:
         scope = self._ask_scope(snap)
         for row in rows:
             withdrawal = json.loads(row['withdrawal'] or '{}')
-            # Only our mechanical relocation/revision retirement permits another
-            # incarnation. Explicit withdrawal is durable across future closeouts.
-            if (withdrawal.get('by') == 'system' and withdrawal.get('reason') ==
-                    'Source card left this block or its ask changed'):
+            # Only mechanical system retirements permit another incarnation.
+            # Explicit withdrawal (user/agent/hygiene or non-mechanical system) is durable.
+            if withdrawal.get('by') == 'system' and withdrawal.get('reason') in (
+                'Source card left this block or its ask changed',
+                getattr(self.core, '_CHAT_GONE', 'its chat no longer exists'),
+            ):
                 continue
             if self._ask_scope(json.loads(row['snapshot'])) == scope:
                 return True
