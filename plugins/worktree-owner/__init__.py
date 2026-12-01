@@ -283,7 +283,7 @@ def _ro_connect(path, timeout=10):
         return c
 
 
-KANBAN_ROOT = H / ".hermes"  # holds kanban.db + kanban/boards/<slug>/kanban.db (core's kanban_home())
+KANBAN_ROOT = Path(os.environ.get("HERMES_HOME") or H / ".hermes").expanduser().resolve()
 OPEN_SQL = "status not in ('done','archived') and coalesce(workspace_path,'') != ''"
 
 
@@ -330,12 +330,36 @@ def _aurora_card_workspace_path(card: dict) -> str:
     return mws.strip() if isinstance(mws, str) and mws.strip() else ""
 
 
+def _aurora_open_cards(client) -> list[dict]:
+    """A complete, validated snapshot or an error, never a partial inventory.
+
+    list_cards() normalizes a malformed response to []; use its underlying GET
+    so an unreadable payload cannot masquerade as an empty board. The current
+    client has no pagination contract: a full page is conservatively unreadable.
+    """
+    payload = client._request("GET", "/v1/cards", query={"include_terminal": False, "limit": 500})
+    cards = payload.get("cards") if isinstance(payload, dict) else None
+    if not isinstance(cards, list) or len(cards) >= 500:
+        raise ValueError("Aurora card inventory unreadable or truncated")
+    for card in cards:
+        if (not isinstance(card, dict) or not isinstance(card.get("id"), str)
+                or not card["id"] or not isinstance(card.get("status"), str) or not card["status"]):
+            raise ValueError("Aurora card inventory has an invalid entry")
+        if "metadata" in card and card["metadata"] is not None and not isinstance(card["metadata"], dict):
+            raise ValueError("Aurora card inventory has invalid workspace metadata")
+        ws = card.get("workspace_path")
+        meta_ws = (card.get("metadata") or {}).get("workspace_path")
+        if any(value is not None and not isinstance(value, str) for value in (ws, meta_ws)):
+            raise ValueError("Aurora card inventory has an invalid workspace path")
+    return cards
+
+
 def _open_workspaces_aurora(skip: str | None = None) -> tuple[dict[str, list[tuple[str, str]]], list[str]]:
     found: dict[str, list[tuple[str, str]]] = {}
     try:
         from hermes_cli import aurora_kanban as _ak  # type: ignore
         client = _ak.AuroraKanbanClient(timeout_s=5.0)
-        cards = client.list_cards(include_terminal=False, limit=500)
+        cards = _aurora_open_cards(client)
     except Exception as exc:  # noqa: BLE001
         return found, [f"aurora: {exc}"]
     for card in cards:
@@ -818,61 +842,51 @@ def _latest_aurora_run(runs: list[dict]) -> dict | None:
 
 def _teardown_aurora(task_id: str, run: str | None, min_age_s: float = 0.0,
                      declined: list[str] | None = None, db: str | None = None) -> list[dict]:
-    from hermes_cli import aurora_kanban as _ak  # type: ignore
-    client = _ak.AuroraKanbanClient(timeout_s=5.0)
-    detail = _ak.get_card_detail(task_id, client=client)
-    task_d = detail.get('task') or {}
-    if task_d.get('status') != 'done' or task_d.get('current_run_id') is not None:
-        if declined is not None and task_d.get('status') == 'done':
-            declined.append(f"card has a current run {task_d.get('current_run_id')}")
+    """Inspect Aurora custody, but never remove without a writer reservation.
+
+    GET snapshots (even a final fresh GET) cannot serialize reopen, reassignment
+    or a newly linked child with local filesystem deletion. Preserve the trees
+    until Aurora supplies a reservation spanning that entire critical section.
+    """
+    def keep(reason):
+        if declined is not None:
+            declined.append(reason)
+        _log(f"KEEP Aurora trees registered to {task_id}: {reason}")
         return []
-    runs_list = detail.get('runs') or []
-    ended = _latest_aurora_run(runs_list)
-    if (not ended or (run is not None and str(ended.get('id') or '') != run)
-            or (ended.get('status'), ended.get('outcome')) not in RUN_SETTLED
-            or ended.get('ended_at') is None):
-        if declined is not None and ended and run is None:
-            declined.append(f"latest run {ended.get('id')} is {ended.get('status')}/{ended.get('outcome')}"
-                            + ('' if ended.get('ended_at') is not None else ', not ended'))
-        return []
-    if min_age_s and time.time() - float(ended['ended_at']) < min_age_s:
-        return []
-    ws = _aurora_card_workspace_path(task_d)
-    # Check for open child cards referencing task_id as a dependency.
+
     try:
-        open_cards = client.list_cards(include_terminal=False, limit=500)
-        unreadable: list[str] = []
+        from hermes_cli import aurora_kanban as _ak  # type: ignore
+        client = _ak.AuroraKanbanClient(timeout_s=5.0)
+        detail = _ak.get_card_detail(task_id, client=client)
+        task_d = detail.get('task') or {}
+        if task_d.get('status') != 'done' or task_d.get('current_run_id') is not None:
+            return keep('card is not settled or has a current run')
+        runs_list = detail.get('runs') or []
+        ended = _latest_aurora_run(runs_list)
+        # Aurora worker completion is done/completed, not SQLite's operator alias.
+        if (not ended or not ended.get('id')
+                or (run is not None and str(ended['id']) != run)
+                or (ended.get('status'), ended.get('outcome')) != ('done', 'completed')
+                or ended.get('ended_at') is None):
+            return keep('latest Aurora run is not done/completed and ended')
+        if min_age_s and time.time() - float(ended['ended_at']) < min_age_s:
+            return keep('latest Aurora run is too recent')
+        open_cards = _aurora_open_cards(client)
+        # Bound diagnostic detail reads; incomplete dependencies mean KEEP.
+        if len(open_cards) > 20:
+            return keep('Aurora dependencies exceed the bounded detail inventory')
+        for card in open_cards:
+            if card['status'] in ('done', 'archived', 'failed', 'cancelled'):
+                continue
+            raw = client.get_card(card['id'])
+            deps = raw.get('dependencies') if isinstance(raw, dict) else None
+            if not isinstance(deps, list) or any(not isinstance(d, str) or not d for d in deps):
+                return keep('Aurora dependencies unreadable')
+            if task_id in deps:
+                return keep(f"open child card {card['id']}")
     except Exception as exc:  # noqa: BLE001
-        open_cards = []
-        unreadable = [f"aurora: {exc}"]
-    kids = []
-    for c in open_cards:
-        if not isinstance(c, dict):
-            continue
-        if str(c.get('status') or '') in ('done', 'archived', 'failed', 'cancelled'):
-            continue
-        meta = c.get('metadata') if isinstance(c.get('metadata'), dict) else {}
-        deps = list(c.get('depends_on') or ()) + list(meta.get('depends_on') or ())
-        if task_id in deps and c.get('id'):
-            kids.append(str(c['id']))
-    if kids:
-        for path in _marked_paths(task_id, ws):
-            _log(f"KEEP {path} (registered to {task_id}): open child card(s) {', '.join(kids[:5])}; "
-                 "torn down when they finish")
-        return []
-    live: set[str] = set()
-    for c in open_cards:
-        if not isinstance(c, dict) or str(c.get('id') or '') == task_id:
-            continue
-        if str(c.get('status') or '') in ('done', 'archived', 'cancelled'):
-            continue
-        cws = _aurora_card_workspace_path(c)
-        if cws:
-            live.add(_ws_key(cws))
-    runs = {str(r.get('id')) for r in runs_list if r.get('id')}
-    board_ref = db or f"aurora:{task_d.get('lane') or 'default'}"
-    env = {'HERMES_KANBAN_DB': board_ref, 'HERMES_KANBAN_RUN_ID': str(ended['id'])}
-    return _teardown_locked(task_id, env, ws, live, runs, unreadable)
+        return keep(f'Aurora custody unreadable: {exc}')
+    return keep('Aurora has no writer reservation spanning filesystem removal')
 
 
 def _teardown(task_id: str, db: str, run: str | None, min_age_s: float = 0.0,
