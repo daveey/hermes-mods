@@ -73,7 +73,84 @@ def _lineage(con, session_id: str, depth: int = 4) -> list[str]:
     return list(reversed(ids))
 
 
+def _is_default_state_db(db_path: Optional[Path]) -> bool:
+    if db_path is None:
+        return True
+    try:
+        return Path(db_path).expanduser().resolve() == (hermes_home() / "state.db").expanduser().resolve()
+    except Exception:
+        return False
+
+
+def _use_aurora_sessions(db_path: Optional[Path] = None) -> bool:
+    if not _is_default_state_db(db_path):
+        return False
+    try:
+        from hermes_cli import aurora_sessions as _as  # type: ignore
+        return bool(_as.is_aurora_primary_enabled())
+    except Exception:
+        return os.environ.get("HERMES_AURORA_PRIMARY", "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _aurora_kanban_enabled() -> bool:
+    try:
+        from hermes_cli import aurora_kanban as _ak  # type: ignore
+        return bool(_ak.is_primary() or _ak.is_enabled())
+    except Exception:
+        return os.environ.get("HERMES_AURORA_PRIMARY", "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _use_aurora_kanban(home: Optional[Path] = None) -> bool:
+    if not _aurora_kanban_enabled():
+        return False
+    if home is None:
+        return True
+    try:
+        return Path(home).expanduser().resolve() == hermes_home().expanduser().resolve()
+    except Exception:
+        return False
+
+
+def _session_info_aurora(session_id: str) -> dict:
+    try:
+        from hermes_cli import aurora_sessions as _as  # type: ignore
+        row = _as.get_session(session_id)
+        if not row:
+            return {}
+        info = {k: row[k] for k in ("id", "title", "cwd", "git_branch", "git_repo_root", "model", "profile_name")
+                if k in row}
+        resp = _as.get_messages(session_id, limit=500, order="latest", channel="all", include_ancestors=True)
+        raw_msgs = (resp or {}).get("messages") or []
+        msgs: list[dict] = []
+        for m in raw_msgs:
+            role = m.get("role")
+            if role not in ("user", "assistant"):
+                continue
+            dk = m.get("display_kind")
+            if (dk if dk is not None else "user") not in ("user", ""):
+                continue
+            content = m.get("content")
+            if content is not None and not isinstance(content, str):
+                try:
+                    content = json.dumps(content, ensure_ascii=False)
+                except Exception:
+                    content = str(content)
+            tc = m.get("tool_calls")
+            if isinstance(tc, (list, dict)):
+                try:
+                    tc = json.dumps(tc, ensure_ascii=False)
+                except Exception:
+                    tc = None
+            msgs.append({"role": role, "content": content, "tool_calls": tc})
+        info["messages"] = msgs
+        return info
+    except Exception:
+        return {}
+
+
 def session_info(session_id: str, db_path: Optional[Path] = None) -> dict:
+    if _use_aurora_sessions(db_path):
+        return _session_info_aurora(session_id)
     con = _db(db_path)
     try:
         row = con.execute("select * from sessions where id=?", (session_id,)).fetchone()
@@ -97,16 +174,21 @@ def session_info(session_id: str, db_path: Optional[Path] = None) -> dict:
 def touched_files(messages: list[dict], limit: int = 20) -> list[str]:
     seen: list[str] = []
     for m in messages:
-        try:
-            calls = json.loads(m.get("tool_calls") or "[]") or []
-        except Exception:
-            continue
+        raw_tc = m.get("tool_calls")
+        if isinstance(raw_tc, list):
+            calls = raw_tc
+        else:
+            try:
+                calls = json.loads(raw_tc or "[]") or []
+            except Exception:
+                continue
         for call in calls if isinstance(calls, list) else []:
             fn = (call or {}).get("function") or {}
             if fn.get("name") not in ("write_file", "patch", "read_file"):
                 continue
             try:
-                path = json.loads(fn.get("arguments") or "{}").get("path")
+                args = fn.get("arguments")
+                path = (args if isinstance(args, dict) else json.loads(args or "{}")).get("path")
             except Exception:
                 path = None
             if path and path not in seen:
@@ -244,6 +326,38 @@ def kanban_cards(tasks: list[dict], parent_id: str, profile: str, cwd: str = "",
     directory when it still exists (``dir`` workspace), else the board default. ``idempotency_key`` makes a
     second click return the same card instead of a duplicate. ``kb`` = (kanban_db, kanban_db_connect) for tests.
     """
+    if kb is None and _aurora_kanban_enabled():
+        from hermes_cli import aurora_kanban as _ak  # type: ignore
+        lane = (board or "default").strip() or "default"
+        has_dir = bool(cwd and os.path.isdir(cwd))
+        ws_kind = "dir" if has_dir else "scratch"
+        meta = {"workspace_path": cwd} if has_dir else {}
+        client = _ak.AuroraKanbanClient(timeout_s=10.0)
+        out = []
+        for t in tasks:
+            title = str(t.get("title") or "Follow-up").strip()[:80]
+            try:
+                resp = _ak.create_card_from_fields(
+                    title=title,
+                    body=t.get("message") or t.get("prompt") or "",
+                    lane=lane,
+                    assignee=profile or "default",
+                    created_by=created_by,
+                    owning_session_id=parent_id or None,
+                    idempotency_key=t.get("key") or f"{key_prefix}:{parent_id}:{title}",
+                    workspace_kind=ws_kind,
+                    metadata=dict(meta) if meta else None,
+                    client=client,
+                )
+                card = resp.get("card") or resp.get("task") or {}
+                tid = str(card.get("id") or "")
+                if tid:
+                    out.append({"title": title, "task_id": tid})
+                else:
+                    out.append({"title": title, "error": "Aurora create_card returned no card id"})
+            except Exception as exc:
+                out.append({"title": title, "error": f"{type(exc).__name__}: {exc}"[:300]})
+        return {"board": lane, "cards": out}
     if kb is None:
         from hermes_cli import kanban_db, kanban_db_connect  # type: ignore
         kb = (kanban_db, kanban_db_connect)
@@ -336,6 +450,17 @@ def record_spun(parent_id: str, items: list[dict], path: Optional[Path] = None) 
 
 
 def _lineage_ids(session_id: str, db_path: Optional[Path]) -> list[str]:
+    if _use_aurora_sessions(db_path):
+        try:
+            from hermes_cli import aurora_sessions as _as  # type: ignore
+            row = _as.get_session(session_id)
+            if isinstance(row, dict):
+                lids = row.get("_lineage_ids")
+                if isinstance(lids, list) and lids:
+                    return list(lids)
+        except Exception:
+            pass
+        return [session_id]
     try:
         con = _db(db_path)
         try:
@@ -450,6 +575,60 @@ def _run(argv: list[str]) -> tuple[int, str]:
     return p.returncode, ((p.stdout or "") + (p.stderr or "")).strip()[-400:]
 
 
+def _link_spun_cards_aurora(session_id: str, parent_id: str, named: list[str], next_step=None,
+                            runner=None) -> list[dict]:
+    import shlex
+    out: list[dict] = []
+    try:
+        from hermes_cli import aurora_kanban as _ak  # type: ignore
+        client = _ak.AuroraKanbanClient(timeout_s=5.0)
+    except Exception:
+        return out
+    for tid in named:
+        if len(out) >= MAX_LINKS or any(r["task_id"] == tid for r in out):
+            continue
+        try:
+            resp = client.get_card(tid)
+        except Exception:
+            continue
+        card = resp.get("card") if isinstance(resp, dict) else None
+        if not isinstance(card, dict):
+            continue
+        if str(card.get("status") or "") in (*CLOSED, "cancelled"):
+            continue
+        linked = set(_ak._card_linked_sessions(card))
+        if parent_id not in linked:
+            continue
+        board = str(card.get("lane") or _ak._card_board_slug(card) or "default")
+        row = {"task_id": tid, "board": board, "ok": False, "step": "", "output": ""}
+        if next_step is not None or runner is not None:
+            ns, run_fn = next_step or _core_next_step, runner or _run
+            try:
+                hint = ns(tid, board, {"HERMES_SESSION_ID": session_id})
+                row["step"] = str(hint.get("next_step") or "")
+                if not hint.get("complete") or not row["step"]:
+                    row["output"] = "no complete link command"
+                else:
+                    rc, row["output"] = run_fn(shlex.split(row["step"]))
+                    row["ok"] = rc == 0
+            except Exception as exc:
+                row["output"] = f"{type(exc).__name__}: {exc}"[:300]
+        else:
+            row["step"] = f"aurora:link_session:{tid}"
+            try:
+                meta = card.get("metadata") if isinstance(card.get("metadata"), dict) else {}
+                existing = list(meta.get("linked_sessions") or [])
+                if session_id not in existing and card.get("owning_session_id") != session_id:
+                    existing.append(session_id)
+                    client.update_card(tid, {"metadata": {"linked_sessions": existing}, "actor": "spin-out"})
+                row["ok"] = True
+                row["output"] = "linked via Aurora"
+            except Exception as exc:
+                row["output"] = f"{type(exc).__name__}: {exc}"[:300]
+        out.append(row)
+    return out
+
+
 def link_spun_cards(session_id: str, message: str, home: Optional[Path] = None, next_step=None,
                     runner=None) -> list[dict]:
     """Link the parent's open cards named in a spun-out brief to the child chat ``session_id``.
@@ -464,6 +643,8 @@ def link_spun_cards(session_id: str, message: str, home: Optional[Path] = None, 
     named = list(dict.fromkeys(CARD_ID.findall(message[:m.start()])))
     if not named:
         return []
+    if _use_aurora_kanban(home):
+        return _link_spun_cards_aurora(session_id, parent_id, named, next_step=next_step, runner=runner)
     next_step, runner = next_step or _core_next_step, runner or _run
     out: list[dict] = []
     for board, path in _board_dbs(home or hermes_home()):
