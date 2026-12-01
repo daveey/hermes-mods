@@ -160,6 +160,12 @@ def test_agent_hook_without_finished_identity_uses_aurora_zero_sqlite(monkeypatc
      "runs": [{"id": "r1", "status": "done", "ended_at": 200}]},
     {"card": {"id": "t_live", "status": "done", "current_run_id": None},
      "runs": [{"id": "r1", "status": "done", "outcome": "completed", "ended_at": None}]},
+    *[{"card": {"id": "t_live", "status": "done", "current_run_id": None},
+       "runs": [{"id": "r1", "status": "done", "outcome": "completed", "ended_at": value}]}
+      for value in [{"unknown": True}, True, [200], "not-a-timestamp", -1,
+                    0, False, float("nan"), float("inf"), -float("inf"),
+                    "2026-11-30", "2026-11-30T00:00:00", "2026-02-30T00:00:00Z",
+                    "9999-01-01T00:00:00Z", 10**30]],
     "404", "transport", "running", "finished",
 ])
 def test_registration_preserves_uncertain_worker_custody(monkeypatch, tmp_path, raw):

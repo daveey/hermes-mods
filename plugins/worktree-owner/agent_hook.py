@@ -346,6 +346,30 @@ def _use_aurora_kanban(env) -> bool:
     return True
 
 
+def _valid_completion_time(value):
+    """Accept only positive, elapsed epoch seconds or zoned ISO wire times.
+
+    Truthiness is not completion evidence. Unknown types/formats and future
+    times preserve worker custody, including on clock skew.
+    """
+    from datetime import datetime
+    import math
+
+    if type(value) in (int, float):
+        try:
+            return math.isfinite(value) and 0 < value <= time.time()
+        except (OverflowError, ValueError):
+            return False
+    if not isinstance(value, str) or not re.fullmatch(
+            r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})", value):
+        return False
+    try:
+        stamp = datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
+        return math.isfinite(stamp) and 0 < stamp <= time.time()
+    except (ValueError, OverflowError, OSError):
+        return False
+
+
 def _run_live_aurora(task: str, run_id: str):
     """Retain custody unless the exact run is authoritatively completed.
 
@@ -373,7 +397,8 @@ def _run_live_aurora(task: str, run_id: str):
     if len(matches) != 1:
         return None
     run = matches[0]
-    if (run.get("status"), run.get("outcome")) == ("done", "completed") and run.get("ended_at"):
+    if ((run.get("status"), run.get("outcome")) == ("done", "completed")
+            and _valid_completion_time(run.get("ended_at"))):
         return False
     return None
 
