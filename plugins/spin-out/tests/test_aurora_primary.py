@@ -102,6 +102,11 @@ def test_spin_out_aurora_sessions_and_kanban_zero_sqlite(monkeypatch, tmp_path):
 
     # 3. link_spun_cards via Aurora
     msg = "Drive t_abcdef0123456789 to completion.\n\n---\nSpun out of parent session @session:default/s1 (\"Migration work\")."
-    linked = core.link_spun_cards("s_child", msg)
+    steps = []
+    def adopt(tid, board, env):
+        steps.append((tid, board, env))
+        return {"complete": True, "next_step": "adopt child"}
+    linked = core.link_spun_cards("s_child", msg, next_step=adopt, runner=lambda argv: (0, "adopted"))
     assert len(linked) == 1 and linked[0]["ok"] is True and linked[0]["task_id"] == "t_abcdef0123456789"
-    assert updated_cards and updated_cards[0][0] == "t_abcdef0123456789"
+    assert steps == [("t_abcdef0123456789", "eng", {"HERMES_SESSION_ID": "s_child"})]
+    assert not updated_cards

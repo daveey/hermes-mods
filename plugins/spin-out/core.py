@@ -144,8 +144,8 @@ def _session_info_aurora(session_id: str) -> dict:
             msgs.append({"role": role, "content": content, "tool_calls": tc})
         info["messages"] = msgs
         return info
-    except Exception:
-        return {}
+    except Exception as exc:
+        return {"error": f"Aurora session read failed: {type(exc).__name__}: {exc}"[:300]}
 
 
 def session_info(session_id: str, db_path: Optional[Path] = None) -> dict:
@@ -249,6 +249,8 @@ def plan(session_id: str, llm: LLM, db_path: Optional[Path] = None, auto: bool =
     """``auto=True`` (fired after every finished turn) skips the planner unless the last reply hints at follow-ups.
     Follow-ups already spun out of this session (the ledger) are excluded."""
     info = session_info(session_id, db_path)
+    if info.get("error"):
+        return {"tasks": [], "skipped": [], "error": info["error"]}
     if not info:
         return {"tasks": [], "skipped": [], "error": "unknown session"}
     idx, reply = last_reply(info)
@@ -327,12 +329,18 @@ def kanban_cards(tasks: list[dict], parent_id: str, profile: str, cwd: str = "",
     second click return the same card instead of a duplicate. ``kb`` = (kanban_db, kanban_db_connect) for tests.
     """
     if kb is None and _aurora_kanban_enabled():
-        from hermes_cli import aurora_kanban as _ak  # type: ignore
         lane = (board or "default").strip() or "default"
+        try:
+            from hermes_cli import aurora_kanban as _ak  # type: ignore
+            client = _ak.AuroraKanbanClient(timeout_s=10.0)
+        except Exception as exc:
+            error = f"Aurora card creation unavailable: {type(exc).__name__}: {exc}"[:300]
+            return {"board": lane, "cards": [
+                {"title": str(t.get("title") or "Follow-up").strip()[:80], "error": error}
+                for t in tasks]}
         has_dir = bool(cwd and os.path.isdir(cwd))
         ws_kind = "dir" if has_dir else "scratch"
         meta = {"workspace_path": cwd} if has_dir else {}
-        client = _ak.AuroraKanbanClient(timeout_s=10.0)
         out = []
         for t in tasks:
             title = str(t.get("title") or "Follow-up").strip()[:80]
@@ -582,14 +590,18 @@ def _link_spun_cards_aurora(session_id: str, parent_id: str, named: list[str], n
     try:
         from hermes_cli import aurora_kanban as _ak  # type: ignore
         client = _ak.AuroraKanbanClient(timeout_s=5.0)
-    except Exception:
-        return out
+    except Exception as exc:
+        return [{"task_id": tid, "board": "", "ok": False, "step": "",
+                 "output": f"Aurora card lookup unavailable: {type(exc).__name__}: {exc}"[:300]}
+                for tid in list(dict.fromkeys(named))[:MAX_LINKS]]
     for tid in named:
         if len(out) >= MAX_LINKS or any(r["task_id"] == tid for r in out):
             continue
         try:
             resp = client.get_card(tid)
-        except Exception:
+        except Exception as exc:
+            out.append({"task_id": tid, "board": "", "ok": False, "step": "",
+                        "output": f"Aurora card lookup failed: {type(exc).__name__}: {exc}"[:300]})
             continue
         card = resp.get("card") if isinstance(resp, dict) else None
         if not isinstance(card, dict):
@@ -601,8 +613,8 @@ def _link_spun_cards_aurora(session_id: str, parent_id: str, named: list[str], n
             continue
         board = str(card.get("lane") or _ak._card_board_slug(card) or "default")
         row = {"task_id": tid, "board": board, "ok": False, "step": "", "output": ""}
-        if next_step is not None or runner is not None:
-            ns, run_fn = next_step or _core_next_step, runner or _run
+        if next_step is not None:
+            ns, run_fn = next_step, runner or _run
             try:
                 hint = ns(tid, board, {"HERMES_SESSION_ID": session_id})
                 row["step"] = str(hint.get("next_step") or "")
@@ -614,17 +626,10 @@ def _link_spun_cards_aurora(session_id: str, parent_id: str, named: list[str], n
             except Exception as exc:
                 row["output"] = f"{type(exc).__name__}: {exc}"[:300]
         else:
-            row["step"] = f"aurora:link_session:{tid}"
-            try:
-                meta = card.get("metadata") if isinstance(card.get("metadata"), dict) else {}
-                existing = list(meta.get("linked_sessions") or [])
-                if session_id not in existing and card.get("owning_session_id") != session_id:
-                    existing.append(session_id)
-                    client.update_card(tid, {"metadata": {"linked_sessions": existing}, "actor": "spin-out"})
-                row["ok"] = True
-                row["output"] = "linked via Aurora"
-            except Exception as exc:
-                row["output"] = f"{type(exc).__name__}: {exc}"[:300]
+            # Metadata membership is not an adoption/notification receipt. The legacy
+            # resolver reads local SQLite; never invoke it in Aurora-primary mode.
+            row["output"] = ("no supported Aurora adoption step supplied; use the supported card adoption "
+                             "flow, then confirm this card appears in the child chat's task list")
         out.append(row)
     return out
 
