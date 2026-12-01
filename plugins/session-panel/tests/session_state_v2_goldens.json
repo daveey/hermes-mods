@@ -405,6 +405,35 @@
       "requests": [
         {
           "aliases": [],
+          "brief": {
+            "ask_kind": "decision",
+            "context": "Two equally valid scopes remain.",
+            "options": [
+              {
+                "choice_id": "card-0",
+                "consequence": "keep the change narrow; no added cost; reversible.",
+                "label": "Small scope",
+                "letter": "A",
+                "recommended": true
+              },
+              {
+                "choice_id": "card-1",
+                "consequence": "include the optional part; no added cost; reversible.",
+                "label": "Broad scope",
+                "letter": "B",
+                "recommended": false
+              }
+            ],
+            "questions": [],
+            "recommendation": {
+              "choice_id": "card-0",
+              "letter": "A",
+              "reason": "preserves the smallest scope."
+            },
+            "tried": "verified both paths",
+            "version": 1,
+            "why_you": "choose the desired scope."
+          },
           "choices": [
             {
               "effect": "answer",
@@ -886,6 +915,29 @@
       "requests": [
         {
           "aliases": [],
+          "brief": {
+            "ask_kind": "decision",
+            "context": "Reply A or B. Unblock = apply the pick; archive = drop this work. Both fixture paths pass.",
+            "options": [
+              {
+                "choice_id": "card-0",
+                "consequence": "",
+                "label": "Small scope",
+                "letter": "A",
+                "recommended": false
+              },
+              {
+                "choice_id": "card-1",
+                "consequence": "",
+                "label": "Broad scope",
+                "letter": "B",
+                "recommended": false
+              }
+            ],
+            "questions": [],
+            "version": 1,
+            "why_you": "choose the scope."
+          },
           "choices": [
             {
               "effect": "answer",
@@ -1652,6 +1704,35 @@
       "requests": [
         {
           "aliases": [],
+          "brief": {
+            "ask_kind": "decision",
+            "context": "Two equally valid scopes remain.",
+            "options": [
+              {
+                "choice_id": "card-0",
+                "consequence": "keep the change narrow; no added cost; reversible.",
+                "label": "Small scope",
+                "letter": "A",
+                "recommended": true
+              },
+              {
+                "choice_id": "card-1",
+                "consequence": "include the optional part; no added cost; reversible.",
+                "label": "Broad scope",
+                "letter": "B",
+                "recommended": false
+              }
+            ],
+            "questions": [],
+            "recommendation": {
+              "choice_id": "card-0",
+              "letter": "A",
+              "reason": "preserves the smallest scope."
+            },
+            "tried": "verified both paths",
+            "version": 1,
+            "why_you": "choose the desired scope."
+          },
           "choices": [
             {
               "effect": "answer",

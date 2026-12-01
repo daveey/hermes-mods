@@ -28,6 +28,24 @@ def test_real_feed_model_goldens(actual):
     assert actual == json.loads(BASELINE.read_text())
 
 
+def test_canonical_briefs_preserve_choice_and_recommendation_bindings(actual):
+    # Canonical requests now carry shared briefs in both stores. This is additive
+    # metadata, not permission to change the panel's existing action admission.
+    requests = [r for case in actual['cases'].values() for r in case['requests']]
+    assert requests
+    for request in requests:
+        brief = request['brief']
+        assert brief['version'] == 1 and brief['ask_kind'] == 'decision'
+        assert [o['choice_id'] for o in brief['options']] == [c['id'] for c in request['choices']]
+        assert len({o['choice_id'] for o in brief['options']}) == len(request['choices'])
+        recommended = request['presentation']['recommendedChoiceId']
+        assert [o['choice_id'] for o in brief['options'] if o['recommended']] == ([recommended] if recommended else [])
+        if recommended:
+            assert brief['recommendation']['choice_id'] == recommended
+        else:
+            assert 'recommendation' not in brief
+
+
 def test_real_request_bindings(actual):
     for case in actual['cases'].values():
         for row in case['model']['sections']['needs_you']:

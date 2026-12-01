@@ -25,8 +25,26 @@ import time
 
 VERSION = 1
 CHOICES = ('release', 'archive', 'keep_parked')
-_REASON_KEYS = ('summary', 'reason', 'next_step', 'message')
+_REASON_KEYS = ('summary', 'reason', 'next_step', 'message', 'error')
 _MAX_REASON = 220
+_STOP_ON_RE = re.compile(r'\[stop_on=([a-z_]+)\]')
+_SAFETY_CAUSES = frozenset({'safety_refusal', 'provider_safety_refusal'})
+_NON_CONVERGING_STOP_KINDS = frozenset({
+    'decision_retained',
+    'spend_budget_triaged',
+    'scope_stopped',
+    'gave_up',
+    'safety_refused',
+    'blocked',
+})
+_CONVERGENCE_RESET_KINDS = frozenset({
+    'done',
+    'completed',
+    'replan_completed',
+    'replan_applied',
+    'replan_requested',
+    'auto_replan_requested',
+})
 
 
 def _attention():
@@ -55,25 +73,143 @@ def _payload(raw):
     return value if isinstance(value, dict) else {}
 
 
+def _reason_from_payload(payload):
+    """Extract the best human-readable reason string, including nested ``disposition`` from kanban_retain."""
+    disposition = payload.get('disposition')
+    if isinstance(disposition, dict):
+        for key in _REASON_KEYS:
+            val = disposition.get(key)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+    for key in _REASON_KEYS:
+        val = payload.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    return ''
+
+
+def _stop_on_from_payload(payload, text=''):
+    """Extract stop_on category (e.g. ``needs_david_physically``) from payload fields or ``[stop_on=...]`` tag."""
+    disposition = payload.get('disposition') if isinstance(payload.get('disposition'), dict) else {}
+    for candidate in (payload.get('stop_on'), disposition.get('stop_on')):
+        if isinstance(candidate, str) and candidate.strip():
+            return candidate.strip().lower()
+    for blob in (text, disposition.get('summary'), payload.get('summary'), payload.get('reason')):
+        if isinstance(blob, str):
+            m = _STOP_ON_RE.search(blob)
+            if m:
+                return m.group(1).lower()
+            if 'needs_david_physically' in blob:
+                return 'needs_david_physically'
+    return None
+
+
+def _cause_from_event(event_kind, payload):
+    """Extract structured stop cause (``scope_stopped``, ``provider_safety_refusal``, etc.)."""
+    disposition = payload.get('disposition') if isinstance(payload.get('disposition'), dict) else {}
+    for candidate in (payload.get('cause'), disposition.get('reason')):
+        if isinstance(candidate, str) and candidate.strip():
+            return candidate.strip().lower()
+    if event_kind in ('scope_stopped', 'safety_refused'):
+        return event_kind
+    return None
+
+
+def _consecutive_non_converging_stops(c, task):
+    """Count distinct consecutive non-converging stop episodes since the last done/replan boundary."""
+    cols = {r[1] for r in c.execute('PRAGMA table_info(task_events)').fetchall()}
+    run_col = 'run_id' if 'run_id' in cols else 'NULL AS run_id'
+    ts_col = 'created_at' if 'created_at' in cols else 'NULL AS created_at'
+    rows = c.execute(
+        f"SELECT id, kind, payload, {run_col}, {ts_col} FROM task_events "
+        "WHERE task_id=? ORDER BY id DESC LIMIT 100",
+        (task,),
+    ).fetchall()
+    episodes = []
+    seen_keys = set()
+    last_ts = None
+    for row in rows:
+        eid, kind, raw, run_id, ts = row[0], row[1], row[2], row[3], row[4]
+        if kind in _CONVERGENCE_RESET_KINDS:
+            break
+        if kind not in _NON_CONVERGING_STOP_KINDS:
+            continue
+        payload = _payload(raw)
+        if kind == 'blocked' and (payload.get('block_kind') == 'lane_gate' or 'lane admission' in str(payload.get('reason') or '').lower()):
+            continue
+        ep_key = payload.get('episode_uid') or payload.get('episode')
+        if not ep_key and run_id is not None:
+            ep_key = f'run:{run_id}'
+        if ep_key:
+            if ep_key in seen_keys:
+                continue
+            seen_keys.add(ep_key)
+            episodes.append(ep_key)
+        else:
+            # Deduplicate paired spend_budget_triaged + decision_retained emitted together without episode/run_id.
+            if last_ts is not None and ts is not None and abs(float(last_ts) - float(ts)) <= 5.0:
+                continue
+            episodes.append(f'event:{eid}')
+        last_ts = ts
+    return len(episodes)
+
+
 def _hold_reason(c, task, attention):
     """``(event kind, plain reason)`` of the newest lifecycle event that parked the card."""
+    kind, reason, _cause, _stop_on = _hold_details(c, task, attention)
+    return kind, reason
+
+
+def _hold_details(c, task, attention):
+    """``(event kind, plain reason, cause, stop_on)`` of the newest lifecycle event(s) that parked the card."""
     rows = c.execute(
         "SELECT kind, payload FROM task_events WHERE task_id=? AND kind IN (SELECT value FROM json_each(?)) "
         "ORDER BY id DESC LIMIT 20", (task, json.dumps(attention.LIFECYCLE_KINDS))).fetchall()
     kind = None
+    reason = ''
+    cause = None
+    stop_on = None
     for event_kind, raw in rows:
         payload = _payload(raw)
         if attention.landing(event_kind, payload) is None:
             continue
         kind = kind or event_kind
-        for key in _REASON_KEYS:
-            if isinstance(payload.get(key), str) and payload[key].strip():
-                return kind, _plain(payload[key])
-    return kind, ''
+        raw_text = _reason_from_payload(payload)
+        if not reason and raw_text:
+            reason = _plain(raw_text)
+        cause = cause or _cause_from_event(event_kind, payload)
+        stop_on = stop_on or _stop_on_from_payload(payload, raw_text)
+        if reason and (cause or stop_on):
+            break
+    return kind, reason, cause, stop_on
 
 
-def _route(c, task):
+def _classify_recommendation(kind, cause, stop_on, consecutive_stops, *, route, block_kind=None):
+    """Determine recommendation mode: never blindly recommend Release when physical action or replanning is needed."""
+    if (route is None or cause in _SAFETY_CAUSES or stop_on in _SAFETY_CAUSES
+            or kind == 'safety_refused'):
+        return 'safety_hold', ('It stopped on a provider safety refusal, so it cannot be released from here; '
+                               'archive it or keep it parked.')
+    if stop_on == 'needs_david_physically':
+        return 'needs_david_physically', (
+            'The next step needs David physically (a device in hand or login only he can do), '
+            'so blindly releasing another agent run will only stall again.')
+    if cause == 'scope_stopped' or kind == 'scope_stopped' or block_kind == 'scope_stopped':
+        return 'replan', (
+            'It stopped at a scope boundary (scope_stopped); replanning writes a bounded plan '
+            'instead of repeating the same stop.')
+    if consecutive_stops >= 2:
+        return 'replan', (
+            f'It has stopped {consecutive_stops} times in a row without converging; replanning '
+            'diagnoses the loop instead of burning more runs.')
+    return 'release', ''
+
+
+def _route(c, task, *, cause=None, stop_on=None, kind=None):
     """``('release'|'promote'|None, why-not)``: what Release does on this card."""
+    if cause in _SAFETY_CAUSES or stop_on in _SAFETY_CAUSES or kind == 'safety_refused':
+        return None, ('It stopped on a provider safety refusal, so it cannot be released from here; '
+                      'archive it or keep it parked.')
     try:
         from hermes_cli.kanban_refusal_receipt import restricted
         if restricted(c, task):
@@ -160,12 +296,29 @@ def snapshot(mirror, c, row, task, owner, *, presentation=True, now=None):
     generation = c.execute(
         "SELECT MAX(id) FROM task_events WHERE task_id=? AND kind IN (SELECT value FROM json_each(?))",
         (task, json.dumps(attention.ATTENTION_KINDS))).fetchone()[0]
-    kind, reason = _hold_reason(c, task, attention)
-    route, no_release = _route(c, task)
+    kind, reason, cause, stop_on = _hold_details(c, task, attention)
+    consecutive_stops = _consecutive_non_converging_stops(c, task)
+    route, no_release = _route(c, task, cause=cause, stop_on=stop_on, kind=kind)
+    recommend_mode, mode_note = _classify_recommendation(
+        kind, cause, stop_on, consecutive_stops, route=route, block_kind=row.get('block_kind'))
+    if recommend_mode == 'safety_hold':
+        route = None
+        no_release = no_release or mode_note
     title = _plain(row.get('title') or 'Untitled card', 120)
     holder = _holder(kind, row.get('block_kind'))
     entered = annotated['triage_entered_at']
-    info = dict(version=VERSION, entered_at=entered, route=route, holder=holder, reason=reason)
+    info = dict(
+        version=VERSION,
+        entered_at=entered,
+        route=route,
+        holder=holder,
+        reason=reason,
+        recommend_mode=recommend_mode,
+        mode_note=mode_note,
+        stop_on=stop_on,
+        cause=cause,
+        consecutive_stops=consecutive_stops,
+    )
     return dict(task=task, session=sid, chat_link=link, generation=generation, overdue=info, title=title,
                 ask=ask(title, info, no_release, _runs()))
 
@@ -174,38 +327,76 @@ def ask(title, info, no_release, runs):
     """The card text David reads: what it is, why it stopped, what each button does and costs."""
     since = _when(info['entered_at'])
     why = info['reason'] or 'no reason was recorded'
+    mode = info.get('recommend_mode') or ('release' if info.get('route') else 'safety_hold')
+    mode_note = info.get('mode_note') or ''
     situation = (f'“{title}” has been parked since {since} by {info["holder"]}: {why}. '
                  'Nothing is scheduled to move it, so this chat stays red until someone decides.')
+    extra_note = no_release or (mode_note if mode != 'release' else '')
+
+    def _release_opt(letter):
+        if info['route'] == 'release':
+            text = (f'{letter}) Release: the card resumes on its original goal with up to {runs} more agent runs; '
+                    'counts as your release on the Board; park it again to undo.')
+            choice = dict(label=f'{letter}: Release', value='release',
+                          explain=f'Resumes the card with up to {runs} more agent runs.')
+        else:
+            text = (f'{letter}) Release: the card goes back to the ready queue and an agent picks it up; '
+                    'normal agent runs; park it again to undo.')
+            choice = dict(label=f'{letter}: Release', value='release',
+                          explain='Puts the card back in the queue for an agent.')
+        return text, choice
+
     options, choices = [], []
-    if info['route'] == 'release':
-        options.append(f'A) Release: the card resumes on its original goal with up to {runs} more agent runs; '
-                       'counts as your release on the Board; park it again to undo.')
-        choices.append(dict(label='A: Release', value='release',
-                            explain=f'Resumes the card with up to {runs} more agent runs.'))
-    elif info['route'] == 'promote':
-        options.append('A) Release: the card goes back to the ready queue and an agent picks it up; '
-                       'normal agent runs; park it again to undo.')
-        choices.append(dict(label='A: Release', value='release',
-                            explain='Puts the card back in the queue for an agent.'))
-    letter = 'B' if choices else 'A'
-    options.append(f'{letter}) Archive: stops the card for good; no more runs or cost; reopen the card to undo.')
-    choices.append(dict(label=f'{letter}: Archive', value='archive', explain='Stops the card; nothing more runs.'))
-    keep = 'C' if letter == 'B' else 'B'
-    options.append(f'{keep}) Keep parked: changes nothing and hides this red for 24 h or until the card changes; free.')
-    choices.append(dict(label=f'{keep}: Keep parked', value='keep_parked',
-                        explain='Leaves it parked; the red returns in 24 h if nothing changes.'))
-    if info['route']:
-        recommend = 'A - it was parked, not finished; releasing lets it finish, and you can stop it again any time.'
-        choices[0]['label'] += ' (recommended)'
-        choices[0]['recommended'] = True
+    if mode == 'safety_hold' or not info.get('route'):
+        options.append('A) Archive: stops the card for good; no more runs or cost; reopen the card to undo.')
+        choices.append(dict(label='A: Archive', value='archive', explain='Stops the card; nothing more runs.'))
+        options.append('B) Keep parked: changes nothing and hides this red for 24 h or until the card changes; free.')
+        choices.append(dict(label='B: Keep parked (recommended)', value='keep_parked', recommended=True,
+                            explain='Leaves it parked; the red returns in 24 h if nothing changes.'))
+        recommend = 'B - it cannot be released here; keeping it parked costs nothing while its owner resolves it.'
+    elif mode == 'needs_david_physically':
+        options.append('A) Keep parked until human step done: leaves it parked while you complete the physical step '
+                       'and hides this red for 24 h; free.')
+        choices.append(dict(label='A: Keep parked until done (recommended)', value='keep_parked', recommended=True,
+                            explain='Keeps it parked while you do the physical step; hides red for 24 h.'))
+        options.append('B) Archive: stops the card for good; no more runs or cost; reopen the card to undo.')
+        choices.append(dict(label='B: Archive', value='archive', explain='Stops the card; nothing more runs.'))
+        rel_text, rel_choice = _release_opt('C')
+        rel_choice['explain'] = 'Only use if you already completed the physical step and an agent can now proceed.'
+        options.append(rel_text)
+        choices.append(rel_choice)
+        recommend = ('A - this card stopped for a physical step only David can do; releasing an agent before it is '
+                     'done will only stop again.')
+    elif mode == 'replan':
+        # There is no atomic create+link+receipt adapter here. Do not offer a
+        # button whose partial failure can orphan work or certify a false effect.
+        options.append('A) Keep parked: changes nothing and hides this red for 24 h or until the card changes; free.')
+        choices.append(dict(label='A: Keep parked (recommended)', value='keep_parked', recommended=True,
+                            explain='Leaves it parked while its owner prepares a bounded replacement plan.'))
+        options.append('B) Archive: stops the card for good; no more runs or cost; reopen the card to undo.')
+        choices.append(dict(label='B: Archive', value='archive', explain='Stops the card; nothing more runs.'))
+        rel_text, rel_choice = _release_opt('C')
+        options.append(rel_text)
+        choices.append(rel_choice)
+        recommend = ('A - a bounded replan is needed, but automated Replan is unavailable here; '
+                     'keep parked while its owner prepares it. Releasing unchanged is unlikely to converge.')
     else:
-        recommend = f'{keep} - it cannot be released here; keeping it parked costs nothing while its owner resolves it.'
-        choices[-1]['label'] += ' (recommended)'
-        choices[-1]['recommended'] = True
-    scope = '\n'.join([f'Situation: {situation}' + (f' {no_release}' if no_release else ''), 'Options:', *options,
+        rel_text, rel_choice = _release_opt('A')
+        rel_choice['label'] += ' (recommended)'
+        rel_choice['recommended'] = True
+        options.append(rel_text)
+        choices.append(rel_choice)
+        options.append('B) Archive: stops the card for good; no more runs or cost; reopen the card to undo.')
+        choices.append(dict(label='B: Archive', value='archive', explain='Stops the card; nothing more runs.'))
+        options.append('C) Keep parked: changes nothing and hides this red for 24 h or until the card changes; free.')
+        choices.append(dict(label='C: Keep parked', value='keep_parked',
+                            explain='Leaves it parked; the red returns in 24 h if nothing changes.'))
+        recommend = 'A - it was parked, not finished; releasing lets it finish, and you can stop it again any time.'
+
+    scope = '\n'.join([f'Situation: {situation}' + (f' {extra_note}' if extra_note else ''), 'Options:', *options,
                        f'Recommend: {recommend}'])
     tried = ('Tried: nothing acts on a parked card by itself; its holder has not moved it since it was parked. '
-             'Only you can: release it, archive it, or keep it parked.')
+             'Only you can: archive, keep parked, or release it. Automated Replan is unavailable here.')
     return dict(action=f'Decide what happens to the parked card “{title}”.', interaction='approval',
                 why_human=tried, scope=scope, choices=[dict(c) for c in choices], overdue=True)
 
