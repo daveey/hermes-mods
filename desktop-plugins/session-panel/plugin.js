@@ -646,7 +646,8 @@ export function expireNativeWaits(model, now, vouched) {
         ? `${old.retained_disposition.text} · last recorded disposition; current status unknown`
         : /^status unknown\b/.test(str(old.detail)) ? old.detail
           : `status unknown · last known: ${key === 'running' && old.detail ? `running · ${old.detail}` : old.detail || key}`,
-      ...(old.blocker ? { blocker: { ...old.blocker, last_known: true } } : {}),
+      // client_stale marks feed-lag expiry only; producer-unknown execution keeps its own last_known (t_ac5b75b41785415c).
+      ...(old.blocker ? { blocker: { ...old.blocker, last_known: true, ...(old.blocker.last_known ? {} : { client_stale: true }) } } : {}),
       details: [...(old.details || []), 'Task source freshness: stale; read current authoritative task state before acting.'],
       actions: row.actions.filter(a => ['open_card', 'open_session', 'open_url', 'open_process'].includes(a.kind)),
       options: [], decision: old.decision, wait_kind: null, wait_eta: null, clock_text: null,
@@ -856,9 +857,9 @@ export function renderModel(model, { onChoose, onAction, decisionStatus = () => 
     const action = url && ((row.actions || []).find(a => a.kind === 'open_url' && a.url === url) || {kind: 'open_url', url, label: 'Open blocker'})
     const token = { minWidth: 0, overflowWrap: 'anywhere' }
     const checks = b.checks
-    // Producer-expired execution evidence (model word "status unknown · last known: running") is not a live run; client
-    // feed-lag expiry alone keeps the running facts (t_ac5b75b41785415c).
-    const runUnknown = b.kind === 'RUNNING' && /^status unknown\b/.test(str(status.word))
+    // Producer-unknown/expired execution evidence (structured last_known from the reducer) is not a live run; client
+    // feed-lag expiry alone (client_stale) keeps the running facts (t_ac5b75b41785415c).
+    const runUnknown = b.kind === 'RUNNING' && !!b.last_known && !b.client_stale
     return withMenu(row, jsxs('article', { 'data-panel-row': row.key, 'data-line-row': '', 'data-waiting-row': b.kind,
       'data-last-known': historical ? '' : undefined, title: hover,
       style: { display: 'grid', gridTemplateColumns: '12px minmax(0,1fr) 64px', columnGap: 8, rowGap: 2, alignItems: 'start', padding: '3px 4px', fontSize: 13, minWidth: 0 }, children: [
@@ -874,7 +875,7 @@ export function renderModel(model, { onChoose, onAction, decisionStatus = () => 
         jsx('span', { 'data-blocker-target': '', style: token, children: b.target?.label }),
         jsxs('span', { 'data-blocker-status': '', style: {...token, display: 'inline-flex', alignItems: 'baseline', flexWrap: 'wrap', gap: 4}, children: [
           jsx('span', { 'data-blocker-dot': historical ? 'hollow' : 'solid', 'aria-hidden': true, style: {display: 'inline-block', width: 6, height: 6, borderRadius: '50%', border: `1px solid ${statusColor}`, background: historical ? 'transparent' : statusColor, flex: 'none'}, children: null }),
-          jsx('span', { children: statusText || status.word || 'unknown' }),
+          jsx('span', { children: statusText || (runUnknown && status.word ? `status unknown · last known: ${status.word}` : status.word) || 'unknown' }),
           !statusText && Number.isFinite(status.since) && jsx('span', { 'data-blocker-age': '', style: {color}, children: age(status.since) })] }),
         checks && jsxs('span', { 'data-blocker-checks': '', style: {...token, display: 'inline-flex', flexWrap: 'wrap', alignItems: 'center', gap: 4}, children: [
           jsx('span', { 'data-check-meter': '', role: 'img', 'aria-label': `${checks.passed} passed, ${checks.failed} failed, ${checks.running} running of ${checks.total} checks`, style: {display: 'inline-flex', flexWrap: 'wrap', gap: 2, maxWidth: '100%'}, children: Array.from({length: Math.min(40, Math.max(0, checks.total))}, (_, i) => {

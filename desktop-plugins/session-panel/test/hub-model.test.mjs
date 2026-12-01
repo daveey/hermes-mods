@@ -1892,7 +1892,7 @@ test('producer-expired process evidence renders last-known, never a bare RUNNING
  const {model: source, now} = cases.elapsed_layout
  const model = structuredClone(source)
  const row = model.sections.running.find(r => r.id === 't_elapsed')
- row.blocker = {...row.blocker, last_known: true, status: {word: 'status unknown · last known: running'}}
+ row.blocker = {...row.blocker, last_known: true, status: {...row.blocker.status, word: 'running'}}
  model.sections.running = model.sections.running.filter(r => r !== row)
  model.sections.waiting = [row, ...(model.sections.waiting || [])]
  await paint(m.renderModel(model, {now, vouched: true}))
