@@ -463,7 +463,7 @@ test('register: titlebar chip left of llm-split, status-bar fallback, palette en
   const tool = regs[0].data
   assert.equal(tool.span, P.TITLEBAR_SPAN)
   assert.equal(tool.className, 'hermes-tp-tool')
-  assert.ok([...document.head.querySelectorAll('style')].some((s) => s.textContent.includes(`.hermes-tp-tool{width:calc(${P.TITLEBAR_SPAN}*`)))
+  assert.ok([...document.head.querySelectorAll('style')].some((s) => s.textContent.includes(`.hermes-tp-tool{width:max-content!important;min-width:calc(${P.TITLEBAR_SPAN}*`)))
   assert.ok([...document.head.querySelectorAll('style')].some((s) => s.textContent.includes('.hermes-tp-chart')))
   for (const dispose of disposers.reverse()) dispose()
   assert.ok(![...document.head.querySelectorAll('style')].some((s) => s.textContent.includes('.hermes-tp-chart')))
@@ -1008,6 +1008,32 @@ test('push: one that leaves out this window\'s view is not trusted and the windo
     assert.equal(series().observers[0].options.refetchInterval, P.SAFETY_MS, 'covered: live')
   } finally {
     Date.now = realNow
+    await ui.close()
+  }
+})
+
+test('chip renders a completed-cards sparkline (cards_out) next to the tokens sparkline', async () => {
+  const p = payload()
+  const v = V({ unit: 'm' })
+  const nums = P.chipNumbers(p, v)
+  assert.ok(Array.isArray(nums.spark) && nums.spark.length > 0, 'tokens sparkline series present')
+  assert.ok(Array.isArray(nums.cardsSpark) && nums.cardsSpark.length > 0, 'cards sparkline series present')
+  assert.deepEqual(nums.cardsSpark, P.layers(p, 'cards_out', p.gateways, v).total.slice(-24))
+
+  const ctx = ctxWith(() => p)
+  const ui = await mount(React.createElement(P.Throughput, { ctx }))
+  try {
+    const chip = document.querySelector('[data-slot="throughput-chip"]')
+    const tokSvg = chip.querySelector('svg[data-spark="tokens"]')
+    const cardsSvg = chip.querySelector('svg[data-spark="cards"]')
+    assert.ok(tokSvg, 'tokens sparkline rendered')
+    assert.ok(cardsSvg, 'completed-cards sparkline rendered')
+    assert.ok(cardsSvg.classList.contains('hermes-tp-spark'))
+    assert.ok(cardsSvg.classList.contains('hermes-tp-spark-cards'))
+    assert.ok(tokSvg.querySelector('polyline')?.getAttribute('points'))
+    assert.ok(cardsSvg.querySelector('polyline')?.getAttribute('points'))
+    assert.match(chip.textContent, /tok\/m.*cards\/m/)
+  } finally {
     await ui.close()
   }
 })

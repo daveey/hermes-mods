@@ -1,5 +1,5 @@
 // Throughput: tokens, sessions and cards per gateway over time (direction B "Flow").
-// Chip (titlebar, left of the llm-split chip; status-bar fallback): 34 px token sparkline + "56k tok/m · 1.5 cards/m". Popover: three mirrored stacked charts
+// Chip (titlebar, left of the llm-split chip; status-bar fallback): token sparkline + "56k tok/m · [cards sparkline] 1.5 cards/m · [value sparkline] +0.60 val/m". Popover: three mirrored stacked charts
 // (inflow above the line, outflow below), stacked by gateway. Data: GET /v1/series?range=… on the
 // local gateway (plugins/throughput/series.py): per-bucket counts, null = gateway doesn't report.
 // Throttle: GET/PUT /v1/throttle (plugins/throughput/throttle.py). A slider under Tokens sets a 0-100 % level;
@@ -220,10 +220,11 @@ export function chipNumbers(payload, view) {
   const tok = rateNow(payload, 'tokens', gws, view)
   const cards = rateNow(payload, 'cards_out', gws, view)
   const { total } = layers(payload, 'tokens', gws, view)
+  const { total: cardsTotal } = layers(payload, 'cards_out', gws, view)
   const vs = payload.value_summary
   const val = vs?.has_data && typeof vs.rate_per_min === 'number' ? valueRateInUnit(vs.rate_per_min, view.unit) : null
   const valSpark = vs?.has_data && Array.isArray(vs.spark) ? vs.spark : null
-  return { tok, cards, spark: total.slice(-24), val, valSpark, valPerMtok: vs?.val_per_mtok ?? null }
+  return { tok, cards, spark: total.slice(-24), cardsSpark: cardsTotal.slice(-24), val, valSpark, valPerMtok: vs?.val_per_mtok ?? null }
 }
 
 // ── throttle + runway (pure) ──────────────────────────────────────────────
@@ -466,13 +467,13 @@ export function chartSeries(budget, pool, { burst = null, preview = null, now = 
 
 // ── components ────────────────────────────────────────────────────────────
 
-function Spark({ values, w = 34, h: H = 14 }) {
+function Spark({ values, w = 34, h: H = 14, kind = 'tokens', className = '' }) {
   const v = values.map((x) => x || 0)
   const mn = Math.min(...v, 0)
   const mx = Math.max(...v, 1e-9)
   const span = Math.max(mx - mn, 1e-9)
   const pts = v.map((x, i) => `${((i / Math.max(v.length - 1, 1)) * w).toFixed(1)},${(H - 1 - ((x - mn) / span) * (H - 2)).toFixed(1)}`).join(' ')
-  return h('svg', { width: w, height: H, viewBox: `0 0 ${w} ${H}`, 'aria-hidden': true, className: 'hermes-tp-spark' },
+  return h('svg', { width: w, height: H, viewBox: `0 0 ${w} ${H}`, 'aria-hidden': true, 'data-spark': kind, className: `hermes-tp-spark${className ? ' ' + className : ''}` },
     h('polyline', { points: pts, fill: 'none', stroke: 'currentColor', strokeWidth: 1.4 }))
 }
 
@@ -1326,28 +1327,54 @@ export function Throughput({ ctx, placement = 'bar' }) {
   const n = frame ? chipNumbers(frame, view) : null
   const label = n
     ? (n.val != null
-        ? `${fmt(n.tok)} tok/${view.unit} \u00b7 ${fmtSigned(n.val)} val/${view.unit}`
+        ? `${fmt(n.tok)} tok/${view.unit} \u00b7 ${fmt(n.cards)} cards/${view.unit} \u00b7 ${fmtSigned(n.val)} val/${view.unit}`
         : `${fmt(n.tok)} tok/${view.unit} \u00b7 ${fmt(n.cards)} cards/${view.unit}`)
     : 'Throughput \u2026'
   // In the titlebar the chip sits inside the titlebar tool's own <button>: render a span trigger, not a nested button.
   const inTitlebar = placement === 'titlebar'
-  const chip = h(inTitlebar ? 'span' : 'button', { ref: triggerRef, ...(inTitlebar ? {} : { type: 'button' }), className: inTitlebar ? TB_CHIP : BAR, 'data-slot': 'throughput-chip', 'aria-label': `Show throughput: ${label}`, title: 'Throughput: tokens, value and cards done per ' + { s: 'second', m: 'minute', h: 'hour' }[view.unit] + ' (rate now) \u00b7 right-click: limit and raise' },
-    n ? h(Spark, { values: n.valSpark || n.spark }) : null,
-    h('span', { className: 'hermes-tp-chiptext' }, label))
+  const chip = h(inTitlebar ? 'span' : 'button', { ref: triggerRef, ...(inTitlebar ? {} : { type: 'button' }), className: inTitlebar ? TB_CHIP : BAR, 'data-slot': 'throughput-chip', 'aria-label': `Show throughput: ${label}`, title: 'Throughput: tokens, cards done and value per ' + { s: 'second', m: 'minute', h: 'hour' }[view.unit] + ' (rate now) \u00b7 right-click: limit and raise' },
+    n ? h(Spark, { values: n.spark, kind: 'tokens' }) : null,
+    n ? h('span', { className: 'hermes-tp-chiptext' }, `${fmt(n.tok)} tok/${view.unit}`) : null,
+    n ? h('span', { className: 'hermes-tp-chipsep', 'aria-hidden': true }, ' \u00b7 ') : null,
+    n ? h(Spark, { values: n.cardsSpark, kind: 'cards', className: 'hermes-tp-spark-cards' }) : null,
+    n ? h('span', { className: 'hermes-tp-chiptext' }, `${fmt(n.cards)} cards/${view.unit}`) : h('span', { className: 'hermes-tp-chiptext' }, label),
+    n && n.val != null ? h('span', { className: 'hermes-tp-chipsep', 'aria-hidden': true }, ' \u00b7 ') : null,
+    n && n.val != null && n.valSpark ? h(Spark, { values: n.valSpark, kind: 'value', className: n.val < 0 ? 'hermes-tp-spark-val is-neg' : 'hermes-tp-spark-val' }) : null,
+    n && n.val != null ? h('span', { className: 'hermes-tp-chiptext' }, `${fmtSigned(n.val)} val/${view.unit}`) : null)
+  // Portaled panel/menu events bubble through the titlebar button's React tree, not its DOM tree: stop them so
+  // moving or acting inside the panel/menu never triggers the outer titlebar Tooltip or button handlers.
+  const stop = (e) => e.stopPropagation()
+  // Moving straight from the titlebar button into a portaled child stays inside the button's React tree, so React
+  // skips TooltipTrigger's onPointerLeave; dismiss the trigger tooltip explicitly on portal entry.
+  const leaveTriggerTip = inTitlebar ? (e) => {
+    const btn = triggerRef.current?.closest('button')
+    if (!btn || btn === triggerRef.current) return
+    const fromBtn = e.relatedTarget instanceof Node && btn.contains(e.relatedTarget)
+    const tipState = btn.getAttribute('data-state')
+    if ((fromBtn || (tipState && tipState !== 'closed')) && typeof PointerEvent === 'function') {
+      btn.dispatchEvent(new PointerEvent('pointerout', { bubbles: true, relatedTarget: document.body }))
+    }
+  } : undefined
   return h(Popover, { open, onOpenChange: setOpen },
     h(ContextMenu, { onOpenChange: setMenuOpen },
       h(ContextMenuTrigger, { asChild: true }, h(PopoverTrigger, { asChild: true }, chip)),
-      h(ContextMenuContent, { className: 'hermes-tp-menu', 'data-slot': 'throughput-menu' },
+      h(ContextMenuContent, {
+        className: 'hermes-tp-menu', 'data-slot': 'throughput-menu',
+        onFocus: stop, onClick: stop, onPointerDown: stop, onPointerMove: stop, onPointerUp: stop,
+        onPointerEnter: leaveTriggerTip
+      },
         h(ChipMenu, { throttle: throttleQuery.data || null, failed: throttleQuery.isError && !throttleQuery.data, busy: limitBusy, error: throttleError || burstError, onLimit, onBurst, onEndBurst, openPanel: () => setOpen(true) }))),
     h(PopoverContent, {
       ref: panelRef,
       // Keep focus on the titlebar trigger; portal autofocus otherwise bubbles into its Tooltip.
       onOpenAutoFocus: (e) => e.preventDefault(),
       side: inTitlebar ? 'bottom' : 'top', align: 'end', sticky: 'always', 'aria-label': 'Throughput', className: 'hermes-tp-popover',
-      // Portaled panel events bubble through the titlebar button's React tree, not its DOM tree.
-      onFocus: (e) => e.stopPropagation(),
-      onClick: (e) => e.stopPropagation(),
-      onPointerDown: (e) => e.stopPropagation(),
+      onFocus: stop,
+      onClick: stop,
+      onPointerDown: stop,
+      onPointerMove: stop,
+      onPointerUp: stop,
+      onPointerEnter: leaveTriggerTip,
       onKeyDown: (e) => { if (e.key !== 'Escape') e.stopPropagation() },
       // Close on an outside click (or Escape, or the chip), never because focus or the pointer moved away.
       onFocusOutside: (e) => e.preventDefault(),
@@ -1573,12 +1600,16 @@ export function SessionValuePill({ ctx, sessionId }) {
 
 export const CSS = `
 .hermes-tp-spark{color:var(--ui-green,#3ddc97);flex-shrink:0}
+.hermes-tp-spark-cards{color:var(--ui-blue,#7aa2ff)}
+.hermes-tp-spark-val{color:var(--ui-amber,#f59e0b)}
+.hermes-tp-spark-val.is-neg{color:var(--ui-red,#ef4444)}
 /* Titlebar buttons size descendant SVGs as icons; this SVG is a 34px-wide chart. */
 .hermes-tp-tool .hermes-tp-spark{width:34px!important;height:14px!important}
 .hermes-tp-chiptext{white-space:nowrap;font-variant-numeric:tabular-nums}
+.hermes-tp-chipsep{color:var(--ui-text-quaternary,currentColor);opacity:.6;flex-shrink:0}
 .hermes-tp-tool{padding:0!important}
-.hermes-tp-tbchip{display:inline-flex;align-items:center;justify-content:flex-end;gap:6px;width:100%;height:100%;padding:0 6px;font-size:11px;color:var(--ui-text-tertiary);overflow:hidden}
-.hermes-tp-tbchip .hermes-tp-chiptext{overflow:hidden;text-overflow:ellipsis}
+.hermes-tp-tbchip{display:inline-flex;align-items:center;justify-content:flex-end;gap:5px;width:100%;height:100%;padding:0 6px;font-size:11px;color:var(--ui-text-tertiary);overflow:hidden}
+.hermes-tp-tbchip .hermes-tp-chiptext{overflow:hidden;text-overflow:ellipsis;flex-shrink:0}
 .hermes-tp-tool:hover .hermes-tp-tbchip{color:var(--foreground)}
 .hermes-tp{display:flex;flex-direction:column;gap:6px;padding:6px 4px;font-size:12px;color:var(--ui-text-primary,inherit)}
 .hermes-tp-top{display:flex;align-items:center;gap:8px}
@@ -1779,7 +1810,7 @@ export default {
   description: 'Titlebar chip + panel: tokens, sessions and cards per gateway over time.',
   register(ctx) {
     const style = document.createElement('style')
-    style.textContent = CSS + `.hermes-tp-tool{width:calc(${TITLEBAR_SPAN}*var(--titlebar-control-size,24px))!important}`
+    style.textContent = CSS + `.hermes-tp-tool{width:max-content!important;min-width:calc(${TITLEBAR_SPAN}*var(--titlebar-control-size,24px))!important;max-width:min(440px,45vw)!important}`
     document.head.append(style)
     ctx.onDispose(() => style.remove())
     // Titlebar, left of the llm-split chip; the status bar keeps a fallback for when no titlebar host is mounted.
