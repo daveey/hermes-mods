@@ -182,7 +182,7 @@ _REVIEW_POINT_CUE_RE = re.compile(
 )
 _STOPWORDS = frozenset({
     "the", "and", "for", "with", "that", "this", "from", "into", "when", "only", "also",
-    "non", "blocking", "nit", "suggestion", "minor", "note", "review", "point", "please",
+    "non", "blocking", "nit", "nits", "nitpick", "nitpicks", "suggestion", "minor", "note", "review", "point", "please",
     "fixed", "declined", "follow", "refuted", "should", "must", "could", "would",
 })
 
@@ -270,6 +270,148 @@ def points_answered(read, number, receipt, repo=REPO):
                   '"refuted: <evidence>") posted after the review completed')
 
 
+# Review-label parser retained from the installed authoritative landing helper.
+# Keep its clean-verdict/Markdown/negation semantics on the GitHub-only route too.
+_NIT_PREFIX = re.compile(r"\s*(nit|nits|nitpick)\b", re.IGNORECASE)
+_NON_BLOCKING = re.compile(r"non[- ]?blocking", re.IGNORECASE)
+# Only a negation directly governing the phrase ("no non-blocking findings", "not a non-blocking concern") makes it a
+# verdict; one elsewhere in the clause ("No test for the 404 path (non-blocking).") leaves it a point (PR #1557 review).
+_NEGATION = re.compile(r"\b(no|zero|not(?: an?| any)?|without(?: any)?)\s+(?:(?:new|other|further|remaining|additional) )?$",
+                       re.IGNORECASE)
+# A numeric zero tally counts too: "Findings: none (0 blocking, 0 non-blocking)." is a clean verdict (PR #3071's
+# review 5906175211 forced a pointless reply round). The 0 must be a whole number of its own (text start, whitespace,
+# "(" or "[" before it), judged on the unsplit text: the clause split cuts "1.0" at its dot and leaves a bare "0", so
+# "1.0", "10.0" or "Version 2.0 non-blocking" read as zero and the point landed unanswered (PR #3103 review
+# 5907391083). "1 non-blocking" and "10 non-blocking" stay points.
+_ZERO_TALLY = re.compile(r"(?:^|(?<=[\s(\[]))0+\s+(?:other |further |remaining )?$")
+# Coordinated verdict categories share the negator: "no blocking defects or
+# non-blocking nits". Restrict the intervening noun phrases to verdict categories,
+# not arbitrary prose ("no tests or documentation for this non-blocking defect").
+# Counts, adversatives and sentence boundaries cannot be crossed.
+_VERDICT_CATEGORY = (r"(?:blocking(?:\s+(?:correctness|behaviour))?|cosmetic|production changes|findings?)"
+                     r"(?:\s+(?:defects?|findings?|issues?|nits?|points?|concerns?))?")
+_COORDINATED_NEGATION = re.compile(
+    r"\b(?:(?:no|neither|zero|without(?: any)?)\s+|none\s*,\s*)"
+    r"(?:(?:new|other|further|remaining|additional)\s+)?"
+    r"(?:" + _VERDICT_CATEGORY + r"\s*(?:\b(?:or|and|nor)\b|[,/])\s*)+"
+    r"(?:(?:new|other|further|remaining|additional|actionable)\s+)?$", re.IGNORECASE)
+# The final coordinated member must itself be a verdict category, not a missing
+# "non-blocking test" or a fresh "non-blocking: rename x" clause.
+_VERDICT_TAIL = re.compile(
+    r"(?:\s+(?:(?:cosmetic|minor|actionable)\s+)?"
+    # "defect findings" / "defect issues" is one category noun phrase ("No blocking or non-blocking defect
+    # findings." refused the land of hermes-hub PR #156, an approval with no findings, review 5952758944).
+    r"(?:defects?\s+)?(?:defects?|findings?|issues?|nits?|points?|concerns?|action items?)\b"
+    r"(?:\s+(?:identified|found)(?:\s+in the reviewed change)?|\s+items)?|"
+    r"\s+(?:or|and|nor)\s+(?:nit|blocking|cosmetic)\s+(?:items?|findings?|issues?)\b)?"
+    r"\s*(?:[.!?;)\]]|$)",
+    re.IGNORECASE)
+
+
+def _is_review_point(finding: str, *, verdict_context: bool = False) -> bool:
+    """A finding that asks for an answer: it opens with "Nit" ("Nit:", "Nit (non-blocking):", "Nits", "Nitpick"),
+    or says "non-blocking" not directly negated ("no/zero/0/not a/without [other] non-blocking", the 0 a whole
+    number: "1.0 non-blocking" is a point). "No non-blocking findings." is a verdict, not a point (PR #1540 review);
+    "No test for the 404 path (non-blocking)." is a point."""
+    # A canonical verdict may follow another sentence on the same line. Remove
+    # only that complete sentence, never the rest of the paragraph (which may
+    # still contain a real point).
+    finding, verdicts_removed = re.subn(
+        r"(?:^|(?<=[.!?])\s+|(?<=\n)[ \t]*)(?:Non-blocking:\s*none|Nits?:\s*none(?: new)?)\.(?=\s|$)",
+        "", finding, flags=re.IGNORECASE)
+    if _NO_POINTS.fullmatch(finding):
+        return False
+    # Negation governs only its clause, not a later labelled point. Recognize
+    # clause boundaries, Markdown/list leads and positive count labels together;
+    # otherwise a harmless presentation change can erase an actionable remainder.
+    # Keep unrelated prose-only paragraphs on the existing leading-label path.
+    if _NIT_PREFIX.match(finding) or ((verdict_context or verdicts_removed or _NON_BLOCKING.search(finding)) and re.search(
+            r"(?:^|[.!?;\n])\s*(?:>\s*|[-*+]\s+|\d+[.)]\s+|\[[ xX]\]\s+)*[*_`]*"
+            r"(?:(?:one|two|three|four|five|six|seven|eight|nine|ten|[1-9]\d*)\s+)?"
+            r"(?:nit|nits|nitpicks?)(?=[\W_]|$)|"
+            # An explicit label remains a label with a discourse/count prefix
+            # ("However, one minor **nit:**"). Do not enumerate that free prose.
+            r"(?<!\w)(?:nits?|nitpicks?)(?=[\W_]|$)[*_`]*"
+            r"(?:\s*\([^)]*\)|\s+\d+)?\s*[*_`]*\s*[:—–]", finding, re.IGNORECASE)):
+        return True
+    for m in _NON_BLOCKING.finditer(finding):
+        before = finding[:m.start()]
+        clause = re.split(r"[.;:!?\n]", before)[-1]
+        if not (_NEGATION.search(clause) or _ZERO_TALLY.search(before)
+                or (_COORDINATED_NEGATION.search(clause) and _VERDICT_TAIL.match(finding[m.end():]))):
+            return True
+    return False
+
+# A review-body paragraph or bullet that only says there are none ("Nits: none.", "Non-blocking: n/a").
+_NO_POINTS = re.compile(r"\s*(nits?|nitpicks?|non[- ]?blocking(?: (?:points?|findings?|nits?))?)\s*(\([^)]*\))?\s*:\s*"
+                        r"(none|n/?a|nothing)\s*[.!]?\s*$", re.IGNORECASE)
+_MD_LEAD = re.compile(r"^\s*(?:>\s*)*(?:#{1,6}\s+)?(?:[-*+]\s+|\d+[.)]\s+)?(?:\[[ xX]\]\s+)?")
+# Recognize emphasis before a label even when it wraps a qualifier or the whole
+# item. Never globally strip '*'/'_': point text may contain `**kwargs`.
+_MD_LABEL = re.compile(r"^([*]{1,3}|[_]{1,3})(?=(?:nits?|nitpicks?|non[- ]?blocking)(?:[\W_]|$))", re.IGNORECASE)
+_MD_LABEL_END = re.compile(
+    r"^(?:nits?|nitpicks?|non[- ]?blocking(?: (?:points?|findings?|nits?))?)"
+    r"(?:\s*\([^)]*\)|\s+\d+)?\s*[—–-]?\s*:?", re.IGNORECASE)
+
+
+def _review_body_text(text: str) -> str:
+    # Leads nest ("- > - [ ] Nit: ..."): strip until none is left, or the label behind the second one is never
+    # seen and the item is judged only by whatever verdict sentence shares its paragraph (PR #3592 review 5953020395).
+    while True:
+        stripped = _MD_LEAD.sub("", text, count=1).strip()
+        if stripped == text:
+            break
+        text = stripped
+    opening = _MD_LABEL.match(text)
+    if not opening:
+        return text
+    mark = opening[1]
+    text = text[opening.end():]
+    label = _MD_LABEL_END.match(text)
+    if label and text[label.end():].startswith(mark):
+        text = text[:label.end()] + text[label.end() + len(mark):]
+    elif text.endswith(mark):
+        text = text[:-len(mark)]
+    # An unmatched leading emphasis marker must not hide an actionable label.
+    return text.strip()
+
+
+def review_body_points(body: str) -> list[str]:
+    """The non-blocking points in one GitHub review body: each paragraph or list item that, with its markdown lead
+    (quote, bullet, number, bold) stripped, is a review point by _is_review_point ("Nit (non-blocking): ...", or
+    "non-blocking" un-negated). Why: PR #2571 merged with three such points unanswered. Two were in an earlier
+    approval carried to the merged head by range-diff, one in the final approval's body while its card said only
+    `nits: 1`; ship read only the final card's metadata."""
+    out: list[str] = []
+    for para in re.split(r"\n\s*\n", str(body or "")):
+        lines = para.splitlines()
+        # Splitting an own-line none verdict must not erase the context used to
+        # recognize an adjacent "One nit:" or discourse-prefixed explicit label.
+        # Scope that context to this paragraph, not unrelated prose elsewhere.
+        # Split from a clean coordinated verdict, "- One nit: rename x." has no label of its own that the
+        # classifier accepts, and nothing of the paragraph was left (PR #3592 review 5953153713). So a line of
+        # this paragraph that is itself a clean non-blocking verdict sets the context too, like a canonical none
+        # line. A line that merely mentions non-blocking does not (the frozen corpus pins such paragraphs), and a
+        # later paragraph keeps its own scope ("Approved. One nit: already fixed in the previous round.").
+        verdict_context = any(_NO_POINTS.fullmatch(text) or (_NON_BLOCKING.search(text) and not _is_review_point(text))
+                              for text in map(_review_body_text, lines))
+        items: list[str] = []
+        for line in lines:
+            normalized = _review_body_text(line)
+            if (re.match(r"^\s*(?:>\s*)*(?:[-*+]|\d+[.)])\s+", line) or not items
+                    or _NO_POINTS.fullmatch(normalized)
+                    or _is_review_point(normalized, verdict_context=verdict_context)):
+                # Keep explicit none-verdicts as their own items too: joining a
+                # canonical line onto an unpunctuated header destroys its boundary.
+                items.append(line)
+            else:
+                items[-1] += " " + line.strip()
+        for item in items:
+            s = _review_body_text(item)
+            if s and not _NO_POINTS.match(s) and _is_review_point(s, verdict_context=verdict_context):
+                out.append(s)
+    return list(dict.fromkeys(out))
+
 def extract_review_body_points(all_reviews: list[dict], head: str) -> list[tuple[float, str]]:
     """F3: Extract actionable/non-blocking review-body points from APPROVED, CHANGES_REQUESTED,
     and COMMENTED reviews by BOTH human users and bots."""
@@ -286,17 +428,21 @@ def extract_review_body_points(all_reviews: list[dict], head: str) -> list[tuple
         if not body:
             continue
         at = _epoch(review.get("submitted_at"))
+        points = review_body_points(body)
+        # Preserve the overlay's extra actionable cues, without reclassifying
+        # authoritative clean nit/non-blocking verdicts as findings.
         for raw_line in body.splitlines():
-            line = raw_line.strip()
-            if not line:
+            line = _review_body_text(raw_line)
+            if re.search(r"\b(?:nits?|nitpicks?|non[- ]?blocking)\b", line, re.IGNORECASE):
                 continue
-            m = _REVIEW_POINT_LINE_RE.match(line)
-            actionable = (m and _REVIEW_POINT_CUE_RE.search(m.group(1))) or (
-                _REVIEW_POINT_CUE_RE.search(line) and (":" in line or "?" in line))
-            if actionable:
-                if at is None:
-                    raise Refused("Actionable review body has unreadable submission time")
-                extracted.append((at, m.group(1).strip() if m else line))
+            m = _REVIEW_POINT_LINE_RE.match(raw_line)
+            if (_REVIEW_POINT_CUE_RE.search(line) and
+                    (m or ":" in line or "?" in line)):
+                points.append(line)
+        if points:
+            if at is None:
+                raise Refused("Actionable review body has unreadable submission time")
+            extracted.extend((at, point) for point in dict.fromkeys(points))
     return extracted
 
 
