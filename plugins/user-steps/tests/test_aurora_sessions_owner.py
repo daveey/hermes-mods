@@ -219,3 +219,66 @@ def test_present_session_ids_uses_batch_when_available(tmp_path, monkeypatch):
         "sess-2",
     }
     assert batch_calls == [(["sess-1", "sess-missing", "sess-2", "sess-other"], "default")]
+
+    # Fail closed on exception or malformed non-dict batch return.
+    fake_mod.get_sessions_batch = lambda ids, *, profile_name=None: (_ for _ in ()).throw(RuntimeError("boom"))
+    with pytest.raises(RuntimeError, match="boom"):
+        core._present_session_ids(["sess-1"], home=home)
+    fake_mod.get_sessions_batch = lambda ids, *, profile_name=None: None
+    with pytest.raises(TypeError, match="expected dict"):
+        core._present_session_ids(["sess-1"], home=home)
+
+
+def test_absent_owner_sessions_batch_fail_closed_and_fallback(tmp_path, monkeypatch):
+    home = tmp_path / "hermes-home"
+    _make_hosted_rooms_only_db(home / "state.db")
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    sessions = {
+        "s1": {"id": "s1", "profile_name": "default"},
+        "s_other": {"id": "s_other", "profile_name": "other"},
+    }
+    fake_mod = _install_fake_aurora(monkeypatch, sessions)
+    fake_profiles = types.ModuleType("hermes_cli.profiles")
+    fake_profiles.get_profile_dir = lambda p: str(home)
+    fake_profiles.profile_exists = lambda p: p == "default"
+    monkeypatch.setitem(sys.modules, "hermes_cli.profiles", fake_profiles)
+
+    core = _load("_us_test_core_absent_batch", "core.py")
+    monkeypatch.setattr(core, "_aurora_sessions_active", lambda: True)
+    monkeypatch.setattr(
+        core,
+        "server_owner",
+        lambda sid: {"gatewayId": "install:gw", "profile": "default", "storedSessionId": sid},
+    )
+    owner = {"gatewayId": "install:gw", "profile": "default", "storedSessionId": "s1"}
+
+    # 1. Batch path: s1 present, s_none/s_missing/s_other absent for profile "default".
+    batch_calls = []
+    def fake_batch(ids, *, profile_name=None):
+        batch_calls.append((list(ids), profile_name))
+        return {"s1": sessions["s1"], "s_none": None, "s_other": sessions["s_other"]}
+    fake_mod.get_sessions_batch = fake_batch
+    fake_mod.get_session = lambda sid, **kw: pytest.fail("must use get_sessions_batch when available")
+    assert core._absent_owner_sessions(owner, ["s1", "s_missing", "s_none", "s_other"]) == {
+        "s_missing",
+        "s_none",
+        "s_other",
+    }
+    assert batch_calls == [(["s1", "s_missing", "s_none", "s_other"], "default")]
+
+    # 2. Fail closed (return set()) on exception AND on malformed non-dict return.
+    fake_mod.get_sessions_batch = lambda ids, *, profile_name=None: (_ for _ in ()).throw(RuntimeError("cp down"))
+    assert core._absent_owner_sessions(owner, ["s1", "s_missing"]) == set()
+    fake_mod.get_sessions_batch = lambda ids, *, profile_name=None: None
+    assert core._absent_owner_sessions(owner, ["s1", "s_missing"]) == set()
+
+    # 3. Fallback to per-ID get_session when get_sessions_batch is absent.
+    delattr(fake_mod, "get_sessions_batch")
+    per_id = []
+    def fake_one(sid, *, profile_name=None):
+        per_id.append((sid, profile_name))
+        row = sessions.get(sid)
+        return row if row and row["profile_name"] == profile_name else None
+    fake_mod.get_session = fake_one
+    assert core._absent_owner_sessions(owner, ["s1", "s_missing"]) == {"s_missing"}
+    assert per_id == [("s1", "default"), ("s_missing", "default")]

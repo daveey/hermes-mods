@@ -182,7 +182,7 @@ def read(reader, session, lineage):
         observations = annotated.get('execution_observations') or []
         processes = {r.get('id'): r for r in annotated.get('background_processes') or []}
         subagent_titles: dict[str, str | None] = {}
-        subagent_title_error = False
+        subagent_title_errors: set[str] = set()
         if db is None:
             subagent_wids = list(dict.fromkeys(
                 _obj(obs.get('identity')).get('work_id')
@@ -192,19 +192,29 @@ def read(reader, session, lineage):
             if subagent_wids:
                 try:
                     from hermes_cli import aurora_sessions as _as
-                    if _as.is_aurora_primary_enabled():
-                        batch_fn = getattr(_as, 'get_sessions_batch', None)
-                        if callable(batch_fn):
-                            fetched = batch_fn(subagent_wids) or {}
+                    aurora_enabled = bool(_as.is_aurora_primary_enabled())
+                except Exception:
+                    aurora_enabled = False
+                    subagent_title_errors.update(subagent_wids)
+                if aurora_enabled:
+                    batch_fn = getattr(_as, 'get_sessions_batch', None)
+                    if callable(batch_fn):
+                        try:
+                            fetched = batch_fn(subagent_wids)
+                            if not isinstance(fetched, dict):
+                                raise TypeError(f'get_sessions_batch returned {type(fetched).__name__}')
                             for swid in subagent_wids:
                                 srow = fetched.get(swid)
                                 subagent_titles[swid] = srow.get('title') if isinstance(srow, dict) else None
-                        else:
-                            for swid in subagent_wids:
+                        except Exception:
+                            subagent_title_errors.update(subagent_wids)
+                    else:
+                        for swid in subagent_wids:
+                            try:
                                 srow = _as.get_session(swid)
                                 subagent_titles[swid] = srow.get('title') if isinstance(srow, dict) else None
-                except Exception:
-                    subagent_title_error = True
+                            except Exception:
+                                subagent_title_errors.add(swid)
         for obs in observations:
             identity = _obj(obs.get('identity'))
             kind, wid = identity.get('kind'), identity.get('work_id')
@@ -223,7 +233,7 @@ def read(reader, session, lineage):
                     except Exception:
                         out['input_errors'].append('subagent title unavailable')
                 elif wid:
-                    if subagent_title_error:
+                    if wid in subagent_title_errors:
                         out['input_errors'].append('subagent title unavailable')
                     else:
                         title = subagent_titles.get(wid)

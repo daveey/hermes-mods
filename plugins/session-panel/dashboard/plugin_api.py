@@ -1960,7 +1960,7 @@ class CoreReaders:
                 if callable(batch_fn):
                     fetched = batch_fn(missing_ids)
                     if not isinstance(fetched, dict):
-                        fetched = {}
+                        raise TypeError(f'get_sessions_batch returned {type(fetched).__name__}, expected dict')
                     fetched_at = time.monotonic()
                     for sid in missing_ids:
                         row = fetched.get(sid)

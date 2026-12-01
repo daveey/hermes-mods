@@ -380,7 +380,7 @@ def _present_session_ids(ids, *, home: Optional[Path] = None, db: Optional[Path]
         if callable(batch_fn):
             fetched = batch_fn(wanted, profile_name=profile)
             if not isinstance(fetched, dict):
-                fetched = {}
+                raise TypeError(f"get_sessions_batch returned {type(fetched).__name__}, expected dict")
             return {
                 sid for sid in wanted
                 if isinstance(fetched.get(sid), dict) and _session_matches_profile(fetched[sid], profile)
@@ -5331,8 +5331,11 @@ def _absent_owner_sessions(owner: dict, sessions) -> set:
             if callable(batch_fn):
                 found = batch_fn(sessions, profile_name=owner['profile'])
                 if not isinstance(found, dict):
-                    found = {}
-                return {sid for sid in sessions if sid not in found}
+                    return set()
+                return {
+                    sid for sid in sessions
+                    if not (isinstance(found.get(sid), dict) and _session_matches_profile(found[sid], owner['profile']))
+                }
             absent = set()
             for sid in sessions:
                 if aurora_sessions.get_session(sid, profile_name=owner['profile']) is None:
