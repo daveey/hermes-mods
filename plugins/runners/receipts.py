@@ -78,28 +78,29 @@ def _ro_connect(path, timeout=5):
                 pg = mod.open_user_steps_pg(path, read_only=True, timeout=timeout)
                 if pg is not None:
                     return pg
-        else:
-            # Do not authorize against stale local receipts while #684's bridge
-            # is absent on an Aurora host. Ordinary SQLite installations need no bridge.
-            from .pg_client import _shared, is_live_runners_path
-            shared = _shared()
-            root = Path(os.environ.get('HERMES_HOME') or Path.home() / '.hermes')
-            # Reuse the supported live-path discovery: <home>/user-steps/actions.sqlite3 is live when
-            # <home>/runners/state.sqlite is (default home, HERMES_HOME, or a named profiles/<name> home).
-            store = Path(path).expanduser().resolve()
-            home = store.parent.parent
-            live = store.name == 'actions.sqlite3' and store.parent.name == 'user-steps' \
-                and is_live_runners_path(home / 'runners' / 'state.sqlite')[0]
-            env = {}
-            if live:
-                env = {**shared['read_env_file'](root / '.env'), **shared['read_env_file'](home / '.env')}
-            explicit = os.environ.get('HERMES_AURORA_USER_STEPS', '').strip().lower()
-            force = any(os.environ.get(k, '').strip().lower() in shared['TRUTHY']
-                        for k in ('HERMES_AURORA_USER_STEPS', 'HERMES_AURORA_STORES_FORCE'))
-            primary = any((os.environ.get(k) or env.get(k) or '').strip().lower() in shared['TRUTHY']
-                          for k in ('HERMES_AURORA_PRIMARY', 'HERMES_AURORA_STORES'))
-            if explicit not in shared['FALSY'] and (force or (live and primary)):
-                raise sqlite3.OperationalError('receipt_bridge_unavailable')
+        # A present bridge may decline a path (including named profiles).
+        # Apply the Aurora fence before EVERY SQLite fallback, not just when absent.
+        # Ordinary SQLite installations need no bridge; Aurora receipts must not
+        # authorize against a stale local store when that bridge is unavailable.
+        from .pg_client import _shared, is_live_runners_path
+        shared = _shared()
+        root = Path(os.environ.get('HERMES_HOME') or Path.home() / '.hermes')
+        # Reuse the supported live-path discovery: <home>/user-steps/actions.sqlite3 is live when
+        # <home>/runners/state.sqlite is (default home, HERMES_HOME, or a named profiles/<name> home).
+        store = Path(path).expanduser().resolve()
+        home = store.parent.parent
+        live = store.name == 'actions.sqlite3' and store.parent.name == 'user-steps' \
+            and is_live_runners_path(home / 'runners' / 'state.sqlite')[0]
+        env = {}
+        if live:
+            env = {**shared['read_env_file'](root / '.env'), **shared['read_env_file'](home / '.env')}
+        explicit = os.environ.get('HERMES_AURORA_USER_STEPS', '').strip().lower()
+        force = any(os.environ.get(k, '').strip().lower() in shared['TRUTHY']
+                    for k in ('HERMES_AURORA_USER_STEPS', 'HERMES_AURORA_STORES_FORCE'))
+        primary = any((os.environ.get(k) or env.get(k) or '').strip().lower() in shared['TRUTHY']
+                      for k in ('HERMES_AURORA_PRIMARY', 'HERMES_AURORA_STORES'))
+        if explicit not in shared['FALSY'] and (force or (live and primary)):
+            raise sqlite3.OperationalError('receipt_bridge_unavailable')
     except Exception as exc:
         # Bridge import/network/contract failures must never fall back to SQLite.
         raise sqlite3.OperationalError('receipt_bridge_unavailable') from exc
