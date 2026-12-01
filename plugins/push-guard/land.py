@@ -228,6 +228,15 @@ def _point_addressed_by_replies(index: int, point: str, total: int, reply_bodies
             line_words = _point_keywords(line)
             if keywords and keywords <= line_words:
                 return True
+            if not keywords:
+                # A labelled point consisting only of common words still needs
+                # an answerable identity. Require its complete token sequence,
+                # not an ordinal or an arbitrary disposition-only reply.
+                quoted = re.findall(r"[A-Za-z0-9_]+", point.lower())
+                words = re.findall(r"[A-Za-z0-9_]+", line.lower())
+                if quoted and any(words[i:i + len(quoted)] == quoted
+                                  for i in range(len(words) - len(quoted) + 1)):
+                    return True
     return False
 
 
