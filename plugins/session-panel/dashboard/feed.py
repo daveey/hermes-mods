@@ -657,6 +657,7 @@ class Feed:
         self._decision_failures.discard(s)
         self._decision_result_seq.pop(s, None)
         self._decision_seen.pop(s, None)
+        self._forget_lane_failures(s)
         self.interest.pop(s, None)
         self._panel_stamps.pop(s, None)
         self._reconcile_stamps.pop(s, None)
@@ -1036,18 +1037,19 @@ class Feed:
                         if not isinstance(fresh, dict) or not isinstance(fresh.get('processes'), list) or 'outcome_json' not in fresh:
                             raise ValueError('incomplete runtime inputs')
                         inputs = {**inputs, **fresh}
-                    if decision_error is None:
-                        with self.lock:
-                            if self._decision_result(s, base, seq, failed=False):
-                                self._decision_seen[s] = (stamp, now)
+                    # Settle availability before publishing: _publish_wire evaluates freshness at
+                    # publication, so a failed read must already be recorded or the new revision
+                    # is pushed as trusted. The CAS still holds: canonical_seq has not advanced yet.
+                    with self.lock:
+                        if self._decision_result(s, base, seq, failed=decision_error is not None) \
+                                and decision_error is None:
+                            self._decision_seen[s] = (stamp, now)
                     update = {k: inputs[k] for k in ('outcome_json', 'requests')}
                     if 'processes' in inputs:
                         update['processes'] = inputs['processes']
                     carried = {k: v for k, v in base.items() if k != 'processes'}
                     count += len(self._publish({s: {**carried, **update, 'canonical_seq': seq}}, canonical_only=True))
                     if decision_error is not None:
-                        with self.lock:
-                            self._decision_result(s, base, seq, failed=True)
                         self._note_lane_failure('decision', s, decision_error)
                     else:
                         self._note_lane_recovered('decision', s)
@@ -1073,6 +1075,8 @@ class Feed:
                         if s in runtime_due:
                             attempts = retry.get(s, (0, 0))[0] + 1
                             retry[s] = (attempts, now + min(RUNTIME_REPROBE_S, 0.1 * 2 ** min(attempts - 1, 16)))
+                    if decision_error is not None:
+                        self._note_lane_failure('decision', s, decision_error)
                     self._note_lane_failure('runtime' if s in runtime_due else 'decision', s, exc)
             if not self.stopped.is_set():
                 self._decision_files = moved if stamps else None
@@ -1131,16 +1135,22 @@ class Feed:
             return None
 
     def _note_lane_failure(self, lane: str, session: str, exc: BaseException) -> None:
-        """A per-chat canonical/runtime read failure: WARNING once per streak (then every LANE_WARN_EVERY_S).
+        """A per-chat canonical/runtime read failure: at most one WARNING per LANE_WARN_EVERY_S.
 
         [t_ac5b75b41785415c] These failures were logged at DEBUG only, so a chat whose process evidence
-        stayed frozen for 40 minutes left no trace in errors.log. Unknown, never silent."""
+        stayed frozen for 40 minutes left no trace in errors.log. Unknown, never silent. The last-warned
+        time outlives recovery, so a flapping source (fail/succeed alternation) stays rate-limited."""
         now = time.monotonic()
         with self.lock:
             streaks = self.__dict__.setdefault('_lane_failures', {})
-            count, warned = streaks.get((lane, session), (0, None))
+            last = self.__dict__.setdefault('_lane_warned', {})
+            key = (lane, session)
+            count, loud_streak = streaks.get(key, (0, False))
+            warned = last.get(key)
             loud = warned is None or now - warned >= LANE_WARN_EVERY_S
-            streaks[(lane, session)] = (count + 1, now if loud else warned)
+            if loud:
+                last[key] = now
+            streaks[key] = (count + 1, loud_streak or loud)
         if loud:
             log.warning('session-panel %s capture failed for %s (%d in a row): %s', lane, session, count + 1,
                         f'{type(exc).__name__}: {exc}'[:300])
@@ -1152,8 +1162,14 @@ class Feed:
             return
         with self.lock:
             streak = streaks.pop((lane, session), None)
-        if streak is not None:
+        if streak is not None and streak[1]:  # only a streak that warned announces its recovery
             log.info('session-panel %s capture recovered for %s after %d failures', lane, session, streak[0])
+
+    def _forget_lane_failures(self, session: str) -> None:
+        for name in ('_lane_failures', '_lane_warned'):
+            table = self.__dict__.get(name) or {}
+            for key in [k for k in table if k[1] == session]:
+                table.pop(key, None)
 
     def _settle_runtime_clocks(self, now: float) -> None:
         """Arm the runtime lane's next wake from per-chat state. Caller holds self.lock.
