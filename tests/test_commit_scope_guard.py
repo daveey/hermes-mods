@@ -35,6 +35,18 @@ class Classifier(unittest.TestCase):
         mods, _ = csg.check(["M\tskills/devops/a/SKILL.md", "M\tskills/devops/b/SKILL.md"])
         self.assertEqual(sorted(mods), ["a", "b"])
 
+    def test_check_stash_overlaps(self):
+        stashes = [
+            ("stash@{0}", "WIP on main: split", ["desktop-plugins/throughput/plugin.js", "README.md"]),
+            ("stash@{1}", "WIP on main: other", ["plugins/other/foo.py"]),
+        ]
+        self.assertEqual(
+            csg.check_stash_overlaps({"throughput"}, stashes),
+            [("stash@{0}", "WIP on main: split", ["throughput"], ["desktop-plugins/throughput/plugin.js"])],
+        )
+        self.assertEqual(csg.check_stash_overlaps({"session-panel"}, stashes), [])
+        self.assertEqual(csg.check_stash_overlaps(set(), stashes), [])
+
 
 class Hook(unittest.TestCase):
     def setUp(self):
@@ -86,6 +98,70 @@ class Hook(unittest.TestCase):
         self.g("add", ".")
         r = self.commit(HERMES_MODS_ALLOW_MULTI_MOD="1")
         self.assertEqual(r.returncode, 0, r.stderr)
+
+    def test_retained_stash_overlapping_mod_refused_even_with_allow_multi_mod(self):
+        self.write("desktop-plugins/throughput/plugin.js", "v1\n")
+        self.g("add", "desktop-plugins/throughput/plugin.js")
+        self.g("-c", "core.hooksPath=/dev/null", "commit", "-qm", "add throughput")
+        self.write("desktop-plugins/throughput/plugin.js", "v2\n")
+        stash = self.g("stash", "push", "-m", "throughput-code")
+        self.assertEqual(stash.returncode, 0, stash.stderr)
+        self.write("desktop-plugins/throughput/tests/throughput.test.mjs", "// test\n")
+        self.g("add", "desktop-plugins/throughput/tests/throughput.test.mjs")
+
+        r = self.commit()
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("stash@{0}", r.stderr)
+        self.assertIn("throughput-code", r.stderr)
+        self.assertIn("throughput", r.stderr)
+        self.assertIn("desktop-plugins/throughput/plugin.js", r.stderr)
+        self.assertIn("HERMES_MODS_IGNORE_STASH=1", r.stderr)
+
+        # HERMES_MODS_ALLOW_MULTI_MOD=1 must NOT bypass the retained-stash guard.
+        r2 = self.commit(HERMES_MODS_ALLOW_MULTI_MOD="1")
+        self.assertNotEqual(r2.returncode, 0)
+        self.assertIn("stash@{0}", r2.stderr)
+        self.assertIn("HERMES_MODS_IGNORE_STASH=1", r2.stderr)
+
+        # Explicit HERMES_MODS_IGNORE_STASH=1 allows the commit.
+        r3 = self.commit(HERMES_MODS_IGNORE_STASH="1")
+        self.assertEqual(r3.returncode, 0, r3.stderr)
+
+    def test_retained_untracked_stash_overlapping_mod_refused(self):
+        self.write("desktop-plugins/throughput/plugin.js", "untracked\n")
+        stash = self.g("stash", "push", "-u", "-m", "untracked-throughput")
+        self.assertEqual(stash.returncode, 0, stash.stderr)
+        self.write("desktop-plugins/throughput/tests/throughput.test.mjs", "// test\n")
+        self.g("add", "desktop-plugins/throughput/tests/throughput.test.mjs")
+        r = self.commit()
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("stash@{0}", r.stderr)
+        self.assertIn("desktop-plugins/throughput/plugin.js", r.stderr)
+
+    def test_retained_stash_in_unrelated_mod_allowed(self):
+        self.write("plugins/other/foo.py", "x = 1\n")
+        self.g("add", "plugins/other/foo.py")
+        self.g("-c", "core.hooksPath=/dev/null", "commit", "-qm", "add other")
+        self.write("plugins/other/foo.py", "x = 2\n")
+        stash = self.g("stash", "push", "-m", "other-mod-work")
+        self.assertEqual(stash.returncode, 0, stash.stderr)
+        self.write("desktop-plugins/throughput/plugin.js", "v1\n")
+        self.g("add", "desktop-plugins/throughput/plugin.js")
+        r = self.commit()
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+    def test_staged_from_stdin_skips_stash_unless_check_stash(self):
+        self.write("desktop-plugins/throughput/plugin.js", "untracked\n")
+        stash = self.g("stash", "push", "-u", "-m", "stdin-test")
+        self.assertEqual(stash.returncode, 0, stash.stderr)
+        stdin_data = "A\tdesktop-plugins/throughput/tests/throughput.test.mjs\n"
+        r1 = subprocess.run([sys.executable, str(GUARD), "--staged-from-stdin"],
+                            cwd=self.repo, input=stdin_data, capture_output=True, text=True, env=ENV)
+        self.assertEqual(r1.returncode, 0, r1.stderr)
+        r2 = subprocess.run([sys.executable, str(GUARD), "--staged-from-stdin", "--check-stash"],
+                            cwd=self.repo, input=stdin_data, capture_output=True, text=True, env=ENV)
+        self.assertNotEqual(r2.returncode, 0)
+        self.assertIn("stash@{0}", r2.stderr)
 
 
 if __name__ == "__main__":
