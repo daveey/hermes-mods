@@ -48,6 +48,20 @@ run. Without this, the child's task list stayed empty while it waited on the car
 - `GET /ping` reports `api: 3` (2 = auto + `/kanban`, 3 = `/spun`). Against an older backend (the plugin updated, but the backend not restarted yet), the
   desktop half skips the auto check and hides the Kanban button. Restart the backend (or the app) after updating.
 
+## Aurora-primary behavior
+
+For the default session store and Kanban home, Aurora-primary mode reads sessions/messages and creates
+cards through the Aurora clients without opening SQLite. Explicit alternate stores retain their legacy
+paths. Missing optional clients and service failures return bounded errors (per card for creation);
+only a successful absent-session lookup is reported as `unknown session`.
+
+Aurora card linking does not mutate `metadata.linked_sessions` as a substitute for supported adoption.
+It requires an explicitly supplied `next_step` adapter that returns a complete supported adoption command.
+Without one (including when only a runner is supplied), it reports `ok: false` and asks for supported card
+adoption and child-chat task-list confirmation. The legacy `adopt_next_step` resolver reads local SQLite
+and is deliberately not called in Aurora mode. A successful command exit is reported as command success,
+not independent proof of task-list visibility. Lookup failures are reported rather than silently skipped.
+
 ## Tests
 
 ```bash
