@@ -43,6 +43,24 @@ def _clean_pg(pg):
                 cur.execute(f'TRUNCATE TABLE {tbl}')
 
 
+class MigrationBudgetContractTests(unittest.TestCase):
+    def test_bulk_budget_is_transaction_local_after_bounded_advisory_lock(self):
+        from unittest.mock import MagicMock
+        fake = MagicMock()
+        cur = fake._connection.return_value.__enter__.return_value.cursor.return_value.__enter__.return_value
+        cur.fetchone.return_value = ('0',)
+        with tempfile.TemporaryDirectory() as tmp:
+            sq = store_mod.Store(Path(tmp) / 'series.sqlite')
+            with patch.object(mig_mod, '_load_pkg', return_value=pkg), \
+                 patch.object(pg_mod, 'PgStore', return_value=fake):
+                mig_mod.migrate(sq.path, 'postgresql://127.0.0.1/test', now=300)
+        statements = [call.args[0] for call in cur.execute.call_args_list]
+        self.assertEqual(statements[0], 'SELECT pg_advisory_xact_lock(%s)')
+        self.assertEqual(statements[1], "SET LOCAL statement_timeout = '5min'")
+        self.assertFalse(any('lock_timeout' in sql for sql in statements))
+        fake.close.assert_called_once_with()
+
+
 @unittest.skipUnless(_pg_available(), f'Local Postgres not reachable at {TEST_PG_DSN}')
 class PgStoreIntegrationTests(unittest.TestCase):
     def setUp(self):
@@ -52,6 +70,55 @@ class PgStoreIntegrationTests(unittest.TestCase):
     def tearDown(self):
         _clean_pg(self.pg)
         self.pg.close()
+
+    def test_bulk_migration_budget_is_local_and_replay_is_idempotent(self):
+        import sqlite3
+        import time
+        now = time.time()
+        count = 600_000
+        with tempfile.TemporaryDirectory() as tmp:
+            sq = store_mod.Store(Path(tmp) / 'series.sqlite')
+            # Valid append-only telemetry retains identities and aggregates,
+            # not one contribution per ingest-only event.
+            with sqlite3.connect(sq.path) as db:
+                db.executemany('INSERT INTO identities VALUES (?, ?)',
+                               ((f'bulk-{i:09d}', now - 120) for i in range(count)))
+                db.execute('INSERT INTO hist VALUES (?, ?, ?, ?, ?)',
+                           ('ui.session_switch', 'test', int((now - 120) // 3600 * 3600), 100, count))
+                db.execute('INSERT INTO hist_min VALUES (?, ?, ?, ?, ?)',
+                           ('ui.session_switch', 'test', int((now - 120) // 60 * 60), 100, count))
+            # Reuse the same physical pooled connection after migration so
+            # restoration proves SET LOCAL, not a fresh online connection.
+            with patch.object(mig_mod, '_load_pkg', return_value=pkg), \
+                 patch.object(pg_mod, 'PgStore', return_value=self.pg), \
+                 patch.object(self.pg, 'close'):
+                first = mig_mod.migrate(sq.path, TEST_PG_DSN, now=now)
+                self.assertEqual(first['latency_identities']['inserted'], count)
+                second = mig_mod.migrate(sq.path, TEST_PG_DSN, now=now)
+                self.assertEqual(second['latency_identities']['inserted'], 0)
+                self.assertEqual(second['latency_identities']['pg_total'], count)
+            with self.pg._connection() as conn:
+                self.assertEqual(conn.execute('SHOW statement_timeout').fetchone()[0], '2s')
+                self.assertEqual(conn.execute('SHOW lock_timeout').fetchone()[0], '2s')
+            self.assertEqual(self.pg.view('ui.session_switch', now - 3600, now)['n'], count)
+
+    def test_bulk_migration_failure_rolls_back_all_copied_rows_and_budget(self):
+        import sqlite3
+        with tempfile.TemporaryDirectory() as tmp:
+            sq = store_mod.Store(Path(tmp) / 'series.sqlite')
+            with sqlite3.connect(sq.path) as db:
+                db.execute("INSERT INTO identities VALUES ('valid-before-failure', 100)")
+                # Fail in a later table, after the identity INSERT succeeded.
+                db.execute("INSERT INTO hist VALUES ('bad', 'test', 0, 1, 'not-an-integer')")
+            with patch.object(mig_mod, '_load_pkg', return_value=pkg), \
+                 patch.object(pg_mod, 'PgStore', return_value=self.pg), \
+                 patch.object(self.pg, 'close'):
+                with self.assertRaises(store_mod.StoreUnavailable):
+                    mig_mod.migrate(sq.path, TEST_PG_DSN, now=300)
+            with self.pg._connection() as conn:
+                self.assertEqual(conn.execute('SELECT COUNT(*) FROM latency_identities').fetchone()[0], 0)
+                self.assertEqual(conn.execute('SHOW statement_timeout').fetchone()[0], '2s')
+                self.assertEqual(conn.execute('SHOW lock_timeout').fetchone()[0], '2s')
 
     def test_migration_preserves_partial_minute_coverage(self):
         with tempfile.TemporaryDirectory() as tmp:
