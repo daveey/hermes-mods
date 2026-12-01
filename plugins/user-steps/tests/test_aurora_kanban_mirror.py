@@ -82,11 +82,18 @@ def test_aurora_kanban_mirror_projects_withdraws_and_delivers_without_kanban_db(
         "block_kind": "needs_input",
         "owning_session_id": "sess_1",
         "blocking_question": json.dumps({
-            "action": "Pick A or B",
+            "action": "Choose deployment target for release #140",
             "interaction": "reply",
+            "scope": (
+                "Situation: Staging checks passed and production is ready for release #140.\n"
+                "Options:\n"
+                "A) Deploy to production now: ships immediately; reversible via rollback.\n"
+                "B) Hold in staging: waits for tomorrow's window; zero risk.\n"
+                "Recommend: A - all checks are green."
+            ),
             "choices": [
-                {"label": "Option A", "value": "A"},
-                {"label": "Option B", "value": "B"},
+                {"label": "A: Deploy to production now (recommended)", "value": "A"},
+                {"label": "B: Hold in staging", "value": "B"},
             ],
         }),
         "blocking_choices": [],
@@ -140,7 +147,7 @@ def test_aurora_kanban_mirror_projects_withdraws_and_delivers_without_kanban_db(
         reqs = store.requests(owner)
         assert len(reqs) == 1
         assert reqs[0]["state"] == "open"
-        assert "Pick A or B" in reqs[0]["scope"]["markdown"] or "Approve deploy" in reqs[0]["title"]
+        assert "Choose deployment target" in reqs[0]["scope"]["markdown"] or "Approve deploy" in reqs[0]["title"]
         assert not nonexistent_kanban.exists()
 
         # 2. When card is released (-> ready) in Aurora, reconcile withdraws the ask automatically!
@@ -176,6 +183,112 @@ def test_aurora_kanban_mirror_projects_withdraws_and_delivers_without_kanban_db(
         assert cp.cards["t_live_1"]["status"] == "ready"
         assert ("t_live_1", "unblock") in cp.actions
         assert not nonexistent_kanban.exists()
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_aurora_kanban_mirror_demotes_hollow_card_ask_and_preserves_metadata_brief(tmp_path: Path, monkeypatch):
+    cp = _FakeAuroraKanbanCP()
+    cp.sessions["sess_2"] = {"id": "sess_2", "parent_session_id": None, "end_reason": None, "source": "desktop"}
+    # Card 1: stripped Aurora blocking_question pointing to comments with empty choices -> must demote to needs_context
+    cp.cards["t_hollow_1"] = {
+        "id": "t_hollow_1",
+        "title": "BB CI: implement reviewed Setup coverage prerequisite and prove production reuse",
+        "status": "blocked",
+        "block_kind": "needs_input",
+        "owning_session_id": "sess_2",
+        "blocking_question": (
+            "1) Read the Situation and Options on this card (or comments 21321 and 21454).\n"
+            "2) Reply A, B or C (C recommended) in this chat, or comment it on the card.\n"
+            "3) Unblock the card."
+        ),
+        "blocking_choices": [],
+        "updated_at": "2026-12-01T03:03:38+00:00",
+        "metadata": {},
+    }
+    # Card 2: full human_request preserved in metadata -> stays open with real options & recommendation
+    cp.cards["t_full_1"] = {
+        "id": "t_full_1",
+        "title": "BB CI: full brief preserved",
+        "status": "blocked",
+        "block_kind": "needs_input",
+        "owning_session_id": "sess_2",
+        "blocking_question": "Choose how to resolve BB CI reuse",
+        "blocking_choices": [
+            {"label": "A: Close card with PR #1033 landed", "value": "A"},
+            {"label": "B: Expand scope to workflow redesign", "value": "B"},
+            {"label": "C: Fix AudioBridgeHandoffTests first (recommended)", "value": "C"},
+        ],
+        "updated_at": "2026-12-01T03:05:00+00:00",
+        "metadata": {
+            "human_request": {
+                "action": "Choose how to resolve BB CI reuse",
+                "why_human": "Tried: measured releases #137-#139. Only you can: change card scope.",
+                "interaction": "reply",
+                "scope": (
+                    "Situation: PR #1033 landed, but releases #137-#139 fell back and failed on AudioBridgeHandoffTests.\n"
+                    "Options:\n"
+                    "A) Close card with PR #1033 landed: marks Setup done; reuse stays open.\n"
+                    "B) Expand scope to workflow redesign: changes CI workflow; higher effort.\n"
+                    "C) Fix AudioBridgeHandoffTests first: unblocks red releases; smallest blast radius.\n"
+                    "Recommend: C - gets green releases before redesigning reuse."
+                ),
+                "choices": [
+                    {"label": "A: Close card with PR #1033 landed", "value": "A"},
+                    {"label": "B: Expand scope to workflow redesign", "value": "B"},
+                    {"label": "C: Fix AudioBridgeHandoffTests first (recommended)", "value": "C"},
+                ],
+            }
+        },
+    }
+
+    class Handler(BaseHTTPRequestHandler):
+        def _run(self, method: str):
+            length = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(length).decode("utf-8")) if length else None
+            status, payload = cp.handle(method, self.path, body)
+            raw = json.dumps(payload).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def do_GET(self):
+            self._run("GET")
+
+        def do_POST(self):
+            self._run("POST")
+
+        def log_message(self, *_):
+            pass
+
+    server = HTTPServer(("127.0.0.1", 0), Handler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        monkeypatch.setenv("HERMES_AURORA_KANBAN", "1")
+        monkeypatch.setenv("HERMES_AURORA_KANBAN_FORCE", "1")
+        monkeypatch.setenv("HERMES_AURORA_CP_URL", f"http://127.0.0.1:{port}")
+        monkeypatch.setenv("HERMES_AURORA_USER_STEPS", "0")
+
+        core = _load("us_core_akm2", "core.py")
+        km = _load("us_km_akm2", "kanban_mirror.py")
+        store = core.ActionStore(tmp_path / "actions2.sqlite3")
+        mirror = km.Mirror(core, store, boards={"default": tmp_path / "never.db"})
+        owner = {"gatewayId": "gw-1", "profile": "default", "storedSessionId": "sess_2"}
+        mirror.reconcile(owner)
+
+        by_card = {r["scope"]["sourceRefs"][0]["id"]: r for r in store.requests(owner)}
+        assert by_card["t_hollow_1"]["state"] == "needs_context"
+        assert "hollow_meta_reference" in by_card["t_hollow_1"].get("brief_gaps", [])
+        assert "mismatched_fallback_choices" in by_card["t_hollow_1"].get("brief_gaps", [])
+
+        assert by_card["t_full_1"]["state"] == "open"
+        assert len(by_card["t_full_1"]["brief"]["options"]) == 3
+        assert by_card["t_full_1"]["brief"]["recommendation"]["letter"] == "C"
     finally:
         server.shutdown()
         server.server_close()

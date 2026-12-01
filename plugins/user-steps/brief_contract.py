@@ -111,9 +111,17 @@ _META_REF_POINTER = re.compile(
     r"\b(?:see\s+above|listed\s+above|mentioned\s+above|from\s+earlier|"
     r"in\s+the\s+(?:last|previous|prior|earlier)\s+(?:step\s+cards?|messages?|repl(?:y|ies)|turns?|cards?)|"
     r"in\s+your\s+(?:for\s+you|action)\s+(?:queue|list|strip)|"
-    r"above\s+questions?|those\s+questions?|the\s+two\s+questions?|the\s+\d+\s+questions?)\b",
+    r"above\s+questions?|those\s+questions?|the\s+two\s+questions?|the\s+\d+\s+questions?|"
+    r"read\s+the\s+(?:situation|options?|details?|brief)(?:\s+and\s+\w+)?\s+on\s+this\s+card|"
+    r"(?:situation|options?)\s+on\s+this\s+card|"
+    r"(?:see|read|check|in|or)\s+comments?\s+#?\d+)\b",
     re.I,
 )
+_LETTERED_PICK_PROMPT = re.compile(
+    r"\b(?:reply|respond|pick|choose|select|answer)\s+(?:option\s+)?[A-F](?:\s*,\s*[A-F])*\s*(?:,?\s*or\s+[A-F])\b",
+    re.I,
+)
+_FALLBACK_UNBLOCK_LABELS = frozenset({"unblock", "archive", "release", "keep parked"})
 _GENERIC_EMPTY_INPUT = re.compile(
     r"^(?:answer\s+in\s+your\s+own\s+words|reply\s+in\s+your\s+own\s+words|"
     r"please\s+respond|let\s+me\s+know|your\s+call|your\s+input(?:\s+needed)?|"
@@ -549,7 +557,7 @@ def _is_bare_code_label(label: str) -> bool:
 
 
 def is_hollow_meta_reference(text: str, span: str = "", paragraph: str = "", questions: list[str] | None = None) -> bool:
-    """True when the ask only mentions questions/steps without actually stating them."""
+    """True when the ask only mentions questions/steps/card comments without actually stating them inline."""
     qs = list(questions) if questions is not None else extract_questions(paragraph or text, span=span)
     if qs:
         return False
@@ -557,7 +565,14 @@ def is_hollow_meta_reference(text: str, span: str = "", paragraph: str = "", que
     flat = _flat(combined)
     if not flat:
         return False
-    return bool(_META_REF_ASK.search(flat) or _META_REF_POINTER.search(flat))
+    if not (_META_REF_ASK.search(flat) or _META_REF_POINTER.search(flat)):
+        return False
+    # If the body actually carries inline Situation/Options sections (e.g. a complete brief whose
+    # action line happens to mention "Read the Situation and Options on this card"), it is NOT hollow.
+    secs = extract_sections(combined)
+    if len(_flat(secs.get("situation", ""))) >= 20 and len(parse_option_definitions(secs.get("options", ""))) >= 2:
+        return False
+    return True
 
 
 def _has_concrete_input_prompt(text: str, span: str, scope_markdown: str) -> bool:
@@ -850,6 +865,18 @@ def validate_brief(
             if all(_is_bare_code_label(o.get("label", "")) for o in real_opts):
                 gaps.append("opaque_option_labels")
                 blocking.append("opaque_option_labels")
+            # Detect lettered-choice text ("Reply A, B or C") paired only with generic fallback
+            # Unblock/Archive buttons and no inline option descriptions.
+            combined_ask = "\n".join(x for x in (text, span, scope_markdown) if x)
+            opt_labels_low = {_flat(o.get("label", "")).casefold() for o in real_opts}
+            if (
+                _LETTERED_PICK_PROMPT.search(combined_ask)
+                and opt_labels_low
+                and opt_labels_low <= _FALLBACK_UNBLOCK_LABELS
+                and not any(str(o.get("consequence") or "").strip() for o in real_opts)
+            ):
+                gaps.append("mismatched_fallback_choices")
+                blocking.append("mismatched_fallback_choices")
             if not any(str(o.get("consequence") or "").strip() for o in real_opts):
                 gaps.append("missing_option_consequences")
             if not context and not questions:

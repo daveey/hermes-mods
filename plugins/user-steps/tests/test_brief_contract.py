@@ -622,3 +622,40 @@ def test_validate_action_rejects_malformed_brief_and_frame_respects_brief_guard(
     view = store.view(OWNER, created["requestId"])
     assert view["brief"]["version"] == 1
     assert view["brief"]["questions"] == ["What port should I use?"]
+
+
+def test_card_pointer_meta_ref_and_mismatched_fallback_choices():
+    # Hollow ask pointing to card/comments with fallback Unblock/Archive choices -> blocking gaps!
+    hollow_md = (
+        "1) Read the Situation and Options on this card (or comments 21321 and 21454).\n"
+        "2) Reply A, B or C (C recommended) in this chat, or comment it on the card.\n"
+        "3) Unblock the card."
+    )
+    fallback_choices = [
+        {"id": "card-0", "label": "Unblock", "effect": "answer"},
+        {"id": "card-1", "label": "Archive", "effect": "answer"},
+    ]
+    bc = core._brief_contract
+    brief = bc.build_brief(kind="choice", title="BB CI reuse", scope_markdown=hollow_md, choices=fallback_choices)
+    gaps, blocking = bc.validate_brief(brief, "choice", hollow_md, choices=fallback_choices, text="BB CI reuse")
+    assert "hollow_meta_reference" in blocking
+    assert "mismatched_fallback_choices" in blocking
+
+    # Same action line WITH inline Situation/Options/Recommend and real choices -> passes cleanly!
+    full_md = (
+        hollow_md
+        + "\n\nSituation: PR #1033 landed, but releases #137-#139 fell back and failed on AudioBridgeHandoffTests.\n"
+        + "Options:\n"
+        + "A) Close card with Setup landed: leaves reuse open; reversible.\n"
+        + "B) Expand scope to workflow redesign: requires CI changes; medium cost.\n"
+        + "C) Split out AudioBridgeHandoffTests fix first: unblocks red releases; small scope.\n"
+        + "Recommend: C - unblocks releases first."
+    )
+    real_choices = [
+        {"id": "card-0", "label": "A: Close card with Setup landed", "effect": "answer"},
+        {"id": "card-1", "label": "B: Expand scope to workflow redesign", "effect": "answer"},
+        {"id": "card-2", "label": "C: Split out AudioBridgeHandoffTests fix first (recommended)", "effect": "answer"},
+    ]
+    full_brief = bc.build_brief(kind="choice", title="BB CI reuse", scope_markdown=full_md, choices=real_choices)
+    _, full_blocking = bc.validate_brief(full_brief, "choice", full_md, choices=real_choices, text="BB CI reuse")
+    assert full_blocking == []

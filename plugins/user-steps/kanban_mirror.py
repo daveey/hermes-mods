@@ -1113,24 +1113,33 @@ class Mirror:
             human_request=hr,
             overdue=bool(snap.get("overdue")),
         )
-        return self.core.validate_action(
-            dict(
-                schemaVersion=2,
-                owner=owner,
-                requestId=rid,
-                revision=1,
-                kind="choice",
-                title=snap["title"],
-                scope=dict(markdown=markdown, complete=True, sourceRefs=[ref]),
-                limits=[],
-                exclusions=[],
-                outcomes=dict(answer="Record the selected value on the source card."),
-                choices=choices,
-                aliases=[],
-                state="open",
-                brief=brief,
-            )
+        all_gaps, blocking_gaps = self.core._brief_contract.validate_brief(
+            brief,
+            "choice",
+            markdown,
+            choices=choices,
+            text=snap["title"],
         )
+        req_state = "needs_context" if blocking_gaps else "open"
+        req_payload = dict(
+            schemaVersion=2,
+            owner=owner,
+            requestId=rid,
+            revision=1,
+            kind="choice",
+            title=snap["title"],
+            scope=dict(markdown=markdown, complete=not blocking_gaps, sourceRefs=[ref]),
+            limits=[],
+            exclusions=[],
+            outcomes=dict(answer="Record the selected value on the source card."),
+            choices=choices,
+            aliases=[],
+            state=req_state,
+            brief=brief,
+        )
+        if blocking_gaps:
+            req_payload["brief_gaps"] = all_gaps
+        return self.core.validate_action(req_payload)
 
     def views(self, owners, *, include_withdrawn=False):
         """Capture all owner presentation inputs once; project only after closing SQL.
