@@ -109,6 +109,17 @@ def test_enrollment_discovery_missing_config_is_not_an_outage(disk_api):
     assert response.json() == {'contract_version': 1, 'profile': 'example', 'enrolled': False, 'capabilities': []}
 
 
+def test_enrollment_omits_unsupported_aurora_refresh_and_verify(disk_api, monkeypatch):
+    api, client, _, _, _, _ = disk_api
+    backend = api.service()
+    monkeypatch.setattr(backend, 'supports_refresh', lambda: False)
+    monkeypatch.setattr(api, 'service', lambda: backend)
+    response = client.get(PREFIX + '/enrollment', headers=TOKEN)
+    assert response.status_code == 200
+    assert 'refresh' not in response.json()['capabilities']
+    assert 'verify' not in response.json()['capabilities']
+
+
 def test_enrollment_discovery_reports_owner_without_store(disk_api):
     _, client, path, _, config, _ = disk_api
     (path.parent / 'runners/state.sqlite').unlink()

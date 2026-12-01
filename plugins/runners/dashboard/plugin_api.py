@@ -184,8 +184,12 @@ def enrollment(request: Request = None):
     if not profile or backend.config['owner_profile'] != profile:
         raise HTTPException(403, 'owner_profile_mismatch')
     enabled = backend.config['features']['repair_sessions'] and optional_principal(request) is not None
+    refresh = getattr(backend, 'supports_refresh', lambda: True)()
+    capabilities = ['inventory', 'inspect'] + (['refresh'] if refresh else [])
+    if enabled:
+        capabilities += ['repair'] + (['verify'] if refresh else []) + ['maintenance']
     return dict(contract_version=1, profile=profile, enrolled=True,
-                capabilities=['inventory', 'inspect', 'refresh'] + (['repair', 'verify', 'maintenance'] if enabled else []),
+                capabilities=capabilities,
                 features=dict(repair_sessions=enabled))
 
 

@@ -33,11 +33,11 @@ The supported CP `records/batch-commit` atomically commits staged records, healt
 and the collector snapshot cache. Nested rollback restores staged data and health
 prefetch. CP does not support retirement, pruning or refresh completion inside
 that batch: `retire_runner` and `prune` refuse inside an Aurora transaction, and
-requested refreshes fail closed before enqueueing. Existing pending refreshes
-also refuse completion rather than partially committing a tick. A tick needing
-retirement therefore rolls back, retaining its last committed snapshot. Ordinary
-periodic collection without retirement/refresh continues; pruning after commit
-remains supported. Enabling those unsupported transactional operations requires
+requested refreshes and repair verification fail closed before enqueueing or
+changing repair state. The collector leaves legacy refresh requests untouched
+and retains missing registrations instead of attempting unsupported retirement;
+periodic observations continue to advance. Pruning after commit remains supported.
+Enabling those unsupported transactional operations requires
 a server-side atomic contract, not a midtransaction flush.
 
 Repair RMW sections retain the old same-host/process serialization boundary via

@@ -733,59 +733,12 @@ class RepairService:
         """
         request = validate('VerifyRequest', request)
         self._check(principal, request['expected_owner'])
+        if self._cp is not None:
+            # Service.refresh cannot atomically complete on the current CP
+            # contract. Refuse BEFORE persisting a verifying state or intent.
+            raise RuntimeError('aurora_transaction_refresh_unsupported')
         key = (_dump(self._owner()), principal, request['idempotency_key'])
         with self._lock:
-            if self._cp is not None:
-                # The repair payload written below derives from this read: do not interleave
-                # with another process's reconcile/verification update of the same record.
-                with self._db(transaction=True):
-                    row = self._row(None, request['repair_id'], principal)
-                    repair = json.loads(row['payload'])
-                    now = self.service.clock()
-                    repair_next = dict(repair, state='verifying')
-                    try:
-                        vres = self._cp.request(
-                            "POST",
-                            "/v1/stores/runners/repairs/verification/request",
-                            payload={
-                                "namespace": self._cp.namespace,
-                                "owner": key[0],
-                                "principal": key[1],
-                                "key": key[2],
-                                "repair_id": repair['id'],
-                                "requested_at": now,
-                                "verification_payload": _dump({'bundles': []}),
-                                "repair_payload": _dump(repair_next) if row['active'] else None,
-                                "max_audit": MAX_AUDIT,
-                            },
-                        )
-                    except CPHTTPError as exc:
-                        if exc.status == 429:
-                            raise RuntimeError('rate_limited') from exc
-                        raise
-                if vres.get('status') == 'existing':
-                    old = vres['row']
-                    if old['repair_id'] != repair['id']:
-                        raise ValueError('idempotency_conflict')
-                    if old.get('response'):
-                        return json.loads(old['response'])
-                elif not row['active']:
-                    raise ValueError('repair_terminal')
-                response = self.service.refresh(dict(target_ids=[repair['entity_id']], idempotency_key=request['idempotency_key']))
-                self._row(None, repair['id'], principal)
-                self._cp.request(
-                    "POST",
-                    "/v1/stores/runners/repairs/verification/finish",
-                    payload={
-                        "namespace": self._cp.namespace,
-                        "owner": key[0],
-                        "principal": key[1],
-                        "key": key[2],
-                        "collection_id": response['data'].get('id'),
-                        "response": _dump(response),
-                    },
-                )
-                return response
             with self._db(transaction=True) as db:
                 row = self._row(db, request['repair_id'], principal)
                 repair = json.loads(row['payload'])
