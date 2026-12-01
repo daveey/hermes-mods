@@ -792,3 +792,41 @@ def test_pool_llm_http_probe_fast_breaks_on_connection_error_and_retries_only_on
     assert res is not None and "pools" in res
     assert seen_urls == ["http://127.0.0.1:18765/v1/router/status", "http://127.0.0.1:18765/status"]
 
+
+def test_read_pool_llm_headroom_falls_back_to_aurora_headroom_and_live_availability(tmp_path, monkeypatch):
+    # Stale pool-llm HTTP (headroom_pct=null, live_availability=0.9091/1.0) + fresh Aurora /v1/routes/cooldowns headroom
+    stale_http = {
+        "pools": {
+            "anthropic": {"headroom_pct": None, "stale": True, "accounts": 10, "live_availability": 0.9091, "at_reserve": False, "pace_state": "open"},
+            "openai-codex": {"headroom_pct": None, "stale": True, "accounts": 12, "live_availability": 1.0, "at_reserve": False, "pace_state": "open"},
+            "xai-oauth": {"headroom_pct": None, "stale": True, "accounts": 1, "live_availability": 1.0, "at_reserve": True, "pace_state": "held"},
+        }
+    }
+    aurora_cd = {
+        "cooldowns": [],
+        "headroom": [
+            {"provider": "anthropic", "headroom": 0.098, "raw_json": {"account_count": 10, "at_reserve": False, "pace_state": "open"}},
+            {"provider": "openai-codex", "headroom": 0.381667, "raw_json": {"account_count": 12, "at_reserve": False, "pace_state": "open"}},
+            {"provider": "xai-oauth", "headroom": 0.0, "raw_json": {"account_count": 1, "at_reserve": True, "pace_state": "held"}},
+        ],
+    }
+    monkeypatch.setattr(CG, "_probe_pool_llm_http", lambda root, timeout=0.5: stale_http)
+    monkeypatch.setattr(CG, "_probe_aurora_cooldowns", lambda root, timeout=0.5: aurora_cd)
+
+    hr = CG.read_pool_llm_headroom(tmp_path, now=NOW, probe_http=True)
+    assert hr["source"] == "aurora_headroom"
+    assert hr["headroom_pct"] == pytest.approx(24.2, abs=0.1)
+    assert hr["healthy_routes"] == 2
+    assert hr["cooled_down_routes"] == 1
+    assert hr["providers"]["anthropic"]["headroom_pct"] == 9.8
+    assert hr["providers"]["openai-codex"]["headroom_pct"] == 38.2
+
+    # When Aurora cooldowns/headroom is unavailable, fall back to pool-llm live_availability
+    monkeypatch.setattr(CG, "_probe_aurora_cooldowns", lambda root, timeout=0.5: None)
+    hr2 = CG.read_pool_llm_headroom(tmp_path, now=NOW, probe_http=True)
+    assert hr2["source"] == "pool_llm_live_availability"
+    assert hr2["healthy_routes"] == 2
+    assert hr2["cooled_down_routes"] == 1
+    assert hr2["headroom_pct"] is not None and hr2["headroom_pct"] > 80.0
+
+

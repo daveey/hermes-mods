@@ -21,6 +21,7 @@ import math
 import os
 import runpy
 import time
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Mapping, Optional
 from urllib.error import HTTPError
@@ -345,6 +346,135 @@ def _parse_pool_llm_status(data: dict[str, Any]) -> Optional[dict[str, Any]]:
     }
 
 
+def _parse_pool_llm_live_availability(data: dict[str, Any]) -> Optional[dict[str, Any]]:
+    """Fallback when ``pool-llm`` HTTP is live with ``stale=true`` pacing but exposes ``live_availability``."""
+    pools = data.get("pools")
+    if not isinstance(pools, dict) or not pools:
+        return None
+    breakers = data.get("circuit_breaker") if isinstance(data.get("circuit_breaker"), dict) else {}
+    open_breaker_provs = {
+        str(k).split(":", 1)[0]
+        for k, v in breakers.items()
+        if isinstance(v, dict) and v.get("open") is True
+    }
+    providers_out: dict[str, dict[str, Any]] = {}
+    weighted_sum = 0.0
+    weight_total = 0.0
+    healthy = 0
+    cooled = 0
+    total = 0
+
+    for prov, info in sorted(pools.items()):
+        if not isinstance(info, dict):
+            continue
+        avail = _finite(info.get("live_availability"))
+        if avail is None:
+            continue
+        hr_pct = max(0.0, min(100.0, avail * 100.0 if avail <= 1.0 else avail))
+        accounts = max(1, int(info.get("accounts") or 1))
+        at_reserve = bool(info.get("at_reserve"))
+        pace_state = str(info.get("pace_state") or "unknown").lower()
+        breaker_open = prov in open_breaker_provs
+        is_cooled = breaker_open or at_reserve or pace_state == "held" or hr_pct <= 0.0
+        eff_hr = 0.0 if breaker_open else (min(hr_pct, INTERACTIVE_FLOOR_PCT) if at_reserve else hr_pct)
+        total += 1
+        if is_cooled:
+            cooled += 1
+        else:
+            healthy += 1
+        weighted_sum += eff_hr * accounts
+        weight_total += accounts
+        providers_out[prov] = {
+            "headroom_pct": round(eff_hr, 1),
+            "accounts": accounts,
+            "at_reserve": at_reserve,
+            "pace_state": pace_state,
+            "breaker_open": breaker_open,
+            "cooled_down": is_cooled,
+            "stale": bool(info.get("stale")),
+        }
+
+    if total == 0:
+        return None
+    fleet_hr = round(weighted_sum / weight_total, 1) if weight_total > 0 else 0.0
+    return {
+        "headroom_pct": fleet_hr,
+        "healthy_routes": healthy,
+        "cooled_down_routes": cooled,
+        "total_routes": total,
+        "providers": providers_out,
+        "source": "pool_llm_live_availability",
+    }
+
+
+def _parse_iso_ts(val: Any) -> Optional[float]:
+    if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val):
+        return float(val)
+    if not isinstance(val, str) or not val.strip():
+        return None
+    try:
+        return datetime.fromisoformat(val.strip().replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return None
+
+
+def _parse_aurora_headroom(cooldown_payload: dict[str, Any], now: float) -> Optional[dict[str, Any]]:
+    """Parse fleet headroom published to Aurora ``/v1/routes/cooldowns`` (``headroom`` array)."""
+    rows = cooldown_payload.get("headroom")
+    if not isinstance(rows, list) or not rows:
+        return None
+    providers_out: dict[str, dict[str, Any]] = {}
+    weighted_sum = 0.0
+    weight_total = 0.0
+    healthy = 0
+    cooled = 0
+    total = 0
+
+    for item in rows:
+        if not isinstance(item, dict):
+            continue
+        prov = str(item.get("provider") or "").strip().lower()
+        hr_val = _finite(item.get("headroom"))
+        if not prov or hr_val is None:
+            continue
+        updated_at = _parse_iso_ts(item.get("updated_at"))
+        if updated_at is not None and now - updated_at > PACING_STALE_S:
+            continue
+        hr_pct = max(0.0, min(100.0, hr_val * 100.0 if hr_val <= 1.0 else hr_val))
+        raw = item.get("raw_json") if isinstance(item.get("raw_json"), dict) else {}
+        accounts = max(1, int(raw.get("account_count") or raw.get("accounts") or 1))
+        at_reserve = bool(raw.get("at_reserve"))
+        pace_state = str(raw.get("pace_state") or "unknown").lower()
+        is_cooled = at_reserve or pace_state == "held" or hr_pct <= 0.0
+        eff_hr = min(hr_pct, INTERACTIVE_FLOOR_PCT) if at_reserve else hr_pct
+        total += 1
+        if is_cooled:
+            cooled += 1
+        else:
+            healthy += 1
+        weighted_sum += eff_hr * accounts
+        weight_total += accounts
+        providers_out[prov] = {
+            "headroom_pct": round(eff_hr, 1),
+            "accounts": accounts,
+            "at_reserve": at_reserve,
+            "pace_state": pace_state,
+            "cooled_down": is_cooled,
+        }
+
+    if total == 0:
+        return None
+    fleet_hr = round(weighted_sum / weight_total, 1) if weight_total > 0 else 0.0
+    return {
+        "headroom_pct": fleet_hr,
+        "healthy_routes": healthy,
+        "cooled_down_routes": cooled,
+        "total_routes": total,
+        "providers": providers_out,
+        "source": "aurora_headroom",
+    }
+
+
 def _apply_aurora_cooldowns(base: dict[str, Any], cooldown_payload: dict[str, Any], now: float) -> dict[str, Any]:
     raw_list = cooldown_payload.get("cooldowns") or cooldown_payload.get("routes") or []
     if not isinstance(raw_list, list) or not raw_list:
@@ -409,6 +539,7 @@ def read_pool_llm_headroom(
     """Read live ``pool-llm`` headroom with fast timeout & graceful fallback."""
     cur_now = time.time() if now is None else float(now)
     result: Optional[dict[str, Any]] = None
+    http_data: Optional[dict[str, Any]] = None
 
     if probe_http:
         http_data = _probe_pool_llm_http(Path(root))
@@ -436,6 +567,15 @@ def read_pool_llm_headroom(
             if result is not None:
                 break
 
+    cd: Optional[dict[str, Any]] = None
+    if probe_http:
+        cd = _probe_aurora_cooldowns(Path(root))
+        if result is None and cd is not None:
+            result = _parse_aurora_headroom(cd, cur_now)
+
+    if result is None and http_data is not None:
+        result = _parse_pool_llm_live_availability(http_data)
+
     if result is None:
         result = {
             "headroom_pct": None,
@@ -446,10 +586,8 @@ def read_pool_llm_headroom(
             "source": "unavailable",
         }
 
-    if probe_http:
-        cd = _probe_aurora_cooldowns(Path(root))
-        if cd is not None:
-            result = _apply_aurora_cooldowns(result, cd, cur_now)
+    if cd is not None:
+        result = _apply_aurora_cooldowns(result, cd, cur_now)
 
     return result
 
