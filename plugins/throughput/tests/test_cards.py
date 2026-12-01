@@ -104,3 +104,28 @@ def test_cards_cached_30s(tmp_path):
     assert cards.events() is first
     t[0] += 31
     assert len(cards.events()["created"]) == len(first["created"]) + 1
+
+
+def test_cards_reads_aurora_throughput_endpoint(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_AURORA_KANBAN", "1")
+    monkeypatch.setenv("HERMES_AURORA_CP_URL", "http://127.0.0.1:8780")
+    monkeypatch.setenv("HERMES_AURORA_CP_TOKEN", "tok-test")
+
+    calls = []
+
+    def fake_cp(base_url, token, method, endpoint, payload=None, params=None, timeout=15.0):
+        calls.append((base_url, token, method, endpoint, params))
+        return {
+            "since_seconds": 691200,
+            "created": [[M + 10, "hub"], [M + 70, "hwp-w-99"]],
+            "done": [[M + 125, "worker-a3"], [M + 130, "hermes-worker-a4"]],
+        }
+
+    monkeypatch.setattr(C, "_cp_request", fake_cp)
+    cards = C.Cards(tmp_path, clock=lambda: NOW)
+    ev = cards.events()
+    assert len(calls) == 1
+    assert calls[0][:4] == ("http://127.0.0.1:8780", "tok-test", "GET", "/v1/cards/throughput")
+    assert C.per_minute(ev["created"], M, NOW) == {"hub": {M: 1}, "ephemeral": {M + 60: 1}}
+    assert C.per_minute(ev["done"], M, NOW) == {"worker-a3": {M + 120: 1}, "worker-a4": {M + 120: 1}}
+    assert ev["boot_map"] == {}

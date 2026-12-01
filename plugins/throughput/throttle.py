@@ -438,6 +438,8 @@ def published(hub_db: Path) -> dict[str, dict]:
     ``gateway/info`` record, without this gateway's own row (its level is the local file; the replica's copy of
     it can be older). ``{}`` when this host has no link, or its replica cannot be read: the gateway then obeys
     its own stored level alone."""
+    if os.environ.get("HERMES_AURORA_PRIMARY", "").strip().lower() in ("1", "true", "yes", "on"):
+        return {}
     if not Path(hub_db).is_file():
         return {}
     from .sampler import ro_connect  # mode=rw + query_only: never creates, never writes
@@ -530,6 +532,21 @@ def should_hold(percent: float, rate: Optional[float], reference: Optional[float
 
 def _fleet_minutes(series_db: Path, since: int, until: int) -> dict[int, float]:
     """Fleet in+out tokens per sampled minute in ``[since, until)`` (read-only; a missing db has no minutes)."""
+    from . import store as _store_mod
+    if _store_mod._aurora_throughput_config(Path(series_db)) is not None:
+        try:
+            sums, _ = _store_mod.Store(Path(series_db)).bucketed_sampled(int(since), int(until), 60)
+            out: dict[int, float] = {}
+            for (_, metric), arr in sums.items():
+                if metric != "tokens_io":
+                    continue
+                for i, val in enumerate(arr):
+                    if val is not None:
+                        m = int(since) + i * 60
+                        out[m] = out.get(m, 0.0) + float(val)
+            return out
+        except Exception:
+            return {}
     if not Path(series_db).is_file():
         return {}
     from .sampler import ro_connect  # mode=rw + query_only: also opens a WAL db whose -wal/-shm are gone
@@ -646,10 +663,26 @@ def provider_rates(series_db: Path, now: float) -> Optional[dict[str, float]]:
     """Fleet in+out tokens/s per provider now: the series' per-model rows (``tokens_io:<model>``, every gateway)
     over the sampled minutes among the last ``RATE_MINUTES``, attributed by ``provider_of_model``. ``unreported``
     and ``other`` tokens belong to no provider. None when no minute in the window was sampled by model."""
+    from . import store as _store_mod
+    until = int(now) // 60 * 60
+    if _store_mod._aurora_throughput_config(Path(series_db)) is not None:
+        try:
+            io = _store_mod.Store(Path(series_db)).model_minutes(until - RATE_MINUTES * 60, until).get("tokens_io", {})
+        except Exception:
+            return None
+        minutes = {int(m) for per_m in io.values() for m in per_m}
+        if not minutes:
+            return None
+        totals: dict[str, float] = {}
+        for model, per_m in io.items():
+            if model in ("unreported", "other"):
+                continue
+            provider = provider_of_model(model)
+            totals[provider] = totals.get(provider, 0.0) + sum(float(v) for v in per_m.values())
+        return {p: v / (len(minutes) * 60.0) for p, v in totals.items()}
     if not Path(series_db).is_file():
         return None
     from .sampler import ro_connect
-    until = int(now) // 60 * 60
     try:
         c = ro_connect(series_db)
     except sqlite3.Error:
@@ -787,6 +820,13 @@ def pace_path(root: Path) -> Path:
 
 def local_name(series_db: Path) -> Optional[str]:
     """The name this gateway's sampler stores its own minutes under (``meta.me``); None before it has run."""
+    from . import store as _store_mod
+    if _store_mod._aurora_throughput_config(Path(series_db)) is not None:
+        try:
+            val = _store_mod.Store(Path(series_db)).get_meta("me")
+            return str(val) if val else None
+        except Exception:
+            return None
     if not Path(series_db).is_file():
         return None
     from .sampler import ro_connect
@@ -805,10 +845,21 @@ def local_name(series_db: Path) -> Optional[str]:
 
 def usage_by_gateway(series_db: Path, now: float) -> dict[str, float]:
     """In+out tokens each gateway used in the last ``SHARE_WINDOW_S`` (gateways with a sampled minute only)."""
+    from . import store as _store_mod
+    until = int(now) // 60 * 60
+    if _store_mod._aurora_throughput_config(Path(series_db)) is not None:
+        try:
+            sums, _ = _store_mod.Store(Path(series_db)).bucketed_sampled(until - SHARE_WINDOW_S, until, SHARE_WINDOW_S)
+            return {
+                str(gw): float(arr[0] or 0.0)
+                for (gw, metric), arr in sums.items()
+                if metric == "tokens_io" and arr and arr[0] is not None
+            }
+        except Exception:
+            return {}
     if not Path(series_db).is_file():
         return {}
     from .sampler import ro_connect
-    until = int(now) // 60 * 60
     try:
         c = ro_connect(series_db)
     except sqlite3.Error:
