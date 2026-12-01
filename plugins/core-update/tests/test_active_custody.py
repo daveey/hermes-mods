@@ -85,6 +85,29 @@ def test_app_admission_refuses_escapes(state, kind):
     assert calls == []
 
 
+@pytest.mark.parametrize("mode", [0o700, 0o775, 0o777, 0o1777])
+def test_app_alias_checks_original_ancestry_before_restart(state, tmp_path, mode):
+    home, cu, app, path, git = state
+    alias = tmp_path / "app-alias-parent"
+    alias.mkdir()
+    (alias / "stage-link").symlink_to(app.parent, target_is_directory=True)
+    body = json.loads(path.read_text())
+    body["app_path"] = str(alias / "stage-link" / app.name)
+    path.write_text(json.dumps(body))
+    alias.chmod(mode)
+    if mode == 0o700:
+        assert view(state)["state"] == "ready"
+        assert view(state)["can_restart"] is True
+    else:
+        calls = []
+        assert view(state)["state"] == "idle"
+        assert view(state)["can_restart"] is False
+        assert not core.restart(home, checkout=home, git=git,
+                                popen=lambda *a, **kw: calls.append(a))["ok"]
+        assert calls == []
+        assert not (cu / "update-intent.json").exists()
+
+
 def test_profile_root_stage_control(state):
     home, _, app, path, git = state
     profile = home / "profiles/one"
