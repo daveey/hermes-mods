@@ -40,6 +40,26 @@ Convention: whoever performs a deferred delivery records
 `kanban_comment(task_id=<X>, body='follow-through: SENT via <channel> at <time>; delivery verified|not verified')`.
 That marker is the retry/duplicate guard and clears the reminder (`DELIVERED`, `DONE`, `CANCELLED` also count).
 
+## Aurora scan limits
+
+In Aurora-primary mode, a turn shares one lineage-message window and one queued-admission read per
+routing key across every candidate. Age, linkage and existing follow-up filters run before detail reads.
+The scan starts a two-second cooperative deadline before session discovery, passes the remaining timeout
+to each HTTP request, and starts at most 24 requests / 12 card-detail reads. Socket timeouts bound blocking
+I/O, not a hard real-time wall-clock guarantee (a trickling response may outlast its socket timeout).
+
+A full latest-500 message window proves a missed notice only if it reaches the card's completion time;
+otherwise absence is unknown, not missed. Failed/malformed reads and saturated admissions also leave
+notice delivery unknown. Explicit undelivered handoffs still work independently of the message window.
+The current cards API exposes no pagination. A 500-row board inventory is therefore treated as unknown
+and produces no reminders: an omitted follow-up/successor could suppress them. This intentionally trades
+recall on large boards for no false reminders; it does not claim to enumerate the entire board. A future
+paginated cards endpoint can restore recall without weakening the suppression checks.
+
+Fake-client regressions cover shared call/detail limits, cheap follow-up suppression, old notices outside
+the message window, complete-window absence, malformed responses, saturated inventories and deadline
+exhaustion. Existing SQLite behavior is unchanged.
+
 ## Tests
 
 ```

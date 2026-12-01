@@ -36,6 +36,28 @@ def test_open_followups_reads_aurora_with_zero_sqlite(monkeypatch):
     as_mod.get_messages = lambda sid, **kw: {"session_id": sid, "messages": [{"role": "user", "content": "hi"}]}
     as_mod.list_admissions = lambda sid, **kw: []
 
+    class Response:
+        def __init__(self, data):
+            self.data = data
+
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return self.data
+
+    class SessionClient:
+        def get(self, path, *, params, timeout):
+            assert 0 < timeout <= core.AURORA_SCAN_SECONDS
+            sid = path.split("/")[3]
+            if path.endswith("/messages"):
+                return Response(as_mod.get_messages(sid, **params))
+            if path.endswith("/admissions"):
+                return Response({"admissions": as_mod.list_admissions(sid, **params)})
+            return Response({"session": as_mod.get_session(sid), "lineage_ids": [sid]})
+
+    as_mod._get_client = lambda: SessionClient()
+
     card_undelivered = {
         "id": "t_aaaabbbbccccdddd",
         "title": "Mint invite link",
