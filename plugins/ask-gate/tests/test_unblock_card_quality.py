@@ -305,3 +305,93 @@ def test_mixed_layouts_parse(gate, scope):
     parts = q.sections(scope)
     assert q.options(parts["options"]) == ["A) run once more.", "B) accept the gap."]
     assert parts["recommend"] == "A because it is cheap."
+
+
+# ── dirty/frozen checkout duplicate-escalation guard ────────────────────────────────────────────────────────────
+DIRTY_CHECKOUT_ASK = dict(
+    action="Choose how to clear the dirty ~/code/hermes-mods checkout on production hub so mods-pull can resume. Reply A or B.",
+    why_human=(
+        "Tried: inspected git status and git diff in ~/code/hermes-mods; uncommitted local edits collide with "
+        "origin/main and mods-pull is stalled. Only you can: authorize a destructive reset of uncommitted "
+        "production edits or keep the checkout frozen."
+    ),
+    interaction="approval",
+    scope=(
+        "Situation: ~/code/hermes-mods on production hub has uncommitted changes that block mods-pull, and "
+        "hermes-core-update.timer is disabled until the live checkout is clean.\n"
+        "Options:\n"
+        "A) Reset ~/code/hermes-mods to origin/main so mods-pull resumes (destructive to untracked files).\n"
+        "B) Keep the live checkout frozen while you inspect the uncommitted diff manually.\n"
+        "Recommend: A — unblocks automated updates on hub."
+    ),
+    choices=[
+        {"label": "A: reset ~/code/hermes-mods to origin/main (recommended)", "value": "A"},
+        {"label": "B: keep checkout frozen", "value": "B"},
+    ],
+    evidence="git status --short: M plugins/session-panel/brief.py; systemctl is-active mods-pull: inactive",
+)
+
+
+def test_dirty_checkout_ask_without_owner_check_is_held(gate, tmp_path):
+    q = gate.unblock_card_quality
+    gaps = q.missing(DIRTY_CHECKOUT_ASK)
+    assert gaps == [q.DIRTY_CHECKOUT_GAP]
+    hit = q.hit(DIRTY_CHECKOUT_ASK)
+    assert hit is not None
+    assert q.DIRTY_CHECKOUT_GAP in hit["missing"]
+    assert "wake_on_card" in hit["message"]
+    r = _block(gate, DIRTY_CHECKOUT_ASK, task="t_8e0c22f4c8024113")
+    assert r and r["action"] == "block"
+    assert "unblock_card_hold" in r["message"]
+    assert q.DIRTY_CHECKOUT_GAP in r["message"]
+    assert _events(tmp_path, "unblock_card_hold")
+
+
+@pytest.mark.parametrize("why_human", [
+    (
+        "Tried: checked open Aurora cards and ran gh pr list (no hub-overlay PRs or active owner for this diff); "
+        "uncommitted edits still block mods-pull. Only you can: decide whether to discard or keep the diff."
+    ),
+    (
+        "Tried: searched open PRs and sibling cards; no existing owner covers these uncommitted files in "
+        "~/code/hermes-mods. Only you can: choose how to dispose of the local edits."
+    ),
+    (
+        "Tried: checked cards and PRs, found no active owner for the frozen live checkout. "
+        "Only you can: decide whether to stash or preserve it."
+    ),
+])
+def test_dirty_checkout_ask_with_owner_check_passes(gate, tmp_path, why_human):
+    hr = dict(DIRTY_CHECKOUT_ASK, why_human=why_human)
+    assert gate.unblock_card_quality.missing(hr) == []
+    assert gate.unblock_card_quality.hit(hr) is None
+    r = _block(gate, hr, task="t_8e0c22f4c8024114")
+    assert r is None or "unblock_card_hold" not in r.get("message", "")
+    assert not _events(tmp_path, "unblock_card_hold")
+
+
+def test_unrelated_asks_are_not_affected_by_dirty_checkout_guard(gate):
+    q = gate.unblock_card_quality
+    assert q.missing(GOOD) == []
+    assert q.missing(PHYSICAL) == []
+    # A PR approval contract on daveey/hermes-mods mentioning a symptom word stays exempt.
+    pr_ask = dict(
+        INCIDENT,
+        action="Approve PR #1234 fixing disabled timer handling",
+        scope="daveey/hermes-mods#1234 head abcdef1",
+        why_human="Tried: the merge queue; review is required.",
+    )
+    assert q.contract_scope(pr_ask["scope"])
+    assert q.missing(pr_ask) == []
+    # Mentioning a symptom without a checkout/sync target does not trigger the guard.
+    unrelated = dict(
+        GOOD,
+        scope=(
+            "Situation: The staging sync job is stalled and its overlay cache is dirty after last night's run.\n"
+            "Options:\n"
+            "A) Clear the staging cache and rerun (~2 min, reversible).\n"
+            "B) Leave the staging job disabled until tomorrow.\n"
+            "Recommend: A — fast and restores staging checks."
+        ),
+    )
+    assert q.missing(unrelated) == []

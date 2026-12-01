@@ -48,6 +48,29 @@ _PR_NUMBER = re.compile(r"#\s*\d+|/pull/\d+", re.I)
 _TRIED = re.compile(r"\btried\s*:", re.I)
 _PICK = re.compile(r"\b(?:[A-F]\s*(?:,\s*[A-F]\s*)*\s+or\s+[A-F]|yes\s+or\s+no|choose|pick|which\s+option)\b", re.I)
 _RECOMMENDED = re.compile(r"\(recommended\)", re.I)
+_CHECKOUT_SYNC_TARGET = re.compile(
+    r"\b(?:hermes-mods|mods-pull|hermes-core-update(?:\.timer)?|live\s+checkout|dirty\s+checkout|hub\s+mods)\b",
+    re.I,
+)
+_CHECKOUT_DIRTY_SYMPTOM = re.compile(
+    r"\b(?:uncommitted|frozen|collid\w*|collision\w*|stall(?:ed|ing|s)?|disabled|dirty|overlays?)\b",
+    re.I,
+)
+_EXISTING_OWNER_CHECK = re.compile(
+    r"(?:"
+    r"\b(?:open|existing|active|sibling)\s+(?:aurora\s+)?(?:cards?|prs?|pull\s+requests?)\b"
+    r"|\bgh\s+pr\s+list\b"
+    r"|\bhub-overlay\b"
+    r"|\bno\s+(?:existing|active|open|sibling)\s+(?:owner|owning)\b"
+    r"|\b(?:checked|searched|inspected|audited|listed)\s+(?:(?:the|all|for)\s+)?(?:(?:open|existing|active|sibling|aurora)\s+)?(?:cards?|prs?|pull\s+requests?)\b"
+    r"|\b(?:cards?|prs?|pull\s+requests?)\s+(?:check|checked)\b"
+    r")",
+    re.I,
+)
+DIRTY_CHECKOUT_GAP = (
+    "dirty/frozen checkout ask must check existing open Aurora cards and open PRs first "
+    "(attach via kanban_schedule wake_on_card if an owner already exists, or record the check in 'Tried:')"
+)
 
 HOLD_MESSAGE = (
     "ask-gate: unblock_card_hold. This blocked card would reach David without the brief he needs to answer it "
@@ -101,14 +124,20 @@ def is_decision(request: dict) -> bool:
     return interaction == "reply" and bool(_PICK.search(str(request.get("action") or "")))
 
 
+def _is_dirty_checkout_escalation(request: dict) -> bool:
+    text = " ".join(str(request.get(k) or "") for k in ("action", "scope", "why_human"))
+    return bool(_CHECKOUT_SYNC_TARGET.search(text) and _CHECKOUT_DIRTY_SYMPTOM.search(text))
+
+
 def missing(request: dict) -> list[str]:
     """Names of missing parts; empty when the request carries the whole brief."""
     if not isinstance(request, dict):
         return []
     scope = str(request.get("scope") or "")
+    why_human = str(request.get("why_human") or "")
     choices = request.get("choices") if isinstance(request.get("choices"), list) else None
     out: list[str] = []
-    if not _TRIED.search(str(request.get("why_human") or "")):
+    if not _TRIED.search(why_human):
         out.append("why_human has no 'Tried:'")
     if not contract_scope(scope):
         parts = sections(scope)
@@ -120,6 +149,8 @@ def missing(request: dict) -> list[str]:
             n = len(options(parts["options"])) if "options" in parts else 0
             if n < 2 and not (choices and len(choices) >= 2):
                 out.append("scope has no 'Options:' with two or more lettered options (A), B), ...)")
+        if _is_dirty_checkout_escalation(request) and not _EXISTING_OWNER_CHECK.search(why_human):
+            out.append(DIRTY_CHECKOUT_GAP)
     if choices:
         marked = [c for c in choices if isinstance(c, dict) and _RECOMMENDED.search(str(c.get("label") or ""))]
         if len(marked) != 1:
