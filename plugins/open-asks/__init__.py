@@ -40,8 +40,12 @@ def _state():
     return core.State(_home() / "cache" / "open-asks" / "state.json")
 
 
+def _aurora_primary() -> bool:
+    return os.environ.get("HERMES_AURORA_PRIMARY", "").strip().lower() in ("1", "true", "yes", "on")
+
+
 def _boards() -> list[Path]:
-    if os.environ.get("HERMES_AURORA_PRIMARY", "").strip().lower() in ("1", "true", "yes", "on"):
+    if _aurora_primary():
         return []
     root = _home()
     paths = [root / "kanban.db"]
@@ -55,7 +59,9 @@ def _profile() -> str:
 
 def _eligible(session_id: str, platform: str = "", parent_session_id: str = "") -> bool:
     """Interactive chats only: Kanban workers block their own card, cron/subagents have no user present."""
-    if not session_id or parent_session_id:
+    # This retired plugin has only a SQLite adapter. Disable it completely on
+    # Aurora: an empty board inventory is not evidence of closed/untracked cards.
+    if _aurora_primary() or not session_id or parent_session_id:
         return False
     if os.environ.get("HERMES_KANBAN_TASK") or os.environ.get("HERMES_OPEN_ASKS_OFF"):
         return False
@@ -82,6 +88,8 @@ def pre_llm_call(session_id: str = "", platform: str = "", parent_session_id: st
 
 def transform_tool_result(tool_name: str = "", args: Any = None, result: Any = None, session_id: str = "", **_):
     """Remember that this turn already filed/blocked a card, so a reply pointing at it isn't double-filed."""
+    if _aurora_primary():
+        return None
     try:
         a = args if isinstance(args, dict) else json.loads(args or "{}")
     except (TypeError, ValueError):

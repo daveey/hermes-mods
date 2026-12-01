@@ -40,6 +40,16 @@ chat per hour. If the `ask-gate` plugin held or could not verify the ask (`cache
 The card is created through the agent's own `kanban_create` tool in-process, which links it to the chat. If that
 tool isn't loaded, it falls back to `hermes kanban create` + `notify-subscribe --platform tui`.
 
+## Aurora primary
+
+When `HERMES_AURORA_PRIMARY` is `1`, `true`, `yes`, or `on` (case-insensitive,
+whitespace trimmed), all three hooks are no-ops. This retired plugin has no Aurora
+status/subscription adapter: it must not treat missing SQLite boards as proof that
+tracked cards closed or that an ask has no existing blocked card. It neither files
+cards nor reads/writes tracking state in this mode. Existing state is preserved if
+the flag is later disabled. Unset and other values retain the legacy SQLite behavior,
+including blocked-card dedupe. This is disabling, not Aurora tracking support.
+
 ## Tests
 
 ```
