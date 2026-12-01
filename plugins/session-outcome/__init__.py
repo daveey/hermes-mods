@@ -853,6 +853,13 @@ def _link_wait_cards(session_id: str, cards: list[str]) -> tuple[list[str], list
     linked: list[str] = []
     notes: list[str] = []
     if _aurora_kanban_enabled():
+        # Aurora does not reject synthetic session ids for us. Refuse before
+        # constructing a client: a successful PATCH is not proof of a chat link.
+        import re
+
+        if not session_id.strip() or re.fullmatch(r"local-[0-9a-fA-F]{64}", session_id):
+            return [], [f"{c}: not linked: this session ({session_id}) is not a chat a card can "
+                        "be linked to (headless or placeholder id)" for c in dict.fromkeys(cards)]
         try:
             from hermes_cli import aurora_kanban as _ak
 
@@ -869,9 +876,33 @@ def _link_wait_cards(session_id: str, cards: list[str]) -> tuple[list[str], list
                     if session_id and session_id not in existing and cobj.get("owning_session_id") != session_id:
                         existing.append(session_id)
                         client.update_card(card, {"metadata": {"linked_sessions": existing}, "actor": "session-outcome"})
-                    linked.append(card)
+                    # Read back even pre-existing owner/subscriber links. Do not
+                    # trust the PATCH response or claim wakes_chat on a dropped write.
+                    verified = client.get_card(card)
+                    current = verified.get("card") if isinstance(verified, dict) else None
+                    current_meta = current.get("metadata") if isinstance(current, dict) else None
+                    subscribers = current_meta.get("linked_sessions", []) if isinstance(current_meta, dict) else []
+                    # One bounded retry repairs an observed concurrent overwrite,
+                    # merging the latest list rather than replaying the stale one.
+                    # This is not an atomic append/CAS guarantee.
+                    if (isinstance(current, dict) and isinstance(subscribers, list)
+                            and current.get("owning_session_id") != session_id and session_id not in subscribers):
+                        client.update_card(card, {"metadata": {"linked_sessions": subscribers + [session_id]},
+                                                  "actor": "session-outcome"})
+                        verified = client.get_card(card)
+                        current = verified.get("card") if isinstance(verified, dict) else None
+                        current_meta = current.get("metadata") if isinstance(current, dict) else None
+                        subscribers = current_meta.get("linked_sessions", []) if isinstance(current_meta, dict) else []
+                    if isinstance(current, dict) and (current.get("owning_session_id") == session_id
+                                                     or (isinstance(subscribers, list) and session_id in subscribers)):
+                        linked.append(card)
+                    else:
+                        notes.append(f"{card}: not linked: Aurora readback did not confirm this chat")
                 except Exception as exc:
-                    notes.append(f"{card}: Aurora link failed ({type(exc).__name__}: {exc})")
+                    if getattr(exc, "status", None) == 404:
+                        notes.append(f"{card}: not found in Aurora")
+                    else:
+                        notes.append(f"{card}: Aurora link failed ({type(exc).__name__}: {exc})")
         except Exception as exc:
             return [], [f"{c}: not linked (Aurora unavailable: {type(exc).__name__})" for c in cards]
         return linked, notes
