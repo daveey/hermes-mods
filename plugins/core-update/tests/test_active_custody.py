@@ -195,6 +195,19 @@ def test_suite_effect_fence_before_collection_is_active(tmp_path):
         subprocess.run(["/usr/bin/true"], check=True)
 
 
+@pytest.mark.parametrize("kind", ["state", "runner", "app"])
+def test_symlink_loop_fails_closed_on_supported_pythons(tmp_path, monkeypatch, kind):
+    loop = tmp_path / "loop"
+    loop.symlink_to(loop, target_is_directory=True)
+    if kind == "state":
+        assert core._read_state(loop / "state.json") == {}
+    elif kind == "runner":
+        monkeypatch.setattr(core.waiter, "updater_path", lambda: loop / "runner")
+        assert core._waiter_available() is False
+    else:
+        assert core.custody.is_contained_app_path(loop / "Hermes.app", tmp_path) is False
+
+
 def test_umask_002_is_not_a_mode_adapter(tmp_path):
     previous = os.umask(0o002)
     try:

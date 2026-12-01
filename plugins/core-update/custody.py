@@ -49,7 +49,10 @@ def checked_directory(path: Path):
                 raise ValueError("unsafe parent symlink ownership or permissions")
         else:
             _directory(info)
-    resolved = path.resolve(strict=True)
+    try:
+        resolved = path.resolve(strict=True)
+    except RuntimeError as exc:  # pathlib <=3.12 reports symlink loops this way
+        raise ValueError("unsafe parent directory ownership or permissions: symlink loop") from exc
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
     fd = os.open(resolved.anchor, flags)
     try:
@@ -124,5 +127,6 @@ def is_contained_app_path(value, cu_dir: Path) -> bool:
                         and not info.st_mode & 0o022)
             finally:
                 os.close(fd)
-    except (OSError, ValueError):
+    except (OSError, ValueError, RuntimeError):
+        # Python <=3.12 uses RuntimeError for resolve() symlink loops.
         return False
