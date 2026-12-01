@@ -678,30 +678,14 @@ def held(lane: Optional[str]) -> Dict[str, Any]:
 
 def admit(card: str, reason: str) -> Dict[str, Any]:
     if _aurora_enabled():
-        from hermes_cli import aurora_kanban as _ak
-        # CP approve is a human gate approval (no planner budget debit), not
-        # a paused-lane override. Its server handler can revoke a live lease;
-        # never expose that broad override for already-approved/running cards.
-        task = _ak.get_card_detail(card).get('task', {})
-        if (task.get('current_run_id') or task.get('human_approved') is not False
-                or task.get('status') not in ('triage', 'todo', 'ready')):
-            return {'admitted': False, 'source': 'aurora', 'reason': 'not awaiting lane approval'}
-        try:
-            result = _ak.perform_card_action(card, "approve", actor="user (lanes panel)", note=reason)
-        except _ak.AuroraKanbanError as exc:
-            raise HTTPException(status_code=exc.status_code or 502, detail=str(exc)) from exc
-        finally:
-            _aurora_invalidate()
-        admitted = result.get('admitted', result.get('ok', False)) is True
-        if admitted:
-            after = _ak.get_card_detail(card).get('task', {})
-            policy = _ak.get_lanes_view(hours=6., window='6h', expanded=False)
-            lane_state = policy.get('lanes', {}).get(after.get('lane'), {})
-            # Held lists are capped at 200 and cannot prove target absence.
-            admitted = (after.get('human_approved') is True
-                        and after.get('status') in ('ready', 'todo', 'running')
-                        and lane_state.get('paused') is False)
-        return {"admitted": admitted, "source": "aurora", "result": result}
+        # The available CP approve action is a root override that can revoke
+        # a run claimed after any client-side precheck. Without an atomic
+        # conditional/narrow admit API there is no safe panel mutation.
+        raise HTTPException(status_code=409, detail={
+            'code': 'aurora_admission_unavailable',
+            'admitted': False,
+            'reason': 'Aurora requires an atomic conditional lane admission API',
+        })
     kbc, lanes, _cli = _need_core()
     with kbc.connect_closing() as conn:
         done = lanes.admit(conn, card, actor="user (lanes panel)", reason=reason, budget=False)  # the user's own admit
