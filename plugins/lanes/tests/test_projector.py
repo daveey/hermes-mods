@@ -20,6 +20,88 @@ def module(name):
     return obj
 
 
+def test_startup_large_manifest_can_wait_for_cold_child():
+    """A config larger than the pipe must get the startup, not command, budget."""
+    import sys
+    client = module('projector_client')
+    config = {'identity': {'source': 'a' * (256 * 1024)}}
+    # This controlled pre-read delay reproduces a cold import without depending
+    # on host CPU load, bytecode cache state, or a core checkout.
+    code = ("import json, sys, time; time.sleep(1.3); "
+            "c = json.loads(sys.stdin.buffer.readline()); "
+            "print(json.dumps({'v': 1, 'op': 'ready', 'session': c['session'], "
+            "'identity': c['identity']}), flush=True); time.sleep(30)")
+    child = client.Process(config, [sys.executable, '-I', '-c', code])
+    try:
+        assert child.ready.result()['identity'] == config['identity']
+    finally:
+        child.close()
+    assert child.proc.poll() is not None
+
+
+def test_startup_write_and_ready_share_one_deadline(monkeypatch):
+    client = module('projector_client')
+    clock = [10.]
+    calls = []
+    class Future(concurrent.futures.Future):
+        def result(self, timeout=None):
+            calls.append(('ready', timeout))
+            return super().result(timeout)
+    class Thread:
+        def __init__(self, target, **kwargs):
+            self.target = target
+        def start(self):
+            if self.target.__name__ == '_read':
+                self.target.__self__.ready.set_result({})
+    def write(self, cmd, cap, *, deadline=None):
+        calls.append(('write', deadline))
+        clock[0] += 3.
+    monkeypatch.setattr(client.time, 'monotonic', lambda: clock[0])
+    monkeypatch.setattr(client.concurrent.futures, 'Future', Future)
+    monkeypatch.setattr(client.threading, 'Thread', Thread)
+    monkeypatch.setattr(client.subprocess, 'Popen', lambda *a, **k: object())
+    monkeypatch.setattr(client.Process, '_write', write)
+    client.Process({'identity': {}}, [])
+    assert calls == [('write', 15.), ('ready', 2.)]
+
+
+def test_stalled_startup_is_bounded_and_reaps_child(monkeypatch):
+    import sys
+    client = module('projector_client')
+    spawned = []
+    popen = client.subprocess.Popen
+    def spawn(*args, **kwargs):
+        process = popen(*args, **kwargs)
+        spawned.append(process)
+        return process
+    monkeypatch.setattr(client.subprocess, 'Popen', spawn)
+    started = time.monotonic()
+    with pytest.raises(client.Unavailable, match='startup failed'):
+        client.Process({'identity': {'source': 'a' * (256 * 1024)}},
+                       [sys.executable, '-I', '-c', 'import time; time.sleep(30)'])
+    assert 4.5 <= time.monotonic() - started < 7.
+    assert len(spawned) == 1 and spawned[0].poll() is not None
+
+
+def test_normal_command_write_keeps_one_second_budget(monkeypatch):
+    from types import SimpleNamespace
+    import threading
+    client = module('projector_client')
+    child = client.Process.__new__(client.Process)
+    child.write_lock = threading.Lock()
+    child.proc = SimpleNamespace(stdin=SimpleNamespace(fileno=lambda: 123))
+    waits = []
+    monkeypatch.setattr(client.time, 'monotonic', lambda: 20.)
+    monkeypatch.setattr(client.os, 'set_blocking', lambda *args: None)
+    def select(*args):
+        waits.append(args[-1])
+        return [], [], []
+    monkeypatch.setattr(client.select, 'select', select)
+    with pytest.raises(client.Unavailable, match='pipe write timeout'):
+        child._write({'op': 'observation_cursor'})
+    assert waits == [1.]
+
+
 def test_cursor_500_urls_is_fixed_size_command():
     rpc = module('projector_protocol')
     cursor = [1, tuple('https://github.com/example/repo/pull/' + str(i) for i in range(500))]

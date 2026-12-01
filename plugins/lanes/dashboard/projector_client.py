@@ -80,15 +80,20 @@ class Process:
         threading.Thread(target=self._read, name='lanes-rpc-read', daemon=True).start()
         threading.Thread(target=self._drain, name='lanes-rpc-stderr', daemon=True).start()
         try:
-            self._write(config | {'session': self.session}, rpc.REPLY_CAP)
-            self.ready.result(5)
+            # The initial identity manifest is larger than a pipe buffer. Cold
+            # child imports happen before stdin is drained, so config delivery
+            # and the ready reply share the same bounded startup deadline.
+            deadline = time.monotonic() + 5.
+            self._write(config | {'session': self.session}, rpc.REPLY_CAP, deadline=deadline)
+            self.ready.result(max(0., deadline - time.monotonic()))
         except BaseException:
             self.close()
             raise Unavailable('lanes projector startup failed') from None
 
-    def _write(self, cmd, cap=rpc.COMMAND_CAP):
+    def _write(self, cmd, cap=rpc.COMMAND_CAP, *, deadline=None):
+        if deadline is None:
+            deadline = time.monotonic() + 1
         raw = rpc.encode(cmd, cap)
-        deadline = time.monotonic() + 1
         with self.write_lock:
             fd = self.proc.stdin.fileno()
             os.set_blocking(fd, False)
