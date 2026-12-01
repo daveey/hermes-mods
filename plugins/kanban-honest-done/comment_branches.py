@@ -185,7 +185,10 @@ def check(name, args, core):
         found = None
         if not foreign and re.fullmatch(r"t_[A-Za-z0-9]+", task_id):
             try:
-                found = core.find_task(task_id, target_paths(board))
+                if core._sibling("aurora").active():
+                    found = (None, core._sibling("aurora").detail(task_id)['card'])
+                else:
+                    found = core.find_task(task_id, target_paths(board))
             except Exception:
                 pass  # unavailable/missing/foreign body: advise, never refuse blind
         message = hint(task_id or "<id>")

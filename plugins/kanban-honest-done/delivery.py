@@ -140,12 +140,13 @@ def _evidence(own: str, target: str, paths: list[Path], connect: Callable) -> di
     return ev
 
 
-def check_deliveries(own: str, handoff: str, paths: list[Path], connect: Callable) -> Optional[str]:
+def check_deliveries(own: str, handoff: str, paths: list[Path], connect: Callable,
+                     *, include_shadow: bool = True) -> Optional[str]:
     """Refusal for a handoff whose delivery claims have no write result behind them, or None."""
     claims = claimed_deliveries(handoff, own)
     if not claims:
         return None
-    every = list(dict.fromkeys([*paths, *shadow_paths(paths)]))
+    every = list(dict.fromkeys([*paths, *(shadow_paths(paths) if include_shadow else [])]))
     for target, sentence in claims:
         ev = _evidence(own, target, every, connect)
         if ev["comment"] or ev["related"] or any(s in DONE_STATUSES for _, s, _ in ev["requests"]):
