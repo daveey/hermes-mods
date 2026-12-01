@@ -49,6 +49,44 @@ def test_broken_receipt_bridge_never_falls_back(tmp_path, monkeypatch):
         receipts._ro_connect(tmp_path/'actions.sqlite3')
 
 
+def _declining_bridge(monkeypatch, result=None):
+    import importlib.util
+    from types import SimpleNamespace
+    real = Path.is_file
+    monkeypatch.setattr(Path, 'is_file', lambda p: True if p.name == 'pg_bridge.py' else real(p))
+    class Loader:
+        def exec_module(self, mod):
+            mod.open_user_steps_pg = lambda path, **kwargs: result
+    monkeypatch.setattr(importlib.util, 'spec_from_file_location', lambda *a: SimpleNamespace(loader=Loader()))
+    monkeypatch.setattr(importlib.util, 'module_from_spec', lambda spec: SimpleNamespace())
+
+
+@pytest.mark.parametrize('primary,explicit_off', [(True, False), (False, False), (True, True)])
+def test_named_profile_declining_bridge_checks_before_sqlite(tmp_path, monkeypatch, primary, explicit_off):
+    from plugins.runners.tests.test_receipts import make_store, verify
+    store = _profile_store(tmp_path, monkeypatch, name='testing')
+    store.unlink()
+    store = make_store(store.parent, ns=json.dumps(['install:test', 'testing']))
+    monkeypatch.setenv('HERMES_AURORA_PRIMARY', '1' if primary else '0')
+    if explicit_off:
+        monkeypatch.setenv('HERMES_AURORA_USER_STEPS', '0')
+    _declining_bridge(monkeypatch)
+    result = verify(store, profile='testing')
+    assert result['verified'] is (not primary or explicit_off), result
+    if primary and not explicit_off:
+        assert result['reason'] == 'receipt_store_unavailable'
+        assert result['authorized_operations'] == []
+
+
+def test_successful_pg_bridge_returns_before_sqlite_guard(tmp_path, monkeypatch):
+    store = _profile_store(tmp_path, monkeypatch)
+    monkeypatch.setenv('HERMES_AURORA_PRIMARY', '1')
+    pg = object()
+    _declining_bridge(monkeypatch, result=pg)
+    monkeypatch.setattr(sqlite3, 'connect', lambda *a, **k: pytest.fail('SQLite fallback'))
+    assert receipts._ro_connect(store) is pg
+
+
 def _no_bridge(monkeypatch):
     real = Path.is_file
     monkeypatch.setattr(Path, 'is_file', lambda p: False if p.name == 'pg_bridge.py' else real(p))
