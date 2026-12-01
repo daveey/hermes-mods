@@ -86,7 +86,7 @@ def test_app_admission_refuses_escapes(state, kind):
 
 
 @pytest.mark.parametrize("mode", [0o700, 0o775, 0o777, 0o1777])
-def test_app_alias_checks_original_ancestry_before_restart(state, tmp_path, mode):
+def test_app_alias_checks_original_ancestry_before_restart(state, tmp_path, monkeypatch, mode):
     home, cu, app, path, git = state
     alias = tmp_path / "app-alias-parent"
     alias.mkdir()
@@ -100,12 +100,14 @@ def test_app_alias_checks_original_ancestry_before_restart(state, tmp_path, mode
         assert view(state)["can_restart"] is True
     else:
         calls = []
+        monkeypatch.setattr(core, "_write_restart_force_request",
+                            lambda *a, **kw: calls.append(("intent", a)))
         assert view(state)["state"] == "idle"
         assert view(state)["can_restart"] is False
         assert not core.restart(home, checkout=home, git=git,
                                 popen=lambda *a, **kw: calls.append(a))["ok"]
         assert calls == []
-        assert not (cu / "update-intent.json").exists()
+        assert not (home / "core-update/restart-request").exists()
 
 
 def test_profile_root_stage_control(state):
