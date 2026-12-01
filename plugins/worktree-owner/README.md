@@ -47,6 +47,40 @@ Two `post_tool_call` hooks. Neither one blocks or changes a tool call, and every
    which a `node_modules/` ignore rule does not match) does not keep a tree either: git unlinks it, never follows it.
    A tree registered by an **earlier run of the same card** on the same board is torn down too (review and retry loops finish in a later run than the one that made the tree); markers from another card's run, another board, or legacy markers without a run id are kept. Every keep decision writes a `KEEP <path> (<owner>): <reason>` log line. A tree made by `git worktree add` at a path that an open card (any board) names as its `workspace_path` is registered to **that** card, with the maker recorded as `made_by` (a recovery agent re-adding another card's working copy no longer owns it; mini 2026-11-03, self-heal kanban-9101461fb6).
 
+### Aurora-primary safety
+
+Aurora registration and live-workspace inventory use the active `HERMES_HOME`,
+not a hard-coded root-home SQLite board. An explicitly pinned foreign SQLite
+board retains its existing isolated path. Inventory reads validate the raw
+`GET /v1/cards` payload: missing/malformed cards, invalid workspace data, errors,
+and a full 500-card page are unreadable, not an empty board. Callers preserve
+all trees (`live_workspace_paths()` returns `{"*"}`) on an unreadable inventory.
+The client has no pagination contract; a full page cannot prove completeness.
+
+Aurora completion and sweep do not automatically remove worktrees or scratch
+clones. Aurora GET snapshots provide no writer reservation spanning filesystem
+removal. Even a fresh last-second read cannot fence a reopen, workspace
+reassignment, new run or newly linked child. The plugin logs KEEP instead of
+calling the destructive teardown boundary; use explicit owner cleanup after
+independent safety checks. This is a deliberate safety limitation, not successful
+Aurora automatic reclamation. SQLite teardown still holds its existing writer
+reservation through removal.
+
+For bounded KEEP diagnostics, open-card prerequisites are read from the detail
+response's top-level `dependencies` list (prerequisite IDs), never list-entry
+`depends_on`. More than 20 detail candidates, missing dependencies or errors keep
+all trees. Only Aurora `done/completed` ended runs are recognized as settled;
+unknown status/outcome pairs remain KEEP. The raw run vocabulary was verified
+against canonical completed-card execution readback. No new server mutation or
+reservation protocol is assumed.
+
+Aurora regressions in `tests/test_aurora_primary.py` use only a fake Control Plane,
+isolated homes and a recording replacement for `_teardown_locked`; they never
+exercise real destructive Aurora cleanup. They cover profile/default roots,
+full/malformed pages, real detail dependency wire shape, unknown runs and writers
+changing state after a snapshot. Existing SQLite disposable-repository tests
+remain separate.
+
 ### Portability and safety limits
 
 - macOS uses native `st_birthtime`; Linux uses GNU `stat -c %W`, falling back only to an intact initial HEAD reflog. Never ctime. Unknown creation times are not claimed.

@@ -6,6 +6,16 @@ import sys
 import types
 from pathlib import Path
 
+import pytest
+
+
+@pytest.fixture(autouse=True)
+def isolated_home(monkeypatch, tmp_path):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "profile"))
+    monkeypatch.delenv("HERMES_KANBAN_DB", raising=False)
+    monkeypatch.delenv("HERMES_KANBAN_HOME", raising=False)
+
+
 ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -34,6 +44,11 @@ def _install_fake_aurora_kanban(monkeypatch, *, cards=None, card_details=None, f
             if fail:
                 raise RuntimeError("aurora unreachable")
             return list(cards)
+
+        def _request(self, method, path, *, query):
+            assert method == "GET" and path == "/v1/cards"
+            assert query == {"include_terminal": False, "limit": 500}
+            return {"cards": self.list_cards()}
 
         def get_card(self, cid):
             if fail:
@@ -128,3 +143,136 @@ def test_agent_hook_without_finished_identity_uses_aurora_zero_sqlite(monkeypatc
     env_done = {"HERMES_KANBAN_TASK": "t_done", "HERMES_KANBAN_RUN_ID": "run-uuid-2"}
     out_done = ah.without_finished_identity(env_done)
     assert "HERMES_KANBAN_TASK" not in out_done and "HERMES_KANBAN_RUN_ID" not in out_done
+
+
+def _settled():
+    # Aurora control-plane vocabulary, also observed on review t_204f97c6d5b44e57.
+    return {"card": {"id": "t_parent", "status": "done", "current_run_id": None},
+            "runs": [{"id": "r1", "status": "done", "outcome": "completed",
+                      "started_at": 100, "ended_at": 200}], "dependencies": []}
+
+
+def _teardown_probe(monkeypatch, **kw):
+    wt = _load("wt_teardown_probe", ROOT / "__init__.py")
+    _install_fake_aurora_kanban(monkeypatch, **kw)
+    _forbid_sqlite(monkeypatch)
+    calls = []
+    monkeypatch.setattr(wt, "_teardown_locked", lambda *a: calls.append(a) or [])
+    monkeypatch.setattr(wt, "_marked_paths", lambda *a: ["/fixture/tree"])
+    monkeypatch.setattr(wt, "_log", lambda *a: None)
+    return wt, calls
+
+
+@pytest.mark.parametrize("cards", [
+    [{"id": f"t_{i}", "status": "running"} for i in range(500)],
+    [None], [{"status": "running"}], [{"id": "t_bad"}],
+])
+def test_incomplete_inventory_is_unreadable(monkeypatch, cards):
+    wt = _load("wt_inventory_probe", ROOT / "__init__.py")
+    _install_fake_aurora_kanban(monkeypatch, cards=cards)
+    _forbid_sqlite(monkeypatch)
+    assert wt.open_workspaces()[1]
+    assert wt.live_workspace_paths() == {"*"}
+
+
+def test_real_wire_dependencies_keep_parent(monkeypatch):
+    wt, calls = _teardown_probe(monkeypatch,
+        cards=[{"id": "t_child", "status": "ready"}],
+        card_details={"t_parent": _settled(), "t_child": {
+            "card": {"id": "t_child", "status": "ready"},
+            "dependencies": ["t_parent"]}})
+    declined = []
+    assert wt._teardown_aurora("t_parent", "r1", declined=declined) == []
+    assert not calls
+    assert any("open child" in reason for reason in declined)
+
+
+@pytest.mark.parametrize("detail", [{}, {"card": {"id": "t_child"}},
+                                        {"dependencies": "t_parent"}])
+def test_unknown_dependencies_keep_parent(monkeypatch, detail):
+    wt, calls = _teardown_probe(monkeypatch,
+        cards=[{"id": "t_child", "status": "ready"}],
+        card_details={"t_parent": _settled(), "t_child": detail})
+    declined = []
+    wt._teardown_aurora("t_parent", "r1", declined=declined)
+    assert not calls
+    assert any("dependencies" in reason for reason in declined)
+
+
+def test_settled_snapshot_never_authorizes_unreserved_removal(monkeypatch):
+    wt, calls = _teardown_probe(monkeypatch, card_details={"t_parent": _settled()})
+    declined = []
+    wt._teardown_aurora("t_parent", "r1", declined=declined)
+    assert not calls
+    assert any("reservation" in reason for reason in declined)
+
+
+@pytest.mark.parametrize("status,outcome", [("running", None), ("failed", "failed"),
+    ("done", "continued"), ("interrupted", "interrupted"), ("completed", "completed")])
+def test_noncanonical_runs_never_remove(monkeypatch, status, outcome):
+    detail = _settled()
+    detail["runs"][0].update(status=status, outcome=outcome)
+    wt, calls = _teardown_probe(monkeypatch, card_details={"t_parent": detail})
+    wt._teardown_aurora("t_parent", "r1")
+    assert not calls
+
+
+@pytest.mark.parametrize("payload", [None, {}, {"cards": None}, {"cards": {}},
+    {"cards": [{"id": "t_x", "status": "ready", "metadata": "bad"}]},
+    {"cards": [{"id": "t_x", "status": "ready", "workspace_path": 42}]}])
+def test_malformed_raw_page_is_not_empty_board(monkeypatch, payload):
+    wt = _load("wt_raw_probe", ROOT / "__init__.py")
+    _install_fake_aurora_kanban(monkeypatch)
+    from hermes_cli import aurora_kanban as ak
+    monkeypatch.setattr(ak.AuroraKanbanClient, "_request", lambda *a, **k: payload)
+    assert wt.open_workspaces()[1]
+    assert wt.live_workspace_paths() == {"*"}
+
+
+@pytest.mark.parametrize("profile", [False, True])
+def test_home_gate_and_explicit_sqlite_pin(monkeypatch, tmp_path, profile):
+    if not profile:
+        monkeypatch.delenv("HERMES_HOME")
+    wt = _load("wt_home_probe", ROOT / "__init__.py")
+    assert wt.KANBAN_ROOT == wt._default_kanban_root()
+    assert wt._is_default_or_aurora_board(str(wt.KANBAN_ROOT / "kanban.db"))
+    assert wt._is_default_or_aurora_board(str(wt.KANBAN_ROOT / "kanban/boards/test/kanban.db"))
+    assert not wt._is_default_or_aurora_board(str(tmp_path / "other/kanban.db"))
+
+
+@pytest.mark.parametrize("change", ["reopen", "reassign", "new_run", "new_child"])
+def test_concurrent_writer_cannot_reach_removal_boundary(monkeypatch, change):
+    settled = _settled()
+    wt, calls = _teardown_probe(monkeypatch, card_details={"t_parent": settled})
+    from hermes_cli import aurora_kanban as ak
+    def page(*a, **kw):
+        if change == "reopen":
+            settled["card"]["status"] = "ready"
+        elif change == "reassign":
+            settled["card"]["workspace_path"] = "/fixture/new-workspace"
+        elif change == "new_run":
+            settled["card"]["current_run_id"] = "r2"
+        else:
+            # A child linked after the inventory snapshot need not appear in
+            # that snapshot. No second GET can exclude a later writer either.
+            settled["new_child_detail"] = {
+                "card": {"id": "t_new_child", "status": "ready"},
+                "dependencies": ["t_parent"],
+            }
+        return {"cards": []}
+    monkeypatch.setattr(ak.AuroraKanbanClient, "_request", page)
+    declined = []
+    wt._teardown_aurora("t_parent", "r1", declined=declined)
+    assert not calls
+    assert any("reservation" in reason for reason in declined)
+
+
+@pytest.mark.parametrize("size", [21, 500])
+def test_teardown_bounded_or_truncated_inventory_keeps(monkeypatch, size):
+    wt, calls = _teardown_probe(monkeypatch,
+        cards=[{"id": f"t_{i}", "status": "ready"} for i in range(size)],
+        card_details={"t_parent": _settled()})
+    declined = []
+    wt._teardown_aurora("t_parent", "r1", declined=declined)
+    assert not calls and declined
+    assert "bounded" in declined[0] or "truncated" in declined[0]
