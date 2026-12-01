@@ -14,6 +14,29 @@ this plugin adds presentation projections, not scheduling behaviour.
 | `GET /api/plugins/lanes/v1/held?lane=x` | Cards at the lane gate |
 | `POST /api/plugins/lanes/v1/held/<card>/admit` | Release one: `{reason: "..."}` |
 
+## Aurora adapter
+
+When core enables Aurora, reads and steering use its adapter instead of legacy
+SQLite. PUT supports only integer `share` (0–100), boolean `paused`, and
+nonnegative integer/null `admit_per_day`; unsupported limits/invalid values
+return 422 before writing. Every PUT verifies a fresh lane readback (409 on
+mismatch). Approval preserves the CP result and checks held-state readback;
+missing/negative receipts never become success. It is a human approval with no
+planner budget debit, not a blanket paused-lane bypass: paused cards can remain
+held. Already-approved, running, or terminal cards are not sent to CP's broad
+human override. Transport errors are not successful admissions.
+
+Until core exposes a revision feed, Aurora streaming is a bounded polling
+stopgap, not change-driven: a monotonic 30-second cursor and a single-flight
+process cache share each exact `(hours, window, expanded)` full view across REST
+and viewers. At most one successful fetch per key per bucket (three adapter
+list calls, excluding adapter pagination) is made, independent of viewer count;
+failed fetches may retry. Different keys and backend processes remain separate.
+Local writes invalidate immediately; external updates can lag up to 30 seconds.
+The cache holds at most 32 keys and returns copies. No idle background warmer
+runs in Aurora mode. Tests disable enrollment during collection and each test,
+and Aurora routing tests install only an in-memory fake adapter.
+
 ## Occupancy and spend projection
 
 Every lane row now carries `ticks: {window, bucket_s, cap, cells}` and
