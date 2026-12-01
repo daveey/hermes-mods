@@ -911,10 +911,16 @@ class CoreReaders:
                 import importlib.util
                 bridge_path = Path(__file__).resolve().parents[2] / 'user-steps' / 'pg_bridge.py'
                 if bridge_path.is_file():
-                    spec = importlib.util.spec_from_file_location('user_steps_pg_bridge', bridge_path)
-                    if spec and spec.loader:
-                        mod = importlib.util.module_from_spec(spec)
-                        spec.loader.exec_module(mod)
+                    mtime = bridge_path.stat().st_mtime_ns
+                    mod = sys.modules.get('user_steps_pg_bridge')
+                    if mod is None or getattr(mod, '_pg_bridge_mtime_ns', None) != mtime:
+                        spec = importlib.util.spec_from_file_location('user_steps_pg_bridge', bridge_path)
+                        if spec and spec.loader:
+                            mod = importlib.util.module_from_spec(spec)
+                            mod._pg_bridge_mtime_ns = mtime
+                            sys.modules['user_steps_pg_bridge'] = mod
+                            spec.loader.exec_module(mod)
+                    if mod is not None:
                         pg = mod.open_user_steps_pg(path, read_only=True, timeout=5.0)
                         if pg is not None:
                             return pg
@@ -1809,7 +1815,7 @@ class CoreReaders:
 
     # The feed admits the producer per chat (inputs that moved), not for every chat on any source write.
     reconcile_scoped = True
-    reconcile_min_interval_s = 3.0
+    reconcile_min_interval_s = 5.0
     reconcile_safety_s = 30.0
 
     def reconciliation_stamp(self):
@@ -1895,6 +1901,12 @@ class CoreReaders:
                 return {}
         return {}
 
+    _AURORA_OUTCOME_LOCK = threading.Lock()
+    _AURORA_OUTCOME_LIST_CACHE: tuple[float, dict[str, dict]] | None = None
+    _AURORA_OUTCOME_ROW_CACHE: dict[str, tuple[float, dict | None]] = {}
+    _AURORA_OUTCOME_TTL_S = 5.0
+    _AURORA_OUTCOME_404_TTL_S = 30.0
+
     def _aurora_session_outcomes(self, session_ids):
         """Fetch {session_id: outcome_dict} for existing sessions from Aurora, or None if Aurora is inactive."""
         if self._explicit_home() is not None:
@@ -1908,30 +1920,63 @@ class CoreReaders:
         wanted = list(dict.fromkeys(session_ids))
         if not wanted:
             return {}
+        now = time.monotonic()
         outcomes = {}
         if len(wanted) == 1:
-            row = _as.get_session(wanted[0])
+            sid = wanted[0]
+            with self._AURORA_OUTCOME_LOCK:
+                hit = self._AURORA_OUTCOME_ROW_CACHE.get(sid)
+                if hit is not None and hit[0] > now:
+                    row = hit[1]
+                    if row is not None:
+                        outcomes[sid] = self._parse_outcome_dict(
+                            row.get('outcome_json') if row.get('outcome_json') is not None else row.get('outcome')
+                        )
+                    return outcomes
+            row = _as.get_session(sid)
+            ttl = self._AURORA_OUTCOME_404_TTL_S if row is None else self._AURORA_OUTCOME_TTL_S
+            with self._AURORA_OUTCOME_LOCK:
+                if len(self._AURORA_OUTCOME_ROW_CACHE) >= 2048:
+                    self._AURORA_OUTCOME_ROW_CACHE.clear()
+                self._AURORA_OUTCOME_ROW_CACHE[sid] = (time.monotonic() + ttl, row)
             if row is not None:
-                outcomes[wanted[0]] = self._parse_outcome_dict(
+                outcomes[sid] = self._parse_outcome_dict(
                     row.get('outcome_json') if row.get('outcome_json') is not None else row.get('outcome')
                 )
             return outcomes
-        try:
-            listing = _as.list_sessions(limit=5000, archived='all')
-            by_id = {
-                str(r.get('id')): r
-                for r in (listing.get('sessions') or [])
-                if isinstance(r, dict) and r.get('id')
-            }
-        except Exception:
-            by_id = {}
+        with self._AURORA_OUTCOME_LOCK:
+            lcache = type(self)._AURORA_OUTCOME_LIST_CACHE
+            by_id = lcache[1] if (lcache is not None and lcache[0] > now) else None
+        if by_id is None:
+            try:
+                listing = _as.list_sessions(limit=5000, archived='all')
+                by_id = {
+                    str(r.get('id')): r
+                    for r in (listing.get('sessions') or [])
+                    if isinstance(r, dict) and r.get('id')
+                }
+                with self._AURORA_OUTCOME_LOCK:
+                    type(self)._AURORA_OUTCOME_LIST_CACHE = (time.monotonic() + self._AURORA_OUTCOME_TTL_S, by_id)
+            except Exception:
+                by_id = {}
         for sid in wanted:
             row = by_id.get(sid)
             if row is None:
-                try:
-                    row = _as.get_session(sid)
-                except Exception:
-                    row = None
+                with self._AURORA_OUTCOME_LOCK:
+                    hit = self._AURORA_OUTCOME_ROW_CACHE.get(sid)
+                    cached_ok = hit is not None and hit[0] > now
+                if cached_ok:
+                    row = hit[1]
+                else:
+                    try:
+                        row = _as.get_session(sid)
+                    except Exception:
+                        row = None
+                    ttl = self._AURORA_OUTCOME_404_TTL_S if row is None else self._AURORA_OUTCOME_TTL_S
+                    with self._AURORA_OUTCOME_LOCK:
+                        if len(self._AURORA_OUTCOME_ROW_CACHE) >= 2048:
+                            self._AURORA_OUTCOME_ROW_CACHE.clear()
+                        self._AURORA_OUTCOME_ROW_CACHE[sid] = (time.monotonic() + ttl, row)
             if row is not None:
                 outcomes[sid] = self._parse_outcome_dict(
                     row.get('outcome_json') if row.get('outcome_json') is not None else row.get('outcome')
