@@ -429,3 +429,41 @@ test('uncovered open ask (omitted/empty) nudges window.__sessionPanel.requestRef
     window.__sessionPanel.requestRefresh = origRefresh
   }
 })
+
+test('locked and retiring asks never call requestRefresh and open <-> retiring transitions preserve hook order', async () => {
+  const openAsk = ask()
+  const lockedAsk = ask({ resolution: { operationId: 'op-locked', choiceId: 'c0', revision: 1 } })
+  const retiringAsk = { ...openAsk, resolution: { operationId: 'op-retiring', choiceId: 'c0', revision: 1 }, delivery: { state: 'delivering', text: 'Delivering…' } }
+  const nudges = []
+  const origRefresh = window.__sessionPanel.requestRefresh
+  const origApi = window.hermesDesktop.api
+  window.__sessionPanel.requestRefresh = route => { nudges.push(route); return false }
+  window.hermesDesktop.api = async req => {
+    if (req.path.includes('/operations/op-locked')) return { operation: { operationId: 'op-locked', dispatchState: 'pending' }, request: lockedAsk }
+    if (req.path.includes('/operations/op-retiring')) return { operation: { operationId: 'op-retiring', dispatchState: 'pending' }, request: retiringAsk }
+    return origApi(req)
+  }
+  try {
+    // 1) Locked ask does NOT trigger requestRefresh even though the model omits it.
+    backend.requests.S1 = [lockedAsk]
+    seed('S1', model({ running: [lineRow('t1')] }))
+    await show(composerTop()); await settle()
+    assert.equal(nudges.length, 0, 'locked ask must not nudge requestRefresh')
+    // 2) Open -> retiring -> open (next revision) transitions cleanly without hook-order errors and only nudges while open.
+    backend.requests.S1 = [openAsk]
+    await React.act(async () => { await steps.refreshRequests() }); await settle()
+    assert.equal(nudges.length, 1, 'open omitted ask nudges once')
+    backend.requests.S1 = [retiringAsk]
+    await React.act(async () => { await steps.refreshRequests() }); await settle()
+    assert.ok(el().querySelector('[data-remote-retiring]'), 'retiring row rendered cleanly')
+    assert.equal(nudges.length, 1, 'retiring ask does not nudge')
+    const reopened = { ...openAsk, revision: 2 }
+    backend.requests.S1 = [reopened]
+    await React.act(async () => { await steps.refreshRequests() }); await settle()
+    assert.equal(el().querySelector('[data-remote-retiring]'), null, 'returned to open state cleanly')
+    assert.equal(nudges.length, 2, 'reopened revision nudges once')
+  } finally {
+    window.__sessionPanel.requestRefresh = origRefresh
+    window.hermesDesktop.api = origApi
+  }
+})
