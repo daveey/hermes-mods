@@ -416,6 +416,87 @@ class DocOnlyPaths(unittest.TestCase):
         self.assertIn('--doc-fast-path', (ROOT / 'scripts/pre-push-suites').read_text())
 
 
+class DesktopJsPushGate(GateFixture):
+    """Touched desktop plugin JS tests run inside the clean snapshot and gate main pushes."""
+
+    def setUp(self):
+        if not shutil.which('node'):
+            self.skipTest('node not on PATH')
+        super().setUp()
+
+    def test_failing_desktop_js_test_refuses_push_to_main(self):
+        test_file = self.repo / 'desktop-plugins/example/tests/example.test.mjs'
+        test_file.parent.mkdir(parents=True)
+        test_file.write_text(
+            "import test from 'node:test'\n"
+            "import assert from 'node:assert/strict'\n"
+            "test('desktop contract', () => { assert.fail('desktop contract failure') })\n"
+        )
+        self.commit()
+        result = self.git('push', 'origin', 'HEAD:main', check=False)
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn('desktop contract failure', result.stdout)
+        self.assertEqual(self.tip(), self.base)
+        self.assertFalse(list((self.repo / '.git/pre-push-suites').glob('*.json')))
+
+    def test_passing_desktop_js_test_allows_push_and_records_receipt(self):
+        test_file = self.repo / 'desktop-plugins/example/tests/example.test.mjs'
+        test_file.parent.mkdir(parents=True)
+        test_file.write_text(
+            "import test from 'node:test'\n"
+            "import assert from 'node:assert/strict'\n"
+            "test('desktop contract', () => { assert.equal(1 + 1, 2) })\n"
+        )
+        self.commit()
+        result = self.git('push', 'origin', 'HEAD:main')
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(self.tip(), self.git('rev-parse', 'HEAD').stdout.strip())
+        receipts = list((self.repo / '.git/pre-push-suites').glob('*.json'))
+        self.assertEqual(len(receipts), 1)
+        data = json.loads(receipts[0].read_text())
+        self.assertEqual(data['desktop_tests'], ['desktop-plugins/example/tests/example.test.mjs'])
+
+    def test_editing_plugin_js_alone_runs_its_desktop_js_test(self):
+        self.git('config', '--unset', 'core.hooksPath')
+        plugin_file = self.repo / 'desktop-plugins/example/plugin.js'
+        test_file = self.repo / 'desktop-plugins/example/tests/example.test.mjs'
+        test_file.parent.mkdir(parents=True)
+        plugin_file.write_text('export const VALUE = 42\n')
+        test_file.write_text(
+            "import test from 'node:test'\n"
+            "import assert from 'node:assert/strict'\n"
+            "import { VALUE } from '../plugin.js'\n"
+            "test('value contract', () => { assert.equal(VALUE, 42) })\n"
+        )
+        self.commit()
+        self.git('push', 'origin', 'HEAD:main')
+        self.base = self.git('rev-parse', 'HEAD').stdout.strip()
+        self.git('config', 'core.hooksPath', '.githooks')
+
+        plugin_file.write_text('export const VALUE = 99\n')
+        self.commit()
+        result = self.git('push', 'origin', 'HEAD:main', check=False)
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(self.tip(), self.base)
+
+    def test_skips_desktop_dep_tests_when_no_desktop_package_available(self):
+        test_dir = self.repo / 'desktop-plugins/depmod/tests'
+        test_dir.mkdir(parents=True)
+        (test_dir / 'package.json').write_text('{"private":true,"type":"module"}\n')
+        (test_dir / 'dep.test.mjs').write_text("import './sdk-mock.mjs'\n")
+        self.commit()
+        env = {k: v for k, v in self.env.items()
+               if k not in ('HERMES_DESKTOP_PACKAGE', 'HERMES_DESKTOP_DIR', 'HERMES_MODS_REQUIRE_DESKTOP_JS')}
+        env['HOME'] = str(self.root / 'no-desktop-home')
+        result = self.git('push', 'origin', 'HEAD:main', env=env)
+        self.assertIn('skipping 1 desktop JS test(s)', result.stdout)
+        self.assertEqual(self.tip(), self.git('rev-parse', 'HEAD').stdout.strip())
+        receipts = list((self.repo / '.git/pre-push-suites').glob('*.json'))
+        self.assertEqual(len(receipts), 1)
+        data = json.loads(receipts[0].read_text())
+        self.assertEqual(data['desktop_tests'], [])
+
+
 class GateEdges(unittest.TestCase):
     def setUp(self):
         self.gate = runpy.run_path(str(ROOT / 'scripts/pre-push-suites'))

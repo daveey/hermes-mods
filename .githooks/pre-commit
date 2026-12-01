@@ -12,7 +12,8 @@
 set -e
 cd "$(git rev-parse --show-toplevel)"
 
-# 0. Refuse commits that sweep in another mod's staged work (override: HERMES_MODS_ALLOW_MULTI_MOD=1).
+# 0. Refuse commits spanning unrelated mods or overlapping a retained stash
+#    (overrides: HERMES_MODS_ALLOW_MULTI_MOD=1 / HERMES_MODS_IGNORE_STASH=1).
 if [ "${1:-}" != "--check-tools" ] && [ -f .githooks/commit-scope-guard.py ]; then
   python3 -B .githooks/commit-scope-guard.py || exit 1
 fi

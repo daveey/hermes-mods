@@ -114,13 +114,128 @@ def receipt_for(base, head):
     """
     digest = hashlib.sha256()
     for value in (base, head, str(Path(sys.executable).resolve()), sys.version,
-                  os.environ.get('HERMES_MODS_PYTHON', '')):
+                  os.environ.get('HERMES_MODS_PYTHON', ''),
+                  os.environ.get('HERMES_DESKTOP_PACKAGE', ''),
+                  os.environ.get('HERMES_MODS_REQUIRE_DESKTOP_JS', '')):
         digest.update(value.encode() + b'\0')
     for name in ('scripts/pre-push-suites', 'scripts/ci-plugin-suites', 'scripts/test-all'):
         digest.update((ROOT / name).read_bytes())
     common = subprocess.check_output(['git', '-C', str(ROOT), 'rev-parse',
                                       '--path-format=absolute', '--git-common-dir'], text=True, timeout=10).strip()
     return Path(common) / 'pre-push-suites' / (digest.hexdigest() + '.json')
+
+
+def changed_paths(snapshot, base, head):
+    """Paths changed or touched between merge-base(base, head) and head; None if base unavailable."""
+    if not base or set(base) == {'0'}:
+        return None
+    git = ['git', '-C', str(snapshot)]
+    if subprocess.run(git + ['cat-file', '-e', base + '^{commit}'], capture_output=True).returncode:
+        return None
+    mb = subprocess.run(git + ['merge-base', base, head], capture_output=True, text=True)
+    if mb.returncode:
+        return None
+    mb = mb.stdout.strip()
+    out = subprocess.run(git + ['diff', '--name-only', '--no-renames', mb, head],
+                         check=True, capture_output=True, text=True).stdout
+    out += subprocess.run(git + ['log', '--format=', '--name-only', '--no-renames', f'{mb}..{head}'],
+                          check=True, capture_output=True, text=True).stdout
+    return sorted({p for p in out.splitlines() if p})
+
+
+def _glob_regular(snapshot, pattern):
+    out = []
+    for p in sorted(snapshot.glob(pattern)):
+        if p.is_file():
+            rel = p.relative_to(snapshot).as_posix()
+            if not any(seg.startswith('.') for seg in rel.split('/')):
+                out.append(rel)
+    return out
+
+
+def select_desktop_tests(snapshot, base, head):
+    """Select touched desktop plugin JS test files inside the clean snapshot tree."""
+    paths = changed_paths(snapshot, base, head)
+    if paths is None:
+        found = set()
+        for pat in ('desktop-plugins/*/test/*.mjs', 'desktop-plugins/*/tests/*.test.mjs',
+                    'plugins/*/tests/*.test.mjs'):
+            found.update(_glob_regular(snapshot, pat))
+        return sorted(found)
+    found = set()
+    for path in paths:
+        parts = path.split('/')
+        if len(parts) >= 3 and parts[0] == 'desktop-plugins' and not parts[1].startswith('.'):
+            mod = parts[1]
+            found.update(_glob_regular(snapshot, f'desktop-plugins/{mod}/test/*.mjs'))
+            found.update(_glob_regular(snapshot, f'desktop-plugins/{mod}/tests/*.test.mjs'))
+            found.update(_glob_regular(snapshot, f'plugins/{mod}/tests/*.test.mjs'))
+        elif (len(parts) == 4 and parts[0] == 'plugins' and not parts[1].startswith('.')
+              and parts[2] == 'tests' and parts[3].endswith('.mjs')):
+            mod = parts[1]
+            found.update(_glob_regular(snapshot, f'plugins/{mod}/tests/*.test.mjs'))
+    return sorted(found)
+
+
+def desktop_package_path():
+    env_pkg = os.environ.get('HERMES_DESKTOP_PACKAGE')
+    if env_pkg and Path(env_pkg).is_file():
+        return Path(env_pkg)
+    env_dir = os.environ.get('HERMES_DESKTOP_DIR')
+    if env_dir and (Path(env_dir) / 'package.json').is_file():
+        return Path(env_dir) / 'package.json'
+    default = Path.home() / '.hermes/hermes-agent/apps/desktop/package.json'
+    if default.is_file():
+        return default
+    return None
+
+
+def _needs_desktop_deps(path):
+    if (path.parent / 'node_modules').is_dir():
+        return False
+    try:
+        text = path.read_text(errors='replace')
+    except OSError:
+        return False
+    if any(tok in text for tok in ('sdk-mock', 'ui-harness', 'HERMES_DESKTOP_PACKAGE',
+                                   'HERMES_DESKTOP_DIR', 'createRequire')):
+        return True
+    return (path.parent / 'package.json').is_file()
+
+
+def run_desktop_tests(snapshot, desktop_tests, deadline):
+    """Run selected desktop plugin JS tests inside snapshot; return executed test paths."""
+    if not desktop_tests:
+        return []
+    node = shutil.which('node')
+    pkg = desktop_package_path()
+    require_js = os.environ.get('HERMES_MODS_REQUIRE_DESKTOP_JS') == '1'
+    if not node:
+        if require_js:
+            raise ValueError('HERMES_MODS_REQUIRE_DESKTOP_JS=1 but node was not found on PATH')
+        print(f'pre-push-suites: skipping {len(desktop_tests)} desktop JS test(s) (no node or desktop deps)',
+              file=sys.stderr, flush=True)
+        return []
+    runnable = []
+    skipped = []
+    for rel in desktop_tests:
+        if pkg is not None or require_js or not _needs_desktop_deps(snapshot / rel):
+            runnable.append(rel)
+        else:
+            skipped.append(rel)
+    if skipped:
+        print(f'pre-push-suites: skipping {len(skipped)} desktop JS test(s) (no node or desktop deps)',
+              file=sys.stderr, flush=True)
+    if not runnable:
+        return []
+    print(f'pre-push-suites: running {len(runnable)} desktop JS test(s)',
+          file=sys.stderr, flush=True)
+    env = dict(os.environ)
+    if pkg is not None:
+        env['HERMES_DESKTOP_PACKAGE'] = str(pkg)
+        env.setdefault('HERMES_DESKTOP_DIR', str(pkg.parent))
+    run([node, '--test', '--test-concurrency=1', *runnable], deadline, cwd=str(snapshot), env=env)
+    return runnable
 
 
 def has_receipt(path):
@@ -220,10 +335,13 @@ def main():
                     args = [x for suite in selected for x in ('-k', suite)]
                     run([sys.executable, str(ROOT / 'scripts/test-all'), '--root', str(snapshot),
                          '--no-core', '--exact', *args, '-j', jobs], deadline)
+                desktop_tests = select_desktop_tests(snapshot, base, head)
+                ran_desktop = run_desktop_tests(snapshot, desktop_tests, deadline)
                 receipt.parent.mkdir(parents=True, exist_ok=True)
                 temporary = receipt.with_suffix(f'.{os.getpid()}.tmp')
                 temporary.write_text(json.dumps({'success': True, 'finished': time.time(),
-                                                 'base': base, 'head': head, 'suites': selected}))
+                                                 'base': base, 'head': head, 'suites': selected,
+                                                 'desktop_tests': ran_desktop}))
                 temporary.replace(receipt)
     except (OSError, ValueError, subprocess.SubprocessError, TimeoutError) as exc:
         print(f'pre-push-suites: REFUSED: {exc}', file=sys.stderr)
