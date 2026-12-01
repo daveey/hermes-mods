@@ -347,26 +347,35 @@ def _use_aurora_kanban(env) -> bool:
 
 
 def _run_live_aurora(task: str, run_id: str):
-    """True live, False not, None when Aurora cannot be reached."""
+    """Retain custody unless the exact run is authoritatively completed.
+
+    Missing cards (including 404), malformed detail and unknown lifecycle pairs
+    are not proof of completion. Dropping identity would let session cleanup
+    bypass Aurora's card-owned KEEP policy for newly registered worktrees.
+    """
     try:
         from hermes_cli import aurora_kanban as _ak  # type: ignore
         raw = _ak.AuroraKanbanClient(timeout_s=2.0).get_card(task)
-    except Exception as exc:  # noqa: BLE001
-        if getattr(exc, "status", None) == 404:
-            return False
+    except Exception:  # noqa: BLE001
         return None
-    card = (raw or {}).get("card") if isinstance(raw, dict) else None
-    if not isinstance(card, dict):
+    card = raw.get("card") if isinstance(raw, dict) else None
+    if (not isinstance(card, dict) or card.get("id") != task
+            or "current_run_id" not in card):
+        return None
+    if card.get("status") == "running" and card["current_run_id"] == run_id:
+        return True
+    if card.get("status") != "done" or card["current_run_id"] is not None:
+        return None
+    runs = raw.get("runs")
+    if not isinstance(runs, list) or any(not isinstance(r, dict) for r in runs):
+        return None
+    matches = [r for r in runs if r.get("id") == run_id]
+    if len(matches) != 1:
+        return None
+    run = matches[0]
+    if (run.get("status"), run.get("outcome")) == ("done", "completed") and run.get("ended_at"):
         return False
-    if str(card.get("status") or "") != "running":
-        return False
-    if str(card.get("current_run_id") or "") != str(run_id):
-        return False
-    runs = (raw or {}).get("runs") or []
-    for r in runs:
-        if isinstance(r, dict) and str(r.get("id") or "") == str(run_id):
-            return str(r.get("status") or "") == "running" and r.get("ended_at") is None
-    return True
+    return None
 
 
 def _run_live(env, task: str, run_id: int | str):

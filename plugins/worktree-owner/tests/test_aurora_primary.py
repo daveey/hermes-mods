@@ -132,7 +132,7 @@ def test_agent_hook_without_finished_identity_uses_aurora_zero_sqlite(monkeypatc
             },
             "t_done": {
                 "card": {"id": "t_done", "status": "done", "current_run_id": None},
-                "runs": [{"id": "run-uuid-2", "status": "done", "ended_at": "2026-11-30T00:00:00Z"}],
+                "runs": [{"id": "run-uuid-2", "status": "done", "outcome": "completed", "ended_at": "2026-11-30T00:00:00Z"}],
             },
         },
     )
@@ -143,6 +143,70 @@ def test_agent_hook_without_finished_identity_uses_aurora_zero_sqlite(monkeypatc
     env_done = {"HERMES_KANBAN_TASK": "t_done", "HERMES_KANBAN_RUN_ID": "run-uuid-2"}
     out_done = ah.without_finished_identity(env_done)
     assert "HERMES_KANBAN_TASK" not in out_done and "HERMES_KANBAN_RUN_ID" not in out_done
+
+
+@pytest.mark.parametrize("raw", [
+    None, [], {}, {"card": {}}, {"card": {"id": "t_live"}},
+    {"card": {"id": "t_other", "status": "done", "current_run_id": None}},
+    {"card": {"id": "t_live", "status": "unknown", "current_run_id": None}},
+    {"card": {"id": "t_live", "status": "done"}},
+    {"card": {"id": "t_live", "status": "running", "current_run_id": "other"}},
+    {"card": {"id": "t_live", "status": "done", "current_run_id": None}, "runs": "bad"},
+    {"card": {"id": "t_live", "status": "done", "current_run_id": None},
+     "runs": [{"id": "r1", "status": "unknown", "ended_at": 200}]},
+    {"card": {"id": "t_live", "status": "done", "current_run_id": None}, "runs": []},
+    {"card": {"id": "t_live", "status": "done", "current_run_id": None}, "runs": [None]},
+    {"card": {"id": "t_live", "status": "done", "current_run_id": None},
+     "runs": [{"id": "r1", "status": "done", "ended_at": 200}]},
+    {"card": {"id": "t_live", "status": "done", "current_run_id": None},
+     "runs": [{"id": "r1", "status": "done", "outcome": "completed", "ended_at": None}]},
+    "404", "transport", "running", "finished",
+])
+def test_registration_preserves_uncertain_worker_custody(monkeypatch, tmp_path, raw):
+    """Record the session removal boundary; never perform destructive CP tests."""
+    import subprocess
+    monkeypatch.setenv("HERMES_AURORA_PRIMARY", "1")
+    _install_fake_aurora_kanban(monkeypatch)
+    _forbid_sqlite(monkeypatch)
+    ah = _load("wt_agent_registration_probe", ROOT / "agent_hook.py")
+    from hermes_cli import aurora_kanban as ak
+    finished = raw == "finished"
+    if raw == "running":
+        raw = {"card": {"id": "t_live", "status": "running", "current_run_id": "r1"}, "runs": []}
+    elif finished:
+        raw = {"card": {"id": "t_live", "status": "done", "current_run_id": None},
+               "runs": [{"id": "r1", "status": "done", "outcome": "completed", "ended_at": 200}]}
+    def detail(*a):
+        if raw in ("404", "transport"):
+            exc = RuntimeError("fake CP error")
+            if raw == "404":
+                exc.status = 404
+            raise exc
+        return raw
+    monkeypatch.setattr(ak.AuroraKanbanClient, "get_card", detail)
+    monkeypatch.setattr(ah.base, "_log", lambda *a: None)
+    common = tmp_path / "common"
+    gd = common / "worktrees/probe"
+    gd.mkdir(parents=True)
+    tree = tmp_path / "tree"
+    tree.mkdir()
+    monkeypatch.setattr(ah, "STATE", tmp_path / "state")
+    monkeypatch.setattr(ah.base, "new_gitdirs", lambda *a: [str(gd)])
+    monkeypatch.setattr(ah.base, "_wt_path", lambda *a: str(tree))
+    monkeypatch.setattr(ah.base, "_born_head", lambda *a: None)
+    monkeypatch.setattr(ah.base, "_common_dirs", lambda *a: [str(common)])
+    monkeypatch.setattr(ah.base, "_git", lambda *a, **kw: subprocess.CompletedProcess([], 0, str(gd), ""))
+    attempted = []
+    monkeypatch.setattr(ah, "remove_if_merged", lambda *a: attempted.append(a) or {"action": "recorded only"})
+    worker = {"HERMES_KANBAN_TASK": "t_live", "HERMES_KANBAN_RUN_ID": "r1"}
+    payload = {"hook_event_name": "PostToolUse", "session_id": "s_fixture", "cwd": str(tmp_path),
+               "tool_input": {"command": f"git worktree add {tree}"}}
+    recs = ah.handle(payload, "claude", env=worker, detach=False)
+    assert len(recs) == 1
+    assert ("task_id" in recs[0]) is not finished
+    ah._teardown("s_fixture", "claude", str(tmp_path), "SessionEnd")
+    assert bool(attempted) is finished
+    assert tree.is_dir()
 
 
 def _settled():
