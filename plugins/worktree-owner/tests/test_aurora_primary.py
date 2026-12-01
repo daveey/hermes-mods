@@ -165,7 +165,11 @@ def test_agent_hook_without_finished_identity_uses_aurora_zero_sqlite(monkeypatc
       for value in [{"unknown": True}, True, [200], "not-a-timestamp", -1,
                     0, False, float("nan"), float("inf"), -float("inf"),
                     "2026-11-30", "2026-11-30T00:00:00", "2026-02-30T00:00:00Z",
-                    "9999-01-01T00:00:00Z", 10**30]],
+                    "9999-01-01T00:00:00Z", 10**30,
+                    *[f"2026-11-30T00:00:00{offset}"
+                      for offset in ["+00:60", "-00:60", "+00:99", "-00:99",
+                                     "+23:60", "-23:60", "+24:00", "-24:00",
+                                     "+99:00", "-99:00", "+٠٠:٠٠"]]]],
     "404", "transport", "running", "finished",
 ])
 def test_registration_preserves_uncertain_worker_custody(monkeypatch, tmp_path, raw):
@@ -213,6 +217,15 @@ def test_registration_preserves_uncertain_worker_custody(monkeypatch, tmp_path, 
     ah._teardown("s_fixture", "claude", str(tmp_path), "SessionEnd")
     assert bool(attempted) is finished
     assert tree.is_dir()
+
+
+@pytest.mark.parametrize("offset", ["Z", "+00:00", "-00:00", "+00:59", "-00:59",
+                                    "+23:59", "-23:59", "+05:30", "-08:00"])
+def test_completion_time_valid_offset_controls(monkeypatch, offset):
+    _install_fake_aurora_kanban(monkeypatch)
+    ah = _load("wt_valid_offset_probe", ROOT / "agent_hook.py")
+    assert ah._valid_completion_time(f"2026-11-30T00:00:00{offset}")
+    assert ah._valid_completion_time(f"2026-11-30T00:00:00.123456{offset}")
 
 
 def _settled():

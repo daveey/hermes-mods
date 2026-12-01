@@ -360,8 +360,12 @@ def _valid_completion_time(value):
             return math.isfinite(value) and 0 < value <= time.time()
         except (OverflowError, ValueError):
             return False
+    # fromisoformat normalizes out-of-range offset minutes (e.g. +00:99).
+    # Validate the ASCII wire grammar and offset component ranges first;
+    # datetime then validates the calendar and clock components.
     if not isinstance(value, str) or not re.fullmatch(
-            r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})", value):
+            r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}"
+            r"(?:\.[0-9]+)?(?:Z|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])", value):
         return False
     try:
         stamp = datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
