@@ -4355,8 +4355,17 @@ class ActionStore:
                 ns = self._ns(owner)
                 rows = c.execute("SELECT id FROM requests WHERE namespace=? AND session=? AND state IN ('open','needs_context') "
                                  'AND resolution IS NULL ORDER BY rowid', (ns, owner['storedSessionId'])).fetchall()
+                # Mirror owns projected-card lifecycle even when the request has no
+                # Kanban alias. A failed authoritative binding read is not absence.
+                projected = {
+                    row[0] for row in c.execute(
+                        'SELECT request_id FROM kanban_projections WHERE namespace=? AND session=?',
+                        (ns, owner['storedSessionId']))
+                }
                 out = []
                 for row in rows:
+                    if row['id'] in projected:
+                        continue
                     r = self._get(c, owner, row['id'])
                     if any(a.get('type') == 'kanban' for a in r.get('aliases', [])):
                         continue
