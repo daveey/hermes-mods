@@ -213,7 +213,10 @@ def board_paths(env=None, *, reuse_validated: bool = False) -> list[Path]:
 
     ``reuse_validated`` (path listings only, see ``kanban_inventory.board_db_files``): a named board whose file
     was already schema-validated is listed without opening it again."""
+    env_passed = env is not None
     env = os.environ if env is None else env
+    if not env_passed and env.get("HERMES_AURORA_PRIMARY", "").strip().lower() in ("1", "true", "yes", "on"):
+        return []
     out: list[Path] = []
     own = env.get("HERMES_KANBAN_DB")
     if own:
