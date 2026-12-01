@@ -229,7 +229,12 @@ def session_keys(state_db: Optional[Path], session_id: str, _budget=None) -> set
                     data = _session_json(f"/v1/sessions/{cur}", {}, _budget)
                     row = data.get("session")
                     if isinstance(row, dict):
-                        row = dict(row, _lineage_ids=data.get("lineage_ids") or [])
+                        # Match get_session's metadata projection while keeping the
+                        # request-scoped timeout (no extra HTTP/conversion reads).
+                        meta = row.get("metadata") if isinstance(row.get("metadata"), dict) else {}
+                        row = dict(row, session_key=meta.get("session_key") or row.get("session_key"),
+                                   parent_session_id=row.get("parent_session_id") or meta.get("parent_session_id"),
+                                   _lineage_ids=data.get("lineage_ids") or [])
                 if not isinstance(row, dict):
                     break
                 if row.get("session_key"):
@@ -422,6 +427,12 @@ class _NoticeWindow:
                 rows = data.get("messages")
                 if not isinstance(rows, list) or not all(isinstance(r, dict) for r in rows):
                     raise ValueError("invalid messages")
+                # The public wrapper converts IDs with int(raw["id"]);
+                # malformed rows must not prove that a notice was absent.
+                for row in rows:
+                    int(row["id"])
+                if data.get("session_found") is False:
+                    raise ValueError("session history unavailable")
                 self.histories.append(rows)
             except Exception:
                 self.complete = False
@@ -430,7 +441,9 @@ class _NoticeWindow:
                 data = _session_json(f"/v1/sessions/{key}/admissions", dict(
                     pending_only="true", status="queued", limit=100), budget)
                 rows = data.get("admissions")
-                if not isinstance(rows, list) or len(rows) >= 100:
+                if (not isinstance(rows, list) or len(rows) >= 100 or
+                        not all(isinstance(r, dict) and "seq" in r and
+                                ("payload" in r or "payload_json" in r) for r in rows)):
                     raise ValueError("incomplete admissions")
                 self.admissions.extend(rows)
             except Exception:
@@ -523,7 +536,15 @@ def _open_followups_aurora(state_db: Optional[Path], keys: set[str], now: float,
             continue  # unknown detail may contain a resolved marker
         if budget.expired():
             break
-        card_full = (raw_detail.get("card") if isinstance(raw_detail, dict) else None) or c
+        # Missing/malformed detail may hide a resolution or obligation.
+        if (not isinstance(raw_detail, dict) or not isinstance(raw_detail.get("card"), dict) or
+                raw_detail["card"].get("id") != tid or
+                not isinstance(raw_detail.get("comments"), list) or
+                not all(isinstance(cm, dict) and isinstance(cm.get("body"), str)
+                        for cm in raw_detail["comments"]) or
+                not isinstance(raw_detail.get("runs"), list)):
+            continue
+        card_full = raw_detail["card"]
         runs_raw = (raw_detail.get("runs") if isinstance(raw_detail, dict) else None) or []
         comments_raw = (raw_detail.get("comments") if isinstance(raw_detail, dict) else None) or []
         completed_runs = [
