@@ -1057,7 +1057,88 @@ def retained_disposition(row, detail):
     return {'text': RETAINED_TEXT, 'episode_uid': stop['episode_uid'], 'event_uid': stop['event_uid']}
 
 
+def _legacy_ask(row, request=None):
+    request = request or {}
+    hr = obj(row.get('human_request'))
+    step = text(obj(row.get('wait')).get('owner_step'))
+    if not hr and not request and step:
+        # Compatibility attention for a hidden physical wait, not a new consent request.
+        # Pure/keyed by the card: no request is posted again on each probe tick.
+        hr = {'action': step, 'why_human': 'Only you can: confirm device access or correct this wait.',
+              'scope': 'The card was scheduled on device availability without a visible owner step.'}
+    scope = obj(request.get('scope'))
+    if not hr:
+        markdown = text(scope.get('markdown'))
+        why = re.search(r'(?:^|\n)(Tried:[\s\S]*?)(?=\n\s*\n|\n\s*Situation:|$)', markdown, re.I)
+        hr = {'action': request.get('title'), 'scope': markdown, 'choices': request.get('choices') or [],
+              'why_human': why[1] if why else ''}
+    # Canonical choices control ordering/IDs; descriptions remain joined by their OWN letters.
+    if request.get('choices'):
+        hr = {**hr, 'choices': request['choices']}
+    parsed = parse_brief(hr)
+    out = row_view(row, 'card' if row.get('id') else 'question')
+    if not row.get('id'):
+        out['key'] = 'question:' + ':'.join(str(obj(request.get('owner')).get(k) or '') for k in ('gatewayId', 'profile', 'storedSessionId')) + ':' + str(request.get('requestId') or '')
+    action = text(hr.get('action'))
+    title = re.split(r'\b(?:unblock|yes)\s*(?:\([^)]*\))?\s*=', action, maxsplit=1, flags=re.I)[0].strip()
+    out.update(source='card' if row.get('id') else 'question', id=row.get('id') or request.get('requestId'),
+               title=clean(title or request.get('title')) or 'The exact step isn’t shown here.',
+               situation=parsed['situation'], only_you=parsed['only_you'], options=[],
+               details=[s for s in (parsed.get('tried'), text(hr.get('evidence')), text(hr.get('scope'))) if s])
+    choices = request.get('choices') or hr.get('choices') or []
+    for i, option in enumerate(parsed['options']):
+        choice = choices[i] if i < len(choices) else {}
+        recommended = option['letter'] == parsed['recommend_letter']
+        out['options'].append({**option, 'recommended': recommended,
+                               'reason': parsed['reason'] if recommended else '',
+                               'choice_id': choice.get('id') if request else None})
+    if request.get('state') == 'needs_context':
+        # An approval asked without a written plan: user-steps offers only "Request changes" (a text reply), and
+        # nothing can be approved. Drawing that lone revise choice as "A · Request changes / Choose A" under an
+        # "Approve ..." title read as a one-button approve/reject card. Show no choices and say what is missing.
+        out['options'] = []
+        parsed = {**parsed, 'recommend_letter': '', 'reason': ''}
+        out['situation'] = ('The agent asked for your approval but posted no plan, so there is nothing to approve '
+                            'yet. Ask it for the plan in the chat, or ignore this if the work no longer needs it.')
+    out['recommend_letter'], out['reason'] = parsed['recommend_letter'], parsed['reason']
+    out['request_id'] = request.get('requestId')
+    out['request_revision'] = request.get('revision')
+    if request:
+        # The Desktop no longer renders a second full request. Preserve every
+        # consent boundary in the single model, including card-backed requests
+        # whose human_request.scope differs from the canonical plan.
+        full_scope = text(scope.get('markdown'))
+        if full_scope and full_scope not in out['details']:
+            out['details'].append(full_scope)
+        for limit in request.get('limits') or []:
+            limit = obj(limit)
+            flag = limit.get('permissionRequired')
+            out['details'].append('Limit: ' + text(limit.get('key')) + ': ' + str(limit.get('value', '')) + (
+                ' · permission: granted if you approve' if flag is True else
+                ' · permissionRequired: ' + json.dumps(flag, ensure_ascii=False)))
+        for exclusion in request.get('exclusions') or []:
+            out['details'].append('Not included: ' + text(exclusion))
+        for effect, outcome in obj(request.get('outcomes')).items():
+            if text(outcome):
+                out['details'].append(str(effect) + ': ' + text(outcome))
+        for choice in choices:
+            if text(obj(choice).get('explain')):
+                out['details'].append(text(choice.get('label')) + ': ' + text(choice.get('explain')))
+        out['gateway'] = obj(request.get('owner')).get('gatewayId') or out['gateway']
+        out['actions'].append({'kind': 'decide', 'label': 'Answer', 'request_id': request['requestId'],
+                               'revision': request.get('revision'), 'owner': request.get('owner'),
+                               'admission': {'state': request.get('state'), 'resolved': bool(request.get('resolution')),
+                                             'scope_complete': scope.get('complete') is True and bool(full_scope.strip()),
+                                             'choices': [{k: obj(c).get(k) for k in ('id', 'effect', 'label')} for c in choices]}})
+    return out
+
+
+
 def ask(row, request=None):
+    # Keep the shared core/SQLite presentation contract unchanged. The new
+    # brief schema is an Aurora cutover projection, not a legacy classifier fork.
+    if row.get('source') != 'aurora' and (request or {}).get('source') != 'aurora':
+        return _legacy_ask(row, request)
     request = request or {}
     hr = obj(row.get('human_request'))
     step = text(obj(row.get('wait')).get('owner_step'))
@@ -1112,7 +1193,8 @@ def ask(row, request=None):
         free_text_label=projected['free_text_label'],
         brief_gaps=brief_gaps,
         needs_context=request.get('state') == 'needs_context',
-        options=projected['options'],
+        # Legacy desktop compatibility: keep the free-text choice as the trailing option (see brief.py).
+        options=[*projected['options'], *([projected['legacy_free_text_option']] if projected.get('legacy_free_text_option') else [])],
         details=details,
     )
     choices = request.get('choices') or hr.get('choices') or []
@@ -1307,7 +1389,7 @@ def ready_entry(row, bundle, now):
 
 
 def _stamp_ready(view, row, bundle, now):
-    if row.get('status') == 'ready':
+    if row.get('source') == 'aurora' and row.get('status') == 'ready':
         ts = ready_entry(row, bundle, now)
         if ts is not None:
             view['ready_since'] = ts

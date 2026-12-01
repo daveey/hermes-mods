@@ -31,6 +31,7 @@ def test_ready_card_exposes_explicit_ready_since_even_when_reason_unknown():
     row = {
         'id': 't_ready_1',
         'title': 'Ready waiting task',
+        'source': 'aurora',
         'status': 'ready',
         'board': 'default',
         'ready_since': ready_at,
@@ -48,6 +49,7 @@ def test_ready_card_derives_ready_since_from_detail_task_events_or_updated_at():
     row_ev = {
         'id': 't_ready_ev',
         'title': 'Unblocked task',
+        'source': 'aurora',
         'status': 'ready',
         'board': 'default',
         'created_at': NOW - 7200,
@@ -55,7 +57,7 @@ def test_ready_card_derives_ready_since_from_detail_task_events_or_updated_at():
     cards = {
         't_ready_ev': {
             'detail': {
-                'task': {'id': 't_ready_ev', 'status': 'ready', 'created_at': NOW - 7200},
+                'task': {'id': 't_ready_ev', 'source': 'aurora', 'status': 'ready', 'created_at': NOW - 7200},
                 'events': [
                     {'id': 1, 'kind': 'created', 'created_at': NOW - 7200, 'payload': {'status': 'blocked'}},
                     {'id': 2, 'kind': 'unblocked', 'created_at': unblocked_at, 'payload': {'to': 'ready'}},
@@ -71,6 +73,7 @@ def test_ready_card_derives_ready_since_from_detail_task_events_or_updated_at():
     row_fb = {
         'id': 't_ready_fb',
         'title': 'Fallback ready task',
+        'source': 'aurora',
         'status': 'ready',
         'board': 'default',
         'updated_at': updated_at,
@@ -84,6 +87,7 @@ def test_ready_card_rejects_future_ready_since_and_accepts_iso_strings():
     row_future = {
         'id': 't_ready_future',
         'title': 'Clock skew task',
+        'source': 'aurora',
         'status': 'ready',
         'board': 'default',
         'ready_since': NOW + 300,
@@ -94,6 +98,7 @@ def test_ready_card_rejects_future_ready_since_and_accepts_iso_strings():
     row_iso = {
         'id': 't_ready_iso',
         'title': 'ISO timestamp task',
+        'source': 'aurora',
         'status': 'ready',
         'board': 'default',
         'ready_since': '2026-11-30T00:00:00Z',

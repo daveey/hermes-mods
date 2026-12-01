@@ -178,6 +178,29 @@ def project_brief(request: dict | None, hr: dict | None, title: str = "") -> dic
                 "choice_id": choice.get("id") if request else None,
             })
 
+    # Desktop compatibility: the shipped desktop plugin reads only `options` and ignores
+    # `allow_free_text`/`free_text_choice_id`, and the pre-cutover projection kept the free-text
+    # choice as a trailing option. Expose it separately (not in `options`, so ask_kind and the
+    # recommendation stay decision-only) for the model to append until the desktop ships the
+    # free-text affordance. A real choice id is required: there is nothing to submit otherwise.
+    legacy_free_text_option = None
+    legacy_cid = str((free_text_choice or {}).get("id") or "").strip()
+    if legacy_cid:
+        taken = {str(o.get("letter") or "").upper() for o in projected_options}
+        code = 65 + len(projected_options)
+        while chr(code) in taken and code < 90:
+            code += 1
+        legacy_label = free_text_label or "Answer in your own words"
+        legacy_free_text_option = {
+            "letter": chr(code),
+            "name": legacy_label[:1].upper() + legacy_label[1:],
+            "detail": _flat(str(free_text_choice.get("explain") or "")),
+            "consequence": _flat(str(free_text_choice.get("explain") or "")),
+            "recommended": False,
+            "reason": "",
+            "choice_id": legacy_cid,
+        }
+
     # Questions: explicit brief.questions first, else deterministic extraction from scope markdown.
     brief_questions = (
         [_flat(q) for q in brief_obj.get("questions") or [] if isinstance(q, str) and _flat(q)]
@@ -234,6 +257,7 @@ def project_brief(request: dict | None, hr: dict | None, title: str = "") -> dic
         "allow_free_text": allow_free_text,
         "free_text_choice_id": free_text_choice_id,
         "free_text_label": free_text_label,
+        "legacy_free_text_option": legacy_free_text_option,
         "details": parsed["details"],
         "structured": has_structured,
     }
