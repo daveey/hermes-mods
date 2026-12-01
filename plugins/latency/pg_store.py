@@ -12,6 +12,7 @@ import json
 import math
 import queue
 import threading
+import time
 from zoneinfo import ZoneInfo
 
 from .store import (
@@ -22,6 +23,7 @@ from .store import (
     _number,
     _sample,
     _stats,
+    StoreUnavailable,
 )
 
 # Deterministic 64-bit advisory lock ID for single-writer reconcile/prune.
@@ -109,6 +111,7 @@ class PgStore:
             self.dsn,
             autocommit=False,
             connect_timeout=self._connect_timeout,
+            options='-c statement_timeout=2000 -c lock_timeout=2000',
         )
 
     @contextmanager
@@ -136,18 +139,23 @@ class PgStore:
                 except Exception:
                     pass
         if conn is None:
-            conn = self._new_conn()
+            try:
+                conn = self._new_conn()
+            except self._psycopg.Error:
+                raise StoreUnavailable() from None
         broken = False
         try:
             yield conn
             conn.commit()
-        except Exception:
+        except Exception as error:
             broken = True
             try:
                 if not conn.closed:
                     conn.rollback()
             except Exception:
                 pass
+            if isinstance(error, self._psycopg.Error):
+                raise StoreUnavailable() from None
             raise
         finally:
             if broken or self._closed or conn.closed:
@@ -183,6 +191,10 @@ class PgStore:
                 cur.execute('SELECT pg_advisory_xact_lock(%s)', (_RECONCILE_LOCK_KEY,))
                 for stmt in _SCHEMA_STATEMENTS:
                     cur.execute(stmt)
+                cur.execute('SELECT 1 FROM latency_hist LIMIT 1')
+                existed = cur.fetchone() is not None
+                cur.execute('INSERT INTO latency_metadata (key,value) VALUES (%s,%s) ON CONFLICT DO NOTHING',
+                            ('hist_min_since', json.dumps(time.time() if existed else 0)))
 
     def ingest(self, samples, source=None, cursor=None):
         samples = [_sample(s) for s in samples]
@@ -390,36 +402,35 @@ class PgStore:
                                 [(metric, h, mn, b, n) for (h, mn, b), n in expected_min.items()],
                             )
 
-                    # Verify hourly totals cheaply via count check, falling back to full heal if drifted.
-                    cur.execute('SELECT COUNT(*) FROM latency_contributions WHERE metric = %s', (metric,))
-                    contrib_total = int(cur.fetchone()[0])
-                    cur.execute('SELECT COALESCE(SUM(n), 0) FROM latency_hist WHERE metric = %s', (metric,))
-                    hist_total = int(cur.fetchone()[0])
-                    if contrib_total != hist_total or changed > 0:
-                        expected = defaultdict(int)
-                        days = set()
-                        cur.execute(
-                            'SELECT host, start, dur FROM latency_contributions WHERE metric = %s',
-                            (metric,),
-                        )
-                        for host, start, dur in cur.fetchall():
-                            expected[(host, math.floor(start / 3600) * 3600, _bucket(dur))] += 1
-                            days.add(math.floor(start / 86400) * 86400)
-                        cur.execute(
-                            'SELECT host, hour, bucket, n FROM latency_hist WHERE metric = %s',
-                            (metric,),
-                        )
-                        actual = {(h, hr, b): int(n) for h, hr, b, n in cur.fetchall()}
-                        if actual != expected:
-                            cur.execute('SELECT DISTINCT day FROM latency_slow WHERE metric = %s', (metric,))
-                            days.update(int(row[0]) for row in cur.fetchall())
-                            cur.execute('DELETE FROM latency_hist WHERE metric = %s', (metric,))
-                            if expected:
-                                cur.executemany(
-                                    'INSERT INTO latency_hist (metric, host, hour, bucket, n) VALUES (%s, %s, %s, %s, %s)',
-                                    [(metric, h, hr, b, n) for (h, hr, b), n in expected.items()],
-                                )
-                            groups.update((metric, day) for day in days)
+                    # Always compare latency_hist to the authoritative contributions (SQLite
+                    # parity). A count-only check misses same-total bucket drift, e.g. a stale
+                    # legacy collector or manual edit. Aggregate in SQL so only distinct
+                    # (host, hour, duration) groups cross the wire, then bucket in Python.
+                    expected = defaultdict(int)
+                    days = set()
+                    cur.execute(
+                        '''SELECT host, (FLOOR(start / 3600) * 3600)::bigint, dur, COUNT(*)
+                           FROM latency_contributions WHERE metric = %s GROUP BY 1, 2, 3''',
+                        (metric,),
+                    )
+                    for host, hour, dur, n in cur.fetchall():
+                        expected[(host, int(hour), _bucket(dur))] += int(n)
+                        days.add(int(hour) // 86400 * 86400)
+                    cur.execute(
+                        'SELECT host, hour, bucket, n FROM latency_hist WHERE metric = %s',
+                        (metric,),
+                    )
+                    actual = {(h, int(hr), int(b)): int(n) for h, hr, b, n in cur.fetchall()}
+                    if actual != expected:
+                        cur.execute('SELECT DISTINCT day FROM latency_slow WHERE metric = %s', (metric,))
+                        days.update(int(row[0]) for row in cur.fetchall())
+                        cur.execute('DELETE FROM latency_hist WHERE metric = %s', (metric,))
+                        if expected:
+                            cur.executemany(
+                                'INSERT INTO latency_hist (metric, host, hour, bucket, n) VALUES (%s, %s, %s, %s, %s)',
+                                [(metric, h, hr, b, n) for (h, hr, b), n in expected.items()],
+                            )
+                        groups.update((metric, day) for day in days)
 
                 for metric, day in groups:
                     cur.execute('DELETE FROM latency_slow WHERE metric = %s AND day = %s', (metric, day))
@@ -580,6 +591,8 @@ class PgStore:
         }
         if sub_hour:
             result['minutes'] = [{'minute': minute, **_stats(hist)} for minute, hist in sorted(minutes.items())]
+            coverage = self.meta_get('hist_min_since') or 0
+            result['minute_coverage'] = {'since': coverage, 'complete': lower_min >= coverage}
         return result
 
     def hist_rows_since(self, since_hour_end, until):

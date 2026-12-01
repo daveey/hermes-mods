@@ -15,6 +15,7 @@ import os
 from pathlib import Path
 import sqlite3
 import threading
+import time
 from zoneinfo import ZoneInfo
 
 RETENTION_SECONDS = 90 * 86400
@@ -126,6 +127,11 @@ class Store:
                     metric TEXT, host TEXT, start REAL, dur REAL, sample TEXT);
                 CREATE INDEX IF NOT EXISTS contributions_day ON contributions(metric,start,dur);
             ''')
+            # Historical ingest events only retain hourly buckets. Mark the
+            # minute warm-up rather than presenting partial counts as complete.
+            existed = db.execute('SELECT 1 FROM hist LIMIT 1').fetchone()
+            db.execute('INSERT OR IGNORE INTO metadata VALUES (?,?)',
+                       ('hist_min_since', json.dumps(time.time() if existed else 0)))
 
     @contextmanager
     def _connection(self):
@@ -418,6 +424,8 @@ class Store:
                   'slowest': [json.loads(row[0]) for row in slow]}
         if sub_hour:
             result['minutes'] = [{'minute': minute, **_stats(hist)} for minute, hist in sorted(minutes.items())]
+            coverage = self.meta_get('hist_min_since') or 0
+            result['minute_coverage'] = {'since': coverage, 'complete': lower_min >= coverage}
         return result
 
     def hist_rows_since(self, since_hour_end, until):
@@ -457,6 +465,13 @@ class Store:
 
 _PG_CACHE_LOCK = threading.Lock()
 _PG_STORES = {}
+_PG_FAILURES = {}
+PG_RETRY_SECONDS = 60
+
+
+class StoreUnavailable(RuntimeError):
+    def __init__(self):
+        super().__init__('latency PostgreSQL unavailable')
 _TRUTHY = frozenset({'1', 'true', 'yes', 'on'})
 
 
@@ -484,15 +499,19 @@ def _read_env_file(path):
 
 def resolve_pg_dsn(root=None):
     """Resolve PostgreSQL DSN for latency storage (env first, then root/aurora-cp.env)."""
-    for key in ('HERMES_LATENCY_DATABASE_URL', 'HERMES_AURORA_DATABASE_URL', 'DATABASE_URL', 'HERMES_CP_DATABASE_URL'):
+    for key in ('HERMES_LATENCY_DATABASE_URL', 'HERMES_AURORA_DATABASE_URL'):
         val = (os.environ.get(key) or '').strip()
-        if val.startswith(('postgres://', 'postgresql://')):
+        if val:
+            if not val.startswith(('postgres://', 'postgresql://')):
+                raise StoreUnavailable()
             return val
     if root is not None:
         env_vals = _read_env_file(Path(root) / 'aurora-cp.env')
-        for key in ('HERMES_LATENCY_DATABASE_URL', 'HERMES_AURORA_DATABASE_URL', 'DATABASE_URL', 'HERMES_CP_DATABASE_URL'):
+        for key in ('HERMES_LATENCY_DATABASE_URL', 'HERMES_AURORA_DATABASE_URL'):
             val = (env_vals.get(key) or '').strip()
-            if val.startswith(('postgres://', 'postgresql://')):
+            if val:
+                if not val.startswith(('postgres://', 'postgresql://')):
+                    raise StoreUnavailable()
                 return val
     if os.environ.get('HERMES_AURORA_PRIMARY', '').strip().lower() in _TRUTHY:
         return 'postgresql://127.0.0.1:5432/hermes_local'
@@ -504,17 +523,25 @@ def open_store(root):
     root = Path(root)
     dsn = resolve_pg_dsn(root)
     if dsn:
-        with _PG_CACHE_LOCK:
+        # Single-flight construction. Contending dashboard callers fail promptly;
+        # they must not queue behind repeated network connection attempts.
+        if not _PG_CACHE_LOCK.acquire(timeout=0.1):
+            raise StoreUnavailable()
+        try:
             cached = _PG_STORES.get(dsn)
             if cached is not None and not getattr(cached, '_closed', False):
                 return cached
-        from .pg_store import PgStore
-        pg = PgStore(dsn)
-        with _PG_CACHE_LOCK:
-            existing = _PG_STORES.get(dsn)
-            if existing is not None and not getattr(existing, '_closed', False):
-                pg.close()
-                return existing
+            if time.monotonic() < _PG_FAILURES.get(dsn, 0):
+                raise StoreUnavailable()
+            try:
+                from .pg_store import PgStore
+                pg = PgStore(dsn, connect_timeout=2)
+            except Exception:
+                _PG_FAILURES[dsn] = time.monotonic() + PG_RETRY_SECONDS
+                raise StoreUnavailable() from None
+            _PG_FAILURES.pop(dsn, None)
             _PG_STORES[dsn] = pg
             return pg
+        finally:
+            _PG_CACHE_LOCK.release()
     return Store(root / 'cache/latency/series.sqlite')

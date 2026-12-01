@@ -53,6 +53,47 @@ class PgStoreIntegrationTests(unittest.TestCase):
         _clean_pg(self.pg)
         self.pg.close()
 
+    def test_migration_preserves_partial_minute_coverage(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            sq = store_mod.Store(Path(tmp)/'series.sqlite')
+            sq.meta_set('hist_min_since', 200)
+            mig_mod.migrate(sq.path, TEST_PG_DSN, now=300)
+            self.assertFalse(self.pg.view('m', 0, 300)['minute_coverage']['complete'])
+            self.assertTrue(self.pg.view('m', 240, 300)['minute_coverage']['complete'])
+
+    def test_unreachable_pg_is_sanitized_and_never_creates_sqlite(self):
+        import socket
+        import time
+        with socket.socket() as held, tempfile.TemporaryDirectory() as tmp:
+            held.bind(('127.0.0.1', 0))  # reserved non-listening port, no service
+            dsn = f'postgresql://tester@127.0.0.1:{held.getsockname()[1]}/unavailable'
+            with patch.dict(os.environ, {'HERMES_LATENCY_DATABASE_URL': dsn}, clear=True):
+                started = time.monotonic()
+                for _ in range(2):
+                    with self.assertRaisesRegex(store_mod.StoreUnavailable, '^latency PostgreSQL unavailable$'):
+                        store_mod.open_store(tmp)
+                self.assertLess(time.monotonic() - started, 5)
+                self.assertFalse((Path(tmp)/'cache/latency/series.sqlite').exists())
+
+    def test_upgrade_marks_minute_coverage_and_query_timeout_is_retryable(self):
+        import psycopg
+        with self.pg._connection() as conn:
+            conn.execute("DELETE FROM latency_metadata WHERE key='hist_min_since'")
+            conn.execute("INSERT INTO latency_hist VALUES ('old','host',0,1,1)")
+        with patch.object(pg_mod.time, 'time', return_value=200):
+            upgraded = pg_mod.PgStore(TEST_PG_DSN)
+        try:
+            self.assertFalse(upgraded.view('old', 0, 300)['minute_coverage']['complete'])
+            self.assertTrue(upgraded.view('old', 240, 300)['minute_coverage']['complete'])
+            with self.assertRaises(store_mod.StoreUnavailable):
+                with upgraded._connection() as conn:
+                    conn.execute('SET LOCAL statement_timeout=1')
+                    conn.execute('SELECT pg_sleep(0.05)')
+            upgraded.meta_set('recovered', True)
+            self.assertTrue(upgraded.meta_get('recovered'))
+        finally:
+            upgraded.close()
+
     def test_ingest_view_components_cursor_meta_and_prometheus(self):
         now = 1_800_000_000.0
         samples = [
@@ -111,6 +152,54 @@ class PgStoreIntegrationTests(unittest.TestCase):
         v1h = self.pg.view('card_queue', now - 3600, now)
         self.assertEqual(v1h['n'], 3)
         self.assertGreaterEqual(v1h['p90'], 9999)
+
+    def _hist_rows(self, table, col):
+        with self.pg._connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(f"SELECT host, {col}, bucket, n FROM {table} WHERE metric = 'card_queue' ORDER BY 1, 2, 3")
+                return [(h, int(t), int(b), int(n)) for h, t, b, n in cur.fetchall()]
+
+    def _drift_one_bucket(self, table, col, rows):
+        """Rewrite one row's bucket to an unused one: row count and SUM(n) unchanged."""
+        host, tval, bucket, _ = rows[0]
+        with self.pg._connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    f"UPDATE {table} SET bucket = %s WHERE metric = 'card_queue' AND host = %s AND {col} = %s AND bucket = %s",
+                    (bucket + 7, host, tval, bucket),
+                )
+        drifted = self._hist_rows(table, col)
+        self.assertNotEqual(drifted, rows)
+        self.assertEqual(sum(r[3] for r in drifted), sum(r[3] for r in rows))
+
+    def test_reconcile_heals_same_total_hist_drift_on_unchanged_replay(self):
+        # SQLite always compares hist to contributions; PG must too, even when
+        # SUM(n) equals the contribution count and no identity changed.
+        now = 1_800_000_000.0
+        samples = [
+            dict(id='d-fast', metric='card_queue', start=now - 120, dur_ms=100, host='hub', gateway='hub', attrs={'card': 'a'}),
+            dict(id='d-slow', metric='card_queue', start=now - 100, dur_ms=9000, host='hub', gateway='hub', attrs={'card': 'b'}),
+        ]
+        self.assertEqual(self.pg.reconcile(samples, ['card_queue'], 'kanban:pg', {'at': now}, [], now=now), 2)
+        good_hist = self._hist_rows('latency_hist', 'hour')
+        good_min = self._hist_rows('latency_hist_min', 'minute')
+        self.assertEqual(sum(r[3] for r in good_hist), 2)
+        self._drift_one_bucket('latency_hist', 'hour', good_hist)
+        self.assertEqual(self.pg.reconcile(samples, ['card_queue'], 'kanban:pg', {'at': now}, ['d-fast', 'd-slow'], now=now), 0)
+        self.assertEqual(self._hist_rows('latency_hist', 'hour'), good_hist)
+        self.assertEqual(self._hist_rows('latency_hist_min', 'minute'), good_min)
+
+    def test_reconcile_heals_same_total_hist_min_drift_on_unchanged_replay(self):
+        now = 1_800_000_000.0
+        samples = [
+            dict(id='m-fast', metric='card_queue', start=now - 120, dur_ms=100, host='hub', gateway='hub', attrs={'card': 'a'}),
+            dict(id='m-slow', metric='card_queue', start=now - 100, dur_ms=9000, host='hub', gateway='hub', attrs={'card': 'b'}),
+        ]
+        self.pg.reconcile(samples, ['card_queue'], 'kanban:pg', {'at': now}, [], now=now)
+        good_min = self._hist_rows('latency_hist_min', 'minute')
+        self._drift_one_bucket('latency_hist_min', 'minute', good_min)
+        self.assertEqual(self.pg.reconcile(samples, ['card_queue'], 'kanban:pg', {'at': now}, ['m-fast', 'm-slow'], now=now), 0)
+        self.assertEqual(self._hist_rows('latency_hist_min', 'minute'), good_min)
 
     def test_turn_stages_roundtrip_on_pg(self):
         now = 1_800_000_000.0

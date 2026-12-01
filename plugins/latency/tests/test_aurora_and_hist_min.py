@@ -22,6 +22,87 @@ def definition(id, start, end, source='state', **extra):
 
 
 class AuroraAndHistMinTests(unittest.TestCase):
+    def test_failed_pg_open_retries_after_cooldown(self):
+        from latency_aurora_fixture import store as module, pg_store
+        fake = object()
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {
+            'HERMES_LATENCY_DATABASE_URL': 'postgresql://127.0.0.1/retry_test',
+        }, clear=True), patch.object(module.time, 'monotonic', side_effect=[0, 0, 1, 61]), \
+             patch.object(pg_store, 'PgStore', side_effect=[TimeoutError(), fake]) as pg:
+            with self.assertRaises(RuntimeError):
+                module.open_store(tmp)
+            with self.assertRaises(RuntimeError):
+                module.open_store(tmp)
+            self.assertIs(module.open_store(tmp), fake)
+            self.assertEqual(pg.call_count, 2)
+            self.assertEqual(pg.call_args.kwargs['connect_timeout'], 2)
+            module._PG_STORES.clear()
+
+    def test_upgrade_marks_partial_minute_windows_explicitly(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)/'series.sqlite'
+            st = Store(path)
+            st.ingest([dict(id='old', metric='m', start=100, dur_ms=5, host='h', gateway='g')])
+            with sqlite3.connect(path) as db:
+                db.execute('DELETE FROM metadata WHERE key="hist_min_since"')
+                db.execute('DELETE FROM hist_min')
+            with patch('latency_aurora_fixture.store.time.time', return_value=200):
+                upgraded = Store(path)
+            upgraded.ingest([dict(id='new', metric='m', start=250, dur_ms=8, host='h', gateway='g')])
+            self.assertFalse(upgraded.view('m', 0, 300)['minute_coverage']['complete'])
+            self.assertTrue(upgraded.view('m', 240, 300)['minute_coverage']['complete'])
+
+    def test_unrelated_database_environment_never_selects_pg(self):
+        from latency_aurora_fixture import store as module
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {
+            'DATABASE_URL': 'postgresql://127.0.0.1/unrelated',
+            'HERMES_CP_DATABASE_URL': 'postgresql://127.0.0.1/unrelated',
+        }, clear=True):
+            self.assertIsNone(module.resolve_pg_dsn(tmp))
+            self.assertIsInstance(module.open_store(tmp), Store)
+            (Path(tmp)/'aurora-cp.env').write_text('DATABASE_URL=postgresql://127.0.0.1/unrelated\n')
+            self.assertIsNone(module.resolve_pg_dsn(tmp))
+
+    def test_worker_retries_store_open_failure_and_recovers(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            worker = sampler.Worker(tmp)
+            fake = object()
+            def wait(seconds):
+                if opened.call_count >= 2:
+                    worker.stop_event.set()
+            with patch.object(sampler, 'open_store', side_effect=[ModuleNotFoundError('psycopg'), fake]) as opened, \
+                 patch.object(sampler, 'cycle', return_value={}) as cycle, \
+                 patch.object(worker.stop_event, 'wait', side_effect=wait):
+                worker.run()
+            self.assertEqual(opened.call_count, 2)
+            cycle.assert_called_once_with(worker.root, fake, include_github=True)
+
+    def test_pg_open_failure_is_cooled_down_and_never_reads_sqlite(self):
+        from latency_aurora_fixture import store as module, pg_store
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {
+            'HERMES_LATENCY_DATABASE_URL': 'postgresql://127.0.0.1/failure_test',
+        }, clear=True), patch.object(pg_store, 'PgStore', side_effect=ModuleNotFoundError('private DSN')) as pg:
+            for _ in range(2):
+                with self.assertRaisesRegex(RuntimeError, '^latency PostgreSQL unavailable$'):
+                    module.open_store(tmp)
+            self.assertEqual(pg.call_count, 1)
+            self.assertFalse((Path(tmp)/'cache/latency/series.sqlite').exists())
+
+    def test_primary_keeps_decision_collector_but_skips_sqlite_board(self):
+        from latency_aurora_fixture import decisions
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {'HERMES_AURORA_PRIMARY': '1'}, clear=True):
+            root = Path(tmp)
+            (root/'kanban.db').touch()
+            with patch.object(sampler, 'open_store', return_value=Store(root/'test.sqlite')), \
+                 patch.object(collectors, 'collect_board') as board, \
+                 patch.object(collectors, 'collect_aurora_board', return_value=0), \
+                 patch.object(collectors, 'collect_aurora_state', return_value=0), \
+                 patch.object(decisions, 'definitions_for', return_value=[{'id': 'decision.test'}]), \
+                 patch.object(decisions, 'collect', return_value=0) as decision:
+                sampler.cycle(root, include_github=False)
+            board.assert_not_called()
+            self.assertEqual(decision.call_count, 1)
+
     def test_reconcile_bounds_hist_min_to_2h_window_and_agrees_with_prune(self):
         with tempfile.TemporaryDirectory() as tmp:
             store = Store(Path(tmp)/'series.sqlite')
