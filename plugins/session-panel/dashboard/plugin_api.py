@@ -4560,7 +4560,7 @@ async def post_decide(body: DecideBody):
                 choice_action=choice_action,
                 answer_text=answer_text,
                 idempotency_key=idempotency_key,
-                actor='desktop',
+                actor='human:desktop',
             )
         except aa.AuroraAsksError as exc:
             code = exc.status if (exc.status is not None and 400 <= exc.status < 500) else 502
@@ -4592,7 +4592,7 @@ async def post_withdraw(body: WithdrawBody):
             res = aa.withdraw(
                 session_id=body.session,
                 ask_id=ask_id,
-                actor='desktop',
+                actor='human:desktop',
             )
         except aa.AuroraAsksError as exc:
             code = exc.status if (exc.status is not None and 400 <= exc.status < 500) else 502

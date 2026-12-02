@@ -720,7 +720,7 @@ class AuroraAsksClient:
         choice_action: Optional[str] = None,
         answer_text: Optional[str] = None,
         idempotency_key: Optional[str] = None,
-        actor: str = 'desktop',
+        actor: str = 'human:desktop',
     ) -> dict[str, Any]:
         """Submit a human decision directly to Aurora CP ``POST /v1/state/actions``."""
         wire_ask_id, wire_card_id = normalize_decide_ids(ask_id, card_id)
@@ -745,7 +745,7 @@ class AuroraAsksClient:
         *,
         session_id: str,
         ask_id: str,
-        actor: str = 'desktop',
+        actor: str = 'human:desktop',
     ) -> dict[str, Any]:
         """Withdraw an ask directly via Aurora CP ``POST /v1/state/actions``."""
         if not ask_id:
@@ -810,7 +810,7 @@ def decide(
     choice_action: Optional[str] = None,
     answer_text: Optional[str] = None,
     idempotency_key: Optional[str] = None,
-    actor: str = 'desktop',
+    actor: str = 'human:desktop',
     env: Optional[Mapping[str, str]] = None,
     home: Optional[Path] = None,
 ) -> dict[str, Any]:
@@ -830,7 +830,7 @@ def withdraw(
     *,
     session_id: str,
     ask_id: str,
-    actor: str = 'desktop',
+    actor: str = 'human:desktop',
     env: Optional[Mapping[str, str]] = None,
     home: Optional[Path] = None,
 ) -> dict[str, Any]:

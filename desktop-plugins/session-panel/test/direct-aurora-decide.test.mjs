@@ -267,3 +267,36 @@ test('decision-refresh and requestRefresh reject bundles carrying aurora asks un
   const applied = await panel.requestRefresh(sourceRoute)
   assert.equal(applied, false)
 })
+
+test('Aurora definitive 403/400/422 admission refusal unlocks buttons instead of locking in Outcome unknown', async () => {
+  storage.clear()
+  const row = {
+    key: 'card:aurora:default:babybear:t_cb_403',
+    source: 'card',
+    id: 't_cb_403',
+    title: 'Circuit breaker tripped',
+    card_id: 't_cb_403',
+    session_id: 'sess-cb',
+    options: [{ letter: 'A', name: 'Approve & extend caps (retry)', choice_id: 'retry' }],
+    actions: [
+      {
+        kind: 'decide',
+        target: 'aurora',
+        ask_id: 'ask_cb_403',
+        card_id: 't_cb_403',
+        session_id: 'sess-cb',
+        choices: [{ id: 'retry', label: 'Approve & extend caps (retry)', effect: 'answer' }],
+      },
+    ],
+  }
+  const sourceRoute = { connectionId: 'hub-1', profile: 'default', session: 'sess-cb' }
+  const call403 = async () => {
+    throw Error("Error invoking remote method 'hermes:api': Error: 403: {\"detail\":\"circuit_breaker_human_approval_required\"}")
+  }
+  await panel.chooseModelOption(row, row.options[0], sourceRoute, { call: call403 })
+  const st = panel.modelDecisionStatus(row)
+  assert.equal(st?.locked, false, 'definitive 403 refusal must not lock buttons')
+  assert.match(st?.text || '', /^Decision rejected: 403\b/)
+  assert.doesNotMatch(st?.text || '', /Outcome unknown/)
+  assert.equal(storage.size, 0, 'retained localStorage intent must be cleared on definitive 403 rollback')
+})
