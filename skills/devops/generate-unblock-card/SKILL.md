@@ -29,7 +29,7 @@ David reads asks in a small sidebar panel between other work, with **no context*
 3. **What you tried (`tried`):** Plain summary of agent checks/routes already attempted (no internal "rung" labels).
 4. **Why only David can act (`why_human`):** One concise clause naming the human-only authority, physical device step, spend cap, permission, or acceptance change.
 5. **Viable choices (`choices`, 2–4 real options for decisions):**
-   - Each choice carries `{id, label, value, consequence, cost_estimate, recommended, choice_action}`.
+   - Each choice carries `{id, label, consequence, cost_estimate, recommended, choice_action}` (core projects `id` onto `value` on the wire).
    - `consequence` states what happens next and reversibility; `cost_estimate` gives concrete size (`"~$2"`, `"~10 min"`, `"$0"`).
    - Mark **exactly one** option `recommended: true` (and set `recommended_choice_id` to its `id`). Never append `(recommended)` text suffixes to labels.
    - Set `choice_action` (`"release" | "retry" | "archive" | "keep_parked" | "select_value"`) so clicking the button executes the transition directly in Aurora Control Plane — never ask David to type `release <id>` or reply in chat.
@@ -40,7 +40,7 @@ Always call **`kanban_ask_human`** with structured fields — never hand-format 
 
 ```json
 {
-  "card_id": "t_...",
+  "task_id": "t_...",
   "ask_kind": "decision",
   "title": "Decide how to finish testing the Mac app fix (PR 1697)",
   "situation": "The Mac app idle-screen fix is merged and 3 of 4 checks passed (https://github.com/Softmax-Universe/daveey-hermes/pull/1697). The final check needs a supervised app restart.",
@@ -54,7 +54,6 @@ Always call **`kanban_ask_human`** with structured fields — never hand-format 
     {
       "id": "supervised_run",
       "label": "Run one supervised test",
-      "value": "supervised_run",
       "consequence": "Restarts Desktop once with debugging; reversible",
       "cost_estimate": "~10 min",
       "recommended": true,
@@ -63,7 +62,6 @@ Always call **`kanban_ask_human`** with structured fields — never hand-format 
     {
       "id": "accept_gap",
       "label": "Accept 3 of 4 checks",
-      "value": "accept_gap",
       "consequence": "Lowers acceptance to 3 of 4 checks; no restart",
       "cost_estimate": "$0",
       "recommended": false,
