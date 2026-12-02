@@ -135,9 +135,9 @@ port through a proxy.
 
 | series | labels | meaning |
 |---|---|---|
-| `pool_llm_upstream_requests_total` | `provider`, `status` | one per real upstream attempt, success or failure |
-| `pool_llm_upstream_request_duration_seconds` (histogram) | `provider` | latency of those same attempts (streaming: time to first event) |
-| `pool_llm_http_responses_total` | `provider`, `status` | one per HTTP response the server sends (incl. local 400/401/403/404/429), by the last provider the request reached, else `none` |
+| `hermes_llm_pool_requests_total` | `provider`, `status` | one per real upstream attempt, success or failure |
+| `hermes_llm_pool_request_duration_seconds` (histogram) | `provider` | latency of those same attempts (streaming: time to first event) |
+| `hermes_llm_pool_http_responses_total` | `provider`, `status` | one per HTTP response the server sends (incl. local 400/401/403/404/429), by the last provider the request reached, else `none` |
 
 Semantics: an upstream 429 counts even when rotation or failover then succeeds, so one client request can
 add several upstream attempts but exactly one HTTP response; the two counters are different units and must
