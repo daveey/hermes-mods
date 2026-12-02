@@ -80,3 +80,46 @@ def test_empty_and_wrong_type_inputs():
         assert parsed["situation"] == ""
         assert parsed["options"] == []
         assert parsed["only_you"] == ""
+
+
+def test_synthesize_situation_extracts_human_step_from_inline_contract_prose():
+    scope = (
+        "DEVICE: Test Phone, Sample App. "
+        "HUMAN_STEP: Unlock and open Sample App online once (~30 seconds) to deliver the existing probe log; "
+        "do not start another capture yet. "
+        "Tried: all shipped telemetry and direct device reads. "
+        "Only you can unlock the phone."
+    )
+    projected = brief.project_brief(
+        None,
+        {
+            "action": "Sample capture step 0: probe on Test Phone",
+            "interaction": "reply",
+            "why_human": "Only you can unlock the phone.",
+            "scope": scope,
+        },
+        title="Sample capture step 0: probe on Test Phone",
+    )
+    assert projected["situation"] == (
+        "Unlock and open Sample App online once (~30 seconds) to deliver the existing probe log; "
+        "do not start another capture yet."
+    )
+    assert projected["only_you"] == "Only you can: unlock the phone."
+
+
+def test_synthesize_situation_multiline_contract_and_dedup_fallbacks():
+    multiline = "DEVICE: ring\nHUMAN_STEP: Plug the charger in\nOBSERVATION: ble scan sees ring\nEVIDENCE: scan.log"
+    assert brief.synthesize_situation(multiline, title="Charge device") == "Plug the charger in"
+    # When title already equals HUMAN_STEP, avoid duplication and surface OBSERVATION instead.
+    assert brief.synthesize_situation(multiline, title="Plug the charger in") == "ble scan sees ring"
+    # Completed HUMAN_STEP falls back to OBSERVATION.
+    done_step = "DEVICE: ring\nHUMAN_STEP: done (recorded at 09:05)\nOBSERVATION: 24 h normal use"
+    assert brief.synthesize_situation(done_step, title="Ring check") == "24 h normal use"
+    # Inline HUMAN_STEP stops before colonless 'Only you can ...'.
+    colonless = "DEVICE: phone. HUMAN_STEP: Tap Allow on the prompt. Only you can tap Allow."
+    assert brief.synthesize_situation(colonless, title="Approve prompt") == "Tap Allow on the prompt."
+    # Prose before DEVICE: preserves existing prefix-only behavior.
+    prefixed = "Service stopped after deploy.\nDEVICE: test device\nHUMAN_STEP: Tap Restart"
+    assert brief.synthesize_situation(prefixed, title="Restart") == "Service stopped after deploy."
+    # Bare DEVICE: without HUMAN_STEP or OBSERVATION remains empty.
+    assert brief.synthesize_situation("DEVICE: test device", title="Test") == ""

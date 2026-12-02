@@ -12,6 +12,14 @@ _ANY_NAME = "|".join(f"(?:{v})" for v in _NAMES.values())
 _HEADING = re.compile(r"^[ \t]*#{1,6}[ \t]*(?:\*\*|__)?(" + _ANY_NAME + r")(?:\*\*|__)?[ \t]*:?(?:\*\*|__)?[ \t]*$", re.I | re.M)
 _WORD_LABEL = re.compile(r"(?<![\w])(?:\*\*|__)?(" + _ANY_NAME + r")(?:\*\*|__)?[ \t]*:(?:\*\*|__)?", re.I)
 _CONTRACT_LINE = re.compile(r"^[ \t]*(?:DEVICE|HUMAN_STEP|OBSERVATION|EVIDENCE)[ \t]*:", re.M)
+_CONTRACT_FIELD_LABEL = re.compile(r"(?:^|(?<=\s))(?:DEVICE|HUMAN_STEP|OBSERVATION|EVIDENCE)[ \t]*:")
+_INLINE_TRAILING_SECTION = re.compile(
+    r"(?:(?:^|\n)[ \t]*(?:#{1,6}[ \t]*)?|(?<=[.!?;])[ \t]+)(?:\*\*|__)?(?:"
+    r"(?:options?|recommend(?:ation|ed)?|tried|why[ \t]+you|if[ \t]+skipped)(?:\*\*|__)?[ \t]*:"
+    r"|only[ \t]+you[ \t]+can(?:\*\*|__)?(?:[ \t]*:|\b)"
+    r")",
+    re.I,
+)
 _OPTION = re.compile(
     r"(?<!\S)(?:[-*][ \t]+)?(?:\*\*)?(?:[Oo]ption[ \t]+)?\(?"
     r"(?:[A-F](?:\)|\.(?=\s)|:|[ \t]+[-—–](?=\s))|[1-9](?:\)|\.(?=\s)))(?:\*\*)?")
@@ -54,17 +62,57 @@ def extract_questions(markdown: str) -> list[str]:
     return out
 
 
+def _extract_contract_field(body: str, field: str) -> str:
+    """Extract a single contract field (e.g. `HUMAN_STEP` or `OBSERVATION`) up to the next label or section."""
+    m = re.search(rf"(?:^|(?<=\s)){field}[ \t]*:", body)
+    if not m:
+        return ""
+    rest = body[m.end():]
+    stops = [len(rest)]
+    nxt_contract = _CONTRACT_FIELD_LABEL.search(rest)
+    if nxt_contract:
+        stops.append(nxt_contract.start())
+    nxt_trailing = _INLINE_TRAILING_SECTION.search(rest)
+    if nxt_trailing:
+        stops.append(nxt_trailing.start())
+    blank = re.search(r"\n[ \t]*\n", rest)
+    if blank:
+        stops.append(blank.start())
+    return _flat(rest[:min(stops)]).strip()
+
+
+def _synthesize_contract_situation(body: str, norm_title: str) -> str:
+    """Extract readable context from a contract-prefixed scope (`DEVICE:` / `HUMAN_STEP:` / `OBSERVATION:`)."""
+    candidates: list[str] = []
+    human_step = _extract_contract_field(body, "HUMAN_STEP")
+    if human_step and not re.match(r"^done\b", human_step, re.I):
+        candidates.append(human_step)
+    observation = _extract_contract_field(body, "OBSERVATION")
+    if observation:
+        candidates.append(observation)
+    for cand in candidates:
+        if norm_title:
+            norm_cand = re.sub(r"[^a-z0-9]+", " ", cand.lower()).strip()
+            if norm_cand == norm_title:
+                continue
+        return cand
+    return ""
+
+
 def synthesize_situation(markdown: str, title: str = "", *, strip_questions: bool = False) -> str:
     """Derive readable inline context from scope markdown when no explicit `Situation:` section exists."""
     if not isinstance(markdown, str) or not markdown.strip():
         return ""
     body = _clean(markdown)
+    norm_title = re.sub(r"[^a-z0-9]+", " ", _flat(title or "").lower()).strip()
     # Stop before contract metadata or trailing Options:/Recommend: blocks.
     contract = _CONTRACT_LINE.search(body)
     if contract:
-        body = body[:contract.start()]
+        prefix = body[:contract.start()]
+        if not prefix.strip():
+            return _synthesize_contract_situation(body, norm_title)
+        body = prefix
     body = _TRAILING_SECTION.sub("", body)
-    norm_title = re.sub(r"[^a-z0-9]+", " ", _flat(title or "").lower()).strip()
     kept: list[str] = []
     for raw in body.splitlines():
         line = raw.strip()
