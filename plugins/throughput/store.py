@@ -14,18 +14,27 @@ import contextlib
 import json
 import math
 import os
+import runpy
 import sqlite3
 import threading
 import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
-from typing import Iterable, Iterator, Optional
+from typing import Any, Iterable, Iterator, Optional
 
 _TRUTHY = frozenset({"1", "true", "yes", "on"})
 _FALSY = frozenset({"0", "false", "no", "off"})
 _DEFAULT_CP_URL = "http://127.0.0.1:8780"
 _ENV_FILE_CACHE: dict[str, tuple[int, dict[str, str]]] = {}
+_AURORA_GUARD: Optional[dict[str, Any]] = None
+
+
+def _aurora_guard() -> dict[str, Any]:
+    global _AURORA_GUARD
+    if _AURORA_GUARD is None:
+        _AURORA_GUARD = runpy.run_path(str(Path(__file__).resolve().parents[1] / "aurora_cp.py"))
+    return _AURORA_GUARD
 
 
 def _read_env_file(path: Path) -> dict[str, str]:
@@ -90,8 +99,13 @@ def _aurora_throughput_config(path: Path) -> Optional[tuple[str, str, str]]:
     custom_ns = os.environ.get("HERMES_AURORA_STORE_NAMESPACE", "").strip()
     if custom_ns:
         namespace = custom_ns
-    hermes_root = Path(os.environ.get("HERMES_HOME", "").strip() or (Path.home() / ".hermes")).expanduser()
-    dot_env = _read_env_file(hermes_root / ".env") if is_live else {}
+    raw_home = os.environ.get("HERMES_HOME", "").strip()
+    hermes_root = Path(raw_home or (Path.home() / ".hermes")).expanduser()
+    guard = _aurora_guard()
+    allow_env_files = True
+    if guard["pytest_live_aurora_blocked"]():
+        allow_env_files = guard["env_files_allowed_under_pytest"](raw_home)
+    dot_env = _read_env_file(hermes_root / ".env") if (is_live and allow_env_files) else {}
     primary_raw = (
         os.environ.get("HERMES_AURORA_PRIMARY", "").strip().lower()
         or os.environ.get("HERMES_AURORA_STORES", "").strip().lower()
@@ -116,7 +130,7 @@ def _aurora_throughput_config(path: Path) -> Optional[tuple[str, str, str]]:
         or os.environ.get("HERMES_CP_API_TOKEN", "").strip()
         or os.environ.get("HERMES_CONTROL_PLANE_TOKEN", "").strip()
     )
-    if not token:
+    if not token and allow_env_files:
         cp_env = _read_env_file(hermes_root / "aurora-cp.env")
         token = (
             cp_env.get("HERMES_AURORA_CP_TOKEN", "")
@@ -129,6 +143,11 @@ def _aurora_throughput_config(path: Path) -> Optional[tuple[str, str, str]]:
 
 
 def _cp_request(base_url: str, token: str, method: str, endpoint: str, payload=None, params=None, timeout: float = 15.0):
+    guard = _aurora_guard()
+    if guard["is_real_urlopen"](urllib.request.urlopen):
+        refusal = guard["live_cp_refusal_message"](base_url)
+        if refusal:
+            raise RuntimeError(refusal)
     url = f"{base_url}{endpoint}"
     if params:
         url = f"{url}?{urllib.parse.urlencode(params)}"

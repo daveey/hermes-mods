@@ -13,10 +13,20 @@ import json
 import math
 import os
 from pathlib import Path
+import runpy
 import sqlite3
 import threading
 import time
 from zoneinfo import ZoneInfo
+
+_AURORA_GUARD = None
+
+
+def _aurora_guard():
+    global _AURORA_GUARD
+    if _AURORA_GUARD is None:
+        _AURORA_GUARD = runpy.run_path(str(Path(__file__).resolve().parents[1] / 'aurora_cp.py'))
+    return _AURORA_GUARD
 
 RETENTION_SECONDS = 90 * 86400
 MIN_RETENTION_SECONDS = 7200
@@ -500,21 +510,34 @@ def _read_env_file(path):
 
 def resolve_pg_dsn(root=None):
     """Resolve PostgreSQL DSN for latency storage (env first, then root/aurora-cp.env)."""
+    guard = _aurora_guard()
+    pytest_blocked = guard['pytest_live_aurora_blocked']()
     for key in ('HERMES_LATENCY_DATABASE_URL', 'HERMES_AURORA_DATABASE_URL'):
         val = (os.environ.get(key) or '').strip()
         if val:
             if not val.startswith(('postgres://', 'postgresql://')):
                 raise StoreUnavailable()
+            if pytest_blocked and guard['is_live_postgres_dsn'](val):
+                return None
             return val
     if root is not None:
-        env_vals = _read_env_file(Path(root) / 'aurora-cp.env')
+        allow_env = (
+            guard['env_files_allowed_under_pytest'](root, filenames=('aurora-cp.env',))
+            if pytest_blocked
+            else True
+        )
+        env_vals = _read_env_file(Path(root) / 'aurora-cp.env') if allow_env else {}
         for key in ('HERMES_LATENCY_DATABASE_URL', 'HERMES_AURORA_DATABASE_URL'):
             val = (env_vals.get(key) or '').strip()
             if val:
                 if not val.startswith(('postgres://', 'postgresql://')):
                     raise StoreUnavailable()
+                if pytest_blocked and guard['is_live_postgres_dsn'](val):
+                    return None
                 return val
     if os.environ.get('HERMES_AURORA_PRIMARY', '').strip().lower() in _TRUTHY:
+        if pytest_blocked:
+            return None
         return 'postgresql://127.0.0.1:5432/hermes_local'
     return None
 

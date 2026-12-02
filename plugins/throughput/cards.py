@@ -34,7 +34,7 @@ from typing import Any, Callable, Iterable, Optional
 
 from .overhead import classify_overhead_card, normalize_lane
 from .sampler import ro_connect
-from .store import RETENTION_S, _aurora_throughput_config, _cp_request, _read_env_file, batch_rows, minute_of
+from .store import RETENTION_S, _aurora_guard, _aurora_throughput_config, _cp_request, _read_env_file, batch_rows, minute_of
 
 
 class CardEvent(tuple):
@@ -173,7 +173,13 @@ def _aurora_cards_config(root: Path) -> Optional[tuple[str, str]]:
         or os.environ.get("HERMES_CONTROL_PLANE_TOKEN", "").strip()
     )
     if not token:
-        cp_env = _read_env_file(root / "aurora-cp.env")
+        guard = _aurora_guard()
+        allow_env = (
+            guard["env_files_allowed_under_pytest"](root, filenames=("aurora-cp.env",))
+            if guard["pytest_live_aurora_blocked"]()
+            else True
+        )
+        cp_env = _read_env_file(root / "aurora-cp.env") if allow_env else {}
         token = (
             cp_env.get("HERMES_AURORA_CP_TOKEN", "")
             or cp_env.get("HERMES_CP_API_TOKEN", "")
