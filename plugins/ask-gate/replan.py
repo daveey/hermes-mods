@@ -88,6 +88,17 @@ def shape(text: str, broad: bool = True) -> str | None:
     return None
 
 
+def is_structural_ask(request: object) -> bool:
+    return isinstance(request, dict) and any(k in request for k in ("situation", "tried", "ask_kind"))
+
+
+def request_hit(request: dict) -> dict | None:
+    """Bypass prose-policing regexes when *request* carries structured ask fields; else run ``structured_hit``."""
+    if not isinstance(request, dict) or is_structural_ask(request):
+        return None
+    return structured_hit(str(request.get("action") or "") + "\n" + str(request.get("why_human") or ""))
+
+
 def structured_hit(text: str) -> dict | None:
     """Kanban asks (human_request action + why_human, or a needs_input block reason)."""
     s = shape(text, broad=True)

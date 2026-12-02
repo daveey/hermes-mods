@@ -73,11 +73,11 @@ def _is_worker() -> bool:
 
 
 def _block_card(tool_name: str, args: dict) -> list[str]:
-    """The card a kanban_block is about: its ``task_id`` (a whole card id), or, when omitted, the worker's own card
-    (the tool's default). Other tools, and ids that are not whole card ids, name none."""
-    if tool_name != "kanban_block":
+    """The card a kanban_block or kanban_ask_human is about: its ``task_id`` / ``card_id``, or, when omitted,
+    the worker's own card (the tool's default). Other tools, and ids that are not whole card ids, name none."""
+    if tool_name not in ("kanban_block", "kanban_ask_human"):
         return []
-    raw = args.get("task_id")
+    raw = args.get("task_id") or args.get("card_id")
     tid = str(raw).strip() if raw else str(os.environ.get("HERMES_KANBAN_TASK") or "").strip()
     return [tid] if core.is_card_id(tid) else []
 
@@ -1206,8 +1206,37 @@ def _explicit_cards(tool_name: str, args: dict, request: dict) -> list[str]:
     return sorted(ids)
 
 
+def _structural_ask_gate(session_id: str, tool_name: str, args: dict) -> dict | None:
+    """Validate kanban_ask_human and structured human_request payloads structurally (zero prose-policing regexes)."""
+    payload = args if tool_name == "kanban_ask_human" else args.get("human_request")
+    if not isinstance(payload, dict):
+        return {"action": "block", "message": "ask-gate: structural ask refused: ask payload must be an object."}
+    if tool_name == "kanban_block" and str(args.get("kind") or "") in _WORKER_NO_ASK_KINDS:
+        return {"action": "block", "message": "ask-gate: human_request cannot accompany dependency/time/transient blocks."}
+    if tool_name == "kanban_create" and args.get("initial_status") != "blocked":
+        return {"action": "block", "message": "ask-gate: human_request requires initial_status=blocked on creation."}
+    gaps = core.structural_ask_gaps(payload)
+    if gaps:
+        core.log_event("l3_structural_ask_held", tool=tool_name, session=session_id, missing=gaps)
+        return {"action": "block", "message": "ask-gate: structural ask refused: " + "; ".join(gaps)}
+    cards = sorted(set(core.card_ids(str(payload.get("title") or "") + " " + str(payload.get("situation") or ""))) | set(_block_card(tool_name, args)))
+    ask_label = str(payload.get("title") or args.get("title") or payload.get("situation") or "").strip()
+    retired = _retired_block(session_id, [ask_label] if ask_label else [], cards)
+    if retired is not None:
+        return retired
+    quote = ask_context.acceptance_met(payload, _card_body(tool_name, args))
+    if quote is not None:
+        core.log_event("acceptance_met", tool=tool_name, session=session_id, attempt=0,
+                       task=os.environ.get("HERMES_KANBAN_TASK") or "", missing=[])
+        return {"action": "block", "message": ask_context.ACCEPTANCE_MESSAGE.format(quote=quote)}
+    core.log_event("l3_structural_ask", tool=tool_name, session=session_id, verdict="ok")
+    return None
+
+
 def _human_request_gate(session_id: str, tool_name: str, args: dict) -> dict | None:
     """Explicit asks fail closed without changing the ordinary chat/legacy prose gates."""
+    if core.is_structural_ask(args.get("human_request"), tool_name=tool_name):
+        return _structural_ask_gate(session_id, tool_name, args)
     try:
         request = core.validate_human_request(args["human_request"])
         kind = args.get("kind") if tool_name == "kanban_block" else args.get("block_kind")
@@ -1341,8 +1370,8 @@ def pre_tool_call(tool_name: str = "", args: Any = None, session_id: str = "", *
                 return {"action": "block", "message": "ask-gate: superseding_create inventory/disposition could not be verified: " + str(e)}
             if reconciled_create is not None:
                 return reconciled_create
-        if tool_name in {"clarify", "kanban_create", "kanban_block"} and session_id:
-            is_ask = (tool_name == "clarify" or args.get("human_request") is not None
+        if tool_name in {"clarify", "kanban_create", "kanban_block", "kanban_ask_human"} and session_id:
+            is_ask = (tool_name in {"clarify", "kanban_ask_human"} or args.get("human_request") is not None
                       or core.needs_checked(tool_name, args, _is_worker())[0])
             if is_ask:
                 try:
@@ -1355,6 +1384,10 @@ def pre_tool_call(tool_name: str = "", args: Any = None, session_id: str = "", *
             if stopped:
                 return {"action": "block", "message": "ask-gate: workflow is terminal by explicit user stop. "
                         "Do not request action or execute/reopen it without an explicit workflow resume."}
+        if tool_name == "kanban_ask_human":
+            return _structural_ask_gate(session_id, tool_name, args)
+        if tool_name in ("kanban_create", "kanban_block") and core.is_structural_ask(args.get("human_request")):
+            return _structural_ask_gate(session_id, tool_name, args)
         if tool_name == "clarify":
             questions = args.get("questions", [])
             candidates = [q["question"] for q in questions

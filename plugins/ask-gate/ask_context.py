@@ -186,6 +186,8 @@ def missing(request: dict) -> list[str]:
     """Names of the missing parts; empty when the ask carries context, place, costs and button meanings."""
     if not isinstance(request, dict):
         return []
+    if _quality.is_structural_ask(request):
+        return _quality.structural_ask_gaps(request)
     action = str(request.get("action") or "")
     why = str(request.get("why_human") or "")
     scope = str(request.get("scope") or "")
@@ -254,7 +256,8 @@ def acceptance_met(request: dict, body: str) -> Optional[str]:
     quote = acceptance_alternative(body)
     if quote is None or not isinstance(request, dict):
         return None
-    if _limit_named("\n".join(str(request.get(k) or "") for k in ("action", "why_human", "scope"))):
+    fields = ("action", "why_human", "scope", "title", "situation", "tried", "unblock_effect", "archive_effect")
+    if _limit_named("\n".join(str(request.get(k) or "") for k in fields)):
         return None
     return quote
 

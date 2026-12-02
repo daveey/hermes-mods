@@ -101,10 +101,43 @@ def is_decision(request: dict) -> bool:
     return interaction == "reply" and bool(_PICK.search(str(request.get("action") or "")))
 
 
+STRUCTURAL_HOLD_MESSAGE = (
+    "ask-gate: unblock_card_hold. Structural ask is incomplete ({missing}). "
+    "Provide non-empty situation, tried, and why_human; when choices are supplied, include at least 2 choices "
+    "with non-empty consequence and mark exactly 1 choice recommended=True."
+)
+
+_CORE_MOD = None
+
+
+def _core_mod():
+    global _CORE_MOD
+    if _CORE_MOD is None:
+        key = "unblock_card_quality_ask_gate_core"
+        mod = sys.modules.get(key)
+        if mod is None:
+            spec = importlib.util.spec_from_file_location(key, Path(__file__).with_name("core.py"))
+            mod = importlib.util.module_from_spec(spec)  # type: ignore[arg-type]
+            spec.loader.exec_module(mod)  # type: ignore[union-attr]
+            mod = sys.modules.setdefault(key, mod)
+        _CORE_MOD = mod
+    return _CORE_MOD
+
+
+def is_structural_ask(request: dict) -> bool:
+    return bool(_core_mod().is_structural_ask(request))
+
+
+def structural_ask_gaps(request: dict) -> list[str]:
+    return list(_core_mod().structural_ask_gaps(request))
+
+
 def missing(request: dict) -> list[str]:
     """Names of missing parts; empty when the request carries the whole brief."""
     if not isinstance(request, dict):
         return []
+    if is_structural_ask(request):
+        return structural_ask_gaps(request)
     scope = str(request.get("scope") or "")
     choices = request.get("choices") if isinstance(request.get("choices"), list) else None
     out: list[str] = []
@@ -134,5 +167,7 @@ def hit(request: dict) -> dict | None:
     gaps = missing(request)
     if not gaps:
         return None
+    if isinstance(request, dict) and is_structural_ask(request):
+        return {"missing": gaps, "message": STRUCTURAL_HOLD_MESSAGE.format(missing="; ".join(gaps))}
     template = CONTRACT_MESSAGE if contract_scope(str(request.get("scope") or "")) else HOLD_MESSAGE
     return {"missing": gaps, "message": template.format(missing="; ".join(gaps))}
