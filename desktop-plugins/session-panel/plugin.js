@@ -909,7 +909,7 @@ export function renderModel(model, { onChoose, onReply, onRetry, onAction, decis
     )
     const decision = row.options.length > 0
     const canReply = !decision && !!onReply && !!auroraAction && !!(auroraAction.ask_id || auroraAction.card_id || row.ask_id || row.card_id || row.request_id)
-    const hasEnabledReleaseChoice = decision && row.options.some(o => enabled(o) && (o.choice_action === 'release' || /release/i.test(str(o.name) || str(o.label))))
+    const hasEnabledReleaseChoice = decision && row.options.some(o => enabled(o) && (o.choice_action === 'release' || o.choice_action === 'retry' || /release/i.test(str(o.name) || str(o.label))))
     const fallbackOps = !hasEnabledReleaseChoice ? operatorButtons(row, 'needs_you') : []
     return withMenu(row, jsxs('article', { 'data-panel-row': row.key, 'data-ask-row': row.source, 'data-ask-binding': bound || undefined,
       style: { border: '1px solid var(--border)', borderLeft: `3px solid ${SECTION_COLOR.needs_you}`, borderRadius: 8, padding: '10px 12px', marginBottom: 8, minWidth: 0, display: 'grid', gap: 8 }, children: [

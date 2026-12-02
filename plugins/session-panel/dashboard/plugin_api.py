@@ -2635,22 +2635,52 @@ class CoreReaders:
     def _aurora_cp_card_detail(self, card_id: str, board: str):
         """Fetch slim `{detail, board}` directly from Aurora Control Plane HTTP API when aurora_kanban lacks panel helpers."""
         import runpy
+        import urllib.error
         cp = runpy.run_path(str(Path(__file__).resolve().parents[2] / 'aurora_cp.py'))
         cfg = cp['config'](self._state_db.parent, enable_keys=('HERMES_AURORA_PRIMARY', *cp['DEFAULT_ENABLE_KEYS']))
         if cfg is None:
             return None
         base_url, token = cfg
-        resp = cp['get_card'](base_url, token, str(card_id), timeout=5.0)
-        card = resp.get('card') if isinstance(resp, dict) and isinstance(resp.get('card'), dict) else (resp if isinstance(resp, dict) and resp.get('id') else None)
+        try:
+            resp = cp['get_card'](base_url, token, str(card_id), timeout=5.0)
+        except urllib.error.HTTPError as exc:
+            if exc.code == 404:
+                return None
+            raise
+        card = (
+            resp.get('card')
+            if isinstance(resp, dict) and isinstance(resp.get('card'), dict)
+            else (resp if isinstance(resp, dict) and resp.get('id') else None)
+        )
         if not isinstance(card, dict) or not card.get('id'):
             return None
-        detail = dict(card)
-        if isinstance(resp, dict):
-            if 'runs' in resp and 'runs' not in detail:
-                detail['runs'] = list(resp.get('runs') or [])
-            if 'comments' in resp and 'comments' not in detail:
-                detail['comments'] = list(resp.get('comments') or [])
-        resolved_board = str(detail.get('board') or detail.get('lane') or board or 'default')
+        task_d = dict(card)
+        resolved_board = str(task_d.get('board') or task_d.get('lane') or board or 'default')
+        task_d.setdefault('board', resolved_board)
+        raw_deps = (
+            task_d.get('dependencies')
+            if isinstance(task_d.get('dependencies'), list)
+            else (resp.get('dependencies') if isinstance(resp, dict) and isinstance(resp.get('dependencies'), list) else [])
+        )
+        deps = [
+            str(d.get('id') if isinstance(d, dict) else d)
+            for d in raw_deps
+            if (d.get('id') if isinstance(d, dict) else d)
+        ]
+        runs = list(resp.get('runs') or task_d.get('runs') or []) if isinstance(resp, dict) else list(task_d.get('runs') or [])
+        comments = list(resp.get('comments') or task_d.get('comments') or []) if isinstance(resp, dict) else list(task_d.get('comments') or [])
+        events = list(resp.get('events') or task_d.get('events') or []) if isinstance(resp, dict) else list(task_d.get('events') or [])
+        detail = {
+            'task': task_d,
+            'runs': runs,
+            'comments': comments,
+            'events': events,
+            'parents': [{'id': d} for d in deps],
+            'children': [],
+            'attachments': [],
+            'links': {'parents': deps, 'children': []},
+            'source': 'aurora',
+        }
         return {'detail': detail, 'board': resolved_board}
 
     def _card(self, card_id: str, board: str):

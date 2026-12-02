@@ -468,6 +468,26 @@ test('structural choice_action=release sends choice_action and suppresses redund
   walk(tree)
   assert.equal(nodes.some(n => n.props && 'data-operator-release' in n.props), false, 'choice_action=release satisfies release choice without regex matching "release" in label')
 
+  // Verify choice_action=retry also suppresses redundant operator Release/Archive fallback buttons.
+  const retryRow = {
+    ...row,
+    key: 'card:aurora:default:default:t_retry_1',
+    options: [
+      { letter: 'A', name: 'Approve & extend caps', choice_id: 'extend', choice_action: 'retry', recommended: true },
+      { letter: 'B', name: 'Park card', choice_id: 'park', choice_action: 'archive' },
+    ],
+  }
+  const retryNodes = []
+  const walkRetry = n => {
+    if (!n || typeof n !== 'object') return
+    if (Array.isArray(n)) { n.forEach(walkRetry); return }
+    if (typeof n.type === 'function') { walkRetry(n.type(n.props || {})); return }
+    retryNodes.push(n)
+    if (n.props?.children !== undefined) walkRetry(n.props.children)
+  }
+  walkRetry(panel.renderModel({ ...model, sections: { ...model.sections, needs_you: [retryRow] } }, { onChoose: () => {}, onAction: () => {} }))
+  assert.equal(retryNodes.some(n => n.props && 'data-operator-release' in n.props), false, 'choice_action=retry satisfies release choice without regex matching "release" in label')
+
   const call = async (path, opts) => {
     calls.push({ path, opts })
     if (path === '/api/plugins/session-panel/decide') {

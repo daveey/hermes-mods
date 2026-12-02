@@ -44,6 +44,7 @@ class FakeAuroraCP:
         self.token = token
         self.requests_log: list[dict] = []
         self.sessions: dict[str, dict] = {}
+        self.cards: dict[str, dict] = {}
         self.fail_include_lineage_404 = False
         self.fail_asks_endpoint_404 = False
         self.fail_all_state_404 = False
@@ -113,6 +114,14 @@ class FakeAuroraCP:
                         self._send(404, {'detail': f'Session {sid} not found'})
                         return
                     self._send(200, {'asks': entry.get('asks', []), 'cards': entry.get('cards', [])})
+                    return
+                if parsed.path.startswith('/v1/cards/'):
+                    cid = urllib.parse.unquote(parsed.path[len('/v1/cards/'):])
+                    card_entry = outer.cards.get(cid)
+                    if card_entry is None:
+                        self._send(404, {'detail': f'Card {cid} not found'})
+                        return
+                    self._send(200, card_entry)
                     return
                 self._send(404, {'detail': f'Unknown path {parsed.path}'})
 
@@ -685,7 +694,7 @@ def test_structural_v1_ask_projects_with_zero_regex_parsing(monkeypatch):
     assert row['options'][1]['detail'] == 'Closes card with documented gap (no cost) ($0)'
 
 
-def test_aurora_kanban_missing_is_primary_never_raises_attribute_error(tmp_path, monkeypatch):
+def test_aurora_kanban_missing_is_primary_never_raises_attribute_error(fake_cp, tmp_path, monkeypatch):
     import types
 
     api = _load('_sp_direct_api_ak_guard', 'dashboard/plugin_api.py')
@@ -705,8 +714,35 @@ def test_aurora_kanban_missing_is_primary_never_raises_attribute_error(tmp_path,
     assert reader.boards() == []
     monkeypatch.setattr(reader, '_aurora_cp_session_tasks', lambda ids, st: [{'id': 't_cp_1', 'status': 'ready'}])
     assert reader._session_tasks(['sess-1'], ('ready',)) == [{'id': 't_cp_1', 'status': 'ready'}]
-    monkeypatch.setattr(reader, '_aurora_cp_card_detail', lambda cid, b: {'detail': {'id': cid}, 'board': b})
-    assert reader._card('t_cp_1', 'default') == {'detail': {'id': 't_cp_1'}, 'board': 'default'}
+
+    # Exercise unmocked _aurora_cp_card_detail against FakeAuroraCP (/v1/cards/<id>) for both 200+deps and 404.
+    fake_cp.cards['t_cp_1'] = {
+        'card': {
+            'id': 't_cp_1',
+            'title': 'Hydrated Aurora card',
+            'lane': 'babybear',
+            'status': 'blocked',
+            'dependencies': [{'id': 't_parent_1'}, 't_parent_2'],
+        },
+        'runs': [{'id': 'run_1', 'status': 'completed'}],
+        'comments': [{'id': 'c_1', 'body': 'note'}],
+        'events': [{'id': 'ev_1', 'kind': 'blocked'}],
+    }
+    res_200 = reader._card('t_cp_1', 'default')
+    assert res_200 is not None
+    assert res_200['board'] == 'babybear'
+    detail = res_200['detail']
+    assert detail['source'] == 'aurora'
+    assert detail['task']['id'] == 't_cp_1'
+    assert detail['task']['board'] == 'babybear'
+    assert detail['runs'] == [{'id': 'run_1', 'status': 'completed'}]
+    assert detail['comments'] == [{'id': 'c_1', 'body': 'note'}]
+    assert detail['events'] == [{'id': 'ev_1', 'kind': 'blocked'}]
+    assert detail['parents'] == [{'id': 't_parent_1'}, {'id': 't_parent_2'}]
+    assert detail['links'] == {'parents': ['t_parent_1', 't_parent_2'], 'children': []}
+
+    # 404 from /v1/cards/<id> must return None cleanly instead of raising HTTPError under HERMES_AURORA_PRIMARY=1.
+    assert reader._card('t_nonexistent_404', 'default') is None
 
     kh = kh_mod.KeyedHints.__new__(kh_mod.KeyedHints)
     assert kh.sessions({}, 'default') == set()
