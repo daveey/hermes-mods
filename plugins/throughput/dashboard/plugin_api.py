@@ -364,14 +364,23 @@ def value_item_payload(raw_id: str) -> Dict[str, Any]:
     import importlib
     vseries = importlib.import_module(pkg().__name__ + ".value_series")
     out = vseries.item_detail(_state["value_store"], raw_id, root=_state.get("root"))
-    if out.get("kind") == "session" and not out.get("found") and not out.get("linked_cards"):
-        try:
-            vscorer = importlib.import_module(pkg().__name__ + ".value_scorer")
-            reg = _registry()
-            local = (reg or {}).get("me") or _state["store"].get_meta("me") or "local"
-            vscorer.request_score_session(_state["root"], raw_id, local_gw=local)
-        except Exception:
-            pass
+    if out.get("kind") == "session":
+        item = out.get("item") or {}
+        st = item.get("status")
+        has_pending_cards = int(out.get("linked_pending_count") or 0) > 0
+        needs_score = (
+            not out.get("found")
+            or st in ("pending", "estimated")
+            or has_pending_cards
+        )
+        if needs_score:
+            try:
+                vscorer = importlib.import_module(pkg().__name__ + ".value_scorer")
+                reg = _registry()
+                local = (reg or {}).get("me") or _state["store"].get_meta("me") or "local"
+                vscorer.request_score_session(_state["root"], raw_id, local_gw=local)
+            except Exception:
+                pass
     return out
 
 

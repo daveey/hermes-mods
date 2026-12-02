@@ -21,7 +21,8 @@ from typing import Any, Iterable, Iterator, Optional
 
 from .overhead import is_overhead_card
 
-RETENTION_S = 14 * 24 * 3600  # 14 days (covers 7d charts + recent regression lookbacks)
+RETENTION_S = 14 * 24 * 3600  # 14 days for time-series events (covers 7d charts + regression lookbacks)
+ITEM_RETENTION_S = 90 * 24 * 3600  # 90 days for item metadata so past session values stay visible in Desktop
 MAX_CALIBRATION_PROMPT = 12
 
 VALID_ITEM_KINDS = frozenset({"card", "session"})
@@ -546,7 +547,9 @@ class ValueStore:
             )
 
     def prune(self, now: Optional[float] = None) -> None:
-        cutoff = (time.time() if now is None else float(now)) - RETENTION_S
+        ts = time.time() if now is None else float(now)
+        event_cutoff = ts - RETENTION_S
+        item_cutoff = ts - ITEM_RETENTION_S
         with self._lock, self._conn() as c:
-            c.execute("DELETE FROM value_events WHERE created_at < ?", (cutoff,))
-            c.execute("DELETE FROM value_items WHERE COALESCE(completed_at, created_at) < ?", (cutoff,))
+            c.execute("DELETE FROM value_events WHERE created_at < ?", (event_cutoff,))
+            c.execute("DELETE FROM value_items WHERE COALESCE(completed_at, created_at) < ?", (item_cutoff,))

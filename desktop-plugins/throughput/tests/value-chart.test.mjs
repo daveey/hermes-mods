@@ -195,6 +195,22 @@ test('sessionValueSummary formats settled, estimated, negative, delegated, and u
   })
   assert.equal(del.tone, 'pos')
   assert.equal(del.text, 'val +9.5 \u00b7 2 cards')
+  const delPending = P.sessionValueSummary({
+    item: { status: 'delegated', settled_value: 0, scorer_model: 'deterministic' },
+    linked_cards: [{ item_id: 'card:t_1', status: 'pending' }],
+    linked_net_delta: 0,
+    linked_est_total: 0,
+    linked_pending_count: 1
+  })
+  assert.equal(delPending.text, 'val \u2013 \u00b7 1 card')
+  const delZero = P.sessionValueSummary({
+    item: { status: 'delegated', settled_value: 0, scorer_model: 'deterministic' },
+    linked_cards: [{ item_id: 'card:t_1', status: 'settled', settled_value: 0 }],
+    linked_net_delta: 0,
+    linked_est_total: 0,
+    linked_pending_count: 0
+  })
+  assert.equal(delZero.text, 'val 0 \u00b7 1 card')
 })
 
 test('SessionValuePill renders active session value, switches to linked card, and posts override', async () => {

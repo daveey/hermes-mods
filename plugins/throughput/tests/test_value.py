@@ -624,3 +624,282 @@ def test_scorer_aurora_card_detail_fetches_bounded_and_drains_without_starvation
     # Pass 3 makes ZERO detail fetches (all 42 cards cached).
     scorer.tick(lookback_s=3600)
     assert len(detail_calls) == total_cards
+
+
+def test_profile_scope_ctx_binds_when_multiplexed_and_unscoped(monkeypatch, tmp_path):
+    import sys
+
+    bound_homes: list[Path] = []
+    state = {"multiplex": True, "scoped": False}
+
+    class _FakeCtx:
+        def __init__(self, home):
+            self.home = Path(home)
+
+        def __enter__(self):
+            bound_homes.append(self.home)
+            return self.home
+
+        def __exit__(self, *exc):
+            return False
+
+    fake_secret = types.ModuleType("agent.secret_scope")
+    fake_secret.is_multiplex_active = lambda: state["multiplex"]
+    fake_runtime = types.ModuleType("agent.runtime_scope")
+    fake_runtime.bind_profile_scope = lambda h: _FakeCtx(h)
+    fake_scope = types.ModuleType("hermes_scope")
+    fake_scope.current_scope = lambda: ("existing" if state["scoped"] else None)
+
+    monkeypatch.setitem(sys.modules, "agent.secret_scope", fake_secret)
+    monkeypatch.setitem(sys.modules, "agent.runtime_scope", fake_runtime)
+    monkeypatch.setitem(sys.modules, "hermes_scope", fake_scope)
+
+    with value_scorer._profile_scope_ctx(tmp_path):
+        pass
+    assert bound_homes == [tmp_path]
+
+    # Already scoped -> no re-bind.
+    state["scoped"] = True
+    with value_scorer._profile_scope_ctx(tmp_path):
+        pass
+    assert bound_homes == [tmp_path]
+
+    # Multiplex inactive -> no bind.
+    state["scoped"] = False
+    state["multiplex"] = False
+    with value_scorer._profile_scope_ctx(tmp_path):
+        pass
+    assert bound_homes == [tmp_path]
+
+
+def test_scorer_archived_sessions_overhead_only_delegation_and_session_reservation(tmp_path):
+    now = value_scorer.parse_ts("2027-01-15T08:00:00+00:00")
+    iso_t1 = "2027-01-15T07:40:00+00:00"
+    iso_t2 = "2027-01-15T07:55:00+00:00"
+    seen_session_params: list[dict] = []
+
+    # 10 completed product cards + 1 overhead review card owned by s_arch_ov
+    done_cards = [
+        {
+            "id": f"t_backlog_{i}",
+            "title": f"Backlog product card {i}",
+            "body": "Scoped feature",
+            "lane": "babybear",
+            "status": "done",
+            "created_at": iso_t1,
+            "completed_at": iso_t2,
+            "updated_at": iso_t2,
+            "lease_owner": "worker-a1",
+            "result": "Done",
+        }
+        for i in range(10)
+    ] + [
+        {
+            "id": "t_ov_only",
+            "title": "Independent exact-head review PR #999",
+            "body": "Review only",
+            "lane": "hermes",
+            "status": "done",
+            "created_at": iso_t1,
+            "completed_at": iso_t2,
+            "updated_at": iso_t2,
+            "lease_owner": "worker-a1",
+            "owning_session_id": "s_arch_ov",
+            "result": "Approved",
+        }
+    ]
+
+    def fake_aurora(path: str, params=None):
+        params = params or {}
+        if path == "/v1/cards":
+            if params.get("status") == "done":
+                return {"cards": done_cards}
+            return {"cards": []}
+        if path == "/v1/sessions":
+            seen_session_params.append(dict(params))
+            return {
+                "sessions": [
+                    {
+                        "id": "s_arch_bare",
+                        "source": "desktop",
+                        "title": "Archived session without ended_at",
+                        "started_at": iso_t1,
+                        "last_activity_at": iso_t2,
+                        "archived": True,
+                        "metadata": {"preview": "Diagnose memory leak"},
+                    },
+                    {
+                        "id": "s_arch_ov",
+                        "source": "desktop",
+                        "title": "Direct work plus review card",
+                        "started_at": iso_t1,
+                        "last_activity_at": iso_t2,
+                        "archived": True,
+                        "metadata": {"preview": "Shipped composer fix directly"},
+                    },
+                ]
+            }
+        if path == "/v1/sessions/s_arch_bare/messages":
+            return {
+                "messages": [
+                    {"role": "user", "content": "Diagnose memory leak in daemon"},
+                    {"role": "assistant", "content": "Found unbounded cache and patched it."},
+                ]
+            }
+        if path == "/v1/sessions/s_arch_ov/messages":
+            return {
+                "messages": [
+                    {"role": "user", "content": "Unify composer plugins directly"},
+                    {"role": "assistant", "content": "Unified plugins and opened review PR #999."},
+                ]
+            }
+        return {}
+
+    vs = value_store.ValueStore(tmp_path / "value.sqlite")
+    # Pre-seed s_arch_ov as stale deterministic 'delegated' (old bug) to verify automatic recovery.
+    vs.upsert_item(
+        "session:s_arch_ov", kind="session", title="Direct work plus review card", gateway="hub",
+        created_at=now - 1200, est_value=0.0, settled_value=0.0, status="delegated",
+        scorer_model="deterministic", now=now - 600,
+    )
+
+    prompts: list[str] = []
+
+    def fake_llm(system: str, user: str):
+        prompts.append(user)
+        return json.dumps({"score": 6, "delivery_factor": 1.0, "is_self_regression": False, "caused_by": None, "rationale": "Solid ship"}), "fake-haiku"
+
+    scorer = value_scorer.ValueScorer(
+        tmp_path, store=vs, llm=fake_llm, local_gateway=lambda: "hub",
+        clock=lambda: now, max_llm_per_pass=5, aurora_fetcher=fake_aurora,
+    )
+    res = scorer.tick(lookback_s=3600)
+
+    # include_archived=true must be passed to /v1/sessions.
+    assert seen_session_params and seen_session_params[0].get("include_archived") == "true"
+    # Both archived sessions must be settled despite 10 backlog cards competing for max_llm_per_pass=5.
+    assert res["settled"] == 5
+    s1 = vs.get_item("session:s_arch_bare")
+    s2 = vs.get_item("session:s_arch_ov")
+    assert s1 is not None and s1["status"] == "settled" and s1["settled_value"] == 6.0
+    assert s2 is not None and s2["status"] == "settled" and s2["settled_value"] == 6.0
+    assert any("t_ov_only" in p for p in prompts)
+
+
+def test_scorer_estimate_failures_respect_budget_and_ondemand_scores_linked_cards(tmp_path):
+    now = value_scorer.parse_ts("2027-01-15T08:00:00+00:00")
+    iso_t1 = "2027-01-15T07:40:00+00:00"
+    iso_t2 = "2027-01-15T07:55:00+00:00"
+
+    open_cards = [
+        {
+            "id": f"t_open_{i}",
+            "title": f"Open feature {i}",
+            "body": "Work",
+            "lane": "babybear",
+            "status": "running",
+            "created_at": iso_t1,
+            "updated_at": iso_t2,
+            "owning_session_id": "s_with_cards" if i < 2 else None,
+        }
+        for i in range(10)
+    ]
+
+    def fake_aurora(path: str, params=None):
+        params = params or {}
+        if path == "/v1/cards":
+            if params.get("owning_session_id") == "s_with_cards":
+                return {"cards": open_cards[:2]}
+            if params.get("include_terminal") == "false":
+                return {"cards": open_cards}
+            return {"cards": []}
+        if path == "/v1/sessions":
+            return {"sessions": []}
+        if path == "/v1/sessions/s_upgrade":
+            return {
+                "session": {
+                    "id": "s_upgrade",
+                    "source": "desktop",
+                    "title": "Upgraded archived session",
+                    "started_at": iso_t1,
+                    "last_activity_at": iso_t2,
+                    "archived": True,
+                }
+            }
+        if path == "/v1/sessions/s_upgrade/messages":
+            return {
+                "messages": [
+                    {"role": "user", "content": "Ship feature"},
+                    {"role": "assistant", "content": "Shipped and tested."},
+                ]
+            }
+        return {}
+
+    calls = 0
+
+    def failing_llm(system: str, user: str):
+        nonlocal calls
+        calls += 1
+        raise RuntimeError("boom")
+
+    vs = value_store.ValueStore(tmp_path / "value.sqlite")
+    scorer_fail = value_scorer.ValueScorer(
+        tmp_path, store=vs, llm=failing_llm, local_gateway=lambda: "hub",
+        clock=lambda: now, max_llm_per_pass=3, aurora_fetcher=fake_aurora,
+    )
+    scorer_fail.tick(lookback_s=3600)
+    # Must NEVER exceed max_llm_per_pass even when every to_estimate call fails!
+    assert calls == 3
+
+    # On-demand focus scoring scores pending linked product cards on a delegated session.
+    scorer_ok = value_scorer.ValueScorer(
+        tmp_path, store=vs,
+        llm=lambda s, u: (json.dumps({"score": 7, "delivery_factor": 1.0, "is_self_regression": False, "caused_by": None, "rationale": "Good"}), "fake"),
+        local_gateway=lambda: "hub", clock=lambda: now, aurora_fetcher=fake_aurora,
+    )
+    assert scorer_ok.score_session_now("s_with_cards") is True
+    assert vs.get_item("session:s_with_cards")["status"] == "delegated"
+    assert vs.get_item("card:t_open_0")["status"] == "estimated"
+    assert vs.get_item("card:t_open_0")["est_value"] == 7.0
+    assert vs.get_item("card:t_open_1")["est_value"] == 7.0
+
+    # On-demand focus scoring upgrades an already-estimated session to settled once archived.
+    vs.upsert_item(
+        "session:s_upgrade", kind="session", title="Upgraded archived session", gateway="hub",
+        created_at=now - 1000, est_value=5.0, status="estimated", scorer_model="fake", now=now - 500,
+    )
+    assert scorer_ok.score_session_now("s_upgrade") is True
+    upgraded = vs.get_item("session:s_upgrade")
+    assert upgraded["status"] == "settled" and upgraded["settled_value"] == 7.0
+
+
+def test_aurora_session_messages_fetches_tail_for_long_sessions(tmp_path):
+    calls: list[tuple[str, dict]] = []
+
+    def fake_aurora(path: str, params=None):
+        params = dict(params or {})
+        calls.append((path, params))
+        if params.get("order") == "latest":
+            return {
+                "messages": [
+                    {"id": 102, "role": "assistant", "content": "Final merged PR #5012 verified live."},
+                    {"id": 101, "role": "user", "content": "Please verify live too"},
+                ]
+            }
+        # 40 older messages
+        return {
+            "messages": [
+                {"id": 1, "role": "user", "content": "Initial architecture request"},
+                *[{"id": i, "role": "assistant", "content": f"step {i}"} for i in range(2, 41)],
+            ]
+        }
+
+    vs = value_store.ValueStore(tmp_path / "value.sqlite")
+    scorer = value_scorer.ValueScorer(tmp_path, store=vs, aurora_fetcher=fake_aurora)
+    req, reply, count = scorer._aurora_session_messages("s_long")
+    assert len(calls) == 2
+    assert calls[1][1].get("order") == "latest"
+    assert "Initial architecture request" in req
+    assert "Please verify live too" in req
+    assert "Final merged PR #5012 verified live." in reply
+    assert count == 2

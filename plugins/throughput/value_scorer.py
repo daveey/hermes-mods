@@ -25,6 +25,7 @@ Accounting rules:
 from __future__ import annotations
 
 from collections import OrderedDict
+import contextlib
 import fcntl
 import importlib.util
 import json
@@ -76,11 +77,54 @@ def _card_detail_stamp(card: dict[str, Any]) -> tuple[Any, ...]:
         str(card.get("result") or "").strip(),
         card.get("lease_owner"),
     )
-MAX_LLM_PER_PASS = 8
-MAX_ESTIMATES_PER_PASS = 4
+MAX_LLM_PER_PASS = 12
+MAX_ESTIMATES_PER_PASS = 6
+MIN_SESSION_SLOTS_PER_PASS = 3
+MAX_ONDEMAND_CARDS = 5
 LLM_MAX_TOKENS = 260
 LLM_TIER = "fast"
 OFF_ENV = "HERMES_VALUE_SCORER_OFF"
+_WARN_LOCK = threading.Lock()
+_LAST_WARN_AT: dict[str, float] = {}
+_WARN_INTERVAL_S = 60.0
+
+
+def _warn_llm_failure(item_id: str, phase: str, exc: BaseException) -> None:
+    """Log LLM scoring failures at WARNING (rate-limited per exception type) so silent scorer deaths surface."""
+    key = f"{phase}:{type(exc).__name__}"
+    now_m = time.monotonic()
+    with _WARN_LOCK:
+        last = _LAST_WARN_AT.get(key, -1e9)
+        should_warn = (now_m - last) >= _WARN_INTERVAL_S
+        if should_warn:
+            _LAST_WARN_AT[key] = now_m
+    if should_warn:
+        log.warning("value_scorer: %s failed for %s (%s): %s", phase, item_id, type(exc).__name__, exc)
+    else:
+        log.debug("value_scorer: %s failed for %s (%s): %s", phase, item_id, type(exc).__name__, exc)
+
+
+@contextlib.contextmanager
+def _profile_scope_ctx(root: Optional[Path]):
+    """Bind *root*'s profile secret scope when running unscoped on a multiplexed host (daemon/focus threads)."""
+    if root is None:
+        yield
+        return
+    try:
+        from agent.secret_scope import is_multiplex_active
+        if not is_multiplex_active():
+            yield
+            return
+        from hermes_scope import current_scope
+        if current_scope() is not None:
+            yield
+            return
+        from agent.runtime_scope import bind_profile_scope
+    except Exception:
+        yield
+        return
+    with bind_profile_scope(Path(root)):
+        yield
 
 INTERACTIVE_SOURCES = frozenset({"desktop", "local", "tui", "cli", "gui", "acp"})
 RUNTIME_DISPLAY_KINDS = frozenset({
@@ -211,16 +255,18 @@ def _load_pool_llm():
 LLM_THINKING = {"type": "disabled"}
 
 
-def default_llm(system: str, user: str) -> tuple[str, str]:
+def default_llm(system: str, user: str, *, root: Optional[Path] = None) -> tuple[str, str]:
     """Call subscription pool-llm fast tier with thinking disabled; returns ``(text, model_name)``."""
-    pool = _load_pool_llm()
-    res = pool.complete(
-        [{"role": "system", "content": system}, {"role": "user", "content": user}],
-        provider="anthropic",
-        tier=LLM_TIER,
-        max_tokens=LLM_MAX_TOKENS,
-        thinking=LLM_THINKING,
-    )
+    scope_root = Path(root) if root is not None else hermes_root()
+    with _profile_scope_ctx(scope_root):
+        pool = _load_pool_llm()
+        res = pool.complete(
+            [{"role": "system", "content": system}, {"role": "user", "content": user}],
+            provider="anthropic",
+            tier=LLM_TIER,
+            max_tokens=LLM_MAX_TOKENS,
+            thinking=LLM_THINKING,
+        )
     text = str((res or {}).get("text") or "")
     model = str((res or {}).get("model") or f"pool:{LLM_TIER}")
     return text, model
@@ -387,7 +433,7 @@ class ValueScorer:
     ):
         self.root = Path(root)
         self.store = store or ValueStore(value_path(self.root))
-        self.llm = llm or default_llm
+        self.llm = llm or (lambda system, user: default_llm(system, user, root=self.root))
         self.replica_dir = Path(replica_dir) if replica_dir else None
         self.known_machines = known_machines or (lambda: None)
         self.local_gateway = local_gateway or (lambda: "local")
@@ -442,8 +488,16 @@ class ValueScorer:
             return False
         return aurora_config(self.root) is not None
 
-    def _read_cards_aurora(self, since: float, now: float) -> tuple[list[dict[str, Any]], set[str], int]:
-        """Read cards, links, and deterministic run penalties from Aurora Control Plane."""
+    def _read_cards_aurora(
+        self, since: float, now: float
+    ) -> tuple[list[dict[str, Any]], set[str], int, set[str], dict[str, list[str]]]:
+        """Read cards, links, and deterministic run penalties from Aurora Control Plane.
+
+        Returns ``(cards_out, delegated_sessions, penalties_recorded, overhead_only_sessions, card_hints)``:
+        * ``delegated_sessions``: sessions that own at least one non-overhead (product) card.
+        * ``overhead_only_sessions``: sessions whose linked cards are all 0-value overhead.
+        * ``card_hints``: compact linked-card titles/statuses per session for direct-scoring context.
+        """
         known = self.known_machines()
         raw_by_id: dict[str, dict[str, Any]] = {}
         for params in (
@@ -461,6 +515,8 @@ class ValueScorer:
                     raw_by_id[str(card["id"])] = card
 
         delegated_sessions: set[str] = set()
+        any_card_sessions: set[str] = set()
+        card_hints: dict[str, list[str]] = {}
         cards_out: list[dict[str, Any]] = []
         penalties_recorded = 0
         existing_items = self.store.get_items(make_item_id("card", tid) for tid in raw_by_id)
@@ -477,23 +533,32 @@ class ValueScorer:
         )
 
         for tid, card in ordered_cards:
+            status = str(card.get("status") or "")
+            title = str(card.get("title") or "")
+            body = str(card.get("body") or "")[:800]
+            meta = card.get("metadata") if isinstance(card.get("metadata"), dict) else {}
+            lane = card.get("lane") or meta.get("lane")
+            tags = card.get("tags") or card.get("labels") or meta.get("tags") or meta.get("labels")
+            is_ov, _ = classify_overhead_card(title, body, lane=lane, tags=tags)
+
             owner_sid = card.get("owning_session_id")
             if owner_sid:
-                delegated_sessions.add(str(owner_sid))
+                osid = str(owner_sid)
+                any_card_sessions.add(osid)
+                if not is_ov:
+                    delegated_sessions.add(osid)
+                hints = card_hints.setdefault(osid, [])
+                if len(hints) < 6:
+                    hints.append(f"{tid} [{status or '?'}] {title[:90]}")
+
             created_at = parse_ts(card.get("created_at")) or now
             completed_at = parse_ts(card.get("completed_at"))
             updated_at = parse_ts(card.get("updated_at")) or created_at
             if max(created_at, completed_at or 0.0, updated_at) < since:
                 continue
 
-            status = str(card.get("status") or "")
-            title = str(card.get("title") or "")
-            body = str(card.get("body") or "")[:800]
             result_txt = str(card.get("result") or "").strip()
             cons_fail = int(card.get("consecutive_failures") or 0)
-            meta = card.get("metadata") if isinstance(card.get("metadata"), dict) else {}
-            lane = card.get("lane") or meta.get("lane")
-            tags = card.get("tags") or card.get("labels") or meta.get("tags") or meta.get("labels")
             gw_raw = card.get("lease_owner") or meta.get("worker_id") or meta.get("created_on")
             item_id = make_item_id("card", tid)
             ex = existing_items.get(item_id)
@@ -625,14 +690,30 @@ class ValueScorer:
                             ):
                                 penalties_recorded += 1
 
-        return cards_out, delegated_sessions, penalties_recorded
+        overhead_only_sessions = any_card_sessions - delegated_sessions
+        return cards_out, delegated_sessions, penalties_recorded, overhead_only_sessions, card_hints
 
     def _aurora_session_messages(self, session_id: str, preview: str = "") -> tuple[str, str, int]:
         try:
-            resp = self._aurora_get(f"/v1/sessions/{session_id}/messages", {"limit": 40}) or {}
+            resp = self._aurora_get(f"/v1/sessions/{session_id}/messages", {"limit": 40, "order": "oldest"}) or {}
         except Exception:
             resp = {}
-        msgs = resp.get("messages") or []
+        msgs = list(resp.get("messages") or [])
+        # For long sessions (>= 40 messages), also pull the tail so retroactive scoring sees the final outcome.
+        if len(msgs) >= 40:
+            try:
+                tail_resp = self._aurora_get(
+                    f"/v1/sessions/{session_id}/messages", {"limit": 20, "order": "latest"}
+                ) or {}
+                tail_msgs = list(reversed(tail_resp.get("messages") or []))
+                seen_ids = {m.get("id") for m in msgs if m.get("id") is not None}
+                for m in tail_msgs:
+                    mid = m.get("id")
+                    if mid is not None and mid in seen_ids:
+                        continue
+                    msgs.append(m)
+            except Exception:
+                pass
         human_msgs: list[str] = []
         last_assistant = ""
         for m in msgs:
@@ -652,22 +733,32 @@ class ValueScorer:
         if not human_msgs:
             return "", last_assistant[:500], 0
         req = human_msgs[0][:600]
-        if len(human_msgs) > 1:
+        if len(human_msgs) > 1 and human_msgs[-1] != human_msgs[0]:
             req = f"{req}\n[Latest user follow-up]: {human_msgs[-1][:300]}"
         return req, last_assistant[:600], len(human_msgs)
 
-    def _read_sessions_aurora(self, since: float, now: float, delegated: set[str]) -> tuple[list[dict[str, Any]], int]:
-        """Read interactive sessions from Aurora Control Plane (ordered by last_activity)."""
+    def _read_sessions_aurora(
+        self,
+        since: float,
+        now: float,
+        delegated: set[str],
+        overhead_only: Optional[set[str]] = None,
+        card_hints: Optional[dict[str, list[str]]] = None,
+    ) -> tuple[list[dict[str, Any]], int]:
+        """Read active and archived interactive sessions from Aurora Control Plane (ordered by last_activity)."""
         gw = self.local_gateway()
         sessions_out: list[dict[str, Any]] = []
         penalties_recorded = 0
+        overhead_only_set = overhead_only or set()
+        hints_map = card_hints or {}
         try:
             resp = self._aurora_get(
                 "/v1/sessions",
                 {
                     "sources": ",".join(sorted(INTERACTIVE_SOURCES)),
                     "order": "last_activity",
-                    "limit": 80,
+                    "include_archived": "true",
+                    "limit": 500,
                 },
             )
         except Exception as exc:
@@ -690,6 +781,7 @@ class ValueScorer:
             if max(started_at, ended_at or 0.0, last_act) < since:
                 continue
 
+            archived = bool(s.get("archived"))
             title = str(s.get("title") or "")
             meta = s.get("metadata") if isinstance(s.get("metadata"), dict) else {}
             outcome = s.get("outcome") if isinstance(s.get("outcome"), dict) else (meta.get("outcome") if isinstance(meta.get("outcome"), dict) else {})
@@ -702,6 +794,8 @@ class ValueScorer:
                 completed_at = out_at or ended_at or last_act
             elif ended_at is not None:
                 completed_at = ended_at
+            elif archived:
+                completed_at = out_at or last_act or started_at
 
             item_id = make_item_id("session", sid_str)
 
@@ -726,7 +820,7 @@ class ValueScorer:
 
             if sid_str in delegated:
                 ex = existing_items.get(item_id)
-                if not ex or ex["status"] != "delegated":
+                if not ex or (ex["status"] != "delegated" and ex.get("scorer_model") != "human"):
                     self.store.upsert_item(
                         item_id,
                         kind="session",
@@ -745,7 +839,13 @@ class ValueScorer:
                 continue
 
             ex = existing_items.get(item_id)
-            if ex and ex["status"] in ("settled", "skipped", "delegated"):
+            reopen_overhead_delegated = (
+                ex is not None
+                and ex["status"] == "delegated"
+                and ex.get("scorer_model") == "deterministic"
+                and sid_str in overhead_only_set
+            )
+            if ex and ex["status"] in ("settled", "skipped", "delegated") and not reopen_overhead_delegated:
                 continue
 
             sessions_out.append({
@@ -754,7 +854,7 @@ class ValueScorer:
                 "kind": "session",
                 "title": title or sid_str,
                 "body": str(meta.get("preview") or "")[:600],
-                "status": "done" if completed_at is not None else "open",
+                "status": "archived" if archived else ("done" if completed_at is not None else "open"),
                 "created_at": started_at,
                 "completed_at": completed_at,
                 "gateway": gw,
@@ -762,6 +862,8 @@ class ValueScorer:
                 "summary": out_summary,
                 "_aurora_session": True,
                 "_preview": str(meta.get("preview") or ""),
+                "_card_hints": hints_map.get(sid_str) or [],
+                "_reopen_delegated": reopen_overhead_delegated,
             })
 
         return sessions_out, penalties_recorded
@@ -789,15 +891,106 @@ class ValueScorer:
                     now=now,
                 )
             return False
-        item["body"] = req
+        hints = item.get("_card_hints") or []
+        if hints:
+            hint_block = "\n[Linked overhead/meta cards]: " + "; ".join(hints[:4])
+            item["body"] = (req + hint_block)[:800]
+        else:
+            item["body"] = req
         if not item.get("summary"):
             item["summary"] = reply
         if not item.get("title") or item["title"] == item["raw_id"]:
             item["title"] = req[:80]
         return True
 
+    def _score_aurora_cards_ondemand(self, cards: list[dict[str, Any]], now: float) -> bool:
+        """Score up to ``MAX_ONDEMAND_CARDS`` pending cards linked to a focused session."""
+        known = self.known_machines()
+        calibrations = self.store.calibration_examples()
+        existing = self.store.get_items(make_item_id("card", str(c["id"])) for c in cards if c.get("id"))
+        scored_any = False
+        llm_calls = 0
+
+        for card in cards:
+            tid = str(card.get("id") or "")
+            if not tid:
+                continue
+            item_id = make_item_id("card", tid)
+            ex = existing.get(item_id)
+            status = str(card.get("status") or "")
+            completed_at = parse_ts(card.get("completed_at")) if status in ("done", "archived") else None
+            if ex and ex["status"] in ("settled", "skipped"):
+                continue
+            if ex and ex["status"] == "estimated" and completed_at is None:
+                continue
+
+            title = str(card.get("title") or tid)
+            body = str(card.get("body") or "")[:800]
+            meta = card.get("metadata") if isinstance(card.get("metadata"), dict) else {}
+            lane = card.get("lane") or meta.get("lane")
+            tags = card.get("tags") or card.get("labels") or meta.get("tags") or meta.get("labels")
+            created_at = parse_ts(card.get("created_at")) or now
+            gw_raw = card.get("lease_owner") or meta.get("worker_id") or meta.get("created_on")
+            gw = _classify_aurora_gw(gw_raw, known)
+
+            is_ov, ov_reason = classify_overhead_card(title, body, lane=lane, tags=tags)
+            if is_ov:
+                self.store.upsert_item(
+                    item_id,
+                    kind="card",
+                    title=title,
+                    gateway=gw,
+                    created_at=created_at,
+                    completed_at=completed_at,
+                    est_value=0.0,
+                    settled_value=0.0,
+                    delivery_factor=1.0,
+                    rationale=ov_reason,
+                    status="settled" if completed_at is not None else "skipped",
+                    scorer_model="deterministic",
+                    now=now,
+                )
+                scored_any = True
+                continue
+
+            if llm_calls >= MAX_ONDEMAND_CARDS:
+                continue
+            summary = str(card.get("result") or "").strip()[:800]
+            if completed_at is not None and not summary:
+                stamp = _card_detail_stamp(card)
+                cached_det = self._get_cached_card_detail(tid, stamp)
+                runs, comments = cached_det if cached_det is not None else self._fetch_card_detail(tid, stamp)
+                if runs:
+                    summary = str(runs[0].get("summary") or runs[0].get("error") or "").strip()[:800]
+                if not summary and comments:
+                    summary = str(comments[-1].get("body") or "").strip()[:800]
+            c_item = {
+                "item_id": item_id,
+                "raw_id": tid,
+                "kind": "card",
+                "title": title,
+                "body": body,
+                "lane": lane,
+                "tags": tags,
+                "status": status,
+                "created_at": created_at,
+                "completed_at": completed_at,
+                "gateway": gw,
+                "parent_id": make_item_id("card", str(meta["parent_id"])) if meta.get("parent_id") else None,
+                "summary": summary,
+            }
+            llm_calls += 1
+            if completed_at is not None:
+                if self._score_settle(c_item, calibrations, now):
+                    scored_any = True
+            else:
+                if self._score_estimate(c_item, calibrations, now):
+                    scored_any = True
+
+        return scored_any
+
     def score_session_now(self, session_id: str) -> bool:
-        """On-demand score for one focused session (called asynchronously when an unscored session is opened)."""
+        """On-demand score for one focused session (including pending retries, archive upgrades, and linked cards)."""
         now = self.clock()
         sid_str = str(session_id or "").strip()
         if sid_str.startswith("session:"):
@@ -806,7 +999,7 @@ class ValueScorer:
             return False
         item_id = make_item_id("session", sid_str)
         ex = self.store.get_item(item_id)
-        if ex and ex["status"] in ("settled", "skipped", "delegated", "estimated"):
+        if ex and ex["status"] in ("settled", "skipped"):
             return False
 
         # Check Aurora first if enabled.
@@ -814,18 +1007,45 @@ class ValueScorer:
         item: Optional[dict[str, Any]] = None
         if self._aurora_enabled():
             try:
-                cards_resp = self._aurora_get("/v1/cards", {"owning_session_id": sid_str, "include_terminal": "true", "limit": 5}) or {}
-                if cards_resp.get("cards"):
-                    self.store.upsert_item(
-                        item_id, kind="session", title=sid_str, gateway=gw,
-                        created_at=now, est_value=0.0, settled_value=0.0, delivery_factor=1.0,
-                        rationale="Delegated to Kanban cards (value captured by spawned cards)",
-                        status="delegated", scorer_model="deterministic", now=now,
+                cards_resp = self._aurora_get("/v1/cards", {"owning_session_id": sid_str, "include_terminal": "true", "limit": 50}) or {}
+                linked = [c for c in (cards_resp.get("cards") or []) if isinstance(c, dict) and c.get("id")]
+                product_cards = []
+                overhead_hints: list[str] = []
+                for c in linked:
+                    meta = c.get("metadata") if isinstance(c.get("metadata"), dict) else {}
+                    is_ov, _ = classify_overhead_card(
+                        str(c.get("title") or ""),
+                        str(c.get("body") or "")[:800],
+                        lane=c.get("lane") or meta.get("lane"),
+                        tags=c.get("tags") or c.get("labels") or meta.get("tags") or meta.get("labels"),
                     )
-                    return True
+                    if is_ov:
+                        if len(overhead_hints) < 6:
+                            overhead_hints.append(f"{c['id']} [{c.get('status') or '?'}] {str(c.get('title') or '')[:90]}")
+                    else:
+                        product_cards.append(c)
+
+                if product_cards:
+                    changed = False
+                    if not ex or (ex["status"] != "delegated" and ex.get("scorer_model") != "human"):
+                        self.store.upsert_item(
+                            item_id, kind="session", title=sid_str, gateway=gw,
+                            created_at=now, est_value=0.0, settled_value=0.0, delivery_factor=1.0,
+                            rationale="Delegated to Kanban cards (value captured by spawned cards)",
+                            status="delegated", scorer_model="deterministic", now=now,
+                        )
+                        changed = True
+                    if self._score_aurora_cards_ondemand(linked, now):
+                        changed = True
+                    return changed
+
+                if ex and ex["status"] == "delegated" and not (ex.get("scorer_model") == "deterministic" and overhead_hints):
+                    return False
+
                 s_resp = self._aurora_get(f"/v1/sessions/{sid_str}") or {}
                 s = s_resp.get("session") if isinstance(s_resp.get("session"), dict) else None
                 if s and str(s.get("source") or "") in INTERACTIVE_SOURCES:
+                    archived = bool(s.get("archived"))
                     meta = s.get("metadata") if isinstance(s.get("metadata"), dict) else {}
                     outcome = s.get("outcome") if isinstance(s.get("outcome"), dict) else (meta.get("outcome") if isinstance(meta.get("outcome"), dict) else {})
                     out_kind = str(outcome.get("kind") or "") if outcome else ""
@@ -834,14 +1054,24 @@ class ValueScorer:
                     started_at = parse_ts(s.get("started_at")) or now
                     ended_at = parse_ts(s.get("ended_at"))
                     last_act = parse_ts(s.get("last_activity_at")) or ended_at or started_at
-                    completed_at = (out_at or ended_at or last_act) if out_kind == "done" else ended_at
+                    if out_kind == "done":
+                        completed_at = out_at or ended_at or last_act
+                    elif ended_at is not None:
+                        completed_at = ended_at
+                    elif archived:
+                        completed_at = out_at or last_act or started_at
+                    else:
+                        completed_at = None
+                    # Already estimated and still open -> nothing new to score.
+                    if ex and ex["status"] == "estimated" and completed_at is None:
+                        return False
                     item = {
                         "item_id": item_id,
                         "raw_id": sid_str,
                         "kind": "session",
                         "title": str(s.get("title") or sid_str),
                         "body": str(meta.get("preview") or "")[:600],
-                        "status": "done" if completed_at is not None else "open",
+                        "status": "archived" if archived else ("done" if completed_at is not None else "open"),
                         "created_at": started_at,
                         "completed_at": completed_at,
                         "gateway": gw,
@@ -849,12 +1079,15 @@ class ValueScorer:
                         "summary": out_summary,
                         "_aurora_session": True,
                         "_preview": str(meta.get("preview") or ""),
+                        "_card_hints": overhead_hints,
                     }
             except Exception as exc:
                 log.debug("value_scorer: on-demand aurora lookup failed for %s: %s", sid_str, exc)
 
         # Fallback: look up in local SQLite state.db files.
         if item is None:
+            if ex and ex["status"] == "delegated":
+                return False
             for db in state_dbs(self.root):
                 try:
                     c = ro_connect(db)
@@ -865,12 +1098,16 @@ class ValueScorer:
                     if "id" not in scols:
                         continue
                     has_out = "outcome_json" in scols and "outcome_at" in scols
+                    has_arch = "archived" in scols
+                    has_last = "last_activity_at" in scols
                     src_expr = "source" if "source" in scols else "'desktop'"
                     title_expr = "title" if "title" in scols else "''"
                     out_expr = "outcome_json" if has_out else "NULL"
                     out_at_expr = "outcome_at" if has_out else "NULL"
+                    arch_expr = "archived" if has_arch else "0"
+                    last_expr = "last_activity_at" if has_last else "NULL"
                     row = c.execute(
-                        f"SELECT id, {src_expr}, {title_expr}, started_at, ended_at, {out_expr}, {out_at_expr} "
+                        f"SELECT id, {src_expr}, {title_expr}, started_at, ended_at, {out_expr}, {out_at_expr}, {arch_expr}, {last_expr} "
                         "FROM sessions WHERE id=?",
                         (sid_str,),
                     ).fetchone()
@@ -880,14 +1117,24 @@ class ValueScorer:
                     if human_count == 0:
                         continue
                     out_kind, out_summary, out_at = _parse_outcome(row[5])
-                    completed_at = float(out_at or row[6] or row[4] or now) if out_kind == "done" else (None if row[4] is None else float(row[4]))
+                    archived = bool(row[7])
+                    if out_kind == "done":
+                        completed_at = float(out_at or row[6] or row[4] or row[8] or now)
+                    elif row[4] is not None:
+                        completed_at = float(row[4])
+                    elif archived:
+                        completed_at = float(out_at or row[6] or row[8] or row[3] or now)
+                    else:
+                        completed_at = None
+                    if ex and ex["status"] == "estimated" and completed_at is None:
+                        return False
                     item = {
                         "item_id": item_id,
                         "raw_id": sid_str,
                         "kind": "session",
                         "title": str(row[2] or req[:80]),
                         "body": req,
-                        "status": "done" if completed_at is not None else "open",
+                        "status": "archived" if archived else ("done" if completed_at is not None else "open"),
                         "created_at": float(row[3] or now),
                         "completed_at": completed_at,
                         "gateway": gw,
@@ -1121,19 +1368,30 @@ class ValueScorer:
                 has_rewind = "rewind_count" in scols
                 has_title = "title" in scols
                 has_source = "source" in scols
+                has_archived = "archived" in scols
+                has_last_act = "last_activity_at" in scols
                 src_expr = "source" if has_source else "'desktop'"
                 title_expr = "title" if has_title else "''"
                 out_expr = "outcome_json" if has_outcome else "NULL"
                 out_at_expr = "outcome_at" if has_outcome else "NULL"
                 rw_expr = "rewind_count" if has_rewind else "0"
+                arch_expr = "archived" if has_archived else "0"
+                last_expr = "last_activity_at" if has_last_act else "NULL"
+                where_parts = ["started_at >= ?", "(ended_at IS NOT NULL AND ended_at >= ?)"]
+                where_args: list[Any] = [since, since]
+                if has_outcome:
+                    where_parts.append("(outcome_at IS NOT NULL AND outcome_at >= ?)")
+                    where_args.append(since)
+                if has_last_act:
+                    where_parts.append("(last_activity_at IS NOT NULL AND last_activity_at >= ?)")
+                    where_args.append(since)
                 rows = c.execute(
-                    f"SELECT id, {src_expr}, {title_expr}, started_at, ended_at, {out_expr}, {out_at_expr}, {rw_expr} "
-                    "FROM sessions WHERE started_at >= ? OR (ended_at IS NOT NULL AND ended_at >= ?) "
-                    + ("OR (outcome_at IS NOT NULL AND outcome_at >= ?)" if has_outcome else ""),
-                    (since, since, since) if has_outcome else (since, since),
+                    f"SELECT id, {src_expr}, {title_expr}, started_at, ended_at, {out_expr}, {out_at_expr}, {rw_expr}, {arch_expr}, {last_expr} "
+                    f"FROM sessions WHERE {' OR '.join(where_parts)}",
+                    tuple(where_args),
                 ).fetchall()
                 existing_items = self.store.get_items(make_item_id("session", r[0]) for r in rows)
-                for sid, source, title, started_at, ended_at, outcome_json, outcome_at, rewind_count in rows:
+                for sid, source, title, started_at, ended_at, outcome_json, outcome_at, rewind_count, archived_flag, last_act_val in rows:
                     if str(source or "") not in INTERACTIVE_SOURCES:
                         continue
                     sid_str = str(sid)
@@ -1141,12 +1399,15 @@ class ValueScorer:
                         continue
                     item_id = make_item_id("session", sid_str)
                     ts_start = float(started_at or now)
+                    archived = bool(archived_flag)
                     out_kind, out_summary, out_at = _parse_outcome(outcome_json)
                     completed_at: Optional[float] = None
                     if out_kind == "done":
-                        completed_at = float(out_at or outcome_at or ended_at or now)
+                        completed_at = float(out_at or outcome_at or ended_at or last_act_val or now)
                     elif ended_at is not None:
                         completed_at = float(ended_at)
+                    elif archived:
+                        completed_at = float(out_at or outcome_at or last_act_val or ts_start)
 
                     # Rewind rework penalties (capped at 3 per session).
                     rw = min(3, int(rewind_count or 0))
@@ -1253,7 +1514,7 @@ class ValueScorer:
             score = clamp_score(parsed["score"])
             rationale = str(parsed.get("rationale") or "").strip()[:400]
         except Exception as exc:
-            log.debug("value_scorer: estimate failed for %s: %s", item["item_id"], exc)
+            _warn_llm_failure(item["item_id"], "estimate", exc)
             self.store.mark_retry(
                 item["item_id"],
                 kind=item["kind"],
@@ -1313,7 +1574,7 @@ class ValueScorer:
             caused_by = str(caused_by).strip()[:120] if caused_by else None
             rationale = str(parsed.get("rationale") or "").strip()[:400]
         except Exception as exc:
-            log.debug("value_scorer: settle failed for %s: %s", item["item_id"], exc)
+            _warn_llm_failure(item["item_id"], "settle", exc)
             self.store.mark_retry(
                 item["item_id"],
                 kind=item["kind"],
@@ -1381,16 +1642,28 @@ class ValueScorer:
             )
         return True
 
-    def tick(self, *, lookback_s: float = DEFAULT_LOOKBACK_S, max_llm: Optional[int] = None) -> dict[str, int]:
+    def tick(
+        self,
+        *,
+        lookback_s: float = DEFAULT_LOOKBACK_S,
+        max_llm: Optional[int] = None,
+        ignore_backoff: bool = False,
+        sessions_only: bool = False,
+    ) -> dict[str, int]:
         """Run one bounded scan + penalty extraction + LLM scoring pass."""
         now = self.clock()
         since = now - lookback_s
         budget = self.max_llm_per_pass if max_llm is None else max(0, int(max_llm))
 
         cards_list, delegated, card_penalties = self._read_cards_and_penalties(since, now)
+        overhead_only: set[str] = set()
+        card_hints: dict[str, list[str]] = {}
         if self._aurora_enabled():
-            a_cards, a_deleg, a_cpen = self._read_cards_aurora(since, now)
+            a_cards, a_deleg, a_cpen, a_ov_only, a_hints = self._read_cards_aurora(since, now)
             delegated |= a_deleg
+            overhead_only |= (a_ov_only - delegated)
+            for sid, hints in a_hints.items():
+                card_hints.setdefault(sid, []).extend(hints)
             card_penalties += a_cpen
             # Aurora wins on duplicate item_id so post-cutover status/timestamps are authoritative.
             merged_cards = {c["item_id"]: c for c in cards_list}
@@ -1400,14 +1673,16 @@ class ValueScorer:
 
         sessions_list, sess_penalties = self._read_sessions_and_penalties(since, now, delegated)
         if self._aurora_enabled():
-            a_sess, a_spen = self._read_sessions_aurora(since, now, delegated)
+            a_sess, a_spen = self._read_sessions_aurora(
+                since, now, delegated, overhead_only=overhead_only, card_hints=card_hints
+            )
             sess_penalties += a_spen
             merged_sess = {s["item_id"]: s for s in sessions_list}
             for s in a_sess:
                 merged_sess[s["item_id"]] = s
             sessions_list = list(merged_sess.values())
 
-        all_items = cards_list + sessions_list
+        all_items = sessions_list if sessions_only else (cards_list + sessions_list)
         existing = self.store.get_items(it["item_id"] for it in all_items)
 
         to_settle: list[dict[str, Any]] = []
@@ -1416,9 +1691,9 @@ class ValueScorer:
 
         for it in all_items:
             ex = existing.get(it["item_id"])
-            if ex and ex["status"] in ("settled", "skipped", "delegated"):
+            if ex and ex["status"] in ("settled", "skipped", "delegated") and not it.get("_reopen_delegated"):
                 continue
-            if ex and float(ex.get("retry_after") or 0.0) > now:
+            if not ignore_backoff and ex and float(ex.get("retry_after") or 0.0) > now:
                 continue
 
             # Deterministic 0-value overhead fast-path for cards.
@@ -1448,40 +1723,84 @@ class ValueScorer:
 
             if it.get("completed_at") is not None:
                 to_settle.append(it)
-            elif not ex or ex["status"] == "pending":
+            elif not ex or ex["status"] == "pending" or it.get("_reopen_delegated"):
                 to_estimate.append(it)
 
-        # Prioritize newest completions first so the live chart stays immediately fresh.
+        # Prioritize newest completions/activity first, reserving dedicated session slots so card
+        # backlogs can never starve interactive sessions.
         to_settle.sort(key=lambda x: float(x.get("completed_at") or 0.0), reverse=True)
         to_estimate.sort(key=lambda x: float(x.get("created_at") or 0.0), reverse=True)
+
+        sess_settle = [x for x in to_settle if x["kind"] == "session"]
+        card_settle = [x for x in to_settle if x["kind"] != "session"]
+        sess_est = [x for x in to_estimate if x["kind"] == "session"]
+        card_est = [x for x in to_estimate if x["kind"] != "session"]
 
         calibrations = self.store.calibration_examples()
         settled_ok = 0
         estimated_ok = 0
         calls_used = 0
+        attempted_ids: set[str] = set()
 
-        for it in to_settle:
-            if calls_used >= budget:
-                break
+        def _run_settle(it: dict[str, Any]) -> bool:
+            nonlocal calls_used, settled_ok
             if not self._hydrate_aurora_session(it, now):
-                continue
+                attempted_ids.add(it["item_id"])
+                return False
             calls_used += 1
+            attempted_ids.add(it["item_id"])
             if self._score_settle(it, calibrations, now):
                 settled_ok += 1
+                return True
+            return False
 
-        est_cap = min(MAX_ESTIMATES_PER_PASS, max(0, budget - calls_used))
-        for it in to_estimate:
-            if estimated_ok >= est_cap:
-                break
+        def _run_estimate(it: dict[str, Any]) -> bool:
+            nonlocal calls_used, estimated_ok
             if not self._hydrate_aurora_session(it, now):
-                continue
+                attempted_ids.add(it["item_id"])
+                return False
             calls_used += 1
+            attempted_ids.add(it["item_id"])
             if self._score_estimate(it, calibrations, now):
                 estimated_ok += 1
+                return True
+            return False
+
+        # Phase 1: Reserved session slots (completed/archived first, then open sessions).
+        sess_reserve = budget if sessions_only else min(MIN_SESSION_SLOTS_PER_PASS, budget)
+        sess_calls = 0
+        for it in sess_settle:
+            if sess_calls >= sess_reserve or calls_used >= budget:
+                break
+            before = calls_used
+            _run_settle(it)
+            sess_calls += calls_used - before
+        for it in sess_est:
+            if sess_calls >= sess_reserve or calls_used >= budget:
+                break
+            before = calls_used
+            _run_estimate(it)
+            sess_calls += calls_used - before
+
+        # Phase 2: Remaining completions (cards + any remaining completed/archived sessions).
+        for it in card_settle + [x for x in sess_settle if x["item_id"] not in attempted_ids]:
+            if calls_used >= budget:
+                break
+            _run_settle(it)
+
+        # Phase 3: Remaining open items (strictly bounded by both remaining budget and MAX_ESTIMATES_PER_PASS).
+        est_cap = budget if sessions_only else min(MAX_ESTIMATES_PER_PASS, max(0, budget - calls_used))
+        est_attempts = 0
+        for it in [x for x in sess_est if x["item_id"] not in attempted_ids] + card_est:
+            if calls_used >= budget or est_attempts >= est_cap:
+                break
+            before = calls_used
+            _run_estimate(it)
+            est_attempts += calls_used - before
 
         # Record still-pending completed items so stats() reflects backlog accurately.
-        for it in to_settle[settled_ok:]:
-            if it["item_id"] not in existing:
+        for it in to_settle:
+            if it["item_id"] not in attempted_ids and it["item_id"] not in existing:
                 self.store.upsert_item(
                     it["item_id"],
                     kind=it["kind"],

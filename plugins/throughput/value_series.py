@@ -318,7 +318,7 @@ def _linked_cards_for_session(root: Optional[Path], session_id: str, replica_dir
             if cfg is not None:
                 resp = value_scorer.aurora_get(
                     cfg[0], cfg[1], "/v1/cards",
-                    params={"owning_session_id": session_id, "include_terminal": "true", "limit": 20},
+                    params={"owning_session_id": session_id, "include_terminal": "true", "limit": 200},
                     timeout=3.0,
                 )
                 for card in (resp or {}).get("cards") or []:
@@ -349,7 +349,7 @@ def _linked_cards_for_session(root: Optional[Path], session_id: str, replica_dir
                 "SELECT DISTINCT t.id, t.title, t.status, t.created_at, t.completed_at "
                 "FROM task_chat_links l JOIN tasks t ON t.id = l.task_id "
                 "WHERE l.chat_session = ? AND l.kind = 'created' "
-                "ORDER BY t.created_at DESC LIMIT 20",
+                "ORDER BY t.created_at DESC LIMIT 200",
                 (session_id,),
             ).fetchall()
             for tid, title, status, created_at, completed_at in rows:
@@ -392,6 +392,8 @@ def item_detail(
     linked_cards: list[dict[str, Any]] = []
     linked_net = 0.0
     linked_est = 0.0
+    linked_pending = 0
+    linked_settled = 0
     if kind == "session":
         raw_cards = _linked_cards_for_session(root, bare_id, replica_dir=replica_dir)
         card_items = value_store.get_items(c["item_id"] for c in raw_cards)
@@ -401,6 +403,11 @@ def item_detail(
             linked_net += c_net
             est = None if ci is None else ci.get("est_value")
             settled = None if ci is None else ci.get("settled_value")
+            c_status = (ci or {}).get("status", "pending")
+            if c_status == "pending":
+                linked_pending += 1
+            elif c_status == "settled":
+                linked_settled += 1
             if settled is None and est is not None:
                 linked_est += float(est)
             linked_cards.append({
@@ -408,7 +415,7 @@ def item_detail(
                 "task_id": rc["task_id"],
                 "title": (ci or {}).get("title") or rc["title"],
                 "task_status": rc["task_status"],
-                "status": (ci or {}).get("status", "pending"),
+                "status": c_status,
                 "est_value": est,
                 "settled_value": settled,
                 "delivery_factor": None if ci is None else ci.get("delivery_factor"),
@@ -437,4 +444,6 @@ def item_detail(
         "linked_cards": linked_cards,
         "linked_net_delta": round(linked_net, 2),
         "linked_est_total": round(linked_est, 1),
+        "linked_pending_count": linked_pending,
+        "linked_settled_count": linked_settled,
     }

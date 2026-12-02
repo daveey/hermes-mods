@@ -134,6 +134,7 @@ def setup_value(parser) -> None:
     bf = sub.add_parser("backfill", help="score unscored recent cards/sessions now and print results")
     bf.add_argument("--hours", type=float, default=24.0)
     bf.add_argument("--limit", type=int, default=30)
+    bf.add_argument("--sessions-only", action="store_true", help="only score interactive sessions (skip cards)")
     ov = sub.add_parser("override", help="override a card/session score (0..10) and save a calibration anchor")
     ov.add_argument("item_id", help="item id (e.g. card:t_... or session:... or raw t_...)")
     ov.add_argument("score", type=float, help="calibrated score from 0 to 10")
@@ -190,8 +191,14 @@ def handler_value(args) -> int:
         if cmd == "backfill":
             hours = max(0.5, float(getattr(args, "hours", 24.0)))
             limit = max(0, int(getattr(args, "limit", 30)))
+            sessions_only = bool(getattr(args, "sessions_only", False))
             scorer = value_scorer.ValueScorer(root, store=vs, max_llm_per_pass=limit)
-            res = scorer.tick(lookback_s=hours * 3600.0, max_llm=limit)
+            res = scorer.tick(
+                lookback_s=hours * 3600.0,
+                max_llm=limit,
+                ignore_backoff=True,
+                sessions_only=sessions_only,
+            )
             print(
                 f"backfill ({hours:.1f}h): settled={res['settled']} estimated={res['estimated']} "
                 f"overhead={res['overhead']} penalties={res['penalties']} pending={res['pending_settle']}"

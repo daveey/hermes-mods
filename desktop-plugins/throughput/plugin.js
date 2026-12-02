@@ -1556,7 +1556,17 @@ export function sessionValueSummary(detail) {
         title: `Estimated value across ${n} open ${noun} (click to edit)`
       }
     }
-    return { text: `val \u2013 \u00b7 ${n} ${noun}`, tone: 'muted', title: `${n} spawned ${noun} pending scoring (click to set)` }
+    const pendingCards = typeof detail.linked_pending_count === 'number'
+      ? detail.linked_pending_count
+      : cards.filter((c) => c?.status === 'pending').length
+    if (pendingCards === 0 && cards.length > 0) {
+      return {
+        text: `val 0 \u00b7 ${n} ${noun}`,
+        tone: 'muted',
+        title: `${n} spawned ${noun} scored 0 (overhead/meta; click to inspect or override)`
+      }
+    }
+    return { text: `val \u2013 \u00b7 ${n} ${noun}`, tone: 'muted', title: `${pendingCards || n} spawned ${noun} pending scoring (click to set)` }
   }
   if (item?.status === 'settled' && item.settled_value != null) {
     const net = typeof detail.net_delta === 'number' ? detail.net_delta : item.settled_value
@@ -1606,14 +1616,25 @@ export function SessionValuePill({ ctx, sessionId }) {
     queryFn: async () => {
       const body = await ctx.rest(`/v1/value/item?id=${encodeURIComponent(sid)}`, { timeoutMs: REQUEST_TIMEOUT_MS })
       if (!body || typeof body.item_id !== 'string') throw Error('Invalid value item response')
-      if (!body.found && !(body.linked_cards?.length)) pendingPolls.current += 1
+      const stillPending = (
+        !body.found
+        || body.item?.status === 'pending'
+        || (body.linked_pending_count > 0)
+      )
+      if (stillPending) pendingPolls.current += 1
       else pendingPolls.current = 0
       return body
     },
     enabled: !!sid,
     refetchInterval: (q) => {
       const d = q?.state?.data
-      if (!d || d.found || (d.linked_cards?.length > 0) || pendingPolls.current >= 4) return false
+      if (!d || pendingPolls.current >= 4) return false
+      const stillPending = (
+        !d.found
+        || d.item?.status === 'pending'
+        || (d.linked_pending_count > 0)
+      )
+      if (!stillPending) return false
       return 3500
     },
     refetchOnWindowFocus: false,
