@@ -45,24 +45,26 @@ except ImportError:  # loaded without a parent package (pytest, hyphenated dir)
     _key = "kanban_honest_done_acceptance"
     _acc = sys.modules.get(_key)
     if _acc is None or getattr(_acc, "_hermes_loading", False):
-        _spec = importlib.util.spec_from_file_location(_key, Path(__file__).with_name("acceptance.py"))
-        _acc = importlib.util.module_from_spec(_spec)
         import sys as _hermes_sys, threading as _hermes_threading
         with _hermes_sys.__dict__.setdefault('_hermes_mods_load_lock', _hermes_threading.RLock()):
-            _acc._hermes_loading = True
-            _prev_mod = _hermes_sys.modules.get(_spec.name)
-            _hermes_sys.modules[_spec.name] = _acc
-            try:
-                _spec.loader.exec_module(_acc)
-            except BaseException:
-                if _prev_mod is None:
-                    _hermes_sys.modules.pop(_spec.name, None)
-                else:
-                    _hermes_sys.modules[_spec.name] = _prev_mod
-                raise
-            finally:
-                _acc.__dict__.pop('_hermes_loading', None)
-        _acc = sys.modules.setdefault(_key, _acc)
+            _acc = _hermes_sys.modules.get(_key)
+            if _acc is None or getattr(_acc, "_hermes_loading", False):
+                _spec = importlib.util.spec_from_file_location(_key, Path(__file__).with_name("acceptance.py"))
+                _mod = importlib.util.module_from_spec(_spec)
+                _mod._hermes_loading = True
+                _prev_mod = _hermes_sys.modules.get(_spec.name)
+                _hermes_sys.modules[_spec.name] = _mod
+                try:
+                    _spec.loader.exec_module(_mod)
+                except BaseException:
+                    if _prev_mod is None:
+                        _hermes_sys.modules.pop(_spec.name, None)
+                    else:
+                        _hermes_sys.modules[_spec.name] = _prev_mod
+                    raise
+                finally:
+                    _mod.__dict__.pop('_hermes_loading', None)
+                _acc = _mod
     WAIVER_RE, waiver_regions = _acc.WAIVER_RE, _acc.waiver_regions
 
 STATUSES = ("pass", "fail", "not_run", "waived")

@@ -344,10 +344,13 @@ def _fallback_running_turn_count(root):
         if not db_path.exists():
             continue
         try:
+            conn = None
             try:
                 conn = sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True, timeout=2.0)
                 conn.execute("SELECT 1 FROM sqlite_master LIMIT 1")
             except sqlite3.OperationalError:
+                if conn is not None:
+                    conn.close()
                 conn = sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=rw", uri=True, timeout=2.0)
                 conn.execute("PRAGMA query_only=ON")
             try:

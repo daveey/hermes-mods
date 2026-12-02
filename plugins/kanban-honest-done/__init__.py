@@ -48,24 +48,26 @@ except ImportError:  # loaded without a parent package (pytest, hyphenated dir)
     _key = "kanban_honest_done_core"
     core = sys.modules.get(_key)
     if core is None or getattr(core, "_hermes_loading", False):
-        _spec = importlib.util.spec_from_file_location(_key, Path(__file__).with_name("core.py"))
-        _mod = importlib.util.module_from_spec(_spec)
         import sys as _hermes_sys, threading as _hermes_threading
         with _hermes_sys.__dict__.setdefault('_hermes_mods_load_lock', _hermes_threading.RLock()):
-            _mod._hermes_loading = True
-            _prev_mod = _hermes_sys.modules.get(_spec.name)
-            _hermes_sys.modules[_spec.name] = _mod
-            try:
-                _spec.loader.exec_module(_mod)
-            except BaseException:
-                if _prev_mod is None:
-                    _hermes_sys.modules.pop(_spec.name, None)
-                else:
-                    _hermes_sys.modules[_spec.name] = _prev_mod
-                raise
-            finally:
-                _mod.__dict__.pop('_hermes_loading', None)
-        core = sys.modules.setdefault(_key, _mod)
+            core = _hermes_sys.modules.get(_key)
+            if core is None or getattr(core, "_hermes_loading", False):
+                _spec = importlib.util.spec_from_file_location(_key, Path(__file__).with_name("core.py"))
+                _mod = importlib.util.module_from_spec(_spec)
+                _mod._hermes_loading = True
+                _prev_mod = _hermes_sys.modules.get(_spec.name)
+                _hermes_sys.modules[_spec.name] = _mod
+                try:
+                    _spec.loader.exec_module(_mod)
+                except BaseException:
+                    if _prev_mod is None:
+                        _hermes_sys.modules.pop(_spec.name, None)
+                    else:
+                        _hermes_sys.modules[_spec.name] = _prev_mod
+                    raise
+                finally:
+                    _mod.__dict__.pop('_hermes_loading', None)
+                core = _mod
 
 try:
     from . import consent as consent_mod

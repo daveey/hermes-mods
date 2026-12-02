@@ -83,7 +83,8 @@ def load_selection_module():
                     raise
                 finally:
                     module.__dict__.pop('_hermes_loading', None)
-    return sys.modules[name]
+                mod = module
+    return mod
 
 
 _selection = load_selection_module()
@@ -504,7 +505,8 @@ def _forecast_module():
                     raise
                 finally:
                     module.__dict__.pop('_hermes_loading', None)
-    return sys.modules[name]
+                mod = module
+    return mod
 
 
 def _home() -> Path:

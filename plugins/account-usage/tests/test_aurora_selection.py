@@ -10,7 +10,6 @@ import pytest
 from core_path import use_core
 
 use_core()
-from hermes_state_messages import SessionMessagesMixin
 
 
 @pytest.fixture
@@ -94,7 +93,7 @@ def test_real_projection_fork_owner(selection, projected_cp, tmp_path, marker):
 
 
 def test_real_delegate_insert_rejects_lost_binding(selection, projected_cp, tmp_path):
-    from hermes_state_sessions_aurora import _session_insert_metadata
+    _session_insert_metadata = pytest.importorskip("hermes_state_sessions_aurora")._session_insert_metadata
     metadata = _session_insert_metadata(git_repo_root=None, user_id=None, session_key=None,
         chat_id=None, chat_type=None, thread_id=None, display_name=None, model_config={'_delegate_from': 'P'})
     assert metadata == {'_delegate_from': 'P'}

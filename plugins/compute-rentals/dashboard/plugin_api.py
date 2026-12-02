@@ -44,7 +44,8 @@ def _plugin():
                     raise
                 finally:
                     module.__dict__.pop('_hermes_loading', None)
-    return sys.modules[name]
+                mod = module
+    return mod
 
 
 def _autolink():

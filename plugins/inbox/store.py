@@ -475,7 +475,56 @@ def _aurora(db) -> bool:
     if getattr(db, "_aurora_primary", False) is True:
         return True
     store = getattr(db, "_store", None)
-    return store is not None and type(store).__name__.startswith("Aurora")
+    if store is not None and type(store).__name__.startswith("Aurora"):
+        return True
+    target = getattr(db, "_target", None)
+    if store is not None and target is not None and getattr(db, "db_path", None) is None:
+        try:
+            from persistence_assembly import store_location
+
+            return store_location(target) is None
+        except Exception:
+            pass
+    return False
+
+
+def _state_db_path(db) -> Optional[Path]:
+    """Return the filesystem path of *db*'s SQLite state.db when SQLite-backed, else None."""
+    db_path = getattr(db, "db_path", None)
+    if db_path:
+        return Path(db_path)
+    if _aurora(db):
+        return None
+    target = getattr(db, "_target", None)
+    if target is not None:
+        try:
+            from persistence_assembly import store_location
+
+            loc = store_location(target)
+            if loc is not None:
+                return Path(loc)
+        except Exception:
+            pass
+        profile_dir = getattr(target, "profile_dir", None)
+        if profile_dir is not None:
+            return Path(profile_dir) / "state.db"
+        if isinstance(target, (str, Path)):
+            p = Path(target)
+            return p if p.suffix == ".db" else (p / "state.db")
+    return None
+
+
+def _sqlite_holder(db):
+    """Return upstream v2 SQLiteStore ``holder`` when *db* wraps a local Persistence store, else None."""
+    store = getattr(db, "_store", None)
+    bound_fn = getattr(store, "_bound_store", None)
+    if not callable(bound_fn):
+        return None
+    try:
+        holder_attr = getattr(bound_fn(), "holder", None)
+        return holder_attr() if callable(holder_attr) else holder_attr
+    except Exception:
+        return None
 
 
 def _uses_store_api(db) -> bool:
@@ -532,6 +581,34 @@ def _aurora_refuse_active_turn(db, sid: str, session: Optional[dict] = None) -> 
     state = (session or {}).get("active_turn_state") or "idle"
     if state != "idle":
         raise ActiveTurn(f"session {sid} has an active turn lease ({state}); not appending")
+
+
+def _refuse_active_turn(conn, db, sid: str, session: Optional[dict] = None) -> None:
+    """Reject appending while an active turn lease (or upstream SQLite write guard) protects *sid*."""
+    if _aurora(db):
+        _aurora_refuse_active_turn(db, sid, session)
+        return
+    if hasattr(db, "_check_transcript_write_guards"):
+        db._check_transcript_write_guards(conn, sid, None, reject_active_turn_lease=True)
+        return
+    holder = _sqlite_holder(db)
+    if holder is not None:
+        try:
+            from persistence.sqlite.conversation._store.messages import _check_transcript_write_guards
+
+            _check_transcript_write_guards(holder, conn, sid, None, reject_active_turn_lease=True)
+            return
+        except ImportError:
+            pass
+    try:
+        row = conn.execute(
+            "SELECT holder, expires_at FROM session_turn_leases WHERE conversation_id = ? AND expires_at > ?",
+            (sid, time.time()),
+        ).fetchone()
+    except sqlite3.OperationalError:
+        row = None
+    if row is not None:
+        raise ActiveTurn(f"session {sid} has an active turn lease; not appending")
 
 
 def _aurora_move_cwd(db, sid: str, seen: dict, target: str, include_archived: bool) -> int:
@@ -686,11 +763,25 @@ class Inbox:
                     if apply:
                         # Recheck lifecycle + cwd in the write transaction: a concurrent resume
                         # or cwd change must not be overwritten after the eligibility read.
-                        changed = _aurora_move_cwd(db, r["session_id"], s, target, include_archived) if (
-                            _uses_store_api(db)) else db._execute_write(lambda c, sid=r["session_id"]: c.execute(
-                            "UPDATE sessions SET cwd=? WHERE id=? AND ended_at=? AND cwd IS ? "
-                            "AND (? OR COALESCE(archived, 0)=0)",
-                            (target, sid, s["ended_at"], s.get("cwd"), include_archived)).rowcount)
+                        if _aurora(db):
+                            changed = _aurora_move_cwd(db, r["session_id"], s, target, include_archived)
+                        else:
+                            def _upd(c, sid=r["session_id"], ended_at=s["ended_at"], cur_cwd=s.get("cwd")):
+                                return c.execute(
+                                    "UPDATE sessions SET cwd=? WHERE id=? AND ended_at=? AND cwd IS ? "
+                                    "AND (? OR COALESCE(archived, 0)=0)",
+                                    (target, sid, ended_at, cur_cwd, include_archived),
+                                ).rowcount
+                            if hasattr(db, "_execute_write"):
+                                changed = db._execute_write(_upd)
+                            else:
+                                db._enter()
+                                try:
+                                    holder = _sqlite_holder(db)
+                                    changed = (holder._execute_write(_upd) if holder is not None
+                                               else _aurora_move_cwd(db, r["session_id"], s, target, include_archived))
+                                finally:
+                                    db._leave()
                         if not changed:
                             rec["action"] = "skip:changed"
                 out.append(rec)
@@ -912,13 +1003,24 @@ class Inbox:
             side.close()
             db = self._sessions()
             conn = None
+            entered = False
+            holder = None
+            orig_exec = None
             try:
-                conn = sqlite3.connect(":memory:" if _uses_store_api(db) else str(db.db_path),
+                db_path = None if _aurora(db) else _state_db_path(db)
+                conn = sqlite3.connect(":memory:" if db_path is None else str(db_path),
                                        timeout=30, isolation_level=None)
                 conn.row_factory = sqlite3.Row
                 conn.execute("PRAGMA foreign_keys=ON")
                 conn.execute("ATTACH DATABASE ? AS inbox", (str(self.path),))
                 conn.execute("BEGIN IMMEDIATE")
+                if db_path is not None and _uses_store_api(db) and callable(getattr(db, "_enter", None)):
+                    db._enter()
+                    entered = True
+                    holder = _sqlite_holder(db)
+                    if holder is not None and hasattr(holder, "_execute_write"):
+                        orig_exec = holder._execute_write
+                        holder._execute_write = lambda fn, **kwargs: fn(conn)
                 yield conn, db
                 conn.commit()
             except BaseException:
@@ -926,6 +1028,10 @@ class Inbox:
                     conn.rollback()
                 raise
             finally:
+                if holder is not None and orig_exec is not None:
+                    holder._execute_write = orig_exec
+                if entered:
+                    db._leave()
                 if conn is not None:
                     conn.close()
                 self._close(db)
@@ -934,7 +1040,7 @@ class Inbox:
     def _session_row(conn, db, sid) -> Optional[dict[str, Any]]:
         """The session row inside an ``_atomic`` block: the attached state.db, or the SessionDB API
         when Aurora is primary (no local sessions table)."""
-        if _uses_store_api(db):
+        if _aurora(db):
             return db.get_session(sid)
         row = conn.execute("SELECT * FROM sessions WHERE id=?", (sid,)).fetchone()
         return dict(row) if row else None
@@ -946,7 +1052,7 @@ class Inbox:
         if row is None:
             return None
         item = dict(row)
-        if _uses_store_api(db):
+        if _aurora(db):
             raw = db.get_session(item["session_id"])
             # Hash only stored fields: API rows also carry derived, clock-dependent ones (is_active).
             session = {k: raw.get(k) for k in _AURORA_SESSION_KEYS} if raw else None
@@ -1077,7 +1183,7 @@ class Inbox:
                     _typed_post_text(title, body, poster, snap, fvals, sid))
         else:
             sid = current["session_id"]
-            _aurora_refuse_active_turn(db, sid)
+            _refuse_active_turn(conn, db, sid)
             conn.execute("UPDATE inbox.items SET title=?,poster=COALESCE(?,poster),accept_prompt=?,"
                          "updated_at=?,type=?,fields_json=?,actions_json=?,ask_json=?,"
                          "origin_session=COALESCE(origin_session,?) WHERE session_id=?",
@@ -1089,11 +1195,14 @@ class Inbox:
         _set_title(db, sid, title)
         _set_session_read(db, sid, False)
         if current is None:
-            items = self._open_items(conn, db)
+            items = self._open_items(conn, db, use_conn_sessions=not _aurora(db))
             extra = max(0, len(items) - MAX_OPEN)
             read = sorted((i for i in items if not i["unread"]), key=lambda i: i["updated_at"])
             for item in read[:extra]:
-                _set_session_archived(db, item["session_id"], True)
+                if _aurora(db):
+                    _set_session_archived(db, item["session_id"], True)
+                else:
+                    conn.execute("UPDATE sessions SET archived=1 WHERE id=?", (item["session_id"],))
                 conn.execute("UPDATE inbox.items SET state='archived',outcome=COALESCE(outcome,'archived') "
                              "WHERE session_id=?", (item["session_id"],))
         return {"applied": True, "session_id": sid, "updated": current is not None,
@@ -1323,10 +1432,10 @@ class Inbox:
         side.commit()
 
     # ── reading ─────────────────────────────────────────────────────────────
-    def _open_items(self, side, db) -> list[dict[str, Any]]:
+    def _open_items(self, side, db, *, use_conn_sessions: bool = False) -> list[dict[str, Any]]:
         out = []
         for row in side.execute("SELECT * FROM items WHERE state='open' ORDER BY updated_at DESC"):
-            s = db.get_session(row["session_id"])
+            s = self._session_row(side, db, row["session_id"]) if use_conn_sessions else db.get_session(row["session_id"])
             if not s:
                 continue
             if s.get("archived") or not s.get("hidden"):
@@ -1608,22 +1717,18 @@ class Inbox:
 
             # Core transcript encoding, counters and mutation guards must run on our
             # transaction, not a separately committed SessionDB connection.
-            use_api = _uses_store_api(db)
-            if use_api:
-                _aurora_refuse_active_turn(db, session_id, session)
-            else:
-                db._check_transcript_write_guards(conn, session_id, None, reject_active_turn_lease=True)
+            _refuse_active_turn(conn, db, session_id, session)
             now = self.clock()
             stamp = time.strftime("%Y-%m-%d %H:%M", time.localtime(now))
             text = f"**Update {stamp}**\n\n{body}"
-            if use_api:
+            if _uses_store_api(db):
                 db.append_message(session_id, "assistant", text)
             else:
                 type(db).append_message(_txn_writer(db, conn), session_id, "assistant", text)
             # Preserve accepted/visible conversations. A hidden open decision can
             # retire its session; producer corrections preserve its current visibility.
             if not producer_resolved and item["state"] == "open" and session["hidden"]:
-                if use_api:
+                if _aurora(db):
                     _set_session_archived(db, session_id, True)
                 else:
                     conn.execute("UPDATE sessions SET archived=1 WHERE id=?", (session_id,))

@@ -420,7 +420,7 @@ def session_messages(
 
 
 _LANE_STATUS_KEYS = ("you", "run", "gate", "worker", "dep", "park", "triage", "other")
-_NONHUMAN_BLOCK_KINDS = frozenset({"dependency", "time", "quota", "capacity", "system", "retry"})
+_NONHUMAN_BLOCK_KINDS = frozenset({"dependency", "time", "transient", "assignment", "quota", "capacity", "system", "retry"})
 
 
 def _lane_used_today(meta: Mapping[str, Any]) -> Optional[int]:

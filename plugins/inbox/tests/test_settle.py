@@ -7,7 +7,7 @@ import sys
 
 import pytest
 
-from test_store import env, store, HERE
+from test_store import HERE, acquire_turn_lease, db_write, env, release_turn_lease, store
 from test_conditional import cli
 
 pytestmark = pytest.mark.needs_core
@@ -27,7 +27,7 @@ def test_settle_and_retry(env, accepted, outcome):
     inbox, db, _ = env
     sid = post(inbox)
     if accepted == "visible":
-        db.set_session_hidden(sid, False)
+        store._set_session_hidden(db, sid, False)
     elif accepted:
         inbox.accept(sid)
     result = settle(inbox, sid, outcome=outcome)
@@ -114,7 +114,7 @@ def test_handled_archive_requires_identity_hidden_veto(env, change):
         snap = {"name": "review", "actions": [{"id": "veto", "kind": "prompt", "prompt": "Veto"}]}
         c.execute("UPDATE items SET actions_json=? WHERE session_id=?", (json.dumps(snap), sid))
     if change == "visible":
-        db.set_session_hidden(sid, False)
+        store._set_session_hidden(db, sid, False)
     inbox.archive(sid)
     kw = {"outcome": "vetoed"}
     if change == "wrong_key": kw["key"] = "other"
@@ -146,7 +146,7 @@ def test_user_dispositions_untouched(env, change):
     if change == "archive":
         inbox.archive(sid)
     elif change == "core_archive":
-        db.set_session_archived(sid, True)
+        store._set_session_archived(db, sid, True)
     else:
         with sqlite3.connect(inbox.path) as conn:
             conn.execute("UPDATE items SET state=?,outcome='user-choice' WHERE session_id=?",
@@ -189,14 +189,14 @@ def test_failure_rolls_back_then_retry(env, monkeypatch, stage):
     if stage == "append":
         monkeypatch.setattr(type(db), "append_message", fail)
     else:
-        db._execute_write(lambda c: c.execute("CREATE TRIGGER fail_settle BEFORE UPDATE OF archived ON sessions "
-                                             "BEGIN SELECT RAISE(ABORT, 'finalize failure'); END"))
+        db_write(db, lambda c: c.execute("CREATE TRIGGER fail_settle BEFORE UPDATE OF archived ON sessions "
+                                         "BEGIN SELECT RAISE(ABORT, 'finalize failure'); END"))
     with pytest.raises(Exception):
         settle(inbox, sid)
     assert inbox.outcome("draft:example") == before
     monkeypatch.setattr(type(db), "append_message", original)
     if stage == "finalize":
-        db._execute_write(lambda c: c.execute("DROP TRIGGER fail_settle"))
+        db_write(db, lambda c: c.execute("DROP TRIGGER fail_settle"))
     assert settle(inbox, sid)["status"] == "resolved"
     assert len(db.get_messages(sid)) == 2
 
@@ -258,7 +258,7 @@ def test_active_turn_guard_is_atomic_and_retryable(env):
     inbox, db, _ = env
     sid = post(inbox)
     inbox.accept(sid)
-    assert db.acquire_session_turn_lease(sid, "settlement-test", wait_seconds=0)
+    assert acquire_turn_lease(db, sid, "settlement-test")
     before = inbox.outcome("draft:example")
     run = cli(inbox.home, "settle", sid, "--key", "draft:example", "--poster", "cli",
               "--outcome", "posted", "--body", "Result")
@@ -266,7 +266,7 @@ def test_active_turn_guard_is_atomic_and_retryable(env):
     error = json.loads(run.stdout)
     assert error["error"] == "settlement_failed" and "lease" in error["message"].lower()
     assert inbox.outcome("draft:example") == before
-    db.release_session_turn_lease(sid, "settlement-test")
+    release_turn_lease(db, sid, "settlement-test")
     assert settle(inbox, sid)["status"] == "resolved"
 
 
@@ -289,7 +289,7 @@ def test_archived_accepted_correction_is_skipped(env):
     sid = post(inbox)
     inbox.accept(sid)
     settle(inbox, sid, outcome="failed")
-    db.set_session_archived(sid, True)
+    store._set_session_archived(db, sid, True)
     before = inbox.outcome("draft:example")
     assert settle(inbox, sid, outcome="vetoed")["status"] == "skipped"
     assert inbox.outcome("draft:example") == before

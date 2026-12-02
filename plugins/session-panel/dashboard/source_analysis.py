@@ -88,7 +88,8 @@ def load_receipts(path=None):
                     raise
                 finally:
                     module.__dict__.pop('_hermes_loading', None)
-    return sys.modules[name]
+                mod = module
+    return mod
 
 
 _SIBLING_LOCK = threading.RLock()

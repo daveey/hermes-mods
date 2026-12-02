@@ -59,7 +59,7 @@ def test_archived_key_is_refused_on_repost_and_files_one_kanban_card(env):
 def test_sidebar_archive_also_sticks(env):
     inbox, db, clock, _ = env
     r = inbox.post("decide thing", "b", "fix", key="k:side", poster="p")
-    db.set_session_archived(r["session_id"], True)  # archived through the normal session door
+    store._set_session_archived(db, r["session_id"], True)  # archived through the normal session door
     clock["t"] += 60
     with pytest.raises(store.ArchivedKey):
         inbox.post("decide thing", "b", "fix", key="k:side", poster="p")

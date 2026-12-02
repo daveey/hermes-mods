@@ -68,24 +68,30 @@ def _load_pins():
     a hyphenated plugin dir is no package. Read at import, while __file__ is the real file."""
     import importlib.util
     from pathlib import Path
-    spec = importlib.util.spec_from_file_location('account_usage_pins', Path(__file__).with_name('pins.py'))
-    module = importlib.util.module_from_spec(spec)
     import sys as _hermes_sys
-    with _hermes_sys.__dict__.setdefault('_hermes_mods_load_lock', threading.RLock()):
-        module._hermes_loading = True
-        _prev_mod = _hermes_sys.modules.get(spec.name)
-        _hermes_sys.modules[spec.name] = module
-        try:
-            spec.loader.exec_module(module)
-        except BaseException:
-            if _prev_mod is None:
-                _hermes_sys.modules.pop(spec.name, None)
-            else:
-                _hermes_sys.modules[spec.name] = _prev_mod
-            raise
-        finally:
-            module.__dict__.pop('_hermes_loading', None)
-    return module
+    key = 'account_usage_pins'
+    mod = _hermes_sys.modules.get(key)
+    if mod is None or getattr(mod, '_hermes_loading', False):
+        with _hermes_sys.__dict__.setdefault('_hermes_mods_load_lock', threading.RLock()):
+            mod = _hermes_sys.modules.get(key)
+            if mod is None or getattr(mod, '_hermes_loading', False):
+                spec = importlib.util.spec_from_file_location(key, Path(__file__).with_name('pins.py'))
+                module = importlib.util.module_from_spec(spec)
+                module._hermes_loading = True
+                _prev_mod = _hermes_sys.modules.get(spec.name)
+                _hermes_sys.modules[spec.name] = module
+                try:
+                    spec.loader.exec_module(module)
+                except BaseException:
+                    if _prev_mod is None:
+                        _hermes_sys.modules.pop(spec.name, None)
+                    else:
+                        _hermes_sys.modules[spec.name] = _prev_mod
+                    raise
+                finally:
+                    module.__dict__.pop('_hermes_loading', None)
+                mod = module
+    return mod
 
 
 _pins = _load_pins()

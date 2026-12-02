@@ -249,7 +249,7 @@ def _load_selection():
                 finally:
                     module.__dict__.pop('_hermes_loading', None)
                 mod = module
-    return sys.modules[name]
+    return mod
 
 
 def _load_sibling(stem: str):
@@ -278,7 +278,8 @@ def _load_sibling(stem: str):
                     raise
                 finally:
                     module.__dict__.pop('_hermes_loading', None)
-    return sys.modules[name]
+                mod = module
+    return mod
 
 
 def register(ctx):
