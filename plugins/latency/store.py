@@ -178,7 +178,7 @@ class Store:
         finally:
             db.close()
 
-    def ingest(self, samples, source=None, cursor=None):
+    def ingest(self, samples, source=None, cursor=None, accepted=None):
         samples = [_sample(s) for s in samples]
         encoded_cursor = json.dumps(cursor, allow_nan=False)
         inserted = 0
@@ -190,6 +190,8 @@ class Store:
                                   (sample['id'], sample['start'])).rowcount:
                     continue
                 inserted += 1
+                if accepted is not None:
+                    accepted.append(sample)
                 hour = math.floor(sample['start'] / 3600) * 3600
                 minute = math.floor(sample['start'] / 60) * 60
                 day = math.floor(sample['start'] / 86400) * 86400
@@ -471,20 +473,35 @@ class Store:
                 (since_hour_end, until),
             ).fetchall()
 
-    def ingest_turn_spans(self, admitted, now, retention, max_traces):
+    def ingest_turn_spans(self, admitted, now, retention, max_traces, accepted=None):
         inserted = 0
         with self._connection() as db:
             db.execute('CREATE TABLE IF NOT EXISTS turn_spans '
                        '(trace TEXT, span TEXT, start REAL, sample TEXT, PRIMARY KEY(trace,span,sample))')
             for row in admitted:
-                inserted += db.execute('INSERT OR IGNORE INTO turn_spans VALUES (?,?,?,?)',
-                                       (row['trace_id'], row['span_id'], row['start'], json.dumps(row, sort_keys=True))).rowcount
+                added = db.execute('INSERT OR IGNORE INTO turn_spans VALUES (?,?,?,?)',
+                                   (row['trace_id'], row['span_id'], row['start'], json.dumps(row, sort_keys=True))).rowcount
+                inserted += added
+                if added and accepted is not None:
+                    accepted.append(row)
             db.execute('DELETE FROM turn_spans WHERE start<?', (now - retention,))
             db.execute('DELETE FROM turn_spans WHERE trace NOT IN '
                        '(SELECT trace FROM turn_spans GROUP BY trace ORDER BY MAX(start) DESC,trace LIMIT ?)', (max_traces,))
             db.execute('DELETE FROM turn_spans WHERE rowid NOT IN '
                        '(SELECT rowid FROM turn_spans ORDER BY start DESC,rowid DESC LIMIT ?)', (max_traces * 10,))
         return inserted
+
+    def turn_rows(self, traces):
+        """Retained rows of the named traces (used to find newly measurable stages)."""
+        traces = sorted(set(traces))
+        if not traces:
+            return []
+        with self._connection() as db:
+            if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='turn_spans'").fetchone():
+                return []
+            marks = ','.join('?' * len(traces))
+            return [json.loads(raw) for (raw,) in db.execute(
+                f'SELECT sample FROM turn_spans WHERE trace IN ({marks})', traces)]
 
     def latest_turn_span_rows(self, since, until):
         with self._connection() as db:

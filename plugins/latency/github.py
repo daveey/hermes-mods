@@ -216,7 +216,8 @@ def collect_github(root, store, definitions, config, since, until, host='local',
         chain, markers = deployment_markers(root, Path(checkout).expanduser(), settings.get('deploy_kind', alias)) if checkout else ({}, [])
         rows = list(github_samples(selected, run_rows.values(), prs, chain, markers, alias, since, until, host, gateway))
         ci_ids = {d['id'] for d in ci}
-        total += store.ingest([s for s in rows if s['metric'] not in ci_ids])
+        from . import exporter
+        total += exporter.ingest(store, [s for s in rows if s['metric'] not in ci_ids])
         cursor = {'at': until, 'pending': sorted({r['id'] for r in run_rows.values() if r['status'] != 'completed'}),
                   'sweep': next_sweep}
         if ci:
