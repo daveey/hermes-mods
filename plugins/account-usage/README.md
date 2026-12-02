@@ -14,6 +14,9 @@ email, id, model, prompt, error text or credential appears in metric labels.
   available account-week capacity; unknown/partial usage is omitted, not zero-filled.
 - `hermes_llm_quota_runway_seconds{provider}`: first projected exhaustion from the SAME
   weekly forecast used by the panel (`runout_h * 3600`). Missing while learning.
+- `hermes_llm_quota_forecast_runout_hours{provider}`: temporary parity reference from
+  account-usage forecast in native hours (168 for censored values). This compares the
+  exported conversion to the SAME forecast, not an independently fitted burn model.
 - `hermes_llm_quota_runway_censored{provider}`: 1 when the learned forecast never exhausts
   within 168 hours. In that case runway is a 604800-second LOWER BOUND, not an exact
   exhaustion time or an infinite claim. Use this flag when checking forecast parity.

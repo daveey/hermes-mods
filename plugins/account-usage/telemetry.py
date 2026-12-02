@@ -24,6 +24,7 @@ RUNWAY = "hermes_llm_quota_runway_seconds"
 
 def forecast_module():
     spec = importlib.util.spec_from_file_location("quota_forecast", Path(__file__).with_name("forecast.py"))
+    assert spec is not None and spec.loader is not None
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     return mod
@@ -66,6 +67,10 @@ def collect(home, rows, mod, now):
             censored = fc.get("runout_h") is None
             runway = (mod.HORIZON_H if censored else fc["runout_h"]) * 3600
             out.append(f'{RUNWAY}{{provider="{provider}"}} {runway:.17g}')
+            # Temporary parity reference: raw account-usage forecast output in its native
+            # hours. No new forecast/history model. Censored values use the same horizon.
+            reference_h = mod.HORIZON_H if censored else fc["runout_h"]
+            out.append(f'hermes_llm_quota_forecast_runout_hours{{provider="{provider}"}} {reference_h:.17g}')
             out.append(f'hermes_llm_quota_runway_censored{{provider="{provider}"}} {int(censored)}')
     return "\n".join(out) + "\n"
 
@@ -87,7 +92,7 @@ def main():
     if args.once:
         print(collect(home, inventory_rows(), mod, time.time()), end="")
         return
-    state = {"text": "", "at": 0.0}
+    state = {"text": "", "at": float("-inf")}
     lock = threading.Lock()
 
     def refresh():
@@ -119,7 +124,7 @@ def main():
             self.end_headers()
             self.wfile.write(body)
 
-        def log_message(self, *args):
+        def log_message(self, format, *args):
             pass
 
     threading.Thread(target=refresh, daemon=True).start()
