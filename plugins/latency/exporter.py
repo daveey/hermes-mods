@@ -17,7 +17,7 @@ import threading
 import time
 import uuid
 from urllib.parse import urlsplit, urlunsplit
-from urllib.request import Request, build_opener, HTTPRedirectHandler
+from urllib.request import Request, build_opener, HTTPRedirectHandler, ProxyHandler
 
 from .otel import to_otlp
 
@@ -108,7 +108,11 @@ def metrics_url(url):
     parsed = urlsplit(url)
     if not parsed.path.endswith('/v1/traces'):
         return ''
-    return urlunsplit(parsed._replace(path=parsed.path[:-len('traces')] + 'metrics'))
+    path = parsed.path[:-len('traces')] + 'metrics'
+    # VictoriaTraces has /insert; single-node VictoriaMetrics does not.
+    if path == '/insert/opentelemetry/v1/metrics':
+        path = '/opentelemetry/v1/metrics'
+    return urlunsplit(parsed._replace(path=path))
 
 
 class NoRedirect(HTTPRedirectHandler):
@@ -118,11 +122,15 @@ class NoRedirect(HTTPRedirectHandler):
 
 
 def _run():
-    opener = build_opener(NoRedirect)
+    opener = build_opener(ProxyHandler({}), NoRedirect)
     while True:
         url, body, token_file = _queue.get()
         try:
             headers = {'Content-Type': 'application/json'}
+            if urlsplit(url).path.endswith('/v1/metrics'):
+                from .otlp_metrics import encode
+                body = encode(json.loads(body))
+                headers['Content-Type'] = 'application/x-protobuf'
             if token_file:
                 token = read_token(token_file)
                 if token is None:
