@@ -150,10 +150,13 @@ class BoardLane:
             f._board_requested = {s: expires for s, expires in f._board_requested.items() if expires > now}
             demanded = visible | set(f._board_requested)
             # Old/restored bundles need a real board read, even without a new delta.
+            # Refresh visible chats at 50% of full_every_s (30s for a 60s TTL) so
+            # 15-25s board-lane batch latency finishes before the 60s client TTL cliff
+            # demotes needs_you asks into "status unknown · last known: needs_you".
             f._board_dirty.update(s for s in requested_now if s in f.bundles and
                 (s in f._carried or now - f.bundles[s]['bundle']['computed_at'] > f.full_every_s
                  or (s in visible_now and (not f._bundle_fresh(s, now)
-                     or now - f.bundles[s]['bundle']['computed_at'] >= f.full_every_s * 0.75)))
+                     or now - f.bundles[s]['bundle']['computed_at'] >= f.full_every_s * 0.5)))
                 and s not in self.active and s not in self.pending)
             f._board_dirty.intersection_update(f.interest)
             for session in f._board_dirty & demanded:
