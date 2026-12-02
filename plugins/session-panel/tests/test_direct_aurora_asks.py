@@ -541,6 +541,23 @@ def test_http_routes_asks_decide_withdraw_and_fallbacks(fake_cp, tmp_path):
         assert client.post('/api/plugins/session-panel/card-action', json={'cardId': 't_1', 'action': 'bogus'}).status_code == 400
 
 
+def test_to_panel_request_surfaces_cb_digest_even_with_whitespace_hr_scope():
+    aa = _load('_sp_direct_aa_digest', 'aurora_asks.py')
+    req = aa.to_panel_request(
+        {'id': 'ask_cb', 'card_id': 't_cb', 'session_id': 's1', 'question': 'CB tripped', 'choices': []},
+        card={
+            'id': 't_cb',
+            'title': 'Fix CI',
+            'metadata': {
+                'human_request': {'scope': '   '},
+                'circuit_breaker': {'digest': ['Runs 6/6 — worker-a3 released (5m)', 'Latest note: moved runner']},
+            },
+        },
+    )
+    assert 'Runs 6/6' in req['scope']['markdown']
+    assert 'Latest note: moved runner' in req['scope']['markdown']
+
+
 def test_decision_refresh_uses_local_on_decision_without_user_steps(fake_cp, tmp_path, monkeypatch):
     api = _load('_sp_direct_api_refresh', 'dashboard/plugin_api.py')
     # Verify CoreReaders._user_step_api() is None and never called during /decision-refresh.

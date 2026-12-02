@@ -423,19 +423,22 @@ def to_panel_request(
 
     raw_scope = ask.get('scope')
     if isinstance(raw_scope, Mapping):
-        scope_md = str(raw_scope.get('markdown') or question or title).strip()
+        scope_md = str(raw_scope.get('markdown') or '').strip()
     else:
         scope_md = str(ask.get('scope_markdown') or '').strip()
-        if not scope_md and isinstance(card_dict.get('metadata'), Mapping):
-            meta = card_dict['metadata']
-            hr = meta.get('human_request')
-            cb = meta.get('circuit_breaker')
-            if isinstance(hr, Mapping) and hr.get('scope'):
-                scope_md = str(hr.get('scope')).strip()
-            elif isinstance(cb, Mapping) and isinstance(cb.get('digest'), list) and cb['digest']:
-                scope_md = '\n'.join(f'- {line}' for line in cb['digest'])
-        if not scope_md:
-            scope_md = question or title
+    if not scope_md and isinstance(card_dict.get('metadata'), Mapping):
+        meta = card_dict['metadata']
+        hr = meta.get('human_request')
+        cb = meta.get('circuit_breaker')
+        hr_scope = str(hr.get('scope') or '').strip() if isinstance(hr, Mapping) else ''
+        if hr_scope:
+            scope_md = hr_scope
+        elif isinstance(cb, Mapping) and isinstance(cb.get('digest'), list) and cb['digest']:
+            lines = [str(line).strip() for line in cb['digest'] if str(line).strip()]
+            if lines:
+                scope_md = '\n'.join(f'- {line}' for line in lines)
+    if not scope_md:
+        scope_md = question or title
 
     choices = normalize_choices(ask.get('choices'))
     gw = str(gateway or 'aurora').strip() or 'aurora'

@@ -789,14 +789,14 @@ function InlineReplyBox({ disabled = false, onSubmit }) {
   const [text, setText] = useState('')
   const send = e => {
     e?.preventDefault?.()
+    e?.stopPropagation?.()
     const trimmed = text.trim()
     if (!trimmed || disabled) return
     setText('')
     onSubmit?.(trimmed)
   }
-  return jsxs('form', {
+  return jsxs('div', {
     'data-ask-reply-form': '',
-    onSubmit: send,
     style: { display: 'flex', gap: 6, alignItems: 'center', minWidth: 0 },
     children: [
       jsx('input', {
@@ -806,15 +806,23 @@ function InlineReplyBox({ disabled = false, onSubmit }) {
         disabled,
         placeholder: 'Reply to unblock & release…',
         onChange: e => setText(e.target.value),
+        onKeyDown: e => {
+          if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent?.isComposing) {
+            e.preventDefault()
+            e.stopPropagation()
+            send()
+          }
+        },
         style: {
           flex: '1 1 auto', minWidth: 0, font: 'inherit', fontSize: 12, color: 'var(--foreground)',
           background: 'transparent', border: '1px solid var(--border)', borderRadius: 6, padding: '5px 8px'
         }
       }),
       jsx('button', {
-        type: 'submit',
+        type: 'button',
         'data-ask-reply-send': '',
         disabled: disabled || !text.trim(),
+        onClick: send,
         style: { ...ghostBtn, fontSize: 11.5, padding: '5px 10px', whiteSpace: 'nowrap', cursor: disabled || !text.trim() ? 'default' : 'pointer' },
         children: 'Reply & Release'
       })
@@ -900,7 +908,7 @@ export function renderModel(model, { onChoose, onReply, onRetry, onAction, decis
       || (!!row.request_id && row.actions.some(a => a.kind === 'decide' && a.owner && a.request_id === row.request_id && a.revision === row.request_revision))
     )
     const decision = row.options.length > 0
-    const canReply = !decision && !!onReply && (!!auroraAction || !!row.card_id || !!row.ask_id || row.source === 'card')
+    const canReply = !decision && !!onReply && !!auroraAction && !!(auroraAction.ask_id || auroraAction.card_id || row.ask_id || row.card_id || row.request_id)
     const hasEnabledReleaseChoice = decision && row.options.some(o => enabled(o) && /release/i.test(str(o.name) || str(o.label)))
     const fallbackOps = !hasEnabledReleaseChoice ? operatorButtons(row, 'needs_you') : []
     return withMenu(row, jsxs('article', { 'data-panel-row': row.key, 'data-ask-row': row.source, 'data-ask-binding': bound || undefined,
@@ -1182,7 +1190,7 @@ export function modelDecisionStatus(row) {
   try {
     const intent = JSON.parse(window.localStorage.getItem(MODEL_INTENT_PREFIX + key) || 'null')
     if (intent?.notStarted) return { locked: true, retry: true, text: 'Decision was not started. Retry the same decision.' }
-    if (intent) return { locked: true, text: 'Decision outcome unknown — check status before choosing again.' }
+    if (intent) return { locked: true, auroraRetry: intent.target === 'aurora', text: 'Decision outcome unknown — check status before choosing again.' }
   } catch {}
   return null
 }
@@ -1259,15 +1267,20 @@ async function chooseAuroraOption(row, option, action, sourceRoute, { call, clic
     decisionFailed(key, e, true)
   }
 }
+const auroraRetriesInFlight = new Set()
 export async function replyToAuroraAsk(row, text, sourceRoute, { call = modelApi } = {}) {
   const trimmed = str(text).trim()
   if (!trimmed) return
-  const action = (row.actions || []).find(a => a.kind === 'decide') || {}
+  const action = (row.actions || []).find(isAuroraAction)
+  if (!action) return
   const rawAskId = action.ask_id ?? row.ask_id ?? (row.request_id && !String(row.request_id).startsWith('card:') ? row.request_id : null)
   const cardId = action.card_id ?? row.card_id ?? (row.source === 'card' ? row.id : null)
   const session = action.session_id || row.session_id || action.owner?.storedSessionId || sourceRoute?.session
-  if ((!rawAskId && !cardId) || !session) throw Error('No canonical reply binding')
   const key = modelDecisionKey(row)
+  if ((!rawAskId && !cardId) || !session) {
+    modelDecisions.set(key, { locked: false, text: 'Reply unavailable: missing decision binding.' }); modelChanged()
+    return
+  }
   if (modelDecisionStatus(row)?.locked) return
   const idempotencyKey = globalThis.crypto?.randomUUID ? globalThis.crypto.randomUUID() : `aurora-reply-${Date.now()}-${Math.random().toString(36).slice(2)}`
   const route = {
@@ -1300,9 +1313,12 @@ export async function replyToAuroraAsk(row, text, sourceRoute, { call = modelApi
 }
 export async function retryAuroraDecision(row, { call = modelApi } = {}) {
   const key = modelDecisionKey(row)
-  const intent = JSON.parse(window.localStorage.getItem(MODEL_INTENT_PREFIX + key) || 'null')
+  if (auroraRetriesInFlight.has(key)) return
+  let intent = null
+  try { intent = JSON.parse(window.localStorage.getItem(MODEL_INTENT_PREFIX + key) || 'null') } catch { return }
   if (!intent || intent.target !== 'aurora' || !intent.body) return
   const route = intent.route || intent.sourceRoute
+  auroraRetriesInFlight.add(key)
   try {
     modelDecisions.set(key, { locked: true, text: 'Retrying decision…' }); modelChanged()
     const data = await call('/api/plugins/session-panel/decide', { ...route, method: 'POST', body: intent.body })
@@ -1314,6 +1330,8 @@ export async function retryAuroraDecision(row, { call = modelApi } = {}) {
     void refreshDecisionPanel(intent, call, { operationId })
   } catch (e) {
     decisionFailed(key, e, true)
+  } finally {
+    auroraRetriesInFlight.delete(key)
   }
 }
 export async function chooseModelOption(row, option, sourceRoute, { call = modelApi } = {}) {
@@ -1402,9 +1420,9 @@ function decisionFailed(key, e, admission = false, operationId = null) {
   // This exact server refusal occurs BEFORE the work is admitted. Generic 503,
   // transport failures and timeouts remain uncertain and can never repost.
   const notStarted = admission && !!retained && /^503\b[^\n]*Decision not started: capacity busy/.test(message)
-  // Aurora /v1/state/actions is idempotent on idempotencyKey, so transient admission
-  // failures can offer a safe same-key retry button alongside Check status.
-  const auroraRetry = admission && retained?.target === 'aurora' && !notStarted
+  // Aurora /v1/state/actions is idempotent on idempotencyKey, so retained Aurora
+  // intents always keep a safe same-key retry button alongside Check status.
+  const auroraRetry = retained?.target === 'aurora' && !notStarted
   if (retained && notStarted) window.localStorage.setItem(MODEL_INTENT_PREFIX + key, JSON.stringify({ ...retained, notStarted: true }))
   modelDecisions.set(key, {
     locked: !!retained,
@@ -1747,12 +1765,14 @@ export function Panel() {
       }
       const t = action.target
       if (!t?.id) return
-      const connectionId = t.gateway ? tasksBridge()?.connectionForHubGateway?.(t.gateway) : route.connectionId
+      const isAuroraGateway = str(t.gateway).toLowerCase() === 'aurora'
+      const connectionId = t.gateway && !isAuroraGateway
+        ? (tasksBridge()?.connectionForHubGateway?.(t.gateway) || null)
+        : route.connectionId
       if (!connectionId) { host.notify?.({ kind: 'error', message: 'Card owner connection unavailable.' }); return }
       if (action.kind === 'operator_release' || action.kind === 'operator_archive') {
         const profile = t.profile || route.profile || 'default'
         const isRelease = action.kind === 'operator_release'
-        const isAuroraCard = row.board === 'aurora' || t.board === 'aurora' || str(row.key).includes(':aurora:') || (row.actions || []).some(isAuroraAction)
         const legacyCall = () => {
           const boardQs = t.board && t.board !== 'default' ? `?board=${encodeURIComponent(t.board)}` : ''
           const path = isRelease
@@ -1764,18 +1784,18 @@ export function Panel() {
             body: isRelease ? { force: true } : { status: 'archived' }
           })
         }
-        const runAction = isAuroraCard
-          ? modelApi('/api/plugins/session-panel/card-action', {
-              connectionId, profile,
-              method: 'POST',
-              body: { cardId: t.id, action: isRelease ? 'release' : 'archive', session: route.session }
-            }).catch(e => {
-              if (/^404\b/.test(String(e?.message || e).replace(/^Error invoking remote method '[^']*':\s*/, '').replace(/^Error:\s*/, ''))) {
-                return legacyCall()
-              }
-              throw e
-            })
-          : legacyCall()
+        // Try unified Aurora /session-panel/card-action first (works for both needs_you and stuck
+        // Aurora cards); fall back to legacy SQLite kanban endpoint only on 404 (older hub or SQLite-only card).
+        const runAction = modelApi('/api/plugins/session-panel/card-action', {
+          connectionId, profile,
+          method: 'POST',
+          body: { cardId: t.id, action: isRelease ? 'release' : 'archive', session: route.session }
+        }).catch(e => {
+          if (/^404\b/.test(String(e?.message || e).replace(/^Error invoking remote method '[^']*':\s*/, '').replace(/^Error:\s*/, ''))) {
+            return legacyCall()
+          }
+          throw e
+        })
         void runAction.then(() => {
           host.notify?.({ kind: 'success', message: `${isRelease ? 'Released' : 'Archived'} ${t.id}` })
           void feedReconcile(route)
