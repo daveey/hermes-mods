@@ -22,6 +22,37 @@ def _load(name, path):
 store = _load("_inbox_store_test", HERE / "store.py")
 
 
+def db_write(db, fn):
+    if hasattr(db, "_execute_write"):
+        return db._execute_write(fn)
+    return store._sqlite_holder(db)._execute_write(fn)
+
+
+def patch_db_write(monkeypatch, db, fn):
+    target = db if hasattr(db, "_execute_write") else store._sqlite_holder(db)
+    monkeypatch.setattr(target, "_execute_write", fn)
+    return getattr(target, "_execute_write")
+
+
+def db_path_of(db):
+    path = store._state_db_path(db)
+    assert path is not None
+    return path
+
+
+def acquire_turn_lease(db, sid: str, holder: str) -> bool:
+    if hasattr(db, "acquire_session_turn_lease"):
+        return bool(db.acquire_session_turn_lease(sid, holder, wait_seconds=0))
+    return bool(db._store.coordination.try_acquire_turn_lease(session_id=sid, holder=holder, ttl_seconds=300.0))
+
+
+def release_turn_lease(db, sid: str, holder: str) -> None:
+    if hasattr(db, "release_session_turn_lease"):
+        db.release_session_turn_lease(sid, holder)
+        return
+    db._store.coordination.release_turn_lease(session_id=sid, holder=holder)
+
+
 @pytest.fixture
 def env(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
@@ -63,7 +94,7 @@ def test_validation(env):
 def test_key_dedupes_and_marks_unread_again(env):
     inbox, db, clock = env
     a = inbox.post("Idle box", "5h", "destroy", key="vast:1")
-    db.set_session_read(a["session_id"], True)
+    store._set_session_read(db, a["session_id"], True)
     assert not inbox.list()[0]["unread"]
     clock["t"] += 10
     b = inbox.post("Idle box (6h)", "6h", "destroy now", key="vast:1")
@@ -80,7 +111,7 @@ def test_key_dedupes_and_marks_unread_again(env):
 def test_reading_clears_unread(env):
     inbox, db, _ = env
     sid = inbox.post("t", "b", "p", poster="t")["session_id"]
-    db.set_session_read(sid, True)  # what Desktop does when the chat opens
+    store._set_session_read(db, sid, True)  # what Desktop does when the chat opens
     assert inbox.list()[0]["unread"] is False
 
 
@@ -124,7 +155,7 @@ def test_archive(env):
 def test_archived_elsewhere_drops_out(env):
     inbox, db, _ = env
     sid = inbox.post("t", "b", "p", poster="t")["session_id"]
-    db.set_session_archived(sid, True)  # sidebar/session menu archive
+    store._set_session_archived(db, sid, True)  # sidebar/session menu archive
     assert inbox.list() == []
 
 
@@ -144,7 +175,7 @@ def test_cap_archives_oldest_read(env, monkeypatch):
     for i in range(3):
         clock["t"] += 1
         ids.append(inbox.post(f"m{i}", "b", "p", poster="t")["session_id"])
-    db.set_session_read(ids[1], True)
+    store._set_session_read(db, ids[1], True)
     clock["t"] += 1
     inbox.post("m3", "b", "p", poster="t")
     open_ids = {i["session_id"] for i in inbox.list()}
@@ -203,7 +234,7 @@ def test_same_key_after_a_reply_lands_in_that_conversation_not_a_new_card(env):
     inbox, db, clock = env
     a = inbox.post("Board seat?", "asked in #x", "post reply", key="slack:C1:1.0:board")
     assert inbox.on_user_turn(a["session_id"])  # the user typed a reply
-    db.set_session_read(a["session_id"], True)
+    store._set_session_read(db, a["session_id"], True)
     clock["t"] += 10
     b = inbox.post("Board seat? (follow-up)", "asked again", "post reply 2", key="slack:C1:1.0:board")
     assert b == {"session_id": a["session_id"], "updated": True, "conversation": True}
@@ -318,7 +349,7 @@ def test_accepted_card_does_not_break_the_streak_but_a_resolved_decision_does(tm
     _post_and_archive(inbox, clock, "coach", 1)
     clock["t"] += 60
     d = inbox.post("pick", "b", "go", key="pick", poster="coach")
-    db.set_session_archived(d["session_id"], False)
+    store._set_session_archived(db, d["session_id"], False)
     import sqlite3
     with sqlite3.connect(inbox.path) as side:
         side.execute("UPDATE items SET state='resolved' WHERE session_id=?", (d["session_id"],))
@@ -333,7 +364,7 @@ def test_sidebar_archive_counts_and_unmute_needs_a_fix_commit(tmp_path, monkeypa
     for i in range(store.MUTE_AFTER):  # archived through the session door, not inbox.archive
         clock["t"] += 60
         r = inbox.post(f"x{i}", "b", "go", key=f"x{i}", poster="coach")
-        db.set_session_archived(r["session_id"], True)
+        store._set_session_archived(db, r["session_id"], True)
     with pytest.raises(store.PosterMuted):
         inbox.post("x3", "b", "go", poster="coach")
     clock["t"] += 60

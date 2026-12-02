@@ -73,7 +73,20 @@ def presentation_model():
     spec = importlib.util.spec_from_file_location('_orchestrator_panel_model', path)
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
+    with sys.__dict__.setdefault('_hermes_mods_load_lock', threading.RLock()):
+        module._hermes_loading = True
+        _prev_mod = sys.modules.get(spec.name)
+        sys.modules[spec.name] = module
+        try:
+            spec.loader.exec_module(module)
+        except BaseException:
+            if _prev_mod is None:
+                sys.modules.pop(spec.name, None)
+            else:
+                sys.modules[spec.name] = _prev_mod
+            raise
+        finally:
+            module.__dict__.pop('_hermes_loading', None)
     return module
 
 

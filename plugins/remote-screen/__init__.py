@@ -52,7 +52,21 @@ if __package__:
 else:
     _gspec = _ilu.spec_from_file_location("remote_screen_guard", Path(__file__).with_name("screen_guard.py"))
     screen_guard = _ilu.module_from_spec(_gspec)
-    _gspec.loader.exec_module(screen_guard)
+    import sys as _hermes_sys, threading as _hermes_threading
+    with _hermes_sys.__dict__.setdefault('_hermes_mods_load_lock', _hermes_threading.RLock()):
+        screen_guard._hermes_loading = True
+        _prev_mod = _hermes_sys.modules.get(_gspec.name)
+        _hermes_sys.modules[_gspec.name] = screen_guard
+        try:
+            _gspec.loader.exec_module(screen_guard)
+        except BaseException:
+            if _prev_mod is None:
+                _hermes_sys.modules.pop(_gspec.name, None)
+            else:
+                _hermes_sys.modules[_gspec.name] = _prev_mod
+            raise
+        finally:
+            screen_guard.__dict__.pop('_hermes_loading', None)
 TURNS = screen_guard.TURNS
 pre_tool_call = screen_guard.pre_tool_call
 pre_llm_call = screen_guard.pre_llm_call

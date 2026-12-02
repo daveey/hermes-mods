@@ -68,10 +68,30 @@ def _load_pins():
     a hyphenated plugin dir is no package. Read at import, while __file__ is the real file."""
     import importlib.util
     from pathlib import Path
-    spec = importlib.util.spec_from_file_location('account_usage_pins', Path(__file__).with_name('pins.py'))
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+    import sys as _hermes_sys
+    key = 'account_usage_pins'
+    mod = _hermes_sys.modules.get(key)
+    if mod is None or getattr(mod, '_hermes_loading', False):
+        with _hermes_sys.__dict__.setdefault('_hermes_mods_load_lock', threading.RLock()):
+            mod = _hermes_sys.modules.get(key)
+            if mod is None or getattr(mod, '_hermes_loading', False):
+                spec = importlib.util.spec_from_file_location(key, Path(__file__).with_name('pins.py'))
+                module = importlib.util.module_from_spec(spec)
+                module._hermes_loading = True
+                _prev_mod = _hermes_sys.modules.get(spec.name)
+                _hermes_sys.modules[spec.name] = module
+                try:
+                    spec.loader.exec_module(module)
+                except BaseException:
+                    if _prev_mod is None:
+                        _hermes_sys.modules.pop(spec.name, None)
+                    else:
+                        _hermes_sys.modules[spec.name] = _prev_mod
+                    raise
+                finally:
+                    module.__dict__.pop('_hermes_loading', None)
+                mod = module
+    return mod
 
 
 _pins = _load_pins()
@@ -528,6 +548,33 @@ def _ro_connect(path, timeout=10):
         return c
 
 
+def _is_explicit_fork_child_row(session, *, include_reset=False):
+    try:
+        from hermes_state_messages import SessionMessagesMixin
+        return SessionMessagesMixin._is_explicit_fork_child_row(None, session, include_reset=include_reset)
+    except ImportError:
+        import json
+        if session.get('source') == 'tool':
+            return True
+
+        def _load_dict(val):
+            if isinstance(val, str):
+                try:
+                    val = json.loads(val)
+                except ValueError:
+                    return {}
+            return val if isinstance(val, dict) else {}
+
+        meta = _load_dict(session.get('metadata'))
+        cfg = _load_dict(session.get('model_config')) or (
+            meta.get('model_config') if isinstance(meta.get('model_config'), dict) else {}
+        )
+        keys = ('_branched_from', '_delegate_from', '_reset_from') if include_reset else ('_branched_from', '_delegate_from')
+        markers = [d.get(k) for d in (cfg, meta) for k in keys]
+        parent_id = session.get('parent_session_id')
+        return parent_id in markers if parent_id else any(m is not None for m in markers)
+
+
 def _continuation_chains(home, ids):
     """Read-only compression aliases; explicit branch/reset/delegate edges stop.
 
@@ -538,7 +585,6 @@ def _continuation_chains(home, ids):
     import sqlite3
     from pathlib import Path
     from contextlib import closing
-    from hermes_state_messages import SessionMessagesMixin
     path = Path(home) / 'state.db'
     try:
         from hermes_cli import aurora_sessions
@@ -585,8 +631,7 @@ def _continuation_chains(home, ids):
                 while current:
                     current = normalized(current)
                     parent_id = current.get('parent_session_id')
-                    if not parent_id or SessionMessagesMixin._is_explicit_fork_child_row(
-                            None, current, include_reset=True):
+                    if not parent_id or _is_explicit_fork_child_row(current, include_reset=True):
                         break
                     parent = aurora_sessions.get_session(parent_id, profile_name=profile)
                     if not parent or parent.get('end_reason') != 'compression':
@@ -596,8 +641,7 @@ def _continuation_chains(home, ids):
                     if len(children) >= 100:
                         raise SelectionRejected('Chat has ambiguous compression continuations')
                     continuation_ids = [child['id'] for child in map(normalized, children)
-                                        if not SessionMessagesMixin._is_explicit_fork_child_row(
-                                            None, child, include_reset=True)]
+                                        if not _is_explicit_fork_child_row(child, include_reset=True)]
                     if continuation_ids != [current['id']]:
                         raise SelectionRejected('Chat has ambiguous compression continuations')
                     if parent_id in chain or len(chain) >= 256:
@@ -630,8 +674,7 @@ def _continuation_chains(home, ids):
                     except ValueError:
                         raise SelectionRejected('Chat continuation metadata is unreadable') from None
                 parent_id = current.get('parent_session_id')
-                if not parent_id or SessionMessagesMixin._is_explicit_fork_child_row(
-                        None, current, include_reset=True):
+                if not parent_id or _is_explicit_fork_child_row(current, include_reset=True):
                     break
                 parent = row(parent_id)
                 if not parent or parent.get('end_reason') != 'compression':
@@ -646,7 +689,7 @@ def _continuation_chains(home, ids):
                             child['model_config'] = json.loads(child['model_config'])
                         except ValueError:
                             raise SelectionRejected('Chat continuation metadata is unreadable') from None
-                    if not SessionMessagesMixin._is_explicit_fork_child_row(None, child, include_reset=True):
+                    if not _is_explicit_fork_child_row(child, include_reset=True):
                         continuation_ids.append(child['id'])
                 if continuation_ids != [current['id']]:
                     raise SelectionRejected('Chat has ambiguous compression continuations')

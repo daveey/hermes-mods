@@ -111,8 +111,13 @@ def _read_yaml(path: Path) -> dict:
         return dict(load_yaml_file_readonly(path) or {})
     except ImportError:
         pass
-    import yaml  # type: ignore
-    return yaml.safe_load(path.read_text()) or {}
+    try:
+        import yaml  # type: ignore
+        return yaml.safe_load(path.read_text()) or {}
+    except ImportError:
+        from ruamel.yaml import YAML  # type: ignore
+        y = YAML(typ="safe")
+        return dict(y.load(path.read_text()) or {})
 
 
 def hosts_file() -> Path:
@@ -702,7 +707,21 @@ def _terminal_guard():
     if spec is None or spec.loader is None:
         raise ImportError("missing terminal_guard.py")
     mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
+    import threading as _hermes_threading
+    with sys.__dict__.setdefault('_hermes_mods_load_lock', _hermes_threading.RLock()):
+        mod._hermes_loading = True
+        _prev_mod = sys.modules.get(spec.name)
+        sys.modules[spec.name] = mod
+        try:
+            spec.loader.exec_module(mod)
+        except BaseException:
+            if _prev_mod is None:
+                sys.modules.pop(spec.name, None)
+            else:
+                sys.modules[spec.name] = _prev_mod
+            raise
+        finally:
+            mod.__dict__.pop('_hermes_loading', None)
     return mod
 
 

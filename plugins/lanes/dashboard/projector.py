@@ -20,7 +20,20 @@ def sibling(name):
     spec = importlib.util.spec_from_file_location('lanes_worker_' + name, Path(__file__).with_name(name + '.py'))
     assert spec is not None and spec.loader is not None
     obj = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(obj)
+    with sys.__dict__.setdefault('_hermes_mods_load_lock', threading.RLock()):
+        obj._hermes_loading = True
+        _prev_mod = sys.modules.get(spec.name)
+        sys.modules[spec.name] = obj
+        try:
+            spec.loader.exec_module(obj)
+        except BaseException:
+            if _prev_mod is None:
+                sys.modules.pop(spec.name, None)
+            else:
+                sys.modules[spec.name] = _prev_mod
+            raise
+        finally:
+            obj.__dict__.pop('_hermes_loading', None)
     return obj
 
 

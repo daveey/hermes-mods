@@ -129,11 +129,32 @@ def _repo(entry) -> RepoConfig:
                       pr_queue_max_age_hours=float(age))
 
 
+def _load_yaml(text: str):
+    """Parse YAML with PyYAML when available, else ruamel.yaml (which upstream Hermes ships)."""
+    try:
+        import yaml
+    except ImportError:
+        yaml = None
+    if yaml is not None:
+        try:
+            return yaml.safe_load(text) or {}
+        except yaml.YAMLError as e:
+            raise ConfigError(f'invalid YAML: {e}') from e
+    try:
+        from ruamel.yaml import YAML
+        from ruamel.yaml.error import YAMLError as RuamelYAMLError
+    except ImportError as e:
+        raise ConfigError('PyYAML or ruamel.yaml is required to read YAML config') from e
+    try:
+        return YAML(typ='safe', pure=True).load(text) or {}
+    except RuamelYAMLError as e:
+        raise ConfigError(f'invalid YAML: {e}') from e
+
+
 def _runner_repos(home: Path) -> List[str]:
     """Repository scopes named in runners.yaml (``kind: repository``, ``name: owner/repo``)."""
     try:
-        import yaml
-        doc = yaml.safe_load((home / 'runners.yaml').read_text()) or {}
+        doc = _load_yaml((home / 'runners.yaml').read_text())
     except Exception:  # noqa: BLE001 -- absent or unreadable: nothing discovered
         return []
     found = []
@@ -188,20 +209,19 @@ def normalize(raw, *, home: Optional[Path] = None, source: str = '') -> Config:
 
 def load(home: Optional[Path] = None) -> Config:
     """The configuration, or an unconfigured ``Config`` when neither source exists. Raises ConfigError on bad input."""
-    import yaml
     home = Path(home or hermes_home())
     path = config_path(home)
     if path.is_file():
         try:
-            raw = yaml.safe_load(path.read_text()) or {}
-        except yaml.YAMLError as e:
+            raw = _load_yaml(path.read_text())
+        except ConfigError as e:
             raise ConfigError(f'{path.name}: invalid YAML') from e
         return normalize(raw, home=home, source=str(path))
     main = home / 'config.yaml'
     if main.is_file():
         try:
-            doc = yaml.safe_load(main.read_text()) or {}
-        except yaml.YAMLError:
+            doc = _load_yaml(main.read_text())
+        except ConfigError:
             doc = {}
         section = doc.get('merge_queues') if isinstance(doc, dict) else None
         if isinstance(section, dict):

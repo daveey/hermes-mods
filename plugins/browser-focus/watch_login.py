@@ -27,7 +27,21 @@ def main(argv):
     import importlib.util
     spec = importlib.util.spec_from_file_location("bf_watch", os.path.join(os.path.dirname(os.path.abspath(__file__)), "__init__.py"))
     bf = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(bf)
+    import threading as _hermes_threading
+    with sys.__dict__.setdefault('_hermes_mods_load_lock', _hermes_threading.RLock()):
+        bf._hermes_loading = True
+        _prev_mod = sys.modules.get(spec.name)
+        sys.modules[spec.name] = bf
+        try:
+            spec.loader.exec_module(bf)
+        except BaseException:
+            if _prev_mod is None:
+                sys.modules.pop(spec.name, None)
+            else:
+                sys.modules[spec.name] = _prev_mod
+            raise
+        finally:
+            bf.__dict__.pop('_hermes_loading', None)
     port, target, cli = int(argv[1]), argv[2], argv[3]
     deadline = time.time() + (float(argv[4]) if len(argv) > 4 else 20 * 60)
     flag = os.path.join(bf._hermes_home(), "cache", "chrome-agent", "show")

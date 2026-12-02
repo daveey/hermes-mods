@@ -80,15 +80,31 @@ def load_client():
     except OSError:
         return None
     mod = sys.modules.get(key)
-    if mod is not None:
+    if mod is not None and not getattr(mod, "_hermes_loading", False):
         return mod
     try:
-        spec = importlib.util.spec_from_file_location(key, p)
-        mod = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(mod)
+        with sys.__dict__.setdefault('_hermes_mods_load_lock', threading.RLock()):
+            mod = sys.modules.get(key)
+            if mod is not None and not getattr(mod, "_hermes_loading", False):
+                return mod
+            spec = importlib.util.spec_from_file_location(key, p)
+            mod = importlib.util.module_from_spec(spec)
+            mod._hermes_loading = True
+            _prev_mod = sys.modules.get(spec.name)
+            sys.modules[spec.name] = mod
+            try:
+                spec.loader.exec_module(mod)
+            except BaseException:
+                if _prev_mod is None:
+                    sys.modules.pop(spec.name, None)
+                else:
+                    sys.modules[spec.name] = _prev_mod
+                raise
+            finally:
+                mod.__dict__.pop('_hermes_loading', None)
+            return mod
     except Exception:  # noqa: BLE001 - a broken client must not break the dashboard
         return None
-    return sys.modules.setdefault(key, mod)  # register only after exec_module (threadpool readers)
 
 
 def db_path() -> Path:
@@ -511,26 +527,42 @@ _INVENTORY_STATUS_RETRY_AT = 0.0
 def _inventory_status(outcome):
     """Share the canonical wire validator; absence is unknown, not a guessed status."""
     global _INVENTORY_STATUS_VALIDATOR, _INVENTORY_STATUS_RETRY_AT
-    if _INVENTORY_STATUS_VALIDATOR is False and time.monotonic() >= _INVENTORY_STATUS_RETRY_AT:
-        _INVENTORY_STATUS_VALIDATOR = None
-    if _INVENTORY_STATUS_VALIDATOR is None:
-        try:
-            path = Path(__file__).resolve().parent.parent / 'session-panel' / 'model.py'
-            spec = importlib.util.spec_from_file_location('_hub_inventory_model', path)
-            if spec is None or spec.loader is None:
-                raise ImportError('canonical status validator unavailable')
-            module = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(module)
-            _INVENTORY_STATUS_VALIDATOR = module.published_status
-        except Exception:
-            # Cache failed imports too: optional sibling defects cannot turn
-            # inventory reads into repeated endpoint errors.
-            _INVENTORY_STATUS_VALIDATOR = False
-            _INVENTORY_STATUS_RETRY_AT = time.monotonic() + 30.0
-    if _INVENTORY_STATUS_VALIDATOR is False:
+    validator = _INVENTORY_STATUS_VALIDATOR
+    if validator is None or (validator is False and time.monotonic() >= _INVENTORY_STATUS_RETRY_AT):
+        with sys.__dict__.setdefault('_hermes_mods_load_lock', threading.RLock()):
+            if _INVENTORY_STATUS_VALIDATOR is False and time.monotonic() >= _INVENTORY_STATUS_RETRY_AT:
+                _INVENTORY_STATUS_VALIDATOR = None
+            if _INVENTORY_STATUS_VALIDATOR is None:
+                try:
+                    path = Path(__file__).resolve().parent.parent / 'session-panel' / 'model.py'
+                    spec = importlib.util.spec_from_file_location('_hub_inventory_model', path)
+                    if spec is None or spec.loader is None:
+                        raise ImportError('canonical status validator unavailable')
+                    module = importlib.util.module_from_spec(spec)
+                    module._hermes_loading = True
+                    _prev_mod = sys.modules.get(spec.name)
+                    sys.modules[spec.name] = module
+                    try:
+                        spec.loader.exec_module(module)
+                    except BaseException:
+                        if _prev_mod is None:
+                            sys.modules.pop(spec.name, None)
+                        else:
+                            sys.modules[spec.name] = _prev_mod
+                        raise
+                    finally:
+                        module.__dict__.pop('_hermes_loading', None)
+                    _INVENTORY_STATUS_VALIDATOR = module.published_status
+                except Exception:
+                    # Cache failed imports too: optional sibling defects cannot turn
+                    # inventory reads into repeated endpoint errors.
+                    _INVENTORY_STATUS_VALIDATOR = False
+                    _INVENTORY_STATUS_RETRY_AT = time.monotonic() + 30.0
+            validator = _INVENTORY_STATUS_VALIDATOR
+    if validator is False:
         return None
     try:
-        return _INVENTORY_STATUS_VALIDATOR(outcome)
+        return validator(outcome)
     except Exception:
         return None
 

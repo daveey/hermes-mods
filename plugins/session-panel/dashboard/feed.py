@@ -141,16 +141,30 @@ def _model_code(source, filename):
 
 
 def _model():
-    spec = importlib.util.spec_from_file_location('_session_panel_model', _MODEL_PATH)
-    assert spec is not None and spec.loader is not None
-    mod = importlib.util.module_from_spec(spec)
-    exec(_model_code(Path(spec.origin).read_bytes(), spec.origin), mod.__dict__)
+    with sys.__dict__.setdefault('_hermes_mods_load_lock', threading.RLock()):
+        spec = importlib.util.spec_from_file_location('_session_panel_model', _MODEL_PATH)
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        mod._hermes_loading = True
+        prev = sys.modules.get(spec.name)
+        sys.modules[spec.name] = mod
+        try:
+            exec(_model_code(Path(spec.origin).read_bytes(), spec.origin), mod.__dict__)
+        except BaseException:
+            if prev is None:
+                sys.modules.pop(spec.name, None)
+            else:
+                sys.modules[spec.name] = prev
+            raise
+        finally:
+            mod.__dict__.pop('_hermes_loading', None)
     return mod
 
 
 
 _board_spec = importlib.util.spec_from_file_location('_session_panel_board_lane', Path(__file__).with_name('board_lane.py'))
 _board_module = importlib.util.module_from_spec(_board_spec)
+sys.modules[_board_spec.name] = _board_module
 exec(compile(Path(_board_spec.origin).read_bytes(), _board_spec.origin, 'exec'), _board_module.__dict__)
 BoardLane = _board_module.BoardLane
 
@@ -176,6 +190,7 @@ def _projection():
 
 _facts_spec = importlib.util.spec_from_file_location('_session_panel_fact_subscription', Path(__file__).with_name('fact_subscription.py'))
 _facts_module = importlib.util.module_from_spec(_facts_spec)
+sys.modules[_facts_spec.name] = _facts_module
 exec(compile(Path(_facts_spec.origin).read_bytes(), _facts_spec.origin, 'exec'), _facts_module.__dict__)
 PanelSubscription = _facts_module.PanelSubscription
 PanelReadiness = _facts_module.PanelReadiness

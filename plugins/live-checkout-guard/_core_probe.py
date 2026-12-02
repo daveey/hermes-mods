@@ -22,7 +22,21 @@ spec = importlib.util.spec_from_file_location("live_checkout_guard_core_probe",
                                               Path(__file__).with_name("__init__.py"))
 assert spec and spec.loader
 plugin = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(plugin)
+import threading as _hermes_threading
+with sys.__dict__.setdefault('_hermes_mods_load_lock', _hermes_threading.RLock()):
+    plugin._hermes_loading = True
+    _prev_mod = sys.modules.get(spec.name)
+    sys.modules[spec.name] = plugin
+    try:
+        spec.loader.exec_module(plugin)
+    except BaseException:
+        if _prev_mod is None:
+            sys.modules.pop(spec.name, None)
+        else:
+            sys.modules[spec.name] = _prev_mod
+        raise
+    finally:
+        plugin.__dict__.pop('_hermes_loading', None)
 
 manager = hp.get_plugin_manager()
 manager._discovered = True  # don't load the user's other plugins

@@ -18,7 +18,10 @@ class _NoRuntime:
 class StatusOnlyCore:
     """Expose only registration and authoritative status, not start/claim/finish."""
     def __init__(self, db, gateway_id, profile):
-        from tui_gateway.session_start_requests import StartStore, StartService
+        try:
+            from tui_gateway.session_start_requests import StartStore, StartService
+        except ImportError as exc:
+            raise RuntimeError('repair_core_unavailable') from exc
         self.gateway_id, self.profile = gateway_id, profile
         self.store = StartStore(db)
         self._service = StartService(self.store, _NoRuntime())

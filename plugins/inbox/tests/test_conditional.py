@@ -10,14 +10,14 @@ import pytest
 
 pytestmark = pytest.mark.needs_core  # every test here runs the real core store
 
-from test_store import HERE, env, store
+from test_store import HERE, acquire_turn_lease, db_path_of, db_write, env, store
 
 
 def test_conditional_cap_and_validation(env, monkeypatch):
     inbox, db, _ = env
     monkeypatch.setattr(store, "MAX_OPEN", 1)
     first = post(inbox, if_absent=True)
-    db.set_session_read(first["session_id"], True)
+    store._set_session_read(db, first["session_id"], True)
     inbox.post("Other", "Body", "Review", key="other", if_absent=True)
     assert inbox.outcome("draft:example")["state"] == "archived"
     assert len(inbox.list()) == 1
@@ -32,7 +32,7 @@ def test_conditional_cap_and_validation(env, monkeypatch):
 def test_active_core_turn_lease_prevents_refresh(env):
     inbox, db, _ = env
     first = post(inbox, if_absent=True)
-    assert db.acquire_session_turn_lease(first["session_id"], "test-worker", wait_seconds=0)
+    assert acquire_turn_lease(db, first["session_id"], "test-worker")
     before = inbox.outcome("draft:example")
     with pytest.raises(Exception, match="lease|turn"):
         post(inbox, expected=before)
@@ -83,19 +83,19 @@ def test_stale_snapshot_never_overwrites_user_changes(env, change):
     elif change == "accept":
         inbox.accept(sid)
     elif change == "core_archive":
-        db.set_session_archived(sid, True)
+        store._set_session_archived(db, sid, True)
     elif change == "core_accept":
-        db.set_session_hidden(sid, False)
+        store._set_session_hidden(db, sid, False)
     elif change == "message":
         db.append_message(sid, "user", "Use my revised text")
     elif change == "edit":
-        db._execute_write(lambda c: c.execute("UPDATE messages SET content='Edited draft' WHERE session_id=?", (sid,)))
+        db_write(db, lambda c: c.execute("UPDATE messages SET content='Edited draft' WHERE session_id=?", (sid,)))
     elif change == "title":
         db.set_session_title(sid, "User title")
     elif change == "missing_session":
         db.delete_session(sid)
     elif change == "delete":
-        db._execute_write(lambda c: c.execute("DELETE FROM messages WHERE session_id=?", (sid,)))
+        db_write(db, lambda c: c.execute("DELETE FROM messages WHERE session_id=?", (sid,)))
     else:
         with sqlite3.connect(inbox.path) as c:
             if change == "fields":
@@ -120,7 +120,7 @@ def test_exception_rolls_back_both_databases(env, monkeypatch, refresh):
     with pytest.raises(RuntimeError):
         post(inbox, **({"expected": before} if refresh else {"if_absent": True}))
     assert inbox.outcome("draft:example") == before
-    with sqlite3.connect(db.db_path) as c:
+    with sqlite3.connect(db_path_of(db)) as c:
         assert c.execute("SELECT count(*) FROM sessions").fetchone()[0] == int(refresh)
 
 
@@ -163,7 +163,7 @@ def test_competing_processes_have_exactly_one_winner(env, refresh):
 def test_transaction_blocks_independent_process_writer(env, target):
     inbox, db, _ = env
     first = post(inbox, if_absent=True)
-    path = db.db_path if target == "state" else inbox.path
+    path = db_path_of(db) if target == "state" else inbox.path
     sql = "UPDATE sessions SET archived=1" if target == "state" else "UPDATE items SET state='accepted'"
     code = "import sqlite3,sys; c=sqlite3.connect(sys.argv[1],timeout=0.1); c.execute(sys.argv[2]); c.commit()"
     with inbox._atomic() as (conn, _):

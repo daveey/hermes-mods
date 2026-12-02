@@ -6,8 +6,11 @@ import time
 
 
 def runtime():
-    from hermes_cli.kanban_origin import _hub_db
-    from hermes_cli.kanban_sync_client import Hub, load_identity
+    try:
+        from hermes_cli.kanban_origin import _hub_db
+        from hermes_cli.kanban_sync_client import Hub, load_identity
+    except ImportError as exc:
+        raise RuntimeError('legacy hub sync runtime unavailable on this core') from exc
     # Never use last-good/offline membership caches for an absence decision.
     return _hub_db(), Hub(load_identity()).machines()
 

@@ -73,8 +73,20 @@ def _ro_connect(path, timeout=5):
         if bridge_path.is_file():
             spec = importlib.util.spec_from_file_location("user_steps_pg_bridge", bridge_path)
             if spec and spec.loader:
+                import sys as _hermes_sys, threading as _hermes_threading
                 mod = importlib.util.module_from_spec(spec)
-                spec.loader.exec_module(mod)
+                _mod_name = getattr(spec, "name", None) or getattr(mod, "__name__", None) or "user_steps_pg_bridge"
+                with _hermes_sys.__dict__.setdefault("_hermes_mods_load_lock", _hermes_threading.RLock()):
+                    _prev_mod = _hermes_sys.modules.get(_mod_name)
+                    _hermes_sys.modules[_mod_name] = mod
+                    try:
+                        spec.loader.exec_module(mod)
+                    except BaseException:
+                        if _prev_mod is None:
+                            _hermes_sys.modules.pop(_mod_name, None)
+                        else:
+                            _hermes_sys.modules[_mod_name] = _prev_mod
+                        raise
                 pg = mod.open_user_steps_pg(path, read_only=True, timeout=timeout)
                 if pg is not None:
                     return pg

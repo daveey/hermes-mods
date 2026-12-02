@@ -36,7 +36,20 @@ def _backend():
             spec = importlib.util.spec_from_file_location(
                 name, root / '__init__.py', submodule_search_locations=[str(root)])
             module = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(module)
+            with sys.__dict__.setdefault('_hermes_mods_load_lock', threading.RLock()):
+                module._hermes_loading = True
+                _prev_mod = sys.modules.get(spec.name)
+                sys.modules[spec.name] = module
+                try:
+                    spec.loader.exec_module(module)
+                except BaseException:
+                    if _prev_mod is None:
+                        sys.modules.pop(spec.name, None)
+                    else:
+                        sys.modules[spec.name] = _prev_mod
+                    raise
+                finally:
+                    module.__dict__.pop('_hermes_loading', None)
             sys.modules[name] = module
         from hermes_runners_backend.config import ConfigFile
         from hermes_runners_backend.service import Service
@@ -206,7 +219,20 @@ def _fleet():
         if name not in sys.modules:
             spec = importlib.util.spec_from_file_location(name, Path(__file__).resolve().parents[1] / 'fleet.py')
             module = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(module)
+            with sys.__dict__.setdefault('_hermes_mods_load_lock', threading.RLock()):
+                module._hermes_loading = True
+                _prev_mod = sys.modules.get(spec.name)
+                sys.modules[spec.name] = module
+                try:
+                    spec.loader.exec_module(module)
+                except BaseException:
+                    if _prev_mod is None:
+                        sys.modules.pop(spec.name, None)
+                    else:
+                        sys.modules[spec.name] = _prev_mod
+                    raise
+                finally:
+                    module.__dict__.pop('_hermes_loading', None)
             sys.modules[name] = module
         return sys.modules[name]
 

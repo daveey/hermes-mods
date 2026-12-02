@@ -49,7 +49,21 @@ def _load_decision():
     spec = _import_util.spec_from_file_location(name, _decision_path, loader=loader)
     assert spec is not None and spec.loader is not None
     fresh = _import_util.module_from_spec(spec)
-    spec.loader.exec_module(fresh)
+    import threading as _hermes_threading
+    with sys.__dict__.setdefault('_hermes_mods_load_lock', _hermes_threading.RLock()):
+        fresh._hermes_loading = True
+        _prev_mod = sys.modules.get(spec.name)
+        sys.modules[spec.name] = fresh
+        try:
+            spec.loader.exec_module(fresh)
+        except BaseException:
+            if _prev_mod is None:
+                sys.modules.pop(spec.name, None)
+            else:
+                sys.modules[spec.name] = _prev_mod
+            raise
+        finally:
+            fresh.__dict__.pop('_hermes_loading', None)
     return fresh
 
 
@@ -154,7 +168,21 @@ def _load_sibling(file: str):
     spec = _import_util.spec_from_file_location(loader.name, path, loader=loader)
     assert spec is not None and spec.loader is not None
     module = _import_util.module_from_spec(spec)
-    loader.exec_module(module)
+    import threading as _hermes_threading
+    with sys.__dict__.setdefault('_hermes_mods_load_lock', _hermes_threading.RLock()):
+        module._hermes_loading = True
+        _prev_mod = sys.modules.get(spec.name)
+        sys.modules[spec.name] = module
+        try:
+            loader.exec_module(module)
+        except BaseException:
+            if _prev_mod is None:
+                sys.modules.pop(spec.name, None)
+            else:
+                sys.modules[spec.name] = _prev_mod
+            raise
+        finally:
+            module.__dict__.pop('_hermes_loading', None)
     return module
 
 

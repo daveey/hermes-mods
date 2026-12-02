@@ -11,8 +11,11 @@ import time
 
 class KeyedHints:
     def __init__(self, *, clock=time.monotonic):
-        from tui_gateway.notification_loaded_f import Scheduler
-        from tui_gateway.kanban_remote_notices import hub_db_path
+        try:
+            from tui_gateway.notification_loaded_f import Scheduler
+            from tui_gateway.kanban_remote_notices import hub_db_path
+        except ImportError:
+            raise
         self.reader = Scheduler()  # passive hint cursor; no notification actions/thread
         self.reader.source_dirty = False
         self.path = hub_db_path()
@@ -42,9 +45,12 @@ class KeyedHints:
             return set()
         import json
         from contextlib import closing
-        from tui_gateway.kanban_remote_notices import _ro
-        from tui_gateway.kanban_remote_notices import _linked_chats
-        from tui_gateway.kanban_remote_notices_keyed import KEY_BATCH, read_rows
+        try:
+            from tui_gateway.kanban_remote_notices import _ro
+            from tui_gateway.kanban_remote_notices import _linked_chats
+            from tui_gateway.kanban_remote_notices_keyed import KEY_BATCH, read_rows
+        except ImportError as exc:
+            raise RuntimeError('native keyed source unavailable; retain legacy source') from exc
         with closing(_ro(self.path)) as conn:
             if conn.execute("SELECT 1 FROM sqlite_master WHERE type='index' AND name='replica_poll_metadata'").fetchone() is None:
                 raise RuntimeError('native keyed index unavailable; retain legacy source')

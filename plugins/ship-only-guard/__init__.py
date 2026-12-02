@@ -7,12 +7,40 @@ import time
 _spec = spec_from_file_location(__name__ + ".guard", Path(__file__).with_name("guard.py"))
 assert _spec is not None and _spec.loader is not None
 guard = module_from_spec(_spec)
-_spec.loader.exec_module(guard)
+import sys as _hermes_sys, threading as _hermes_threading
+with _hermes_sys.__dict__.setdefault('_hermes_mods_load_lock', _hermes_threading.RLock()):
+    guard._hermes_loading = True
+    _prev_mod = _hermes_sys.modules.get(_spec.name)
+    _hermes_sys.modules[_spec.name] = guard
+    try:
+        _spec.loader.exec_module(guard)
+    except BaseException:
+        if _prev_mod is None:
+            _hermes_sys.modules.pop(_spec.name, None)
+        else:
+            _hermes_sys.modules[_spec.name] = _prev_mod
+        raise
+    finally:
+        guard.__dict__.pop('_hermes_loading', None)
 
 _bspec = spec_from_file_location(__name__ + ".brief", Path(__file__).with_name("brief.py"))
 assert _bspec is not None and _bspec.loader is not None
 brief = module_from_spec(_bspec)
-_bspec.loader.exec_module(brief)
+import sys as _hermes_sys, threading as _hermes_threading
+with _hermes_sys.__dict__.setdefault('_hermes_mods_load_lock', _hermes_threading.RLock()):
+    brief._hermes_loading = True
+    _prev_mod = _hermes_sys.modules.get(_bspec.name)
+    _hermes_sys.modules[_bspec.name] = brief
+    try:
+        _bspec.loader.exec_module(brief)
+    except BaseException:
+        if _prev_mod is None:
+            _hermes_sys.modules.pop(_bspec.name, None)
+        else:
+            _hermes_sys.modules[_bspec.name] = _prev_mod
+        raise
+    finally:
+        brief.__dict__.pop('_hermes_loading', None)
 
 
 def _pre_tool_call(tool_name="", args=None, **_):

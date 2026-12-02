@@ -13,7 +13,21 @@ def panel_model():
     spec = importlib.util.spec_from_file_location('_lanes_attention_model', path)
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
+    import sys as _hermes_sys, threading as _hermes_threading
+    with _hermes_sys.__dict__.setdefault('_hermes_mods_load_lock', _hermes_threading.RLock()):
+        module._hermes_loading = True
+        _prev_mod = _hermes_sys.modules.get(spec.name)
+        _hermes_sys.modules[spec.name] = module
+        try:
+            spec.loader.exec_module(module)
+        except BaseException:
+            if _prev_mod is None:
+                _hermes_sys.modules.pop(spec.name, None)
+            else:
+                _hermes_sys.modules[spec.name] = _prev_mod
+            raise
+        finally:
+            module.__dict__.pop('_hermes_loading', None)
     return module
 
 

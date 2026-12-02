@@ -8,9 +8,11 @@ import importlib.util
 import json
 import logging
 import sys
+import threading
 from pathlib import Path
 
 log = logging.getLogger('session-panel')
+_LOCK = threading.RLock()
 
 
 def _obj(value):
@@ -264,14 +266,19 @@ def read(reader, session, lineage):
         # Reuse the rentals API's shared service/snapshot, not another cloud collector.
         try:
             name = '_session_panel_rentals_api'
-            api = sys.modules.get(name)
-            if api is None:
-                path = Path(__file__).resolve().parents[1] / 'compute-rentals' / 'dashboard' / 'plugin_api.py'
-                spec = importlib.util.spec_from_file_location(name, path)
-                assert spec is not None and spec.loader is not None
-                api = importlib.util.module_from_spec(spec)
-                spec.loader.exec_module(api)
-                api = sys.modules.setdefault(name, api)
+            with _LOCK:
+                api = sys.modules.get(name)
+                if api is None:
+                    path = Path(__file__).resolve().parents[1] / 'compute-rentals' / 'dashboard' / 'plugin_api.py'
+                    spec = importlib.util.spec_from_file_location(name, path)
+                    assert spec is not None and spec.loader is not None
+                    api = importlib.util.module_from_spec(spec)
+                    sys.modules[name] = api
+                    try:
+                        spec.loader.exec_module(api)
+                    except BaseException:
+                        sys.modules.pop(name, None)
+                        raise
             service = api._plugin().get_service()
             service.start_refresh()
             for sid in lineage:

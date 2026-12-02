@@ -13,7 +13,21 @@ from .common import machine, now, result, spawn_argv
 # Load the core's canonical identity validator without depending on sys.path.
 _spec = importlib.util.spec_from_file_location('_internal_ownership', Path(__file__).resolve().parents[1] / 'ownership.py')
 _ownership = importlib.util.module_from_spec(_spec)
-_spec.loader.exec_module(_ownership)
+import sys as _hermes_sys, threading as _hermes_threading
+with _hermes_sys.__dict__.setdefault('_hermes_mods_load_lock', _hermes_threading.RLock()):
+    _ownership._hermes_loading = True
+    _prev_mod = _hermes_sys.modules.get(_spec.name)
+    _hermes_sys.modules[_spec.name] = _ownership
+    try:
+        _spec.loader.exec_module(_ownership)
+    except BaseException:
+        if _prev_mod is None:
+            _hermes_sys.modules.pop(_spec.name, None)
+        else:
+            _hermes_sys.modules[_spec.name] = _prev_mod
+        raise
+    finally:
+        _ownership.__dict__.pop('_hermes_loading', None)
 
 
 def identity_key(provider, account, ident):

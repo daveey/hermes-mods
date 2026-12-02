@@ -15,7 +15,7 @@ from unittest.mock import patch
 from core_path import use_core
 use_core()
 sys.path.insert(0, str(Path(__file__).parent))
-from test_request_selection import selection, entry, unmanaged
+from test_request_selection import selection, entry, unmanaged, needs_managed_routing
 from hermes_cli.active_sessions import try_acquire_active_session
 from hermes_constants import set_hermes_home_override, reset_hermes_home_override
 
@@ -219,6 +219,7 @@ class Backend(unittest.TestCase):
         with self.assertRaises(self.s.SelectionRejected):
             self.s.resolve_owner('runtime-A', profile_home=self.home, server=self.server)
 
+    @needs_managed_routing
     def test_get_exposes_managed_routing_refusal_only_when_enforced(self):
         service = self.s.SelectionService(self.home, server=self.server)
         self.assertNotIn('unavailable', service.get('runtime-A'))  # unmanaged() from setUp

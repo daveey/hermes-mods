@@ -40,13 +40,27 @@ def _load_sibling(name: str):
     import importlib.util
     key = f"pool_llm_{name}"
     existing = sys.modules.get(key)
-    if existing is not None:
-        return existing
-    spec = importlib.util.spec_from_file_location(key, Path(__file__).resolve().with_name(f"{name}.py"))
-    mod = importlib.util.module_from_spec(spec)
-    sys.modules[key] = mod
-    spec.loader.exec_module(mod)
-    return mod
+    if existing is None or getattr(existing, "_hermes_loading", False):
+        with sys.__dict__.setdefault('_hermes_mods_load_lock', threading.RLock()):
+            existing = sys.modules.get(key)
+            if existing is None or getattr(existing, "_hermes_loading", False):
+                spec = importlib.util.spec_from_file_location(key, Path(__file__).resolve().with_name(f"{name}.py"))
+                mod = importlib.util.module_from_spec(spec)
+                mod._hermes_loading = True
+                _prev_mod = sys.modules.get(spec.name)
+                sys.modules[spec.name] = mod
+                try:
+                    spec.loader.exec_module(mod)
+                except BaseException:
+                    if _prev_mod is None:
+                        sys.modules.pop(spec.name, None)
+                    else:
+                        sys.modules[spec.name] = _prev_mod
+                    raise
+                finally:
+                    mod.__dict__.pop('_hermes_loading', None)
+                existing = mod
+    return existing
 
 
 def _load_router_v2():
@@ -263,7 +277,10 @@ def _managed_config_safe() -> Optional[dict]:
 def managed_routes() -> Optional[dict]:
     """Ordered subscription models by (provider, tier), or None when the registry is off."""
     try:
-        from agent.model_routing import eligible_routes
+        try:
+            from agent.model_routing import eligible_routes
+        except ImportError:
+            from agent.class_routing.selection import eligible_routes
         from agent.model_routing_managed import managed_config
         cfg = managed_config()
     except Exception:
@@ -423,8 +440,12 @@ def xai_client(entry: Any):
 def gemini_client(entry: Any):
     key = getattr(entry, "runtime_api_key", None) or getattr(entry, "access_token", "") or ""
     base = getattr(entry, "runtime_base_url", None) or getattr(entry, "base_url", None)
-    from agent.gemini_native_adapter import GeminiNativeClient
-    return GeminiNativeClient(api_key=key, base_url=base)
+    try:
+        from agent.gemini_native_adapter import GeminiNativeClient
+        return GeminiNativeClient(api_key=key, base_url=base)
+    except ImportError:
+        from openai import OpenAI
+        return OpenAI(api_key=key, base_url=base or "https://generativelanguage.googleapis.com/v1beta/openai/")
 
 
 def oauth_messages_body(body: dict) -> tuple[dict, dict]:

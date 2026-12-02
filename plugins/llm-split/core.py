@@ -83,11 +83,26 @@ def _forecast_module(root: Path):
         if f.is_file():
             name = "_llm_split_au_forecast"
             mod = sys.modules.get(name)
-            if mod is None:
-                spec = importlib.util.spec_from_file_location(name, f)
-                mod = importlib.util.module_from_spec(spec)
-                spec.loader.exec_module(mod)
-                sys.modules[name] = mod
+            if mod is None or getattr(mod, "_hermes_loading", False):
+                import sys as _hermes_sys, threading as _hermes_threading
+                with _hermes_sys.__dict__.setdefault('_hermes_mods_load_lock', _hermes_threading.RLock()):
+                    mod = sys.modules.get(name)
+                    if mod is None or getattr(mod, "_hermes_loading", False):
+                        spec = importlib.util.spec_from_file_location(name, f)
+                        mod = importlib.util.module_from_spec(spec)
+                        mod._hermes_loading = True
+                        _prev_mod = _hermes_sys.modules.get(spec.name)
+                        _hermes_sys.modules[spec.name] = mod
+                        try:
+                            spec.loader.exec_module(mod)
+                        except BaseException:
+                            if _prev_mod is None:
+                                _hermes_sys.modules.pop(spec.name, None)
+                            else:
+                                _hermes_sys.modules[spec.name] = _prev_mod
+                            raise
+                        finally:
+                            mod.__dict__.pop('_hermes_loading', None)
             return mod
     return None
 
@@ -310,6 +325,11 @@ def _validate(text: str) -> None:
     policy = (_yaml_safe_load(text) or {}).get("model_routing")
     try:
         from agent.model_routing import validate_policy
+    except ImportError:
+        try:
+            from agent.class_routing.policy import validate_policy
+        except Exception:  # outside core (tests): the structural checks below still run
+            validate_policy = None
     except Exception:  # outside core (tests): the structural checks below still run
         validate_policy = None
     if validate_policy is not None:

@@ -228,16 +228,28 @@ def _load_selection():
     import importlib.util
     from pathlib import Path
     name = "account_usage_selection"
-    if name not in sys.modules:
-        spec = importlib.util.spec_from_file_location(name, Path(__file__).resolve().parent / "selection.py")
-        module = importlib.util.module_from_spec(spec)
-        sys.modules[name] = module
-        try:
-            spec.loader.exec_module(module)
-        except BaseException:
-            sys.modules.pop(name, None)
-            raise
-    return sys.modules[name]
+    mod = sys.modules.get(name)
+    if mod is None or getattr(mod, "_hermes_loading", False):
+        with sys.__dict__.setdefault('_hermes_mods_load_lock', threading.RLock()):
+            mod = sys.modules.get(name)
+            if mod is None or getattr(mod, "_hermes_loading", False):
+                spec = importlib.util.spec_from_file_location(name, Path(__file__).resolve().parent / "selection.py")
+                module = importlib.util.module_from_spec(spec)
+                module._hermes_loading = True
+                _prev_mod = sys.modules.get(spec.name)
+                sys.modules[spec.name] = module
+                try:
+                    spec.loader.exec_module(module)
+                except BaseException:
+                    if _prev_mod is None:
+                        sys.modules.pop(spec.name, None)
+                    else:
+                        sys.modules[spec.name] = _prev_mod
+                    raise
+                finally:
+                    module.__dict__.pop('_hermes_loading', None)
+                mod = module
+    return mod
 
 
 def _load_sibling(stem: str):
@@ -246,12 +258,28 @@ def _load_sibling(stem: str):
     import importlib.util
     from pathlib import Path
     name = f"account_usage_{stem}"
-    if name in sys.modules:
-        return sys.modules[name]
-    spec = importlib.util.spec_from_file_location(name, Path(__file__).resolve().parent / f"{stem}.py")
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return sys.modules.setdefault(name, module)
+    mod = sys.modules.get(name)
+    if mod is None or getattr(mod, "_hermes_loading", False):
+        with sys.__dict__.setdefault('_hermes_mods_load_lock', threading.RLock()):
+            mod = sys.modules.get(name)
+            if mod is None or getattr(mod, "_hermes_loading", False):
+                spec = importlib.util.spec_from_file_location(name, Path(__file__).resolve().parent / f"{stem}.py")
+                module = importlib.util.module_from_spec(spec)
+                module._hermes_loading = True
+                _prev_mod = sys.modules.get(spec.name)
+                sys.modules[spec.name] = module
+                try:
+                    spec.loader.exec_module(module)
+                except BaseException:
+                    if _prev_mod is None:
+                        sys.modules.pop(spec.name, None)
+                    else:
+                        sys.modules[spec.name] = _prev_mod
+                    raise
+                finally:
+                    module.__dict__.pop('_hermes_loading', None)
+                mod = module
+    return mod
 
 
 def register(ctx):

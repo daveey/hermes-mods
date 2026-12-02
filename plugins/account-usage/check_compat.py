@@ -30,7 +30,21 @@ def _load_pins():
     import importlib.util
     spec = importlib.util.spec_from_file_location('account_usage_pins', PLUGIN / 'pins.py')
     module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
+    import threading as _hermes_threading
+    with sys.__dict__.setdefault('_hermes_mods_load_lock', _hermes_threading.RLock()):
+        module._hermes_loading = True
+        _prev_mod = sys.modules.get(spec.name)
+        sys.modules[spec.name] = module
+        try:
+            spec.loader.exec_module(module)
+        except BaseException:
+            if _prev_mod is None:
+                sys.modules.pop(spec.name, None)
+            else:
+                sys.modules[spec.name] = _prev_mod
+            raise
+        finally:
+            module.__dict__.pop('_hermes_loading', None)
     return module
 
 

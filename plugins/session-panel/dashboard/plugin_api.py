@@ -225,12 +225,26 @@ def _home_context_mod():
     path = Path(__file__).with_name('home_context.py')
     key = '_session_panel_home_context_' + hashlib.sha256(path.read_bytes()).hexdigest()
     mod = sys.modules.get(key)
-    if mod is None or not hasattr(mod, 'UnsupportedHomeAdapter'):
-        spec = importlib.util.spec_from_file_location(key, path)
-        assert spec is not None and spec.loader is not None
-        mod = importlib.util.module_from_spec(spec)
-        sys.modules[key] = mod
-        exec(compile(path.read_bytes(), str(path), 'exec'), mod.__dict__)
+    if mod is None or getattr(mod, '_hermes_loading', False) or not hasattr(mod, 'UnsupportedHomeAdapter'):
+        with sys.__dict__.setdefault('_hermes_mods_load_lock', threading.RLock()):
+            mod = sys.modules.get(key)
+            if mod is None or getattr(mod, '_hermes_loading', False) or not hasattr(mod, 'UnsupportedHomeAdapter'):
+                spec = importlib.util.spec_from_file_location(key, path)
+                assert spec is not None and spec.loader is not None
+                mod = importlib.util.module_from_spec(spec)
+                mod._hermes_loading = True
+                prev = sys.modules.get(key)
+                sys.modules[key] = mod
+                try:
+                    exec(compile(path.read_bytes(), str(path), 'exec'), mod.__dict__)
+                except BaseException:
+                    if prev is None:
+                        sys.modules.pop(key, None)
+                    else:
+                        sys.modules[key] = prev
+                    raise
+                finally:
+                    mod.__dict__.pop('_hermes_loading', None)
     return mod
 
 
@@ -238,12 +252,26 @@ def _explicit_home_mod():
     path = Path(__file__).with_name('explicit_home.py')
     key = '_session_panel_explicit_home_' + hashlib.sha256(path.read_bytes()).hexdigest()
     mod = sys.modules.get(key)
-    if mod is None or not hasattr(mod, 'identity'):
-        spec = importlib.util.spec_from_file_location(key, path)
-        assert spec is not None and spec.loader is not None
-        mod = importlib.util.module_from_spec(spec)
-        sys.modules[key] = mod
-        exec(compile(path.read_bytes(), str(path), 'exec'), mod.__dict__)
+    if mod is None or getattr(mod, '_hermes_loading', False) or not hasattr(mod, 'identity'):
+        with sys.__dict__.setdefault('_hermes_mods_load_lock', threading.RLock()):
+            mod = sys.modules.get(key)
+            if mod is None or getattr(mod, '_hermes_loading', False) or not hasattr(mod, 'identity'):
+                spec = importlib.util.spec_from_file_location(key, path)
+                assert spec is not None and spec.loader is not None
+                mod = importlib.util.module_from_spec(spec)
+                mod._hermes_loading = True
+                prev = sys.modules.get(key)
+                sys.modules[key] = mod
+                try:
+                    exec(compile(path.read_bytes(), str(path), 'exec'), mod.__dict__)
+                except BaseException:
+                    if prev is None:
+                        sys.modules.pop(key, None)
+                    else:
+                        sys.modules[key] = prev
+                    raise
+                finally:
+                    mod.__dict__.pop('_hermes_loading', None)
     return mod
 
 
@@ -2428,14 +2456,19 @@ class CoreReaders:
         if not path.is_file():
             return None
         key = '_session_panel_user_steps_api_' + str(path) + ':' + str(path.stat().st_mtime_ns)
-        mod = sys.modules.get(key)
-        if mod is None:
-            spec = importlib.util.spec_from_file_location(key, path)
-            assert spec is not None and spec.loader is not None
-            mod = importlib.util.module_from_spec(spec)
-            exec(compile(path.read_bytes(), str(path), 'exec'), mod.__dict__)
-            mod = sys.modules.setdefault(key, mod)
-        return mod
+        with _AURORA_ASKS_LOCK:
+            mod = sys.modules.get(key)
+            if mod is None:
+                spec = importlib.util.spec_from_file_location(key, path)
+                assert spec is not None and spec.loader is not None
+                mod = importlib.util.module_from_spec(spec)
+                sys.modules[key] = mod
+                try:
+                    exec(compile(path.read_bytes(), str(path), 'exec'), mod.__dict__)
+                except BaseException:
+                    sys.modules.pop(key, None)
+                    raise
+            return mod
 
     def _user_step_requests(self, session, lineage, *, reconcile):
         if self._explicit_home() is not None:
@@ -2492,7 +2525,17 @@ class CoreReaders:
         spec = importlib.util.spec_from_file_location('_session_panel_inputs', path)
         assert spec is not None and spec.loader is not None
         mod = importlib.util.module_from_spec(spec)
-        exec(compile(path.read_bytes(), str(path), 'exec'), mod.__dict__)
+        with _AURORA_ASKS_LOCK:
+            prev = sys.modules.get(spec.name)
+            sys.modules[spec.name] = mod
+            try:
+                exec(compile(path.read_bytes(), str(path), 'exec'), mod.__dict__)
+            except BaseException:
+                if prev is None:
+                    sys.modules.pop(spec.name, None)
+                else:
+                    sys.modules[spec.name] = prev
+                raise
         return mod
 
     def runtime_stamp(self):
@@ -4014,10 +4057,23 @@ class FileWatch:
 def _keyed_hints():
     if _mitigation('HERMES_FACTS_PANEL'):
         try:
-            spec = importlib.util.spec_from_file_location('_panel_keyed_hints', Path(__file__).with_name('keyed_hints.py'))
-            assert spec is not None and spec.loader is not None
-            module = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(module)
+            with sys.__dict__.setdefault('_hermes_mods_load_lock', threading.RLock()):
+                spec = importlib.util.spec_from_file_location('_panel_keyed_hints', Path(__file__).with_name('keyed_hints.py'))
+                assert spec is not None and spec.loader is not None
+                module = importlib.util.module_from_spec(spec)
+                module._hermes_loading = True
+                prev = sys.modules.get(spec.name)
+                sys.modules[spec.name] = module
+                try:
+                    spec.loader.exec_module(module)
+                except BaseException:
+                    if prev is None:
+                        sys.modules.pop(spec.name, None)
+                    else:
+                        sys.modules[spec.name] = prev
+                    raise
+                finally:
+                    module.__dict__.pop('_hermes_loading', None)
             return module.KeyedHints()
         except ImportError:
             pass  # older core retains every legacy lane

@@ -93,8 +93,11 @@ def classify(exc):
     """The retry class of a failed attempt, as an ``Unavailable``."""
     if isinstance(exc, Unavailable):
         return exc
-    from hermes_state_runtime import RuntimeStoreError
-    if isinstance(exc, RuntimeStoreError):
+    try:
+        from hermes_state_runtime import RuntimeStoreError
+    except ImportError:
+        RuntimeStoreError = ()  # type: ignore[assignment]
+    if RuntimeStoreError and isinstance(exc, RuntimeStoreError):
         detail = ' '.join(x for x in (exc.field, exc.detail) if x)
         return (Unavailable if exc.reason in TRANSIENT_REASONS else Blocked)('store_' + exc.reason, detail)
     if isinstance(exc, (TimeoutError, concurrent.futures.TimeoutError)):
@@ -132,7 +135,10 @@ def _defer(job, err, cause=None):
 def _admitted_row(db, owner, identity):
     """This producer's admission on *owner*, whichever route principal admitted it (a route
     that moved after admission must not hide it and cause a second one)."""
-    from hermes_state_runtime import list_session_admissions
+    try:
+        from hermes_state_runtime import list_session_admissions
+    except ImportError:
+        return None
     for row in list_session_admissions(db, session_id=owner, pending_only=False):
         if row['request_id'] == identity and str(row['principal_id']).startswith('automation:'):
             return row
@@ -140,8 +146,11 @@ def _admitted_row(db, owner, identity):
 
 
 def _has_local_receipt(db, sid):
-    from hermes_state_local import local_receipt
-    from hermes_state_runtime import RuntimeStoreError
+    try:
+        from hermes_state_local import local_receipt
+        from hermes_state_runtime import RuntimeStoreError
+    except ImportError:
+        return False
     try:
         local_receipt(db, sid)
     except RuntimeStoreError:
@@ -208,7 +217,10 @@ def _owned_profile(runner, route, home):
     the job's own (the plugin-injection boundary)."""
     if getattr(getattr(runner, 'config', None), 'multiplex_profiles', False) is not True:
         return True
-    from hermes_state_keys import profile_from_session_key
+    try:
+        from hermes_state_keys import profile_from_session_key
+    except ImportError:
+        from session_keys import profile_from_session_key
     served = runner._served_profile_for_home(home)
     return served is not None and profile_from_session_key(route) == served
 
@@ -253,9 +265,28 @@ async def _admit_native(runner, authority, target, payload, home):
         await authority.admit_automation(adapter, event, payload['identity'])
 
 
+def _db_home(db) -> Path:
+    db_path = getattr(db, 'db_path', None)
+    if db_path:
+        return Path(db_path).parent
+    target = getattr(db, '_target', None)
+    profile_dir = getattr(target, 'profile_dir', None)
+    if profile_dir is not None:
+        return Path(profile_dir)
+    if isinstance(target, (str, Path)):
+        t = Path(target)
+        return t if t.is_dir() else t.parent
+    store = getattr(db, '_store', None)
+    store_path = getattr(store, 'store_path', None)
+    if store_path is not None:
+        return Path(store_path).parent
+    from hermes_constants import get_hermes_home
+    return Path(get_hermes_home())
+
+
 async def admit(runner, authority, payload):
     db = authority.db
-    home = Path(db.db_path).parent
+    home = _db_home(db)
     sid = await asyncio.to_thread(authority.logical_owner, payload['session_id'])
     identity = payload['identity']
     # Missing is terminal only after consulting the actual profile authority.

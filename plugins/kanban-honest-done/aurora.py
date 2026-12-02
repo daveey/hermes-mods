@@ -39,10 +39,32 @@ def active(env=None):
     return not src.get('HERMES_KANBAN_DB') and enabled(env)
 
 
+class _CpCardClient:
+    def __init__(self, cp_mod, base_url: str, token: str, timeout: float = 3.0):
+        self._cp = cp_mod
+        self._base_url = base_url
+        self._token = token
+        self._timeout = timeout
+
+    def get_card(self, task_id: str):
+        return self._cp["get_card"](self._base_url, self._token, task_id, timeout=self._timeout)
+
+
 def client():
-    from hermes_cli.aurora_kanban import AuroraKanbanClient
-    # get_card is uncached outside core's explicitly scoped poller reads.
-    return AuroraKanbanClient(timeout_s=3)
+    try:
+        from hermes_cli.aurora_kanban import AuroraKanbanClient
+        # get_card is uncached outside core's explicitly scoped poller reads.
+        return AuroraKanbanClient(timeout_s=3)
+    except ImportError:
+        from pathlib import Path
+        import runpy
+        cp_path = Path(__file__).resolve().parents[1] / "aurora_cp.py"
+        cp_mod = runpy.run_path(str(cp_path))
+        home = Path(os.environ.get("HERMES_HOME") or (Path.home() / ".hermes"))
+        cfg = cp_mod["config"](home, enable_keys=("HERMES_AURORA_KANBAN", "HERMES_AURORA_PRIMARY"))
+        if cfg is None:
+            raise Unavailable("Aurora control plane is not configured")
+        return _CpCardClient(cp_mod, cfg[0], cfg[1], timeout=3.0)
 
 
 def detail(task_id):

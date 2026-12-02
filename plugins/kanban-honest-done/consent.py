@@ -269,12 +269,27 @@ def _core_module():
         import sys
         key = "kanban_honest_done_core"
         core = sys.modules.get(key)
-        if core is None:
-            spec = importlib.util.spec_from_file_location(key, Path(__file__).with_name("core.py"))
-            assert spec is not None and spec.loader is not None
-            core = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(core)
-            core = sys.modules.setdefault(key, core)
+        if core is None or getattr(core, "_hermes_loading", False):
+            import sys as _hermes_sys, threading as _hermes_threading
+            with _hermes_sys.__dict__.setdefault('_hermes_mods_load_lock', _hermes_threading.RLock()):
+                core = sys.modules.get(key)
+                if core is None or getattr(core, "_hermes_loading", False):
+                    spec = importlib.util.spec_from_file_location(key, Path(__file__).with_name("core.py"))
+                    assert spec is not None and spec.loader is not None
+                    core = importlib.util.module_from_spec(spec)
+                    core._hermes_loading = True
+                    _prev_mod = _hermes_sys.modules.get(spec.name)
+                    _hermes_sys.modules[spec.name] = core
+                    try:
+                        spec.loader.exec_module(core)
+                    except BaseException:
+                        if _prev_mod is None:
+                            _hermes_sys.modules.pop(spec.name, None)
+                        else:
+                            _hermes_sys.modules[spec.name] = _prev_mod
+                        raise
+                    finally:
+                        core.__dict__.pop('_hermes_loading', None)
     return core
 
 

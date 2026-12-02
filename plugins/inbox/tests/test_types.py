@@ -339,7 +339,7 @@ def test_archive_via_act_and_sidebar_archive_both_read_as_archived(env):
     inbox.act(a, "archive")
     assert inbox.outcome("x-post:Q1")["outcome"] == "archived"
     b = _post_x(inbox, "Q2")["session_id"]
-    db.set_session_archived(b, True)  # archived through core, not the inbox
+    store._set_session_archived(db, b, True)  # archived through core, not the inbox
     assert inbox.outcome("x-post:Q2")["state"] == "archived"
 
 

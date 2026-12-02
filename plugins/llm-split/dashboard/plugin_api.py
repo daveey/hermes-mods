@@ -26,7 +26,20 @@ def core():
         if mod is None:
             spec = importlib.util.spec_from_file_location(NAME, Path(__file__).resolve().parents[1] / "core.py")
             mod = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(mod)
+            with sys.__dict__.setdefault('_hermes_mods_load_lock', threading.RLock()):
+                mod._hermes_loading = True
+                _prev_mod = sys.modules.get(spec.name)
+                sys.modules[spec.name] = mod
+                try:
+                    spec.loader.exec_module(mod)
+                except BaseException:
+                    if _prev_mod is None:
+                        sys.modules.pop(spec.name, None)
+                    else:
+                        sys.modules[spec.name] = _prev_mod
+                    raise
+                finally:
+                    mod.__dict__.pop('_hermes_loading', None)
             mod = sys.modules.setdefault(NAME, mod)
         return mod
 

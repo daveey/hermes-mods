@@ -22,9 +22,17 @@ def selection():
     return module
 
 
+HAS_MANAGED_ROUTING = importlib.util.find_spec('agent.model_routing_managed') is not None
+needs_managed_routing = unittest.skipUnless(
+    HAS_MANAGED_ROUTING, 'core without agent.model_routing_managed (selection treats routing as off)')
+
+
 def unmanaged(test):
     """Hermetic default: core managed model routing OFF, whatever the host config says.
-    Tests that need it on patch managed_config themselves (ManagedRouting below)."""
+    Tests that need it on patch managed_config themselves (ManagedRouting below).
+    A core without managed routing (upstream v2) is already OFF: nothing to patch."""
+    if not HAS_MANAGED_ROUTING:
+        return
     p = patch('agent.model_routing_managed.managed_config', return_value=None)
     p.start()
     test.addCleanup(p.stop)
@@ -115,6 +123,7 @@ class ManagedRouting(unittest.TestCase):
         return SimpleNamespace(provider='anthropic', model='claude-fixture',
                                base_url='https://api.anthropic.com', **kw)
 
+    @needs_managed_routing
     def test_enforced_policy_refuses_dispatch_before_downstream_or_failure_attribution(self):
         s = selection()
         a = self.agent()
@@ -124,6 +133,7 @@ class ManagedRouting(unittest.TestCase):
         self.assertNotIn('_account_usage_failed_attempt', vars(a))
         self.assertIsNone(s.current_snapshot(a))
 
+    @needs_managed_routing
     def test_class_routed_agent_refused_even_without_enforcement(self):
         s = selection()
         a = self.agent(model_routing={'billing_group': 'subscription', 'requested_class': 'fast'})
@@ -131,11 +141,13 @@ class ManagedRouting(unittest.TestCase):
             with self.assertRaisesRegex(s.SelectionRejected, 'managed model routing'):
                 s.dispatch_snapshot(a, self.snapshot(s), lambda r: self.fail('downstream reached'), {})
 
+    @needs_managed_routing
     def test_unreadable_policy_fails_closed(self):
         s = selection()
         with patch('agent.model_routing_managed.managed_config', side_effect=ValueError('bad policy')):
             self.assertEqual(s.managed_routing_refusal(), s.MANAGED_ROUTING_REFUSAL)
 
+    @needs_managed_routing
     def test_unmanaged_unrouted_dispatch_still_reaches_downstream(self):
         s = selection()
         a = self.agent()
@@ -143,6 +155,7 @@ class ManagedRouting(unittest.TestCase):
             seen = s.dispatch_snapshot(a, self.snapshot(s), lambda r: s.current_snapshot(a), {})
         self.assertEqual(seen.entry_id, 'B')
 
+    @needs_managed_routing
     def test_put_refuses_before_queuing_anything(self):
         import tempfile
         s = selection()

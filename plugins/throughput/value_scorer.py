@@ -276,16 +276,32 @@ def _load_pool_llm():
     plugins_dir = Path(__file__).resolve().parents[1]
     path = (plugins_dir / "pool-llm" / "pool_llm.py").resolve()
     existing = sys.modules.get(key)
-    if existing is not None and Path(getattr(existing, "__file__", "")).resolve() == path:
+    if existing is not None and not getattr(existing, "_hermes_loading", False) and Path(getattr(existing, "__file__", "")).resolve() == path:
         return existing
     if not path.is_file():
         raise ImportError(f"pool-llm not found at {path}")
-    spec = importlib.util.spec_from_file_location(key, path)
-    if spec is None or spec.loader is None:
-        raise ImportError(f"cannot load {path}")
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return sys.modules.setdefault(key, mod)
+    with sys.__dict__.setdefault('_hermes_mods_load_lock', threading.RLock()):
+        existing = sys.modules.get(key)
+        if existing is not None and not getattr(existing, "_hermes_loading", False) and Path(getattr(existing, "__file__", "")).resolve() == path:
+            return existing
+        spec = importlib.util.spec_from_file_location(key, path)
+        if spec is None or spec.loader is None:
+            raise ImportError(f"cannot load {path}")
+        mod = importlib.util.module_from_spec(spec)
+        mod._hermes_loading = True
+        _prev_mod = sys.modules.get(spec.name)
+        sys.modules[spec.name] = mod
+        try:
+            spec.loader.exec_module(mod)
+        except BaseException:
+            if _prev_mod is None:
+                sys.modules.pop(spec.name, None)
+            else:
+                sys.modules[spec.name] = _prev_mod
+            raise
+        finally:
+            mod.__dict__.pop('_hermes_loading', None)
+    return mod
 
 
 LLM_THINKING = {"type": "disabled"}

@@ -11,28 +11,40 @@ import importlib.util
 import json
 import math
 import re
+import sys
 from datetime import datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-_spec = importlib.util.spec_from_file_location('_panel_brief', Path(__file__).with_name('brief.py'))
-assert _spec is not None and _spec.loader is not None
-_brief = importlib.util.module_from_spec(_spec)
-_spec.loader.exec_module(_brief)
+
+def _load_panel_part(mod_name: str, filename: str):
+    import threading as _hermes_threading
+    with sys.__dict__.setdefault('_hermes_mods_load_lock', _hermes_threading.RLock()):
+        spec = importlib.util.spec_from_file_location(mod_name, Path(__file__).with_name(filename))
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        mod._hermes_loading = True
+        prev = sys.modules.get(spec.name)
+        sys.modules[spec.name] = mod
+        try:
+            spec.loader.exec_module(mod)
+        except BaseException:
+            if prev is None:
+                sys.modules.pop(spec.name, None)
+            else:
+                sys.modules[spec.name] = prev
+            raise
+        finally:
+            mod.__dict__.pop('_hermes_loading', None)
+    return mod
+
+
+_brief = _load_panel_part('_panel_brief', 'brief.py')
 parse_brief = _brief.parse_brief
-_spec_time = importlib.util.spec_from_file_location('_panel_relative_text', Path(__file__).with_name('relative_text.py'))
-assert _spec_time is not None and _spec_time.loader is not None
-_relative = importlib.util.module_from_spec(_spec_time)
-_spec_time.loader.exec_module(_relative)
+_relative = _load_panel_part('_panel_relative_text', 'relative_text.py')
 relative = _relative.relative
-_spec_tree = importlib.util.spec_from_file_location('_panel_hierarchy', Path(__file__).with_name('hierarchy.py'))
-assert _spec_tree is not None and _spec_tree.loader is not None
-_hierarchy = importlib.util.module_from_spec(_spec_tree)
-_spec_tree.loader.exec_module(_hierarchy)
-_spec_action = importlib.util.spec_from_file_location('_panel_actionability', Path(__file__).with_name('actionability.py'))
-assert _spec_action is not None and _spec_action.loader is not None
-_actionability = importlib.util.module_from_spec(_spec_action)
-_spec_action.loader.exec_module(_actionability)
+_hierarchy = _load_panel_part('_panel_hierarchy', 'hierarchy.py')
+_actionability = _load_panel_part('_panel_actionability', 'actionability.py')
 
 SECTIONS = ('needs_you', 'stuck', 'running', 'waiting', 'ready', 'done')
 TERMINAL = {'done', 'archived', 'cancelled', 'canceled', 'resolved', 'withdrawn'}

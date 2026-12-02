@@ -17,6 +17,7 @@ def _load(name, path):
 
 store = _load("_inbox_store_social_test", HERE / "store.py")
 rt = _load("_inbox_routing_test", HERE / "routing.py")
+from test_store import db_write, patch_db_write
 
 
 def make_projects(home: Path, pr_path: str, pid="p_x"):
@@ -202,7 +203,7 @@ def test_backfill_unended_sessions_fail_closed(env, monkeypatch, message_count, 
     with monkeypatch.context() as m:
         m.setattr(store.routing_module(), "project_path", lambda home, *a: None)
         r = inbox.post("X post pending", "b", "p", key="x-post:A")
-    db._execute_write(lambda c: c.execute(
+    db_write(db, lambda c: c.execute(
         "UPDATE sessions SET started_at=?, last_activity_at=?, message_count=? WHERE id=?",
         (inbox.clock() - age, inbox.clock() - age, message_count, r["session_id"])))
     assert inbox.backfill_social(apply=True)[0]["action"] == "skip:active"
@@ -217,14 +218,14 @@ def test_backfill_rechecks_session_at_write(env, monkeypatch, change):
         m.setattr(store.routing_module(), "project_path", lambda home, *a: None)
         r = inbox.post("X post pending", "b", "p", key="x-post:A")
     db.end_session(r["session_id"], "completed")
-    write = db._execute_write
+    write = db._execute_write if hasattr(db, "_execute_write") else store._sqlite_holder(db)._execute_write
 
-    def raced_write(fn):
+    def raced_write(fn, **kw):
         sql = {"resume": "ended_at=NULL", "cwd": "cwd='/chosen'", "archive": "archived=1"}[change]
         write(lambda c: c.execute(f"UPDATE sessions SET {sql} WHERE id=?", (r["session_id"],)))
-        return write(fn)
+        return write(fn, **kw)
 
-    monkeypatch.setattr(db, "_execute_write", raced_write)
+    patch_db_write(monkeypatch, db, raced_write)
     assert inbox.backfill_social(apply=True)[0]["action"] == "skip:changed"
     assert cwd_of(db, r) == ("/chosen" if change == "cwd" else str(Path.home()))
 
@@ -251,7 +252,7 @@ def test_backfill_archived_opt_in_still_requires_ended_session(env, monkeypatch)
     with monkeypatch.context() as m:
         m.setattr(store.routing_module(), "project_path", lambda home, *a: None)
         r = inbox.post("X post pending", "b", "p", key="x-post:A")
-    db.set_session_archived(r["session_id"], True)
+    store._set_session_archived(db, r["session_id"], True)
     assert inbox.backfill_social(apply=True)[0]["action"] == "skip:archived"
     assert inbox.backfill_social(apply=True, include_archived=True)[0]["action"] == "skip:active"
     db.end_session(r["session_id"], "completed")

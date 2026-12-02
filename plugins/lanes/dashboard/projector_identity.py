@@ -3,14 +3,29 @@ from __future__ import annotations
 
 import hashlib
 import importlib.util
+import sys
 from pathlib import Path
 
 
 def load(path, name):
-    spec = importlib.util.spec_from_file_location(name, path)
-    assert spec is not None and spec.loader is not None
-    obj = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(obj)
+    import threading as _hermes_threading
+    with sys.__dict__.setdefault('_hermes_mods_load_lock', _hermes_threading.RLock()):
+        spec = importlib.util.spec_from_file_location(name, path)
+        assert spec is not None and spec.loader is not None
+        obj = importlib.util.module_from_spec(spec)
+        obj._hermes_loading = True
+        prev = sys.modules.get(spec.name)
+        sys.modules[spec.name] = obj
+        try:
+            spec.loader.exec_module(obj)
+        except BaseException:
+            if prev is None:
+                sys.modules.pop(spec.name, None)
+            else:
+                sys.modules[spec.name] = prev
+            raise
+        finally:
+            obj.__dict__.pop('_hermes_loading', None)
     return obj
 
 
@@ -23,7 +38,13 @@ def capture(directory):
         # Include lazy core helpers too: the parent must not bless new disk bytes
         # when a scheduled deployment moves source under an already-loaded router.
         files += list(root.glob('kanban*.py'))
-        files += [root / '_launchers.py', root.parent / 'hermes_constants.py', root.parent / 'utils.py']
+        files += [root / '_launchers.py', root.parent / 'hermes_constants.py']
+        utils_file = root.parent / 'utils.py'
+        utils_dir = root.parent / 'utils'
+        if utils_file.is_file():
+            files.append(utils_file)
+        elif utils_dir.is_dir():
+            files += sorted(utils_dir.rglob('*.py'))
         files += list(root.glob('config*.py'))
     except ImportError:
         pass
