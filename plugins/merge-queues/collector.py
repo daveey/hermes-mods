@@ -80,9 +80,11 @@ def build_query(repos, merged_since: Dict[str, float]) -> str:
         rollup = ('statusCheckRollup { state }' if r.mode == 'native_mq' else
                   f'statusCheckRollup {{ state contexts(first: {MAX_CONTEXTS}) {{ nodes {{ ...Ctx }} }} }}')
         body = ' body' if r.mode in ('auto', 'merge_train') else ''
+        # Train PRs are the newest open PRs: oldest-first would hide them once a repo has more than MAX_OPEN open.
+        order = 'DESC' if r.mode in ('auto', 'merge_train') else 'ASC'
         fields.append(
             f'open: pullRequests(states: OPEN, baseRefName: {_q(r.branch)}, first: {MAX_OPEN}, '
-            f'orderBy: {{field: CREATED_AT, direction: ASC}}) {{ totalCount nodes {{ number title url isDraft headRefName '
+            f'orderBy: {{field: CREATED_AT, direction: {order}}}) {{ totalCount nodes {{ number title url isDraft headRefName '
             f'createdAt{body} autoMergeRequest {{ enabledAt }} commits(last: 1) {{ nodes {{ commit {{ oid {rollup} }} }} }} }} }}')
         parts.append(f'r{i}: repository(owner: {_q(r.owner)}, name: {_q(r.name)}) {{ {" ".join(fields)} }}')
         since = iso(merged_since.get(r.repo, 0) or 0)

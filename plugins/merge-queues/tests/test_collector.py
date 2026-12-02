@@ -88,6 +88,14 @@ def test_merge_train_reads_train_prs_and_candidates():
     assert e['number'] == 50 and e['candidates'] == [41, 42] and e['state'] == 'AWAITING_CHECKS'
 
 
+def test_merge_train_reads_newest_open_prs_first():
+    """Trains are the newest PRs; oldest-first hid them in repos with more than MAX_OPEN open PRs."""
+    q = collector.build_query(cfg({'repo': 'acme/widgets', 'mode': 'merge_train'}).repos, {})
+    assert 'direction: DESC' in q and 'direction: ASC' not in q
+    q = collector.build_query(cfg({'repo': 'acme/widgets', 'mode': 'pr_queue'}).repos, {})
+    assert 'direction: ASC' in q
+
+
 def test_local_train_dir_is_read_only_and_bounded(tmp_path):
     d = tmp_path / 'trains'
     d.mkdir()
