@@ -60,7 +60,10 @@ def is_live_user_steps_path(path: Path) -> bool:
     if default_home not in roots:
         roots.append(default_home)
     for root in roots:
-        if resolved == root / "user-steps" / "actions.sqlite3":
+        if resolved in (
+            root / "user-steps" / "actions.sqlite3",
+            root / "state" / "user-steps" / "requests.db",
+        ):
             return True
     return False
 

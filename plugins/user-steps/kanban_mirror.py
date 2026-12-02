@@ -23,6 +23,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+from collections.abc import Mapping
 from contextlib import contextmanager, nullcontext
 from datetime import datetime, timezone
 from pathlib import Path
@@ -31,6 +32,16 @@ _AURORA_TRUTHY = frozenset({"1", "true", "yes", "on"})
 _AURORA_FALSY = frozenset({"0", "false", "no", "off"})
 _AURORA_DEFAULT_CP_URL = "http://127.0.0.1:8780"
 _AURORA_ENV_CACHE: dict[str, tuple[int, dict[str, str]]] = {}
+
+
+def _remote_target(snap) -> dict:
+    if not isinstance(snap, Mapping):
+        return {}
+    rem = snap.get("remote")
+    if not isinstance(rem, Mapping):
+        return {}
+    tgt = rem.get("target")
+    return dict(tgt) if isinstance(tgt, Mapping) else {}
 
 
 def _aurora_read_env_file(path: Path) -> dict[str, str]:
@@ -1099,13 +1110,23 @@ class Mirror:
             "interaction": "reply",
             "choices": choices,
         }
+        entered_at = int(updated_ts) if updated_ts is not None else int(time.time() - threshold_s)
+        holder = str(card.get("block_kind") or "triage")
+        reason = str(card.get("last_error") or card.get("blocking_question") or "parked past overdue threshold")[:220]
+        overdue_info = {
+            "version": 1,
+            "entered_at": entered_at,
+            "route": "release",
+            "holder": holder,
+            "reason": reason,
+        }
         return {
             "task": card["id"],
             "session": sid,
             "generation": str(card.get("updated_at") or card.get("created_at") or ""),
             "ask": ask,
             "title": title,
-            "overdue": True,
+            "overdue": overdue_info,
         }
 
     def _aurora_snapshot(self, card: dict | None, owner: dict, *, presentation: bool = True) -> dict | None:
@@ -1178,12 +1199,13 @@ class Mirror:
         # UUID5 identity includes the exact ask, lifecycle and owner, not a fuzzy title.
         # A later incarnation re-projects the same ask after an earlier projection was
         # withdrawn/retired; incarnation 0 keeps the original identity byte for byte.
+        rem_target = _remote_target(snap)
         identity = encoded(
-            [owner, board, snap['remote']['target'] if snap.get('remote') else snap]
+            [owner, board, rem_target if rem_target else snap]
             + ([incarnation] if incarnation else [])
         )
         rid = str(uuid.uuid5(uuid.NAMESPACE_URL, "hermes:kanban-ask:" + identity))
-        hr = snap["ask"]
+        hr = snap["ask"] if isinstance(snap.get("ask"), Mapping) else {}
         options = hr.get("choices") or [
             dict(label="Unblock", value="unblock"),
             dict(label="Archive", value="archive"),
@@ -1203,8 +1225,8 @@ class Mirror:
                                 **({k: opt[k] for k in ("explain", "recommended") if k in opt}
                                    if snap.get("overdue") else {})))
         ref = dict(
-            gatewayId=snap.get('remote', {}).get('target', {}).get('ownerGateway', owner['gatewayId']),
-            profile=snap.get('remote', {}).get('target', {}).get('ownerProfile', owner['profile']),
+            gatewayId=rem_target.get('ownerGateway', owner['gatewayId']),
+            profile=rem_target.get('ownerProfile', owner['profile']),
             type="kanban",
             board=board,
             id=snap["task"],
@@ -1318,16 +1340,26 @@ class Mirror:
 
     def _present(self, request, *, captured=None):
         """Display-only metadata; never rewrite a frozen request or mint a new tile."""
+        if not isinstance(request, Mapping):
+            return request
         binding = self.binding(request['owner'], request['requestId']) if captured is None else captured['binding']
-        if not binding:
+        if not isinstance(binding, Mapping) or not binding:
             return request
         frozen = self.store.get(request['owner'], request['requestId']) if captured is None else dict(captured['frozen'])
+        if not isinstance(frozen, dict):
+            return request
         frozen.pop('resolution', None)
-        frozen['state'] = json.loads(binding['request'])['state']
+        bound_req = json.loads(binding['request'])
+        if not isinstance(bound_req, Mapping):
+            return request
+        frozen['state'] = bound_req['state']
         if encoded(frozen) != binding['request']:
             return request
         snap = json.loads(binding['snapshot'])
-        if snap.get('remote'):
+        if not isinstance(snap, Mapping):
+            return request
+        rem_target = _remote_target(snap)
+        if isinstance(snap.get('remote'), Mapping) and snap.get('remote'):
             if captured is None:
                 with self.store._read() as c:
                     display = c.execute('SELECT body FROM kanban_projection_display WHERE namespace=? AND request_id=?',
@@ -1338,22 +1370,37 @@ class Mirror:
                 display = captured['display']
             if display is not None:
                 shown = json.loads(display['body'])
-                if shown['remote']['target'] == snap['remote']['target']:
+                if isinstance(shown, Mapping) and _remote_target(shown) == rem_target and rem_target:
                     snap = shown
-                    request = dict(request, title=shown['title'])
-        hr = snap['ask']
+                    request = dict(request, title=shown.get('title') or request.get('title'))
+        hr = snap.get('ask')
+        if not isinstance(hr, Mapping):
+            return request
+        scope_obj = request.get('scope') if isinstance(request.get('scope'), Mapping) else {}
+        owner_obj = request.get('owner') if isinstance(request.get('owner'), Mapping) else {}
         if snap.get('cited_id'):
-            cited = next(r for r in snap['cited_set'] if r['requestId'] == snap['cited_id'])
+            cited_set = [r for r in (snap.get('cited_set') or []) if isinstance(r, Mapping)]
+            cited = next((r for r in cited_set if r.get('requestId') == snap['cited_id']), None)
+            if not isinstance(cited, Mapping):
+                return request
+            cited_choices = [ch for ch in (cited.get('choices') or []) if isinstance(ch, Mapping)]
+            cited_scope = cited.get('scope') if isinstance(cited.get('scope'), Mapping) else {}
+            source_refs = scope_obj.get('sourceRefs') if isinstance(scope_obj.get('sourceRefs'), list) else []
             question = re.sub(r'\b(?:t_[a-zA-Z0-9_]+|[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12})\b',
-                              'this question', cited['title'])
-            recommended = next(('q-' + ch['id'] for ch in cited['choices'] if ch.get('recommended')), None)
+                              'this question', str(cited.get('title') or ''))
+            recommended = next(('q-' + str(ch['id']) for ch in cited_choices if ch.get('id') and ch.get('recommended')), None)
             return dict(request, presentation=dict(kind='kanban-question', question=question,
-                        details=cited['scope']['markdown'], recommendedChoiceId=recommended,
-                        other=True, sourceRef=request['scope']['sourceRefs'][0]))
-        question = re.split(r'\bUnblock\s*=', hr['action'], maxsplit=1, flags=re.I)[0].strip()
-        question = question or snap['title']
+                        details=str(cited_scope.get('markdown') or ''), recommendedChoiceId=recommended,
+                        other=True, sourceRef=source_refs[0] if source_refs else None))
+        action_raw = hr.get('action')
+        if action_raw is not None and not isinstance(action_raw, str):
+            return request
+        action_text = action_raw or ''
+        question = re.split(r'\bUnblock\s*=', action_text, maxsplit=1, flags=re.I)[0].strip()
+        question = question or str(snap.get('title') or '')
         question = re.sub(r'\bt_[a-zA-Z0-9_]+\b', 'this card', question)
-        options = hr.get('choices') or []
+        raw_options = hr.get('choices') or []
+        options = [opt for opt in raw_options if isinstance(opt, Mapping)] if isinstance(raw_options, list) else []
         recommended = next((f'card-{i}' for i, opt in enumerate(options)
                             if opt.get('recommended') is True), None)
         if recommended is None:
@@ -1364,39 +1411,45 @@ class Mirror:
                 recommended = f'card-{marked[0]}'
         details = '\n\n'.join(str(hr[k]) for k in ('action', 'why_human', 'scope', 'evidence') if hr.get(k))
         brief_patch = {}
-        if 'brief' not in frozen:
+        if not isinstance(frozen.get('brief'), Mapping):
             brief_patch['brief'] = self.core._brief_contract.build_brief(
-                kind=request['kind'],
-                title=request['title'],
-                scope_markdown=request['scope']['markdown'],
-                choices=request['choices'],
-                human_request=hr,
+                kind=request.get('kind') or 'choice',
+                title=str(request.get('title') or ''),
+                scope_markdown=str(scope_obj.get('markdown') or ''),
+                choices=request.get('choices') if isinstance(request.get('choices'), list) else [],
+                human_request=dict(hr),
                 overdue=bool(snap.get('overdue')),
             )
         if snap.get('overdue'):
             # Overdue triage: not a human ask. The panel draws it as a red Stuck card, never in Needs you.
-            info = snap['overdue']
+            raw_info = snap.get('overdue')
+            info = raw_info if isinstance(raw_info, Mapping) else {}
             return dict(request, **brief_patch, presentation=dict(
                 kind='kanban-overdue', question=question, details=details, recommendedChoiceId=recommended,
-                other=False, overdue=dict(entered_at=info['entered_at'], route=info['route'],
-                                          holder=info['holder'], reason=info['reason']),
-                sourceRef=dict(gatewayId=request['owner']['gatewayId'], profile=request['owner']['profile'],
+                other=False, overdue=dict(entered_at=info.get('entered_at', 0),
+                                          route=info.get('route', 'release'),
+                                          holder=info.get('holder', 'triage'),
+                                          reason=info.get('reason', '')),
+                sourceRef=dict(gatewayId=owner_obj.get('gatewayId'), profile=owner_obj.get('profile'),
                                type='kanban', board=binding['board'], id=binding['task'])))
         note = None
-        if snap.get('remote'):
+        if isinstance(snap.get('remote'), Mapping) and snap.get('remote'):
+            res_obj = request.get('resolution') if isinstance(request.get('resolution'), Mapping) else {}
             if captured is None:
                 note = self.remote.delivery_note(request['owner'], request)
-            elif (request.get('resolution') or {}).get('operationId'):
+            elif res_obj.get('operationId'):
                 if captured['operation'] is None:
                     raise self.core.ActionError('Unknown operation in this session', 404)
                 operation = json.loads(captured['operation'])
+                if not isinstance(operation, Mapping):
+                    raise self.core.ActionError('Invalid operation in this session', 409)
                 if (operation.get('requestId'), operation.get('revision')) != (request['requestId'], request['revision']):
                     raise self.core.ActionError('Operation does not match presented request', 409)
                 note = self.remote.project_delivery_note(operation, binding)
         return dict(request, **brief_patch, **(dict(delivery=note) if note else {}), presentation=dict(kind='kanban-question', question=question,
                     details=details, recommendedChoiceId=recommended, other=True,
-                    sourceRef=dict(gatewayId=snap.get('remote', {}).get('target', {}).get('ownerGateway', request['owner']['gatewayId']),
-                                   profile=snap.get('remote', {}).get('target', {}).get('ownerProfile', request['owner']['profile']), type='kanban',
+                    sourceRef=dict(gatewayId=rem_target.get('ownerGateway', owner_obj.get('gatewayId')),
+                                   profile=rem_target.get('ownerProfile', owner_obj.get('profile')), type='kanban',
                                    board=binding['board'], id=binding['task'])))
 
     def decide_other(self, owner, decision):
@@ -1432,8 +1485,8 @@ class Mirror:
         not create new human work. Different action/scope/choices remain distinct.
         Remote owner identity prevents collisions with a same-named local card.
         """
-        target = snap.get('remote', {}).get('target', {})
-        ask = snap['ask']
+        target = _remote_target(snap)
+        ask = snap['ask'] if isinstance(snap, Mapping) and isinstance(snap.get('ask'), Mapping) else {}
         cited = next((r for r in snap.get('cited_set', [])
                       if r['requestId'] == snap.get('cited_id')), None)
         return encoded([target.get('ownerGateway'), target.get('ownerProfile'),
