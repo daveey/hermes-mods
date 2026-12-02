@@ -10,7 +10,7 @@ spec.loader.exec_module(tm)
 def row(used=40, state='ready', provider='anthropic'):
     return {'slug': provider, 'usage': {'accounts': [
         {'id': 'private-id', 'label': 'private@example.com', 'state': state,
-         'windows': [{'label': 'Weekly', 'scope': 'account', 'used_percent': used, 'resets_at': None}]}]}}
+         'observed_at': 1234, 'windows': [{'label': 'Weekly', 'scope': 'account', 'used_percent': used, 'resets_at': None}]}]}}
 
 
 class Forecast:
@@ -53,6 +53,7 @@ def test_real_forecast_matches_runout_over_seven_days(tmp_path):
     for hour in range(169):
         now = start + hour * 3600
         r = row((hour * 2) % 100)
+        r['usage']['accounts'][0]['observed_at'] = now
         a = tm.forecast_accounts(r['usage']['accounts'])
         expected = fc.forecast(tmp_path, 'anthropic', a, now)
         text = tm.collect(tmp_path, [r], fc, now)
@@ -100,6 +101,15 @@ def test_persisted_pool_reader_never_heals_or_recovers(monkeypatch):
     assert [a['disabled'] for a in accts] == [False, True, False]
     tm.inventory_rows()
     assert len(calls) == 1  # 120-second cache throttle
+    assert accts[0]['observed_at'] == snapshots[('anthropic', 'a')].fetched_at.timestamp()
+    # Failed refresh retains a 600s-old snapshot. Core's broader cache TTL may
+    # still accept it; the telemetry bound must not, nor re-stamp it as current.
+    old = datetime.fromtimestamp(tm.time.time() - 600, timezone.utc)
+    snapshots[('anthropic', 'a')].fetched_at = old
+    monkeypatch.setattr(sys.modules['agent.account_usage'], 'fetch_account_usage', lambda *a, **k: None)
+    retained = tm.inventory_rows()
+    assert retained[0]['usage']['accounts'][0]['observed_at'] == old.timestamp()
+    assert '{provider=' not in tm.collect(Path('.'), retained, Forecast(), tm.time.time())
 
 
 def test_disabled_and_singleton_mapping(tmp_path):
@@ -112,8 +122,35 @@ def test_disabled_and_singleton_mapping(tmp_path):
             assert accounts[1]['disabled'] is True
             return super().forecast(home, provider, accounts, now)
     assert '0.59999999999999998' in tm.collect(tmp_path, [r], Capture(), 1234)
-    single = {'slug':'anthropic','usage':{'windows':row()['usage']['accounts'][0]['windows']}}
+    single = {'slug':'anthropic','usage':{'observed_at':1234, 'windows':row()['usage']['accounts'][0]['windows']}}
     assert 'hermes_llm_quota_remaining_ratio{provider="anthropic"}' in tm.collect(tmp_path, [single], Forecast(),1234)
+
+
+def test_source_time_is_oldest_enabled_and_not_collection_time(tmp_path):
+    r = row()
+    r['usage']['accounts'].append(dict(row()['usage']['accounts'][0], id='second', observed_at=1200))
+    class Capture(Forecast):
+        def forecast(self, home, provider, accounts, now):
+            assert now == 1200  # failed refresh cannot add a reading at collection time
+            return super().forecast(home, provider, accounts, now)
+    text = tm.collect(tmp_path, [r], Capture(), 1250)
+    assert 'hermes_llm_quota_observed_timestamp_seconds{provider="anthropic"} 1200\n' in text
+    for stamp in (None, 0, float('nan'), float('inf'), 1251, 949):
+        r['usage']['accounts'][1]['observed_at'] = stamp
+        assert '{provider=' not in tm.collect(tmp_path, [r], Capture(), 1250)
+    r['usage']['accounts'][1]['disabled'] = True
+    assert '{provider=' in tm.collect(tmp_path, [r], Forecast(), 1250)
+
+
+def test_retained_cache_does_not_append_history_as_new_observation(tmp_path):
+    fc = tm.forecast_module()
+    r = row()
+    tm.collect(tmp_path, [r], fc, 1234)
+    before = fc.history_path(tmp_path).read_bytes()
+    tm.collect(tmp_path, [r], fc, 1500)
+    assert fc.history_path(tmp_path).read_bytes() == before
+    assert '{provider=' not in tm.collect(tmp_path, [r], fc, 1600)
+    assert fc.history_path(tmp_path).read_bytes() == before
 
 
 def test_actual_desktop_weekly_mapping_matches_exporter():
