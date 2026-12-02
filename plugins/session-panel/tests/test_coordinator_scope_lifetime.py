@@ -84,8 +84,10 @@ def _hold(original, entered, release, calls):
 
 def _freeze_capture_clock(lane, monkeypatch):
     import time
+    ns = time.monotonic_ns()
     frozen = SimpleNamespace(**vars(time))
-    frozen.monotonic = lambda: 100.
+    frozen.monotonic_ns = lambda: ns
+    frozen.monotonic = lambda: ns / 1e9
     monkeypatch.setattr(lane.capture, 'time', frozen)
 
 

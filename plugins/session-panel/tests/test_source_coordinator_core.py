@@ -381,8 +381,10 @@ def test_saturated_64_fifo_coalescing_refills_while_next_strict_capture_is_held(
     # this capture module's clock (not process-global time or scheduler clocks).
     import time
     from types import SimpleNamespace
+    ns = time.monotonic_ns()
     capture_time = SimpleNamespace(**vars(time))
-    capture_time.monotonic = lambda: 100.
+    capture_time.monotonic_ns = lambda: ns
+    capture_time.monotonic = lambda: ns / 1e9
     monkeypatch.setattr(lane.capture, 'time', capture_time)
     entered, release, served = threading.Event(), threading.Event(), threading.Event()
     publications = {s: threading.Event() for s in sessions}
