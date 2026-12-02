@@ -84,7 +84,7 @@ class CanonicalReceiver(unittest.TestCase):
                     self.assertEqual(len(result), 1)
                     got, want = float(result[0]['value'][1]), expected[key] / 1000
                     self.assertLessEqual(abs(got / want - 1), 1e-12) if want else self.assertEqual(got, 0)
-            self.assertEqual(float(query(base, 'sum(hermes_ledger_window_bucket_count)', end + 1)[0]['value'][1]), 40)
+            self.assertEqual(float(query(base, 'sum(hermes_ledger_window_count)', end + 1)[0]['value'][1]), 40)
 
     def test_full_ledger_event_windows_late_arrivals_reruns_and_lost_delivery(self):
         with tempfile.TemporaryDirectory() as folder, receiver() as base:
@@ -149,7 +149,7 @@ class CanonicalReceiver(unittest.TestCase):
             # Slide everything out; zero tombstones must replace receiver's old buckets.
             edge = until + 1200
             post(base, canonical.snapshot(store, edge, now=edge + 10))
-            self.assertEqual(float(query(base, 'sum(hermes_ledger_window_bucket_count)', edge + 11)[0]['value'][1]), 0)
+            self.assertEqual(float(query(base, 'sum(hermes_ledger_window_count)', edge + 11)[0]['value'][1]), 0)
             physical = float(query(base, 'count({__name__=~"hermes_ledger_window_.*"})', edge + 11)[0]['value'][1])
             self.assertLessEqual(physical, canonical.MAX_SERIES)
             print('REAL_VM_CANONICAL', json.dumps(dict(phases=phases, metrics=17, physical=physical, drops=store.meta_get(canonical.METADATA_NAME)['drops'])))

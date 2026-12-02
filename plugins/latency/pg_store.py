@@ -698,7 +698,7 @@ class PgStore:
                 raw, coverage, hist, rows = cur.fetchone()
                 raw, snapshot = canonical.update(raw,
                     [(r['metric'], r['host'], r['bucket'], r['n']) for r in rows],
-                    json.loads(coverage) if coverage else 0, until, now, 1600 - (json.loads(hist)['physical'] if hist else 0))
+                    json.loads(coverage) if coverage else 0, until, now, canonical.MAX_SERIES)
                 cur.execute('''INSERT INTO latency_metadata (key,value) VALUES (%s,%s)
                                ON CONFLICT (key) DO UPDATE SET value=EXCLUDED.value''', (canonical.METADATA_NAME, raw))
         return snapshot
@@ -718,9 +718,7 @@ class PgStore:
                 from .canonical import METADATA_NAME
                 cur.execute('SELECT value FROM latency_metadata WHERE key=%s', (METADATA_NAME,))
                 canonical = cur.fetchone()
-                saved = json.loads(canonical[0]) if canonical else None
-                reserved = 3 + len(saved['admitted']) + 3 * len(saved['metrics']) if saved else 0
-                raw, snapshot = histogram.update(row[0] if row else None, observations, 1600 - reserved)
+                raw, snapshot = histogram.update(row[0] if row else None, observations, histogram.PHYSICAL_SERIES)
                 cur.execute('''INSERT INTO latency_metadata (key,value) VALUES (%s,%s)
                                ON CONFLICT (key) DO UPDATE SET value=EXCLUDED.value''', (histogram.METADATA_NAME, raw))
         return snapshot

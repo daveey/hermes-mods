@@ -1,4 +1,4 @@
-"""Minimal dependency-free OTLP protobuf encoder for explicit and exponential histogram metrics.
+"""Minimal dependency-free OTLP protobuf encoder for explicit/exponential histogram and gauge metrics.
 
 Only the OTLP ExportMetricsServiceRequest fields emitted by exporter are supported.
 Field numbers follow opentelemetry/proto/{metrics,resource,common}/v1/*.proto.
@@ -51,6 +51,11 @@ def encode(body):
             metrics = []
             for metric in scope['metrics']:
                 points = []
+                if 'gauge' in metric:
+                    metrics.append(field(2, field(1, metric['name']) + field(5, b''.join(
+                        field(1, attributes(p['attributes'], 7) + fixed(3, p['timeUnixNano']) + double(4, p['asDouble']))
+                        for p in metric['gauge']['dataPoints']))))
+                    continue
                 exponential = 'exponentialHistogram' in metric
                 data = metric['exponentialHistogram' if exponential else 'histogram']
                 for point in data['dataPoints']:

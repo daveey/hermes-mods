@@ -8,7 +8,13 @@ from typing import Any
 
 METADATA_NAME = 'otlp.histogram.v3'
 MAX_SERIES = 90
-PHYSICAL_SERIES = 1600
+# Shared 1600-series receiver budget: 273 canonical Ledger series (3 status +
+# 90 metrics*3 count/p50/p90), these two drop gauges, and everything else here.
+PHYSICAL_SERIES = 1325
+# Cumulative, receiver-visible loss counters. A nonzero value marks arrival
+# count/quantile series as censored; they are zero (never absent) when clean.
+DROP_GAUGES = (('range', 'hermes_latency_histogram_range_drops'),
+               ('cap', 'hermes_latency_histogram_cap_drops'))
 SCALE = 5
 MAX_SECONDS = 90 * 86400
 # Compare normalized floats rather than rounding log2 near exact boundaries.
@@ -59,6 +65,9 @@ def update(raw, observations, physical_limit=PHYSICAL_SERIES):
         row['sum'] = total
     state['at'] = max(time.time_ns() // 1000000, state['at'] + 1)
     points = []
+    # Both drop gauges, even on empty ticks: a stable origin with zero defaults.
+    gauges = [(name, dict(attributes=[], timeUnixNano=str(state['at'] * 1000000),
+                          asDouble=float(state['drops'].get(reason, 0)))) for reason, name in DROP_GAUGES]
     # All rows, even on an empty sampler tick: repairs lost queue deliveries.
     for key, saved in sorted(state['rows'].items()):
         name, labels = json.loads(key)
@@ -70,4 +79,4 @@ def update(raw, observations, physical_limit=PHYSICAL_SERIES):
             count=str(saved['count']), sum=saved['sum'], scale=SCALE,
             zeroCount=str(saved['zero']), zeroThreshold=0.0,
             positive={'offset': lower, 'bucketCounts': [str(buckets.get(i, 0)) for i in range(lower, upper + 1)]})))
-    return json.dumps(state, separators=(',', ':'), allow_nan=False), (state['origin'], points)
+    return json.dumps(state, separators=(',', ':'), allow_nan=False), (state['origin'], points + gauges)

@@ -2,8 +2,8 @@
 
 Recompute gauges from the authoritative Ledger in one database transaction.
 Mutable reconciliation and late/backfill observations are therefore reflected.
-Bucket gauges are noncumulative vmrange populations: query them directly, never
-rate/increase. Lifetime admission and zero tombstones bound receiver series.
+Exact count/p50/p90 gauges have fixed cardinality independent of duration spread.
+Lifetime metric admission and zero tombstones bound receiver series.
 Only explicitly configured persistent, nonoverlapping Ledger origins may publish.
 """
 import json
@@ -11,10 +11,11 @@ import math
 import uuid
 from typing import Any
 
-from . import histogram, otlp_metrics as wire
+from . import otlp_metrics as wire
 
 WINDOW_SECONDS = 900
-MAX_SERIES = 1600
+MAX_METRICS = 90
+MAX_SERIES = 3 + 3 * MAX_METRICS
 METADATA_NAME = 'ledger.canonical.v1'
 PREFIX = 'hermes_ledger_window_'
 
@@ -34,7 +35,7 @@ def update(raw, rows, coverage, until, now, physical_limit=MAX_SERIES):
     lower, _, _ = window_bounds(until)
     state: dict[str, Any] = json.loads(raw) if raw else dict(origin=uuid.uuid4().hex, admitted={}, metrics={}, drops=0, at=0)
     covered = lower >= (coverage or 0) and lower >= math.floor((now - MIN_RETENTION_SECONDS) / 60) * 60
-    population, totals, ledger_hist = {}, {}, {}
+    totals, ledger_hist = {}, {}
     if covered:
         for metric, host, bucket, n in rows:
             edge_ms = _edge(int(bucket))
@@ -46,32 +47,25 @@ def update(raw, rows, coverage, until, now, physical_limit=MAX_SERIES):
             if not math.isfinite(seconds) or (edge_ms > 0 and seconds == 0):
                 covered = False
                 continue
-            if seconds:
-                index = histogram.bucket_index(seconds)
-                lo, hi = math.exp2(index / 32), math.exp2((index + 1) / 32)
-                if lo == hi:
-                    lo = math.nextafter(hi, 0.0)
-                vmrange = f'{lo:.17g}...{hi:.17g}'
-            else:
-                vmrange = '0...0'
-            key = json.dumps([metric, vmrange], separators=(',', ':'))
-            population[key] = population.get(key, 0) + int(n)
             totals[metric] = totals.get(metric, 0) + int(n)
             hist = ledger_hist.setdefault(metric, {})
             hist[int(bucket)] = hist.get(int(bucket), 0) + int(n)
     complete = covered
-    for key in sorted(population):
-        metric = json.loads(key)[0]
-        cost = int(key not in state['admitted']) + 3 * int(metric not in state['metrics'])
-        # Three status gauges, sparse buckets, and count/p50/p90 per metric.
-        if 3 + len(state['admitted']) + 3 * len(state['metrics']) + cost > limit:
-            state['drops'] += 1
+    # Exact quantiles need no receiver bucket series. Reserve a fixed allocation
+    # independently of the lossy arrival diagnostic, regardless of latency spread.
+    dropped = 0
+    for metric in sorted(totals):
+        if len(metric.encode('utf-8')) > 512 or (metric not in state['metrics'] and 3 + 3 * (len(state['metrics']) + 1) > limit):
+            dropped += 1
             complete = False
             continue
-        state['admitted'][key] = 1
         state['metrics'][metric] = 1
-    # Delivery time is monotonic; window_end explicitly identifies event window.
-    # A delayed old snapshot cannot overwrite a newer publication timestamp.
+    state['drops'] += dropped
+    state['admitted'] = {}
+    # Delivery timestamps are monotonic; reject backdated windows at the source.
+    if until < state.get('until', until):
+        raise ValueError('canonical window cannot move backwards')
+    state['until'] = until
     state['at'] = max(int(now * 1000), state['at'] + 1)
     points = []
     def gauge(name, labels, value):
@@ -79,12 +73,8 @@ def update(raw, rows, coverage, until, now, physical_limit=MAX_SERIES):
             {'key': k, 'value': {'stringValue': str(v)}} for k, v in sorted(labels.items())],
             timeUnixNano=str(state['at'] * 1000000), asDouble=float(value))))
     gauge('complete', {}, int(complete))
-    gauge('dropped_series', {}, state['drops'])
+    gauge('dropped_series', {}, dropped)
     gauge('end_seconds', {}, until)
-    # Always clear all previously emitted buckets, including uncovered windows.
-    for key in sorted(state['admitted']):
-        metric, vmrange = json.loads(key)
-        gauge('bucket_count', {'metric': metric, 'vmrange': vmrange}, population.get(key, 0) if covered else 0)
     for metric in sorted(state['metrics']):
         gauge('count', {'metric': metric}, totals.get(metric, 0) if covered else 0)
         stats = _stats(ledger_hist.get(metric, {})) if covered else {}

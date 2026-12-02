@@ -19,6 +19,8 @@ from .otel import to_otlp
 MAX_PAYLOAD = 256 * 1024
 CHUNK_TARGET = 200 * 1024
 MAX_TOKEN_BYTES = 4096
+# Shared state is best effort: opening it may not wait for another writer.
+STATE_TIMEOUT = 0.25
 _TOKEN = re.compile(r'[\x21-\x7e]{1,2048}\Z')
 
 _queue = queue.Queue(maxsize=32)
@@ -191,25 +193,33 @@ def _enqueue(samples):
 
 def _payloads(snapshot):
     origin, points = snapshot
+    from .histogram import DROP_GAUGES
+    gauge_names = {name for _, name in DROP_GAUGES}
+    gauges = [(n, p) for n, p in points if n in gauge_names]
     chunks, current, size = [], [], 0
     for name, point in points:
+        if name in gauge_names:
+            continue
         length = len(json.dumps(point, separators=(',', ':'), allow_nan=False))
         if current and size + length > CHUNK_TARGET:
             chunks.append(current)
             current, size = [], 0
         current.append((name, point))
         size += length + 1
-    if current:
-        chunks.append(current)
+    if current or not chunks:
+        chunks.append(current)  # drop gauges are sent even for an empty snapshot
     resource = {'attributes': [{'key': 'service.name', 'value': {'stringValue': 'hermes-latency'}},
                                {'key': 'service.instance.id', 'value': {'stringValue': origin}}]}
-    for chunk in chunks:
+    for number, chunk in enumerate(chunks):
         metrics = []
         for name in ('hermes_latency_seconds', 'hermes_turn_stage_seconds'):
             rows = [point for metric, point in chunk if metric == name]
             if rows:
                 metrics.append({'name': name, 'unit': 's',
                                 'exponentialHistogram': {'aggregationTemporality': 2, 'dataPoints': rows}})
+        if not number:  # the first chunk alone carries the tiny gauges
+            for _, name in DROP_GAUGES:
+                metrics.append({'name': name, 'gauge': {'dataPoints': [p for n, p in gauges if n == name]}})
         yield json.dumps({'resourceMetrics': [{'resource': resource, 'scopeMetrics': [
             {'scope': {'name': 'hermes-latency'}, 'metrics': metrics}]}]},
             separators=(',', ':'), allow_nan=False).encode()
@@ -241,7 +251,7 @@ def export_metrics(latency_samples=(), stage_observations=(), *, store=None, agg
             store = aggregation_store
         elif path:
             from .store import Store
-            store = Store(path)
+            store = Store(path, timeout=STATE_TIMEOUT)
         snapshot = store.observe_export_histograms(observations)
         sent = False
         for payload in _payloads(snapshot):
@@ -287,7 +297,7 @@ def export_accepted(store, samples=(), turns=()):
         aggregation = store
         if path:
             from .store import Store
-            aggregation = Store(path)
+            aggregation = Store(path, timeout=STATE_TIMEOUT)
         samples = aggregation.claim_export_samples(samples)
         observed = []
         if turns:

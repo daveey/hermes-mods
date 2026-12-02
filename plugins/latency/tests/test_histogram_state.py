@@ -4,7 +4,9 @@ import json
 import multiprocessing
 import sqlite3
 import tempfile
+import time
 import unittest
+import unittest.mock
 from pathlib import Path
 from unittest.mock import patch
 
@@ -82,11 +84,11 @@ class PersistentHistogram(unittest.TestCase):
             store = store_module.Store(self.path)
             snapshot = store.observe_export_histograms([observation(host=f'h{generation * 100 + i}') for i in range(100)])
             if generation == 0:
-                self.assertEqual(len(snapshot[1]), 90)
+                self.assertEqual(len(snapshot[1]), 92)  # 90 histograms + 2 drop gauges
                 origin = snapshot[0]
             else:
                 self.assertEqual(snapshot[0], origin)
-                self.assertEqual(len(snapshot[1]), 90)
+                self.assertEqual(len(snapshot[1]), 92)
         raw = self.store.meta_get(histogram.METADATA_NAME)
         self.assertEqual(len(raw['rows']), 90)
         self.assertEqual(raw['physical'], 360)
@@ -140,3 +142,111 @@ class PersistentHistogram(unittest.TestCase):
                 ledger = store_module._edge(store_module._bucket(sample * 1000)) / 1000
                 for q in (.5, .9):
                     self.assertLess(abs(quantile(point, q) - ledger) / ledger, .05)
+
+
+def drop_gauges(snapshot):
+    names = {name: reason for reason, name in histogram.DROP_GAUGES}
+    return {names[n]: p['asDouble'] for n, p in snapshot[1] if n in names}
+
+
+class ReceiverVisibleDrops(unittest.TestCase):
+    def test_range_and_cap_drops_are_cumulative_gauges_with_zero_defaults(self):
+        self.assertEqual(histogram.PHYSICAL_SERIES, 1325)
+        raw, empty = histogram.update(None, [])
+        self.assertEqual(drop_gauges(empty), {'range': 0.0, 'cap': 0.0})
+        self.assertEqual([n for n, _ in empty[1]], [n for _, n in histogram.DROP_GAUGES])
+        raw, snap = histogram.update(raw, [observation(-1), observation(float('nan')), observation(1e12)]
+                                     + [observation(1, f'h{i}') for i in range(histogram.MAX_SERIES + 2)])
+        self.assertEqual(drop_gauges(snap), {'range': 3.0, 'cap': 2.0})
+        self.assertEqual(snap[0], empty[0])  # same origin: one stable resource
+        hist = [p for n, p in snap[1] if n == 'hermes_latency_seconds']
+        self.assertEqual(sum(int(p['count']) for p in hist), histogram.MAX_SERIES)  # drops are not observations
+        # An empty later tick republishes the same cumulative values with a newer timestamp.
+        _, again = histogram.update(raw, [])
+        self.assertEqual(drop_gauges(again), {'range': 3.0, 'cap': 2.0})
+        self.assertGreater(int(again[1][-1][1]['timeUnixNano']), int(snap[1][-1][1]['timeUnixNano']))
+
+    def test_physical_cap_drop_is_visible_and_survives_reopen(self):
+        raw, _ = histogram.update(None, [observation(1, str(i)) for i in range(90)])
+        raw, _ = histogram.update(raw, [observation(2 ** (-i / 32 - 1), '0') for i in range(histogram.PHYSICAL_SERIES)])
+        state = json.loads(raw)
+        self.assertEqual(state['physical'], histogram.PHYSICAL_SERIES)
+        self.assertGreater(state['drops']['cap'], 0)
+        _, snap = histogram.update(raw, [])
+        self.assertEqual(drop_gauges(snap)['cap'], float(state['drops']['cap']))
+
+    def test_payload_carries_gauges_even_for_empty_snapshot_and_decodes(self):
+        from proto_decode import decode
+        encoder = importlib.import_module(api.pkg().__name__ + '.otlp_metrics')
+        _, snap = histogram.update(None, [observation(-1)])
+        self.assertEqual(snap[1][0][0], histogram.DROP_GAUGES[0][1])  # no histogram rows at all
+        payloads = list(exporter._payloads(snap))
+        self.assertEqual(len(payloads), 1)
+        metrics = decode(encoder.encode(json.loads(payloads[0])))['resourceMetrics'][0]['scopeMetrics'][0]['metrics']
+        got = {m['name']: m['gauge']['dataPoints'][0]['asDouble'] for m in metrics}
+        self.assertEqual(got, {'hermes_latency_histogram_range_drops': 1.0, 'hermes_latency_histogram_cap_drops': 0.0})
+
+    def test_gauges_ride_only_the_first_chunk_next_to_histograms(self):
+        _, snap = histogram.update(None, [observation(1, f'h{i}') for i in range(40)] + [observation(-1)])
+        with patch.object(exporter, 'CHUNK_TARGET', 2000):
+            bodies = [json.loads(p) for p in exporter._payloads(snap)]
+        self.assertGreater(len(bodies), 1)
+        names = [[m['name'] for m in b['resourceMetrics'][0]['scopeMetrics'][0]['metrics']] for b in bodies]
+        gauge_names = {n for _, n in histogram.DROP_GAUGES}
+        self.assertEqual(set(names[0]) & gauge_names, gauge_names)
+        self.assertTrue(all(not set(n) & gauge_names for n in names[1:]))
+        self.assertEqual(len({json.dumps(b['resourceMetrics'][0]['resource']) for b in bodies}), 1)
+
+
+class StateFileOpenIsShort(unittest.TestCase):
+    def test_exporter_opens_shared_state_with_short_timeout(self):
+        self.assertEqual(exporter.STATE_TIMEOUT, .25)
+        with tempfile.TemporaryDirectory() as root:
+            fake = unittest.mock.MagicMock()
+            fake.observe_export_histograms.return_value = ('o', [])
+            fake.claim_export_samples.return_value = []
+            with patch.object(exporter, '_target', return_value=('http://collector/v1/traces', '')), \
+                 patch.object(exporter, 'configured_state_file', return_value=str(Path(root) / 's.sqlite')), \
+                 patch.object(exporter, '_submit', return_value=True), \
+                 patch.object(store_module, 'Store', return_value=fake) as constructor:
+                exporter.export_metrics(store=object())
+                exporter.export_accepted(object(), samples=[{'id': 'x', 'start': 1}])
+            self.assertEqual(constructor.call_count, 2)
+            for call in constructor.call_args_list:
+                self.assertEqual(call.kwargs, {'timeout': exporter.STATE_TIMEOUT})
+
+    def test_locked_shared_state_file_loses_export_without_waiting_30s(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / 'host.sqlite'
+            store_module.Store(path)  # existing state: reopening still writes metadata
+            local = store_module.Store(Path(root) / 'local.sqlite')
+            holder = sqlite3.connect(path, timeout=0.25, isolation_level=None)
+            holder.execute('BEGIN IMMEDIATE')
+            try:
+                with patch.object(exporter, '_target', return_value=('http://collector/v1/traces', '')), \
+                     patch.object(exporter, 'configured_state_file', return_value=str(path)), \
+                     patch.object(exporter, '_submit') as submit:
+                    started = time.monotonic()
+                    self.assertFalse(exporter.export_metrics(stage_observations=[('s', 'h', 1)], store=local))
+                    self.assertFalse(exporter.export_accepted(local, samples=[{'id': 'x', 'start': time.time()}]))
+                    elapsed = time.monotonic() - started
+                    submit.assert_not_called()
+            finally:
+                holder.rollback()
+                holder.close()
+            self.assertLess(elapsed, 3)  # bounded .25s attempts, nowhere near the old 30s
+
+    def test_store_constructor_honours_timeout(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / 'host.sqlite'
+            store_module.Store(path)
+            holder = sqlite3.connect(path, timeout=0.25, isolation_level=None)
+            holder.execute('BEGIN IMMEDIATE')
+            try:
+                started = time.monotonic()
+                with self.assertRaises(sqlite3.OperationalError):
+                    store_module.Store(path, timeout=.25)
+                self.assertLess(time.monotonic() - started, 3)
+            finally:
+                holder.rollback()
+                holder.close()
