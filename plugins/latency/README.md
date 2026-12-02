@@ -449,9 +449,19 @@ Ledger-owned `service.instance.id`, promoted as `service_instance_id`):
 - `hermes_ledger_window_bucket_count{metric,vmrange}`: noncumulative bucket
   populations. Canonical Ledger upper edges map into fixed scale-5 exponential
   ranges. All hosts are combined within this Ledger, not filtered. Exact zeros
-  use `0...0`. Query `histogram_quantile(q, sum by (vmrange,metric,service_instance_id)
-  (hermes_ledger_window_bucket_count))` directly: NEVER rate/increase.
+  use `0...0`. These buckets are population diagnostics, NEVER rate/increase;
+  receiver interpolation can underflow at subnormal boundaries.
 - `hermes_ledger_window_count{metric}`: full window observation count.
+- `hermes_ledger_window_quantile_log2_seconds{metric,quantile}`: p50/p90 from
+  the same complete Ledger histogram and `_stats` as `Store.view`, encoded as
+  finite log2 seconds. Decode with `2 ^ gauge`; exact zero uses -1075, while
+  the smallest positive float is -1074. Raw subnormal gauges round to zero in
+  VictoriaMetrics storage; this encoding preserves them. Require count > 0 to
+  suppress empty-window tombstones. Quantiles are per-origin, never summed.
+  Count plus both quantiles cost three physical series per metric within the
+  same 1600 cap. Quantized Ledger edges may exceed the raw 90-day arrival cap;
+  canonical snapshots do not reject those legal upper edges. Positive ms values
+  too small to represent as float64 seconds make coverage incomplete, not zero.
 - `hermes_ledger_window_complete`: 1 only if minute coverage and admission are
   complete. `hermes_ledger_window_dropped_series` counts lifetime denied bucket
   admissions; parity requires zero. `..._end_seconds` identifies the window.

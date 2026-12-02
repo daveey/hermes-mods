@@ -58,6 +58,12 @@ class Canonical(unittest.TestCase):
         for labels, count in values(snap, 'count'):
             view = self.store.view(labels['metric'], until - 900, until)
             self.assertEqual(count, view['n'])
+            for attrs, value in values(snap, 'quantile_log2_seconds'):
+                if attrs['metric'] == labels['metric']:
+                    key = {'0.5': 'p50', '0.9': 'p90'}[attrs['quantile']]
+                    want = (view[key] / 1000) if view[key] is not None else 0
+                    got = math.exp2(value)
+                    self.assertLessEqual(abs(got / want - 1), 1e-12) if want else self.assertEqual(got, 0)
             buckets = [(a['vmrange'], n) for a, n in values(snap, 'bucket_count') if a['metric'] == labels['metric']]
             self.assertEqual(sum(n for _, n in buckets), view['n'])
             # Every canonical 0.5% upper-edge value belongs to the mapped 2.2% range.
@@ -83,9 +89,9 @@ class Canonical(unittest.TestCase):
 
     def test_count_drops_caps_tombstones_and_wire_bounds(self):
         self.store.ingest([sample(i, UNTIL - 100, 10 ** i) for i in range(6)])
-        with patch.object(canonical, 'MAX_SERIES', 6):
+        with patch.object(canonical, 'MAX_SERIES', 7):
             snap = canonical.snapshot(self.store, UNTIL)
-        self.assertEqual(len(snap[1]), 6)
+        self.assertEqual(len(snap[1]), 7)
         self.assertEqual(values(snap, 'complete')[0][1], 0)
         self.assertGreater(values(snap, 'dropped_series')[0][1], 0)
         later = canonical.snapshot(self.store, UNTIL + 900)
@@ -110,6 +116,21 @@ class Canonical(unittest.TestCase):
         again = canonical.snapshot(self.store, UNTIL, now=UNTIL - 1)
         self.assertEqual(first[0], again[0])
         self.assertLess(int(first[1][0][1]['timeUnixNano']), int(again[1][0][1]['timeUnixNano']))
+
+    def test_quantized_90day_and_positive_subnormal_are_not_zero_or_rejected(self):
+        seconds = (0, math.ulp(0.0), 90 * 86400)
+        self.store.ingest([sample(i, UNTIL - 100, v * 1000) for i, v in enumerate(seconds)])
+        snap = self.assert_population()
+        buckets = values(snap, 'bucket_count')
+        self.assertEqual(sum(n for _, n in buckets), 3)
+        self.assertEqual(sum(n for a, n in buckets if a['vmrange'] == '0...0'), 1)
+        self.assertEqual(len(buckets), 3)
+
+    def test_unrepresentable_unit_conversion_is_incomplete_not_a_fake_zero(self):
+        self.store.ingest([sample(1, UNTIL - 100, math.ulp(0.0))])
+        snap = canonical.snapshot(self.store, UNTIL)
+        self.assertEqual(values(snap, 'complete')[0][1], 0)
+        self.assertFalse(values(snap, 'bucket_count'))
 
     def test_opt_in_is_strict_and_state_file_never_redirects_population(self):
         import sys
@@ -139,7 +160,7 @@ class Canonical(unittest.TestCase):
                            for i, (m, host, b, n) in enumerate(rows) for j in [0]])
         canonical.snapshot(self.store, UNTIL)
         state = self.store.meta_get(canonical.METADATA_NAME)
-        reserved = 3 + len(state['admitted']) + len(state['metrics'])
+        reserved = 3 + len(state['admitted']) + 3 * len(state['metrics'])
         self.store.observe_export_histograms([('hermes_latency_seconds', {'metric': 'arrival', 'host': 'host'}, 1)])
         arrival = self.store.meta_get('otlp.histogram.v3')
         self.assertLessEqual(reserved + arrival['physical'], 1600)
@@ -151,4 +172,4 @@ class Canonical(unittest.TestCase):
         raw, snap = canonical.update(raw, rows, 0, UNTIL, UNTIL)
         self.assertEqual(len(snap[1]), canonical.MAX_SERIES)
         self.assertLess(len(canonical.encode(canonical.payload(snap))), 256 * 1024)
-        self.assertEqual(len(json.loads(raw)['admitted']) + len(json.loads(raw)['metrics']) + 3, canonical.MAX_SERIES)
+        self.assertEqual(len(json.loads(raw)['admitted']) + 3 * len(json.loads(raw)['metrics']) + 3, canonical.MAX_SERIES)
