@@ -974,6 +974,30 @@ def test_board_lane_stale_visible_session_click_pushes_trusted_and_fresh_immedia
         lane.close()
 
 
+def test_board_lane_proactively_refreshes_visible_session_at_half_ttl(monkeypatch):
+    monkeypatch.setenv('HERMES_PANEL_BOARD_VISIBLE_ONLY', '1')
+    f, r, pushed, t = make()
+    f.changes(['S1'])
+    lane = feedmod.BoardLane(f, lambda: r)
+    try:
+        # At 50% of FULL_EVERY_S (30s for 60s TTL), a visible chat still has 30s of
+        # headroom before client expiry; BoardLane must proactively refresh it now
+        # rather than waiting until 45s where 15-25s batch latency crosses 60s.
+        t['now'] += feedmod.FULL_EVERY_S * 0.5
+        assert f._bundle_fresh('S1', t['now'])
+        pushed.clear()
+        f.changes_packet([], subscriber='panel-1', visible_session='S1')
+        lane.service()
+        for worker in list(lane.active.values()):
+            worker.join(2)
+            assert not worker.is_alive()
+        lane.service()
+        assert f.bundles['S1']['bundle']['computed_at'] == t['now']
+        assert f._bundle_fresh('S1', t['now'])
+    finally:
+        lane.close()
+
+
 def test_refresh_targets_survive_resume_make_due_immediate_and_source_coordinator_stays_guarded():
     old, r, pushed, t = make()
     old.changes(['S1'])
