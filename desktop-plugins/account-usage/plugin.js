@@ -32,8 +32,48 @@
  */
 
 import { atom, cn, host, Popover, PopoverContent, PopoverTrigger, STATUSBAR_AREAS, useValue } from '@hermes/plugin-sdk'
-import { useEffect, useRef, useState } from 'react'
+import { createElement as grafanaElement, useEffect, useRef, useState } from 'react'
 import { jsx, jsxs } from 'react/jsx-runtime'
+
+// Desktop disk plugins are single-file modules (no relative imports). All six HUD
+// links read the same LOCAL Desktop setting, independent of the selected gateway.
+export const GRAFANA_UID = 'hermes-llm-quota'
+export function grafanaDashboardUrl(base) {
+  if (typeof base !== 'string' || !base.trim()) return null
+  try {
+    const url = new URL(base.trim())
+    if (!['https:', 'http:'].includes(url.protocol) || url.username || url.password || url.search || url.hash) return null
+    return `${url.href.replace(/\/+$/, '')}/d/${GRAFANA_UID}?from=now-24h`
+  } catch { return null }
+}
+
+let grafanaOs
+export function GrafanaLink() {
+  const [url, setUrl] = useState(null)
+  const [error, setError] = useState(false)
+  useEffect(() => {
+    let disposed = false
+    Promise.resolve().then(() => globalThis.window?.hermesDesktop?.api({
+      connectionId: 'local', method: 'GET', path: '/api/config'
+    })).then(config => {
+      if (!disposed) setUrl(grafanaDashboardUrl(config?.telemetry?.grafana_url))
+    }).catch(() => { if (!disposed) setUrl(null) })
+    return () => { disposed = true }
+  }, [])
+  if (!url) return null
+  return grafanaElement('div', { style: { marginTop: 8, fontSize: 11, color: 'var(--ui-text-secondary)' } },
+    grafanaElement('a', { href: url, 'data-grafana-dashboard': GRAFANA_UID,
+      style: { textDecoration: 'underline', cursor: 'pointer' },
+      onClick: async e => {
+        e.preventDefault(); e.stopPropagation()
+        try { setError(!await grafanaOs?.openExternal(url)) }
+        catch { setError(true) }
+      }
+    }, 'Explore in Grafana ↗'),
+    error ? grafanaElement('span', { role: 'alert', style: { marginLeft: 8 } }, 'Could not open browser') : null)
+}
+// End Grafana link
+
 
 const ID = 'account-usage'
 // Safety net; pushes drive the live updates (was 30 s, which also drove a provider usage fetch every 2 min).
@@ -1516,6 +1556,7 @@ function UsageBar({ store, selectionStore, reconnectStore, disableStore }) {
       onFocusOutside: e => e.preventDefault(),
       children:
       jsxs('div', { style: { display: 'flex', flexDirection: 'column', gap: 10, padding: 4, fontSize: 12 }, children: [
+        jsx(GrafanaLink, {}),
         jsx(ForecastTable, { groups, hl: shown.slug, onPick: setHl }),
         jsx('div', { style: { borderTop: '1px solid var(--border)' } }),
         jsx(GroupPanel, { key: shown.slug, g: shown, selectionStore, selectionState, reconnectStore, reconnectState, disableStore, disableState }),
@@ -1589,6 +1630,7 @@ export default {
   name: 'Account Usage',
   description: 'Status-bar chips with per-account Claude / ChatGPT subscription usage, plus Grok (xAI) API status.',
   register(ctx) {
+    grafanaOs = ctx.os
     const style = document.createElement('style')
     style.textContent = CSS
     document.head.append(style)

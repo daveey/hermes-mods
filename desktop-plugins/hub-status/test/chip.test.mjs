@@ -12,6 +12,7 @@ export async function resolve(spec, ctx, next) {
     'export const cn = (...a) => a.filter(Boolean).join(" ");' +
     'export const Popover = "Popover", PopoverTrigger = "PopoverTrigger", PopoverContent = "PopoverContent";' +
     'export const STATUSBAR_AREAS = { right: "statusbar.right" }; export const useValue = a => a.get();'), shortCircuit: true }
+  if (spec === 'react') return { url: 'data:text/javascript,export const createElement=(type,props,...children)=>({type,props:{...props,children}});export const useState=v=>[v,()=>{}];export const useEffect=()=>{};', shortCircuit: true }
   if (spec === 'react/jsx-runtime') return { url: 'data:text/javascript,export const jsx=(type,props,key)=>({type,props,key});export const jsxs=(type,props,key)=>({type,props,key})', shortCircuit: true }
   return next(spec, ctx)
 }`))

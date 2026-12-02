@@ -7,7 +7,47 @@
 // Auto = weights follow quota (the gateway re-applies every 5 min). Mounted as a titleBar.tools.right item so the app's
 // own titlebar buttons stay on plugin pages.
 import { useQuery, useQueryClient, Popover, PopoverTrigger, PopoverContent } from '@hermes/plugin-sdk'
-import { createElement as h, useState, useEffect, useRef, useCallback } from 'react'
+import { createElement as h, createElement as grafanaElement, useState, useEffect, useRef, useCallback } from 'react'
+
+// Desktop disk plugins are single-file modules (no relative imports). All six HUD
+// links read the same LOCAL Desktop setting, independent of the selected gateway.
+export const GRAFANA_UID = 'hermes-llm-quota'
+export function grafanaDashboardUrl(base) {
+  if (typeof base !== 'string' || !base.trim()) return null
+  try {
+    const url = new URL(base.trim())
+    if (!['https:', 'http:'].includes(url.protocol) || url.username || url.password || url.search || url.hash) return null
+    return `${url.href.replace(/\/+$/, '')}/d/${GRAFANA_UID}?from=now-24h`
+  } catch { return null }
+}
+
+let grafanaOs
+export function GrafanaLink() {
+  const [url, setUrl] = useState(null)
+  const [error, setError] = useState(false)
+  useEffect(() => {
+    let disposed = false
+    Promise.resolve().then(() => globalThis.window?.hermesDesktop?.api({
+      connectionId: 'local', method: 'GET', path: '/api/config'
+    })).then(config => {
+      if (!disposed) setUrl(grafanaDashboardUrl(config?.telemetry?.grafana_url))
+    }).catch(() => { if (!disposed) setUrl(null) })
+    return () => { disposed = true }
+  }, [])
+  if (!url) return null
+  return grafanaElement('div', { style: { marginTop: 8, fontSize: 11, color: 'var(--ui-text-secondary)' } },
+    grafanaElement('a', { href: url, 'data-grafana-dashboard': GRAFANA_UID,
+      style: { textDecoration: 'underline', cursor: 'pointer' },
+      onClick: async e => {
+        e.preventDefault(); e.stopPropagation()
+        try { setError(!await grafanaOs?.openExternal(url)) }
+        catch { setError(true) }
+      }
+    }, 'Explore in Grafana ↗'),
+    error ? grafanaElement('span', { role: 'alert', style: { marginLeft: 8 } }, 'Could not open browser') : null)
+}
+// End Grafana link
+
 
 export const POLL_MS = 60000
 export const KEY_COMMIT_MS = 400
@@ -181,6 +221,7 @@ export function Panel({ ctx, snap, draft, setDraft, error, setError }) {
   })
   const knobLeft = sum.traffic[ANT] || 0
   return h('div', { className: `llms-panel${dragging ? ' drag' : ''}`, role: 'group', 'aria-label': 'LLM split' },
+    h(GrafanaLink),
     h('table', null, h('tbody', null, rows)),
     h('div', { className: 'llms-row' }, h('div', { className: 'llms-lab' }, 'Quota'),
       sum.hasQuota
@@ -332,6 +373,7 @@ export default {
   name: 'LLM split',
   description: 'Titlebar chip: Claude/GPT quota share vs traffic split; drag to set it, or let it follow quota.',
   register(ctx) {
+    grafanaOs = ctx.os
     const style = document.createElement('style')
     style.textContent = CSS + `.llms-tool{width:calc(${CHIP_SPAN}*var(--titlebar-control-size,24px))!important;padding:0!important}`
     document.head.append(style)

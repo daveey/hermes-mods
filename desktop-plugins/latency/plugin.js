@@ -1,6 +1,46 @@
 // Ledger: server-owned quantiles and counts; renderer emits identifier-only spans.
 import { host, useValue, useQuery, useQueryClient, STATUSBAR_AREAS, PALETTE_AREA, TRANSCRIPT_DIRECTIVE_AREA, Popover, PopoverTrigger, PopoverContent, Dialog, DialogContent, DialogTitle } from '@hermes/plugin-sdk'
-import { createElement as h, useState, useEffect, useRef } from 'react'
+import { createElement as h, createElement as grafanaElement, useState, useEffect, useRef } from 'react'
+
+// Desktop disk plugins are single-file modules (no relative imports). All six HUD
+// links read the same LOCAL Desktop setting, independent of the selected gateway.
+export const GRAFANA_UID = 'hermes-latency'
+export function grafanaDashboardUrl(base) {
+  if (typeof base !== 'string' || !base.trim()) return null
+  try {
+    const url = new URL(base.trim())
+    if (!['https:', 'http:'].includes(url.protocol) || url.username || url.password || url.search || url.hash) return null
+    return `${url.href.replace(/\/+$/, '')}/d/${GRAFANA_UID}?from=now-24h`
+  } catch { return null }
+}
+
+let grafanaOs
+export function GrafanaLink() {
+  const [url, setUrl] = useState(null)
+  const [error, setError] = useState(false)
+  useEffect(() => {
+    let disposed = false
+    Promise.resolve().then(() => globalThis.window?.hermesDesktop?.api({
+      connectionId: 'local', method: 'GET', path: '/api/config'
+    })).then(config => {
+      if (!disposed) setUrl(grafanaDashboardUrl(config?.telemetry?.grafana_url))
+    }).catch(() => { if (!disposed) setUrl(null) })
+    return () => { disposed = true }
+  }, [])
+  if (!url) return null
+  return grafanaElement('div', { style: { marginTop: 8, fontSize: 11, color: 'var(--ui-text-secondary)' } },
+    grafanaElement('a', { href: url, 'data-grafana-dashboard': GRAFANA_UID,
+      style: { textDecoration: 'underline', cursor: 'pointer' },
+      onClick: async e => {
+        e.preventDefault(); e.stopPropagation()
+        try { setError(!await grafanaOs?.openExternal(url)) }
+        catch { setError(true) }
+      }
+    }, 'Explore in Grafana ↗'),
+    error ? grafanaElement('span', { role: 'alert', style: { marginLeft: 8 } }, 'Could not open browser') : null)
+}
+// End Grafana link
+
 
 export const RANGES = ['24h', '7d', '30d', '90d']
 export const UI_METRICS = ['ui.session_switch', 'ui.new_session', 'ui.card_create', 'ui.card_read', 'ui.decision_submit']
@@ -443,7 +483,7 @@ export function LedgerSurface({ ctx }) {
     h(Popover, { open: hover && !panel, onOpenChange: setHover },
       h(PopoverTrigger, { asChild: true }, h('button', { className: 'hermes-latency lat-chip', type: 'button', 'aria-label': 'Latency', onPointerEnter: enter, onPointerLeave: leave, onFocus: enter, onBlur: leave, onClick: () => show() }, h('b', null, 'Latency'), h(Spark, { points: chip?.spark, width: 44, height: 14 }), h('span', { className: 'lat-bad', 'data-testid': 'latency-count', title: 'Metrics more than 2× target (24h p90)' }, chip ? chip.over_target_count : '—'))),
       h(PopoverContent, { className: 'hermes-latency lat-pop', side: 'top', align: 'end', sideOffset: 6, collisionPadding: 8, sticky: 'always', onPointerEnter: enter, onPointerLeave: leave, onFocus: enter, onBlur: leave, onOpenAutoFocus: e => e.preventDefault(), onCloseAutoFocus: e => e.preventDefault(), 'data-testid': 'latency-popover' },
-        h('header', null, 'Latency · worst vs target · 24h p90'), chip?.worst.map(row => h('button', { className: 'lat-pop-row', key: row.id, onClick: () => show(row.id, 'ledger') }, h('span', { className: 'lat-name' }, h(Dot, { status: row.status }), row.label), h('span', { className: `lat-value lat-${row.status}` }, duration(row.p90)), h(Spark, { points: row.spark, target: row.target_p90 }))), chip?.worst.length === 0 && h('p', { className: 'lat-muted' }, 'not measured yet'))),
+        h(GrafanaLink), h('header', null, 'Latency · worst vs target · 24h p90'), chip?.worst.map(row => h('button', { className: 'lat-pop-row', key: row.id, onClick: () => show(row.id, 'ledger') }, h('span', { className: 'lat-name' }, h(Dot, { status: row.status }), row.label), h('span', { className: `lat-value lat-${row.status}` }, duration(row.p90)), h(Spark, { points: row.spark, target: row.target_p90 }))), chip?.worst.length === 0 && h('p', { className: 'lat-muted' }, 'not measured yet'))),
     h(Dialog, { open: panel, onOpenChange: setPanel }, h(DialogContent, { className: 'hermes-latency lat-dialog', 'aria-describedby': undefined }, h(LedgerPanel, { ctx, payload: query.data, range, setRange, selected, setSelected, live: query.live, error: query.isError, retry: query.refetch, view, setView, gatewayData: gwQuery.data, gatewayError: gwQuery.isError, retryGateway: gwQuery.refetch, gatewayTargets: targets, gatewayTarget: activeTarget, setGatewayTarget }))))
 }
 
@@ -494,6 +534,7 @@ function WatchCard({ ctx, proposal, streaming }) {
 export default {
   id: 'latency', name: 'Latency',
   register(ctx) {
+    grafanaOs = ctx.os
     const style = document.createElement('style'); style.textContent = CSS; document.head.appendChild(style)
     ctx.register({ id: 'watch-definition', area: TRANSCRIPT_DIRECTIVE_AREA, data: { name: 'latency-watch', render: props => h(WatchProposal, { ...props, ctx }) } })
     ctx.register({ id: 'chip', area: STATUSBAR_AREAS.right, order: 8, render: () => h(LedgerSurface, { ctx }) })
