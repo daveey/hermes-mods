@@ -128,6 +128,12 @@ def cycle(root, store=None, now=None, include_github=True):
     collect('journals', lambda: collectors.collect_journals(paths, store, selected_journal, now, host, gateway))
     if include_github and config.get('github'):
         collect('github', lambda: github.collect_github(root, store, definitions, config['github'], since, now, host, gateway))
+    # Export failure must not prevent pruning or last_cycle bookkeeping.
+    try:
+        from .exporter import export_metrics
+        export_metrics(store=store)
+    except Exception:
+        pass
     store.prune(now)
     result = dict(at=now, counts=counts, errors=errors)
     store.meta_set('last_cycle', result)

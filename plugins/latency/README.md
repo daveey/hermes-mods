@@ -357,7 +357,7 @@ query, prompts or response bodies are logged. No OTel SDK dependency.
 Observations come only from rows the store reports as *newly inserted*, so
 replays, retries and the HTTP ↔ journal double door cannot double count.
 Counters, bucket counts, the admission list, start timestamp and resource ID
-are persisted together under `otlp.histogram.v2` in the **authoritative Ledger
+are persisted together under `otlp.histogram.v3` in the **authoritative Ledger
 store**, not in Python process memory. SQLite uses `BEGIN IMMEDIATE` (250 ms
 lock budget); PostgreSQL uses a non-waiting transaction advisory lock. Every
 worker sharing that store updates the same cumulative counters, even after
@@ -365,41 +365,39 @@ restart. Independent cumulative streams are never summed into one identity.
 Committed snapshots have strictly increasing millisecond timestamps, including
 across wall-clock rollback, so out-of-order HTTP arrivals do not overwrite a
 newer counter with an older value. A failed snapshot delivery is not retried;
-the next observation touching the same series repairs its cumulative total.
+every subsequent snapshot includes all rows, including idle sampler ticks,
+so a later successful delivery repairs cumulative totals without new observations.
 A crash or lock failure between Ledger admission and aggregation may lose an
 observation; export is best-effort, not an atomic delivery/outbox guarantee.
 
-**Fleet/churn budget:** use exactly **one persistent aggregation store per
-metrics destination**: route fleet telemetry to its ingestion endpoint, or
-have gateway processes share the same PostgreSQL database. Do not enable
-independent local SQLite exporters fleet-wide to the same destination. The
-budget is **90 lifetime logical label sets across both histogram names**,
-including host labels. Admission never evicts, expires or replaces a label
-set; excess/churn labels lose export without affecting Ledger ingestion.
-The 85-label-set reference fleet fits with five spare slots. There are 526
-explicit bounds (including an exact-zero edge and a lower guard edge), so VM
-expands each label set into **527 buckets + sum + count = 529 physical series**.
-Thus that fleet emits **85 × 529 = 44,965**, with an enforced per-domain maximum
-of **90 × 529 = 47,610**, below a 50,000-series fleet budget. Any number of
-process restarts adds **zero** identities or series. Multiple independent
-stores multiply this budget; topology is a deployment prerequisite, not an
-in-process claim that this plugin discovers or polices other exporters.
-Preserve the metadata when migrating/backing up the authoritative database.
-Deleting/restoring stale metadata or replacing its store is **not** supported
-process churn: it creates a new aggregation generation (or replays old
-counter timestamps). Review retention/overlap before doing so. Existing v1
-process-ID series age out according to backend retention; this change cannot
-retroactively remove them or claim the transition's total is below the budget.
+**Per-store/churn budget:** at most **90 lifetime logical label sets** across
+both metric names, including all host labels, and **1,600 physical series**.
+Each logical labelset reserves count, sum and exact-zero bucket (three series),
+then each newly occupied positive bucket consumes one more. Admissions never
+evict or expire. The budget includes every resource/host labelset owned by this
+database; separate databases multiply it. Deployment inventory must independently
+prove the number of store origins before making a fleet-wide budget claim.
+Preserve metadata during backups/migrations. Deleting it creates a new resource
+UUID and counter generation. The v3 metadata is a new generation; old explicit
+histogram series remain until receiver retention removes them.
 
-Geometric bucket ratio is 1.045. Supported positive observations are **0.1 ms
-through the last finite bound (~11 days)**; zero is exact. Smaller positives,
-negative/non-finite values and overflows are dropped, never clamped into
-unbounded tail buckets. `histogram_quantile` p50/p90 for the **exported population**
-stays within 5% of Ledger quantiles of that population (random distributions
-and every bucket edge are tested); losses/admission limits can of course make
-that population differ from the complete Ledger. `_sum` is exact for exported
-observations. This is a persistent live-admission stream, not the 90-day
-reconstruction served by `GET /v1/metrics`.
+Histograms use OTLP **exponentialHistogram**, fixed **scale 5**, cumulative
+temporality and `zero_threshold=0`. Only exact zero increments zero_count.
+Every positive finite float through **90 days** is representable, including
+subnormals; there is no tiny-value floor. Buckets use
+`ceil(log2(seconds) * 32) - 1`, with boundary-safe float comparisons.
+State is sparse; protobuf positive buckets use bounded offsets with zero counts
+between occupied buckets. The receiver must emit only occupied buckets for this
+physical-series accounting to apply (deployment acceptance must verify this).
+
+Dropped observations are visible in persisted `otlp.histogram.v3` metadata:
+`drops.range` counts invalid/non-finite/negative/over-90-day observations and
+sum overflow; `drops.cap` counts logical or physical admission failures.
+Drops do not change count/sum/buckets. These counters are metadata, not additional
+exported metric series. Never assert Ledger parity without checking these drops
+and delivery/aggregation failures. Quantile tests apply to the **exported
+population**; cap losses can make it differ from the complete Ledger.
+This is a live-admission stream, not the 90-day reconstruction API.
 
 Do **not** switch these metrics to delta temporality to remove identity.
 VictoriaMetrics' inspected [OTLP decoder at c75a237](https://github.com/VictoriaMetrics/VictoriaMetrics/blob/c75a237ad22c784ea65b9ec4795c7afdf8cab19f/lib/protoparser/opentelemetry/pb/pb.go#L971-L1001)

@@ -1,8 +1,4 @@
-"""Persistent fleet histogram state; transactions, not process IDs, own counters.
-
-One authoritative Ledger store must serve a metrics destination. Its lifetime
-admission list is never evicted: host/metric churn cannot create new VM series.
-"""
+"""Persistent sparse exponential histograms, owned by a database, not a process."""
 import bisect
 import json
 import math
@@ -10,60 +6,68 @@ import time
 import uuid
 from typing import Any
 
-METADATA_NAME = 'otlp.histogram.v2'
+METADATA_NAME = 'otlp.histogram.v3'
 MAX_SERIES = 90
+PHYSICAL_SERIES = 1600
+SCALE = 5
+MAX_SECONDS = 90 * 86400
+# Compare normalized floats rather than rounding log2 near exact boundaries.
+_EDGES = [math.exp2(i / 32) for i in range(32)]
 
 
-def _bounds():
-    edges, value = [0.0, 1e-4 / 1.045], 1e-4
-    while value < 1e6:
-        edges.append(float('%.5g' % value))
-        value *= 1.045
-    return edges
-
-
-BOUNDS = _bounds()
-PHYSICAL_SERIES = MAX_SERIES * (len(BOUNDS) + 3)
-assert PHYSICAL_SERIES <= 50000
+def bucket_index(value):
+    """ceil(log2(value)*32)-1, including subnormals and exact powers of two."""
+    mantissa, exponent = math.frexp(value)
+    return (exponent - 1) * 32 + bisect.bisect_left(_EDGES, mantissa * 2) - 1
 
 
 def update(raw, observations):
-    """Called under a cross-process DB write lock. Return state and snapshot.
+    """Called under the store write lock; admissions and drops never expire.
 
-    Out-of-range observations are deliberately lost, never clamped: an open
-    overflow/underflow bucket cannot promise relative quantile accuracy.
+    Reserve count, sum and zero bucket for every logical labelset, plus one
+    physical series per occupied positive bucket. Resource identity is fixed
+    for the lifetime of this metadata; all host labelsets share its budget.
     """
-    state: dict[str, Any] = json.loads(raw) if raw else dict(origin=uuid.uuid4().hex, start=time.time_ns(), at=0, rows={})
-    touched = set()
+    state: dict[str, Any] = json.loads(raw) if raw else dict(origin=uuid.uuid4().hex, start=time.time_ns(),
+                                            at=0, rows={}, physical=0, drops={'range': 0, 'cap': 0})
     for name, labels, seconds in observations:
         if (name not in ('hermes_latency_seconds', 'hermes_turn_stage_seconds')
                 or not isinstance(seconds, (int, float)) or isinstance(seconds, bool)
-                or not math.isfinite(seconds) or seconds < 0
-                or (seconds != 0 and not BOUNDS[2] <= seconds <= BOUNDS[-1])):
+                or not math.isfinite(seconds) or not 0 <= seconds <= MAX_SECONDS):
+            state['drops']['range'] += 1
             continue
         key = json.dumps([name, sorted(labels.items())], separators=(',', ':'))
-        row: dict[str, Any] | None = state['rows'].get(key)
-        if row is None:
-            if len(state['rows']) >= MAX_SERIES:
-                continue
-            row = state['rows'][key] = dict(counts=[0] * (len(BOUNDS) + 1), count=0, sum=0.0)
-        total = row['sum'] + seconds
-        if not math.isfinite(total):
+        row = state['rows'].get(key)
+        index = str(bucket_index(seconds)) if seconds else None
+        cost = (3 if row is None else 0) + int(index is not None and (row is None or index not in row['buckets']))
+        if ((row is None and len(state['rows']) >= MAX_SERIES)
+                or state['physical'] + cost > PHYSICAL_SERIES):
+            state['drops']['cap'] += 1
             continue
-        row['counts'][bisect.bisect_left(BOUNDS, seconds)] += 1
+        total = (row['sum'] if row else 0.0) + seconds
+        if not math.isfinite(total):
+            state['drops']['range'] += 1
+            continue
+        if row is None:
+            row = state['rows'][key] = dict(buckets={}, zero=0, count=0, sum=0.0)
+        state['physical'] += cost
+        if index is None:
+            row['zero'] += 1
+        else:
+            row['buckets'][index] = row['buckets'].get(index, 0) + 1
         row['count'] += 1
         row['sum'] = total
-        touched.add(key)
-    # VM stores millisecond timestamps. Distinct committed snapshots must not
-    # collide even when different workers race or their wall clocks go backwards.
     state['at'] = max(time.time_ns() // 1000000, state['at'] + 1)
     points = []
-    for key in sorted(touched):
+    # All rows, even on an empty sampler tick: repairs lost queue deliveries.
+    for key, saved in sorted(state['rows'].items()):
         name, labels = json.loads(key)
-        saved = state['rows'][key]
+        buckets = {int(k): v for k, v in saved['buckets'].items()}
+        lower, upper = (min(buckets), max(buckets)) if buckets else (0, -1)
         points.append((name, dict(
             attributes=[{'key': k, 'value': {'stringValue': v}} for k, v in labels],
             startTimeUnixNano=str(state['start']), timeUnixNano=str(state['at'] * 1000000),
-            count=str(saved['count']), sum=saved['sum'], bucketCounts=[str(n) for n in saved['counts']],
-            explicitBounds=BOUNDS)))
+            count=str(saved['count']), sum=saved['sum'], scale=SCALE,
+            zeroCount=str(saved['zero']), zeroThreshold=0.0,
+            positive={'offset': lower, 'bucketCounts': [str(buckets.get(i, 0)) for i in range(lower, upper + 1)]})))
     return json.dumps(state, separators=(',', ':'), allow_nan=False), (state['origin'], points)

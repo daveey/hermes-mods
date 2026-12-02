@@ -73,7 +73,7 @@ class PersistentHistogram(unittest.TestCase):
         points = sorted((snapshot[1][0][1] for _, snapshot in successful), key=lambda p: int(p['timeUnixNano']))
         self.assertEqual([int(p['count']) for p in points], list(range(1, len(successful) + 1)))
         self.assertEqual(points[-1]['sum'], sum(value for value, _ in successful))
-        self.assertEqual(sum(map(int, points[-1]['bucketCounts'])), len(successful))
+        self.assertEqual(sum(map(int, points[-1]['positive']['bucketCounts'])), len(successful))
         result.close()
         result.join_thread()
 
@@ -85,24 +85,26 @@ class PersistentHistogram(unittest.TestCase):
                 self.assertEqual(len(snapshot[1]), 90)
                 origin = snapshot[0]
             else:
-                self.assertEqual(snapshot, (origin, []))
+                self.assertEqual(snapshot[0], origin)
+                self.assertEqual(len(snapshot[1]), 90)
         raw = self.store.meta_get(histogram.METADATA_NAME)
         self.assertEqual(len(raw['rows']), 90)
-        self.assertEqual(90 * (len(histogram.BOUNDS) + 3), 47610)
+        self.assertEqual(raw['physical'], 360)
+        self.assertEqual(raw['drops']['cap'], 210)
 
     def test_dropped_snapshot_is_repaired_not_retried_and_is_cumulative_protobuf(self):
         with patch.object(exporter, '_target', return_value=('http://collector/v1/traces', '')), \
              patch.object(exporter, '_submit', side_effect=[False, True]) as submit:
             self.assertFalse(exporter.export_metrics(stage_observations=[('s', 'h', 1)], store=self.store))
-            self.assertTrue(exporter.export_metrics(stage_observations=[('s', 'h', 2)], store=self.store))
+            self.assertTrue(exporter.export_metrics(store=self.store))
         self.assertEqual(submit.call_count, 2)
         from proto_decode import decode
         encoder = importlib.import_module(api.pkg().__name__ + '.otlp_metrics')
         body = decode(encoder.encode(json.loads(submit.call_args.args[1])))
         metric = body['resourceMetrics'][0]['scopeMetrics'][0]['metrics'][0]
-        self.assertEqual(metric['histogram']['aggregationTemporality'], 2)
-        self.assertEqual(metric['histogram']['dataPoints'][0]['count'], '2')
-        self.assertEqual(metric['histogram']['dataPoints'][0]['sum'], 3)
+        self.assertEqual(metric['exponentialHistogram']['aggregationTemporality'], 2)
+        self.assertEqual(metric['exponentialHistogram']['dataPoints'][0]['count'], '1')
+        self.assertEqual(metric['exponentialHistogram']['dataPoints'][0]['sum'], 1)
 
     def test_clock_rollback_does_not_create_equal_or_backwards_vm_timestamps(self):
         with patch.object(histogram.time, 'time_ns', return_value=1000000000):
@@ -113,7 +115,7 @@ class PersistentHistogram(unittest.TestCase):
 
     def test_out_of_range_is_loss_not_clamping_and_zero_is_exact(self):
         _, points = self.store.observe_export_histograms([observation(v) for v in
-            (-1, float('nan'), float('inf'), 1e-9, 1e12, True, 0)])
+            (-1, float('nan'), float('inf'), 1e12, True, 0)])
         point = points[0][1]
         self.assertEqual(point['count'], '1')
         self.assertEqual(quantile(point, .5), 0)
@@ -129,9 +131,9 @@ class PersistentHistogram(unittest.TestCase):
         self.assertIsNone(self.store.meta_get(histogram.METADATA_NAME))
 
     def test_discrete_percentiles_stay_within_five_percent_at_all_edges(self):
-        for value in histogram.BOUNDS[2:]:
+        for value in [2 ** (i / 32) for i in range(-320, 700)]:
             for sample in (value, value * (1 + 1e-8)):
-                if sample > histogram.BOUNDS[-1]:
+                if sample > histogram.MAX_SECONDS:
                     continue
                 _, snapshot = histogram.update(None, [observation(sample)] * 100)
                 point = snapshot[1][0][1]
