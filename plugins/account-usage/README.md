@@ -23,7 +23,11 @@ email, id, model, prompt, error text or credential appears in metric labels.
 - `hermes_llm_quota_runway_censored{provider}`: 1 when the learned forecast never exhausts
   within 168 hours. In that case runway is a 604800-second LOWER BOUND, not an exact
   exhaustion time or an infinite claim. Use this flag when checking forecast parity.
-- `hermes_llm_quota_observed_timestamp_seconds{provider}`: last complete usage collection.
+- `hermes_llm_quota_observed_timestamp_seconds{provider}`: oldest contributing enabled account snapshot (`fetched_at`), not collection time.
+  Missing, nonfinite, future or >300s-old source times omit the entire provider.
+  Forecast/history recording uses this same observation time, so a failed refresh
+  cannot turn retained cache into new observations. The projection is as of that
+  bounded snapshot time (the same model as the panel, at most 300s behind collection).
 - `hermes_llm_quota_collector_up`: collection snapshot younger than 180 seconds. Stale
   snapshots expose no quota gauges. A fresh cache with unknown usage can still omit a provider.
 

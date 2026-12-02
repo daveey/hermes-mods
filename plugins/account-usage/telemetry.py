@@ -19,6 +19,7 @@ from pathlib import Path
 PROVIDERS = ("anthropic", "openai-codex")
 INTERVAL = 60
 MAX_AGE = 180
+SOURCE_MAX_AGE = 300
 REMAINING = "hermes_llm_quota_remaining_ratio"
 RUNWAY = "hermes_llm_quota_runway_seconds"
 
@@ -59,16 +60,25 @@ def collect(home, rows, mod, now):
             limited = any(w.get("scope") != "model" and 'fable' not in str(w.get('label', '')).lower()
                           and float(w.get('used_percent') or 0) >= 100 for w in windows)
             source_accounts = [{"id": provider, "label": row.get("name") or provider,
-                                "state": "limited" if limited else "ready", "windows": windows}]
+                                "state": "limited" if limited else "ready", "windows": windows,
+                                "observed_at": usage.get("observed_at")}]
         accounts = forecast_accounts(source_accounts or [])
         enabled = [a for a in accounts if not a["disabled"] and a["state"] != "unavailable"]
         # Partial/unknown usage must not look like full headroom or a depleted pool.
         if not enabled or any(a["week_used"] is None or not math.isfinite(float(a["week_used"])) for a in enabled):
             continue
-        fc = mod.forecast(home, provider, accounts, now)
+        # Use real snapshot time, never collection time. Retained cache after a
+        # failed refresh must neither pass source freshness nor add fake history.
+        stamps = [a.get("observed_at") for a in source_accounts
+                  if not a.get("disabled") and a.get("state") != "unavailable"]
+        if any(not isinstance(t, (int, float)) or not math.isfinite(t)
+               or not 0 <= now - t <= SOURCE_MAX_AGE for t in stamps):
+            continue
+        observed = min(stamps)
+        fc = mod.forecast(home, provider, accounts, observed)
         left = float(fc["left"]) / (100 * len(enabled))
         out.append(f'{REMAINING}{{provider="{provider}"}} {max(0, min(1, left)):.17g}')
-        out.append(f'hermes_llm_quota_observed_timestamp_seconds{{provider="{provider}"}} {now:.17g}')
+        out.append(f'hermes_llm_quota_observed_timestamp_seconds{{provider="{provider}"}} {observed:.17g}')
         # None runout on a learned projection means no exhaustion in the 168h horizon,
         # not zero runway and not a claim of unlimited quota. Export the lower bound plus
         # an explicit censor flag. Learning has NO runway sample.
@@ -143,7 +153,8 @@ def inventory_rows():
                 resets.append(datetime.fromtimestamp(until, timezone.utc).isoformat())
             a = {'id': identity, 'label': str(e.label or ''), 'state': state, 'windows': windows,
                  'resets_at': max(resets) if resets else None, 'limit_kind': kind,
-                 'disabled': is_credential_disabled(p, e)}
+                 'disabled': is_credential_disabled(p, e),
+                 'observed_at': snap.fetched_at.timestamp() if snap is not None else None}
             key = (_pool_entry_host(p, e), identity)
             rank = lambda a: ({'ready': 3, 'limited': 2, 'unknown': 1, 'unavailable': 0}[a['state']],
                               int(a['limit_kind'] == 'quota'))
