@@ -3250,7 +3250,13 @@ BUSY_ERROR = 'Session is busy with another turn; this decision is delivered auto
 OWNER_WAIT_ERROR = 'Its chat is not open in Desktop; this decision is delivered automatically when it is.'
 # prompt.admit refusals that mean "the owning chat is not loaded/attached right now", not a delivery failure.
 # Startup reconciliation runs before any chat loads, so it can only get these (t_01a199c0a2e3ea8b).
-_OWNER_WAIT_MARKERS = ('no unique live owner', 'is lazy or rotated', 'is detached')
+_OWNER_WAIT_MARKERS = (
+    'no unique live owner',
+    'is lazy or rotated',
+    'is detached',
+    'gateway_owner_unavailable',
+    'gateway_profile_unavailable',
+)
 
 
 def _redact_error(exc) -> str:

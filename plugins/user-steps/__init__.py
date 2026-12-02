@@ -1024,6 +1024,11 @@ def register(ctx) -> None:
 
         on_unload(close_readers)
     _register_clarify_early()
+    try:
+        from . import gateway_reconciler
+    except ImportError:
+        gateway_reconciler = _sib('gateway_reconciler')
+    gateway_reconciler.start(ctx, core_mod=core, cards_mod=cards_mod)
     ctx.register_hook("pre_final_gate", publication_buffer)
     ctx.register_hook("pre_llm_call", pre_llm_call)
     ctx.register_hook("transform_llm_output", transform_llm_output)
