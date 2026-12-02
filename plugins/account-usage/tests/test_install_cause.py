@@ -79,6 +79,19 @@ class InstallCause(test_execution.Execution):
         self.assertNotIn(SECRET, text)
         self.assertNotIn(DRIFT, text)
 
+    def test_repeated_register_deduplicates_seam_warning_once_per_process(self):
+        plugin = load_plugin('account_usage_cause_dedup')
+        ctx1, ctx2 = Ctx(), Ctx()
+        self.addCleanup(lambda: [fn() for fn in reversed(ctx1.cleanup + ctx2.cleanup)])
+        self.addCleanup(self.s._install_failures.clear)
+        self.s._install_failures.clear()
+        with patch.object(self.s, 'check_pins', side_effect=self.s.SelectionRejected('drift')), \
+                self.assertLogs(level=logging.DEBUG) as logs:
+            plugin.register(ctx1)
+            plugin.register(ctx2)
+        warnings = [line for line in logs.output if line.startswith('WARNING:') and 'Account selection is off' in line]
+        self.assertEqual(len(warnings), 1, f'expected exactly 1 WARNING per process, got: {warnings}')
+
     def test_pin_mismatch_keeps_the_drift_text_and_names_the_file(self):
         integration = self.integration()
         with self.assertRaises(self.s.SelectionRejected):

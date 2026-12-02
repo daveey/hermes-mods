@@ -296,8 +296,12 @@ def register(ctx):
             kind, where, _ = integration.failure
             log.info("account-usage: selection inactive here, install raised %s at %s", kind, where)
         else:
+            prev_error = getattr(selection, "_install_failures", {}).get(integration.home)
             integration.disable()
-            log.warning(integration.error)
+            if integration.error != prev_error:
+                log.warning(integration.error)
+            else:
+                log.debug(integration.error)
     mark("install")
     where = f"pid={os.getpid()} role={_process_role()}"
     if getattr(ctx, "_load_abandoned", False):
