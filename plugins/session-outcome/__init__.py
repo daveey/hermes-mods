@@ -786,7 +786,24 @@ def _handle(args: dict, session_id: str = "", tool_call_id: str = "", **_: Any) 
             _save_people(session_id, records)
         _note_call(session_id, _current_tool_call_id(tool_call_id))
         result.update(declared=True, outcome=outcome)
+        if spec["kind"] in ("wait", "done"):
+            result["superseded_decisions"] = []
+            try:
+                result["superseded_decisions"] = _load_sibling(
+                    "session_outcome_supersession", "session-outcome/supersession.py").retire(
+                        _user_steps(), session_id, spec["kind"])
+                if result["superseded_decisions"]:
+                    api.refresh_outcome(session_id, trigger="notice")
+            except Exception:
+                # Evidence/store failures retain asks, never infer an answer.
+                log.warning("session-outcome: decision supersession deferred", exc_info=True)
+                result["supersession_warning"] = "Decision retirement or status refresh deferred; inspect the current asks."
         if spec["kind"] == "decide" and made_steps:
+            try:
+                _load_sibling("session_outcome_supersession", "session-outcome/supersession.py").mark_declared(
+                    _user_steps(), session_id, made_steps)
+            except Exception:
+                log.warning("session-outcome: declaration provenance unavailable", exc_info=True)
             # Hand the agent each step's exact identity so a later approval UPGRADES this request instead of
             # publishing a second ask for the same decision (agent-d5fb2ec9c4: two Post tiles, one reply).
             result["requests"] = _step_identities(_user_steps(), session_id, made_steps)

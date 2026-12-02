@@ -17,6 +17,20 @@ Every non-archived chat should have exactly one stored outcome, and the sidebar 
 idleness. Core owns the storage and the derivation (`hermes_state_outcome`). This plugin lets the agent declare
 the outcome and feeds core the two things only plugins know: open user decisions and a summary judge.
 
+## Answered-in-chat decisions
+
+An accepted `wait` or `done` declaration can retire this chat's earlier
+`session_outcome` decide steps after a newer real user message, including a short
+reply such as “do it”. This is suppression only: it does not choose a button or
+grant execution permission. The result lists `superseded_decisions` with step,
+request and evidence message IDs. The canonical request is withdrawn by `agent`
+with reason `superseded by later <kind> outcome`, then its ledger step is resolved.
+Migration preserves the withdrawal. No reply, notice-only input, another session,
+recorded/pending button decisions, Kanban aliases, and current-turn re-declarations
+or citations keep the ask. Unavailable evidence retains it with a warning.
+`tests/test_supersession.py` exercises the real ActionStore and ledger;
+`tests/test_supersession_core.py` covers the actual outcome/status recomputation.
+
 ## Named-person dependencies versus passive watches
 
 A passive background watch with no action owed by anyone stays done (green eye).
