@@ -1166,12 +1166,25 @@ def ask(row, request=None):
               'choices': row.get('blocking_choices') or [],
               'why_human': ''}
     scope = obj(request.get('scope'))
+    has_v1_struct = _brief._has_v1_structural(
+        request if isinstance(request, dict) else {},
+        hr if isinstance(hr, dict) else {},
+        [c for c in (request.get('choices') or hr.get('choices') or []) if isinstance(c, dict)],
+    )
     if not hr:
         markdown = text(scope.get('markdown') or request.get('question'))
-        why = re.search(r'(?:^|\n)(Tried:[\s\S]*?)(?=\n\s*\n|\n\s*Situation:|$)', markdown, re.I)
-        hr = {'action': request.get('title') or request.get('question'), 'scope': markdown,
-              'choices': request.get('choices') or [],
-              'why_human': why[1] if why else ''}
+        if has_v1_struct:
+            hr = {
+                'action': request.get('title') or request.get('question'),
+                'scope': markdown,
+                'choices': request.get('choices') or [],
+                'why_human': text(request.get('why_human')),
+            }
+        else:
+            why = re.search(r'(?:^|\n)(Tried:[\s\S]*?)(?=\n\s*\n|\n\s*Situation:|$)', markdown, re.I)
+            hr = {'action': request.get('title') or request.get('question'), 'scope': markdown,
+                  'choices': request.get('choices') or [],
+                  'why_human': why[1] if why else ''}
     # Canonical choices control ordering/IDs; descriptions remain joined by their OWN letters.
     if request.get('choices'):
         hr = {**hr, 'choices': request['choices']}
@@ -1195,7 +1208,10 @@ def ask(row, request=None):
         else:
             out['key'] = 'question:' + ':'.join(str(obj(request.get('owner')).get(k) or '') for k in ('gatewayId', 'profile', 'storedSessionId')) + ':' + str(request.get('requestId') or request.get('ask_id') or '')
     action = text(hr.get('action'))
-    title = re.split(r'\b(?:unblock|yes)\s*(?:\([^)]*\))?\s*=', action, maxsplit=1, flags=re.I)[0].strip()
+    if has_v1_struct:
+        title = text(request.get('title') or hr.get('title') or action or request.get('question')).strip()
+    else:
+        title = re.split(r'\b(?:unblock|yes)\s*(?:\([^)]*\))?\s*=', action, maxsplit=1, flags=re.I)[0].strip()
     resolved_title = clean(title or request.get('title') or request.get('question')) or 'The exact step isn’t shown here.'
     # Pass choices via synthetic request shim when card-only Aurora row has blocking_choices
     # so brief.project_brief preserves real choice_ids on the projected options.
@@ -1205,8 +1221,12 @@ def ask(row, request=None):
     situation = projected['situation']
     tried = projected['tried']
     details: list[str] = []
-    if tried and len(tried) > 160:
-        details.append(tried)
+    if tried and (has_v1_struct or len(tried) > 160):
+        details.append(f'Tried: {tried}' if has_v1_struct and not tried.lower().startswith('tried:') else tried)
+    if projected.get('unblock_effect'):
+        details.append(f"Unblock: {projected['unblock_effect']}")
+    if projected.get('archive_effect'):
+        details.append(f"Archive: {projected['archive_effect']}")
     evidence = text(hr.get('evidence'))
     if evidence:
         details.append(evidence)
@@ -1222,9 +1242,12 @@ def ask(row, request=None):
         entry = dict(opt)
         cid = str(entry.get('choice_id') or '')
         c_meta = choices_by_id.get(cid, {})
-        c_action = c_meta.get('action') or c_meta.get('choice_action')
+        c_action = entry.get('choice_action') or c_meta.get('choice_action') or c_meta.get('action')
         if c_action:
             entry['choice_action'] = c_action
+        c_cost = entry.get('cost_estimate') or c_meta.get('cost_estimate')
+        if c_cost:
+            entry['cost_estimate'] = c_cost
         enriched_options.append(entry)
 
     brief_gaps = [text(g).strip() for g in (request.get('brief_gaps') or []) if isinstance(g, str) and text(g).strip()]
@@ -1248,6 +1271,10 @@ def ask(row, request=None):
         options=enriched_options,
         details=details,
     )
+    if has_v1_struct:
+        for extra_key in ('unblock_effect', 'archive_effect', 'recommended_choice_id', 'context'):
+            if projected.get(extra_key):
+                out[extra_key] = projected[extra_key]
     if request.get('state') == 'needs_context':
         # Incomplete ask (plan-less approval, or hollow/contextless card or chat ask): hide misleading
         # fallback buttons (e.g. lone "Request changes" or generic Unblock/Archive when the text asks A/B/C)

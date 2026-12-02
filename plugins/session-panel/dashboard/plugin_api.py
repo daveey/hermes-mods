@@ -953,29 +953,41 @@ class CoreReaders:
         return selected
 
     @staticmethod
-    def _aurora_primary() -> bool:
-        try:
-            from hermes_cli import aurora_kanban as _ak
-
-            return bool(_ak.is_primary())
-        except Exception:
-            return os.environ.get('HERMES_AURORA_PRIMARY', '').strip().lower() in ('1', 'true', 'yes', 'on')
+    def _env_aurora_primary() -> bool:
+        return os.environ.get('HERMES_AURORA_PRIMARY', '').strip().lower() in ('1', 'true', 'yes', 'on')
 
     @staticmethod
-    def _aurora_kanban_active() -> bool:
+    def _env_aurora_kanban() -> bool:
+        return os.environ.get('HERMES_AURORA_KANBAN', '').strip().lower() in ('1', 'true', 'yes', 'on')
+
+    @classmethod
+    def _aurora_primary(cls) -> bool:
         try:
             from hermes_cli import aurora_kanban as _ak
 
-            return bool(_ak.is_primary() or _ak.is_enabled())
-        except ImportError:
-            return (
-                os.environ.get('HERMES_AURORA_PRIMARY', '').strip().lower() in ('1', 'true', 'yes', 'on')
-                or os.environ.get('HERMES_AURORA_KANBAN', '').strip().lower() in ('1', 'true', 'yes', 'on')
-            )
+            is_prim = getattr(_ak, 'is_primary', None)
+            if callable(is_prim):
+                return bool(is_prim())
         except Exception:
-            if os.environ.get('HERMES_AURORA_PRIMARY', '').strip().lower() in ('1', 'true', 'yes', 'on'):
+            pass
+        return cls._env_aurora_primary()
+
+    @classmethod
+    def _aurora_kanban_active(cls) -> bool:
+        try:
+            from hermes_cli import aurora_kanban as _ak
+
+            is_prim = getattr(_ak, 'is_primary', None)
+            is_enab = getattr(_ak, 'is_enabled', None)
+            if callable(is_prim) or callable(is_enab):
+                return bool((callable(is_prim) and is_prim()) or (callable(is_enab) and is_enab()))
+        except ImportError:
+            pass
+        except Exception:
+            if cls._env_aurora_primary():
                 raise
             return False
+        return cls._env_aurora_primary() or cls._env_aurora_kanban()
 
     @staticmethod
     def _is_legacy_kanban_sqlite_path(path: Path) -> bool:
@@ -992,17 +1004,12 @@ class CoreReaders:
         if self._explicit_home() is None:
             primary = self._aurora_primary()
             try:
-                from hermes_cli import aurora_kanban as _ak
-                if _ak.is_primary() or _ak.is_enabled():
-                    return []
-            except ImportError:
-                if primary or os.environ.get('HERMES_AURORA_KANBAN', '').strip().lower() in ('1', 'true', 'yes', 'on'):
+                if self._aurora_kanban_active():
                     return []
             except Exception:
                 if primary:
                     log.error('session-panel aurora_kanban boards check failed under HERMES_AURORA_PRIMARY=1', exc_info=True)
                     raise
-                pass
         with self._boards_lock:
             if not self._boards_at:
                 if self._explicit_home() is not None:
@@ -1697,10 +1704,24 @@ class CoreReaders:
         primary = self._aurora_primary()
         try:
             from hermes_cli import aurora_kanban as _ak
-            if _ak.is_primary() or _ak.is_enabled():
-                return _ak.session_tasks_for_panel(list(ids), tuple(statuses))
+            is_prim = getattr(_ak, 'is_primary', None)
+            is_enab = getattr(_ak, 'is_enabled', None)
+            active = (
+                bool((callable(is_prim) and is_prim()) or (callable(is_enab) and is_enab()))
+                if (callable(is_prim) or callable(is_enab))
+                else (primary or self._env_aurora_kanban())
+            )
+            if active:
+                panel_fn = getattr(_ak, 'session_tasks_for_panel', None)
+                if callable(panel_fn):
+                    return panel_fn(list(ids), tuple(statuses))
+                try:
+                    return self._aurora_cp_session_tasks(list(ids), tuple(statuses))
+                except Exception:
+                    log.debug('session-panel aurora_cp _session_tasks failed', exc_info=True)
+                    return []
         except ImportError:
-            if primary or os.environ.get('HERMES_AURORA_KANBAN', '').strip().lower() in ('1', 'true', 'yes', 'on'):
+            if primary or self._env_aurora_kanban():
                 try:
                     return self._aurora_cp_session_tasks(list(ids), tuple(statuses))
                 except Exception:
@@ -2611,14 +2632,52 @@ class CoreReaders:
             cards[key] = value
         return copy.deepcopy(cards[key])
 
+    def _aurora_cp_card_detail(self, card_id: str, board: str):
+        """Fetch slim `{detail, board}` directly from Aurora Control Plane HTTP API when aurora_kanban lacks panel helpers."""
+        import runpy
+        cp = runpy.run_path(str(Path(__file__).resolve().parents[2] / 'aurora_cp.py'))
+        cfg = cp['config'](self._state_db.parent, enable_keys=('HERMES_AURORA_PRIMARY', *cp['DEFAULT_ENABLE_KEYS']))
+        if cfg is None:
+            return None
+        base_url, token = cfg
+        resp = cp['get_card'](base_url, token, str(card_id), timeout=5.0)
+        card = resp.get('card') if isinstance(resp, dict) and isinstance(resp.get('card'), dict) else (resp if isinstance(resp, dict) and resp.get('id') else None)
+        if not isinstance(card, dict) or not card.get('id'):
+            return None
+        detail = dict(card)
+        if isinstance(resp, dict):
+            if 'runs' in resp and 'runs' not in detail:
+                detail['runs'] = list(resp.get('runs') or [])
+            if 'comments' in resp and 'comments' not in detail:
+                detail['comments'] = list(resp.get('comments') or [])
+        resolved_board = str(detail.get('board') or detail.get('lane') or board or 'default')
+        return {'detail': detail, 'board': resolved_board}
+
     def _card(self, card_id: str, board: str):
         """A slim `/api/plugins/kanban/tasks/<id>` answer: `{detail, board}`, or None when no board has it."""
         if self._explicit_home() is None:
             primary = self._aurora_primary()
             try:
                 from hermes_cli import aurora_kanban as _ak
-                if _ak.is_primary() or _ak.is_enabled():
-                    return _ak.session_card_detail_for_panel(card_id, board=board or 'default')
+                is_prim = getattr(_ak, 'is_primary', None)
+                is_enab = getattr(_ak, 'is_enabled', None)
+                active = (
+                    bool((callable(is_prim) and is_prim()) or (callable(is_enab) and is_enab()))
+                    if (callable(is_prim) or callable(is_enab))
+                    else (primary or self._env_aurora_kanban())
+                )
+                if active:
+                    detail_fn = getattr(_ak, 'session_card_detail_for_panel', None)
+                    if callable(detail_fn):
+                        return detail_fn(card_id, board=board or 'default')
+                    return self._aurora_cp_card_detail(card_id, board or 'default')
+            except ImportError:
+                if primary or self._env_aurora_kanban():
+                    try:
+                        return self._aurora_cp_card_detail(card_id, board or 'default')
+                    except Exception:
+                        log.debug('session-panel aurora_cp _card failed for %s', card_id, exc_info=True)
+                        return None
             except Exception:
                 if primary:
                     log.error('session-panel aurora_kanban _card failed under HERMES_AURORA_PRIMARY=1 for %s (no SQLite fallback)', card_id, exc_info=True)

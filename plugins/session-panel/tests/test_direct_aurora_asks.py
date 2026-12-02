@@ -185,6 +185,8 @@ def fake_cp(monkeypatch, tmp_path):
     monkeypatch.setenv('HERMES_AURORA_PRIMARY', '1')
     monkeypatch.setenv('HERMES_AURORA_CP_URL', cp.url)
     monkeypatch.setenv('HERMES_CONTROL_PLANE_TOKEN', cp.token)
+    monkeypatch.setenv('HERMES_AURORA_CP_TOKEN', cp.token)
+    monkeypatch.setenv('HERMES_CP_API_TOKEN', cp.token)
     try:
         yield cp
     finally:
@@ -605,3 +607,136 @@ def test_decision_refresh_uses_local_on_decision_without_user_steps(fake_cp, tmp
         assert data['rev'] == 7
         assert data['bundle']['session'] == 'local-sess-1'
         assert called_user_steps == []
+
+
+def test_structural_v1_ask_projects_with_zero_regex_parsing(monkeypatch):
+    aa = _load('_sp_direct_aa_v1', 'aurora_asks.py')
+    brief = _load('_sp_direct_brief_v1', 'brief.py')
+    model_mod = _load('_sp_direct_model_v1', 'model.py')
+    monkeypatch.setattr(model_mod, '_brief', brief)
+
+    # Poison every regex-based legacy parser function to prove structural v1 calls ZERO regex parsers!
+    for legacy_fn in ('parse_brief', 'sections', 'options', 'synthesize_situation', 'extract_questions', '_why_parts'):
+        monkeypatch.setattr(brief, legacy_fn, lambda *a, _fn=legacy_fn, **kw: pytest.fail(f'unexpected regex call {_fn}'))
+
+    raw_ask = {
+        'id': 'ask_struct_01',
+        'session_id': 'sess-struct',
+        'card_id': 't_struct01',
+        'ask_kind': 'decision',
+        'title': 'Decide how to finish testing the Mac app fix (PR 1697)',
+        'situation': 'The Mac app idle-screen fix is merged; 3 of 4 checks passed and the last check needs a restart.',
+        'tried': 'Attached to the test app (exited) and checked read-only state without restarting.',
+        'why_human': 'Allow a Desktop restart, or accept 3 of 4 checks.',
+        'if_skipped': 'Card stays blocked in Needs you.',
+        'recommended_choice_id': 'ship',
+        'unblock_effect': 'Runs one supervised test run with debugging.',
+        'archive_effect': 'Closes the card at 3 of 4 checks.',
+        'context': {'pr_url': 'https://github.com/Softmax-Universe/daveey-hermes/pull/1697', 'reason': 'Covers the exact idle bug.'},
+        'choices': [
+            {
+                'id': 'ship',
+                'label': 'Ship fix',
+                'value': 'ship',
+                'consequence': 'Merges PR and rolls out (~$2, reversible)',
+                'cost_estimate': '~$2',
+                'recommended': True,
+                'choice_action': 'release',
+            },
+            {
+                'id': 'drop',
+                'label': 'Accept 3 of 4 checks',
+                'value': 'drop',
+                'consequence': 'Closes card with documented gap (no cost)',
+                'cost_estimate': '$0',
+                'recommended': False,
+                'choice_action': 'archive',
+            },
+        ],
+    }
+
+    req = aa.to_panel_request(raw_ask, session_id='sess-struct')
+    assert req['ask_kind'] == 'decision'
+    assert req['situation'].startswith('The Mac app idle-screen fix')
+    assert req['recommended_choice_id'] == 'ship'
+    assert req['unblock_effect'] == 'Runs one supervised test run with debugging.'
+    assert req['archive_effect'] == 'Closes the card at 3 of 4 checks.'
+    assert req['choices'][0]['choice_action'] == 'release'
+    assert req['choices'][0]['cost_estimate'] == '~$2'
+
+    row = model_mod.ask({'id': 't_struct01', 'title': raw_ask['title'], 'status': 'blocked'}, req)
+    assert row['title'] == 'Decide how to finish testing the Mac app fix (PR 1697)'
+    assert row['situation'] == raw_ask['situation']
+    assert row['only_you'] == 'Only you can: Allow a Desktop restart, or accept 3 of 4 checks.'
+    assert row['tried'] == raw_ask['tried']
+    assert row['if_skipped'] == 'Card stays blocked in Needs you.'
+    assert row['unblock_effect'] == 'Runs one supervised test run with debugging.'
+    assert row['archive_effect'] == 'Closes the card at 3 of 4 checks.'
+    assert row['recommend_letter'] == 'A'
+    assert row['reason'] == 'Covers the exact idle bug.'
+    assert len(row['options']) == 2
+    assert row['options'][0]['letter'] == 'A'
+    assert row['options'][0]['name'] == 'Ship fix'
+    assert row['options'][0]['recommended'] is True
+    assert row['options'][0]['choice_id'] == 'ship'
+    assert row['options'][0]['choice_action'] == 'release'
+    assert row['options'][0]['cost_estimate'] == '~$2'
+    assert row['options'][1]['choice_action'] == 'archive'
+    assert row['options'][1]['detail'] == 'Closes card with documented gap (no cost) ($0)'
+
+
+def test_aurora_kanban_missing_is_primary_never_raises_attribute_error(tmp_path, monkeypatch):
+    import types
+
+    api = _load('_sp_direct_api_ak_guard', 'dashboard/plugin_api.py')
+    kh_mod = _load('_sp_direct_kh_ak_guard', 'dashboard/keyed_hints.py')
+
+    # Simulate upstream hermes_cli.aurora_kanban module WITHOUT `is_primary` or `is_enabled`.
+    stub_ak = types.ModuleType('hermes_cli.aurora_kanban')
+    parent = sys.modules.get('hermes_cli') or types.ModuleType('hermes_cli')
+    monkeypatch.setitem(sys.modules, 'hermes_cli', parent)
+    monkeypatch.setitem(sys.modules, 'hermes_cli.aurora_kanban', stub_ak)
+    monkeypatch.setattr(parent, 'aurora_kanban', stub_ak, raising=False)
+    monkeypatch.setenv('HERMES_AURORA_PRIMARY', '1')
+
+    reader = _make_reader(api, tmp_path)
+    assert reader._aurora_primary() is True
+    assert reader._aurora_kanban_active() is True
+    assert reader.boards() == []
+    monkeypatch.setattr(reader, '_aurora_cp_session_tasks', lambda ids, st: [{'id': 't_cp_1', 'status': 'ready'}])
+    assert reader._session_tasks(['sess-1'], ('ready',)) == [{'id': 't_cp_1', 'status': 'ready'}]
+    monkeypatch.setattr(reader, '_aurora_cp_card_detail', lambda cid, b: {'detail': {'id': cid}, 'board': b})
+    assert reader._card('t_cp_1', 'default') == {'detail': {'id': 't_cp_1'}, 'board': 'default'}
+
+    kh = kh_mod.KeyedHints.__new__(kh_mod.KeyedHints)
+    assert kh.sessions({}, 'default') == set()
+
+
+def test_synthetic_kanban_owner_skip_and_negative_404_cache(fake_cp):
+    aa = _load('_sp_direct_aa_negcache', 'aurora_asks.py')
+    aa.invalidate_missing_session_cache()
+    client = aa.AuroraAsksClient()
+    fake_cp.requests_log.clear()
+
+    # 1. Synthetic kanban_owner_* sessions fire ZERO HTTP requests (except kanban_owner_needs_you).
+    for synth in ('kanban_owner_hermes_hub', 'kanban_owner_hub_gw_worker_1', 'kanban_owner_bb_device', 'kanban_owner_cron_daily'):
+        assert client.get_session_asks(synth)['asks'] == []
+    assert fake_cp.requests_log == []
+
+    # 2. Missing regular session fires ONLY 1 GET (short-circuits on session-not-found 404 instead of 3 sequential GETs)
+    #    and subsequent polls within TTL fire ZERO GETs!
+    assert client.get_session_asks('unmigrated-sqlite-sess-1')['asks'] == []
+    assert len(fake_cp.requests_log) == 1
+    assert fake_cp.requests_log[0]['path'] == '/v1/state/sessions/unmigrated-sqlite-sess-1'
+
+    for _ in range(5):
+        assert client.get_session_asks('unmigrated-sqlite-sess-1')['asks'] == []
+    assert len(fake_cp.requests_log) == 1
+
+    # 3. Write invalidates the negative cache so newly created asks on that session become visible immediately.
+    fake_cp.sessions['unmigrated-sqlite-sess-1'] = _sample_session_state('unmigrated-sqlite-sess-1')
+    client.card_action(card_id='t_deadbeef01', action='release', session_id='unmigrated-sqlite-sess-1')
+    res_after = client.get_session_asks('unmigrated-sqlite-sess-1')
+    assert res_after['session_state'] is not None
+
+
