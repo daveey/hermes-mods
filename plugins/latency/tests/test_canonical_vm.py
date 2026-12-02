@@ -67,6 +67,25 @@ def query(base, expr, at):
 
 @unittest.skipUnless(BINARY and Path(BINARY).is_file(), 'real VM binary not configured')
 class CanonicalReceiver(unittest.TestCase):
+    def test_exact_quantiles_at_zero_subnormal_and_90day_boundaries(self):
+        with tempfile.TemporaryDirectory() as folder, receiver() as base:
+            store = store_module.Store(Path(folder) / 'boundary.sqlite')
+            end = int((time.time() - 120) // 60) * 60
+            for i, seconds in enumerate((0, math.ulp(0.0), 2 * math.ulp(0.0), 90 * 86400)):
+                metric = f'boundary{i}'
+                store.ingest([sample(j, end - 100, seconds * 1000, metric=metric) for j in range(10)])
+            post(base, canonical.snapshot(store, end))
+            self.assertEqual(float(query(base, 'hermes_ledger_window_complete', end + 1)[0]['value'][1]), 1)
+            for i in range(4):
+                metric = f'boundary{i}'
+                expected = store.view(metric, end - 900, end)
+                for q, key in ((.5, 'p50'), (.9, 'p90')):
+                    result = query(base, f'2 ^ hermes_ledger_window_quantile_log2_seconds{{metric="{metric}",quantile="{q}"}}', end + 1)
+                    self.assertEqual(len(result), 1)
+                    got, want = float(result[0]['value'][1]), expected[key] / 1000
+                    self.assertLessEqual(abs(got / want - 1), 1e-12) if want else self.assertEqual(got, 0)
+            self.assertEqual(float(query(base, 'sum(hermes_ledger_window_bucket_count)', end + 1)[0]['value'][1]), 40)
+
     def test_full_ledger_event_windows_late_arrivals_reruns_and_lost_delivery(self):
         with tempfile.TemporaryDirectory() as folder, receiver() as base:
             store = store_module.Store(Path(folder) / 'ledger.sqlite')
@@ -112,15 +131,14 @@ class CanonicalReceiver(unittest.TestCase):
                 for metric in rows_by_metric:
                     expected = store.view(metric, edge - 900, edge)
                     self.assertEqual(got_counts[metric], expected['n'])
-                    selector = 'hermes_ledger_window_bucket_count{metric="' + metric + '"}'
                     for q, key in ((.5, 'p50'), (.9, 'p90')):
-                        result = query(base, f'histogram_quantile({q}, sum by (vmrange) ({selector}))', edge + 11)
+                        result = query(base, f'2 ^ hermes_ledger_window_quantile_log2_seconds{{metric="{metric}",quantile="{q}"}}', edge + 11)
                         self.assertEqual(len(result), 1)
                         got = float(result[0]['value'][1])
                         want = expected[key] / 1000
                         self.assertLessEqual(abs(got / want - 1), .05, (phase, metric, q, got, want))
-                gated = ('clamp_min(histogram_quantile(0.9, sum by (vmrange, metric, service_instance_id) '
-                         '(hermes_ledger_window_bucket_count)), 0)'
+                gated = ('(2 ^ hermes_ledger_window_quantile_log2_seconds{quantile="0.9"})'
+                         ' and on(metric, service_instance_id) (hermes_ledger_window_count > 0)'
                          ' and on(service_instance_id) (hermes_ledger_window_complete == 1)'
                          ' and on(service_instance_id) (hermes_ledger_window_dropped_series == 0)'
                          ' and on(service_instance_id) (hermes_ledger_window_end_seconds >= time() - 120)')

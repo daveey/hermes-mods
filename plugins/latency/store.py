@@ -517,7 +517,7 @@ class Store:
         if not row:
             return 0
         state = json.loads(row[0])
-        return 3 + len(state['admitted']) + len(state['metrics']) if canonical else state['physical']
+        return 3 + len(state['admitted']) + 3 * len(state['metrics']) if canonical else state['physical']
 
     def observe_export_histograms(self, observations):
         """Persist bounded shared counters before returning an immutable snapshot."""

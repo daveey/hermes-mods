@@ -719,7 +719,7 @@ class PgStore:
                 cur.execute('SELECT value FROM latency_metadata WHERE key=%s', (METADATA_NAME,))
                 canonical = cur.fetchone()
                 saved = json.loads(canonical[0]) if canonical else None
-                reserved = 3 + len(saved['admitted']) + len(saved['metrics']) if saved else 0
+                reserved = 3 + len(saved['admitted']) + 3 * len(saved['metrics']) if saved else 0
                 raw, snapshot = histogram.update(row[0] if row else None, observations, 1600 - reserved)
                 cur.execute('''INSERT INTO latency_metadata (key,value) VALUES (%s,%s)
                                ON CONFLICT (key) DO UPDATE SET value=EXCLUDED.value''', (histogram.METADATA_NAME, raw))

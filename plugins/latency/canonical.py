@@ -27,35 +27,44 @@ def window_bounds(until, width=WINDOW_SECONDS):
 
 def update(raw, rows, coverage, until, now, physical_limit=MAX_SERIES):
     """Called with state and histogram rows under the same store transaction."""
-    from .store import _edge, MIN_RETENTION_SECONDS
+    from .store import _edge, _stats, MIN_RETENTION_SECONDS
     limit = min(MAX_SERIES, physical_limit)
     if limit < 3:
         raise ValueError('no canonical status budget remains')
     lower, _, _ = window_bounds(until)
     state: dict[str, Any] = json.loads(raw) if raw else dict(origin=uuid.uuid4().hex, admitted={}, metrics={}, drops=0, at=0)
     covered = lower >= (coverage or 0) and lower >= math.floor((now - MIN_RETENTION_SECONDS) / 60) * 60
-    population, totals = {}, {}
+    population, totals, ledger_hist = {}, {}, {}
     if covered:
         for metric, host, bucket, n in rows:
-            seconds = _edge(int(bucket)) / 1000
-            if not math.isfinite(seconds) or seconds > histogram.MAX_SECONDS:
+            edge_ms = _edge(int(bucket))
+            seconds = edge_ms / 1000
+            # These are already quantized Ledger upper edges, not raw span
+            # durations. Applying the arrival stream's 90d cap here rejects a
+            # legal 90d duration rounded upwards by Ledger. Never alias positive
+            # unit-conversion underflow to the exact-zero population either.
+            if not math.isfinite(seconds) or (edge_ms > 0 and seconds == 0):
                 covered = False
                 continue
             if seconds:
                 index = histogram.bucket_index(seconds)
                 lo, hi = math.exp2(index / 32), math.exp2((index + 1) / 32)
+                if lo == hi:
+                    lo = math.nextafter(hi, 0.0)
                 vmrange = f'{lo:.17g}...{hi:.17g}'
             else:
                 vmrange = '0...0'
             key = json.dumps([metric, vmrange], separators=(',', ':'))
             population[key] = population.get(key, 0) + int(n)
             totals[metric] = totals.get(metric, 0) + int(n)
+            hist = ledger_hist.setdefault(metric, {})
+            hist[int(bucket)] = hist.get(int(bucket), 0) + int(n)
     complete = covered
     for key in sorted(population):
         metric = json.loads(key)[0]
-        cost = int(key not in state['admitted']) + int(metric not in state['metrics'])
-        # Three global status gauges, bucket gauges and per-metric count gauges.
-        if 3 + len(state['admitted']) + len(state['metrics']) + cost > limit:
+        cost = int(key not in state['admitted']) + 3 * int(metric not in state['metrics'])
+        # Three status gauges, sparse buckets, and count/p50/p90 per metric.
+        if 3 + len(state['admitted']) + 3 * len(state['metrics']) + cost > limit:
             state['drops'] += 1
             complete = False
             continue
@@ -78,6 +87,15 @@ def update(raw, rows, coverage, until, now, physical_limit=MAX_SERIES):
         gauge('bucket_count', {'metric': metric, 'vmrange': vmrange}, population.get(key, 0) if covered else 0)
     for metric in sorted(state['metrics']):
         gauge('count', {'metric': metric}, totals.get(metric, 0) if covered else 0)
+        stats = _stats(ledger_hist.get(metric, {})) if covered else {}
+        for q, label in (('0.5', 'p50'), ('0.9', 'p90')):
+            value = stats.get(label)
+            # Empty snapshots clear old quantiles; consumers require count>0.
+            seconds = value / 1000 if value is not None else 0
+            # VM storage rounds raw subnormal gauge values to zero. Encode the
+            # finite log2 instead; 2^-1075 decodes exact zero in float64, while
+            # the smallest positive duration is 2^-1074. Never emit infinities.
+            gauge('quantile_log2_seconds', {'metric': metric, 'quantile': q}, math.log2(seconds) if seconds else -1075)
     return json.dumps(state, separators=(',', ':')), (state['origin'], points)
 
 
