@@ -61,3 +61,74 @@ def test_real_forecast_matches_runout_over_seven_days(tmp_path):
         else:
             seconds = (168 if expected['runout_h'] is None else expected['runout_h']) * 3600
             assert f'hermes_llm_quota_runway_seconds{{provider="anthropic"}} {seconds}' in text
+
+def test_persisted_pool_reader_never_heals_or_recovers(monkeypatch):
+    import sys
+    import types
+    from datetime import datetime, timezone
+    snapshots, calls = {}, []
+    def forbidden(*args, **kwargs):
+        raise AssertionError('credential mutation path reached')
+    entries = [types.SimpleNamespace(id='a', label='a', last_status='ok', runtime_api_key='a', off=False),
+               types.SimpleNamespace(id='b', label='b', last_status='ok', runtime_api_key='b', off=True)]
+    def fetch(p, **kw):
+        assert kw['read_only'] is True
+        calls.append((p, kw['identity_id']))
+        snapshots[(p, kw['identity_id'])] = types.SimpleNamespace(fetched_at=datetime.now(timezone.utc),
+            windows=[types.SimpleNamespace(label='Weekly', scope='account', used_percent=20, reset_at=None)])
+    modules = {
+        'agent.account_usage': dict(fetch_account_usage=fetch),
+        'agent.account_usage_cache': dict(_identity_id_for=lambda p,e:e.id,
+            cached_account_usage=lambda p,identity_id: snapshots.get((p,identity_id)),
+            snapshot_is_stale=lambda s:s is None),
+        'agent.credential_pool': dict(PooledCredential=types.SimpleNamespace(from_dict=lambda p,r:r['entry']),
+            STATUS_DEAD='dead', _exhausted_until=lambda e,**kw:None, load_pool=forbidden),
+        'agent.credential_pool_disabled': dict(is_credential_disabled=lambda p,e:e.off),
+        'agent.account_usage_recovery': dict(clear_recovered_quota_benches=forbidden),
+        'hermes_cli.auth': dict(read_credential_pool=lambda p:[{'entry':e} for e in entries] if p=='anthropic' else []),
+        'hermes_cli.inventory': dict(_cooldown_cause=lambda e:('cooldown','rate_limit'),
+            _pool_entry_route_base_url=lambda p,e:None, _pool_entry_host=lambda p,e:'example.com'),
+    }
+    for name, attrs in modules.items():
+        m = types.ModuleType(name)
+        m.__dict__.update(attrs)
+        monkeypatch.setitem(sys.modules, name, m)
+    rows = tm.inventory_rows()
+    assert calls == [('anthropic','a')]
+    accts = rows[0]['usage']['accounts']
+    assert [a['disabled'] for a in accts] == [False, True]
+    tm.inventory_rows()
+    assert len(calls) == 1  # 120-second cache throttle
+
+
+def test_disabled_and_singleton_mapping(tmp_path):
+    r = row()
+    disabled = row(99)['usage']['accounts'][0]
+    disabled.update(id='off', disabled=True)
+    r['usage']['accounts'].append(disabled)
+    class Capture(Forecast):
+        def forecast(self, home, provider, accounts, now):
+            assert accounts[1]['disabled'] is True
+            return super().forecast(home, provider, accounts, now)
+    assert '0.59999999999999998' in tm.collect(tmp_path, [r], Capture(), 1234)
+    single = {'slug':'anthropic','usage':{'windows':row()['usage']['accounts'][0]['windows']}}
+    assert 'hermes_llm_quota_remaining_ratio{provider="anthropic"}' in tm.collect(tmp_path, [single], Forecast(),1234)
+
+
+def test_actual_desktop_weekly_mapping_matches_exporter():
+    import json
+    import shutil
+    import subprocess
+    import pytest
+    if not shutil.which('node'):
+        pytest.skip('Node unavailable for composed Desktop mapping proof')
+    plugin = HERE.parents[1] / 'desktop-plugins/account-usage/plugin.js'
+    # Reuse the Desktop tests' SDK/React import adapter, then invoke real exported helpers.
+    harness = (plugin.parent / 'test/refresh.test.mjs').read_text().split("const m = await import('../plugin.js')")[0]
+    harness += '\nconst m = await import(' + json.dumps(plugin.as_uri()) + ');\n'
+    r = row()
+    r['usage']['accounts'][0]['disabled'] = True
+    raw = row()
+    harness += 'console.log(JSON.stringify(m.forecastRequest(m.summarize({providers:[' + json.dumps(raw) + ']}, {}, 0, {supported:true,accounts:{anthropic:["private-id"]}}))))'
+    wire = json.loads(subprocess.check_output(['node', '--input-type=module', '-e', harness], text=True))
+    assert wire['providers'][0]['accounts'] == tm.forecast_accounts(r['usage']['accounts'])

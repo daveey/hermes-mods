@@ -4,8 +4,11 @@
 managed runtime. It binds only `127.0.0.1:9465`; `GET /metrics` is the only route.
 No token is needed on loopback, and browser Origin / nonlocal Host requests are refused.
 
-It reads the same inventory cache and requests the same asynchronous per-account usage
-refresh as the picker, every 60 seconds. It never invokes inference, selects a route,
+It reads persisted credential-pool rows and directly requests core read-only per-account
+usage snapshots, every 120 seconds (collector tick 60s, four concurrent fetches maximum).
+It does NOT use load_pool or the inventory refresh worker: those can heal credentials
+or clear quota benches. Disabled-account state uses the same persisted overlay as Desktop.
+The deployed reader covers persisted pools, not ambient singleton credentials. It never invokes inference, selects a route,
 changes credentials or modifies pacing. The existing `forecast.py` stores its normal
 weekly history. Only a closed set of subscription provider names is exported; no account
 email, id, model, prompt, error text or credential appears in metric labels.
@@ -25,9 +28,8 @@ email, id, model, prompt, error text or credential appears in metric labels.
   snapshots expose no quota gauges. A fresh cache with unknown usage can still omit a provider.
 
 A cold install needs at least two hours of usage history for runway. Existing forecast
-history is reused; startup never invents a burn rate. `--once` is a diagnostic cache read
-and may return no gauges on a cold process (refresh is asynchronous); normal service mode
-retains the cache and observes completed refreshes. Run one exporter for the shared pool
+history is reused; startup never invents a burn rate. `--once` performs a bounded read-only usage refresh; normal service mode retains its
+in-memory usage cache. Failed reads never rotate/refresh credentials or recover benches. Run one exporter for the shared pool
 rather than summing overlapping per-Mac pools. The telemetry deployment repository owns
 its managed-runtime launcher, supervisor, scrape config and live seven-day parity gate.
 

@@ -1,7 +1,7 @@
 """Loopback quota exporter using the SAME weekly projection as the account-usage panel.
 
-Run through the Hermes managed runtime (inventory needs core). No routing decisions or
-credential mutations are made here. Inventory refreshes its normal per-account usage cache.
+Run through the Hermes managed runtime (the usage reader needs core). No routing decisions
+or credential mutations are made here: direct read-only usage fetches never run recovery.
 Unknown/stale usage is omitted, never treated as zero. Only closed-set provider labels leave
 this process; account identifiers exist only as inputs to the existing forecast module.
 """
@@ -51,7 +51,15 @@ def collect(home, rows, mod, now):
         provider = row.get("slug")
         if provider not in PROVIDERS:
             continue
-        accounts = forecast_accounts(row.get("usage", {}).get("accounts", []))
+        usage = row.get("usage", {})
+        source_accounts = usage.get("accounts")
+        if source_accounts is None and isinstance(usage.get("windows"), list):
+            windows = usage["windows"]
+            limited = any(w.get("scope") != "model" and 'fable' not in str(w.get('label', '')).lower()
+                          and float(w.get('used_percent') or 0) >= 100 for w in windows)
+            source_accounts = [{"id": provider, "label": row.get("name") or provider,
+                                "state": "limited" if limited else "ready", "windows": windows}]
+        accounts = forecast_accounts(source_accounts or [])
         enabled = [a for a in accounts if not a["disabled"] and a["state"] != "unavailable"]
         # Partial/unknown usage must not look like full headroom or a depleted pool.
         if not enabled or any(a["week_used"] is None or not math.isfinite(float(a["week_used"])) for a in enabled):
@@ -76,9 +84,72 @@ def collect(home, rows, mod, now):
 
 
 def inventory_rows():
-    from hermes_cli.inventory import _apply_usage
-    rows = [{"slug": p, "authenticated": True} for p in PROVIDERS]
-    _apply_usage(rows)  # cache-only read + the same async refresh the picker requests
+    """Observe persisted pool entries WITHOUT load_pool or the recovery refresh worker.
+
+    Those convenience paths can heal/save auth.json or clear quota benches. Fetch the
+    read_only usage variant directly instead; only its in-memory usage cache is updated.
+    State/dedupe rules mirror inventory and the panel's disable overlay.
+    """
+    from concurrent.futures import ThreadPoolExecutor
+    from agent.account_usage import fetch_account_usage
+    from agent.account_usage_cache import _identity_id_for, cached_account_usage, snapshot_is_stale
+    from agent.credential_pool import PooledCredential, STATUS_DEAD, _exhausted_until
+    from agent.credential_pool_disabled import is_credential_disabled
+    from hermes_cli.auth import read_credential_pool
+    from hermes_cli.inventory import _cooldown_cause, _pool_entry_route_base_url, _pool_entry_host
+    now = time.time()
+    pools = {p: [PooledCredential.from_dict(p, r) for r in (read_credential_pool(p) or []) if isinstance(r, dict)]
+             for p in PROVIDERS}
+
+    def refresh(item):
+        p, e = item
+        identity = _identity_id_for(p, e)
+        snap = cached_account_usage(p, identity_id=identity)
+        if e.last_status != STATUS_DEAD and not is_credential_disabled(p, e) and (
+                snapshot_is_stale(snap) or now - snap.fetched_at.timestamp() >= 120):
+            fetch_account_usage(p, base_url=_pool_entry_route_base_url(p, e), api_key=e.runtime_api_key,
+                                read_only=True, identity_id=identity)
+
+    # Bound concurrency; no refresh/rotation/recovery function is called on a credential.
+    with ThreadPoolExecutor(max_workers=4) as executor:
+        list(executor.map(refresh, [(p, e) for p, entries in pools.items() for e in entries]))
+    rows = []
+    for p, entries in pools.items():
+        seen = {}
+        sole = sum(e.last_status != STATUS_DEAD for e in entries) <= 1
+        for e in entries:
+            identity = _identity_id_for(p, e)
+            snap = cached_account_usage(p, identity_id=identity)
+            dead = e.last_status == STATUS_DEAD
+            windows = [] if dead or snapshot_is_stale(snap) else [
+                {"label": w.label, "scope": w.scope, "used_percent": w.used_percent,
+                 "resets_at": w.reset_at.isoformat() if w.reset_at else None} for w in snap.windows
+                if w.used_percent is not None]
+            until = None if dead else _exhausted_until(e, sole_credential=sole)
+            cooldown = until is not None and until > now
+            exhausted = any(w['scope'] == 'account' and float(w['used_percent']) >= 100 for w in windows)
+            state = 'unavailable' if dead else 'limited' if cooldown or exhausted else 'ready' if windows else 'unknown'
+            kind = 'quota' if exhausted else _cooldown_cause(e)[0] if cooldown else None
+            resets = [w['resets_at'] for w in windows if w['scope'] == 'account'
+                      and float(w['used_percent']) >= 100 and w['resets_at']]
+            if cooldown:
+                from datetime import datetime, timezone
+                resets.append(datetime.fromtimestamp(until, timezone.utc).isoformat())
+            a = {'id': identity, 'label': str(e.label or ''), 'state': state, 'windows': windows,
+                 'resets_at': max(resets) if resets else None, 'limit_kind': kind,
+                 'disabled': is_credential_disabled(p, e)}
+            key = (_pool_entry_host(p, e), identity)
+            rank = lambda a: ({'ready': 3, 'limited': 2, 'unknown': 1, 'unavailable': 0}[a['state']],
+                              int(a['limit_kind'] == 'quota'))
+            if key in seen:
+                old = seen[key]
+                disabled = old['disabled'] and a['disabled']
+                if rank(a) > rank(old):
+                    seen[key] = a
+                seen[key]['disabled'] = disabled
+            else:
+                seen[key] = a
+        rows.append({'slug': p, 'usage': {'accounts': list(seen.values())}})
     return rows
 
 
