@@ -678,6 +678,23 @@ class PgStore:
                 )
         return inserted
 
+    def observe_export_histograms(self, observations):
+        """One shared aggregation domain across every process/host using this DB."""
+        from . import histogram
+        with self._connection() as db:
+            with db.cursor() as cur:
+                # Lock also arbitrates the first insert; SELECT FOR UPDATE alone
+                # cannot lock a row that does not exist yet. Never retry contention.
+                cur.execute('SELECT pg_try_advisory_xact_lock(%s)', (74910283749200,))
+                if not cur.fetchone()[0]:
+                    raise StoreUnavailable(reason='histogram aggregation busy')
+                cur.execute('SELECT value FROM latency_metadata WHERE key=%s', (histogram.METADATA_NAME,))
+                row = cur.fetchone()
+                raw, snapshot = histogram.update(row[0] if row else None, observations)
+                cur.execute('''INSERT INTO latency_metadata (key,value) VALUES (%s,%s)
+                               ON CONFLICT (key) DO UPDATE SET value=EXCLUDED.value''', (histogram.METADATA_NAME, raw))
+        return snapshot
+
     def claim_turn_observations(self, observations):
         """Unique identity inserts arbitrate concurrent processes, not a Python lock."""
         claimed = []

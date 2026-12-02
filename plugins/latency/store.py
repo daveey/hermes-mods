@@ -491,6 +491,21 @@ class Store:
                        '(SELECT rowid FROM turn_spans ORDER BY start DESC,rowid DESC LIMIT ?)', (max_traces * 10,))
         return inserted
 
+    def observe_export_histograms(self, observations):
+        """Persist bounded shared counters before returning an immutable snapshot."""
+        from . import histogram
+        # Unlike ordinary ingestion this best-effort path must not wait 30s.
+        db = sqlite3.connect(str(self.path), timeout=0.25)
+        try:
+            with db:
+                db.execute('BEGIN IMMEDIATE')
+                row = db.execute('SELECT value FROM metadata WHERE key=?', (histogram.METADATA_NAME,)).fetchone()
+                raw, snapshot = histogram.update(row[0] if row else None, observations)
+                db.execute('INSERT OR REPLACE INTO metadata VALUES (?,?)', (histogram.METADATA_NAME, raw))
+            return snapshot
+        finally:
+            db.close()
+
     def claim_turn_observations(self, observations):
         """Persist replay claims separately from the bounded turn projection."""
         claimed = []

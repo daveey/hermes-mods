@@ -345,7 +345,7 @@ ingestion; cache invalidation precedes export. No exporter credentials, URL
 query, prompts or response bodies are logged. No OTel SDK dependency.
 
 **Histogram metrics** (OTLP protobuf, unit `s`, *cumulative* temporality, resource
-`service.name=hermes-latency` plus a per-process `service.instance.id`):
+`service.name=hermes-latency` plus a **persistent store** `service.instance.id`):
 
 - `hermes_latency_seconds{metric,host}` — every duration newly admitted to the
   Ledger store (HTTP/OTLP spans, journal replay, state/board/GitHub collectors).
@@ -355,14 +355,59 @@ query, prompts or response bodies are logged. No OTel SDK dependency.
   counted once, when its trace first makes it measurable.
 
 Observations come only from rows the store reports as *newly inserted*, so
-replays, retries and the HTTP ↔ journal double door cannot double count. The
-series are cumulative since process start: a dropped, never-retried batch is
-repaired by the next batch touching that series, and a restart is a normal
-counter reset. Per process at most 512 series are kept (excess series are
-dropped). Buckets are geometric (ratio 1.04, 0.1 ms … ~11.6 days, 588
-edges); `histogram_quantile` p50/p90 stays within 5% of the Ledger's (a
-test checks this), and `_sum` is exact. This is the live-process stream, not
-the 90-day reconstruction served by `GET /v1/metrics`.
+replays, retries and the HTTP ↔ journal double door cannot double count.
+Counters, bucket counts, the admission list, start timestamp and resource ID
+are persisted together under `otlp.histogram.v2` in the **authoritative Ledger
+store**, not in Python process memory. SQLite uses `BEGIN IMMEDIATE` (250 ms
+lock budget); PostgreSQL uses a non-waiting transaction advisory lock. Every
+worker sharing that store updates the same cumulative counters, even after
+restart. Independent cumulative streams are never summed into one identity.
+Committed snapshots have strictly increasing millisecond timestamps, including
+across wall-clock rollback, so out-of-order HTTP arrivals do not overwrite a
+newer counter with an older value. A failed snapshot delivery is not retried;
+the next observation touching the same series repairs its cumulative total.
+A crash or lock failure between Ledger admission and aggregation may lose an
+observation; export is best-effort, not an atomic delivery/outbox guarantee.
+
+**Fleet/churn budget:** use exactly **one persistent aggregation store per
+metrics destination**: route fleet telemetry to its ingestion endpoint, or
+have gateway processes share the same PostgreSQL database. Do not enable
+independent local SQLite exporters fleet-wide to the same destination. The
+budget is **90 lifetime logical label sets across both histogram names**,
+including host labels. Admission never evicts, expires or replaces a label
+set; excess/churn labels lose export without affecting Ledger ingestion.
+The 85-label-set reference fleet fits with five spare slots. There are 526
+explicit bounds (including an exact-zero edge and a lower guard edge), so VM
+expands each label set into **527 buckets + sum + count = 529 physical series**.
+Thus that fleet emits **85 × 529 = 44,965**, with an enforced per-domain maximum
+of **90 × 529 = 47,610**, below a 50,000-series fleet budget. Any number of
+process restarts adds **zero** identities or series. Multiple independent
+stores multiply this budget; topology is a deployment prerequisite, not an
+in-process claim that this plugin discovers or polices other exporters.
+Preserve the metadata when migrating/backing up the authoritative database.
+Deleting/restoring stale metadata or replacing its store is **not** supported
+process churn: it creates a new aggregation generation (or replays old
+counter timestamps). Review retention/overlap before doing so. Existing v1
+process-ID series age out according to backend retention; this change cannot
+retroactively remove them or claim the transition's total is below the budget.
+
+Geometric bucket ratio is 1.045. Supported positive observations are **0.1 ms
+through the last finite bound (~11 days)**; zero is exact. Smaller positives,
+negative/non-finite values and overflows are dropped, never clamped into
+unbounded tail buckets. `histogram_quantile` p50/p90 for the **exported population**
+stays within 5% of Ledger quantiles of that population (random distributions
+and every bucket edge are tested); losses/admission limits can of course make
+that population differ from the complete Ledger. `_sum` is exact for exported
+observations. This is a persistent live-admission stream, not the 90-day
+reconstruction served by `GET /v1/metrics`.
+
+Do **not** switch these metrics to delta temporality to remove identity.
+VictoriaMetrics' inspected [OTLP decoder at c75a237](https://github.com/VictoriaMetrics/VictoriaMetrics/blob/c75a237ad22c784ea65b9ec4795c7afdf8cab19f/lib/protoparser/opentelemetry/pb/pb.go#L971-L1001)
+ignores Histogram's temporality field; its
+[`pushSamples`](https://github.com/VictoriaMetrics/VictoriaMetrics/blob/c75a237ad22c784ea65b9ec4795c7afdf8cab19f/lib/protoparser/opentelemetry/pb/pb.go#L1215-L1245)
+only cumulates buckets **within one datapoint**, not delta points across requests.
+That is not a delta-to-cumulative backend. Export remains OTLP **protobuf**
+with cumulative temporality (2); tests decode the actual wire payload.
 
 `GET /v1/ledger?range=24h|7d|30d|90d` is the Desktop view model: server-owned
 ordered groups/statuses plus `chip.over_target_count`, eight calendar days of
