@@ -104,11 +104,16 @@ def inventory_rows():
 
     def refresh(item):
         p, e = item
+        # An empty explicit key lets some fetchers fall back to ambient credentials.
+        # Never cross account identity or trigger ambient token recovery from telemetry.
+        token = str(e.runtime_api_key or '').strip()
+        if not token:
+            return
         identity = _identity_id_for(p, e)
         snap = cached_account_usage(p, identity_id=identity)
         if e.last_status != STATUS_DEAD and not is_credential_disabled(p, e) and (
                 snapshot_is_stale(snap) or now - snap.fetched_at.timestamp() >= 120):
-            fetch_account_usage(p, base_url=_pool_entry_route_base_url(p, e), api_key=e.runtime_api_key,
+            fetch_account_usage(p, base_url=_pool_entry_route_base_url(p, e), api_key=token,
                                 read_only=True, identity_id=identity)
 
     # Bound concurrency; no refresh/rotation/recovery function is called on a credential.

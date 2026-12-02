@@ -70,7 +70,8 @@ def test_persisted_pool_reader_never_heals_or_recovers(monkeypatch):
     def forbidden(*args, **kwargs):
         raise AssertionError('credential mutation path reached')
     entries = [types.SimpleNamespace(id='a', label='a', last_status='ok', runtime_api_key='a', off=False),
-               types.SimpleNamespace(id='b', label='b', last_status='ok', runtime_api_key='b', off=True)]
+               types.SimpleNamespace(id='b', label='b', last_status='ok', runtime_api_key='b', off=True),
+               types.SimpleNamespace(id='empty', label='empty', last_status='ok', runtime_api_key='', off=False)]
     def fetch(p, **kw):
         assert kw['read_only'] is True
         calls.append((p, kw['identity_id']))
@@ -96,7 +97,7 @@ def test_persisted_pool_reader_never_heals_or_recovers(monkeypatch):
     rows = tm.inventory_rows()
     assert calls == [('anthropic','a')]
     accts = rows[0]['usage']['accounts']
-    assert [a['disabled'] for a in accts] == [False, True]
+    assert [a['disabled'] for a in accts] == [False, True, False]
     tm.inventory_rows()
     assert len(calls) == 1  # 120-second cache throttle
 
