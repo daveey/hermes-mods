@@ -210,16 +210,17 @@ def _payloads(snapshot):
         chunks.append(current)  # drop gauges are sent even for an empty snapshot
     resource = {'attributes': [{'key': 'service.name', 'value': {'stringValue': 'hermes-latency'}},
                                {'key': 'service.instance.id', 'value': {'stringValue': origin}}]}
-    for number, chunk in enumerate(chunks):
+    for chunk in chunks:
         metrics = []
         for name in ('hermes_latency_seconds', 'hermes_turn_stage_seconds'):
             rows = [point for metric, point in chunk if metric == name]
             if rows:
                 metrics.append({'name': name, 'unit': 's',
                                 'exponentialHistogram': {'aggregationTemporality': 2, 'dataPoints': rows}})
-        if not number:  # the first chunk alone carries the tiny gauges
-            for _, name in DROP_GAUGES:
-                metrics.append({'name': name, 'gauge': {'dataPoints': [p for n, p in gauges if n == name]}})
+        # Every independently lossy request carries its own censoring status.
+        # Losing the first chunk must not leave later buckets gated by old zeros.
+        for _, name in DROP_GAUGES:
+            metrics.append({'name': name, 'gauge': {'dataPoints': [p for n, p in gauges if n == name]}})
         yield json.dumps({'resourceMetrics': [{'resource': resource, 'scopeMetrics': [
             {'scope': {'name': 'hermes-latency'}, 'metrics': metrics}]}]},
             separators=(',', ':'), allow_nan=False).encode()

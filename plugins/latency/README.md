@@ -412,7 +412,8 @@ Dropped observations are visible in persisted `otlp.histogram.v3` metadata:
 sum overflow; `drops.cap` counts logical or physical admission failures.
 Drops do not change count/sum/buckets. Cumulative gauges
 `hermes_latency_histogram_range_drops` and `hermes_latency_histogram_cap_drops`
-export these losses on every snapshot, including empty ticks, with the same origin.
+export these losses in every independently lossy chunk and empty tick, with the same origin.
+A lost first request cannot leave surviving censored buckets gated by old zero status.
 The arrival diagnostic panel hides origins with either gauge nonzero or missing;
 it never presents censored quantiles as complete. Never assert Ledger parity
 from the arrival stream, even when these gauges are zero; delivery can still fail. Quantile tests apply to the **exported
@@ -492,7 +493,8 @@ its population ownership, persistent identity and ingress source class; verify
 no gaps/overlap, complete coverage, zero drops and receiver series budgets.
 Independent databases, reinstallation/deleted state, profiles and source-class
 splits multiply origins. A per-DB cap is not an unbounded fleet/churn bound.
-The dashboard hides stale (>120s window age), incomplete or any-drop origins;
+The dashboard hides stale (>180s window age), incomplete or any-drop origins;
+the extra minute tolerates normal minute-phase/cycle jitter, not an unlimited outage.
 a missing configured origin is a deployment failure, never a zero population.
 
 `test_canonical_vm.py` sends production queue/encoder output to a real disposable

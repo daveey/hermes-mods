@@ -67,10 +67,38 @@ def query(base, expr, at):
 
 @unittest.skipUnless(BINARY and Path(BINARY).is_file(), 'real VM binary not configured')
 class CanonicalReceiver(unittest.TestCase):
+    def test_lost_first_chunk_cannot_hide_histogram_loss_status(self):
+        from test_histogram_state import histogram, exporter
+        encoder = importlib.import_module(canonical.__package__ + '.otlp_metrics')
+        with receiver() as base:
+            # First deliver old zero loss status, then lose the first request of
+            # a censored snapshot. Every surviving chunk must invalidate it.
+            raw, initial = histogram.update(None, [])
+            raw, censored = histogram.update(raw, [
+                ('hermes_turn_stage_seconds', {'stage': 'work', 'host': f'h{i}'}, 1)
+                for i in range(40)] + [('hermes_turn_stage_seconds', {'stage': 'work', 'host': 'bad'}, -1)])
+            with patch.object(exporter, 'CHUNK_TARGET', 2000):
+                chunks = list(exporter._payloads(censored))
+            self.assertGreater(len(chunks), 1)
+            for payload in list(exporter._payloads(initial)) + chunks[1:]:
+                with urllib.request.urlopen(urllib.request.Request(base + '/opentelemetry/v1/metrics',
+                        data=encoder.encode(json.loads(payload)),
+                        headers={'Content-Type': 'application/x-protobuf'}), timeout=2) as response:
+                    self.assertEqual(response.status, 200)
+            with urllib.request.urlopen(base + '/internal/force_flush') as response:
+                response.read()
+            at = time.time() + 2
+            self.assertTrue(query(base, 'hermes_turn_stage_seconds_bucket', at))
+            self.assertEqual(float(query(base, 'hermes_latency_histogram_range_drops', at)[0]['value'][1]), 1)
+            gated = ('hermes_turn_stage_seconds_bucket'
+                     ' and on(service_instance_id) (hermes_latency_histogram_cap_drops == 0)'
+                     ' and on(service_instance_id) (hermes_latency_histogram_range_drops == 0)')
+            self.assertEqual(query(base, gated, at), [])
+
     def test_exact_quantiles_at_zero_subnormal_and_90day_boundaries(self):
         with tempfile.TemporaryDirectory() as folder, receiver() as base:
             store = store_module.Store(Path(folder) / 'boundary.sqlite')
-            end = int((time.time() - 120) // 60) * 60
+            end = int((time.time() - 180) // 60) * 60
             for i, seconds in enumerate((0, math.ulp(0.0), 2 * math.ulp(0.0), 90 * 86400)):
                 metric = f'boundary{i}'
                 store.ingest([sample(j, end - 100, seconds * 1000, metric=metric) for j in range(10)])
@@ -141,9 +169,12 @@ class CanonicalReceiver(unittest.TestCase):
                          ' and on(metric, service_instance_id) (hermes_ledger_window_count > 0)'
                          ' and on(service_instance_id) (hermes_ledger_window_complete == 1)'
                          ' and on(service_instance_id) (hermes_ledger_window_dropped_series == 0)'
-                         ' and on(service_instance_id) (hermes_ledger_window_end_seconds >= time() - 120)')
+                         ' and on(service_instance_id) (hermes_ledger_window_end_seconds >= time() - 180)')
                 self.assertEqual(len(query(base, gated, edge + 11)), 17)
-                self.assertFalse(query(base, gated, edge + 121), 'stale windows must be absent')
+                # Minute phase 59 + a delayed next tick must not flap at 120s.
+                self.assertEqual(len(query(base, gated, edge + 123)), 17)
+                self.assertEqual(len(query(base, gated, edge + 180)), 17)
+                self.assertFalse(query(base, gated, edge + 181), 'stale windows must be absent')
                 self.assertEqual(float(query(base, 'hermes_ledger_window_complete', edge + 11)[0]['value'][1]), 1)
                 phases.append(dict(phase=phase, window_end=edge, observations=sum(got_counts.values())))
             # Slide everything out; zero tombstones must replace receiver's old buckets.
