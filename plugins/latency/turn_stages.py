@@ -79,13 +79,47 @@ def join(rows):
     return result
 
 
-def ingest(store, samples, now):
-    """Bounded separate projection; never inflate existing turn histograms."""
+def ingest(store, samples, now, accepted=None):
+    """Bounded separate projection; never inflate existing turn histograms.
+
+    ``accepted`` receives only rows this call newly stored (replays add none).
+    """
     admitted = [r for r in samples if r['metric'] in METRICS]
     for row in admitted:
         if not valid(row):
             raise ValueError('invalid turn stage')
-    return store.ingest_turn_spans(admitted, now, RETENTION, MAX_TRACES)
+    return store.ingest_turn_spans(admitted, now, RETENTION, MAX_TRACES, accepted)
+
+
+STAGE_NAMES = ('send_hub', 'hub_admitted', 'admitted_first_token', 'first_token_painted')
+
+
+def new_stage_observations(store, accepted):
+    """(stage, host, seconds) for stages that became measurable through ``accepted``.
+
+    A stage already measurable from the previously stored rows of that trace was
+    observed before; replays and duplicate children never recount it.
+    """
+    if not accepted:
+        return []
+    traces = {r['trace_id'] for r in accepted}
+    fresh = {json.dumps(r, sort_keys=True) for r in accepted}
+    rows = {}
+    for row in store.turn_rows(traces) or []:
+        rows[json.dumps(row, sort_keys=True)] = row
+    for row in accepted:
+        rows.setdefault(json.dumps(row, sort_keys=True), row)
+    result = []
+    for trace in sorted(traces):
+        mine = {key: r for key, r in rows.items() if r['trace_id'] == trace}
+        after = join(list(mine.values()))
+        before = join([r for key, r in mine.items() if key not in fresh])
+        root = next((r for r in mine.values() if r['metric'] == 'turn.send' and not r.get('parent_span_id')), None)
+        host = str((root or {}).get('host') or 'unknown')
+        for name, now, then in zip(STAGE_NAMES, after['stages'], before['stages']):
+            if now['dur_ms'] is not None and then['dur_ms'] is None:
+                result.append((name, host, now['dur_ms'] / 1000))
+    return result
 
 
 def latest(store, since, until):

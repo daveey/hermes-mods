@@ -177,7 +177,7 @@ class TurnRoutes(API):
                 response = self.client.post('/v1/spans', json={'spans': self.spans()})
                 self.assertEqual(response.status_code, 200, response.text)
                 self.assertTrue(arrived.wait(3), 'OTLP stub did not receive actual exporter request')
-            exported = [s for r in received for resource in r['resourceSpans'] for scope in resource['scopeSpans'] for s in scope['spans']]
+            exported = [s for r in received if 'resourceSpans' in r for resource in r['resourceSpans'] for scope in resource['scopeSpans'] for s in scope['spans']]
             self.assertEqual(len(exported), 5)
             self.assertEqual({s['traceId'] for s in exported}, {'a'*32})
             root = next(s for s in exported if s['name'] == 'turn.send')

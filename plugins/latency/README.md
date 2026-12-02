@@ -319,15 +319,49 @@ converted to seconds. Only metrics with samples are exposed.
 
 ### Optional exporter — off by default
 
-The only exporter setting is `latency.otlp_export_url`, default empty. Configure
-it using `hermes config set latency.otlp_export_url <collector-url>` only when
-you intend to send identifiers off-host. Empty means no outbound request.
-The configured HTTP(S) endpoint receives OTLP JSON via a background queue of at
-most 32 batches (256 KiB each), a 2-second timeout and **no retries**. Overflow
-and transport, serialization or thread-start failures drop export, never ingestion;
-cache invalidation precedes export and redirects are not followed.
-No exporter credentials, URL query, prompts or response bodies are logged.
-This deliberately adds no OTel SDK dependency.
+Settings (both default empty; empty URL means no outbound request):
+
+| Key | Meaning |
+| --- | --- |
+| `latency.otlp_export_url` | OTLP/HTTP **traces** endpoint, e.g. `http://collector:8427/insert/opentelemetry/v1/traces`. Embedded credentials (`user:pw@`) are refused; use the token file. |
+| `latency.otlp_export_token_file` | Absolute path of a file holding one bearer token. Sent as `Authorization: Bearer …` to both endpoints. |
+
+Configure with `hermes config set latency.otlp_export_url <collector-url>` only
+when you intend to send identifiers off-host. Spans go to the configured URL as
+OTLP JSON. When that URL ends in `/v1/traces`, histogram metrics go to the
+sibling `…/v1/metrics`; any other shape exports spans only.
+
+The token file is read by the exporter worker thread for **every** request (so
+rotation needs no restart; the token is never cached, logged or put in a URL).
+The read is bounded (regular file, ≤ 4 KiB, one visible-ASCII token; symlinks
+such as secret mounts are fine). A set-but-unusable path or file **fails
+closed**: that export is dropped, never sent unauthenticated.
+
+Delivery is bounded, lossy and has **no retries**: a queue of at most 32
+payloads (≤ 256 KiB each), a 2-second timeout, no redirects. Overflow and
+transport, serialization or thread-start failures drop export, never
+ingestion; cache invalidation precedes export. No exporter credentials, URL
+query, prompts or response bodies are logged. No OTel SDK dependency.
+
+**Histogram metrics** (OTLP JSON, unit `s`, *cumulative* temporality, resource
+`service.name=hermes-latency` plus a per-process `service.instance.id`):
+
+- `hermes_latency_seconds{metric,host}` — every duration newly admitted to the
+  Ledger store (HTTP/OTLP spans, journal replay, state/board/GitHub collectors).
+  Mutable reconciled sources (board completions, CI reruns) are not exported.
+- `hermes_turn_stage_seconds{stage,host}` with `stage` in `send_hub`,
+  `hub_admitted`, `admitted_first_token`, `first_token_painted` — each stage
+  counted once, when its trace first makes it measurable.
+
+Observations come only from rows the store reports as *newly inserted*, so
+replays, retries and the HTTP ↔ journal double door cannot double count. The
+series are cumulative since process start: a dropped, never-retried batch is
+repaired by the next batch touching that series, and a restart is a normal
+counter reset. Per process at most 512 series are kept (excess series are
+dropped). Buckets are geometric (ratio 1.04, 0.1 ms … ~11.6 days, 588
+edges); `histogram_quantile` p50/p90 stays within 5% of the Ledger's (a
+test checks this), and `_sum` is exact. This is the live-process stream, not
+the 90-day reconstruction served by `GET /v1/metrics`.
 
 `GET /v1/ledger?range=24h|7d|30d|90d` is the Desktop view model: server-owned
 ordered groups/statuses plus `chip.over_target_count`, eight calendar days of

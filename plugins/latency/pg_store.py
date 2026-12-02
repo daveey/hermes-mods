@@ -242,7 +242,7 @@ class PgStore:
                 cur.execute('INSERT INTO latency_metadata (key,value) VALUES (%s,%s) ON CONFLICT DO NOTHING',
                             ('hist_min_since', json.dumps(time.time() if existed else 0)))
 
-    def ingest(self, samples, source=None, cursor=None):
+    def ingest(self, samples, source=None, cursor=None, accepted=None):
         samples = [_sample(s) for s in samples]
         encoded_cursor = json.dumps(cursor, allow_nan=False)
         inserted = 0
@@ -260,6 +260,8 @@ class PgStore:
                     if cur.rowcount == 0:
                         continue
                     inserted += 1
+                    if accepted is not None:
+                        accepted.append(sample)
                     hour = math.floor(sample['start'] / 3600) * 3600
                     minute = math.floor(sample['start'] / 60) * 60
                     day = math.floor(sample['start'] / 86400) * 86400
@@ -650,7 +652,7 @@ class PgStore:
                 )
                 return [(m, h, int(hr), int(b), int(n)) for m, h, hr, b, n in cur.fetchall()]
 
-    def ingest_turn_spans(self, admitted, now, retention, max_traces):
+    def ingest_turn_spans(self, admitted, now, retention, max_traces, accepted=None):
         inserted = 0
         with self._connection() as conn:
             with conn.cursor() as cur:
@@ -661,6 +663,8 @@ class PgStore:
                         (row['trace_id'], row['span_id'], row['start'], json.dumps(row, sort_keys=True)),
                     )
                     inserted += cur.rowcount
+                    if cur.rowcount and accepted is not None:
+                        accepted.append(row)
                 cur.execute('DELETE FROM latency_turn_spans WHERE start < %s', (now - retention,))
                 cur.execute(
                     '''DELETE FROM latency_turn_spans WHERE trace NOT IN
@@ -673,6 +677,15 @@ class PgStore:
                     (max_traces * 10,),
                 )
         return inserted
+
+    def turn_rows(self, traces):
+        traces = sorted(set(traces))
+        if not traces:
+            return []
+        with self._connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute('SELECT sample FROM latency_turn_spans WHERE trace = ANY(%s)', (traces,))
+                return [json.loads(raw) for (raw,) in cur.fetchall()]
 
     def latest_turn_span_rows(self, since, until):
         with self._connection() as conn:

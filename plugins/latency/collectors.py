@@ -165,7 +165,8 @@ def collect_state(path, store, definitions, since, until, host='local', gateway=
                 tool_call_id,tool_calls,tool_name,timestamp,finish_reason,display_kind,message_uid
                 FROM messages WHERE session_id=? AND timestamp>=? AND timestamp<=? ORDER BY timestamp,id''', (sid, since, until))]
             samples.extend(state_samples(rows, definitions, source, host, gateway, profile))
-    return store.ingest(samples, cursor_key, {'id': ceiling, 'at': until})
+    from . import exporter
+    return exporter.ingest(store, samples, cursor_key, {'id': ceiling, 'at': until})
 
 
 def board_samples(tasks, events, definitions, source_id='board', host='local', gateway='local', profile=None, board=None):
@@ -333,7 +334,8 @@ def collect_aurora_state(cp_url, cp_token, store, definitions, since, until,
             reverse=True,
         )[:500]
         next_sessions = dict(ordered)
-    return store.ingest(samples, cursor_key, {'sessions': next_sessions, 'at': until})
+    from . import exporter
+    return exporter.ingest(store, samples, cursor_key, {'sessions': next_sessions, 'at': until})
 
 
 def collect_aurora_board(cp_url, cp_token, store, definitions, since, until,
@@ -379,7 +381,8 @@ def collect_aurora_board(cp_url, cp_token, store, definitions, since, until,
     if use_reconcile:
         return store.reconcile(samples, [d['id'] for d in definitions], cursor_key,
                                {'at': until}, [], now=until)
-    return store.ingest(samples, cursor_key, {'at': until})
+    from . import exporter
+    return exporter.ingest(store, samples, cursor_key, {'at': until})
 
 
 def collect_journals(paths, store, definitions, until, host='local', gateway='local'):
@@ -445,8 +448,8 @@ def collect_journals(paths, store, definitions, until, host='local', gateway='lo
             pending = {key: stages for key, stages in pending.items() if any((s.get('utc_ns') or 0)/1e9 >= until-3600 for s in stages.values())}
             store.meta_set('stage_pending', dict(list(pending.items())[-10000:]))
         # Commit projection before the cursor: interruption replays safely.
-        if turn_stages.ingest(store, turn_samples, until):
-            from . import exporter
+        from . import exporter
+        if exporter.ingest_turns(store, turn_samples, until):
             exporter.enqueue(turn_samples)
-        inserted += store.ingest(samples, source, {'inode': stat.st_ino, 'offset': offset, 'at': until})
+        inserted += exporter.ingest(store, samples, source, {'inode': stat.st_ino, 'offset': offset, 'at': until})
     return inserted

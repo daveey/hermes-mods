@@ -88,4 +88,5 @@ def collect(actions, board_path, board, store, definitions, now,
                     spans.append(validate_span(value, now=start))
             except (ValueError, TypeError, OverflowError):
                 continue
-    return store.ingest(spans)
+    from . import exporter
+    return exporter.ingest(store, spans)

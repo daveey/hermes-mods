@@ -340,11 +340,15 @@ def ingest(body):
     if any(s['metric'] in turns.METRICS and not turns.valid(s) for s in validated):
         raise ValueError('invalid turn stage')
     normalized = spans.append_batch(validated, root=root)
-    inserted = store.ingest([s for s in normalized if s['metric'] not in turns.METRICS])
-    inserted += turns.ingest(store, normalized, time.time())
-    invalidate_cache()
     exporter = importlib.import_module(pkg().__name__+'.exporter')
+    # Metric observations come only from rows this call newly stored, so
+    # replays through /v1/spans, OTLP or the journal never double count.
+    accepted, accepted_turns = [], []
+    inserted = store.ingest([s for s in normalized if s['metric'] not in turns.METRICS], accepted=accepted)
+    inserted += turns.ingest(store, normalized, time.time(), accepted_turns)
+    invalidate_cache()
     exporter.enqueue(normalized)
+    exporter.export_accepted(store, accepted, accepted_turns)
     return {'ok': True, 'accepted': len(normalized), 'inserted': inserted}
 
 
