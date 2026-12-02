@@ -1,0 +1,9 @@
+{
+  "name": "merge-queues",
+  "label": "Merge queues",
+  "description": "Merge queues, merge trains and PR queues of configured repos, for the Desktop MQ chip.",
+  "icon": "GitMerge",
+  "version": "0.1.0",
+  "tab": { "hidden": true },
+  "api": "plugin_api.py"
+}

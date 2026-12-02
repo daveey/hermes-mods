@@ -1,0 +1,83 @@
+# merge-queues
+
+Gateway backend for the Desktop **merge queues** panel (`desktop-plugins/merge-queues`). It watches the repositories
+named in a private config file and reports, per repo: what is queued (GitHub native merge queue, a merge-train
+branch, or plain PRs waiting to merge), how long each item has waited, which check is slowest or failing, how long CI
+jobs waited for a runner (by runner pool), throughput and cycle time, and deterministic bottlenecks.
+
+Nothing about the monitored repositories is in this code. Without a config the plugin answers
+`configured: false` and never polls GitHub.
+
+## Configure
+
+`~/.hermes/merge-queues.yaml` (or the path in `HERMES_MERGE_QUEUES_CONFIG`):
+
+```yaml
+repos:
+  - repo: owner/name            # required
+    branch: main                # default main
+    mode: auto                  # auto | native_mq | merge_train | pr_queue
+    train_branch_prefix: mq/train-          # merge_train: open PRs whose head starts with this are trains
+    main_health_workflow: main-health.yml   # optional: its latest completed run on `branch` is the main badge
+    local_train_dir: /path/to/trains        # optional, read-only directory of train JSON files
+    pr_queue_max_age_hours: 48  # pr_queue: PRs older than this without auto-merge are not listed
+poll_interval_active_s: 45
+poll_interval_idle_s: 90
+warn_wait_minutes: 30
+crit_wait_minutes: 60
+discover_from_runners: false    # also watch repository scopes from runners.yaml (mode auto)
+```
+
+Fallback when the file is absent: a `merge_queues:` mapping with the same keys in `config.yaml`. At most 20 repos.
+
+`mode: auto` picks `native_mq` when the branch has a merge queue, `merge_train` when an open PR's head starts with
+`train_branch_prefix`, else `pr_queue`. In `pr_queue` mode, PRs with auto-merge enabled count as waiting from the time
+auto-merge was enabled; other ready PRs are listed but never raise a wait alarm.
+
+GitHub token: `HERMES_MERGE_QUEUES_TOKEN`, `GH_TOKEN`, `GITHUB_TOKEN`, else `gh auth token` (cached for ten minutes,
+never written anywhere or returned by the API).
+
+## API budget
+
+- One batched GraphQL query per poll for all repos: merge-queue entries with their head commit's check rollup, open
+  PRs, and PRs merged since the last poll (the first poll fetches 7 days).
+- REST only for repos with queued items or a `main_health_workflow`: the in-progress/queued workflow runs and their
+  jobs (at most a few runs per repo per poll), and the health workflow's latest run, all with `If-None-Match`
+  (304s are free against the rate limit).
+- Poll every `poll_interval_active_s` while anything is queued, else `poll_interval_idle_s`; at most every 180 s with
+  fewer than 1000 requests left, 300 s with fewer than 300. Never one request per PR.
+
+## Bottlenecks
+
+| kind | severity | rule |
+|---|---|---|
+| `poison_pill` | red | native merge queue entry is `UNMERGEABLE` or has a failing required check, with ≥ 1 entry behind it |
+| `main_health_red` | red | the configured health workflow's latest completed run on the branch failed while items wait |
+| `runner_starvation` | amber | a runner pool has a queued job waiting ≥ 5 min, or ≥ 2 queued jobs at once (across repos) |
+| `long_wait` | amber / red | a queued item waited ≥ `warn_wait_minutes` / ≥ `crit_wait_minutes` |
+
+Runner pools: `Blacksmith Linux`, `GitHub Linux`, `GitHub macOS`, `Self-hosted macOS`, `Self-hosted Linux`
+(from job labels and runner names).
+
+## History
+
+`~/.hermes/merge-queues/history.sqlite`, pruned to 7 days: one light snapshot per minute, merged PRs and completed job
+timings. Range views (`6h`, `24h`, `7d`) read only this file: no extra GitHub calls.
+
+## HTTP
+
+Mounted at `/api/plugins/merge-queues`, with the same session-token and Origin checks as the runners plugin.
+
+- `GET /v1/status?range=6h|24h|7d`: `contract_version: 1`, `configured`, `feed`, `generated_at`, `stale`,
+  `stale_reason`, `rate_limit`, `summary`, `bottlenecks`, `repos` (sorted blocked → queued → active → idle),
+  `time_breakdown`. Built at most every 5 s (single flight).
+- `POST /v1/refresh`: poll GitHub now. `409` when unconfigured, `429` within 15 s of the last one.
+- Push `plugin.merge_queues.snapshot` `{feed, seq, at, statuses: {<range>: status}}`: checked every 15 s and sent on
+  change, with a 60 s heartbeat, only while a client read `/v1/status` in the last 5 minutes. Oversized statuses are
+  sent as a change notice (`statuses: null`) so the client reads them.
+
+The agent half (`register`) adds nothing: no tools, no hooks, no per-turn work.
+
+## Tests
+
+`scripts/test-all --no-core -k merge-queues` (collector, store/service, bottlenecks, API + pusher; GitHub is faked).

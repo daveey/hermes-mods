@@ -1,0 +1,10 @@
+name: merge-queues
+version: 0.1.0
+description: >
+  Merge-queue monitor for the Desktop MQ chip + panel: native GitHub merge queues, merge trains and PR queues of the
+  repos configured in merge-queues.yaml (one batched GraphQL poll, conditional REST for runner waits), bottleneck
+  detection and a 7-day SQLite history. Serves GET /api/plugins/merge-queues/v1/status.
+author: daveey
+license: MIT
+pip_dependencies:
+  - PyYAML>=6,<7

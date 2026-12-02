@@ -1,0 +1,293 @@
+"""The collector loop (one per Hermes root, picked by a file lock) and the GET /v1/status view.
+
+``Service.ensure()`` starts the loop in this process when the plugin is configured; it never starts one when
+``merge-queues.yaml`` (or ``config.yaml#merge_queues``) is absent. The loop holds
+``<home>/merge-queues/collector.lock``; other processes only read the store. A refresh request from any process is a
+store meta key the loop checks every few seconds (one GitHub poll, at most every ``REFRESH_MIN_S``).
+"""
+from __future__ import annotations
+
+import logging
+import os
+import socket
+import threading
+import time
+from pathlib import Path
+from typing import Any, Dict, Optional
+
+try:
+    from . import config as config_mod
+    from .collector import Collector, next_interval
+    from .github import GitHub, GitHubError
+    from .bottlenecks import pool_short
+    from .store import RANGES, Store
+except ImportError:  # pragma: no cover
+    import config as config_mod  # type: ignore
+    from collector import Collector, next_interval  # type: ignore
+    from github import GitHub, GitHubError  # type: ignore
+    from bottlenecks import pool_short  # type: ignore
+    from store import RANGES, Store  # type: ignore
+
+log = logging.getLogger('hermes.plugins.merge_queues')
+CONTRACT_VERSION = 1
+FEED_ID = f'{socket.gethostname()}:{os.getpid()}'
+REFRESH_MIN_S = 15
+WAKE_SLICE_S = 3
+LOCK_RETRY_S = 60
+STALE_AFTER_S = 120
+ERROR_BACKOFF_MAX_S = 600
+SEVERITY_ORDER = {'blocked': 0, 'queued': 1, 'active': 2, 'idle': 3, 'error': 4}
+
+
+class Service:
+    def __init__(self, home: Optional[Path] = None, *, github_factory=GitHub, clock=time.time):
+        self.home = Path(home or config_mod.hermes_home())
+        self.dir = self.home / 'merge-queues'
+        self.clock = clock
+        self.github_factory = github_factory
+        self._cfg: config_mod.Config = config_mod.Config()
+        self._cfg_sig = None
+        self._cfg_error: Optional[str] = None
+        self._store: Optional[Store] = None
+        self._lock = threading.Lock()
+        self._thread: Optional[threading.Thread] = None
+        self._stop = threading.Event()
+        self._wake = threading.Event()
+        self._lockfile = None
+        self.collecting = False
+        self.interval_s: Optional[int] = None
+        self.collector: Optional[Collector] = None
+
+    # -- config / store --------------------------------------------------------------------------------------
+    def config(self):
+        sig = config_mod.signature(self.home)
+        with self._lock:
+            if sig != self._cfg_sig:
+                self._cfg_sig = sig
+                try:
+                    self._cfg, self._cfg_error = config_mod.load(self.home), None
+                except config_mod.ConfigError as e:
+                    self._cfg, self._cfg_error = config_mod.Config(), str(e)[:200]
+            return self._cfg
+
+    @property
+    def config_error(self):
+        return self._cfg_error
+
+    def store(self) -> Store:
+        with self._lock:
+            if self._store is None:
+                self._store = Store(self.dir / 'history.sqlite', clock=self.clock)
+            return self._store
+
+    # -- collector loop --------------------------------------------------------------------------------------
+    def ensure(self) -> bool:
+        """Start the loop thread in this process if configured. True when a loop runs here."""
+        if not self.config().configured:
+            return False
+        with self._lock:
+            if self._thread is not None and self._thread.is_alive():
+                return True
+            self._stop.clear()
+            self._thread = threading.Thread(target=self._run, name='merge-queues-collector', daemon=True)
+            self._thread.start()
+            return True
+
+    def stop(self):
+        self._stop.set()
+        self._wake.set()
+
+    def _acquire(self) -> bool:
+        import fcntl
+        self.dir.mkdir(parents=True, exist_ok=True)
+        f = open(self.dir / 'collector.lock', 'a+')
+        try:
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            f.close()
+            return False
+        f.seek(0)
+        f.truncate()
+        f.write(FEED_ID)
+        f.flush()
+        self._lockfile = f
+        return True
+
+    def _release(self):
+        f, self._lockfile = self._lockfile, None
+        if f is not None:
+            try:
+                f.close()
+            except OSError:
+                pass
+
+    def _run(self):
+        try:
+            while not self._stop.is_set():
+                if not self.config().configured:
+                    return  # unconfigured: no polling at all
+                if self._acquire():
+                    break
+                self._stop.wait(LOCK_RETRY_S)  # another process on this root collects
+            if self._stop.is_set():
+                return
+            self.collecting = True
+            self.collector = Collector(self.github_factory())
+            failures = 0
+            while not self._stop.is_set():
+                cfg = self.config()
+                if not cfg.configured:
+                    return
+                active = False
+                try:
+                    active = self.poll_once(cfg)
+                    failures = 0
+                except Exception as e:  # noqa: BLE001 -- keep the loop; record why the data is stale
+                    failures += 1
+                    self.store().set_meta('last_error', dict(at=self.clock(), error=_reason(e)))
+                    log.info('merge-queues poll failed: %s', _reason(e))
+                rate = self.collector.gh.rate.lowest() if self.collector else None
+                interval = next_interval(cfg, active=active, remaining=rate)
+                if failures:
+                    interval = min(ERROR_BACKOFF_MAX_S, interval * 2 ** min(failures - 1, 4))
+                self.interval_s = interval
+                self._sleep(interval)
+        finally:
+            self.collecting = False
+            self._release()
+
+    def _sleep(self, interval):
+        deadline = time.monotonic() + interval
+        store = self.store()
+        seen = store.get_meta('refresh_requested_at', 0) or 0
+        while not self._stop.is_set():
+            left = deadline - time.monotonic()
+            if left <= 0:
+                return
+            if self._wake.wait(min(WAKE_SLICE_S, left)):
+                self._wake.clear()
+                return
+            req = store.get_meta('refresh_requested_at', 0) or 0
+            if req > seen:
+                return
+
+    def poll_once(self, cfg=None) -> bool:
+        cfg = cfg or self.config()
+        if self.collector is None:
+            self.collector = Collector(self.github_factory())
+        snap = self.collector.collect(cfg)
+        snap['poll_interval_s'] = self.interval_s
+        self.store().record(snap)
+        self.store().set_meta('last_error', None)
+        self.store().set_meta('last_poll_at', snap['generated_at'])
+        return any(r.get('depth') for r in snap['repos'])
+
+    def request_refresh(self) -> Dict:
+        """Ask the collecting process for an immediate poll. Rate-limited to one per REFRESH_MIN_S on this root."""
+        store = self.store()
+        now = self.clock()
+        last = store.get_meta('refresh_requested_at', 0) or 0
+        if now - last < REFRESH_MIN_S:
+            return dict(accepted=False, retry_after_s=int(REFRESH_MIN_S - (now - last)) + 1)
+        store.set_meta('refresh_requested_at', now)
+        self._wake.set()
+        return dict(accepted=True, retry_after_s=REFRESH_MIN_S)
+
+    # -- view ------------------------------------------------------------------------------------------------
+    def status(self, range_key: str = '24h') -> Dict:
+        if range_key not in RANGES:
+            raise ValueError('range')
+        cfg = self.config()
+        now = self.clock()
+        base = dict(contract_version=CONTRACT_VERSION, feed=FEED_ID, range=range_key, configured=cfg.configured,
+                    config_error=self.config_error, collecting_here=self.collecting)
+        if not cfg.configured:
+            return dict(base, generated_at=None, stale=False, stale_reason='not_configured' if not self.config_error else 'config_error',
+                        rate_limit=None, summary=_empty_summary(), bottlenecks=[], repos=[], time_breakdown={})
+        store = self.store()
+        latest: Dict[str, Any] = store.latest() or {}
+        range_s = RANGES[range_key]
+        names = [r.repo for r in cfg.repos]
+        tp = store.throughput(names, range_s, now)
+        tb = store.time_breakdown(names, range_s, now)
+        peaks = store.peaks(names, range_s, now)
+        last_error = store.get_meta('last_error')
+        generated = latest.get('generated_at') if latest else None
+        stale_reason = None
+        if generated is None:
+            stale_reason = (last_error or {}).get('error') or 'collecting'
+        elif now - generated > max(STALE_AFTER_S, 2 * (latest.get('poll_interval_s') or 0) + 30):
+            stale_reason = (last_error or {}).get('error') or 'no_recent_poll'
+        elif last_error:
+            stale_reason = last_error.get('error')
+        snap_repos = {r['repo']: r for r in (latest or {}).get('repos') or []}
+        bottlenecks = (latest or {}).get('bottlenecks') or []
+        repos = []
+        for rc in cfg.repos:
+            r: Dict[str, Any] = dict(snap_repos.get(rc.repo) or dict(repo=rc.repo, branch=rc.branch, mode=rc.mode, entries=[], depth=0,
+                                                       oldest_wait_s=None, main_health=None, runner_wait={}, error=None,
+                                                       url=f'https://github.com/{rc.repo}'))
+            if r.get('entries') and generated:  # waits keep growing between polls
+                for e in r['entries']:
+                    if e.get('enqueued_at'):
+                        e['wait_s'] = max(0, int(now - e['enqueued_at']))
+                waits = [e['wait_s'] for e in r['entries'] if e.get('wait_s') is not None]
+                r['oldest_wait_s'] = max(waits) if waits else None
+            r['throughput'] = tp.get(rc.repo)
+            r['history'] = peaks.get(rc.repo)
+            r['severity'] = _repo_severity(r, bottlenecks)
+            repos.append(r)
+        repos.sort(key=lambda r: (SEVERITY_ORDER.get(r['severity'], 9), -(r.get('depth') or 0), r['repo'].lower()))
+        summary = _summary(repos, tp.get('*') or {}, bottlenecks, stale_reason, generated, now)
+        return dict(base, generated_at=generated, stale=bool(stale_reason), stale_reason=stale_reason,
+                    rate_limit=(latest or {}).get('rate_limit'), poll_interval_s=(latest or {}).get('poll_interval_s'),
+                    summary=summary, bottlenecks=bottlenecks, repos=repos, time_breakdown=tb)
+
+
+def _reason(e) -> str:
+    if isinstance(e, GitHubError):
+        return str(e)[:160]
+    return type(e).__name__
+
+
+def _empty_summary():
+    return dict(total_queued=0, oldest_wait_s=None, merged=0, merged_6h=0, merged_24h=0, merges_per_hour=0.0,
+                cycle_median_s=None, cycle_p90_s=None, runner_wait=[], severity='ok', repos=0, blocked_repos=0)
+
+
+def _repo_severity(r, bottlenecks) -> str:
+    if r.get('error') and not r.get('entries'):
+        return 'error'
+    mine = [b for b in bottlenecks if b.get('repo') == r['repo']]
+    if any(b['severity'] == 'red' for b in mine) or (r.get('main_health') or {}).get('state') == 'failure':
+        return 'blocked'
+    if r.get('depth'):
+        return 'queued' if mine else 'active'
+    return 'idle'
+
+
+def _summary(repos, tp, bottlenecks, stale_reason, generated, now):
+    pools: Dict[str, Dict] = {}
+    for r in repos:
+        for pool, w in (r.get('runner_wait') or {}).items():
+            p = pools.setdefault(pool, dict(pool=pool, short=pool_short(pool), queued=0, in_progress=0, max_wait_s=0,
+                                            median_wait_s=None))
+            p['queued'] += int(w.get('queued') or 0)
+            p['in_progress'] += int(w.get('in_progress') or 0)
+            p['max_wait_s'] = max(p['max_wait_s'], int(w.get('max_wait_s') or 0))
+            if w.get('median_wait_s') is not None:
+                p['median_wait_s'] = max(p['median_wait_s'] or 0, int(w['median_wait_s']))
+    # Ready-but-not-auto-merge PRs of a PR queue are listed but do not count as "backed up" waiting time.
+    waits = [e['wait_s'] for r in repos for e in r.get('entries') or []
+             if e.get('alarm', True) and e.get('wait_s') is not None]
+    severity = 'ok'
+    if any(b['severity'] == 'red' for b in bottlenecks):
+        severity = 'bad'
+    elif bottlenecks or (stale_reason and generated and now - generated > STALE_AFTER_S):
+        severity = 'warn'
+    return dict(total_queued=sum(int(r.get('depth') or 0) for r in repos), oldest_wait_s=max(waits) if waits else None,
+                merged=tp.get('merged', 0), merged_6h=tp.get('merged_6h', 0), merged_24h=tp.get('merged_24h', 0),
+                merges_per_hour=tp.get('merges_per_hour', 0.0), cycle_median_s=tp.get('cycle_median_s'),
+                cycle_p90_s=tp.get('cycle_p90_s'),
+                runner_wait=sorted(pools.values(), key=lambda p: (-p['queued'], -p['max_wait_s'], p['pool'])),
+                severity=severity, repos=len(repos), blocked_repos=sum(1 for r in repos if r['severity'] == 'blocked'))

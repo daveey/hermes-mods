@@ -1,0 +1,202 @@
+"""Bounded SQLite history: minute snapshots, merged PRs and completed job timings, pruned to 7 days.
+
+Range views (6h / 24h / 7d) read only this file: they never cost a GitHub call. The latest full collector snapshot is
+kept too, so any process on the Hermes root (not only the collecting one) can serve GET /v1/status.
+"""
+from __future__ import annotations
+
+import json
+import sqlite3
+import threading
+import time
+from pathlib import Path
+from typing import Any, Dict, Iterable, List, Optional
+
+RETENTION_S = 7 * 86400
+SEEN_RETENTION_S = 14 * 86400
+RANGES = {'6h': 6 * 3600, '24h': 86400, '7d': 7 * 86400}
+MAX_GROUPS = 8
+
+SCHEMA = '''
+CREATE TABLE IF NOT EXISTS snapshots (minute INTEGER NOT NULL, repo TEXT NOT NULL, depth INTEGER NOT NULL,
+  oldest_wait_s INTEGER, main_ok INTEGER, runner_queued INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (minute, repo));
+CREATE TABLE IF NOT EXISTS latest (id INTEGER PRIMARY KEY CHECK (id = 1), at REAL NOT NULL, body TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS merged (repo TEXT NOT NULL, number INTEGER NOT NULL, created_at REAL, merged_at REAL NOT NULL,
+  title TEXT, train INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (repo, number));
+CREATE INDEX IF NOT EXISTS merged_at ON merged (merged_at);
+CREATE TABLE IF NOT EXISTS queue_seen (repo TEXT NOT NULL, number INTEGER NOT NULL, enqueued_at REAL NOT NULL,
+  PRIMARY KEY (repo, number));
+CREATE TABLE IF NOT EXISTS jobs (repo TEXT NOT NULL, job_id INTEGER NOT NULL, run_id INTEGER, workflow TEXT, name TEXT,
+  pool TEXT, queue_s INTEGER, run_s INTEGER, conclusion TEXT, completed_at REAL NOT NULL, PRIMARY KEY (repo, job_id));
+CREATE INDEX IF NOT EXISTS jobs_at ON jobs (completed_at);
+CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);
+'''
+
+
+def pct(values: List[float], q: float) -> Optional[int]:
+    v = sorted(x for x in values if x is not None)
+    if not v:
+        return None
+    k = (len(v) - 1) * q
+    lo = int(k)
+    hi = min(lo + 1, len(v) - 1)
+    return int(round(v[lo] + (v[hi] - v[lo]) * (k - lo)))
+
+
+class Store:
+    def __init__(self, path: Path, clock=time.time):
+        self.path, self.clock = Path(path), clock
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.Lock()
+        with self._conn() as c:
+            c.executescript(SCHEMA)
+
+    def _conn(self):
+        c = sqlite3.connect(str(self.path), timeout=10)
+        c.execute('PRAGMA journal_mode=WAL')
+        c.execute('PRAGMA busy_timeout=10000')
+        return c
+
+    # -- writes ----------------------------------------------------------------------------------------------
+    def record(self, snap: Dict) -> None:
+        """One collector snapshot: latest body, the minute's per-repo depth, merged PRs, queue entries, done jobs."""
+        now = snap.get('generated_at') or self.clock()
+        minute = int(now // 60) * 60
+        body = {k: v for k, v in snap.items() if k not in ('merged', 'jobs_done')}
+        with self._lock, self._conn() as c:
+            c.execute('INSERT OR REPLACE INTO latest (id, at, body) VALUES (1, ?, ?)', (now, json.dumps(body)))
+            for r in snap.get('repos') or []:
+                mh = r.get('main_health') or {}
+                c.execute('INSERT OR REPLACE INTO snapshots VALUES (?, ?, ?, ?, ?, ?)',
+                          (minute, r['repo'], int(r.get('depth') or 0), r.get('oldest_wait_s'),
+                           None if not mh else int(mh.get('state') == 'success'),
+                           sum(int(w.get('queued') or 0) for w in (r.get('runner_wait') or {}).values())))
+                for e in r.get('entries') or []:
+                    nums = [e.get('number')] if e.get('number') else []
+                    nums += e.get('candidates') or []
+                    for n in nums:
+                        c.execute('INSERT OR IGNORE INTO queue_seen VALUES (?, ?, ?)',
+                                  (r['repo'], int(n), e.get('enqueued_at') or now))
+            for m in snap.get('merged') or []:
+                if m.get('number') is None or not m.get('merged_at'):
+                    continue
+                c.execute('INSERT OR REPLACE INTO merged VALUES (?, ?, ?, ?, ?, ?)',
+                          (m['repo'], int(m['number']), m.get('created_at'), m['merged_at'], m.get('title'),
+                           int(bool(m.get('train')))))
+            for j in snap.get('jobs_done') or []:
+                if j.get('job_id') is None:
+                    continue
+                c.execute('INSERT OR REPLACE INTO jobs VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+                          (j['repo'], int(j['job_id']), j.get('run_id'), j.get('workflow'), j.get('name'), j.get('pool'),
+                           j.get('queue_s'), j.get('run_s'), j.get('conclusion'), j.get('completed_at') or now))
+        self.prune(now)
+
+    def prune(self, now: Optional[float] = None) -> None:
+        now = now or self.clock()
+        cut = now - RETENTION_S
+        with self._lock, self._conn() as c:
+            c.execute('DELETE FROM snapshots WHERE minute < ?', (cut,))
+            c.execute('DELETE FROM merged WHERE merged_at < ?', (cut,))
+            c.execute('DELETE FROM jobs WHERE completed_at < ?', (cut,))
+            c.execute('DELETE FROM queue_seen WHERE enqueued_at < ?', (now - SEEN_RETENTION_S,))
+
+    def set_meta(self, key: str, value) -> None:
+        with self._lock, self._conn() as c:
+            c.execute('INSERT OR REPLACE INTO meta VALUES (?, ?)', (key, json.dumps(value)))
+
+    def get_meta(self, key: str, default=None):
+        with self._conn() as c:
+            row = c.execute('SELECT value FROM meta WHERE key = ?', (key,)).fetchone()
+        return json.loads(row[0]) if row else default
+
+    # -- reads -----------------------------------------------------------------------------------------------
+    def latest(self) -> Optional[Dict]:
+        with self._conn() as c:
+            row = c.execute('SELECT at, body FROM latest WHERE id = 1').fetchone()
+        if not row:
+            return None
+        body = json.loads(row[1])
+        body['generated_at'] = row[0]
+        return body
+
+    def throughput(self, repos: Iterable[str], range_s: int, now: Optional[float] = None) -> Dict[str, Dict]:
+        """Per repo: merged in range / 6h / 24h, merges per hour, cycle median + p90 (queue entry, else creation, to merge)."""
+        now = now or self.clock()
+        repos = list(repos)
+        out: Dict[str, Dict[str, Any]] = {r: dict(merged=0, merged_6h=0, merged_24h=0, merges_per_hour=0.0, cycle_median_s=None,
+                       cycle_p90_s=None, cycle_n=0) for r in repos}
+        with self._conn() as c:
+            rows = c.execute(
+                'SELECT m.repo, m.merged_at, COALESCE(q.enqueued_at, m.created_at) FROM merged m '
+                'LEFT JOIN queue_seen q ON q.repo = m.repo AND q.number = m.number '
+                'WHERE m.merged_at >= ? AND m.train = 0', (now - max(range_s, 86400),)).fetchall()
+        cycles: Dict[str, List[float]] = {r: [] for r in repos}
+        everything: List[float] = []
+        for repo, merged_at, start in rows:
+            if repo not in out:
+                continue
+            o = out[repo]
+            age = now - merged_at
+            if age <= 6 * 3600:
+                o['merged_6h'] += 1
+            if age <= 86400:
+                o['merged_24h'] += 1
+            if age <= range_s:
+                o['merged'] += 1
+                if start and merged_at >= start:
+                    cycles[repo].append(merged_at - start)
+                    everything.append(merged_at - start)
+        for repo, o in out.items():
+            o['merges_per_hour'] = round(o['merged'] / (range_s / 3600), 2)
+            o['cycle_median_s'], o['cycle_p90_s'] = pct(cycles[repo], .5), pct(cycles[repo], .9)
+            o['cycle_n'] = len(cycles[repo])
+        out['*'] = dict(merged=sum(o['merged'] for o in out.values()),
+                        merged_6h=sum(o['merged_6h'] for o in out.values()),
+                        merged_24h=sum(o['merged_24h'] for o in out.values()),
+                        merges_per_hour=round(sum(o['merged'] for o in out.values()) / (range_s / 3600), 2),
+                        cycle_median_s=pct(everything, .5), cycle_p90_s=pct(everything, .9), cycle_n=len(everything))
+        return out
+
+    def time_breakdown(self, repos: Iterable[str], range_s: int, now: Optional[float] = None) -> Dict[str, Dict]:
+        """Per repo: median/p90 run time by workflow/job, queue wait by runner pool, and queue's share of the total."""
+        now = now or self.clock()
+        repos = list(repos)
+        with self._conn() as c:
+            rows = c.execute('SELECT repo, workflow, name, pool, queue_s, run_s FROM jobs WHERE completed_at >= ?',
+                             (now - range_s,)).fetchall()
+        groups: Dict[str, Dict] = {r: {} for r in repos}
+        pools: Dict[str, Dict] = {r: {} for r in repos}
+        totals = {r: [0, 0] for r in repos}
+        for repo, wf, name, pool, q, run in rows:
+            if repo not in groups:
+                continue
+            g = groups[repo].setdefault((wf or '', name or ''), dict(runs=[], queues=[], pools=set()))
+            g['runs'].append(run)
+            g['queues'].append(q)
+            if pool:
+                g['pools'].add(pool)
+                pools[repo].setdefault(pool, []).append(q)
+            totals[repo][0] += q or 0
+            totals[repo][1] += run or 0
+        out = {}
+        for repo in repos:
+            jobs = [dict(workflow=wf or None, job=name, n=len(g['runs']), median_run_s=pct(g['runs'], .5),
+                         p90_run_s=pct(g['runs'], .9), median_queue_s=pct(g['queues'], .5),
+                         pool=sorted(g['pools'])[0] if g['pools'] else None)
+                    for (wf, name), g in groups[repo].items()]
+            jobs.sort(key=lambda j: -(j['median_run_s'] or 0) - (j['median_queue_s'] or 0))
+            q, run = totals[repo]
+            out[repo] = dict(
+                jobs=jobs[:MAX_GROUPS], job_groups=len(jobs),
+                pools=sorted((dict(pool=p, n=len(v), median_queue_s=pct(v, .5), p90_queue_s=pct(v, .9))
+                              for p, v in pools[repo].items()), key=lambda x: -(x['median_queue_s'] or 0)),
+                queue_s=int(q), run_s=int(run), queue_share=round(q / (q + run), 3) if q + run else None)
+        return out
+
+    def peaks(self, repos: Iterable[str], range_s: int, now: Optional[float] = None) -> Dict[str, Dict]:
+        now = now or self.clock()
+        with self._conn() as c:
+            rows = c.execute('SELECT repo, MAX(depth), MAX(oldest_wait_s), AVG(depth), COUNT(*) FROM snapshots '
+                             'WHERE minute >= ? GROUP BY repo', (now - range_s,)).fetchall()
+        got = {r[0]: dict(peak_depth=r[1], peak_wait_s=r[2], avg_depth=round(r[3] or 0, 2), samples=r[4]) for r in rows}
+        return {r: got.get(r, dict(peak_depth=0, peak_wait_s=None, avg_depth=0, samples=0)) for r in repos}
