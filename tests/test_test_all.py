@@ -537,6 +537,68 @@ class TestAll(unittest.TestCase):
                         '--json', str(report))
         self.assertEqual(green.returncode, 0, green.stdout + green.stderr)
         self.assertEqual(sum(r['passed'] for r in json.loads(report.read_text())['suites']), 24)
+        # Selecting a single coach half (as sharded CI does) runs only that half and scales workers to -j 4.
+        with patch.dict(os.environ):
+            os.environ.pop('PYTEST_ADDOPTS', None)
+            half = run(self.root, '--exact', '-k', 'plugins/coach/1', '--coach-shards', '2', '-j', '4',
+                       '--json', str(report))
+        self.assertEqual(half.returncode, 0, half.stdout + half.stderr)
+        half_rows = json.loads(report.read_text())['suites']
+        self.assertEqual([r['name'] for r in half_rows], ['plugins/coach/1'])
+        self.assertEqual(half_rows[0]['passed'], len(buckets[0]))
+
+    def test_file_chunks_partition_exhaustively_and_merge_into_one_suite_row(self):
+        plugin = self.root / 'plugins' / 'session-panel' / 'tests'
+        plugin.mkdir(parents=True)
+        for i in range(10):
+            (plugin / f'test_part_{i}.py').write_text('def test_ok(): pass\n')
+        report = self.root / 'chunks.json'
+        logs = self.root / 'chunk-logs'
+        r = run(self.root, '--exact', '-k', 'plugins/session-panel', '-j', '4',
+                '--json', str(report), '--output-dir', str(logs))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        rows = json.loads(report.read_text())['suites']
+        self.assertEqual([row['name'] for row in rows], ['plugins/session-panel'])
+        self.assertEqual((rows[0]['status'], rows[0]['passed'], rows[0]['failed']), ('PASS', 10, 0))
+        self.assertTrue(Path(rows[0]['log_path']).is_file())
+        self.assertEqual(len(list(logs.glob('*.log'))), 1)
+        # Failure in one chunk fails the merged suite and surfaces failed_ids
+        (plugin / 'test_part_7.py').write_text("def test_boom(): assert False, 'chunk boom'\n")
+        red = run(self.root, '--exact', '-k', 'plugins/session-panel', '-j', '4', '--json', str(report))
+        self.assertEqual(red.returncode, 1, red.stdout + red.stderr)
+        red_row = json.loads(report.read_text())['suites'][0]
+        self.assertEqual((red_row['name'], red_row['status'], red_row['passed'], red_row['failed']),
+                         ('plugins/session-panel', 'FAIL', 9, 1))
+        self.assertTrue(any('test_boom' in fid for fid in red_row['failed_ids']), red_row)
+
+    def test_concurrent_suites_isolate_hermes_home_and_tmpdir(self):
+        out_a, out_b = self.root / 'a.json', self.root / 'b.json'
+        make_tree(self.root, {
+            'alpha': f'''
+                import json, os
+                from pathlib import Path
+                def test_env():
+                    Path({str(out_a)!r}).write_text(json.dumps([os.environ.get("HERMES_HOME"), os.environ.get("TMPDIR")]))
+            ''',
+            'beta': f'''
+                import json, os
+                from pathlib import Path
+                def test_env():
+                    Path({str(out_b)!r}).write_text(json.dumps([os.environ.get("HERMES_HOME"), os.environ.get("TMPDIR")]))
+            ''',
+        })
+        shared = self.root / 'shared-short'
+        shared.mkdir()
+        with patch.dict(os.environ, {'HERMES_HOME': str(shared), 'TMPDIR': str(shared)}):
+            r = run(self.root, '--exact', '-k', 'plugins/alpha', '-k', 'plugins/beta', '-j', '2')
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        ha, ta = json.loads(out_a.read_text())
+        hb, tb = json.loads(out_b.read_text())
+        self.assertNotEqual(ha, hb)
+        self.assertNotEqual(ta, tb)
+        self.assertEqual(Path(ha).parent, shared)
+        self.assertEqual(Path(ta).parent, shared)
+        self.assertLessEqual(len(Path(ta).name), 8)
 
     def test_exact_selects_whole_suite_names_without_adding_repo_guards(self):
         """plugin-suites.yml runs `--exact -k <suite>` per selected suite: `-k plugins/coach` must not also run

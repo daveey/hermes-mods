@@ -73,9 +73,18 @@ class PluginSuitesWorkflow(unittest.TestCase):
 
     def test_matrix_runs_both_runtime_pythons_with_uv(self):
         self.assertRegex(self.text, r"python: \['3\.11', '3\.14'\]")
+        self.assertRegex(self.text, r"shard: \[1, 2, 3, 4, 5, 6\]")
         self.assertIn("fail-fast: false", self.text)
         self.assertIn("astral-sh/setup-uv@v6", self.text)
+        self.assertIn("enable-cache: true", self.text)
+        self.assertIn("uses: actions/cache@v4", self.text)
         self.assertIn("uv python install '${{ matrix.python }}'", self.text)
+
+    def test_pr_concurrency_cancels_only_superseded_prs(self):
+        conc = "\n".join(_section(self.text, "concurrency"))
+        self.assertIn("cancel-in-progress: ${{ github.event_name == 'pull_request' }}", conc)
+        self.assertIn("github.event.pull_request.number", conc)
+        self.assertIn("github.run_id", conc)
 
     def test_sqlite_fixtures_enable_privileged_read_only_holder_scan(self):
         step = self.text.split('      - name: Run selected suites', 1)[1]
@@ -176,7 +185,7 @@ class PluginSuitesWorkflow(unittest.TestCase):
         step = self.text.split("      - name: Upload full suite logs", 1)[1]
         self.assertRegex(step, r"(?m)^        if: failure\(\)$")
         self.assertIn("uses: actions/upload-artifact@v4", step)
-        self.assertIn("name: suite-logs-${{ matrix.python }}", step)
+        self.assertIn("name: suite-logs-${{ matrix.python }}-shard-${{ matrix.shard }}", step)
         self.assertIn("path: ${{ runner.temp }}/suite-logs", step)
         self.assertRegex(step, r"(?m)^          retention-days: \d+$")
         self.assertNotIn("continue-on-error", step)
@@ -618,6 +627,42 @@ class SuiteSelection(unittest.TestCase):
                 (directory / "helper.py").write_text(source)
             picked, _ = self.mod.select(root, suites, ["skills/devops/example/SKILL.md"])
             self.assertEqual(picked, suites[:3])
+
+    def test_sharding_is_disjoint_exhaustive_and_deterministic(self):
+        expected_full = []
+        for s in self.suites:
+            if s == "plugins/coach":
+                expected_full.extend(("plugins/coach/1", "plugins/coach/2"))
+            else:
+                expected_full.append(s)
+        for py in ("3.11", "3.14", None):
+            shards = [self.mod.shard_suites(self.suites, idx, 6, py) for idx in range(1, 7)]
+            flat = [s for shard in shards for s in shard]
+            self.assertEqual(len(flat), len(set(flat)), f"duplicate suite across shards on {py}")
+            self.assertEqual(set(flat), set(expected_full), f"dropped/unexpected suite across shards on {py}")
+            self.assertTrue(all(shards), f"all 6 shards must be non-empty on full repo selection ({py})")
+            # Deterministic across repeated calls
+            self.assertEqual([self.mod.shard_suites(self.suites, idx, 6, py) for idx in range(1, 7)], shards)
+            # Coach halves land on distinct shards so neither shard carries all 8,700+ coach cases
+            coach_holders = [i for i, sh in enumerate(shards, 1) if any(s.startswith("plugins/coach/") for s in sh)]
+            self.assertEqual(len(coach_holders), 2, coach_holders)
+        # Single-shard identity and small/empty subset selections drop nothing
+        self.assertEqual(self.mod.shard_suites(self.suites, 1, 1, "3.14"), self.suites)
+        self.assertEqual([self.mod.shard_suites([], idx, 6, "3.14") for idx in range(1, 7)], [[] for _ in range(6)])
+        one = [self.mod.shard_suites(["plugins/cpu-load-guard"], idx, 6, "3.14") for idx in range(1, 7)]
+        self.assertEqual([s for sh in one for s in sh], ["plugins/cpu-load-guard"])
+        # CLI end-to-end: test-all --exact --coach-shards 2 --list accepts every shard's output
+        shard_1 = subprocess.run(
+            [sys.executable, str(SELECTOR), "select", "--all", "--shard", "1/6", "--python", "3.14"],
+            capture_output=True, text=True, check=True,
+        ).stdout.splitlines()
+        self.assertTrue(shard_1)
+        args = [arg for s in shard_1 for arg in ("-k", s)]
+        listed = subprocess.run(
+            [sys.executable, str(ROOT / "scripts" / "test-all"), "--exact", "--coach-shards", "2", "--list", *args],
+            capture_output=True, text=True, check=True,
+        ).stdout.splitlines()
+        self.assertEqual([ln.split("  [skip:", 1)[0] for ln in listed], shard_1)
 
 
 class ChangedPaths(unittest.TestCase):

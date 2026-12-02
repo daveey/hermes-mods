@@ -32,6 +32,12 @@ on:
     - cron: '23 7 * * 1'
 permissions:
   contents: read
+# Cancel superseded runs on the same PR so force-pushes do not hold hosted runner slots; keep push,
+# workflow_dispatch (hub-core-mirror) and schedule runs in isolated per-run groups so selective main
+# pushes and core mirror dispatches never cancel or queue behind each other.
+concurrency:
+  group: ${{ github.event_name == 'pull_request' && format('plugin-suites-pr-{0}', github.event.pull_request.number) || format('plugin-suites-{0}-{1}', github.event_name, github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
   remote-card-composed:
     runs-on: ubuntu-latest
@@ -86,18 +92,56 @@ jobs:
           retention-days: 14
   suites:
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
         python: ['3.11', '3.14']
+        shard: [1, 2, 3, 4, 5, 6]
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+      - name: Select suites
+        env:
+          EVENT: ${{ github.event_name }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          SHARD: ${{ matrix.shard }}/6
+          MATRIX_PYTHON: ${{ matrix.python }}
+        run: |
+          case "$EVENT" in
+            pull_request) scripts/ci-plugin-suites select --base "$PR_BASE" --shard "$SHARD" --python "$MATRIX_PYTHON" > suites.txt ;;
+            push) scripts/ci-plugin-suites select --base "$PUSH_BEFORE" --shard "$SHARD" --python "$MATRIX_PYTHON" > suites.txt ;;
+            *) scripts/ci-plugin-suites select --all --shard "$SHARD" --python "$MATRIX_PYTHON" > suites.txt ;;
+          esac
+          if [ -s suites.txt ]; then
+            echo "HAS_SUITES=1" >> "$GITHUB_ENV"
+            echo "Selected suites (shard $SHARD):"
+            cat suites.txt
+          else
+            echo "No test-all suite assigned to shard $SHARD."
+          fi
       - uses: astral-sh/setup-uv@v6
+        if: env.HAS_SUITES == '1'
+        with:
+          enable-cache: true
+          cache-dependency-glob: |
+            scripts/test-*
+            .github/workflows/plugin-suites.yml
+      - name: Cache uv Python toolchains and test site
+        if: env.HAS_SUITES == '1'
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.local/share/uv/python
+            ~/.cache/hermes-mods-test-site/python-${{ matrix.python }}
+          key: ${{ runner.os }}-suites-py-${{ matrix.python }}-${{ hashFiles('scripts/test-*', '.github/workflows/plugin-suites.yml') }}
+          restore-keys: |
+            ${{ runner.os }}-suites-py-${{ matrix.python }}-
       - name: Install interpreter
         run: |
+          [ -s suites.txt ] || exit 0
           uv python install '${{ matrix.python }}'
           echo "HERMES_MODS_PYTHON=$(uv python find '${{ matrix.python }}')" >> "$GITHUB_ENV"
       # What suites need from CI, provisioned as their own workflows do: live-checkout-guard's
@@ -110,6 +154,7 @@ jobs:
       - name: Suite provisions (Python 3.9, gitleaks, browser-harness, pinned core auth source)
         run: |
           set -euo pipefail
+          [ -s suites.txt ] || exit 0
           uv python install 3.9
           echo "HERMES_MODS_PY39=$(uv python find 3.9)" >> "$GITHUB_ENV"
           gl_version=8.28.0
@@ -138,6 +183,7 @@ jobs:
           CORE_REF: ${{ inputs.core_ref || 'main' }}
         run: |
           set -euo pipefail
+          [ -s suites.txt ] || exit 0
           core="${RUNNER_TEMP}/hermes-agent"
           git init -q "$core"
           git -C "$core" fetch -q --depth 1 -- https://github.com/daveey/hermes-agent.git "$CORE_REF"
@@ -150,21 +196,9 @@ jobs:
           echo "HERMES_MODS_PYTHON=${core}/.venv/bin/python" >> "$GITHUB_ENV"
       - name: Git identity for fixture repos
         run: |
+          [ -s suites.txt ] || exit 0
           git config --global user.name ci
           git config --global user.email ci@example.com
-      - name: Select suites
-        env:
-          EVENT: ${{ github.event_name }}
-          PR_BASE: ${{ github.event.pull_request.base.sha }}
-          PUSH_BEFORE: ${{ github.event.before }}
-        run: |
-          case "$EVENT" in
-            pull_request) scripts/ci-plugin-suites select --base "$PR_BASE" > suites.txt ;;
-            push) scripts/ci-plugin-suites select --base "$PUSH_BEFORE" > suites.txt ;;
-            *) scripts/ci-plugin-suites select --all > suites.txt ;;
-          esac
-          echo "Selected suites:"
-          cat suites.txt
       - name: Run selected suites (scripts/test-all --exact -k <suite>)
         env:
           # invisible-chrome-agent's socket paths must stay under the Unix limit and it rejects /tmp itself
@@ -174,10 +208,11 @@ jobs:
           # Hosted Linux runners cannot read root-owned /proc entries as the test user.
           # Elevate only the existing read-only holder scanner, not pytest or cutover writes.
           SWAP_TEST_PRIVILEGED_SCAN: '1'
+          SUITE_LOGS_ARTIFACT: suite-logs-${{ matrix.python }}-shard-${{ matrix.shard }}
         run: |
           mkdir -p /tmp/h/cache
           if [ ! -s suites.txt ]; then
-            echo "No test-all suite covers the changed paths; nothing to run."
+            echo "No test-all suite covers this shard; nothing to run."
             exit 0
           fi
           args=()
@@ -204,7 +239,7 @@ jobs:
         if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: suite-logs-${{ matrix.python }}
+          name: suite-logs-${{ matrix.python }}-shard-${{ matrix.shard }}
           path: ${{ runner.temp }}/suite-logs
           retention-days: 14
           if-no-files-found: warn

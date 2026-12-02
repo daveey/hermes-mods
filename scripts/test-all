@@ -52,6 +52,7 @@ import argparse
 import concurrent.futures as cf
 import contextlib
 from importlib.metadata import distributions
+import heapq
 import json
 import hashlib
 import os
@@ -114,6 +115,10 @@ SUITE_OVERRIDES: dict[str, dict] = {
     # Keep scheduler flags on outer argv: nested lifecycle pytest probes disable plugin autoload.
     "plugins/coach": {"args": ["-n", "4", "--dist=worksteal", "--durations=30"],
                       "echo": r"^COACH_RUNTIME "},
+    # Partition 140+ whole test files across bounded single-process pytest chunks (merged back into one suite row)
+    # so 4-vCPU runners execute them in ~3-4m instead of 12-17m without xdist plugin/timing interference.
+    "plugins/session-panel": {"file_chunks": 4},
+    "plugins/user-steps": {"file_chunks": 4},
     # Required real-core coverage must be visible even when the suite succeeds.
     "plugins/session-outcome": {"args": ["-vv", "-rs"], "show_output": True},
     # The real pre-commit publication tests (gitleaks + the repo's hooks on a bare origin) must be seen to run
@@ -579,9 +584,115 @@ def coach_shards(suites: list[dict], count: int) -> list[dict]:
     return expanded
 
 
+def expand_file_chunks(suites: list[dict], max_jobs: int) -> list[dict]:
+    """Split multi-hundred-file suites into bounded whole-file single-process chunks.
+
+    Each chunk runs standard single-process pytest under the suite's original rootdir/conftest,
+    and merge_file_chunks() folds the chunk results back into one canonical suite entry.
+    """
+    expanded = []
+    for suite in suites:
+        count = min(int(suite.get("file_chunks", 1)), max(1, max_jobs), len(suite.get("targets", [])))
+        if count <= 1 or suite.get("skip") or suite.get("cmd"):
+            expanded.append(suite)
+            continue
+        bins: list[tuple[int, int, list[str]]] = [(0, idx, []) for idx in range(count)]
+        heapq.heapify(bins)
+        sized = []
+        for target in suite["targets"]:
+            rel = Path(target).relative_to(suite["dir"]).as_posix()
+            try:
+                sz = Path(target).stat().st_size
+            except OSError:
+                sz = 1
+            sized.append((-sz, rel, target))
+        for neg_sz, _rel, target in sorted(sized):
+            load, idx, items = heapq.heappop(bins)
+            items.append(target)
+            heapq.heappush(bins, (load - neg_sz, idx, items))
+        bins.sort(key=lambda b: b[1])
+        for chunk_idx, (_, _, bucket) in enumerate(bins, 1):
+            if bucket:
+                bucket_set = set(bucket)
+                ordered = [t for t in suite["targets"] if t in bucket_set]
+                expanded.append(dict(suite, name=f"{suite['name']}#chunk{chunk_idx}",
+                                     _chunk_parent=suite["name"], _chunk_index=chunk_idx,
+                                     targets=ordered))
+    return expanded
+
+
+def merge_file_chunks(raw_results: list[dict], output_dir: Path | None = None) -> list[dict]:
+    """Fold expand_file_chunks() sub-results back into one canonical result per suite."""
+    grouped: dict[str, list[dict]] = {}
+    passthrough: list[dict] = []
+    for r in raw_results:
+        parent = r.get("_chunk_parent")
+        if parent:
+            grouped.setdefault(parent, []).append(r)
+        else:
+            passthrough.append(r)
+    for parent, chunks in grouped.items():
+        chunks.sort(key=lambda c: c.get("_chunk_index", 0))
+        statuses = {c["status"] for c in chunks}
+        if "TIMEOUT" in statuses:
+            status = "TIMEOUT"
+        elif "SILENT-EXIT" in statuses:
+            status = "SILENT-EXIT"
+        elif any(st not in ("PASS", "SKIP") for st in statuses):
+            status = "FAIL"
+        elif all(st == "SKIP" for st in statuses):
+            status = "SKIP"
+        else:
+            status = "PASS"
+        bad_chunks = [c for c in chunks if c["status"] not in ("PASS", "SKIP")]
+        bad_rcs = [c["rc"] for c in bad_chunks if c["rc"] is not None]
+        rc = next((r for r in bad_rcs if r not in (0, 5)),
+                  bad_rcs[0] if bad_rcs else (0 if status in ("PASS", "SKIP") else None))
+        reasons = [c["reason"] for c in chunks if c.get("reason") and (status == "SKIP" or c["status"] != "PASS")]
+        tail_sources = bad_chunks if bad_chunks else chunks
+        show_all = SUITE_OVERRIDES.get(parent, {}).get("show_output", False)
+        tail_lines = [ln for c in tail_sources for ln in c.get("tail", "").splitlines() if ln.strip()]
+        merged = {
+            "name": parent,
+            "status": status,
+            "rc": rc,
+            "secs": max((c["secs"] for c in chunks), default=0.0),
+            "tail": "\n".join(tail_lines if show_all or bad_chunks else tail_lines[-40:]),
+            "reason": "; ".join(dict.fromkeys(reasons)),
+            "passed": sum(c.get("passed", 0) for c in chunks),
+            "failed": sum(c.get("failed", 0) for c in chunks),
+            "errors": sum(c.get("errors", 0) for c in chunks),
+            "skipped": sum(c.get("skipped", 0) for c in chunks),
+            "failed_ids": [fid for c in chunks for fid in c.get("failed_ids", [])][:FAILED_ID_CAP],
+            "skip_reasons": list(dict.fromkeys(sr for c in chunks for sr in c.get("skip_reasons", []))),
+        }
+        echo = [ln for c in chunks for ln in c.get("echo", [])]
+        if echo or SUITE_OVERRIDES.get(parent, {}).get("echo"):
+            merged["echo"] = echo
+        if output_dir is not None and any(c.get("log_path") for c in chunks):
+            parts = []
+            for c in chunks:
+                lp = c.get("log_path")
+                if lp and Path(lp).is_file():
+                    parts.append(f"=== {c['name']} ===\n".encode() + Path(lp).read_bytes())
+                    Path(lp).unlink(missing_ok=True)
+            raw = b"\n".join(parts)
+            slug = re.sub(r"[^a-zA-Z0-9_-]", "_", parent)[:80] or "suite"
+            with tempfile.NamedTemporaryFile(mode="wb", prefix=slug + "-", suffix=".log",
+                                             dir=output_dir, delete=False) as log:
+                log.write(raw)
+            merged["log_path"] = str(Path(log.name).resolve())
+            merged["log_sha256"] = hashlib.sha256(raw).hexdigest()
+        passthrough.append(merged)
+    return passthrough
+
+
 def run_suite(s: dict, py: str, core: Path | None, timeout: int, root: Path = ROOT, site: Path | None = None, uv: str | None = None, isolated_home: str | None = None, isolated_temp: str | None = None, output_dir: Path | None = None) -> dict:
     res = {"name": s["name"], "status": "", "rc": None, "secs": 0.0, "tail": "", "reason": s.get("skip", ""),
            "passed": 0, "failed": 0, "errors": 0, "skipped": 0}
+    if s.get("_chunk_parent"):
+        res["_chunk_parent"] = s["_chunk_parent"]
+        res["_chunk_index"] = s["_chunk_index"]
     if s.get("skip"):
         res["status"] = "SKIP"
         return res
@@ -608,14 +719,29 @@ def run_suite(s: dict, py: str, core: Path | None, timeout: int, root: Path = RO
         # tests fail, not skip, when the named core lacks what they read.
         for key in CORE_ROOT_ENV:
             env[key] = str(core)
+    suite_key = hashlib.sha256(s["name"].encode()).hexdigest()[:6]
     if isolated_home:
-        env['HOME'] = isolated_home
-        env['HERMES_HOME'] = str(Path(isolated_home) / '.hermes')
-        temp = Path(isolated_temp or isolated_home)
-        temp.mkdir(exist_ok=True)
+        chunk_key = suite_key if s.get("_chunk_index") else ""
+        base_home = Path(isolated_home) / chunk_key if chunk_key else Path(isolated_home)
+        base_home.mkdir(parents=True, exist_ok=True)
+        env['HOME'] = str(base_home)
+        env['HERMES_HOME'] = str(base_home / '.hermes')
+        temp = (Path(isolated_temp or isolated_home) / chunk_key) if chunk_key else Path(isolated_temp or isolated_home)
+        temp.mkdir(parents=True, exist_ok=True)
         env['TMPDIR'] = str(temp)
         for key in ('HERMES_CORE_CHECKOUT', 'HERMES_CORE_SOURCE', *CORE_ROOT_ENV, 'HERMES_HUB_CLIENT_REAL'):
             env.pop(key, None)
+    else:
+        # Isolate per-suite/per-chunk HERMES_HOME and TMPDIR (e.g. CI's /tmp/h -> /tmp/h/<6hex>) so concurrent
+        # suites never collide on shared kanban.db/state.db or pytest temp roots while keeping socket paths short.
+        if env.get("HERMES_HOME"):
+            suite_home = Path(env["HERMES_HOME"]) / suite_key
+            suite_home.mkdir(parents=True, exist_ok=True)
+            env["HERMES_HOME"] = str(suite_home)
+        if env.get("TMPDIR"):
+            suite_tmp = Path(env["TMPDIR"]) / suite_key
+            suite_tmp.mkdir(parents=True, exist_ok=True)
+            env["TMPDIR"] = str(suite_tmp)
     cwd = root / s["cwd"] if s.get("cwd") else root
     cmd = [x.replace("{py}", shlex.quote(py) if s["cmd"][0] == "sh" else py).replace("{core}", str(core or "")).replace("{site}", str(site)) for x in s["cmd"]] if s.get("cmd") else \
         [py, "-m", "pytest", "-q", "-rs", "-rfEs", "-p", "no:cacheprovider", "--rootdir", str(s["dir"]), *s["args"], *s["targets"]]
@@ -854,6 +980,10 @@ def main(argv: list[str] | None = None) -> int:
     core, explicit_core = (None, False) if a.no_core else find_core(a.core)
     py, fallback = select_python(core)
     suites = discover(root, core, explicit_core=explicit_core)
+    pre_expanded_coach = False
+    if a.match and a.exact and a.coach_shards > 1 and any(m.startswith("plugins/coach/") for m in a.match):
+        suites = coach_shards(suites, a.coach_shards)
+        pre_expanded_coach = True
     if a.match and a.exact:
         unknown = sorted(set(a.match) - {s["name"] for s in suites})
         if unknown:
@@ -873,7 +1003,15 @@ def main(argv: list[str] | None = None) -> int:
     if not suites:
         print("test-all: no suites matched", file=sys.stderr)
         return 2
-    suites = coach_shards(suites, a.coach_shards)
+    if not pre_expanded_coach:
+        suites = coach_shards(suites, a.coach_shards)
+    elif sum(1 for s in suites if s["name"].startswith("plugins/coach/")) == 1 and a.jobs >= 4:
+        # When CI assigns a single coach half to its own 4-vCPU shard, let it use 4 workers instead of 2.
+        for s in suites:
+            if s["name"].startswith("plugins/coach/") and "-n" in s.get("args", []):
+                args = list(s["args"])
+                args[args.index("-n") + 1] = str(min(4, a.jobs))
+                s["args"] = args
     version = python_version(py)
     floor = core_python_floor(core)
     if fallback and floor and tuple(int(p) for p in version.split(".")[:2]) < floor:
@@ -913,12 +1051,38 @@ def main(argv: list[str] | None = None) -> int:
             # core install even in grandchildren that don't inherit Python flags.
             subprocess.run([py, '-m', 'venv', '--without-pip', str(Path(home) / 'venv')], check=True)
             py = str(Path(home) / 'venv/bin/python')
-        futs = [ex.submit(run_suite, s, py, core, a.timeout, root, site, uv,
-                          home if a.no_core else None, temp if a.no_core else None, output_dir) for s in suites]
-        for f in cf.as_completed(futs):
-            r = f.result()
-            results.append(r)
+        run_items = expand_file_chunks(suites, a.jobs)
+        run_items.sort(key=lambda s: -(len(s.get("targets", [])) or 50))
+        # Multi-worker xdist suites using the full worker budget (e.g. standalone coach/<n> at -n 4) run
+        # ahead of the pool, and 4-chunk suites (session-panel, user-steps) drain as Wave 1 before 1-worker
+        # companion suites (e.g. invisible-chrome-agent) start, avoiding CPU/deadline contention.
+        def _is_full_budget_xdist(item: dict) -> bool:
+            args = item.get("args", [])
+            if a.jobs <= 1 or "-n" not in args:
+                return False
+            idx = args.index("-n") + 1
+            val = args[idx] if idx < len(args) else ""
+            return val == "auto" or (val.isdigit() and int(val) >= max(1, a.jobs))
+
+        exclusive = [s for s in run_items if _is_full_budget_xdist(s)]
+        chunked = [s for s in run_items if s not in exclusive and s.get("_chunk_parent")]
+        pooled = [s for s in run_items if s not in exclusive and not s.get("_chunk_parent")]
+        raw_results = []
+        for s in exclusive:
+            r = run_suite(s, py, core, a.timeout, root, site, uv,
+                          home if a.no_core else None, temp if a.no_core else None, output_dir)
+            raw_results.append(r)
             print(f"  {r['status']:<11} {r['name']}  ({r['secs']:.0f}s)", flush=True)
+        for wave in (chunked, pooled):
+            if not wave:
+                continue
+            futs = [ex.submit(run_suite, s, py, core, a.timeout, root, site, uv,
+                              home if a.no_core else None, temp if a.no_core else None, output_dir) for s in wave]
+            for f in cf.as_completed(futs):
+                r = f.result()
+                raw_results.append(r)
+                print(f"  {r['status']:<11} {r['name']}  ({r['secs']:.0f}s)", flush=True)
+        results = merge_file_chunks(raw_results, output_dir)
 
     results.sort(key=lambda r: r["name"])
     bad = [r for r in results if r["status"] not in ("PASS", "SKIP")]
