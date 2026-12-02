@@ -219,7 +219,21 @@ def quota_recovered(hold):
         spec = importlib.util.spec_from_file_location('skill_quota_recovery', helper)
         assert spec is not None and spec.loader is not None
         mod = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(mod)
+        import threading as _hermes_threading
+        with sys.__dict__.setdefault('_hermes_mods_load_lock', _hermes_threading.RLock()):
+            mod._hermes_loading = True
+            _prev_mod = sys.modules.get(spec.name)
+            sys.modules[spec.name] = mod
+            try:
+                spec.loader.exec_module(mod)
+            except BaseException:
+                if _prev_mod is None:
+                    sys.modules.pop(spec.name, None)
+                else:
+                    sys.modules[spec.name] = _prev_mod
+                raise
+            finally:
+                mod.__dict__.pop('_hermes_loading', None)
         return mod.reserve_ok(bucket=bucket) == 0
     except Exception:
         return False
@@ -398,7 +412,21 @@ def publication_overlap(root, paths):
                                                  Path(__file__).with_name('pr_overlap.py'))
     assert spec is not None and spec.loader is not None
     mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
+    import threading as _hermes_threading
+    with sys.__dict__.setdefault('_hermes_mods_load_lock', _hermes_threading.RLock()):
+        mod._hermes_loading = True
+        _prev_mod = sys.modules.get(spec.name)
+        sys.modules[spec.name] = mod
+        try:
+            spec.loader.exec_module(mod)
+        except BaseException:
+            if _prev_mod is None:
+                sys.modules.pop(spec.name, None)
+            else:
+                sys.modules[spec.name] = _prev_mod
+            raise
+        finally:
+            mod.__dict__.pop('_hermes_loading', None)
     # Check both effective destinations; a local/non-GitHub origin is unknown,
     # not a reason to publish without the PR hold.
     for options in [(), ('--push',)]:

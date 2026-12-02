@@ -114,13 +114,26 @@ def _load_sibling(key: str, rel: str):
     """Load another plugin's module from this installed tree (plugins have no cross-import API)."""
     path = (PLUGINS / rel).resolve(strict=True)
     existing = sys.modules.get(key)
-    if existing is not None and Path(getattr(existing, "__file__", "")).resolve() == path:
+    if existing is not None and not getattr(existing, "_hermes_loading", False) and Path(getattr(existing, "__file__", "")).resolve() == path:
         return existing
     spec = importlib.util.spec_from_file_location(key, path)
     if spec is None or spec.loader is None:
         raise ImportError(rel)
     mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
+    with sys.__dict__.setdefault('_hermes_mods_load_lock', threading.RLock()):
+        mod._hermes_loading = True
+        _prev_mod = sys.modules.get(spec.name)
+        sys.modules[spec.name] = mod
+        try:
+            spec.loader.exec_module(mod)
+        except BaseException:
+            if _prev_mod is None:
+                sys.modules.pop(spec.name, None)
+            else:
+                sys.modules[spec.name] = _prev_mod
+            raise
+        finally:
+            mod.__dict__.pop('_hermes_loading', None)
     sys.modules[key] = mod
     return mod
 

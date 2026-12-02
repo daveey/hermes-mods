@@ -26,7 +26,20 @@ def _load_sibling(mod_name: str, filename: str):
             spec = importlib.util.spec_from_file_location(key, path)
             assert spec is not None and spec.loader is not None
             module = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(module)
+            with sys.__dict__.setdefault('_hermes_mods_load_lock', threading.RLock()):
+                module._hermes_loading = True
+                _prev_mod = sys.modules.get(spec.name)
+                sys.modules[spec.name] = module
+                try:
+                    spec.loader.exec_module(module)
+                except BaseException:
+                    if _prev_mod is None:
+                        sys.modules.pop(spec.name, None)
+                    else:
+                        sys.modules[spec.name] = _prev_mod
+                    raise
+                finally:
+                    module.__dict__.pop('_hermes_loading', None)
             sys.modules[key] = module
         return module
 
@@ -137,9 +150,12 @@ def view(home=None, checkout=None):
     result = core.status(inst_root, root)
     result["applied"] = core._git(root, "rev-parse", "HEAD")
     running = result.get("running")
-    from hermes_cli.git_fingerprint import process_boot_fingerprint
+    try:
+        from hermes_cli.git_fingerprint import process_boot_fingerprint
+        boot = (process_boot_fingerprint(root) or "").rsplit(":", 1)[-1]
+    except ImportError:
+        boot = ""
 
-    boot = (process_boot_fingerprint(root) or "").rsplit(":", 1)[-1]
     if len(boot) == 40 and all(c in "0123456789abcdef" for c in boot):
         running = result["running"] = boot
     target = result.get("sha")
@@ -223,8 +239,15 @@ def view(home=None, checkout=None):
         state=result.get("state"),
     )
 
-    from hermes_cli.core_update_force import read_force_request, running_turn_count
-    from hermes_cli.core_update_progress import read_progress
+    try:
+        from hermes_cli.core_update_force import read_force_request, running_turn_count
+    except ImportError:
+        read_force_request = _fallback_read_force_request
+        running_turn_count = _fallback_running_turn_count
+    try:
+        from hermes_cli.core_update_progress import read_progress
+    except ImportError:
+        read_progress = lambda: None
 
     result["running_turns"] = running_turn_count(inst_root)
     result["force_request"] = read_force_request(inst_root)
@@ -266,12 +289,88 @@ def view(home=None, checkout=None):
     return result
 
 
+def _fallback_read_force_request(root):
+    import json
+    import time
+    path = Path(root) / "core-update" / "force-request"
+    try:
+        body = json.loads(path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(body, dict):
+        return None
+    try:
+        expires_at = float(body["expires_at"])
+        requested_at = float(body["requested_at"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    if expires_at <= time.time():
+        return None
+    return {
+        "version": body.get("version"),
+        "requested_at": requested_at,
+        "expires_at": expires_at,
+        "by": str(body.get("by") or ""),
+    }
+
+
+def _fallback_write_force_request(root, by: str):
+    import json
+    import time
+    import uuid
+    path = Path(root) / "core-update" / "force-request"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    now = time.time()
+    body = {"version": 1, "requested_at": now, "expires_at": now + 1800.0, "by": str(by)}
+    tmp = path.with_name(f".force-request.{uuid.uuid4().hex}.tmp")
+    tmp.write_text(json.dumps(body) + "\n", encoding="utf-8")
+    os.replace(tmp, path)
+    return body
+
+
+def _fallback_running_turn_count(root):
+    import sqlite3
+    import time
+    now = time.time()
+    base = Path(root)
+    homes = [base]
+    try:
+        homes += sorted(p for p in (base / "profiles").iterdir() if p.is_dir() and not p.name.startswith("."))
+    except FileNotFoundError:
+        pass
+    total = 0
+    for home in homes:
+        db_path = home / "state.db"
+        if not db_path.exists():
+            continue
+        try:
+            try:
+                conn = sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True, timeout=2.0)
+                conn.execute("SELECT 1 FROM sqlite_master LIMIT 1")
+            except sqlite3.OperationalError:
+                conn = sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=rw", uri=True, timeout=2.0)
+                conn.execute("PRAGMA query_only=ON")
+            try:
+                row = conn.execute("SELECT COUNT(*) FROM session_turn_leases WHERE expires_at > ?", (now,)).fetchone()
+                total += int(row[0] or 0) if row else 0
+            except sqlite3.OperationalError:
+                pass
+            finally:
+                conn.close()
+        except Exception:
+            return None
+    return total
+
+
 def update_now(home=None, *, popen=subprocess.Popen):
     core = _core()
     home = home or core.hermes_home()
     # Refuse before writing intent if the installed updater cannot be executed.
     core.waiter.attested_source()
-    from hermes_cli.core_update_force import write_force_request
+    try:
+        from hermes_cli.core_update_force import write_force_request
+    except ImportError:
+        write_force_request = _fallback_write_force_request
 
     body = write_force_request(installation_root(home), by="hub panel")
     popen(

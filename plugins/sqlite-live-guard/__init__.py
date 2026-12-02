@@ -49,7 +49,21 @@ def _load_decision():
     spec = _import_util.spec_from_file_location(name, _decision_path, loader=loader)
     assert spec is not None and spec.loader is not None
     fresh = _import_util.module_from_spec(spec)
-    spec.loader.exec_module(fresh)
+    import sys as _hermes_sys, threading as _hermes_threading
+    with _hermes_sys.__dict__.setdefault('_hermes_mods_load_lock', _hermes_threading.RLock()):
+        fresh._hermes_loading = True
+        _prev_mod = _hermes_sys.modules.get(spec.name)
+        _hermes_sys.modules[spec.name] = fresh
+        try:
+            spec.loader.exec_module(fresh)
+        except BaseException:
+            if _prev_mod is None:
+                _hermes_sys.modules.pop(spec.name, None)
+            else:
+                _hermes_sys.modules[spec.name] = _prev_mod
+            raise
+        finally:
+            fresh.__dict__.pop('_hermes_loading', None)
     return fresh
 
 

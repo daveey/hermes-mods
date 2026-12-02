@@ -1705,7 +1705,21 @@ def _check_shell_head(cmd: str, cwd: str = "") -> Optional[str]:
             if spec is None or spec.loader is None:
                 raise ImportError("missing shell context loader")
             context = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(context)
+            import sys as _hermes_sys, threading as _hermes_threading
+            with _hermes_sys.__dict__.setdefault('_hermes_mods_load_lock', _hermes_threading.RLock()):
+                context._hermes_loading = True
+                _prev_mod = _hermes_sys.modules.get(spec.name)
+                _hermes_sys.modules[spec.name] = context
+                try:
+                    spec.loader.exec_module(context)
+                except BaseException:
+                    if _prev_mod is None:
+                        _hermes_sys.modules.pop(spec.name, None)
+                    else:
+                        _hermes_sys.modules[spec.name] = _prev_mod
+                    raise
+                finally:
+                    context.__dict__.pop('_hermes_loading', None)
             _SHELL_CONTEXT = context  # publish only a fully initialized module
         except (ImportError, OSError, SyntaxError):
             return "live-database shell safety analyzer unavailable; refusing unchecked execution"

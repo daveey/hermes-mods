@@ -348,7 +348,7 @@ def _post_typed(inbox, title, body, accept_prompt, *, key=None, poster=None, typ
 def _inbox_for(home: Path):
     """The inbox plugin's store bound to *home* (a profile's HERMES_HOME), next to this plugin."""
     import importlib.util as ilu
-    import sys as _s
+    import sys
     path = Path(__file__).resolve().parent.parent / "inbox" / "store.py"
     name = "_slack_workspace_inbox_store"
     home = Path(home)
@@ -359,14 +359,26 @@ def _inbox_for(home: Path):
         except Exception:
             alt = home / "plugins" / "inbox" / "store.py"
         path = alt
-    mod = _s.modules.get(name)
-    if mod is None:
+    mod = sys.modules.get(name)
+    if mod is None or getattr(mod, "_hermes_loading", False):
         if not path.exists():
             raise RuntimeError("the inbox plugin is not installed (needed for escalations)")
         spec = ilu.spec_from_file_location(name, path)
         mod = ilu.module_from_spec(spec)  # type: ignore[arg-type]
-        _s.modules[name] = mod
-        spec.loader.exec_module(mod)  # type: ignore[union-attr]
+        with sys.__dict__.setdefault("_hermes_mods_load_lock", threading.RLock()):
+            mod._hermes_loading = True
+            _prev_mod = sys.modules.get(name)
+            sys.modules[name] = mod
+            try:
+                spec.loader.exec_module(mod)  # type: ignore[union-attr]
+            except BaseException:
+                if _prev_mod is None:
+                    sys.modules.pop(name, None)
+                else:
+                    sys.modules[name] = _prev_mod
+                raise
+            finally:
+                mod.__dict__.pop("_hermes_loading", None)
 
     def db_factory():
         from hermes_state import SessionDB

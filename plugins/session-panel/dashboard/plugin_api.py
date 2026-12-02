@@ -2403,14 +2403,19 @@ class CoreReaders:
         if not path.is_file():
             return None
         key = '_session_panel_user_steps_api_' + str(path) + ':' + str(path.stat().st_mtime_ns)
-        mod = sys.modules.get(key)
-        if mod is None:
-            spec = importlib.util.spec_from_file_location(key, path)
-            assert spec is not None and spec.loader is not None
-            mod = importlib.util.module_from_spec(spec)
-            exec(compile(path.read_bytes(), str(path), 'exec'), mod.__dict__)
-            mod = sys.modules.setdefault(key, mod)
-        return mod
+        with _AURORA_ASKS_LOCK:
+            mod = sys.modules.get(key)
+            if mod is None:
+                spec = importlib.util.spec_from_file_location(key, path)
+                assert spec is not None and spec.loader is not None
+                mod = importlib.util.module_from_spec(spec)
+                sys.modules[key] = mod
+                try:
+                    exec(compile(path.read_bytes(), str(path), 'exec'), mod.__dict__)
+                except BaseException:
+                    sys.modules.pop(key, None)
+                    raise
+            return mod
 
     def _user_step_requests(self, session, lineage, *, reconcile):
         if self._explicit_home() is not None:
@@ -2467,7 +2472,17 @@ class CoreReaders:
         spec = importlib.util.spec_from_file_location('_session_panel_inputs', path)
         assert spec is not None and spec.loader is not None
         mod = importlib.util.module_from_spec(spec)
-        exec(compile(path.read_bytes(), str(path), 'exec'), mod.__dict__)
+        with _AURORA_ASKS_LOCK:
+            prev = sys.modules.get(spec.name)
+            sys.modules[spec.name] = mod
+            try:
+                exec(compile(path.read_bytes(), str(path), 'exec'), mod.__dict__)
+            except BaseException:
+                if prev is None:
+                    sys.modules.pop(spec.name, None)
+                else:
+                    sys.modules[spec.name] = prev
+                raise
         return mod
 
     def runtime_stamp(self):
@@ -3993,7 +4008,16 @@ def _keyed_hints():
             spec = importlib.util.spec_from_file_location('_panel_keyed_hints', Path(__file__).with_name('keyed_hints.py'))
             assert spec is not None and spec.loader is not None
             module = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(module)
+            prev = sys.modules.get(spec.name)
+            sys.modules[spec.name] = module
+            try:
+                spec.loader.exec_module(module)
+            except BaseException:
+                if prev is None:
+                    sys.modules.pop(spec.name, None)
+                else:
+                    sys.modules[spec.name] = prev
+                raise
             return module.KeyedHints()
         except ImportError:
             pass  # older core retains every legacy lane

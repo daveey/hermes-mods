@@ -26,7 +26,21 @@ else:  # pytest imports this hyphen-named plugin dir without a parent package
     def _load_sibling(name):
         spec = _ilu.spec_from_file_location(f"_session_mentions_{name}", _Path(__file__).with_name(f"{name}.py"))
         mod = _ilu.module_from_spec(spec)  # type: ignore[arg-type]
-        spec.loader.exec_module(mod)  # type: ignore[union-attr]
+        import threading as _hermes_threading
+        with sys.__dict__.setdefault('_hermes_mods_load_lock', _hermes_threading.RLock()):
+            mod._hermes_loading = True
+            _prev_mod = sys.modules.get(spec.name)
+            sys.modules[spec.name] = mod
+            try:
+                spec.loader.exec_module(mod)  # type: ignore[union-attr]
+            except BaseException:
+                if _prev_mod is None:
+                    sys.modules.pop(spec.name, None)
+                else:
+                    sys.modules[spec.name] = _prev_mod
+                raise
+            finally:
+                mod.__dict__.pop('_hermes_loading', None)
         return mod
 
     rf = _load_sibling("relay_files")

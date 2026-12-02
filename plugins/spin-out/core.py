@@ -565,7 +565,10 @@ def _parent_open_cards(path: Path, parent_id: str, wanted: list[str]) -> list[st
 
 
 def _core_next_step(task_id: str, board: str, env: dict) -> dict:
-    from hermes_cli.kanban_origin import adopt_next_step  # type: ignore
+    try:
+        from hermes_cli.kanban_origin import adopt_next_step  # type: ignore
+    except ImportError as exc:
+        return {"ok": False, "error": f"kanban_origin unavailable: {exc}"}
     return adopt_next_step(task_id, board, env=env)
 
 

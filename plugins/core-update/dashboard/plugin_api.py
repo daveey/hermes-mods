@@ -22,6 +22,33 @@ _VIEW_CACHE: Dict[Tuple[Any, ...], Tuple[float, Dict[str, Any]]] = {}
 _VIEW_INFLIGHT: Dict[Tuple[Any, ...], Tuple[threading.Event, list]] = {}
 
 
+def _load_published(key: str, path: Path):
+    load_key = f"_{key}__loading"
+    spec = importlib.util.spec_from_file_location(load_key, path)
+    mod = importlib.util.module_from_spec(spec)
+    with sys.__dict__.setdefault("_hermes_mods_load_lock", threading.RLock()):
+        mod._hermes_loading = True
+        _prev_mod = sys.modules.get(spec.name)
+        sys.modules[spec.name] = mod
+        try:
+            spec.loader.exec_module(mod)
+        finally:
+            mod.__dict__.pop("_hermes_loading", None)
+            if _prev_mod is None:
+                sys.modules.pop(spec.name, None)
+            else:
+                sys.modules[spec.name] = _prev_mod
+    mod.__name__ = key
+    for obj in list(mod.__dict__.values()):
+        if getattr(obj, "__module__", None) == load_key:
+            try:
+                obj.__module__ = key
+            except (AttributeError, TypeError):
+                pass
+    sys.modules[key] = mod
+    return mod
+
+
 def _core():
     # Only loading/publication is serialized, never status or restart work.
     with _CORE_LOCK:
@@ -29,10 +56,7 @@ def _core():
         key = f"_core_update_core_{int(_CORE.stat().st_mtime_ns)}"
         mod = sys.modules.get(key)
         if mod is None:
-            spec = importlib.util.spec_from_file_location(key, _CORE)
-            mod = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(mod)
-            sys.modules[key] = mod
+            mod = _load_published(key, _CORE)
         return mod
 
 
@@ -42,10 +66,7 @@ def _version():
         key = f"_core_update_version_{int(_VERSION.stat().st_mtime_ns)}"
         mod = sys.modules.get(key)
         if mod is None:
-            spec = importlib.util.spec_from_file_location(key, _VERSION)
-            mod = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(mod)
-            sys.modules[key] = mod
+            mod = _load_published(key, _VERSION)
         return mod
 
 

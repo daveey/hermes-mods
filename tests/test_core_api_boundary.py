@@ -37,14 +37,67 @@ LOAD_BEARING_PLUGINS = (
     "llm-split",
 )
 
+ALL_ENABLED_MODS_PLUGINS = (
+    "account-usage",
+    "backend-restart-guard",
+    "browser-focus",
+    "busy-tree-guard",
+    "compute-rentals",
+    "core-update",
+    "cpu-load-guard",
+    "evidence-clobber-guard",
+    "hub-status",
+    "hub-sync",
+    "inbox",
+    "kanban-honest-done",
+    "kanban-pr-wake-guard",
+    "kanban-wait-chain-guard",
+    "lanes",
+    "latency",
+    "live-checkout-guard",
+    "llm-split",
+    "mac-ops",
+    "oauth-keepalive",
+    "orchestrator",
+    "owner-recommendation-guard",
+    "pool-llm",
+    "push-guard",
+    "remote-screen",
+    "runners",
+    "service-owner-guard",
+    "session-mentions",
+    "session-outcome",
+    "session-panel",
+    "ship-only-guard",
+    "skill-size-budget",
+    "skill-triggers",
+    "slack-workspace",
+    "spin-out",
+    "sqlite-live-guard",
+    "stash-worktree-guard",
+    "tailnet",
+    "throughput",
+    "topic-shift",
+    "user-chat-probe-guard",
+    "user-terminal",
+)
+
 # Fork-only internal modules absent from realign/upstream-v2.
-# Load-bearing plugins must either remove them, use Aurora Control Plane HTTP
+# Enabled plugins must either remove them, use Aurora Control Plane HTTP
 # (`plugins/aurora_cp.py`), or guard optional legacy paths with `try/except ImportError`.
 REMOVED_CORE_MODULES = frozenset({
+    "agent.codex_entitlements",
+    "agent.credential_pool_disabled",
+    "agent.gemini_native_adapter",
+    "agent.model_routing",
+    "agent.model_routing_managed",
     "hermes_cli.annotation_file_events",
     "hermes_cli.aurora_kanban",
     "hermes_cli.aurora_sessions",
+    "hermes_cli.core_update_force",
+    "hermes_cli.core_update_progress",
     "hermes_cli.execution_observations",
+    "hermes_cli.git_fingerprint",
     "hermes_cli.kanban_actionability_sources",
     "hermes_cli.kanban_activity_revision",
     "hermes_cli.kanban_admission_score",
@@ -56,9 +109,12 @@ REMOVED_CORE_MODULES = frozenset({
     "hermes_cli.kanban_dispatch_owner",
     "hermes_cli.kanban_execution_observations",
     "hermes_cli.kanban_foreign_card",
+    "hermes_cli.kanban_generation",
     "hermes_cli.kanban_governor_lanes",
     "hermes_cli.kanban_governor_observation",
     "hermes_cli.kanban_governors",
+    "hermes_cli.kanban_human_request",
+    "hermes_cli.kanban_human_request_migration",
     "hermes_cli.kanban_lane_samples",
     "hermes_cli.kanban_lanes",
     "hermes_cli.kanban_lanes_cli",
@@ -75,6 +131,7 @@ REMOVED_CORE_MODULES = frozenset({
     "hermes_cli.kanban_origin_obligations",
     "hermes_cli.kanban_primary_execution",
     "hermes_cli.kanban_queue_position",
+    "hermes_cli.kanban_relayed_human",
     "hermes_cli.kanban_session_acquisition",
     "hermes_cli.kanban_session_activity",
     "hermes_cli.kanban_session_activity_card_details",
@@ -95,8 +152,20 @@ REMOVED_CORE_MODULES = frozenset({
     "hermes_cli.session_list_flight",
     "hermes_cli.subagent_session_activity",
     "hermes_cli.web_thread_lanes",
+    "hermes_completion_receipt",
+    "hermes_state_ids",
+    "hermes_state_keys",
+    "hermes_state_local",
+    "hermes_state_messages",
     "hermes_state_outcome",
     "hermes_state_page_pack",
+    "hermes_state_producer_admission",
+    "hermes_state_runtime",
+    "tools.xai_http",
+    "tui_gateway.kanban_remote_notices",
+    "tui_gateway.kanban_remote_notices_keyed",
+    "tui_gateway.notification_loaded_f",
+    "tui_gateway.session_start_requests",
 })
 
 # Union of `hermes_cli.plugins.VALID_HOOKS` across origin/main and upstream-aligned cores.
@@ -171,7 +240,12 @@ def _handler_catches_import(handler: ast.ExceptHandler) -> bool:
 def _iter_plugin_py_files(plugin_name: str):
     pdir = PLUGINS_DIR / plugin_name
     for py in sorted(pdir.rglob("*.py")):
-        if "tests" in py.parts or py.name.startswith("test_") or py.name.endswith("_test.py"):
+        if (
+            "tests" in py.parts
+            or py.name.startswith("test_")
+            or py.name.startswith("tests_")
+            or py.name.endswith("_test.py")
+        ):
             continue
         yield py
 
@@ -277,7 +351,7 @@ def _parse_provides_hooks(plugin_yaml: Path) -> list[str]:
 class CoreApiBoundaryTests(unittest.TestCase):
     def test_no_unconditional_removed_core_imports(self):
         violations: list[str] = []
-        for pname in LOAD_BEARING_PLUGINS:
+        for pname in ALL_ENABLED_MODS_PLUGINS:
             self.assertTrue((PLUGINS_DIR / pname).is_dir(), f"missing plugin {pname}")
             for py in _iter_plugin_py_files(pname):
                 removed, _, _ = _scan_file(py)
@@ -285,13 +359,13 @@ class CoreApiBoundaryTests(unittest.TestCase):
         self.assertEqual(
             violations,
             [],
-            "Unconditional imports of removed fork internals in load-bearing plugins:\n"
+            "Unconditional imports of removed fork internals in enabled plugins:\n"
             + "\n".join(violations),
         )
 
     def test_no_unconditional_pyyaml_imports(self):
         violations: list[str] = []
-        for pname in LOAD_BEARING_PLUGINS:
+        for pname in ALL_ENABLED_MODS_PLUGINS:
             for py in _iter_plugin_py_files(pname):
                 _, bare_yaml, _ = _scan_file(py)
                 violations.extend(bare_yaml)
@@ -304,7 +378,7 @@ class CoreApiBoundaryTests(unittest.TestCase):
 
     def test_only_valid_hooks_registered_or_declared(self):
         violations: list[str] = []
-        for pname in LOAD_BEARING_PLUGINS:
+        for pname in ALL_ENABLED_MODS_PLUGINS:
             for py in _iter_plugin_py_files(pname):
                 _, _, hooks = _scan_file(py)
                 violations.extend(hooks)
@@ -316,6 +390,53 @@ class CoreApiBoundaryTests(unittest.TestCase):
             violations,
             [],
             "Unknown hook registrations/declarations outside VALID_HOOKS:\n"
+            + "\n".join(violations),
+        )
+
+    def test_spec_from_file_location_registers_sys_modules_before_exec(self):
+        """Python 3.14 @dataclass looks up cls.__module__ in sys.modules during exec_module."""
+        violations: list[str] = []
+
+        def check_stmts(stmts: list[ast.stmt], rel: str) -> None:
+            spec_line = None
+            has_modules = False
+            for st in stmts:
+                for attr in ("body", "orelse", "finalbody"):
+                    sub = getattr(st, attr, None)
+                    if isinstance(sub, list):
+                        check_stmts(sub, rel)
+                if isinstance(st, ast.Try):
+                    for h in st.handlers:
+                        check_stmts(h.body, rel)
+                txt = ast.unparse(st)
+                if "spec_from_file_location(" in txt:
+                    spec_line = st.lineno
+                    has_modules = ".modules[" in txt or ".modules.__setitem__" in txt
+                elif spec_line is not None:
+                    if ".modules[" in txt or ".modules.__setitem__" in txt:
+                        if "exec_module(" in txt:
+                            if txt.find(".modules") < txt.find("exec_module("):
+                                has_modules = True
+                        else:
+                            has_modules = True
+                    if "exec_module(" in txt:
+                        if not has_modules:
+                            violations.append(f"{rel}:{spec_line}->exec@{st.lineno}")
+                        spec_line = None
+                        has_modules = False
+
+        for pname in ALL_ENABLED_MODS_PLUGINS:
+            for py in _iter_plugin_py_files(pname):
+                if "main_floor" in py.parts:
+                    continue
+                rel = str(py.relative_to(ROOT))
+                tree = ast.parse(py.read_text(encoding="utf-8", errors="replace"), filename=rel)
+                check_stmts(tree.body, rel)
+
+        self.assertEqual(
+            violations,
+            [],
+            "spec_from_file_location without preceding sys.modules[spec.name] = mod before exec_module:\n"
             + "\n".join(violations),
         )
 

@@ -14,7 +14,21 @@ import sys
 
 _spec = importlib.util.spec_from_file_location("core_update_custody", Path(__file__).with_name("custody.py"))
 custody = importlib.util.module_from_spec(_spec)
-_spec.loader.exec_module(custody)
+import threading as _hermes_threading
+with sys.__dict__.setdefault('_hermes_mods_load_lock', _hermes_threading.RLock()):
+    custody._hermes_loading = True
+    _prev_mod = sys.modules.get(_spec.name)
+    sys.modules[_spec.name] = custody
+    try:
+        _spec.loader.exec_module(custody)
+    except BaseException:
+        if _prev_mod is None:
+            sys.modules.pop(_spec.name, None)
+        else:
+            sys.modules[_spec.name] = _prev_mod
+        raise
+    finally:
+        custody.__dict__.pop('_hermes_loading', None)
 
 
 def updater_path() -> Path:

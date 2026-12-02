@@ -52,11 +52,39 @@ def _read_json(path: Path) -> Dict[str, Any]:
 
 _custody_spec = importlib.util.spec_from_file_location("core_update_custody", Path(__file__).with_name("custody.py"))
 custody = importlib.util.module_from_spec(_custody_spec)
-_custody_spec.loader.exec_module(custody)
+import sys as _hermes_sys, threading as _hermes_threading
+with _hermes_sys.__dict__.setdefault('_hermes_mods_load_lock', _hermes_threading.RLock()):
+    custody._hermes_loading = True
+    _prev_mod = _hermes_sys.modules.get(_custody_spec.name)
+    _hermes_sys.modules[_custody_spec.name] = custody
+    try:
+        _custody_spec.loader.exec_module(custody)
+    except BaseException:
+        if _prev_mod is None:
+            _hermes_sys.modules.pop(_custody_spec.name, None)
+        else:
+            _hermes_sys.modules[_custody_spec.name] = _prev_mod
+        raise
+    finally:
+        custody.__dict__.pop('_hermes_loading', None)
 
 _waiter_spec = importlib.util.spec_from_file_location("core_update_waiter", Path(__file__).with_name("waiter.py"))
 waiter = importlib.util.module_from_spec(_waiter_spec)
-_waiter_spec.loader.exec_module(waiter)
+import sys as _hermes_sys, threading as _hermes_threading
+with _hermes_sys.__dict__.setdefault('_hermes_mods_load_lock', _hermes_threading.RLock()):
+    waiter._hermes_loading = True
+    _prev_mod = _hermes_sys.modules.get(_waiter_spec.name)
+    _hermes_sys.modules[_waiter_spec.name] = waiter
+    try:
+        _waiter_spec.loader.exec_module(waiter)
+    except BaseException:
+        if _prev_mod is None:
+            _hermes_sys.modules.pop(_waiter_spec.name, None)
+        else:
+            _hermes_sys.modules[_waiter_spec.name] = _prev_mod
+        raise
+    finally:
+        waiter.__dict__.pop('_hermes_loading', None)
 
 
 def _read_state(path: Path) -> Dict[str, Any]:

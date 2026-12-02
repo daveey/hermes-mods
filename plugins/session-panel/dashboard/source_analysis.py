@@ -17,6 +17,7 @@ import importlib.util
 import json
 import math
 import sys
+import threading
 from collections import Counter
 from pathlib import Path
 
@@ -75,14 +76,22 @@ def load_receipts(path=None):
     return sys.modules[name]
 
 
+_SIBLING_LOCK = threading.RLock()
+
+
 def load_sibling(filename):
     name = '_panel_' + filename.removesuffix('.py')
-    if name not in sys.modules:
-        spec = importlib.util.spec_from_file_location(name, Path(__file__).with_name(filename))
-        module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(module)
-        sys.modules[name] = module
-    return sys.modules[name]
+    with _SIBLING_LOCK:
+        if name not in sys.modules:
+            spec = importlib.util.spec_from_file_location(name, Path(__file__).with_name(filename))
+            module = importlib.util.module_from_spec(spec)
+            sys.modules[name] = module
+            try:
+                spec.loader.exec_module(module)
+            except BaseException:
+                sys.modules.pop(name, None)
+                raise
+        return sys.modules[name]
 
 
 def clock(v):

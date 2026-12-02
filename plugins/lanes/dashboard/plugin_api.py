@@ -193,7 +193,21 @@ def _observations():
     spec = importlib.util.spec_from_file_location('lanes_observations', Path(__file__).with_name('observations.py'))
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
+    import sys as _hermes_sys
+    with _hermes_sys.__dict__.setdefault('_hermes_mods_load_lock', threading.RLock()):
+        module._hermes_loading = True
+        _prev_mod = _hermes_sys.modules.get(spec.name)
+        _hermes_sys.modules[spec.name] = module
+        try:
+            spec.loader.exec_module(module)
+        except BaseException:
+            if _prev_mod is None:
+                _hermes_sys.modules.pop(spec.name, None)
+            else:
+                _hermes_sys.modules[spec.name] = _prev_mod
+            raise
+        finally:
+            module.__dict__.pop('_hermes_loading', None)
     from hermes_constants import get_hermes_home
     shared = _sibling('shared_observations').SharedObservations(
         Path(get_hermes_home()) / 'cache' / 'lanes-pr-observations-v1')
@@ -207,7 +221,21 @@ def _attention_module():
     spec = importlib.util.spec_from_file_location('lanes_attention', Path(__file__).with_name('attention.py'))
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
+    import sys as _hermes_sys
+    with _hermes_sys.__dict__.setdefault('_hermes_mods_load_lock', threading.RLock()):
+        module._hermes_loading = True
+        _prev_mod = _hermes_sys.modules.get(spec.name)
+        _hermes_sys.modules[spec.name] = module
+        try:
+            spec.loader.exec_module(module)
+        except BaseException:
+            if _prev_mod is None:
+                _hermes_sys.modules.pop(spec.name, None)
+            else:
+                _hermes_sys.modules[spec.name] = _prev_mod
+            raise
+        finally:
+            module.__dict__.pop('_hermes_loading', None)
     return module
 
 
@@ -219,7 +247,21 @@ def _view_module():
     spec = importlib.util.spec_from_file_location("lanes_view", Path(__file__).with_name("view.py"))
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
+    import sys as _hermes_sys
+    with _hermes_sys.__dict__.setdefault('_hermes_mods_load_lock', threading.RLock()):
+        module._hermes_loading = True
+        _prev_mod = _hermes_sys.modules.get(spec.name)
+        _hermes_sys.modules[spec.name] = module
+        try:
+            spec.loader.exec_module(module)
+        except BaseException:
+            if _prev_mod is None:
+                _hermes_sys.modules.pop(spec.name, None)
+            else:
+                _hermes_sys.modules[spec.name] = _prev_mod
+            raise
+        finally:
+            module.__dict__.pop('_hermes_loading', None)
     return module
 
 
@@ -236,7 +278,21 @@ def _make_shared_views():
     spec = importlib.util.spec_from_file_location('lanes_shared_views', Path(__file__).with_name('shared_views.py'))
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
+    import sys as _hermes_sys
+    with _hermes_sys.__dict__.setdefault('_hermes_mods_load_lock', threading.RLock()):
+        module._hermes_loading = True
+        _prev_mod = _hermes_sys.modules.get(spec.name)
+        _hermes_sys.modules[spec.name] = module
+        try:
+            spec.loader.exec_module(module)
+        except BaseException:
+            if _prev_mod is None:
+                _hermes_sys.modules.pop(spec.name, None)
+            else:
+                _hermes_sys.modules[spec.name] = _prev_mod
+            raise
+        finally:
+            module.__dict__.pop('_hermes_loading', None)
     return module.SharedViews(CACHE_S)
 
 
@@ -406,7 +462,21 @@ def _sibling(name):
     from pathlib import Path
     spec = importlib.util.spec_from_file_location('lanes_' + name, Path(__file__).with_name(name + '.py'))
     module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
+    import sys as _hermes_sys
+    with _hermes_sys.__dict__.setdefault('_hermes_mods_load_lock', threading.RLock()):
+        module._hermes_loading = True
+        _prev_mod = _hermes_sys.modules.get(spec.name)
+        _hermes_sys.modules[spec.name] = module
+        try:
+            spec.loader.exec_module(module)
+        except BaseException:
+            if _prev_mod is None:
+                _hermes_sys.modules.pop(spec.name, None)
+            else:
+                _hermes_sys.modules[spec.name] = _prev_mod
+            raise
+        finally:
+            module.__dict__.pop('_hermes_loading', None)
     return module
 
 
@@ -581,10 +651,31 @@ def _unset_admit_per_day(lane: str) -> None:
         raise HTTPException(status_code=409, detail="admit_per_day was not cleared (read-back still shows a value)")
 
 
+def _aurora_cp_config():
+    try:
+        import runpy
+        from pathlib import Path
+        from hermes_constants import get_hermes_home
+        cp_path = Path(__file__).resolve().parents[2] / "aurora_cp.py"
+        if not cp_path.is_file():
+            return None, None
+        mod = runpy.run_path(str(cp_path))
+        cfg = mod["config"](
+            Path(get_hermes_home()),
+            enable_keys=("HERMES_AURORA_KANBAN", "HERMES_AURORA_PRIMARY"),
+        )
+        return (mod, cfg) if cfg is not None else (None, None)
+    except Exception:
+        return None, None
+
+
 def _aurora_enabled() -> bool:
     try:
         from hermes_cli import aurora_kanban as _ak
         return _ak.is_enabled()
+    except ImportError:
+        _, cfg = _aurora_cp_config()
+        return cfg is not None
     except Exception:
         return False
 
@@ -609,6 +700,9 @@ def _aurora_view(hours, window, expanded):
     try:
         from hermes_cli import aurora_kanban as _ak
     except ImportError:
+        _ak = None
+    cp_mod, cp_cfg = (None, None) if _ak is not None else _aurora_cp_config()
+    if _ak is None and cp_cfg is None:
         return {'configured': False, 'reason': 'Aurora lanes API is not available in this Hermes core'}
     _validate_view(hours, window, expanded)
     key = (float(hours), str(window), bool(expanded))
@@ -616,7 +710,10 @@ def _aurora_view(hours, window, expanded):
         bucket = int(time.monotonic() // AURORA_REFRESH_S)
         cached = _aurora_cache.get(key)
         if cached is None or cached[0] != bucket:
-            value = _ak.get_lanes_view(hours=key[0], window=key[1], expanded=key[2])
+            if _ak is not None:
+                value = _ak.get_lanes_view(hours=key[0], window=key[1], expanded=key[2])
+            else:
+                value = cp_mod["lanes_view"](cp_cfg[0], cp_cfg[1], hours=key[0], window=key[1], expanded=key[2])
             if len(_aurora_cache) >= 32:
                 _aurora_cache.clear()
             _aurora_cache[key] = (bucket, deepcopy(value))
@@ -627,6 +724,9 @@ def _aurora_change(lane, body):
     try:
         from hermes_cli import aurora_kanban as _ak
     except ImportError:
+        _ak = None
+    cp_mod, cp_cfg = (None, None) if _ak is not None else _aurora_cp_config()
+    if _ak is None and cp_cfg is None:
         raise HTTPException(status_code=409, detail='Aurora lanes API is not available in this Hermes core') from None
     unsupported = sorted(set(body) - {'share', 'paused', 'admit_per_day'})
     if unsupported:
@@ -639,11 +739,18 @@ def _aurora_change(lane, body):
     if cap is not None and (type(cap) is not int or cap < 0):
         raise HTTPException(status_code=422, detail='admit_per_day must be a nonnegative integer or null')
     try:
-        _ak.update_lane_from_plugin(lane, body)
+        if _ak is not None:
+            _ak.update_lane_from_plugin(lane, body)
+        else:
+            cp_mod["update_lane"](cp_cfg[0], cp_cfg[1], lane, body)
     finally:
         # A failed/unknown write outcome must not leave a success cache behind.
         _aurora_invalidate()
-    after = _ak.get_lanes_view(hours=6., window='6h', expanded=False)
+    after = (
+        _ak.get_lanes_view(hours=6., window='6h', expanded=False)
+        if _ak is not None
+        else cp_mod["lanes_view"](cp_cfg[0], cp_cfg[1], hours=6., window='6h', expanded=False)
+    )
     actual = after.get('lanes', {}).get(lane)
     if actual is None or any(actual.get(key) != value for key, value in body.items()):
         raise HTTPException(status_code=409, detail='Aurora lane change did not match read-back')
@@ -685,9 +792,12 @@ def held(lane: Optional[str]) -> Dict[str, Any]:
     if _aurora_enabled():
         try:
             from hermes_cli import aurora_kanban as _ak
+            return _ak.get_lanes_held(lane)
         except ImportError:
+            cp_mod, cp_cfg = _aurora_cp_config()
+            if cp_cfg is not None:
+                return cp_mod["lanes_held"](cp_cfg[0], cp_cfg[1], lane)
             return {"cards": []}
-        return _ak.get_lanes_held(lane)
     kbc, lanes, _cli = _need_core()
     with kbc.connect_closing() as conn:
         rows = lanes.held(conn, lane)[:200]
@@ -1144,7 +1254,21 @@ from pathlib import Path as _Path
 _spec = _import_util.spec_from_file_location('lanes_rpc_identity', _Path(__file__).with_name('projector_identity.py'))
 assert _spec is not None and _spec.loader is not None
 _identity = _import_util.module_from_spec(_spec)
-_spec.loader.exec_module(_identity)
+import sys as _hermes_sys
+with _hermes_sys.__dict__.setdefault('_hermes_mods_load_lock', threading.RLock()):
+    _identity._hermes_loading = True
+    _prev_mod = _hermes_sys.modules.get(_spec.name)
+    _hermes_sys.modules[_spec.name] = _identity
+    try:
+        _spec.loader.exec_module(_identity)
+    except BaseException:
+        if _prev_mod is None:
+            _hermes_sys.modules.pop(_spec.name, None)
+        else:
+            _hermes_sys.modules[_spec.name] = _prev_mod
+        raise
+    finally:
+        _identity.__dict__.pop('_hermes_loading', None)
 _loaded_identity = _identity.capture(_Path(__file__).parent)
 _change_source = _identity.load(_Path(__file__).with_name('change_source.py'), 'lanes_change_source').Source()
 _rpc_client = _identity.load(_Path(__file__).with_name('projector_client.py'), 'lanes_rpc_client')

@@ -29,7 +29,21 @@ READS = frozenset({"status", "sessions", "inbox", "projects", "tasks", "where", 
 def load_view(path: str):
     spec = importlib.util.spec_from_file_location("_hermes_hub_sync_view_worker", path)
     mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
+    import threading as _hermes_threading
+    with sys.__dict__.setdefault('_hermes_mods_load_lock', _hermes_threading.RLock()):
+        mod._hermes_loading = True
+        _prev_mod = sys.modules.get(spec.name)
+        sys.modules[spec.name] = mod
+        try:
+            spec.loader.exec_module(mod)
+        except BaseException:
+            if _prev_mod is None:
+                sys.modules.pop(spec.name, None)
+            else:
+                sys.modules[spec.name] = _prev_mod
+            raise
+        finally:
+            mod.__dict__.pop('_hermes_loading', None)
     return mod
 
 

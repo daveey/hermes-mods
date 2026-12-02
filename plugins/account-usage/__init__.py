@@ -228,7 +228,7 @@ def _load_selection():
     import importlib.util
     from pathlib import Path
     name = "account_usage_selection"
-    if name not in sys.modules:
+    if name not in sys.modules or getattr(sys.modules.get(name), "_hermes_loading", False):
         spec = importlib.util.spec_from_file_location(name, Path(__file__).resolve().parent / "selection.py")
         module = importlib.util.module_from_spec(spec)
         sys.modules[name] = module
@@ -246,11 +246,24 @@ def _load_sibling(stem: str):
     import importlib.util
     from pathlib import Path
     name = f"account_usage_{stem}"
-    if name in sys.modules:
+    if name in sys.modules and not getattr(sys.modules[name], "_hermes_loading", False):
         return sys.modules[name]
     spec = importlib.util.spec_from_file_location(name, Path(__file__).resolve().parent / f"{stem}.py")
     module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
+    with sys.__dict__.setdefault('_hermes_mods_load_lock', threading.RLock()):
+        module._hermes_loading = True
+        _prev_mod = sys.modules.get(spec.name)
+        sys.modules[spec.name] = module
+        try:
+            spec.loader.exec_module(module)
+        except BaseException:
+            if _prev_mod is None:
+                sys.modules.pop(spec.name, None)
+            else:
+                sys.modules[spec.name] = _prev_mod
+            raise
+        finally:
+            module.__dict__.pop('_hermes_loading', None)
     return sys.modules.setdefault(name, module)
 
 

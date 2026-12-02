@@ -13,7 +13,21 @@ from pathlib import Path
 
 spec = importlib.util.spec_from_file_location("sqlite_live_guard_guard", Path(__file__).resolve().with_name("guard.py"))
 guard = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(guard)
+import threading as _hermes_threading
+with sys.__dict__.setdefault('_hermes_mods_load_lock', _hermes_threading.RLock()):
+    guard._hermes_loading = True
+    _prev_mod = sys.modules.get(spec.name)
+    sys.modules[spec.name] = guard
+    try:
+        spec.loader.exec_module(guard)
+    except BaseException:
+        if _prev_mod is None:
+            sys.modules.pop(spec.name, None)
+        else:
+            sys.modules[spec.name] = _prev_mod
+        raise
+    finally:
+        guard.__dict__.pop('_hermes_loading', None)
 
 try:
     payload = json.load(sys.stdin)

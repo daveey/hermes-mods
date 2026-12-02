@@ -22,7 +22,21 @@ def sibling(name):
     spec = importlib.util.spec_from_file_location('lanes_client_' + name, Path(__file__).with_name(name + '.py'))
     assert spec is not None and spec.loader is not None
     obj = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(obj)
+    import sys as _hermes_sys
+    with _hermes_sys.__dict__.setdefault('_hermes_mods_load_lock', threading.RLock()):
+        obj._hermes_loading = True
+        _prev_mod = _hermes_sys.modules.get(spec.name)
+        _hermes_sys.modules[spec.name] = obj
+        try:
+            spec.loader.exec_module(obj)
+        except BaseException:
+            if _prev_mod is None:
+                _hermes_sys.modules.pop(spec.name, None)
+            else:
+                _hermes_sys.modules[spec.name] = _prev_mod
+            raise
+        finally:
+            obj.__dict__.pop('_hermes_loading', None)
     return obj
 
 

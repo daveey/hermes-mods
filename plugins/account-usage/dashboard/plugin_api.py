@@ -62,7 +62,7 @@ from pydantic import BaseModel, ConfigDict, Field, StrictInt
 
 def load_selection_module():
     name = 'account_usage_selection'
-    if name not in sys.modules:
+    if name not in sys.modules or getattr(sys.modules.get(name), "_hermes_loading", False):
         spec = importlib.util.spec_from_file_location(name, Path(__file__).resolve().parents[1] / 'selection.py')
         module = importlib.util.module_from_spec(spec)
         sys.modules[name] = module
@@ -471,10 +471,24 @@ def post_disabled(body: DisableBody):
 
 def _forecast_module():
     name = 'account_usage_forecast'
-    if name not in sys.modules:
+    if name not in sys.modules or getattr(sys.modules.get(name), "_hermes_loading", False):
         spec = importlib.util.spec_from_file_location(name, Path(__file__).resolve().parents[1] / 'forecast.py')
         module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(module)
+        import threading as _hermes_threading
+        with sys.__dict__.setdefault('_hermes_mods_load_lock', _hermes_threading.RLock()):
+            module._hermes_loading = True
+            _prev_mod = sys.modules.get(spec.name)
+            sys.modules[spec.name] = module
+            try:
+                spec.loader.exec_module(module)
+            except BaseException:
+                if _prev_mod is None:
+                    sys.modules.pop(spec.name, None)
+                else:
+                    sys.modules[spec.name] = _prev_mod
+                raise
+            finally:
+                module.__dict__.pop('_hermes_loading', None)
         sys.modules.setdefault(name, module)
     return sys.modules[name]
 

@@ -19,7 +19,21 @@ import importlib.util  # noqa: E402
 
 _spec = importlib.util.spec_from_file_location("kanban_honest_done_core", Path(__file__).resolve().with_name("core.py"))
 core = importlib.util.module_from_spec(_spec)
-_spec.loader.exec_module(core)
+import threading as _hermes_threading
+with sys.__dict__.setdefault('_hermes_mods_load_lock', _hermes_threading.RLock()):
+    core._hermes_loading = True
+    _prev_mod = sys.modules.get(_spec.name)
+    sys.modules[_spec.name] = core
+    try:
+        _spec.loader.exec_module(core)
+    except BaseException:
+        if _prev_mod is None:
+            sys.modules.pop(_spec.name, None)
+        else:
+            sys.modules[_spec.name] = _prev_mod
+        raise
+    finally:
+        core.__dict__.pop('_hermes_loading', None)
 
 
 def latest_handoff(conn, tid):

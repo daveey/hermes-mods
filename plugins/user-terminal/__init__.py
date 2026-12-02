@@ -1809,7 +1809,10 @@ def _kanban_api():
         from pm.environments import activate_dependencies
         activate_dependencies(root)
     from hermes_cli import kanban_db
-    from hermes_cli.kanban_human_request_migration import classify_parked_request
+    try:
+        from hermes_cli.kanban_human_request_migration import classify_parked_request
+    except ImportError:
+        classify_parked_request = lambda *_a, **_k: None
     return kanban_db, classify_parked_request
 
 
@@ -2066,7 +2069,21 @@ def _completion_module():
         spec = importlib.util.spec_from_file_location(__name__ + "._completion", Path(__file__).with_name("completion.py"))
         assert spec is not None and spec.loader is not None
         module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(module)
+        import sys as _hermes_sys
+        with _hermes_sys.__dict__.setdefault('_hermes_mods_load_lock', _sweep_threading.RLock()):
+            module._hermes_loading = True
+            _prev_mod = _hermes_sys.modules.get(spec.name)
+            _hermes_sys.modules[spec.name] = module
+            try:
+                spec.loader.exec_module(module)
+            except BaseException:
+                if _prev_mod is None:
+                    _hermes_sys.modules.pop(spec.name, None)
+                else:
+                    _hermes_sys.modules[spec.name] = _prev_mod
+                raise
+            finally:
+                module.__dict__.pop('_hermes_loading', None)
         # Publish only after execution. A new plugin generation gets its own module.
         _COMPLETION = module
     return _COMPLETION
@@ -3814,7 +3831,21 @@ def transform_tool_result(tool_name: str = "", args: Any = None, result: Any = N
                                                           Path(__file__).with_name("owner_step.py"))
             assert spec is not None and spec.loader is not None
             module = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(module)
+            import sys as _hermes_sys
+            with _hermes_sys.__dict__.setdefault('_hermes_mods_load_lock', _sweep_threading.RLock()):
+                module._hermes_loading = True
+                _prev_mod = _hermes_sys.modules.get(spec.name)
+                _hermes_sys.modules[spec.name] = module
+                try:
+                    spec.loader.exec_module(module)
+                except BaseException:
+                    if _prev_mod is None:
+                        _hermes_sys.modules.pop(spec.name, None)
+                    else:
+                        _hermes_sys.modules[spec.name] = _prev_mod
+                    raise
+                finally:
+                    module.__dict__.pop('_hermes_loading', None)
             _OWNER_STEP = module
         return _OWNER_STEP.transform_unblock_result(
             tool_name, args, result, db_path=lambda board: board_db_path(str(board or _current_board())),

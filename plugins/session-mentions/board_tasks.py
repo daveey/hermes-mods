@@ -40,9 +40,12 @@ def target_parts(args):
 def _canonical_evidence(board, tid):
     """Exact authenticated Board GET, after the same local grant gate as replica reads."""
     from tools import kanban_tools as kt
-    from hermes_cli.kanban_sync_client import Hub, load_identity
     from hermes_cli.kanban_db_connect import _main_db_file
-    from hermes_cli.kanban_db_sync import board_slug_for_path
+    try:
+        from hermes_cli.kanban_sync_client import Hub, load_identity
+        from hermes_cli.kanban_db_sync import board_slug_for_path
+    except ImportError:
+        return None
 
     with kt._granted_board(board, tid) as (_, live, _):
         path = _main_db_file(live)
@@ -93,9 +96,13 @@ def canonical_reference(args):
 
 def handle(args):
     from tools import kanban_tools as kt
-    from hermes_cli.kanban_foreign_card import open_replica, replica_path
     from hermes_cli.kanban_db_connect import _main_db_file
-    from hermes_cli.kanban_db_sync import board_slug_for_path
+    try:
+        from hermes_cli.kanban_foreign_card import open_replica, replica_path
+        from hermes_cli.kanban_db_sync import board_slug_for_path
+    except ImportError:
+        return {"ok": False, "rejection": "replica_transport_unavailable",
+                "error": "Board replica transport is unavailable on this Hermes core."}
 
     if args.get("action") == "comment":
         return {"ok": False, "rejection": "read_only_transport",

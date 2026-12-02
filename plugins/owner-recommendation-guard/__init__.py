@@ -35,10 +35,24 @@ _BRIEF_HELD: dict[tuple[str, str, str], int] = {}
 
 def _load(key: str, path: Path):
     mod = sys.modules.get(key)
-    if mod is None:
+    if mod is None or getattr(mod, "_hermes_loading", False):
         spec = importlib.util.spec_from_file_location(key, path)
         mod = importlib.util.module_from_spec(spec)  # type: ignore[arg-type]
-        spec.loader.exec_module(mod)  # type: ignore[union-attr]
+        import threading as _hermes_threading
+        with sys.__dict__.setdefault('_hermes_mods_load_lock', _hermes_threading.RLock()):
+            mod._hermes_loading = True
+            _prev_mod = sys.modules.get(spec.name)
+            sys.modules[spec.name] = mod
+            try:
+                spec.loader.exec_module(mod)  # type: ignore[union-attr]
+            except BaseException:
+                if _prev_mod is None:
+                    sys.modules.pop(spec.name, None)
+                else:
+                    sys.modules[spec.name] = _prev_mod
+                raise
+            finally:
+                mod.__dict__.pop('_hermes_loading', None)
         mod = sys.modules.setdefault(key, mod)
     return mod
 

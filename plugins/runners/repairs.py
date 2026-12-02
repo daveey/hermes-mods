@@ -527,7 +527,10 @@ class RepairService:
         self._check(principal)
         if principal is None:
             raise PermissionError('unauthorized')
-        from tui_gateway.session_start_requests import StartOwner, StartIntent, get_service
+        try:
+            from tui_gateway.session_start_requests import StartOwner, StartIntent, get_service
+        except ImportError as exc:
+            raise RuntimeError('repair_core_unavailable') from exc
         with self._lock:
             key = (_dump(self._owner()), principal)
             if key in self._registrations:
@@ -650,7 +653,10 @@ class RepairService:
             repair = json.loads(self._row(db, repair_id, principal, historical=True)['payload'])
         historical = repair['owner'] != self._owner()
         if historical:
-            from tui_gateway.session_start_requests import StartOwner, get_service
+            try:
+                from tui_gateway.session_start_requests import StartOwner, get_service
+            except ImportError as exc:
+                raise RuntimeError('repair_core_unavailable') from exc
             old = repair['owner']
             owner = StartOwner(self._core_gateway or core_gateway_id(), old['profile'], principal)
         else:

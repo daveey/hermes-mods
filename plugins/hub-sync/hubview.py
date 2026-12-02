@@ -80,12 +80,25 @@ def load_client():
     except OSError:
         return None
     mod = sys.modules.get(key)
-    if mod is not None:
+    if mod is not None and not getattr(mod, "_hermes_loading", False):
         return mod
     try:
         spec = importlib.util.spec_from_file_location(key, p)
         mod = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(mod)
+        with sys.__dict__.setdefault('_hermes_mods_load_lock', threading.RLock()):
+            mod._hermes_loading = True
+            _prev_mod = sys.modules.get(spec.name)
+            sys.modules[spec.name] = mod
+            try:
+                spec.loader.exec_module(mod)
+            except BaseException:
+                if _prev_mod is None:
+                    sys.modules.pop(spec.name, None)
+                else:
+                    sys.modules[spec.name] = _prev_mod
+                raise
+            finally:
+                mod.__dict__.pop('_hermes_loading', None)
     except Exception:  # noqa: BLE001 - a broken client must not break the dashboard
         return None
     return sys.modules.setdefault(key, mod)  # register only after exec_module (threadpool readers)
@@ -520,7 +533,20 @@ def _inventory_status(outcome):
             if spec is None or spec.loader is None:
                 raise ImportError('canonical status validator unavailable')
             module = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(module)
+            with sys.__dict__.setdefault('_hermes_mods_load_lock', threading.RLock()):
+                module._hermes_loading = True
+                _prev_mod = sys.modules.get(spec.name)
+                sys.modules[spec.name] = module
+                try:
+                    spec.loader.exec_module(module)
+                except BaseException:
+                    if _prev_mod is None:
+                        sys.modules.pop(spec.name, None)
+                    else:
+                        sys.modules[spec.name] = _prev_mod
+                    raise
+                finally:
+                    module.__dict__.pop('_hermes_loading', None)
             _INVENTORY_STATUS_VALIDATOR = module.published_status
         except Exception:
             # Cache failed imports too: optional sibling defects cannot turn

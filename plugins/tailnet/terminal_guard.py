@@ -56,7 +56,21 @@ def _load(name: str, path: Path):
     if spec is None or spec.loader is None:
         raise ImportError(f"cannot load {path}")
     mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
+    import sys as _hermes_sys, threading as _hermes_threading
+    with _hermes_sys.__dict__.setdefault('_hermes_mods_load_lock', _hermes_threading.RLock()):
+        mod._hermes_loading = True
+        _prev_mod = _hermes_sys.modules.get(spec.name)
+        _hermes_sys.modules[spec.name] = mod
+        try:
+            spec.loader.exec_module(mod)
+        except BaseException:
+            if _prev_mod is None:
+                _hermes_sys.modules.pop(spec.name, None)
+            else:
+                _hermes_sys.modules[spec.name] = _prev_mod
+            raise
+        finally:
+            mod.__dict__.pop('_hermes_loading', None)
     return mod
 
 

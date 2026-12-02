@@ -341,14 +341,37 @@ _TYPES = Path(__file__).resolve().parent / "card_types.py"
 _ROUTING = Path(__file__).resolve().parent / "routing.py"
 
 
+def _new_session_id() -> str:
+    try:
+        from hermes_state_ids import new_session_id
+        return new_session_id()
+    except ImportError:
+        from datetime import datetime
+        import uuid
+        return f"{datetime.now().strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
+
+
 def routing_module():
     """routing.py loaded by path, like card_types.py."""
     key = f"_hermes_inbox_routing_{int(_ROUTING.stat().st_mtime_ns)}"
     mod = sys.modules.get(key)
-    if mod is None:
+    if mod is None or getattr(mod, "_hermes_loading", False):
         spec = importlib.util.spec_from_file_location(key, _ROUTING)
         mod = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(mod)
+        with sys.__dict__.setdefault('_hermes_mods_load_lock', threading.RLock()):
+            mod._hermes_loading = True
+            _prev_mod = sys.modules.get(spec.name)
+            sys.modules[spec.name] = mod
+            try:
+                spec.loader.exec_module(mod)
+            except BaseException:
+                if _prev_mod is None:
+                    sys.modules.pop(spec.name, None)
+                else:
+                    sys.modules[spec.name] = _prev_mod
+                raise
+            finally:
+                mod.__dict__.pop('_hermes_loading', None)
         mod = sys.modules.setdefault(key, mod)
     return mod
 
@@ -357,10 +380,23 @@ def types_module():
     """card_types.py loaded by path (this module itself is loaded without a package)."""
     key = f"_hermes_inbox_card_types_{int(_TYPES.stat().st_mtime_ns)}"
     mod = sys.modules.get(key)
-    if mod is None:
+    if mod is None or getattr(mod, "_hermes_loading", False):
         spec = importlib.util.spec_from_file_location(key, _TYPES)
         mod = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(mod)
+        with sys.__dict__.setdefault('_hermes_mods_load_lock', threading.RLock()):
+            mod._hermes_loading = True
+            _prev_mod = sys.modules.get(spec.name)
+            sys.modules[spec.name] = mod
+            try:
+                spec.loader.exec_module(mod)
+            except BaseException:
+                if _prev_mod is None:
+                    sys.modules.pop(spec.name, None)
+                else:
+                    sys.modules[spec.name] = _prev_mod
+                raise
+            finally:
+                mod.__dict__.pop('_hermes_loading', None)
         mod = sys.modules.setdefault(key, mod)
     return mod
 
@@ -401,10 +437,23 @@ def policy_module():
     path = Path(__file__).with_name("ask_contract.py")
     key = f"_hermes_inbox_policy_{path.stat().st_mtime_ns}"
     mod = sys.modules.get(key)
-    if mod is None:
+    if mod is None or getattr(mod, "_hermes_loading", False):
         spec = importlib.util.spec_from_file_location(key, path)
         mod = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(mod)
+        with sys.__dict__.setdefault('_hermes_mods_load_lock', threading.RLock()):
+            mod._hermes_loading = True
+            _prev_mod = sys.modules.get(spec.name)
+            sys.modules[spec.name] = mod
+            try:
+                spec.loader.exec_module(mod)
+            except BaseException:
+                if _prev_mod is None:
+                    sys.modules.pop(spec.name, None)
+                else:
+                    sys.modules[spec.name] = _prev_mod
+                raise
+            finally:
+                mod.__dict__.pop('_hermes_loading', None)
         mod = sys.modules.setdefault(key, mod)
     return mod
 
@@ -717,8 +766,7 @@ class Inbox:
                         f"inbox-archived-key:{key}); if it is truly a new decision, `hermes inbox unarchive-key "
                         f"{key!r}` first.")
                 self._check_mute(side, db, poster, named, title, body, now)
-                from hermes_state_ids import new_session_id
-                sid = new_session_id()
+                sid = _new_session_id()
                 rt = routing_module()
                 cwd_explicit = int(cwd is not None)
                 cwd = rt.route_cwd(self.home, explicit=cwd, inherited=inherited_cwd, social=rt.is_social(
@@ -904,8 +952,7 @@ class Inbox:
             writer: Any = _txn_writer(db, conn, read_sessions=True)
             if current is None:
                 self._check_mute(conn, writer, poster, named, title, body, now)
-                from hermes_state_ids import new_session_id
-                sid = new_session_id()
+                sid = _new_session_id()
                 rt = routing_module()
                 routed = rt.route_cwd(self.home, explicit=cwd, inherited=inherited_cwd,
                                       social=rt.is_social(key=key, type=snap["name"], title=title,
@@ -960,8 +1007,7 @@ class Inbox:
         session/message writes through the SessionDB API, the sidecar row in ``conn`` (committed last)."""
         if current is None:
             self._check_mute(conn, db, poster, named, title, body, now)
-            from hermes_state_ids import new_session_id
-            sid = new_session_id()
+            sid = _new_session_id()
             rt = routing_module()
             routed = rt.route_cwd(self.home, explicit=cwd, inherited=inherited_cwd,
                                   social=rt.is_social(key=key, type=snap["name"], title=title,

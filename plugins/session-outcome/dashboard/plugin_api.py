@@ -6,7 +6,21 @@ from fastapi import APIRouter, HTTPException
 _spec = importlib.util.spec_from_file_location('_outcome_people_api', Path(__file__).resolve().parents[1] / 'person_waits.py')
 assert _spec and _spec.loader
 people = importlib.util.module_from_spec(_spec)
-_spec.loader.exec_module(people)
+import sys as _hermes_sys, threading as _hermes_threading
+with _hermes_sys.__dict__.setdefault('_hermes_mods_load_lock', _hermes_threading.RLock()):
+    people._hermes_loading = True
+    _prev_mod = _hermes_sys.modules.get(_spec.name)
+    _hermes_sys.modules[_spec.name] = people
+    try:
+        _spec.loader.exec_module(people)
+    except BaseException:
+        if _prev_mod is None:
+            _hermes_sys.modules.pop(_spec.name, None)
+        else:
+            _hermes_sys.modules[_spec.name] = _prev_mod
+        raise
+    finally:
+        people.__dict__.pop('_hermes_loading', None)
 
 
 def create_router():

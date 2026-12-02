@@ -44,6 +44,7 @@ FALSY = frozenset({"0", "false", "no", "off"})
 
 DEFAULT_CP_URL = "http://127.0.0.1:8780"
 DEFAULT_ENABLE_KEYS = (
+    "HERMES_AURORA_PRIMARY",
     "HERMES_AURORA_KANBAN",
     "HERMES_AURORA_THROUGHPUT",
     "HERMES_AURORA_SESSIONS",
@@ -219,8 +220,42 @@ def config(
     token = next((_get(k) for k in TOKEN_KEYS if _get(k)), "")
     if not token:
         return None
-    base_url = (_get("HERMES_AURORA_CP_URL") or default_url).rstrip("/")
+    base_url = (_get("HERMES_AURORA_CP_URL") or _get("HERMES_CONTROL_PLANE_URL") or default_url).rstrip("/")
     return base_url, token
+
+
+def request_json(
+    base_url: str,
+    token: str,
+    method: str,
+    path: str,
+    *,
+    params: Optional[dict[str, Any]] = None,
+    body: Optional[Mapping[str, Any]] = None,
+    timeout: float = 5.0,
+) -> dict[str, Any]:
+    """Perform an authenticated JSON HTTP request against the Aurora Control Plane."""
+    if is_real_urlopen(urlopen):
+        refusal = live_cp_refusal_message(base_url)
+        if refusal:
+            raise RuntimeError(refusal)
+    url = base_url.rstrip("/") + path
+    if params:
+        qs = urlencode({k: v for k, v in params.items() if v is not None})
+        if qs:
+            url = f"{url}?{qs}"
+    headers = {"Authorization": f"Bearer {token}", "Accept": "application/json"}
+    payload_bytes = None
+    if body is not None:
+        payload_bytes = json.dumps(dict(body)).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+    req = Request(url, data=payload_bytes, headers=headers, method=method.upper())
+    with urlopen(req, timeout=timeout) as resp:
+        raw = resp.read().decode("utf-8")
+        if not raw.strip():
+            return {}
+        data = json.loads(raw)
+        return data if isinstance(data, dict) else {}
 
 
 def get(
@@ -382,3 +417,298 @@ def session_messages(
         getter=getter,
     )
     return [m for m in (resp.get("messages") or []) if isinstance(m, dict)]
+
+
+_LANE_STATUS_KEYS = ("you", "run", "gate", "worker", "dep", "park", "triage", "other")
+_NONHUMAN_BLOCK_KINDS = frozenset({"dependency", "time", "quota", "capacity", "system", "retry"})
+
+
+def _lane_used_today(meta: Mapping[str, Any]) -> Optional[int]:
+    raw = meta.get("distinct_cards_today")
+    if raw is None:
+        raw = meta.get("daily_cards_used")
+    return int(raw) if raw is not None else None
+
+
+def _lane_is_capped(meta: Mapping[str, Any]) -> bool:
+    if bool(meta.get("capped")):
+        return True
+    cap = meta.get("daily_card_cap")
+    used = _lane_used_today(meta)
+    return cap is not None and used is not None and used >= int(cap)
+
+
+def lanes_view(
+    base_url: str,
+    token: str,
+    *,
+    hours: float = 6.0,
+    window: str = "6h",
+    expanded: bool = False,
+    gateway: str = "hub",
+    profile: str = "default",
+    timeout: float = 5.0,
+) -> dict[str, Any]:
+    """Fetch ``/v1/lanes`` + ``/v1/cards`` + ``/v1/workers`` and build the ``plugins/lanes`` ``/v1/lanes`` view."""
+    lanes_resp = get(base_url, token, "/v1/lanes", timeout=timeout)
+    lanes_raw = [l for l in (lanes_resp.get("lanes") or []) if isinstance(l, dict) and l.get("name")]
+    open_cards = list_cards(base_url, token, include_terminal=False, limit=500, timeout=timeout)
+    workers_resp = get(base_url, token, "/v1/workers", timeout=timeout)
+    workers = [w for w in (workers_resp.get("workers") or []) if isinstance(w, dict)]
+
+    online_workers = [w for w in workers if w.get("status") == "online"]
+    fleet_cap = sum(int(w.get("max_slots") or 0) for w in online_workers)
+    fleet_running = sum(int(w.get("active_slots") or 0) for w in online_workers)
+
+    total_status = dict.fromkeys(_LANE_STATUS_KEYS, 0)
+    lanes_out: dict[str, dict[str, Any]] = {}
+    gates_out: list[dict[str, Any]] = []
+    attention_rows: list[dict[str, Any]] = []
+    lane_meta = {str(l["name"]): l for l in lanes_raw}
+    all_names = list(dict.fromkeys([*lane_meta.keys(), *(str(c.get("lane") or "default") for c in open_cards)]))
+    if not all_names:
+        all_names = ["default"]
+
+    by_lane: dict[str, list[dict[str, Any]]] = {n: [] for n in all_names}
+    for c in open_cards:
+        by_lane.setdefault(str(c.get("lane") or "default"), []).append(c)
+
+    idle_lanes: list[str] = []
+    for name in all_names:
+        meta = lane_meta.get(name, {})
+        cards = by_lane.get(name, [])
+        paused = bool(meta.get("paused", False))
+        req_approval = bool(meta.get("require_human_approval", False))
+        share_pct = int(meta.get("target_share_pct") if meta.get("target_share_pct") is not None else 100)
+        cap_day = meta.get("daily_card_cap")
+        admitted_today = _lane_used_today(meta) or 0
+        capped = _lane_is_capped(meta)
+        cap_resets_at = meta.get("cap_resets_at")
+        l_status = dict.fromkeys(_LANE_STATUS_KEYS, 0)
+        counts = {"running": 0, "ready": 0, "blocked": 0, "held": 0, "not_ready": 0}
+
+        for card in cards:
+            st = str(card.get("status") or "todo")
+            if st == "running":
+                bucket, kind = "run", "running"
+            elif st == "blocked" or card.get("red"):
+                bk = str(card.get("block_kind") or "").strip().lower()
+                if bk == "dependency" or int(card.get("unmet_dependencies") or 0) > 0:
+                    bucket, kind = "dep", "not_ready"
+                elif bk == "time":
+                    bucket, kind = "park", "not_ready"
+                elif bk in _NONHUMAN_BLOCK_KINDS or ("red" in card and card.get("red") is False):
+                    bucket, kind = "other", "not_ready"
+                else:
+                    bucket, kind = "you", "blocked"
+                    board_slug = str(card.get("board") or "default")
+                    sid = card.get("owning_session_id")
+                    links = [{"chat_gateway": gateway, "chat_profile": profile, "chat_session": str(sid)}] if sid else []
+                    attention_rows.append({
+                        "id": str(card.get("id") or ""),
+                        "key": f"{board_slug}/{card.get('id')}",
+                        "title": str(card.get("title") or ""),
+                        "lane": name,
+                        "links": links,
+                        "unlinked": not links,
+                        "target": {"gateway": gateway, "profile": profile, "board": board_slug},
+                    })
+            elif st == "ready":
+                if int(card.get("unmet_dependencies") or 0) > 0:
+                    bucket, kind = "dep", "not_ready"
+                elif paused or capped or (req_approval and not card.get("human_approved", True)):
+                    bucket, kind = "gate", "held"
+                else:
+                    bucket, kind = "worker", "ready"
+            elif st == "triage":
+                bucket, kind = "triage", "not_ready"
+            elif st == "scheduled":
+                bucket, kind = "park", "not_ready"
+            else:
+                bucket, kind = "other", "not_ready"
+            l_status[bucket] += 1
+            total_status[bucket] += 1
+            counts[kind] += 1
+
+        running_n = counts["running"]
+        ready_n = counts["ready"]
+        held_n = counts["held"]
+        not_ready_n = counts["not_ready"]
+        if running_n == 0 and ready_n == 0:
+            idle_lanes.append(name)
+        if held_n > 0:
+            gate_kind = "lane_paused" if paused else ("lane_gate" if req_approval else ("lane_cap" if capped else "lane_gate"))
+            gates_out.append({
+                "lane": name,
+                "kind": gate_kind,
+                "count": held_n,
+                "linked": 0,
+                "unlinked": {},
+                "admitted_today": admitted_today,
+                "admit_per_day": cap_day,
+                "cap_resets_at": cap_resets_at,
+            })
+        fair_cap = max(1, round(fleet_cap * (share_pct / 100.0))) if fleet_cap and share_pct else fleet_cap
+        lanes_out[name] = {
+            "name": name,
+            "share": share_pct,
+            "paused": paused,
+            "capped": capped,
+            "gated": paused or capped or req_approval,
+            "admitted_today": admitted_today,
+            "admit_per_day": cap_day,
+            "cap_resets_at": cap_resets_at,
+            "daily_token_cap": meta.get("daily_token_cap"),
+            "require_human_approval": req_approval,
+            "running": running_n,
+            "ready": ready_n,
+            "held": held_n,
+            "blocked_on_you": l_status["you"],
+            "not_ready": not_ready_n,
+            "open": len(cards),
+            "done": 0,
+            "status": l_status,
+            "gates": [g for g in gates_out if g["lane"] == name],
+            "strip": {
+                "run": running_n,
+                "cap": fair_cap,
+                "in_share": min(running_n, fair_cap),
+                "over": max(0, running_n - fair_cap),
+                "wait": {k: v for k, v in l_status.items() if k not in ("you", "run") and v},
+                "cap_kind": "fair share",
+                "fleet_running": fleet_running,
+                "idle_lanes": [n for n in idle_lanes if n != name],
+            },
+        }
+
+    return {
+        "configured": True,
+        "source": "aurora",
+        "planner": {
+            "source": "aurora",
+            "mode": "control-plane",
+            "updated_at": datetime.now(timezone.utc).isoformat(),
+        },
+        "hours": hours,
+        "window": window,
+        "lanes": lanes_out,
+        "status": total_status,
+        "gates": gates_out,
+        "attention": {"available": True, "rows": attention_rows},
+        "sessions": {},
+        "totals": {
+            "running": sum(l["running"] for l in lanes_out.values()),
+            "ready": sum(l["ready"] for l in lanes_out.values()),
+            "held": sum(l["held"] for l in lanes_out.values()),
+            "blocked_on_you": total_status["you"],
+            "not_ready": sum(l["not_ready"] for l in lanes_out.values()),
+            "open": len(open_cards),
+            "fleet_cap": fleet_cap,
+            "fleet_running": fleet_running,
+        },
+        "sidebar": {
+            "idle_lanes": idle_lanes,
+            "fleet_cap": fleet_cap,
+            "fleet_running": fleet_running,
+            "cost_today": None,
+        },
+        "governors": {
+            "available": True,
+            "state": "held" if sum(l["held"] for l in lanes_out.values()) > 0 else "healthy",
+            "source": "aurora",
+            "held_total": sum(l["held"] for l in lanes_out.values()),
+            "rows": [
+                {
+                    "lane": l["name"],
+                    "paused": l["paused"],
+                    "capped": l["capped"],
+                    "admitted_today": l["admitted_today"],
+                    "admit_per_day": l["admit_per_day"],
+                    "cap_resets_at": l["cap_resets_at"],
+                    "require_human_approval": l["require_human_approval"],
+                    "running": l["running"],
+                    "ready": l["ready"],
+                    "held": l["held"],
+                }
+                for l in lanes_out.values()
+            ],
+            "scope": list(lanes_out.keys()),
+        },
+        "flow_complete": True,
+        "flow_error": "",
+        "summary_complete": True,
+        "cards": list(open_cards) if expanded else [],
+    }
+
+
+def lanes_held(
+    base_url: str,
+    token: str,
+    lane: Optional[str] = None,
+    *,
+    timeout: float = 5.0,
+) -> dict[str, Any]:
+    """Fetch ready cards held by lane gates/pause/caps from Aurora Control Plane."""
+    lanes_resp = get(base_url, token, "/v1/lanes", timeout=timeout)
+    lanes_by_name = {
+        str(l["name"]): l
+        for l in (lanes_resp.get("lanes") or [])
+        if isinstance(l, dict) and l.get("name")
+    }
+    params: dict[str, Any] = {"status": "ready", "include_terminal": "false", "limit": 200}
+    if lane:
+        params["lane"] = lane
+    cards_resp = get(base_url, token, "/v1/cards", params=params, timeout=timeout)
+    cards = [c for c in (cards_resp.get("cards") or []) if isinstance(c, dict)]
+    held_rows: list[dict[str, Any]] = []
+    for c in cards:
+        if int(c.get("unmet_dependencies") or 0) > 0:
+            continue
+        ln = str(c.get("lane") or "default")
+        meta = lanes_by_name.get(ln, {})
+        if (
+            meta.get("paused")
+            or _lane_is_capped(meta)
+            or (meta.get("require_human_approval") and not c.get("human_approved", True))
+        ):
+            created_ts = parse_ts(c.get("created_at"))
+            held_rows.append({
+                "id": c.get("id"),
+                "title": c.get("title") or "",
+                "lane": ln,
+                "created_at": int(created_ts) if created_ts is not None else None,
+            })
+    return {"cards": held_rows, "source": "aurora"}
+
+
+def update_lane(
+    base_url: str,
+    token: str,
+    lane: str,
+    body: Mapping[str, Any],
+    *,
+    timeout: float = 5.0,
+) -> dict[str, Any]:
+    """Update lane settings on Aurora Control Plane and return the refreshed lanes view."""
+    from urllib.error import HTTPError
+    from urllib.parse import quote
+
+    payload: dict[str, Any] = {}
+    if "share" in body and body["share"] is not None:
+        payload["target_share_pct"] = int(body["share"])
+    if "paused" in body and body["paused"] is not None:
+        payload["paused"] = bool(body["paused"])
+    if "admit_per_day" in body:
+        if body["admit_per_day"] is None:
+            payload["clear_daily_card_cap"] = True
+        else:
+            payload["daily_card_cap"] = int(body["admit_per_day"])
+    if payload:
+        payload.setdefault("actor", "lanes-plugin")
+        try:
+            request_json(base_url, token, "PUT", f"/v1/lanes/{quote(str(lane), safe='')}", body=payload, timeout=timeout)
+        except HTTPError as exc:
+            if exc.code == 404:
+                raise ValueError(f"unknown lane: {lane}") from exc
+            raise
+    return lanes_view(base_url, token, timeout=timeout)
