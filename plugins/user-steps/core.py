@@ -4242,6 +4242,7 @@ class ActionStore:
                     op['uncertainAttempts'] = ['legacy-uncertain']
             op['attempts'] += 1
             from datetime import datetime, timezone
+            prev_dispatch_started_at = op.get('dispatchStartedAt')
             op['dispatchStartedAt'] = datetime.now(timezone.utc).isoformat()
             op['dispatchState'] = 'pending'
             # Shared dispatch leases allow overlapping retries. Track each I/O
@@ -4294,6 +4295,13 @@ class ActionStore:
                 op['attempts'] = max(0, op['attempts'] - 1)
             if busy: op['busyRefusals'] = op.get('busyRefusals', 0) + 1
             if owner_wait: op['ownerWaits'] = op.get('ownerWaits', 0) + 1
+            if failure_class in ('gateway_owner_unavailable', 'gateway_profile_unavailable'):
+                # Non-gateway processes (e.g. always_on_dashboard) never attempted gateway admission;
+                # do not advance dispatchStartedAt or starve the sibling gateway reconciler's retry window.
+                if prev_dispatch_started_at is None:
+                    op.pop('dispatchStartedAt', None)
+                else:
+                    op['dispatchStartedAt'] = prev_dispatch_started_at
             if confirmed:
                 cancelled = receipt.get('terminalCancelled') is True
                 op.update(dispatchState='cancelled' if cancelled else 'delivered', receipt=receipt)

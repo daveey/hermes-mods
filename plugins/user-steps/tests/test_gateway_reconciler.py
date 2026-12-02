@@ -11,6 +11,14 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 
 
+def _load(name: str, filename: str):
+    spec = importlib.util.spec_from_file_location(name, ROOT / filename)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
 def _ensure_plugins_module(monkeypatch):
     try:
         from hermes_cli import plugins
@@ -23,14 +31,6 @@ def _ensure_plugins_module(monkeypatch):
         monkeypatch.setitem(sys.modules, "hermes_cli", pkg)
         monkeypatch.setitem(sys.modules, "hermes_cli.plugins", plugins)
         return plugins
-
-
-def _load(name: str, filename: str):
-    spec = importlib.util.spec_from_file_location(name, ROOT / filename)
-    assert spec is not None and spec.loader is not None
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
 
 
 def _sample_request(owner: dict):
@@ -54,7 +54,7 @@ def _sample_request(owner: dict):
     }
 
 
-def test_gateway_owner_unavailable_is_owner_wait_and_never_burns_attempts(tmp_path, monkeypatch):
+def test_gateway_owner_unavailable_is_owner_wait_and_never_burns_attempts_or_dispatch_clock(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     monkeypatch.setenv("HERMES_AURORA_USER_STEPS", "0")
     core = _load("_us_gw_wait_core", "core.py")
@@ -79,21 +79,24 @@ def test_gateway_owner_unavailable_is_owner_wait_and_never_burns_attempts(tmp_pa
         def readback(self, op, receipt):
             return False
 
-    # Even across repeated dashboard ticks with max_attempts=2, attempts stay 0 and uncertainAttempts stays empty.
+    # Even across repeated dashboard ticks with max_attempts=2, attempts stay 0,
+    # uncertainAttempts stays empty, and dispatchStartedAt is not stamped.
     for _ in range(4):
-        res = st.dispatch(owner, oid, DashboardWithoutGatewayInjector(), max_attempts=2, min_retry_interval=0)
+        res = st.dispatch(owner, oid, DashboardWithoutGatewayInjector(), max_attempts=2, min_retry_interval=15.0)
         op = res["operation"]
         assert op["attempts"] == 0
         assert op["ownerWaits"] >= 1
         assert op.get("uncertainAttempts") == []
+        assert "dispatchStartedAt" not in op
         assert op["error"] == core.OWNER_WAIT_ERROR
         assert op["dispatchState"] == "failed"
 
 
-def test_gateway_reconciler_inert_without_published_host_and_drains_local_session_when_published(tmp_path, monkeypatch):
+def test_gateway_reconciler_not_starved_by_dashboard_hint_and_drains_with_default_interval(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     monkeypatch.setenv("HERMES_AURORA_USER_STEPS", "0")
     core = _load("_us_gw_rec_core", "core.py")
+    gw = _load("_us_gw_rec_delivery", "gateway_delivery.py")
     reconciler = _load("_us_gw_rec_mod", "gateway_reconciler.py")
 
     plugins = _ensure_plugins_module(monkeypatch)
@@ -141,12 +144,20 @@ def test_gateway_reconciler_inert_without_published_host_and_drains_local_sessio
     })
     oid_desk = dec_desk["operation"]["operationId"]
 
+    # Simulate always_on_dashboard immediate hint_delivery() running FIRST and failing on gateway_owner_unavailable.
+    class DashboardWithoutGatewayInjector:
+        def deliver(self, op):
+            raise gw.GatewayDeliveryError("gateway_owner_unavailable")
+
+        def readback(self, op, receipt):
+            return False
+
+    st.reconcile(local_owner, DashboardWithoutGatewayInjector(), max_attempts=240, min_retry_interval=15.0)
+    assert st.operation(local_owner, oid_local)["operation"]["dispatchState"] == "failed"
+
     delivered_ops = []
 
     class FakeCardsMod:
-        RETRY_INTERVAL_S = 1.0
-        RETRY_MAX_ATTEMPTS = 5
-
         class DecisionDelivery:
             def deliver(self, op):
                 delivered_ops.append(op["operationId"])
@@ -181,18 +192,17 @@ def test_gateway_reconciler_inert_without_published_host_and_drains_local_sessio
         cards_mod=FakeCardsMod,
         mirror_mod=FakeMirrorMod,
         gateway_mod=FakeGatewayMod,
-        min_retry_interval=0.0,
     ) == 0
     assert delivered_ops == []
 
-    # Publish gateway host -> drains local-878d08, leaves 20261202_desktop untouched
+    # Publish gateway host -> with DEFAULT min_retry_interval=None (15s), immediately drains local-878d08
+    # without being starved by the prior dashboard gateway_owner_unavailable pass!
     monkeypatch.setattr(plugins, "_published_gateway_message_injector", (object(), lambda **kw: True))
     count = reconciler.reconcile_once(
         core_mod=core,
         cards_mod=FakeCardsMod,
         mirror_mod=FakeMirrorMod,
         gateway_mod=FakeGatewayMod,
-        min_retry_interval=0.0,
     )
     assert count == 1
     assert delivered_ops == [oid_local]
@@ -200,18 +210,29 @@ def test_gateway_reconciler_inert_without_published_host_and_drains_local_sessio
     assert st.operation(desk_owner, oid_desk)["operation"]["dispatchState"] == "pending"
 
 
-def test_gateway_reconciler_lifecycle_stops_cleanly_on_unload(tmp_path, monkeypatch):
+def test_gateway_reconciler_lifecycle_isolated_module_ownership_and_unload(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     monkeypatch.setenv("HERMES_AURORA_USER_STEPS", "0")
     core = _load("_us_gw_life_core", "core.py")
     reconciler = _load("_us_gw_life_mod", "gateway_reconciler.py")
 
-    unloads = []
-    ctx = types.SimpleNamespace(on_unload=unloads.append)
-    handle = reconciler.start(ctx, core_mod=core, interval=0.05, allow_in_tests=True)
-    assert handle is not None
-    assert handle["thread"].is_alive()
-    assert len(unloads) == 1
+    unloads_1, unloads_2 = [], []
+    h1 = reconciler.start(types.SimpleNamespace(on_unload=unloads_1.append), core_mod=core, interval=0.05, allow_in_tests=True)
+    h2 = reconciler.start(types.SimpleNamespace(on_unload=unloads_2.append), core_mod=core, interval=0.05, allow_in_tests=True)
+    assert h1 is not None and h2 is not None
+    assert h1["owned_modules"] is not h2["owned_modules"]
+    assert "_user_steps_gw_kanban_mirror" not in sys.modules
 
-    unloads[0]()
-    assert not handle["thread"].is_alive()
+    closed = []
+    h1["owned_modules"]["kanban_mirror"] = types.SimpleNamespace(close_pool=lambda: closed.append("h1"))
+    h2["owned_modules"]["kanban_mirror"] = types.SimpleNamespace(close_pool=lambda: closed.append("h2"))
+
+    # Unloading h1 closes only h1's private mirror, leaving h2 alive.
+    unloads_1[0]()
+    assert not h1["thread"].is_alive()
+    assert h2["thread"].is_alive()
+    assert closed == ["h1"]
+
+    unloads_2[0]()
+    assert not h2["thread"].is_alive()
+    assert closed == ["h1", "h2"]
