@@ -154,6 +154,16 @@ class FakeAuroraCP:
                             entry['asks'] = [a for a in entry.get('asks', []) if a.get('id') != ask_id]
                         self._send(200, {'ok': True, 'action': 'withdraw', 'session': outer.sessions.get(sid)})
                         return
+                    if action in ('release', 'retry', 'archive'):
+                        if sid and sid in outer.sessions:
+                            entry = outer.sessions[sid]
+                            entry['asks'] = [a for a in entry.get('asks', []) if not (card_id and a.get('card_id') == card_id)]
+                            for card in entry.get('cards', []):
+                                if card_id and card.get('id') == card_id:
+                                    card['status'] = 'archived' if action == 'archive' else 'ready'
+                                    card['red'] = False
+                        self._send(200, {'ok': True, 'action': action, 'session': outer.sessions.get(sid)})
+                        return
                     self._send(400, {'detail': f'Unsupported action {action}'})
                     return
                 self._send(404, {'detail': f'Unknown path {self.path}'})
@@ -505,9 +515,47 @@ def test_http_routes_asks_decide_withdraw_and_fallbacks(fake_cp, tmp_path):
             'actor': 'human:desktop',
         }
 
-        # 8. Validation errors return 400
+        # 8. POST /card-action -> Aurora CP POST /v1/state/actions with release/archive and human:desktop
+        ca = client.post('/api/plugins/session-panel/card-action', json={
+            'session': sid,
+            'cardId': 't_deadbeef01',
+            'action': 'release',
+            'note': 'Unblock now',
+        })
+        assert ca.status_code == 200
+        assert ca.json()['ok'] is True
+        assert ca.json()['action'] == 'release'
+        post_ca = [e for e in fake_cp.requests_log if e['method'] == 'POST' and e['path'] == '/v1/state/actions'][-1]
+        assert post_ca['body'] == {
+            'action': 'release',
+            'card_id': 't_deadbeef01',
+            'session_id': sid,
+            'answer_text': 'Unblock now',
+            'actor': 'human:desktop',
+        }
+
+        # 9. Validation errors return 400
         assert client.post('/api/plugins/session-panel/decide', json={'session': sid}).status_code == 400
         assert client.post('/api/plugins/session-panel/withdraw', json={'session': sid}).status_code == 400
+        assert client.post('/api/plugins/session-panel/card-action', json={'session': sid, 'action': 'release'}).status_code == 400
+        assert client.post('/api/plugins/session-panel/card-action', json={'cardId': 't_1', 'action': 'bogus'}).status_code == 400
+
+
+def test_to_panel_request_surfaces_cb_digest_even_with_whitespace_hr_scope():
+    aa = _load('_sp_direct_aa_digest', 'aurora_asks.py')
+    req = aa.to_panel_request(
+        {'id': 'ask_cb', 'card_id': 't_cb', 'session_id': 's1', 'question': 'CB tripped', 'choices': []},
+        card={
+            'id': 't_cb',
+            'title': 'Fix CI',
+            'metadata': {
+                'human_request': {'scope': '   '},
+                'circuit_breaker': {'digest': ['Runs 6/6 — worker-a3 released (5m)', 'Latest note: moved runner']},
+            },
+        },
+    )
+    assert 'Runs 6/6' in req['scope']['markdown']
+    assert 'Latest note: moved runner' in req['scope']['markdown']
 
 
 def test_decision_refresh_uses_local_on_decision_without_user_steps(fake_cp, tmp_path, monkeypatch):

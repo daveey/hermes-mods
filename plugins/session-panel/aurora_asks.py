@@ -423,9 +423,22 @@ def to_panel_request(
 
     raw_scope = ask.get('scope')
     if isinstance(raw_scope, Mapping):
-        scope_md = str(raw_scope.get('markdown') or question or title).strip()
+        scope_md = str(raw_scope.get('markdown') or '').strip()
     else:
-        scope_md = str(ask.get('scope_markdown') or question or title).strip()
+        scope_md = str(ask.get('scope_markdown') or '').strip()
+    if not scope_md and isinstance(card_dict.get('metadata'), Mapping):
+        meta = card_dict['metadata']
+        hr = meta.get('human_request')
+        cb = meta.get('circuit_breaker')
+        hr_scope = str(hr.get('scope') or '').strip() if isinstance(hr, Mapping) else ''
+        if hr_scope:
+            scope_md = hr_scope
+        elif isinstance(cb, Mapping) and isinstance(cb.get('digest'), list) and cb['digest']:
+            lines = [str(line).strip() for line in cb['digest'] if str(line).strip()]
+            if lines:
+                scope_md = '\n'.join(f'- {line}' for line in lines)
+    if not scope_md:
+        scope_md = question or title
 
     choices = normalize_choices(ask.get('choices'))
     gw = str(gateway or 'aurora').strip() or 'aurora'
@@ -759,6 +772,34 @@ class AuroraAsksClient:
         res = self._request('POST', '/v1/state/actions', body=payload)
         return res if isinstance(res, dict) else {'ok': True, 'raw': res}
 
+    def card_action(
+        self,
+        *,
+        card_id: str,
+        action: str,
+        session_id: Optional[str] = None,
+        note: Optional[str] = None,
+        actor: str = 'human:desktop',
+    ) -> dict[str, Any]:
+        """Execute a direct human card action (release/retry/archive) via Aurora CP ``POST /v1/state/actions``."""
+        act = str(action or '').strip().lower()
+        if act not in ('release', 'retry', 'archive'):
+            raise AuroraAsksError(400, f'Unsupported card action: {action}')
+        cid = str(card_id or '').strip()
+        if not cid:
+            raise AuroraAsksError(400, 'card_action requires card_id')
+        payload: dict[str, Any] = {
+            'action': act,
+            'card_id': cid,
+            'actor': actor,
+        }
+        if session_id:
+            payload['session_id'] = session_id
+        if note is not None and str(note).strip():
+            payload['answer_text'] = str(note).strip()
+        res = self._request('POST', '/v1/state/actions', body=payload)
+        return res if isinstance(res, dict) else {'ok': True, 'raw': res}
+
 
 def default_client(*, env: Optional[Mapping[str, str]] = None, home: Optional[Path] = None) -> AuroraAsksClient:
     return AuroraAsksClient(env=env, home=home)
@@ -837,5 +878,24 @@ def withdraw(
     return default_client(env=env, home=home).withdraw(
         session_id=session_id,
         ask_id=ask_id,
+        actor=actor,
+    )
+
+
+def card_action(
+    *,
+    card_id: str,
+    action: str,
+    session_id: Optional[str] = None,
+    note: Optional[str] = None,
+    actor: str = 'human:desktop',
+    env: Optional[Mapping[str, str]] = None,
+    home: Optional[Path] = None,
+) -> dict[str, Any]:
+    return default_client(env=env, home=home).card_action(
+        card_id=card_id,
+        action=action,
+        session_id=session_id,
+        note=note,
         actor=actor,
     )

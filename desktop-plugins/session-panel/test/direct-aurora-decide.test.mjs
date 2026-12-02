@@ -300,3 +300,121 @@ test('Aurora definitive 403/400/422 admission refusal unlocks buttons instead of
   assert.doesNotMatch(st?.text || '', /Outcome unknown/)
   assert.equal(storage.size, 0, 'retained localStorage intent must be cleared on definitive 403 rollback')
 })
+
+test('replyToAuroraAsk posts free-text answer with choiceAction=release and retryAuroraDecision reuses idempotencyKey', async () => {
+  storage.clear()
+  const calls = []
+  const row = {
+    key: 'card:aurora:default:babybear:t_reply_1',
+    source: 'card',
+    id: 't_reply_1',
+    title: 'Need signing confirmation',
+    card_id: 't_reply_1',
+    ask_id: 'ask_reply_1',
+    session_id: 'sess-reply',
+    options: [],
+    actions: [
+      {
+        kind: 'decide',
+        target: 'aurora',
+        ask_id: 'ask_reply_1',
+        card_id: 't_reply_1',
+        session_id: 'sess-reply',
+        choices: [],
+      },
+    ],
+  }
+  const sourceRoute = { connectionId: 'hub-1', profile: 'default', session: 'sess-reply' }
+  let failOnce = true
+  const call = async (path, opts) => {
+    calls.push({ path, opts })
+    if (path === '/api/plugins/session-panel/decide' && failOnce) {
+      failOnce = false
+      throw Error('network timeout')
+    }
+    if (path === '/api/plugins/session-panel/decide') {
+      return { ok: true, state: 'delivered', ask_id: 'ask_reply_1', card_id: 't_reply_1', session: 'sess-reply', idempotency_key: opts.body.idempotencyKey }
+    }
+    if (path === '/api/plugins/session-panel/decision-refresh') {
+      return {
+        feed: 'session-panel',
+        epoch: 'ep-1',
+        rev: 4,
+        bundle: { session: 'sess-reply', computed_at: Date.now() / 1000, model: emptyModel('sess-reply') },
+      }
+    }
+    throw Error(`Unexpected path: ${path}`)
+  }
+
+  await panel.replyToAuroraAsk(row, '  Signed and verified  ', sourceRoute, { call })
+  const stAfterFail = panel.modelDecisionStatus(row)
+  assert.equal(stAfterFail?.locked, true)
+  assert.equal(stAfterFail?.auroraRetry, true, 'transient Aurora admission failure exposes safe same-key retry')
+
+  await panel.retryAuroraDecision(row, { call })
+  const decideCalls = calls.filter(c => c.path === '/api/plugins/session-panel/decide')
+  assert.equal(decideCalls.length, 2)
+  assert.equal(decideCalls[0].opts.body.answerText, 'Signed and verified')
+  assert.equal(decideCalls[0].opts.body.choiceAction, 'release')
+  assert.equal(decideCalls[0].opts.body.idempotencyKey, decideCalls[1].opts.body.idempotencyKey, 'retry must reuse exact idempotencyKey')
+  assert.equal(panel.modelDecisionStatus(row)?.text, 'Decision delivered.')
+})
+
+test('InlineReplyBox renders without nested <form>, stops Enter propagation, and only appears on Aurora asks', () => {
+  const auroraRow = {
+    key: 'aurora:default:babybear:t_r1',
+    source: 'card',
+    kind: 'card',
+    id: 't_r1',
+    title: 'Need confirmation',
+    card_id: 't_r1',
+    ask_id: 'ask_r1',
+    session_id: 's1',
+    options: [],
+    details: [],
+    actions: [{ kind: 'decide', target: 'aurora', ask_id: 'ask_r1', card_id: 't_r1', session_id: 's1', choices: [] }],
+  }
+  const legacyRow = {
+    key: 'local:default:default:t_leg1',
+    source: 'card',
+    kind: 'card',
+    id: 't_leg1',
+    title: 'Legacy card',
+    options: [],
+    details: [],
+    actions: [],
+  }
+  const model = {
+    ...emptyModel('s1'),
+    header: { ...emptyModel('s1').header, state: 'needs_you', label: 'Needs you', counts: { needs_you: 2, stuck: 0, running: 0, waiting: 0, ready: 0, done: 0 } },
+    sections: { ...emptyModel('s1').sections, needs_you: [auroraRow, legacyRow] },
+  }
+  const tree = panel.renderModel(model, { onReply: () => {} })
+  const allNodes = []
+  const walk = node => {
+    if (!node || typeof node !== 'object') return
+    if (Array.isArray(node)) { node.forEach(walk); return }
+    if (typeof node.type === 'function') {
+      allNodes.push(node)
+      walk(node.type(node.props || {}))
+      return
+    }
+    allNodes.push(node)
+    if (node.props?.children !== undefined) walk(node.props.children)
+  }
+  walk(tree)
+  assert.equal(allNodes.some(n => n.type === 'form'), false, 'must never render a nested <form> inside the outer composer form')
+  const inputs = allNodes.filter(n => n.props && 'data-ask-reply-input' in n.props)
+  assert.equal(inputs.length, 1, 'InlineReplyBox must render only on the Aurora ask, never on legacy non-Aurora cards')
+  // Verify pressing Enter inside the input stops propagation and prevents default (never submits outer composer form)
+  let prevented = false, stopped = false
+  inputs[0].props.onKeyDown({
+    key: 'Enter',
+    shiftKey: false,
+    nativeEvent: { isComposing: false },
+    preventDefault: () => { prevented = true },
+    stopPropagation: () => { stopped = true },
+  })
+  assert.equal(prevented, true, 'Enter must call preventDefault')
+  assert.equal(stopped, true, 'Enter must call stopPropagation')
+})

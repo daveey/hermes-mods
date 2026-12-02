@@ -4512,6 +4512,14 @@ class WithdrawBody(BaseModel):
     ask_id: Optional[str] = Field(default=None, max_length=256)
 
 
+class CardActionBody(BaseModel):
+    cardId: Optional[str] = Field(default=None, max_length=256)
+    card_id: Optional[str] = Field(default=None, max_length=256)
+    action: str = Field(min_length=1, max_length=32)
+    session: Optional[str] = Field(default=None, max_length=512)
+    note: Optional[str] = Field(default=None, max_length=4096)
+
+
 @router.get('/asks')
 async def get_asks(session: str = Query(..., min_length=1, max_length=512)):
     """Zero-LLM direct read of active asks from Aurora Control Plane."""
@@ -4601,6 +4609,40 @@ async def post_withdraw(body: WithdrawBody):
             'ok': True,
             'state': 'withdrawn',
             'ask_id': ask_id,
+            'session': body.session,
+            'result': res,
+        })
+
+    return await _on_decision(_submit)
+
+
+@router.post('/card-action')
+async def post_card_action(body: CardActionBody):
+    """Unified direct human card action (release/retry/archive) via Aurora CP POST /v1/state/actions."""
+    aa = _aurora_asks_module()
+    card_id = (body.cardId or body.card_id or '').strip()
+    act = (body.action or '').strip().lower()
+    if not card_id:
+        raise HTTPException(400, 'card-action requires cardId')
+    if act not in ('release', 'retry', 'archive'):
+        raise HTTPException(400, f'Unsupported card action: {body.action}')
+
+    def _submit():
+        try:
+            res = aa.card_action(
+                card_id=card_id,
+                action=act,
+                session_id=body.session,
+                note=body.note,
+                actor='human:desktop',
+            )
+        except aa.AuroraAsksError as exc:
+            code = exc.status if (exc.status is not None and 400 <= exc.status < 500) else 502
+            raise HTTPException(code, str(exc)) from exc
+        return json_safe({
+            'ok': True,
+            'action': act,
+            'card_id': card_id,
             'session': body.session,
             'result': res,
         })
