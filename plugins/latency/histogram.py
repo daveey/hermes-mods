@@ -21,7 +21,7 @@ def bucket_index(value):
     return (exponent - 1) * 32 + bisect.bisect_left(_EDGES, mantissa * 2) - 1
 
 
-def update(raw, observations):
+def update(raw, observations, physical_limit=PHYSICAL_SERIES):
     """Called under the store write lock; admissions and drops never expire.
 
     Reserve count, sum and zero bucket for every logical labelset, plus one
@@ -41,7 +41,7 @@ def update(raw, observations):
         index = str(bucket_index(seconds)) if seconds else None
         cost = (3 if row is None else 0) + int(index is not None and (row is None or index not in row['buckets']))
         if ((row is None and len(state['rows']) >= MAX_SERIES)
-                or state['physical'] + cost > PHYSICAL_SERIES):
+                or state['physical'] + cost > min(PHYSICAL_SERIES, physical_limit)):
             state['drops']['cap'] += 1
             continue
         total = (row['sum'] if row else 0.0) + seconds

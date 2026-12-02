@@ -130,8 +130,9 @@ def cycle(root, store=None, now=None, include_github=True):
         collect('github', lambda: github.collect_github(root, store, definitions, config['github'], since, now, host, gateway))
     # Export failure must not prevent pruning or last_cycle bookkeeping.
     try:
-        from .exporter import export_metrics
+        from .exporter import export_metrics, export_canonical
         export_metrics(store=store)
+        export_canonical(store, now)
     except Exception:
         pass
     store.prune(now)

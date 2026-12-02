@@ -94,7 +94,7 @@ def ingest(store, samples, now, accepted=None):
 STAGE_NAMES = ('send_hub', 'hub_admitted', 'admitted_first_token', 'first_token_painted')
 
 
-def new_stage_observations(store, accepted):
+def new_stage_observations(store, accepted, claim_store=None):
     """Atomically claim measurable stages, independent of projection eviction.
 
     Unique persistent identities arbitrate concurrent HTTP/journal calls and PG
@@ -117,7 +117,7 @@ def new_stage_observations(store, accepted):
         for name, stage in zip(STAGE_NAMES, after['stages']):
             if stage['dur_ms'] is not None:
                 observations.append((trace, name, host, stage['dur_ms'] / 1000, root['start']))
-    return store.claim_turn_observations(observations)
+    return (claim_store or store).claim_turn_observations(observations)
 
 
 def latest(store, since, until):
