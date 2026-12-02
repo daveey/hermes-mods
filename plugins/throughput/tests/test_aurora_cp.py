@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import json
-import runpy
 import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
@@ -14,7 +13,9 @@ AURORA_CP_PATH = Path(__file__).resolve().parents[2] / "aurora_cp.py"
 
 
 def _load_aurora_cp():
-    return runpy.run_path(str(AURORA_CP_PATH))
+    from throughput_under_test import store
+
+    return store._load_helper_vars(AURORA_CP_PATH)
 
 
 def test_read_env_file_parses_exports_quotes_and_comments(tmp_path):
