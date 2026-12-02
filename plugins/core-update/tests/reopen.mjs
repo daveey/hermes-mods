@@ -7,6 +7,8 @@ export async function resolve(spec, ctx, next) {
     'export const host = {}; export const atom = v => ({ get: () => v, set: n => { v = n } });' +
     'export const cn = () => ""; export const useValue = a => a.get();' +
     'export const Popover = "", PopoverTrigger = "", PopoverContent = "";'), shortCircuit: true }
+  // Store-only fixture: the host's React hooks are imported but never called.
+  if (spec === 'react') return { url: 'data:text/javascript,export const createElement=()=>null,useEffect=()=>{},useState=()=>{}', shortCircuit: true }
   if (spec === 'react/jsx-runtime') return { url: 'data:text/javascript,export const jsx=()=>null,jsxs=()=>null', shortCircuit: true }
   return next(spec, ctx)
 }
