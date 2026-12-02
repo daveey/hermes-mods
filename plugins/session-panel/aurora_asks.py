@@ -796,7 +796,7 @@ class AuroraAsksClient:
             if session_id:
                 undefer_payload['session_id'] = session_id
             if note is not None and str(note).strip():
-                undefer_payload['reason'] = str(note).strip()
+                undefer_payload['note'] = str(note).strip()
             try:
                 res = self._request('POST', '/v1/cards/bulk-undefer', body=undefer_payload)
                 return res if isinstance(res, dict) else {'ok': True, 'raw': res}

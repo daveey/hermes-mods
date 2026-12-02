@@ -556,7 +556,7 @@ def test_card_action_undefer_calls_bulk_undefer_and_falls_back_to_release_on_404
     assert calls == [(
         'POST',
         '/v1/cards/bulk-undefer',
-        {'card_ids': ['t_def1'], 'actor': 'human:desktop', 'session_id': 's1', 'reason': 'Resume now'},
+        {'card_ids': ['t_def1'], 'actor': 'human:desktop', 'session_id': 's1', 'note': 'Resume now'},
     )]
 
     calls.clear()
