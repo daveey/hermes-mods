@@ -11,7 +11,47 @@ import {
   PopoverContent,
   StatusDot
 } from '@hermes/plugin-sdk'
-import { createElement as h, useState, useEffect, useMemo, useRef } from 'react'
+import { createElement as h, createElement as grafanaElement, useState, useEffect, useMemo, useRef } from 'react'
+
+// Desktop disk plugins are single-file modules (no relative imports). All six HUD
+// links read the same LOCAL Desktop setting, independent of the selected gateway.
+export const GRAFANA_UID = 'hermes-worker-capacity'
+export function grafanaDashboardUrl(base) {
+  if (typeof base !== 'string' || !base.trim()) return null
+  try {
+    const url = new URL(base.trim())
+    if (!['https:', 'http:'].includes(url.protocol) || url.username || url.password || url.search || url.hash) return null
+    return `${url.href.replace(/\/+$/, '')}/d/${GRAFANA_UID}?from=now-24h`
+  } catch { return null }
+}
+
+let grafanaOs
+export function GrafanaLink() {
+  const [url, setUrl] = useState(null)
+  const [error, setError] = useState(false)
+  useEffect(() => {
+    let disposed = false
+    Promise.resolve().then(() => globalThis.window?.hermesDesktop?.api({
+      connectionId: 'local', method: 'GET', path: '/api/config'
+    })).then(config => {
+      if (!disposed) setUrl(grafanaDashboardUrl(config?.telemetry?.grafana_url))
+    }).catch(() => { if (!disposed) setUrl(null) })
+    return () => { disposed = true }
+  }, [])
+  if (!url) return null
+  return grafanaElement('div', { style: { marginTop: 8, fontSize: 11, color: 'var(--ui-text-secondary)' } },
+    grafanaElement('a', { href: url, 'data-grafana-dashboard': GRAFANA_UID,
+      style: { textDecoration: 'underline', cursor: 'pointer' },
+      onClick: async e => {
+        e.preventDefault(); e.stopPropagation()
+        try { setError(!await grafanaOs?.openExternal(url)) }
+        catch { setError(true) }
+      }
+    }, 'Explore in Grafana ↗'),
+    error ? grafanaElement('span', { role: 'alert', style: { marginLeft: 8 } }, 'Could not open browser') : null)
+}
+// End Grafana link
+
 
 const BAR =
   'inline-flex h-full items-center gap-1.5 px-1.5 text-[0.6875rem] text-(--ui-text-tertiary) hover:bg-(--chrome-action-hover) hover:text-foreground'
@@ -1377,7 +1417,7 @@ export function Runners({ ctx }) {
       side: 'top', align: 'end', sticky: 'always', 'aria-label': 'Runners',
       className: 'hermes-fleet-popover',
       style: { width: 'max-content', minWidth: 'min(680px, calc(100vw - 24px))', maxWidth: 'calc(100vw - 24px)', maxHeight: '70vh', overflowY: 'auto', overflowX: 'auto', scrollbarGutter: 'stable' }
-    }, view ? h(Panel, { view, now, repairClient, scalerClient }) : h('div', { className: 'hermes-fleet-note' }, query.error ? `Unavailable: ${text(query.error.message)}` : 'Loading…'))
+    }, h(GrafanaLink), view ? h(Panel, { view, now, repairClient, scalerClient }) : h('div', { className: 'hermes-fleet-note' }, query.error ? `Unavailable: ${text(query.error.message)}` : 'Loading…'))
   )
 }
 
@@ -1559,6 +1599,7 @@ export default {
   name: 'Runners',
   description: 'Gateway and CI workers: fixed slots per machine and what is running in them.',
   register(ctx) {
+    grafanaOs = ctx.os
     const style = document.createElement('style')
     style.textContent = CSS
     document.head.append(style)

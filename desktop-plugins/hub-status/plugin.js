@@ -20,6 +20,47 @@
 
 import { atom, cn, host, Popover, PopoverContent, PopoverTrigger, useValue } from '@hermes/plugin-sdk'
 import { jsx, jsxs } from 'react/jsx-runtime'
+import { createElement as grafanaElement, useState, useEffect } from 'react'
+
+// Desktop disk plugins are single-file modules (no relative imports). All six HUD
+// links read the same LOCAL Desktop setting, independent of the selected gateway.
+export const GRAFANA_UID = 'hermes-collector-health'
+export function grafanaDashboardUrl(base) {
+  if (typeof base !== 'string' || !base.trim()) return null
+  try {
+    const url = new URL(base.trim())
+    if (!['https:', 'http:'].includes(url.protocol) || url.username || url.password || url.search || url.hash) return null
+    return `${url.href.replace(/\/+$/, '')}/d/${GRAFANA_UID}?from=now-24h`
+  } catch { return null }
+}
+
+let grafanaOs
+export function GrafanaLink() {
+  const [url, setUrl] = useState(null)
+  const [error, setError] = useState(false)
+  useEffect(() => {
+    let disposed = false
+    Promise.resolve().then(() => globalThis.window?.hermesDesktop?.api({
+      connectionId: 'local', method: 'GET', path: '/api/config'
+    })).then(config => {
+      if (!disposed) setUrl(grafanaDashboardUrl(config?.telemetry?.grafana_url))
+    }).catch(() => { if (!disposed) setUrl(null) })
+    return () => { disposed = true }
+  }, [])
+  if (!url) return null
+  return grafanaElement('div', { style: { marginTop: 8, fontSize: 11, color: 'var(--ui-text-secondary)' } },
+    grafanaElement('a', { href: url, 'data-grafana-dashboard': GRAFANA_UID,
+      style: { textDecoration: 'underline', cursor: 'pointer' },
+      onClick: async e => {
+        e.preventDefault(); e.stopPropagation()
+        try { setError(!await grafanaOs?.openExternal(url)) }
+        catch { setError(true) }
+      }
+    }, 'Explore in Grafana ↗'),
+    error ? grafanaElement('span', { role: 'alert', style: { marginLeft: 8 } }, 'Could not open browser') : null)
+}
+// End Grafana link
+
 
 const ID = 'hub-status'
 export const POLL_MS = 10_000
@@ -967,7 +1008,7 @@ function Chip({ store, placement = 'titlebar' }) {
           onFocusOutside: e => e.preventDefault()
         } : {}),
         style: { width: 'min(400px, calc(100vw - 24px))' },
-        children: open ? jsx(Popup, { store, cur: m.cur, now }) : null
+        children: open ? jsxs('div', { children: [jsx(GrafanaLink, {}), jsx(Popup, { store, cur: m.cur, now })] }) : null
       })
     ]
   })
@@ -1015,6 +1056,7 @@ export default {
   name: 'Hub Status',
   description: 'Titlebar chip: hub up / restarting / unreachable with live duration and a 24 h / 7 d timeline.',
   register(ctx) {
+    grafanaOs = ctx.os
     if (typeof document !== 'undefined' && document.createElement) {
       const style = document.createElement('style')
       style.textContent = CSS

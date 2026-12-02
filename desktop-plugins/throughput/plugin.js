@@ -11,7 +11,47 @@
 // (the slider is then a plain manual cap and there is no burst); `pacing.state` is on, off, pending or unavailable.
 import * as sdk from '@hermes/plugin-sdk'
 import { useQuery, useQueryClient, STATUSBAR_AREAS, PALETTE_AREA, Popover, PopoverTrigger, PopoverContent, ContextMenu, ContextMenuTrigger, ContextMenuContent, ContextMenuItem, ContextMenuCheckboxItem, ContextMenuSeparator } from '@hermes/plugin-sdk'
-import { createElement as h, useState, useEffect, useMemo, useRef } from 'react'
+import { createElement as h, createElement as grafanaElement, useState, useEffect, useMemo, useRef } from 'react'
+
+// Desktop disk plugins are single-file modules (no relative imports). All six HUD
+// links read the same LOCAL Desktop setting, independent of the selected gateway.
+export const GRAFANA_UID = 'hermes-fleet-throughput'
+export function grafanaDashboardUrl(base) {
+  if (typeof base !== 'string' || !base.trim()) return null
+  try {
+    const url = new URL(base.trim())
+    if (!['https:', 'http:'].includes(url.protocol) || url.username || url.password || url.search || url.hash) return null
+    return `${url.href.replace(/\/+$/, '')}/d/${GRAFANA_UID}?from=now-24h`
+  } catch { return null }
+}
+
+let grafanaOs
+export function GrafanaLink() {
+  const [url, setUrl] = useState(null)
+  const [error, setError] = useState(false)
+  useEffect(() => {
+    let disposed = false
+    Promise.resolve().then(() => globalThis.window?.hermesDesktop?.api({
+      connectionId: 'local', method: 'GET', path: '/api/config'
+    })).then(config => {
+      if (!disposed) setUrl(grafanaDashboardUrl(config?.telemetry?.grafana_url))
+    }).catch(() => { if (!disposed) setUrl(null) })
+    return () => { disposed = true }
+  }, [])
+  if (!url) return null
+  return grafanaElement('div', { style: { marginTop: 8, fontSize: 11, color: 'var(--ui-text-secondary)' } },
+    grafanaElement('a', { href: url, 'data-grafana-dashboard': GRAFANA_UID,
+      style: { textDecoration: 'underline', cursor: 'pointer' },
+      onClick: async e => {
+        e.preventDefault(); e.stopPropagation()
+        try { setError(!await grafanaOs?.openExternal(url)) }
+        catch { setError(true) }
+      }
+    }, 'Explore in Grafana ↗'),
+    error ? grafanaElement('span', { role: 'alert', style: { marginLeft: 8 } }, 'Could not open browser') : null)
+}
+// End Grafana link
+
 
 export const POLL_MS = 30000
 // Push (plugins/throughput dashboard): POST /v1/watch registers the views this window shows (5 min of interest on the
@@ -1526,7 +1566,7 @@ export function Throughput({ ctx, placement = 'bar' }) {
       // Close on an outside click (or Escape, or the chip), never because focus or the pointer moved away.
       onFocusOutside: (e) => e.preventDefault(),
       style: { width: 'min(680px, calc(100vw - 24px))', maxHeight: '80vh', overflowY: 'auto' }
-    }, frame
+    }, h(GrafanaLink), frame
       ? h(Panel, { payload, frame, status, modelPayload, modelFrame: lastModel.current, modelStatus, modelFilter, setModelFilter, view, setView, filter, setFilter, onHoverRange: prefetch, throttle: throttleQuery.data || null, onLimit, limitBusy, throttleError, budget, burstPick, setBurstPick, onBurst, onEndBurst, burstError, valuePayload, onOverride, overrideBusy, overrideError })
       : h('div', { className: 'hermes-tp-note' }, query.error ? `Unavailable: ${String(query.error.message || query.error).slice(0, 200)}` : 'Loading\u2026')))
 }
@@ -2004,6 +2044,7 @@ export default {
   name: 'Throughput',
   description: 'Titlebar chip + panel: tokens, sessions and cards per gateway over time.',
   register(ctx) {
+    grafanaOs = ctx.os
     const style = document.createElement('style')
     style.textContent = CSS + `.hermes-tp-tool{width:max-content!important;min-width:calc(${TITLEBAR_SPAN}*var(--titlebar-control-size,24px))!important;max-width:min(540px,52vw)!important}`
     document.head.append(style)

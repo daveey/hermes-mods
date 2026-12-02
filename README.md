@@ -30,6 +30,18 @@ ln -s $M/desktop-plugins/topic-shift ~/.hermes/desktop-plugins/topic-shift   # i
 hermes config set skills.external_dirs '["~/code/hermes-mods/skills"]'
 ```
 
+## Grafana links in Desktop telemetry popovers
+
+The throughput, latency (hover), runners, hub-status, account-usage and llm-split
+popovers can open their matching dashboard in your external browser. Set one
+Desktop-local config key with `hermes config set telemetry.grafana_url https://grafana.example.test`.
+The link appends `/d/<dashboard-uid>?from=now-24h`; account-usage and llm-split
+share `hermes-llm-quota`. The other UIDs are `hermes-fleet-throughput`,
+`hermes-latency`, `hermes-worker-capacity` and `hermes-collector-health`, respectively.
+Open the popover again after changing the setting. Missing/invalid configuration
+hides the link; browser launch failures are shown beside it. Authentication stays
+in Grafana/the browser, never in the URL. Existing chips and controls are unchanged.
+
 ## What isn't a plugin
 
 - **[Fleet scheduling regressions](tests/fleet_scheduling/)**: bounded, isolated provider/crash/OOM/wake/update/remote recovery scenarios with mutation controls and JSON receipts; explicit core and optional private updater sources.

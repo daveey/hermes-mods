@@ -11,7 +11,7 @@ export async function resolve(spec, ctx, next) {
     'export const atom = v => { let x = v; return { get: () => x, set: n => { x = n } } };' +
     'export const cn = (...a) => a.join(" "); export const Popover = () => null; export const PopoverContent = () => null; export const PopoverTrigger = () => null;' +
     'export const STATUSBAR_AREAS = { right: "statusbar.right" }; export const useValue = a => a.get();'), shortCircuit: true }
-  if (spec === 'react' || spec === 'react/jsx-runtime') return { url: 'data:text/javascript,export const useState=v=>[v,()=>{}];export const useEffect=()=>{};export const useRef=v=>({current:v});export const jsx=(type,props,key)=>({type,props,key});export const jsxs=(type,props,key)=>({type,props,key})', shortCircuit: true }
+  if (spec === 'react' || spec === 'react/jsx-runtime') return { url: 'data:text/javascript,export const createElement=(type,props,...children)=>({type,props:{...props,children}});export const useState=v=>[v,()=>{}];export const useEffect=()=>{};export const useRef=v=>({current:v});export const jsx=(type,props,key)=>({type,props,key});export const jsxs=(type,props,key)=>({type,props,key})', shortCircuit: true }
   return next(spec, ctx)
 }`))
 const m = await import('../plugin.js')
