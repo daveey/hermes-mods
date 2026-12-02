@@ -464,7 +464,7 @@ def test_http_routes_asks_decide_withdraw_and_fallbacks(fake_cp, tmp_path):
             'choice_action': None,
             'answer_text': 'us-west-2',
             'idempotency_key': 'idem-1',
-            'actor': 'desktop',
+            'actor': 'human:desktop',
         }
 
         # 6. POST /decide for synthesized card ask ('card:t_deadbeef01') -> normalizes ask_id=None, card_id='t_deadbeef01'
@@ -502,7 +502,7 @@ def test_http_routes_asks_decide_withdraw_and_fallbacks(fake_cp, tmp_path):
             'action': 'withdraw',
             'session_id': sid,
             'ask_id': 'ask_chat_99',
-            'actor': 'desktop',
+            'actor': 'human:desktop',
         }
 
         # 8. Validation errors return 400

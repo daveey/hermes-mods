@@ -1291,6 +1291,16 @@ function decisionFailed(key, e, admission = false, operationId = null) {
   for (const [id, p] of provisionalDecisions) if (p.key === key && (operationId == null || id === operationId)) provisionalDecisions.delete(id)
   const retained = JSON.parse(window.localStorage.getItem(MODEL_INTENT_PREFIX + key) || 'null')
   const message = String(e?.message || e).replace(/^Error invoking remote method '[^']*':\s*/, '').replace(/^Error:\s*/, '')
+  // Aurora CP executes POST /v1/state/actions inside a single transaction, so a
+  // definitive 400/403/422 admission rejection rolls back without committing.
+  // Unlock the buttons instead of stranding the user in "Outcome unknown".
+  const definitiveReject = admission && retained?.target === 'aurora' && /^(?:400|403|422)\b/.test(message)
+  if (definitiveReject) {
+    window.localStorage.removeItem(MODEL_INTENT_PREFIX + key)
+    modelDecisions.set(key, { locked: false, retry: false, text: `Decision rejected: ${message}` })
+    modelChanged()
+    return
+  }
   // This exact server refusal occurs BEFORE the work is admitted. Generic 503,
   // transport failures and timeouts remain uncertain and can never repost.
   const notStarted = admission && !!retained && /^503\b[^\n]*Decision not started: capacity busy/.test(message)
