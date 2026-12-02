@@ -528,6 +528,35 @@ export const SECTION_COLOR = { needs_you: '#f85149', stuck: '#f0883e', running: 
 export const DELIVERY_COLOR = '#38bdf8'
 // Purple: merged work waiting for a hub deploy (`wait_kind` deploy), so it reads apart from CI/clock/card waits.
 export const DEPLOY_COLOR = '#a371f7'
+// Scheduled waits beyond 48 hours (or explicitly tagged deferred) render as DEFERRED instead of TIMER.
+export const DEFERRED_THRESHOLD_S = 48 * 3600
+const DEFERRED_REASON_RE = /\[deferred\b|\bdeferred\s+track\b/i
+const parseEpochSeconds = v => {
+  if (typeof v === 'number' && Number.isFinite(v) && v > 0) return v
+  if (typeof v === 'string' && v.trim()) {
+    const ms = Date.parse(v.trim())
+    if (Number.isFinite(ms) && ms > 0) return ms / 1000
+  }
+  return null
+}
+export function isDeferredWait(row, now = Date.now() / 1000) {
+  if (!row) return false
+  const b = row.blocker
+  const isScheduled = b?.kind === 'TIMER' || row.wait_kind === 'clock' || row.status === 'scheduled'
+    || row.is_deferred === true || b?.is_deferred === true
+  if (!isScheduled) return false
+  if (row.is_deferred === true || b?.is_deferred === true) return true
+  const clockParts = b?.status?.clock_text?.text
+  const clockDue = Array.isArray(clockParts)
+    ? clockParts.find(p => p && typeof p === 'object' && p.format === 'remaining' && Number.isFinite(p.timestamp))?.timestamp
+    : null
+  const due = parseEpochSeconds(b?.kind === 'TIMER' ? b.status?.since : null)
+    ?? parseEpochSeconds(row.scheduled_until)
+    ?? parseEpochSeconds(clockDue)
+  if (Number.isFinite(due) && Number.isFinite(now) && (due - now) > DEFERRED_THRESHOLD_S) return true
+  const texts = [row.schedule_reason, b?.target?.label, row.detail, ...(Array.isArray(row.details) ? row.details : [])]
+  return texts.some(t => typeof t === 'string' && DEFERRED_REASON_RE.test(t))
+}
 /** Backend-selected producer wait; administrative agent decisions use ordinary blue. Live authority only (ETA). */
 export const deliveryWait = item => ['ci', 'deploy', 'clock', 'card'].includes(item?.wait_kind)
 /** The one wait colour category a row box and the numbered waiting square share: the live `wait_kind`, else the
@@ -829,11 +858,15 @@ function InlineReplyBox({ disabled = false, onSubmit }) {
     ]
   })
 }
-export function renderModel(model, { onChoose, onReply, onRetry, onAction, decisionStatus = () => null, onCheck, collapsed = false, onToggle, now = Date.now() / 1000, vouched = null, currentSession = null, companion = null } = {}) {
+export function renderModel(model, { onChoose, onReply, onRetry, onAction, decisionStatus = () => null, onCheck, collapsed = false, onToggle, now = Date.now() / 1000, vouched = null, currentSession = null, companion = null, pausedLanes = [] } = {}) {
   if (!validModel(model)) return companionFrame(companion)
   model = expireNativeWaits(expireDiagnostics(model, now), now, vouched)
   // Spec: hidden when there is neither open work nor finished history.
   if (!MODEL_SECTIONS.some(([section]) => model.sections[section].length)) return companionFrame(companion)
+  const activePausedLanes = [...new Set([
+    ...(Array.isArray(model.paused_lanes) ? model.paused_lanes : []),
+    ...(Array.isArray(pausedLanes) ? pausedLanes : [])
+  ].map(s => str(s).trim()).filter(Boolean))]
   // Asks this render actually draws with their options (exact owner/request/revision), for the companion.
   const drawn = {}
   const freshness = modelFreshness(model, { now, vouched })
@@ -959,10 +992,14 @@ export function renderModel(model, { onChoose, onReply, onRetry, onAction, decis
   const waitingRow = row => {
     const b = row.blocker, own = ownCard(row), title = plain(row.title) || row.id
     const historical = !!b.last_known
-    const color = historical ? 'var(--muted-foreground)' : b.kind === 'YOU' ? ALERT_TEXT : b.kind === 'DEPLOY' ? DEPLOY_COLOR
+    const displayNow = historical && Number.isFinite(model.freshness?.computed_at) && model.freshness.computed_at <= now ? model.freshness.computed_at : now
+    // Producer-unknown/expired execution evidence (structured last_known from the reducer) is not a live run; client
+    // feed-lag expiry alone (client_stale) keeps the running facts (t_ac5b75b41785415c).
+    const runUnknown = b.kind === 'RUNNING' && !!b.last_known && !b.client_stale
+    const deferred = !runUnknown && isDeferredWait(row, displayNow)
+    const color = historical ? 'var(--muted-foreground)' : deferred ? SECTION_COLOR.waiting : b.kind === 'YOU' ? ALERT_TEXT : b.kind === 'DEPLOY' ? DEPLOY_COLOR
       : ['AGENT', 'RUNNING'].includes(b.kind) ? SECTION_COLOR.running : ['CI', 'PR', 'TIMER', 'CARD'].includes(b.kind) ? DELIVERY_COLOR : SECTION_COLOR.waiting
     const statusColor = historical ? color : ({failed: ALERT_TEXT, overdue: ALERT_TEXT, passed: SECTION_COLOR.ready, succeeded: SECTION_COLOR.ready, merged: SECTION_COLOR.ready, approved: SECTION_COLOR.ready}[b.status?.word] || color)
-    const displayNow = historical && Number.isFinite(model.freshness?.computed_at) && model.freshness.computed_at <= now ? model.freshness.computed_at : now
     const age = timestamp => Number.isFinite(timestamp) && timestamp > 0 && timestamp <= now
       ? formatClockText([{ timestamp, format: 'elapsed' }], displayNow) : '—'
     const status = b.status || {}, statusText = status.clock_text?.text
@@ -972,10 +1009,9 @@ export function renderModel(model, { onChoose, onReply, onRetry, onAction, decis
     const action = url && ((row.actions || []).find(a => a.kind === 'open_url' && a.url === url) || {kind: 'open_url', url, label: 'Open blocker'})
     const token = { minWidth: 0, overflowWrap: 'anywhere' }
     const checks = b.checks
-    // Producer-unknown/expired execution evidence (structured last_known from the reducer) is not a live run; client
-    // feed-lag expiry alone (client_stale) keeps the running facts (t_ac5b75b41785415c).
-    const runUnknown = b.kind === 'RUNNING' && !!b.last_known && !b.client_stale
+    const canUndefer = deferred && !!onAction && !!str(row?.id) && (row.source === 'card' || row.kind === 'card' || !!own)
     return withMenu(row, jsxs('article', { 'data-panel-row': row.key, 'data-line-row': '', 'data-waiting-row': b.kind,
+      'data-deferred': deferred ? '' : undefined,
       'data-last-known': historical ? '' : undefined, title: hover,
       style: { display: 'grid', gridTemplateColumns: '12px minmax(0,1fr) 64px', columnGap: 8, rowGap: 2, alignItems: 'start', padding: '3px 4px', fontSize: 13, minWidth: 0 }, children: [
       jsx('span', { 'aria-hidden': true, 'data-row-pip': 'waiting', 'data-wait-kind': row.wait_kind || undefined, 'data-wait-category': waitCategory(row) || undefined,
@@ -984,9 +1020,9 @@ export function renderModel(model, { onChoose, onReply, onRetry, onAction, decis
       jsx('strong', { 'data-ask-title': '', title: hover, style: { minWidth: 0, fontWeight: 400, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }, children: title }),
       jsxs('span', { 'data-wait-age': '', style: { gridColumn: 3, gridRow: '1 / 3', textAlign: 'right', color: historical ? 'var(--muted-foreground)' : 'var(--foreground)', fontVariantNumeric: 'tabular-nums', fontSize: 13, minWidth: 0 }, children: [
         jsx('span', { style: {display: 'block'}, children: age(b.kind === 'RUNNING' ? status.since : row.waiting_since) }),
-        jsx('span', { style: {display: 'block', fontSize: 10.5, ...muted}, children: b.kind === 'RUNNING' ? (runUnknown ? 'last known' : 'running') : 'waiting' })] }),
+        jsx('span', { style: {display: 'block', fontSize: 10.5, ...muted}, children: b.kind === 'RUNNING' ? (runUnknown ? 'last known' : 'running') : deferred ? 'deferred' : 'waiting' })] }),
       jsxs('div', { 'data-row-detail': '', 'data-blocker-line': '', style: { ...muted, gridColumn: 2, gridRow: 2, display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '3px 7px', minWidth: 0, fontVariantNumeric: 'tabular-nums' }, children: [
-        jsx('span', { 'data-blocker-kind': '', style: {fontSize: 10, fontWeight: 600, color, border: '1px solid currentColor', borderRadius: 3, padding: '0 4px'}, children: runUnknown ? 'UNKNOWN' : b.kind }),
+        jsx('span', { 'data-blocker-kind': '', 'data-deferred-badge': deferred ? '' : undefined, style: {fontSize: 10, fontWeight: 600, color, border: '1px solid currentColor', borderRadius: 3, padding: '0 4px', ...(deferred && !historical ? { background: 'color-mix(in srgb, #d29922 14%, transparent)' } : {})}, children: runUnknown ? 'UNKNOWN' : deferred ? 'DEFERRED' : b.kind }),
         jsx('span', { 'data-blocker-target': '', style: token, children: b.target?.label }),
         jsxs('span', { 'data-blocker-status': '', style: {...token, display: 'inline-flex', alignItems: 'baseline', flexWrap: 'wrap', gap: 4}, children: [
           jsx('span', { 'data-blocker-dot': historical ? 'hollow' : 'solid', 'aria-hidden': true, style: {display: 'inline-block', width: 6, height: 6, borderRadius: '50%', border: `1px solid ${statusColor}`, background: historical ? 'transparent' : statusColor, flex: 'none'}, children: null }),
@@ -1004,6 +1040,9 @@ export function renderModel(model, { onChoose, onReply, onRetry, onAction, decis
           jsx('span', {style: {fontSize: 10, fontWeight: 600, border: '1px solid currentColor', borderRadius: 3, padding: '0 4px'}, children: b.then.kind}),
           jsx('span', {style: token, children: b.then.label}),
           b.then.status?.word && jsx('span', { 'data-blocker-leaf-status': '', children: b.then.status.clock_text?.text ? formatClockText(b.then.status.clock_text.text, displayNow) : b.then.status.word })] }),
+        canUndefer && jsx('button', { type: 'button', 'data-operator-undefer': row.id, title: 'Undefer and release card to ready',
+          style: { ...ghostBtn, minHeight: 20, fontSize: 11, padding: '0 7px', cursor: 'pointer', borderColor: SECTION_COLOR.waiting, color: SECTION_COLOR.waiting },
+          onClick: () => onAction(row, { kind: 'operator_undefer', target: cardTarget(row) }), children: 'Undefer' }),
         action && jsx('button', { type: 'button', 'data-open-url': '', 'data-blocker-link': '', title: url, 'aria-label': 'Open blocker', disabled: !onAction,
           style: {...askLinkBtn, fontSize: 12}, onClick: () => onAction?.(row, action), children: '↗' })] }),
       row.decision?.text && jsx('div', { 'data-decision-status': row.decision.request_id || '', role: 'status', style: { ...muted, gridColumn: '2 / 4', overflowWrap: 'anywhere' }, children: row.decision.text })
@@ -1125,11 +1164,31 @@ export function renderModel(model, { onChoose, onReply, onRetry, onAction, decis
     // header does not count (delivery Check status / Retry, an ask the model omits, a queue error) is drawn by the
     // companion and must not disappear behind a quiet header.
     jsxs('div', { 'data-panel-body': '', 'data-body-collapsed': collapsed ? '' : undefined, style: bodyStyle, children: [
+    !collapsed && activePausedLanes.length > 0 && jsxs('div', {
+      'data-lane-paused-banner': activePausedLanes.join(','),
+      role: 'status',
+      style: {
+        display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap',
+        marginTop: 6, padding: '5px 8px', borderRadius: 6,
+        border: '1px solid color-mix(in srgb, #d29922 50%, transparent)',
+        borderLeft: '3px solid #d29922',
+        background: 'color-mix(in srgb, #d29922 10%, transparent)',
+        fontSize: 11.5, lineHeight: 1.35, color: 'var(--foreground)'
+      },
+      children: [
+        jsx('span', { style: { fontSize: 10, fontWeight: 700, letterSpacing: 0.4, textTransform: 'uppercase', color: '#d29922', whiteSpace: 'nowrap' }, children: activePausedLanes.length === 1 ? 'Lane paused' : 'Lanes paused' }),
+        jsx('span', { style: { minWidth: 0, overflowWrap: 'anywhere' }, children: `${activePausedLanes.join(', ')} — cards in paused ${activePausedLanes.length === 1 ? 'lane' : 'lanes'} will not start` })
+      ]
+    }),
     ...MODEL_SECTIONS.map(([section, label]) => {
       if (collapsed || !roots.get(section).length) return false
       const tally = new Map()
-      if (section === 'waiting') for (const row of model.sections.waiting) if (row.blocker?.kind) tally.set(row.blocker.kind, (tally.get(row.blocker.kind) || 0) + 1)
-      const tallyText = [...tally].map(([kind, count]) => `${count} ${{CARD: 'card', AGENT: 'agent decision', RUNNING: 'running'}[kind] || kind}`).join(' · ')
+      if (section === 'waiting') for (const row of model.sections.waiting) if (row.blocker?.kind) {
+        const displayNow = row.blocker.last_known && Number.isFinite(model.freshness?.computed_at) && model.freshness.computed_at <= now ? model.freshness.computed_at : now
+        const kind = isDeferredWait(row, displayNow) ? 'DEFERRED' : row.blocker.kind
+        tally.set(kind, (tally.get(kind) || 0) + 1)
+      }
+      const tallyText = [...tally].map(([kind, count]) => `${count} ${{CARD: 'card', AGENT: 'agent decision', RUNNING: 'running', DEFERRED: 'deferred'}[kind] || kind}`).join(' · ')
       const heading = jsx('h3', { 'data-section': section.replaceAll('_', '-'), style: { display: 'inline', fontSize: 11, fontWeight: 700, letterSpacing: 0.4, textTransform: 'uppercase', margin: 0, color: section === 'needs_you' ? ALERT_TEXT : section === 'stuck' ? SECTION_COLOR.stuck : 'var(--muted-foreground)' }, children: `${label} · ${model.header.counts[section]}${tallyText ? ` · ${tallyText}` : ''}` })
       const rows = roots.get(section).map(entry => drawTree(entry))
       // Finished history stays one click away (closed by default), as before the cutover.
@@ -1690,6 +1749,13 @@ export function Panel() {
   const [retry, setRetry] = useState(0)
   const [pending, setPending] = useState(null)
   const [process, setProcess] = useState(null)
+  const [pausedLanes, setPausedLanes] = useState(() => (typeof window !== 'undefined' && Array.isArray(window.__hermesPausedLanes) ? window.__hermesPausedLanes : []))
+  useEffect(() => {
+    if (typeof window === 'undefined') return
+    const onPaused = e => setPausedLanes(Array.isArray(e?.detail?.lanes) ? e.detail.lanes : (Array.isArray(window.__hermesPausedLanes) ? window.__hermesPausedLanes : []))
+    window.addEventListener?.('hermes:paused-lanes-changed', onPaused)
+    return () => window.removeEventListener?.('hermes:paused-lanes-changed', onPaused)
+  }, [])
   useValue(host.state.focusedStoredSessionId)
   useValue(host.state.focusedSessionOwner || host.state.connectionId)
   useValue(host.state.connectionId)
@@ -1742,6 +1808,7 @@ export function Panel() {
   const collapsed = isCollapsed(model, readCollapsed(scope))
   const panel = renderModel(model, {
     companion: companionFor,
+    pausedLanes,
     // Cold/legacy cache has no source clock: absence of a heartbeat is not a voucher.
     vouched: feedVouches(route),
     collapsed,
@@ -1770,9 +1837,10 @@ export function Panel() {
         ? (tasksBridge()?.connectionForHubGateway?.(t.gateway) || null)
         : route.connectionId
       if (!connectionId) { host.notify?.({ kind: 'error', message: 'Card owner connection unavailable.' }); return }
-      if (action.kind === 'operator_release' || action.kind === 'operator_archive') {
+      if (action.kind === 'operator_release' || action.kind === 'operator_archive' || action.kind === 'operator_undefer') {
         const profile = t.profile || route.profile || 'default'
-        const isRelease = action.kind === 'operator_release'
+        const isUndefer = action.kind === 'operator_undefer'
+        const isRelease = action.kind === 'operator_release' || isUndefer
         const legacyCall = () => {
           const boardQs = t.board && t.board !== 'default' ? `?board=${encodeURIComponent(t.board)}` : ''
           const path = isRelease
@@ -1784,20 +1852,29 @@ export function Panel() {
             body: isRelease ? { force: true } : { status: 'archived' }
           })
         }
-        // Try unified Aurora /session-panel/card-action first (works for both needs_you and stuck
-        // Aurora cards); fall back to legacy SQLite kanban endpoint only on 404 (older hub or SQLite-only card).
+        const stripRemotePrefix = e => String(e?.message || e).replace(/^Error invoking remote method '[^']*':\s*/, '').replace(/^Error:\s*/, '')
+        // Try unified Aurora /session-panel/card-action first; undefer falls back to release on older hubs (400),
+        // and any action falls back to legacy SQLite kanban endpoint on 404.
         const runAction = modelApi('/api/plugins/session-panel/card-action', {
           connectionId, profile,
           method: 'POST',
-          body: { cardId: t.id, action: isRelease ? 'release' : 'archive', session: route.session }
+          body: { cardId: t.id, action: isUndefer ? 'undefer' : (isRelease ? 'release' : 'archive'), session: route.session }
         }).catch(e => {
-          if (/^404\b/.test(String(e?.message || e).replace(/^Error invoking remote method '[^']*':\s*/, '').replace(/^Error:\s*/, ''))) {
+          const msg = stripRemotePrefix(e)
+          if (isUndefer && /^400\b/.test(msg)) {
+            return modelApi('/api/plugins/session-panel/card-action', {
+              connectionId, profile,
+              method: 'POST',
+              body: { cardId: t.id, action: 'release', session: route.session }
+            })
+          }
+          if (/^404\b/.test(msg)) {
             return legacyCall()
           }
           throw e
         })
         void runAction.then(() => {
-          host.notify?.({ kind: 'success', message: `${isRelease ? 'Released' : 'Archived'} ${t.id}` })
+          host.notify?.({ kind: 'success', message: `${isUndefer ? 'Undeferred' : isRelease ? 'Released' : 'Archived'} ${t.id}` })
           void feedReconcile(route)
         }).catch(e => {
           host.notify?.({ kind: 'error', message: String(e?.message || e) })
