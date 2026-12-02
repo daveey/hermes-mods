@@ -48,6 +48,15 @@ def decode(raw):
             metrics = []
             for metric in fields(scope).get(2, []):
                 m = fields(metric); exponential = 10 in m
+                if 5 in m:  # gauge: OTLP Gauge.data_points is field 1
+                    points = []
+                    for point in fields(m[5][0]).get(1, []):
+                        p = fields(point)
+                        points.append(dict(attributes=[{'key': fields(a)[1][0].decode(),
+                            'value': {'stringValue': fields(fields(a)[2][0])[1][0].decode()}} for a in p.get(7, [])],
+                            timeUnixNano=str(struct.unpack('<Q', p[3][0])[0]), asDouble=struct.unpack('<d', p[4][0])[0]))
+                    metrics.append({'name': m[1][0].decode(), 'gauge': {'dataPoints': points}})
+                    continue
                 h = fields(m[10 if exponential else 9][0]); points = []
                 for point in h.get(1, []):
                     p = fields(point); attrs = []

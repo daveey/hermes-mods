@@ -45,17 +45,17 @@ class Exponential(unittest.TestCase):
 
     def test_lifetime_physical_cap_counts_reserved_zero_and_all_hosts(self):
         raw, _ = histogram.update(None, [observation(1, str(i)) for i in range(90)])
-        raw, _ = histogram.update(raw, [observation(2 ** (-i / 32 - 1), '0') for i in range(1240)])
+        raw, _ = histogram.update(raw, [observation(2 ** (-i / 32 - 1), '0') for i in range(histogram.PHYSICAL_SERIES - 360)])
         state = json.loads(raw)
-        self.assertEqual(state['physical'], 1600)
+        self.assertEqual(state['physical'], histogram.PHYSICAL_SERIES)
         before = state['rows']
         raw, _ = histogram.update(raw, [observation(1e-100, '0'), observation(1, 'new'), observation(-1)])
         after = json.loads(raw)
         self.assertEqual(after['rows'], before)
         self.assertEqual(after['drops'], {'cap': 2, 'range': 1})
         raw, snapshot = histogram.update(raw, [observation(1, '0'), observation(0, '0')])
-        self.assertEqual(json.loads(raw)['physical'], 1600)
-        self.assertEqual(len(snapshot[1]), 90)
+        self.assertEqual(json.loads(raw)['physical'], histogram.PHYSICAL_SERIES)
+        self.assertEqual(len([n for n, _ in snapshot[1] if n not in dict(histogram.DROP_GAUGES).values()]), 90)
 
     def test_sampler_idle_export_and_failure_isolation(self):
         sampler = importlib.import_module(api.pkg().__name__ + '.sampler')

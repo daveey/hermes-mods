@@ -64,10 +64,6 @@ class Canonical(unittest.TestCase):
                     want = (view[key] / 1000) if view[key] is not None else 0
                     got = math.exp2(value)
                     self.assertLessEqual(abs(got / want - 1), 1e-12) if want else self.assertEqual(got, 0)
-            buckets = [(a['vmrange'], n) for a, n in values(snap, 'bucket_count') if a['metric'] == labels['metric']]
-            self.assertEqual(sum(n for _, n in buckets), view['n'])
-            # Every canonical 0.5% upper-edge value belongs to the mapped 2.2% range.
-            self.assertTrue(all(n >= 0 for _, n in buckets))
         return snap
 
     def test_full_17_metrics_hosts_late_backfill_and_mutable_retractions(self):
@@ -83,19 +79,20 @@ class Canonical(unittest.TestCase):
         self.store.reconcile([sample(0, UNTIL - 100, 90000, metric='m0')], {'m0'}, 'm0', {},
                              [f'm0-{host}-{j}' for host in 'abc' for j in range(100)], UNTIL)
         changed = self.assert_population()
-        self.assertTrue(any(n == 0 for _, n in values(changed, 'bucket_count')))
+        self.assertEqual(dict((a['metric'], n) for a,n in values(changed, 'count'))['m0'], 1)
         self.assertEqual(first[0], changed[0])
         self.assert_population(UNTIL + 900)
 
     def test_count_drops_caps_tombstones_and_wire_bounds(self):
-        self.store.ingest([sample(i, UNTIL - 100, 10 ** i) for i in range(6)])
-        with patch.object(canonical, 'MAX_SERIES', 7):
+        self.store.ingest([sample(i, UNTIL - 100, 10 ** i, metric=f'm{i}') for i in range(6)])
+        with patch.object(canonical, 'MAX_SERIES', 6):
             snap = canonical.snapshot(self.store, UNTIL)
-        self.assertEqual(len(snap[1]), 7)
+        self.assertEqual(len(snap[1]), 6)
         self.assertEqual(values(snap, 'complete')[0][1], 0)
         self.assertGreater(values(snap, 'dropped_series')[0][1], 0)
         later = canonical.snapshot(self.store, UNTIL + 900)
-        self.assertTrue(all(n == 0 for _, n in values(later, 'bucket_count')))
+        self.assertTrue(all(n == 0 for _, n in values(later, 'count')))
+        self.assertEqual(values(later, 'dropped_series')[0][1], 0)
         body = canonical.encode(canonical.payload(snap))
         got = decode_gauges(body)
         self.assertEqual(got[canonical.PREFIX + 'complete'][0][1], 0)
@@ -121,10 +118,8 @@ class Canonical(unittest.TestCase):
         seconds = (0, math.ulp(0.0), 90 * 86400)
         self.store.ingest([sample(i, UNTIL - 100, v * 1000) for i, v in enumerate(seconds)])
         snap = self.assert_population()
-        buckets = values(snap, 'bucket_count')
-        self.assertEqual(sum(n for _, n in buckets), 3)
-        self.assertEqual(sum(n for a, n in buckets if a['vmrange'] == '0...0'), 1)
-        self.assertEqual(len(buckets), 3)
+        self.assertEqual(values(snap, 'count')[0][1], 3)
+        self.assertFalse(values(snap, 'bucket_count'))
 
     def test_unrepresentable_unit_conversion_is_incomplete_not_a_fake_zero(self):
         self.store.ingest([sample(1, UNTIL - 100, math.ulp(0.0))])
@@ -164,11 +159,12 @@ class Canonical(unittest.TestCase):
         self.store.observe_export_histograms([('hermes_latency_seconds', {'metric': 'arrival', 'host': 'host'}, 1)])
         arrival = self.store.meta_get('otlp.histogram.v3')
         self.assertLessEqual(reserved + arrival['physical'], 1600)
-        self.assertEqual(arrival['drops']['cap'], 1)
+        self.assertEqual(arrival['drops']['cap'], 0)
+        self.assertLessEqual(reserved + arrival['physical'] + 2, 1600)
 
     def test_maximum_snapshot_is_one_bounded_wire_payload(self):
         raw = None
-        rows = [(f'm{i}', 'host', store_module._bucket(1000 * math.exp2(j / 16)), 1) for i in range(17) for j in range(100)]
+        rows = [('m' + str(i).zfill(511), 'host', store_module._bucket(1000), 1) for i in range(90)]
         raw, snap = canonical.update(raw, rows, 0, UNTIL, UNTIL)
         self.assertEqual(len(snap[1]), canonical.MAX_SERIES)
         self.assertLess(len(canonical.encode(canonical.payload(snap))), 256 * 1024)

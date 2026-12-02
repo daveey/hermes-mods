@@ -385,8 +385,10 @@ A crash or lock failure between Ledger admission and aggregation may lose an
 observation; export is best-effort, not an atomic delivery/outbox guarantee.
 
 **Per-store/churn budget:** at most **90 lifetime logical label sets** across
-both arrival metric names, including all host labels, and **1,600 physical
-series total per database**, shared with any canonical window gauges in that DB.
+both arrival metric names, including all host labels, and **1,325 arrival histogram
+physical series**. Two receiver-visible drop gauges plus an independent reserved
+273 canonical series give **1,600 physical series total per database**. Neither
+stream can consume the other's allocation.
 Each logical labelset reserves count, sum and exact-zero bucket (three series),
 then each newly occupied positive bucket consumes one more. Admissions never
 evict or expire. The budget includes every resource/host labelset owned by this
@@ -408,9 +410,12 @@ physical-series accounting to apply (deployment acceptance must verify this).
 Dropped observations are visible in persisted `otlp.histogram.v3` metadata:
 `drops.range` counts invalid/non-finite/negative/over-90-day observations and
 sum overflow; `drops.cap` counts logical or physical admission failures.
-Drops do not change count/sum/buckets. These counters are metadata, not additional
-exported metric series. Never assert Ledger parity without checking these drops
-and delivery/aggregation failures. Quantile tests apply to the **exported
+Drops do not change count/sum/buckets. Cumulative gauges
+`hermes_latency_histogram_range_drops` and `hermes_latency_histogram_cap_drops`
+export these losses on every snapshot, including empty ticks, with the same origin.
+The arrival diagnostic panel hides origins with either gauge nonzero or missing;
+it never presents censored quantiles as complete. Never assert Ledger parity
+from the arrival stream, even when these gauges are zero; delivery can still fail. Quantile tests apply to the **exported
 population**; cap losses can make it differ from the complete Ledger.
 This is a live-admission stream, not the 90-day reconstruction API.
 
@@ -446,11 +451,10 @@ hourly fallback. This 15m proof does not establish 24h/7d/30d/90d panel parity.
 Gauge metrics (resource `service.name=hermes-latency-ledger`, persistent
 Ledger-owned `service.instance.id`, promoted as `service_instance_id`):
 
-- `hermes_ledger_window_bucket_count{metric,vmrange}`: noncumulative bucket
-  populations. Canonical Ledger upper edges map into fixed scale-5 exponential
-  ranges. All hosts are combined within this Ledger, not filtered. Exact zeros
-  use `0...0`. These buckets are population diagnostics, NEVER rate/increase;
-  receiver interpolation can underflow at subnormal boundaries.
+No canonical receiver bucket series are emitted: the full Ledger histogram is
+read locally and exact count/p50/p90 have fixed receiver cardinality regardless
+of latency spread or elapsed lifetime. All hosts are included, not filtered.
+
 - `hermes_ledger_window_count{metric}`: full window observation count.
 - `hermes_ledger_window_quantile_log2_seconds{metric,quantile}`: p50/p90 from
   the same complete Ledger histogram and `_stats` as `Store.view`, encoded as
@@ -463,18 +467,20 @@ Ledger-owned `service.instance.id`, promoted as `service_instance_id`):
   canonical snapshots do not reject those legal upper edges. Positive ms values
   too small to represent as float64 seconds make coverage incomplete, not zero.
 - `hermes_ledger_window_complete`: 1 only if minute coverage and admission are
-  complete. `hermes_ledger_window_dropped_series` counts lifetime denied bucket
-  admissions; parity requires zero. `..._end_seconds` identifies the window.
+  complete. `hermes_ledger_window_dropped_series` counts metric admissions denied
+  in the current window; parity requires zero. Denied metrics leaving the window
+  recover without changing origin. `..._end_seconds` identifies the window.
 
-Persisted `ledger.canonical.v1` keeps lifetime bucket admissions and emits zero
-tombstones when windows slide or reconciliation retracts observations. Every
-snapshot includes all admissions and is one protobuf queue item, capped at
-256 KiB; a dropped delivery has no retry and the next complete recomputation
-repairs it. Delivery timestamps are monotonic; window end remains explicit.
-Arrival and canonical allocations share the **1600 lifetime physical series
-budget per DB**. If the existing arrival allocation leaves fewer than three
-status slots, canonical publication refuses (dashboard remains absent). Never
-turn admission loss into an accepted parity waiver.
+Persisted `ledger.canonical.v1` admits at most 90 lifetime metric names of at most
+512 UTF-8 bytes, costing three series each plus three status gauges (273 total).
+Oversized/new-over-cap metrics mark the current window incomplete explicitly.
+Zero count/quantile tombstones clear empty windows. The maximum admitted-name
+snapshot is tested below 256 KiB and sent as one queue item. Lost deliveries have
+no retry; the next complete recomputation repairs them. Backdated windows are
+rejected without changing origin/state; delivery timestamps are monotonic.
+The canonical reserve is independent of arrival's 1325 histogram series and two
+drop gauges, so an exhausted diagnostic stream cannot starve complete Ledger
+quantiles. Never turn population admission loss into an accepted parity waiver.
 
 The histogram state-file option MUST NOT redirect canonical population reads:
 a shared counter DB is not the Ledger. Enable canonical publication only on

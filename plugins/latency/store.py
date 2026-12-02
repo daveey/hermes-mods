@@ -140,10 +140,10 @@ def _stats(hist):
 
 
 class Store:
-    def __init__(self, path):
+    def __init__(self, path, timeout=30):
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        with self._connection() as db:
+        with self._connection(timeout=timeout) as db:
             db.execute('PRAGMA journal_mode=WAL').fetchone()
             db.executescript('''
                 CREATE TABLE IF NOT EXISTS identities(id TEXT PRIMARY KEY, start REAL NOT NULL);
@@ -499,11 +499,10 @@ class Store:
                 db.execute('BEGIN IMMEDIATE')
                 row = db.execute('SELECT value FROM metadata WHERE key=?', (canonical.METADATA_NAME,)).fetchone()
                 coverage = db.execute("SELECT value FROM metadata WHERE key='hist_min_since'").fetchone()
-                hist = self._export_budget(db)
                 rows = db.execute('SELECT metric,host,bucket,SUM(n) FROM hist_min WHERE minute>=? AND minute<? '
                                   'GROUP BY metric,host,bucket', (until - canonical.WINDOW_SECONDS, until)).fetchall()
                 raw, snapshot = canonical.update(row[0] if row else None, rows,
-                    json.loads(coverage[0]) if coverage else 0, until, now, 1600 - hist)
+                    json.loads(coverage[0]) if coverage else 0, until, now, canonical.MAX_SERIES)
                 db.execute('INSERT OR REPLACE INTO metadata VALUES (?,?)', (canonical.METADATA_NAME, raw))
             return snapshot
         finally:
@@ -517,7 +516,7 @@ class Store:
         if not row:
             return 0
         state = json.loads(row[0])
-        return 3 + len(state['admitted']) + 3 * len(state['metrics']) if canonical else state['physical']
+        return 3 + 3 * len(state['metrics']) if canonical else state['physical'] + 2
 
     def observe_export_histograms(self, observations):
         """Persist bounded shared counters before returning an immutable snapshot."""
@@ -528,7 +527,7 @@ class Store:
             with db:
                 db.execute('BEGIN IMMEDIATE')
                 row = db.execute('SELECT value FROM metadata WHERE key=?', (histogram.METADATA_NAME,)).fetchone()
-                raw, snapshot = histogram.update(row[0] if row else None, observations, 1600 - self._export_budget(db, canonical=True))
+                raw, snapshot = histogram.update(row[0] if row else None, observations, histogram.PHYSICAL_SERIES)
                 db.execute('INSERT OR REPLACE INTO metadata VALUES (?,?)', (histogram.METADATA_NAME, raw))
             return snapshot
         finally:
