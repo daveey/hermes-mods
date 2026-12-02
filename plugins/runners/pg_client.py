@@ -24,7 +24,6 @@ class CPHTTPError(RuntimeError):
 
 
 _SHARED: Optional[dict[str, Any]] = None
-_REAL_URLOPEN = urllib.request.urlopen
 
 
 def _shared() -> dict[str, Any]:
@@ -137,8 +136,9 @@ class RunnersCPClient:
         params: Optional[dict[str, Any]] = None,
         timeout: Optional[float] = None,
     ) -> dict[str, Any]:
-        if urllib.request.urlopen is _REAL_URLOPEN:
-            refusal = _shared()["live_cp_refusal_message"](self.base_url)
+        shared = _shared()
+        if shared["is_real_urlopen"](urllib.request.urlopen):
+            refusal = shared["live_cp_refusal_message"](self.base_url)
             if refusal:
                 raise CPHTTPError(0, refusal)
         url = f"{self.base_url}{endpoint}"

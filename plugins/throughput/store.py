@@ -27,7 +27,6 @@ _TRUTHY = frozenset({"1", "true", "yes", "on"})
 _FALSY = frozenset({"0", "false", "no", "off"})
 _DEFAULT_CP_URL = "http://127.0.0.1:8780"
 _ENV_FILE_CACHE: dict[str, tuple[int, dict[str, str]]] = {}
-_REAL_URLOPEN = urllib.request.urlopen
 _AURORA_GUARD: Optional[dict[str, Any]] = None
 
 
@@ -144,8 +143,9 @@ def _aurora_throughput_config(path: Path) -> Optional[tuple[str, str, str]]:
 
 
 def _cp_request(base_url: str, token: str, method: str, endpoint: str, payload=None, params=None, timeout: float = 15.0):
-    if urllib.request.urlopen is _REAL_URLOPEN:
-        refusal = _aurora_guard()["live_cp_refusal_message"](base_url)
+    guard = _aurora_guard()
+    if guard["is_real_urlopen"](urllib.request.urlopen):
+        refusal = guard["live_cp_refusal_message"](base_url)
         if refusal:
             raise RuntimeError(refusal)
     url = f"{base_url}{endpoint}"

@@ -22,7 +22,6 @@ from typing import Any, Iterable, Mapping, Optional
 
 log = logging.getLogger('session-panel')
 
-_REAL_URLOPEN = urllib.request.urlopen
 _AURORA_GUARD: Optional[dict[str, Any]] = None
 
 
@@ -518,8 +517,9 @@ class AuroraAsksClient:
         query: Optional[Mapping[str, Any]] = None,
         body: Optional[Mapping[str, Any]] = None,
     ) -> Any:
-        if urllib.request.urlopen is _REAL_URLOPEN:
-            refusal = _aurora_guard()['live_cp_refusal_message'](self.base_url)
+        guard = _aurora_guard()
+        if guard['is_real_urlopen'](urllib.request.urlopen):
+            refusal = guard['live_cp_refusal_message'](self.base_url)
             if refusal:
                 raise AuroraAsksError(None, refusal)
         url = f'{self.base_url}{path}'

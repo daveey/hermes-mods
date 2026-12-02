@@ -242,6 +242,12 @@ def _iso_to_epoch(val):
 
 
 def _aurora_get(cp_url, cp_token, path, timeout=10.0):
+    from .store import _aurora_guard
+    guard = _aurora_guard()
+    if guard['is_real_urlopen'](urllib.request.urlopen):
+        refusal = guard['live_cp_refusal_message'](cp_url)
+        if refusal:
+            raise RuntimeError(refusal)
     url = cp_url.rstrip('/') + path
     headers = {'Accept': 'application/json'}
     if cp_token:

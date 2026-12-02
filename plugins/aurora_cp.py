@@ -30,7 +30,14 @@ from typing import Any, Callable, Optional
 from urllib.parse import urlencode, urlparse
 from urllib.request import Request, urlopen
 
-_REAL_URLOPEN = urlopen
+
+def is_real_urlopen(fn: Any) -> bool:
+    """Return True when *fn* is the unmocked stdlib ``urllib.request.urlopen``."""
+    return (
+        getattr(fn, "__module__", None) == "urllib.request"
+        and getattr(fn, "__qualname__", None) == "urlopen"
+        and not hasattr(fn, "__wrapped__")
+    )
 
 TRUTHY = frozenset({"1", "true", "yes", "on"})
 FALSY = frozenset({"0", "false", "no", "off"})
@@ -121,6 +128,13 @@ def protected_default_hermes_roots(default_home: Optional[Path] = None) -> list[
     return roots
 
 
+def _is_protected_hermes_dir(path: Path, protected: list[Path]) -> bool:
+    """Return True if *path* is a protected ~/.hermes root or a named profile under it."""
+    if path in protected:
+        return True
+    return path.parent.name == "profiles" and path.parent.parent in protected
+
+
 def env_files_allowed_under_pytest(
     raw_home: Optional[str | Path],
     default_home: Optional[Path] = None,
@@ -134,14 +148,14 @@ def env_files_allowed_under_pytest(
         return False
     protected = protected_default_hermes_roots(default_home)
     raw_abs = Path(os.path.abspath(os.path.expanduser(raw_str)))
-    if raw_abs in protected:
+    if _is_protected_hermes_dir(raw_abs, protected):
         return False
     try:
-        if raw_abs.resolve() in protected:
+        if _is_protected_hermes_dir(raw_abs.resolve(), protected):
             return False
         for fname in filenames:
             cand = raw_abs / fname
-            if cand.exists() and any(cand.resolve() == (r / fname) for r in protected):
+            if cand.exists() and _is_protected_hermes_dir(cand.resolve().parent, protected):
                 return False
     except OSError:
         return False
@@ -217,7 +231,7 @@ def get(
     timeout: float = 5.0,
 ) -> dict[str, Any]:
     """Perform an authenticated JSON ``GET`` against the Aurora Control Plane."""
-    if urlopen is _REAL_URLOPEN:
+    if is_real_urlopen(urlopen):
         refusal = live_cp_refusal_message(base_url)
         if refusal:
             raise RuntimeError(refusal)
