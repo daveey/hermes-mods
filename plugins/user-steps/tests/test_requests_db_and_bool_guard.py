@@ -59,14 +59,44 @@ def test_legacy_requests_db_migration_and_readonly_fallback(tmp_path, monkeypatc
     assert ro_store.path == legacy_db
     assert not (fake_home / "state" / "user-steps" / "requests.db").exists()
 
-    # Writable open migrates into HERMES_HOME/state/user-steps/requests.db.
-    rw_store = core.ActionStore(legacy_db, read_only=False)
+    # Writable open migrates into HERMES_HOME/state/user-steps/requests.db (even if a 0-byte placeholder file existed).
     target = fake_home / "state" / "user-steps" / "requests.db"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_bytes(b"")
+    rw_store = core.ActionStore(legacy_db, read_only=False)
     assert rw_store.path == target
     assert target.is_file()
     with sqlite3.connect(target) as conn:
         rows = conn.execute("SELECT k FROM marker").fetchall()
     assert rows == [("migrated",)]
+
+
+def test_aurora_mode_never_migrates_legacy_sqlite_or_creates_state_db(tmp_path, monkeypatch):
+    fake_home = tmp_path / "aurora_home"
+    fake_plugin = tmp_path / "aurora_plugin_dir"
+    fake_plugin.mkdir(parents=True)
+    monkeypatch.setenv("HERMES_HOME", str(fake_home))
+    monkeypatch.setenv("HERMES_AURORA_USER_STEPS", "1")
+    monkeypatch.setenv("HERMES_AURORA_CP_URL", "http://127.0.0.1:8780")
+    monkeypatch.setenv("HERMES_AURORA_CP_TOKEN", "tok-test")
+
+    core = _load("_us_test_core_aurora_mig", "core.py")
+    monkeypatch.setattr(core, "_PLUGIN_DIR", fake_plugin.resolve())
+
+    legacy_db = fake_plugin / "requests.db"
+    with sqlite3.connect(legacy_db) as conn:
+        conn.execute("CREATE TABLE marker (k TEXT)")
+        conn.execute("INSERT INTO marker VALUES ('legacy_row')")
+
+    # Both default ActionStore() and explicit ActionStore(legacy_db) stay on Aurora without touching disk or calling SQLite backup.
+    st_default = core.ActionStore()
+    assert st_default.is_aurora is True
+    assert not (fake_home / "state" / "user-steps" / "requests.db").exists()
+
+    st_legacy = core.ActionStore(legacy_db)
+    assert st_legacy.is_aurora is True
+    assert st_legacy.path == fake_home / "state" / "user-steps" / "requests.db"
+    assert not (fake_home / "state" / "user-steps" / "requests.db").exists()
 
 
 def test_aurora_overdue_snapshot_and_legacy_bool_present_never_raise(tmp_path, monkeypatch, caplog):
@@ -138,3 +168,6 @@ def test_aurora_overdue_snapshot_and_legacy_bool_present_never_raise(tmp_path, m
         fallback = mirror.present(req, captured=corrupt_captured)
     assert "Card presentation unavailable" not in caplog.text
     assert fallback["requestId"] == req["requestId"]
+    # Also guard _ask_scope against non-Mapping snap or non-Mapping items inside cited_set.
+    assert isinstance(mirror._ask_scope(True), str)
+    assert isinstance(mirror._ask_scope({"cited_set": [True, {"requestId": "r1", "kind": "choose"}], "cited_id": "r1"}), str)

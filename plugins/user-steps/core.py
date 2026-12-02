@@ -298,15 +298,8 @@ def _step_sessions(*docs) -> set:
     return {str(x.get("session")) for d in docs for x in json.loads(d) if x.get("session")}
 
 
-def _ro_connect(path, timeout=10):
-    """Read-only open. mode=ro fails on a WAL db while its -wal/-shm is absent (writers delete them on last close),
-    so fall back to mode=rw + query_only, which reads the same data and never writes rows."""
-    if Path(path).name in ('actions.sqlite3', 'requests.db'):
-        bridge = _pg_bridge()
-        if bridge is not None:
-            pg = bridge.open_user_steps_pg(path, read_only=True, timeout=timeout)
-            if pg is not None:
-                return pg
+def _sqlite_ro_connect(path, timeout=10):
+    """Pure-SQLite read-only open (never routes through pg_bridge)."""
     c = None
     try:
         c = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=timeout)
@@ -318,6 +311,18 @@ def _ro_connect(path, timeout=10):
         c = sqlite3.connect(f"file:{path}?mode=rw", uri=True, timeout=timeout)
         c.execute("PRAGMA query_only=ON")
         return c
+
+
+def _ro_connect(path, timeout=10):
+    """Read-only open. mode=ro fails on a WAL db while its -wal/-shm is absent (writers delete them on last close),
+    so fall back to mode=rw + query_only, which reads the same data and never writes rows."""
+    if Path(path).name in ('actions.sqlite3', 'requests.db'):
+        bridge = _pg_bridge()
+        if bridge is not None:
+            pg = bridge.open_user_steps_pg(path, read_only=True, timeout=timeout)
+            if pg is not None:
+                return pg
+    return _sqlite_ro_connect(path, timeout=timeout)
 
 
 def _is_live_state_db(path: Optional[Path]) -> bool:
@@ -3349,26 +3354,49 @@ def _is_inside_plugin_dir(candidate: Path) -> bool:
         return False
 
 
+def _nonempty_file(candidate: Path) -> bool:
+    try:
+        return candidate.is_file() and candidate.stat().st_size > 0
+    except OSError:
+        return False
+
+
+def _atomic_sqlite_backup(legacy: Path, target: Path) -> None:
+    mkdir_live(target.parent)
+    tmp = target.with_name(f".{target.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    try:
+        with contextlib.closing(_sqlite_ro_connect(legacy, timeout=5)) as src, \
+             contextlib.closing(sqlite3.connect(tmp, timeout=5)) as dst:
+            src.backup(dst)
+        os.replace(tmp, target)
+    except BaseException:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
 def _resolve_store_path(path=None, *, read_only: bool = False) -> Path:
     """Resolve ActionStore SQLite path, never creating or mutating DBs inside the plugin code directory."""
+    bridge = _pg_bridge()
     if path is None:
         env_req = os.environ.get('HERMES_USER_STEPS_REQUESTS_DB', '').strip()
         if env_req:
             path = env_req
         else:
             default_actions = home() / 'user-steps' / 'actions.sqlite3'
+            if bridge is not None and bridge.aurora_user_steps_config(default_actions) is not None:
+                return default_actions
             state_requests = requests_db_path()
             legacy_plugin_db = _PLUGIN_DIR / 'requests.db'
-            if state_requests.is_file() and not default_actions.is_file():
+            if _nonempty_file(state_requests) and not _nonempty_file(default_actions):
                 return state_requests
-            if legacy_plugin_db.is_file() and legacy_plugin_db.stat().st_size > 0 and not default_actions.is_file():
-                if read_only and not state_requests.is_file():
+            if _nonempty_file(legacy_plugin_db) and not _nonempty_file(default_actions):
+                if read_only and not _nonempty_file(state_requests):
                     return legacy_plugin_db
-                if not state_requests.is_file():
-                    mkdir_live(state_requests.parent)
-                    with contextlib.closing(_ro_connect(legacy_plugin_db, timeout=5)) as src, \
-                         contextlib.closing(sqlite3.connect(state_requests, timeout=5)) as dst:
-                        src.backup(dst)
+                if not _nonempty_file(state_requests):
+                    _atomic_sqlite_backup(legacy_plugin_db, state_requests)
                 return state_requests
             return default_actions
 
@@ -3376,18 +3404,13 @@ def _resolve_store_path(path=None, *, read_only: bool = False) -> Path:
     # Never create or open writable SQLite files inside `plugins/user-steps/` (or bare relative `requests.db`).
     if (not raw.is_absolute() and raw.name == 'requests.db') or _is_inside_plugin_dir(raw):
         target = requests_db_path() if raw.name == 'requests.db' else (home() / 'state' / 'user-steps' / raw.name)
+        if bridge is not None and bridge.aurora_user_steps_config(target) is not None:
+            return target
         legacy = (_PLUGIN_DIR / raw.name) if not raw.is_absolute() else raw
-        try:
-            legacy_nonempty = legacy.is_file() and legacy.stat().st_size > 0
-        except OSError:
-            legacy_nonempty = False
-        if legacy_nonempty and not target.is_file():
+        if _nonempty_file(legacy) and not _nonempty_file(target):
             if read_only:
                 return legacy
-            mkdir_live(target.parent)
-            with contextlib.closing(_ro_connect(legacy, timeout=5)) as src, \
-                 contextlib.closing(sqlite3.connect(target, timeout=5)) as dst:
-                src.backup(dst)
+            _atomic_sqlite_backup(legacy, target)
         return target
     return raw
 

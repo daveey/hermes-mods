@@ -1486,9 +1486,10 @@ class Mirror:
         Remote owner identity prevents collisions with a same-named local card.
         """
         target = _remote_target(snap)
-        ask = snap['ask'] if isinstance(snap, Mapping) and isinstance(snap.get('ask'), Mapping) else {}
-        cited = next((r for r in snap.get('cited_set', [])
-                      if r['requestId'] == snap.get('cited_id')), None)
+        snap_map = snap if isinstance(snap, Mapping) else {}
+        ask = snap_map['ask'] if isinstance(snap_map.get('ask'), Mapping) else {}
+        cited_set = [r for r in (snap_map.get('cited_set') or []) if isinstance(r, Mapping)]
+        cited = next((r for r in cited_set if r.get('requestId') == snap_map.get('cited_id')), None)
         return encoded([target.get('ownerGateway'), target.get('ownerProfile'),
                         {k: ask.get(k) for k in ('action', 'scope', 'interaction', 'choices')},
                         ({k: cited.get(k) for k in ('kind', 'scope', 'choices', 'outcomes')}
