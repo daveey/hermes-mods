@@ -217,12 +217,32 @@ export function timeLabel(t, range) {
   return range === '7d' ? d.toLocaleDateString([], { weekday: 'short' }) + ' ' + hm : hm
 }
 
+// Gateways that completed cards in the rate-now window but have no token sample in it: their tokens are unknown,
+// so the token rate is not the fleet's (EC2 workers whose usage never reached the series read as `0 tok/m`).
+export function unreportedBusy(payload, gws, view) {
+  const w = nowWindow(view.range)
+  return gws.filter((g) => {
+    const done = (payload?.recent?.cards_out?.[g] || []).slice(-w).some((v) => v > 0)
+    if (!done) return false
+    const r = recent(payload, 'tokens', g, view.cache)
+    return !r || !r.slice(-w).some((v) => v != null)
+  })
+}
+
+// The chip's token text: `\u2014` when the rate is unknown (nothing sampled, or 0 while busy gateways are
+// unreported), `\u2265N` when it covers only part of the busy fleet, else the rate.
+export function fmtTok(n) {
+  if (n.tok == null || (n.tokUnknown?.length && !(n.tok > 0))) return '\u2014'
+  return (n.tokUnknown?.length ? '\u2265' : '') + fmt(n.tok)
+}
+
 export function chipNumbers(payload, view) {
   if (!payload?.gateways) return null
   const gws = payload.gateways
   const tok = rateNow(payload, 'tokens', gws, view)
   const hasProductSplit = Boolean(payload.product_cards_out || payload.product_summary)
   const cardMetric = payload.product_cards_out ? 'product_cards_out' : 'cards_out'
+  const tokUnknown = unreportedBusy(payload, gws, view)
   const cards = rateNow(payload, cardMetric, gws, view)
   const overheadCards = payload.overhead_cards_out ? rateNow(payload, 'overhead_cards_out', gws, view) : null
   const { total } = layers(payload, 'tokens', gws, view)
@@ -236,7 +256,7 @@ export function chipNumbers(payload, view) {
     ? ps.overhead_ratio_pct
     : (typeof vs?.overhead_ratio_pct === 'number' ? vs.overhead_ratio_pct : null)
   return {
-    tok, cards, overheadCards, hasProductSplit,
+    tok, tokUnknown, cards, overheadCards, hasProductSplit,
     spark: total.slice(-24), cardsSpark: cardsTotal.slice(-24),
     val, valSpark, valPerMtok, overheadRatioPct,
     productCardsTotal: ps?.product_cards ?? vs?.product_cards ?? null,
@@ -1434,13 +1454,15 @@ export function Throughput({ ctx, placement = 'bar' }) {
     : `Loading ${view.range}\u2026`
   const valuePayload = valueQuery.data && !valueQuery.isPlaceholderData && valueQuery.data.range === view.range ? valueQuery.data : null
   const n = frame ? chipNumbers(frame, view) : null
+  const tokText = n ? fmtTok(n) : null
+  const tokNote = n?.tokUnknown?.length ? ` (tokens not reported by ${n.tokUnknown.join(', ')})` : ''
   const cardNoun = n?.hasProductSplit ? 'prod cards' : 'cards'
   const valMtokPart = n && n.valPerMtok != null ? ` (${fmtSigned(n.valPerMtok)}/Mtok)` : ''
   const metaPart = n && n.overheadRatioPct != null && n.overheadRatioPct > 0 ? ` \u00b7 meta ${Math.round(n.overheadRatioPct)}%` : ''
   const label = n
     ? (n.val != null
-        ? `${fmt(n.tok)} tok/${view.unit} \u00b7 ${fmt(n.cards)} ${cardNoun}/${view.unit} \u00b7 ${fmtSigned(n.val)} val/${view.unit}${valMtokPart}${metaPart}`
-        : `${fmt(n.tok)} tok/${view.unit} \u00b7 ${fmt(n.cards)} ${cardNoun}/${view.unit}${n.valPerMtok != null ? ` \u00b7 ${fmtSigned(n.valPerMtok)} val/Mtok` : ''}${metaPart}`)
+        ? `${tokText} tok/${view.unit}${tokNote} \u00b7 ${fmt(n.cards)} ${cardNoun}/${view.unit} \u00b7 ${fmtSigned(n.val)} val/${view.unit}${valMtokPart}${metaPart}`
+        : `${tokText} tok/${view.unit}${tokNote} \u00b7 ${fmt(n.cards)} ${cardNoun}/${view.unit}${n.valPerMtok != null ? ` \u00b7 ${fmtSigned(n.valPerMtok)} val/Mtok` : ''}${metaPart}`)
     : 'Throughput \u2026'
   const chipTitle = n?.hasProductSplit
     ? `Net product value/Mtok, product cards done (Hermes/meta overhead excluded), and meta overhead ratio per ${{ s: 'second', m: 'minute', h: 'hour' }[view.unit]} (rate now)` +
@@ -1451,7 +1473,7 @@ export function Throughput({ ctx, placement = 'bar' }) {
   const inTitlebar = placement === 'titlebar'
   const chip = h(inTitlebar ? 'span' : 'button', { ref: triggerRef, ...(inTitlebar ? {} : { type: 'button' }), className: inTitlebar ? TB_CHIP : BAR, 'data-slot': 'throughput-chip', 'aria-label': `Show throughput: ${label}`, title: chipTitle },
     n ? h(Spark, { values: n.spark, kind: 'tokens' }) : null,
-    n ? h('span', { className: 'hermes-tp-chiptext' }, `${fmt(n.tok)} tok/${view.unit}`) : null,
+    n ? h('span', { className: `hermes-tp-chiptext${n.tokUnknown?.length ? ' is-partial' : ''}`, 'data-tok-unknown': n.tokUnknown?.length ? n.tokUnknown.join(' ') : undefined, title: tokNote ? `Token rate${tokNote}` : undefined }, `${tokText} tok/${view.unit}`) : null,
     n ? h('span', { className: 'hermes-tp-chipsep', 'aria-hidden': true }, ' \u00b7 ') : null,
     n ? h(Spark, { values: n.cardsSpark, kind: 'cards', className: 'hermes-tp-spark-cards' }) : null,
     n ? h('span', { className: 'hermes-tp-chiptext', 'data-chip-cards': '' }, `${fmt(n.cards)} ${cardNoun}/${view.unit}`) : h('span', { className: 'hermes-tp-chiptext' }, label),

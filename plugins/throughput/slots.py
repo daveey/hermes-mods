@@ -198,5 +198,29 @@ def payload(root: Path, series_db: Path, cap_per_s: Optional[float], cards=None,
                        "window_until": data["observed_at"] + 1}}
 
 
+def control_plane_payload(store, get, cap_per_s: Optional[float], now: Optional[float] = None) -> Optional[dict]:
+    """Cost per slot for control-plane workers (hermes-worker-daemon), whose card runs live in Aurora rather than
+    in the Board replicas ``payload`` reads: busy slot-seconds from ``GET /v1/workers/usage?window_s=``, tokens
+    from the series store over the same window. A worker without a token observation in the window is left out
+    (its cost is unknown, shown as not measured), never given 0 or the fleet median. None when nothing is busy."""
+    now = time.time() if now is None else now
+    until = int(now) // 60 * 60
+    since = until - throttle.SHARE_WINDOW_S
+    body = get("/v1/workers/usage", params={"window_s": throttle.SHARE_WINDOW_S})
+    sums = store.bucketed(since, until, throttle.SHARE_WINDOW_S)
+    usage = {g: float(v[0]) for (g, m), v in sums.items() if m == "tokens_io" and v and v[0] is not None}
+    busy = {}
+    for w in body.get("workers") or []:
+        name, value = str((w or {}).get("worker_id") or ""), (w or {}).get("busy_s_window")
+        if name in usage and isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0:
+            busy[name] = float(value)
+    if not busy:
+        return None
+    planned = plan(cap_per_s, usage, busy)  # shares of the cap come from every gateway's usage
+    return {"window_s": throttle.SHARE_WINDOW_S, "gateways": {g: planned[g] for g in busy},
+            "observed_at": now, "window_since": since, "window_until": until, "valid": True, "stale": False,
+            "source": "control_plane", "pacing": None}
+
+
 def stop():
     advisory.stop()

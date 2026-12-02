@@ -156,6 +156,25 @@ def _series_machines(reg):
     return list(((reg or {}).get("machines") or {}).keys())
 
 
+def _control_plane(sampler, root):
+    """``get(path) -> dict`` against the Aurora Control Plane this gateway's throughput store uses (the same
+    config and transport as the sampler's Aurora reads), resolved once; None when the store is not on Aurora."""
+    store_mod = importlib.import_module(pkg().__name__ + ".store")  # pkg() takes _lock: resolve it first
+    with _lock:
+        if "cp" not in _state:
+            try:
+                cfg = store_mod._aurora_throughput_config(sampler.series_path(root))
+                if cfg is None:
+                    _state["cp"] = None
+                else:
+                    url, token, _ns = cfg
+                    _state["cp"] = lambda path, params=None: store_mod._cp_request(url, token, "GET", path,
+                                                                                   params=params)
+            except Exception:
+                _state["cp"] = None
+        return _state["cp"]
+
+
 BYS = ("gateway", "model")
 
 
@@ -396,6 +415,18 @@ def throttle_payload(now: float | None = None, interest: bool = True) -> Dict[st
                                      now=now, interest=interest)
     except Exception:
         out["slots"] = None
+    try:  # control-plane workers run cards from Aurora, not the Board replicas: their cost per slot comes from there
+        slots = importlib.import_module(pkg().__name__ + ".slots")
+        cp = _control_plane(sampler, root)
+        extra = slots.control_plane_payload(_state["store"], cp, out["cap_per_s"], now) if cp else None
+        if extra:
+            if out["slots"]:
+                for name, row in extra["gateways"].items():
+                    out["slots"]["gateways"].setdefault(name, row)
+            else:
+                out["slots"] = extra
+    except Exception:
+        pass
     try:  # this gateway's enforced slot limit (slotgate.py): what its start gate obeys
         slotgate = importlib.import_module(pkg().__name__ + ".slotgate")
         gate = slotgate.local(root, sampler.series_path(root), out["cap_per_s"], now)
