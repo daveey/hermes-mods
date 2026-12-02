@@ -358,7 +358,14 @@ Observations come only from rows the store reports as *newly inserted*, so
 replays, retries and the HTTP ↔ journal double door cannot double count.
 Counters, bucket counts, the admission list, start timestamp and resource ID
 are persisted together under `otlp.histogram.v3` in the **authoritative Ledger
-store**, not in Python process memory. SQLite uses `BEGIN IMMEDIATE` (250 ms
+store**, not in Python process memory. For ephemeral run homes, configure
+`latency.otlp_export_state_file` to an absolute, durable host-wide SQLite path
+with `hermes config set`. All run/profile configs for that host must select the
+same path and ingress source class; otherwise each home creates another stream.
+This redirects only histogram counters, not the Ledger or its replay identities.
+An invalid configured path fails export closed. The state contains no token;
+keep it in a protected persistent directory and preserve it across upgrades.
+SQLite uses `BEGIN IMMEDIATE` (250 ms
 lock budget); PostgreSQL uses a non-waiting transaction advisory lock. Every
 worker sharing that store updates the same cumulative counters, even after
 restart. Independent cumulative streams are never summed into one identity.

@@ -93,7 +93,9 @@ class PgStoreIntegrationTests(unittest.TestCase):
             other.observe_export_histograms([('hermes_latency_seconds', {'host': f'h{i}', 'metric': 'm'}, 1)
                                              for i in range(100)])
             self.assertEqual(len(self.pg.meta_get(histogram.METADATA_NAME)['rows']), 90)
-            self.assertEqual(other.observe_export_histograms([('hermes_latency_seconds', {'host': 'new', 'metric': 'm'}, 1)])[1], [])
+            snapshot = other.observe_export_histograms([('hermes_latency_seconds', {'host': 'new', 'metric': 'm'}, 1)])
+            self.assertEqual(len(snapshot[1]), 90)  # idle snapshots repair delivery loss
+            self.assertGreater(self.pg.meta_get(histogram.METADATA_NAME)['drops']['cap'], 0)
         finally:
             other.close()
 

@@ -60,6 +60,23 @@ def configured_token_file():
     return path if os.path.isabs(path) else None
 
 
+def configured_state_file():
+    """Optional stable host-wide histogram DB; invalid settings refuse export."""
+    try:
+        from hermes_cli.config import load_config
+        value = (load_config().get('latency') or {}).get('otlp_export_state_file', '')
+    except ImportError:
+        return ''  # no-core callers already supply their explicit ledger store
+    except Exception:
+        return None
+    if value in ('', None):
+        return ''
+    if not isinstance(value, str) or len(value) > 4096 or any(ord(c) < 32 or ord(c) == 127 for c in value):
+        return None
+    path = os.path.expanduser(value)
+    return path if os.path.isabs(path) else None
+
+
 def read_token(path):
     """Bounded, fail-closed read of one bearer token; None when unusable."""
     try:
@@ -213,6 +230,15 @@ def export_metrics(latency_samples=(), stage_observations=(), *, store=None):
                                  sample['dur_ms'] / 1000))
         for stage, host, seconds in stage_observations:
             observations.append(('hermes_turn_stage_seconds', {'stage': stage, 'host': host}, seconds))
+        # Run homes can be ephemeral. A configured host-wide state file keeps
+        # cumulative identities/admission stable across runs and profiles, without
+        # giving agents credentials to a central database.
+        path = configured_state_file()
+        if path is None:
+            return False
+        if path:
+            from .store import Store
+            store = Store(path)
         snapshot = store.observe_export_histograms(observations)
         sent = False
         for payload in _payloads(snapshot):
