@@ -129,16 +129,24 @@ def read_quota(root: Path, now: Optional[float] = None) -> Dict[str, Any]:
 
 # ── homes and weights ─────────────────────────────────────────────────────────
 
+def _yaml_safe_load(raw):
+    try:
+        import yaml
+        return yaml.safe_load(raw)
+    except ImportError:
+        from ruamel.yaml import YAML
+        return YAML(typ="safe").load(raw)
+
+
 def homes(root: Path, strict: bool = False) -> List[Path]:
     """The root home and every profile home whose config.yaml has a ``model_routing.routes`` mapping."""
     out = []
     for h in [root, *sorted((root / "profiles").glob("*"))]:
         path = h / 'config.yaml'
         if strict and path.is_file():
-            import yaml
             try:
-                cfg = yaml.safe_load(path.read_bytes())
-            except (yaml.YAMLError, UnicodeError) as exc:
+                cfg = _yaml_safe_load(path.read_bytes())
+            except Exception as exc:
                 raise ValueError(f"cannot parse config {path}: {exc}") from exc
             if cfg is None:  # empty/comment-only homes have no routing policy
                 continue
@@ -153,8 +161,7 @@ def homes(root: Path, strict: bool = False) -> List[Path]:
 
 def _load_yaml(path: Path) -> dict:
     try:
-        import yaml
-        data = yaml.safe_load(path.read_text())
+        data = _yaml_safe_load(path.read_text())
         return data if isinstance(data, dict) else {}
     except Exception:
         return {}
@@ -300,8 +307,7 @@ def write_weights(home: Path, weights: Dict[str, int], now: Optional[float] = No
 
 
 def _validate(text: str) -> None:
-    import yaml
-    policy = (yaml.safe_load(text) or {}).get("model_routing")
+    policy = (_yaml_safe_load(text) or {}).get("model_routing")
     try:
         from agent.model_routing import validate_policy
     except Exception:  # outside core (tests): the structural checks below still run

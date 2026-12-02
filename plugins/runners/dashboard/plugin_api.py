@@ -321,9 +321,78 @@ def _synced_boards():
         return None
 
 
+def _aurora_cp_gateway_section(fleet, now_ms):
+    """Build the fleet gateway section directly from Aurora Control Plane HTTP API."""
+    import runpy
+    import socket
+    cp = runpy.run_path(str(Path(__file__).resolve().parents[2] / 'aurora_cp.py'))
+    hermes_root = Path(os.environ.get('HERMES_HOME') or (Path.home() / '.hermes')).expanduser()
+    cfg = cp['config'](hermes_root)
+    if cfg is None:
+        return None
+    base_url, token = cfg
+    resp = cp['get'](base_url, token, '/v1/workers', timeout=5.0)
+    workers = resp.get('workers') if isinstance(resp, dict) else []
+    parse_ts = cp['parse_ts']
+    machines = {}
+    for w in workers if isinstance(workers, list) else []:
+        if not isinstance(w, dict) or not w.get('worker_id'):
+            continue
+        wid = str(w['worker_id'])
+        seen_s = parse_ts(w.get('last_seen_at'))
+        meta = w.get('metadata') if isinstance(w.get('metadata'), dict) else {}
+        machines[wid] = {
+            'max_card_runs': w.get('max_slots'),
+            'last_seen': seen_s * 1000.0 if seen_s is not None else None,
+            'host_type': w.get('host_type'),
+            'labels': list(w.get('capabilities') or []),
+            'hold': bool(w.get('draining')),
+            'hold_reason': w.get('drain_reason'),
+            'metrics': meta.get('metrics') if isinstance(meta.get('metrics'), dict) else None,
+            'state': 'active',
+        }
+    host = socket.gethostname().split('.')[0]
+    me = cp['normalize_gateway'](host)
+    leases = []
+    try:
+        for card in cp['list_cards'](base_url, token, status='in_progress', limit=500, timeout=5.0):
+            holder = card.get('worker_id') or card.get('lease_holder') or (card.get('metadata') or {}).get('worker_id')
+            if not holder:
+                continue
+            started_s = parse_ts(card.get('started_at') or card.get('updated_at'))
+            leases.append({
+                'holder': str(holder),
+                'board': str(card.get('board') or 'default'),
+                'task': str(card.get('id') or ''),
+                'title': str(card.get('title') or ''),
+                'started_at': started_s * 1000.0 if started_s is not None else None,
+            })
+    except Exception:
+        pass
+    waiting = None
+    try:
+        ready_cards = cp['list_cards'](base_url, token, status='ready', limit=500, timeout=5.0)
+        waiting = [
+            {
+                'id': str(c.get('id') or ''),
+                'task': str(c.get('id') or ''),
+                'board': str(c.get('board') or 'default'),
+                'status': 'ready',
+                'runs_on': c.get('runs_on'),
+            }
+            for c in ready_cards
+        ]
+    except Exception:
+        waiting = None
+    registry = {'me': me, 'machines': machines}
+    return fleet.gateway_workers(registry, leases, now_ms, registry_age_s=0.0,
+                                 local_cap=_local_cap(), waiting=waiting)
+
+
 def _gateway_section(*, queue_classifier=None):
     import time
     fleet = _fleet()
+    now_ms = int(time.time() * 1000)
     aurora_primary = os.environ.get('HERMES_AURORA_PRIMARY', '').strip().lower() in ('1', 'true', 'yes', 'on')
     use_aurora = aurora_primary or os.environ.get('HERMES_AURORA_KANBAN') == '1'
     if not use_aurora:
@@ -337,13 +406,25 @@ def _gateway_section(*, queue_classifier=None):
             from hermes_cli import aurora_kanban
             section = aurora_kanban.build_fleet_gateway_section()
             return fleet.with_worker_events(section, fleet.scaler_ledger_path(), time.time())
+        except ImportError:
+            try:
+                section = _aurora_cp_gateway_section(fleet, now_ms)
+                if section is not None:
+                    return fleet.with_worker_events(section, fleet.scaler_ledger_path(), time.time())
+            except Exception as exc:
+                logging.getLogger(__name__).warning('runners fleet: aurora_cp fallback failed: %s', exc)
+                if aurora_primary:
+                    raise
         except Exception as exc:
             if aurora_primary:
                 logging.getLogger(__name__).error('runners fleet: aurora_kanban failed under HERMES_AURORA_PRIMARY=1 (no SQLite fallback): %s', exc)
                 raise
             logging.getLogger(__name__).warning('runners fleet: aurora_kanban failed, falling back: %s', exc)
-    from hermes_cli import kanban_sync_client as ksc, kanban_worker_node as node
-    now_ms = int(time.time() * 1000)
+    try:
+        from hermes_cli import kanban_sync_client as ksc, kanban_worker_node as node
+    except ImportError:
+        section = fleet.gateway_workers(None, [], now_ms, local_cap=_local_cap())
+        return fleet.with_worker_events(section, fleet.scaler_ledger_path(), now_ms / 1000)
     boards = _synced_boards()
     shadow_dir = ksc.shadow_path('x').parent
     leases = fleet.live_leases(shadow_dir, now_ms, boards=boards)
@@ -375,8 +456,16 @@ _cap_cache = None
 _cap_lock = threading.Lock()
 
 
+def _safe_load_yaml(text):
+    try:
+        import yaml
+        return yaml.safe_load(text)
+    except ImportError:
+        from ruamel.yaml import YAML
+        return YAML(typ='safe').load(text)
+
+
 def _configured_cap(path):
-    import yaml
     try:
         sig = _signature(path)
     except OSError:
@@ -386,10 +475,10 @@ def _configured_cap(path):
         if _cap_cache is not None and _cap_cache[0] == (path, sig):
             return _cap_cache[1]
     try:
-        raw = (yaml.safe_load(path.read_text()) or {})
+        raw = (_safe_load_yaml(path.read_text()) or {})
         raw = (raw.get('kanban') or {}).get('max_in_progress')
         configured = int(raw) if raw is not None and int(raw) > 0 else None
-    except (OSError, yaml.YAMLError, AttributeError, TypeError, ValueError):
+    except Exception:
         return None  # unreadable/invalid: never cached, retried next build
     if _signature(path) == sig:  # changed while parsing: do not cache
         with _cap_lock:

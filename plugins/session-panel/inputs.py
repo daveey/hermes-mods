@@ -26,7 +26,10 @@ def _obj(value):
 def process_inputs(session, lineage, profile):
     """Capture actual process probes, never renew a carried observation's lease."""
     annotated = {'id': session, 'profile': profile, '_lineage_ids': list(lineage)}
-    producer = importlib.import_module('hermes_cli.process_session_activity')
+    try:
+        producer = importlib.import_module('hermes_cli.process_session_activity')
+    except ImportError:
+        return []
     # A checkpoint birth can arrive inside the sidebar adapter's three-second
     # cache. This admitted producer pass must probe, not certify that old cache.
     producer._invalidate_cache()
@@ -60,12 +63,18 @@ PROCESS_CHECKPOINT_FIELDS = ('pid_scope', 'pid', 'host_start_time', 'session_id'
 
 
 def invalidate_process_cache():
-    importlib.import_module('hermes_cli.process_session_activity')._invalidate_cache()
+    try:
+        importlib.import_module('hermes_cli.process_session_activity')._invalidate_cache()
+    except ImportError:
+        pass
 
 
 def checkpoint_paths():
     """The process checkpoints core's inventory reads (its own `_checkpoint_paths`)."""
-    return importlib.import_module('hermes_cli.process_session_activity')._checkpoint_paths()
+    try:
+        return importlib.import_module('hermes_cli.process_session_activity')._checkpoint_paths()
+    except ImportError:
+        return ()
 
 
 def process_fingerprints(lineages, core_lineage=None):
@@ -76,7 +85,10 @@ def process_fingerprints(lineages, core_lineage=None):
     re-probe of a chat holding processes covers it. Sandbox-scope (non-host) entries count too: core's
     checkpoint status reads them. `core_lineage` (session -> ids) adds the compression lineage
     refresh_outcome reads to the panel lineage."""
-    producer = importlib.import_module('hermes_cli.process_session_activity')
+    try:
+        producer = importlib.import_module('hermes_cli.process_session_activity')
+    except ImportError:
+        return {session: None for session in lineages}
     by_owner = {}
     for path in producer._checkpoint_paths():
         try:

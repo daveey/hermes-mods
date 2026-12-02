@@ -338,6 +338,38 @@ class AuroraAndHistMinTests(unittest.TestCase):
             self.assertEqual(result['counts']['aurora_kanban'], 2)
             self.assertEqual(result['errors'], {})
 
+    def test_import_psycopg_falls_back_to_hermes_agent_venv(self):
+        from latency_aurora_fixture import pg_store as pg_mod
+        import builtins
+        py_ver = f'python{sys.version_info.major}.{sys.version_info.minor}'
+        with tempfile.TemporaryDirectory() as tmp:
+            site = Path(tmp) / 'hermes-agent' / '.venv' / 'lib' / py_ver / 'site-packages'
+            (site / 'psycopg').mkdir(parents=True)
+            (site / 'psycopg' / '__init__.py').write_text('MARKER = "from_fallback"\n')
+            saved_mod = sys.modules.pop('psycopg', None)
+            orig_path = list(sys.path)
+            orig_import = builtins.__import__
+            seen = {'calls': 0}
+
+            def fake_import(name, *args, **kwargs):
+                if name == 'psycopg' and str(site) not in sys.path:
+                    seen['calls'] += 1
+                    raise ModuleNotFoundError("No module named 'psycopg'")
+                return orig_import(name, *args, **kwargs)
+
+            try:
+                with patch.dict(os.environ, {'HERMES_HOME': tmp}, clear=False), \
+                     patch.object(builtins, '__import__', side_effect=fake_import):
+                    mod = pg_mod._import_psycopg()
+                self.assertEqual(getattr(mod, 'MARKER', None), 'from_fallback')
+                self.assertEqual(seen['calls'], 1)
+                self.assertIn(str(site), sys.path)
+            finally:
+                sys.path[:] = orig_path
+                sys.modules.pop('psycopg', None)
+                if saved_mod is not None:
+                    sys.modules['psycopg'] = saved_mod
+
 
 if __name__ == '__main__':
     unittest.main()

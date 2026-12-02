@@ -470,7 +470,10 @@ def read_incremental(db: Path, cur: DbCursor, now: float, models: bool):
 # --- sampler -------------------------------------------------------------------------------------------
 
 def default_registry() -> Optional[Mapping]:
-    from hermes_cli import kanban_worker_node
+    try:
+        from hermes_cli import kanban_worker_node
+    except ImportError:
+        return None
     return kanban_worker_node.registry()
 
 

@@ -8,6 +8,14 @@ import logging
 log = logging.getLogger("hermes.plugins.throughput")
 
 
+def _hook_supported(hook_name: str) -> bool:
+    try:
+        from hermes_cli.plugins import VALID_HOOKS
+        return hook_name in VALID_HOOKS
+    except ImportError:
+        return True
+
+
 def _register_throttle(ctx):
     """Every Hermes process on this root holds its model calls while the fleet's throttle says so (throttle.py)."""
     register_middleware = getattr(ctx, "register_middleware", None)
@@ -18,7 +26,7 @@ def _register_throttle(ctx):
     gate = throttle.Gate(root, sampler.series_path(root), hub_db=throttle.hub_db_path())
     register_middleware("llm_execution", gate.middleware)
     register_hook = getattr(ctx, "register_hook", None)
-    if callable(register_hook):
+    if callable(register_hook) and _hook_supported("kanban_start_gate"):
         try:
             register_hook("kanban_start_gate", gate.start_gate)  # the dispatcher: no card starts over the cap
         except Exception:  # a core without the start gate: cards start as before, their calls are still paced

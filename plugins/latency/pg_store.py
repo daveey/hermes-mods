@@ -10,7 +10,10 @@ from contextlib import contextmanager
 from datetime import datetime
 import json
 import math
+import os
+from pathlib import Path
 import queue
+import sys
 import threading
 import time
 from zoneinfo import ZoneInfo
@@ -90,13 +93,50 @@ _SCHEMA_STATEMENTS = (
 )
 
 
+def _import_psycopg():
+    """Import psycopg (v3), probing version-matched local venvs when absent from managed Python."""
+    try:
+        import psycopg
+        return psycopg
+    except ImportError:
+        pass
+    py_ver = f'python{sys.version_info.major}.{sys.version_info.minor}'
+    candidates = []
+    explicit = (os.environ.get('HERMES_LATENCY_PG_SITE') or '').strip()
+    if explicit:
+        candidates.append(Path(explicit))
+    plugin_dir = Path(__file__).resolve().parent
+    candidates.append(plugin_dir / '.venv' / 'lib' / py_ver / 'site-packages')
+    hermes_home = (os.environ.get('HERMES_HOME') or '').strip()
+    roots = [Path(hermes_home)] if hermes_home else []
+    default_home = Path.home() / '.hermes'
+    if default_home not in roots:
+        roots.append(default_home)
+    for root in roots:
+        candidates.append(root / 'latency' / '.venv' / 'lib' / py_ver / 'site-packages')
+        candidates.append(root / 'hermes-agent' / '.venv' / 'lib' / py_ver / 'site-packages')
+    for cand in candidates:
+        try:
+            if not (cand.is_dir() and (cand / 'psycopg').is_dir()):
+                continue
+            cand_str = str(cand)
+            if cand_str not in sys.path:
+                sys.path.append(cand_str)
+            import psycopg
+            return psycopg
+        except ImportError:
+            continue
+    import psycopg  # re-raise original ImportError
+    return psycopg
+
+
 class PgStore:
     """PostgreSQL-backed latency store with full Store API parity."""
 
     backend = 'postgres'
 
     def __init__(self, dsn, *, max_pool=4, connect_timeout=10):
-        import psycopg
+        psycopg = _import_psycopg()
         self._psycopg = psycopg
         self.dsn = str(dsn)
         self.path = None

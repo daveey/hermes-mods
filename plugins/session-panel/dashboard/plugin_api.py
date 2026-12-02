@@ -622,7 +622,10 @@ class _DescribeMemo:
         state = self.boards.get(path)
         if state is not None and state['pass'] == pass_id:
             return state['ok']
-        from hermes_cli import kanban_task_change as changes
+        try:
+            from hermes_cli import kanban_task_change as changes
+        except ImportError:
+            return False
         try:
             ids, cursor = changes.changed_since(c, state['cursor'] if state else None)
         except Exception:
@@ -652,7 +655,10 @@ class _DescribeMemo:
 
     @staticmethod
     def _revision(c, ids=None, since=None):
-        from hermes_cli import kanban_activity_revision as rev
+        try:
+            from hermes_cli import kanban_activity_revision as rev
+        except ImportError:
+            return None
         probe = ''
         params: list = []
         if ids is not None:
@@ -666,7 +672,10 @@ class _DescribeMemo:
 
     @staticmethod
     def _review_dispatch():
-        from hermes_cli.kanban_actionability_sources import _review_dispatch
+        try:
+            from hermes_cli.kanban_actionability_sources import _review_dispatch
+        except ImportError:
+            return None
         return _review_dispatch()
 
     @staticmethod
@@ -675,7 +684,10 @@ class _DescribeMemo:
         (('none',) | ('file', path, dev, ino, schema, revision), moved) where moved says whether any of `ids` has a
         change row newer than `since`; (None, None) when it exists but cannot vouch (unopenable, counter
         inconsistent, or the connection's file is not the one at the path before and after the read)."""
-        from hermes_cli import kanban_foreign_card as foreign
+        try:
+            from hermes_cli import kanban_foreign_card as foreign
+        except ImportError:
+            return ('none',), False
         rpath = foreign.replica_path(path)
         if rpath is None:
             return ('none',), False
@@ -813,7 +825,10 @@ class CoreReaders:
     def __init__(self, state_db: Optional[Path] = None, *, home_context=None, installation=None):
         if home_context is not None and state_db is not None:
             raise TypeError('state_db is not combined with home_context')
-        from hermes_cli import kanban_sync_client as ksc
+        try:
+            from hermes_cli import kanban_sync_client as ksc
+        except ImportError:
+            ksc = None
         self.ksc = ksc
         self._local = threading.local()
         self._boards: list[tuple[str, Path]] = []
@@ -896,14 +911,26 @@ class CoreReaders:
     def _shadow_path(self, slug: str) -> Path:
         ctx = self._explicit_home()
         if ctx is None:
-            return Path(self.ksc.shadow_path(slug))
-        from hermes_cli import kanban_db_sync
-        return ctx.home / 'kanban' / kanban_db_sync.SHADOW_DIR / f'{slug}.db'
+            if self.ksc is not None:
+                return Path(self.ksc.shadow_path(slug))
+            return self._state_db.parent / 'kanban' / 'sync-shadow' / f'{slug}.db'
+        try:
+            from hermes_cli import kanban_db_sync
+            shadow_dir = kanban_db_sync.SHADOW_DIR
+        except ImportError:
+            shadow_dir = 'sync-shadow'
+        return ctx.home / 'kanban' / shadow_dir / f'{slug}.db'
 
     def _explicit_boards(self) -> list[tuple[str, Path]]:
         home = self._explicit_home().home
-        from hermes_cli.kanban_sync_client import BOARD_ID_RE
-        from hermes_cli import kanban_db_sync
+        try:
+            from hermes_cli.kanban_sync_client import BOARD_ID_RE
+        except ImportError:
+            BOARD_ID_RE = re.compile(r'^[a-z0-9][a-z0-9_-]{0,63}$')
+        try:
+            from hermes_cli import kanban_db_sync
+        except ImportError:
+            kanban_db_sync = None
         found: list[tuple[str, Path]] = []
         default = home / 'kanban.db'
         if default.exists():
@@ -911,12 +938,16 @@ class CoreReaders:
         boards_root = home / 'kanban' / 'boards'
         found.extend((db.parent.name, db) for db in _board_db_files(boards_root))
         local = {slug for slug, _ in found}
-        links = home / 'kanban' / kanban_db_sync.LINKS_DIR
+        links_dir = getattr(kanban_db_sync, 'LINKS_DIR', 'sync-links')
+        links = home / 'kanban' / links_dir
         if links.is_dir():
             found += [(p.stem, p) for p in sorted(links.glob('*.db'))
                       if BOARD_ID_RE.match(p.stem) and p.stem not in local]
         config = _explicit_home_mod().parse_home_sync_config(home)
-        selected = [(slug, path) for slug, path in found if kanban_db_sync.board_selected(str(path), config)]
+        if kanban_db_sync is not None:
+            selected = [(slug, path) for slug, path in found if kanban_db_sync.board_selected(str(path), config)]
+        else:
+            selected = list(found)
         if any(not path.resolve().is_relative_to(home.resolve()) for _, path in selected):
             self._refuse('outside_home_store')
         return selected
@@ -936,6 +967,11 @@ class CoreReaders:
             from hermes_cli import aurora_kanban as _ak
 
             return bool(_ak.is_primary() or _ak.is_enabled())
+        except ImportError:
+            return (
+                os.environ.get('HERMES_AURORA_PRIMARY', '').strip().lower() in ('1', 'true', 'yes', 'on')
+                or os.environ.get('HERMES_AURORA_KANBAN', '').strip().lower() in ('1', 'true', 'yes', 'on')
+            )
         except Exception:
             if os.environ.get('HERMES_AURORA_PRIMARY', '').strip().lower() in ('1', 'true', 'yes', 'on'):
                 raise
@@ -959,6 +995,9 @@ class CoreReaders:
                 from hermes_cli import aurora_kanban as _ak
                 if _ak.is_primary() or _ak.is_enabled():
                     return []
+            except ImportError:
+                if primary or os.environ.get('HERMES_AURORA_KANBAN', '').strip().lower() in ('1', 'true', 'yes', 'on'):
+                    return []
             except Exception:
                 if primary:
                     log.error('session-panel aurora_kanban boards check failed under HERMES_AURORA_PRIMARY=1', exc_info=True)
@@ -968,8 +1007,10 @@ class CoreReaders:
             if not self._boards_at:
                 if self._explicit_home() is not None:
                     self._boards = self._explicit_boards()
-                else:
+                elif self.ksc is not None:
                     self._boards = list(self.ksc.board_paths())
+                else:
+                    self._boards = []
                 self._boards_at = time.monotonic()
             return list(self._boards)
 
@@ -1056,7 +1097,10 @@ class CoreReaders:
     def stamps(self):
         """One fingerprint per file that moves with every committed write: core's WAL stamp, else (not WAL, no -shm
         yet) the file's and its -wal's mtime and size, so a feed is never deaf to a board in another journal mode."""
-        from hermes_cli.session_list_flight import data_stamp
+        try:
+            from hermes_cli.session_list_flight import data_stamp
+        except ImportError:
+            data_stamp = lambda _p: None
 
         def stat(p):
             out = []
@@ -1168,8 +1212,14 @@ class CoreReaders:
         self.require_scope('external_inventory')
         if not held:
             return {}  # hidden panels do not admit a global ledger projection
-        from hermes_cli import kanban_session_activity as ksa, kanban_db_sync as sync
-        from hermes_cli import kanban_chat_links as links
+        try:
+            from hermes_cli import kanban_session_activity as ksa, kanban_db_sync as sync
+            from hermes_cli import kanban_chat_links as links
+        except ImportError:
+            empty = {s: () for s in held}
+            if include_inventory:
+                return empty, {'origin': [], 'history': [], 'replica': None, 'gateway': None, 'profile': None}
+            return empty
         cards, history = self._links_inventory(ksa)
         rows = list(cards) + list(history)
         replica, gateway, profile = None, None, None
@@ -1218,19 +1268,24 @@ class CoreReaders:
         if cfg.get('links_reader') == 'replica':
             if not gateway:
                 self._refuse('external_inventory')
-            from hermes_cli import kanban_chat_links as links
-            from hermes_cli import kanban_session_activity as ksa
-            ids = list(dict.fromkeys(i for value in held.values() for i in value['lineage']))
-            unreadable = []
-            shadows = [(slug, self._shadow_path(slug)) for slug, _ in self.boards()]
-            replica = links.replica_cards(
-                ids, gateway,
-                tuple(ksa.LISTED_STATUSES) + ('done', 'archived'),
-                replicas=shadows, stale_ok=False, origin_cards=cards,
-                unreadable_out=unreadable, profile=profile, stale_after_s=_explicit_home_mod().stale_after(cfg))
-            rows.extend(replica)
-            if unreadable:
-                raise RuntimeError('session-panel external replica capture unavailable')
+            try:
+                from hermes_cli import kanban_chat_links as links
+                from hermes_cli import kanban_session_activity as ksa
+            except ImportError:
+                links = None
+                ksa = None
+            if links is not None and ksa is not None:
+                ids = list(dict.fromkeys(i for value in held.values() for i in value['lineage']))
+                unreadable = []
+                shadows = [(slug, self._shadow_path(slug)) for slug, _ in self.boards()]
+                replica = links.replica_cards(
+                    ids, gateway,
+                    tuple(ksa.LISTED_STATUSES) + ('done', 'archived'),
+                    replicas=shadows, stale_ok=False, origin_cards=cards,
+                    unreadable_out=unreadable, profile=profile, stale_after_s=_explicit_home_mod().stale_after(cfg))
+                rows.extend(replica)
+                if unreadable:
+                    raise RuntimeError('session-panel external replica capture unavailable')
         refs = {s: self._external_refs(value) for s, value in held.items()}
 
         def refers(session, row):
@@ -1306,9 +1361,12 @@ class CoreReaders:
         """Select from the one strict inventory using the existing canonical helpers."""
         if self._explicit_home() is None:
             self.require_scope('external_inventory')
-        from hermes_cli import kanban_session_activity as ksa
-        from hermes_cli.kanban_origin_obligations import preserve_origin_obligations
-        from hermes_cli.kanban_execution_observations import add_cards
+        try:
+            from hermes_cli import kanban_session_activity as ksa
+            from hermes_cli.kanban_origin_obligations import preserve_origin_obligations
+            from hermes_cli.kanban_execution_observations import add_cards
+        except ImportError:
+            return {'linked': [], 'done': []}
         outputs = {}
         for terminal in (False, True):
             statuses = tuple(ksa.LISTED_STATUSES) + (('done', 'archived') if terminal else ())
@@ -1393,7 +1451,10 @@ class CoreReaders:
         return tuple((str(p), self._stat(p)) for p in self.external_paths())
 
     def _stamps_of(self, paths):
-        from hermes_cli.session_list_flight import data_stamp
+        try:
+            from hermes_cli.session_list_flight import data_stamp
+        except ImportError:
+            data_stamp = lambda _p: None
         return tuple(data_stamp(p) or self._stat(p) for p in paths)
 
     def board_changes(self, cursor):
@@ -1404,8 +1465,11 @@ class CoreReaders:
         FULL (coverage loss, reset, replacement) conservatively invalidates all
         watched sessions, including sessions gaining their first membership.
         """
-        from hermes_cli import kanban_task_change as changes
-        from hermes_cli.kanban_session_activity import _counted_sub_clause
+        try:
+            from hermes_cli import kanban_task_change as changes
+            from hermes_cli.kanban_session_activity import _counted_sub_clause
+        except ImportError:
+            return BoardChanges(), cursor or {}
         previous = cursor or {}
         fresh = {}
         out = BoardChanges()
@@ -1595,6 +1659,38 @@ class CoreReaders:
                 scope['stamp'] = stamp
         return scope
 
+    def _aurora_cp_session_tasks(self, ids, statuses):
+        """Fetch session-linked cards directly from Aurora Control Plane HTTP API."""
+        import runpy
+        cp = runpy.run_path(str(Path(__file__).resolve().parents[2] / 'aurora_cp.py'))
+        cfg = cp['config'](self._state_db.parent)
+        if cfg is None:
+            return []
+        base_url, token = cfg
+        status_set = set(statuses)
+        include_terminal = bool(status_set & {'done', 'archived', 'cancelled'})
+        out = []
+        seen = set()
+        for sid in ids:
+            if not sid:
+                continue
+            for card in cp['list_cards'](base_url, token, owning_session_id=str(sid),
+                                         include_terminal=include_terminal, limit=200, timeout=5.0):
+                cid = str(card.get('id') or '')
+                if not cid or cid in seen:
+                    continue
+                if status_set and card.get('status') not in status_set:
+                    continue
+                seen.add(cid)
+                board = str(card.get('board') or 'default')
+                row = dict(card)
+                row.setdefault('board', board)
+                row.setdefault('key', f'{board}/{cid}')
+                row.setdefault('session_id', str(sid))
+                row.setdefault('via', 'owner')
+                out.append(row)
+        return out
+
     def _session_tasks(self, ids, statuses):
         if self._explicit_home() is not None:
             return self._explicit_session_tasks(ids, statuses)
@@ -1603,21 +1699,34 @@ class CoreReaders:
             from hermes_cli import aurora_kanban as _ak
             if _ak.is_primary() or _ak.is_enabled():
                 return _ak.session_tasks_for_panel(list(ids), tuple(statuses))
+        except ImportError:
+            if primary or os.environ.get('HERMES_AURORA_KANBAN', '').strip().lower() in ('1', 'true', 'yes', 'on'):
+                try:
+                    return self._aurora_cp_session_tasks(list(ids), tuple(statuses))
+                except Exception:
+                    log.debug('session-panel aurora_cp _session_tasks failed', exc_info=True)
+                    return []
         except Exception:
             if primary:
                 log.error('session-panel aurora_kanban _session_tasks failed under HERMES_AURORA_PRIMARY=1 (no SQLite fallback)', exc_info=True)
                 raise
             log.debug('session-panel aurora_kanban _session_tasks fallback to SQLite', exc_info=True)
         self.require_scope('local_card_scope')
-        from hermes_cli import kanban_session_activity as ksa
+        try:
+            from hermes_cli import kanban_session_activity as ksa
+        except ImportError:
+            return []
         scope = self._batch_scope()
         if (scope is None or len(scope['lineages']) < 2 or len(scope['ids']) > 400
                 or not set(ids) <= set(scope['ids'])):
             return ksa.session_tasks(ids, statuses, stale_ok=True)
-        from hermes_cli.kanban_session_outcome_tasks import select_listed_local_task_set
-        from hermes_cli.kanban_session_activity_release import PENDING_RELEASE_STATUSES
-        from hermes_cli.kanban_session_activity_card_details import annotate_remote_upstream
-        from hermes_cli.kanban_execution_observations import add_cards
+        try:
+            from hermes_cli.kanban_session_outcome_tasks import select_listed_local_task_set
+            from hermes_cli.kanban_session_activity_release import PENDING_RELEASE_STATUSES
+            from hermes_cli.kanban_session_activity_card_details import annotate_remote_upstream
+            from hermes_cli.kanban_execution_observations import add_cards
+        except ImportError:
+            return ksa.session_tasks(ids, statuses, stale_ok=True)
         out = []
         if scope.get('local_failed'):
             return ksa.session_tasks(ids, statuses, stale_ok=True)
@@ -1688,8 +1797,11 @@ class CoreReaders:
             return False
 
     def _explicit_session_tasks(self, ids, statuses):
-        from hermes_cli import kanban_session_activity as ksa
-        from hermes_cli.kanban_execution_observations import add_cards
+        try:
+            from hermes_cli import kanban_session_activity as ksa
+            from hermes_cli.kanban_execution_observations import add_cards
+        except ImportError:
+            return []
         ident = self._home_identity()
         scope = (ident.get('gateway'), ident.get('profile'))
         out = []
@@ -1710,7 +1822,10 @@ class CoreReaders:
         if cfg.get('links_reader') == 'replica':
             if not ident.get('gateway'):
                 self._refuse('external_inventory')
-            from hermes_cli import kanban_chat_links as links
+            try:
+                from hermes_cli import kanban_chat_links as links
+            except ImportError:
+                return []
             shadows = [(slug, self._shadow_path(slug)) for slug, _ in self.boards()]
             origin = [row for row in self._origin_rows() if not row.get('released')]
             return links.replica_cards(
@@ -1727,10 +1842,13 @@ class CoreReaders:
         if self._explicit_home() is not None:
             return self._explicit_remote_inventory(ids, statuses)
         self.require_scope('external_inventory')
-        from hermes_cli import kanban_session_activity as ksa, kanban_db_sync as sync
-        from hermes_cli import kanban_chat_links as links
-        from hermes_cli.kanban_origin_obligations import preserve_origin_obligations
-        from hermes_cli.profiles import get_active_profile_name
+        try:
+            from hermes_cli import kanban_session_activity as ksa, kanban_db_sync as sync
+            from hermes_cli import kanban_chat_links as links
+            from hermes_cli.kanban_origin_obligations import preserve_origin_obligations
+            from hermes_cli.profiles import get_active_profile_name
+        except ImportError:
+            return []
         if sync.sync_config().get('links_reader') != 'replica':
             if statuses not in scope['remote']:
                 scope['remote'][statuses] = ksa._remote_cards(scope['ids'], statuses, True)
@@ -1898,9 +2016,13 @@ class CoreReaders:
             return []
         from hermes_constants import get_hermes_home
         from hermes_cli.kanban_db import kanban_home
-        from hermes_cli.kanban_capability_registry import hub_db_path
-        return [hub_db_path(), Path(get_hermes_home()) / 'kanban' / 'origin-ledger.db',
-                kanban_home() / 'origin-work.db']
+        paths = [Path(get_hermes_home()) / 'kanban' / 'origin-ledger.db', kanban_home() / 'origin-work.db']
+        try:
+            from hermes_cli.kanban_capability_registry import hub_db_path
+            paths.insert(0, hub_db_path())
+        except ImportError:
+            pass
+        return paths
 
     def publication_paths(self):
         # remote_snapshot is a derived output of the canonical reader itself,
@@ -1920,7 +2042,14 @@ class CoreReaders:
             if profiles.is_dir():
                 roots.extend(p for p in profiles.iterdir() if p.is_dir())
             return roots
-        from hermes_cli import kanban_db, kanban_db_sync
+        from hermes_cli import kanban_db
+        try:
+            from hermes_cli import kanban_db_sync
+            links_dir = kanban_db_sync.LINKS_DIR
+            shadow_dir = kanban_db_sync.SHADOW_DIR
+        except ImportError:
+            links_dir = 'sync-links'
+            shadow_dir = 'sync-shadow'
         if self._explicit_home() is not None:
             root = self._explicit_home().home
             boards = root / 'kanban' / 'boards'
@@ -1929,8 +2058,8 @@ class CoreReaders:
             boards = kanban_db.boards_root()
         # Directory-entry events discover new named/link-only boards. Their
         # writes are then watched by exact file name; unrelated logs don't wake us.
-        roots = [root, boards, root / 'kanban' / kanban_db_sync.LINKS_DIR,
-                 root / 'kanban' / kanban_db_sync.SHADOW_DIR]
+        roots = [root, boards, root / 'kanban' / links_dir,
+                 root / 'kanban' / shadow_dir]
         if boards.is_dir():
             roots.extend(p for p in boards.iterdir() if p.is_dir())
         profiles = self.state_db().parent / 'profiles'
@@ -1950,7 +2079,10 @@ class CoreReaders:
                     return None
             except Exception:
                 pass
-        from hermes_cli.session_list_flight import data_stamp
+        try:
+            from hermes_cli.session_list_flight import data_stamp
+        except ImportError:
+            data_stamp = lambda _p: None
         return (data_stamp(self.state_db()) or self._stat(self.state_db()), self.decision_store_stamp())
 
     @staticmethod
@@ -2342,7 +2474,10 @@ class CoreReaders:
     def _core_lineages(self, lineages):
         """session -> the ids refresh_outcome reads processes for: core's compression lineage of the chat's tip
         (ancestors and descendants), which the panel lineage (parent ancestors) does not always cover."""
-        import hermes_state_outcome as so
+        try:
+            import hermes_state_outcome as so
+        except ImportError:
+            return {session: [session] for session in lineages}
         from hermes_state import SessionDB
         out = {}
         with SessionDB(db_path=self.state_db(), read_only=True) as db:
@@ -2359,8 +2494,14 @@ class CoreReaders:
         self.require_scope('panel_runtime_inputs')
         if self._explicit_home() is not None:
             self._refuse('panel_runtime_inputs')
+        try:
+            from hermes_state_outcome import refresh_outcome
+        except ImportError:
+            home = self.state_db().parent
+            profile = home.name if home.parent.name == 'profiles' else 'default'
+            return {'outcome_json': {},
+                    'processes': self._panel_input_module().process_inputs(session, lineage, profile)}
         from hermes_state import SessionDB
-        from hermes_state_outcome import refresh_outcome
         # Core's process inventory keeps a 3 s cache. A capture is admitted because evidence moved (often a
         # process exit), so refresh_outcome must probe now, not certify the warm pre-exit cache.
         self._panel_input_module().invalidate_process_cache()
@@ -2381,13 +2522,21 @@ class CoreReaders:
     def linked(self, ids):
         if self._explicit_home() is None:
             self.require_scope('local_card_scope')
-        from hermes_cli import kanban_session_activity as ksa
-        return _calm(self._session_tasks(list(ids)[:50], tuple(ksa.LISTED_STATUSES)))
+        try:
+            from hermes_cli import kanban_session_activity as ksa
+            statuses = tuple(ksa.LISTED_STATUSES)
+        except ImportError:
+            statuses = ('ready', 'in_progress', 'review', 'blocked', 'scheduled')
+        return _calm(self._session_tasks(list(ids)[:50], statuses))
 
     def done(self, ids):
-        from hermes_cli import kanban_session_activity as ksa
+        try:
+            from hermes_cli import kanban_session_activity as ksa
+            statuses = tuple(ksa.LISTED_STATUSES) + ('done', 'archived')
+        except ImportError:
+            statuses = ('ready', 'in_progress', 'review', 'blocked', 'scheduled', 'done', 'archived')
         ids = list(ids)[:50]
-        tasks = _calm(self._session_tasks(ids, tuple(ksa.LISTED_STATUSES) + ('done', 'archived')))
+        tasks = _calm(self._session_tasks(ids, statuses))
         tasks = self._with_run_stats(tasks)
         if self._explicit_home() is not None:
             history = self._origin_rows()
@@ -2727,9 +2876,12 @@ def _newest_events(c: sqlite3.Connection, card_id: str) -> list:
 
 def _project_remote_listed(cards, ids, statuses):
     """Existing per-lineage remote selection, shared with the unactivated snapshot adapter."""
-    from hermes_cli import kanban_session_activity as ksa
-    from hermes_cli.kanban_session_activity_release import PENDING_RELEASE_STATUSES
-    from hermes_cli.kanban_session_activity_card_details import annotate_remote_upstream
+    try:
+        from hermes_cli import kanban_session_activity as ksa
+        from hermes_cli.kanban_session_activity_release import PENDING_RELEASE_STATUSES
+        from hermes_cli.kanban_session_activity_card_details import annotate_remote_upstream
+    except ImportError:
+        return []
     wanted, seen, remote = set(ids), set(), []
     for card in cards:
         if (card['session'] in wanted or card.get('origin_session') in wanted) and (
@@ -4236,13 +4388,17 @@ async def changes(body: ChangesBody, request: Request):
         return {'feed': FEED_ID, 'profile': profile, 'profile_unsupported': True}
     external = _external_projection()
     if external is not None:
-        from hermes_cli.serve_producer_runtime import projection_response
-        command = body.model_dump(exclude={'response_encoding'})
-        command['_wire_identity'] = {'feed': FEED_ID, 'profile': LAUNCH_PROFILE}
-        response = projection_response(external, command)
-        if response.status_code == 200:
-            return await _changes_response(response.body, body.response_encoding, request)
-        return response
+        try:
+            from hermes_cli.serve_producer_runtime import projection_response
+        except ImportError:
+            projection_response = None
+        if projection_response is not None:
+            command = body.model_dump(exclude={'response_encoding'})
+            command['_wire_identity'] = {'feed': FEED_ID, 'profile': LAUNCH_PROFILE}
+            response = projection_response(external, command)
+            if response.status_code == 200:
+                return await _changes_response(response.body, body.response_encoding, request)
+            return response
     f = getattr(sys.modules.get(_FEED_KEY), 'PROCESS_FEED', None)
     if f is None or not hasattr(f, 'changes_bytes'):
         # Not running in this process yet (a host process that did not start it at import): start it off this

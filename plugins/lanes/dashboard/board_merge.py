@@ -67,11 +67,19 @@ def arm_deadline(db, *, phase='open'):
 @contextmanager
 def read_board(path, *, snapshot=True):
     """Borrow an independent board without init/migrations or retained evidence."""
-    from hermes_cli import kanban_db as kb, kanban_db_sync as sync, kanban_lockguard as guard
+    from hermes_cli import kanban_db as kb
+    try:
+        from hermes_cli import kanban_db_sync as sync
+    except ImportError:
+        sync = None
     try:
         from hermes_cli.kanban_governor_observation import open_reader
     except ImportError:
-        db = guard.connect(Path(path).resolve().as_uri() + '?mode=ro', uri=True, timeout=.25)
+        try:
+            from hermes_cli import kanban_lockguard as guard
+            db = guard.connect(Path(path).resolve().as_uri() + '?mode=ro', uri=True, timeout=.25)
+        except ImportError:
+            db = sqlite3.connect(Path(path).resolve().as_uri() + '?mode=ro', uri=True, timeout=.25)
     else:
         db = open_reader(path)
     try:
@@ -79,7 +87,8 @@ def read_board(path, *, snapshot=True):
         db.text_factory = kb._lossy_text
         db.execute('PRAGMA query_only=ON')
         arm_deadline(db)
-        sync.register_without_install(db, str(Path(path).resolve()))
+        if sync is not None:
+            sync.register_without_install(db, str(Path(path).resolve()))
         if snapshot:
             db.execute('BEGIN')
         yield db

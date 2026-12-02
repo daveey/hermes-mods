@@ -1,0 +1,138 @@
+# Lean plugin profile manifest for upstream-aligned Hermes cores (realign/upstream-v2).
+#
+# Purpose:
+#   Keep the ~10 daily load-bearing plugins enabled across hub and desktop hosts,
+#   while keeping reactive `*-guard` and retired/redundant plugins disabled during
+#   the 72h burn-in window prior to pruning.
+#
+# Boundary contract:
+#   Every plugin under `load_bearing` is statically verified by
+#   `tests/test_core_api_boundary.py` (no unconditional fork-internal imports,
+#   no bare PyYAML imports without a ruamel.yaml fallback, and no hooks outside
+#   `hermes_cli.plugins.VALID_HOOKS`).
+
+version: 1
+profile: lean-upstream-v2
+
+load_bearing:
+  - name: account-usage
+    role: LLM subscription credit bars, sparklines, and active-account attribution
+  - name: session-panel
+    role: Desktop session sidebar feed (linked cards, finished cards, asks, dependency chains)
+  - name: session-outcome
+    role: Structured chat closeout tool (done/decide/wait) and outcome tracking
+  - name: lanes
+    role: Board lanes top bar, target-vs-actual shares, and lane steering API
+  - name: runners
+    role: Fleet worker slots, Aurora worker inventory, and CI runner list
+  - name: throughput
+    role: Per-minute token/session/card throughput chip, series, and throttle controls
+  - name: hub-status
+    role: Gateway health state and 30-day transition log for Desktop status bar
+  - name: latency
+    role: Operation latency ledger, hourly/minute histograms, and span inspection
+  - name: pool-llm
+    role: Multi-model auto-failover router over subscription pools and bounded fallback
+  - name: llm-split
+    role: Quota-vs-traffic split chip and model routing weight synchronization
+
+disabled_for_burnin:
+  # Reactive *-guard plugins (19) — disabled during burn-in; fix root causes in core instead
+  - name: backend-restart-guard
+    category: guard
+    reason: Reactive restart guard; redundant under managed upstream lifecycle
+  - name: branch-pin-guard
+    category: guard
+    reason: Reactive git branch-pin guard
+  - name: busy-tree-guard
+    category: guard
+    reason: Reactive git worktree guard
+  - name: chrome-recycle-guard
+    category: guard
+    reason: Reactive Chrome recycle guard
+  - name: cpu-load-guard
+    category: guard
+    reason: Reactive host CPU throttle guard
+  - name: crontab-guard
+    category: guard
+    reason: Reactive crontab mutation guard
+  - name: denial-substitution-guard
+    category: guard
+    reason: Reactive tool-denial substitution guard
+  - name: evidence-clobber-guard
+    category: guard
+    reason: Reactive evidence-file overwrite guard
+  - name: kanban-pr-wake-guard
+    category: guard
+    reason: Fork-specific kanban PR wake guard
+  - name: kanban-wait-chain-guard
+    category: guard
+    reason: Fork-specific kanban wait-chain guard
+  - name: live-checkout-guard
+    category: guard
+    reason: Reactive live-checkout edit guard
+  - name: mac-heavy-guard
+    category: guard
+    reason: Reactive local heavy-process guard
+  - name: owner-recommendation-guard
+    category: guard
+    reason: Reactive owner-recommendation guard
+  - name: push-guard
+    category: guard
+    reason: Reactive git push/PR merge guard
+  - name: service-owner-guard
+    category: guard
+    reason: Reactive systemd/launchd service ownership guard
+  - name: ship-only-guard
+    category: guard
+    reason: Reactive worker ship-only guard
+  - name: sqlite-live-guard
+    category: guard
+    reason: Reactive SQLite live-access guard; retired after Aurora primary cutover
+  - name: stash-worktree-guard
+    category: guard
+    reason: Reactive git stash/worktree guard
+  - name: user-chat-probe-guard
+    category: guard
+    reason: Reactive user-chat probe guard
+
+  # Retired / redundant / fork-coupled plugins (13) — disabled for 72h burn-in before deletion
+  - name: anthropic-pool-status
+    category: redundant
+    reason: Superseded by account-usage + pool-llm
+  - name: ask-gate
+    category: retired
+    reason: Fork-specific pre-final ask gate
+  - name: blocked-panel
+    category: redundant
+    reason: Superseded by session-panel + Aurora asks
+  - name: chat-closeout
+    category: redundant
+    reason: Overlaps with session-outcome
+  - name: fast-rate-limit-fallback
+    category: fork-coupled
+    reason: AST-pinned core monkeypatch; superseded by pool-llm and core failover
+  - name: kanban-db-hint
+    category: retired
+    reason: Legacy SQLite kanban hint; retired after Aurora primary cutover
+  - name: kanban-drift
+    category: retired
+    reason: Legacy SQLite kanban drift monitor
+  - name: kanban-honest-done
+    category: retired
+    reason: Legacy fork kanban completion gate
+  - name: kanban-worker-nice
+    category: retired
+    reason: Legacy local worker renice helper
+  - name: loop-watch
+    category: retired
+    reason: Legacy event-loop stall monitor
+  - name: open-asks
+    category: redundant
+    reason: Superseded by session-panel asks view
+  - name: workflow-state-hint
+    category: retired
+    reason: Legacy kanban workflow state hint
+  - name: worktree-owner
+    category: retired
+    reason: Legacy worktree ownership tracker

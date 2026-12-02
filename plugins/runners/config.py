@@ -18,7 +18,10 @@ import os
 from pathlib import Path
 import tempfile
 
-import yaml
+try:
+    import yaml as _pyyaml
+except ImportError:
+    _pyyaml = None
 
 from .models import ModelError, validate
 
@@ -27,33 +30,73 @@ class ConfigError(ValueError):
     code = 'configuration_error'
 
 
-# libyaml's C parser when present: the hub's 288 KB runners.yaml took 0.35-0.5 s with the pure-Python
-# parser (several seconds under startup GIL contention), stalling the first fleet poll burst after a
-# backend restart. Construction and resolution stay the Python SafeConstructor/Resolver subclassed
-# below, so the strict rules (string keys, no duplicates, timestamps as text) are identical.
-_BaseLoader = getattr(yaml, 'CSafeLoader', None) or yaml.SafeLoader
+if _pyyaml is not None:
+    # libyaml's C parser when present: the hub's 288 KB runners.yaml took 0.35-0.5 s with the pure-Python
+    # parser (several seconds under startup GIL contention), stalling the first fleet poll burst after a
+    # backend restart. Construction and resolution stay the Python SafeConstructor/Resolver subclassed
+    # below, so the strict rules (string keys, no duplicates, timestamps as text) are identical.
+    _BaseLoader = getattr(_pyyaml, 'CSafeLoader', None) or _pyyaml.SafeLoader
+
+    class _StrictLoader(_BaseLoader):
+        pass
+
+    def _mapping(loader, node, deep=False):
+        result = {}
+        for key_node, value_node in node.value:
+            key = loader.construct_object(key_node, deep=deep)
+            if type(key) is not str or key in result:
+                raise ConfigError('invalid_yaml')
+            result[key] = loader.construct_object(value_node, deep=deep)
+        return result
+
+    _StrictLoader.add_constructor(_pyyaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, _mapping)
+    # Keep ISO timestamps as text for JSON Schema's FormatChecker.
+    _StrictLoader.yaml_implicit_resolvers = {
+        key: [(tag, rx) for tag, rx in resolvers if tag != 'tag:yaml.org,2002:timestamp']
+        for key, resolvers in _StrictLoader.yaml_implicit_resolvers.items()
+    }
 
 
-class _StrictLoader(_BaseLoader):
-    pass
+def _load_strict_yaml(text):
+    if _pyyaml is not None:
+        try:
+            return _pyyaml.load(text, Loader=_StrictLoader)
+        except _pyyaml.YAMLError as exc:
+            raise ConfigError('invalid_yaml') from exc
+    from ruamel.yaml import YAML, YAMLError
+    y = YAML(typ='safe', pure=True)
+    y.allow_duplicate_keys = False
+    # Keep ISO timestamps as text for JSON Schema's FormatChecker.
+    y.constructor.add_constructor(
+        'tag:yaml.org,2002:timestamp',
+        lambda ctor, node: ctor.construct_scalar(node),
+    )
+
+    def _strict_map(ctor, node):
+        result = {}
+        for key_node, value_node in node.value:
+            key = ctor.construct_object(key_node, deep=False)
+            if type(key) is not str or key in result:
+                raise ConfigError('invalid_yaml')
+            result[key] = ctor.construct_object(value_node, deep=False)
+        return result
+
+    y.constructor.add_constructor('tag:yaml.org,2002:map', _strict_map)
+    try:
+        return y.load(text)
+    except YAMLError as exc:
+        raise ConfigError('invalid_yaml') from exc
 
 
-def _mapping(loader, node, deep=False):
-    result = {}
-    for key_node, value_node in node.value:
-        key = loader.construct_object(key_node, deep=deep)
-        if type(key) is not str or key in result:
-            raise ConfigError('invalid_yaml')
-        result[key] = loader.construct_object(value_node, deep=deep)
-    return result
-
-
-_StrictLoader.add_constructor(yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, _mapping)
-# Keep ISO timestamps as text for JSON Schema's FormatChecker.
-_StrictLoader.yaml_implicit_resolvers = {
-    key: [(tag, rx) for tag, rx in resolvers if tag != 'tag:yaml.org,2002:timestamp']
-    for key, resolvers in _StrictLoader.yaml_implicit_resolvers.items()
-}
+def _dump_safe_yaml(data, stream):
+    if _pyyaml is not None:
+        _pyyaml.safe_dump(data, stream, sort_keys=True)
+        return
+    from ruamel.yaml import YAML
+    y = YAML(typ='safe')
+    y.default_flow_style = False
+    y.sort_base_mapping_type_on_output = True
+    y.dump(data, stream)
 _ARRAYS = ('scopes', 'hosts', 'bindings', 'allowed_workflows', 'providers', 'bb_bindings', 'execution_targets')
 _DEFAULTS = {
     'features': dict(observe=True, repair_sessions=False, management_operations=False, dispatch=False, workspace_jobs=False),
@@ -159,8 +202,8 @@ def loads(text):
     """Parse bounded safe YAML; duplicate/merge keys and invalid documents fail."""
     try:
         _require(type(text) is str and len(text.encode('utf-8')) <= 2 * 1024 * 1024)
-        return normalize(yaml.load(text, Loader=_StrictLoader))
-    except (yaml.YAMLError, ValueError, TypeError, RecursionError):
+        return normalize(_load_strict_yaml(text))
+    except (ValueError, TypeError, RecursionError):
         pass
     raise ConfigError('invalid_configuration') from None
 
@@ -218,7 +261,7 @@ class ConfigFile:
             fd, name = tempfile.mkstemp(prefix='.runners-', dir=self.path.parent)
             try:
                 with os.fdopen(fd, 'w', encoding='utf-8') as stream:
-                    yaml.safe_dump(candidate, stream, sort_keys=True)
+                    _dump_safe_yaml(candidate, stream)
                     stream.flush()
                     os.fsync(stream.fileno())
                 os.replace(name, self.path)

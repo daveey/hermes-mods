@@ -27,7 +27,7 @@ def capture(directory):
         files += list(root.glob('config*.py'))
     except ImportError:
         pass
-    return {str(p): hashlib.sha256(p.read_bytes()).hexdigest() for p in files}
+    return {str(p): hashlib.sha256(p.read_bytes()).hexdigest() for p in files if p.is_file()}
 
 
 # Content is immutable only while its complete filesystem identity is unchanged.
