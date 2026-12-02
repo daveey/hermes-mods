@@ -153,6 +153,45 @@ def test_retained_cache_does_not_append_history_as_new_observation(tmp_path):
     assert fc.history_path(tmp_path).read_bytes() == before
 
 
+def test_real_core_borrowed_empty_token_and_failed_refresh(monkeypatch, tmp_path):
+    from core_path import use_core
+    use_core()
+    monkeypatch.setenv('HERMES_HOME', str(tmp_path))
+    import hermes_cli.auth as auth
+    import agent.account_usage as usage
+    import agent.account_usage_cache as cache
+    import agent.credential_pool_disabled as disabled
+    from agent.credential_persistence import sanitize_borrowed_credential_payload
+    from datetime import datetime, timezone
+    borrowed = sanitize_borrowed_credential_payload(dict(
+        id='metadata-only', label='fixture', source='env:CODEX_TOKEN',
+        access_token='fixture-token', last_status='ok'), 'openai-codex')
+    assert not borrowed.get('access_token')
+    monkeypatch.setattr(auth, 'read_credential_pool', lambda p: [borrowed] if p == 'openai-codex' else [])
+    monkeypatch.setattr(disabled, 'is_credential_disabled', lambda *a: False)
+    monkeypatch.setattr(cache, 'cached_account_usage', lambda *a, **kw: None)
+    def forbidden(*a, **kw):
+        raise AssertionError('ambient credential resolver or network reached')
+    monkeypatch.setattr(usage, 'resolve_codex_runtime_credentials', forbidden)
+    monkeypatch.setattr(usage, '_get_json', forbidden)
+    # Real PooledCredential, persistence sanitizer and core imports; no mocked fetch.
+    assert '{provider=' not in tm.collect(tmp_path, tm.inventory_rows(), Forecast(), tm.time.time())
+    now = tm.time.time()
+    snap = usage.AccountUsageSnapshot(provider='anthropic', source='fixture',
+        fetched_at=datetime.fromtimestamp(now - 600, timezone.utc),
+        windows=(usage.AccountUsageWindow(label='Current week', used_percent=20, scope='account'),))
+    monkeypatch.setattr(auth, 'read_credential_pool', lambda p: [dict(
+        id='fixture', label='fixture', source='manual', access_token='fixture-token',
+        last_status='ok')] if p == 'anthropic' else [])
+    monkeypatch.setattr(cache, 'cached_account_usage', lambda *a, **kw: snap)
+    monkeypatch.setattr(usage, 'fetch_account_usage', lambda *a, **kw: None)
+    assert not cache.snapshot_is_stale(snap)  # real core still retains the old cache
+    rows = tm.inventory_rows()
+    assert rows[0]['usage']['accounts'][0]['observed_at'] == snap.fetched_at.timestamp()
+    assert '{provider=' not in tm.collect(tmp_path, rows, tm.forecast_module(), now)
+    assert not (tmp_path / 'state/account-usage-history.jsonl').exists()
+
+
 def test_actual_desktop_weekly_mapping_matches_exporter():
     import json
     import shutil
