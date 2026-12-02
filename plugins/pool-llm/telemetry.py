@@ -2,13 +2,13 @@
 
 Series (all label values come from closed sets, so cardinality is bounded):
 
-- ``pool_llm_upstream_requests_total{provider,status}``: one increment per actual upstream
+- ``hermes_llm_pool_requests_total{provider,status}``: one increment per actual upstream
   attempt, recorded in exactly one place per call path (``with_rotation`` and the embeddings
   passthrough). A 429 that is then rotated/failed over counts, and so does the retry that
   succeeds. Local refusals that never reach an upstream (bad JSON, 401/403, spend caps,
   no account available) are not upstream attempts.
-- ``pool_llm_upstream_request_duration_seconds{provider}``: histogram of the same attempts.
-- ``pool_llm_http_responses_total{provider,status}``: one increment per HTTP response the
+- ``hermes_llm_pool_request_duration_seconds{provider}``: histogram of the same attempts.
+- ``hermes_llm_pool_http_responses_total{provider,status}``: one increment per HTTP response the
   local server sends for a request it served (including 400/401/403/404/429/5xx). ``provider``
   is the last provider the request reached, or ``none``. It is a different quantity from the
   upstream counter (a failed-over request is 1 response but 2+ attempts), so the two are never
@@ -32,9 +32,9 @@ _EXACT_STATUS = frozenset({
 })
 BUCKETS = (0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 20.0, 40.0, 80.0, 160.0, 320.0)
 
-REQUESTS = "pool_llm_upstream_requests_total"
-DURATION = "pool_llm_upstream_request_duration_seconds"
-HTTP = "pool_llm_http_responses_total"
+REQUESTS = "hermes_llm_pool_requests_total"
+DURATION = "hermes_llm_pool_request_duration_seconds"
+HTTP = "hermes_llm_pool_http_responses_total"
 CONTENT_TYPE = "text/plain; version=0.0.4; charset=utf-8"
 
 
@@ -91,7 +91,11 @@ class Registry:
 
     def render(self) -> str:
         with self._lock:
-            upstream = sorted(self._upstream.items())
+            # Publish a real zero baseline before the first 429 so rate() can show zero
+            # rather than an empty panel, and the first incident has a prior sample.
+            upstream_values = {(p, "429"): 0 for p in PROVIDER_LABELS if p != "none"}
+            upstream_values.update(self._upstream)
+            upstream = sorted(upstream_values.items())
             http = sorted(self._http.items())
             hist = sorted((p, (list(h[0]), h[1], h[2])) for p, h in self._hist.items())
         out = [
