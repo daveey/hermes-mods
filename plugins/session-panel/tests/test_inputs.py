@@ -114,3 +114,32 @@ def test_unenrolled_gateway_does_not_abort_local_inputs(tmp_path, monkeypatch):
         assert result['rentals'] == []
     finally:
         reader.close()
+
+
+def test_process_inputs_and_read_forward_started_at(tmp_path, monkeypatch):
+    def sub(rows):
+        rows[0]['execution_observations'] = []
+
+    def proc(rows):
+        rows[0]['execution_observations'] = [
+            {'identity': {'kind': 'process', 'work_id': 'proc_1', 'gateway': 'gw', 'profile': 'default'},
+             'state': 'running'}
+        ]
+        rows[0]['background_processes'] = [
+            {'id': 'proc_1', 'command': 'sleep 600', 'started_at': 1700000123.5}
+        ]
+
+    monkeypatch.setitem(sys.modules, 'hermes_cli.subagent_session_activity', types.SimpleNamespace(annotate_subagent_activity=sub))
+    monkeypatch.setitem(sys.modules, 'hermes_cli.process_session_activity', types.SimpleNamespace(annotate_background_activity=proc))
+    producer = types.SimpleNamespace(_invalidate_cache=lambda: None, annotate_background_activity=proc)
+    monkeypatch.setitem(sys.modules, 'hermes_cli.process_session_activity', producer)
+
+    (tmp_path / 'user-steps').mkdir()
+    r = Reader(tmp_path)
+    try:
+        read_res = inputs.read(r, 'chat', ['chat'])
+        assert read_res['processes'][0]['started_at'] == 1700000123.5
+    finally:
+        r.close()
+    proc_res = inputs.process_inputs('chat', ['chat'], 'default')
+    assert proc_res[0]['started_at'] == 1700000123.5

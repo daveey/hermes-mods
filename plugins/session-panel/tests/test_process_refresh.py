@@ -132,3 +132,28 @@ def test_process_row_opens_its_owner_qualified_process_not_the_parent_chat():
         assert not rows[0]['actions'], missing
     result = model.reduce_panel(bundle(processes=[raw]), now=NOW, projector=project)
     assert not result['sections']['running'][0]['actions']
+
+
+def test_process_row_forwards_started_at_into_blocker_since():
+    from test_model import model, bundle, project, NOW
+
+    started = NOW - 95
+    raw = {
+        'id': 'proc_timed',
+        'work_id': 'proc_timed',
+        'title': 'pytest -q',
+        'gateway': 'owner',
+        'profile': 'default',
+        'started_at': started,
+        'execution_observations': [
+            {
+                'state': 'running',
+                'identity': {'kind': 'process', 'work_id': 'proc_timed', 'gateway': 'owner', 'profile': 'default'},
+            }
+        ],
+    }
+    view = model.reduce_panel(bundle(session='owner-chat', processes=[raw]), now=NOW, projector=project)
+    row = view['sections']['running'][0]
+    assert row['blocker']['kind'] == 'RUNNING'
+    assert row['blocker']['status']['word'] == 'running'
+    assert row['blocker']['status']['since'] == started
