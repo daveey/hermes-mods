@@ -2,10 +2,13 @@
 """CI helper for .github/workflows/plugin-suites.yml: pick the test-all suites a change touches, then
 summarize their results.
 
-  scripts/ci-plugin-suites select --all
-  scripts/ci-plugin-suites select --base <sha> [--head HEAD]
+  scripts/ci-plugin-suites select --all [--shard K/N] [--python X.Y]
+  scripts/ci-plugin-suites select --base <sha> [--head HEAD] [--shard K/N] [--python X.Y]
       Paths = the net diff from merge-base(base, head) plus every path a commit in that range touched.
       Prints the selected suite names, one per line (stdout), and why each was picked (stderr).
+      With --shard K/N (1 <= K <= N), partitions the selected suites into N deterministic, disjoint,
+      exhaustive LPT-balanced shards (splitting plugins/coach across plugins/coach/1 and plugins/coach/2
+      when N >= 2 so the two coach halves run on separate shards).
   scripts/ci-plugin-suites summary results.json
       Prints a suite / python / status / passed / failed / errors / skipped table (and appends it to
       $GITHUB_STEP_SUMMARY), plus one ::error annotation per failed suite. Exit 1 if any suite failed.
@@ -31,6 +34,7 @@ tests/ and repo-guards are never added as dependents: repo-guards.yml runs tests
 from __future__ import annotations
 
 import argparse
+import heapq
 import json
 import os
 import re
@@ -42,6 +46,97 @@ ROOT = Path(__file__).resolve().parent.parent
 WORKFLOW = ".github/workflows/plugin-suites.yml"
 ALL_PREFIXES = ("scripts/", "tests/", "lib/", "plugins/kanban_inventory.py")
 REPO_WIDE = ("tests", "repo-guards", "tests/integration_f3")  # dir tests/: run by repo-guards.yml too
+DEFAULT_SUITE_WEIGHT = 10
+# Measured core-seconds (3.11, 3.14) on ubuntu-latest for LPT shard balancing; unlisted suites default to 10s.
+SUITE_WEIGHTS: dict[str, tuple[int, int]] = {
+    "plugins/account-usage": (5, 130),
+    "plugins/ask-gate": (60, 89),
+    "plugins/backend-restart-guard": (15, 13),
+    "plugins/chat-closeout": (43, 278),
+    "plugins/chrome-recycle-guard": (19, 18),
+    "plugins/coach/1": (416, 842),
+    "plugins/coach/2": (582, 996),
+    "plugins/compute-rentals": (15, 12),
+    "plugins/core-update": (10, 15),
+    "plugins/cpu-budget": (12, 10),
+    "plugins/cpu-load-guard": (27, 19),
+    "plugins/denial-substitution-guard": (79, 56),
+    "plugins/fast-rate-limit-fallback": (1, 94),
+    "plugins/hub-status": (24, 23),
+    "plugins/hub-sync": (24, 16),
+    "plugins/inbox": (52, 192),
+    "plugins/kanban-honest-done": (32, 28),
+    "plugins/lanes": (37, 327),
+    "plugins/latency": (63, 43),
+    "plugins/live-checkout-guard": (335, 296),
+    "plugins/loop-watch": (53, 53),
+    "plugins/mac-heavy-guard": (110, 87),
+    "plugins/pool-llm": (61, 62),
+    "plugins/project-work": (12, 17),
+    "plugins/push-guard": (11, 11),
+    "plugins/runners": (273, 275),
+    "plugins/service-owner-guard": (13, 12),
+    "plugins/session-mentions": (49, 58),
+    "plugins/session-outcome": (7, 30),
+    "plugins/session-panel": (117, 1320),
+    "plugins/session-repair": (7, 460),
+    "plugins/ship-only-guard": (54, 88),
+    "plugins/sqlite-live-guard": (122, 157),
+    "plugins/stash-worktree-guard": (111, 207),
+    "plugins/tailnet": (32, 41),
+    "plugins/throughput": (100, 310),
+    "plugins/topic-shift": (13, 25),
+    "plugins/user-steps": (500, 1120),
+    "plugins/user-terminal": (155, 191),
+    "plugins/worktree-owner": (23, 19),
+    "repo-guards": (49, 36),
+    "skills/apple/invisible-chrome-agent": (103, 95),
+    "skills/productivity/hermes-coach": (19, 18),
+    "tests": (149, 114),
+    "tests/integration_f3": (1, 40),
+}
+
+
+def parse_shard_spec(spec: str) -> tuple[int, int]:
+    match = re.fullmatch(r"(\d+)/(\d+)", spec.strip())
+    if not match:
+        raise ValueError(f"invalid --shard {spec!r}: expected K/N (e.g. 1/6)")
+    index, count = int(match.group(1)), int(match.group(2))
+    if count < 1 or not (1 <= index <= count):
+        raise ValueError(f"invalid --shard {spec!r}: require 1 <= K <= N")
+    return index, count
+
+
+def suite_weight(suite: str, python_ver: str | None = None) -> int:
+    w311, w314 = SUITE_WEIGHTS.get(suite, (DEFAULT_SUITE_WEIGHT, DEFAULT_SUITE_WEIGHT))
+    if python_ver and python_ver.startswith("3.11"):
+        return w311
+    if python_ver and python_ver.startswith("3.14"):
+        return w314
+    return max(w311, w314)
+
+
+def shard_suites(suites: list[str], shard_index: int, shard_count: int,
+                 python_ver: str | None = None) -> list[str]:
+    """Partition selected suites into N deterministic, disjoint, exhaustive LPT-balanced shards."""
+    if shard_count < 1 or not (1 <= shard_index <= shard_count):
+        raise ValueError(f"invalid shard {shard_index}/{shard_count}")
+    if shard_count == 1:
+        return list(suites)
+    expanded: list[str] = []
+    for s in suites:
+        if s == "plugins/coach":
+            expanded.extend(("plugins/coach/1", "plugins/coach/2"))
+        else:
+            expanded.append(s)
+    bins: list[tuple[int, int, set[str]]] = [(0, idx, set()) for idx in range(shard_count)]
+    heapq.heapify(bins)
+    for s in sorted(expanded, key=lambda name: (-suite_weight(name, python_ver), name)):
+        load, idx, chosen_set = heapq.heappop(bins)
+        chosen_set.add(s)
+        heapq.heappush(bins, (load + suite_weight(s, python_ver), idx, chosen_set))
+    target = next(chosen_set for _, idx, chosen_set in bins if idx == shard_index - 1)
+    return [s for s in expanded if s in target]
 
 
 def list_suites(root: Path) -> list[str]:
@@ -216,8 +311,9 @@ def summary(path: Path) -> int:
         for fid in r.get("failed_ids", []):
             print(f"::error title={r['name']} failed test on Python {py}::{fid}")
         if r.get("log_sha256"):
+            artifact = os.environ.get("SUITE_LOGS_ARTIFACT", "suite-logs-<python>")
             print(f"{r['name']}: full log {Path(r.get('log_path', '?')).name} sha256 {r['log_sha256']} "
-                  "(failure artifact suite-logs-<python> in the run)")
+                  f"(failure artifact {artifact} in the run)")
     if os.environ.get("GITHUB_STEP_SUMMARY"):
         md = [f"### Plugin suites on Python {py}", "", "| " + " | ".join(head) + " |",
               "|" + "---|" * len(head)]
@@ -239,11 +335,19 @@ def main(argv: list[str] | None = None) -> int:
     sp.add_argument("--head", default="HEAD")
     sp.add_argument("--root", default=str(ROOT), help=argparse.SUPPRESS)
     sp.add_argument("--doc-fast-path", action="store_true", help="push gate only; see module docstring")
+    sp.add_argument("--shard", help="partition selected suites into K/N balanced shards (1 <= K <= N)")
+    sp.add_argument("--python", dest="python_ver", help="Python minor version (e.g. 3.11, 3.14) for shard weights")
     sm = sub.add_parser("summary")
     sm.add_argument("results")
     a = ap.parse_args(argv)
     if a.cmd == "summary":
         return summary(Path(a.results))
+    shard_pair = None
+    if a.shard is not None:
+        try:
+            shard_pair = parse_shard_spec(a.shard)
+        except ValueError as exc:
+            ap.error(str(exc))
     root = Path(a.root).resolve()
     suites = list_suites(root)
     if a.all:
@@ -254,9 +358,16 @@ def main(argv: list[str] | None = None) -> int:
         if a.doc_fast_path:
             chosen, fast = doc_fast_path(root, suites, paths, a.head, chosen)
             why += fast
+    total_selected = len(chosen)
+    if shard_pair is not None:
+        chosen = shard_suites(chosen, shard_pair[0], shard_pair[1], a.python_ver)
     for line in why:
         print("select: " + line, file=sys.stderr)
-    print(f"select: {len(chosen)} of {len(suites)} suites", file=sys.stderr)
+    if shard_pair is not None:
+        print(f"select: {total_selected} of {len(suites)} suites -> shard {shard_pair[0]}/{shard_pair[1]}: "
+              f"{len(chosen)} suites", file=sys.stderr)
+    else:
+        print(f"select: {len(chosen)} of {len(suites)} suites", file=sys.stderr)
     for s in chosen:
         print(s)
     return 0
