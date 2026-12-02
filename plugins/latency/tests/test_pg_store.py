@@ -71,6 +71,32 @@ class PgStoreIntegrationTests(unittest.TestCase):
         _clean_pg(self.pg)
         self.pg.close()
 
+    def test_export_histograms_share_persistent_counters_and_admission_across_connections(self):
+        import time
+        histogram = importlib.import_module(pkg.__name__ + '.histogram')
+        other = pg_mod.PgStore(TEST_PG_DSN)
+        try:
+            first = self.pg.observe_export_histograms([('hermes_latency_seconds', {'host': 'h', 'metric': 'm'}, 1)])
+            second = other.observe_export_histograms([('hermes_latency_seconds', {'host': 'h', 'metric': 'm'}, 2)])
+            self.assertEqual(first[0], second[0])
+            self.assertEqual(second[1][0][1]['count'], '2')
+            self.assertEqual(second[1][0][1]['sum'], 3)
+            self.assertEqual(first[1][0][1]['startTimeUnixNano'], second[1][0][1]['startTimeUnixNano'])
+            # Holding the DB lock proves contention loses export, not counters
+            # committed by the other writer, and doesn't enter a retry loop.
+            with self.pg._connection() as db:
+                db.execute('SELECT pg_advisory_xact_lock(%s)', (74910283749200,))
+                began = time.monotonic()
+                with self.assertRaises(store_mod.StoreUnavailable):
+                    other.observe_export_histograms([('hermes_latency_seconds', {'host': 'h', 'metric': 'm'}, 4)])
+                self.assertLess(time.monotonic() - began, 1)
+            other.observe_export_histograms([('hermes_latency_seconds', {'host': f'h{i}', 'metric': 'm'}, 1)
+                                             for i in range(100)])
+            self.assertEqual(len(self.pg.meta_get(histogram.METADATA_NAME)['rows']), 90)
+            self.assertEqual(other.observe_export_histograms([('hermes_latency_seconds', {'host': 'new', 'metric': 'm'}, 1)])[1], [])
+        finally:
+            other.close()
+
     def test_bulk_migration_budget_is_local_and_replay_is_idempotent(self):
         import sqlite3
         import time

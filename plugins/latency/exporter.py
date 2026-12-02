@@ -5,50 +5,26 @@ Spans go to ``latency.otlp_export_url``; histogram metrics go to the sibling
 ``latency.otlp_export_token_file`` is read by the worker for every request and
 sent as ``Authorization: Bearer``; the token is never logged or cached.
 """
-import bisect
-from typing import Any
 import json
-import math
 import os
 import queue
 import re
 import stat
 import threading
-import time
-import uuid
 from urllib.parse import urlsplit, urlunsplit
 from urllib.request import Request, build_opener, HTTPRedirectHandler, ProxyHandler
 
+from .histogram import BOUNDS, MAX_SERIES  # shared persistent admission budget
 from .otel import to_otlp
 
 MAX_PAYLOAD = 256 * 1024
 CHUNK_TARGET = 200 * 1024
-MAX_SERIES = 512
 MAX_TOKEN_BYTES = 4096
 _TOKEN = re.compile(r'[\x21-\x7e]{1,2048}\Z')
 
 _queue = queue.Queue(maxsize=32)
 _lock = threading.Lock()
 _worker = None
-
-
-def _bounds():
-    # Geometric edges, ratio 1.04, 0.1 ms .. ~11.6 days (seconds). Linear
-    # interpolation inside one bucket errs by less than 4%; the Ledger's own
-    # log buckets add at most 0.5%, so p50/p90 agree within 5%.
-    edges, value = [], 1e-4
-    while value < 1e6:
-        edge = float('%.5g' % value)
-        if not edges or edge > edges[-1]:
-            edges.append(edge)
-        value *= 1.04
-    return edges
-
-
-BOUNDS = _bounds()
-_state: dict[Any, Any] = {}
-_instance = uuid.uuid4().hex
-_started = time.time_ns()
 
 
 def configured_url():
@@ -196,49 +172,20 @@ def _enqueue(samples):
 
 # ---- histogram metrics -----------------------------------------------------
 
-def _observe(name, labels, seconds):
-    if not isinstance(seconds, (int, float)) or isinstance(seconds, bool) or not math.isfinite(seconds) or seconds < 0:
-        return None
-    key = (name, tuple(sorted(labels.items())))
-    with _lock:
-        series = _state.get(key)
-        if series is None:
-            if len(_state) >= MAX_SERIES:
-                return None  # cardinality is bounded; excess series are lossy
-            series = _state[key] = dict(counts=[0] * (len(BOUNDS) + 1), count=0, sum=0.0)
-        # OTLP buckets are (lower, upper]: a value on an edge belongs below it.
-        series['counts'][bisect.bisect_left(BOUNDS, seconds)] += 1
-        series['count'] += 1
-        series['sum'] += seconds
-    return key
-
-
-def _point(key, at):
-    with _lock:
-        series = _state[key]
-        counts, count, total = list(series['counts']), series['count'], series['sum']
-    return dict(attributes=[{'key': k, 'value': {'stringValue': v}} for k, v in key[1]],
-                startTimeUnixNano=str(_started), timeUnixNano=str(at), count=str(count), sum=total,
-                bucketCounts=[str(n) for n in counts], explicitBounds=BOUNDS)
-
-
-def _payloads(keys):
-    # Cumulative series: a dropped batch is repaired by the next one touching
-    # the series, so the no-retry exporter needs no replay buffer.
-    at = time.time_ns()
+def _payloads(snapshot):
+    origin, points = snapshot
     chunks, current, size = [], [], 0
-    for key in sorted(keys):
-        point = _point(key, at)
+    for name, point in points:
         length = len(json.dumps(point, separators=(',', ':'), allow_nan=False))
         if current and size + length > CHUNK_TARGET:
             chunks.append(current)
             current, size = [], 0
-        current.append((key[0], point))
+        current.append((name, point))
         size += length + 1
     if current:
         chunks.append(current)
     resource = {'attributes': [{'key': 'service.name', 'value': {'stringValue': 'hermes-latency'}},
-                               {'key': 'service.instance.id', 'value': {'stringValue': _instance}}]}
+                               {'key': 'service.instance.id', 'value': {'stringValue': origin}}]}
     for chunk in chunks:
         metrics = []
         for name in ('hermes_latency_seconds', 'hermes_turn_stage_seconds'):
@@ -251,25 +198,25 @@ def _payloads(keys):
             separators=(',', ':'), allow_nan=False).encode()
 
 
-def export_metrics(latency_samples=(), stage_observations=()):
+def export_metrics(latency_samples=(), stage_observations=(), *, store=None):
     """Best-effort OTLP histogram export of *newly accepted* observations only."""
     try:
         target = _target()
         endpoint = metrics_url(target[0]) if target else ''
         if not target or not endpoint:
             return False
-        touched = set()
+        if store is None:
+            return False  # no in-memory fallback: independent counters would collide
+        observations = []
         for sample in latency_samples:
-            key = _observe('hermes_latency_seconds', {'metric': str(sample['metric']), 'host': str(sample['host'])},
-                           sample['dur_ms'] / 1000)
-            if key:
-                touched.add(key)
+            observations.append(('hermes_latency_seconds',
+                                 {'metric': str(sample['metric']), 'host': str(sample['host'])},
+                                 sample['dur_ms'] / 1000))
         for stage, host, seconds in stage_observations:
-            key = _observe('hermes_turn_stage_seconds', {'stage': stage, 'host': host}, seconds)
-            if key:
-                touched.add(key)
+            observations.append(('hermes_turn_stage_seconds', {'stage': stage, 'host': host}, seconds))
+        snapshot = store.observe_export_histograms(observations)
         sent = False
-        for payload in _payloads(touched):
+        for payload in _payloads(snapshot):
             sent = _submit(endpoint, payload, target[1]) or sent
         return sent
     except Exception:
@@ -288,7 +235,7 @@ def export_accepted(store, samples=(), turns=()):
             from . import turn_stages
             observed = turn_stages.new_stage_observations(store, turns)
         if samples or observed:
-            return export_metrics(latency_samples=samples, stage_observations=observed)
+            return export_metrics(latency_samples=samples, stage_observations=observed, store=store)
     except Exception:
         pass
     return False

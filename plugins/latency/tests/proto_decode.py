@@ -48,7 +48,7 @@ def decode(raw):
                         timeUnixNano=str(struct.unpack('<Q', p[3][0])[0]),
                         bucketCounts=[str(x[0]) for x in struct.iter_unpack('<Q', counts)],
                         explicitBounds=[x[0] for x in struct.iter_unpack('<d', bounds)]))
-                metrics.append({'name': m[1][0].decode(), 'histogram': {'dataPoints': points}})
+                metrics.append({'name': m[1][0].decode(), 'histogram': {'dataPoints': points, 'aggregationTemporality': h[2][0]}})
             scopes.append({'metrics': metrics})
         resources.append({'scopeMetrics': scopes})
     return {'resourceMetrics': resources}

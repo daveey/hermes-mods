@@ -123,8 +123,7 @@ class ExporterBase(Harness):
         self.tokens = tempfile.TemporaryDirectory()
         self.token_file = Path(self.tokens.name) / 'token'
         self.token_file.write_text(SECRET + '\n')
-        self.patches = [patch.dict(self.exporter._state, clear=True),
-                        patch.object(self.exporter, 'configured_url', side_effect=lambda: self.stub.url),
+        self.patches = [patch.object(self.exporter, 'configured_url', side_effect=lambda: self.stub.url),
                         patch.object(self.exporter, 'configured_token_file', side_effect=lambda: str(self.token_file))]
         for p in self.patches:
             p.start()
@@ -181,7 +180,7 @@ class TokenFile(ExporterBase):
         with patch.object(self.exporter, 'configured_token_file', return_value=None):
             self.assertFalse(self.exporter.enqueue([]))
             self.assertFalse(self.exporter.export_metrics([dict(metric='m', host='h', dur_ms=1)]))
-        self.assertEqual(self.exporter._state, {})
+        self.assertFalse(hasattr(self.exporter, '_state'))
 
     def test_failed_delivery_is_not_retried(self):
         self.stub.close()
@@ -274,41 +273,48 @@ class Metrics(ExporterBase):
             self.client.post('/v1/spans', json={'spans': [self.span()]})
             received = self.stub.wait(lambda r: len(r) >= 1)
         self.assertEqual([p for p, *_ in received], ['/insert/opentelemetry/custom'])
-        self.assertEqual(self.exporter._state, {})
+        self.assertFalse(hasattr(self.exporter, '_state'))
 
     def test_disabled_exporter_keeps_no_state(self):
         with patch.object(self.exporter, 'configured_url', return_value=''):
             self.client.post('/v1/spans', json={'spans': [self.span()]})
-        self.assertEqual(self.exporter._state, {})
+        self.assertFalse(hasattr(self.exporter, '_state'))
         self.assertEqual(self.stub.received, [])
 
     def test_series_cardinality_and_payload_size_are_bounded(self):
-        with patch.object(self.exporter, 'MAX_SERIES', 3):
-            keys = [self.exporter._observe('hermes_latency_seconds', {'metric': f'm{i}', 'host': 'h'}, 1.0) for i in range(5)]
-        self.assertEqual([k is not None for k in keys], [True]*3 + [False]*2)
-        self.assertIsNone(self.exporter._observe('hermes_latency_seconds', {'metric': 'm0', 'host': 'h'}, float('nan')))
-        self.assertIsNone(self.exporter._observe('hermes_latency_seconds', {'metric': 'm0', 'host': 'h'}, -1))
-        self.exporter._state.clear()
-        for i in range(self.exporter.MAX_SERIES):
-            self.exporter._observe('hermes_latency_seconds', {'metric': f'm{i}', 'host': 'h'}, 1.0)
-        payloads = list(self.exporter._payloads(set(self.exporter._state)))
+        histogram = importlib.import_module(api.pkg().__name__+'.histogram')
+        store_module = importlib.import_module(api.pkg().__name__+'.store')
+        store = store_module.Store(self.root / 'bounded.db')
+        observations = [('hermes_latency_seconds', {'metric': f'm{i}', 'host': 'h'}, 1.0)
+                        for i in range(1000)]
+        snapshot = store.observe_export_histograms(observations)
+        self.assertEqual(len(snapshot[1]), histogram.MAX_SERIES)
+        self.assertEqual(histogram.PHYSICAL_SERIES, 47610)
+        payloads = list(self.exporter._payloads(snapshot))
         self.assertGreater(len(payloads), 1)
-        self.assertTrue(all(len(p) <= self.exporter.MAX_PAYLOAD for p in payloads), [len(p) for p in payloads])
+        self.assertTrue(all(len(p) <= self.exporter.MAX_PAYLOAD for p in payloads))
+        # Reopening the same DB does not admit churn labels after saturation.
+        again = store_module.Store(store.path).observe_export_histograms(observations)
+        self.assertEqual(again[0], snapshot[0])
+        self.assertEqual(len(again[1]), histogram.MAX_SERIES)
+        self.assertEqual({p['count'] for _, p in again[1]}, {'2'})
 
     def test_percentiles_within_five_percent_of_ledger(self):
         store_module = importlib.import_module(api.pkg().__name__+'.store')
         rng = random.Random(7)
         for scale in (0.002, 0.05, 1.0, 30.0, 4000.0):
             with self.subTest(scale=scale):
-                self.exporter._state.clear()
                 store = store_module.Store(self.root / f'p{scale}.db')
                 samples = [dict(id=f'{scale}-{i}', metric='m', start=time.time()-5, dur_ms=rng.lognormvariate(0, 1.2) * scale * 1000,
                                 host='h', gateway='g', attrs={}) for i in range(3000)]
                 accepted = []
                 store.ingest(samples, accepted=accepted)
+                # The exporter intentionally drops unrepresentable sub-0.1ms observations.
+                accepted = [s for s in accepted if s['dur_ms'] >= .1]
                 with patch.object(self.exporter, 'configured_url', return_value=self.stub.url):
-                    self.exporter.export_metrics(latency_samples=accepted)
-                point = self.exporter._point(('hermes_latency_seconds', (('host', 'h'), ('metric', 'm'))), time.time_ns())
+                    self.exporter.export_metrics(latency_samples=accepted, store=store)
+                received = self.stub.wait(lambda r: any(int(p['count']) == len(accepted) and abs(p['sum'] - sum(s['dur_ms'] / 1000 for s in accepted)) < 0.001 for p in points(r, 'hermes_latency_seconds')))
+                point = [p for p in points(received, 'hermes_latency_seconds') if abs(p['sum'] - sum(s['dur_ms'] / 1000 for s in accepted)) < 0.001][-1]
                 hist = {}
                 for sample in accepted:
                     bucket = store_module._bucket(sample['dur_ms'])
