@@ -53,7 +53,7 @@ class Store:
 
     def _conn(self):
         c = sqlite3.connect(str(self.path), timeout=10)
-        c.execute('PRAGMA journal_mode=WAL')
+        c.execute('PRAGMA journal_mode=WAL').fetchone()
         c.execute('PRAGMA busy_timeout=10000')
         return c
 
