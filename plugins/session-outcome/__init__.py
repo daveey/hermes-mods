@@ -116,11 +116,14 @@ def _load_sibling(key: str, rel: str):
     existing = sys.modules.get(key)
     if existing is not None and not getattr(existing, "_hermes_loading", False) and Path(getattr(existing, "__file__", "")).resolve() == path:
         return existing
-    spec = importlib.util.spec_from_file_location(key, path)
-    if spec is None or spec.loader is None:
-        raise ImportError(rel)
-    mod = importlib.util.module_from_spec(spec)
     with sys.__dict__.setdefault('_hermes_mods_load_lock', threading.RLock()):
+        existing = sys.modules.get(key)
+        if existing is not None and not getattr(existing, "_hermes_loading", False) and Path(getattr(existing, "__file__", "")).resolve() == path:
+            return existing
+        spec = importlib.util.spec_from_file_location(key, path)
+        if spec is None or spec.loader is None:
+            raise ImportError(rel)
+        mod = importlib.util.module_from_spec(spec)
         mod._hermes_loading = True
         _prev_mod = sys.modules.get(spec.name)
         sys.modules[spec.name] = mod
@@ -134,7 +137,6 @@ def _load_sibling(key: str, rel: str):
             raise
         finally:
             mod.__dict__.pop('_hermes_loading', None)
-    sys.modules[key] = mod
     return mod
 
 

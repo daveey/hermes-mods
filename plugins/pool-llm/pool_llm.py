@@ -40,13 +40,27 @@ def _load_sibling(name: str):
     import importlib.util
     key = f"pool_llm_{name}"
     existing = sys.modules.get(key)
-    if existing is not None:
-        return existing
-    spec = importlib.util.spec_from_file_location(key, Path(__file__).resolve().with_name(f"{name}.py"))
-    mod = importlib.util.module_from_spec(spec)
-    sys.modules[key] = mod
-    spec.loader.exec_module(mod)
-    return mod
+    if existing is None or getattr(existing, "_hermes_loading", False):
+        with sys.__dict__.setdefault('_hermes_mods_load_lock', threading.RLock()):
+            existing = sys.modules.get(key)
+            if existing is None or getattr(existing, "_hermes_loading", False):
+                spec = importlib.util.spec_from_file_location(key, Path(__file__).resolve().with_name(f"{name}.py"))
+                mod = importlib.util.module_from_spec(spec)
+                mod._hermes_loading = True
+                _prev_mod = sys.modules.get(spec.name)
+                sys.modules[spec.name] = mod
+                try:
+                    spec.loader.exec_module(mod)
+                except BaseException:
+                    if _prev_mod is None:
+                        sys.modules.pop(spec.name, None)
+                    else:
+                        sys.modules[spec.name] = _prev_mod
+                    raise
+                finally:
+                    mod.__dict__.pop('_hermes_loading', None)
+                existing = mod
+    return existing
 
 
 def _load_router_v2():

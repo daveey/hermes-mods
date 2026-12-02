@@ -24,24 +24,25 @@ def store_module():
     key = f"_hermes_inbox_store_{int(_STORE.stat().st_mtime_ns)}"
     mod = sys.modules.get(key)
     if mod is None or getattr(mod, "_hermes_loading", False):
-        spec = importlib.util.spec_from_file_location(key, _STORE)
-        mod = importlib.util.module_from_spec(spec)
         import threading as _hermes_threading
         with sys.__dict__.setdefault('_hermes_mods_load_lock', _hermes_threading.RLock()):
-            mod._hermes_loading = True
-            _prev_mod = sys.modules.get(spec.name)
-            sys.modules[spec.name] = mod
-            try:
-                spec.loader.exec_module(mod)
-            except BaseException:
-                if _prev_mod is None:
-                    sys.modules.pop(spec.name, None)
-                else:
-                    sys.modules[spec.name] = _prev_mod
-                raise
-            finally:
-                mod.__dict__.pop('_hermes_loading', None)
-        sys.modules[key] = mod
+            mod = sys.modules.get(key)
+            if mod is None or getattr(mod, "_hermes_loading", False):
+                spec = importlib.util.spec_from_file_location(key, _STORE)
+                mod = importlib.util.module_from_spec(spec)
+                mod._hermes_loading = True
+                _prev_mod = sys.modules.get(spec.name)
+                sys.modules[spec.name] = mod
+                try:
+                    spec.loader.exec_module(mod)
+                except BaseException:
+                    if _prev_mod is None:
+                        sys.modules.pop(spec.name, None)
+                    else:
+                        sys.modules[spec.name] = _prev_mod
+                    raise
+                finally:
+                    mod.__dict__.pop('_hermes_loading', None)
     return mod
 
 
@@ -228,24 +229,25 @@ def _pre_llm_call(session_id=None, **context):
         key = f"_hermes_inbox_chat_routing_{path.stat().st_mtime_ns}"
         mod = sys.modules.get(key)
         if mod is None or getattr(mod, "_hermes_loading", False):
-            spec = importlib.util.spec_from_file_location(key, path)
-            mod = importlib.util.module_from_spec(spec)
             import threading as _hermes_threading
             with sys.__dict__.setdefault('_hermes_mods_load_lock', _hermes_threading.RLock()):
-                mod._hermes_loading = True
-                _prev_mod = sys.modules.get(spec.name)
-                sys.modules[spec.name] = mod
-                try:
-                    spec.loader.exec_module(mod)
-                except BaseException:
-                    if _prev_mod is None:
-                        sys.modules.pop(spec.name, None)
-                    else:
-                        sys.modules[spec.name] = _prev_mod
-                    raise
-                finally:
-                    mod.__dict__.pop('_hermes_loading', None)
-            mod = sys.modules.setdefault(key, mod)
+                mod = sys.modules.get(key)
+                if mod is None or getattr(mod, "_hermes_loading", False):
+                    spec = importlib.util.spec_from_file_location(key, path)
+                    mod = importlib.util.module_from_spec(spec)
+                    mod._hermes_loading = True
+                    _prev_mod = sys.modules.get(spec.name)
+                    sys.modules[spec.name] = mod
+                    try:
+                        spec.loader.exec_module(mod)
+                    except BaseException:
+                        if _prev_mod is None:
+                            sys.modules.pop(spec.name, None)
+                        else:
+                            sys.modules[spec.name] = _prev_mod
+                        raise
+                    finally:
+                        mod.__dict__.pop('_hermes_loading', None)
         routed = mod.route_first_turn(store_module().routing_module(), session_id=session_id, **context)
     except Exception:
         log.warning("inbox: first-turn project routing failed", exc_info=True)

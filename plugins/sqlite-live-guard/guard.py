@@ -1642,20 +1642,30 @@ def _main_floor():
     global _MAIN_FLOOR
     if _MAIN_FLOOR is None:
         import importlib.util
-        import sys
-        name = "_sqlite_live_guard_main_floor"
-        path = Path(__file__).with_name("main_floor") / "guard.py"
-        spec = importlib.util.spec_from_file_location(name, path)
-        if spec is None or spec.loader is None:
-            raise ImportError("missing main floor loader")
-        module = importlib.util.module_from_spec(spec)
-        sys.modules[name] = module
-        try:
-            spec.loader.exec_module(module)
-        except BaseException:
-            sys.modules.pop(name, None)
-            raise
-        _MAIN_FLOOR = module
+        import sys as _hermes_sys
+        import threading as _hermes_threading
+        with _hermes_sys.__dict__.setdefault('_hermes_mods_load_lock', _hermes_threading.RLock()):
+            if _MAIN_FLOOR is None:
+                name = "_sqlite_live_guard_main_floor"
+                path = Path(__file__).with_name("main_floor") / "guard.py"
+                spec = importlib.util.spec_from_file_location(name, path)
+                if spec is None or spec.loader is None:
+                    raise ImportError("missing main floor loader")
+                module = importlib.util.module_from_spec(spec)
+                module._hermes_loading = True
+                _prev_mod = _hermes_sys.modules.get(name)
+                _hermes_sys.modules[name] = module
+                try:
+                    spec.loader.exec_module(module)
+                except BaseException:
+                    if _prev_mod is None:
+                        _hermes_sys.modules.pop(name, None)
+                    else:
+                        _hermes_sys.modules[name] = _prev_mod
+                    raise
+                finally:
+                    module.__dict__.pop('_hermes_loading', None)
+                _MAIN_FLOOR = module
     return _MAIN_FLOOR
 
 
@@ -1701,26 +1711,27 @@ def _check_shell_head(cmd: str, cwd: str = "") -> Optional[str]:
     global _SHELL_CONTEXT
     if _SHELL_CONTEXT is None:
         try:
-            spec = importlib.util.spec_from_file_location("sqlite_shell_context", Path(__file__).with_name("shell_context.py"))
-            if spec is None or spec.loader is None:
-                raise ImportError("missing shell context loader")
-            context = importlib.util.module_from_spec(spec)
             import sys as _hermes_sys, threading as _hermes_threading
             with _hermes_sys.__dict__.setdefault('_hermes_mods_load_lock', _hermes_threading.RLock()):
-                context._hermes_loading = True
-                _prev_mod = _hermes_sys.modules.get(spec.name)
-                _hermes_sys.modules[spec.name] = context
-                try:
-                    spec.loader.exec_module(context)
-                except BaseException:
-                    if _prev_mod is None:
-                        _hermes_sys.modules.pop(spec.name, None)
-                    else:
-                        _hermes_sys.modules[spec.name] = _prev_mod
-                    raise
-                finally:
-                    context.__dict__.pop('_hermes_loading', None)
-            _SHELL_CONTEXT = context  # publish only a fully initialized module
+                if _SHELL_CONTEXT is None:
+                    spec = importlib.util.spec_from_file_location("sqlite_shell_context", Path(__file__).with_name("shell_context.py"))
+                    if spec is None or spec.loader is None:
+                        raise ImportError("missing shell context loader")
+                    context = importlib.util.module_from_spec(spec)
+                    context._hermes_loading = True
+                    _prev_mod = _hermes_sys.modules.get(spec.name)
+                    _hermes_sys.modules[spec.name] = context
+                    try:
+                        spec.loader.exec_module(context)
+                    except BaseException:
+                        if _prev_mod is None:
+                            _hermes_sys.modules.pop(spec.name, None)
+                        else:
+                            _hermes_sys.modules[spec.name] = _prev_mod
+                        raise
+                    finally:
+                        context.__dict__.pop('_hermes_loading', None)
+                    _SHELL_CONTEXT = context  # publish only a fully initialized module
         except (ImportError, OSError, SyntaxError):
             return "live-database shell safety analyzer unavailable; refusing unchecked execution"
     return _SHELL_CONTEXT.check(cmd or "", SimpleNamespace(**globals()), cwd)

@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import importlib.util
 import math
+import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -25,10 +26,28 @@ RUNWAY = "hermes_llm_quota_runway_seconds"
 
 
 def forecast_module():
-    spec = importlib.util.spec_from_file_location("quota_forecast", Path(__file__).with_name("forecast.py"))
-    assert spec is not None and spec.loader is not None
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
+    key = "quota_forecast"
+    mod = sys.modules.get(key)
+    if mod is None or getattr(mod, "_hermes_loading", False):
+        with sys.__dict__.setdefault("_hermes_mods_load_lock", threading.RLock()):
+            mod = sys.modules.get(key)
+            if mod is None or getattr(mod, "_hermes_loading", False):
+                spec = importlib.util.spec_from_file_location(key, Path(__file__).with_name("forecast.py"))
+                assert spec is not None and spec.loader is not None
+                mod = importlib.util.module_from_spec(spec)
+                mod._hermes_loading = True
+                _prev_mod = sys.modules.get(spec.name)
+                sys.modules[spec.name] = mod
+                try:
+                    spec.loader.exec_module(mod)
+                except BaseException:
+                    if _prev_mod is None:
+                        sys.modules.pop(spec.name, None)
+                    else:
+                        sys.modules[spec.name] = _prev_mod
+                    raise
+                finally:
+                    mod.__dict__.pop("_hermes_loading", None)
     return mod
 
 
@@ -105,9 +124,30 @@ def inventory_rows():
     from agent.account_usage import fetch_account_usage
     from agent.account_usage_cache import _identity_id_for, cached_account_usage, snapshot_is_stale
     from agent.credential_pool import PooledCredential, STATUS_DEAD, _exhausted_until
-    from agent.credential_pool_disabled import is_credential_disabled
+    try:
+        from agent.credential_pool_disabled import is_credential_disabled
+    except ImportError:
+        def is_credential_disabled(*_args, **_kwargs):
+            return False
     from hermes_cli.auth import read_credential_pool
-    from hermes_cli.inventory import _cooldown_cause, _pool_entry_route_base_url, _pool_entry_host
+    from hermes_cli.inventory import _pool_entry_route_base_url, _pool_entry_host
+    try:
+        from hermes_cli.inventory import _cooldown_cause
+    except ImportError:
+        _quota_reasons = frozenset({
+            "usage_limit_reached", "usage_limit", "insufficient_quota", "quota_exceeded",
+            "quota_exhausted", "rate_limit_exceeded_quota", "billing_hard_limit_reached",
+        })
+
+        def _cooldown_cause(entry):
+            code = getattr(entry, "last_error_code", None)
+            failure_reason = str(getattr(entry, "failure_reason", "") or "").strip().lower()
+            error_reason = str(getattr(entry, "last_error_reason", "") or "").strip().lower()
+            if code == 402 or failure_reason == "billing":
+                return "quota", "billing"
+            if error_reason in _quota_reasons:
+                return "quota", "usage_limit"
+            return "cooldown", "cooldown"
     now = time.time()
     pools = {p: [PooledCredential.from_dict(p, r) for r in (read_credential_pool(p) or []) if isinstance(r, dict)]
              for p in PROVIDERS}

@@ -128,3 +128,26 @@ def test_config_fallbacks(tmp_path, monkeypatch):
     monkeypatch.delenv('HERMES_MERGE_QUEUES_CONFIG')
     (tmp_path / 'empty').mkdir()
     assert config.load(tmp_path / 'empty').configured is False
+
+
+def test_config_ruamel_yaml_fallback(tmp_path, monkeypatch):
+    import builtins
+    import pytest
+
+    pytest.importorskip('ruamel.yaml')
+    (tmp_path / 'merge-queues.yaml').write_text('repos:\n  - {repo: acme/one, mode: pr_queue}\nwarn_wait_minutes: 15\n')
+    real_import = builtins.__import__
+
+    def no_pyyaml(name, globals=None, locals=None, fromlist=(), level=0):
+        if name == 'yaml' or name.startswith('yaml.'):
+            raise ImportError('blocked PyYAML in test')
+        return real_import(name, globals, locals, fromlist, level)
+
+    monkeypatch.setattr(builtins, '__import__', no_pyyaml)
+    c = config.load(tmp_path)
+    assert [(r.repo, r.mode) for r in c.repos] == [('acme/one', 'pr_queue')]
+    assert c.warn_wait_minutes == 15
+
+    (tmp_path / 'merge-queues.yaml').write_text('repos: [unclosed\n')
+    with pytest.raises(config.ConfigError, match='invalid YAML'):
+        config.load(tmp_path)

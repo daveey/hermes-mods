@@ -514,24 +514,25 @@ def _load_sibling(name: str):
     key = f"kanban_honest_done_{name}"
     mod = sys.modules.get(key)
     if mod is None or getattr(mod, "_hermes_loading", False):
-        spec = importlib.util.spec_from_file_location(key, Path(__file__).with_name(f"{name}.py"))
-        mod = importlib.util.module_from_spec(spec)
         import sys as _hermes_sys
         with _hermes_sys.__dict__.setdefault('_hermes_mods_load_lock', threading.RLock()):
-            mod._hermes_loading = True
-            _prev_mod = _hermes_sys.modules.get(spec.name)
-            _hermes_sys.modules[spec.name] = mod
-            try:
-                spec.loader.exec_module(mod)
-            except BaseException:
-                if _prev_mod is None:
-                    _hermes_sys.modules.pop(spec.name, None)
-                else:
-                    _hermes_sys.modules[spec.name] = _prev_mod
-                raise
-            finally:
-                mod.__dict__.pop('_hermes_loading', None)
-        mod = sys.modules.setdefault(key, mod)
+            mod = sys.modules.get(key)
+            if mod is None or getattr(mod, "_hermes_loading", False):
+                spec = importlib.util.spec_from_file_location(key, Path(__file__).with_name(f"{name}.py"))
+                mod = importlib.util.module_from_spec(spec)
+                mod._hermes_loading = True
+                _prev_mod = _hermes_sys.modules.get(spec.name)
+                _hermes_sys.modules[spec.name] = mod
+                try:
+                    spec.loader.exec_module(mod)
+                except BaseException:
+                    if _prev_mod is None:
+                        _hermes_sys.modules.pop(spec.name, None)
+                    else:
+                        _hermes_sys.modules[spec.name] = _prev_mod
+                    raise
+                finally:
+                    mod.__dict__.pop('_hermes_loading', None)
     return mod
 
 
@@ -556,24 +557,25 @@ def _thresholds_mod():
         key = "kanban_honest_done_thresholds"
         mod = sys.modules.get(key)
         if mod is None or getattr(mod, "_hermes_loading", False):
-            spec = importlib.util.spec_from_file_location(key, Path(__file__).with_name("thresholds.py"))
-            mod = importlib.util.module_from_spec(spec)
             import sys as _hermes_sys
             with _hermes_sys.__dict__.setdefault('_hermes_mods_load_lock', threading.RLock()):
-                mod._hermes_loading = True
-                _prev_mod = _hermes_sys.modules.get(spec.name)
-                _hermes_sys.modules[spec.name] = mod
-                try:
-                    spec.loader.exec_module(mod)
-                except BaseException:
-                    if _prev_mod is None:
-                        _hermes_sys.modules.pop(spec.name, None)
-                    else:
-                        _hermes_sys.modules[spec.name] = _prev_mod
-                    raise
-                finally:
-                    mod.__dict__.pop('_hermes_loading', None)
-            mod = sys.modules.setdefault(key, mod)
+                mod = sys.modules.get(key)
+                if mod is None or getattr(mod, "_hermes_loading", False):
+                    spec = importlib.util.spec_from_file_location(key, Path(__file__).with_name("thresholds.py"))
+                    mod = importlib.util.module_from_spec(spec)
+                    mod._hermes_loading = True
+                    _prev_mod = _hermes_sys.modules.get(spec.name)
+                    _hermes_sys.modules[spec.name] = mod
+                    try:
+                        spec.loader.exec_module(mod)
+                    except BaseException:
+                        if _prev_mod is None:
+                            _hermes_sys.modules.pop(spec.name, None)
+                        else:
+                            _hermes_sys.modules[spec.name] = _prev_mod
+                        raise
+                    finally:
+                        mod.__dict__.pop('_hermes_loading', None)
         return mod
 
 
@@ -1243,24 +1245,25 @@ def _acceptance_mod():
         key = "kanban_honest_done_acceptance"
         mod = sys.modules.get(key)
         if mod is None or getattr(mod, "_hermes_loading", False):
-            spec = importlib.util.spec_from_file_location(key, Path(__file__).with_name("acceptance.py"))
-            mod = importlib.util.module_from_spec(spec)
             import sys as _hermes_sys
             with _hermes_sys.__dict__.setdefault('_hermes_mods_load_lock', threading.RLock()):
-                mod._hermes_loading = True
-                _prev_mod = _hermes_sys.modules.get(spec.name)
-                _hermes_sys.modules[spec.name] = mod
-                try:
-                    spec.loader.exec_module(mod)
-                except BaseException:
-                    if _prev_mod is None:
-                        _hermes_sys.modules.pop(spec.name, None)
-                    else:
-                        _hermes_sys.modules[spec.name] = _prev_mod
-                    raise
-                finally:
-                    mod.__dict__.pop('_hermes_loading', None)
-            mod = sys.modules.setdefault(key, mod)
+                mod = sys.modules.get(key)
+                if mod is None or getattr(mod, "_hermes_loading", False):
+                    spec = importlib.util.spec_from_file_location(key, Path(__file__).with_name("acceptance.py"))
+                    mod = importlib.util.module_from_spec(spec)
+                    mod._hermes_loading = True
+                    _prev_mod = _hermes_sys.modules.get(spec.name)
+                    _hermes_sys.modules[spec.name] = mod
+                    try:
+                        spec.loader.exec_module(mod)
+                    except BaseException:
+                        if _prev_mod is None:
+                            _hermes_sys.modules.pop(spec.name, None)
+                        else:
+                            _hermes_sys.modules[spec.name] = _prev_mod
+                        raise
+                    finally:
+                        mod.__dict__.pop('_hermes_loading', None)
         return mod
 
 

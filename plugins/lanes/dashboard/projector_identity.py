@@ -8,19 +8,24 @@ from pathlib import Path
 
 
 def load(path, name):
-    spec = importlib.util.spec_from_file_location(name, path)
-    assert spec is not None and spec.loader is not None
-    obj = importlib.util.module_from_spec(spec)
-    prev = sys.modules.get(spec.name)
-    sys.modules[spec.name] = obj
-    try:
-        spec.loader.exec_module(obj)
-    except BaseException:
-        if prev is None:
-            sys.modules.pop(spec.name, None)
-        else:
-            sys.modules[spec.name] = prev
-        raise
+    import threading as _hermes_threading
+    with sys.__dict__.setdefault('_hermes_mods_load_lock', _hermes_threading.RLock()):
+        spec = importlib.util.spec_from_file_location(name, path)
+        assert spec is not None and spec.loader is not None
+        obj = importlib.util.module_from_spec(spec)
+        obj._hermes_loading = True
+        prev = sys.modules.get(spec.name)
+        sys.modules[spec.name] = obj
+        try:
+            spec.loader.exec_module(obj)
+        except BaseException:
+            if prev is None:
+                sys.modules.pop(spec.name, None)
+            else:
+                sys.modules[spec.name] = prev
+            raise
+        finally:
+            obj.__dict__.pop('_hermes_loading', None)
     return obj
 
 

@@ -38,11 +38,26 @@ else:  # imported outside a package (e.g. pytest collecting this dir)
 
     def _sib(name, file):
         mod = _sys.modules.get(name)
-        if mod is None:
-            spec = _ilu.spec_from_file_location(name, Path(__file__).with_name(file))
-            mod = _ilu.module_from_spec(spec)  # type: ignore[arg-type]
-            _sys.modules[name] = mod
-            spec.loader.exec_module(mod)  # type: ignore[union-attr]
+        if mod is None or getattr(mod, "_hermes_loading", False):
+            import threading as _hermes_threading
+            with _sys.__dict__.setdefault("_hermes_mods_load_lock", _hermes_threading.RLock()):
+                mod = _sys.modules.get(name)
+                if mod is None or getattr(mod, "_hermes_loading", False):
+                    spec = _ilu.spec_from_file_location(name, Path(__file__).with_name(file))
+                    mod = _ilu.module_from_spec(spec)  # type: ignore[arg-type]
+                    mod._hermes_loading = True
+                    _prev_mod = _sys.modules.get(name)
+                    _sys.modules[name] = mod
+                    try:
+                        spec.loader.exec_module(mod)  # type: ignore[union-attr]
+                    except BaseException:
+                        if _prev_mod is None:
+                            _sys.modules.pop(name, None)
+                        else:
+                            _sys.modules[name] = _prev_mod
+                        raise
+                    finally:
+                        mod.__dict__.pop("_hermes_loading", None)
         return mod
     core = _sib("slack_workspace_core", "core.py")
     engage = _sib("slack_workspace_engage", "engage.py")
@@ -363,22 +378,24 @@ def _inbox_for(home: Path):
     if mod is None or getattr(mod, "_hermes_loading", False):
         if not path.exists():
             raise RuntimeError("the inbox plugin is not installed (needed for escalations)")
-        spec = ilu.spec_from_file_location(name, path)
-        mod = ilu.module_from_spec(spec)  # type: ignore[arg-type]
         with sys.__dict__.setdefault("_hermes_mods_load_lock", threading.RLock()):
-            mod._hermes_loading = True
-            _prev_mod = sys.modules.get(name)
-            sys.modules[name] = mod
-            try:
-                spec.loader.exec_module(mod)  # type: ignore[union-attr]
-            except BaseException:
-                if _prev_mod is None:
-                    sys.modules.pop(name, None)
-                else:
-                    sys.modules[name] = _prev_mod
-                raise
-            finally:
-                mod.__dict__.pop("_hermes_loading", None)
+            mod = sys.modules.get(name)
+            if mod is None or getattr(mod, "_hermes_loading", False):
+                spec = ilu.spec_from_file_location(name, path)
+                mod = ilu.module_from_spec(spec)  # type: ignore[arg-type]
+                mod._hermes_loading = True
+                _prev_mod = sys.modules.get(name)
+                sys.modules[name] = mod
+                try:
+                    spec.loader.exec_module(mod)  # type: ignore[union-attr]
+                except BaseException:
+                    if _prev_mod is None:
+                        sys.modules.pop(name, None)
+                    else:
+                        sys.modules[name] = _prev_mod
+                    raise
+                finally:
+                    mod.__dict__.pop("_hermes_loading", None)
 
     def db_factory():
         from hermes_state import SessionDB

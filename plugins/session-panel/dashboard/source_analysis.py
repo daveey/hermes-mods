@@ -66,13 +66,28 @@ def load_receipts(path=None):
         return source_receipts
     path = Path(path) if path else Path(__file__).with_name('source_receipts.py')
     name = '_panel_source_receipts_analysis'
-    if name not in sys.modules:
-        spec = importlib.util.spec_from_file_location(name, path)
-        if spec is None or spec.loader is None:
-            raise ImportError(str(path))
-        module = importlib.util.module_from_spec(spec)
-        sys.modules[name] = module
-        spec.loader.exec_module(module)
+    mod = sys.modules.get(name)
+    if mod is None or getattr(mod, '_hermes_loading', False):
+        with sys.__dict__.setdefault('_hermes_mods_load_lock', threading.RLock()):
+            mod = sys.modules.get(name)
+            if mod is None or getattr(mod, '_hermes_loading', False):
+                spec = importlib.util.spec_from_file_location(name, path)
+                if spec is None or spec.loader is None:
+                    raise ImportError(str(path))
+                module = importlib.util.module_from_spec(spec)
+                module._hermes_loading = True
+                prev = sys.modules.get(name)
+                sys.modules[name] = module
+                try:
+                    spec.loader.exec_module(module)
+                except BaseException:
+                    if prev is None:
+                        sys.modules.pop(name, None)
+                    else:
+                        sys.modules[name] = prev
+                    raise
+                finally:
+                    module.__dict__.pop('_hermes_loading', None)
     return sys.modules[name]
 
 

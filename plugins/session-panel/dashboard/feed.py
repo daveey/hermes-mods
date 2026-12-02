@@ -141,19 +141,23 @@ def _model_code(source, filename):
 
 
 def _model():
-    spec = importlib.util.spec_from_file_location('_session_panel_model', _MODEL_PATH)
-    assert spec is not None and spec.loader is not None
-    mod = importlib.util.module_from_spec(spec)
-    prev = sys.modules.get(spec.name)
-    sys.modules[spec.name] = mod
-    try:
-        exec(_model_code(Path(spec.origin).read_bytes(), spec.origin), mod.__dict__)
-    except BaseException:
-        if prev is None:
-            sys.modules.pop(spec.name, None)
-        else:
-            sys.modules[spec.name] = prev
-        raise
+    with sys.__dict__.setdefault('_hermes_mods_load_lock', threading.RLock()):
+        spec = importlib.util.spec_from_file_location('_session_panel_model', _MODEL_PATH)
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        mod._hermes_loading = True
+        prev = sys.modules.get(spec.name)
+        sys.modules[spec.name] = mod
+        try:
+            exec(_model_code(Path(spec.origin).read_bytes(), spec.origin), mod.__dict__)
+        except BaseException:
+            if prev is None:
+                sys.modules.pop(spec.name, None)
+            else:
+                sys.modules[spec.name] = prev
+            raise
+        finally:
+            mod.__dict__.pop('_hermes_loading', None)
     return mod
 
 

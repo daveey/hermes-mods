@@ -18,19 +18,24 @@ from zoneinfo import ZoneInfo
 
 
 def _load_panel_part(mod_name: str, filename: str):
-    spec = importlib.util.spec_from_file_location(mod_name, Path(__file__).with_name(filename))
-    assert spec is not None and spec.loader is not None
-    mod = importlib.util.module_from_spec(spec)
-    prev = sys.modules.get(spec.name)
-    sys.modules[spec.name] = mod
-    try:
-        spec.loader.exec_module(mod)
-    except BaseException:
-        if prev is None:
-            sys.modules.pop(spec.name, None)
-        else:
-            sys.modules[spec.name] = prev
-        raise
+    import threading as _hermes_threading
+    with sys.__dict__.setdefault('_hermes_mods_load_lock', _hermes_threading.RLock()):
+        spec = importlib.util.spec_from_file_location(mod_name, Path(__file__).with_name(filename))
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        mod._hermes_loading = True
+        prev = sys.modules.get(spec.name)
+        sys.modules[spec.name] = mod
+        try:
+            spec.loader.exec_module(mod)
+        except BaseException:
+            if prev is None:
+                sys.modules.pop(spec.name, None)
+            else:
+                sys.modules[spec.name] = prev
+            raise
+        finally:
+            mod.__dict__.pop('_hermes_loading', None)
     return mod
 
 

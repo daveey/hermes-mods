@@ -265,9 +265,28 @@ async def _admit_native(runner, authority, target, payload, home):
         await authority.admit_automation(adapter, event, payload['identity'])
 
 
+def _db_home(db) -> Path:
+    db_path = getattr(db, 'db_path', None)
+    if db_path:
+        return Path(db_path).parent
+    target = getattr(db, '_target', None)
+    profile_dir = getattr(target, 'profile_dir', None)
+    if profile_dir is not None:
+        return Path(profile_dir)
+    if isinstance(target, (str, Path)):
+        t = Path(target)
+        return t if t.is_dir() else t.parent
+    store = getattr(db, '_store', None)
+    store_path = getattr(store, 'store_path', None)
+    if store_path is not None:
+        return Path(store_path).parent
+    from hermes_constants import get_hermes_home
+    return Path(get_hermes_home())
+
+
 async def admit(runner, authority, payload):
     db = authority.db
-    home = Path(db.db_path).parent
+    home = _db_home(db)
     sid = await asyncio.to_thread(authority.logical_owner, payload['session_id'])
     identity = payload['identity']
     # Missing is terminal only after consulting the actual profile authority.

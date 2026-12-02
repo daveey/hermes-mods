@@ -356,23 +356,24 @@ def routing_module():
     key = f"_hermes_inbox_routing_{int(_ROUTING.stat().st_mtime_ns)}"
     mod = sys.modules.get(key)
     if mod is None or getattr(mod, "_hermes_loading", False):
-        spec = importlib.util.spec_from_file_location(key, _ROUTING)
-        mod = importlib.util.module_from_spec(spec)
         with sys.__dict__.setdefault('_hermes_mods_load_lock', threading.RLock()):
-            mod._hermes_loading = True
-            _prev_mod = sys.modules.get(spec.name)
-            sys.modules[spec.name] = mod
-            try:
-                spec.loader.exec_module(mod)
-            except BaseException:
-                if _prev_mod is None:
-                    sys.modules.pop(spec.name, None)
-                else:
-                    sys.modules[spec.name] = _prev_mod
-                raise
-            finally:
-                mod.__dict__.pop('_hermes_loading', None)
-        mod = sys.modules.setdefault(key, mod)
+            mod = sys.modules.get(key)
+            if mod is None or getattr(mod, "_hermes_loading", False):
+                spec = importlib.util.spec_from_file_location(key, _ROUTING)
+                mod = importlib.util.module_from_spec(spec)
+                mod._hermes_loading = True
+                _prev_mod = sys.modules.get(spec.name)
+                sys.modules[spec.name] = mod
+                try:
+                    spec.loader.exec_module(mod)
+                except BaseException:
+                    if _prev_mod is None:
+                        sys.modules.pop(spec.name, None)
+                    else:
+                        sys.modules[spec.name] = _prev_mod
+                    raise
+                finally:
+                    mod.__dict__.pop('_hermes_loading', None)
     return mod
 
 
@@ -381,23 +382,24 @@ def types_module():
     key = f"_hermes_inbox_card_types_{int(_TYPES.stat().st_mtime_ns)}"
     mod = sys.modules.get(key)
     if mod is None or getattr(mod, "_hermes_loading", False):
-        spec = importlib.util.spec_from_file_location(key, _TYPES)
-        mod = importlib.util.module_from_spec(spec)
         with sys.__dict__.setdefault('_hermes_mods_load_lock', threading.RLock()):
-            mod._hermes_loading = True
-            _prev_mod = sys.modules.get(spec.name)
-            sys.modules[spec.name] = mod
-            try:
-                spec.loader.exec_module(mod)
-            except BaseException:
-                if _prev_mod is None:
-                    sys.modules.pop(spec.name, None)
-                else:
-                    sys.modules[spec.name] = _prev_mod
-                raise
-            finally:
-                mod.__dict__.pop('_hermes_loading', None)
-        mod = sys.modules.setdefault(key, mod)
+            mod = sys.modules.get(key)
+            if mod is None or getattr(mod, "_hermes_loading", False):
+                spec = importlib.util.spec_from_file_location(key, _TYPES)
+                mod = importlib.util.module_from_spec(spec)
+                mod._hermes_loading = True
+                _prev_mod = sys.modules.get(spec.name)
+                sys.modules[spec.name] = mod
+                try:
+                    spec.loader.exec_module(mod)
+                except BaseException:
+                    if _prev_mod is None:
+                        sys.modules.pop(spec.name, None)
+                    else:
+                        sys.modules[spec.name] = _prev_mod
+                    raise
+                finally:
+                    mod.__dict__.pop('_hermes_loading', None)
     return mod
 
 
@@ -438,23 +440,24 @@ def policy_module():
     key = f"_hermes_inbox_policy_{path.stat().st_mtime_ns}"
     mod = sys.modules.get(key)
     if mod is None or getattr(mod, "_hermes_loading", False):
-        spec = importlib.util.spec_from_file_location(key, path)
-        mod = importlib.util.module_from_spec(spec)
         with sys.__dict__.setdefault('_hermes_mods_load_lock', threading.RLock()):
-            mod._hermes_loading = True
-            _prev_mod = sys.modules.get(spec.name)
-            sys.modules[spec.name] = mod
-            try:
-                spec.loader.exec_module(mod)
-            except BaseException:
-                if _prev_mod is None:
-                    sys.modules.pop(spec.name, None)
-                else:
-                    sys.modules[spec.name] = _prev_mod
-                raise
-            finally:
-                mod.__dict__.pop('_hermes_loading', None)
-        mod = sys.modules.setdefault(key, mod)
+            mod = sys.modules.get(key)
+            if mod is None or getattr(mod, "_hermes_loading", False):
+                spec = importlib.util.spec_from_file_location(key, path)
+                mod = importlib.util.module_from_spec(spec)
+                mod._hermes_loading = True
+                _prev_mod = sys.modules.get(spec.name)
+                sys.modules[spec.name] = mod
+                try:
+                    spec.loader.exec_module(mod)
+                except BaseException:
+                    if _prev_mod is None:
+                        sys.modules.pop(spec.name, None)
+                    else:
+                        sys.modules[spec.name] = _prev_mod
+                    raise
+                finally:
+                    mod.__dict__.pop('_hermes_loading', None)
     return mod
 
 
@@ -467,7 +470,56 @@ _AURORA_MESSAGE_KEYS = ("id", "role", "content", "active")
 def _aurora(db) -> bool:
     """True when *db* is an Aurora-primary SessionDB: no local sessions/messages tables exist, so
     every session read/write must use the SessionDB API instead of raw SQL on state.db."""
-    return db is not None and getattr(db, "_aurora_primary", False) is True
+    if db is None:
+        return False
+    if getattr(db, "_aurora_primary", False) is True:
+        return True
+    store = getattr(db, "_store", None)
+    return store is not None and type(store).__name__.startswith("Aurora")
+
+
+def _uses_store_api(db) -> bool:
+    """True when *db* is Aurora-primary OR upstream's PersistenceStore-backed SessionDB shim."""
+    if _aurora(db):
+        return True
+    return bool(
+        db is not None
+        and getattr(db, "_store", None) is not None
+        and callable(getattr(db, "_enter", None))
+        and callable(getattr(db, "_leave", None))
+    )
+
+
+def _call_sessions_repo(db, method: str, *args, **kwargs):
+    db._enter()
+    try:
+        return getattr(db._store.sessions, method)(*args, **kwargs)
+    finally:
+        db._leave()
+
+
+def _set_session_hidden(db, sid: str, hidden: bool) -> Any:
+    if hasattr(db, "set_session_hidden"):
+        return db.set_session_hidden(sid, hidden)
+    return _call_sessions_repo(db, "set_hidden", sid, hidden)
+
+
+def _set_session_read(db, sid: str, read: bool = True) -> Any:
+    if hasattr(db, "set_session_read"):
+        return db.set_session_read(sid, read)
+    return _call_sessions_repo(db, "set_read", sid, read)
+
+
+def _set_session_archived(db, sid: str, archived: bool) -> Any:
+    if hasattr(db, "set_session_archived"):
+        return db.set_session_archived(sid, archived)
+    return _call_sessions_repo(db, "set_archived", sid, archived)
+
+
+def _update_session_cwd(db, sid: str, cwd: str) -> Any:
+    if hasattr(db, "update_session_cwd"):
+        return db.update_session_cwd(sid, cwd)
+    return _call_sessions_repo(db, "update_cwd", sid, cwd)
 
 
 class ActiveTurn(RuntimeError):
@@ -488,7 +540,7 @@ def _aurora_move_cwd(db, sid: str, seen: dict, target: str, include_archived: bo
     if (now.get("ended_at") != seen.get("ended_at") or now.get("cwd") != seen.get("cwd")
             or (now.get("archived") and not include_archived)):
         return 0
-    return 1 if db.update_session_cwd(sid, target) else 0
+    return 1 if _update_session_cwd(db, sid, target) else 0
 
 
 def _txn_writer(db, conn, *, read_sessions: bool = False):
@@ -635,7 +687,7 @@ class Inbox:
                         # Recheck lifecycle + cwd in the write transaction: a concurrent resume
                         # or cwd change must not be overwritten after the eligibility read.
                         changed = _aurora_move_cwd(db, r["session_id"], s, target, include_archived) if (
-                            _aurora(db)) else db._execute_write(lambda c, sid=r["session_id"]: c.execute(
+                            _uses_store_api(db)) else db._execute_write(lambda c, sid=r["session_id"]: c.execute(
                             "UPDATE sessions SET cwd=? WHERE id=? AND ended_at=? AND cwd IS ? "
                             "AND (? OR COALESCE(archived, 0)=0)",
                             (target, sid, s["ended_at"], s.get("cwd"), include_archived)).rowcount)
@@ -738,7 +790,7 @@ class Inbox:
                                   json.dumps(ask) if ask else None, origin, sid))
                     side.commit()
                     _set_title(db, sid, title)
-                    db.set_session_read(sid, False)
+                    _set_session_read(db, sid, False)
                     return {"session_id": sid, "updated": True}
                 talking = self._accepted_by_key(side, db, key) if key and not decision else None
                 if talking:  # the user replied to this card: the follow-up joins that conversation
@@ -746,7 +798,7 @@ class Inbox:
                                       if legacy else _typed_update_text(body, snap, fvals, now, talking))
                     side.execute("UPDATE items SET updated_at=? WHERE session_id=?", (now, talking))
                     side.commit()
-                    db.set_session_read(talking, False)
+                    _set_session_read(db, talking, False)
                     return {"session_id": talking, "updated": True, "conversation": True}
                 archived_at = self._archived_key(side, db, key, now) if key else None
                 if archived_at is not None:
@@ -772,12 +824,12 @@ class Inbox:
                 cwd = rt.route_cwd(self.home, explicit=cwd, inherited=inherited_cwd, social=rt.is_social(
                     key=key, type=type, title=title, body=body, poster=named), poster=named)
                 db.create_session(sid, "desktop", model=model, cwd=cwd or str(Path.home()))
-                db.set_session_hidden(sid, True)
+                _set_session_hidden(db, sid, True)
                 text = (_post_text(title, body, accept_prompt, poster, prompt_label) if legacy
                         else _typed_post_text(title, body, poster, snap, fvals, sid))
                 db.append_message(sid, "assistant", text)
                 _set_title(db, sid, title)
-                db.set_session_read(sid, False)
+                _set_session_read(db, sid, False)
                 side.execute("INSERT INTO items(session_id,key,title,poster,accept_prompt,created_at,updated_at,state,"
                              "type,fields_json,actions_json,cwd_explicit,ask_json,origin_session) "
                              "VALUES (?,?,?,?,?,?,?, 'open',?,?,?,?,?,?)",
@@ -861,7 +913,7 @@ class Inbox:
             db = self._sessions()
             conn = None
             try:
-                conn = sqlite3.connect(":memory:" if _aurora(db) else str(db.db_path),
+                conn = sqlite3.connect(":memory:" if _uses_store_api(db) else str(db.db_path),
                                        timeout=30, isolation_level=None)
                 conn.row_factory = sqlite3.Row
                 conn.execute("PRAGMA foreign_keys=ON")
@@ -882,7 +934,7 @@ class Inbox:
     def _session_row(conn, db, sid) -> Optional[dict[str, Any]]:
         """The session row inside an ``_atomic`` block: the attached state.db, or the SessionDB API
         when Aurora is primary (no local sessions table)."""
-        if _aurora(db):
+        if _uses_store_api(db):
             return db.get_session(sid)
         row = conn.execute("SELECT * FROM sessions WHERE id=?", (sid,)).fetchone()
         return dict(row) if row else None
@@ -894,7 +946,7 @@ class Inbox:
         if row is None:
             return None
         item = dict(row)
-        if _aurora(db):
+        if _uses_store_api(db):
             raw = db.get_session(item["session_id"])
             # Hash only stored fields: API rows also carry derived, clock-dependent ones (is_active).
             session = {k: raw.get(k) for k in _AURORA_SESSION_KEYS} if raw else None
@@ -941,7 +993,7 @@ class Inbox:
             if conflict:
                 return {"applied": False, "reason": "exists" if if_absent else "changed",
                         "snapshot": current}
-            if _aurora(db):
+            if _uses_store_api(db):
                 return self._conditional_apply_aurora(
                     conn, db, current, title=title, body=body, accept_prompt=accept_prompt, key=key,
                     poster=poster, named=named, cwd=cwd, inherited_cwd=inherited_cwd, model=model,
@@ -998,7 +1050,7 @@ class Inbox:
                     conn.execute("UPDATE inbox.items SET state='archived',outcome=COALESCE(outcome,'archived') "
                                  "WHERE session_id=?", (item["session_id"],))
             return {"applied": True, "session_id": sid, "updated": current is not None,
-                    "snapshot": self._snapshot(conn, key)}
+                    "snapshot": self._snapshot(conn, key, db)}
 
     def _conditional_apply_aurora(self, conn, db, current, *, title, body, accept_prompt, key, poster,
                                   named, cwd, inherited_cwd, model, prompt_label, snap, fvals, legacy,
@@ -1014,7 +1066,7 @@ class Inbox:
                                                       body=body, poster=named),
                                   poster=named)
             db.create_session(sid, "desktop", model=model, cwd=routed or str(Path.home()))
-            db.set_session_hidden(sid, True)
+            _set_session_hidden(db, sid, True)
             conn.execute("INSERT INTO inbox.items(session_id,key,title,poster,accept_prompt,"
                          "created_at,updated_at,state,type,fields_json,actions_json,cwd_explicit,ask_json,"
                          "origin_session) VALUES (?,?,?,?,?,?,?,'open',?,?,?,?,?,?)",
@@ -1035,13 +1087,13 @@ class Inbox:
                     _typed_update_text(body, snap, fvals, now, sid))
         db.append_message(sid, "assistant", text)
         _set_title(db, sid, title)
-        db.set_session_read(sid, False)
+        _set_session_read(db, sid, False)
         if current is None:
             items = self._open_items(conn, db)
             extra = max(0, len(items) - MAX_OPEN)
             read = sorted((i for i in items if not i["unread"]), key=lambda i: i["updated_at"])
             for item in read[:extra]:
-                db.set_session_archived(item["session_id"], True)
+                _set_session_archived(db, item["session_id"], True)
                 conn.execute("UPDATE inbox.items SET state='archived',outcome=COALESCE(outcome,'archived') "
                              "WHERE session_id=?", (item["session_id"],))
         return {"applied": True, "session_id": sid, "updated": current is not None,
@@ -1265,7 +1317,7 @@ class Inbox:
             return
         read = sorted((i for i in items if not i["unread"]), key=lambda i: i["updated_at"])
         for item in read[:extra]:
-            db.set_session_archived(item["session_id"], True)
+            _set_session_archived(db, item["session_id"], True)
             side.execute("UPDATE items SET state='archived', outcome=COALESCE(outcome, 'archived') "
                          "WHERE session_id=?", (item["session_id"],))
         side.commit()
@@ -1330,7 +1382,7 @@ class Inbox:
                 return None
             db = self._sessions()
             try:
-                db.set_session_hidden(session_id, False)
+                _set_session_hidden(db, session_id, False)
             finally:
                 self._close(db)
             item["state"] = "accepted"
@@ -1344,7 +1396,7 @@ class Inbox:
             db = self._sessions()
             side = self._side()
             try:
-                db.set_session_archived(session_id, True)
+                _set_session_archived(db, session_id, True)
                 # Archive = dismissed with no decision; an already-resolved card keeps its outcome.
                 side.execute("UPDATE items SET state=CASE WHEN state IN ('resolved','queuing') THEN state ELSE 'archived' END, "
                              "outcome=COALESCE(outcome, 'archived'), resolved_at=COALESCE(resolved_at, ?) "
@@ -1481,10 +1533,10 @@ class Inbox:
             db = self._sessions()
             try:
                 if prompt is not None:
-                    db.set_session_hidden(session_id, False)
+                    _set_session_hidden(db, session_id, False)
                     item.update(prompt=prompt, accept_prompt=prompt)
                 else:
-                    db.set_session_archived(session_id, True)
+                    _set_session_archived(db, session_id, True)
             finally:
                 self._close(db)
             item.update(state=state, resolved_at=now)
@@ -1556,23 +1608,23 @@ class Inbox:
 
             # Core transcript encoding, counters and mutation guards must run on our
             # transaction, not a separately committed SessionDB connection.
-            aurora = _aurora(db)
-            if aurora:
+            use_api = _uses_store_api(db)
+            if use_api:
                 _aurora_refuse_active_turn(db, session_id, session)
             else:
                 db._check_transcript_write_guards(conn, session_id, None, reject_active_turn_lease=True)
             now = self.clock()
             stamp = time.strftime("%Y-%m-%d %H:%M", time.localtime(now))
             text = f"**Update {stamp}**\n\n{body}"
-            if aurora:
+            if use_api:
                 db.append_message(session_id, "assistant", text)
             else:
                 type(db).append_message(_txn_writer(db, conn), session_id, "assistant", text)
             # Preserve accepted/visible conversations. A hidden open decision can
             # retire its session; producer corrections preserve its current visibility.
             if not producer_resolved and item["state"] == "open" and session["hidden"]:
-                if aurora:
-                    db.set_session_archived(session_id, True)
+                if use_api:
+                    _set_session_archived(db, session_id, True)
                 else:
                     conn.execute("UPDATE sessions SET archived=1 WHERE id=?", (session_id,))
             conn.execute("UPDATE inbox.items SET state='resolved',outcome=?,resolved_by=?,"

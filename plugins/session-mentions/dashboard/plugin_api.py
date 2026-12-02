@@ -62,25 +62,27 @@ def _rf():
     except OSError:
         mtime = 0.0
     mod = sys.modules.get(name)
-    if mod is None or getattr(mod, "_sm_mtime", None) != mtime:  # new file on disk (or an older cached copy)
-        spec = importlib.util.spec_from_file_location(name, path)
-        fresh = importlib.util.module_from_spec(spec)  # type: ignore[arg-type]
+    if mod is None or getattr(mod, "_hermes_loading", False) or getattr(mod, "_sm_mtime", None) != mtime:  # new file on disk (or an older cached copy)
         with sys.__dict__.setdefault('_hermes_mods_load_lock', threading.RLock()):
-            fresh._hermes_loading = True
-            _prev_mod = sys.modules.get(spec.name)
-            sys.modules[spec.name] = fresh
-            try:
-                spec.loader.exec_module(fresh)  # type: ignore[union-attr]
-            except BaseException:
-                if _prev_mod is None:
-                    sys.modules.pop(spec.name, None)
-                else:
-                    sys.modules[spec.name] = _prev_mod
-                raise
-            finally:
-                fresh.__dict__.pop('_hermes_loading', None)
-        fresh._sm_mtime = mtime
-        sys.modules[name] = mod = fresh
+            mod = sys.modules.get(name)
+            if mod is None or getattr(mod, "_hermes_loading", False) or getattr(mod, "_sm_mtime", None) != mtime:
+                spec = importlib.util.spec_from_file_location(name, path)
+                fresh = importlib.util.module_from_spec(spec)  # type: ignore[arg-type]
+                fresh._hermes_loading = True
+                _prev_mod = sys.modules.get(spec.name)
+                sys.modules[spec.name] = fresh
+                try:
+                    spec.loader.exec_module(fresh)  # type: ignore[union-attr]
+                except BaseException:
+                    if _prev_mod is None:
+                        sys.modules.pop(spec.name, None)
+                    else:
+                        sys.modules[spec.name] = _prev_mod
+                    raise
+                finally:
+                    fresh.__dict__.pop('_hermes_loading', None)
+                fresh._sm_mtime = mtime
+                mod = fresh
     return mod
 
 
