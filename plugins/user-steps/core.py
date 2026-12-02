@@ -3250,7 +3250,13 @@ BUSY_ERROR = 'Session is busy with another turn; this decision is delivered auto
 OWNER_WAIT_ERROR = 'Its chat is not open in Desktop; this decision is delivered automatically when it is.'
 # prompt.admit refusals that mean "the owning chat is not loaded/attached right now", not a delivery failure.
 # Startup reconciliation runs before any chat loads, so it can only get these (t_01a199c0a2e3ea8b).
-_OWNER_WAIT_MARKERS = ('no unique live owner', 'is lazy or rotated', 'is detached')
+_OWNER_WAIT_MARKERS = (
+    'no unique live owner',
+    'is lazy or rotated',
+    'is detached',
+    'gateway_owner_unavailable',
+    'gateway_profile_unavailable',
+)
 
 
 def _redact_error(exc) -> str:
@@ -4236,6 +4242,7 @@ class ActionStore:
                     op['uncertainAttempts'] = ['legacy-uncertain']
             op['attempts'] += 1
             from datetime import datetime, timezone
+            prev_dispatch_started_at = op.get('dispatchStartedAt')
             op['dispatchStartedAt'] = datetime.now(timezone.utc).isoformat()
             op['dispatchState'] = 'pending'
             # Shared dispatch leases allow overlapping retries. Track each I/O
@@ -4263,8 +4270,8 @@ class ActionStore:
             lowered = str(exc).lower()
             busy = 'session is busy' in lowered
             owner_wait = not busy and any(m in lowered for m in _OWNER_WAIT_MARKERS)
-            failure_class = ('session_busy' if busy else 'owner_not_live' if owner_wait
-                             else getattr(exc, 'reason', type(exc).__name__))
+            failure_class = ('session_busy' if busy
+                             else getattr(exc, 'reason', None) or ('owner_not_live' if owner_wait else type(exc).__name__))
             error_text = {'class': type(exc).__name__, 'message': _redact_error(exc)}
         if not confirmed:
             import logging
@@ -4288,6 +4295,13 @@ class ActionStore:
                 op['attempts'] = max(0, op['attempts'] - 1)
             if busy: op['busyRefusals'] = op.get('busyRefusals', 0) + 1
             if owner_wait: op['ownerWaits'] = op.get('ownerWaits', 0) + 1
+            if failure_class in ('gateway_owner_unavailable', 'gateway_profile_unavailable'):
+                # Non-gateway processes (e.g. always_on_dashboard) never attempted gateway admission;
+                # do not advance dispatchStartedAt or starve the sibling gateway reconciler's retry window.
+                if prev_dispatch_started_at is None:
+                    op.pop('dispatchStartedAt', None)
+                else:
+                    op['dispatchStartedAt'] = prev_dispatch_started_at
             if confirmed:
                 cancelled = receipt.get('terminalCancelled') is True
                 op.update(dispatchState='cancelled' if cancelled else 'delivered', receipt=receipt)
