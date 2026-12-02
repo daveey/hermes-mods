@@ -161,7 +161,12 @@ class TurnRoutes(API):
         arrived = threading.Event()
         class Handler(BaseHTTPRequestHandler):
             def do_POST(self):
-                received.append(json.loads(self.rfile.read(int(self.headers['Content-Length']))))
+                raw = self.rfile.read(int(self.headers['Content-Length']))
+                if self.path.endswith('/v1/metrics'):
+                    self.send_response(200)
+                    self.end_headers()
+                    return
+                received.append(json.loads(raw))
                 self.send_response(200)
                 self.end_headers()
                 arrived.set()
@@ -173,7 +178,8 @@ class TurnRoutes(API):
         exporter = importlib.import_module(api.pkg().__name__+'.exporter')
         try:
             url = f'http://127.0.0.1:{server.server_port}/v1/traces'
-            with patch.object(exporter, 'configured_url', return_value=url):
+            with patch.object(exporter, 'configured_url', return_value=url), \
+                 patch.object(exporter, 'configured_token_file', return_value=''):
                 response = self.client.post('/v1/spans', json={'spans': self.spans()})
                 self.assertEqual(response.status_code, 200, response.text)
                 self.assertTrue(arrived.wait(3), 'OTLP stub did not receive actual exporter request')

@@ -678,6 +678,19 @@ class PgStore:
                 )
         return inserted
 
+    def claim_turn_observations(self, observations):
+        """Unique identity inserts arbitrate concurrent processes, not a Python lock."""
+        claimed = []
+        with self._connection() as db:
+            with db.cursor() as cur:
+                for trace, stage, host, seconds, start in observations:
+                    identity = 'otlp.turn-stage:' + trace + ':' + stage
+                    cur.execute('INSERT INTO latency_identities (id,start) VALUES (%s,%s) ON CONFLICT (id) DO NOTHING',
+                                (identity, start))
+                    if cur.rowcount:
+                        claimed.append((stage, host, seconds))
+        return claimed
+
     def turn_rows(self, traces):
         traces = sorted(set(traces))
         if not traces:

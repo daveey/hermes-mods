@@ -112,6 +112,9 @@ def metrics_url(url):
     # VictoriaTraces has /insert; single-node VictoriaMetrics does not.
     if path == '/insert/opentelemetry/v1/metrics':
         path = '/opentelemetry/v1/metrics'
+        if parsed.hostname in ('127.0.0.1', 'localhost') and parsed.port == 10428:
+            # The hub's pre-existing local traces exporter bypasses vmauth.
+            parsed = parsed._replace(netloc=parsed.hostname + ':8428')
     return urlunsplit(parsed._replace(path=path))
 
 

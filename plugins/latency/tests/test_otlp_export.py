@@ -235,6 +235,7 @@ class Config(Harness):
     def test_metrics_url_inference(self):
         infer = self.exporter.metrics_url
         self.assertEqual(infer('http://hub:8427/insert/opentelemetry/v1/traces'), 'http://hub:8427/opentelemetry/v1/metrics')
+        self.assertEqual(infer('http://127.0.0.1:10428/insert/opentelemetry/v1/traces'), 'http://127.0.0.1:8428/opentelemetry/v1/metrics')
         self.assertEqual(infer('https://c.example/v1/traces?x=1'), 'https://c.example/v1/metrics?x=1')
         self.assertEqual(infer('http://hub/custom'), '')
 
