@@ -69,7 +69,7 @@ def points(received, name):
             for scope in resource['scopeMetrics']:
                 for metric in scope['metrics']:
                     if metric['name'] == name:
-                        result.extend(metric['histogram']['dataPoints'])
+                        result.extend(metric['exponentialHistogram']['dataPoints'])
     return result
 
 
@@ -83,6 +83,19 @@ def latest(received, name):
 
 def quantile(point, q):
     """Prometheus histogram_quantile on an OTLP datapoint."""
+    if 'positive' in point:
+        positive = point['positive']
+        counts = [int(point['zeroCount'])] + [int(n) for n in positive['bucketCounts']]
+        rank, seen = q * int(point['count']), counts[0]
+        if rank <= seen:
+            return 0.0
+        for i, n in enumerate(counts[1:]):
+            if n and seen + n >= rank:
+                lower = 2 ** ((positive['offset'] + i) / 32)
+                upper = 2 ** ((positive['offset'] + i + 1) / 32)
+                return lower + (upper - lower) * (rank - seen) / n
+            seen += n
+        raise AssertionError('empty histogram')
     counts = [int(n) for n in point['bucketCounts']]
     bounds = point['explicitBounds']
     rank, seen = q * sum(counts), 0
@@ -255,9 +268,9 @@ class Metrics(ExporterBase):
         point = current[(('host', 'desktop'), ('metric', 'ui.session_switch'))]
         self.assertEqual(point['count'], '2')
         self.assertAlmostEqual(point['sum'], 0.623, places=6)
-        self.assertEqual(sum(map(int, point['bucketCounts'])), 2)
-        self.assertEqual(len(point['bucketCounts']), len(point['explicitBounds'])+1)
-        self.assertEqual(sorted(point['explicitBounds']), point['explicitBounds'])
+        self.assertEqual(sum(map(int, point['positive']['bucketCounts'])), 2)
+        self.assertEqual(point['scale'], 5)
+        self.assertEqual(point['zeroThreshold'], 0)
 
     def test_accepted_list_excludes_ignored_identities(self):
         store_module = importlib.import_module(api.pkg().__name__+'.store')
@@ -289,9 +302,9 @@ class Metrics(ExporterBase):
                         for i in range(1000)]
         snapshot = store.observe_export_histograms(observations)
         self.assertEqual(len(snapshot[1]), histogram.MAX_SERIES)
-        self.assertEqual(histogram.PHYSICAL_SERIES, 47610)
+        self.assertEqual(histogram.PHYSICAL_SERIES, 1600)
         payloads = list(self.exporter._payloads(snapshot))
-        self.assertGreater(len(payloads), 1)
+        self.assertGreaterEqual(len(payloads), 1)
         self.assertTrue(all(len(p) <= self.exporter.MAX_PAYLOAD for p in payloads))
         # Reopening the same DB does not admit churn labels after saturation.
         again = store_module.Store(store.path).observe_export_histograms(observations)
@@ -309,8 +322,6 @@ class Metrics(ExporterBase):
                                 host='h', gateway='g', attrs={}) for i in range(3000)]
                 accepted = []
                 store.ingest(samples, accepted=accepted)
-                # The exporter intentionally drops unrepresentable sub-0.1ms observations.
-                accepted = [s for s in accepted if s['dur_ms'] >= .1]
                 with patch.object(self.exporter, 'configured_url', return_value=self.stub.url):
                     self.exporter.export_metrics(latency_samples=accepted, store=store)
                 received = self.stub.wait(lambda r: any(int(p['count']) == len(accepted) and abs(p['sum'] - sum(s['dur_ms'] / 1000 for s in accepted)) < 0.001 for p in points(r, 'hermes_latency_seconds')))

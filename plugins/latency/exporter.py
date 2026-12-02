@@ -14,7 +14,6 @@ import threading
 from urllib.parse import urlsplit, urlunsplit
 from urllib.request import Request, build_opener, HTTPRedirectHandler, ProxyHandler
 
-from .histogram import BOUNDS, MAX_SERIES  # shared persistent admission budget
 from .otel import to_otlp
 
 MAX_PAYLOAD = 256 * 1024
@@ -192,14 +191,14 @@ def _payloads(snapshot):
             rows = [point for metric, point in chunk if metric == name]
             if rows:
                 metrics.append({'name': name, 'unit': 's',
-                                'histogram': {'aggregationTemporality': 2, 'dataPoints': rows}})
+                                'exponentialHistogram': {'aggregationTemporality': 2, 'dataPoints': rows}})
         yield json.dumps({'resourceMetrics': [{'resource': resource, 'scopeMetrics': [
             {'scope': {'name': 'hermes-latency'}, 'metrics': metrics}]}]},
             separators=(',', ':'), allow_nan=False).encode()
 
 
 def export_metrics(latency_samples=(), stage_observations=(), *, store=None):
-    """Best-effort OTLP histogram export of *newly accepted* observations only."""
+    """Accumulate newly accepted observations; export all persistent counters."""
     try:
         target = _target()
         endpoint = metrics_url(target[0]) if target else ''
