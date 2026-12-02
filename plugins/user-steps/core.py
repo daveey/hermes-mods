@@ -4269,8 +4269,8 @@ class ActionStore:
             lowered = str(exc).lower()
             busy = 'session is busy' in lowered
             owner_wait = not busy and any(m in lowered for m in _OWNER_WAIT_MARKERS)
-            failure_class = ('session_busy' if busy else 'owner_not_live' if owner_wait
-                             else getattr(exc, 'reason', type(exc).__name__))
+            failure_class = ('session_busy' if busy
+                             else getattr(exc, 'reason', None) or ('owner_not_live' if owner_wait else type(exc).__name__))
             error_text = {'class': type(exc).__name__, 'message': _redact_error(exc)}
         if not confirmed:
             import logging

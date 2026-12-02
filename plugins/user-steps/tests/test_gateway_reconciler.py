@@ -3,11 +3,26 @@ from __future__ import annotations
 
 import importlib.util
 import sqlite3
+import sys
 import types
 import uuid
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+def _ensure_plugins_module(monkeypatch):
+    try:
+        from hermes_cli import plugins
+        return plugins
+    except ImportError:
+        pkg = types.ModuleType("hermes_cli")
+        plugins = types.ModuleType("hermes_cli.plugins")
+        plugins._published_gateway_message_injector = None
+        pkg.plugins = plugins
+        monkeypatch.setitem(sys.modules, "hermes_cli", pkg)
+        monkeypatch.setitem(sys.modules, "hermes_cli.plugins", plugins)
+        return plugins
 
 
 def _load(name: str, filename: str):
@@ -81,7 +96,7 @@ def test_gateway_reconciler_inert_without_published_host_and_drains_local_sessio
     core = _load("_us_gw_rec_core", "core.py")
     reconciler = _load("_us_gw_rec_mod", "gateway_reconciler.py")
 
-    from hermes_cli import plugins
+    plugins = _ensure_plugins_module(monkeypatch)
     monkeypatch.setattr(plugins, "_published_gateway_message_injector", None)
 
     # Cold home + no gateway injector: zero files created, zero work done.
