@@ -142,6 +142,17 @@ def test_source_time_is_oldest_enabled_and_not_collection_time(tmp_path):
     assert '{provider=' in tm.collect(tmp_path, [r], Forecast(), 1250)
 
 
+def test_unavailable_accounts_do_not_poison_source_freshness(tmp_path):
+    r = row()
+    dead = dict(row()['usage']['accounts'][0], id='dead', state='unavailable', observed_at=None)
+    r['usage']['accounts'].append(dead)
+    for stamp in (None, 0, 600, float('nan'), 2000):
+        dead['observed_at'] = stamp
+        text = tm.collect(tmp_path, [r], Forecast(), 1234)
+        assert 'hermes_llm_quota_runway_seconds{provider="anthropic"} 14400' in text
+        assert 'hermes_llm_quota_observed_timestamp_seconds{provider="anthropic"} 1234\n' in text
+
+
 def test_retained_cache_does_not_append_history_as_new_observation(tmp_path):
     fc = tm.forecast_module()
     r = row()
