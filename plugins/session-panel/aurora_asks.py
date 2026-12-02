@@ -13,6 +13,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import runpy
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -20,6 +21,16 @@ from pathlib import Path
 from typing import Any, Iterable, Mapping, Optional
 
 log = logging.getLogger('session-panel')
+
+_REAL_URLOPEN = urllib.request.urlopen
+_AURORA_GUARD: Optional[dict[str, Any]] = None
+
+
+def _aurora_guard() -> dict[str, Any]:
+    global _AURORA_GUARD
+    if _AURORA_GUARD is None:
+        _AURORA_GUARD = runpy.run_path(str(Path(__file__).resolve().parents[1] / 'aurora_cp.py'))
+    return _AURORA_GUARD
 
 DEFAULT_CP_URL = 'http://127.0.0.1:8780'
 DEFAULT_TIMEOUT_S = 5.0
@@ -86,8 +97,12 @@ def _load_aurora_env_file(home: Optional[Path] = None, env: Optional[Mapping[str
     if h.parent.name == 'profiles':
         candidates.append(h.parent.parent / 'aurora-cp.env')
     merged: dict[str, str] = {}
+    guard = _aurora_guard()
+    pytest_blocked = guard['pytest_live_aurora_blocked']()
     # Parent home defaults first, profile-local overrides second.
     for env_path in reversed(candidates):
+        if pytest_blocked and not guard['env_files_allowed_under_pytest'](env_path.parent, filenames=('aurora-cp.env',)):
+            continue
         merged.update(_read_env_file_cached(env_path))
     return merged
 
@@ -503,6 +518,10 @@ class AuroraAsksClient:
         query: Optional[Mapping[str, Any]] = None,
         body: Optional[Mapping[str, Any]] = None,
     ) -> Any:
+        if urllib.request.urlopen is _REAL_URLOPEN:
+            refusal = _aurora_guard()['live_cp_refusal_message'](self.base_url)
+            if refusal:
+                raise AuroraAsksError(None, refusal)
         url = f'{self.base_url}{path}'
         if query:
             params = {

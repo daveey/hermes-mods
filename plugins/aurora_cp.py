@@ -22,11 +22,15 @@ from __future__ import annotations
 
 import json
 import os
+import sys
+from collections.abc import Mapping
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Optional
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlparse
 from urllib.request import Request, urlopen
+
+_REAL_URLOPEN = urlopen
 
 TRUTHY = frozenset({"1", "true", "yes", "on"})
 FALSY = frozenset({"0", "false", "no", "off"})
@@ -42,6 +46,117 @@ TOKEN_KEYS = (
     "HERMES_CP_API_TOKEN",
     "HERMES_CONTROL_PLANE_TOKEN",
 )
+
+
+def pytest_live_aurora_blocked(env: Optional[Mapping[str, str]] = None) -> bool:
+    """Return True inside pytest (or a pytest child process) unless ``HERMES_AURORA_ALLOW_IN_PYTEST=1``."""
+    src = os.environ if env is None else env
+    if str(src.get("HERMES_AURORA_ALLOW_IN_PYTEST") or "").strip().lower() in TRUTHY:
+        return False
+    if src.get("PYTEST_CURRENT_TEST") or src.get("PYTEST_VERSION") or src.get("HERMES_TEST_ISOLATION"):
+        return True
+    if env is not None:
+        return False
+    try:
+        from hermes_state_guard import _has_pytest_ancestor
+        return bool(_has_pytest_ancestor())
+    except Exception:
+        return False
+
+
+def is_live_control_plane_url(base_url: str) -> bool:
+    """Return True when *base_url* targets the live production CP (port 8780, non-loopback, or malformed)."""
+    try:
+        parsed = urlparse(base_url)
+        host = (parsed.hostname or "").strip().lower()
+        port = parsed.port
+    except ValueError:
+        return True
+    if not host or host not in ("127.0.0.1", "localhost", "::1"):
+        return True
+    return port in (None, 8780)
+
+
+def is_live_postgres_dsn(dsn: str) -> bool:
+    """Return True when *dsn* targets a live/default Postgres DB (non-loopback, malformed, or live hermes_local)."""
+    try:
+        parsed = urlparse(dsn)
+        host = (parsed.hostname or "").strip().lower()
+        port = parsed.port
+        dbname = (parsed.path or "").lstrip("/").lower()
+    except ValueError:
+        return True
+    if not host or host not in ("127.0.0.1", "localhost", "::1"):
+        return True
+    if dbname in ("", "hermes", "hermes_local", "postgres") and port in (None, 5432):
+        return True
+    return False
+
+
+def _account_hermes_root() -> Optional[Path]:
+    if sys.platform == "win32":
+        return None
+    try:
+        import pwd
+        return (Path(pwd.getpwuid(os.getuid()).pw_dir) / ".hermes").resolve()
+    except Exception:
+        return None
+
+
+def protected_default_hermes_roots(default_home: Optional[Path] = None) -> list[Path]:
+    """Return default ~/.hermes roots that pytest must never fall back to for live CP env/tokens."""
+    roots: list[Path] = []
+    base = default_home if default_home is not None else (Path.home() / ".hermes")
+    abs_p = Path(os.path.abspath(str(base)))
+    roots.append(abs_p)
+    try:
+        res_p = abs_p.resolve()
+        if res_p not in roots:
+            roots.append(res_p)
+    except OSError:
+        pass
+    acct = _account_hermes_root()
+    if acct is not None and acct not in roots:
+        roots.append(acct)
+    return roots
+
+
+def env_files_allowed_under_pytest(
+    raw_home: Optional[str | Path],
+    default_home: Optional[Path] = None,
+    filenames: tuple[str, ...] = (".env", "aurora-cp.env"),
+) -> bool:
+    """Return True when *raw_home* is an isolated non-default dir whose env files do not alias ~/.hermes."""
+    if not raw_home:
+        return False
+    raw_str = str(raw_home).strip()
+    if not raw_str:
+        return False
+    protected = protected_default_hermes_roots(default_home)
+    raw_abs = Path(os.path.abspath(os.path.expanduser(raw_str)))
+    if raw_abs in protected:
+        return False
+    try:
+        if raw_abs.resolve() in protected:
+            return False
+        for fname in filenames:
+            cand = raw_abs / fname
+            if cand.exists() and any(cand.resolve() == (r / fname) for r in protected):
+                return False
+    except OSError:
+        return False
+    return True
+
+
+def live_cp_refusal_message(target: str) -> Optional[str]:
+    """Return a refusal error message if *target* is a live CP URL inside pytest, else None."""
+    if not (pytest_live_aurora_blocked() and is_live_control_plane_url(target)):
+        return None
+    return (
+        f"Refusing live Aurora Control Plane call ({target}) inside pytest. "
+        "Mock the HTTP transport, bind a test server on an ephemeral loopback port, "
+        "or set HERMES_AURORA_ALLOW_IN_PYTEST=1."
+    )
 
 
 def read_env_file(path: Path) -> dict[str, str]:
@@ -77,7 +192,10 @@ def config(
     """Return ``(base_url, token)`` when Aurora Control Plane reads are enabled, else ``None``."""
     if opt_out_env and os.environ.get(opt_out_env, "").strip().lower() in FALSY:
         return None
-    env_file = read_env_file(Path(root) / "aurora-cp.env") if root is not None else {}
+    allow_env = True
+    if root is not None and pytest_live_aurora_blocked():
+        allow_env = env_files_allowed_under_pytest(root, filenames=("aurora-cp.env",))
+    env_file = read_env_file(Path(root) / "aurora-cp.env") if (root is not None and allow_env) else {}
 
     def _get(key: str) -> str:
         return (os.environ.get(key) or env_file.get(key) or "").strip()
@@ -99,6 +217,10 @@ def get(
     timeout: float = 5.0,
 ) -> dict[str, Any]:
     """Perform an authenticated JSON ``GET`` against the Aurora Control Plane."""
+    if urlopen is _REAL_URLOPEN:
+        refusal = live_cp_refusal_message(base_url)
+        if refusal:
+            raise RuntimeError(refusal)
     url = base_url.rstrip("/") + path
     if params:
         qs = urlencode({k: v for k, v in params.items() if v is not None})

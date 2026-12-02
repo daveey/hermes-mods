@@ -24,6 +24,7 @@ class CPHTTPError(RuntimeError):
 
 
 _SHARED: Optional[dict[str, Any]] = None
+_REAL_URLOPEN = urllib.request.urlopen
 
 
 def _shared() -> dict[str, Any]:
@@ -85,8 +86,12 @@ def aurora_runners_config(path: Path | str) -> Optional[tuple[str, str, str]]:
     if custom_ns:
         namespace = custom_ns
 
-    hermes_root = Path(os.environ.get("HERMES_HOME", "").strip() or (Path.home() / ".hermes")).expanduser()
-    dot_env = read_env_file(hermes_root / ".env") if is_live else {}
+    raw_home = os.environ.get("HERMES_HOME", "").strip()
+    hermes_root = Path(raw_home or (Path.home() / ".hermes")).expanduser()
+    allow_env_files = True
+    if shared["pytest_live_aurora_blocked"]():
+        allow_env_files = shared["env_files_allowed_under_pytest"](raw_home)
+    dot_env = read_env_file(hermes_root / ".env") if (is_live and allow_env_files) else {}
     primary_raw = (
         os.environ.get("HERMES_AURORA_PRIMARY", "").strip().lower()
         or os.environ.get("HERMES_AURORA_STORES", "").strip().lower()
@@ -96,7 +101,7 @@ def aurora_runners_config(path: Path | str) -> Optional[tuple[str, str, str]]:
     if not force and primary_raw not in truthy:
         return None
 
-    cp_env = read_env_file(hermes_root / "aurora-cp.env")
+    cp_env = read_env_file(hermes_root / "aurora-cp.env") if allow_env_files else {}
 
     def _first(source: Any, keys: tuple[str, ...]) -> str:
         return next((v for v in ((source.get(k) or "").strip() for k in keys) if v), "")
@@ -132,6 +137,10 @@ class RunnersCPClient:
         params: Optional[dict[str, Any]] = None,
         timeout: Optional[float] = None,
     ) -> dict[str, Any]:
+        if urllib.request.urlopen is _REAL_URLOPEN:
+            refusal = _shared()["live_cp_refusal_message"](self.base_url)
+            if refusal:
+                raise CPHTTPError(0, refusal)
         url = f"{self.base_url}{endpoint}"
         if params:
             clean = {k: v for k, v in params.items() if v is not None}
