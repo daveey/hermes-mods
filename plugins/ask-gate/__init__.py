@@ -1215,7 +1215,7 @@ def _structural_ask_gate(session_id: str, tool_name: str, args: dict) -> dict | 
         return {"action": "block", "message": "ask-gate: human_request cannot accompany dependency/time/transient blocks."}
     if tool_name == "kanban_create" and args.get("initial_status") != "blocked":
         return {"action": "block", "message": "ask-gate: human_request requires initial_status=blocked on creation."}
-    gaps = core.structural_ask_gaps(payload)
+    gaps = core.structural_ask_gaps(payload, tool_name=tool_name)
     if gaps:
         core.log_event("l3_structural_ask_held", tool=tool_name, session=session_id, missing=gaps)
         return {"action": "block", "message": "ask-gate: structural ask refused: " + "; ".join(gaps)}

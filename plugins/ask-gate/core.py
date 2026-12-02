@@ -1513,11 +1513,18 @@ def is_structural_ask(value: Any, *, tool_name: str = "") -> bool:
     return any(k in value for k in ("situation", "tried", "ask_kind"))
 
 
-def structural_ask_gaps(value: Any) -> list[str]:
+def structural_ask_gaps(value: Any, *, tool_name: str = "") -> list[str]:
     """Structural validation gaps for ``kanban_ask_human`` / structured ``human_request`` (zero prose regexes)."""
     if not isinstance(value, dict):
         return ["ask payload must be an object"]
     gaps: list[str] = []
+    if tool_name == "kanban_ask_human":
+        raw_title = value.get("title")
+        if not isinstance(raw_title, str) or not raw_title.strip():
+            gaps.append("title must be a non-empty string")
+        raw_ak = value.get("ask_kind")
+        if not isinstance(raw_ak, str) or not raw_ak.strip():
+            gaps.append("ask_kind must be a non-empty string")
     for req_key in ("situation", "tried", "why_human"):
         raw = value.get(req_key)
         if not isinstance(raw, str) or not raw.strip():
@@ -1525,27 +1532,43 @@ def structural_ask_gaps(value: Any) -> list[str]:
     ask_kind = str(value.get("ask_kind") or "").strip()
     if ask_kind and ask_kind not in VALID_STRUCTURAL_ASK_KINDS:
         gaps.append(f"ask_kind must be one of {sorted(VALID_STRUCTURAL_ASK_KINDS)} (got {ask_kind!r})")
-    if "choices" in value and value["choices"] is not None:
-        choices = value["choices"]
+    rec_cid = str(value.get("recommended_choice_id") or "").strip()
+    has_choices_key = "choices" in value and value["choices"] is not None
+    effective_kind = ask_kind or ("decision" if has_choices_key else "")
+    if effective_kind == "decision" or has_choices_key:
+        choices = value.get("choices")
         if isinstance(choices, list) and len(choices) == 0 and ask_kind in ("physical_step", "user_terminal", "free_text"):
             pass
         elif not isinstance(choices, list) or len(choices) < 2:
             gaps.append("choices must contain at least 2 options")
         else:
+            seen_ids: set[str] = set()
+            rec_count = 0
             for idx, item in enumerate(choices):
                 if not isinstance(item, dict):
                     gaps.append(f"choices[{idx}] must be an object")
                     continue
-                if not str(item.get("label") or item.get("id") or "").strip():
+                cid = str(item.get("id") or "").strip()
+                label = str(item.get("label") or "").strip()
+                if not cid:
+                    gaps.append(f"choices[{idx}] must have a non-empty id")
+                elif cid in seen_ids:
+                    gaps.append(f"choices[{idx}] has duplicate choice id: {cid!r}")
+                else:
+                    seen_ids.add(cid)
+                if not label:
                     gaps.append(f"choices[{idx}] must have a non-empty label")
                 if not str(item.get("consequence") or "").strip():
                     gaps.append(f"choices[{idx}] must have a non-empty consequence")
                 ca = str(item.get("choice_action") or "").strip()
                 if ca and ca not in VALID_CHOICE_ACTIONS:
                     gaps.append(f"choices[{idx}].choice_action invalid: {ca!r}")
-            rec_count = sum(1 for item in choices if isinstance(item, dict) and item.get("recommended") is True)
-            if rec_count != 1:
-                gaps.append(f"choices must mark exactly 1 option with recommended=True (got {rec_count})")
+                if item.get("recommended") is True or (rec_cid and cid == rec_cid):
+                    rec_count += 1
+            if rec_cid and rec_cid not in seen_ids:
+                gaps.append(f"recommended_choice_id {rec_cid!r} does not match any choice id")
+            elif rec_count != 1:
+                gaps.append(f"choices must mark exactly 1 recommended option via recommended=True or recommended_choice_id (got {rec_count})")
     return gaps
 
 

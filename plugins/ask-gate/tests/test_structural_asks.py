@@ -103,6 +103,7 @@ def test_structural_ask_rejects_missing_required_fields_and_invalid_choices(tmp_
     # Choice missing consequence or != 1 recommended=True rejected.
     no_rec = {
         **_valid_structural_ask(),
+        "recommended_choice_id": None,
         "choices": [
             {"id": "a", "label": "Opt A", "consequence": "", "recommended": False},
             {"id": "b", "label": "Opt B", "consequence": "Does B", "recommended": False},
@@ -111,4 +112,50 @@ def test_structural_ask_rejects_missing_required_fields_and_invalid_choices(tmp_
     res_norec = ag.pre_tool_call("kanban_ask_human", no_rec, session_id="sess-struct-2")
     assert res_norec is not None
     assert "choices[0] must have a non-empty consequence" in res_norec["message"]
-    assert "recommended=True" in res_norec["message"]
+    assert "recommended=True or recommended_choice_id" in res_norec["message"]
+
+    # Mismatched recommended_choice_id rejected.
+    bad_rec_id = {**_valid_structural_ask(), "recommended_choice_id": "nonexistent_id"}
+    res_bad_rec = ag.pre_tool_call("kanban_ask_human", bad_rec_id, session_id="sess-struct-2")
+    assert res_bad_rec is not None
+    assert "recommended_choice_id 'nonexistent_id' does not match any choice id" in res_bad_rec["message"]
+
+    # Choice-less 'decision' ask rejected even when choices key is omitted.
+    decision_without_choices = {k: v for k, v in _valid_structural_ask().items() if k != "choices"}
+    res_no_choices = ag.pre_tool_call("kanban_ask_human", decision_without_choices, session_id="sess-struct-2")
+    assert res_no_choices is not None
+    assert "choices must contain at least 2 options" in res_no_choices["message"]
+
+    # Missing title or ask_kind on kanban_ask_human rejected.
+    no_title_or_kind = {k: v for k, v in _valid_structural_ask().items() if k not in ("title", "ask_kind")}
+    res_missing_meta = ag.pre_tool_call("kanban_ask_human", no_title_or_kind, session_id="sess-struct-2")
+    assert res_missing_meta is not None
+    assert "title must be a non-empty string" in res_missing_meta["message"]
+    assert "ask_kind must be a non-empty string" in res_missing_meta["message"]
+
+    # Choice missing id (even with label present) rejected.
+    missing_choice_id = {
+        **_valid_structural_ask(),
+        "choices": [
+            {"label": "Run supervised test", "consequence": "Restarts Desktop once", "recommended": True},
+            {"id": "drop", "label": "Accept gap", "consequence": "Closes card", "recommended": False},
+        ],
+    }
+    res_missing_id = ag.pre_tool_call("kanban_ask_human", missing_choice_id, session_id="sess-struct-2")
+    assert res_missing_id is not None
+    assert "choices[0] must have a non-empty id" in res_missing_id["message"]
+
+
+def test_recommended_choice_id_without_per_choice_recommended_bool_passes(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setenv("ASK_GATE_NO_PREWARM", "1")
+    ag = _load_pkg()
+    monkeypatch.setattr(ag, "LLM", lambda *a, **kw: pytest.fail("must not call LLM judge"))
+
+    payload = _valid_structural_ask()
+    payload["recommended_choice_id"] = "ship"
+    payload["choices"] = [
+        {k: v for k, v in c.items() if k != "recommended"}
+        for c in payload["choices"]
+    ]
+    assert ag.pre_tool_call("kanban_ask_human", payload, session_id="sess-struct-3") is None
