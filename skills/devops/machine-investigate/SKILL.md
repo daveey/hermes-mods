@@ -68,6 +68,15 @@ For a timed-out native disk-image fixture, map `hdiutil info -plist` image-path,
 7. Write the diagnosis with the `five-whys` skill: every why cites evidence from the report; stop at a
    process/guard/design gap.
 
+## Fleet stall cards (worker-scaler fleet_stall)
+
+A "Fleet stall: N machines up but not reporting metrics" card can arrive with an empty body. Read the members and
+ages from the scaler host's journal (`journalctl --user -u hermes-worker-scaler.service -n 300`, notes `fleet stall: ...`).
+That alarm reads legacy Board-registry metrics, which only the Kanban sync watcher sends; a gateway logging
+`kanban sync watcher: disabled (HERMES_AURORA_KANBAN=1)` never refreshes them. Check that line in each member's
+agent.log/gateway.log and the Aurora CP `GET /v1/workers` metrics before treating it as a real stall. A
+`courier_card ... request_id_conflict` every tick after a successful filing is a ledger-record defect, not a new incident.
+
 ## Live gateway stacks and restarts
 
 Never signal a live Hermes gateway, its launcher/wrapper, or a Desktop serve/dashboard backend,
