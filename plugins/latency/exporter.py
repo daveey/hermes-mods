@@ -124,7 +124,8 @@ def _run():
             headers = {'Content-Type': 'application/json'}
             if urlsplit(url).path.endswith('/v1/metrics'):
                 from .otlp_metrics import encode
-                body = encode(json.loads(body))
+                if body.startswith(b'{'):
+                    body = encode(json.loads(body))
                 headers['Content-Type'] = 'application/x-protobuf'
             if token_file:
                 token = read_token(token_file)
@@ -214,7 +215,7 @@ def _payloads(snapshot):
             separators=(',', ':'), allow_nan=False).encode()
 
 
-def export_metrics(latency_samples=(), stage_observations=(), *, store=None):
+def export_metrics(latency_samples=(), stage_observations=(), *, store=None, aggregation_store=None):
     """Accumulate newly accepted observations; export all persistent counters."""
     try:
         target = _target()
@@ -236,7 +237,9 @@ def export_metrics(latency_samples=(), stage_observations=(), *, store=None):
         path = configured_state_file()
         if path is None:
             return False
-        if path:
+        if aggregation_store is not None:
+            store = aggregation_store
+        elif path:
             from .store import Store
             store = Store(path)
         snapshot = store.observe_export_histograms(observations)
@@ -248,6 +251,25 @@ def export_metrics(latency_samples=(), stage_observations=(), *, store=None):
         return False
 
 
+def export_canonical(store, now):
+    """Explicit authoritative-Ledger publisher; never redirected to counter state."""
+    try:
+        from hermes_cli.config import load_config
+        if (load_config().get('latency') or {}).get('otlp_export_ledger_window') is not True:
+            return False
+        target = _target()
+        endpoint = metrics_url(target[0]) if target else ''
+        if not endpoint:
+            return False
+        from . import canonical
+        until = int(now // 60) * 60
+        body = canonical.encode(canonical.payload(canonical.snapshot(store, until, now)))
+        # One bounded queue item per complete snapshot; no partial chunk success.
+        return _submit(endpoint, body, target[1])
+    except Exception:
+        return False
+
+
 def export_accepted(store, samples=(), turns=()):
     """Export histogram observations for rows a store call newly accepted.
 
@@ -255,12 +277,25 @@ def export_accepted(store, samples=(), turns=()):
     and the HTTP/journal double door can never add an observation twice.
     """
     try:
+        # No claims when export is disabled. The aggregation domain owns replay
+        # identities as well as counters, including copied cross-home journals.
+        if not _target():
+            return False
+        path = configured_state_file()
+        if path is None:
+            return False
+        aggregation = store
+        if path:
+            from .store import Store
+            aggregation = Store(path)
+        samples = aggregation.claim_export_samples(samples)
         observed = []
         if turns:
             from . import turn_stages
-            observed = turn_stages.new_stage_observations(store, turns)
+            observed = turn_stages.new_stage_observations(store, turns, claim_store=aggregation)
         if samples or observed:
-            return export_metrics(latency_samples=samples, stage_observations=observed, store=store)
+            return export_metrics(latency_samples=samples, stage_observations=observed,
+                                  store=store, aggregation_store=aggregation)
     except Exception:
         pass
     return False

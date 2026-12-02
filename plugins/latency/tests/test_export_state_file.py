@@ -9,6 +9,17 @@ from test_histogram_state import exporter, store_module, histogram
 
 
 class SharedState(unittest.TestCase):
+    def test_shared_export_claim_retention_does_not_prune_ledger_ids(self):
+        now = __import__('time').time()
+        with tempfile.TemporaryDirectory() as root:
+            store = store_module.Store(Path(root) / 'host.sqlite')
+            with store._connection() as db:
+                db.execute('INSERT INTO identities VALUES (?,?)', ('otlp.sample:expired', now - 91 * 86400))
+                db.execute('INSERT INTO identities VALUES (?,?)', ('ordinary', now - 91 * 86400))
+            store.claim_export_samples([])
+            with store._connection() as db:
+                self.assertEqual(db.execute('SELECT id FROM identities ORDER BY id').fetchall(), [('ordinary',)])
+
     def test_two_run_homes_share_origin_counters_and_idle_repair(self):
         with tempfile.TemporaryDirectory() as root:
             root = Path(root)

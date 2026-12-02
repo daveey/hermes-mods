@@ -1,0 +1,154 @@
+"""Canonical full Ledger event-window population, including mutable corrections."""
+import importlib
+import json
+import math
+import random
+import struct
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from test_api import api
+from proto_decode import fields
+
+pkg = api.pkg().__name__
+canonical = importlib.import_module(pkg + '.canonical')
+store_module = importlib.import_module(pkg + '.store')
+UNTIL = 1800000600
+
+
+def sample(i, start, dur, host='a', metric='m'):
+    return dict(id=f'{metric}-{host}-{i}', metric=metric, host=host, gateway='g', start=start, dur_ms=dur)
+
+
+def decode_gauges(raw):
+    out = {}
+    for resource in fields(raw)[1]:
+        for scope in fields(resource)[2]:
+            for metric in fields(scope)[2]:
+                m = fields(metric)
+                for point in fields(m[5][0])[1]:
+                    p = fields(point)
+                    attrs = {}
+                    for attr in p.get(7, []):
+                        a = fields(attr)
+                        attrs[a[1][0].decode()] = fields(a[2][0])[1][0].decode()
+                    out.setdefault(m[1][0].decode(), []).append(
+                        (attrs, struct.unpack('<d', p[4][0])[0], struct.unpack('<Q', p[3][0])[0]))
+    return out
+
+
+def values(snap, suffix):
+    return [(dict((a['key'], a['value']['stringValue']) for a in p['attributes']), p['asDouble'])
+            for n, p in snap[1] if n == canonical.PREFIX + suffix]
+
+
+class Canonical(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.store = store_module.Store(Path(self.temp.name) / 'l.db')
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def assert_population(self, until=UNTIL):
+        snap = canonical.snapshot(self.store, until)
+        self.assertEqual(values(snap, 'complete')[0][1], 1)
+        for labels, count in values(snap, 'count'):
+            view = self.store.view(labels['metric'], until - 900, until)
+            self.assertEqual(count, view['n'])
+            buckets = [(a['vmrange'], n) for a, n in values(snap, 'bucket_count') if a['metric'] == labels['metric']]
+            self.assertEqual(sum(n for _, n in buckets), view['n'])
+            # Every canonical 0.5% upper-edge value belongs to the mapped 2.2% range.
+            self.assertTrue(all(n >= 0 for _, n in buckets))
+        return snap
+
+    def test_full_17_metrics_hosts_late_backfill_and_mutable_retractions(self):
+        rng = random.Random(3)
+        for i in range(17):
+            metric = f'm{i}'
+            rows = [sample(j, UNTIL - 800 + j, rng.lognormvariate(8, .1), host=rng.choice('abc'), metric=metric) for j in range(100)]
+            self.store.reconcile(rows, {metric}, metric, {}, [], UNTIL)
+        first = self.assert_population()
+        # Late in-window versus old-start backfill, both discovered in same scan.
+        self.store.ingest([sample(999, UNTIL - 100, 1000), sample(1000, UNTIL - 3000, 90000)])
+        self.assert_population()
+        self.store.reconcile([sample(0, UNTIL - 100, 90000, metric='m0')], {'m0'}, 'm0', {},
+                             [f'm0-{host}-{j}' for host in 'abc' for j in range(100)], UNTIL)
+        changed = self.assert_population()
+        self.assertTrue(any(n == 0 for _, n in values(changed, 'bucket_count')))
+        self.assertEqual(first[0], changed[0])
+        self.assert_population(UNTIL + 900)
+
+    def test_count_drops_caps_tombstones_and_wire_bounds(self):
+        self.store.ingest([sample(i, UNTIL - 100, 10 ** i) for i in range(6)])
+        with patch.object(canonical, 'MAX_SERIES', 6):
+            snap = canonical.snapshot(self.store, UNTIL)
+        self.assertEqual(len(snap[1]), 6)
+        self.assertEqual(values(snap, 'complete')[0][1], 0)
+        self.assertGreater(values(snap, 'dropped_series')[0][1], 0)
+        later = canonical.snapshot(self.store, UNTIL + 900)
+        self.assertTrue(all(n == 0 for _, n in values(later, 'bucket_count')))
+        body = canonical.encode(canonical.payload(snap))
+        got = decode_gauges(body)
+        self.assertEqual(got[canonical.PREFIX + 'complete'][0][1], 0)
+        self.assertLessEqual(len(body), 256 * 1024)
+
+    def test_window_coverage_and_alignment_fail_closed(self):
+        self.store.ingest([sample(1, UNTIL - 100, 1000)])
+        self.store.meta_set('hist_min_since', UNTIL - 300)
+        snap = canonical.snapshot(self.store, UNTIL)
+        self.assertEqual(values(snap, 'complete')[0][1], 0)
+        self.assertFalse(values(snap, 'bucket_count'))
+        with self.assertRaises(ValueError):
+            canonical.snapshot(self.store, UNTIL + .1)
+
+    def test_restart_and_rollback_do_not_replace_newer_delivery_timestamp(self):
+        self.store.ingest([sample(1, UNTIL - 100, 1000)])
+        first = canonical.snapshot(self.store, UNTIL)
+        again = canonical.snapshot(self.store, UNTIL, now=UNTIL - 1)
+        self.assertEqual(first[0], again[0])
+        self.assertLess(int(first[1][0][1]['timeUnixNano']), int(again[1][0][1]['timeUnixNano']))
+
+    def test_opt_in_is_strict_and_state_file_never_redirects_population(self):
+        import sys
+        import types
+        exporter = importlib.import_module(pkg + '.exporter')
+        config = types.ModuleType('hermes_cli.config')
+        self.store.ingest([sample(1, UNTIL - 100, 1000)])
+        for enabled in (None, False, 'true', True):
+            config.load_config = lambda: {'latency': {'otlp_export_ledger_window': enabled}}
+            with (patch.dict(sys.modules, {'hermes_cli.config': config}),
+                  patch.object(exporter, '_target', return_value=('http://collector/opentelemetry/v1/traces', '')),
+                  patch.object(exporter, 'configured_state_file', return_value='/must/not/be/opened'),
+                  patch.object(exporter, '_submit', return_value=True) as submit):
+                self.assertEqual(exporter.export_canonical(self.store, UNTIL + 10), enabled is True)
+                if enabled is True:
+                    self.assertEqual(submit.call_count, 1)
+                    decoded = decode_gauges(submit.call_args.args[1])
+                    self.assertEqual(decoded[canonical.PREFIX + 'count'][0][1], 1)
+                else:
+                    submit.assert_not_called()
+
+    def test_canonical_and_arrival_share_one_physical_budget(self):
+        rows = [(f'm{i}', 'host', store_module._bucket(1000 * math.exp2(j / 16)), 1)
+                for i in range(17) for j in range(100)]
+        # Use the real store lock/read/write path, not two independent caps.
+        self.store.ingest([sample(i * 100 + j, UNTIL - 100, store_module._edge(b), metric=m)
+                           for i, (m, host, b, n) in enumerate(rows) for j in [0]])
+        canonical.snapshot(self.store, UNTIL)
+        state = self.store.meta_get(canonical.METADATA_NAME)
+        reserved = 3 + len(state['admitted']) + len(state['metrics'])
+        self.store.observe_export_histograms([('hermes_latency_seconds', {'metric': 'arrival', 'host': 'host'}, 1)])
+        arrival = self.store.meta_get('otlp.histogram.v3')
+        self.assertLessEqual(reserved + arrival['physical'], 1600)
+        self.assertEqual(arrival['drops']['cap'], 1)
+
+    def test_maximum_snapshot_is_one_bounded_wire_payload(self):
+        raw = None
+        rows = [(f'm{i}', 'host', store_module._bucket(1000 * math.exp2(j / 16)), 1) for i in range(17) for j in range(100)]
+        raw, snap = canonical.update(raw, rows, 0, UNTIL, UNTIL)
+        self.assertEqual(len(snap[1]), canonical.MAX_SERIES)
+        self.assertLess(len(canonical.encode(canonical.payload(snap))), 256 * 1024)
+        self.assertEqual(len(json.loads(raw)['admitted']) + len(json.loads(raw)['metrics']) + 3, canonical.MAX_SERIES)

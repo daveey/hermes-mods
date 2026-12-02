@@ -170,8 +170,8 @@ class Store:
                        ('hist_min_since', json.dumps(time.time() if existed else 0)))
 
     @contextmanager
-    def _connection(self):
-        db = sqlite3.connect(str(self.path), timeout=30)
+    def _connection(self, timeout=30):
+        db = sqlite3.connect(str(self.path), timeout=timeout)
         try:
             with db:
                 yield db
@@ -491,6 +491,34 @@ class Store:
                        '(SELECT rowid FROM turn_spans ORDER BY start DESC,rowid DESC LIMIT ?)', (max_traces * 10,))
         return inserted
 
+    def canonical_export_snapshot(self, until, now):
+        from . import canonical
+        db = sqlite3.connect(str(self.path), timeout=0.25)
+        try:
+            with db:
+                db.execute('BEGIN IMMEDIATE')
+                row = db.execute('SELECT value FROM metadata WHERE key=?', (canonical.METADATA_NAME,)).fetchone()
+                coverage = db.execute("SELECT value FROM metadata WHERE key='hist_min_since'").fetchone()
+                hist = self._export_budget(db)
+                rows = db.execute('SELECT metric,host,bucket,SUM(n) FROM hist_min WHERE minute>=? AND minute<? '
+                                  'GROUP BY metric,host,bucket', (until - canonical.WINDOW_SECONDS, until)).fetchall()
+                raw, snapshot = canonical.update(row[0] if row else None, rows,
+                    json.loads(coverage[0]) if coverage else 0, until, now, 1600 - hist)
+                db.execute('INSERT OR REPLACE INTO metadata VALUES (?,?)', (canonical.METADATA_NAME, raw))
+            return snapshot
+        finally:
+            db.close()
+
+    @staticmethod
+    def _export_budget(db, canonical=False):
+        from . import canonical as ledger_window, histogram
+        key = ledger_window.METADATA_NAME if canonical else histogram.METADATA_NAME
+        row = db.execute('SELECT value FROM metadata WHERE key=?', (key,)).fetchone()
+        if not row:
+            return 0
+        state = json.loads(row[0])
+        return 3 + len(state['admitted']) + len(state['metrics']) if canonical else state['physical']
+
     def observe_export_histograms(self, observations):
         """Persist bounded shared counters before returning an immutable snapshot."""
         from . import histogram
@@ -500,16 +528,34 @@ class Store:
             with db:
                 db.execute('BEGIN IMMEDIATE')
                 row = db.execute('SELECT value FROM metadata WHERE key=?', (histogram.METADATA_NAME,)).fetchone()
-                raw, snapshot = histogram.update(row[0] if row else None, observations)
+                raw, snapshot = histogram.update(row[0] if row else None, observations, 1600 - self._export_budget(db, canonical=True))
                 db.execute('INSERT OR REPLACE INTO metadata VALUES (?,?)', (histogram.METADATA_NAME, raw))
             return snapshot
         finally:
             db.close()
 
+    @staticmethod
+    def _prune_export_claims(db):
+        # The host-wide counter DB has no ordinary Ledger sampler/prune owner.
+        # Keep replay retention at the same 90d as Ledger identities.
+        db.execute("DELETE FROM identities WHERE start<? AND (id GLOB 'otlp.sample:*' OR id GLOB 'otlp.turn-stage:*')",
+                   (time.time() - RETENTION_SECONDS,))
+
+    def claim_export_samples(self, samples):
+        claimed = []
+        with self._connection(timeout=0.25) as db:
+            self._prune_export_claims(db)
+            for sample in samples:
+                if db.execute('INSERT OR IGNORE INTO identities VALUES (?,?)',
+                    ('otlp.sample:' + sample['id'], sample['start'])).rowcount:
+                    claimed.append(sample)
+        return claimed
+
     def claim_turn_observations(self, observations):
         """Persist replay claims separately from the bounded turn projection."""
         claimed = []
-        with self._connection() as db:
+        with self._connection(timeout=0.25) as db:
+            self._prune_export_claims(db)
             for trace, stage, host, seconds, start in observations:
                 identity = 'otlp.turn-stage:' + trace + ':' + stage
                 if db.execute('INSERT OR IGNORE INTO identities VALUES (?,?)', (identity, start)).rowcount:

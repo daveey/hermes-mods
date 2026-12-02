@@ -319,11 +319,13 @@ converted to seconds. Only metrics with samples are exposed.
 
 ### Optional exporter — off by default
 
-Settings (both default empty; empty URL means no outbound request):
+Settings (empty URL means no outbound request):
 
 | Key | Meaning |
 | --- | --- |
 | `latency.otlp_export_url` | OTLP/HTTP **traces** endpoint, e.g. `http://collector:8427/insert/opentelemetry/v1/traces`. Embedded credentials (`user:pw@`) are refused; use the token file. |
+| `latency.otlp_export_ledger_window` | Boolean, default `false`. Publish canonical full-Ledger 15m window gauges from this persistent Ledger only; enable only after origin/population inventory. |
+| `latency.otlp_export_state_file` | Optional absolute durable host-wide SQLite path for arrival counters AND replay claims (not canonical Ledger data). |
 | `latency.otlp_export_token_file` | Absolute path of a file holding one bearer token. Sent as `Authorization: Bearer …` to both endpoints. |
 
 Configure with `hermes config set latency.otlp_export_url <collector-url>` only
@@ -344,7 +346,7 @@ transport, serialization or thread-start failures drop export, never
 ingestion; cache invalidation precedes export. No exporter credentials, URL
 query, prompts or response bodies are logged. No OTel SDK dependency.
 
-**Histogram metrics** (OTLP protobuf, unit `s`, *cumulative* temporality, resource
+**Arrival-stream histogram diagnostics** (NOT canonical Ledger parity; OTLP protobuf, unit `s`, *cumulative* temporality, resource
 `service.name=hermes-latency` plus a **persistent store** `service.instance.id`):
 
 - `hermes_latency_seconds{metric,host}` — every duration newly admitted to the
@@ -362,7 +364,12 @@ store**, not in Python process memory. For ephemeral run homes, configure
 `latency.otlp_export_state_file` to an absolute, durable host-wide SQLite path
 with `hermes config set`. All run/profile configs for that host must select the
 same path and ingress source class; otherwise each home creates another stream.
-This redirects only histogram counters, not the Ledger or its replay identities.
+This redirects histogram counters and export replay claims together, not the
+canonical Ledger population. Copied cross-home journals with the same immutable
+IDs cannot increment this shared counter domain twice. Distinct databases,
+rewritten IDs, or changed ingress source classes are NOT a global exactly-once
+guarantee. Split turn fragments still join in their authoritative Ledger;
+fragments split across independent Ledgers are not magically joined.
 An invalid configured path fails export closed. The state contains no token;
 keep it in a protected persistent directory and preserve it across upgrades.
 SQLite uses `BEGIN IMMEDIATE` (250 ms
@@ -378,7 +385,8 @@ A crash or lock failure between Ledger admission and aggregation may lose an
 observation; export is best-effort, not an atomic delivery/outbox guarantee.
 
 **Per-store/churn budget:** at most **90 lifetime logical label sets** across
-both metric names, including all host labels, and **1,600 physical series**.
+both arrival metric names, including all host labels, and **1,600 physical
+series total per database**, shared with any canonical window gauges in that DB.
 Each logical labelset reserves count, sum and exact-zero bucket (three series),
 then each newly occupied positive bucket consumes one more. Admissions never
 evict or expire. The budget includes every resource/host labelset owned by this
@@ -413,6 +421,71 @@ ignores Histogram's temporality field; its
 only cumulates buckets **within one datapoint**, not delta points across requests.
 That is not a delta-to-cumulative backend. Export remains OTLP **protobuf**
 with cumulative temporality (2); tests decode the actual wire payload.
+
+### Canonical Ledger event-window population
+
+Arrival-time cumulative counters cannot retract a board completion/CI rerun or
+put a late backfill into its event-start window. They are deliberately NOT used
+by the canonical latency panel. With explicit
+`hermes config set latency.otlp_export_ledger_window true`, each sampler tick
+reads the authoritative Ledger's **entire** `hist_min` population (all metrics,
+including reconciled mutable contributions and all hosts) in one database
+snapshot. No newly-admitted-event filtering is involved. SQLite serializes
+state/read/admission with `BEGIN IMMEDIATE`; PostgreSQL uses the same no-wait
+advisory lock as arrival admission plus a single statement snapshot of source
+rows and metadata. No additional central DB credentials are needed.
+
+For `end = floor(cycle.now / 60) * 60`, the canonical window is
+`[end - 900, end)` in event-start minute buckets, exactly matching
+`Store.view(metric, end - 900, end)` when minute coverage is complete. This is
+NOT an arbitrary-second or ingestion-time window; compare the exported
+`hermes_ledger_window_end_seconds`, not the Grafana wall clock. Minute data
+retains two hours; warm-up/incomplete coverage is refused rather than using an
+hourly fallback. This 15m proof does not establish 24h/7d/30d/90d panel parity.
+
+Gauge metrics (resource `service.name=hermes-latency-ledger`, persistent
+Ledger-owned `service.instance.id`, promoted as `service_instance_id`):
+
+- `hermes_ledger_window_bucket_count{metric,vmrange}`: noncumulative bucket
+  populations. Canonical Ledger upper edges map into fixed scale-5 exponential
+  ranges. All hosts are combined within this Ledger, not filtered. Exact zeros
+  use `0...0`. Query `histogram_quantile(q, sum by (vmrange,metric,service_instance_id)
+  (hermes_ledger_window_bucket_count))` directly: NEVER rate/increase.
+- `hermes_ledger_window_count{metric}`: full window observation count.
+- `hermes_ledger_window_complete`: 1 only if minute coverage and admission are
+  complete. `hermes_ledger_window_dropped_series` counts lifetime denied bucket
+  admissions; parity requires zero. `..._end_seconds` identifies the window.
+
+Persisted `ledger.canonical.v1` keeps lifetime bucket admissions and emits zero
+tombstones when windows slide or reconciliation retracts observations. Every
+snapshot includes all admissions and is one protobuf queue item, capped at
+256 KiB; a dropped delivery has no retry and the next complete recomputation
+repairs it. Delivery timestamps are monotonic; window end remains explicit.
+Arrival and canonical allocations share the **1600 lifetime physical series
+budget per DB**. If the existing arrival allocation leaves fewer than three
+status slots, canonical publication refuses (dashboard remains absent). Never
+turn admission loss into an accepted parity waiver.
+
+The histogram state-file option MUST NOT redirect canonical population reads:
+a shared counter DB is not the Ledger. Enable canonical publication only on
+inventory-confirmed persistent authoritative Ledger publishers. Ephemeral
+worker Ledgers must not publish canonical windows. The dashboard keeps origins
+separate rather than summing potentially duplicated collections/profiles. Before
+claiming fleet coverage, inventory each actually configured publisher/store,
+its population ownership, persistent identity and ingress source class; verify
+no gaps/overlap, complete coverage, zero drops and receiver series budgets.
+Independent databases, reinstallation/deleted state, profiles and source-class
+splits multiply origins. A per-DB cap is not an unbounded fleet/churn bound.
+The dashboard hides stale (>120s window age), incomplete or any-drop origins;
+a missing configured origin is a deployment failure, never a zero population.
+
+`test_canonical_vm.py` sends production queue/encoder output to a real disposable
+VM, compares p50/p90 and exact counts to actual full Ledger `view` across 17
+metrics and matching windows, late arrivals, rerun/retraction, a lost snapshot
+and zero tombstones. `test_canonical_pg.py` repeats canonical store semantics on
+real PostgreSQL. Set `HERMES_LATENCY_TEST_VM_BINARY` and
+`HERMES_LATENCY_TEST_PG_DSN`; explicit skips are not proof. These are source
+proofs, not deployment, fleet coverage or stage2 acceptance.
 
 `GET /v1/ledger?range=24h|7d|30d|90d` is the Desktop view model: server-owned
 ordered groups/statuses plus `chip.over_target_count`, eight calendar days of
