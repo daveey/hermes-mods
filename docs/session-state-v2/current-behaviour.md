@@ -86,6 +86,23 @@ It is accepted for `done`, `subagent_running`, `process_running`, and `turn_fail
 notification guard checks card release, not runtime/turn completion. This is explicitly pinned as a
 current disagreement. These tests authorize no transition and intentionally fix none of these behaviors.
 
+## Fixed after P0
+
+* Core Desktop sidebar Blocked section (card t_8181aba0bdf74fd9, core PR #4997, landed `900fe253c1f4`).
+  The section used to count every card in the `blocked` column on every board of every connected
+  gateway, so it disagreed with lanes `you`, the filter bar and the session panel. Dashboard board rows
+  now carry `needs_you: bool` computed by the shared `kanban_open_asks.board_needs_you` (wrapper over the
+  canonical `needs_you`; blocked/triage/scheduled, stale replicas false, Aurora red asks included).
+  `fetchBlockedTasks` reads blocked + triage + scheduled and tags each card with the gateway verdict; the
+  header reads `Blocked · N need you`, held cards (dependency/time/transient/agent-held) collapse under a
+  muted `N held by agents` row that links to /kanban, and the section hides when nothing needs the user.
+  A gateway without the field falls back to the old behaviour (every blocked card counts) for that gateway only.
+* Remaining scope differences, by design: the sidebar covers every board of every connected gateway; lanes
+  `you` is one gateway's lane policy; session-panel totals are per chat. Detached fact-projection and Aurora
+  rows have no park-event history, so legacy owner-device waits there use the verdict captured at read time.
+* Not yet observed live from a worker: the deployed hub + Desktop count comparison needs the landed core
+  to reach the hub (hermes-sync) and a Desktop session.
+
 ## Running and reviewing
 
 From an isolated core checkout:
