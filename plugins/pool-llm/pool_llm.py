@@ -28,27 +28,34 @@ import shlex
 import stat
 import sys
 import threading
+import time
 from types import SimpleNamespace as NS
 from typing import Any, Callable, Optional
 
 
-def _load_router_v2():
+def _load_sibling(name: str):
     if __package__:
-        from . import router_v2
-        return router_v2
+        import importlib
+        return importlib.import_module(f".{name}", __package__)
     import importlib.util
-    key = "pool_llm_router_v2"
+    key = f"pool_llm_{name}"
     existing = sys.modules.get(key)
     if existing is not None:
         return existing
-    spec = importlib.util.spec_from_file_location(key, Path(__file__).resolve().with_name("router_v2.py"))
+    spec = importlib.util.spec_from_file_location(key, Path(__file__).resolve().with_name(f"{name}.py"))
     mod = importlib.util.module_from_spec(spec)
     sys.modules[key] = mod
     spec.loader.exec_module(mod)
     return mod
 
 
+def _load_router_v2():
+    return _load_sibling("router_v2")
+
+
 r2 = _load_router_v2()
+# Process-wide Prometheus registry; see telemetry.py for the series and counting semantics.
+telemetry = _load_sibling("telemetry")
 
 PoolExhausted = r2.PoolExhausted
 HeadroomReserved = r2.HeadroomReserved
@@ -198,7 +205,8 @@ def with_rotation(
             if on_attempt:
                 on_attempt(entry)
             try:
-                return call(entry)
+                # One metric observation per real upstream attempt (429s and auth retries included).
+                return telemetry.timed_attempt(provider, call, entry)
             except Exception as exc:  # noqa: BLE001 - classified below
                 if reroute_on_policy_block and is_policy_block_error(exc):
                     raise ContentPolicyBlocked(
@@ -2072,11 +2080,17 @@ def embeddings(body: dict, *, get_key: Optional[Callable[[], str]] = None, post:
         raise UpstreamError(401, "OPENROUTER_API_KEY is not set in Hermes's .env")
     up = dict(body)
     up["model"] = asked if "/" in asked else f"openai/{asked}"
-    status, raw = (post or _http_post)(
-        OPENROUTER_EMBEDDINGS_URL,
-        {"content-type": "application/json", "authorization": f"Bearer {key}"},
-        json.dumps(up).encode(),
-    )
+    started = time.monotonic()
+    try:
+        status, raw = (post or _http_post)(
+            OPENROUTER_EMBEDDINGS_URL,
+            {"content-type": "application/json", "authorization": f"Bearer {key}"},
+            json.dumps(up).encode(),
+        )
+    except BaseException:
+        telemetry.REGISTRY.observe_upstream("openrouter", None, time.monotonic() - started)
+        raise
+    telemetry.REGISTRY.observe_upstream("openrouter", status, time.monotonic() - started)
     text = raw.decode("utf-8", "replace") if isinstance(raw, (bytes, bytearray)) else str(raw)
     if not 200 <= status < 300:
         raise UpstreamError(status if 400 <= status < 600 else 502, text.replace(key, "***")[:2000])
@@ -2170,7 +2184,19 @@ def serve(host: str = "127.0.0.1", port: int = 8765) -> None:
             return pools[p]
 
     class H(BaseHTTPRequestHandler):
+        _route: Optional[dict] = None
+        _uncounted = False
+
+        def send_response(self, code, message=None):
+            # Single choke point for every response (JSON, SSE, send_error): count each exactly once.
+            if not self._uncounted:
+                route = self._route or {}
+                telemetry.REGISTRY.observe_http(route.get("provider"), code)
+            super().send_response(code, message)
+
         def parse_request(self):
+            self._route = None
+            self._uncounted = False
             if not super().parse_request():
                 return False
             address, bound_port = self.server.server_address[:2]
@@ -2183,6 +2209,10 @@ def serve(host: str = "127.0.0.1", port: int = 8765) -> None:
                 self.close_connection = True
                 self._send(403, {"error": {"type": "permission_error", "message": "local non-browser requests only"}})
                 return False
+            if self.command == "GET" and self.path.split("?")[0] == "/metrics":
+                # Only unauthenticated route. The loopback/Host/Origin checks above still apply;
+                # the payload holds provider/status aggregates only (no accounts, models or prompts).
+                return True
             presented = list(self.headers.get_all("x-api-key", []))
             for value in self.headers.get_all("Authorization", []):
                 parts = value.split()
@@ -2274,7 +2304,7 @@ def serve(host: str = "127.0.0.1", port: int = 8765) -> None:
                             pass
                         raise
 
-                cli, stream, events, first = with_rotation(open_stream, pool, model=body.get("model"))
+                cli, stream, events, first = with_rotation(open_stream, pool, model=body.get("model"), provider="anthropic")
 
                 def send_event(payload):
                     if payload.get("type") == "content_block_start":
@@ -2355,7 +2385,19 @@ def serve(host: str = "127.0.0.1", port: int = 8765) -> None:
             except (BrokenPipeError, ConnectionResetError):
                 pass
 
+        def _send_metrics(self):
+            data = telemetry.REGISTRY.render().encode()
+            self._uncounted = True
+            self.send_response(200)
+            self.send_header("content-type", telemetry.CONTENT_TYPE)
+            self.send_header("content-length", str(len(data)))
+            self.send_header("cache-control", "no-store")
+            self.end_headers()
+            self.wfile.write(data)
+
         def do_GET(self):
+            if self.path.split("?")[0] == "/metrics":
+                return self._send_metrics()
             path = self.path.split("?")[0].rstrip("/")
             if path in ("", "/health"):
                 return self._send(200, {"ok": True})
@@ -2365,6 +2407,7 @@ def serve(host: str = "127.0.0.1", port: int = 8765) -> None:
 
         def do_POST(self):
             route: dict = {}
+            self._route = route
             try:
                 body = json.loads(self.rfile.read(int(self.headers.get("content-length") or 0)) or b"{}")
                 path = self.path.split("?")[0].rstrip("/")

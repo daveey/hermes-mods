@@ -124,6 +124,33 @@ Other errors (for example malformed requests) still propagate without rotation.
 
 Not covered: embeddings (no pool path) and models the pool doesn't carry; those still need a paid key.
 
+### Metrics (`GET /metrics`)
+
+`serve` exposes Prometheus text format at `GET /metrics`. It is the only route that skips the token
+(scrapers cannot hold it); the loopback-bind, exact `Host` and no-`Origin` checks still apply, so
+non-loopback binds, rebinding hosts and browsers get 403. `/metrics/`, `/health`, `/status` and every
+other path still need the token. The payload is provider/status aggregates only: no account labels or
+ids, models, prompts or errors. Counters are process-local and reset on restart; do not publish this
+port through a proxy.
+
+| series | labels | meaning |
+|---|---|---|
+| `pool_llm_upstream_requests_total` | `provider`, `status` | one per real upstream attempt, success or failure |
+| `pool_llm_upstream_request_duration_seconds` (histogram) | `provider` | latency of those same attempts (streaming: time to first event) |
+| `pool_llm_http_responses_total` | `provider`, `status` | one per HTTP response the server sends (incl. local 400/401/403/404/429), by the last provider the request reached, else `none` |
+
+Semantics: an upstream 429 counts even when rotation or failover then succeeds, so one client request can
+add several upstream attempts but exactly one HTTP response; the two counters are different units and must
+not be summed. An auth refresh retry and a 5xx retry are separate attempts. Refusals that never reach an
+upstream (bad token, rejected host, spend caps, no account left) are HTTP responses only. A Codex
+`content_filter` on an upstream 200 counts as `200`. Embeddings count under `provider="openrouter"`.
+Not counted: `/metrics` scrapes, and errors after a stream has started (the attempt counts as `200`).
+Labels come from closed sets (`anthropic`, `openai-codex`, `xai-oauth`, `gemini`, `openrouter`, `none`,
+else `other`; status is a common exact code, else its class like `4xx`, else `error`), so series count is
+bounded; updates take one lock and are safe under the threaded server.
+Regression coverage: `tests/test_metrics.py` (real loopback HTTP with 429 rotation, exhaustion, streaming,
+local refusals, auth boundary, label bounds, concurrency).
+
 ## Hooks
 
 - `transform_terminal_output` / `transform_tool_result` (terminal, execute_code, process): output containing
