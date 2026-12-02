@@ -328,8 +328,9 @@ Settings (both default empty; empty URL means no outbound request):
 
 Configure with `hermes config set latency.otlp_export_url <collector-url>` only
 when you intend to send identifiers off-host. Spans go to the configured URL as
-OTLP JSON. When that URL ends in `/v1/traces`, histogram metrics go to the
-sibling `…/v1/metrics`; any other shape exports spans only.
+OTLP JSON. When that URL ends in `/v1/traces`, histogram metrics go as OTLP
+protobuf to the sibling `…/v1/metrics`; VictoriaTraces' `/insert/opentelemetry/v1/traces`
+maps to VictoriaMetrics' `/opentelemetry/v1/metrics`. Any other shape exports spans only.
 
 The token file is read by the exporter worker thread for **every** request (so
 rotation needs no restart; the token is never cached, logged or put in a URL).
@@ -343,7 +344,7 @@ transport, serialization or thread-start failures drop export, never
 ingestion; cache invalidation precedes export. No exporter credentials, URL
 query, prompts or response bodies are logged. No OTel SDK dependency.
 
-**Histogram metrics** (OTLP JSON, unit `s`, *cumulative* temporality, resource
+**Histogram metrics** (OTLP protobuf, unit `s`, *cumulative* temporality, resource
 `service.name=hermes-latency` plus a per-process `service.instance.id`):
 
 - `hermes_latency_seconds{metric,host}` — every duration newly admitted to the

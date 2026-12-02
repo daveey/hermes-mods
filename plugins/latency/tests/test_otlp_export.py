@@ -30,7 +30,13 @@ class Stub:
 
         class Handler(BaseHTTPRequestHandler):
             def do_POST(self):
-                body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+                raw = self.rfile.read(int(self.headers['Content-Length']))
+                if self.path.endswith('/v1/metrics'):
+                    from proto_decode import decode
+                    assert self.headers['Content-Type'] == 'application/x-protobuf'
+                    body = decode(raw)
+                else:
+                    body = json.loads(raw)
                 with outer.lock:
                     outer.received.append((self.path, self.headers.get('Authorization'), body))
                     outer.lock.notify_all()
@@ -141,8 +147,8 @@ class TokenFile(ExporterBase):
     def test_bearer_on_traces_and_inferred_metrics_endpoints_without_leaking(self):
         response = self.client.post('/v1/spans', json={'spans': [self.span()]})
         self.assertEqual(response.status_code, 200, response.text)
-        received = self.stub.wait(lambda r: {p for p, *_ in r} >= {'/insert/opentelemetry/v1/traces', '/insert/opentelemetry/v1/metrics'})
-        self.assertEqual({p for p, *_ in received}, {'/insert/opentelemetry/v1/traces', '/insert/opentelemetry/v1/metrics'})
+        received = self.stub.wait(lambda r: {p for p, *_ in r} >= {'/insert/opentelemetry/v1/traces', '/opentelemetry/v1/metrics'})
+        self.assertEqual({p for p, *_ in received}, {'/insert/opentelemetry/v1/traces', '/opentelemetry/v1/metrics'})
         self.assertEqual({auth for _, auth, _ in received}, {'Bearer ' + SECRET})
         self.assertNotIn(SECRET, response.text)
         self.assertNotIn(SECRET, json.dumps([body for *_, body in received]))
@@ -228,7 +234,7 @@ class Config(Harness):
 
     def test_metrics_url_inference(self):
         infer = self.exporter.metrics_url
-        self.assertEqual(infer('http://hub:8427/insert/opentelemetry/v1/traces'), 'http://hub:8427/insert/opentelemetry/v1/metrics')
+        self.assertEqual(infer('http://hub:8427/insert/opentelemetry/v1/traces'), 'http://hub:8427/opentelemetry/v1/metrics')
         self.assertEqual(infer('https://c.example/v1/traces?x=1'), 'https://c.example/v1/metrics?x=1')
         self.assertEqual(infer('http://hub/custom'), '')
 
