@@ -14,7 +14,6 @@ from collections import OrderedDict
 import json
 import logging
 import os
-import runpy
 import threading
 import time
 import urllib.error
@@ -28,10 +27,37 @@ log = logging.getLogger('session-panel')
 _AURORA_GUARD: Optional[dict[str, Any]] = None
 
 
+def _load_helper_vars(path):
+    """Load a sibling helper file and return its namespace without touching ``sys.argv``.
+
+    ``runpy.run_path`` rewrites the process-global ``sys.argv[0]`` while the helper executes,
+    which corrupts concurrent readers (gateway publication). importlib has no such side effect.
+    The module is registered in ``sys.modules`` only while executing (dataclasses/typing look
+    ``cls.__module__`` up there) under a unique name, so consumers keep isolated copies.
+    """
+    import importlib.util
+    import os
+    import sys
+    import uuid
+
+    path = os.fspath(path)
+    name = "_hermes_helper_%s_%s" % (os.path.splitext(os.path.basename(path))[0], uuid.uuid4().hex)
+    spec = importlib.util.spec_from_file_location(name, path)
+    if spec is None or spec.loader is None:
+        raise ImportError("cannot load helper %s" % path)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    try:
+        spec.loader.exec_module(module)
+    finally:
+        sys.modules.pop(name, None)
+    return vars(module)
+
+
 def _aurora_guard() -> dict[str, Any]:
     global _AURORA_GUARD
     if _AURORA_GUARD is None:
-        _AURORA_GUARD = runpy.run_path(str(Path(__file__).resolve().parents[1] / 'aurora_cp.py'))
+        _AURORA_GUARD = _load_helper_vars(str(Path(__file__).resolve().parents[1] / 'aurora_cp.py'))
     return _AURORA_GUARD
 
 DEFAULT_CP_URL = 'http://127.0.0.1:8780'

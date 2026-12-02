@@ -2,12 +2,14 @@
 
 Plugin directories are symlinked independently into ``~/.hermes/plugins/<name>``.
 Consumers load this file from ``Path(__file__).resolve().parents[1]`` (or
-``parents[2]`` for ``dashboard/`` modules) via ``runpy.run_path`` without modifying
-``sys.path`` or depending on a plugin package name::
+``parents[2]`` for ``dashboard/`` modules) through an importlib ``spec_from_file_location`` /
+``module_from_spec`` / ``exec_module`` loader returning ``vars(module)`` (each consumer carries
+the identical ``_load_helper_vars``), without modifying ``sys.path`` or depending on a plugin
+package name. Never use ``runpy.run_path`` here: it rewrites the process-global ``sys.argv[0]``
+while the helper executes, corrupting concurrent readers in the gateway::
 
-    import runpy
     from pathlib import Path
-    _aurora = runpy.run_path(str(Path(__file__).resolve().parents[1] / "aurora_cp.py"))
+    _aurora = _load_helper_vars(Path(__file__).resolve().parents[1] / "aurora_cp.py")
 
 Configuration resolution order (first non-empty wins per key):
 1. Process environment (``os.environ``).
