@@ -418,3 +418,85 @@ test('InlineReplyBox renders without nested <form>, stops Enter propagation, and
   assert.equal(prevented, true, 'Enter must call preventDefault')
   assert.equal(stopped, true, 'Enter must call stopPropagation')
 })
+
+test('structural choice_action=release sends choice_action and suppresses redundant operator Release/Archive buttons', async () => {
+  storage.clear()
+  const calls = []
+  const row = {
+    key: 'card:aurora:default:default:t_ship_1',
+    source: 'card',
+    kind: 'card',
+    status: 'blocked',
+    id: 't_ship_1',
+    title: 'Ship structural fix?',
+    card_id: 't_ship_1',
+    ask_id: 'ask_ship_1',
+    session_id: 'sess-ship',
+    options: [
+      { letter: 'A', name: 'Ship fix', detail: 'Merges PR (~$2)', choice_id: 'ship', choice_action: 'release', recommended: true },
+      { letter: 'B', name: 'Drop', detail: 'Archives card', choice_id: 'drop', choice_action: 'archive' },
+    ],
+    details: [],
+    actions: [
+      {
+        kind: 'decide',
+        target: 'aurora',
+        ask_id: 'ask_ship_1',
+        card_id: 't_ship_1',
+        session_id: 'sess-ship',
+        choices: [
+          { id: 'ship', label: 'Ship fix', choice_action: 'release' },
+          { id: 'drop', label: 'Drop', choice_action: 'archive' },
+        ],
+      },
+    ],
+  }
+  const model = {
+    ...emptyModel('sess-ship'),
+    header: { ...emptyModel('sess-ship').header, state: 'needs_you', label: 'Needs you', counts: { needs_you: 1, stuck: 0, running: 0, waiting: 0, ready: 0, done: 0 } },
+    sections: { ...emptyModel('sess-ship').sections, needs_you: [row] },
+  }
+  const tree = panel.renderModel(model, { onChoose: () => {}, onAction: () => {} })
+  const nodes = []
+  const walk = n => {
+    if (!n || typeof n !== 'object') return
+    if (Array.isArray(n)) { n.forEach(walk); return }
+    if (typeof n.type === 'function') { walk(n.type(n.props || {})); return }
+    nodes.push(n)
+    if (n.props?.children !== undefined) walk(n.props.children)
+  }
+  walk(tree)
+  assert.equal(nodes.some(n => n.props && 'data-operator-release' in n.props), false, 'choice_action=release satisfies release choice without regex matching "release" in label')
+
+  // Verify choice_action=retry also suppresses redundant operator Release/Archive fallback buttons.
+  const retryRow = {
+    ...row,
+    key: 'card:aurora:default:default:t_retry_1',
+    options: [
+      { letter: 'A', name: 'Approve & extend caps', choice_id: 'extend', choice_action: 'retry', recommended: true },
+      { letter: 'B', name: 'Park card', choice_id: 'park', choice_action: 'archive' },
+    ],
+  }
+  const retryNodes = []
+  const walkRetry = n => {
+    if (!n || typeof n !== 'object') return
+    if (Array.isArray(n)) { n.forEach(walkRetry); return }
+    if (typeof n.type === 'function') { walkRetry(n.type(n.props || {})); return }
+    retryNodes.push(n)
+    if (n.props?.children !== undefined) walkRetry(n.props.children)
+  }
+  walkRetry(panel.renderModel({ ...model, sections: { ...model.sections, needs_you: [retryRow] } }, { onChoose: () => {}, onAction: () => {} }))
+  assert.equal(retryNodes.some(n => n.props && 'data-operator-release' in n.props), false, 'choice_action=retry satisfies release choice without regex matching "release" in label')
+
+  const call = async (path, opts) => {
+    calls.push({ path, opts })
+    if (path === '/api/plugins/session-panel/decide') {
+      return { ok: true, state: 'delivered', ask_id: 'ask_ship_1', card_id: 't_ship_1', session: 'sess-ship', idempotency_key: opts.body.idempotencyKey }
+    }
+    return { feed: 'session-panel', epoch: 'ep-1', rev: 2, bundle: { session: 'sess-ship', computed_at: Date.now() / 1000, model: emptyModel('sess-ship') } }
+  }
+  await panel.chooseModelOption(row, row.options[1], { connectionId: 'hub-1', profile: 'default', session: 'sess-ship' }, { call })
+  const decideCall = calls.find(c => c.path === '/api/plugins/session-panel/decide')
+  assert.equal(decideCall.opts.body.choiceAction, 'archive')
+  assert.equal(decideCall.opts.body.choice_action, 'archive')
+})

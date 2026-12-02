@@ -10,10 +10,13 @@ or deleted.
 """
 from __future__ import annotations
 
+from collections import OrderedDict
 import json
 import logging
 import os
 import runpy
+import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -33,10 +36,79 @@ def _aurora_guard() -> dict[str, Any]:
 
 DEFAULT_CP_URL = 'http://127.0.0.1:8780'
 DEFAULT_TIMEOUT_S = 5.0
+MISSING_SESSION_TTL_S = 45.0
+MISSING_SESSION_MAX = 512
 _TRUE_VALUES = frozenset({'1', 'true', 'yes', 'on'})
 _ENV_FILE_CACHE: dict[str, tuple[int, dict[str, str]]] = {}
 _CONFIG_DISABLED_CACHE: dict[str, tuple[int, frozenset[str]]] = {}
+_MISSING_SESSION_LOCK = threading.Lock()
+_MISSING_SESSION_CACHE: 'OrderedDict[tuple[str, str], float]' = OrderedDict()
 _VALID_EFFECTS = frozenset({'approve', 'answer', 'revise', 'decline'})
+
+
+def is_synthetic_owner_session(session_id: Any) -> bool:
+    """Return True for synthetic daemon/owner sessions that never hold user-facing asks in Aurora."""
+    sid = str(session_id or '').strip()
+    return sid.startswith('kanban_owner_') and sid != 'kanban_owner_needs_you'
+
+
+def _is_session_not_found_404(exc: 'AuroraAsksError') -> bool:
+    """Return True when a 404 specifically names a missing session (not an unmounted route or unsupported query)."""
+    if exc.status != 404:
+        return False
+    detail = exc.detail
+    if isinstance(detail, Mapping):
+        err_code = str(detail.get('error') or detail.get('code') or '').strip().lower()
+        if err_code == 'session_not_found':
+            return True
+        msg = str(detail.get('detail') or detail.get('message') or '').strip().lower()
+    else:
+        msg = str(detail or exc).strip().lower()
+    if not msg or msg in ('not found', '404: not found'):
+        return False
+    return 'session' in msg and ('not found' in msg or 'session_not_found' in msg or 'unknown session' in msg)
+
+
+def _missing_session_cached(base_url: str, session_id: str, *, now: Optional[float] = None) -> bool:
+    key = (base_url.rstrip('/'), str(session_id).strip())
+    ts_now = time.monotonic() if now is None else now
+    with _MISSING_SESSION_LOCK:
+        exp = _MISSING_SESSION_CACHE.get(key)
+        if exp is None:
+            return False
+        if ts_now >= exp:
+            _MISSING_SESSION_CACHE.pop(key, None)
+            return False
+        return True
+
+
+def _record_missing_session(base_url: str, session_id: str, *, now: Optional[float] = None) -> None:
+    sid = str(session_id).strip()
+    if not sid:
+        return
+    key = (base_url.rstrip('/'), sid)
+    exp = (time.monotonic() if now is None else now) + MISSING_SESSION_TTL_S
+    with _MISSING_SESSION_LOCK:
+        _MISSING_SESSION_CACHE[key] = exp
+        _MISSING_SESSION_CACHE.move_to_end(key)
+        while len(_MISSING_SESSION_CACHE) > MISSING_SESSION_MAX:
+            _MISSING_SESSION_CACHE.popitem(last=False)
+
+
+def invalidate_missing_session_cache(base_url: Optional[str] = None, session_id: Optional[str] = None) -> None:
+    """Invalidate cached 404 session entries on writes."""
+    with _MISSING_SESSION_LOCK:
+        if base_url is None and session_id is None:
+            _MISSING_SESSION_CACHE.clear()
+            return
+        norm_base = base_url.rstrip('/') if base_url else None
+        norm_sid = str(session_id).strip() if session_id else None
+        if norm_base and norm_sid:
+            _MISSING_SESSION_CACHE.pop((norm_base, norm_sid), None)
+            return
+        for k in list(_MISSING_SESSION_CACHE.keys()):
+            if (norm_base is None or k[0] == norm_base) and (norm_sid is None or k[1] == norm_sid):
+                _MISSING_SESSION_CACHE.pop(k, None)
 
 
 class AuroraAsksError(RuntimeError):
@@ -288,6 +360,16 @@ def user_steps_disabled(
     return False
 
 
+_STRUCTURAL_ASK_KINDS = frozenset({
+    'decision',
+    'approval',
+    'physical_step',
+    'user_terminal',
+    'pr_approval',
+    'free_text',
+})
+
+
 def _normalize_choice(raw: Any, index: int) -> Optional[dict[str, Any]]:
     if isinstance(raw, str):
         label = raw.strip()
@@ -296,17 +378,29 @@ def _normalize_choice(raw: Any, index: int) -> Optional[dict[str, Any]]:
         return {'id': f'choice_{index}', 'label': label, 'effect': 'answer'}
     if not isinstance(raw, dict):
         return None
-    cid = str(raw.get('id') or raw.get('choice_id') or f'choice_{index}').strip()
+    cid = str(raw.get('id') or raw.get('choice_id') or raw.get('value') or f'choice_{index}').strip()
     label = str(raw.get('label') or raw.get('name') or raw.get('text') or cid).strip()
     if not cid or not label:
         return None
     raw_effect = str(raw.get('effect') or '').strip().lower()
     effect = raw_effect if raw_effect in _VALID_EFFECTS else 'answer'
     out: dict[str, Any] = {'id': cid, 'label': label, 'effect': effect}
-    explain = str(raw.get('explain') or raw.get('detail') or raw.get('consequence') or '').strip()
+    val = str(raw.get('value') or '').strip()
+    if val:
+        out['value'] = val
+    consequence = str(raw.get('consequence') or '').strip()
+    explain = str(raw.get('explain') or raw.get('detail') or consequence).strip()
+    if consequence:
+        out['consequence'] = consequence
     if explain:
         out['explain'] = explain
-    action = str(raw.get('action') or raw.get('choice_action') or '').strip()
+    cost_estimate = str(raw.get('cost_estimate') or '').strip()
+    if cost_estimate:
+        out['cost_estimate'] = cost_estimate
+    reason = str(raw.get('reason') or '').strip()
+    if reason:
+        out['reason'] = reason
+    action = str(raw.get('choice_action') or raw.get('action') or '').strip()
     if action:
         out['action'] = action
         out['choice_action'] = action
@@ -376,7 +470,7 @@ def _extract_asks_from_state(payload: Any, session_id: str) -> tuple[list[dict[s
             or card.get('title')
             or f'Card {cid} requires human action'
         )
-        asks.append({
+        synth: dict[str, Any] = {
             'id': f'card:{cid}',
             'session_id': str(card.get('owning_session_id') or session_id),
             'card_id': cid,
@@ -386,7 +480,26 @@ def _extract_asks_from_state(payload: Any, session_id: str) -> tuple[list[dict[s
             'state': 'open',
             'available_actions': list(card.get('available_actions') or ['answer', 'release', 'archive']),
             'created_at': card.get('blocked_at') or card.get('updated_at'),
-        })
+        }
+        meta_hr = card.get('metadata', {}).get('human_request') if isinstance(card.get('metadata'), Mapping) else None
+        hr_src = meta_hr if isinstance(meta_hr, Mapping) else {}
+        for k in (
+            'ask_kind',
+            'situation',
+            'tried',
+            'why_human',
+            'if_skipped',
+            'recommended_choice_id',
+            'unblock_effect',
+            'archive_effect',
+        ):
+            val = card.get(k) if card.get(k) is not None else hr_src.get(k)
+            if isinstance(val, str) and val.strip():
+                synth[k] = val.strip()
+        ctx_val = card.get('context') if isinstance(card.get('context'), Mapping) else hr_src.get('context')
+        if isinstance(ctx_val, Mapping) and ctx_val:
+            synth['context'] = dict(ctx_val)
+        asks.append(synth)
 
     header = payload.get('header') if isinstance(payload.get('header'), dict) else {}
     counts = header.get('counts') if isinstance(header.get('counts'), dict) else None
@@ -421,16 +534,37 @@ def to_panel_request(
         raw_title = question.splitlines()[0].strip()
     title = raw_title or (f'Card {card_id}' if card_id else 'Needs your decision')
 
+    meta = card_dict.get('metadata') if isinstance(card_dict.get('metadata'), Mapping) else {}
+    hr = meta.get('human_request') if isinstance(meta.get('human_request'), Mapping) else {}
+
+    structural_fields: dict[str, Any] = {}
+    for k in (
+        'ask_kind',
+        'situation',
+        'tried',
+        'why_human',
+        'if_skipped',
+        'recommended_choice_id',
+        'unblock_effect',
+        'archive_effect',
+    ):
+        raw_val = ask.get(k) if ask.get(k) is not None else hr.get(k)
+        if isinstance(raw_val, str) and raw_val.strip():
+            structural_fields[k] = raw_val.strip()
+    raw_ctx = ask.get('context') if isinstance(ask.get('context'), Mapping) else hr.get('context')
+    if isinstance(raw_ctx, Mapping) and raw_ctx:
+        structural_fields['context'] = dict(raw_ctx)
+    if isinstance(ask.get('brief'), Mapping):
+        structural_fields['brief'] = dict(ask['brief'])
+
     raw_scope = ask.get('scope')
     if isinstance(raw_scope, Mapping):
         scope_md = str(raw_scope.get('markdown') or '').strip()
     else:
         scope_md = str(ask.get('scope_markdown') or '').strip()
-    if not scope_md and isinstance(card_dict.get('metadata'), Mapping):
-        meta = card_dict['metadata']
-        hr = meta.get('human_request')
+    if not scope_md and meta:
         cb = meta.get('circuit_breaker')
-        hr_scope = str(hr.get('scope') or '').strip() if isinstance(hr, Mapping) else ''
+        hr_scope = str(hr.get('scope') or '').strip()
         if hr_scope:
             scope_md = hr_scope
         elif isinstance(cb, Mapping) and isinstance(cb.get('digest'), list) and cb['digest']:
@@ -438,7 +572,7 @@ def to_panel_request(
             if lines:
                 scope_md = '\n'.join(f'- {line}' for line in lines)
     if not scope_md:
-        scope_md = question or title
+        scope_md = structural_fields.get('situation') or question or title
 
     choices = normalize_choices(ask.get('choices'))
     gw = str(gateway or 'aurora').strip() or 'aurora'
@@ -469,7 +603,7 @@ def to_panel_request(
             'answered_at': ask.get('answered_at'),
         }
 
-    return {
+    out_req: dict[str, Any] = {
         'source': 'aurora',
         'target': 'aurora',
         'requestId': request_id,
@@ -496,6 +630,8 @@ def to_panel_request(
             'sourceRefs': list(aliases),
         },
     }
+    out_req.update(structural_fields)
+    return out_req
 
 
 def normalize_decide_ids(ask_id: Optional[str], card_id: Optional[str]) -> tuple[Optional[str], Optional[str]]:
@@ -579,13 +715,21 @@ class AuroraAsksClient:
             raise AuroraAsksError(None, f'Aurora CP {method.upper()} {path} failed: {exc}') from exc
 
     def get_session_state(self, session_id: str, *, include_lineage: bool = True) -> Optional[dict[str, Any]]:
-        """Fetch session state from Aurora CP with clean endpoint fallback."""
-        quoted = urllib.parse.quote(str(session_id), safe='')
+        """Fetch session state from Aurora CP with clean endpoint fallback and negative 404 caching."""
+        sid = str(session_id or '').strip()
+        if not sid or is_synthetic_owner_session(sid):
+            return None
+        if _missing_session_cached(self.base_url, sid):
+            return None
+        quoted = urllib.parse.quote(sid, safe='')
         if include_lineage:
             try:
                 data = self._request('GET', f'/v1/state/sessions/{quoted}', query={'include_lineage': True})
                 return data if isinstance(data, dict) else {}
             except AuroraAsksError as exc:
+                if _is_session_not_found_404(exc):
+                    _record_missing_session(self.base_url, sid)
+                    return None
                 if exc.status not in (400, 404, 405, 422, 501):
                     raise
         try:
@@ -595,6 +739,9 @@ class AuroraAsksClient:
             if isinstance(data, list):
                 return {'asks': data}
         except AuroraAsksError as exc:
+            if _is_session_not_found_404(exc):
+                _record_missing_session(self.base_url, sid)
+                return None
             if exc.status not in (404, 405, 501):
                 raise
         try:
@@ -602,6 +749,7 @@ class AuroraAsksClient:
             return data if isinstance(data, dict) else {}
         except AuroraAsksError as exc:
             if exc.status == 404:
+                _record_missing_session(self.base_url, sid)
                 return None
             raise
 
@@ -718,10 +866,37 @@ class AuroraAsksClient:
                         collected.append(req)
                 result[session_id] = collected
             else:
-                result[session_id] = self.panel_requests(
-                    session_id, ids, profile=profile, gateway=gateway
-                )
+                if is_synthetic_owner_session(session_id):
+                    result[session_id] = []
+                else:
+                    result[session_id] = self.panel_requests(
+                        session_id, ids, profile=profile, gateway=gateway
+                    )
         return result
+
+    def resolve_ask(
+        self,
+        ask_id: str,
+        *,
+        choice_id: Optional[str] = None,
+        choice_action: Optional[str] = None,
+        answer_text: Optional[str] = None,
+        actor: str = 'human:desktop',
+    ) -> dict[str, Any]:
+        """Resolve an ask directly via Aurora CP ``POST /v1/asks/{ask_id}/resolve``."""
+        aid = str(ask_id or '').strip()
+        if not aid or aid.startswith('card:'):
+            raise AuroraAsksError(400, 'resolve_ask requires a non-synthetic ask_id')
+        quoted = urllib.parse.quote(aid, safe='')
+        payload: dict[str, Any] = {
+            'choice_id': choice_id,
+            'answer_text': answer_text,
+            'choice_action': choice_action,
+            'actor': actor,
+        }
+        res = self._request('POST', f'/v1/asks/{quoted}/resolve', body=payload)
+        invalidate_missing_session_cache(self.base_url)
+        return res if isinstance(res, dict) else {'ok': True, 'raw': res}
 
     def decide(
         self,
@@ -735,7 +910,7 @@ class AuroraAsksClient:
         idempotency_key: Optional[str] = None,
         actor: str = 'human:desktop',
     ) -> dict[str, Any]:
-        """Submit a human decision directly to Aurora CP ``POST /v1/state/actions``."""
+        """Submit a human decision directly to Aurora CP ``POST /v1/state/actions`` (falling back to ``POST /v1/asks/{id}/resolve``)."""
         wire_ask_id, wire_card_id = normalize_decide_ids(ask_id, card_id)
         if not wire_ask_id and not wire_card_id:
             raise AuroraAsksError(400, 'decide requires ask_id or card_id')
@@ -750,7 +925,19 @@ class AuroraAsksClient:
             'idempotency_key': idempotency_key,
             'actor': actor,
         }
-        res = self._request('POST', '/v1/state/actions', body=payload)
+        try:
+            res = self._request('POST', '/v1/state/actions', body=payload)
+        except AuroraAsksError as exc:
+            if wire_ask_id and exc.status in (404, 405, 501):
+                return self.resolve_ask(
+                    wire_ask_id,
+                    choice_id=choice_id,
+                    choice_action=choice_action,
+                    answer_text=answer_text,
+                    actor=actor,
+                )
+            raise
+        invalidate_missing_session_cache(self.base_url, session_id)
         return res if isinstance(res, dict) else {'ok': True, 'raw': res}
 
     def withdraw(
@@ -770,6 +957,7 @@ class AuroraAsksClient:
             'actor': actor,
         }
         res = self._request('POST', '/v1/state/actions', body=payload)
+        invalidate_missing_session_cache(self.base_url, session_id)
         return res if isinstance(res, dict) else {'ok': True, 'raw': res}
 
     def card_action(
@@ -815,6 +1003,7 @@ class AuroraAsksClient:
         if note is not None and str(note).strip():
             payload['answer_text'] = str(note).strip()
         res = self._request('POST', '/v1/state/actions', body=payload)
+        invalidate_missing_session_cache(self.base_url, session_id)
         return res if isinstance(res, dict) else {'ok': True, 'raw': res}
 
 
@@ -856,6 +1045,25 @@ def panel_requests_many(
 ) -> dict[str, list[dict[str, Any]]]:
     return default_client(env=env, home=home).panel_requests_many(
         lineages, profile=profile, gateway=gateway
+    )
+
+
+def resolve_ask(
+    ask_id: str,
+    *,
+    choice_id: Optional[str] = None,
+    choice_action: Optional[str] = None,
+    answer_text: Optional[str] = None,
+    actor: str = 'human:desktop',
+    env: Optional[Mapping[str, str]] = None,
+    home: Optional[Path] = None,
+) -> dict[str, Any]:
+    return default_client(env=env, home=home).resolve_ask(
+        ask_id,
+        choice_id=choice_id,
+        choice_action=choice_action,
+        answer_text=answer_text,
+        actor=actor,
     )
 
 

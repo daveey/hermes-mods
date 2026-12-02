@@ -1487,8 +1487,107 @@ def _names_call(claim: str, t: dict) -> bool:
     return sum(1 for tok in toks if tok in hay) >= 2
 
 
-def validate_human_request(value: Any) -> dict[str, str]:
+VALID_STRUCTURAL_ASK_KINDS = frozenset({
+    "decision",
+    "approval",
+    "physical_step",
+    "user_terminal",
+    "pr_approval",
+    "free_text",
+})
+VALID_CHOICE_ACTIONS = frozenset({
+    "release",
+    "retry",
+    "archive",
+    "keep_parked",
+    "select_value",
+})
+
+
+def is_structural_ask(value: Any, *, tool_name: str = "") -> bool:
+    """True when *tool_name* is ``kanban_ask_human`` or *value* carries structural-contract-v1 fields."""
+    if tool_name == "kanban_ask_human":
+        return True
+    if not isinstance(value, dict):
+        return False
+    return any(k in value for k in ("situation", "tried", "ask_kind"))
+
+
+def structural_ask_gaps(value: Any, *, tool_name: str = "") -> list[str]:
+    """Structural validation gaps for ``kanban_ask_human`` / structured ``human_request`` (zero prose regexes)."""
+    if not isinstance(value, dict):
+        return ["ask payload must be an object"]
+    gaps: list[str] = []
+    if tool_name == "kanban_ask_human":
+        raw_title = value.get("title")
+        if not isinstance(raw_title, str) or not raw_title.strip():
+            gaps.append("title must be a non-empty string")
+        raw_ak = value.get("ask_kind")
+        if not isinstance(raw_ak, str) or not raw_ak.strip():
+            gaps.append("ask_kind must be a non-empty string")
+    for req_key in ("situation", "tried", "why_human"):
+        raw = value.get(req_key)
+        if not isinstance(raw, str) or not raw.strip():
+            gaps.append(f"{req_key} must be a non-empty string")
+    ask_kind = str(value.get("ask_kind") or "").strip()
+    if ask_kind and ask_kind not in VALID_STRUCTURAL_ASK_KINDS:
+        gaps.append(f"ask_kind must be one of {sorted(VALID_STRUCTURAL_ASK_KINDS)} (got {ask_kind!r})")
+    rec_cid = str(value.get("recommended_choice_id") or "").strip()
+    has_choices_key = "choices" in value and value["choices"] is not None
+    effective_kind = ask_kind or ("decision" if has_choices_key else "")
+    if effective_kind == "decision" or has_choices_key:
+        choices = value.get("choices")
+        if isinstance(choices, list) and len(choices) == 0 and ask_kind in ("physical_step", "user_terminal", "free_text"):
+            pass
+        elif not isinstance(choices, list) or len(choices) < 2:
+            gaps.append("choices must contain at least 2 options")
+        else:
+            seen_ids: set[str] = set()
+            rec_count = 0
+            for idx, item in enumerate(choices):
+                if not isinstance(item, dict):
+                    gaps.append(f"choices[{idx}] must be an object")
+                    continue
+                cid = str(item.get("id") or "").strip()
+                label = str(item.get("label") or "").strip()
+                if not cid:
+                    gaps.append(f"choices[{idx}] must have a non-empty id")
+                elif cid in seen_ids:
+                    gaps.append(f"choices[{idx}] has duplicate choice id: {cid!r}")
+                else:
+                    seen_ids.add(cid)
+                if not label:
+                    gaps.append(f"choices[{idx}] must have a non-empty label")
+                if not str(item.get("consequence") or "").strip():
+                    gaps.append(f"choices[{idx}] must have a non-empty consequence")
+                ca = str(item.get("choice_action") or "").strip()
+                if ca and ca not in VALID_CHOICE_ACTIONS:
+                    gaps.append(f"choices[{idx}].choice_action invalid: {ca!r}")
+                if item.get("recommended") is True or (rec_cid and cid == rec_cid):
+                    rec_count += 1
+            if rec_cid and rec_cid not in seen_ids:
+                gaps.append(f"recommended_choice_id {rec_cid!r} does not match any choice id")
+            elif rec_count != 1:
+                gaps.append(f"choices must mark exactly 1 recommended option via recommended=True or recommended_choice_id (got {rec_count})")
+    return gaps
+
+
+def validate_structural_ask(value: Any) -> dict[str, Any]:
+    """Validate structural ask fields and return a normalized shallow copy."""
+    gaps = structural_ask_gaps(value)
+    if gaps:
+        raise ValueError("; ".join(gaps))
+    out: dict[str, Any] = dict(value)
+    for k in ("situation", "tried", "why_human", "title", "ask_kind", "if_skipped", "unblock_effect", "archive_effect"):
+        if isinstance(out.get(k), str):
+            out[k] = out[k].strip()
+    return out
+
+
+def validate_human_request(value: Any) -> dict[str, Any]:
     """Mirror the core wire contract without requiring a particular core version."""
+    if is_structural_ask(value):
+        return validate_structural_ask(value)
     fields = ("action", "why_human", "scope", "evidence", "interaction")
     if not isinstance(value, dict) or any(
         not isinstance(value.get(k), str) or not value[k].strip() for k in fields
@@ -1509,7 +1608,11 @@ def needs_checked(tool_name: str, args: dict, is_worker: bool) -> tuple[bool, st
     """(does this tool call wait on David / need the Checked gate, the text to scan)."""
     if not isinstance(args, dict):
         return False, ""
+    if tool_name == "kanban_ask_human":
+        return False, ""
     if tool_name in {"kanban_block", "kanban_create"} and args.get("human_request") is not None:
+        if is_structural_ask(args["human_request"]):
+            return False, ""
         request = validate_human_request(args["human_request"])
         return True, json.dumps(request, ensure_ascii=False)
     if tool_name == "kanban_block":

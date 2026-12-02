@@ -133,8 +133,185 @@ def synthesize_situation(markdown: str, title: str = "", *, strip_questions: boo
     return " ".join(kept).strip()
 
 
+_V1_ASK_KINDS = frozenset({
+    "decision",
+    "approval",
+    "physical_step",
+    "user_terminal",
+    "pr_approval",
+    "free_text",
+})
+_V1_TOP_LEVEL_KEYS = (
+    "situation",
+    "tried",
+    "if_skipped",
+    "recommended_choice_id",
+    "unblock_effect",
+    "archive_effect",
+)
+
+
+def _has_v1_structural(request: dict, hr: dict, real_choices: list[dict]) -> bool:
+    """Return True when request or hr carries structural-contract-v1 fields (zero regex parsing)."""
+    for src in (request, hr):
+        if any(isinstance(src.get(k), str) and src.get(k).strip() for k in _V1_TOP_LEVEL_KEYS):
+            return True
+        if str(src.get("ask_kind") or "").strip().lower() in _V1_ASK_KINDS:
+            return True
+        if isinstance(src.get("context"), dict) and src.get("context"):
+            return True
+    for ch in real_choices:
+        if any(isinstance(ch.get(k), str) and ch.get(k).strip() for k in ("consequence", "cost_estimate")):
+            return True
+    return False
+
+
+def _project_v1_structural(
+    request: dict,
+    hr: dict,
+    *,
+    real_choices: list[dict],
+    free_text_choice: dict | None,
+    allow_free_text: bool,
+    free_text_choice_id: str | None,
+    free_text_label: str,
+) -> dict:
+    """Project structural-contract-v1 fields 100% structurally with ZERO regex parsing."""
+    def _pick_str(key: str) -> str:
+        val = request.get(key) if request.get(key) is not None else hr.get(key)
+        return _flat(str(val)) if isinstance(val, str) and val.strip() else ""
+
+    raw_kind = str(request.get("ask_kind") or hr.get("ask_kind") or "").strip().lower()
+    if raw_kind == "free_text":
+        allow_free_text = True
+        free_text_choice_id = free_text_choice_id or "answer-text"
+        free_text_label = free_text_label or "Answer in your own words"
+
+    situation = _pick_str("situation")
+    tried = _pick_str("tried")
+    why_raw = _pick_str("why_human")
+    if why_raw:
+        low = why_raw.lower()
+        if low.startswith(("only you can:", "why you:", "agent tried:")):
+            only_you = why_raw
+        else:
+            only_you = f"Only you can: {why_raw}"
+    else:
+        only_you = ""
+
+    if_skipped = _pick_str("if_skipped")
+    unblock_effect = _pick_str("unblock_effect")
+    archive_effect = _pick_str("archive_effect")
+    ctx_raw = request.get("context") if isinstance(request.get("context"), dict) else hr.get("context")
+    context_obj = dict(ctx_raw) if isinstance(ctx_raw, dict) else {}
+
+    rec_cid = _pick_str("recommended_choice_id") or str(context_obj.get("recommended_choice_id") or "").strip()
+    rec_reason = (
+        _pick_str("recommendation_reason")
+        or _flat(str(context_obj.get("recommendation_reason") or context_obj.get("reason") or ""))
+    )
+
+    projected_options: list[dict] = []
+    recommend_letter = ""
+    reason = ""
+    for idx, ch in enumerate(real_choices):
+        cid = str(ch.get("id") or ch.get("value") or f"choice_{idx}").strip()
+        letter = chr(65 + idx)
+        raw_label = str(ch.get("label") or ch.get("name") or cid).strip()
+        if not raw_label:
+            continue
+        name = raw_label[:1].upper() + raw_label[1:]
+        consequence = _flat(str(ch.get("consequence") or ch.get("explain") or ch.get("detail") or ""))
+        cost_estimate = _flat(str(ch.get("cost_estimate") or ""))
+        if cost_estimate and consequence and cost_estimate not in consequence:
+            detail = f"{consequence} ({cost_estimate})"
+        else:
+            detail = consequence or cost_estimate
+        is_rec = bool(ch.get("recommended") is True or (rec_cid and cid == rec_cid))
+        opt_reason = (_flat(str(ch.get("reason") or "")) or rec_reason) if is_rec else ""
+        if is_rec and not recommend_letter:
+            recommend_letter = letter
+            reason = opt_reason
+        choice_action = str(ch.get("choice_action") or ch.get("action") or "").strip() or None
+        opt_entry: dict = {
+            "letter": letter,
+            "name": name,
+            "detail": detail,
+            "consequence": consequence or detail,
+            "recommended": is_rec,
+            "reason": opt_reason,
+            "choice_id": cid or None,
+        }
+        if cost_estimate:
+            opt_entry["cost_estimate"] = cost_estimate
+        if choice_action:
+            opt_entry["choice_action"] = choice_action
+        projected_options.append(opt_entry)
+
+    if not reason and rec_reason:
+        reason = rec_reason
+
+    legacy_free_text_option = None
+    legacy_cid = str((free_text_choice or {}).get("id") or "").strip()
+    if legacy_cid:
+        taken = {str(o.get("letter") or "").upper() for o in projected_options}
+        code = 65 + len(projected_options)
+        while chr(code) in taken and code < 90:
+            code += 1
+        legacy_label = free_text_label or "Answer in your own words"
+        legacy_explain = _flat(str((free_text_choice or {}).get("consequence") or (free_text_choice or {}).get("explain") or ""))
+        legacy_free_text_option = {
+            "letter": chr(code),
+            "name": legacy_label[:1].upper() + legacy_label[1:],
+            "detail": legacy_explain,
+            "consequence": legacy_explain,
+            "recommended": False,
+            "reason": "",
+            "choice_id": legacy_cid,
+        }
+
+    ctx_questions = context_obj.get("questions")
+    questions = (
+        [_flat(q) for q in ctx_questions if isinstance(q, str) and _flat(q)]
+        if isinstance(ctx_questions, list)
+        else []
+    )
+
+    if raw_kind in _V1_ASK_KINDS or raw_kind in ("question", "action"):
+        ask_kind = raw_kind
+    elif projected_options:
+        ask_kind = "decision"
+    elif allow_free_text or questions:
+        ask_kind = "question"
+    else:
+        ask_kind = "action"
+
+    return {
+        "ask_kind": ask_kind,
+        "situation": situation,
+        "why_you": only_you,
+        "only_you": only_you,
+        "tried": tried,
+        "if_skipped": if_skipped,
+        "unblock_effect": unblock_effect,
+        "archive_effect": archive_effect,
+        "recommended_choice_id": rec_cid or None,
+        "context": context_obj,
+        "questions": questions,
+        "options": projected_options,
+        "recommend_letter": recommend_letter,
+        "reason": reason,
+        "allow_free_text": allow_free_text,
+        "free_text_choice_id": free_text_choice_id,
+        "free_text_label": free_text_label,
+        "legacy_free_text_option": legacy_free_text_option,
+        "details": {},
+        "structured": True,
+    }
+
+
 def project_brief(request: dict | None, hr: dict | None, title: str = "") -> dict:
-    """Project a canonical request (preferring structured `request.brief`) with legacy `parse_brief` fallback.
+    """Project a canonical request (preferring structured contract fields or `request.brief`) with legacy `parse_brief` fallback.
 
     Strips synthetic free-text choices (`answer-text` / "Answer in your own words") out of `options`
     into `allow_free_text` / `free_text_choice_id` / `free_text_label` so input-only asks never
@@ -149,17 +326,33 @@ def project_brief(request: dict | None, hr: dict | None, title: str = "") -> dic
     real_choices = [c for c in all_choices if not is_free_text_choice(c)]
 
     hr_reply_only = not real_choices and str(hr.get("interaction") or "").strip().lower() == "reply"
-    allow_free_text = free_text_choice is not None or str(request.get("kind") or "") == "input" or hr_reply_only
+    allow_free_text = (
+        free_text_choice is not None
+        or str(request.get("kind") or "") == "input"
+        or str(request.get("ask_kind") or hr.get("ask_kind") or "").strip().lower() == "free_text"
+        or hr_reply_only
+    )
     free_text_choice_id = (
         str(free_text_choice.get("id") or "")
         if free_text_choice is not None
-        else ("answer-text" if (str(request.get("kind") or "") == "input" or hr_reply_only) else None)
+        else ("answer-text" if allow_free_text else None)
     ) or None
     free_text_label = (
         str(free_text_choice.get("label") or "").strip()
         if free_text_choice is not None
         else ("Answer in your own words" if allow_free_text else "")
     )
+
+    if _has_v1_structural(request, hr, real_choices):
+        return _project_v1_structural(
+            request,
+            hr,
+            real_choices=real_choices,
+            free_text_choice=free_text_choice,
+            allow_free_text=allow_free_text,
+            free_text_choice_id=free_text_choice_id,
+            free_text_label=free_text_label,
+        )
 
     brief_obj = request.get("brief") if isinstance(request.get("brief"), dict) else None
     has_structured = bool(

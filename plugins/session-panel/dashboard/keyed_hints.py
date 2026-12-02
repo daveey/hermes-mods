@@ -32,11 +32,14 @@ class KeyedHints:
         try:
             from hermes_cli import aurora_kanban as _ak
 
-            if _ak.is_primary() or _ak.is_enabled():
+            is_primary_fn = getattr(_ak, 'is_primary', None)
+            is_enabled_fn = getattr(_ak, 'is_enabled', None)
+            if (callable(is_primary_fn) and is_primary_fn()) or (callable(is_enabled_fn) and is_enabled_fn()):
                 return set()
         except Exception:
-            if os.environ.get('HERMES_AURORA_PRIMARY', '').strip().lower() in ('1', 'true', 'yes', 'on'):
-                return set()
+            pass
+        if os.environ.get('HERMES_AURORA_PRIMARY', '').strip().lower() in ('1', 'true', 'yes', 'on'):
+            return set()
         import json
         from contextlib import closing
         from tui_gateway.kanban_remote_notices import _ro

@@ -95,6 +95,8 @@ def _hit(ask: str, context: list[str]) -> dict | None:
 
 def hit(request: dict) -> dict | None:
     """{"quote": ...} when a human_request asks David to merge/land a PR and names no limit only he can change."""
+    if not isinstance(request, dict) or any(k in request for k in ("situation", "tried", "ask_kind")):
+        return None
     fields = [str(request.get(k) or "") for k in ("action", "why_human", "scope")]
     return _hit(_ask_line(fields[0]), fields)
 
