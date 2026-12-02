@@ -300,3 +300,62 @@ test('Aurora definitive 403/400/422 admission refusal unlocks buttons instead of
   assert.doesNotMatch(st?.text || '', /Outcome unknown/)
   assert.equal(storage.size, 0, 'retained localStorage intent must be cleared on definitive 403 rollback')
 })
+
+test('replyToAuroraAsk posts free-text answer with choiceAction=release and retryAuroraDecision reuses idempotencyKey', async () => {
+  storage.clear()
+  const calls = []
+  const row = {
+    key: 'card:aurora:default:babybear:t_reply_1',
+    source: 'card',
+    id: 't_reply_1',
+    title: 'Need signing confirmation',
+    card_id: 't_reply_1',
+    ask_id: 'ask_reply_1',
+    session_id: 'sess-reply',
+    options: [],
+    actions: [
+      {
+        kind: 'decide',
+        target: 'aurora',
+        ask_id: 'ask_reply_1',
+        card_id: 't_reply_1',
+        session_id: 'sess-reply',
+        choices: [],
+      },
+    ],
+  }
+  const sourceRoute = { connectionId: 'hub-1', profile: 'default', session: 'sess-reply' }
+  let failOnce = true
+  const call = async (path, opts) => {
+    calls.push({ path, opts })
+    if (path === '/api/plugins/session-panel/decide' && failOnce) {
+      failOnce = false
+      throw Error('network timeout')
+    }
+    if (path === '/api/plugins/session-panel/decide') {
+      return { ok: true, state: 'delivered', ask_id: 'ask_reply_1', card_id: 't_reply_1', session: 'sess-reply', idempotency_key: opts.body.idempotencyKey }
+    }
+    if (path === '/api/plugins/session-panel/decision-refresh') {
+      return {
+        feed: 'session-panel',
+        epoch: 'ep-1',
+        rev: 4,
+        bundle: { session: 'sess-reply', computed_at: Date.now() / 1000, model: emptyModel('sess-reply') },
+      }
+    }
+    throw Error(`Unexpected path: ${path}`)
+  }
+
+  await panel.replyToAuroraAsk(row, '  Signed and verified  ', sourceRoute, { call })
+  const stAfterFail = panel.modelDecisionStatus(row)
+  assert.equal(stAfterFail?.locked, true)
+  assert.equal(stAfterFail?.auroraRetry, true, 'transient Aurora admission failure exposes safe same-key retry')
+
+  await panel.retryAuroraDecision(row, { call })
+  const decideCalls = calls.filter(c => c.path === '/api/plugins/session-panel/decide')
+  assert.equal(decideCalls.length, 2)
+  assert.equal(decideCalls[0].opts.body.answerText, 'Signed and verified')
+  assert.equal(decideCalls[0].opts.body.choiceAction, 'release')
+  assert.equal(decideCalls[0].opts.body.idempotencyKey, decideCalls[1].opts.body.idempotencyKey, 'retry must reuse exact idempotencyKey')
+  assert.equal(panel.modelDecisionStatus(row)?.text, 'Decision delivered.')
+})

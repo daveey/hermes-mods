@@ -785,7 +785,43 @@ function companionFrame(companion) {
   return jsx('div', { 'data-session-panel': '', 'data-panel-frame': 'idle', onMouseDown: keepTextSelectable, style: { ...frameStyle, borderBottom: 0, padding: 0 },
     children: jsx('div', { 'data-panel-body': '', style: bodyStyle, children: queue }) })
 }
-export function renderModel(model, { onChoose, onAction, decisionStatus = () => null, onCheck, collapsed = false, onToggle, now = Date.now() / 1000, vouched = null, currentSession = null, companion = null } = {}) {
+function InlineReplyBox({ disabled = false, onSubmit }) {
+  const [text, setText] = useState('')
+  const send = e => {
+    e?.preventDefault?.()
+    const trimmed = text.trim()
+    if (!trimmed || disabled) return
+    setText('')
+    onSubmit?.(trimmed)
+  }
+  return jsxs('form', {
+    'data-ask-reply-form': '',
+    onSubmit: send,
+    style: { display: 'flex', gap: 6, alignItems: 'center', minWidth: 0 },
+    children: [
+      jsx('input', {
+        type: 'text',
+        'data-ask-reply-input': '',
+        value: text,
+        disabled,
+        placeholder: 'Reply to unblock & release…',
+        onChange: e => setText(e.target.value),
+        style: {
+          flex: '1 1 auto', minWidth: 0, font: 'inherit', fontSize: 12, color: 'var(--foreground)',
+          background: 'transparent', border: '1px solid var(--border)', borderRadius: 6, padding: '5px 8px'
+        }
+      }),
+      jsx('button', {
+        type: 'submit',
+        'data-ask-reply-send': '',
+        disabled: disabled || !text.trim(),
+        style: { ...ghostBtn, fontSize: 11.5, padding: '5px 10px', whiteSpace: 'nowrap', cursor: disabled || !text.trim() ? 'default' : 'pointer' },
+        children: 'Reply & Release'
+      })
+    ]
+  })
+}
+export function renderModel(model, { onChoose, onReply, onRetry, onAction, decisionStatus = () => null, onCheck, collapsed = false, onToggle, now = Date.now() / 1000, vouched = null, currentSession = null, companion = null } = {}) {
   if (!validModel(model)) return companionFrame(companion)
   model = expireNativeWaits(expireDiagnostics(model, now), now, vouched)
   // Spec: hidden when there is neither open work nor finished history.
@@ -864,6 +900,7 @@ export function renderModel(model, { onChoose, onAction, decisionStatus = () => 
       || (!!row.request_id && row.actions.some(a => a.kind === 'decide' && a.owner && a.request_id === row.request_id && a.revision === row.request_revision))
     )
     const decision = row.options.length > 0
+    const canReply = !decision && !!onReply && (!!auroraAction || !!row.card_id || !!row.ask_id || row.source === 'card')
     const hasEnabledReleaseChoice = decision && row.options.some(o => enabled(o) && /release/i.test(str(o.name) || str(o.label)))
     const fallbackOps = !hasEnabledReleaseChoice ? operatorButtons(row, 'needs_you') : []
     return withMenu(row, jsxs('article', { 'data-panel-row': row.key, 'data-ask-row': row.source, 'data-ask-binding': bound || undefined,
@@ -897,10 +934,14 @@ export function renderModel(model, { onChoose, onAction, decisionStatus = () => 
           jsx('span', { 'aria-hidden': true, style: { ...ghostBtn, alignSelf: 'center', display: 'inline-flex', alignItems: 'center', ...(rec ? { background: ACCENT_FILL, borderColor: ACCENT_FILL, color: '#fff', fontWeight: 600 } : {}) }, children: `Choose ${option.letter}` })
         ] }, option.letter)
       }) }),
+      canReply && jsx(InlineReplyBox, { disabled: !!status?.locked, onSubmit: text => onReply(row, text) }),
       row.only_you && jsx('div', { 'data-ask-only-you': '', style: { ...modelSmall, ...muted }, children: row.only_you }),
       row.source === 'card' && !row.request_id && !auroraAction && decision && jsx('div', { role: 'status', style: { ...muted, fontSize: 11 }, children: 'Answer unavailable until the exact owner ask is mirrored. Open the card for details.' }),
       status?.text && jsx('div', { role: 'status', style: { ...modelSmall, color: status.locked ? 'var(--foreground)' : ALERT_TEXT }, children: status.text }),
-      status?.locked && onCheck && jsx('button', { type: 'button', style: { ...ghostBtn, justifySelf: 'start', cursor: 'pointer' }, onClick: () => onCheck(row), children: status.retry ? 'Retry decision' : 'Check status' }),
+      status?.locked && (onCheck || (status.auroraRetry && onRetry)) && jsxs('div', { style: { display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }, children: [
+        status.auroraRetry && onRetry && jsx('button', { type: 'button', 'data-retry-aurora': '', style: { ...ghostBtn, cursor: 'pointer' }, onClick: () => onRetry(row), children: 'Retry safely' }),
+        onCheck && jsx('button', { type: 'button', style: { ...ghostBtn, cursor: 'pointer' }, onClick: () => onCheck(row), children: status.retry ? 'Retry decision' : 'Check status' })
+      ] }),
       (row.details?.length > 0 || row.actions.some(a => a.kind === 'open_card') || fallbackOps.length > 0) && jsxs('div', { style: { display: 'flex', alignItems: 'center', gap: 8, minWidth: 0, flexWrap: 'wrap' }, children: [
         details(row), ...fallbackOps, ...openLinks(row)
       ] })
@@ -1218,6 +1259,63 @@ async function chooseAuroraOption(row, option, action, sourceRoute, { call, clic
     decisionFailed(key, e, true)
   }
 }
+export async function replyToAuroraAsk(row, text, sourceRoute, { call = modelApi } = {}) {
+  const trimmed = str(text).trim()
+  if (!trimmed) return
+  const action = (row.actions || []).find(a => a.kind === 'decide') || {}
+  const rawAskId = action.ask_id ?? row.ask_id ?? (row.request_id && !String(row.request_id).startsWith('card:') ? row.request_id : null)
+  const cardId = action.card_id ?? row.card_id ?? (row.source === 'card' ? row.id : null)
+  const session = action.session_id || row.session_id || action.owner?.storedSessionId || sourceRoute?.session
+  if ((!rawAskId && !cardId) || !session) throw Error('No canonical reply binding')
+  const key = modelDecisionKey(row)
+  if (modelDecisionStatus(row)?.locked) return
+  const idempotencyKey = globalThis.crypto?.randomUUID ? globalThis.crypto.randomUUID() : `aurora-reply-${Date.now()}-${Math.random().toString(36).slice(2)}`
+  const route = {
+    connectionId: sourceRoute?.connectionId,
+    profile: action.owner?.profile || sourceRoute?.profile || 'default',
+    session,
+  }
+  const body = {
+    session,
+    ...(rawAskId ? { askId: rawAskId } : {}),
+    ...(cardId ? { cardId } : {}),
+    choiceAction: 'release',
+    answerText: trimmed,
+    idempotencyKey,
+  }
+  const intent = { target: 'aurora', key, route, sourceRoute: sourceRoute || route, session, askId: rawAskId || null, cardId: cardId || null, body, decision: body }
+  try {
+    window.localStorage.setItem(MODEL_INTENT_PREFIX + key, JSON.stringify(intent))
+    modelDecisions.set(key, { locked: true, text: 'Sending reply…' }); modelChanged()
+    const data = await call('/api/plugins/session-panel/decide', { ...route, method: 'POST', body })
+    if (!data?.ok) throw Error(data?.detail || data?.error || 'Reply delivery failed')
+    const operationId = data.idempotency_key || idempotencyKey
+    modelDecisions.set(key, { locked: true, text: 'Reply delivered.' })
+    provisionalDecisions.set(operationId, { ...intent, operationId })
+    modelChanged()
+    void refreshDecisionPanel(intent, call, { operationId })
+  } catch (e) {
+    decisionFailed(key, e, true)
+  }
+}
+export async function retryAuroraDecision(row, { call = modelApi } = {}) {
+  const key = modelDecisionKey(row)
+  const intent = JSON.parse(window.localStorage.getItem(MODEL_INTENT_PREFIX + key) || 'null')
+  if (!intent || intent.target !== 'aurora' || !intent.body) return
+  const route = intent.route || intent.sourceRoute
+  try {
+    modelDecisions.set(key, { locked: true, text: 'Retrying decision…' }); modelChanged()
+    const data = await call('/api/plugins/session-panel/decide', { ...route, method: 'POST', body: intent.body })
+    if (!data?.ok) throw Error(data?.detail || data?.error || 'Decision delivery failed')
+    const operationId = data.idempotency_key || intent.body?.idempotencyKey
+    modelDecisions.set(key, { locked: true, text: 'Decision delivered.' })
+    provisionalDecisions.set(operationId, { ...intent, key, operationId })
+    modelChanged()
+    void refreshDecisionPanel(intent, call, { operationId })
+  } catch (e) {
+    decisionFailed(key, e, true)
+  }
+}
 export async function chooseModelOption(row, option, sourceRoute, { call = modelApi } = {}) {
   const clicked = performance.now()
   const action = (row.actions || []).find(a => a.kind === 'decide')
@@ -1304,8 +1402,16 @@ function decisionFailed(key, e, admission = false, operationId = null) {
   // This exact server refusal occurs BEFORE the work is admitted. Generic 503,
   // transport failures and timeouts remain uncertain and can never repost.
   const notStarted = admission && !!retained && /^503\b[^\n]*Decision not started: capacity busy/.test(message)
+  // Aurora /v1/state/actions is idempotent on idempotencyKey, so transient admission
+  // failures can offer a safe same-key retry button alongside Check status.
+  const auroraRetry = admission && retained?.target === 'aurora' && !notStarted
   if (retained && notStarted) window.localStorage.setItem(MODEL_INTENT_PREFIX + key, JSON.stringify({ ...retained, notStarted: true }))
-  modelDecisions.set(key, { locked: !!retained, retry: notStarted, text: notStarted ? 'Decision was not started. Retry the same decision.' : retained ? `Outcome unknown: ${e.message}. Check status; do not choose again.` : e.message })
+  modelDecisions.set(key, {
+    locked: !!retained,
+    retry: notStarted,
+    auroraRetry,
+    text: notStarted ? 'Decision was not started. Retry the same decision.' : retained ? `Outcome unknown: ${e.message}. Check status; do not choose again.` : e.message,
+  })
   modelChanged()
 }
 function applyDecisionReceipt(row, intent, data) {
@@ -1624,6 +1730,8 @@ export function Panel() {
     currentSession: route.session,
     onToggle: () => { writeCollapsed(scope, collapsed ? null : attentionKeys(model)); tick(v => v + 1) },
     onChoose: (row, option) => void chooseModelOption(row, option, route),
+    onReply: (row, text) => void replyToAuroraAsk(row, text, route),
+    onRetry: row => void retryAuroraDecision(row),
     decisionStatus: modelDecisionStatus, onCheck: row => void checkModelDecision(row),
     onAction: (row, action) => {
       if (action.kind === 'open_url') { void openUrl(action.url); return }
@@ -1642,17 +1750,33 @@ export function Panel() {
       const connectionId = t.gateway ? tasksBridge()?.connectionForHubGateway?.(t.gateway) : route.connectionId
       if (!connectionId) { host.notify?.({ kind: 'error', message: 'Card owner connection unavailable.' }); return }
       if (action.kind === 'operator_release' || action.kind === 'operator_archive') {
-        const boardQs = t.board && t.board !== 'default' ? `?board=${encodeURIComponent(t.board)}` : ''
         const profile = t.profile || route.profile || 'default'
         const isRelease = action.kind === 'operator_release'
-        const path = isRelease
-          ? `/api/plugins/kanban/tasks/${encodeURIComponent(t.id)}/release${boardQs}`
-          : `/api/plugins/kanban/tasks/${encodeURIComponent(t.id)}${boardQs}`
-        void modelApi(path, {
-          connectionId, profile,
-          method: isRelease ? 'POST' : 'PATCH',
-          body: isRelease ? { force: true } : { status: 'archived' }
-        }).then(() => {
+        const isAuroraCard = row.board === 'aurora' || t.board === 'aurora' || str(row.key).includes(':aurora:') || (row.actions || []).some(isAuroraAction)
+        const legacyCall = () => {
+          const boardQs = t.board && t.board !== 'default' ? `?board=${encodeURIComponent(t.board)}` : ''
+          const path = isRelease
+            ? `/api/plugins/kanban/tasks/${encodeURIComponent(t.id)}/release${boardQs}`
+            : `/api/plugins/kanban/tasks/${encodeURIComponent(t.id)}${boardQs}`
+          return modelApi(path, {
+            connectionId, profile,
+            method: isRelease ? 'POST' : 'PATCH',
+            body: isRelease ? { force: true } : { status: 'archived' }
+          })
+        }
+        const runAction = isAuroraCard
+          ? modelApi('/api/plugins/session-panel/card-action', {
+              connectionId, profile,
+              method: 'POST',
+              body: { cardId: t.id, action: isRelease ? 'release' : 'archive', session: route.session }
+            }).catch(e => {
+              if (/^404\b/.test(String(e?.message || e).replace(/^Error invoking remote method '[^']*':\s*/, '').replace(/^Error:\s*/, ''))) {
+                return legacyCall()
+              }
+              throw e
+            })
+          : legacyCall()
+        void runAction.then(() => {
           host.notify?.({ kind: 'success', message: `${isRelease ? 'Released' : 'Archived'} ${t.id}` })
           void feedReconcile(route)
         }).catch(e => {
