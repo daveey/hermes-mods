@@ -63,7 +63,10 @@ def deliver(view):
     scopes = (view.get('governors') or {}).get('scope', [])
     if not any(row.get('observation') for row in scopes):
         return view
-    from hermes_cli import kanban_governor_observation as source
+    try:
+        from hermes_cli import kanban_governor_observation as source
+    except ImportError:
+        return view
     result = deepcopy(view)
     governors = result['governors']
     failures = {}
@@ -122,7 +125,10 @@ def revalidate(states):
     """Return per-board failures after all SQL snapshots close."""
     if not states:
         return {}
-    from hermes_cli import kanban_governor_lanes as source
+    try:
+        from hermes_cli import kanban_governor_lanes as source
+    except ImportError:
+        return {}
     failures = {}
     for slug, state in states.items():
         if 'prepared' in state:

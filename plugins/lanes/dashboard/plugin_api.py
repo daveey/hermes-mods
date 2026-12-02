@@ -52,7 +52,6 @@ def core():
 
 def read(hours: float, now: Optional[float] = None) -> Dict[str, Any]:
     if _aurora_enabled():
-        from hermes_cli import aurora_kanban as _ak
         return _aurora_view(hours, "6h", False)
     mods = core()
     if mods is None:
@@ -177,14 +176,20 @@ def _pr_contexts(db, flow_module, *, evidence=None):
 
 
 def _observation_cursor():
-    return _observations().cursor() if _observations.cache_info().currsize else None
+    if not _observations.cache_info().currsize:
+        return None
+    obs = _observations()
+    return obs.cursor() if obs is not None else None
 
 
 @lru_cache(maxsize=1)
 def _observations():
     import importlib.util
     from pathlib import Path
-    from hermes_cli.kanban_lanes_flow_pr import Reader
+    try:
+        from hermes_cli.kanban_lanes_flow_pr import Reader
+    except ImportError:
+        return None
     spec = importlib.util.spec_from_file_location('lanes_observations', Path(__file__).with_name('observations.py'))
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
@@ -238,7 +243,6 @@ def _make_shared_views():
 def lane_view(hours: float = 6.0, window: str = "6h", expanded: bool = False):
     _validate_view(hours, window, expanded)
     if _aurora_enabled():
-        from hermes_cli import aurora_kanban as _ak
         return _aurora_view(hours, window, expanded)
     mods = core()
     if mods is not None and 'evidence' not in inspect.signature(mods[2].snapshot).parameters:
@@ -259,7 +263,6 @@ def _lane_views(hours, window):
 
 def _lane_view(hours, window, expanded, *, variants=False):
     if _aurora_enabled():
-        from hermes_cli import aurora_kanban as _ak
         if variants:
             return {
                 'collapsed': _aurora_view(hours, window, False),
@@ -279,7 +282,14 @@ def _lane_view(hours, window, expanded, *, variants=False):
 
 def _current_view(mods, hours, window, expanded, *, variants=False):
     """One source selection under short read snapshots, for strip AND panel."""
-    from hermes_cli.kanban_lanes_sources import read_view
+    try:
+        from hermes_cli.kanban_lanes_sources import read_view
+    except ImportError:
+        snap = {'configured': False, 'reason': 'this Hermes core has no lanes support yet'}
+        if variants:
+            return {name: _view_module().project(snap, None, flag)
+                    for name, flag in (('collapsed', False), ('expanded', True))}
+        return _view_module().project(snap, None, expanded)
     kbc = mods[0]
     try:
         observations = _sibling('governor_observation').prepare(_sibling('governors').read_snapshot)
@@ -442,9 +452,9 @@ def _governed_sources(mods, conn, evidence, hours, window, *, observations=None)
     from collections import defaultdict
     import sqlite3
     from hermes_cli import kanban_db as kb
-    from hermes_cli.kanban_lanes_sources import read_view
     from hermes_constants import get_hermes_home
     try:
+        from hermes_cli.kanban_lanes_sources import read_view
         from hermes_cli import kanban_governors as gov
     except ImportError:
         return _project_evidence(mods, conn, evidence, hours, window, True, sources=True)
@@ -596,7 +606,10 @@ def _aurora_invalidate():
 
 def _aurora_view(hours, window, expanded):
     from copy import deepcopy
-    from hermes_cli import aurora_kanban as _ak
+    try:
+        from hermes_cli import aurora_kanban as _ak
+    except ImportError:
+        return {'configured': False, 'reason': 'Aurora lanes API is not available in this Hermes core'}
     _validate_view(hours, window, expanded)
     key = (float(hours), str(window), bool(expanded))
     with _aurora_lock:
@@ -611,7 +624,10 @@ def _aurora_view(hours, window, expanded):
 
 
 def _aurora_change(lane, body):
-    from hermes_cli import aurora_kanban as _ak
+    try:
+        from hermes_cli import aurora_kanban as _ak
+    except ImportError:
+        raise HTTPException(status_code=409, detail='Aurora lanes API is not available in this Hermes core') from None
     unsupported = sorted(set(body) - {'share', 'paused', 'admit_per_day'})
     if unsupported:
         raise HTTPException(status_code=422, detail=f"unsupported Aurora field(s): {', '.join(unsupported)}")
@@ -667,7 +683,10 @@ def change(lane: str, body: Dict[str, Any]) -> Dict[str, Any]:
 
 def held(lane: Optional[str]) -> Dict[str, Any]:
     if _aurora_enabled():
-        from hermes_cli import aurora_kanban as _ak
+        try:
+            from hermes_cli import aurora_kanban as _ak
+        except ImportError:
+            return {"cards": []}
         return _ak.get_lanes_held(lane)
     kbc, lanes, _cli = _need_core()
     with kbc.connect_closing() as conn:
@@ -696,7 +715,6 @@ def admit(card: str, reason: str) -> Dict[str, Any]:
 def _delivery_view(hours, window, expanded):
     """All background/REST producers use the stream's bounded child owner."""
     if _aurora_enabled():
-        from hermes_cli import aurora_kanban as _ak
         return _aurora_view(hours, window, expanded)
     global _delivery_child_cursor
     if _projector_enabled:
@@ -725,7 +743,6 @@ def rest_view(hours, window, expanded):
     """REST delivery retains last completed exact-parameter view across revisions."""
     _validate_view(hours, window, expanded)
     if _aurora_enabled():
-        from hermes_cli import aurora_kanban as _ak
         return _aurora_view(hours, window, expanded)
     with _lock:
         generation = _generation
@@ -959,15 +976,18 @@ def _capture_cursor():
     """Read after a source notification (or initial demand), never an idle timer."""
     from pathlib import Path
     from hermes_constants import get_default_hermes_root
-    from hermes_cli import kanban_activity_revision as activity
+    try:
+        from hermes_cli import kanban_activity_revision as activity
+        from hermes_cli import kanban_worker_node as wn
+        from hermes_cli.kanban_capacity_evidence import _board as board_of
+    except ImportError:
+        return None, ()
     mods = core()
     if mods is None:
         return None, ()
     kbc, _, cli = mods
     cursors, paths = [], []
     with kbc.connect_closing() as conn:
-        from hermes_cli import kanban_worker_node as wn
-        from hermes_cli.kanban_capacity_evidence import _board as board_of
         current_board = board_of(conn)
         current_path = next(r[2] for r in conn.execute('PRAGMA database_list') if r[1] == 'main')
         # Cover configured replica creation/replacement even when opening it

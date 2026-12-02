@@ -32,7 +32,11 @@ def readers(local, fleet, mode):
     lifetimes. Presentation may read either, so neither may retain a separate
     whole-job wall timer. Handles are released before the result is published.
     """
-    from hermes_cli import kanban_lockguard as guard, kanban_db_sync as sync, kanban_db as kb
+    from hermes_cli import kanban_db as kb
+    try:
+        from hermes_cli import kanban_db_sync as sync
+    except ImportError:
+        sync = None
     with contextlib.ExitStack() as scope:
         handles = []
         for path, local_source in ((local, True), (fleet, False)):
@@ -43,7 +47,11 @@ def readers(local, fleet, mode):
                 from hermes_cli.kanban_governor_observation import open_reader
             except ImportError:
                 uri = Path(path).resolve().as_uri() + '?mode=ro'
-                db = guard.connect(uri, uri=True, timeout=.25)
+                try:
+                    from hermes_cli import kanban_lockguard as guard
+                    db = guard.connect(uri, uri=True, timeout=.25)
+                except ImportError:
+                    db = sqlite3.connect(uri, uri=True, timeout=.25)
             else:
                 db = open_reader(path)
             scope.callback(db.close)
@@ -55,7 +63,7 @@ def readers(local, fleet, mode):
             # leave the replica on a separate two-second wall deadline while
             # the local handle receives the board's CPU/starvation budget.
             sibling('board_merge').arm_deadline(db, phase='projector-open')
-            if local_source:
+            if local_source and sync is not None:
                 sync.register_without_install(db, sync._db_key(db))
                 if sync.board_mode(db) != mode:
                     raise RuntimeError('lanes source mode mismatch')
@@ -96,7 +104,10 @@ def main():
                 started = time.time()
                 observations = api._sibling('governor_observation').prepare(api._sibling('governors').read_snapshot)
                 with readers(config['local'], config.get('fleet'), cmd['mode']) as (local, fleet):
-                    from hermes_cli.kanban_lanes_sources import presentation
+                    try:
+                        from hermes_cli.kanban_lanes_sources import presentation
+                    except ImportError as exc:
+                        raise RuntimeError('lanes sources unavailable') from exc
                     views = api._project_evidence(api.core(), local, presentation(local, fleet), *cmd['params'],
                                                   variants=True, observations=observations)
                     view = views['expanded' if cmd['params'][2] else 'collapsed']

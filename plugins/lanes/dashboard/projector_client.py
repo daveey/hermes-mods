@@ -291,7 +291,10 @@ class Supervisor:
             return value if self.process is process and not process.closed else None
 
     def _configuration(self):
-        from hermes_cli import kanban_db_sync as sync, kanban_worker_node as wn
+        try:
+            from hermes_cli import kanban_db_sync as sync, kanban_worker_node as wn
+        except ImportError:
+            raise Unavailable('lanes core modules unavailable') from None
         from hermes_constants import get_default_hermes_root
         mods = self.api.core()
         if mods is None:

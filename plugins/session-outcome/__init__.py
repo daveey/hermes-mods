@@ -834,10 +834,13 @@ def _remote_wait_bindings(session_id: str) -> dict[str, str]:
     """Read accepted origin bindings, including released cards, in this profile only."""
     if _aurora_kanban_enabled():
         return {}
-    from hermes_constants import get_hermes_home
-    from hermes_cli.kanban_origin_adapter import _gateway
-    from hermes_cli.kanban_origin_ledger import obligations
-    from hermes_cli.profiles import get_active_profile_name
+    try:
+        from hermes_constants import get_hermes_home
+        from hermes_cli.kanban_origin_adapter import _gateway
+        from hermes_cli.kanban_origin_ledger import obligations
+        from hermes_cli.profiles import get_active_profile_name
+    except ImportError:
+        return {}
 
     ledger = get_hermes_home() / "kanban" / "origin-ledger.db"
     if not ledger.exists():
@@ -1449,10 +1452,19 @@ pre_final_gate.accepts_hold_budget = True
 
 # ---- registration ----------------------------------------------------------------------------------------
 
+def _hook_supported(hook_name: str) -> bool:
+    try:
+        from hermes_cli.plugins import VALID_HOOKS
+        return hook_name in VALID_HOOKS
+    except ImportError:
+        return True
+
+
 def register(ctx) -> None:
     ctx.register_tool(name=TOOL, toolset=TOOLSET, schema=SCHEMA, handler=handle, check_fn=check_fn,
                       description="Record how this chat ends: done, decide or wait", emoji="🏁")
-    ctx.register_hook("pre_final_gate", pre_final_gate)
+    if _hook_supported("pre_final_gate"):
+        ctx.register_hook("pre_final_gate", pre_final_gate)
     api = _outcome_api()
     if api is None:
         log.info("session-outcome: core has no hermes_state_outcome; tool hidden, gate and judge idle")

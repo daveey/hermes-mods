@@ -360,8 +360,13 @@ def load_router_config(config_dict: Optional[dict] = None) -> RouterConfig:
         try:
             cfg_path = hermes_home() / "config.yaml"
             if cfg_path.is_file():
-                import yaml
-                loaded = yaml.safe_load(cfg_path.read_text(encoding="utf-8")) or {}
+                raw_text = cfg_path.read_text(encoding="utf-8")
+                try:
+                    import yaml
+                    loaded = yaml.safe_load(raw_text) or {}
+                except ImportError:
+                    from ruamel.yaml import YAML
+                    loaded = YAML(typ="safe").load(raw_text) or {}
                 if isinstance(loaded, dict) and isinstance(loaded.get("pool_llm"), dict):
                     section = loaded["pool_llm"]
         except Exception:

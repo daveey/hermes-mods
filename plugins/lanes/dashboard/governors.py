@@ -247,8 +247,8 @@ def project(snapshots, cards, registry, *, adapter=None, now=None):
 def read_snapshot(*, conn=None, path=None, board=None):
     """Use the CLI reader without migrations, tracking registration or a flow deadline."""
     import sqlite3
-    from hermes_cli import kanban_governors as gov
     try:
+        from hermes_cli import kanban_governors as gov
         if conn is None:
             if path is None:
                 raise RuntimeError('governor sidecar requires a database path')
@@ -263,7 +263,7 @@ def read_snapshot(*, conn=None, path=None, board=None):
                     return [(0, 'main', filename)]
             conn = SidecarPath()
         return gov.snapshot(conn)
-    except (OSError, RuntimeError, sqlite3.Error) as exc:
+    except (ImportError, OSError, RuntimeError, sqlite3.Error) as exc:
         return dict(board=board, available=False, stale=True, reason=str(exc), governors=[])
 
 

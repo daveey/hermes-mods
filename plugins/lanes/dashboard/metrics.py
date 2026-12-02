@@ -36,7 +36,10 @@ _registry_busy = False
 
 
 def _fetch_registry_slots():
-    from hermes_cli import kanban_worker_node as node
+    try:
+        from hermes_cli import kanban_worker_node as node
+    except ImportError:
+        return None
     # Core's ordinary discovery cache retains last-good data during outages.
     return registry_slots(node.registry(require_fresh=True))
 

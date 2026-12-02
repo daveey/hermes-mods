@@ -116,12 +116,25 @@ def _aurora_workers():
             return _workers_cache[1]
         names = None
         try:
-            from hermes_cli import aurora_kanban
-            if aurora_kanban.is_primary() or aurora_kanban.is_enabled():
-                import importlib
-                cards = importlib.import_module(pkg().__name__ + '.cards')
-                names = {str(r['worker_id']) for r in aurora_kanban.AuroraKanbanClient().list_workers()
-                         if r.get('worker_id') and not cards.is_probe(
+            import importlib
+            cards = importlib.import_module(pkg().__name__ + '.cards')
+            workers = None
+            try:
+                from hermes_cli import aurora_kanban
+                if aurora_kanban.is_primary() or aurora_kanban.is_enabled():
+                    workers = aurora_kanban.AuroraKanbanClient().list_workers()
+            except ImportError:
+                import runpy
+                cp = runpy.run_path(str(Path(__file__).resolve().parents[2] / "aurora_cp.py"))
+                root = _state.get("root") or Path(os.environ.get("HERMES_HOME") or (Path.home() / ".hermes")).expanduser()
+                cfg = cp["config"](root, enable_keys=("HERMES_AURORA_PRIMARY", *cp["DEFAULT_ENABLE_KEYS"]))
+                if cfg is not None:
+                    base_url, token = cfg
+                    resp = cp["get"](base_url, token, "/v1/workers", timeout=3.0)
+                    workers = resp.get("workers") if isinstance(resp, dict) else None
+            if isinstance(workers, list):
+                names = {str(r['worker_id']) for r in workers
+                         if isinstance(r, dict) and r.get('worker_id') and not cards.is_probe(
                              str(r['worker_id']), dict(r, labels=r.get('capabilities') or []))}
         except Exception:
             names = None

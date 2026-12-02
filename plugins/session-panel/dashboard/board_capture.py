@@ -55,8 +55,11 @@ def _scope_for(readers, path):
     fn = getattr(readers, 'card_scope_for', None)
     if callable(fn) and getattr(readers, 'home_context', None) is not None:
         return fn(path)
-    from hermes_cli.kanban_execution_observations import card_scope
-    return card_scope(path)
+    try:
+        from hermes_cli.kanban_execution_observations import card_scope
+        return card_scope(path)
+    except ImportError:
+        return None, None
 
 
 def capture_local(readers, source, prior_part, demands, hints):
@@ -67,11 +70,14 @@ def capture_local(readers, source, prior_part, demands, hints):
     Membership is selected in a JSON-bound union even on unchanged cursor stamps.
     """
     _require_adapter(readers)
-    from hermes_cli import kanban_task_change as changes
-    from hermes_cli.kanban_execution_observations import add_cards
-    from hermes_cli.kanban_session_acquisition import enrich_session_tasks
-    from hermes_cli.kanban_session_outcome_tasks import select_listed_local_task_set
-    from hermes_cli.kanban_session_activity import LISTED_STATUSES
+    try:
+        from hermes_cli import kanban_task_change as changes
+        from hermes_cli.kanban_execution_observations import add_cards
+        from hermes_cli.kanban_session_acquisition import enrich_session_tasks
+        from hermes_cli.kanban_session_outcome_tasks import select_listed_local_task_set
+        from hermes_cli.kanban_session_activity import LISTED_STATUSES
+    except ImportError as exc:
+        raise RuntimeError('local kanban capture helpers unavailable in this Hermes core') from exc
 
     if source.producer != 'local':
         raise ValueError('canonical local capture requires a local source')
@@ -341,7 +347,12 @@ def _dependency_inputs(readers, demands, hint, deadline, previous_keys, captured
             conn.set_progress_handler(lambda: int(time.monotonic() > deadline), 100)
             conn.execute('PRAGMA query_only=ON')
             conn.execute('BEGIN')
-            from hermes_cli import kanban_activity_revision as revisions
+            try:
+                from hermes_cli import kanban_activity_revision as revisions
+            except ImportError:
+                facts[board] = None
+                conn.rollback()
+                continue
             tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
             digest = hashlib.sha256()
             for table in revisions.SHADOW_TABLES:

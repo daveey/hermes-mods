@@ -1881,16 +1881,33 @@ def _loop(stop: threading.Event, root: Path) -> None:
                     return str(me)
             except Exception:
                 pass
-            return "local"
+            import socket
+            host = socket.gethostname().split(".")[0]
+            if host.startswith("hermes-"):
+                host = host[len("hermes-"):]
+            return host or "local"
 
         def _known() -> Optional[set[str]]:
             try:
                 from hermes_cli import kanban_worker_node
                 reg = kanban_worker_node.registry()
                 names = set(((reg or {}).get("machines") or {}).keys())
-                return names or None
+                if names:
+                    return names
             except Exception:
-                return None
+                pass
+            try:
+                cfg = _AURORA_CP["config"](root, enable_keys=("HERMES_AURORA_PRIMARY", *_AURORA_CP["DEFAULT_ENABLE_KEYS"]))
+                if cfg is not None:
+                    resp = _AURORA_CP["get"](cfg[0], cfg[1], "/v1/workers", timeout=3.0)
+                    workers = resp.get("workers") if isinstance(resp, dict) else None
+                    if isinstance(workers, list):
+                        names = {str(r["worker_id"]) for r in workers if isinstance(r, dict) and r.get("worker_id")}
+                        if names:
+                            return names
+            except Exception:
+                pass
+            return None
 
         scorer = ValueScorer(root, known_machines=_known, local_gateway=_local_gw)
         log.info("throughput: value scorer running on %s every %ss (pid %s)", value_path(root), INTERVAL_S, os.getpid())

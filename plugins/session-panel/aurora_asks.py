@@ -204,7 +204,11 @@ def _disabled_plugins_from_config(config_path: Path) -> frozenset[str]:
                 import yaml  # type: ignore[import-not-found]
                 data = yaml.safe_load(raw_text)
             except ImportError:
-                data = None
+                try:
+                    from ruamel.yaml import YAML
+                    data = YAML(typ='safe').load(raw_text)
+                except ImportError:
+                    data = None
         if isinstance(data, dict):
             plugins = data.get('plugins')
             if isinstance(plugins, dict):
