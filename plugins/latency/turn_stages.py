@@ -95,31 +95,29 @@ STAGE_NAMES = ('send_hub', 'hub_admitted', 'admitted_first_token', 'first_token_
 
 
 def new_stage_observations(store, accepted):
-    """(stage, host, seconds) for stages that became measurable through ``accepted``.
+    """Atomically claim measurable stages, independent of projection eviction.
 
-    A stage already measurable from the previously stored rows of that trace was
-    observed before; replays and duplicate children never recount it.
+    Unique persistent identities arbitrate concurrent HTTP/journal calls and PG
+    processes. Only retained rows participate; never resurrect pruned input.
     """
     if not accepted:
         return []
     traces = {r['trace_id'] for r in accepted}
-    fresh = {json.dumps(r, sort_keys=True) for r in accepted}
     rows = {}
     for row in store.turn_rows(traces) or []:
         rows[json.dumps(row, sort_keys=True)] = row
-    for row in accepted:
-        rows.setdefault(json.dumps(row, sort_keys=True), row)
-    result = []
+    observations = []
     for trace in sorted(traces):
-        mine = {key: r for key, r in rows.items() if r['trace_id'] == trace}
-        after = join(list(mine.values()))
-        before = join([r for key, r in mine.items() if key not in fresh])
-        root = next((r for r in mine.values() if r['metric'] == 'turn.send' and not r.get('parent_span_id')), None)
-        host = str((root or {}).get('host') or 'unknown')
-        for name, now, then in zip(STAGE_NAMES, after['stages'], before['stages']):
-            if now['dur_ms'] is not None and then['dur_ms'] is None:
-                result.append((name, host, now['dur_ms'] / 1000))
-    return result
+        mine = [r for r in rows.values() if r['trace_id'] == trace]
+        after = join(mine)
+        root = next((r for r in mine if r['metric'] == 'turn.send' and not r.get('parent_span_id')), None)
+        if root is None:
+            continue
+        host = str(root.get('host') or 'unknown')
+        for name, stage in zip(STAGE_NAMES, after['stages']):
+            if stage['dur_ms'] is not None:
+                observations.append((trace, name, host, stage['dur_ms'] / 1000, root['start']))
+    return store.claim_turn_observations(observations)
 
 
 def latest(store, since, until):

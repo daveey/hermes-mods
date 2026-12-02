@@ -121,7 +121,12 @@ class OpenTelemetry(API):
         seen, arrived = [], threading.Event()
         class Stub(BaseHTTPRequestHandler):
             def do_POST(self):
-                seen.append(json.loads(self.rfile.read(int(self.headers['Content-Length']))))
+                raw = self.rfile.read(int(self.headers['Content-Length']))
+                if self.path.endswith('/v1/metrics'):
+                    self.send_response(200)
+                    self.end_headers()
+                    return
+                seen.append(json.loads(raw))
                 self.send_response(200)
                 self.end_headers()
                 arrived.set()
@@ -136,7 +141,8 @@ class OpenTelemetry(API):
                 self.assertEqual(self.client.post('/v1/spans', json={'spans': [sample]}).status_code, 200)
                 self.assertFalse(seen)
                 self.assertFalse(exporter._queue.qsize())
-            with patch.object(exporter, 'configured_url', return_value=f'http://127.0.0.1:{server.server_port}/v1/traces'):
+            with patch.object(exporter, 'configured_url', return_value=f'http://127.0.0.1:{server.server_port}/v1/traces'), \
+                 patch.object(exporter, 'configured_token_file', return_value=''):
                 sample['span_id'] = 'd'*16
                 self.assertEqual(self.client.post('/v1/spans', json={'spans': [sample]}).status_code, 200)
                 self.assertTrue(arrived.wait(3), 'stub received no span')

@@ -491,6 +491,16 @@ class Store:
                        '(SELECT rowid FROM turn_spans ORDER BY start DESC,rowid DESC LIMIT ?)', (max_traces * 10,))
         return inserted
 
+    def claim_turn_observations(self, observations):
+        """Persist replay claims separately from the bounded turn projection."""
+        claimed = []
+        with self._connection() as db:
+            for trace, stage, host, seconds, start in observations:
+                identity = 'otlp.turn-stage:' + trace + ':' + stage
+                if db.execute('INSERT OR IGNORE INTO identities VALUES (?,?)', (identity, start)).rowcount:
+                    claimed.append((stage, host, seconds))
+        return claimed
+
     def turn_rows(self, traces):
         """Retained rows of the named traces (used to find newly measurable stages)."""
         traces = sorted(set(traces))
