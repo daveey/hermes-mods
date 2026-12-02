@@ -1897,7 +1897,7 @@ def _loop(stop: threading.Event, root: Path) -> None:
             except Exception:
                 pass
             try:
-                cfg = _AURORA_CP["config"](root)
+                cfg = _AURORA_CP["config"](root, enable_keys=("HERMES_AURORA_PRIMARY", *_AURORA_CP["DEFAULT_ENABLE_KEYS"]))
                 if cfg is not None:
                     resp = _AURORA_CP["get"](cfg[0], cfg[1], "/v1/workers", timeout=3.0)
                     workers = resp.get("workers") if isinstance(resp, dict) else None

@@ -327,7 +327,7 @@ def _aurora_cp_gateway_section(fleet, now_ms):
     import socket
     cp = runpy.run_path(str(Path(__file__).resolve().parents[2] / 'aurora_cp.py'))
     hermes_root = Path(os.environ.get('HERMES_HOME') or (Path.home() / '.hermes')).expanduser()
-    cfg = cp['config'](hermes_root)
+    cfg = cp['config'](hermes_root, enable_keys=('HERMES_AURORA_PRIMARY', *cp['DEFAULT_ENABLE_KEYS']))
     if cfg is None:
         return None
     base_url, token = cfg

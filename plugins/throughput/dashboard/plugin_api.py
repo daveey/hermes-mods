@@ -127,7 +127,7 @@ def _aurora_workers():
                 import runpy
                 cp = runpy.run_path(str(Path(__file__).resolve().parents[2] / "aurora_cp.py"))
                 root = _state.get("root") or Path(os.environ.get("HERMES_HOME") or (Path.home() / ".hermes")).expanduser()
-                cfg = cp["config"](root)
+                cfg = cp["config"](root, enable_keys=("HERMES_AURORA_PRIMARY", *cp["DEFAULT_ENABLE_KEYS"]))
                 if cfg is not None:
                     base_url, token = cfg
                     resp = cp["get"](base_url, token, "/v1/workers", timeout=3.0)

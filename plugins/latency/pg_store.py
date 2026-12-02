@@ -100,6 +100,7 @@ def _import_psycopg():
         return psycopg
     except ImportError:
         pass
+    import importlib
     py_ver = f'python{sys.version_info.major}.{sys.version_info.minor}'
     candidates = []
     explicit = (os.environ.get('HERMES_LATENCY_PG_SITE') or '').strip()
@@ -116,15 +117,20 @@ def _import_psycopg():
         candidates.append(root / 'latency' / '.venv' / 'lib' / py_ver / 'site-packages')
         candidates.append(root / 'hermes-agent' / '.venv' / 'lib' / py_ver / 'site-packages')
     for cand in candidates:
+        added = False
+        cand_str = str(cand)
         try:
             if not (cand.is_dir() and (cand / 'psycopg').is_dir()):
                 continue
-            cand_str = str(cand)
             if cand_str not in sys.path:
                 sys.path.append(cand_str)
+                added = True
+            importlib.invalidate_caches()
             import psycopg
             return psycopg
-        except ImportError:
+        except (ImportError, OSError):
+            if added and cand_str in sys.path:
+                sys.path.remove(cand_str)
             continue
     import psycopg  # re-raise original ImportError
     return psycopg

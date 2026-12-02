@@ -1663,7 +1663,7 @@ class CoreReaders:
         """Fetch session-linked cards directly from Aurora Control Plane HTTP API."""
         import runpy
         cp = runpy.run_path(str(Path(__file__).resolve().parents[2] / 'aurora_cp.py'))
-        cfg = cp['config'](self._state_db.parent)
+        cfg = cp['config'](self._state_db.parent, enable_keys=('HERMES_AURORA_PRIMARY', *cp['DEFAULT_ENABLE_KEYS']))
         if cfg is None:
             return []
         base_url, token = cfg

@@ -185,6 +185,13 @@ def _scan_file(path: Path) -> tuple[list[str], list[str], list[str]]:
     hook_hits: list[str] = []
 
     def walk(node: ast.AST, in_import_try: bool = False) -> None:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+            # Only definition-time exceptions are caught by an enclosing try;
+            # call-time imports inside the function body are NOT guarded by it.
+            for child in ast.iter_child_nodes(node):
+                walk(child, False)
+            return
+
         if isinstance(node, ast.Try):
             catches = any(_handler_catches_import(h) for h in node.handlers)
             for child in node.body:
