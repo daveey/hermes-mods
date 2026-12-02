@@ -848,6 +848,21 @@ export function Flow({ flow, flowError, by, onBy, list, onEditLimits }) {
       h('button', { type: 'button', onClick: onEditLimits }, 'Edit limits')))
 }
 
+/** Names of lanes currently paused in a snapshot, preserving snapshot order. */
+export function pausedLaneNames(snap) {
+  return Object.entries(snap?.lanes || {}).filter(([, row]) => Boolean(row?.paused)).map(([name]) => name)
+}
+
+const PAUSED_LANES_EVENT = 'hermes:paused-lanes-changed'
+function publishPausedLanes(names) {
+  if (typeof window === 'undefined') return
+  const next = Array.isArray(names) ? [...names] : []
+  const prev = Array.isArray(window.__hermesPausedLanes) ? window.__hermesPausedLanes : []
+  if (prev.length === next.length && prev.every((v, i) => v === next[i])) return
+  window.__hermesPausedLanes = next
+  try { window.dispatchEvent?.(new window.CustomEvent(PAUSED_LANES_EVENT, { detail: { lanes: next } })) } catch {}
+}
+
 export function Panel({ snap, flow, flowError, windowHours, onWindow, onApply, saving, error, onBoard, onOpenCard, storage }) {
   flow = snap?.flow ? { ...snap.flow, floor: snap.floor } : flow
   flowError = snap?.flow_error || flowError
@@ -857,6 +872,7 @@ export function Panel({ snap, flow, flowError, windowHours, onWindow, onApply, s
   if (!snap || snap.warming) return h('div', { className: 'hermes-lanes-note' }, snap?.warming ? 'Loading…' : error ? `Unavailable: ${error}` : 'Loading…')
   if (!snap.configured) return h('div', { className: 'hermes-lanes-note' }, snap.reason || 'No lanes are configured.')
   const list = rows(snap, draft)
+  const pausedLanes = pausedLaneNames(snap)
   const pending = changes(snap, draft, flow)
   const setTab = (value) => { setTabState(value); saveTab(value, storage) }
   const edit = (name, patch) => setDraft((d) => ({ ...d, [name]: { ...d[name], ...patch } }))
@@ -873,6 +889,9 @@ export function Panel({ snap, flow, flowError, windowHours, onWindow, onApply, s
       onBoard ? h('button', { type: 'button', onClick: onBoard }, 'Board') : null,
       h('div', { className: 'hermes-lanes-seg', role: 'group', 'aria-label': 'Window' },
         WINDOWS.map(([value, label]) => h('button', { key: value, type: 'button', className: value === windowHours ? 'is-on' : '', 'aria-pressed': value === windowHours, onClick: () => onWindow(value) }, label)))),
+    pausedLanes.length ? h('div', { className: 'hermes-lanes-paused-banner', role: 'status', 'data-lanes-paused-banner': pausedLanes.join(',') },
+      h('strong', null, pausedLanes.length === 1 ? 'LANE PAUSED' : 'LANES PAUSED'),
+      ` · ${pausedLanes.join(', ')} — cards in paused ${pausedLanes.length === 1 ? 'lane' : 'lanes'} will not start`) : null,
     tab === 'flow'
       ? h(Flow, { flow, flowError, by, list, onBy: (value) => { setByState(value); saveBy(value, storage) }, onEditLimits: () => setTab('floor') })
       : h(Floor, { list, flow, flowError, draft, saving, edit, onOpen: onOpenCard || (() => {}) }),
@@ -928,13 +947,15 @@ export function MiniPill({ row, onToggle, selected, dimmed, scale = 1 }) {
   // Older hubs have neither capacity nor series: retain their counts without inventing an overage.
   const over = s.over || 0
   return h('button', {
-    type: 'button', className: `hermes-lanes-pill${over > 0 ? ' is-over' : ''}`, 'data-lane-pill': row.name,
+    type: 'button', className: `hermes-lanes-pill${over > 0 ? ' is-over' : ''}${row.paused ? ' is-paused' : ''}`, 'data-lane-pill': row.name,
+    'data-paused': row.paused ? '1' : '0',
     title: laneTitle(row, selected),
-    'aria-label': `${row.name}: ${summaryValue(m.blocked)} blocked on you, ${summaryValue(m.running)} running, ${summaryValue(m.notReady)} waiting`,
+    'aria-label': `${row.name}${row.paused ? ' (paused)' : ''}: ${summaryValue(m.blocked)} blocked on you, ${summaryValue(m.running)} running, ${summaryValue(m.notReady)} waiting`,
     'aria-pressed': selected, 'data-selected': selected ? '1' : '0', 'data-dimmed': dimmed ? '1' : '0',
     onClick: (event) => { event.stopPropagation(); onToggle(row.name) }
   },
     h('span', { className: 'hermes-lanes-pill-name' }, row.name),
+    row.paused ? h('span', { className: 'hermes-lanes-paused-pill', 'data-lane-paused-badge': row.name }, 'PAUSED') : null,
     m.total == null ? h('span', { className: 'hermes-lanes-dim' }, 'partial · ', summaryValue(m.total)) : null,
     h(LaneSpark, { tokens: s.tokens, scale }),
     m.blocked > 0 ? h('span', { className: 'hermes-lanes-bd', 'data-count': 'blocked' }, h(CountSquare, { category: 'red', count: m.blocked })) : null,
@@ -1096,7 +1117,7 @@ export function Lanes({ ctx, totalsOnly = false }) {
     const params = totalsOnly ? { hours: loadSidebarWindow(), window: flowWindow(loadSidebarWindow()), expanded: true } :
       { hours: windowHours, window: flowWindow(windowHours), expanded: open }
     subscription.current = attentionStore(ctx).connect(params,
-      (view, err) => { if (view) setSnap(view); setError(err ? String(err.message || err) : '') }, setLive, !totalsOnly)
+      (view, err) => { if (view) { setSnap(view); if (view.configured && !view.warming) publishPausedLanes(pausedLaneNames(view)) } setError(err ? String(err.message || err) : '') }, setLive, !totalsOnly)
     return () => subscription.current?.()
   }, [source, totalsOnly])
   const previous = useRef({ windowHours, open })
@@ -1438,9 +1459,11 @@ function CompactLane({ name, row, snap, expanded, onToggle, detail, write, disab
     ? `cap ${capText(live)} would have turned cards away in ${preview.affected} of ${preview.total} periods${preview.unknown ? ` (${preview.unknown} unknown)` : ''} (now ${preview.now ?? 'unknown'}) · release to save`
     : `cap ${capText(live)} · release to save`) : ''
   const spend = row.spend
-  return h('div', { className: 'lanes-sb-lane', 'data-sidebar-lane': name, 'data-expanded': expanded ? '1' : '0' },
+  return h('div', { className: 'lanes-sb-lane', 'data-sidebar-lane': name, 'data-expanded': expanded ? '1' : '0', 'data-paused': row.paused ? '1' : '0' },
     h('div', { className: 'lanes-row', onClick: onToggle },
-      h('button', { type: 'button', className: 'lanes-row-name', 'aria-expanded': expanded, title: `${name}${row.paused ? ' · paused' : ''}` }, name),
+      h('button', { type: 'button', className: 'lanes-row-name', 'aria-expanded': expanded, title: `${name}${row.paused ? ' · paused' : ''}` },
+        name,
+        row.paused ? h('span', { className: 'lanes-paused-pill', 'data-lane-paused-badge': name }, 'PAUSED') : null),
       h('span', { className: 'lanes-row-chip', 'data-lane-holds': name, title: [chip, ...(row.holds || []).map(holdTitle)].filter(Boolean).join(' · ') || undefined }, h(LaneHolds, { row })),
       h('div', { className: 'lanes-row-chart' },
         ticks && cells.length ? h(TickStrip, { name, cells, bucket: ticks.bucket_s, label: `tick heat, last ${windowLabel}${preview ? ' (preview)' : ''}` })
@@ -1578,9 +1601,11 @@ export function SidebarView({ snap, error, open, setOpen, write, onHeld, heldAva
   const [showIdle, setShowIdle] = useState(false)
   const gov = snap?.governors
   const idle = snap?.sidebar?.idle_lanes || []
+  const pausedLanes = pausedLaneNames(snap)
   const status = snap?.status || {}
   const freshness = error ? `Lanes offline - retrying · ${snap ? 'last known · ' : ''}` : ''
-  const totalsText = `${summaryValue(status.run)} running · ${gov?.held_total ?? '—'} held · ${summaryValue(status.you)} you · ${summaryValue(snap?.totals?.not_ready)} waiting`
+  const pausedSummary = pausedLanes.length ? `${pausedLanes.length} paused · ` : ''
+  const totalsText = `${pausedSummary}${summaryValue(status.run)} running · ${gov?.held_total ?? '—'} held · ${summaryValue(status.you)} you · ${summaryValue(snap?.totals?.not_ready)} waiting`
   // Chromium can keep an already-open native title at the previous generation.
   // Replace only its owning span when text changes; retain button focus/folds.
   const laneSummary = `${freshness}${snap?.flow_complete === false ? 'Partial · ' : ''}${snap ? totalsText : 'Loading lanes…'}`
@@ -1588,6 +1613,8 @@ export function SidebarView({ snap, error, open, setOpen, write, onHeld, heldAva
     h('div', { 'data-sidebar-section': 'lanes' },
     h('button', { className: 'lanes-sb-heading', 'aria-label': 'LANES', 'aria-description': laneSummary, 'aria-expanded': open, onClick: () => setOpen(!open) },
       h('span', { className: 'lanes-sb-label' }, 'Ⅲ LANES'),
+      pausedLanes.length ? h('span', { className: 'lanes-paused-badge', 'data-lanes-paused-badge': pausedLanes.join(','), title: `Paused lanes: ${pausedLanes.join(', ')}` },
+        pausedLanes.length === 1 ? `PAUSED: ${pausedLanes[0]}` : `${pausedLanes.length} PAUSED`) : null,
       h('span', { key: laneSummary, className: 'lanes-sb-summary', title: laneSummary,
         'data-sidebar-totals': true }, freshness, snap?.flow_complete === false ? 'Partial · ' : '',
         !snap ? 'Loading lanes…' : h(Fragment, null,
@@ -1599,6 +1626,9 @@ export function SidebarView({ snap, error, open, setOpen, write, onHeld, heldAva
     open ? h('div', { className: error && snap ? 'lanes-last-known' : '', 'data-sidebar-body': 'lanes' },
       error ? h('div', { role: 'status' }, `Lanes offline - retrying${snap ? ' · last known' : ''}`) : null,
       snap?.flow_complete === false ? h('div', { role: 'status', className: 'lanes-unknown' }, 'Partial lanes data · unavailable counts shown as —') : null,
+      pausedLanes.length ? h('div', { className: 'lanes-paused-banner', role: 'status', 'data-lanes-paused-banner': pausedLanes.join(',') },
+        h('strong', null, pausedLanes.length === 1 ? 'LANE PAUSED' : 'LANES PAUSED'),
+        ` · ${pausedLanes.join(', ')} — cards in paused ${pausedLanes.length === 1 ? 'lane' : 'lanes'} will not start`) : null,
       !snap ? h('div', null, 'Loading lanes…') : h(Fragment, null,
       h(FleetLines, { gov }),
       h('div', { className: 'lanes-toolbar' },
@@ -1643,7 +1673,7 @@ export function SidebarLanes({ ctx }) {
     // This is the primary owner of the shared store's request parameters: connect once with the persisted window
     // and move it with update() (never a second connection) when the toolbar changes it.
     subscription.current = attentionStore(ctx).connect({ hours: windowRef.current, window: flowWindow(windowRef.current), expanded: true }, (view, err) => {
-      if (view?.configured && !view.warming) { setSnap(view); setError('') }
+      if (view?.configured && !view.warming) { setSnap(view); setError(''); publishPausedLanes(pausedLaneNames(view)) }
       else if (err || view?.configured === false) setError(String(err?.message || view?.reason || 'Offline'))
     }, () => {}, true)
     const show = () => updateOpen(true)
@@ -1673,6 +1703,11 @@ const CSS = `
 .lanes-sidebar h4,.lanes-sb-heading{font-size:10px;letter-spacing:.1em;color:var(--ui-text-tertiary);margin:10px 0 6px}
 .lanes-sidebar .lanes-sb-heading{color:#8f99ff;font-weight:600;width:100%;display:flex;align-items:center;gap:7px;min-width:0;height:24px;margin:0;padding:0;white-space:nowrap;line-height:24px}
 .lanes-sb-label,.lanes-sb-chevron{flex:none;font-size:10px;letter-spacing:.1em}
+.lanes-paused-badge,.lanes-paused-pill,.hermes-lanes-paused-pill{flex:none;display:inline-flex;align-items:center;font-size:9px;font-weight:700;letter-spacing:.04em;text-transform:uppercase;color:#f59e0b;border:1px solid rgba(245,158,11,.65);background:rgba(245,158,11,.14);border-radius:3px;padding:0 4px;line-height:14px;white-space:nowrap}
+.lanes-paused-pill{margin-left:4px;vertical-align:middle}
+.lanes-paused-banner,.hermes-lanes-paused-banner{font-size:10.5px;line-height:1.35;margin:4px 0;padding:4px 8px;border-radius:4px;border:1px solid rgba(245,158,11,.45);border-left:3px solid #f59e0b;background:rgba(245,158,11,.12);color:light-dark(#b45309,#f6c477)}
+.lanes-paused-banner strong,.hermes-lanes-paused-banner strong{color:#f59e0b;letter-spacing:.04em}
+.hermes-lanes-pill.is-paused{border-color:rgba(245,158,11,.7)}
 .lanes-sb-summary{flex:1;min-width:0;text-align:right;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;letter-spacing:normal;font-size:10px;font-weight:400;color:var(--ui-text-tertiary)}
 
 

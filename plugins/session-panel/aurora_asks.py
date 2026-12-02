@@ -781,13 +781,30 @@ class AuroraAsksClient:
         note: Optional[str] = None,
         actor: str = 'human:desktop',
     ) -> dict[str, Any]:
-        """Execute a direct human card action (release/retry/archive) via Aurora CP ``POST /v1/state/actions``."""
+        """Execute a direct human card action (release/retry/archive/undefer) via Aurora CP."""
         act = str(action or '').strip().lower()
-        if act not in ('release', 'retry', 'archive'):
+        if act not in ('release', 'retry', 'archive', 'undefer'):
             raise AuroraAsksError(400, f'Unsupported card action: {action}')
         cid = str(card_id or '').strip()
         if not cid:
             raise AuroraAsksError(400, 'card_action requires card_id')
+        if act == 'undefer':
+            undefer_payload: dict[str, Any] = {
+                'card_ids': [cid],
+                'actor': actor,
+            }
+            if session_id:
+                undefer_payload['session_id'] = session_id
+            if note is not None and str(note).strip():
+                undefer_payload['note'] = str(note).strip()
+            try:
+                res = self._request('POST', '/v1/cards/bulk-undefer', body=undefer_payload)
+                return res if isinstance(res, dict) else {'ok': True, 'raw': res}
+            except AuroraAsksError as exc:
+                if exc.status not in (404, 405):
+                    raise
+                # Older Aurora CP without /v1/cards/bulk-undefer: fall back to release.
+                act = 'release'
         payload: dict[str, Any] = {
             'action': act,
             'card_id': cid,

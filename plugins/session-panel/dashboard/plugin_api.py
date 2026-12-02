@@ -4618,13 +4618,13 @@ async def post_withdraw(body: WithdrawBody):
 
 @router.post('/card-action')
 async def post_card_action(body: CardActionBody):
-    """Unified direct human card action (release/retry/archive) via Aurora CP POST /v1/state/actions."""
+    """Unified direct human card action (release/retry/archive/undefer) via Aurora CP."""
     aa = _aurora_asks_module()
     card_id = (body.cardId or body.card_id or '').strip()
     act = (body.action or '').strip().lower()
     if not card_id:
         raise HTTPException(400, 'card-action requires cardId')
-    if act not in ('release', 'retry', 'archive'):
+    if act not in ('release', 'retry', 'archive', 'undefer'):
         raise HTTPException(400, f'Unsupported card action: {body.action}')
 
     def _submit():

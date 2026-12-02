@@ -541,6 +541,43 @@ def test_http_routes_asks_decide_withdraw_and_fallbacks(fake_cp, tmp_path):
         assert client.post('/api/plugins/session-panel/card-action', json={'cardId': 't_1', 'action': 'bogus'}).status_code == 400
 
 
+def test_card_action_undefer_calls_bulk_undefer_and_falls_back_to_release_on_404():
+    aa = _load('_sp_direct_aa_undefer', 'aurora_asks.py')
+    client = aa.AuroraAsksClient(base_url='http://fake.test', api_token='tok')
+    calls = []
+
+    def ok_bulk(method, path, *, body=None):
+        calls.append((method, path, body))
+        return {'ok': True, 'undeferred': ['t_def1']}
+
+    client._request = ok_bulk
+    res = client.card_action(card_id='t_def1', action='undefer', session_id='s1', note='Resume now')
+    assert res == {'ok': True, 'undeferred': ['t_def1']}
+    assert calls == [(
+        'POST',
+        '/v1/cards/bulk-undefer',
+        {'card_ids': ['t_def1'], 'actor': 'human:desktop', 'session_id': 's1', 'note': 'Resume now'},
+    )]
+
+    calls.clear()
+
+    def fallback_404(method, path, *, body=None):
+        calls.append((method, path, body))
+        if path == '/v1/cards/bulk-undefer':
+            raise aa.AuroraAsksError(404, 'not found')
+        return {'ok': True, 'action': 'release'}
+
+    client._request = fallback_404
+    res2 = client.card_action(card_id='t_def2', action='undefer', session_id='s1')
+    assert res2 == {'ok': True, 'action': 'release'}
+    assert calls[0][1] == '/v1/cards/bulk-undefer'
+    assert calls[1] == (
+        'POST',
+        '/v1/state/actions',
+        {'action': 'release', 'card_id': 't_def2', 'actor': 'human:desktop', 'session_id': 's1'},
+    )
+
+
 def test_to_panel_request_surfaces_cb_digest_even_with_whitespace_hr_scope():
     aa = _load('_sp_direct_aa_digest', 'aurora_asks.py')
     req = aa.to_panel_request(
