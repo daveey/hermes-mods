@@ -15,7 +15,8 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-PROVIDERS = ("anthropic", "openai-codex", "xai-oauth")
+# Desktop marks xAI/Gemini status-only: access checks are NOT quota forecasts.
+PROVIDERS = ("anthropic", "openai-codex")
 INTERVAL = 60
 MAX_AGE = 180
 REMAINING = "hermes_llm_quota_remaining_ratio"
