@@ -186,15 +186,23 @@ class ReceiverVisibleDrops(unittest.TestCase):
         got = {m['name']: m['gauge']['dataPoints'][0]['asDouble'] for m in metrics}
         self.assertEqual(got, {'hermes_latency_histogram_range_drops': 1.0, 'hermes_latency_histogram_cap_drops': 0.0})
 
-    def test_gauges_ride_only_the_first_chunk_next_to_histograms(self):
+    def test_gauges_ride_every_chunk_next_to_histograms(self):
         _, snap = histogram.update(None, [observation(1, f'h{i}') for i in range(40)] + [observation(-1)])
         with patch.object(exporter, 'CHUNK_TARGET', 2000):
-            bodies = [json.loads(p) for p in exporter._payloads(snap)]
+            payloads = list(exporter._payloads(snap))
+            bodies = [json.loads(p) for p in payloads]
         self.assertGreater(len(bodies), 1)
         names = [[m['name'] for m in b['resourceMetrics'][0]['scopeMetrics'][0]['metrics']] for b in bodies]
         gauge_names = {n for _, n in histogram.DROP_GAUGES}
-        self.assertEqual(set(names[0]) & gauge_names, gauge_names)
-        self.assertTrue(all(not set(n) & gauge_names for n in names[1:]))
+        self.assertTrue(all(set(n) & gauge_names == gauge_names for n in names))
+        from proto_decode import decode
+        encoder = importlib.import_module(api.pkg().__name__ + '.otlp_metrics')
+        for payload in payloads:
+            self.assertLessEqual(len(payload), exporter.MAX_PAYLOAD)
+            metrics = decode(encoder.encode(json.loads(payload)))['resourceMetrics'][0]['scopeMetrics'][0]['metrics']
+            values = {m['name']: m['gauge']['dataPoints'][0]['asDouble'] for m in metrics if 'gauge' in m}
+            self.assertEqual(values, {'hermes_latency_histogram_range_drops': 1.0,
+                                      'hermes_latency_histogram_cap_drops': 0.0})
         self.assertEqual(len({json.dumps(b['resourceMetrics'][0]['resource']) for b in bodies}), 1)
 
 
