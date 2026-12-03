@@ -360,13 +360,13 @@ def _install(owner, mark, own=None):
             return delay is not None and delay > RETRY_AFTER_CAP_S
 
         @wraps(original_rate)
-        def rate(pool, *, has_retried_429, error_context, api_key_hint, credential_id, rotate_and_swap):
+        def rate(pool, *, has_retried_429, error_context, api_key_hint, credential_id, rotate_and_swap, **extra):
             # Enter upstream's existing rotate branch, retaining cooldown, identity,
             # endpoint and swap-veto behavior. Short/unknown resets are untouched.
             return original_rate(
                 pool, has_retried_429=has_retried_429 or (enabled() and long_reset(error_context)),
                 error_context=error_context, api_key_hint=api_key_hint,
-                credential_id=credential_id, rotate_and_swap=rotate_and_swap,
+                credential_id=credential_id, rotate_and_swap=rotate_and_swap, **extra,
             )
 
         @wraps(original_route)

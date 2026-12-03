@@ -63,7 +63,7 @@ def probe_anthropic_dispatch():
     agent._try_refresh_anthropic_client_credentials = lambda: ClientLifecycleMixin._try_refresh_anthropic_client_credentials(agent)
     # Core split the refresh into these helpers; bind the real ones too, or the refresh dies on
     # AttributeError (swallowed) and the probe reports a fixture artifact, not core behavior.
-    for name in ('_resolve_anthropic_refresh_token', '_adopt_anthropic_token'):
+    for name in ('_resolve_anthropic_refresh_token', '_adopt_anthropic_token', '_move_anthropic_token_holders'):
         if hasattr(ClientLifecycleMixin, name):
             setattr(agent, name, getattr(ClientLifecycleMixin, name).__get__(agent))
     # Capture which key the actual request-client constructor receives, without HTTP.

@@ -260,20 +260,26 @@ class Combined(unittest.TestCase):
         # Core (fork f8ff20e57b) rotates on the first 429 once the window exceeds
         # LIVE_RETRY_WAIT_CAP_S (60s); the plugin's >600s bump only re-enters that
         # same rotate branch. Unknown and short windows still retry once.
+        import inspect
+        from types import SimpleNamespace
         from agent import agent_runtime_helpers as h
         from agent.retry_utils import LIVE_RETRY_WAIT_CAP_S
         manager = self.load()
         self.assert_active(manager)
+        original = getattr(h._recover_rate_limit, '__wrapped__', h._recover_rate_limit)
+        extra = {'model': 'gpt-fixture'} if 'model' in inspect.signature(original).parameters else {}
         cap = int(LIVE_RETRY_WAIT_CAP_S)
         for delay in (None, 30, cap, cap + 1, 599, 600, 601):
             pool = Mock()
-            pool.entries.return_value = []
+            pool.entries.return_value = [
+                SimpleNamespace(id='sibling', runtime_api_key='k2', last_status='ok', model_cooldowns=None),
+            ]
             pool.current.return_value = None
             rotate = Mock(return_value=True)
             with patch('agent.fallback_cooldown.time.time', return_value=2_000_000_000):
                 result = h._recover_rate_limit(pool, has_retried_429=False,
                     error_context={} if delay is None else {'reset_at': 2_000_000_000 + delay},
-                    api_key_hint=None, credential_id=None, rotate_and_swap=rotate)
+                    api_key_hint=None, credential_id=None, rotate_and_swap=rotate, **extra)
             long_window = delay is not None and delay > cap
             self.assertEqual(result, (True, False) if long_window else (False, True), delay)
             self.assertEqual(rotate.call_count, int(long_window), delay)

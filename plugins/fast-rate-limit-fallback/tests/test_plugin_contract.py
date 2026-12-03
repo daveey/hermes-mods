@@ -1,4 +1,5 @@
 from types import SimpleNamespace
+import inspect
 import time
 from unittest.mock import MagicMock, patch
 import logging
@@ -66,13 +67,17 @@ def test_incompatible_core_warns_and_leaves_all_seams_alone(loaded_local_plugin,
 def test_exact_cutoff(delay, rotated):
     import agent.agent_runtime_helpers as helpers
     pool = MagicMock()
-    pool.entries.return_value = []
+    pool.entries.return_value = [
+        SimpleNamespace(id='sibling', runtime_api_key='k2', last_status='ok', model_cooldowns=None),
+    ]
     pool.current.return_value = None
     rotate = MagicMock(return_value=True)
+    extra = {'model': 'gpt-fixture'} if 'model' in inspect.signature(
+        getattr(helpers._recover_rate_limit, '__wrapped__', helpers._recover_rate_limit)).parameters else {}
     with patch('agent.fallback_cooldown.time.time', return_value=2_000_000_000):
         result = helpers._recover_rate_limit(pool, has_retried_429=False,
             error_context={'reset_at': 2_000_000_000 + delay}, api_key_hint=None,
-            credential_id=None, rotate_and_swap=rotate)
+            credential_id=None, rotate_and_swap=rotate, **extra)
     assert result == ((True, False) if rotated else (False, True))
     assert rotate.call_count == int(rotated)
 
@@ -81,10 +86,12 @@ def test_other_profile_keeps_original_transient_policy(monkeypatch, tmp_path):
     import agent.agent_runtime_helpers as helpers
     from hermes_constants import set_hermes_home_override, reset_hermes_home_override
     original = getattr(helpers._recover_rate_limit, '__wrapped__', helpers._recover_rate_limit)
+    extra = {'model': 'gpt-fixture'} if 'model' in inspect.signature(original).parameters else {}
     results = []
     for function in (helpers._recover_rate_limit, original):
         rotate = MagicMock(return_value=True)
         pool = MagicMock()
+        pool.entries.return_value = []
         pool.current.return_value = None
         # Short window: the only case where the plugin's has_retried_429 bump
         # could differ from core (core itself rotates past 60s since f8ff20e57b).
@@ -93,7 +100,7 @@ def test_other_profile_keeps_original_transient_policy(monkeypatch, tmp_path):
         try:
             results.append((function(pool, has_retried_429=False, error_context=context,
                                      api_key_hint=None, credential_id=None,
-                                     rotate_and_swap=rotate), rotate.call_count))
+                                     rotate_and_swap=rotate, **extra), rotate.call_count))
         finally:
             reset_hermes_home_override(token)
     assert results[0] == results[1] == ((False, True), 0)
