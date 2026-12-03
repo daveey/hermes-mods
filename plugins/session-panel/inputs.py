@@ -194,7 +194,19 @@ def read(reader, session, lineage):
         for module_name, fn_name in (('hermes_cli.subagent_session_activity', 'annotate_subagent_activity'),
                                       ('hermes_cli.process_session_activity', 'annotate_background_activity')):
             try:
-                getattr(importlib.import_module(module_name), fn_name)([annotated])
+                mod = importlib.import_module(module_name)
+            except ModuleNotFoundError as exc:
+                if exc.name in (module_name, module_name.split('.', 1)[0]):
+                    continue
+                out['input_errors'].append(module_name.rsplit('.', 1)[-1] + ' unavailable')
+                log.debug('panel runtime unavailable', exc_info=True)
+                continue
+            except Exception:
+                out['input_errors'].append(module_name.rsplit('.', 1)[-1] + ' unavailable')
+                log.debug('panel runtime unavailable', exc_info=True)
+                continue
+            try:
+                getattr(mod, fn_name)([annotated])
             except Exception:
                 out['input_errors'].append(module_name.rsplit('.', 1)[-1] + ' unavailable')
                 log.debug('panel runtime unavailable', exc_info=True)

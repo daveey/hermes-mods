@@ -1492,13 +1492,15 @@ export function renderModel(model, { onChoose, onReply, onRetry, onAction, onRes
     const hasAttn = subtreeNeedsAttention(entry)
     return activeFilter === 'attention' ? hasAttn : !hasAttn
   }
-  const momentumStrip = !collapsed && allTotal > 0 && (() => {
+  const headerDecisionPending = openTotal > 0 && !needsYouCount && !freshness.stale && str(model.header?.label) !== 'Decision recorded' && (state === 'decision' || state === 'needs-you')
+  const momentumStrip = !collapsed && allTotal > 0 && (openTotal > 0 || state === 'done' || state === 'idle') && (() => {
     const pct = n => `${Math.max(0, Math.min(100, (n / allTotal) * 100)).toFixed(1)}%`
     const verdictParts = []
     if (needsYouCount) verdictParts.push(`${needsYouCount} needs you`)
+    else if (headerDecisionPending) verdictParts.push('Decision pending')
     if (liveLooping) verdictParts.push(`↻ ${liveLooping} looping`)
     if (liveStalled) verdictParts.push(`⚠ ${liveStalled} stalled`)
-    const verdictColor = (needsYouCount || liveLooping) ? ALERT_TEXT
+    const verdictColor = (needsYouCount || headerDecisionPending || liveLooping) ? ALERT_TEXT
       : liveStalled ? SECTION_COLOR.waiting
       : healthyRunning ? SECTION_COLOR.ready
       : DELIVERY_COLOR
@@ -1553,7 +1555,7 @@ export function renderModel(model, { onChoose, onReply, onRetry, onAction, onRes
       ] }),
       jsx('span', { 'data-session-status': '', title: STATE_LABEL[state] || state, style: { color: statusColor }, children: label }),
       (() => {
-        const ws = !freshness.stale && (state === 'waiting' || (model.sections.needs_you.length === 0 && model.sections.running.length === 0 && (model.sections.waiting.length > 0 || model.sections.ready.length > 0)))
+        const ws = !freshness.stale && !headerDecisionPending && (state === 'waiting' || (model.sections.needs_you.length === 0 && model.sections.running.length === 0 && (model.sections.waiting.length > 0 || model.sections.ready.length > 0)))
           ? formatWaitSummary(panelHealth?.wait_summary, now)
           : null
         if (!ws) return null
