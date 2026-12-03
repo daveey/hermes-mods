@@ -13,7 +13,7 @@ triggers:
 metadata:
   hermes:
     tags: [kanban, sessions, progress, stuck, predictions, session-repair]
-    related_skills: [broken-sessions, kanban-card-churn, try-to-unblock, kanban-red-sweep]
+    related_skills: [broken-sessions, kanban-card-churn, auto-vetter]
 ---
 
 # Session progress: is this chat moving forward?
@@ -87,7 +87,7 @@ A prediction came due with no progress signal anywhere in the chat:
 - `process_only`: a cardless chat whose only waits are untracked background processes whose logs stopped → a
   resumed chat turn asking it to re-check; a second miss → a fix card.
 
-Never a human ask unless the step truly needs David (`generate-unblock-card` for the ask's shape).
+Never a human ask unless the step truly needs David (`auto-vetter` for the 5 human-only categories and brief shape).
 
 ## 5. Predictions (what to expect by the next window)
 

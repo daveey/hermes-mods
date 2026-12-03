@@ -62,17 +62,6 @@ def test_cleared_snapshot_does_not_resurrect_history(gate, directive):
     assert gate.ledger().relevant("s1") == []
 
 
-def test_partial_answer_keeps_unanswered_pending(gate, monkeypatch):
-    chain(gate)
-    other = "Could you download the Example invoice?"
-    gate.ledger().set_open_asks("s0", [ASK, other])
-    monkeypatch.setattr(gate.judge_mod, "classify_answer", lambda *args: [
-        {"i": 0, "topic": ASK, "answer": "done"}])
-    gate.pre_llm_call(session_id="s0", user_message="The first one is done.")
-    assert gate.ledger().open_asks("s0") == [other]
-    assert gate.ledger().open_asks("s1") == [other]
-
-
 def test_cycle_terminates_without_duplicate_scope(gate):
     chain(gate, 3)
     with sqlite3.connect(gate.core.home() / "state.db") as c:

@@ -34,7 +34,6 @@ class ReviewRoutingPolicy(unittest.TestCase):
             'autonomous-ai-agents/claude-usage-diagnostics/references/pacing-governor.md',
             'autonomous-ai-agents/claude-usage-diagnostics/references/pitfalls.md',
             'autonomous-ai-agents/claude-usage-diagnostics/references/walled-pin-not-deferred.md',
-            'devops/kanban-red-sweep/references/gave-up-recipes.md',
             'devops/kanban-hands-digest/references/clearing-blockers-yourself.md',
         )
         for path in paths:

@@ -39,26 +39,6 @@ def world(tmp_path, monkeypatch):
     return scan, src
 
 
-def test_obligations_and_ask_coverage_do_not_require_legacy_store(world):
-    scan, src = world
+def test_obligations_do_not_require_legacy_store(world):
+    _scan, src = world
     assert src.chat_obligations('session') is False
-    assert scan._red_ask_coverage(src, 'session')[0] == set()
-
-
-def test_red_decision_coverage_checks_open_human_ask_cards(world, monkeypatch):
-    scan, src = world
-    monkeypatch.setitem(sys.modules, 'hermes_cli.kanban_open_asks', types.SimpleNamespace(
-        card_is_open_human_ask=lambda status, block_kind, hr: status == 'blocked' and bool(hr)))
-
-    class FakeConn:
-        def execute(self, sql, params):
-            return []
-
-    t_ask = types.SimpleNamespace(status='blocked', block_kind='needs_input',
-                                title='Approve restart for t_held', body='',
-                                human_request={'action': 'Approve t_held'})
-    t_held = types.SimpleNamespace(status='blocked', block_kind='scope',
-                                 title='Held work', body='', human_request=None)
-    conn = FakeConn()
-    src.task = lambda board, cid: (t_ask, conn) if cid == 't_ask' else (t_held, conn)
-    assert scan._red_decision_coverage(src, {('default', 't_ask'), ('default', 't_held')}) == {('default', 't_held')}

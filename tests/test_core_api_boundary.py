@@ -53,7 +53,6 @@ ALL_ENABLED_MODS_PLUGINS = (
     "mac-ops",
     "oauth-keepalive",
     "orchestrator",
-    "owner-recommendation-guard",
     "pool-llm",
     "push-guard",
     "remote-screen",

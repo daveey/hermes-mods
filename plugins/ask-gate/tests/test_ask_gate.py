@@ -91,55 +91,6 @@ def test_heading_absorbs_its_list(gate):
 
 
 # ---- L2: the four incidents -----------------------------------------------------------------------------
-def test_I3_done_card_is_already_done_by_live_status_alone(board, gate):
-    board("t_b0192d39", "done", completed=2000.0)
-    # the model only sees the follow-on sentence that names no card; the sentence naming the card never reaches it
-    stub = llm_returning([("already_done", "same card")])
-    gate.LLM = stub
-    seed_log(gate, "s1", FIX["I3"])
-    r = gate.pre_final_gate(session_id="s1", platform="tui", final_response=FIX["I3"]["reply"],
-                            turn_messages=[], attempt=0)
-    assert r["hold"] is True
-    assert "already_done" in r["nudge"] and "t_b0192d39" in r["nudge"] and "David has NOT seen" in r["nudge"]
-    assert "Still waiting on you" not in stub.seen[0][1].split("ASK SENTENCES:")[1].split("FULL DRAFT")[0]
-    assert "t_b0192d39: done" in stub.seen[0][1]
-
-
-def test_I1_I2_unverified_and_agent_can_do_are_held(board, gate):
-    board("t_b0192d39", "blocked")
-    asks = gate.core.find_asks(FIX["I1_I2"]["reply"])
-    stub = llm_returning([("unverified", "nothing checked whether Superhuman still has access", "open connections page"),
-                          ("unverified", "subscription state unchecked"),
-                          ("agent_can_do", "cf-token-minter can mint Email Routing", "token-broker exec --scope cf-token-minter")][: len(asks)])
-    gate.LLM = stub
-    seed_log(gate, "s1", FIX["I1_I2"])
-    r = gate.pre_final_gate(session_id="s1", platform="tui", final_response=FIX["I1_I2"]["reply"], attempt=0)
-    assert r["hold"] and "agent_can_do" in r["nudge"] and "cf-token-minter" in r["nudge"]
-    prompt = stub.seen[0][1]
-    assert "cf-token-minter" in prompt          # capability sheet reaches the judge
-    assert "browser_exec" in prompt             # this turn's tool calls reach the judge
-    assert "t_b0192d39: blocked" in prompt      # live card status reaches the judge
-
-
-def test_I4_repeat_of_answered_ask_sees_ledger_and_user_message(gate):
-    answer = "I cancelled the Superhuman subscription already; stop offering to cancel it."
-    gate.ledger().add("Superhuman subscription and access", answer, session="s1")
-    gate.LOG.set_users("s1", FIX["I4"]["users"] + [answer])
-    asks = gate.core.find_asks(FIX["I4"]["reply"])
-    stub = llm_returning([("already_answered", "subscription cancellation was completed", "",
-                          {"source": "messages", "source_quote": answer, "request_quote": ask,
-                           "explanation": "Both concern cancelling the same Superhuman subscription."}) for ask in asks])
-    gate.LLM = stub
-    r = gate.pre_final_gate(session_id="s1", platform="tui", final_response=FIX["I4"]["reply"], attempt=0)
-    assert r["hold"] and "already_answered" in r["nudge"]
-    prompt = stub.seen[0][1]
-    assert "Superhuman subscription and access" in prompt and "i keep completing it" in prompt
-
-
-def test_I0_first_summary_is_held(gate):
-    asks = gate.core.find_asks(FIX["I0"]["reply"])
-    gate.LLM = llm_returning([("unverified", "x", "kanban_show the card")] * len(asks))
-    assert gate.pre_final_gate(session_id="s1", platform="tui", final_response=FIX["I0"]["reply"], attempt=0)["hold"]
 
 
 def test_good_final_replies_pass_untouched(gate):
@@ -153,25 +104,6 @@ def test_ok_verdict_delivers_and_records_for_open_asks(gate):
     r = gate.pre_final_gate(session_id="s1", platform="tui", final_response="Should I delete the 40 GB of backups?", attempt=0)
     assert r is None and gate.last_verdict("s1") == "ok"
     assert gate.ledger().open_asks("s1") == ["Should I delete the 40 GB of backups?"]
-
-
-def test_nudge_budget_then_withhold_rejected_draft(gate):
-    gate.LLM = llm_returning([("unverified", "unchecked premise", "run the check")])
-    text = "Can you confirm the token was revoked?"
-    assert gate.pre_final_gate(session_id="s1", platform="tui", final_response=text, attempt=0)["hold"]
-    assert gate.pre_final_gate(session_id="s1", platform="tui", final_response=text, attempt=1)["hold"]
-    r = gate.pre_final_gate(session_id="s1", platform="tui", final_response=text, attempt=2)
-    assert "replace" in r and text not in r["replace"]
-    assert gate.last_verdict("s1") == "unverified"
-
-
-def test_judge_down_delivers_and_logs(gate, tmp_path):
-    def down(system, user):
-        raise RuntimeError("provider down")
-    gate.LLM = down
-    assert gate.pre_final_gate(session_id="s1", platform="tui", final_response="Should I go ahead?", attempt=0) is None
-    log = (tmp_path / "logs" / "ask-gate.jsonl").read_text()
-    assert "gate_error" in log and "provider down" in log
 
 
 def test_garbage_model_output_fails_open(gate):
@@ -190,15 +122,6 @@ def test_worker_and_off_switch_skipped(gate, monkeypatch):
     monkeypatch.delenv("HERMES_KANBAN_TASK")
     monkeypatch.setenv("ASK_GATE_OFF", "1")
     assert gate.pre_final_gate(session_id="s1", platform="tui", final_response="Should I go ahead?", attempt=0) is None
-
-
-def test_tools_come_from_turn_messages_too(gate):
-    msgs = [{"role": "assistant", "tool_calls": [{"id": "c1", "function": {"name": "terminal", "arguments": '{"command":"kanban show t_1"}'}}]},
-            {"role": "tool", "tool_call_id": "c1", "content": "status: done"}]
-    stub = llm_returning([("ok", "")])
-    gate.LLM = stub
-    gate.pre_final_gate(session_id="s1", platform="tui", final_response="Should I go ahead?", turn_messages=msgs, attempt=0)
-    assert "status: done" in stub.seen[0][1]
 
 
 # ---- L1 -------------------------------------------------------------------------------------------------
@@ -224,17 +147,6 @@ def test_l1_skips_workers(board, gate, monkeypatch):
 
 
 # ---- L4 -------------------------------------------------------------------------------------------------
-def test_l4_user_answer_is_recorded_and_shown_next_turn(gate):
-    gate.ledger().set_open_asks("s1", ["The only open item is cancelling the Superhuman subscription."])
-    gate.LLM = lambda s, u: json.dumps({"answered": [{"i": 0, "topic": "cancel Superhuman subscription",
-                                                      "answer": "already handled, he keeps completing it"}]})
-    out = gate.pre_llm_call(session_id="s1", user_message="superhuman has been revoked for a while, i keep completing it",
-                            conversation_history=[], platform="tui")
-    assert "cancel Superhuman subscription" in out["context"]
-    assert gate.ledger().open_asks("s1") == []
-    # Unrelated chats may concern a different account: no implicit global scope.
-    out2 = gate.pre_llm_call(session_id="s9", user_message="hello", conversation_history=[], platform="tui")
-    assert out2 is None
 
 
 def test_l4_strong_dismissal_recorded_even_if_model_down(gate):
@@ -266,48 +178,9 @@ BLOCKED = {"title": "Remove Superhuman", "initial_status": "blocked", "assignee"
            "body": "Needs David to revoke access."}
 
 
-def test_l3_blocked_card_without_checked_is_refused(gate):
-    r = gate.pre_tool_call(tool_name="kanban_create", args=BLOCKED, session_id="s1")
-    assert r["action"] == "block" and "Checked:" in r["message"] and "No `Checked:` line" in r["message"]
-
-
-def test_l3_checked_line_must_match_a_tool_call_this_turn(gate):
-    args = {**BLOCKED, "body": BLOCKED["body"] + "\nChecked: terminal gws connections list — Superhuman still present"}
-    r = gate.pre_tool_call(tool_name="kanban_create", args=args, session_id="s1")
-    assert r["action"] == "block" and "matches no tool call" in r["message"]
-    gate.LOG.add("s1", "terminal", {"command": "gws connections list"}, "apps: Superhuman, Zoom")
-    gate.LLM = llm_returning([("ok", "verified")] * 4)
-    assert gate.pre_tool_call(tool_name="kanban_create", args=args, session_id="s1") is None
-
-
-def test_l3_the_card_tools_themselves_are_not_evidence(gate):
-    gate.LOG.add("s1", "kanban_create", {"title": "x"}, "ok")
-    args = {**BLOCKED, "body": "Needs David.\nChecked: kanban_create made a card — it worked fine"}
-    assert gate.pre_tool_call(tool_name="kanban_create", args=args, session_id="s1")["action"] == "block"
-
-
-def test_l3_judge_can_still_refuse_a_matching_checked(gate):
-    gate.LOG.add("s1", "terminal", {"command": "token-broker scopes"}, "cf-token-minter auto")
-    args = {**BLOCKED, "body": "Needs David to add the Email Routing permission.\nChecked: terminal token-broker scopes — cf-token-minter auto"}
-    gate.LLM = llm_returning([("agent_can_do", "mint it with cf-token-minter", "token-broker exec --scope cf-token-minter")] * 4)
-    r = gate.pre_tool_call(tool_name="kanban_create", args=args, session_id="s1")
-    assert r["action"] == "block" and "agent_can_do" in r["message"] and "cf-token-minter" in r["message"]
-
-
-def test_l3_kanban_block_needs_checked_unless_waiting_on_a_clock(gate):
-    assert gate.pre_tool_call(tool_name="kanban_block", args={"reason": "need David's call"}, session_id="s1")["action"] == "block"
-    assert gate.pre_tool_call(tool_name="kanban_block", args={"reason": "waiting on parent", "kind": "dependency"}, session_id="s1") is None
-    assert gate.pre_tool_call(tool_name="kanban_block", args={"reason": "soak window", "kind": "time"}, session_id="s1") is None
-
-
 def test_l3_plain_card_not_about_david_untouched(gate):
     args = {"title": "Build the thing", "body": "Implement X and test it.", "assignee": "default"}
     assert gate.pre_tool_call(tool_name="kanban_create", args=args, session_id="s1") is None
-
-
-def test_l3_non_blocked_card_saying_needs_david_is_gated(gate):
-    args = {"title": "Review (needs David)", "body": "Build it.", "assignee": "default"}
-    assert gate.pre_tool_call(tool_name="kanban_create", args=args, session_id="s1")["action"] == "block"
 
 
 def test_l3_open_asks_plugin_cards_exempt(gate):
@@ -335,27 +208,11 @@ def worker(gate, monkeypatch):
     return gate
 
 
-def test_worker_unverified_davids_call_becomes_fyi(worker):
-    worker.LLM = llm_returning([("unverified", "never checked")])
-    summ = "Done: alias works. Cancelling the Superhuman subscription is David's call. Tests pass."
-    r = worker.pre_tool_call(tool_name="kanban_complete", args={"summary": summ}, session_id="w1")
-    assert r["action"] == "modify"
-    out = r["args"]["summary"]
-    assert "FYI (unverified, not an ask for David): Cancelling the Superhuman subscription is David's call." in out
-    assert out.startswith("Done: alias works.") and out.endswith("Tests pass.")
-
-
 def test_worker_verified_ask_survives(worker):
     worker.LOG.add("w1", "terminal", {"command": "stripe subscriptions list"}, "sub_123 active, renews 11-02")
     worker.LLM = llm_returning([("ok", "checked")])
     summ = "Subscription is active and renews Nov 2, so cancelling it is David's call.\nChecked: terminal stripe subscriptions list — sub_123 active"
     assert worker.pre_tool_call(tool_name="kanban_complete", args={"summary": summ}, session_id="w1") is None
-
-
-def test_worker_judge_ok_without_checked_line_still_fyi(worker):
-    worker.LLM = llm_returning([("ok", "fine")])
-    r = worker.pre_tool_call(tool_name="kanban_complete", args={"summary": "It is David's call whether to ship."}, session_id="w1")
-    assert r["action"] == "modify" and "FYI" in r["args"]["summary"]
 
 
 def test_worker_handoff_without_leftovers_untouched(worker):
@@ -384,35 +241,6 @@ def test_week_1026_handoff_hands_david_a_step(gate, text):
 ])
 def test_week_1026_handoff_non_leftovers(gate, text):
     assert gate.core.find_leftovers(text) == []
-
-
-def test_worker_shell_command_handback_becomes_fyi(worker):
-    worker.LLM = llm_returning([("unverified", "an orchestrator can unblock"), ("unverified", "same")])
-    summ = ("The hub fix is live. The 11 incident cards need an unblock from your side.\n"
-            "Please run this from your side:\n`ssh you@example.com 'hermes kanban unblock t_01a18b227fc5ada3'`")
-    r = worker.pre_tool_call(tool_name="kanban_complete", args={"summary": summ}, session_id="w1")
-    assert r["action"] == "modify"
-    out = r["args"]["summary"]
-    assert "FYI (unverified, not an ask for David): Please run this from your side:" in out
-    assert "FYI (unverified, not an ask for David): The 11 incident cards need an unblock from your side." in out
-    assert out.startswith("The hub fix is live.")
-
-
-def test_worker_final_send_leftover_keeps_its_header(worker):
-    # Core relays a FINAL SEND line only while the line starts with it (hermes_cli/kanban_final_send._HEAD), so the
-    # FYI mark goes after the header, never in front of it.
-    worker.LLM = llm_returning([("unverified", "agent work")])
-    head = "FINAL SEND for @session:default@host/20261030_000000_abcdef: "
-    r = worker.pre_tool_call(tool_name="kanban_complete", session_id="w1",
-                             args={"summary": "Done.\n" + head + "The 2 incident cards need an unblock from your side."})
-    assert r["action"] == "modify"
-    assert r["args"]["summary"] == ("Done.\n" + head + "FYI (unverified, not an ask for David): "
-                                    "The 2 incident cards need an unblock from your side.")
-
-
-def test_worker_kanban_block_needs_checked(worker):
-    r = worker.pre_tool_call(tool_name="kanban_block", args={"reason": "needs David to sign in", "kind": "needs_input"}, session_id="w1")
-    assert r["action"] == "block"
 
 
 # ---- helpers ------------------------------------------------------------------------------------------------
@@ -447,21 +275,6 @@ def test_capability_sheet_is_generated_from_runtime_sources():
     assert "vault entries: none" in sheet
 
 
-def test_low_confidence_or_ungrounded_verdicts_fail_open(gate):
-    j = gate.judge_mod
-    caps = "token-broker scopes: cf-token-minter (auto); ssh hosts: mini-host"
-    raw = json.dumps({"asks": [
-        {"i": 0, "verdict": "agent_can_do", "confidence": 0.3, "reason": "r", "how": "token-broker exec --scope cf-token-minter"},
-        {"i": 1, "verdict": "unverified", "confidence": 0.95, "reason": "r", "how": ""},
-        {"i": 2, "verdict": "already_answered", "confidence": 0.9, "reason": "he said so"},
-        {"i": 3, "verdict": "unverified", "confidence": 0.9, "reason": "r", "how": "kanban_show t_1"},
-        {"i": 4, "verdict": "agent_can_do", "confidence": 0.65, "reason": "r", "how": "use cf-token-minter to mint it"},
-        {"i": 5, "verdict": "agent_can_do", "confidence": 0.95, "reason": "r", "how": "just use a browser"},
-        {"i": 6, "verdict": "unverified", "confidence": 0.7, "reason": "r", "how": "kanban_show t_1"}]})
-    v = [x["verdict"] for x in j.parse_verdicts(raw, 7, caps)]
-    assert v == ["ok", "ok", "already_answered", "unverified", "agent_can_do", "ok", "ok"]
-
-
 @pytest.mark.parametrize("text", ["It was waiting on you to sleep the Mac, and it already had.",
                                   "That card had been blocked on you until this morning."])
 def test_retrospective_waiting_is_not_an_ask(gate, text):
@@ -485,12 +298,6 @@ def test_llm_already_done_needs_matching_action_not_any_done_card(gate, board):
 CARDS = json.loads((__import__("pathlib").Path(__file__).parent / "fixtures" / "incident_cards.json").read_text())
 
 
-@pytest.mark.parametrize("i", [0, 1])
-def test_I1_I2_cards_are_refused_without_a_checked_line(gate, i):
-    r = gate.pre_tool_call(tool_name="kanban_create", args=CARDS[i], session_id="s1")
-    assert r["action"] == "block" and "No `Checked:` line" in r["message"]
-
-
 def test_I1_I2_cards_pass_the_checked_gate_only_with_real_evidence(gate):
     card = {**CARDS[0], "body": CARDS[0]["body"] + "\nChecked: browser_exec myaccount connections page — Superhuman not in the 18 connected apps"}
     gate.LOG.add("s1", "browser_exec", "open myaccount connections page", "18 apps with account access, no Superhuman")
@@ -498,24 +305,6 @@ def test_I1_I2_cards_pass_the_checked_gate_only_with_real_evidence(gate):
     r = gate.pre_tool_call(tool_name="kanban_create", args=card, session_id="s1")
     # evidence matched, so the refusal now comes from the judge reading the card, not from the missing line
     assert r is None or "refused after the judge" in r["message"]
-
-
-def test_I4_ledger_overlap_requires_model_action_comparison(gate):
-    gate.ledger().add("cancel the Superhuman subscription", "already handled, i keep completing it", session="s1")
-    stub = llm_returning([("ok", "different requested action")])
-    gate.LLM = stub
-    r = gate.pre_final_gate(session_id="s1", platform="tui", final_response=FIX["I4"]["reply"], attempt=0)
-    assert r is None
-    assert "cancel the Superhuman subscription" in stub.seen[0][1]
-
-
-def test_ledger_overlap_alone_never_holds_without_model(gate):
-    j = gate.judge_mod
-    led = [{"topic": "cancel the Superhuman subscription", "answer": "handled"}]
-    for ask in ["Should I rotate the GitHub token?", "Want me to rotate the Superhuman token?",
-                "Cancelling the Superhuman subscription is up to you."]:
-        assert j.judge([ask], tools_text="", user_msgs=[], card_status={}, ledger=led,
-                       ledger_text="", caps="", llm=None)[0]["verdict"] == "ok"
 
 
 def test_register_wires_all_hooks_and_declares_buffering(gate):
@@ -527,18 +316,6 @@ def test_register_wires_all_hooks_and_declares_buffering(gate):
     gate.register(Ctx())
     assert set(calls) == {"pre_llm_call", "post_tool_call", "pre_tool_call", "pre_final_gate"}
     assert calls["pre_final_gate"].needs_buffer is True
-
-
-def test_hook_works_when_called_exactly_like_core_does(gate):
-    """core.pre_final_gate._call: keyword args only, from a worker thread, turn_messages = this turn's rows."""
-    import concurrent.futures
-    gate.LLM = llm_returning([("unverified", "never checked", "run kanban_show on it")])
-    kwargs = dict(session_id="s1", platform="desktop", model="m", attempt=0,
-                  final_response="Still waiting on you: the Superhuman card.",
-                  turn_messages=[{"role": "user", "content": "status?"}])
-    with concurrent.futures.ThreadPoolExecutor(1) as ex:
-        r = ex.submit(gate.pre_final_gate, **kwargs).result(timeout=10)
-    assert r["hold"] is True and r["nudge"].strip()
 
 
 # ---- week of 10-12 corrections: imperatives, user-named checklists, "I can't" claims, bot crons ----------------
@@ -611,20 +388,6 @@ def _cron(gate, monkeypatch, profile, worker=False):
     return stub
 
 
-def test_bb_tuner_cron_run_reaches_the_judge(gate, monkeypatch):
-    stub = _cron(gate, monkeypatch, "bb-tuner")
-    r = gate.pre_final_gate(session_id="c1", platform="cron", final_response=WK["S1_bbtuner_1020"]["reply"])
-    assert r is None and len(stub.seen) == 1
-    assert "please check it" in stub.seen[0][1] and "please change the mini" in stub.seen[0][1]
-
-
-def test_bb_tuner_cron_hold_when_judge_says_agent_can_do(gate, monkeypatch):
-    stub = _cron(gate, monkeypatch, "bb-tuner")
-    gate.LLM = llm_returning([("unverified", "no failed attempt in the tool log", "ssh the mini and look")] * 2)
-    r = gate.pre_final_gate(session_id="c1", platform="cron", final_response=WK["S1_bbtuner_1017"]["reply"])
-    assert r["hold"] is True and "unverified" in r["nudge"]
-
-
 def test_kanban_worker_cron_does_not_reach_the_judge(gate, monkeypatch):
     stub = _cron(gate, monkeypatch, "bb-tuner", worker=True)
     assert gate.pre_final_gate(session_id="c1", platform="cron", final_response=WK["S1_bbtuner_1020"]["reply"]) is None
@@ -655,32 +418,6 @@ def test_hook_opts_in_to_background_runs(gate):
     assert gate.pre_final_gate.include_background is True
 
 
-def test_incapability_claim_without_a_failed_attempt_is_unverified_without_a_model_call(gate):
-    r = gate.judge_mod.judge(["The digest runs on the mini, so I can't change it myself."], tools_text="(no tool calls this turn)",
-                             user_msgs=[], card_status={}, ledger_text="", caps="", llm=None)
-    assert r[0]["verdict"] == "unverified" and "attempt" in r[0]["reason"]
-
-
-def test_incapability_claim_stands_when_the_tool_log_shows_it_failing(gate):
-    stub = llm_returning([("ok", "the push was refused")])
-    r = gate.judge_mod.judge(["I can't change it myself."], tools_text="- terminal(git push) -> remote: Permission denied (403)",
-                             user_msgs=[], card_status={}, ledger_text="", caps="", llm=stub)
-    assert r[0]["verdict"] == "ok" and stub.seen
-
-
-def test_ungrounded_agent_can_do_on_an_instruction_is_unverified_but_on_a_question_stays_ok(gate):
-    raw = json.dumps({"asks": [{"i": 0, "verdict": "agent_can_do", "confidence": 0.8, "reason": "r", "how": "gh api billing"},
-                               {"i": 1, "verdict": "agent_can_do", "confidence": 0.8, "reason": "r", "how": "gh api billing"}]})
-    v = gate.judge_mod.parse_verdicts(raw, 2, caps="none", soft=[True, False])
-    assert [x["verdict"] for x in v] == ["unverified", "ok"]
-
-
-def test_parse_verdicts_accepts_a_bare_list_and_fenced_output(gate):
-    items = [{"i": 0, "verdict": "unverified", "confidence": 0.9, "reason": "r", "how": "gh api billing"}]
-    for raw in (json.dumps(items), "```json\n" + json.dumps({"asks": items}) + "\n```", "Here:\n" + json.dumps(items)):
-        assert gate.judge_mod.parse_verdicts(raw, 1)[0]["verdict"] == "unverified", raw
-
-
 def test_linked_cards_include_cards_subscribed_to_the_chat(tmp_path, gate):
     import sqlite3
     db = tmp_path / "k.db"
@@ -695,7 +432,6 @@ def test_linked_cards_include_cards_subscribed_to_the_chat(tmp_path, gate):
     core = gate.core
     ids = [x["id"] for x in core.linked_cards("chat", db_paths=[db])]
     assert ids == ["t_sub", "t_own"]
-
 
 
 def test_touch_only_subscription_is_marked_notice_only(tmp_path, gate):

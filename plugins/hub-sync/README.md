@@ -134,7 +134,7 @@ Unqualified legacy requests remain discovery-only. Replica rows are not authorit
   unreachable gateway, and offline-marked cached rows in the normal sidebar (`/sessions` + `/request`).
 - `desktop-plugins/inbox`: other gateways' open cards via `/inbox`; resolve/archive via `/request`.
 - `desktop-plugins/session-tasks`: linked cards on other gateways via `/session-links`.
-- `desktop-plugins/blocked-panel`: replica session links discover remote/offline cards;
+- `desktop-plugins/session-tasks`: replica session links discover remote/offline cards;
   live owner details classify actionable requests and all mutations stay on that owner.
 
 `/session-links` preserves `block_kind` and `human_request` when present in the
