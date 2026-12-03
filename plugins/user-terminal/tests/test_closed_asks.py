@@ -12,6 +12,7 @@ from datetime import datetime
 from zoneinfo import ZoneInfo
 
 import pytest
+from board_sqlite import transaction
 
 pytestmark = pytest.mark.requires_core  # tests/conftest.py: skipped when no Hermes core is importable
 
@@ -49,14 +50,12 @@ def board(monkeypatch):
         # writers also depend on migrations and auxiliary schemas (wake episodes).
         from hermes_cli.kanban_db_connect import connect
         connect(path).close()
-        con = sqlite3.connect(path)
-        # Preserve the fixture's rollback-journal baseline. WAL-specific tests
-        # enable WAL explicitly before installing their observer/loss scenario.
-        assert con.execute("PRAGMA journal_mode=DELETE").fetchone()[0] == "delete"
-        con.execute("INSERT INTO tasks (id,title,status,created_at,current_run_id,block_kind,human_request) "
-                    "VALUES ('t_card','fixture','blocked',1,NULL,'human',?)", (json.dumps(REQUEST),))
-        con.commit()
-        con.close()
+        with transaction(path) as con:
+            # Preserve the fixture's rollback-journal baseline. WAL-specific tests
+            # enable WAL explicitly before installing their observer/loss scenario.
+            assert con.execute("PRAGMA journal_mode=DELETE").fetchone()[0] == "delete"
+            con.execute("INSERT INTO tasks (id,title,status,created_at,current_run_id,block_kind,human_request) "
+                        "VALUES ('t_card','fixture','blocked',1,NULL,'human',?)", (json.dumps(REQUEST),))
         owner = {"kind": "card", "board": "default", "task_id": "t_card", "run_id": 7}
         monkeypatch.setattr(ut, "board_db_path", lambda b: str(path))
         job = ut.create_job("true", "fixture", str(root), owner=owner)
@@ -75,7 +74,7 @@ def at(hour, minute, winter=False):
 
 def add_block(path, when, run_id, payload):
     db, _ = ut._kanban_api()
-    with sqlite3.connect(path) as con:
+    with transaction(path) as con:
         # Match core connect(): lifecycle stamping reads task rows by column name.
         con.row_factory = sqlite3.Row
         # Seed a real lifecycle event, including the core's wake-episode state;
@@ -86,7 +85,7 @@ def add_block(path, when, run_id, payload):
 
 
 def snapshot(path):
-    with sqlite3.connect(path) as con:
+    with transaction(path) as con:
         return {table: con.execute(f"SELECT * FROM {table}").fetchall()
                 for table in ("tasks", "task_comments", "task_events", "task_runs")}
 
@@ -112,7 +111,7 @@ def test_closed_ask_reconciles_once_preserving_every_other_field(board, status, 
             ut.sweep_jobs()
         else:
             assert ut.watch_once(job, {}) == st
-    with sqlite3.connect(path) as con:
+    with transaction(path) as con:
         con.row_factory = sqlite3.Row
         row = con.execute("SELECT * FROM tasks").fetchone()
         request = json.loads(row["human_request"])
@@ -125,7 +124,7 @@ def test_closed_ask_reconciles_once_preserving_every_other_field(board, status, 
     assert before["task_runs"] == after["task_runs"]
     assert len(after["task_events"]) == len(before["task_events"]) + 2
     old = list(before["tasks"][0]); new = list(after["tasks"][0])
-    with sqlite3.connect(path) as con:
+    with transaction(path) as con:
         columns = [r[1] for r in con.execute("PRAGMA table_info(tasks)")]
     old[columns.index("human_request")] = new[columns.index("human_request")]
     assert old == new
@@ -140,7 +139,7 @@ def test_winter_uses_pst(board):
     add_block(path, at(14, 5, winter=True), 7, {"human_request": REQUEST})
     final(job, winter=True)
     ut.watch_once(job, {})
-    with sqlite3.connect(path) as con:
+    with transaction(path) as con:
         request = json.loads(con.execute("SELECT human_request FROM tasks").fetchone()[0])
     assert "14:37 PST" in request["action"]
 
@@ -149,7 +148,7 @@ def test_winter_uses_pst(board):
                                            ("triage", None), ("blocked", 8)])
 def test_nonparked_owner_has_zero_writes(board, monkeypatch, state, current):
     path, job, db = board
-    with sqlite3.connect(path) as con:
+    with transaction(path) as con:
         con.execute("UPDATE tasks SET status=?,current_run_id=?", (state, current))
     final(job)
     before = snapshot(path)
@@ -174,7 +173,7 @@ def test_ineligible_jobs_have_zero_writes(board, monkeypatch, kind):
             raise PermissionError("descendant fence")
         monkeypatch.setattr(db, "_assert_not_delegated_child_mutation", refuse)
     elif kind == "no_request":
-        with sqlite3.connect(path) as con:
+        with transaction(path) as con:
             con.execute("UPDATE tasks SET human_request=NULL")
     before = snapshot(path)
     ut.watch_once(job, {})
@@ -288,13 +287,13 @@ def test_old_job_never_rewrites_a_later_unrelated_ask(board, later_run):
     """The job failed while the card ran; the card later blocked on something else (same run, a later run,
     or another actor's metadata-only edit). The old job's window is not what the card waits on."""
     path, job, _ = board
-    with sqlite3.connect(path) as con:
+    with transaction(path) as con:
         con.execute("DELETE FROM task_events")
         con.execute("UPDATE tasks SET status='running', current_run_id=7, human_request=NULL")
     final(job, "failed", "could not open a terminal window")
     ut.sweep_jobs()
     assert not snapshot(path)["task_comments"]
-    with sqlite3.connect(path) as con:
+    with transaction(path) as con:
         con.execute("UPDATE tasks SET status='blocked', current_run_id=NULL, human_request=?",
                     (json.dumps(UNRELATED),))
     payload = {"human_request": UNRELATED, "kind": "human"}
@@ -310,7 +309,7 @@ def test_old_job_never_rewrites_a_later_unrelated_ask(board, later_run):
 @pytest.mark.parametrize("case", ["no_block_event", "block_before_window", "other_run_in_window"])
 def test_ask_not_set_during_this_window_has_zero_writes(board, case):
     path, job, _ = board
-    with sqlite3.connect(path) as con:
+    with transaction(path) as con:
         con.execute("DELETE FROM task_events")
     if case == "block_before_window":
         add_block(path, at(13, 0), 7, {"human_request": REQUEST})
@@ -327,7 +326,7 @@ def test_own_amendment_does_not_hide_the_binding_block(board):
     path, job, _ = board
     final(job)
     ut.sweep_jobs()
-    with sqlite3.connect(path) as con:
+    with transaction(path) as con:
         kinds = [json.loads(p).get("actor") for (p,) in con.execute(
             "SELECT payload FROM task_events WHERE kind='blocked' ORDER BY id")]
     assert kinds[-1] == "user-terminal"
@@ -355,7 +354,7 @@ def strict_classifier(db, classify, before=None, failures=0):
 
 
 def amendments(path):
-    with sqlite3.connect(path) as con:
+    with transaction(path) as con:
         return [p for (p,) in con.execute("SELECT payload FROM task_events WHERE kind='blocked'")
                 if json.loads(p).get("actor") == "user-terminal"]
 
@@ -369,7 +368,7 @@ def test_classifier_without_nested_opt_in_still_reconciles(board, monkeypatch, c
     monkeypatch.setattr(ut, "_kanban_api", lambda: (real_db, strict))
     assert ut.watch_once(job, {}) == st
     assert "reconciliation failed" not in caplog.text, caplog.text
-    with sqlite3.connect(path) as con:
+    with transaction(path) as con:
         request = json.loads(con.execute("SELECT human_request FROM tasks").fetchone()[0])
     assert request == {**REQUEST, "action": "window closed 14:37 PDT (it was for: fixture). "
                        "Unblock = agent reopens window; archive = drop request."}
@@ -421,7 +420,7 @@ def test_block_landing_between_check_and_classify_keeps_the_newer_ask(board, mon
     strict, _ = strict_classifier(real_db, classify, before=interleave)
     monkeypatch.setattr(ut, "_kanban_api", lambda: (real_db, strict))
     ut.watch_once(job, {})
-    with sqlite3.connect(path) as con:
+    with transaction(path) as con:
         request = json.loads(con.execute("SELECT human_request FROM tasks").fetchone()[0])
     assert request == UNRELATED
     before = snapshot(path)
@@ -447,7 +446,7 @@ def test_watchdog_waits_out_a_busy_board_the_sweep_does_not(board, monkeypatch):
         return real(*a, **k)
     monkeypatch.setattr(kanban_lockguard, "connect", spy)
     ut.sweep_jobs()
-    with sqlite3.connect(path) as con:
+    with transaction(path) as con:
         con.execute("DELETE FROM task_comments")
         con.execute("UPDATE tasks SET human_request=?", (json.dumps(REQUEST),))
     ut.watchdog(job, interval=0.05, max_s=1)

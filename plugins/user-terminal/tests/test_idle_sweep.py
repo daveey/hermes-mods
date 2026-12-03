@@ -4,6 +4,7 @@ import json
 import sqlite3
 
 import pytest
+from board_sqlite import connect, transaction
 
 pytestmark = pytest.mark.requires_core  # tests/conftest.py: skipped when no Hermes core is importable
 
@@ -27,7 +28,7 @@ def clear_sweep_cache():
 
 def settled_card(board):
     path, job, _ = board
-    with sqlite3.connect(path) as con:
+    with transaction(path) as con:
         con.execute("UPDATE tasks SET status='done'")
     end(job)
     return path, job
@@ -35,7 +36,7 @@ def settled_card(board):
 
 def test_unchanged_final_card_inspected_once(board):
     path, job, _ = board
-    with sqlite3.connect(path) as con:
+    with transaction(path) as con:
         con.execute("UPDATE tasks SET status='done'")
     end(job)
     with patch.object(ut, 'read_status', wraps=ut.read_status) as status, \
@@ -84,7 +85,7 @@ def test_idle_hit_performs_no_text_reads_mkdir_or_connect(board):
 
 def test_late_block_in_wal_is_reconciled_next_sweep(board):
     path, job = settled_card(board)
-    writer = sqlite3.connect(path)
+    writer = connect(path)
     try:
         assert writer.execute('PRAGMA journal_mode=WAL').fetchone()[0] == 'wal'
         ut.sweep_jobs()
@@ -102,7 +103,7 @@ def test_late_block_in_wal_is_reconciled_next_sweep(board):
 
 def test_data_version_detects_commit_when_file_signature_is_unchanged(board, monkeypatch):
     path, job = settled_card(board)
-    writer = sqlite3.connect(path)
+    writer = connect(path)
     try:
         writer.execute('PRAGMA journal_mode=WAL')
         ut.sweep_jobs()
@@ -134,7 +135,7 @@ def test_mutation_during_inspection_keeps_preinspection_key(board, monkeypatch):
         result = original(j, st)
         calls.append(result)
         if len(calls) == 1:
-            with sqlite3.connect(path) as con:
+            with transaction(path) as con:
                 con.execute("UPDATE tasks SET status='blocked'")
             bind(path, job)
         return result
@@ -142,7 +143,7 @@ def test_mutation_during_inspection_keeps_preinspection_key(board, monkeypatch):
     ut.sweep_jobs()
     ut.sweep_jobs()
     assert calls == [False, True]
-    with sqlite3.connect(path) as con:
+    with transaction(path) as con:
         assert con.execute('SELECT status FROM tasks').fetchone()[0] == 'ready'
 
 
@@ -224,7 +225,7 @@ def test_owner_db_replacement_invalidates_observer(board):
     old_generation = ut._SWEEP_DBS[str(path)][2]
     replacement = path.with_name('replacement.db')
     source = sqlite3.connect(path)
-    destination = sqlite3.connect(replacement)
+    destination = connect(replacement)
     try:
         source.backup(destination)
         destination.execute("UPDATE tasks SET status='blocked'")
@@ -237,7 +238,7 @@ def test_owner_db_replacement_invalidates_observer(board):
     bind(path, job)
     ut.sweep_jobs()
     assert ut._SWEEP_DBS[str(path)][2] != old_generation
-    with sqlite3.connect(path) as con:
+    with transaction(path) as con:
         assert con.execute('SELECT status FROM tasks').fetchone()[0] == 'ready'
 
 

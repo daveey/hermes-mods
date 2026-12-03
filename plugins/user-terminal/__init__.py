@@ -1906,6 +1906,14 @@ def reconcile_closed_ask(job: Path, st: dict, busy_timeout: float = 2.0) -> bool
         from hermes_cli.kanban_lockguard import connect
         con = connect(Path(path).resolve().as_uri() + "?mode=rw", uri=True, timeout=busy_timeout)
         con.row_factory = sqlite3.Row
+        # Use the genuine writer protocol without creating or migrating a board.
+        try:
+            from hermes_cli.kanban_usage_protocol import register
+        except ModuleNotFoundError as exc:
+            if exc.name != "hermes_cli.kanban_usage_protocol":
+                raise
+        else:
+            register(con, upgrade=False)
         marker = f"[user-terminal:closed:{job.name}]"
         # Final-file mtime also gives old jobs a stable end time across retries.
         final = job / "final.lock" / "result.json"
@@ -2016,6 +2024,14 @@ def reconcile_completed_card(job: Path, st: dict) -> None:
         from hermes_cli.kanban_lockguard import connect
         con = connect(Path(path).resolve().as_uri() + "?mode=rw", uri=True, timeout=2)
         con.row_factory = sqlite3.Row
+        # Use the genuine writer protocol without creating or migrating a board.
+        try:
+            from hermes_cli.kanban_usage_protocol import register
+        except ModuleNotFoundError as exc:
+            if exc.name != "hermes_cli.kanban_usage_protocol":
+                raise
+        else:
+            register(con, upgrade=False)
         marker = f"[user-terminal:completed:{job.name}]"
         pattern = re.compile(r"(?<![A-Za-z0-9_-])" + re.escape(job.name) + r"(?![A-Za-z0-9_-])")
 

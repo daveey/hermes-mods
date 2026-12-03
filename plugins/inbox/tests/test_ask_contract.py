@@ -178,7 +178,9 @@ def test_refusal_after_done_fallback_card_files_a_fresh_card(tmp_path, monkeypat
     args = {"title": "Inbox refused: x reply", "body": "First", "assignee": "default",
             "idempotency_key": "inbox-refused:key:x-reply-draft:1"}
     first = st.kanban_task_creator(**args)
-    with sqlite3.connect(tmp_path / "kanban.db") as db:
+    from contextlib import closing
+    from hermes_cli.kanban_db_connect import connect
+    with closing(connect(tmp_path / "kanban.db")) as db, db:
         db.execute("UPDATE tasks SET status='done' WHERE id=?", (first,))
     second = st.kanban_task_creator(**{**args, "body": "Second"})
     assert second != first

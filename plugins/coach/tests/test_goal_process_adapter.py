@@ -49,6 +49,10 @@ def owned(consumer, tmp_path, monkeypatch):
     state._conn.execute("UPDATE sessions SET profile_name='default' WHERE id='origin'")
     state.append_message("origin", "user", REQUEST, message_uid=uid)
     state.close()
+    # Spawning queued a coalesced background outcome refresh for this chat. Let
+    # that canonical writer finish now so it cannot land inside a no-write gate window.
+    from tools.process_registry_outcome import wait_for_pending
+    assert wait_for_pending("origin", timeout=5)
     v = dict(goal=REQUEST, actionable=True, unfinished=True, disposition="owned_continuing",
         evidence_refs=["candidate", "user:0"], boundary_kind=None, confidence=.99,
         continuation_ref=dict(gateway=socket.gethostname(), profile="default", process_id=p.id))
