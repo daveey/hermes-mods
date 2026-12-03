@@ -11,7 +11,7 @@ _NON_ASK_INPUT_ERROR_PREFIXES = (
 )
 
 
-def project(status, bundle, requests, *, now):
+def project(status, bundle, requests, *, now, matches_status_identity=None):
     if not status or status.get('kind') != 'decision':
         return []
     if status['coverage']['state'] != 'complete' or 'human_ask' not in status['presentation']['reason_codes']:
@@ -27,13 +27,17 @@ def project(status, bundle, requests, *, now):
     stamp = bundle.get('computed_at')
     if type(stamp) not in (int, float) or not 0 <= now - stamp <= 60:
         return []
-    if bundle.get('session') and bundle['session'] != identity['session_id']:
-        return []
-    if bundle.get('profile') and bundle['profile'] != identity['profile']:
-        return []
     gateways = {bundle.get('gateway'), *(bundle.get('gateway_aliases') or [])} - {None, ''}
-    if gateways and identity['gateway'] not in gateways:
-        return []
+    if matches_status_identity is not None:
+        if not matches_status_identity(status, bundle, gateways):
+            return []
+    else:
+        if bundle.get('session') and bundle['session'] != identity['session_id']:
+            return []
+        if bundle.get('profile') and bundle['profile'] != identity['profile']:
+            return []
+        if gateways and identity['gateway'] not in gateways:
+            return []
     items = status.get('items')
     if not isinstance(items, list):
         return []

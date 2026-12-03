@@ -169,7 +169,7 @@ def test_unresolved_failed_card_fallback_owner_qualifies_cards_and_wire_has_no_d
     panel = reduce(value, session='chat', profile='default', gateway='edge', done=[], cards=cards)
     stuck_row = panel['sections']['stuck'][0]
     assert stuck_row['title'] == 't_fail'
-    assert stuck_row['actionability']['action'] == 'no_open_action'
+    assert stuck_row['actionability']['action'] == 'resolve_failed_outcome'
 
     # wire=True static detail must not contain a double separator ('·  ·').
     done = [{'id': 't_fail', 'title': 'QA card', 'status': 'done',
@@ -179,3 +179,76 @@ def test_unresolved_failed_card_fallback_owner_qualifies_cards_and_wire_has_no_d
                                 'gateway': 'edge', 'tasks': [], 'done': done, 'cards': {}},
                                now=1000, wire=True)
     assert '·  ·' not in wired['sections']['stuck'][0]['detail']
+
+
+def test_no_unexplained_attention_invariant_covers_all_canonical_failure_kinds():
+    """Invariant: every canonical failure in an attention/stuck status maps to a visible non-done row."""
+    cases = [
+        [{'id': 'card:t_fail_1', 'state': 'failed', 'generation': 3}],
+        [{'id': 'subagent:sub_123', 'state': 'failed', 'generation': 3}],
+        [{'id': 'process:proc_456', 'state': 'exited_nonzero', 'generation': 3}],
+        [{'id': 'own_turn', 'state': 'failed', 'generation': 3}],
+        [
+            {'id': 'card:t_fail_1', 'state': 'partial', 'generation': 3},
+            {'id': 'subagent:sub_123', 'state': 'failed', 'generation': 3},
+            {'id': 'process:proc_456', 'state': 'failed', 'generation': 3},
+            {'id': 'own_turn', 'state': 'failed', 'generation': 3},
+        ],
+    ]
+    for failures in cases:
+        value = outcome('unresolved', 'attention')
+        value['status']['reason'] = 'linked_work_unsuccessful'
+        value['status']['presentation']['reason_codes'] = ['linked_work_unsuccessful']
+        value['status']['failures'] = failures
+        panel = reduce(value, session='chat', profile='default', gateway='edge')
+        visible = [
+            row
+            for section in ('needs_you', 'stuck', 'running', 'waiting', 'ready')
+            for row in panel['sections'][section]
+        ]
+        visible_ids = {row['id'] for row in visible}
+        for entry in failures:
+            raw_id = entry['id']
+            expected_id = raw_id.split(':', 1)[1] if ':' in raw_id else raw_id
+            assert expected_id in visible_ids, (failures, visible_ids)
+        assert len(panel['sections']['stuck']) == len(failures)
+
+
+def test_non_card_failures_deduplicate_against_visible_runtime_rows():
+    value = outcome('unresolved', 'attention')
+    value['status']['reason'] = 'linked_work_unsuccessful'
+    value['status']['presentation']['reason_codes'] = ['linked_work_unsuccessful']
+    value['status']['failures'] = [
+        {'id': 'subagent:sub_live', 'state': 'failed', 'generation': 3},
+        {'id': 'process:proc_gone', 'state': 'failed', 'generation': 3},
+    ]
+    panel = reduce(
+        value,
+        session='chat',
+        profile='default',
+        gateway='edge',
+        subagents=[{'id': 'sub_live', 'title': 'Live subagent', 'gateway': 'edge', 'profile': 'default'}],
+        processes=[],
+    )
+    # sub_live is already surfaced in waiting (runtime row); proc_gone is missing so it surfaces in stuck.
+    assert [r['id'] for r in panel['sections']['stuck']] == ['proc_gone']
+    assert any(r['id'] == 'sub_live' for r in panel['sections']['waiting'] + panel['sections']['running'])
+
+    # Foreign-gateway subagent with colliding bare id must NOT suppress local failure or leak its title.
+    foreign_sub = reduce(
+        value,
+        session='chat',
+        profile='default',
+        gateway='edge',
+        subagents=[{'id': 'sub_live', 'title': 'Foreign subagent', 'gateway': 'foreign_gw', 'profile': 'default'}],
+        processes=[],
+    )
+    stuck_by_id = {r['id']: r for r in foreign_sub['sections']['stuck']}
+    assert 'sub_live' in stuck_by_id
+    assert stuck_by_id['sub_live']['title'] == 'Subagent sub_live'
+
+    # owned_card must reject a record where rec.gateway matches but detail.owner contradicts.
+    contradicting = {'t_fail': {'gateway': 'edge', 'profile': 'default', 'board': 'default',
+                                'detail': {'owner': 'foreign_gw', 'task': {'id': 't_fail', 'title': 'Foreign replica'}}}}
+    assert model.owned_card({'id': 't_fail', 'gateway': 'edge', 'profile': 'default', 'board': 'default'},
+                            {'gateway': 'edge', 'cards': contradicting}) == {}
