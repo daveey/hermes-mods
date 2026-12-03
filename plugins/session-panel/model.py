@@ -1685,6 +1685,24 @@ def ask(row, request=None):
         for extra_key in ('unblock_effect', 'archive_effect', 'recommended_choice_id', 'context'):
             if projected.get(extra_key):
                 out[extra_key] = projected[extra_key]
+    wsid = text(
+        projected.get('worker_session_id')
+        or request.get('worker_session_id')
+        or obj(request.get('context')).get('worker_session_id')
+        or hr.get('worker_session_id')
+        or row.get('worker_session_id')
+    ).strip()
+    if wsid:
+        out['worker_session_id'] = wsid
+        for ws_key in ('wip_branch', 'wip_commit_sha', 'repo_url'):
+            ws_val = text(
+                projected.get(ws_key)
+                or obj(request.get('context')).get(ws_key)
+                or hr.get(ws_key)
+                or obj(row.get('metadata')).get(ws_key)
+            ).strip()
+            if ws_val:
+                out[ws_key] = ws_val
     if request.get('state') == 'needs_context':
         # Incomplete ask (plan-less approval, or hollow/contextless card or chat ask): hide misleading
         # fallback buttons (e.g. lone "Request changes" or generic Unblock/Archive when the text asks A/B/C)
@@ -1775,6 +1793,20 @@ def ask(row, request=None):
         and not request.get('resolution')
         and not any(isinstance(a, dict) and a.get('type') == 'kanban' for a in (request.get('aliases') or []))
     )
+    if wsid and aurora_card_id and not any(a.get('kind') == 'open_working_session' for a in out['actions']):
+        ws_target = {
+            'id': aurora_card_id,
+            'session': wsid,
+            'gateway': row.get('gateway') or out.get('gateway') or '',
+            'profile': row.get('profile') or out.get('profile') or 'default',
+        }
+        if out.get('wip_branch'):
+            ws_target['wip_branch'] = out['wip_branch']
+        out['actions'].append({
+            'kind': 'open_working_session',
+            'label': 'Open working session',
+            'target': ws_target,
+        })
     if can_withdraw:
         out['actions'].append({
             'kind': 'withdraw',

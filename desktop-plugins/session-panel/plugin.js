@@ -748,7 +748,7 @@ export function expireNativeWaits(model, now, vouched) {
       // client_stale marks feed-lag expiry only; producer-unknown execution keeps its own last_known (t_ac5b75b41785415c).
       ...(old.blocker ? { blocker: { ...old.blocker, last_known: true, ...(old.blocker.last_known ? {} : { client_stale: true }) } } : {}),
       details: [...(old.details || []), 'Task source freshness: stale; read current authoritative task state before acting.'],
-      actions: row.actions.filter(a => ['open_card', 'open_session', 'open_url', 'open_process'].includes(a.kind)),
+      actions: row.actions.filter(a => ['open_card', 'open_session', 'open_working_session', 'open_url', 'open_process'].includes(a.kind)),
       options: [], decision: old.decision, wait_kind: null, wait_eta: null, clock_text: null,
       // Last-known category is colour only (no ETA, no header dot): a row last seen running keeps its blue box
       // instead of turning amber just because the feed is late.
@@ -780,6 +780,7 @@ export function rowMenuItems(row, currentSession = null) {
     { key: 'session', label: 'Open session', action: session && str(session.target.session) !== str(currentSession) ? session : null },
     { key: 'card', label: 'Open card', action: own },
     { key: 'dependency', label: 'Open dependency', action: dependency },
+    ...actions.filter(a => a?.kind === 'open_working_session' && a.target?.id).map(action => ({key: 'working-session', label: action.label || 'Open working session', action})),
     ...actions.filter(a => a?.kind === 'open_process' && a.target?.id).map(action => ({key: 'process', label: 'Open process', action}))
   ]
 }
@@ -1108,7 +1109,7 @@ export function renderModel(model, { onChoose, onReply, onRetry, onAction, onRes
   const ownCard = row => row.actions.find(action => action.kind === 'open_card' && str(action.target?.id) === str(row.id))
   // Card/dependency/session opens live in the row's right-click menu (rowMenuItems); only an ask row keeps its own
   // Open card button, and web links (CI, PR) stay buttons.
-  const openLinks = (row, ...skip) => row.actions.filter(action => !skip.includes(action) && ((action.kind === 'open_card' && action === ownCard(row)) || (action.kind === 'open_url' && /^https?:\/\//.test(str(action.url))))).map((action, i) => jsx('button', { type: 'button', 'data-open-card': action.kind === 'open_card' ? '' : undefined, 'data-open-url': action.kind === 'open_url' ? '' : undefined,
+  const openLinks = (row, ...skip) => row.actions.filter(action => !skip.includes(action) && ((action.kind === 'open_card' && action === ownCard(row)) || (action.kind === 'open_working_session' && str(action.target?.id)) || (action.kind === 'open_url' && /^https?:\/\//.test(str(action.url))))).map((action, i) => jsx('button', { type: 'button', 'data-open-card': action.kind === 'open_card' ? '' : undefined, 'data-open-working-session': action.kind === 'open_working_session' ? '' : undefined, 'data-open-url': action.kind === 'open_url' ? '' : undefined,
     style: { ...askLinkBtn, fontSize: 11.5, whiteSpace: 'nowrap', cursor: onAction ? 'pointer' : 'default' }, disabled: !onAction, onClick: () => onAction?.(row, action), children: action.label }, `open${i}`))
   // Right-click menu: Open session / Open card / Open dependency. Absent SDK menu (older host) = no menu.
   const withMenu = (row, element) => {
@@ -2163,6 +2164,40 @@ export async function openSessionAction(action, panel = panelRoute()) {
   try { await host.openSession(str(t.session), { route }); return true }
   catch (e) { host.notify?.({ kind: 'error', message: `Couldn’t open session: ${e?.message || e}` }); return false }
 }
+/** Unhide/materialize a card's working session on its gateway, then navigate Desktop directly into that session. */
+export async function openWorkingSessionAction(action, panel = panelRoute()) {
+  const t = action?.target
+  const cardId = str(t?.id)
+  if (!cardId) return false
+  const profile = str(t?.profile || panel?.profile || 'default')
+  const isAurora = str(t?.gateway).toLowerCase() === 'aurora'
+  const connectionId = t?.gateway && !isAurora ? tasksBridge()?.connectionForHubGateway?.(t.gateway) : panel?.connectionId
+  if (!connectionId) { host.notify?.({ kind: 'error', message: 'The gateway that holds this working session is not connected.' }); return false }
+  const bridge = typeof window !== 'undefined' ? window.hermesDesktop?.api : null
+  let sessionId = str(t?.session) || `card_sess_${cardId}`
+  if (typeof bridge === 'function') {
+    try {
+      const body = { cardId, session: str(panel?.session) || undefined }
+      if (str(t?.wip_branch)) body.wipBranch = str(t.wip_branch)
+      const res = await bridge({
+        path: '/api/plugins/session-panel/open-working-session',
+        connectionId,
+        profile,
+        method: 'POST',
+        timeoutMs: 15_000,
+        body,
+      })
+      if (str(res?.worker_session_id)) sessionId = str(res.worker_session_id)
+    } catch (e) {
+      host.notify?.({ kind: 'error', message: `Couldn’t materialize working session: ${e?.message || e}` })
+      return false
+    }
+  }
+  return openSessionAction(
+    { kind: 'open_session', target: { session: sessionId, gateway: isAurora ? '' : str(t?.gateway), profile } },
+    panel,
+  )
+}
 /** Open an http(s) link from a row (CI run, PR) with the OS handler; never a navigation of the Desktop window. */
 export async function openUrl(url) {
   if (!/^https?:\/\//.test(str(url))) return false
@@ -2333,6 +2368,7 @@ export function Panel() {
     onAction: (row, action) => {
       if (action.kind === 'open_url') { void openUrl(action.url); return }
       if (action.kind === 'open_session') { void openSessionAction(action, route); return }
+      if (action.kind === 'open_working_session') { void openWorkingSessionAction(action, route); return }
       if (action.kind === 'open_process') {
         try {
           if (typeof host.requestProfile !== 'function' || !sdk.Dialog) throw Error('Opening processes requires a newer Desktop build.')

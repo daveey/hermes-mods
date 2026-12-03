@@ -4926,6 +4926,7 @@ async def post_open_working_session(body: OpenWorkingSessionBody):
         except aa.AuroraAsksError as exc:
             code = exc.status if (exc.status is not None and 400 <= exc.status < 500) else 502
             raise HTTPException(code, str(exc)) from exc
+        takeover_path = eff_cwd
         if eff_cwd is None and isinstance(res, dict):
             repo_url = str(res.get('repo_url') or '').strip()
             res_branch = str(res.get('wip_branch') or branch_hint or '').strip() or None
@@ -4941,6 +4942,7 @@ async def post_open_working_session(body: OpenWorkingSessionBody):
                         wip_branch=res_branch,
                     )
                     if wt_cwd:
+                        takeover_path = wt_cwd
                         try:
                             res = aa.open_working_session(
                                 card_id=card_id,
@@ -4950,12 +4952,23 @@ async def post_open_working_session(body: OpenWorkingSessionBody):
                             eff_cwd = wt_cwd
                         except aa.AuroraAsksError:
                             pass
+        cwd_bound: bool | None = None
+        server_cwd: str | None = None
+        if isinstance(res, dict):
+            sess_obj = res.get('session')
+            if isinstance(sess_obj, dict) and sess_obj.get('cwd'):
+                server_cwd = str(sess_obj['cwd']).strip() or None
+            if 'cwd_bound' in res:
+                cwd_bound = bool(res['cwd_bound'])
+        reported_cwd = eff_cwd if (cwd_bound is not False) else server_cwd
         return json_safe({
             'ok': True,
             'action': 'open_working_session',
             'card_id': card_id,
             'worker_session_id': res.get('worker_session_id') if isinstance(res, dict) else f'card_sess_{card_id}',
-            'cwd': eff_cwd,
+            'cwd': reported_cwd,
+            'cwd_bound': cwd_bound if takeover_path else True,
+            'takeover_worktree_path': takeover_path,
             'result': res,
         })
 

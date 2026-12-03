@@ -86,12 +86,15 @@ def test_open_working_session_client_fallback_and_plugin_api_takeover(tmp_path: 
                 raw = json.dumps({"detail": "Not Found"}).encode("utf-8")
                 self.send_response(404)
             else:
+                sess_payload: dict[str, Any] = {"id": "card_sess_t_takeover_1", "hidden": False}
+                if body.get("cwd") and not mode.get("ignore_cwd"):
+                    sess_payload["cwd"] = body["cwd"]
                 raw = json.dumps({
                     "ok": True,
                     "card_id": "t_takeover_1",
                     "worker_session_id": "card_sess_t_takeover_1",
                     "wip_branch": "wip/t_takeover_1",
-                    "session": {"id": "card_sess_t_takeover_1", "hidden": False},
+                    "session": sess_payload,
                 }).encode("utf-8")
                 self.send_response(200)
             self.send_header("Content-Type", "application/json")
@@ -119,12 +122,55 @@ def test_open_working_session_client_fallback_and_plugin_api_takeover(tmp_path: 
         assert calls[-1][0] == "/v1/cards/t_takeover_1/open-working-session"
         assert calls[-1][1]["cwd"] == "/tmp/wt1"
 
-        # 2. Fallback to /v1/state/actions when dedicated route returns 404
+        # 2. Fallback to /v1/state/actions when dedicated route returns 404 preserves cwd (and detects legacy server ignoring cwd)
         mode["404_dedicated"] = True
-        res2 = client.open_working_session(card_id="t_takeover_1")
+        res2 = client.open_working_session(card_id="t_takeover_1", cwd="/tmp/wt-fallback")
         assert res2["ok"] is True
         assert calls[-1][0] == "/v1/state/actions"
         assert calls[-1][1]["action"] == "open_working_session"
+        assert calls[-1][1]["cwd"] == "/tmp/wt-fallback"
+        assert res2["cwd_bound"] is True
+
+        mode["ignore_cwd"] = True
+        res2_legacy = client.open_working_session(card_id="t_takeover_1", cwd="/tmp/wt-ignored")
+        assert res2_legacy["cwd_bound"] is False
+        mode["ignore_cwd"] = False
+
+        # 2b. Full aurora_asks.to_panel_request -> model.ask() projection propagates worker_session_id, wip_branch, and open_working_session action
+        model_mod = _load("_sp_model_ws", "model.py")
+        norm_req = aa.to_panel_request(
+            {
+                "id": "ask_ws_1",
+                "card_id": "t_takeover_1",
+                "session_id": "project_inbox_babybear",
+                "worker_session_id": "card_sess_t_takeover_1",
+                "ask_kind": "decision",
+                "state": "open",
+                "question": "Pick threshold?",
+                "situation": "Evaluated 140 clips on wip branch.",
+                "tried": "Grid search.",
+                "why_human": "Recall vs false wake.",
+                "choices": [{"id": "c1", "label": "Use 0.62"}],
+                "context": {
+                    "worker_session_id": "card_sess_t_takeover_1",
+                    "wip_branch": "wip/t_takeover_1",
+                    "wip_commit_sha": "deadbeef1234",
+                },
+            },
+            session_id="project_inbox_babybear",
+            card={"id": "t_takeover_1", "lane": "babybear"},
+        )
+        ask_row = model_mod.ask(
+            {"id": "t_takeover_1", "kind": "card", "source": "aurora", "gateway": "aurora", "profile": "default", "title": "Tune wake"},
+            norm_req,
+        )
+        assert ask_row["worker_session_id"] == "card_sess_t_takeover_1"
+        assert ask_row["wip_branch"] == "wip/t_takeover_1"
+        ws_actions = [a for a in ask_row["actions"] if a.get("kind") == "open_working_session"]
+        assert len(ws_actions) == 1
+        assert ws_actions[0]["target"]["id"] == "t_takeover_1"
+        assert ws_actions[0]["target"]["session"] == "card_sess_t_takeover_1"
+        assert ws_actions[0]["target"]["wip_branch"] == "wip/t_takeover_1"
 
         # 3. plugin_api /open-working-session with real local git repo takeover
         mode["404_dedicated"] = False

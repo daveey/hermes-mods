@@ -1197,9 +1197,10 @@ class AuroraAsksClient:
         if not cid:
             raise AuroraAsksError(400, 'open_working_session requires card_id')
         quoted = urllib.parse.quote(cid, safe='')
+        req_cwd = str(cwd).strip() if (cwd is not None and str(cwd).strip()) else None
         body: dict[str, Any] = {'actor': actor}
-        if cwd is not None and str(cwd).strip():
-            body['cwd'] = str(cwd).strip()
+        if req_cwd is not None:
+            body['cwd'] = req_cwd
         try:
             res = self._request('POST', f'/v1/cards/{quoted}/open-working-session', body=body)
         except AuroraAsksError as exc:
@@ -1210,9 +1211,16 @@ class AuroraAsksClient:
                 'card_id': cid,
                 'actor': actor,
             }
+            if req_cwd is not None:
+                fallback_payload['cwd'] = req_cwd
             res = self._request('POST', '/v1/state/actions', body=fallback_payload)
         invalidate_missing_session_cache(self.base_url)
-        return res if isinstance(res, dict) else {'ok': True, 'raw': res}
+        out = dict(res) if isinstance(res, dict) else {'ok': True, 'raw': res}
+        if req_cwd is not None:
+            sess_obj = out.get('session')
+            server_cwd = str(sess_obj.get('cwd') or '').strip() if isinstance(sess_obj, dict) else None
+            out['cwd_bound'] = (server_cwd == req_cwd) if server_cwd is not None else ('session' not in out)
+        return out
 
     def card_action(
         self,
