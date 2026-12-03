@@ -196,3 +196,16 @@ def test_inventory_deduplicates_sums_exact_rates_and_selects_session(tmp_path):
     assert service.inventory(**identity)['session_summary']['count'] == 1
     for other in (dict(identity, gateway_id='other'), dict(identity, profile='other'), dict(identity, session_id='')):
         assert service.inventory(**other)['session_summary']['count'] == 0
+
+def test_inventory_batches_ownership_reads(tmp_path, monkeypatch):
+    service = load('inventory').InventoryService(tmp_path, providers=('vast',))
+    service.register_adapter('vast', lambda: result([machine(provider_id=str(i)) for i in range(5)]))
+    service.inventory(refresh=True)
+    connect = service.ownership.connect
+    calls = []
+    def counted(*args, **kwargs):
+        calls.append(1)
+        return connect(*args, **kwargs)
+    monkeypatch.setattr(service.ownership, 'connect', counted)
+    assert len(service.inventory()['machines']) == 5
+    assert len(calls) == 1

@@ -114,3 +114,16 @@ uv run --with pytest --with pyyaml --with fastapi --with httpx \
   python -m pytest -q -p no:cacheprovider tests                                # backend
 node --test tests/plugin.test.mjs   # Desktop panel; needs Node >= 22 (jsdom uses require(esm))
 ```
+
+## Aurora primary persistence
+
+The live `$HERMES_HOME/compute-rentals/registry.db` path uses the CP
+`compute_rentals` schema when PRIMARY is enabled in the environment, `.env`, or
+`aurora-cp.env`. Credentials and URL follow the same precedence. CP failures or
+missing credentials never fall back to SQLite. Explicit scratch paths remain
+local SQLite, including tests. Aurora owns compaction; client VACUUM is skipped.
+
+The sibling `pg_bridge.py` is also the shared sqlite-compatible adapter for the
+worker scaler ledger (`worker_scaler` schema). Install the CP migration and
+backfill before deploying primary callers; keep SQLite untouched for a 24-hour
+mtime watch before quarantine. No automatic backfill or deletion occurs on open.

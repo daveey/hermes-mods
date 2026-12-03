@@ -585,3 +585,16 @@ From repository root:
 All tests are offline, use fictional fixtures and injected clocks, and do not
 resolve credentials or dispatch work. Deployment must provide PyYAML and jsonschema;
 plugin import itself does not load those optional validation dependencies.
+
+### Retired SQLite ledger paths under Aurora primary
+
+Live runner selection reads PRIMARY from `aurora-cp.env` as well as environment
+and `.env`. Primary live `runners/state.sqlite` calls require CP credentials and
+cannot opt back into SQLite via `HERMES_AURORA_RUNNERS=0`. Explicit scratch paths
+keep the local fixture backend. Runner records remain on `aux_runner_records`;
+this change does not copy historical SQLite runner records into it.
+
+The fleet lifecycle timeline reads live `state/worker-scaler.db` through the
+`worker_scaler` CP schema using `compute-rentals/pg_bridge.py`, even when the
+retired SQLite file no longer exists. CP errors yield an empty timeline, never
+stale SQLite events. Install compute-rentals alongside runners for this helper.

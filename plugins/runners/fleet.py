@@ -71,6 +71,12 @@ def scaler_ledger_path(env=None):
     return Path(override) if override else Path.home() / '.hermes' / 'state' / 'worker-scaler.db'
 
 
+def _scaler_pg(path):
+    from .pg_client import _load_helper_vars
+    helper = Path(__file__).resolve().parents[1] / 'compute-rentals/pg_bridge.py'
+    return _load_helper_vars(helper)['open_ledger_pg'](path, 'worker_scaler', read_only=True, timeout=1)
+
+
 def worker_events(ledger_path, since_s, now_s, limit=EVENTS_LIMIT):
     """Lifecycle events with ``since_s <= at <= now_s``, oldest first: ``[{at, worker, kind, reason, instance}]``.
 
@@ -82,9 +88,13 @@ def worker_events(ledger_path, since_s, now_s, limit=EVENTS_LIMIT):
     try:
         limit = int(limit)
         path = Path(ledger_path)
-        if limit <= 0 or not path.is_file():
+        if limit <= 0:
             return []
-        db = _ro_connect(path, timeout=_EVENTS_TIMEOUT_S)
+        db = _scaler_pg(path)
+        if db is None:
+            if not path.is_file():
+                return []
+            db = _ro_connect(path, timeout=_EVENTS_TIMEOUT_S)
         try:
             rows = db.execute(
                 'SELECT at, slot, iid, kind, reason FROM events WHERE at >= ? AND at <= ? '

@@ -157,6 +157,8 @@ def compact_if_sparse(connect, min_pages=256):
     Best effort: a busy database is skipped and tried again after the next write."""
     try:
         with connect(timeout=0.1) as db:
+            if hasattr(db, 'schema'):
+                return False  # Aurora owns compaction; never VACUUM over the bridge.
             pages = db.execute('PRAGMA page_count').fetchone()[0]
             free = db.execute('PRAGMA freelist_count').fetchone()[0]
         if pages < min_pages or free * 4 < pages:
@@ -424,7 +426,9 @@ class InventoryService:
         self._refresh_if_due(refresh)
         with self._lock:
             providers = [dict(self._states.get(p, dict(provider=p, status='loading' if self._refreshing and p in self.adapters else 'unconfigured', error=None, scope=None, observed_at=None, last_success_at=None, persistence_error=None)), label=self.labels.get(p)) for p in self.providers]
-            machines = [dict(m, ownership=self.ownership.owners(m['key'])) for p in self.providers for m in self._machines.get(p,{}).values()]
+            machines = [dict(m) for p in self.providers for m in self._machines.get(p,{}).values()]
+            owners = self.ownership.owners_many(m['key'] for m in machines)
+            machines = [dict(m, ownership=owners[m['key']]) for m in machines]
             machines.sort(key=lambda m:m['key'])
             identity = dict(gateway_id=gateway_id or self.gateway_id, profile=profile, session_id=session_id)
             selected = [m for m in machines if session_id and all(identity.values()) and identity in m['ownership']]
