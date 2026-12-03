@@ -52,11 +52,13 @@ test('combined modern SDK keeps tab totals live and status filters interactive w
     registered.set(c.id, c); return () => registered.delete(c.id)
   } }
   P.default.register(ctx)
-  assert.equal(registered.get('lanes-sidebar').area, 'sidebar.sections.top', 'above-Pinned SDK area preserved alongside tab totals')
+  assert.equal(registered.get('lanes-sidebar').area, 'sidebar.sections.top', 'above-Pinned exception slot preserved alongside tab totals')
+  assert.equal(registered.get('hud-chip').area, 'statusBar.right', 'HUD ticker chip registered in status bar')
   const view = await mount(h('div', null,
     h('div', { id: 'tabs' }, registered.get('tab-totals').render()),
     h('div', { id: 'main' }, registered.get('strip').render()),
-    h('div', { id: 'sidebar' }, registered.get('lanes-sidebar').render())))
+    h('div', { id: 'sidebar' }, registered.get('lanes-sidebar').render()),
+    h('div', { id: 'hud' }, registered.get('hud-chip').render())))
   try {
     await view.flush()
     const tabs = view.container.querySelector('#tabs'), main = view.container.querySelector('#main')
@@ -64,7 +66,7 @@ test('combined modern SDK keeps tab totals live and status filters interactive w
     assert.match(tabs.textContent, /133/)
     assert.match(tabs.textContent, /not live/, 'push unavailable remains visible')
     assert.equal(main.querySelector('.hermes-lanes-status'), null, 'no duplicate top-bar totals')
-    assert.equal(main.querySelector('.hermes-lanes-pills'), null, 'sidebar replaces legacy lane pills')
+    assert.equal(main.querySelector('.hermes-lanes-pills'), null, 'HUD chip replaces legacy lane pills')
     assert.equal(tabs.querySelector('.hermes-lanes-toggle'), null, 'no toggle for an absent legacy panel')
     await view.click(tabs.querySelector('[data-status="ext"]'))
     await view.flush()
@@ -77,7 +79,8 @@ test('combined modern SDK keeps tab totals live and status filters interactive w
     await view.flush()
     assert.equal(registered.has('session-filter'), false)
     assert.equal(tabs.querySelector('[data-status="ext"]').dataset.selected, '0')
-    assert.ok(view.container.querySelector('[data-slot="lanes-sidebar"]'))
+    assert.equal(view.container.querySelector('[data-slot="lanes-sidebar"]'), null, 'sidebar renders 0px when healthy')
+    assert.ok(view.container.querySelector('[data-slot="lanes-hud-chip"]'), 'HUD chip renders active lanes ticker')
     await view.click(tabs.querySelector('[data-status="run"]'))
     await view.flush()
     assert.ok(registered.has('session-filter'))

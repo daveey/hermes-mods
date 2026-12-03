@@ -14,9 +14,11 @@ import * as sdk from '@hermes/plugin-sdk'
 import { createElement as h, Fragment, useState, useEffect, useMemo, useRef } from 'react'
 
 const { host, PALETTE_AREA } = sdk
-// Older Desktops do not export TOP_STRIP_AREA; a named import would throw at load and skip activation.
+// Older Desktops do not export TOP_STRIP_AREA or STATUSBAR_AREAS; guard named lookups so activation never throws.
 export const TOP_STRIP_AREA = sdk.TOP_STRIP_AREA || 'shell.topStrip'
 export const STRIP_AREA = sdk.MAIN_PANE_TOP_AREA || TOP_STRIP_AREA
+export const STATUSBAR_RIGHT_AREA = sdk.STATUSBAR_AREAS?.right || ''
+const HUD_BAR_CLASS = 'inline-flex h-full items-center gap-1.5 px-1.5 text-[0.6875rem] text-(--ui-text-tertiary) hover:bg-(--chrome-action-hover) hover:text-foreground'
 
 export const FALLBACK_MS = 60000
 export const REQUEST_TIMEOUT_MS = 20000
@@ -1555,14 +1557,16 @@ const adminReflects = (row, key, want) => {
   return have === want || (key === 'usd_per_day' && have != null && want != null && Math.abs(have - want) < 1e-9)
 }
 
-export function LaneControls({ name, row, write, disabled }) {
+export function LaneControls({ name, row, write, disabled, aurora = false, omitShareSlider = false }) {
   const [draft, setDraft] = useState({})
   const [message, setMessage] = useState('')
   const [pending, setPending] = useState(false)
   const [awaiting, setAwaiting] = useState(null)
   disabled ||= pending
-  const fields = [['share', 'share', row.share], ['max_workers', 'max workers', row.limits?.max_workers],
-    ['admit_per_day', 'admit / day', row.admit_per_day], ['cards_per_day', 'cards / day', row.limits?.cards_per_day], ['usd_per_day', '$ / day', row.limits?.usd_per_day]]
+  const fields = aurora
+    ? [['share', 'share', row.share], ['admit_per_day', 'admit / day', row.admit_per_day]]
+    : [['share', 'share', row.share], ['max_workers', 'max workers', row.limits?.max_workers],
+        ['admit_per_day', 'admit / day', row.admit_per_day], ['cards_per_day', 'cards / day', row.limits?.cards_per_day], ['usd_per_day', '$ / day', row.limits?.usd_per_day]]
   // "Saved" is claimed only once a snapshot read AFTER the write shows every written value (an empty
   // field is written as an explicit removal and read back as unset); a write the snapshot never shows is an error.
   useEffect(() => {
@@ -1584,7 +1588,7 @@ export function LaneControls({ name, row, write, disabled }) {
     setPending(true)
     try { await write(name, changed); setAwaiting(changed); setMessage('Saving…') } catch (err) { setAwaiting(null); setMessage(String(err.message || err)) }
     finally { setPending(false) }
-  } }, h('label', null, 'share', h('input', { type: 'range', min: 0, max: Math.max(100, row.share || 0), step: 1,
+  } }, omitShareSlider ? null : h('label', null, 'share', h('input', { type: 'range', min: 0, max: Math.max(100, row.share || 0), step: 1,
     'aria-label': `${name} share slider`, disabled, value: draft.share ?? row.share ?? 0,
     onChange: e => setDraft(prev => ({ ...prev, share: Number(e.target.value) })) })), fields.map(([key, label, original]) => h('label', { key, 'data-holding': holding(key) ? '1' : undefined }, label, holding(key) ? h('span', { className: 'lanes-holding' }, ' holding') : null,
     h('input', { 'aria-label': `${name} ${label}`, type: 'number', min: 0, step: key === 'usd_per_day' ? '.01' : '1',
@@ -1694,6 +1698,633 @@ export function SidebarLanes({ ctx }) {
 
 export function TopTotals({ ctx }) {
   return h(Lanes, { ctx, totalsOnly: true })
+}
+
+// ── HUD ticker, steering popover & exception-only sidebar banner ──────────
+
+export const LANE_SHORT = {
+  babybear: 'bb', hermes: 'hm', coglet: 'cg', default: 'def',
+  askeve: 'ae', research: 'res', games: 'gm', personal: 'ps', other: 'oth', unsorted: 'uns'
+}
+
+export function shortLane(name) {
+  const raw = String(name || '').trim()
+  const mapped = LANE_SHORT[raw.toLowerCase()]
+  if (mapped) return mapped
+  return raw.length <= 4 ? raw : raw.slice(0, 3)
+}
+
+/** Non-paused lane gates and daily caps currently holding cards, naming each lane and gate. */
+export function effectiveGates(snap) {
+  const fromSnap = (snap?.gates || []).filter((g) => (Number(g?.count) || 0) > 0 && g.kind !== 'lane_paused')
+  if (fromSnap.length) return fromSnap
+  const out = []
+  for (const [lane, row] of Object.entries(snap?.lanes || {})) {
+    if (row?.paused) continue
+    for (const chip of row?.holds || []) {
+      const count = Number(chip?.count) || 0
+      if (count <= 0) continue
+      if (chip.id === 'lane_gate' || chip.id === 'lane_cap' || chip.id === 'lane_daily_limit') {
+        const kind = chip.id === 'lane_daily_limit' ? 'limit:cards_per_day' : chip.id
+        out.push({
+          lane,
+          kind,
+          count,
+          admitted_today: chip.reading ?? row.admitted_today ?? null,
+          admit_per_day: chip.threshold ?? row.admit_per_day ?? null,
+          unlinked: {}
+        })
+      }
+    }
+  }
+  return out
+}
+
+/** Exceptions that warrant an explicit HUD badge and a 1-line sidebar alert (0 items when healthy). */
+export function laneExceptions(snap) {
+  if (!snap || snap.configured === false || snap.warming) return []
+  const items = []
+  const gov = snap.governors
+  const safetyStops = (gov?.fleet || []).filter((f) => f?.stop || f?.group === 'safety')
+  if (gov?.fleet_stop || safetyStops.length || Object.values(snap.lanes || {}).some((r) => r?.fleet_stop)) {
+    const detail = safetyStops.map((s) => s.name).filter(Boolean).join(', ')
+    items.push({
+      id: 'fleet_stop',
+      tone: 'crit',
+      badge: 'stop',
+      text: detail ? `Fleet stopped · ${detail}` : 'Fleet stopped — no cards will start until cleared'
+    })
+  }
+  let faultCount = 0, budgetCount = 0
+  const faultLanes = [], budgetLanes = []
+  for (const [lane, row] of Object.entries(snap.lanes || {})) {
+    for (const chip of row?.holds || []) {
+      const n = Number(chip?.count) || 0
+      if (n <= 0) continue
+      if (chip.group === 'fault') { faultCount += n; if (!faultLanes.includes(lane)) faultLanes.push(lane) }
+      else if (chip.group === 'budget') { budgetCount += n; if (!budgetLanes.includes(lane)) budgetLanes.push(lane) }
+    }
+  }
+  if (faultCount > 0) {
+    items.push({
+      id: 'fault',
+      tone: 'crit',
+      badge: `${faultCount} fault`,
+      text: `${faultCount} can't start (${faultLanes.join(', ')})`
+    })
+  }
+  if (budgetCount > 0) {
+    items.push({
+      id: 'budget',
+      tone: 'crit',
+      badge: `${budgetCount} budget`,
+      text: `${budgetCount} needs budget decision (${budgetLanes.join(', ')})`
+    })
+  }
+  const paused = pausedLaneNames(snap)
+  if (paused.length > 0) {
+    items.push({
+      id: 'paused',
+      tone: 'warn',
+      lanes: paused,
+      badge: paused.length === 1 ? `⏸ ${shortLane(paused[0])}` : `⏸ ${paused.length}`,
+      text: paused.length === 1
+        ? `LANE PAUSED · ${paused[0]} — cards will not start`
+        : `LANES PAUSED · ${paused.join(', ')} — cards will not start`
+    })
+  }
+  const gates = effectiveGates(snap)
+  if (gates.length > 0) {
+    const lines = gateLines(gates)
+    const totalHeld = gates.reduce((s, g) => s + (Number(g.count) || 0), 0)
+    items.push({
+      id: 'gate',
+      tone: 'gate',
+      gates,
+      count: totalHeld,
+      badge: gates.length === 1 ? `${shortLane(gates[0].lane)} gate ${gates[0].count}` : `${gates.length} gates · ${totalHeld}`,
+      text: gates.length === 1 ? lines[0] : `${gates.length} lane gates: ${lines.join(' · ')}`
+    })
+  }
+  return items
+}
+
+export function summarizeHud(snap, error = '', shareDrafts = {}) {
+  if (!snap || snap.warming) {
+    return {
+      ready: false,
+      warming: Boolean(snap?.warming),
+      text: error && !snap ? 'lanes off' : 'lanes …',
+      title: error ? `Lanes unavailable: ${error}` : 'Loading lanes…',
+      lanes: [], active: [], segments: [], exceptions: [],
+      totalRun: null, totalReady: null, totalYou: 0, heldTotal: null
+    }
+  }
+  if (snap.configured === false) return { ready: false, unconfigured: true, lanes: [], active: [], segments: [], exceptions: [] }
+  const names = Object.keys(snap.lanes || {})
+  const effectiveShare = (name) => {
+    const raw = shareDrafts[name] !== undefined ? shareDrafts[name] : snap.lanes[name]?.share
+    return Math.max(0, Number(raw) || 0)
+  }
+  const activeWeightSum = names.reduce((s, n) => s + (snap.lanes[n]?.paused ? 0 : effectiveShare(n)), 0)
+  const totalWeightSum = activeWeightSum || names.reduce((s, n) => s + effectiveShare(n), 0)
+  const lanes = names.map((name, i) => {
+    const row = snap.lanes[name] || {}
+    const run = row.status?.run !== undefined ? row.status.run : (row.running !== undefined ? row.running : 0)
+    const readyCount = row.ready !== undefined ? row.ready : (row.status?.worker !== undefined ? row.status.worker : null)
+    const you = row.status?.you !== undefined ? row.status.you : (row.blocked_on_you !== undefined ? row.blocked_on_you : 0)
+    const held = row.governor_held !== undefined ? row.governor_held : (row.held !== undefined ? row.held : (row.status?.gate ?? 0))
+    const notReady = row.not_ready !== undefined ? row.not_ready : null
+    const share = effectiveShare(name)
+    const hasDrafts = Object.keys(shareDrafts).length > 0
+    const computedTarget = row.paused && activeWeightSum > 0 ? 0 : (totalWeightSum > 0 ? share / totalWeightSum : 0)
+    const target = !hasDrafts && row.target != null ? row.target : computedTarget
+    const idle = (Number(run) || 0) === 0 && (Number(readyCount) || 0) === 0 && (Number(held) || 0) === 0
+      && (Number(you) || 0) === 0 && !row.paused && !(row.holds || []).length && !row.fleet_stop
+    return {
+      name,
+      short: shortLane(name),
+      color: COLORS[i % COLORS.length],
+      row,
+      run,
+      ready: readyCount,
+      you,
+      held,
+      notReady,
+      share,
+      target,
+      actual: row.actual ?? null,
+      paused: Boolean(row.paused),
+      idle
+    }
+  })
+  const active = lanes.filter((l) => (Number(l.run) || 0) > 0)
+    .map((l, idx) => [l, idx])
+    .sort(([a, ia], [b, ib]) => (Number(b.run) || 0) - (Number(a.run) || 0) || ia - ib)
+    .map(([l]) => l)
+  const sumActiveRun = active.reduce((s, l) => s + (Number(l.run) || 0), 0)
+  const totalRun = snap.status?.run !== undefined ? snap.status.run
+    : (snap.totals?.running !== undefined ? snap.totals.running : sumActiveRun)
+  const totalReady = snap.totals?.ready !== undefined ? snap.totals.ready
+    : (snap.status?.worker !== undefined ? snap.status.worker : null)
+  const totalYou = snap.status?.you ?? snap.totals?.blocked_on_you ?? 0
+  const heldTotal = snap.governors?.held_total !== undefined ? snap.governors.held_total : (snap.totals?.held ?? 0)
+  const segments = sumActiveRun > 0
+    ? active.map((l) => ({ key: l.name, color: l.color, pct: (Number(l.run) / sumActiveRun) * 100, dim: false }))
+    : lanes.filter((l) => l.target > 0).map((l) => ({ key: l.name, color: l.color, pct: l.target * 100, dim: true }))
+  const text = active.length > 0
+    ? active.slice(0, 3).map((l) => `${l.short} ${l.run}`).join(' · ') + (active.length > 3 ? ` +${active.length - 3}` : '')
+    : (totalRun === null ? 'lanes —' : '0 running')
+  const exceptions = laneExceptions(snap)
+  const headerParts = [`Lanes: ${summaryValue(totalRun)} running`]
+  if (totalReady != null) headerParts.push(`${totalReady} ready`)
+  if (heldTotal != null && heldTotal > 0) headerParts.push(`${heldTotal} held`)
+  if (totalYou > 0) headerParts.push(`${totalYou} blocked on you`)
+  const detailLines = lanes
+    .filter((l) => !l.idle || l.share > 0)
+    .map((l) => {
+      const bits = [`${summaryValue(l.run)} running`]
+      if (l.ready != null && l.ready > 0) bits.push(`${l.ready} ready`)
+      if (l.held != null && l.held > 0) bits.push(`${l.held} held`)
+      if (l.you > 0) bits.push(`${l.you} blocked on you`)
+      bits.push(`target ${pct(l.target)}`)
+      if (l.paused) bits.push('PAUSED')
+      return `${l.name}: ${bits.join(', ')}`
+    })
+  const title = [
+    headerParts.join(' · ') + (error ? ` (offline: ${error})` : ''),
+    ...exceptions.map((e) => e.text),
+    ...detailLines,
+    'Click to steer lanes'
+  ].join('\n')
+  return {
+    ready: true,
+    isIdle: active.length === 0 && totalRun === 0,
+    text,
+    title,
+    lanes,
+    active,
+    segments,
+    exceptions,
+    totalRun,
+    totalReady,
+    totalYou,
+    heldTotal
+  }
+}
+
+function auroraWaitsSummary(status) {
+  if (!status) return ''
+  return [
+    ['dep', 'on other cards'],
+    ['ext', 'on CI/review/deploy'],
+    ['park', 'scheduled/parked'],
+    ['triage', 'in triage']
+  ].filter(([k]) => (Number(status[k]) || 0) > 0)
+    .map(([k, label]) => `${status[k]} ${label}`)
+    .join(' · ')
+}
+
+function HudLaneRow({ item, snap, expanded, onToggle, write, disabled, heldAvailable, onHeld, onDraftShare }) {
+  const { name, color, row, run, ready, you, held, notReady, share, target, paused } = item
+  const isAurora = snap?.source === 'aurora'
+  const [busy, setBusy] = useState(false)
+  const [err, setErr] = useState('')
+  const [localShare, setLocalShare] = useState(null)
+  const committedShare = Number(row.share) || 0
+  useEffect(() => {
+    if (localShare != null && localShare === committedShare) {
+      setLocalShare(null)
+      onDraftShare(name, undefined)
+    }
+  }, [committedShare, localShare, name])
+  const currentShare = localShare != null ? localShare : share
+  const locked = disabled || busy
+  const commitShare = async (nextVal) => {
+    const clean = Math.max(0, Math.min(Math.max(100, committedShare), Math.round(Number(nextVal) || 0)))
+    if (clean === committedShare) {
+      setLocalShare(null)
+      onDraftShare(name, undefined)
+      return
+    }
+    setBusy(true); setErr('')
+    try {
+      await write(name, { share: clean })
+    } catch (e) {
+      setLocalShare(null)
+      onDraftShare(name, undefined)
+      setErr(String(e?.message || e))
+    } finally {
+      setBusy(false)
+    }
+  }
+  const togglePause = async (e) => {
+    e.stopPropagation()
+    if (locked) return
+    setBusy(true); setErr('')
+    try { await write(name, { paused: !paused }) }
+    catch (ex) { setErr(String(ex?.message || ex)) }
+    finally { setBusy(false) }
+  }
+  const waits = waitsText(row.waits) || auroraWaitsSummary(row.status)
+  const hasHolds = Boolean((row.holds && row.holds.length) || row.fleet_stop || row.governor_held === null)
+  const gateCount = !hasHolds && !paused && (Number(held) || 0) > 0 ? Number(held) : 0
+  return h('div', {
+    className: `lanes-pop-lane${paused ? ' is-paused' : ''}`,
+    'data-hud-lane': name,
+    'data-sidebar-lane': name,
+    'data-expanded': expanded ? '1' : '0',
+    'data-paused': paused ? '1' : '0'
+  },
+    h('div', { className: 'lanes-pop-rowtop' },
+      h('button', {
+        type: 'button',
+        className: 'lanes-pop-namebtn',
+        'aria-expanded': expanded,
+        'aria-label': `${name}: configure limits and details`,
+        onClick: onToggle
+      },
+        h('span', { className: 'lanes-pop-dot', style: { background: color }, 'aria-hidden': 'true' }),
+        h('span', { className: 'lanes-pop-name' }, name),
+        paused ? h('span', { className: 'lanes-paused-pill', 'data-lane-paused-badge': name }, 'PAUSED') : null),
+      hasHolds ? h('span', { className: 'lanes-pop-holds', 'data-lane-holds': name }, h(LaneHolds, { row })) : null,
+      gateCount > 0 ? h('span', {
+        className: 'lanes-hold',
+        'data-lane-hold': 'lane_gate',
+        title: gateLines(row.gates || []).join(' · ') || `${name} lane gate: ${gateCount} held`
+      }, `${name} gate · ${gateCount}`) : null,
+      h('span', { className: 'lanes-pop-counts' },
+        (Number(run) || 0) > 0 ? h('span', { className: 'is-run' }, `${run} run`) : null,
+        ready != null && ready > 0 ? h('span', { className: 'is-ready' }, `${ready} ready`) : null,
+        (Number(you) || 0) > 0 ? h('span', { className: 'is-you' }, `${you} you`) : null,
+        (Number(run) || 0) === 0 && !(ready > 0) && (Number(notReady) || 0) > 0 ? h('span', { className: 'is-wait' }, `${notReady} wait`) : null,
+        row.spend?.day != null ? h('span', { className: 'is-spend', title: spendLabel(row.spend) }, `${money(row.spend.day)}/d`) : null),
+      h('button', {
+        type: 'button',
+        className: `lanes-pop-pause${paused ? ' is-paused' : ''}`,
+        disabled: locked,
+        'aria-pressed': paused,
+        'aria-label': `${paused ? 'Resume' : 'Pause'} ${name}`,
+        onClick: togglePause
+      }, paused ? 'Resume' : 'Pause'),
+      h('button', {
+        type: 'button',
+        className: 'lanes-pop-exp',
+        'aria-expanded': expanded,
+        'aria-label': `More ${name} controls`,
+        onClick: onToggle
+      }, expanded ? '▾' : '▸')),
+    h('div', { className: 'lanes-pop-share' },
+      h('input', {
+        type: 'range',
+        min: 0,
+        max: Math.max(100, currentShare),
+        step: 1,
+        disabled: locked,
+        value: currentShare,
+        'aria-label': `${name} share weight`,
+        onChange: (e) => {
+          const next = Number(e.target.value)
+          setLocalShare(next)
+          onDraftShare(name, next)
+        },
+        onPointerUp: (e) => void commitShare(e.currentTarget.value),
+        onKeyUp: (e) => {
+          if (['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Home', 'End'].includes(e.key)) {
+            void commitShare(e.currentTarget.value)
+          }
+        }
+      }),
+      h('span', { className: 'lanes-pop-shareval', title: `Weight ${currentShare} → ${pct(target)} target share` },
+        `${pct(target)} `, h('small', null, `(${currentShare})`))),
+    err ? h('div', { className: 'lanes-row-error', role: 'alert' }, err) : null,
+    expanded ? h('div', { className: 'lanes-pop-detail' },
+      waits ? h('div', { className: 'lanes-waits', 'data-lane-waits': name }, waits) : null,
+      row.admitted_today != null ? h('div', { className: 'lanes-sb-muted' },
+        `Today: ${row.admitted_today}${row.admit_per_day == null ? '' : ` / ${row.admit_per_day}`} cards admitted`,
+        row.require_human_approval ? ' · requires approval' : '') : null,
+      (row.holds || []).length ? h('div', { className: 'lanes-hold-details' }, (row.holds || []).map((chip) => h('div', { key: chip.id }, holdTitle(chip)))) : null,
+      h(LaneControls, { name, row, write, disabled: locked, aurora: isAurora, omitShareSlider: true }),
+      (row.boards || []).length ? h('div', { className: 'lanes-sb-muted' }, `boards: ${row.boards.join(', ')}`) : null,
+      !isAurora && (heldAvailable || row.governor_held != null) ? h('button', {
+        type: 'button',
+        className: 'lanes-pop-heldbtn',
+        disabled: !heldAvailable || Boolean(disabled) || row.governor_held == null,
+        onClick: () => onHeld?.(name, row)
+      }, `Show ${row.governor_held ?? '—'} held cards →`) : null) : null)
+}
+
+export function LanesPopover({ snap, error, write, onHeld, heldAvailable = false, disabled = false, windowHours = loadSidebarWindow(), onWindow = () => {}, onBoard }) {
+  const [laneOpen, updateLaneOpen] = useState(storedSidebarLane)
+  const setLaneOpen = (value) => { updateLaneOpen(value); try { localStorage.setItem(SIDEBAR_LANE_KEY, value) } catch {} }
+  const [showIdle, setShowIdle] = useState(false)
+  const [shareDrafts, setShareDrafts] = useState({})
+  const [resumeBusy, setResumeBusy] = useState(false)
+  const [resumeErr, setResumeErr] = useState('')
+  const onDraftShare = (name, val) => setShareDrafts((prev) => {
+    if (val === undefined) {
+      if (!(name in prev)) return prev
+      const copy = { ...prev }; delete copy[name]; return copy
+    }
+    return { ...prev, [name]: val }
+  })
+  const summary = summarizeHud(snap, error, shareDrafts)
+  const pausedLanes = pausedLaneNames(snap)
+  const gov = snap?.governors
+  const isAurora = snap?.source === 'aurora'
+  const hasHistory = Boolean(snap && !isAurora && (snap.spend != null || summary.lanes.some((l) => l.actual != null || l.row?.ticks?.cells?.length)))
+  const gates = effectiveGates(snap)
+  const activeRows = summary.lanes.filter((l) => !l.idle)
+  const idleRows = summary.lanes.filter((l) => l.idle)
+  // If every lane is currently idle, show all configured lanes so shares can still be adjusted directly.
+  const visibleRows = activeRows.length === 0 ? summary.lanes : (showIdle ? summary.lanes : activeRows)
+  const sumRun = summary.active.reduce((s, l) => s + (Number(l.run) || 0), 0)
+  const hasActual = summary.lanes.some((l) => (Number(l.actual) || 0) > 0)
+  const resumeAll = async () => {
+    if (resumeBusy || disabled || Boolean(error)) return
+    setResumeBusy(true); setResumeErr('')
+    try {
+      for (const lane of pausedLanes) await write(lane, { paused: false })
+    } catch (e) {
+      setResumeErr(String(e?.message || e))
+    } finally {
+      setResumeBusy(false)
+    }
+  }
+  if (!snap || snap.warming) {
+    return h('div', { className: 'lanes-pop-body', 'data-slot': 'lanes-popover' },
+      h('div', { className: 'lanes-sb-muted' }, error ? `Lanes offline: ${error}` : 'Loading lanes…'))
+  }
+  if (snap.configured === false) {
+    return h('div', { className: 'lanes-pop-body', 'data-slot': 'lanes-popover' },
+      h('div', { className: 'lanes-sb-muted' }, snap.reason || 'No lanes are configured.'))
+  }
+  return h('div', { className: `lanes-pop-body${error ? ' lanes-last-known' : ''}`, 'data-slot': 'lanes-popover' },
+    h('div', { className: 'lanes-pop-head' },
+      h('strong', { className: 'lanes-pop-title' }, 'Lanes'),
+      h('span', { className: 'lanes-pop-meta', 'data-hud-totals': '1' },
+        error ? 'Offline (last known) · ' : '',
+        snap.flow_complete === false ? 'Partial · ' : '',
+        h('span', { style: { color: CARD_COLORS.run } }, `${summaryValue(summary.totalRun)} running`),
+        summary.totalReady != null ? ` · ${summary.totalReady} ready` : '',
+        summary.heldTotal > 0 ? h(Fragment, null, ' · ', h('span', { className: 'lanes-held' }, `${summary.heldTotal} held`)) : null,
+        summary.totalYou > 0 ? h(Fragment, null, ' · ', h('span', { style: { color: CARD_COLORS.you } }, `${summary.totalYou} you`)) : null),
+      h('span', { className: 'lanes-pop-spacer' }),
+      hasHistory ? h(WindowToolbar, { value: windowHours, onChange: onWindow }) : null,
+      onBoard ? h('button', { type: 'button', className: 'lanes-pop-board', onClick: onBoard }, 'Board ↗') : null),
+    pausedLanes.length ? h('div', { className: 'lanes-paused-banner lanes-paused-banner-flex', role: 'status', 'data-lanes-paused-banner': pausedLanes.join(',') },
+      h('span', null,
+        h('strong', null, pausedLanes.length === 1 ? 'LANE PAUSED' : 'LANES PAUSED'),
+        ` · ${pausedLanes.join(', ')}`),
+      h('button', {
+        type: 'button',
+        className: 'lanes-banner-resume',
+        disabled: resumeBusy || disabled || Boolean(error),
+        onClick: resumeAll
+      }, resumeBusy ? 'Resuming…' : 'Resume')) : null,
+    resumeErr ? h('div', { className: 'lanes-row-error', role: 'alert' }, resumeErr) : null,
+    (gov?.fleet?.length || gov?.stale_sources?.length) ? h(FleetLines, { gov }) : null,
+    gates.length ? h('div', { className: 'lanes-pop-gates', 'data-lanes-gates': '1' },
+      gateLines(gates).map((line, i) => h('div', { key: i }, line))) : null,
+    h('div', { className: 'lanes-pop-bars', 'aria-label': 'Target vs active allocation' },
+      h('div', { className: 'lanes-pop-barrow' },
+        h('span', { className: 'lanes-pop-barlab' }, 'Target'),
+        h('div', { className: 'lanes-pop-track is-target' },
+          summary.lanes.filter((l) => l.target > 0).map((l) => h('span', {
+            key: l.name,
+            style: { width: `${l.target * 100}%`, background: l.color },
+            title: `${l.name}: target ${pct(l.target)} (share ${l.share})`
+          })))),
+      h('div', { className: 'lanes-pop-barrow' },
+        h('span', { className: 'lanes-pop-barlab' }, sumRun > 0 ? 'Running' : (hasActual ? 'Actual' : 'Running')),
+        sumRun > 0
+          ? h('div', { className: 'lanes-pop-track is-live' },
+              summary.active.map((l) => {
+                const w = (Number(l.run) / sumRun) * 100
+                return h('span', {
+                  key: l.name,
+                  style: { width: `${w}%`, background: l.color },
+                  title: `${l.name}: ${l.run} running (${Math.round(w)}%)`
+                }, w >= 18 ? `${l.short} ${l.run}` : '')
+              }))
+          : hasActual
+            ? h('div', { className: 'lanes-pop-track is-live' },
+                summary.lanes.filter((l) => (Number(l.actual) || 0) > 0).map((l) => {
+                  const w = Number(l.actual) * 100
+                  return h('span', {
+                    key: l.name,
+                    style: { width: `${w}%`, background: l.color },
+                    title: `${l.name}: actual ${pct(l.actual)}`
+                  }, w >= 18 ? `${l.short} ${pct(l.actual)}` : '')
+                }))
+            : h('div', { className: 'lanes-pop-track is-empty' }, 'No active workers'))),
+    h('div', { className: 'lanes-pop-list' },
+      visibleRows.map((item) => h(HudLaneRow, {
+        key: item.name,
+        item,
+        snap,
+        expanded: laneOpen === item.name,
+        onToggle: () => setLaneOpen(laneOpen === item.name ? '' : item.name),
+        write,
+        disabled: disabled || Boolean(error),
+        heldAvailable,
+        onHeld,
+        onDraftShare
+      }))),
+    activeRows.length > 0 && idleRows.length > 0 ? h('button', {
+      type: 'button',
+      className: 'lanes-pop-idlebtn',
+      onClick: () => setShowIdle((v) => !v)
+    }, `${idleRows.length} idle lane${idleRows.length === 1 ? '' : 's'} (${idleRows.map((l) => l.name).join(', ')}) ${showIdle ? '▾' : '▸'}`) : null,
+    (snap.planner?.notes || []).length ? h('div', { className: 'lanes-pop-notes' },
+      snap.planner.notes.map((n, i) => h('div', { key: i }, h('strong', null, `${n.lane}: `), n.text))) : null)
+}
+
+export function LanesHud({ ctx }) {
+  const [snap, setSnap] = useState()
+  const [error, setError] = useState('')
+  const [open, setOpen] = useState(false)
+  const [windowHours, updateWindow] = useState(loadSidebarWindow)
+  const source = sourceFor(ctx)
+  const subscription = useRef()
+  const windowRef = useRef(windowHours)
+  useEffect(() => {
+    subscription.current = attentionStore(ctx).connect(
+      { hours: windowRef.current, window: flowWindow(windowRef.current), expanded: true },
+      (view, err) => {
+        if (view?.configured && !view.warming) { setSnap(view); setError(''); publishPausedLanes(pausedLaneNames(view)) }
+        else if (view?.configured === false) { setSnap(view); setError('') }
+        else if (err) setError(String(err?.message || err))
+      },
+      () => {},
+      true
+    )
+    const show = () => setOpen(true)
+    window.addEventListener('hermes-show-lanes', show)
+    return () => { subscription.current?.(); window.removeEventListener('hermes-show-lanes', show) }
+  }, [ctx])
+  const working = snap?.configured === true
+  useEffect(() => {
+    if (!working) return undefined
+    const take = (event) => { event.preventDefault(); setOpen((prev) => !prev) }
+    window.addEventListener(KANBAN_CHIP_EVENT, take)
+    return () => window.removeEventListener(KANBAN_CHIP_EVENT, take)
+  }, [working])
+  const onWindow = (hours) => {
+    if (hours === windowRef.current) return
+    windowRef.current = hours; updateWindow(hours); saveSidebarWindow(hours)
+    subscription.current?.update({ hours, window: flowWindow(hours), expanded: true })
+  }
+  if (snap?.configured === false) return null
+  const summary = summarizeHud(snap, error)
+  const showCards = typeof window !== 'undefined' ? window.__hermesKanbanShowCards : undefined
+  const write = async (lane, body) => { await source.write(lane, body); await subscription.current?.refresh() }
+  const onHeld = (_name, row) => showCards?.({ cards: row.held_cards, connectionId: source.target()?.connectionId })
+  const popoverBody = h(LanesPopover, {
+    snap,
+    error,
+    open,
+    windowHours,
+    onWindow,
+    heldAvailable: typeof showCards === 'function',
+    write,
+    onHeld,
+    onBoard: () => { setOpen(false); host.navigate?.('/kanban') }
+  })
+  const chipTrigger = h('button', {
+    type: 'button',
+    className: `${HUD_BAR_CLASS} lanes-hud-btn${summary.isIdle ? ' is-idle' : ''}`,
+    'data-slot': 'lanes-hud-chip',
+    'aria-expanded': open,
+    title: summary.title,
+    onClick: typeof sdk.Popover === 'function' ? undefined : () => setOpen((v) => !v)
+  },
+    h('span', { className: 'lanes-vh' }, 'Lanes: '),
+    h('span', { className: 'lanes-hud-mini', 'aria-hidden': 'true' },
+      summary.segments.map((seg) => h('span', {
+        key: seg.key,
+        style: { width: `${seg.pct}%`, background: seg.color, opacity: seg.dim ? 0.3 : 1 }
+      }))),
+    h('span', { className: 'lanes-hud-text' }, summary.text),
+    summary.exceptions.slice(0, 2).map((ex) => h('span', {
+      key: ex.id,
+      className: `lanes-hud-badge is-${ex.tone}`,
+      'data-lanes-hud-badge': ex.id
+    }, ex.badge)))
+  if (typeof sdk.Popover === 'function' && sdk.PopoverTrigger && sdk.PopoverContent) {
+    return h(sdk.Popover, { open, onOpenChange: setOpen },
+      h(sdk.PopoverTrigger, { asChild: true }, chipTrigger),
+      h(sdk.PopoverContent, {
+        side: 'top',
+        align: 'end',
+        sideOffset: 6,
+        sticky: 'always',
+        'aria-label': 'Lanes',
+        className: 'lanes-hud-popover',
+        style: { width: '420px', maxWidth: 'calc(100vw - 24px)', maxHeight: '74vh', overflowY: 'auto', scrollbarGutter: 'stable' }
+      }, popoverBody))
+  }
+  return h('span', { className: 'lanes-hud-fallback' }, chipTrigger, open ? popoverBody : null)
+}
+
+/** Exception-only sidebar banner: 0px (`null`) when healthy; surfaces only paused lanes, safety stops, faults, or held gates. */
+export function SidebarAlerts({ ctx }) {
+  const store = attentionStore(ctx)
+  const [snap, setSnap] = useState(store.view)
+  const [busy, setBusy] = useState(false)
+  const source = sourceFor(ctx)
+  const subscription = useRef()
+  useEffect(() => {
+    setSnap(store.view)
+    const unlisten = store.listen((view) => {
+      setSnap(view)
+      if (view?.configured && !view.warming) publishPausedLanes(pausedLaneNames(view))
+    })
+    subscription.current = store.connect(
+      { hours: loadSidebarWindow(), window: flowWindow(loadSidebarWindow()), expanded: true },
+      (view) => {
+        if (view?.configured && !view.warming) { setSnap(view); publishPausedLanes(pausedLaneNames(view)) }
+      },
+      () => {},
+      !STATUSBAR_RIGHT_AREA
+    )
+    return () => { unlisten(); subscription.current?.() }
+  }, [ctx, store])
+  const exceptions = laneExceptions(snap)
+  if (!exceptions.length) return null
+  const openHud = () => window.dispatchEvent(new window.CustomEvent('hermes-show-lanes'))
+  const resumeLanes = async (e, lanes) => {
+    e.stopPropagation()
+    if (busy) return
+    setBusy(true)
+    try {
+      for (const lane of lanes) await source.write(lane, { paused: false })
+      await subscription.current?.refresh()
+    } catch {
+      openHud()
+    } finally {
+      setBusy(false)
+    }
+  }
+  return h('div', { className: 'lanes-sidebar-alerts', 'data-slot': 'lanes-sidebar', role: 'status' },
+    exceptions.map((ex) => h('div', {
+      key: ex.id,
+      className: `lanes-alert-pill is-${ex.tone}`,
+      'data-lanes-alert': ex.id,
+      ...(ex.id === 'paused' ? { 'data-lanes-paused-banner': ex.lanes.join(',') } : {})
+    },
+      h('button', {
+        type: 'button',
+        className: 'lanes-alert-main',
+        title: `${ex.text} — click to open Lanes`,
+        onClick: openHud
+      }, ex.text),
+      ex.id === 'paused' ? h('button', {
+        type: 'button',
+        className: 'lanes-alert-action',
+        disabled: busy,
+        onClick: (e) => void resumeLanes(e, ex.lanes)
+      }, busy ? '…' : 'Resume') : null)))
 }
 
 const CSS = `
@@ -1848,20 +2479,89 @@ const CSS = `
 .hermes-lanes-svgtext.hermes-lanes-dim{fill:var(--ui-text-tertiary)}
 .hermes-lanes-limits{display:flex;flex-wrap:wrap;gap:14px;align-items:center}
 .hermes-lanes-limit{display:inline-flex;gap:6px;align-items:center;font-variant-numeric:tabular-nums}
+.lanes-vh{position:absolute!important;clip-path:inset(50%)!important;overflow:hidden!important;width:1px!important;height:1px!important;margin:-1px!important;padding:0!important;border:0!important;white-space:nowrap!important}
+.lanes-hud-btn{background:transparent;border:0;cursor:pointer;font-variant-numeric:tabular-nums;white-space:nowrap;user-select:none}
+.lanes-hud-btn.is-idle{opacity:.65}
+.lanes-hud-btn:focus-visible{outline:2px solid var(--ui-text-secondary);outline-offset:-2px}
+.lanes-hud-mini{display:inline-flex;width:32px;height:6px;border-radius:2px;overflow:hidden;background:var(--ui-stroke-tertiary,rgba(139,139,148,.24));flex:none}
+.lanes-hud-mini>span{height:100%}
+.lanes-hud-mini>span+span{box-shadow:inset 1px 0 0 var(--ui-bg-primary,#141517)}
+.lanes-hud-text{font:500 10.5px/1 var(--font-mono,ui-monospace,monospace);color:var(--ui-text-secondary,inherit)}
+.lanes-hud-badge{display:inline-flex;align-items:center;font-size:9.5px;font-weight:600;line-height:13px;padding:0 4px;border-radius:3px;border:1px solid transparent}
+.lanes-hud-badge.is-warn{color:#f59e0b;border-color:rgba(245,158,11,.55);background:rgba(245,158,11,.14)}
+.lanes-hud-badge.is-gate{color:#c084fc;border-color:rgba(168,85,247,.55);background:rgba(168,85,247,.14)}
+.lanes-hud-badge.is-crit{color:#f87171;border-color:rgba(239,68,68,.55);background:rgba(239,68,68,.14)}
+.lanes-hud-popover{padding:10px 12px;font-size:11.5px;color:var(--ui-text-primary,inherit)}
+.lanes-pop-body{display:flex;flex-direction:column;gap:8px;min-width:0}
+.lanes-pop-body button{font:inherit;color:inherit;background:transparent;border:1px solid var(--ui-stroke-secondary);border-radius:4px;cursor:pointer;padding:1px 6px}
+.lanes-pop-body button:hover:not(:disabled){background:var(--chrome-action-hover,rgba(255,255,255,.06))}
+.lanes-pop-body button:focus-visible{outline:2px solid var(--ui-text-secondary);outline-offset:1px}
+.lanes-pop-body button:disabled{opacity:.45;cursor:default}
+.lanes-pop-head{display:flex;align-items:center;gap:7px;flex-wrap:wrap}
+.lanes-pop-title{font-size:12px;font-weight:700;letter-spacing:.03em}
+.lanes-pop-meta{font-size:11px;color:var(--ui-text-tertiary);font-variant-numeric:tabular-nums}
+.lanes-pop-spacer{flex:1}
+.lanes-pop-board{font-size:10.5px;color:var(--ui-text-secondary)}
+.lanes-paused-banner-flex{display:flex;align-items:center;justify-content:space-between;gap:8px}
+.lanes-banner-resume{flex:none;font-size:10px;font-weight:600;border-color:rgba(245,158,11,.6)!important;color:#f59e0b!important;padding:1px 7px!important}
+.lanes-pop-gates{font-size:10.5px;line-height:1.35;padding:4px 8px;border-radius:4px;border:1px solid rgba(168,85,247,.45);border-left:3px solid #a855f7;background:rgba(168,85,247,.1);color:#d8b4fe}
+.lanes-pop-bars{display:flex;flex-direction:column;gap:4px;padding:4px 0}
+.lanes-pop-barrow{display:grid;grid-template-columns:46px 1fr;align-items:center;gap:8px}
+.lanes-pop-barlab{font:500 9.5px/1 var(--font-mono,ui-monospace,monospace);text-transform:uppercase;letter-spacing:.05em;color:var(--ui-text-tertiary)}
+.lanes-pop-track{display:flex;border-radius:3px;overflow:hidden;background:var(--ui-stroke-tertiary,rgba(139,139,148,.2))}
+.lanes-pop-track.is-target{height:5px;opacity:.75}
+.lanes-pop-track.is-live{height:14px}
+.lanes-pop-track.is-empty{height:14px;align-items:center;padding:0 6px;font-size:10px;color:var(--ui-text-tertiary)}
+.lanes-pop-track>span{height:100%;display:flex;align-items:center;padding:0 4px;font:600 9.5px/1 var(--font-mono,ui-monospace,monospace);color:rgba(10,12,16,.82);white-space:nowrap;overflow:hidden;transition:width .2s}
+.lanes-pop-track>span+span{box-shadow:inset 1px 0 0 var(--popover,#17181b)}
+.lanes-pop-list{display:flex;flex-direction:column;border-top:1px solid var(--ui-stroke-secondary)}
+.lanes-pop-lane{display:flex;flex-direction:column;gap:4px;padding:6px 0;border-bottom:1px solid var(--ui-stroke-secondary)}
+.lanes-pop-lane.is-paused{opacity:.82}
+.lanes-pop-rowtop{display:flex;align-items:center;gap:6px;min-width:0}
+.lanes-pop-namebtn{border:0!important;padding:0!important;display:inline-flex;align-items:center;gap:6px;min-width:0;font-weight:600;text-align:left}
+.lanes-pop-namebtn:hover{background:transparent!important;text-decoration:underline}
+.lanes-pop-dot{width:8px;height:8px;border-radius:2px;flex:none}
+.lanes-pop-name{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.lanes-pop-holds{display:inline-flex;gap:3px;min-width:0;overflow:hidden}
+.lanes-pop-counts{margin-left:auto;display:inline-flex;align-items:center;gap:6px;font:500 10.5px/1 var(--font-mono,ui-monospace,monospace);font-variant-numeric:tabular-nums;white-space:nowrap}
+.lanes-pop-counts .is-run{color:#38bdf8}.lanes-pop-counts .is-ready{color:#34d399}.lanes-pop-counts .is-you{color:#f87171}.lanes-pop-counts .is-wait,.lanes-pop-counts .is-spend{color:var(--ui-text-tertiary)}
+.lanes-pop-pause{font-size:10px;padding:1px 6px!important;flex:none;color:var(--ui-text-secondary)}
+.lanes-pop-pause.is-paused{border-color:#f59e0b!important;color:#f59e0b!important}
+.lanes-pop-exp{border:0!important;padding:0 3px!important;color:var(--ui-text-tertiary)!important;flex:none}
+.lanes-pop-share{display:grid;grid-template-columns:1fr 76px;align-items:center;gap:8px}
+.lanes-pop-share input[type=range]{width:100%;margin:0;height:14px;accent-color:#8fb0ff;touch-action:pan-y}
+.lanes-pop-shareval{text-align:right;font:500 10.5px/1 var(--font-mono,ui-monospace,monospace);font-variant-numeric:tabular-nums;white-space:nowrap}
+.lanes-pop-shareval small{color:var(--ui-text-tertiary);font-size:9.5px}
+.lanes-pop-detail{padding:4px 0 2px 14px;display:flex;flex-direction:column;gap:4px}
+.lanes-pop-heldbtn{align-self:flex-start;font-size:10.5px}
+.lanes-pop-idlebtn{border:0!important;padding:2px 0!important;text-align:left;font-size:10.5px;color:var(--ui-text-tertiary)!important}
+.lanes-pop-notes{font-size:10.5px;color:var(--ui-text-secondary);border-top:1px solid var(--ui-stroke-secondary);padding-top:6px}
+.lanes-sidebar-alerts{display:flex;flex-direction:column;gap:4px;padding:4px 10px 2px;min-width:0}
+.lanes-alert-pill{display:flex;align-items:center;gap:6px;min-width:0;padding:3px 7px;border-radius:4px;border:1px solid var(--ui-stroke-secondary);border-left-width:3px;font-size:10.5px;line-height:1.3}
+.lanes-alert-pill.is-warn{border-color:rgba(245,158,11,.45);border-left-color:#f59e0b;background:rgba(245,158,11,.11);color:light-dark(#b45309,#f6c477)}
+.lanes-alert-pill.is-gate{border-color:rgba(168,85,247,.45);border-left-color:#a855f7;background:rgba(168,85,247,.11);color:light-dark(#6b21a8,#d8b4fe)}
+.lanes-alert-pill.is-crit{border-color:rgba(239,68,68,.5);border-left-color:#ef4444;background:rgba(239,68,68,.11);color:light-dark(#b91c1c,#fca5a5)}
+.lanes-alert-main{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;border:0;padding:0;background:transparent;color:inherit;font:inherit;text-align:left;cursor:pointer}
+.lanes-alert-main:focus-visible,.lanes-alert-action:focus-visible{outline:1px solid currentColor;outline-offset:1px}
+.lanes-alert-action{flex:none;border:1px solid currentColor;border-radius:3px;padding:0 5px;background:transparent;color:inherit;font-size:9.5px;font-weight:600;cursor:pointer;line-height:15px}
+@media (prefers-reduced-motion:reduce){.lanes-pop-track>span{transition:none}}
 `
 
 export default {
   id: 'lanes',
   name: 'Lanes',
-  description: 'Top strip: the split of worker time between project lanes, backlog, throughput and cost, with volume controls.',
+  description: 'HUD ticker + steering popover for worker lane shares, with exception-only sidebar alerts.',
   register(ctx) {
     const style = document.createElement('style')
     style.textContent = CSS
     document.head.append(style)
     ctx.onDispose(() => style.remove())
     if (sdk.SIDEBAR_SECTIONS_TOP_AREA) {
-      ctx.register({ id: 'lanes-sidebar', area: sdk.SIDEBAR_SECTIONS_TOP_AREA, order: -20, render: () => h(SidebarLanes, { ctx }) })
+      ctx.register({ id: 'lanes-sidebar', area: sdk.SIDEBAR_SECTIONS_TOP_AREA, order: -20, render: () => h(SidebarAlerts, { ctx }) })
       ctx.register({ id: 'strip', area: STRIP_AREA, order: 10, render: () => h(TopTotals, { ctx }) })
+      if (STATUSBAR_RIGHT_AREA) {
+        ctx.register({ id: 'hud-chip', area: STATUSBAR_RIGHT_AREA, order: 6.2, render: () => h(LanesHud, { ctx }) })
+      }
     } else {
       ctx.register({ id: 'strip', area: STRIP_AREA, order: 10, render: () => h(Lanes, { ctx }) })
     }
