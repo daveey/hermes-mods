@@ -14,7 +14,6 @@ import { useEffect } from 'react'
 import { jsx, jsxs } from 'react/jsx-runtime'
 
 const ID = 'vetter'
-const LOCAL = 'local'
 export const PALETTE_AREA = sdk.PALETTE_AREA || 'palette'
 export const VETTING_RANGES = ['1h', '6h', '24h', '7d']
 export const VETTING_POLL_MS = 30_000
@@ -347,22 +346,33 @@ export function vettingDownstreamMeta(run) {
 
 // ── API routing & Store ─────────────────────────────────────────────────────
 
-const routedGateway = () => {
+const activeConnectionId = () => {
   try {
-    return host.activeConnectionId?.() || LOCAL
+    return str(host.activeConnectionId?.() || '').trim() || undefined
   } catch {
-    return LOCAL
+    return undefined
   }
 }
 
-/** Route vetting requests to `/api/plugins/inbox<subPath>` on the active gateway, falling back to `ctx.rest` in unit tests. */
+const activeProfile = () => {
+  try {
+    const p = str(host.state?.profile?.get?.() || '').trim()
+    return p && p !== 'default' ? p : undefined
+  } catch {
+    return undefined
+  }
+}
+
+/** Route vetting requests to `/api/plugins/inbox<subPath>` on the active gateway + profile, falling back to `ctx.rest` in unit tests. */
 export function inboxVettingRest(ctx, subPath, opts = {}) {
   const api = typeof window !== 'undefined' ? window?.hermesDesktop?.api : null
   if (typeof api === 'function') {
-    const routed = routedGateway()
+    const connectionId = activeConnectionId()
+    const profile = opts.profile === undefined && !opts.connectionId ? activeProfile() : undefined
     return api({
       path: `/api/plugins/inbox${subPath}`,
-      ...(routed && routed !== LOCAL ? { connectionId: routed } : {}),
+      ...(connectionId ? { connectionId } : {}),
+      ...(profile ? { profile } : {}),
       ...opts
     })
   }

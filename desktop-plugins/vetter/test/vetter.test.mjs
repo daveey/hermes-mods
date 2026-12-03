@@ -352,6 +352,23 @@ test('inboxVettingRest routes to /api/plugins/inbox/* via window.hermesDesktop.a
     assert.equal(apiCalls.length, 1)
     assert.equal(apiCalls[0].path, '/api/plugins/inbox/vetting/summary?range=1h')
     assert.equal(apiCalls[0].connectionId, 'acme-remote')
+    assert.equal('profile' in apiCalls[0], false)
+
+    // Explicit 'local' connectionId must be preserved (not stripped) + non-default active profile forwarded
+    host.activeConnectionId = () => 'local'
+    host.state = { ...host.state, profile: { get: () => 'acme-team' } }
+    await store.fetchVettingSummary('6h')
+    assert.equal(apiCalls.length, 2)
+    assert.equal(apiCalls[1].connectionId, 'local')
+    assert.equal(apiCalls[1].profile, 'acme-team')
+
+    // Null activeConnectionId + default profile omits both keys
+    host.activeConnectionId = () => null
+    host.state = { ...host.state, profile: { get: () => 'default' } }
+    await store.fetchVettingSummary('24h')
+    assert.equal(apiCalls.length, 3)
+    assert.equal('connectionId' in apiCalls[2], false)
+    assert.equal('profile' in apiCalls[2], false)
 
     const styleEl = m.syncVetterStyle(true)
     assert.match(styleEl.textContent, /\[data-slot="vetter-history-panel"\].*user-select:text/)
