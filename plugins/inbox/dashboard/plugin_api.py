@@ -52,32 +52,41 @@ from fastapi import APIRouter, Body, HTTPException
 router = APIRouter()
 _STORE = Path(__file__).resolve().parents[1] / "store.py"
 _AURORA_ASKS = Path(__file__).resolve().parents[2] / "session-panel" / "aurora_asks.py"
-_AURORA_CP_PATH = Path(__file__).resolve().parents[2] / "aurora_cp.py"
 PLUGIN_ID = "inbox"
 FEED_ID = f"{socket.gethostname()}:{os.getpid()}"
 WATCH_TICK_S = float(os.environ.get("HERMES_INBOX_WATCH_TICK_S", "2"))
 log = logging.getLogger("inbox.push")
+_HELPER_CACHE: dict[str, tuple[tuple[int, int], Any]] = {}
 _HELPER_LOCK = threading.Lock()
-_AURORA_CP_MOD: Optional[Any] = None
 
 
 def _load_helper(path: Path):
     """Load a sibling helper module by file path without touching ``sys.argv``."""
-    global _AURORA_CP_MOD
+    p = Path(path)
+    key = str(p)
     with _HELPER_LOCK:
-        if _AURORA_CP_MOD is None:
-            spec = importlib.util.spec_from_file_location("_hermes_inbox_aurora_cp", _AURORA_CP_PATH)
-            if spec is None or spec.loader is None:
-                raise ImportError(f"cannot load helper {_AURORA_CP_PATH}")
-            mod = importlib.util.module_from_spec(spec)
-            sys.modules["_hermes_inbox_aurora_cp"] = mod
-            try:
-                spec.loader.exec_module(mod)
-            except BaseException:
-                sys.modules.pop("_hermes_inbox_aurora_cp", None)
-                raise
-            _AURORA_CP_MOD = mod
-    return _AURORA_CP_MOD.load_cached_module(path, prefix="_hermes_inbox_helper")
+        st = p.stat()
+        stamp = (st.st_mtime_ns, st.st_size)
+        hit = _HELPER_CACHE.get(key)
+        if hit is not None and hit[0] == stamp:
+            return hit[1]
+        mod_name = f"_hermes_inbox_helper_{p.stem}_{st.st_mtime_ns}"
+        spec = importlib.util.spec_from_file_location(mod_name, p)
+        if spec is None or spec.loader is None:
+            raise ImportError(f"cannot load helper {p}")
+        mod = importlib.util.module_from_spec(spec)
+        prev = sys.modules.get(mod_name)
+        sys.modules[mod_name] = mod
+        try:
+            spec.loader.exec_module(mod)
+        except BaseException:
+            if prev is None:
+                sys.modules.pop(mod_name, None)
+            else:
+                sys.modules[mod_name] = prev
+            raise
+        _HELPER_CACHE[key] = (stamp, mod)
+        return mod
 
 
 def _aurora_asks():

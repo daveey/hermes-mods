@@ -65,7 +65,6 @@ def _load_helper_vars(path):
 
 
 _board_db_files = _load_helper_vars(str(Path(__file__).resolve().parents[2] / "kanban_inventory.py"))["board_db_files"]
-_load_cached_module = _load_helper_vars(str(Path(__file__).resolve().parents[2] / "aurora_cp.py"))["load_cached_module"]
 
 from fastapi import APIRouter, HTTPException, Query, Request
 from pydantic import BaseModel, Field
@@ -113,11 +112,35 @@ async def _on_decision(fn, *args):
     return await asyncio.shield(work)
 
 
+_AURORA_ASKS_LOCK = threading.Lock()
+_AURORA_ASKS_CACHE: dict[str, tuple[tuple[int, int], Any]] = {}
+
+
 def _aurora_asks_module():
-    return _load_cached_module(
-        Path(__file__).resolve().parents[1] / 'aurora_asks.py',
-        prefix='_session_panel_aurora_asks',
-    )
+    path = Path(__file__).resolve().parents[1] / 'aurora_asks.py'
+    key = str(path)
+    with _AURORA_ASKS_LOCK:
+        st = path.stat()
+        stamp = (st.st_mtime_ns, st.st_size)
+        hit = _AURORA_ASKS_CACHE.get(key)
+        if hit is not None and hit[0] == stamp:
+            return hit[1]
+        name = '_session_panel_aurora_asks_' + hashlib.sha256(key.encode()).hexdigest()[:12]
+        spec = importlib.util.spec_from_file_location(name, path)
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        previous = sys.modules.get(name)
+        sys.modules[name] = mod
+        try:
+            exec(compile(path.read_bytes(), str(path), 'exec'), mod.__dict__)
+        except BaseException:
+            if previous is None:
+                sys.modules.pop(name, None)
+            else:
+                sys.modules[name] = previous
+            raise
+        _AURORA_ASKS_CACHE[key] = (stamp, mod)
+        return mod
 
 
 def panel_reconcile(home=None, session=None, lineage=None):
