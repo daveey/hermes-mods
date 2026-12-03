@@ -3312,10 +3312,10 @@ function splitThreadParts(text) {
   const parts = []
   let cur = null
   for (const line of lines) {
-    const m = line.match(/^\s*(\d+)\/\s*(.*)$/)
+    const m = line.match(/^\s*(\d+\/(?:\d+)?)\s+(.*)$/)
     if (m) {
       if (cur !== null) parts.push(cur.trim())
-      cur = `${m[1]}/ ${m[2]}`
+      cur = `${m[1]} ${m[2]}`
     } else if (cur !== null) {
       cur += (line ? `\n${line}` : '\n')
     }
@@ -3383,6 +3383,9 @@ export function parseWeeklyDrafts(entry, peekMessages = []) {
   let cur = null
   let inNotes = false
 
+  let prevBlank = true
+  let structuredHeaders = false
+
   for (const line of lines) {
     if (/^Notes:\s*/i.test(line)) {
       inNotes = true
@@ -3393,14 +3396,22 @@ export function parseWeeklyDrafts(entry, peekMessages = []) {
       notesLines.push(line)
       continue
     }
-    const itemMatch = line.match(/^\s*(\d+)\.\s+(.+?)\s*$/)
+    const itemMatch = line.match(/^(\d+)\.\s+(.+?)\s*$/)
     if (itemMatch) {
-      if (cur) rawItems.push(cur)
-      cur = { index: Number(itemMatch[1]), header: itemMatch[2].replace(/\*\*/g, '').trim(), bodyLines: [] }
-      continue
+      const hdrCandidate = itemMatch[2].replace(/\*\*/g, '').trim()
+      const looksLikeQueueHeader = /^[A-Za-z]{1,6}-[A-Za-z0-9]+\b/.test(hdrCandidate) || hdrCandidate.includes('·')
+      const isNewDraft = !cur || prevBlank || (structuredHeaders ? looksLikeQueueHeader : false)
+      if (isNewDraft) {
+        if (!cur && looksLikeQueueHeader) structuredHeaders = true
+        if (cur) rawItems.push(cur)
+        cur = { index: Number(itemMatch[1]), header: hdrCandidate, bodyLines: [] }
+        prevBlank = false
+        continue
+      }
     }
     if (cur) cur.bodyLines.push(line)
     else introLines.push(line)
+    prevBlank = !line.trim()
   }
   if (cur) rawItems.push(cur)
 
@@ -3521,7 +3532,7 @@ function WeeklyDraftsBatchView({ store, entry, peekMessages, isPeekLoading, disa
 
   useEffect(() => {
     setDecisions({})
-  }, [entry.uid])
+  }, [entry.uid, entry.updated_at])
 
   const parsed = parseWeeklyDrafts(entry, peekMessages)
   const { intro, notes, drafts } = parsed

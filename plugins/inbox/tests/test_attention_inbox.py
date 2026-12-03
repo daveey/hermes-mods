@@ -414,3 +414,17 @@ actions:
     assert peek.status_code == 200
     peek_text = "\n".join(m["content"] for m in peek.json()["messages"])
     assert "Third thread part testing coordination beyond formation." in peek_text
+
+    # Non-weekly cards must NOT have raw assistant body injected into GET /items
+    other = ib.post(
+        "Reply to @bob",
+        "Some body context",
+        poster="pr",
+        key="x-reply:999",
+        type="x-reply-draft",
+        fields={"reply_id": "999", "author": "@bob", "text": "Short reply"},
+    )
+    res2 = client.get("/items")
+    other_items = [it for it in res2.json()["items"] if it["session_id"] == other["session_id"]]
+    assert len(other_items) == 1
+    assert "body" not in other_items[0]

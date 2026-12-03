@@ -1499,6 +1499,7 @@ class Inbox:
         *,
         use_conn_sessions: bool = False,
         for_card: bool = True,
+        body_session_ids: Optional[set[str]] = None,
     ) -> dict[str, tuple[list[dict[str, str]], Optional[str], Optional[str]]]:
         """Batch-fetch bounded transcript tails in ONE SQLite query (zero N+1 / unbounded reads).
 
@@ -1508,6 +1509,7 @@ class Inbox:
         sids = [str(s) for s in dict.fromkeys(session_ids) if s]
         if not sids or _aurora(db):
             return {}
+        body_sids = body_session_ids or set()
         con = None
         close_con = False
         try:
@@ -1525,7 +1527,7 @@ class Inbox:
                 return {}
             active_clause = "AND COALESCE(active, 1) != 0" if "active" in cols else ""
             placeholders = ",".join("?" for _ in sids)
-            max_sql_chars = 16000 if for_card else 2000
+            max_sql_chars = 16000 if (for_card and body_sids) else 2000
             rows = con.execute(
                 f"""
                 WITH ranked AS (
@@ -1564,7 +1566,7 @@ class Inbox:
                     txt = plain_message_text(msgs[-1].get("content") or "").strip()
                     latest_assistant = txt[:600] if txt else None
                 card_body: Optional[str] = None
-                if for_card:
+                if for_card and sid in body_sids:
                     for m in reversed(msgs):
                         if m.get("role") == "assistant":
                             full_txt = plain_message_text(m.get("content") or "").strip()
@@ -1588,12 +1590,14 @@ class Inbox:
         if not rows:
             return out
         active_leases = self._active_turn_lease_ids(side, db, use_conn_sessions=use_conn_sessions)
+        body_sids = {str(r["session_id"]) for r in rows if (r["type"] or "").strip() == "x-weekly-drafts"}
         previews_by_sid = self._batch_session_previews(
             side,
             db,
             [str(r["session_id"]) for r in rows],
             use_conn_sessions=use_conn_sessions,
             for_card=True,
+            body_session_ids=body_sids,
         )
         for row in rows:
             sid = row["session_id"]

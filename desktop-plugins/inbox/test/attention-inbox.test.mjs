@@ -1058,6 +1058,41 @@ test('weekly drafts batch UI: parses numbered drafts & threads, supports Yes/No/
   assert.equal(allNoPlan.action.id, 'skip_all')
   assert.equal(allNoPlan.input, null)
 
+  // 5b. Marking a ⚠ draft Yes must NOT use approve_all fast path (approve_all skips ⚠ items!)
+  const warnApprovedPlan = m.resolveWeeklyBatchSubmit(entry, parsed.drafts, {
+    'Q-37': { choice: 'yes', note: '' },
+    'Q-38': { choice: 'yes', note: '' },
+    'Q-T6': { choice: 'yes', note: '' }
+  })
+  assert.equal(warnApprovedPlan.action.id, 'edit')
+  assert.ok(warnApprovedPlan.input.includes('Q-38'))
+
+  // 5c. Aurora-primary fallback (no raw.body, parsed from peekMessages) + 1/3 thread format + inline numbered list preserved
+  const peekOnlyEntry = {
+    raw: { type: 'x-weekly-drafts', fields: { week: '2026-W52' } }
+  }
+  const peekParsed = m.parseWeeklyDrafts(peekOnlyEntry, [
+    {
+      role: 'assistant',
+      content: [
+        '1. Q-60 · Mon 9am · alignment',
+        'Two reasons:',
+        '1. Local incentives matter.',
+        '2. Scaling changes them.',
+        '',
+        '2. Q-T7 · Thread · Tue 3pm · RL',
+        '1/3 First post in fraction thread.',
+        '2/3 Second post in fraction thread.',
+        '3/3 Third post in fraction thread.'
+      ].join('\n')
+    }
+  ])
+  assert.equal(peekParsed.drafts.length, 2, 'inline numbered list inside tweet must not split into extra drafts')
+  assert.equal(peekParsed.drafts[0].id, 'Q-60')
+  assert.ok(peekParsed.drafts[0].text.includes('1. Local incentives matter.'))
+  assert.equal(peekParsed.drafts[1].parts.length, 3)
+  assert.equal(peekParsed.drafts[1].parts[0], '1/3 First post in fraction thread.')
+
   // 6. AttentionCardDetail renders WeeklyDraftsBatchView with all 3 draft rows and hides bogus Edit & Post (e)
   const wStore = m.createStore({
     rest: () => Promise.resolve({ ok: true, items: [], asks: [], asks_ok: true, social_sessions: [] })
