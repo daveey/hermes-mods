@@ -50,6 +50,33 @@ class _CpCardClient:
         return self._cp["get_card"](self._base_url, self._token, task_id, timeout=self._timeout)
 
 
+def _load_helper_vars(path):
+    """Load a sibling helper file and return its namespace without touching ``sys.argv``.
+
+    ``runpy.run_path`` rewrites the process-global ``sys.argv[0]`` while the helper executes,
+    which corrupts concurrent readers (gateway publication). importlib has no such side effect.
+    The module is registered in ``sys.modules`` only while executing (dataclasses/typing look
+    ``cls.__module__`` up there) under a unique name, so consumers keep isolated copies.
+    """
+    import importlib.util
+    import os
+    import sys
+    import uuid
+
+    path = os.fspath(path)
+    name = "_hermes_helper_%s_%s" % (os.path.splitext(os.path.basename(path))[0], uuid.uuid4().hex)
+    spec = importlib.util.spec_from_file_location(name, path)
+    if spec is None or spec.loader is None:
+        raise ImportError("cannot load helper %s" % path)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    try:
+        spec.loader.exec_module(module)
+    finally:
+        sys.modules.pop(name, None)
+    return vars(module)
+
+
 def client():
     try:
         from hermes_cli.aurora_kanban import AuroraKanbanClient
@@ -57,9 +84,8 @@ def client():
         return AuroraKanbanClient(timeout_s=3)
     except ImportError:
         from pathlib import Path
-        import runpy
         cp_path = Path(__file__).resolve().parents[1] / "aurora_cp.py"
-        cp_mod = runpy.run_path(str(cp_path))
+        cp_mod = _load_helper_vars(str(cp_path))
         home = Path(os.environ.get("HERMES_HOME") or (Path.home() / ".hermes"))
         cfg = cp_mod["config"](home, enable_keys=("HERMES_AURORA_KANBAN", "HERMES_AURORA_PRIMARY"))
         if cfg is None:
