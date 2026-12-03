@@ -111,10 +111,16 @@ AGENTS_HEADING = "## Optimizable Repo Contract (.hermes/)"
 
 
 def _git(repo: Path, *args: str, timeout: int = 30) -> subprocess.CompletedProcess[str]:
+    env = {
+        **os.environ,
+        "GIT_TERMINAL_PROMPT": "0",
+        "GCM_INTERACTIVE": "never",
+    }
     return subprocess.run(
         ["git", "-C", str(repo), *args],
         capture_output=True,
         text=True,
+        env=env,
         timeout=timeout,
         check=False,
     )
