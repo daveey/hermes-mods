@@ -111,12 +111,12 @@ AGENTS_HEADING = "## Optimizable Repo Contract (.hermes/)"
 
 
 def _enforce_batchmode_ssh_command(raw_cmd: str) -> str:
-    """Insert first-match -oBatchMode=yes right after ssh while preserving shell quoting and env prefixes."""
+    """Insert first-match -oBatchMode=yes right after ssh while preserving shell quoting, paths, and env prefixes."""
     cleaned = (raw_cmd or "").strip()
     if not cleaned:
         return "ssh -oBatchMode=yes"
     m = re.match(
-        r"^((?:env\s+(?:[A-Za-z_][A-Za-z0-9_]*=(?:\"[^\"]*\"|'[^']*'|\S+)\s+)*)?(?:[^\s\"'/]+/)?ssh)(?=\s|$)(.*)$",
+        r'^((?:env\s+(?:[A-Za-z_][A-Za-z0-9_]*=(?:"[^"]*"|\'[^\']*\'|\S+)\s+)*)?(?:"[^"]*/ssh"|\'[^\']*/ssh\'|(?:[^\s"\']*/)?ssh))(?=\s|$)(.*)$',
         cleaned,
     )
     if not m:
@@ -127,9 +127,70 @@ def _enforce_batchmode_ssh_command(raw_cmd: str) -> str:
     return f"{prefix} -oBatchMode=yes {stripped_tail}" if stripped_tail else f"{prefix} -oBatchMode=yes"
 
 
-def _git(repo: Path, *args: str, timeout: int = 30) -> subprocess.CompletedProcess[str]:
+def _descendant_pids(root_pid: int) -> list[int]:
+    try:
+        ps_res = subprocess.run(
+            ["ps", "-ax", "-o", "pid=,ppid="],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=2,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return []
+    if ps_res.returncode != 0:
+        return []
+    children_by_ppid: dict[int, list[int]] = {}
+    for line in ps_res.stdout.splitlines():
+        parts = line.split()
+        if len(parts) != 2:
+            continue
+        try:
+            pid_i, ppid_i = int(parts[0]), int(parts[1])
+        except ValueError:
+            continue
+        children_by_ppid.setdefault(ppid_i, []).append(pid_i)
+    descendants: list[int] = []
+    stack = list(children_by_ppid.get(root_pid, ()))
+    seen: set[int] = {root_pid}
+    while stack:
+        cur = stack.pop()
+        if cur in seen:
+            continue
+        seen.add(cur)
+        descendants.append(cur)
+        stack.extend(children_by_ppid.get(cur, ()))
+    return descendants
+
+
+def _terminate_git_process(proc: subprocess.Popen[str], *, spawned_new_session: bool) -> None:
     import signal
 
+    if spawned_new_session:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            pass
+    # Freeze proc + descendants before killing proc so children cannot fork or reparent to PID 1 mid-scan.
+    initial_desc = _descendant_pids(proc.pid)
+    for pid_to_stop in (proc.pid, *initial_desc):
+        try:
+            os.kill(pid_to_stop, signal.SIGSTOP)
+        except OSError:
+            pass
+    all_desc = set(initial_desc) | set(_descendant_pids(proc.pid))
+    try:
+        proc.kill()
+    except OSError:
+        pass
+    for dpid in all_desc:
+        try:
+            os.kill(dpid, signal.SIGKILL)
+        except OSError:
+            pass
+
+
+def _git(repo: Path, *args: str, timeout: int | float = 30) -> subprocess.CompletedProcess[str]:
     env = {
         **os.environ,
         "GIT_TERMINAL_PROMPT": "0",
@@ -162,14 +223,21 @@ def _git(repo: Path, *args: str, timeout: int = 30) -> subprocess.CompletedProce
     try:
         out, err = proc.communicate(timeout=timeout)
     except subprocess.TimeoutExpired:
-        if spawn_new_session:
+        _terminate_git_process(proc, spawned_new_session=spawn_new_session)
+        try:
+            out, err = proc.communicate(timeout=0.5)
+        except subprocess.TimeoutExpired:
+            for stream in (proc.stdout, proc.stderr):
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except OSError:
+                        pass
             try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except OSError:
-                proc.kill()
-        else:
-            proc.kill()
-        out, err = proc.communicate()
+                proc.wait(timeout=0.5)
+            except subprocess.TimeoutExpired:
+                pass
+            out, err = "", ""
         return subprocess.CompletedProcess(proc.args, 124, out or "", (err or "") + "\ngit command timed out")
     return subprocess.CompletedProcess(proc.args, proc.returncode, out, err)
 
@@ -203,6 +271,25 @@ def validate_branch_name(branch: str, repo: Path | None = None) -> str:
     return raw
 
 
+_YAML_RESERVED_WORDS = frozenset({
+    "true",
+    "false",
+    "null",
+    "yes",
+    "no",
+    "on",
+    "off",
+    "y",
+    "n",
+    "inf",
+    ".inf",
+    "+.inf",
+    "-.inf",
+    "nan",
+    ".nan",
+})
+
+
 def _yaml_scalar(val: Any) -> str:
     if val is True:
         return "true"
@@ -215,8 +302,8 @@ def _yaml_scalar(val: Any) -> str:
     text = str(val)
     if (
         text
-        and re.fullmatch(r"[A-Za-z0-9_./-]+", text)
-        and text.lower() not in {"true", "false", "null", "yes", "no", "on", "off"}
+        and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_./-]*", text)
+        and text.lower() not in _YAML_RESERVED_WORDS
     ):
         return text
     return json.dumps(text, ensure_ascii=False)
@@ -1065,12 +1152,13 @@ def run_takeover(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
                     "error": f"git status failed in worktree: {status_res.stderr.strip()}",
                 }
             is_dirty = bool(status_res.stdout.strip())
-            if not is_dirty or args.force:
-                co_args = ["checkout", "--detach"]
-                if args.force:
-                    co_args.append("--force")
-                co_args.append(target_sha)
-                co = _git(wt_path, *co_args, timeout=20)
+            cur_head_res = _git(wt_path, "rev-parse", "--verify", "HEAD^{commit}", timeout=5)
+            cur_head = cur_head_res.stdout.strip() if cur_head_res.returncode == 0 else ""
+            sym_ref_res = _git(wt_path, "symbolic-ref", "-q", "HEAD", timeout=5)
+            on_named_branch = sym_ref_res.returncode == 0
+            preserved_local_commits = False
+            if args.force:
+                co = _git(wt_path, "checkout", "--detach", "--force", target_sha, timeout=20)
                 if co.returncode != 0:
                     return 1, {
                         "ok": False,
@@ -1079,6 +1167,23 @@ def run_takeover(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
                         "branch": resolved_branch,
                         "error": f"git checkout --detach failed: {co.stderr.strip()}",
                     }
+            elif not is_dirty:
+                if on_named_branch:
+                    preserved_local_commits = True
+                elif cur_head == target_sha:
+                    pass
+                elif not cur_head or _git(wt_path, "merge-base", "--is-ancestor", cur_head, target_sha, timeout=5).returncode == 0:
+                    co = _git(wt_path, "checkout", "--detach", target_sha, timeout=20)
+                    if co.returncode != 0:
+                        return 1, {
+                            "ok": False,
+                            "card_id": card_id,
+                            "worktree_path": str(wt_path),
+                            "branch": resolved_branch,
+                            "error": f"git checkout --detach failed: {co.stderr.strip()}",
+                        }
+                else:
+                    preserved_local_commits = True
             head_res = _git(wt_path, "rev-parse", "HEAD", timeout=5)
             head_sha = head_res.stdout.strip() if head_res.returncode == 0 else target_sha
             out: dict[str, Any] = {
@@ -1090,6 +1195,8 @@ def run_takeover(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
             }
             if is_dirty and not args.force:
                 out["preserved_dirty_worktree"] = True
+            if preserved_local_commits:
+                out["preserved_local_commits"] = True
             return 0, out
         # Empty directory created inside an unrelated enclosing git repo must ONLY be reused if
         # git worktree add will initialize it cleanly; non-empty or foreign checkouts fail closed.

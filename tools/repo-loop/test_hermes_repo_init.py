@@ -423,6 +423,14 @@ class HermesRepoInitTests(unittest.TestCase):
             cli._enforce_batchmode_ssh_command("env SSH_AUTH_SOCK=/tmp/agent.sock ssh -p 2222"),
             "env SSH_AUTH_SOCK=/tmp/agent.sock ssh -oBatchMode=yes -p 2222",
         )
+        self.assertEqual(
+            cli._enforce_batchmode_ssh_command("/usr/bin/ssh -oBatchMode=no"),
+            "/usr/bin/ssh -oBatchMode=yes",
+        )
+        self.assertEqual(
+            cli._enforce_batchmode_ssh_command('"/opt/my ssh/bin/ssh" -o BatchMode=no -p 2222'),
+            '"/opt/my ssh/bin/ssh" -oBatchMode=yes -p 2222',
+        )
         with unittest.mock.patch.dict(os.environ, {"GIT_SSH_COMMAND": "ssh -oBatchMode=no -i /tmp/batchmode-key"}, clear=False):
             with unittest.mock.patch.object(cli.subprocess, "Popen") as mock_popen:
                 mock_popen.return_value.communicate.return_value = ("", "")
@@ -431,6 +439,112 @@ class HermesRepoInitTests(unittest.TestCase):
                 cli._git(repo, "status")
                 passed_env = mock_popen.call_args.kwargs["env"]
                 self.assertEqual(passed_env["GIT_SSH_COMMAND"], "ssh -oBatchMode=yes -i /tmp/batchmode-key")
+
+    def test_takeover_preserves_local_commits_yaml_types_and_group_leader_timeout_kills_descendants(self) -> None:
+        import time
+
+        cli = _load_cli()
+
+        # 1. YAML scalar quoting preserves string types for numeric, date, and YAML-1.1 boolean-looking values
+        for raw_s in ("123", "1.0", ".5", "-1", "2026-12-02", "y", "n", "on", "off", "yes", "no", "true", "null"):
+            emitted = cli._yaml_scalar(raw_s)
+            self.assertTrue(emitted.startswith('"') and emitted.endswith('"'), f"Expected quoted YAML string for {raw_s!r}, got {emitted!r}")
+        self.assertEqual(cli._yaml_scalar("main"), "main")
+        self.assertEqual(cli._yaml_scalar(4), "4")
+        self.assertEqual(cli._yaml_scalar(True), "true")
+
+        # 2. Repeat takeover preserves clean local commits on detached HEAD unless --force, while fast-forwarding remote WIP advances
+        origin_bare = self.tmp / "origin-preserve.git"
+        _git(self.tmp, "init", "--bare", str(origin_bare))
+        repo = self.tmp / "clone-preserve"
+        repo.mkdir()
+        _git(repo, "init", "-b", "main")
+        _git(repo, "remote", "add", "origin", str(origin_bare))
+        (repo / "app.py").write_text("v1\n", encoding="utf-8")
+        _git(repo, "add", "app.py")
+        _git(repo, "commit", "-m", "v1")
+        _git(repo, "push", "-u", "origin", "main")
+
+        _git(repo, "checkout", "-b", "wip/t_local_commit")
+        (repo / "app.py").write_text("v2-worker\n", encoding="utf-8")
+        _git(repo, "add", "app.py")
+        _git(repo, "commit", "-m", "worker wip v2")
+        worker_sha = _git(repo, "rev-parse", "HEAD")
+        _git(repo, "push", "-u", "origin", "wip/t_local_commit")
+        _git(repo, "checkout", "main")
+
+        wt_root = self.tmp / "_wt_preserve"
+        r1 = self._run_cli("takeover", "--card-id", "t_local_commit", "--repo", str(repo), "--worktree-root", str(wt_root), "--json")
+        self.assertEqual(r1.returncode, 0, r1.stderr)
+        wt_path = Path(json.loads(r1.stdout)["worktree_path"])
+        self.assertEqual(_git(wt_path, "rev-parse", "HEAD"), worker_sha)
+
+        # Human commits locally in detached takeover worktree (git status is clean!)
+        (wt_path / "app.py").write_text("v3-human-commit\n", encoding="utf-8")
+        _git(wt_path, "add", "app.py")
+        _git(wt_path, "commit", "-m", "human fix")
+        human_sha = _git(wt_path, "rev-parse", "HEAD")
+
+        r2 = self._run_cli("takeover", "--card-id", "t_local_commit", "--repo", str(repo), "--worktree-root", str(wt_root), "--json")
+        self.assertEqual(r2.returncode, 0, r2.stderr)
+        p2 = json.loads(r2.stdout)
+        self.assertTrue(p2.get("preserved_local_commits"))
+        self.assertEqual(p2["head_sha"], human_sha)
+        self.assertEqual(_git(wt_path, "rev-parse", "HEAD"), human_sha)
+
+        # Explicit --force resets back to worker_sha, and subsequent worker fast-forward advances cleanly
+        r3 = self._run_cli("takeover", "--card-id", "t_local_commit", "--repo", str(repo), "--worktree-root", str(wt_root), "--force", "--json")
+        self.assertEqual(r3.returncode, 0, r3.stderr)
+        self.assertEqual(_git(wt_path, "rev-parse", "HEAD"), worker_sha)
+
+        _git(repo, "checkout", "wip/t_local_commit")
+        (repo / "app.py").write_text("v4-worker-ff\n", encoding="utf-8")
+        _git(repo, "add", "app.py")
+        _git(repo, "commit", "-m", "worker wip v4")
+        worker_v4_sha = _git(repo, "rev-parse", "HEAD")
+        _git(repo, "push", "origin", "wip/t_local_commit")
+        _git(repo, "checkout", "main")
+
+        r4 = self._run_cli("takeover", "--card-id", "t_local_commit", "--repo", str(repo), "--worktree-root", str(wt_root), "--json")
+        self.assertEqual(r4.returncode, 0, r4.stderr)
+        p4 = json.loads(r4.stdout)
+        self.assertFalse(p4.get("preserved_local_commits", False))
+        self.assertEqual(p4["head_sha"], worker_v4_sha)
+
+        # 3. Inner _git timeout in group-leader mode kills grandchild holding stdout/stderr open without hanging
+        pid_file = self.tmp / "grandchild.pid"
+        real_popen = cli.subprocess.Popen
+        child_code = (
+            "import pathlib, subprocess, sys, time; "
+            f"g = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(10)']); "
+            f"pathlib.Path({str(pid_file)!r}).write_text(str(g.pid)); "
+            "time.sleep(10)"
+        )
+
+        def fake_popen(*a: object, **kw: object) -> object:
+            cmd = a[0] if a else kw.get("args")
+            if isinstance(cmd, list) and cmd and cmd[0] == "git":
+                return real_popen([sys.executable, "-B", "-c", child_code], **kw)
+            return real_popen(*a, **kw)
+
+        with unittest.mock.patch.object(cli.os, "getpgrp", return_value=os.getpid()):
+            with unittest.mock.patch.object(cli.subprocess, "Popen", side_effect=fake_popen):
+                t0 = time.monotonic()
+                res = cli._git(repo, "status", timeout=0.25)
+                elapsed = time.monotonic() - t0
+        self.assertEqual(res.returncode, 124)
+        self.assertLess(elapsed, 2.0)
+        if pid_file.exists():
+            gpid = int(pid_file.read_text(encoding="utf-8").strip())
+            deadline = time.monotonic() + 1.0
+            alive = True
+            while time.monotonic() < deadline:
+                chk = subprocess.run(["ps", "-p", str(gpid)], capture_output=True)
+                if chk.returncode != 0:
+                    alive = False
+                    break
+                time.sleep(0.05)
+            self.assertFalse(alive, f"Expected grandchild PID {gpid} to be terminated on _git timeout")
 
 
 if __name__ == "__main__":
