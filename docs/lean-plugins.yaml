@@ -21,8 +21,6 @@ load_bearing:
     role: Desktop session sidebar feed (linked cards, finished cards, asks, dependency chains)
   - name: session-outcome
     role: Structured chat closeout tool (done/decide/wait) and outcome tracking
-  - name: lanes
-    role: Board lanes top bar, target-vs-actual shares, and lane steering API
   - name: runners
     role: Fleet worker slots, Aurora worker inventory, and CI runner list
   - name: throughput
@@ -54,16 +52,10 @@ disabled_for_burnin:
     category: guard
     reason: Reactive worker ship-only guard
 
-  # Remaining retired / redundant / fork-coupled plugins (7) — kept while referenced by active/excluded suites or scripts
-  - name: ask-gate
-    category: retired
-    reason: Fork-specific pre-final ask gate
+  # Remaining retired / redundant / fork-coupled plugins (5) — kept while referenced by active/excluded suites or scripts
   - name: chat-closeout
     category: redundant
     reason: Overlaps with session-outcome (required by hub-required-plugins)
-  - name: fast-rate-limit-fallback
-    category: fork-coupled
-    reason: AST-pinned core monkeypatch (tested in account-usage compatibility suite)
   - name: kanban-drift
     category: retired
     reason: Legacy SQLite kanban drift monitor (referenced by hub drift launcher and coach tests)

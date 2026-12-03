@@ -110,11 +110,6 @@ GUARD_SUITE = "repo-guards"
 GUARD_TESTS = ("test_sqlite_ro_guard.py", "test_card_id_regex_guard.py", "test_plugin_suites_ci.py")
 
 SUITE_OVERRIDES: dict[str, dict] = {
-    # Core-backed integration costs vary widely: default load scheduling strands a long tail on one worker.
-    # Work stealing kept all 8,549 cases and four workers, reducing a measured 1,212s run to 638s.
-    # Keep scheduler flags on outer argv: nested lifecycle pytest probes disable plugin autoload.
-    "plugins/coach": {"args": ["-n", "4", "--dist=worksteal", "--durations=30"],
-                      "echo": r"^COACH_RUNTIME "},
     # Partition 140+ whole test files across bounded single-process pytest chunks (merged back into one suite row)
     # so 4-vCPU runners execute them in ~3-4m instead of 12-17m without xdist plugin/timing interference.
     "plugins/session-panel": {"file_chunks": 4},
@@ -123,16 +118,6 @@ SUITE_OVERRIDES: dict[str, dict] = {
     # The real pre-commit publication tests (gitleaks + the repo's hooks on a bare origin) must be seen to run
     # in CI, not just counted: -vv (net -v after the base -q) names each, and "echo" prints their result lines.
     "plugins/live-checkout-guard": {"args": ["-vv"], "echo": r"tests_skill_publish\.py::\S+ (PASSED|SKIPPED|FAILED)"},
-    # Its tests run against a disposable snapshot of core's HEAD (its README), not in place, and
-    # need a pytest site dir outside the Hermes home (TEST_SITE, made once by ensure_test_site()).
-    "plugins/fast-rate-limit-fallback": {
-        "cmd": ["sh", "-ec",
-                '{py} -I run_tests.py --repo "{core}" --test-site-packages "{site}" '
-                '&& {py} -m unittest discover -s harness_tests'],
-        "cwd": "plugins/fast-rate-limit-fallback",
-        # Every test runs inside a snapshot of core: without one, run_tests.py dies on `--repo ""`.
-        "needs_core": True,
-    },
     # CI runs it standalone (.github/workflows/runners.yml): core's own `plugins` package would
     # shadow plugins/ on the path, and it needs jsonschema + yaml, which core's venv lacks.
     "plugins/runners": {
@@ -543,30 +528,7 @@ def discover(root: Path, core: Path | None, explicit_core: bool) -> list[dict]:
 
 
 def coach_shards(suites: list[dict], count: int) -> list[dict]:
-    """Expand a selected coach suite, keeping discovery/selection names compatible.
-
-    Whole files stay together under the original conftest/rootdir. Hashing paths
-    relative to that root assigns every current and future file exactly once,
-    independently of checkout location. Two shards use two workers each, not eight.
-    """
-    if count == 1:
-        return suites
-    expanded = []
-    for suite in suites:
-        if suite['name'] != 'plugins/coach' or suite.get('skip'):
-            expanded.append(suite)
-            continue
-        buckets = [[], []]
-        for target in suite['targets']:
-            relative = Path(target).relative_to(suite['dir']).as_posix()
-            index = hashlib.sha256(relative.encode()).digest()[0] % 2
-            buckets[index].append(target)
-        for index, targets in enumerate(buckets, 1):
-            if targets:
-                args = list(suite['args'])
-                args[args.index('-n') + 1] = '2'
-                expanded.append(dict(suite, name=f'plugins/coach/{index}', targets=targets, args=args))
-    return expanded
+    return suites
 
 
 def expand_file_chunks(suites: list[dict], max_jobs: int) -> list[dict]:

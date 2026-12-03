@@ -9,7 +9,23 @@ import pytest
 
 HERE = Path(__file__).resolve().parents[1]
 ASK = {"interaction": "approval", "why_human": "Only David can approve", "action": "Approve the thing"}
-TYPES = HERE.parents[1] / "skills" / "productivity" / "hermes-coach" / "inbox-types" / "engine-budget.yaml"
+ENGINE_BUDGET_YAML = """name: engine-budget
+label: Engine budget
+fields:
+  day: {required: true}
+actions:
+  - id: raise
+    label: Raise cap…
+    icon: arrow-up
+    style: primary
+    kind: task
+    input: {placeholder: New total cap in USD for today (a number), max: 8}
+    prompt: "Raise today's total cap to {{input}} USD for day {{day}}."
+  - id: leave
+    label: Leave paused
+    icon: close
+    kind: resolve
+"""
 CRON_ENV = ("HERMES_CRON_SESSION", "1")
 KANBAN_ENV = ("HERMES_KANBAN_TASK", "t_card")
 SHELL_ENV = ("HERMES_KANBAN_WORKER_TASK", "t_card")  # what a worker's shell child sees
@@ -33,7 +49,7 @@ def env(tmp_path, monkeypatch):
     monkeypatch.setattr(st, "kanban_task_creator", lambda **kw: cards.append(kw) or "t-x")
     types = tmp_path / "inbox" / "types"
     types.mkdir(parents=True)
-    (types / "engine-budget.yaml").write_text(TYPES.read_text())
+    (types / "engine-budget.yaml").write_text(ENGINE_BUDGET_YAML)
     return plugin, st, cards, monkeypatch
 
 
