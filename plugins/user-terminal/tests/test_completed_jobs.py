@@ -1,11 +1,11 @@
 """Completed prompts resume only their still-blocked owner, through core."""
 import json
-import sqlite3
 import subprocess
 import sys
 from pathlib import Path
 
 import pytest
+from board_sqlite import transaction
 
 pytestmark = pytest.mark.requires_core  # tests/conftest.py: skipped when no Hermes core is importable
 
@@ -14,7 +14,7 @@ from test_closed_asks import board, ut, snapshot, add_block, at, REQUEST, produc
 
 def bind(path, job, *, via="request"):
     request = {**REQUEST, "action": f"Authenticate for {job.name}. Unblock = resume; archive = abandon."}
-    with sqlite3.connect(path) as con:
+    with transaction(path) as con:
         con.execute("UPDATE tasks SET human_request=?", (json.dumps(request if via == "request" else REQUEST),))
     add_block(path, at(14, 6), 7, {"reason": f"Waiting on {job.name}" if via == "reason" else "Authenticate"})
 
@@ -31,7 +31,7 @@ def test_worker_ran_unblocks_once_with_comment(board, entry, via):
     end(job)
     for _ in range(2):
         ut.watch_once(job, {}) if entry == "watch_once" else ut.sweep_jobs()
-    with sqlite3.connect(path) as con:
+    with transaction(path) as con:
         assert con.execute("SELECT status FROM tasks").fetchone()[0] == "ready"
         comments = con.execute("SELECT body FROM task_comments").fetchall()
         assert len(comments) == 1
@@ -46,7 +46,7 @@ def test_declined_comments_once_without_unblocking(board):
     end(job, "declined")
     ut.watch_once(job, {})
     ut.sweep_jobs()
-    with sqlite3.connect(path) as con:
+    with transaction(path) as con:
         assert con.execute("SELECT status FROM tasks").fetchone()[0] == "blocked"
         comments = con.execute("SELECT body FROM task_comments").fetchall()
         assert len(comments) == 1 and "declined" in comments[0][0]
@@ -59,13 +59,13 @@ def test_completed_job_without_matching_block_has_no_writes(board, case):
     if case != "unrelated":
         bind(path, job)
     if case in ("done", "archived", "running"):
-        with sqlite3.connect(path) as con:
+        with transaction(path) as con:
             con.execute("UPDATE tasks SET status=?", (case,))
     if case == "current_run":
-        with sqlite3.connect(path) as con:
+        with transaction(path) as con:
             con.execute("UPDATE tasks SET current_run_id=8")
     if case == "prefix_only":
-        with sqlite3.connect(path) as con:
+        with transaction(path) as con:
             con.execute("UPDATE tasks SET human_request=?", (json.dumps({**REQUEST, "action": job.name + "-other"}),))
     if case == "later_attachment":
         (job / "attachment.json").write_text(json.dumps({"task_id": "t_card", "board_db": str(path), "run_id": 8}))
@@ -88,7 +88,7 @@ def test_detached_worker_watchdog_unblocks_once(board):
         result = subprocess.run([python, str(Path(ut.__file__)), "--watchdog", str(job)],
                                 env=env, text=True, capture_output=True, timeout=60)
         assert result.returncode == 0, result.stderr
-    with sqlite3.connect(path) as con:
+    with transaction(path) as con:
         assert con.execute("SELECT status FROM tasks").fetchone()[0] == "ready"
         assert con.execute("SELECT count(*) FROM task_comments").fetchone()[0] == 1
 

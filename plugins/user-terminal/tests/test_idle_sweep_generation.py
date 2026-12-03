@@ -1,5 +1,4 @@
 """Sweep observers vs deleted WAL generations, plus skip/log edge cases of the final-job memo."""
-import gc
 import logging
 import os
 import sqlite3
@@ -48,8 +47,13 @@ def _lose_sidecars_and_block(path):
         con.execute('PRAGMA wal_checkpoint(TRUNCATE)').fetchone()
     for suffix in ('-wal', '-shm'):
         os.unlink(str(path) + suffix)
-    subprocess.run([sys.executable, '-c', "import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); "
-                    "c.execute(\"UPDATE tasks SET status='blocked'\"); c.commit(); c.close()", str(path)],
+    subprocess.run([sys.executable, '-c',
+                    "import sqlite3,sys\n"
+                    "from contextlib import closing\n"
+                    "from hermes_cli.kanban_usage_protocol import register\n"
+                    "with closing(sqlite3.connect(sys.argv[1])) as c, c:\n"
+                    "    register(c)\n"
+                    "    c.execute(\"UPDATE tasks SET status='blocked'\")\n", str(path)],
                    check=True, timeout=30)
     assert _deleted_maps(path), 'fixture: the observer should be stranded on the deleted generation'
 
@@ -70,7 +74,6 @@ def test_polled_sweep_reconciles_after_sidecar_loss(board):
     """No core connect in between: the next sweep drops the stranded observer and reconciles."""
     path, job = _wal_settled(board)
     bind(path, job)  # in-process writes only BEFORE the loss: after it they would join the dead generation
-    gc.collect()  # bind's `with sqlite3.connect()` handles are closed only by the collector
     _lose_sidecars_and_block(path)
     ut.sweep_jobs()
     assert not _deleted_maps(path)
@@ -113,7 +116,6 @@ def test_older_core_without_generation_registry_drops_on_shm_change(board, monke
     monkeypatch.setattr(ut, '_SWEEP_GENERATION_HOOK', False)
     path, job = _wal_settled(board)
     bind(path, job)
-    gc.collect()
     _lose_sidecars_and_block(path)
     ut.sweep_jobs()
     assert not _deleted_maps(path)

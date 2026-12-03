@@ -6,12 +6,11 @@ a task id or board path, ``watch_once`` performs no reconciliation at all; only 
 job's own state files decide that, so their signatures key the memo.
 """
 from unittest.mock import patch
-from contextlib import closing
 import json
-import sqlite3
 from pathlib import Path
 
 import pytest
+from board_sqlite import transaction
 
 pytestmark = pytest.mark.requires_core  # tests/conftest.py: skipped when no Hermes core is importable
 
@@ -78,7 +77,7 @@ def test_unchanged_nondeliverable_final_job_inspected_once(board, shape, status)
     path, job, _ = board
     set_owner(job, shape)
     end(job, status)
-    with closing(sqlite3.connect(path)) as con:
+    with transaction(path) as con:
         before = con.execute('SELECT count(*) FROM task_events').fetchone()[0]
     a, b, c = counters()
     with a as status_reads, b as owner_reads, c as watch:
@@ -88,7 +87,7 @@ def test_unchanged_nondeliverable_final_job_inspected_once(board, shape, status)
     assert owner_reads.call_count == 1
     assert watch.call_count == 0  # the proof replaces the no-op reconcile pass
     assert job in ut._SWEEP_FINAL
-    with sqlite3.connect(path) as con:  # and is truly no-action: the board is untouched
+    with transaction(path) as con:  # and is truly no-action: the board is untouched
         assert con.execute('SELECT count(*) FROM task_events').fetchone()[0] == before
         assert con.execute('SELECT count(*) FROM task_comments').fetchone()[0] == 0
 
@@ -146,7 +145,7 @@ def test_owner_gaining_card_reconciles_next_sweep(board, where):
     bind(path, job)
     for _ in range(2):
         ut.sweep_jobs()
-    with sqlite3.connect(path) as con:
+    with transaction(path) as con:
         assert con.execute('SELECT status FROM tasks').fetchone()[0] == 'blocked'
     meta = json.loads((job / 'meta.json').read_text())
     if where == 'meta':
@@ -156,7 +155,7 @@ def test_owner_gaining_card_reconciles_next_sweep(board, where):
         (job / 'owner.json').write_text(json.dumps({'kind': 'kanban', 'task': card['task_id'],
                                                     'run_id': card['run_id'], 'db': board_db}))
     ut.sweep_jobs()
-    with sqlite3.connect(path) as con:
+    with transaction(path) as con:
         assert con.execute('SELECT status FROM tasks').fetchone()[0] == 'ready'
         assert con.execute('SELECT count(*) FROM task_comments').fetchone()[0] == 1
 
@@ -173,7 +172,7 @@ def test_card_gaining_db_reconciles_next_sweep(board):
     meta['board_db'] = board_db
     (job / 'meta.json').write_text(json.dumps(meta))
     ut.sweep_jobs()
-    with sqlite3.connect(path) as con:
+    with transaction(path) as con:
         assert con.execute('SELECT status FROM tasks').fetchone()[0] == 'ready'
 
 

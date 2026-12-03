@@ -3,7 +3,7 @@ import importlib.util
 import os
 import socket
 import sqlite3
-from sqlite_fixture import transaction
+from sqlite_fixture import board_transaction, transaction
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -38,7 +38,7 @@ def owner(tmp_path, monkeypatch, tmp_path_factory):
     # Real producers need the migrations and auxiliary tables too, not just
     # SCHEMA_SQL. Bootstrap through the same initializer as production.
     assert kb.init_db(db) == db
-    with transaction(db) as c:
+    with board_transaction(db) as c:
         c.execute("INSERT INTO tasks (id,title,body,assignee,status,created_at,session_id,current_run_id) VALUES (?,?,?,'default','running',?,?,1)", (TID,REQUEST,REQUEST,int(time.time()),SID))
         c.execute("INSERT INTO task_runs (id,task_id,profile,status,claim_lock,claim_expires,worker_pid,worker_started_at,started_at) VALUES (1,?,'default','running',?,?,?,?,?)", (TID,claim_prefix() + str(os.getpid()),int(time.time())+300,os.getpid(),_process_fingerprint(os.getpid()),int(time.time())))
         c.execute("INSERT INTO kanban_notify_subs (task_id,platform,chat_id,notifier_profile,created_at) VALUES (?,'tui',?,'default',?)", (TID,SID,int(time.time())))
@@ -109,7 +109,7 @@ def test_authoritative_running_owner(consumer, owner):
     "UPDATE kanban_notify_subs SET notifier_profile='other'", "DELETE FROM tasks",
 ])
 def test_invalid_owner_cannot_certify(owner, sql):
-    with transaction(owner[0]) as c:
+    with board_transaction(owner[0]) as c:
         c.execute(sql)
     with pytest.raises(ValueError):
         certify(owner)
@@ -125,7 +125,7 @@ def test_exact_route_no_fallback(owner, field, value):
 def test_cached_success_and_assistant_claim_never_replace_readback(owner):
     owner[2]['tool:cached'] = dict(role='tool',content={'success':True,'status':'running'})
     owner[1]['evidence_refs'].append('tool:cached')
-    with transaction(owner[0]) as c:
+    with board_transaction(owner[0]) as c:
         c.execute('DELETE FROM tasks')
     with pytest.raises(ValueError):
         certify(owner)
@@ -147,7 +147,7 @@ def test_gate_public_entry_certifies_fresh_owner_without_writes(consumer, owner,
     assert gate(session_id=SID, final_response='Worker continuing', turn_messages=[dict(role='user',content=REQUEST)]) is None
     assert events[-1]['disposition'] == 'owned_continuing'
     assert all(p.read_bytes() == data for p,data in before.items())
-    with transaction(owner[0]) as c:
+    with board_transaction(owner[0]) as c:
         c.execute("UPDATE tasks SET status='done'")
     with pytest.raises(ValueError):
         gate(session_id=SID, final_response='Worker continuing', turn_messages=[dict(role='user',content=REQUEST)], attempt=1)

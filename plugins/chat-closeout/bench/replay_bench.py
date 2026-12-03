@@ -16,6 +16,7 @@ Needs core importable (PYTHONPATH=<hermes-agent checkout>), like the tests.
 from __future__ import annotations
 
 import argparse
+from contextlib import closing
 import importlib.util
 import json
 import os
@@ -168,6 +169,7 @@ def main() -> int:
 
 
 def _run(args, clock: ReplayClock) -> int:
+    from hermes_cli.kanban_db_connect import connect
     rng = random.Random(args.seed)
     # Worker TMPDIR may be inside its fenced live Hermes home. Own a fixture outside that root;
     # retain every inherited descendant marker and verify the resolved board before writing.
@@ -194,12 +196,13 @@ def _run(args, clock: ReplayClock) -> int:
         led = core.Ledger(home / "ledger.db")
         tids = world["tids"]
         batches = {}
-        with sqlite3.connect(world["board"]) as conn:
+        with closing(connect(world["board"])) as conn, conn:
             status = dict(conn.execute("SELECT id, status FROM tasks"))
         for i, sid in enumerate(world["waiting"]):
             batch = rng.sample(tids, 3)
             if i % 2 == 0:  # settled: every card done
-                with sqlite3.connect(world["board"]) as conn:
+                with closing(connect(world["board"])) as conn, conn:
+                    conn.execute("BEGIN")  # core writers are autocommit; keep the batch atomic
                     conn.executemany("UPDATE tasks SET status = 'done', completed_at = 100 WHERE id = ?",
                                      [(t,) for t in batch])
                 for t in batch:
@@ -280,7 +283,7 @@ def _run(args, clock: ReplayClock) -> int:
             if rng.random() < RATES["board_rev"]:
                 moved["board_rev"] += 1
                 tid = rng.choice(tids)
-                with sqlite3.connect(world["board"]) as conn:
+                with closing(connect(world["board"])) as conn, conn:
                     conn.execute("UPDATE tasks SET title = ? WHERE id = ?", (f"retitled {w}", tid))
             if rng.random() < RATES["hub_seq"]:
                 moved["hub_seq"] += 1
