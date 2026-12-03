@@ -376,9 +376,15 @@ SQLite uses `BEGIN IMMEDIATE` (250 ms
 lock budget); PostgreSQL uses a non-waiting transaction advisory lock. Every
 worker sharing that store updates the same cumulative counters, even after
 restart. Independent cumulative streams are never summed into one identity.
-Committed snapshots have strictly increasing millisecond timestamps, including
-across wall-clock rollback, so out-of-order HTTP arrivals do not overwrite a
-newer counter with an older value. A failed snapshot delivery is not retried;
+Committed snapshots have increasing millisecond timestamps during normal operation
+and small wall-clock rollbacks. A >1h unexplained jump is quarantined; observations
+in that tick are counted as range losses (including stage-only losses), never
+silently stamped a day ahead. Delivery holds/extrapolates from the last trusted
+wall/monotonic anchor. A stable 15m wall/monotonic candidate permits same-origin
+re-anchoring after reboot/suspend; the re-anchor tick is also counted as loss.
+A large backward correction may lower delivery timestamps, but never resets
+counters/admissions/losses. This is stability detection, not UTC synchronization;
+loss gates and the receiver's finite window remain necessary. A failed snapshot delivery is not retried;
 every subsequent snapshot includes all rows, including idle sampler ticks,
 so a later successful delivery repairs cumulative totals without new observations.
 A crash or lock failure between Ledger admission and aggregation may lose an
@@ -435,8 +441,8 @@ Preserve metadata during backups/migrations. Deleting it creates a new resource
 UUID and counter generation.
 
 Dropped observations are visible in persisted `otlp.histogram.v3` metadata:
-`drops.range` counts invalid/non-finite/negative/over-16384s observations and
-sum overflow; `drops.cap` counts new-labelset admission failures.
+`drops.range` counts invalid/non-finite/negative/over-16384s observations,
+sum overflow, and observations refused during clock quarantine/re-anchoring; `drops.cap` counts new-labelset admission failures.
 Drops do not change count/sum/buckets. Cumulative gauges
 `hermes_latency_histogram_range_drops` and `hermes_latency_histogram_cap_drops`
 export global losses in every independently lossy chunk and empty tick. Separate
@@ -520,22 +526,24 @@ Oversized/new-over-cap metrics mark the current window incomplete explicitly.
 Zero count/quantile tombstones clear empty windows. The maximum admitted-name
 snapshot is tested below 256 KiB and sent as one queue item. Lost deliveries have
 no retry; the next complete recomputation repairs them. Backdated windows are
-rejected without changing origin/state; delivery timestamps are monotonic.
-A forward jump over one hour is quarantined: publish complete=0 at a delivery
-timestamp capped to the previous timestamp +60s, retain the previous end, log
-`canonical clock leap quarantined`. Consecutive wall-clock values are not
-confirmation: long idle requires elapsed monotonic time from the same host.
-One or several 24h spikes cannot poison 1,439 subsequent minutes. Short forward
-steps up to the one-hour tolerance can still suppress subsequent earlier windows
-for at most that tolerance; backwards/future refusals are logged. A long gap
-across reboot/host change without a monotonic witness fails closed; no origin
-reset or automatic trust of an unverified new wall clock is authorized.
-This is bounded anomaly detection, not clock synchronization: two sustained wrong
-ticks can confirm an incorrect clock. Receiver gates also require end <= time()+60.
+rejected without changing origin/state when the caller requests historical bounds
+against a current clock. A forward jump over one hour is quarantined: publish
+complete=0, retain the previous end, and log `canonical clock leap quarantined`.
+A matching elapsed monotonic witness from the same host permits actual long idle.
+Without it (reboot, suspend, host change), one fixed-size candidate must show
+15m of wall/monotonic agreement within 60s; the re-anchor tick stays incomplete,
+then current complete windows resume. The same bounded recovery handles a large
+backward wall correction after an accepted leap, without hand-editing metadata.
+Origin, admitted names and loss totals are retained; `clock_reanchors` counts
+recoveries and each logs a warning. One or two transient 24h spikes recover
+immediately on normal time; <=1h steps remain within the explicit tolerance.
+A stable but incorrect UTC clock can be accepted after 15m: stability is not clock
+synchronization. Receiver gates also require end <= time()+60; backwards/future
+request refusals are logged. No origin reset is authorized.
 Legacy canonical state with nonempty retired bucket admissions or over 90 names is
 refused untouched. Compatible fixed-gauge predecessors retain origin, names and
 loss totals; version=2 removes only the empty vestigial admission map.
-The canonical reserve is independent of arrival's 1325 histogram series and two
+The canonical reserve is independent of arrival's 1300 histogram series and four
 drop gauges, so an exhausted diagnostic stream cannot starve complete Ledger
 quantiles. Never turn population admission loss into an accepted parity waiver.
 

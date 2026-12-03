@@ -30,6 +30,28 @@ def send(base, snapshot):
 
 @unittest.skipUnless(BINARY and Path(BINARY).is_file(), 'real VM binary not configured')
 class StageReceiver(unittest.TestCase):
+    def test_clock_spike_hides_loss_then_recovers_without_future_population(self):
+        with receiver() as base:
+            now = int(time.time()) - 30
+            raw, origin = None, None
+            for tick in range(51):
+                at = now - 3000 + tick * 60
+                observed = at + 86400 if tick == 20 else at
+                obs = [('hermes_turn_stage_seconds', {'stage': 'work', 'host': 'h'}, 1.5)] * 5
+                with patch.object(histogram.time, 'time_ns', return_value=observed * 10**9), patch.object(histogram.time, 'monotonic', return_value=tick * 60):
+                    raw, snap = histogram.update(raw, obs)
+                origin = origin or snap[0]
+                self.assertEqual(snap[0], origin)
+                self.assertLessEqual(json.loads(raw)['at'], at * 1000)
+                send(base, snap)
+                if tick == 19:
+                    self.assertTrue(query(base, GATE, at + 1))
+                if 20 <= tick < 35:
+                    self.assertEqual(query(base, GATE, at + 1), [])
+            self.assertTrue(query(base, GATE, now + 1))
+            self.assertEqual(json.loads(raw)['drops']['stage_range'], 5)
+            self.assertEqual(float(query(base, 'sum(increase_pure(hermes_turn_stage_seconds_count[15m]))', now + 1)[0]['value'][1]), 75)
+
     def test_stage_histograms_survive_real_inventory_shaped_latency_churn(self):
         with tempfile.TemporaryDirectory() as folder, receiver() as base:
             store = store_module.Store(Path(folder) / 's.db')
