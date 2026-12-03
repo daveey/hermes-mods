@@ -609,6 +609,9 @@ def scan(source_module, rules, retired_paths, *, source=None, target=None, clien
                     refusals[e.card['id']] = why
             except EvidenceUnavailable as exc:
                 rule_failed = True
+                # Read refusal diagnostics survive qualification failure, but
+                # findings and observed coverage never do (see below).
+                refusals[e.card['id']] = str(exc)
                 errors.append({'where': 'canonical rule ' + initial.card['id'], 'error': str(exc)})
         errors.extend(src.errors)
         acquisition_complete = src.complete and not src.errors and not rule_failed
