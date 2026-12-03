@@ -9,9 +9,11 @@ adopt open Kanban cards, and archive the bloated parent session.
 """
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import importlib.util
 import json
+import logging
 import os
 import re
 import shutil
@@ -102,6 +104,18 @@ def _load_metrics(path: Path) -> dict[str, Any]:
         return {}
 
 
+_LOG = logging.getLogger("session_rotate.core")
+
+
+def _safe_int(value: Any, default: int = 0) -> int:
+    if isinstance(value, bool):
+        return default
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
 def _record_rotate_metrics(
     home: Optional[Path] = None,
     *,
@@ -109,38 +123,52 @@ def _record_rotate_metrics(
     rotate_sid: str = "",
     saved_tokens: int = 0,
 ) -> None:
-    """Update durable low-overhead telemetry rollup in ~/.hermes/session-rotate/metrics.json."""
-    path = metrics_path(home)
-    with _LEDGER_LOCK:
-        m = _load_metrics(path)
-        m["handoffs_prestaged_total"] = int(m.get("handoffs_prestaged_total") or 0) + (1 if prestage_sid else 0)
-        m["rotations_total"] = int(m.get("rotations_total") or 0) + (1 if rotate_sid else 0)
-        m["rotation_tokens_saved_total"] = int(m.get("rotation_tokens_saved_total") or 0) + max(0, int(saved_tokens or 0))
-        per = m.get("per_session")
-        if not isinstance(per, dict):
-            per = {}
-        sid = prestage_sid or rotate_sid
-        if sid:
-            entry = per.get(sid) if isinstance(per.get(sid), dict) else {}
-            entry["hits"] = int(entry.get("hits") or 0) + 1
-            if rotate_sid:
-                entry["rotations"] = int(entry.get("rotations") or 0) + 1
-                entry["tokens_saved"] = int(entry.get("tokens_saved") or 0) + max(0, int(saved_tokens or 0))
-            if prestage_sid:
-                entry["prestaged"] = int(entry.get("prestaged") or 0) + 1
-            entry["at"] = int(time.time())
-            per[sid] = entry
-            if len(per) > 500:
-                oldest = sorted(per.items(), key=lambda kv: int((kv[1] or {}).get("at") or 0))
-                for k, _ in oldest[: len(per) - 500]:
-                    per.pop(k, None)
-        hits_list = [int(v.get("hits") or 0) for v in per.values() if isinstance(v, dict) and int(v.get("hits") or 0) > 0]
-        m["per_session"] = per
-        m["sessions_affected"] = len(hits_list)
-        m["session_hits_max"] = max(hits_list) if hits_list else 0
-        m["session_hits_avg"] = round(sum(hits_list) / len(hits_list), 2) if hits_list else 0.0
-        m["updated_at"] = int(time.time())
-        _atomic_write_text(path, json.dumps(m, indent=2, ensure_ascii=False) + "\n")
+    """Update durable low-overhead telemetry rollup in ~/.hermes/session-rotate/metrics.json (best-effort)."""
+    try:
+        path = metrics_path(home)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        lock_path = path.with_name(".metrics.lock")
+        saved = max(0, _safe_int(saved_tokens))
+        with _LEDGER_LOCK:
+            with lock_path.open("a+", encoding="utf-8") as lf:
+                fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+                try:
+                    m = _load_metrics(path)
+                    m["handoffs_prestaged_total"] = _safe_int(m.get("handoffs_prestaged_total")) + (1 if prestage_sid else 0)
+                    m["rotations_total"] = _safe_int(m.get("rotations_total")) + (1 if rotate_sid else 0)
+                    m["rotation_tokens_saved_total"] = _safe_int(m.get("rotation_tokens_saved_total")) + saved
+                    raw_per = m.get("per_session")
+                    per: dict[str, dict[str, Any]] = (
+                        {str(k): dict(v) for k, v in raw_per.items() if isinstance(v, dict)}
+                        if isinstance(raw_per, dict)
+                        else {}
+                    )
+                    sid = prestage_sid or rotate_sid
+                    if sid:
+                        entry = per.get(sid) if isinstance(per.get(sid), dict) else {}
+                        entry["hits"] = _safe_int(entry.get("hits")) + 1
+                        if rotate_sid:
+                            entry["rotations"] = _safe_int(entry.get("rotations")) + 1
+                            entry["tokens_saved"] = _safe_int(entry.get("tokens_saved")) + saved
+                        if prestage_sid:
+                            entry["prestaged"] = _safe_int(entry.get("prestaged")) + 1
+                        entry["at"] = int(time.time())
+                        per[sid] = entry
+                        if len(per) > 500:
+                            oldest = sorted(per.items(), key=lambda kv: _safe_int(kv[1].get("at") if isinstance(kv[1], dict) else 0))
+                            for k, _ in oldest[: len(per) - 500]:
+                                per.pop(k, None)
+                    hits_list = [_safe_int(v.get("hits")) for v in per.values() if isinstance(v, dict) and _safe_int(v.get("hits")) > 0]
+                    m["per_session"] = per
+                    m["sessions_affected"] = len(hits_list)
+                    m["session_hits_max"] = max(hits_list) if hits_list else 0
+                    m["session_hits_avg"] = round(sum(hits_list) / len(hits_list), 2) if hits_list else 0.0
+                    m["updated_at"] = int(time.time())
+                    _atomic_write_text(path, json.dumps(m, indent=2, ensure_ascii=False) + "\n")
+                finally:
+                    fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+    except Exception as exc:
+        _LOG.debug("session-rotate metrics write failed (non-fatal): %s", exc)
 
 
 def ledger_path(home: Optional[Path] = None) -> Path:
@@ -1411,13 +1439,14 @@ def record_rotated(
 ) -> str:
     prof = (profile or "default").strip() or "default"
     ref = f"@session:{prof}/{child_session_id}"
-    eff_saved = int(saved_tokens or 0)
+    eff_saved = max(0, _safe_int(saved_tokens))
     if eff_saved <= 0:
         staged = read_staged_handoff(parent_id, home=home)
-        eff_saved = int((staged or {}).get("prompt_tokens") or 0)
+        eff_saved = max(0, _safe_int((staged or {}).get("prompt_tokens")))
     path = ledger_path(home)
     with _LEDGER_LOCK:
         data = _load_ledger(path)
+        already_recorded = isinstance(data.get(parent_id), dict)
         data[parent_id] = {
             "child_session_id": child_session_id,
             "ref": ref,
@@ -1426,11 +1455,12 @@ def record_rotated(
             "delivered": False,
         }
         if len(data) > ROTATED_KEEP:
-            oldest = sorted(data.items(), key=lambda kv: int((kv[1] or {}).get("at") or 0))
+            oldest = sorted(data.items(), key=lambda kv: _safe_int(kv[1].get("at") if isinstance(kv[1], dict) else 0))
             for k, _ in oldest[: len(data) - ROTATED_KEEP]:
                 data.pop(k, None)
         _save_ledger(path, data)
-    _record_rotate_metrics(home, rotate_sid=parent_id, saved_tokens=eff_saved)
+    if not already_recorded:
+        _record_rotate_metrics(home, rotate_sid=parent_id, saved_tokens=eff_saved)
     return ref
 
 
