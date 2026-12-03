@@ -2478,27 +2478,32 @@ export function createStore(ctx) {
         timeoutMs: 8000
       })
       const trimmedNote = str(note).trim()
+      const recalledFlag = res?.recalled ?? res?.recall_to_inbox
       const updatedRows = ($vettingHistory.get() || []).map(row => {
         const rid = str(row?.run_id || row?.id).trim()
         if (rid !== id) return row
+        const nextNote = res?.note !== undefined ? str(res.note) : trimmedNote
+        const nextRecalled = recalledFlag !== undefined
+          ? Boolean(recalledFlag)
+          : (verdict === 'disagree' ? Boolean(recall_to_inbox) : row.recalled_to_inbox)
         return {
           ...row,
           human_verdict: res?.verdict ?? verdict,
-          human_note: res?.note ?? (trimmedNote || row.human_note || row.feedback_note || ''),
+          human_note: nextNote,
           feedback_verdict: res?.verdict ?? verdict,
-          feedback_note: res?.note ?? (trimmedNote || row.feedback_note || row.human_note || ''),
-          recalled_to_inbox: res?.recall_to_inbox ?? (verdict === 'disagree' ? Boolean(recall_to_inbox) : row.recalled_to_inbox),
+          feedback_note: nextNote,
+          recalled_to_inbox: nextRecalled,
           human_feedback: {
             verdict: res?.verdict ?? verdict,
-            note: res?.note ?? trimmedNote,
-            recall_to_inbox: res?.recall_to_inbox ?? (verdict === 'disagree' ? Boolean(recall_to_inbox) : false)
+            note: nextNote,
+            recall_to_inbox: Boolean(nextRecalled)
           }
         }
       })
       $vettingHistory.set(updatedRows)
       if ($vettingDisagreeDraft.get()?.run_id === id) $vettingDisagreeDraft.set(null)
       void fetchVettingSummary()
-      if (verdict === 'disagree' && recall_to_inbox) void refresh()
+      if (verdict === 'disagree' && recall_to_inbox && recalledFlag !== false) void refresh()
       return res || { ok: true, run_id: id, verdict }
     } catch (e) {
       $vettingFeedbackError.set({ ...($vettingFeedbackError.get() || {}), [id]: str(e && e.message ? e.message : e) })

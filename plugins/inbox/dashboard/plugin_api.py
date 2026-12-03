@@ -712,7 +712,7 @@ async def vetting_feedback(
             code = exc.status if (exc.status is not None and 400 <= exc.status < 500) else 502
             raise HTTPException(status_code=code, detail=str(exc)) from exc
         if not isinstance(res, dict):
-            return {"ok": True, "run_id": rid, "verdict": verdict, "recall_to_inbox": recall}
+            raise HTTPException(status_code=502, detail="Unexpected Aurora CP vetting feedback payload")
         return res
 
     try:
