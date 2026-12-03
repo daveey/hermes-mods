@@ -29,6 +29,10 @@ class Stub:
         outer = self
 
         class Handler(BaseHTTPRequestHandler):
+            def do_HEAD(self):
+                self.send_response(200)
+                self.end_headers()
+
             def do_POST(self):
                 raw = self.rfile.read(int(self.headers['Content-Length']))
                 if self.path.endswith('/v1/metrics'):

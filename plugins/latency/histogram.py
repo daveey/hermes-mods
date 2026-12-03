@@ -77,6 +77,11 @@ def update(raw, observations, physical_limit=PHYSICAL_SERIES):
     wall_ms = time.time_ns() // 1000000
     trusted, reanchored, elapsed = export_clock.assess(state, wall_ms / 1000, state['at'] / 1000 if state['at'] else wall_ms / 1000)
     clock_loss = not trusted or reanchored
+    # Empty sampler reanchors are still discontinuities. Mark one clock-failure
+    # event in both range gauges, not a fabricated histogram observation.
+    if reanchored and not observations:
+        state['drops']['range'] += 1
+        state['drops']['stage_range'] += 1
     row_counts = {name: sum(json.loads(key)[0] == name for key in state['rows'])
                   for name in ('hermes_latency_seconds', 'hermes_turn_stage_seconds')}
     def drop(reason, name):
@@ -114,8 +119,9 @@ def update(raw, observations, physical_limit=PHYSICAL_SERIES):
         row['sum'] = total
     if not trusted:
         # Publish the loss at the held, previously trusted time, not 24h ahead.
-        # A real backwards correction may lower timestamps; counters never reset.
-        state['at'] = min(wall_ms, max(state['at'] + 1, int((state.get('clock_value', state['at'] / 1000) + elapsed) * 1000)))
+        # Never rewrite history on an untrusted backward reading. Only a stable
+        # reanchor may lower this stamp; transport independently verifies UTC.
+        state['at'] = max(state['at'] + 1, int((state.get('clock_value', state['at'] / 1000) + elapsed) * 1000))
     else:
         state['at'] = wall_ms if reanchored else max(wall_ms, state['at'] + 1)
     points = []

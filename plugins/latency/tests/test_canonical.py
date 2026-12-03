@@ -142,7 +142,11 @@ class Canonical(unittest.TestCase):
                 self.assertEqual(exporter.export_canonical(self.store, UNTIL + 10), enabled is True)
                 if enabled is True:
                     self.assertEqual(submit.call_count, 1)
-                    decoded = decode_gauges(submit.call_args.args[1])
+                    envelope = json.loads(submit.call_args.args[1])
+                    # Queued JSON stays inspectable until receiver-clock admission;
+                    # the worker then encodes the identical OTLP gauge envelope.
+                    wire = importlib.import_module(pkg + '.otlp_metrics')
+                    decoded = decode_gauges(wire.encode(envelope))
                     self.assertEqual(decoded[canonical.PREFIX + 'count'][0][1], 1)
                 else:
                     submit.assert_not_called()

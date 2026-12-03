@@ -376,6 +376,12 @@ SQLite uses `BEGIN IMMEDIATE` (250 ms
 lock budget); PostgreSQL uses a non-waiting transaction advisory lock. Every
 worker sharing that store updates the same cumulative counters, even after
 restart. Independent cumulative streams are never summed into one identity.
+Clock recovery assumes one hostname per persistent store. If two hostnames
+alternate faster than the 15m stability interval after an unwitnessed outage,
+they replace the single candidate and can remain fail-closed indefinitely.
+Same-host processes share the candidate; no unbounded per-host candidate map
+is allocated. Configure distinct stores/origins only through reviewed inventory,
+never reset existing state to escape this condition.
 Committed snapshots have increasing millisecond timestamps during normal operation
 and small wall-clock rollbacks. A >1h unexplained jump is quarantined; observations
 in that tick are counted as range losses (including stage-only losses), never
@@ -384,9 +390,37 @@ wall/monotonic anchor. A stable 15m wall/monotonic candidate permits same-origin
 re-anchoring after reboot/suspend; the re-anchor tick is also counted as loss.
 A large backward correction may lower delivery timestamps, but never resets
 counters/admissions/losses. This is stability detection, not UTC synchronization;
-loss gates and the receiver's finite window remain necessary. A failed snapshot delivery is not retried;
+loss gates and the receiver-clock transport check below remain necessary.
+An empty re-anchor tick increments both range gauges by one clock-discontinuity
+event (not a dropped observation). Otherwise range losses count the rejected
+observations. <=1h jumps are tolerated by the local clock policy, but not by
+transport: e.g. +59m snapshots are refused before receiver ingestion, not shown
+as an under-counted stage window. A failed snapshot delivery is not retried;
 every subsequent snapshot includes all rows, including idle sampler ticks,
 so a later successful delivery repairs cumulative totals without new observations.
+Stage quantiles remain hidden during the existing 15m loss/baseline warm-up.
+
+**Receiver-clock admission (metrics only):** every queued metrics payload makes
+one authenticated HEAD to the exact configured metrics URL before its POST.
+Both run only on the bounded background worker, use a two-second socket timeout,
+disable proxies and redirects, and never retry. HEAD must return 200 and one
+timezone-aware HTTP Date; HEAD taking over 2.5 monotonic seconds is refused.
+Every delivery timestamp must be within receiver Date -120s .. +5s. Missing,
+invalid, ambiguous or naive Date, stale queue items, wrong UTC and failed HEAD
+discard the entire snapshot and log a sanitized warning. No payload/URL/token
+is logged. JSON remains inspectable until this check; unchecked pre-encoded
+metrics are not accepted. Wire metrics are still protobuf.
+
+This assumes the receiver or trusted authenticated front proxy has correct UTC
+and supplies a fresh Date (and supports HEAD at the metrics path). Stability of
+the producer clock alone cannot establish UTC. Bad future payloads are refused
+BEFORE ingestion so they cannot resurrect when the receiver reaches their old
+stamps, even if the publisher dies after correction. The Date check does not
+repair already ingested poison from an older exporter; inventory/rollout must
+exclude it or retain fail-closed panels until that historical interval passes.
+No deletion of receiver data or local state is authorized here. The extra HEAD
+doubles request count for metrics (not traces); parent must verify real proxy
+compatibility and the unchanged 2% worker overhead gate before enabling it.
 A crash or lock failure between Ledger admission and aggregation may lose an
 observation; export is best-effort, not an atomic delivery/outbox guarantee.
 
@@ -538,7 +572,10 @@ Origin, admitted names and loss totals are retained; `clock_reanchors` counts
 recoveries and each logs a warning. One or two transient 24h spikes recover
 immediately on normal time; <=1h steps remain within the explicit tolerance.
 A stable but incorrect UTC clock can be accepted after 15m: stability is not clock
-synchronization. Receiver gates also require end <= time()+60; backwards/future
+synchronization. The worker's receiver-Date admission rejects these payloads
+before ingestion; source stability plus a future-end query gate alone cannot
+stop old future samples reappearing a day later. Receiver gates also require
+end <= time()+60; backwards/future
 request refusals are logged. No origin reset is authorized.
 Legacy canonical state with nonempty retired bucket admissions or over 90 names is
 refused untouched. Compatible fixed-gauge predecessors retain origin, names and

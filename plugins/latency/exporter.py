@@ -12,6 +12,8 @@ import queue
 import re
 import stat
 import threading
+import time
+from email.utils import parsedate_to_datetime
 from urllib.parse import urlsplit, urlunsplit
 from urllib.request import Request, build_opener, HTTPRedirectHandler, ProxyHandler
 
@@ -120,26 +122,59 @@ class NoRedirect(HTTPRedirectHandler):
         return None
 
 
+def _receiver_clock_allows(opener, url, headers, envelope):
+    """One authenticated HEAD, no retry/cache; refuse unsafe delivery stamps.
+
+    A stable producer clock is not necessarily UTC. Check against the receiver
+    BEFORE ingestion, so a future sample cannot resurrect a day later. Permit
+    at most 120s queue age and 5s forward skew (HTTP Date has second precision).
+    The configured receiver/proxy must supply its trustworthy UTC Date.
+    """
+    before = time.monotonic()
+    clock_headers = {k: v for k, v in headers.items() if k == 'Authorization'}
+    with opener.open(Request(url, headers=clock_headers, method='HEAD'), timeout=2) as response:
+        date = response.headers.get('Date', '')
+        if response.status != 200 or ',' not in date or date.count(',') != 1:
+            return False
+        stamp = parsedate_to_datetime(date)
+        if stamp.tzinfo is None:
+            return False
+        receiver_now = stamp.timestamp()
+    if time.monotonic() - before > 2.5:
+        return False
+    stamps = []
+    for resource in envelope['resourceMetrics']:
+        for scope in resource['scopeMetrics']:
+            for metric in scope['metrics']:
+                kind = next(k for k in ('gauge', 'histogram', 'exponentialHistogram') if k in metric)
+                stamps.extend(int(p['timeUnixNano']) / 1e9 for p in metric[kind]['dataPoints'])
+    return bool(stamps) and all(receiver_now - 120 <= at <= receiver_now + 5 for at in stamps)
+
+
 def _run():
     opener = build_opener(ProxyHandler({}), NoRedirect)
     while True:
         url, body, token_file = _queue.get()
         try:
             headers = {'Content-Type': 'application/json'}
-            if urlsplit(url).path.endswith('/v1/metrics'):
-                from .otlp_metrics import encode
-                if body.startswith(b'{'):
-                    body = encode(json.loads(body))
-                headers['Content-Type'] = 'application/x-protobuf'
             if token_file:
                 token = read_token(token_file)
                 if token is None:
                     continue  # never fall back to unauthenticated export
                 headers['Authorization'] = 'Bearer ' + token
+            if urlsplit(url).path.endswith('/v1/metrics'):
+                from .otlp_metrics import encode
+                envelope = json.loads(body)  # no unchecked pre-encoded bypass
+                if not _receiver_clock_allows(opener, url, headers, envelope):
+                    _LOG.warning('metric delivery refused: receiver clock unavailable or timestamp outside freshness bounds')
+                    continue
+                body = encode(envelope)
+                headers['Content-Type'] = 'application/x-protobuf'
             request = Request(url, data=body, headers=headers, method='POST')
             with opener.open(request, timeout=2) as response:
                 response.read(1024)
         except Exception as error:
+            _LOG.warning('OTLP delivery failed; snapshot discarded without retry')
             close = getattr(error, 'close', None)  # HTTPError owns the socket
             if callable(close):
                 close()
@@ -276,7 +311,7 @@ def export_canonical(store, now):
             return False
         from . import canonical
         until = int(now // 60) * 60
-        body = canonical.encode(canonical.payload(canonical.snapshot(store, until, now)))
+        body = json.dumps(canonical.payload(canonical.snapshot(store, until, now)), separators=(',', ':'), allow_nan=False).encode()
         # One bounded queue item per complete snapshot; no partial chunk success.
         return _submit(endpoint, body, target[1])
     except Exception:
