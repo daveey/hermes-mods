@@ -109,7 +109,8 @@ def test_aurora_throughput_store_never_creates_sqlite(tmp_path: Path, monkeypatc
         monkeypatch.setenv("HERMES_AURORA_CP_URL", f"http://127.0.0.1:{port}")
         monkeypatch.setenv("HERMES_AURORA_STORE_NAMESPACE", "tp_unit")
 
-        sqlite_path = tmp_path / "never_created" / "series.sqlite"
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+        sqlite_path = tmp_path / "cache" / "throughput" / "series.sqlite"
         st = store_mod.Store(sqlite_path)
         st.observe_counter("hub", "messages", 6000, 10.0, at=6010.0)
         st.observe_counter("hub", "messages", 6120, 30.0, at=6130.0)
@@ -125,6 +126,14 @@ def test_aurora_throughput_store_never_creates_sqlite(tmp_path: Path, monkeypatc
     finally:
         server.shutdown()
         server.server_close()
+
+
+@pytest.mark.parametrize('flag', ['HERMES_AURORA_THROUGHPUT', 'HERMES_AURORA_STORES_FORCE'])
+def test_force_cannot_enroll_arbitrary_series_path(tmp_path, monkeypatch, flag):
+    monkeypatch.setenv('HERMES_HOME', str(tmp_path))
+    monkeypatch.setenv(flag, '1')
+    monkeypatch.setenv('HERMES_AURORA_CP_URL', 'http://127.0.0.1:1')
+    assert store_mod._aurora_throughput_config(tmp_path / 'fixture-series.sqlite') is None
 
 
 def test_sampler_skips_sqlite_state_db_under_aurora_primary(tmp_path: Path, monkeypatch):

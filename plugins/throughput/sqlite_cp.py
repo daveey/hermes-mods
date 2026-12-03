@@ -15,11 +15,19 @@ from pathlib import Path
 @lru_cache(maxsize=None)
 def _load(relative):
     path = Path(__file__).resolve().parents[1] / relative
-    spec = importlib.util.spec_from_file_location('_sqlite_cp_' + path.stem, path)
+    import uuid
+    spec = importlib.util.spec_from_file_location('_sqlite_cp_' + path.stem + '_' + uuid.uuid4().hex, path)
     if spec is None or spec.loader is None:
         raise ImportError('Cannot load CP store adapter: ' + str(path))
     mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
+    import sys
+    sys.modules[spec.name] = mod
+    try:
+        spec.loader.exec_module(mod)
+    except BaseException:
+        if sys.modules.get(spec.name) is mod:
+            sys.modules.pop(spec.name, None)
+        raise
     return mod
 
 
