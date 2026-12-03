@@ -927,22 +927,22 @@ export function buildBatchResolvePrompt(rows, { now = Date.now() / 1000 } = {}) 
 }
 
 async function sendResolveToSession(sessionId, prompt) {
-  if (!sessionId || !prompt) return false
+  if (!sessionId || !prompt) return null
   try {
     const sent = host.composer?.submit?.(sessionId, prompt)
-    if (sent) return true
+    if (sent) return 'submitted'
   } catch {}
   try {
     if (typeof host.composer?.setDraft === 'function') {
       await host.composer.setDraft(sessionId, prompt)
       host.composer?.focus?.(sessionId)
       host.notify?.({ kind: 'info', message: 'Prompt placed in composer — press Enter to send.' })
-      return true
+      return 'drafted'
     }
   } catch (e) {
     host.notify?.({ kind: 'error', message: `Could not hand off to session: ${e?.message || e}` })
   }
-  return false
+  return null
 }
 
 const aiDiamondSvg = () => jsx('svg', {
@@ -1132,6 +1132,12 @@ export function renderModel(model, { onChoose, onReply, onRetry, onAction, onRes
   const isExpanded = key => !!(expandedKeys && (typeof expandedKeys.has === 'function' ? expandedKeys.has(key) : expandedKeys.includes?.(key)))
   const isResolving = key => !!(resolvingKeys && (typeof resolvingKeys.has === 'function' ? resolvingKeys.has(key) : resolvingKeys.includes?.(key)))
 
+  const handleRowToggle = key => {
+    if (!onToggleExpand) return
+    if (typeof window !== 'undefined' && window.getSelection?.()?.toString()) return
+    onToggleExpand(key)
+  }
+
   const resolveDiamondBtn = (row, section, anom) => {
     if (section === 'done' || !onResolve) return null
     const resolving = isResolving(row.key)
@@ -1268,7 +1274,7 @@ export function renderModel(model, { onChoose, onReply, onRetry, onAction, onRes
     return withMenu(row, jsxs('article', { 'data-panel-row': row.key, 'data-line-row': '', 'data-waiting-row': b.kind,
       'data-deferred': deferred ? '' : undefined,
       'data-last-known': historical ? '' : undefined, title: hover,
-      onClick: onToggleExpand ? () => onToggleExpand(row.key) : undefined,
+      onClick: onToggleExpand ? () => handleRowToggle(row.key) : undefined,
       style: { display: 'grid', gridTemplateColumns: diamond ? '12px minmax(0,1fr) 64px 22px' : '12px minmax(0,1fr) 64px', columnGap: 8, rowGap: 2, alignItems: 'start', padding: accentBorder ? '3px 4px 3px 6px' : '3px 4px', borderLeft: accentBorder, fontSize: 13, minWidth: 0, cursor: onToggleExpand ? 'pointer' : undefined }, children: [
       jsx('span', { 'aria-hidden': true, 'data-row-pip': 'waiting', 'data-wait-kind': row.wait_kind || undefined, 'data-wait-category': waitCategory(row) || undefined,
         ...(own ? { 'data-open-own-card': '', title: 'Double-click to open card', onDoubleClick: e => { e.stopPropagation(); onAction?.(row, own) } } : {}),
@@ -1339,7 +1345,7 @@ export function renderModel(model, { onChoose, onReply, onRetry, onAction, onRes
       detail.slice(hit.index + hit.text.length)] : detail
     const hover = [title, ...(row.details || [])].join('\n')
     return withMenu(row, jsxs('article', { 'data-panel-row': row.key, 'data-line-row': '',
-      onClick: onToggleExpand && section !== 'done' ? () => onToggleExpand(row.key) : undefined,
+      onClick: onToggleExpand && section !== 'done' ? () => handleRowToggle(row.key) : undefined,
       style: { display: 'grid', gridTemplateColumns: '12px minmax(0,1fr) auto', columnGap: 8, alignItems: 'start', padding: '3px 4px', fontSize: 13, minWidth: 0, cursor: onToggleExpand && section !== 'done' ? 'pointer' : undefined }, children: [
       // The state box always draws (light blue for CI/clock, purple for deploy): the ETA readout sits at the far
       // right of a wide panel, so dropping the box left a delivery wait with no colour at all.
@@ -1359,7 +1365,7 @@ export function renderModel(model, { onChoose, onReply, onRetry, onAction, onRes
         // An answered ask: one status line on its own card ("Done · delivers when this turn ends"); gone once delivered.
         row.decision?.text && jsx('div', { 'data-decision-status': row.decision.request_id || '', role: 'status', style: { ...muted, overflowWrap: 'anywhere' }, children: row.decision.text })
       ] }),
-      jsxs('span', { style: { display: 'flex', gap: 6, paddingTop: 1, alignItems: 'center' }, children: [eta, ...operatorButtons(row, section), ...openLinks(row, own, hit ? linked : null), diamond] })
+      jsxs('span', { onClick: e => e.stopPropagation(), style: { display: 'flex', gap: 6, paddingTop: 1, alignItems: 'center' }, children: [eta, ...operatorButtons(row, section), ...openLinks(row, own, hit ? linked : null), diamond] })
     ] }, row.key))
   }
   // The backend owns parent/depth. Keep classification/counts on the original
@@ -1415,48 +1421,62 @@ export function renderModel(model, { onChoose, onReply, onRetry, onAction, onRes
     }
     waitingRoots.sort((a, b) => rank(a) - rank(b))
   }
-  // Live session momentum & anomaly rollup (combines backend health + live wait-duration thresholds).
+  // Live session momentum & anomaly rollup using mutually exclusive buckets so chip counts
+  // and segmented progress bar widths never double-count or exceed 100%.
   const openEntries = entries.filter(e => e.section !== 'done')
-  let liveLooping = 0, liveStalled = 0
+  let needsYouCount = 0, liveLooping = 0, liveStalled = 0, healthyRunning = 0, healthyWaiting = 0
   for (const e of openEntries) {
+    if (e.section === 'needs_you') { needsYouCount++; continue }
     const a = rowAnomaly(e.row, e.section, now, e.section === 'waiting' && isDeferredWait(e.row, now))
     if (a.state === 'looping') liveLooping++
-    else if (a.state !== 'ok') liveStalled++
+    else if (a.state !== 'ok' || e.section === 'stuck') liveStalled++
+    else if (e.section === 'running') healthyRunning++
+    else healthyWaiting++
   }
   const mom = model.header.momentum || {}
   const doneTotal = Number.isFinite(mom.done) ? mom.done : model.sections.done.length
-  const openTotal = Number.isFinite(mom.open) ? mom.open : openEntries.length
+  const openTotal = openEntries.length
   const allTotal = doneTotal + openTotal
   const lastProgressAt = Number.isFinite(mom.last_progress_at) && mom.last_progress_at > 0 && mom.last_progress_at <= now ? mom.last_progress_at : null
   const lastProgressText = lastProgressAt ? formatClockText([{ timestamp: lastProgressAt, format: 'ago' }], now) : null
-  const attentionTotal = model.sections.needs_you.length + liveLooping + liveStalled
-  const healthyTotal = Math.max(0, openTotal - attentionTotal)
-  const matchesFilter = entry => {
-    if (filterMode === 'all' || entry.section === 'done') return true
+  const attentionTotal = needsYouCount + liveLooping + liveStalled
+  const healthyTotal = healthyRunning + healthyWaiting
+  const activeFilter = openTotal >= 4 ? filterMode : 'all'
+  const entryNeedsAttention = entry => {
     const a = rowAnomaly(entry.row, entry.section, now, entry.section === 'waiting' && isDeferredWait(entry.row, now))
-    const isAttn = entry.section === 'needs_you' || entry.section === 'stuck' || a.state !== 'ok'
-    return filterMode === 'attention' ? isAttn : !isAttn
+    return entry.section === 'needs_you' || entry.section === 'stuck' || a.state !== 'ok'
+  }
+  const subtreeNeedsAttention = (entry, visited = new Set()) => {
+    if (visited.has(entry.row.key)) return false
+    if (entryNeedsAttention(entry)) return true
+    const next = new Set([...visited, entry.row.key])
+    return (children.get(entry.row.key) || []).some(child => subtreeNeedsAttention(child, next))
+  }
+  const matchesFilter = entry => {
+    if (activeFilter === 'all' || entry.section === 'done') return true
+    const hasAttn = subtreeNeedsAttention(entry)
+    return activeFilter === 'attention' ? hasAttn : !hasAttn
   }
   const momentumStrip = !collapsed && allTotal > 0 && (() => {
     const pct = n => `${Math.max(0, Math.min(100, (n / allTotal) * 100)).toFixed(1)}%`
     const verdictParts = []
-    if (model.sections.needs_you.length) verdictParts.push(`${model.sections.needs_you.length} needs you`)
+    if (needsYouCount) verdictParts.push(`${needsYouCount} needs you`)
     if (liveLooping) verdictParts.push(`↻ ${liveLooping} looping`)
     if (liveStalled) verdictParts.push(`⚠ ${liveStalled} stalled`)
-    const verdictColor = (model.sections.needs_you.length || liveLooping) ? ALERT_TEXT
+    const verdictColor = (needsYouCount || liveLooping) ? ALERT_TEXT
       : liveStalled ? SECTION_COLOR.waiting
-      : model.sections.running.length ? SECTION_COLOR.ready
+      : healthyRunning ? SECTION_COLOR.ready
       : DELIVERY_COLOR
     const verdictText = verdictParts.length ? verdictParts.join(' · ')
-      : model.sections.running.length ? `Making progress · ${model.sections.running.length} running`
+      : healthyRunning ? `Making progress · ${healthyRunning} running`
       : openTotal ? 'Waiting cleanly' : 'All done'
     const filterChip = (id, text, count) => jsx('button', {
       type: 'button', 'data-filter-chip': id,
       onClick: () => onFilterChange(id),
       style: {
         border: 0, borderRadius: 4, padding: '1px 6px', fontSize: 10.5, font: 'inherit', cursor: 'pointer',
-        background: filterMode === id ? 'color-mix(in srgb, var(--foreground) 12%, transparent)' : 'transparent',
-        color: filterMode === id ? 'var(--foreground)' : 'var(--muted-foreground)', fontWeight: filterMode === id ? 600 : 400
+        background: activeFilter === id ? 'color-mix(in srgb, var(--foreground) 12%, transparent)' : 'transparent',
+        color: activeFilter === id ? 'var(--foreground)' : 'var(--muted-foreground)', fontWeight: activeFilter === id ? 600 : 400
       },
       children: `${text} ${count}`
     }, id)
@@ -1472,10 +1492,10 @@ export function renderModel(model, { onChoose, onReply, onRetry, onAction, onRes
       ] }),
       jsxs('div', { 'aria-hidden': true, style: { height: 3, width: '100%', borderRadius: 99, overflow: 'hidden', display: 'flex', background: 'color-mix(in srgb, var(--foreground) 10%, transparent)' }, children: [
         doneTotal > 0 && jsx('span', { style: { width: pct(doneTotal), background: SECTION_COLOR.ready } }),
-        model.sections.running.length > 0 && jsx('span', { style: { width: pct(model.sections.running.length), background: `color-mix(in srgb, ${SECTION_COLOR.ready} 55%, transparent)` } }),
-        healthyTotal > model.sections.running.length && jsx('span', { style: { width: pct(healthyTotal - model.sections.running.length), background: DELIVERY_COLOR } }),
+        healthyRunning > 0 && jsx('span', { style: { width: pct(healthyRunning), background: `color-mix(in srgb, ${SECTION_COLOR.ready} 55%, transparent)` } }),
+        healthyWaiting > 0 && jsx('span', { style: { width: pct(healthyWaiting), background: DELIVERY_COLOR } }),
         liveStalled > 0 && jsx('span', { style: { width: pct(liveStalled), background: SECTION_COLOR.waiting } }),
-        (liveLooping + model.sections.needs_you.length) > 0 && jsx('span', { style: { width: pct(liveLooping + model.sections.needs_you.length), background: ALERT_TEXT } })
+        (liveLooping + needsYouCount) > 0 && jsx('span', { style: { width: pct(liveLooping + needsYouCount), background: ALERT_TEXT } })
       ] })
     ] })
   })()
@@ -2196,15 +2216,15 @@ export function Panel() {
     }),
     onResolve: (row, { section = 'waiting', note = '' } = {}) => {
       const prompt = buildResolvePrompt(row, { note, section })
-      void sendResolveToSession(route.session, prompt).then(ok => {
-        if (ok) markResolving([row.key])
+      void sendResolveToSession(route.session, prompt).then(outcome => {
+        if (outcome === 'submitted') markResolving([row.key])
       })
     },
     onResolveBatch: entries => {
       if (!entries?.length) return
       const prompt = buildBatchResolvePrompt(entries)
-      void sendResolveToSession(route.session, prompt).then(ok => {
-        if (ok) markResolving(entries.map(e => e.row.key))
+      void sendResolveToSession(route.session, prompt).then(outcome => {
+        if (outcome === 'submitted') markResolving(entries.map(e => e.row.key))
       })
     },
     onToggle: () => { writeCollapsed(scope, collapsed ? null : attentionKeys(model)); tick(v => v + 1) },

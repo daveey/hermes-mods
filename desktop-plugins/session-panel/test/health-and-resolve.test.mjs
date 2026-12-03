@@ -176,3 +176,58 @@ test('renderModel renders momentum bar, anomaly badges, compact AI diamond, clea
 
   unmount()
 })
+
+test('review regressions: no double-count on needs_you+looping, no filter trap <4, nested attention child kept, lineRow buttons stop propagation', async () => {
+  const m = sampleModel()
+  // Add a needs_you row that ALSO has health.state === 'looping' + a stuck card with Release/Archive buttons
+  m.sections.needs_you.push({
+    id: 't_ny', key: 'local:default:default:t_ny', kind: 'card', source: 'card', status: 'blocked',
+    title: 'Approve rotation', detail: '', details: [], actions: [], options: [],
+    health: { state: 'looping', label: 'Looping · 3 failed', attempts: ['fail', 'fail', 'fail'], recent_events: [] }
+  })
+  m.sections.stuck.push({
+    id: 't_st', key: 'local:default:default:t_st', kind: 'card', source: 'card', status: 'blocked',
+    title: 'Stuck card', detail: 'stalled', details: [], actions: [],
+    health: { state: 'stuck', label: 'Stuck', attempts: [], recent_events: [] }
+  })
+  // Make t_overdue healthy (5m old) while its nested child t_child is looping
+  m.sections.waiting[1].waiting_since = NOW - 300
+  m.sections.waiting[2].health = { state: 'looping', label: 'Looping · 2 failed', attempts: ['fail', 'fail'], recent_events: [] }
+
+  const toggled = []
+  const actions = []
+  const { container, unmount } = paint(renderModel(m, {
+    now: NOW, vouched: true,
+    filterMode: 'attention', onFilterChange: () => {},
+    onToggleExpand: k => toggled.push(k),
+    onAction: (row, act) => actions.push(act.kind)
+  }))
+  await flush()
+
+  // 5 open rows total: t_ny (needs_you), t_st (stuck), t_loop (looping), t_child (looping), t_overdue (healthy)
+  // Attention chip must be 4 (never 5 from double-counting t_ny), Healthy chip must be 1
+  assert.equal(container.querySelector('[data-filter-chip="all"]').textContent, 'All 5')
+  assert.equal(container.querySelector('[data-filter-chip="attention"]').textContent, 'Attention 4')
+  assert.equal(container.querySelector('[data-filter-chip="healthy"]').textContent, 'Healthy 1')
+
+  // Healthy parent t_overdue must stay visible under Attention because its nested child t_child is looping
+  assert.ok(container.querySelector('[data-tree-node="local:default:default:t_overdue"]'))
+  assert.ok(container.querySelector('[data-tree-node="local:default:default:t_child"]'))
+
+  // Clicking Release on stuck lineRow must fire operator_release without toggling row expand
+  const releaseBtn = container.querySelector('[data-operator-release="t_st"]')
+  assert.ok(releaseBtn)
+  releaseBtn.click()
+  assert.deepEqual(actions, ['operator_release'])
+  assert.equal(toggled.length, 0)
+  unmount()
+
+  // When openTotal drops below 4 while filterMode is 'attention', healthy rows must still show (no filter trap)
+  const small = sampleModel()
+  small.sections.waiting = [small.sections.waiting[1]]
+  small.sections.waiting[0].waiting_since = NOW - 300 // healthy
+  const res2 = paint(renderModel(small, { now: NOW, vouched: true, filterMode: 'attention', onFilterChange: () => {} }))
+  await flush()
+  assert.ok(res2.container.querySelector('[data-tree-node="local:default:default:t_overdue"]'), 'healthy row visible when openTotal < 4')
+  res2.unmount()
+})
