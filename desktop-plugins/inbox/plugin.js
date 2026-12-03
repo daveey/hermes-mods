@@ -201,21 +201,33 @@ export function posterShort(poster) {
   return str(poster).split('·')[0].trim()
 }
 
-/** Flatten per-gateway answers into one list: unread first, then newest, deduped across gateways. */
-export function mergeItems(answers) {
+function mergeByKey(answers, pickArray, mapEntry) {
   const seen = new Set()
   const out = []
-  for (const { gateway, profile, items } of answers || []) {
-    for (const item of Array.isArray(items) ? items : []) {
-      const sid = str(item && item.session_id).trim()
-      const itemKey = str(item && item.key).trim()
-      const key = itemKey || sid
-      if (!sid || seen.has(key)) continue
-      seen.add(key)
-      out.push({ ...item, session_id: sid, gateway, profile: item.profile || profile || 'default' })
+  for (const ans of answers || []) {
+    const list = pickArray(ans)
+    for (const raw of Array.isArray(list) ? list : []) {
+      const mapped = mapEntry(raw, ans)
+      if (!mapped || !mapped.key || seen.has(mapped.key)) continue
+      seen.add(mapped.key)
+      out.push(mapped.value)
     }
   }
-  return out.sort((a, b) => Number(!!b.unread) - Number(!!a.unread) || Number(b.updated_at) - Number(a.updated_at))
+  return out
+}
+
+/** Flatten per-gateway answers into one list: unread first, then newest, deduped across gateways. */
+export function mergeItems(answers) {
+  return mergeByKey(
+    answers,
+    a => a?.items,
+    (item, { gateway, profile }) => {
+      const sid = str(item && item.session_id).trim()
+      const key = str(item && item.key).trim() || sid
+      if (!sid) return null
+      return { key, value: { ...item, session_id: sid, gateway, profile: item.profile || profile || 'default' } }
+    }
+  ).sort((a, b) => Number(!!b.unread) - Number(!!a.unread) || Number(b.updated_at) - Number(a.updated_at))
 }
 
 /** Global deduplication key for an Aurora ask or card hold across gateways. */
@@ -230,44 +242,44 @@ export function askDedupeKey(ask) {
 
 /** Flatten per-gateway Aurora asks, deduplicating globally by ask_id || card_id || requestId. */
 export function mergeAsks(answers) {
-  const seen = new Set()
-  const out = []
-  for (const { gateway, profile, asks } of answers || []) {
-    for (const ask of Array.isArray(asks) ? asks : []) {
-      if (!ask || typeof ask !== 'object') continue
+  return mergeByKey(
+    answers,
+    a => a?.asks,
+    (ask, { gateway, profile }) => {
+      if (!ask || typeof ask !== 'object') return null
       const dedupe = askDedupeKey(ask) || `${gateway}:${str(ask.session_id)}`
-      if (!dedupe || seen.has(dedupe)) continue
-      seen.add(dedupe)
-      out.push({
-        ...ask,
-        gateway: ask.gateway || gateway || LOCAL,
-        profile: ask.profile || ask.owner?.profile || profile || 'default'
-      })
+      return {
+        key: dedupe,
+        value: {
+          ...ask,
+          gateway: ask.gateway || gateway || LOCAL,
+          profile: ask.profile || ask.owner?.profile || profile || 'default'
+        }
+      }
     }
-  }
-  return out
+  )
 }
 
 /** Flatten per-gateway active `pr` social sessions, deduped globally by session_id. */
 export function mergeSocialSessions(answers) {
-  const seen = new Set()
-  const out = []
-  for (const { gateway, profile, social_sessions: socialSessions } of answers || []) {
-    for (const s of Array.isArray(socialSessions) ? socialSessions : []) {
-      if (!s || typeof s !== 'object') continue
+  return mergeByKey(
+    answers,
+    a => a?.social_sessions,
+    (s, { gateway, profile }) => {
+      if (!s || typeof s !== 'object') return null
       const sid = str(s.session_id || s.id).trim()
-      const gw = s.gateway || gateway || LOCAL
-      if (!sid || seen.has(sid)) continue
-      seen.add(sid)
-      out.push({
-        ...s,
-        session_id: sid,
-        gateway: gw,
-        profile: s.profile || profile || 'default'
-      })
+      if (!sid) return null
+      return {
+        key: sid,
+        value: {
+          ...s,
+          session_id: sid,
+          gateway: s.gateway || gateway || LOCAL,
+          profile: s.profile || profile || 'default'
+        }
+      }
     }
-  }
-  return out
+  )
 }
 
 /** Owner route for an item on another gateway; null = the routed gateway. */
@@ -2697,99 +2709,14 @@ export function RowActions({ store, item }) {
 }
 
 export function Section({ store }) {
-  const items = useValue(store.$items)
-  const asks = useValue(store.$asks)
-  const socialSessions = useValue(store.$socialSessions)
   const attention = useValue(store.$attention)
   const open = useValue(store.$open)
   const focused = useValue(host.state.focusedStoredSessionId)
   const [visible, setVisible] = useState(FIRST)
 
-  // Preserve exact legacy behavior when asks & socialSessions are empty, while keeping Open Attention Inbox reachable.
-  if (!asks.length && !socialSessions.length) {
-    if (!items.length) {
-      return jsx(SidebarSection, {
-        label: 'Inbox',
-        open,
-        onToggle: () => store.setOpen(!open),
-        children: [
-          jsx(
-            SidebarSectionRow,
-            {
-              label: 'Open Attention Inbox',
-              icon: 'inbox',
-              meta: '0 total',
-              tip: 'Open full-page Unified Attention Inbox (/attention)',
-              onSelect: () => host.navigate?.(ATTENTION_PATH)
-            },
-            'open-attention-inbox'
-          ),
-          jsx(
-            SidebarSectionRow,
-            {
-              label: 'Nothing to review',
-              muted: true,
-              tip: 'Hermes posts proposals of work here (inbox_post)',
-              onSelect: () => void store.refresh()
-            },
-            'inbox-empty'
-          )
-        ]
-      })
-    }
-    const unread = items.filter(i => i.unread).length
-    return jsx(SidebarSection, {
-      label: 'Inbox',
-      count: unread || items.length,
-      open,
-      onToggle: () => store.setOpen(!open),
-      hiddenCount: Math.max(0, items.length - visible),
-      loadMoreStep: STEP,
-      onLoadMore: () => setVisible(n => n + STEP),
-      children: items.slice(0, visible).map(item => {
-        const who = posterShort(item.poster)
-        return jsx(
-          SidebarSectionRow,
-          {
-            label: item.title || 'Untitled proposal',
-            tip: [item.title, item.poster && `from ${item.poster}`, item.hub && `on ${item.hub.gateway} (offline) · ${syncedAgo(item.hub.synced_at)} · actions go through hub-sync`].filter(Boolean).join(' — '),
-            accentColor: item.unread ? 'var(--accent)' : 'var(--ui-text-tertiary)',
-            strong: !!item.unread,
-            muted: !!item.hub,
-            icon: item.hub ? (isPending(item) ? 'sync' : 'cloud') : undefined,
-            active: focused === item.session_id,
-            meta: item.hub ? rowMeta(item) : [ago(item.updated_at), who].filter(Boolean).join(' · '),
-            actions: jsx(RowActions, { store, item }),
-            onSelect: () => store.open(item)
-          },
-          `${item.gateway}:${item.session_id}`
-        )
-      })
-    })
-  }
-
   const urgentCount = attention.filter(e => e.unread || e.kind === 'ask').length || attention.length
-  return jsx(SidebarSection, {
-    label: 'Inbox',
-    count: urgentCount,
-    open,
-    onToggle: () => store.setOpen(!open),
-    hiddenCount: Math.max(0, attention.length - visible),
-    loadMoreStep: STEP,
-    onLoadMore: () => setVisible(n => n + STEP),
-    children: [
-      jsx(
-        SidebarSectionRow,
-        {
-          label: 'Open Attention Inbox',
-          icon: 'inbox',
-          meta: `${attention.length} total`,
-          tip: 'Open full-page Unified Attention Inbox (/attention)',
-          onSelect: () => host.navigate?.(ATTENTION_PATH)
-        },
-        'open-attention-inbox'
-      ),
-      ...attention.slice(0, visible).map(entry => {
+  const rows = attention.length
+    ? attention.slice(0, visible).map(entry => {
         if (entry.kind === 'inbox' && entry.category !== 'tweets') {
           const item = entry.raw
           const who = posterShort(item.poster)
@@ -2824,6 +2751,40 @@ export function Section({ store }) {
           entry.uid
         )
       })
+    : [
+        jsx(
+          SidebarSectionRow,
+          {
+            label: 'Nothing to review',
+            muted: true,
+            tip: 'Hermes posts asks, social drafts, and proposals here',
+            onSelect: () => void store.refresh()
+          },
+          'inbox-empty'
+        )
+      ]
+
+  return jsx(SidebarSection, {
+    label: 'Inbox',
+    ...(urgentCount > 0 ? { count: urgentCount } : {}),
+    open,
+    onToggle: () => store.setOpen(!open),
+    hiddenCount: Math.max(0, attention.length - visible),
+    loadMoreStep: STEP,
+    onLoadMore: () => setVisible(n => n + STEP),
+    children: [
+      jsx(
+        SidebarSectionRow,
+        {
+          label: 'Open Attention Inbox',
+          icon: 'inbox',
+          meta: `${attention.length} total`,
+          tip: 'Open full-page Unified Attention Inbox (/attention)',
+          onSelect: () => host.navigate?.(ATTENTION_PATH)
+        },
+        'open-attention-inbox'
+      ),
+      ...rows
     ]
   })
 }
@@ -3327,6 +3288,16 @@ export function AttentionQueueRow({ entry, active, onSelect }) {
   })
 }
 
+function nuanceSubmitChoice(entry, text) {
+  const rec = entry.recommended || {}
+  const fallbackId = rec.action === 'open_nuance' ? 'answer' : rec.id
+  return {
+    id: rec.choice_id || fallbackId || 'answer',
+    action: rec.action === 'open_nuance' ? 'answer' : rec.action,
+    answerText: text
+  }
+}
+
 export function AttentionCardDetail({ store, entry }) {
   const busy = useValue(store.$busy)
   const selected = useValue(store.$selected)
@@ -3532,12 +3503,7 @@ export function AttentionCardDetail({ store, entry }) {
                       store.$nuanceDraft.set(null)
                     } else if (e.key === 'Enter' && !e.isComposing && str(draft.value).trim()) {
                       e.preventDefault()
-                      const rec = entry.recommended || {}
-                      void store.decideAsk(entry, {
-                        id: rec.choice_id || (rec.action === 'open_nuance' ? 'answer' : rec.id) || 'answer',
-                        action: rec.action === 'open_nuance' ? 'answer' : rec.action,
-                        answerText: str(draft.value).trim()
-                      })
+                      void store.decideAsk(entry, nuanceSubmitChoice(entry, str(draft.value).trim()))
                     }
                   }
                 }),
@@ -3547,14 +3513,7 @@ export function AttentionCardDetail({ store, entry }) {
                   'data-action': 'submit-nuance',
                   style: ACCENT,
                   disabled: disabled || !str(draft.value).trim(),
-                  onClick: () => {
-                    const rec = entry.recommended || {}
-                    void store.decideAsk(entry, {
-                      id: rec.choice_id || (rec.action === 'open_nuance' ? 'answer' : rec.id) || 'answer',
-                      action: rec.action === 'open_nuance' ? 'answer' : rec.action,
-                      answerText: str(draft.value).trim()
-                    })
-                  },
+                  onClick: () => void store.decideAsk(entry, nuanceSubmitChoice(entry, str(draft.value).trim())),
                   children: 'Send & Unblock'
                 }),
                 jsx('button', {

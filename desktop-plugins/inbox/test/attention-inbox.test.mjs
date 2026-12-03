@@ -808,5 +808,17 @@ test('signal hygiene: cross-gateway global dedup and clean non-repetitive open a
   releaseHung?.({ items: [] })
   progStore.dispose()
 
+  // Unified Section renders Open Attention Inbox + proposal row actions even when asks & socialSessions are empty
+  store.$asks.set([])
+  store.$socialSessions.set([])
+  store.$items.set([
+    { session_id: 'prop-only-1', key: 'prop-only-1', type: 'proposal', title: 'Proposal only item', unread: true, updated_at: 300 }
+  ])
+  const propSec = render(m.Section({ store }))
+  const propOpenRow = all(propSec, n => n.type === 'SidebarSectionRow' && n.props?.label === 'Open Attention Inbox')[0]
+  assert.ok(propOpenRow, 'Open Attention Inbox row must render when only proposal items exist')
+  const propRow = all(propSec, n => n.type === 'SidebarSectionRow' && n.props?.label === 'Proposal only item')[0]
+  assert.ok(propRow && propRow.props?.actions, 'Proposal row still exposes inline RowActions')
+
   store.dispose()
 })
