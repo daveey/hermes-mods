@@ -20,6 +20,8 @@ repos:
     train_branch_prefix: mq/train-          # merge_train: open PRs whose head starts with this are trains
     main_health_workflow: main-health.yml   # optional: its latest completed run on `branch` is the main badge
     local_train_dir: /path/to/trains        # optional, read-only directory of train JSON files
+    train_comment_marker: queue-status     # optional paired settings: machine-readable HTML comment
+    train_bot_login: queue-bot[bot]
     pr_queue_max_age_hours: 48  # pr_queue: PRs older than this without auto-merge are not listed
 poll_interval_active_s: 45
 poll_interval_idle_s: 90
@@ -36,6 +38,26 @@ auto-merge was enabled; other ready PRs are listed but never raise a wait alarm.
 
 GitHub token: `HERMES_MERGE_QUEUES_TOKEN`, `GH_TOKEN`, `GITHUB_TOKEN`, else `gh auth token` (cached for ten minutes,
 never written anywhere or returned by the API).
+
+## Comment-backed train backlog
+
+For `merge_train`, configure both `train_comment_marker` and `train_bot_login` to count original waiting PRs
+rather than CI candidate PRs. A trusted comment contains `<!-- queue-status {"pr": 7, "state": "queued",
+"done": false, "lane": "priority", "position": "position 2 in lane priority", "hold_kind": null, "train": null} -->`.
+Queued, held and testing PRs count once; `done: true` excludes them. `train` identifies an active candidate; held
+reasons come from the first line of `reason` (or `message`). The latest edited trusted status determines state,
+while the earliest trusted status comment creation determines wait start, not PR creation or last edit. GitHub
+GraphQL bot logins omit `[bot]`; both spellings are accepted. Entries sort by lane and numeric lane position,
+with active candidates first and unpositioned held items last within their lane. CI candidate PRs remain in
+`train_candidates` and the separate **Testing now** section, never added to the backlog count. Without these
+settings existing mode behavior is unchanged.
+
+The collector reads all open PRs on the configured base branch through repository connections, not search
+(commenter search can omit edited app comments). PRs and comments paginate in batches of 100; long comment
+discussions are paginated together in aliased queries. At most 12 extra GraphQL requests per configured train
+per poll; below 300 API requests remaining, the read is deferred. A failed, incomplete or over-budget read is
+an explicit failed poll: the service retains the last good snapshot and reports stale/error instead of
+publishing a false zero or candidate count as the backlog. No per-PR REST calls are added.
 
 ## API budget
 

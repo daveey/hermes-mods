@@ -22,9 +22,11 @@ from typing import Any, Dict, List, Optional
 try:  # package-relative inside the plugin; flat when tests import modules directly
     from .bottlenecks import detect, runner_pool
     from .github import GitHubError
+    from . import train_backlog
 except ImportError:  # pragma: no cover
     from bottlenecks import detect, runner_pool  # type: ignore
     from github import GitHubError  # type: ignore
+    import train_backlog
 
 MAX_ENTRIES = 50
 MAX_OPEN = 30
@@ -211,6 +213,28 @@ def entries_for(r, mode, node, now) -> List[Dict]:
     return out
 
 
+def backlog_entries(r, prs, now):
+    out = []
+    for p, status, first in train_backlog.statuses(r, prs):
+        state = str(status.get('state') or '')
+        held = bool(status.get('hold_kind')) or state.startswith('held')
+        testing = state.startswith('in line candidate') or bool(status.get('train'))
+        word = 'held' if held else 'testing' if testing else 'queued'
+        position_text = str(status.get('position') or '')
+        match = re.search(r'\bposition\s+(\d+)\b', position_text)
+        position = int(match.group(1)) if match else None
+        e = _entry(p['number'], p.get('title'), p.get('url'), p.get('headRefName'), status.get('head'),
+                   'UNMERGEABLE' if held else 'AWAITING_CHECKS' if testing else 'QUEUED',
+                   parse_ts(first), parse_checks(None), now, position=position)
+        reason = str(status.get('reason') or status.get('message') or state).splitlines()
+        e.update(train_state=word, lane=status.get('lane'), lane_position=position,
+                 position_text=position_text, hold_reason=reason[0][:300] if held and reason else None)
+        out.append(e)
+    out.sort(key=lambda e: (e['lane'] or '', e['lane_position'] if e['lane_position'] is not None else
+                            (-1 if e['train_state'] == 'testing' else 10**9), e['enqueued_at'] or now, e['number']))
+    return out
+
+
 def merge_local_trains(r, entries, now):
     """Optional read-only JSON train descriptions (``local_train_dir``): ``{head_ref?, prs: [n], state?, created_at?}``."""
     if not r.local_train_dir:
@@ -305,6 +329,16 @@ class Collector:
                 repos.append(out)
                 continue
             out['entries'] = entries_for(r, mode, node, now)
+            if mode == 'merge_train' and r.train_comment_marker:
+                out['train_candidates'] = out['entries']
+                # On incomplete inventory, fail this poll so Service retains its last good
+                # snapshot and reports stale/error instead of publishing a false zero depth.
+                prs = train_backlog.read_prs(self.gh, r)
+                # Keep known candidate check rollups, but discover candidates beyond MAX_OPEN too.
+                known = {p['number']: p for p in (node.get('open') or {}).get('nodes') or []}
+                full_node = dict(node, open={'nodes': [known.get(p['number'], p) for p in prs]})
+                out['train_candidates'] = entries_for(r, mode, full_node, now)
+                out['entries'] = backlog_entries(r, prs, now)
             search = data.get(f'm{i}') or {}
             if f'm{i}' not in errs_by_alias:
                 self.merged_since[r.repo] = now
@@ -343,6 +377,7 @@ class Collector:
                                           url=last.get('html_url'), workflow=last.get('name') or r.main_health_workflow,
                                           completed_at=parse_ts(last.get('updated_at')),
                                           running=bool(running))
+        action_entries = out['entries'] + out.get('train_candidates', [])
         active_prev = self.active_runs.get(r.repo, {})
         if not out['entries'] and not active_prev:
             return done
@@ -354,11 +389,11 @@ class Collector:
         # The entries' own unfinished or failed runs first (the runs list can lag behind them), then other active
         # runs (runner starvation), at most MAX_JOB_RUNS per repo.
         wanted: Dict[int, str] = {}
-        for e in out['entries']:
+        for e in action_entries:
             for c in e['checks']['failed'] + e['checks']['running'] + e['checks']['pending']:
                 if c.get('run_id'):
                     wanted.setdefault(c['run_id'], c.get('workflow') or '')
-        heads = {e['head_sha'] for e in out['entries'] if e.get('head_sha')}
+        heads = {e['head_sha'] for e in action_entries if e.get('head_sha')}
         runs.sort(key=lambda x: (x.get('head_sha') not in heads, x.get('created_at') or ''))
         for x in runs:
             wanted.setdefault(x['id'], x.get('name') or '')
@@ -400,7 +435,7 @@ class Collector:
             self.done_runs[r.repo] = set(sorted(done_set)[-250:])
         self.active_runs[r.repo] = active_now
         out['runner_wait'] = runner_wait(jobs.values())
-        for e in out['entries']:
+        for e in action_entries:
             enrich_entry(e, jobs, now)
         return done
 
@@ -431,6 +466,8 @@ def runner_wait(jobs) -> Dict[str, Dict]:
 
 def enrich_entry(e, jobs, now):
     """Pick the entry's failed / slowest running / longest-queued check and its timing segments."""
+    if e.get('train_state') and not e['checks']['total']:
+        return  # waiting for admission is not a stalled CI check
     best, phase = None, None
     for c in e['checks']['all']:
         j = jobs.get(c.get('job_id')) if c.get('job_id') else None

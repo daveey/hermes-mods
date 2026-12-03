@@ -290,15 +290,16 @@ function EntryRow({ e, nowMs, maxS }) {
   const line = checkLine(e)
   const st = pipState(e)
   return h('div', { className: 'hermes-mq-entry', 'data-entry': e.number ?? '' },
-    h('span', { className: 'hermes-mq-pos' }, `#${e.position}`),
+    h('span', { className: 'hermes-mq-pos' }, e.lane_position != null ? `${e.lane || ''} #${e.lane_position}` : e.train_state ? (e.lane || '—') : `#${e.position}`),
     h('span', { className: 'hermes-mq-pr' },
       e.number ? h(Ext, { url: e.url, label: `Open PR ${e.number}` }, `#${e.number}`) : null,
       h('span', { className: 'hermes-mq-prtitle', ...tip(e.title) }, text(e.title, 70)),
       e.candidates?.length ? h('span', { className: 'hermes-mq-cands', ...tip(`Train carries ${e.candidates.map((n) => `#${n}`).join(', ')}`) },
         `${e.candidates.length} PR${e.candidates.length === 1 ? '' : 's'}`) : null),
-    h('span', { className: `hermes-mq-state is-${st}` }, e.stalled ? 'stalled' : STATE_WORD[e.state] || text(e.state, 20).toLowerCase()),
+    h('span', { className: `hermes-mq-state is-${st}` }, e.train_state || (e.stalled ? 'stalled' : STATE_WORD[e.state] || text(e.state, 20).toLowerCase())),
     h('span', { className: `hermes-mq-wait ${e.alarm === false ? '' : waitTone(wait)}` }, fmtDur(wait)),
-    h(Segments, { e, maxS }),
+    e.train_state ? h('span', { className: 'hermes-mq-position-text', ...tip(e.position_text) }, text(e.position_text, 100)) : h(Segments, { e, maxS }),
+    e.hold_reason ? h('div', { className: 'hermes-mq-check is-failed' }, text(e.hold_reason, 300)) : null,
     line ? h('div', { className: `hermes-mq-check is-${e.slowest.phase}` },
       h(Ext, { url: e.slowest.url, label: `Open check ${e.slowest.name}` }, `${line} ↗`)) : null)
 }
@@ -326,6 +327,9 @@ function RepoCard({ r, nowMs, open, onToggle }) {
     r.error ? h('div', { className: 'hermes-mq-error' }, text(r.error, 200)) : null,
     open && r.entries?.length ? h('div', { className: 'hermes-mq-entries' },
       ...r.entries.map((e, i) => h(EntryRow, { key: `${e.number}-${i}`, e, nowMs, maxS }))) : null,
+    open && r.train_candidates?.length ? h('div', { className: 'hermes-mq-testing' },
+      h('div', { className: 'hermes-mq-section' }, 'Testing now'),
+      ...r.train_candidates.map((e, i) => h(EntryRow, { key: `train-${e.number}-${i}`, e, nowMs, maxS }))) : null,
     open && !r.entries?.length && !r.error ? h('div', { className: 'hermes-mq-clear' }, 'Queue is clear.') : null)
 }
 
@@ -505,7 +509,8 @@ export const CSS = `
 .hermes-mq-error{font-size:11px;color:#f85149;margin:3px 0 0 21px}
 .hermes-mq-clear{font-size:11px;color:var(--ui-text-tertiary);margin:3px 0 1px 21px}
 .hermes-mq-entries{display:flex;flex-direction:column;gap:3px;margin:5px 0 2px 21px}
-.hermes-mq-entry{display:grid;grid-template-columns:28px minmax(0,1fr) 72px 50px 120px;align-items:center;gap:6px}
+.hermes-mq-entry{display:grid;grid-template-columns:80px minmax(0,1fr) 72px 50px 120px;align-items:center;gap:6px}
+.hermes-mq-position-text{font-size:10px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--ui-text-tertiary)}
 .hermes-mq-pos{color:var(--ui-text-tertiary);font-variant-numeric:tabular-nums}
 .hermes-mq-pr{display:flex;gap:5px;min-width:0;align-items:center}
 .hermes-mq-prtitle{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--ui-text-secondary)}
