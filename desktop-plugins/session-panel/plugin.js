@@ -342,19 +342,23 @@ export function onFeedEvent(ev) {
       if (!wasLive) void feedCatchUp(target, { full: true })
     } else if (rev > st.rev) {
       if (st.catchUpRev === rev && wasLive) return
-      if (!wasLive) feedLog(`${st.connectionId}/${st.profile} live rev=${rev} heartbeat vouched=${(p.fresh || []).length}`)
+      if (!wasLive) {
+        feedLog(`${st.connectionId}/${st.profile} live rev=${rev} heartbeat vouched=${(p.fresh || []).length}`)
+        st.fresh = []
+      }
       st.liveAt = Date.now()
       st.catchUpRev = rev
-      void feedCatchUp(target)
+      void feedCatchUp(target).finally(() => { if (st.catchUpRev === rev) st.catchUpRev = null })
     }
     return
   }
   if (Number(p.prev) !== st.rev || (Array.isArray(p.sessions) && p.sessions.length)) {
     if (st.catchUpRev === rev && wasLive) return
     if (!wasLive) feedLog(`${st.connectionId}/${st.profile} live rev=${rev} push vouched=${(p.fresh || []).length}`)
+    st.fresh = []
     st.liveAt = Date.now()
     st.catchUpRev = rev
-    void feedCatchUp(target)
+    void feedCatchUp(target).finally(() => { if (st.catchUpRev === rev) st.catchUpRev = null })
     return
   }
   if (!wasLive) feedLog(`${st.connectionId}/${st.profile} live rev=${rev} push vouched=${(p.fresh || []).length}`)

@@ -498,4 +498,28 @@ test('gap/invalidation pushes mark feed live once, deduplicate multi-socket deli
  assert.equal(calls.length, 1)
  release()
  await settle()
+ // Failed gap catch-up clears catchUpRev on settlement so a subsequent push/heartbeat retries instead of wedging.
+ reply = () => { throw Error('timeout') }
+ push({ prev: 8, rev: 9, fresh: ['S1'] })
+ await settle(); await settle()
+ assert.equal(calls.length, 2)
+ reply = () => answer({ rev: 9 })
+ push({ heartbeat: true, rev: 9, fresh: ['S1'] })
+ await settle(); await settle()
+ assert.equal(calls.length, 3)
+ // Reconnecting after stale via gap push clears old st.fresh instead of resurrecting stale vouches.
+ push({ heartbeat: true, rev: 9, fresh: ['S1'] }); await settle(); await settle()
+ assert.equal(m.feedVouches(route('S1')), true)
+ const realNow = Date.now
+ try {
+  const future = realNow() + m.FEED_STALE_MS + 5_000
+  Date.now = () => future
+  assert.equal(m.feedIsLive(route()), false)
+  reply = () => answer({ rev: 11 })
+  push({ prev: 10, rev: 11, fresh: [] })
+  assert.equal(m.feedIsLive(route()), true)
+  assert.equal(m.feedVouches(route('S1')), false, 'stale st.fresh must not be resurrected by a gap push')
+  await settle(); await settle()
+  assert.equal(m.feedVouches(route('S1')), false)
+ } finally { Date.now = realNow }
 })
