@@ -36,6 +36,24 @@ the sidebar's "Asks outside chats" includes `triage` cards with a stamped ask, w
 restate the ask; the panel already shows it. He calls an answer of "nothing" given while that panel still
 shows asks a lie.
 
+## Zero open asks is not a healthy board (Aurora)
+
+`OPEN ASKS: 0`, an empty `/v1/asks` or an empty Needs-you inbox never proves nothing is stuck: 69 blocked
+cards once hid behind all three. Before any "nothing blocked / all healthy" line, read
+`GET $HERMES_AURORA_CP_URL/v1/health/graph` (bearer `HERMES_AURORA_CP_TOKEN`; `hands_digest.py` appends it
+whenever the URL is set) and report on its `healthy` and `issues` fields, not on `open_asks`:
+- `stranded_blocked_cards`: blocked with no active hold, wait, unfinished linked dependency or open ask,
+  typically `block_kind=dependency` with `unmet_dependencies == 0` on a `project_inbox_*` or stale chat. Nothing
+  will ever release these. Clear the wait yourself, or link the real dependency (`kanban_depend_on`), or file
+  a structured `kanban_ask_human` so it lands in Needs-you.
+- `asks_on_unwatched_chats`: asks on archived/idle (>24h) chats. The control plane moves them to
+  `needs_you_inbox` each maintenance tick; if it persists, the sweep is failing (check CP logs).
+- `high_run_cards` (>10 runs while `running`/`review`/`scheduled`/`ready`): a loop, not progress. Check
+  placement first: a `cfg(target_os = ...)` suite on the wrong OS burns runs forever (see `kanban-card-churn`).
+- `dependency_bottlenecks`: one slow card (often a post-merge acceptance loop) holding up many dependents.
+  If its code is already on `main`, unlink the deploy/E2E dependents from it (see `kanban-orchestrator`).
+- `needs_you_inbox_hidden`, or the report errors: say board health is unknown. Never default to "healthy".
+
 The card set for the session-scoped question: Find them from this session's own `kanban_create` results /
 task strip, then `kanban_show` each and report the blocked ones. For a session he links (`@session:<profile>/<id>`),
 query each board: `select id,status,block_kind,title from tasks where status not in ('done','archived') and

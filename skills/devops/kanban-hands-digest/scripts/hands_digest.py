@@ -572,6 +572,80 @@ def to_json(digest):
     return json.dumps({"now": digest["now"], "items": items}, default=conv, indent=1)
 
 
+# ---------------------------------------------------------------- Aurora graph health
+# An empty ask list is not a healthy board. The control plane's /v1/health/graph reports the
+# stuck states asks hide: blocked cards nothing will release, asks on chats nobody reads,
+# cards looping through runs, and unfinished cards holding up long dependency chains.
+
+GRAPH_HEALTH_LABELS = {
+    "needs_you_inbox_hidden": "Needs-you inbox owns blocked work but is archived/hidden",
+    "stranded_blocked_cards": "Blocked with no hold, wait, open dependency or ask",
+    "asks_on_unwatched_chats": "Open asks on archived/idle chats",
+    "high_run_cards": "Cards looping (high run count, still live)",
+    "dependency_bottlenecks": "Unfinished cards holding up dependents",
+}
+
+
+def cp_endpoint(env=None) -> tuple[str, str]:
+    env = os.environ if env is None else env
+    url = (env.get("HERMES_AURORA_CP_URL") or env.get("HERMES_CONTROL_PLANE_URL") or "").strip().rstrip("/")
+    token = ""
+    for key in ("HERMES_AURORA_CP_TOKEN", "HERMES_CP_API_TOKEN", "HERMES_CONTROL_PLANE_TOKEN"):
+        token = (env.get(key) or "").strip()
+        if token:
+            break
+    return url, token
+
+
+def fetch_graph_health(url: str, token: str = "", timeout: float = 15.0, opener=None) -> dict:
+    """GET <cp>/v1/health/graph. Returns the report, or {"error": ...} — never raises."""
+    import urllib.error
+    import urllib.request
+
+    req = urllib.request.Request(f"{url}/v1/health/graph", headers={"Accept": "application/json"})
+    if token:
+        req.add_header("Authorization", f"Bearer {token}")
+    try:
+        with (opener or urllib.request.urlopen)(req, timeout=timeout) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        # 404 = control plane predates the endpoint; say so instead of implying health.
+        return {"error": f"HTTP {e.code} from {url}/v1/health/graph"}
+    except (OSError, ValueError) as e:
+        return {"error": f"{type(e).__name__}: {e}"}
+
+
+def render_graph_health(report: dict, per_issue: int = 5) -> str:
+    if not report:
+        return ""
+    if report.get("error"):
+        return f"\nBoard health: UNKNOWN ({report['error']}). Zero asks does not mean nothing is stuck.\n"
+    if report.get("healthy"):
+        return (f"\nBoard health: OK ({report.get('blocked_cards', 0)} blocked, "
+                f"{report.get('open_asks', 0)} open asks, none stranded or looping).\n")
+    out = [f"\nBoard health: NOT HEALTHY ({report.get('blocked_cards', 0)} blocked, "
+           f"{report.get('open_asks', 0)} open asks)"]
+    lists = {
+        "stranded_blocked_cards": [
+            f"{c['card_id']} [{c.get('owner_kind')}/{c.get('block_kind')}] {c.get('title', '')}"
+            for c in report.get("stranded_blocked", [])],
+        "asks_on_unwatched_chats": [
+            f"{a['card_id']} on {a['session_id']} ({a.get('owner_kind')})" for a in report.get("unwatched_asks", [])],
+        "high_run_cards": [
+            f"{c['card_id']} {c['status']} {c['run_count']} runs caps={c.get('required_capabilities')} {c.get('title', '')}"
+            for c in report.get("high_run_cards", [])],
+        "dependency_bottlenecks": [
+            f"{c['card_id']} {c['status']} holds {c['blocked_dependents']} {c.get('title', '')}"
+            for c in report.get("dependency_bottlenecks", [])],
+    }
+    for issue in report.get("issues", []):
+        code = issue.get("code", "")
+        out.append(f"- {GRAPH_HEALTH_LABELS.get(code, code)}: {issue.get('count')}")
+        for line in lists.get(code, [])[:per_issue]:
+            out.append(f"    {line[:160]}")
+    return "\n".join(out) + "\n"
+
+
 # ---------------------------------------------------------------- main
 
 def collect(cfg, home: Path | None = None) -> list[dict]:
@@ -599,6 +673,8 @@ def main(argv=None):
     ap.add_argument("--full", action="store_true", help="retain complete actions (no chat-post shortening)")
     ap.add_argument("--json", action="store_true")
     ap.add_argument("--max-chars", type=int, default=None, help="shrink item text until the digest fits")
+    ap.add_argument("--no-graph-health", action="store_true",
+                    help="skip the Aurora /v1/health/graph section (on when HERMES_AURORA_CP_URL is set)")
     a = ap.parse_args(argv)
     cfg = load_config(a.config)
     if a.full:
@@ -614,7 +690,17 @@ def main(argv=None):
             print(f"Auto-check {verb} {e['card']}: `{e['check']}` passed ({e['line']})"
                   + ("" if e["unblocked"] else f" — {e['out']}"))
         return 0
-    print(to_json(digest) if a.json else render(digest, cfg, a.max_chars), end="")
+    health = None
+    cp_url, cp_token = cp_endpoint()
+    if cp_url and not a.no_graph_health:
+        health = fetch_graph_health(cp_url, cp_token)
+    if a.json:
+        out = json.loads(to_json(digest))
+        if health is not None:
+            out["graph_health"] = health
+        print(json.dumps(out, indent=1), end="")
+    else:
+        print(render(digest, cfg, a.max_chars) + (render_graph_health(health) if health is not None else ""), end="")
     return 0
 
 
