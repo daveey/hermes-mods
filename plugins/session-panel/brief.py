@@ -187,11 +187,14 @@ def render_structured_brief_markdown(
     worker_session_id: str = "",
     wip_branch: str = "",
     wip_commit_sha: str = "",
+    fallback_body: str = "",
 ) -> str:
     """Format structured ask fields into a scannable markdown brief for Desktop's ask drawer."""
     sections: list[str] = []
     if situation.strip():
         sections.append(f"**Situation**\n{situation.strip()}")
+    elif fallback_body.strip():
+        sections.append(fallback_body.strip())
     if tried.strip():
         sections.append(f"**What was tried**\n{tried.strip()}")
     if why_human.strip():

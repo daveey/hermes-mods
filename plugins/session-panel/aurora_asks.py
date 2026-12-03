@@ -511,28 +511,28 @@ def _synthesize_structured_scope_markdown(
     wip_commit_sha: str = '',
     fallback_body: str = '',
 ) -> str:
-    """Render a crisp, scannable markdown brief when structured ask/session fields are present."""
-    sections: list[str] = []
-    if situation:
-        sections.append(f'**Situation**\n{situation}')
-    elif fallback_body:
-        sections.append(fallback_body)
-    if tried:
-        sections.append(f'**What was tried**\n{tried}')
-    if why_human:
-        sections.append(f'**Why human decision is needed**\n{why_human}')
-    if if_skipped:
-        sections.append(f'**If skipped**\n{if_skipped}')
-    ws_parts: list[str] = []
-    if worker_session_id:
-        ws_parts.append(f'`{worker_session_id}`')
-    if wip_branch:
-        ws_parts.append(f'branch `{wip_branch}`')
-    if wip_commit_sha:
-        ws_parts.append(f'commit `{wip_commit_sha[:12]}`')
-    if ws_parts:
-        sections.append(f'**Working session**\n{" / ".join(ws_parts)}')
-    return '\n\n'.join(sections)
+    """Render a crisp, scannable markdown brief via shared brief.render_structured_brief_markdown."""
+    try:
+        from .brief import render_structured_brief_markdown
+    except ImportError:
+        import importlib.util as _ilu
+
+        _bp = Path(__file__).resolve().with_name('brief.py')
+        _spec = _ilu.spec_from_file_location('session_panel_brief_shared', _bp)
+        assert _spec is not None and _spec.loader is not None
+        _mod = _ilu.module_from_spec(_spec)
+        _spec.loader.exec_module(_mod)
+        render_structured_brief_markdown = _mod.render_structured_brief_markdown
+    return render_structured_brief_markdown(
+        situation=situation,
+        tried=tried,
+        why_human=why_human,
+        if_skipped=if_skipped,
+        worker_session_id=worker_session_id,
+        wip_branch=wip_branch,
+        wip_commit_sha=wip_commit_sha,
+        fallback_body=fallback_body,
+    )
 
 
 def _extract_asks_from_state(payload: Any, session_id: str) -> tuple[list[dict[str, Any]], dict[str, Any], dict[str, dict[str, Any]]]:
