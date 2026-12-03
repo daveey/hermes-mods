@@ -164,9 +164,9 @@ def test_inventory_init_reads_and_refresh_persistence_close_connections(tmp_path
         data = service.inventory(refresh=True)
     assert len(data['machines']) == 5
     assert data['providers'][0]['persistence_error'] is None
-    # Per poll: one ownership query per machine (cache writes are throttled).
-    assert len(opened) >= 20 * 5
-    assert_all_closed(opened, 20 * 5)
+    # Per poll: one batched ownership query (cache writes are throttled).
+    assert len(opened) >= 20
+    assert_all_closed(opened, 20)
     fds = registry_fds(service.ownership.path)
     if fds is not None:
         assert fds == 0
