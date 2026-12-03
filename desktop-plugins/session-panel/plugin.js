@@ -2184,7 +2184,7 @@ export async function openWorkingSessionAction(action, panel = panelRoute()) {
         connectionId,
         profile,
         method: 'POST',
-        timeoutMs: 15_000,
+        timeoutMs: 30_000,
         body,
       })
       if (str(res?.worker_session_id)) sessionId = str(res.worker_session_id)

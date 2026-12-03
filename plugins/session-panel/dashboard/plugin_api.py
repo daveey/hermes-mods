@@ -4863,35 +4863,52 @@ class OpenWorkingSessionBody(BaseModel):
 
 
 def _normalize_git_remote_identity(raw_url: str) -> str:
-    """Normalize git SSH/HTTPS/file remote URLs to a canonical host/owner/repo identity."""
+    """Normalize git SSH/HTTPS/file remote URLs preserving non-default ports and host-appropriate case."""
     import urllib.parse
 
     u = str(raw_url or '').strip()
     if not u:
         return ''
-    if u.startswith('git@') and ':' in u:
-        host_part, path_part = u[4:].split(':', 1)
-        norm = f"{host_part.lower()}/{path_part.lstrip('/')}"
-    elif '://' in u:
+    default_ports = {'ssh': 22, 'http': 80, 'https': 443}
+    case_insensitive_hosts = {'github.com', 'gitlab.com', 'bitbucket.org'}
+
+    if u.startswith('git@') and ':' in u and '://' not in u:
+        host_raw, path_raw = u[4:].split(':', 1)
+        host_part = host_raw.lower()
+        path_part = path_raw.lstrip('/').rstrip('/')
+        if path_part.endswith('.git'):
+            path_part = path_part[:-4]
+        if host_part in case_insensitive_hosts:
+            path_part = path_part.lower()
+        return f"{host_part}/{path_part}"
+
+    if '://' in u:
         parsed = urllib.parse.urlparse(u)
-        if parsed.scheme == 'file':
+        scheme = (parsed.scheme or '').lower()
+        if scheme == 'file':
             p_str = parsed.path
             return str(Path(p_str).resolve()).rstrip('/').removesuffix('.git') if p_str else ''
         host_part = (parsed.hostname or '').lower()
-        path_part = (parsed.path or '').lstrip('/')
-        norm = f"{host_part}/{path_part}" if host_part else path_part
-    else:
-        p = Path(u).expanduser()
-        if p.is_absolute() or u.startswith(('./', '../', '~')):
-            try:
-                return str(p.resolve()).rstrip('/').removesuffix('.git')
-            except OSError:
-                return u.rstrip('/').removesuffix('.git')
-        norm = u
-    norm = norm.rstrip('/')
-    if norm.endswith('.git'):
-        norm = norm[:-4]
-    return norm.lower()
+        port = parsed.port
+        host_with_port = (
+            f"{host_part}:{port}"
+            if (port is not None and port != default_ports.get(scheme))
+            else host_part
+        )
+        path_part = (parsed.path or '').lstrip('/').rstrip('/')
+        if path_part.endswith('.git'):
+            path_part = path_part[:-4]
+        if host_with_port in case_insensitive_hosts:
+            path_part = path_part.lower()
+        return f"{host_with_port}/{path_part}" if host_with_port else path_part
+
+    p = Path(u).expanduser()
+    if p.is_absolute() or u.startswith(('./', '../', '~')):
+        try:
+            return str(p.resolve()).rstrip('/').removesuffix('.git')
+        except OSError:
+            return u.rstrip('/').removesuffix('.git')
+    return u.rstrip('/').removesuffix('.git')
 
 
 def _checkout_matches_repo_url(checkout: Path, expected_repo_url: str) -> bool:
@@ -4943,7 +4960,7 @@ def _try_materialize_takeover_worktree(
     if wip_branch and str(wip_branch).strip():
         cmd.extend(['--branch', str(wip_branch).strip()])
     try:
-        proc = _sp.run(cmd, capture_output=True, text=True, timeout=20)
+        proc = _sp.run(cmd, capture_output=True, text=True, timeout=10)
         if proc.returncode == 0 and proc.stdout.strip():
             parsed = json.loads(proc.stdout.strip().splitlines()[-1])
             wt = parsed.get('worktree_path') if isinstance(parsed, dict) else None
