@@ -1898,6 +1898,111 @@ def _chat_completions(body: dict, route: dict, *, headers: Optional[Any] = None)
     return reply
 
 
+def _responses_to_sse_events(resp: dict) -> list[dict]:
+    """Convert a completed OpenAI Responses object into a standards-compliant SSE event sequence."""
+    events: list[dict] = []
+    seq = 0
+
+    def emit(ev: dict) -> None:
+        nonlocal seq
+        ev["sequence_number"] = seq
+        seq += 1
+        events.append(ev)
+
+    in_progress = {**resp, "status": "in_progress", "output": []}
+    emit({"type": "response.created", "response": in_progress})
+    emit({"type": "response.in_progress", "response": in_progress})
+
+    for output_index, item in enumerate(resp.get("output") or []):
+        if not isinstance(item, dict):
+            continue
+        item_type = item.get("type")
+        item_id = item.get("id") or f"item_{output_index}"
+        if item_type == "message":
+            emit({
+                "type": "response.output_item.added",
+                "output_index": output_index,
+                "item": {**item, "id": item_id, "status": "in_progress", "content": []},
+            })
+            for content_index, part in enumerate(item.get("content") or []):
+                if isinstance(part, dict) and part.get("type") == "output_text":
+                    text = str(part.get("text") or "")
+                    emit({
+                        "type": "response.content_part.added",
+                        "item_id": item_id,
+                        "output_index": output_index,
+                        "content_index": content_index,
+                        "part": {"type": "output_text", "text": "", "annotations": []},
+                    })
+                    if text:
+                        emit({
+                            "type": "response.output_text.delta",
+                            "item_id": item_id,
+                            "output_index": output_index,
+                            "content_index": content_index,
+                            "delta": text,
+                        })
+                    emit({
+                        "type": "response.output_text.done",
+                        "item_id": item_id,
+                        "output_index": output_index,
+                        "content_index": content_index,
+                        "text": text,
+                    })
+                    emit({
+                        "type": "response.content_part.done",
+                        "item_id": item_id,
+                        "output_index": output_index,
+                        "content_index": content_index,
+                        "part": part,
+                    })
+            emit({
+                "type": "response.output_item.done",
+                "output_index": output_index,
+                "item": {**item, "id": item_id, "status": item.get("status") or "completed"},
+            })
+        elif item_type == "function_call":
+            args = str(item.get("arguments") or "")
+            emit({
+                "type": "response.output_item.added",
+                "output_index": output_index,
+                "item": {**item, "id": item_id, "status": "in_progress", "arguments": ""},
+            })
+            if args:
+                emit({
+                    "type": "response.function_call_arguments.delta",
+                    "item_id": item_id,
+                    "output_index": output_index,
+                    "delta": args,
+                })
+            emit({
+                "type": "response.function_call_arguments.done",
+                "item_id": item_id,
+                "output_index": output_index,
+                "arguments": args,
+            })
+            emit({
+                "type": "response.output_item.done",
+                "output_index": output_index,
+                "item": {**item, "id": item_id, "status": item.get("status") or "completed"},
+            })
+        else:
+            emit({
+                "type": "response.output_item.added",
+                "output_index": output_index,
+                "item": item,
+            })
+            emit({
+                "type": "response.output_item.done",
+                "output_index": output_index,
+                "item": item,
+            })
+
+    completed = {**resp, "status": resp.get("status") or "completed"}
+    emit({"type": "response.completed", "response": completed})
+    return events
+
+
 def _responses_routed(body: dict, route: dict, *, headers: Optional[Any] = None) -> dict:
     raw_model = body.get("model")
     ctx = r2.classify_workload(headers=headers, body=body)
@@ -2432,8 +2537,8 @@ def serve(host: str = "127.0.0.1", port: int = 8765) -> None:
             try:
                 body = json.loads(self.rfile.read(int(self.headers.get("content-length") or 0)) or b"{}")
                 path = self.path.split("?")[0].rstrip("/")
-                if body.get("stream") and not path.endswith("/messages"):
-                    raise ValueError("stream=true is supported only on /v1/messages; call this route without streaming")
+                if body.get("stream") and not (path.endswith("/messages") or path.endswith("/responses")):
+                    raise ValueError("stream=true is supported only on /v1/messages and /v1/responses; call this route without streaming")
                 if path.endswith("/messages"):
                     raw_model = body.get("model")
                     if not (raw_model and (str(raw_model) == "auto" or str(raw_model).startswith("class:"))) and not _auto_failover_flag(self.headers, body):
@@ -2442,6 +2547,15 @@ def serve(host: str = "127.0.0.1", port: int = 8765) -> None:
                         return self._stream_messages(body, route)
                     out = _messages_routed(body, route, headers=self.headers, pool_for_anthropic=lambda: pool_for("anthropic"))
                 elif path.endswith("/responses"):
+                    if body.get("stream"):
+                        non_stream_body = dict(body)
+                        non_stream_body.pop("stream", None)
+                        resp = _responses_routed(non_stream_body, route, headers=self.headers)
+                        try:
+                            self._emit_sse(iter(_responses_to_sse_events(resp)), route)
+                        except (BrokenPipeError, ConnectionResetError):
+                            pass
+                        return
                     out = _responses_routed(body, route, headers=self.headers)
                 elif path.endswith("/embeddings"):
                     out = embeddings(body)
