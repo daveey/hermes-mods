@@ -54,6 +54,27 @@ def test_wire_frozen_backfill_dry_apply_retry_and_changed_source_rejection(sourc
         remote.close()
 
 
+@pytest.mark.parametrize('table', list(migration.TABLE_KEYS))
+def test_wire_nonempty_namespace_never_resurrects_deleted_table(source, table):
+    # Make every source table nonempty using the actual published source schema.
+    db = sqlite3.connect(source/'inbox/inbox.db')
+    db.execute("INSERT INTO unmutes(poster,unmuted_at) VALUES ('p',1)")
+    db.execute("INSERT INTO junk_mutes(family,key_prefix,muted_at,session_id) VALUES ('f','k',1,'s')")
+    db.execute("INSERT INTO key_releases(key,released_at) VALUES ('k',1)")
+    db.execute("INSERT INTO handled_archives(session_id,key,poster,outcome,handled_at) VALUES ('s','k','p','vetoed',1)")
+    db.commit(); db.close()
+    migration.backfill(source, apply=True)
+    remote = migration.bridge.open_connection(source)
+    try:
+        remote.execute(f'DELETE FROM {table}')
+        remote.commit()
+        with pytest.raises(RuntimeError, match='differs in content or ordering'):
+            migration.backfill(source, apply=True)
+        assert remote.execute(f'SELECT COUNT(*) FROM {table}').fetchone()[0] == 0
+    finally:
+        remote.close()
+
+
 def test_wire_partial_target_tie_order_is_refused(source):
     remote=migration.bridge.open_connection(source)
     try:
