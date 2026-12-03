@@ -3,14 +3,59 @@
 A later outcome is not a choice or execution approval. Canonical withdrawal wins
 before the ledger mirror is retired; migrate_step cannot reopen a withdrawal.
 """
+import importlib.util
 import json
 import math
+from pathlib import Path
 import re
 import sqlite3
+import sys
+import threading
 import time
 
 
+def _chat_mod():
+    key = 'session_outcome_user_steps_chat'
+    path = (Path(__file__).resolve().parents[1] / 'user-steps' / 'chat.py').resolve()
+    existing = sys.modules.get(key)
+    if existing is not None and not getattr(existing, '_hermes_loading', False) and Path(getattr(existing, '__file__', '')).resolve() == path:
+        return existing
+    with sys.__dict__.setdefault('_hermes_mods_load_lock', threading.RLock()):
+        existing = sys.modules.get(key)
+        if existing is not None and not getattr(existing, '_hermes_loading', False) and Path(getattr(existing, '__file__', '')).resolve() == path:
+            return existing
+        spec = importlib.util.spec_from_file_location(key, path)
+        if spec is None or spec.loader is None:
+            return None
+        mod = importlib.util.module_from_spec(spec)
+        mod._hermes_loading = True
+        prev_mod = sys.modules.get(spec.name)
+        sys.modules[spec.name] = mod
+        try:
+            spec.loader.exec_module(mod)
+        except BaseException:
+            if prev_mod is None:
+                sys.modules.pop(spec.name, None)
+            else:
+                sys.modules[spec.name] = prev_mod
+            raise
+        finally:
+            mod.__dict__.pop('_hermes_loading', None)
+    return mod
+
+
 def messages(us, session_id):
+    chat = _chat_mod()
+    if chat is not None and callable(getattr(us, 'ActionStore', None)):
+        store = us.ActionStore(read_only=True)
+        store_path = getattr(store, 'path', None)
+        pg_bridge = getattr(chat, '_pg_bridge', None)
+        cfg = pg_bridge.aurora_user_steps_config(store_path) if (pg_bridge and store_path) else None
+        if cfg is not None:
+            rows = chat._load_aurora_messages(cfg[0], cfg[1], session_id)
+            if rows is None:
+                raise OSError('Aurora session messages unavailable')
+            return rows
     conn = us._ro_connect(us._state_db())
     conn.row_factory = sqlite3.Row
     try:

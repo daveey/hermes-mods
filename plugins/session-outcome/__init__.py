@@ -35,6 +35,7 @@ import threading
 import time
 import uuid
 import contextvars
+from contextlib import closing
 from contextvars import ContextVar
 from pathlib import Path
 from typing import Any, Callable, Optional
@@ -140,8 +141,80 @@ def _load_sibling(key: str, rel: str):
     return mod
 
 
+_CONFIG_DISABLED_CACHE: dict[str, tuple[int, frozenset[str]]] = {}
+
+
+def _user_steps_disabled() -> bool:
+    """True when ``user-steps`` is explicitly turned off via env or ``config.yaml`` ``plugins.disabled``."""
+    if os.environ.get("HERMES_USER_STEPS_OFF", "").strip().lower() in ("1", "true", "yes", "on"):
+        return True
+    home = _hermes_home()
+    candidates = [home / "config.yaml"]
+    if home.parent.name == "profiles":
+        candidates.append(home.parent.parent / "config.yaml")
+    for cfg in candidates:
+        key = str(cfg)
+        try:
+            st = cfg.stat()
+        except OSError:
+            _CONFIG_DISABLED_CACHE.pop(key, None)
+            continue
+        cached = _CONFIG_DISABLED_CACHE.get(key)
+        if cached is not None and cached[0] == st.st_mtime_ns:
+            disabled = cached[1]
+        else:
+            parsed_disabled: set[str] = set()
+            try:
+                raw_text = cfg.read_text(encoding="utf-8-sig")
+                in_plugins = False
+                in_disabled = False
+                plugins_indent = -1
+                disabled_indent = -1
+                for line in raw_text.splitlines():
+                    stripped = line.strip()
+                    if not stripped or stripped.startswith("#"):
+                        continue
+                    indent = len(line) - len(line.lstrip(" "))
+                    if stripped.startswith("plugins:"):
+                        in_plugins = True
+                        in_disabled = False
+                        plugins_indent = indent
+                        continue
+                    if in_plugins and indent <= plugins_indent:
+                        in_plugins = False
+                        in_disabled = False
+                    if in_plugins and stripped.startswith("disabled:"):
+                        rest = stripped[len("disabled:") :].strip()
+                        if rest.startswith("[") and rest.endswith("]"):
+                            for part in rest[1:-1].split(","):
+                                name = part.strip().strip("'\"")
+                                if name:
+                                    parsed_disabled.add(name)
+                            in_disabled = False
+                        else:
+                            in_disabled = True
+                            disabled_indent = indent
+                        continue
+                    if in_disabled:
+                        if indent <= disabled_indent and not stripped.startswith("-"):
+                            in_disabled = False
+                        elif stripped.startswith("-"):
+                            name = stripped[1:].strip().strip("'\"")
+                            if name:
+                                parsed_disabled.add(name)
+            except OSError:
+                parsed_disabled = set()
+            disabled = frozenset(parsed_disabled)
+            _CONFIG_DISABLED_CACHE[key] = (st.st_mtime_ns, disabled)
+        if "user-steps" in disabled:
+            return True
+    return False
+
+
 def _user_steps():
-    """user-steps core with the open_steps/add_step helpers, or None."""
+    """user-steps core with the open_steps/add_step helpers, or None when unavailable/disabled."""
+    if _user_steps_disabled():
+        return None
     try:
         mod = _load_sibling("session_outcome_user_steps_core", "user-steps/core.py")
     except Exception:
@@ -172,14 +245,46 @@ def _surface(platform: str = "") -> str:
         return (source or platform or "cli").strip().lower()
 
 
-def _row_source(session_id: str) -> str:
-    us = _user_steps()
-    if us is None or not session_id:
-        return ""
+def _ro_connect(path: Path, timeout: float = 2.0) -> sqlite3.Connection:
+    """Read-only SQLite open with mode=rw + PRAGMA query_only=ON fallback when WAL sidecars are absent."""
     try:
-        return str(us.session_source(session_id) or "").strip().lower()
-    except Exception:
+        conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=timeout)
+        conn.execute("select 1 from sqlite_master limit 1")
+        return conn
+    except sqlite3.OperationalError:
+        conn = sqlite3.connect(f"file:{path}?mode=rw", uri=True, timeout=timeout)
+        conn.execute("PRAGMA query_only=ON")
+        return conn
+
+
+def _row_source(session_id: str) -> str:
+    if not session_id:
         return ""
+    us = _user_steps()
+    if us is not None:
+        try:
+            return str(us.session_source(session_id) or "").strip().lower()
+        except Exception:
+            return ""
+    try:
+        from hermes_cli import aurora_sessions as _as  # type: ignore
+
+        if _as.is_aurora_primary_enabled():
+            row = _as.get_session(session_id)
+            if isinstance(row, dict) and row.get("source"):
+                return str(row["source"]).strip().lower()
+    except Exception:
+        pass
+    try:
+        db_path = _hermes_home() / "state.db"
+        if db_path.is_file():
+            with closing(_ro_connect(db_path, timeout=2.0)) as conn:
+                r = conn.execute("SELECT source FROM sessions WHERE id=?", (session_id,)).fetchone()
+                if r and r[0]:
+                    return str(r[0]).strip().lower()
+    except Exception:
+        pass
+    return ""
 
 
 def _interactive(platform: str = "", session_id: str = "") -> bool:

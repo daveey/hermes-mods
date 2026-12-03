@@ -146,3 +146,42 @@ def test_unavailable_transcript_retains_ask(env):
     assert got['superseded_decisions'] == []
     assert got['supersession_warning']
     assert store.get(owner, req['requestId'])['state'] == 'open'
+
+
+def test_disabled_user_steps_in_config_skips_ledger_and_preserves_row_source(plugin, home):
+    (home / 'config.yaml').write_text('plugins:\n  enabled:\n    - session-outcome\n  disabled:\n    - user-steps\n')
+    with sqlite3.connect(home / 'state.db') as conn:
+        conn.execute('CREATE TABLE IF NOT EXISTS sessions (id TEXT PRIMARY KEY, source TEXT)')
+        conn.execute("INSERT OR REPLACE INTO sessions (id, source) VALUES ('S-local', 'local')")
+    assert plugin._user_steps() is None
+    assert plugin._row_source('S-local') == 'local'
+    got = json.loads(plugin.handle({
+        'kind': 'decide',
+        'items': [{'question': 'Keep proof?', 'choices': [{'label': 'A', 'value': 'a'}, {'label': 'B', 'value': 'b'}]}],
+    }, 'S-local'))
+    assert got['ok'] is True
+    assert 'user-steps is not installed' in got.get('note', '')
+    assert not (home / 'user-steps').exists()
+    assert plugin.provider('S-local') is None
+
+
+def test_aurora_messages_used_for_supersession_when_pg_bridge_configured(env, monkeypatch):
+    plugin, us, store, owner, req, step, home = env
+    with sqlite3.connect(home / 'state.db') as conn:
+        conn.execute('DROP TABLE messages')
+    sup = plugin._load_sibling('session_outcome_supersession', 'session-outcome/supersession.py')
+    aurora_rows = [
+        {'id': 1, 'role': 'user', 'content': 'Please investigate', 'timestamp': step['created'] - 5,
+         'display_kind': None, 'tool_calls': None},
+        {'id': 2, 'role': 'user', 'content': '1.b', 'timestamp': step['created'] + 5,
+         'display_kind': None, 'tool_calls': None},
+    ]
+    fake_chat = type('FakeChat', (), {
+        '_pg_bridge': type('FakeBridge', (), {'aurora_user_steps_config': staticmethod(lambda _p: ('http://cp', 'tok'))}),
+        '_load_aurora_messages': staticmethod(lambda url, tok, sid: aurora_rows if sid == 'S1' else None),
+    })
+    monkeypatch.setattr(sup, '_chat_mod', lambda: fake_chat)
+    got = outcome(env, 'done')
+    assert got['ok'], got
+    assert got['superseded_decisions'] == [{'stepId': step['id'], 'requestId': req['requestId'], 'messageIds': [2]}]
+    assert store.get(owner, req['requestId'])['state'] == 'withdrawn'
