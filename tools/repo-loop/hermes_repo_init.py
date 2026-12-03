@@ -111,7 +111,7 @@ AGENTS_HEADING = "## Optimizable Repo Contract (.hermes/)"
 
 
 def _enforce_batchmode_ssh_command(raw_cmd: str) -> str:
-    """Insert first-match -oBatchMode=yes right after ssh while preserving shell quoting, paths, and env prefixes."""
+    """Insert first-match -oBatchMode=yes right after ssh while preserving user arguments verbatim."""
     cleaned = (raw_cmd or "").strip()
     if not cleaned:
         return "ssh -oBatchMode=yes"
@@ -121,10 +121,24 @@ def _enforce_batchmode_ssh_command(raw_cmd: str) -> str:
     )
     if not m:
         return cleaned
-    prefix, tail = m.group(1), m.group(2)
-    stripped_tail = re.sub(r"(?:^|\s+)-o\s*[Bb]atch[Mm]ode=(?:yes|no)\b", "", tail)
-    stripped_tail = stripped_tail.strip()
-    return f"{prefix} -oBatchMode=yes {stripped_tail}" if stripped_tail else f"{prefix} -oBatchMode=yes"
+    prefix, tail = m.group(1), m.group(2).strip()
+    if re.match(r"^-o\s*[Bb]atch[Mm]ode=yes(?=\s|$)", tail):
+        return cleaned
+    return f"{prefix} -oBatchMode=yes {tail}" if tail else f"{prefix} -oBatchMode=yes"
+
+
+def _read_repo_ssh_command(repo: Path) -> str:
+    try:
+        res = subprocess.run(
+            ["git", "-C", str(repo), "config", "--get", "core.sshCommand"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=3,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return res.stdout.strip() if res.returncode == 0 else ""
 
 
 def _descendant_pids(root_pid: int) -> list[int]:
@@ -191,6 +205,8 @@ def _terminate_git_process(proc: subprocess.Popen[str], *, spawned_new_session: 
 
 
 def _git(repo: Path, *args: str, timeout: int | float = 30) -> subprocess.CompletedProcess[str]:
+    import shlex
+
     env = {
         **os.environ,
         "GIT_TERMINAL_PROMPT": "0",
@@ -198,8 +214,24 @@ def _git(repo: Path, *args: str, timeout: int | float = 30) -> subprocess.Comple
         "GIT_ASKPASS": "/usr/bin/false",
         "SSH_ASKPASS": "/usr/bin/false",
         "SSH_ASKPASS_REQUIRE": "force",
-        "GIT_SSH_COMMAND": _enforce_batchmode_ssh_command(str(os.environ.get("GIT_SSH_COMMAND") or "")),
     }
+    git_cmd_prefix: list[str] = ["git", "-C", str(repo)]
+    raw_env_ssh_cmd = str(os.environ.get("GIT_SSH_COMMAND") or "").strip()
+    raw_env_git_ssh = str(os.environ.get("GIT_SSH") or "").strip()
+    if raw_env_ssh_cmd:
+        env["GIT_SSH_COMMAND"] = _enforce_batchmode_ssh_command(raw_env_ssh_cmd)
+    elif raw_env_git_ssh:
+        env.pop("GIT_SSH_COMMAND", None)
+        if Path(raw_env_git_ssh).name == "ssh":
+            env["GIT_SSH_COMMAND"] = f"{shlex.quote(raw_env_git_ssh)} -oBatchMode=yes"
+    else:
+        env.pop("GIT_SSH_COMMAND", None)
+        if args and args[0] == "fetch":
+            cfg_ssh_cmd = _read_repo_ssh_command(repo)
+            if cfg_ssh_cmd:
+                git_cmd_prefix.extend(["-c", f"core.sshCommand={_enforce_batchmode_ssh_command(cfg_ssh_cmd)}"])
+            else:
+                env["GIT_SSH_COMMAND"] = "ssh -oBatchMode=yes"
 
     # When already running as a detached session/process-group leader (e.g. spawned by
     # session-panel's takeover supervisor with start_new_session=True), stay in the SAME
@@ -212,7 +244,7 @@ def _git(repo: Path, *args: str, timeout: int | float = 30) -> subprocess.Comple
     spawn_new_session = not already_group_leader
 
     proc = subprocess.Popen(
-        ["git", "-C", str(repo), *args],
+        [*git_cmd_prefix, *args],
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,

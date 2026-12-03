@@ -401,7 +401,7 @@ class HermesRepoInitTests(unittest.TestCase):
         self.assertFalse(json.loads(r_take.stdout)["ok"])
         self.assertEqual(_git(enclosing, "symbolic-ref", "HEAD"), enclosing_head_before)
 
-        # 4. Inherited GIT_SSH_COMMAND enforces first-match -oBatchMode=yes even when BatchMode=no or substring paths are present
+        # 4. SSH transport preserves core.sshCommand / GIT_SSH / quoted paths while enforcing first-match BatchMode=yes
         cli = _load_cli()
         self.assertEqual(
             cli._enforce_batchmode_ssh_command("ssh -i /tmp/batchmode-key"),
@@ -409,11 +409,11 @@ class HermesRepoInitTests(unittest.TestCase):
         )
         self.assertEqual(
             cli._enforce_batchmode_ssh_command("ssh -oBatchMode=no -i /tmp/key"),
-            "ssh -oBatchMode=yes -i /tmp/key",
+            "ssh -oBatchMode=yes -oBatchMode=no -i /tmp/key",
         )
         self.assertEqual(
-            cli._enforce_batchmode_ssh_command("ssh -o BatchMode=no"),
-            "ssh -oBatchMode=yes",
+            cli._enforce_batchmode_ssh_command('ssh -i "/keys/service -oBatchMode=no identity"'),
+            'ssh -oBatchMode=yes -i "/keys/service -oBatchMode=no identity"',
         )
         self.assertEqual(
             cli._enforce_batchmode_ssh_command('ssh -i "$HOME/.ssh/id_ed25519"'),
@@ -425,11 +425,11 @@ class HermesRepoInitTests(unittest.TestCase):
         )
         self.assertEqual(
             cli._enforce_batchmode_ssh_command("/usr/bin/ssh -oBatchMode=no"),
-            "/usr/bin/ssh -oBatchMode=yes",
+            "/usr/bin/ssh -oBatchMode=yes -oBatchMode=no",
         )
         self.assertEqual(
             cli._enforce_batchmode_ssh_command('"/opt/my ssh/bin/ssh" -o BatchMode=no -p 2222'),
-            '"/opt/my ssh/bin/ssh" -oBatchMode=yes -p 2222',
+            '"/opt/my ssh/bin/ssh" -oBatchMode=yes -o BatchMode=no -p 2222',
         )
         with unittest.mock.patch.dict(os.environ, {"GIT_SSH_COMMAND": "ssh -oBatchMode=no -i /tmp/batchmode-key"}, clear=False):
             with unittest.mock.patch.object(cli.subprocess, "Popen") as mock_popen:
@@ -438,7 +438,46 @@ class HermesRepoInitTests(unittest.TestCase):
                 mock_popen.return_value.args = ["git"]
                 cli._git(repo, "status")
                 passed_env = mock_popen.call_args.kwargs["env"]
-                self.assertEqual(passed_env["GIT_SSH_COMMAND"], "ssh -oBatchMode=yes -i /tmp/batchmode-key")
+                self.assertEqual(passed_env["GIT_SSH_COMMAND"], "ssh -oBatchMode=yes -oBatchMode=no -i /tmp/batchmode-key")
+
+        # Configured core.sshCommand is preserved on fetch when GIT_SSH_COMMAND and GIT_SSH are unset
+        _git(repo, "config", "core.sshCommand", "ssh -i /custom/deploy_key -o IdentitiesOnly=yes")
+        real_popen_for_cfg = cli.subprocess.Popen
+        captured_fetch_calls: list[tuple[list[str], dict[str, str]]] = []
+
+        def popen_capture_fetch(*a: object, **kw: object) -> object:
+            cmd = a[0] if a else kw.get("args")
+            if isinstance(cmd, list) and "fetch" in cmd:
+                captured_fetch_calls.append((list(cmd), dict(kw.get("env") or {})))
+                m = unittest.mock.MagicMock()
+                m.communicate.return_value = ("", "")
+                m.returncode = 0
+                m.args = list(cmd)
+                return m
+            return real_popen_for_cfg(*a, **kw)
+
+        with unittest.mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("GIT_SSH_COMMAND", None)
+            os.environ.pop("GIT_SSH", None)
+            with unittest.mock.patch.object(cli.subprocess, "Popen", side_effect=popen_capture_fetch):
+                cli._git(repo, "fetch", "origin")
+                self.assertEqual(len(captured_fetch_calls), 1)
+                called_argv, passed_env = captured_fetch_calls[0]
+                self.assertNotIn("GIT_SSH_COMMAND", passed_env)
+                self.assertIn("core.sshCommand=ssh -oBatchMode=yes -i /custom/deploy_key -o IdentitiesOnly=yes", called_argv)
+        _git(repo, "config", "--unset", "core.sshCommand")
+
+        # Custom GIT_SSH wrapper is not overridden by GIT_SSH_COMMAND
+        with unittest.mock.patch.dict(os.environ, {"GIT_SSH": "/opt/corp/git-ssh-wrapper"}, clear=False):
+            os.environ.pop("GIT_SSH_COMMAND", None)
+            with unittest.mock.patch.object(cli.subprocess, "Popen") as mock_popen:
+                mock_popen.return_value.communicate.return_value = ("", "")
+                mock_popen.return_value.returncode = 0
+                mock_popen.return_value.args = ["git"]
+                cli._git(repo, "fetch", "origin")
+                passed_env = mock_popen.call_args.kwargs["env"]
+                self.assertNotIn("GIT_SSH_COMMAND", passed_env)
+                self.assertEqual(passed_env["GIT_SSH"], "/opt/corp/git-ssh-wrapper")
 
     def test_takeover_preserves_local_commits_yaml_types_and_group_leader_timeout_kills_descendants(self) -> None:
         import time
