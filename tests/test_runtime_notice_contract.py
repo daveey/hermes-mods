@@ -48,13 +48,10 @@ def load(root, relative):
 
 def consumers(root=ROOT):
     """Entry points also usable against historical trees for RED/replay proof."""
-    so = load(root, 'skill-outcomes/outcomes.py')
     cc = load(root, 'chat-closeout/core.py')
     kh = load(root, 'kanban-honest-done/acceptance.py')
     ft = load(root, 'follow-through/core.py')
     return {
-        'skill-outcomes.local': lambda t, k=None: bool(so.runtime_notice(t) if hasattr(so, 'runtime_notice') else so.SYNTHETIC_RE.match(t)),
-        'skill-outcomes': lambda t, k=None: not so.is_real_user_message(t, k),
         'chat-closeout': lambda t, k=None: bool(cc.runtime_notice(t) if hasattr(cc, 'runtime_notice') else cc.NOTICE_RE.match(t)),
         'kanban-honest-done': lambda t, k=None: kh.typed_text(t, k) is None,
         'follow-through': lambda t, k=None: bool(ft.runtime_notice(t) if hasattr(ft, 'runtime_notice') else False),
@@ -64,7 +61,6 @@ def consumers(root=ROOT):
 # Legacy unbracket receipts are intentionally retained only in corpus-covered
 # predicates. No other function/module may grow a private closed glyph class.
 APPROVED = {
-    ('plugins/skill-outcomes/outcomes.py', 'runtime_notice'),
     ('plugins/kanban-honest-done/acceptance.py', 'runtime_notice'),
 }
 WATCHED = frozenset('✔⏸⏳✖⚠')
@@ -127,11 +123,7 @@ class RuntimeNoticeContract(unittest.TestCase):
 
     def test_human_replies(self):
         for name, predicate in self.predicates.items():
-            # Outcomes intentionally excludes button decisions from skill feedback;
-            # this is not the ask/step decision-authorization consumer.
             for text in HUMAN_LINES:
-                if name.startswith('skill-outcomes') and text.startswith('Canonical user decision.'):
-                    continue
                 with self.subTest(consumer=name, line=text):
                     self.assertFalse(predicate(text), f'{name}: {text}')
 
