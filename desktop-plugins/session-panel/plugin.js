@@ -2188,6 +2188,13 @@ export async function openWorkingSessionAction(action, panel = panelRoute()) {
         body,
       })
       if (str(res?.worker_session_id)) sessionId = str(res.worker_session_id)
+      if (res?.cwd_bound === false || (res?.takeover_worktree_path && res?.cwd_bound !== true)) {
+        const wtInfo = str(res?.takeover_worktree_path) ? ` (${str(res.takeover_worktree_path)})` : ''
+        host.notify?.({
+          kind: 'warning',
+          message: `Opening working session ${sessionId}; server did not confirm takeover directory binding${wtInfo}.`,
+        })
+      }
     } catch (e) {
       host.notify?.({ kind: 'error', message: `Couldn’t materialize working session: ${e?.message || e}` })
       return false

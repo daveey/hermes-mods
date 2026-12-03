@@ -1218,8 +1218,11 @@ class AuroraAsksClient:
         out = dict(res) if isinstance(res, dict) else {'ok': True, 'raw': res}
         if req_cwd is not None:
             sess_obj = out.get('session')
-            server_cwd = str(sess_obj.get('cwd') or '').strip() if isinstance(sess_obj, dict) else None
-            out['cwd_bound'] = (server_cwd == req_cwd) if server_cwd is not None else ('session' not in out)
+            if isinstance(sess_obj, dict):
+                server_cwd = str(sess_obj.get('cwd') or '').strip()
+                out['cwd_bound'] = bool(server_cwd and server_cwd == req_cwd)
+            else:
+                out['cwd_bound'] = None
         return out
 
     def card_action(

@@ -4958,16 +4958,16 @@ async def post_open_working_session(body: OpenWorkingSessionBody):
             sess_obj = res.get('session')
             if isinstance(sess_obj, dict) and sess_obj.get('cwd'):
                 server_cwd = str(sess_obj['cwd']).strip() or None
-            if 'cwd_bound' in res:
+            if 'cwd_bound' in res and res['cwd_bound'] is not None:
                 cwd_bound = bool(res['cwd_bound'])
-        reported_cwd = eff_cwd if (cwd_bound is not False) else server_cwd
+        reported_cwd = eff_cwd if (cwd_bound is True) else server_cwd
         return json_safe({
             'ok': True,
             'action': 'open_working_session',
             'card_id': card_id,
             'worker_session_id': res.get('worker_session_id') if isinstance(res, dict) else f'card_sess_{card_id}',
             'cwd': reported_cwd,
-            'cwd_bound': cwd_bound if takeover_path else True,
+            'cwd_bound': cwd_bound if takeover_path else None,
             'takeover_worktree_path': takeover_path,
             'result': res,
         })

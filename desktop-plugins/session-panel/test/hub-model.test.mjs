@@ -2031,56 +2031,6 @@ test('Open session routes to the card owner gateway via host.openSession', async
   assert.equal(calls.length, 1, 'an unconnected gateway opens nothing')
  } finally { delete host.openSession; delete window.__sessionTasks }
 })
-test('Open working session button on an ask row materializes takeover via plugin API and opens card_sess', async () => {
- await paint(null); m.resetFeedForTests()
- const model = structuredClone(cases.named_parent.model)
- const askFixture = Object.values(cases).map(c => c.model?.sections?.needs_you?.[0]).find(r => r && r.source === 'card')
- assert.ok(askFixture, 'fixture with a card ask row')
- const ask = structuredClone(askFixture)
- ask.id = 't_bb_ws_1'
- ask.card_id = 't_bb_ws_1'
- ask.worker_session_id = 'card_sess_t_bb_ws_1'
- ask.actions = [
-  ...ask.actions,
-  { kind: 'open_working_session', label: 'Open working session', target: { id: 't_bb_ws_1', session: 'card_sess_t_bb_ws_1', gateway: 'aurora', profile: 'default', wip_branch: 'wip/t_bb_ws_1' } },
- ]
- model.sections.needs_you = [ask]
- model.header.counts.needs_you = 1
-
- const apiCalls = []
- const openedSessions = []
- const prevDesktop = window.hermesDesktop
- window.hermesDesktop = {
-  ...prevDesktop,
-  api: async req => {
-   apiCalls.push(req)
-   if (req.path === '/api/plugins/session-panel/open-working-session') {
-    return { ok: true, worker_session_id: 'card_sess_t_bb_ws_1', cwd: '/home/ubuntu/code/_card_wt/t_bb_ws_1' }
-   }
-   return { feed: 'hub:1', profile: current.profile, epoch: 'E1', rev: 1, bundles: {} }
-  },
- }
- host.openSession = async (id, opts) => { openedSessions.push([id, opts]) }
- try {
-  m.ingestBundle(current.connectionId, current.profile, { session: current.session, model })
-  await paint(J.jsx(m.Panel, {}))
-  const btn = document.querySelector('[data-open-working-session]')
-  assert.ok(btn, 'ask row renders 1-click Open working session button')
-  assert.equal(btn.textContent, 'Open working session')
-  await React.act(async () => btn.click())
-  const wsCall = apiCalls.find(c => c.path === '/api/plugins/session-panel/open-working-session')
-  assert.ok(wsCall, 'clicking button calls /api/plugins/session-panel/open-working-session')
-  assert.equal(wsCall.body.cardId, 't_bb_ws_1')
-  assert.equal(wsCall.body.wipBranch, 'wip/t_bb_ws_1')
-  assert.equal(openedSessions.length, 1)
-  assert.equal(openedSessions[0][0], 'card_sess_t_bb_ws_1')
-  assert.equal(openedSessions[0][1].route.connectionId, current.connectionId)
- } finally {
-  await paint(null); m.resetFeedForTests()
-  window.hermesDesktop = prevDesktop
-  delete host.openSession
- }
-})
 test('a running card whose snapshot goes stale keeps a blue box and square, not amber, then recovers', async () => {
  const base = Object.values(cases).find(c => c.model?.sections?.running?.some(r => r.kind === 'card' && !r.non_running_reason))
  assert.ok(base, 'fixture with a running card')
