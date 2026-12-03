@@ -1187,7 +1187,6 @@ export function createStore(ctx) {
   const restWithTimeout = (promise, ms = 8500) =>
     new Promise((resolve, reject) => {
       const timer = setTimeout(() => reject(new Error(`Inbox request timed out after ${ms}ms`)), ms)
-      timer.unref?.()
       Promise.resolve(promise).then(
         val => { clearTimeout(timer); resolve(val) },
         err => { clearTimeout(timer); reject(err) }
