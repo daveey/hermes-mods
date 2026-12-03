@@ -282,7 +282,7 @@ def _dir_contains_code(d: Path, max_entries: int = 400) -> bool:
     return False
 
 
-def _detect_subsystems(repo: Path) -> list[dict[str, Any]]:
+def _detect_subsystems(repo: Path, fast_check: str) -> list[dict[str, Any]]:
     found_names: list[str] = []
     seen: set[str] = set()
     for known in KNOWN_SUBSYSTEM_DIRS:
@@ -311,8 +311,8 @@ def _detect_subsystems(repo: Path) -> list[dict[str, Any]]:
             seen.add(name)
 
     if not found_names:
-        return [{"name": "core", "paths": ["**"]}]
-    return [{"name": name, "paths": [f"{name}/**"]} for name in found_names]
+        return [{"name": "core", "paths": ["**"], "fast_check": fast_check}]
+    return [{"name": name, "paths": [f"{name}/**"], "fast_check": fast_check} for name in found_names]
 
 
 def _scan_workflows(repo: Path) -> dict[str, Any]:
@@ -499,7 +499,7 @@ def inspect_repo(repo: Path) -> dict[str, Any]:
                     break
 
     fast_check = test_commands[0] if test_commands else "git status --short"
-    subsystems = _detect_subsystems(repo)
+    subsystems = _detect_subsystems(repo, fast_check)
 
     return {
         "remote_url": git_info["remote_url"],
@@ -522,6 +522,7 @@ def _build_repo_loop_manifest(lane: str, merge_mode: str, detected: dict[str, An
             "id": "fast_test_health",
             "description": "Verify primary repository test suite passes cleanly on default branch",
             "command": fast_check,
+            "direction": "pass_required",
             "cadence": "per_cycle",
         },
         {
@@ -534,6 +535,7 @@ def _build_repo_loop_manifest(lane: str, merge_mode: str, detected: dict[str, An
                 "if any(r not in p.read_text() for r in req)]; "
                 "sys.exit('Missing sections: '+','.join(bad) if bad else 0)\""
             ),
+            "direction": "pass_required",
             "cadence": "daily",
         },
     ]
@@ -542,6 +544,7 @@ def _build_repo_loop_manifest(lane: str, merge_mode: str, detected: dict[str, An
             "id": f"suite_check_{idx}",
             "description": f"Secondary detected test suite ({extra_cmd})",
             "command": extra_cmd,
+            "direction": "pass_required",
             "cadence": "daily",
         })
 
@@ -571,7 +574,11 @@ def _build_repo_loop_manifest(lane: str, merge_mode: str, detected: dict[str, An
                 "and fast_check BEFORE reading the worker's git diff."
             ),
         },
-        "self_assessment": probes,
+        "self_assessment": {
+            "cadence_minutes": 120,
+            "require_measurable_delta": True,
+            "probes": probes,
+        },
         "ideation": {
             "approval_required": True,
             "max_open_proposals": 3,
@@ -768,8 +775,24 @@ def run_init(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
     updated: list[str] = []
     skipped: list[str] = []
 
+    def _safe_repo_dest(rel: str) -> Path:
+        parts = Path(rel).parts
+        if not parts or Path(rel).is_absolute() or any(p in ("", ".", "..") for p in parts):
+            raise RuntimeError(f"Unsafe relative destination path: {rel}")
+        cur = repo_path
+        for part in parts:
+            cur = cur / part
+            if cur.is_symlink():
+                raise RuntimeError(f"Refusing symlink escape inside repository: {cur}")
+        resolved_parent = cur.parent.resolve()
+        if not resolved_parent.is_relative_to(repo_path):
+            raise RuntimeError(f"Destination escapes repository root: {cur}")
+        if cur.exists() and not cur.resolve().is_relative_to(repo_path):
+            raise RuntimeError(f"Destination resolves outside repository root: {cur}")
+        return cur
+
     def write_managed(rel: str, content: str) -> None:
-        dest = repo_path / rel
+        dest = _safe_repo_dest(rel)
         existed = dest.exists()
         if existed and not args.force:
             skipped.append(rel)
@@ -781,49 +804,52 @@ def run_init(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
         else:
             created.append(rel)
 
-    manifest = _build_repo_loop_manifest(lane, merge_mode, detected)
-    manifest_yaml = (
-        "# Canonical Hermes Optimizable Repo Loop Manifest\n"
-        "# Generated/managed by tools/repo-loop/hermes_repo_init.py\n"
-        + dump_yaml(manifest)
-        + "\n"
-    )
-    write_managed(".hermes/repo-loop.yaml", manifest_yaml)
-    write_managed(".hermes/SPEC_GUIDE.md", _render_spec_guide(lane, detected))
-    write_managed(".hermes/notes/project.md", _render_project_notes(lane, merge_mode, detected))
-    write_managed(".hermes/notes/worker.md", _render_worker_notes(lane, detected))
-    write_managed(".hermes/notes/judge.md", _render_judge_notes(lane, detected))
+    try:
+        manifest = _build_repo_loop_manifest(lane, merge_mode, detected)
+        manifest_yaml = (
+            "# Canonical Hermes Optimizable Repo Loop Manifest\n"
+            "# Generated/managed by tools/repo-loop/hermes_repo_init.py\n"
+            + dump_yaml(manifest)
+            + "\n"
+        )
+        write_managed(".hermes/repo-loop.yaml", manifest_yaml)
+        write_managed(".hermes/SPEC_GUIDE.md", _render_spec_guide(lane, detected))
+        write_managed(".hermes/notes/project.md", _render_project_notes(lane, merge_mode, detected))
+        write_managed(".hermes/notes/worker.md", _render_worker_notes(lane, detected))
+        write_managed(".hermes/notes/judge.md", _render_judge_notes(lane, detected))
 
-    for stage in ("proposed", "active", "implemented"):
-        rel_keep = f"docs/specs/{stage}/.gitkeep"
-        keep_path = repo_path / rel_keep
-        if not keep_path.exists():
-            keep_path.parent.mkdir(parents=True, exist_ok=True)
-            keep_path.write_text("", encoding="utf-8")
-            created.append(rel_keep)
-        else:
-            skipped.append(rel_keep)
+        for stage in ("proposed", "active", "implemented"):
+            rel_keep = f"docs/specs/{stage}/.gitkeep"
+            keep_path = _safe_repo_dest(rel_keep)
+            if not keep_path.exists():
+                keep_path.parent.mkdir(parents=True, exist_ok=True)
+                keep_path.write_text("", encoding="utf-8")
+                created.append(rel_keep)
+            else:
+                skipped.append(rel_keep)
 
-    agents_path = repo_path / "AGENTS.md"
-    block = _agents_pointer_block(lane)
-    if agents_path.is_file():
-        existing_agents = agents_path.read_text(encoding="utf-8")
-        if ".hermes/repo-loop.yaml" not in existing_agents:
-            sep = "" if existing_agents.endswith("\n\n") else ("\n" if existing_agents.endswith("\n") else "\n\n")
-            agents_path.write_text(existing_agents + sep + block, encoding="utf-8")
-            updated.append("AGENTS.md")
-        elif args.force and AGENTS_HEADING in existing_agents:
-            prefix, _, rest = existing_agents.partition(AGENTS_HEADING)
-            next_h2 = re.search(r"\n##\s+", rest)
-            tail = rest[next_h2.start():] if next_h2 else ""
-            rebuilt = prefix.rstrip() + ("\n\n" if prefix.strip() else "") + block.rstrip() + (tail if tail else "\n")
-            agents_path.write_text(rebuilt, encoding="utf-8")
-            updated.append("AGENTS.md")
-        else:
-            skipped.append("AGENTS.md")
-    elif args.ensure_agents_md:
-        agents_path.write_text(f"# Repository Agent Instructions\n\n{block}", encoding="utf-8")
-        created.append("AGENTS.md")
+        agents_path = _safe_repo_dest("AGENTS.md")
+        block = _agents_pointer_block(lane)
+        if agents_path.is_file():
+            existing_agents = agents_path.read_text(encoding="utf-8")
+            if ".hermes/repo-loop.yaml" not in existing_agents:
+                sep = "" if existing_agents.endswith("\n\n") else ("\n" if existing_agents.endswith("\n") else "\n\n")
+                agents_path.write_text(existing_agents + sep + block, encoding="utf-8")
+                updated.append("AGENTS.md")
+            elif args.force and AGENTS_HEADING in existing_agents:
+                prefix, _, rest = existing_agents.partition(AGENTS_HEADING)
+                next_h2 = re.search(r"\n##\s+", rest)
+                tail = rest[next_h2.start():] if next_h2 else ""
+                rebuilt = prefix.rstrip() + ("\n\n" if prefix.strip() else "") + block.rstrip() + (tail if tail else "\n")
+                agents_path.write_text(rebuilt, encoding="utf-8")
+                updated.append("AGENTS.md")
+            else:
+                skipped.append("AGENTS.md")
+        elif args.ensure_agents_md:
+            agents_path.write_text(f"# Repository Agent Instructions\n\n{block}", encoding="utf-8")
+            created.append("AGENTS.md")
+    except RuntimeError as exc:
+        return 2, {"ok": False, "repo": str(repo_path), "error": str(exc)}
 
     result = {
         "ok": True,
@@ -880,6 +906,25 @@ def _resolve_takeover_commit(repo_path: Path, branch: str | None, card_id: str) 
     raise RuntimeError(f"Unable to resolve any commit in {repo_path}")
 
 
+def _git_common_dir(path: Path) -> Path | None:
+    res = _git(path, "rev-parse", "--git-common-dir", timeout=5)
+    if res.returncode != 0 or not res.stdout.strip():
+        return None
+    raw = Path(res.stdout.strip())
+    return (raw if raw.is_absolute() else (path / raw)).resolve()
+
+
+def _registered_worktree_roots(repo_path: Path) -> set[Path]:
+    res = _git(repo_path, "worktree", "list", "--porcelain", timeout=10)
+    if res.returncode != 0:
+        return set()
+    roots: set[Path] = set()
+    for line in res.stdout.splitlines():
+        if line.startswith("worktree "):
+            roots.add(Path(line[len("worktree ") :].strip()).resolve())
+    return roots
+
+
 def run_takeover(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
     try:
         card_id = validate_card_id(args.card_id)
@@ -887,16 +932,23 @@ def run_takeover(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
         return 2, {"ok": False, "card_id": args.card_id, "error": str(exc)}
 
     repo_path = Path(args.repo or ".").expanduser().resolve()
-    if not repo_path.exists() or _git(repo_path, "rev-parse", "--git-dir", timeout=5).returncode != 0:
+    repo_common = _git_common_dir(repo_path) if repo_path.exists() else None
+    if repo_common is None:
         return 2, {
             "ok": False,
             "card_id": card_id,
             "error": f"Not a git repository: {repo_path}",
         }
 
-    wt_root = Path(args.worktree_root).expanduser().resolve() if args.worktree_root else (Path.home() / "code" / "_card_wt").resolve()
-    wt_path = (wt_root / card_id).resolve()
-    if wt_path.parent != wt_root or wt_path == repo_path:
+    wt_root_raw = Path(args.worktree_root).expanduser() if args.worktree_root else (Path.home() / "code" / "_card_wt")
+    if wt_root_raw.is_symlink():
+        return 2, {"ok": False, "card_id": card_id, "error": f"Refusing symlink worktree root: {wt_root_raw}"}
+    wt_root = wt_root_raw.resolve()
+    wt_candidate = wt_root / card_id
+    if wt_candidate.is_symlink():
+        return 2, {"ok": False, "card_id": card_id, "error": f"Refusing symlink worktree path: {wt_candidate}"}
+    wt_path = wt_candidate.resolve()
+    if wt_path.parent != wt_root or wt_path == repo_path or wt_path == repo_common:
         return 2, {
             "ok": False,
             "card_id": card_id,
@@ -917,9 +969,25 @@ def run_takeover(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
     _git(repo_path, "worktree", "prune", timeout=10)
 
     if wt_path.exists():
-        inside = _git(wt_path, "rev-parse", "--is-inside-work-tree", timeout=5)
-        if inside.returncode == 0 and inside.stdout.strip() == "true":
+        registered_roots = _registered_worktree_roots(repo_path)
+        top_res = _git(wt_path, "rev-parse", "--show-toplevel", timeout=5)
+        wt_top = Path(top_res.stdout.strip()).resolve() if (top_res.returncode == 0 and top_res.stdout.strip()) else None
+        wt_common = _git_common_dir(wt_path)
+        is_exact_matching_worktree = bool(
+            wt_top == wt_path
+            and wt_common == repo_common
+            and wt_path in registered_roots
+        )
+        if is_exact_matching_worktree:
             status_res = _git(wt_path, "status", "--porcelain", timeout=10)
+            if status_res.returncode != 0:
+                return 1, {
+                    "ok": False,
+                    "card_id": card_id,
+                    "worktree_path": str(wt_path),
+                    "branch": resolved_branch,
+                    "error": f"git status failed in worktree: {status_res.stderr.strip()}",
+                }
             is_dirty = bool(status_res.stdout.strip())
             if not is_dirty or args.force:
                 co_args = ["checkout", "--detach"]
@@ -947,7 +1015,9 @@ def run_takeover(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
             if is_dirty and not args.force:
                 out["preserved_dirty_worktree"] = True
             return 0, out
-        if wt_path.is_dir() and not any(wt_path.iterdir()):
+        # Empty directory created inside an unrelated enclosing git repo must ONLY be reused if
+        # git worktree add will initialize it cleanly; non-empty or foreign checkouts fail closed.
+        if wt_path.is_dir() and not (wt_path / ".git").exists() and not any(wt_path.iterdir()):
             wt_path.rmdir()
         else:
             return 1, {
@@ -955,7 +1025,7 @@ def run_takeover(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
                 "card_id": card_id,
                 "worktree_path": str(wt_path),
                 "branch": resolved_branch,
-                "error": f"Target path exists and is not a git worktree: {wt_path}",
+                "error": f"Target path exists and is not a registered worktree of {repo_path}: {wt_path}",
             }
 
     add_res = _git(repo_path, "worktree", "add", "--detach", "--", str(wt_path), target_sha, timeout=30)

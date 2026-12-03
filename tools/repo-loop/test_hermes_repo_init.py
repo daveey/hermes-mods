@@ -149,6 +149,8 @@ class HermesRepoInitTests(unittest.TestCase):
             sub_names = [s["name"] for s in parsed["subsystems"]]
             for expected_sub in ("src", "hub", "ios", "crates", "tools"):
                 self.assertIn(expected_sub, sub_names)
+            for s in parsed["subsystems"]:
+                self.assertEqual(s["fast_check"], "python3 -m pytest -q")
             self.assertEqual(parsed["verification"]["fast_check"], "python3 -m pytest -q")
             self.assertEqual(
                 parsed["ideation"],
@@ -158,7 +160,10 @@ class HermesRepoInitTests(unittest.TestCase):
                 parsed["intake"],
                 {"github_issues": {"enabled": False, "label": "builder:queued"}},
             )
-            self.assertGreaterEqual(len(parsed["self_assessment"]), 2)
+            self.assertEqual(parsed["self_assessment"]["cadence_minutes"], 120)
+            self.assertEqual(parsed["self_assessment"]["require_measurable_delta"], True)
+            self.assertGreaterEqual(len(parsed["self_assessment"]["probes"]), 2)
+            self.assertTrue(all(p["direction"] == "pass_required" for p in parsed["self_assessment"]["probes"]))
 
         # Verify SPEC_GUIDE.md covers lifecycle dirs, 5 required sections, and 3-altitude memory
         guide = (repo / ".hermes/SPEC_GUIDE.md").read_text(encoding="utf-8")
@@ -340,6 +345,60 @@ class HermesRepoInitTests(unittest.TestCase):
         p4 = json.loads(res4.stdout)
         self.assertEqual(p4["head_sha"], sha_v3)
         self.assertEqual((wt_dir / "feature.py").read_text(encoding="utf-8"), "v = 3\n")
+
+    def test_init_rejects_symlink_escapes_and_takeover_rejects_enclosing_or_foreign_repo(self) -> None:
+        outside = self.tmp / "outside"
+        outside.mkdir()
+        secret_agents = outside / "AGENTS.md"
+        secret_agents.write_text("# Secret Outside File\n", encoding="utf-8")
+
+        repo = self.tmp / "sym-repo"
+        repo.mkdir()
+        _git(repo, "init", "-b", "main")
+        (repo / "README.md").write_text("hi\n", encoding="utf-8")
+        _git(repo, "add", "README.md")
+        _git(repo, "commit", "-m", "init")
+
+        # 1. Symlinked .hermes directory must fail closed without writing outside
+        (repo / ".hermes").symlink_to(outside, target_is_directory=True)
+        r_sym = self._run_cli("init", "--repo", str(repo), "--json")
+        self.assertEqual(r_sym.returncode, 2)
+        self.assertFalse(json.loads(r_sym.stdout)["ok"])
+        self.assertFalse((outside / "repo-loop.yaml").exists())
+        (repo / ".hermes").unlink()
+
+        # 2. Symlinked AGENTS.md must fail closed without modifying outside target
+        (repo / "AGENTS.md").symlink_to(secret_agents)
+        r_ag = self._run_cli("init", "--repo", str(repo), "--json")
+        self.assertEqual(r_ag.returncode, 2)
+        self.assertEqual(secret_agents.read_text(encoding="utf-8"), "# Secret Outside File\n")
+        (repo / "AGENTS.md").unlink()
+
+        # 3. Takeover pointing into a subdirectory of a DIFFERENT enclosing git repo must NEVER detach the enclosing repo!
+        enclosing = self.tmp / "enclosing-repo"
+        enclosing.mkdir()
+        _git(enclosing, "init", "-b", "main")
+        (enclosing / "keep.txt").write_text("do not switch me\n", encoding="utf-8")
+        _git(enclosing, "add", "keep.txt")
+        _git(enclosing, "commit", "-m", "enclosing init")
+        enclosing_head_before = _git(enclosing, "symbolic-ref", "HEAD")
+
+        nested_wt_root = enclosing / "_card_wt"
+        nested_target = nested_wt_root / "t_foreign1"
+        nested_target.mkdir(parents=True)
+        (nested_target / "marker.txt").write_text("occupied\n", encoding="utf-8")
+
+        r_take = self._run_cli(
+            "takeover",
+            "--card-id", "t_foreign1",
+            "--repo", str(repo),
+            "--worktree-root", str(nested_wt_root),
+            "--force",
+            "--json",
+        )
+        self.assertNotEqual(r_take.returncode, 0)
+        self.assertFalse(json.loads(r_take.stdout)["ok"])
+        self.assertEqual(_git(enclosing, "symbolic-ref", "HEAD"), enclosing_head_before)
 
 
 if __name__ == "__main__":
