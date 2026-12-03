@@ -14,10 +14,6 @@ ctx_for = helpers.ctx_for
 def test_paired_readers_ignore_unreadable_process_home(api, worlds, tripwires, monkeypatch, tmp_path):
     home = worlds['explicit']
     reader = api.CoreReaders(home_context=ctx_for(home))
-    companion = reader._user_step_api()
-    core = companion._load('core')
-    with tripwires.disarmed():
-        core.ActionStore(path=home / 'user-steps' / 'actions.sqlite3')
     sentinel = tmp_path / 'not-a-home'
     sentinel.write_text('Not a directory: any ambient store lookup must fail')
     monkeypatch.setenv('HERMES_HOME', str(sentinel))
@@ -72,18 +68,5 @@ def test_explicit_board_selection_and_outside_store_refusal(api, worlds):
         assert reader.boards() == []
         with pytest.raises(api._home_context_mod().UnsupportedHomeAdapter):
             reader.conn(worlds['ambient'] / 'state.db')
-    finally:
-        reader.release()
-
-
-def test_bound_public_action_read_requires_complete_identity(api, worlds, tripwires):
-    reader = api.CoreReaders(home_context=ctx_for(worlds['explicit']))
-    companion = reader._user_step_api()
-    try:
-        with pytest.raises(Exception):
-            companion.panel_requests(worlds['explicit'], 'chat', ['chat'], bound=True, reconcile=False)
-        with pytest.raises(Exception):
-            companion.panel_requests_many(worlds['explicit'], {'chat': ['chat']}, bound=True)
-        assert tripwires == []
     finally:
         reader.release()

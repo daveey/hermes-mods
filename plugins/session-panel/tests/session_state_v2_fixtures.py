@@ -29,20 +29,63 @@ def core_source():
 
 
 def presented_request(card, events, home):
-    """Use the real mirror request factory, ActionStore and presentation binding."""
-    core = load('_session_v2_user_steps', ROOT / 'plugins/user-steps/core.py')
-    module = load('_session_v2_mirror', ROOT / 'plugins/user-steps/kanban_mirror.py')
-    store = core.ActionStore(home / 'actions.sqlite3')
-    mirror = module.Mirror(core, store, boards=[], session_exists=lambda _: True, tip=lambda s: s)
+    """Build a canonical session-panel ask request without touching user-steps."""
+    del events, home
+    import uuid
+    brief_mod = load('_session_v2_brief', ROOT / 'plugins/session-panel/brief.py')
+    hr = card['human_request']
     owner = {'gatewayId': 'install:fixture-owner', 'profile': card['profile'],
              'storedSessionId': card['session_id']}
-    snap = {'task': card['id'], 'title': card['title'], 'ask': card['human_request'],
-            'lifecycle': events}
-    request = mirror._request(owner, card['board'], snap)
-    mirror._publish(owner, card['board'], snap, request)
-    shown = mirror.present(store.get(owner, request['requestId']))
-    assert shown.get('presentation'), 'must exercise actual mirror presentation'
-    return shown
+    source_ref = {'type': 'kanban', 'gatewayId': owner['gatewayId'],
+                  'profile': owner['profile'], 'board': card['board'], 'id': card['id']}
+    choices = [{'id': f'card-{i}', 'label': c.get('label', f'Option {i + 1}'), 'effect': 'answer'}
+               for i, c in enumerate(hr.get('choices') or [])]
+    rid = str(uuid.uuid5(uuid.NAMESPACE_URL, f"fixture:{owner['gatewayId']}:{owner['profile']}:{card['board']}:{card['id']}"))
+    req = {
+        'schemaVersion': 2,
+        'requestId': rid,
+        'ask_id': rid,
+        'card_id': card['id'],
+        'session_id': card['session_id'],
+        'target': 'aurora',
+        'revision': 1,
+        'state': 'open',
+        'kind': 'choice',
+        'title': card['title'],
+        'owner': owner,
+        'aliases': [source_ref],
+        'scope': {'complete': True, 'markdown': hr.get('scope') or '', 'sourceRefs': [source_ref]},
+        'choices': choices,
+        'presentation': {'kind': 'kanban-question', 'sourceRef': source_ref},
+    }
+    projected = brief_mod.project_brief(req, hr, card['title'])
+    rec_letter = projected.get('recommend_letter')
+    rec_choice_id = None
+    if rec_letter:
+        for idx, opt in enumerate(projected.get('options') or []):
+            if opt.get('letter') == rec_letter and idx < len(choices):
+                rec_choice_id = choices[idx]['id']
+                break
+    if rec_choice_id:
+        req['presentation']['recommendedChoiceId'] = rec_choice_id
+    req['brief'] = {
+        'version': 1,
+        'ask_kind': 'decision',
+        'options': [
+            {
+                'choice_id': choices[idx]['id'],
+                'letter': opt.get('letter', chr(65 + idx)),
+                'name': opt.get('name', choices[idx]['label']),
+                'detail': opt.get('detail', ''),
+                'recommended': choices[idx]['id'] == rec_choice_id,
+            }
+            for idx, opt in enumerate(projected.get('options') or [])
+            if idx < len(choices)
+        ],
+    }
+    if rec_choice_id:
+        req['brief']['recommendation'] = {'choice_id': rec_choice_id, 'reason': projected.get('reason', '')}
+    return req
 
 
 class Readers:

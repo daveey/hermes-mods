@@ -5,8 +5,7 @@ Reads active asks directly from Aurora CP (``/v1/state/sessions/{id}``,
 withdrawals directly to ``POST /v1/state/actions``.
 
 Stdlib-only (optional YAML loader for ``config.yaml``) so both ``session-panel``
-and ``orchestrator`` can operate cleanly when ``plugins/user-steps`` is disabled
-or deleted.
+and ``orchestrator`` operate directly against Aurora Control Plane.
 """
 from __future__ import annotations
 
@@ -66,7 +65,6 @@ MISSING_SESSION_TTL_S = 45.0
 MISSING_SESSION_MAX = 512
 _TRUE_VALUES = frozenset({'1', 'true', 'yes', 'on'})
 _ENV_FILE_CACHE: dict[str, tuple[int, dict[str, str]]] = {}
-_CONFIG_DISABLED_CACHE: dict[str, tuple[int, frozenset[str]]] = {}
 _MISSING_SESSION_LOCK = threading.Lock()
 _MISSING_SESSION_CACHE: 'OrderedDict[tuple[str, str], float]' = OrderedDict()
 _VALID_EFFECTS = frozenset({'approve', 'answer', 'revise', 'decline'})
@@ -289,110 +287,15 @@ def control_plane_token(
     return tok or None
 
 
-def _disabled_plugins_from_config(config_path: Path) -> frozenset[str]:
-    key = str(config_path)
-    try:
-        st = config_path.stat()
-    except OSError:
-        _CONFIG_DISABLED_CACHE.pop(key, None)
-        return frozenset()
-    cached = _CONFIG_DISABLED_CACHE.get(key)
-    if cached is not None and cached[0] == st.st_mtime_ns:
-        return cached[1]
-    disabled: set[str] = set()
-    try:
-        raw_text = config_path.read_text(encoding='utf-8-sig')
-        data = None
-        try:
-            import hermes_yaml as yaml  # type: ignore[import-not-found]
-            data = yaml.safe_load(raw_text)
-        except ImportError:
-            try:
-                import yaml  # type: ignore[import-not-found]
-                data = yaml.safe_load(raw_text)
-            except ImportError:
-                try:
-                    from ruamel.yaml import YAML
-                    data = YAML(typ='safe').load(raw_text)
-                except ImportError:
-                    data = None
-        if isinstance(data, dict):
-            plugins = data.get('plugins')
-            if isinstance(plugins, dict):
-                items = plugins.get('disabled')
-                if isinstance(items, list):
-                    disabled = {str(x).strip() for x in items if str(x).strip()}
-        elif data is None and raw_text:
-            # Minimal fallback parser for `plugins:\n  disabled:\n    - user-steps`
-            in_plugins = False
-            in_disabled = False
-            plugins_indent = -1
-            disabled_indent = -1
-            for line in raw_text.splitlines():
-                stripped = line.strip()
-                if not stripped or stripped.startswith('#'):
-                    continue
-                indent = len(line) - len(line.lstrip(' '))
-                if stripped.startswith('plugins:'):
-                    in_plugins = True
-                    in_disabled = False
-                    plugins_indent = indent
-                    continue
-                if in_plugins and indent <= plugins_indent:
-                    in_plugins = False
-                    in_disabled = False
-                if in_plugins and stripped.startswith('disabled:'):
-                    rest = stripped[len('disabled:'):].strip()
-                    if rest.startswith('[') and rest.endswith(']'):
-                        for part in rest[1:-1].split(','):
-                            name = part.strip().strip('\'"')
-                            if name:
-                                disabled.add(name)
-                        in_disabled = False
-                    else:
-                        in_disabled = True
-                        disabled_indent = indent
-                    continue
-                if in_disabled:
-                    if indent <= disabled_indent and not stripped.startswith('-'):
-                        in_disabled = False
-                    elif stripped.startswith('-'):
-                        name = stripped[1:].strip().strip('\'"')
-                        if name:
-                            disabled.add(name)
-    except Exception:
-        disabled = set()
-    result = frozenset(disabled)
-    _CONFIG_DISABLED_CACHE[key] = (st.st_mtime_ns, result)
-    return result
-
-
 def user_steps_disabled(
     *,
     home: Optional[Path] = None,
     plugins_root: Optional[Path] = None,
     env: Optional[Mapping[str, str]] = None,
 ) -> bool:
-    """Return True when ``user-steps`` should not be imported or called.
-
-    True when:
-    - ``HERMES_AURORA_PRIMARY=1``, OR
-    - ``plugins/user-steps/dashboard/plugin_api.py`` is absent on disk, OR
-    - ``user-steps`` is listed under ``plugins.disabled`` in config.yaml.
-    """
-    if is_aurora_primary(env=env, home=home):
-        return True
-    root = Path(plugins_root) if plugins_root is not None else Path(__file__).resolve().parents[1]
-    if not (root / 'user-steps' / 'dashboard' / 'plugin_api.py').is_file():
-        return True
-    h = _hermes_home(home, env)
-    candidates = [h / 'config.yaml']
-    if h.parent.name == 'profiles':
-        candidates.append(h.parent.parent / 'config.yaml')
-    for cfg in candidates:
-        if 'user-steps' in _disabled_plugins_from_config(cfg):
-            return True
-    return False
+    """Return True: legacy ``user-steps`` plugin has been retired in favor of Aurora CP."""
+    del home, plugins_root, env
+    return True
 
 
 _STRUCTURAL_ASK_KINDS = frozenset({

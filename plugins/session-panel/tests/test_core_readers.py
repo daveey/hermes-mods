@@ -271,15 +271,13 @@ def test_absent_recent_session_refreshes_without_poisoning_freshness(api, tmp_pa
     r.release()
 
 
-def test_absent_recent_session_through_real_user_steps_does_not_fail_refresh(api, tmp_path):
+def test_absent_recent_session_does_not_fail_refresh(api, tmp_path):
     from hermes_state import SessionDB
     from test_feed import make
     db = SessionDB(db_path=tmp_path / 'state.db')
     r = api.CoreReaders(state_db=tmp_path / 'state.db')
     try:
-        # Exercise the genuine user-steps guard, not a patched request adapter.
-        with pytest.raises(Exception, match='Unknown stored session on this profile'):
-            r._user_step_requests('deleted-recent', ['deleted-recent'], reconcile=False)
+        assert r._user_step_requests('deleted-recent', ['deleted-recent'], reconcile=False) == []
         f, readers, pushed, clock = make()
         f.changes(['deleted-recent'])
         assert f.refresh_decisions(readers=r) == 1
@@ -299,23 +297,29 @@ def test_deleted_session_with_surviving_request_agrees_across_full_and_fast_read
 
     db = SessionDB(db_path=tmp_path / 'state.db')
     db.create_session('S2', 'desktop')
-    path = Path(__file__).resolve().parents[2] / 'user-steps' / 'core.py'
-    spec = importlib.util.spec_from_file_location('_deleted_request_core', path)
-    core = importlib.util.module_from_spec(spec)
-    sys.modules[spec.name] = core
-    spec.loader.exec_module(core)
-    owner = core.server_owner('S2')
-    store = core.ActionStore()
-    store.create(owner, dict(
-        schemaVersion=2, owner=dict(owner), requestId=str(uuid.uuid4()), revision=1,
-        kind='approval', title='Approve the synthetic change',
+    rid = str(uuid.uuid4())
+    req = dict(
+        schemaVersion=2,
+        target='aurora',
+        ask_id=rid,
+        session_id='S2',
+        owner=dict(gatewayId='local', profile='default', storedSessionId='S2'),
+        requestId=rid,
+        revision=1,
+        kind='approval',
+        title='Approve the synthetic change',
         scope=dict(markdown='Change example.py; run tests.', complete=True, sourceRefs=[]),
-        limits=[], exclusions=[], outcomes=dict(approve='Authorize this scope only',
-        revise='Keep work blocked', decline='Cancel'),
+        limits=[],
+        exclusions=[],
+        outcomes=dict(approve='Authorize this scope only', revise='Keep work blocked', decline='Cancel'),
         choices=[dict(id=e, label=e.title(), effect=e) for e in ('approve', 'revise', 'decline')],
-        aliases=[], state='open'))
+        aliases=[],
+        state='open',
+    )
     r = api.CoreReaders(state_db=tmp_path / 'state.db')
     monkeypatch.setattr(r, 'boards', lambda: [])
+    monkeypatch.setattr(r, '_aurora_requests_for_session', lambda session, lineage: [dict(req)] if session == 'S2' else [])
+    monkeypatch.setattr(r, '_aurora_requests_many', lambda lineages: {s: ([dict(req)] if s == 'S2' else []) for s in lineages})
     now = [1000.0]
     pushed = []
     f = feedmod.Feed(r, emit=pushed.append, clock=lambda: now[0])
@@ -324,8 +328,6 @@ def test_deleted_session_with_surviving_request_agrees_across_full_and_fast_read
         assert len(f.bundles['S2']['bundle']['requests']) == 1
         f.refresh_decisions()
         assert db.delete_session('S2')
-        with sqlite3.connect(store.path) as c:
-            assert c.execute('SELECT count(*) FROM requests').fetchone()[0] == 1
         f.tick()
         now[0] += 1
         f.tick()
@@ -519,41 +521,28 @@ def test_batched_panel_stamps_equal_the_per_chat_stamp_and_leave_no_connection_a
     db = SessionDB(db_path=tmp_path / 'state.db')
     for s in ('S1', 'S2', 'S3'):
         db.create_session(s, 'desktop')
-    path = Path(__file__).resolve().parents[2] / 'user-steps' / 'core.py'
-    spec = importlib.util.spec_from_file_location('_batched_stamp_core', path)
-    core = importlib.util.module_from_spec(spec)
-    sys.modules[spec.name] = core
-    spec.loader.exec_module(core)
-    store = core.ActionStore()
-    for s in ('S2', 'S2', 'S3'):
-        owner = core.server_owner(s)
-        store.create(owner, dict(
-            schemaVersion=2, owner=dict(owner), requestId=str(uuid.uuid4()), revision=1,
-            kind='approval', title='Approve the synthetic change',
-            scope=dict(markdown='Change example.py; run tests.', complete=True, sourceRefs=[]),
-            limits=[], exclusions=[], outcomes=dict(approve='Authorize this scope only',
-            revise='Keep work blocked', decline='Cancel'),
-            choices=[dict(id=e, label=e.title(), effect=e) for e in ('approve', 'revise', 'decline')],
-            aliases=[], state='open'))
+    asks = {
+        'S1': [],
+        'S2': [
+            {'requestId': str(uuid.uuid4()), 'revision': 1, 'state': 'open', 'card_id': None},
+            {'requestId': str(uuid.uuid4()), 'revision': 1, 'state': 'open', 'card_id': None},
+        ],
+        'S3': [
+            {'requestId': str(uuid.uuid4()), 'revision': 1, 'state': 'open', 'card_id': None},
+        ],
+    }
     r = api.CoreReaders(state_db=tmp_path / 'state.db')
+    monkeypatch.setattr(r, '_aurora_requests_many', lambda lineages: {s: list(asks.get(s, [])) for s in lineages})
     ids = ['S1', 'S2', 'S3', 'never-stored']
     single = {s: r.panel_stamp(s) for s in ids}
     assert len(single['S2'][1]) == 2 and single['S1'][1] == () and single['never-stored'] == (None, (), None)
     assert r.panel_stamps(ids) == single
     assert r.panel_stamps([]) == {}
-    before = r.panel_files_stamp()
-    assert before == r.panel_files_stamp(), 'stat only: stable while nothing is written'
-    owner = core.server_owner('S1')
-    store.create(owner, dict(
-        schemaVersion=2, owner=dict(owner), requestId=str(uuid.uuid4()), revision=1,
-        kind='approval', title='Another', scope=dict(markdown='x', complete=True, sourceRefs=[]),
-        limits=[], exclusions=[], outcomes=dict(approve='a', revise='b', decline='c'),
-        choices=[dict(id=e, label=e.title(), effect=e) for e in ('approve', 'revise', 'decline')],
-        aliases=[], state='open'))
-    assert r.panel_files_stamp() != before and r.decision_store_stamp() != before[1]
+    asks['S1'] = [{'requestId': str(uuid.uuid4()), 'revision': 1, 'state': 'open', 'card_id': None}]
     assert r.panel_stamps(ids) == {s: r.panel_stamp(s) for s in ids} != single
     r.release()
     assert r._local.conns == {}
+    db.close()
 
 
 def test_card_detail_reads_only_the_newest_events_and_latest_run(api, board, monkeypatch):

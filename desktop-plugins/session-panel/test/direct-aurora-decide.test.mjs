@@ -170,9 +170,23 @@ test('chooseModelOption routes card_id action without explicit target directly t
   assert.equal(panel.modelDecisionStatus(row)?.text, 'Decision delivered.')
 })
 
-test('companionFor returns null safely when window.__userSteps is absent', () => {
-  delete globalThis.window.__userSteps
+test('companionFor returns null safely', () => {
   assert.equal(panel.companionFor({ state: 'empty', collapsed: false, drawn: {}, counted: {} }), null)
+})
+
+test('chooseModelOption fails cleanly when an ask lacks Aurora/card metadata', async () => {
+  storage.clear()
+  const badRow = {
+    key: 'question:missing',
+    source: 'question',
+    title: 'Missing metadata',
+    options: [{ letter: 'A', name: 'Yes', choice_id: 'yes' }],
+    actions: [{ kind: 'decide', owner: { gatewayId: 'g', profile: 'default', storedSessionId: 's1' } }],
+  }
+  await assert.rejects(
+    panel.chooseModelOption(badRow, badRow.options[0], { connectionId: 'hub-1', profile: 'default', session: 's1' }, { call: async () => { throw Error('must not post') } }),
+    /No canonical decision binding/,
+  )
 })
 
 test('checkModelDecision fails closed when /asks returns ok=false or missing asks array', async () => {

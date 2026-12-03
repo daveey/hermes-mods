@@ -118,7 +118,6 @@ SUITE_OVERRIDES: dict[str, dict] = {
     # Partition 140+ whole test files across bounded single-process pytest chunks (merged back into one suite row)
     # so 4-vCPU runners execute them in ~3-4m instead of 12-17m without xdist plugin/timing interference.
     "plugins/session-panel": {"file_chunks": 4},
-    "plugins/user-steps": {"file_chunks": 4},
     # Required real-core coverage must be visible even when the suite succeeds.
     "plugins/session-outcome": {"args": ["-vv", "-rs"], "show_output": True},
     # The real pre-commit publication tests (gitleaks + the repo's hooks on a bare origin) must be seen to run
@@ -512,21 +511,12 @@ def discover(root: Path, core: Path | None, explicit_core: bool) -> list[dict]:
         # tests/fleet_scheduling runs only through scripts/run-fleet-scheduling (fixture root, explicit core,
         # sudo unshare): its conftest fails any plain collection, so this suite neither targets nor collects it.
         rest = [str(p) for p in test_files(top)
-                if "integration_f3" not in p.parts and "fleet_scheduling" not in p.parts and p not in guards]
+                if "fleet_scheduling" not in p.parts and p not in guards]
         if rest:
-            suites.append({"name": "tests", "dir": top, "args": ["--ignore=" + str(top / "integration_f3"),
-                                                                 "--ignore=" + str(top / "fleet_scheduling")],
+            suites.append({"name": "tests", "dir": top, "args": ["--ignore=" + str(top / "fleet_scheduling")],
                            "targets": rest})
         if guards:
             suites.append({"name": GUARD_SUITE, "dir": top, "args": [], "targets": [str(p) for p in guards]})
-        f3 = top / "integration_f3"
-        if f3.is_dir():
-            if core:
-                suites.append({"name": "tests/integration_f3", "dir": f3, "args": ["--hermes-core", str(core), "--confcutdir", str(f3)],
-                               "targets": [str(f3)]})
-            else:
-                suites.append({"name": "tests/integration_f3", "dir": f3,
-                               "skip": "needs a core checkout: pass --hermes-core PATH or set HERMES_CORE_CHECKOUT"})
     for p in sorted((root / "plugins").iterdir()) if (root / "plugins").is_dir() else []:
         if p.is_dir() and has_tests(p):
             suites.append({"name": f"plugins/{p.name}", "dir": p, "args": [], "targets": [str(f) for f in test_files(p)]})
@@ -1049,7 +1039,7 @@ def main(argv: list[str] | None = None) -> int:
         run_items = expand_file_chunks(suites, a.jobs)
         run_items.sort(key=lambda s: -(len(s.get("targets", [])) or 50))
         # Multi-worker xdist suites using the full worker budget (e.g. standalone coach/<n> at -n 4) run
-        # ahead of the pool, and 4-chunk suites (session-panel, user-steps) drain as Wave 1 before 1-worker
+        # ahead of the pool, and 4-chunk suites (session-panel) drain as Wave 1 before 1-worker
         # companion suites (e.g. invisible-chrome-agent) start, avoiding CPU/deadline contention.
         def _is_full_budget_xdist(item: dict) -> bool:
             args = item.get("args", [])

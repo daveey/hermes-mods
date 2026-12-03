@@ -1,5 +1,5 @@
 // node --test: process / sub-agent rows follow the runtime's own gateway events (with a 30 s fallback poll), the
-// compute-rentals inventory is shared instead of read twice, and the raw kanban rows are offered to blocked-panel
+// compute-rentals inventory is shared instead of read twice, and the raw kanban rows are shared via kanbanRows
 // while current.
 import { test, beforeEach, afterEach } from 'node:test'
 import assert from 'node:assert/strict'

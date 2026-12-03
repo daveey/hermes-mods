@@ -180,49 +180,44 @@ def read_requests(sessions):
     bundles = obj(sessions).get('bundles', {})
     lineages = {sid: obj(held.get('bundle', held)).get('lineage', [sid])
                 for sid, held in bundles.items()}
+    if not lineages:
+        return {}
     h = home()
     aa = _aurora_asks()
-    if aa is not None and aa.user_steps_disabled(home=h, plugins_root=ROOT):
-        if not lineages:
-            return {}
-        if aa.is_aurora_cp_configured(home=h):
-            profile = h.name if h.parent.name == 'profiles' else 'default'
-            default_gateway = _serving_gateway(sessions)
-            value = aa.panel_requests_many(lineages, profile=profile, gateway=default_gateway, home=h)
-            if any(isinstance(rows, Exception) for rows in value.values()):
-                raise RuntimeError('aurora asks lookup unavailable')
-            for sid, rows in value.items():
-                if not isinstance(rows, list):
+    if aa is not None and aa.is_aurora_cp_configured(home=h):
+        profile = h.name if h.parent.name == 'profiles' else 'default'
+        default_gateway = _serving_gateway(sessions)
+        value = aa.panel_requests_many(lineages, profile=profile, gateway=default_gateway, home=h)
+        if any(isinstance(rows, Exception) for rows in value.values()):
+            raise RuntimeError('aurora asks lookup unavailable')
+        for sid, rows in value.items():
+            if not isinstance(rows, list):
+                continue
+            bundle = obj(obj(bundles.get(sid)).get('bundle', bundles.get(sid)))
+            sid_gw = (
+                bundle.get('gateway')
+                or obj(bundle.get('owner')).get('gatewayId')
+                or obj(bundle.get('route')).get('gatewayId')
+                or default_gateway
+            )
+            sid_profile = (
+                bundle.get('profile')
+                or obj(bundle.get('owner')).get('profile')
+                or profile
+            )
+            for req in rows:
+                if not isinstance(req, dict):
                     continue
-                bundle = obj(obj(bundles.get(sid)).get('bundle', bundles.get(sid)))
-                sid_gw = (
-                    bundle.get('gateway')
-                    or obj(bundle.get('owner')).get('gatewayId')
-                    or obj(bundle.get('route')).get('gatewayId')
-                    or default_gateway
-                )
-                sid_profile = (
-                    bundle.get('profile')
-                    or obj(bundle.get('owner')).get('profile')
-                    or profile
-                )
-                for req in rows:
-                    if not isinstance(req, dict):
-                        continue
-                    owner = req.get('owner')
-                    if isinstance(owner, dict):
-                        owner['gatewayId'] = str(sid_gw)
-                        owner['profile'] = str(sid_profile)
-                    for alias in req.get('aliases') or []:
-                        if isinstance(alias, dict):
-                            alias['gatewayId'] = str(sid_gw)
-                            alias['profile'] = str(sid_profile)
-            return value
-        return {sid: [] for sid in lineages}
-    value = producer('user-steps').panel_requests_many(h, lineages)
-    if any(isinstance(rows, Exception) for rows in value.values()):
-        raise RuntimeError('user-steps ownership lookup unavailable')
-    return value
+                owner = req.get('owner')
+                if isinstance(owner, dict):
+                    owner['gatewayId'] = str(sid_gw)
+                    owner['profile'] = str(sid_profile)
+                for alias in req.get('aliases') or []:
+                    if isinstance(alias, dict):
+                        alias['gatewayId'] = str(sid_gw)
+                        alias['profile'] = str(sid_profile)
+        return value
+    return {sid: [] for sid in lineages}
 
 
 def read_repair():
@@ -647,7 +642,7 @@ def project(lanes, panel, requests, telemetry, sources, *, q='', lane='', invent
         status_census = census and known.get('session-inventory-status', True)
         visible_chains = [c for c in chains.values() if not filtered or matches(c['prerequisite']) or any(matches(w) for w in c['waiters'])]
         prerequisites = {c['prerequisite']['key']: c['prerequisite'] for c in visible_chains}
-        return {'human': len(h) if status_census and known.get('user-steps') else None,
+        return {'human': len(h) if status_census and known.get('aurora-asks') else None,
                 'machinery': len(m) if status_census and governors_complete and all(known.get(n) for n in ('session-repair', 'sync', 'auth')) else None,
                 'sessions': len(s) + len(prerequisites) if census else None,
                 'running': sum(r['state'] == 'running' for r in [*s, *prerequisites.values()]) if status_census and all(r['state'] != 'unknown' for r in [*s, *prerequisites.values()]) else None}
@@ -724,9 +719,9 @@ async def snapshot(*, q='', lane='', adapter=None):
         source.update(state='unknown' if view['state'] == 'unknown' else 'healthy')
         if view['state'] == 'unknown':
             source['reason'] = name + ' producer unavailable'
-    requests = await read('user-steps', adapter.requests, panel) if panel is not None else None
+    requests = await read('aurora-asks', adapter.requests, panel) if panel is not None else None
     if panel is None:
-        sources.append({'name': 'user-steps', 'state': 'unknown', 'reason': 'session-panel prerequisite unavailable'})
+        sources.append({'name': 'aurora-asks', 'state': 'unknown', 'reason': 'session-panel prerequisite unavailable'})
     governors = obj(lanes).get('governors')
     status_complete, _ = board_completeness(lanes)
     if lanes is not None and not status_complete:

@@ -132,7 +132,7 @@ hardcoded: the freeze exists only as a registered record.
 Tests: `tests/test_root_cap_guard.py` (matrix on both tool entry paths, native-session fixture) and
 `tests/test_root_cap_hardening.py` (independent-review findings R1-R6, distinct profile stores, concurrency race,
 real-bash grammar ground truth with a fixture-owned fake `hermes`) and `tests/test_root_cap_activation.py` (declared
-sources with no registration, a real user-steps ActionStore operation, quoted-approval refusal, notice delivery and
+sources with no registration, a real ActionStore operation, quoted-approval refusal, notice delivery and
 dedupe) drive the real registered callbacks. They are
 callback-level evidence, not live gateway activation proof.
 

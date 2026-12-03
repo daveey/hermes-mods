@@ -255,17 +255,18 @@ def test_negative_verdict_survives_informational_tail_and_judge_outage(real, mon
         db.close()
 
 
-def test_open_step_makes_real_core_say_decision(real, monkeypatch):
+def test_decide_makes_real_core_say_decision_and_gate_judges_reply(real):
     so, plugin = real
     plugin._llm = lambda s, u: "NO"
-    us = plugin._user_steps()
-    us.add_step("chat", "Ship it now?", ["Yes", "Later"])
-    # This test checks the synchronous gate, not overlapping refresh/open lifetimes.
-    # Finish the add's real worker before derive/gate can race its last WAL close.
-    _drain(plugin)
-    out = so.derive_outcome("chat", ignore_live_turn=True, pending_reply="Looking at it.")
+    res = json.loads(plugin.handle({
+        "kind": "decide",
+        "items": [{"question": "Ship it now?", "choices": [{"label": "Yes", "value": "yes"},
+                                                            {"label": "Later", "value": "later"}]}],
+    }, "chat"))
+    assert res["ok"] and res["declared"]
+    out = so.get_outcome("chat")
     assert out["kind"] == "decision" and out["items"][0]["question"] == "Ship it now?"
-    # The reply may resolve that step after the gate (user-steps' transform): the gate judges the reply itself.
+    plugin._CALLED.clear()
     held = gate(plugin, "Looking at it.")
     assert held and held["hold"]
     plugin._llm = lambda s, u: "YES"
@@ -544,15 +545,13 @@ def test_closing_a_person_wait_refreshes_the_stored_outcome_without_a_turn(real,
     closed = json.loads(plugin.handle({'kind': 'done', 'summary': SUMMARY, 'closes_person_waits': [
         {'id': wid, 'verified': True, 'evidence': 'https://example.com/check/9'}]}, session_id='chat'))
     assert closed['ok'], closed
-    _drain(plugin)  # the close's refresh runs on user-steps' worker; wait for it explicitly
+    _drain(plugin)  # the close's refresh runs on the background worker; wait for it explicitly
     assert wid not in json.dumps(so.get_outcome('chat')['status']), 'closed wait still in the stored controls'
 
 
 def _drain(plugin):
-    """Wait for user-steps' one background controls worker to finish what is queued (explicit, never a sleep)."""
-    us = plugin._user_steps()
-    flush = getattr(us, 'flush_controls_refresh', None) or getattr(us, 'flush')
-    assert flush(timeout=20) is not False, 'controls refresh worker did not drain'
+    """Wait for the background controls worker to finish what is queued (explicit, never a sleep)."""
+    assert plugin.flush_controls_refresh(timeout=20) is not False, 'controls refresh worker did not drain'
 
 
 def test_person_refresh_is_queued_after_the_ledger_lock_and_once_per_operation(real, monkeypatch):
@@ -563,7 +562,6 @@ def test_person_refresh_is_queued_after_the_ledger_lock_and_once_per_operation(r
     monkeypatch.setattr(plugin, '_open_linked_cards', lambda *a: [])
     monkeypatch.setattr(so, 'refresh_outcomes_quietly',
                         lambda *a, **k: pytest.fail('person save refreshed synchronously'))
-    us = plugin._user_steps()
     queued = []
 
     def queue(db, sessions):
@@ -571,7 +569,7 @@ def test_person_refresh_is_queued_after_the_ledger_lock_and_once_per_operation(r
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)  # raises if handle still holds the ledger lock
         queued.append((str(db), list(sessions)))
 
-    monkeypatch.setattr(us, 'queue_controls_refresh', queue, raising=False)
+    monkeypatch.setattr(plugin, 'queue_controls_refresh', queue)
     persons = [{'kind': 'person', 'contact': 'Slack @ExampleOperator', 'channel': 'slack',
                 'thread': f'https://example.com/thread/{n}', 'request_id': f'request-q{n}',
                 'response': 'confirm', 'next_step': 'schedule'} for n in (1, 2)]
@@ -613,12 +611,11 @@ def test_compression_tip_person_wait_refreshes_the_stored_outcome(real, tmp_path
 
 
 def test_no_person_refresh_without_the_provider_in_this_process(real, monkeypatch):
-    import json
     so, plugin = real
     so._providers.pop('person-dependencies')
     calls = []
     monkeypatch.setattr(so, 'refresh_outcomes_quietly', lambda *a, **k: calls.append(a))
-    monkeypatch.setattr(plugin._user_steps(), 'queue_controls_refresh', lambda *a: calls.append(a), raising=False)
+    monkeypatch.setattr(plugin, 'queue_controls_refresh', lambda *a: calls.append(a))
     with plugin._people().edit('chat') as records:
         plugin._save_people('chat', records)
     assert calls == []

@@ -529,12 +529,11 @@ def _load_sources(dirs):
     return out, known
 
 
-def _user_steps_core():
-    path = Path(__file__).resolve().parent.parent / "user-steps" / "core.py"
-    spec = importlib.util.spec_from_file_location("_root_cap_user_steps_core", path)
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
+def _scope_digest(revision_body: dict) -> str:
+    """Digest of one frozen request revision: everything but its mutable projections (state, resolution, views)."""
+    body = {k: v for k, v in revision_body.items()
+            if k not in ("state", "resolution", "createdAt", "withdrawal")}
+    return _sha(json.dumps(body, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8"))
 
 
 def _strip_state(body):
@@ -605,7 +604,7 @@ def _verify_operation(auth, mapping, owner_card, home):
                            f"{mapping['phrase']!r}")
     if "binding" in op:
         try:
-            expected = _user_steps_core().scope_digest(request)
+            expected = _scope_digest(request)
         except Exception as exc:
             raise RootCapError(f"approval scope digest could not be computed ({type(exc).__name__})")
         if (op["binding"] or {}).get("scopeDigest") != expected:

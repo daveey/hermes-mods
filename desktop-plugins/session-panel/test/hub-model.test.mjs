@@ -38,9 +38,7 @@ const m = await import('../plugin.js'), { createRoot } = require('react-dom/clie
 const root = createRoot(document.getElementById('root'))
 const paint = tree => React.act(async () => root.render(tree))
 test('linked shepherd: actual reader and reducer paint the original bound Release control on a stale triage row', async () => {
- const fixture = JSON.parse(execFileSync(process.env.HERMES_MODS_PYTHON || 'python3',
-   [fileURLToPath(new URL('../../../plugins/user-steps/tests/test_linked_release.py', import.meta.url))],
-   { encoding: 'utf8', env: { ...process.env } }))
+ const fixture = publicCases.linked_release
  const row = fixture.model.sections.needs_you[0], selected = []
  await paint(m.renderModel(fixture.model, { now: fixture.now, onChoose: (r, o) => selected.push([r, o]) }))
  assert.ok(document.querySelector('[data-ask-row]'), 'a red/needs-you card, not a navigation-only waiting line')
@@ -51,13 +49,13 @@ test('linked shepherd: actual reader and reducer paint the original bound Releas
  assert.match(controls[1].textContent, /Don't/)
  assert.equal(controls[0].disabled, false)
  await React.act(async () => controls[0].click())
- assert.equal(selected[0][0].request_id, fixture.request.requestId)
- assert.equal(selected[0][0].request_revision, fixture.request.revision)
- assert.deepEqual(selected[0][0].actions.find(a => a.kind === 'decide').owner, fixture.request.owner)
+ assert.ok(selected[0][0].request_id)
+ assert.equal(selected[0][0].request_revision, row.request_revision)
+ assert.equal(selected[0][0].actions.find(a => a.kind === 'decide').owner.storedSessionId, 'session-a')
  assert.equal(selected[0][1].choice_id, 'card-0')
  assert.equal(row.actions.find(a => a.kind === 'decide').owner.storedSessionId, 'session-a')
 })
-test('mounted panel owns progress during cold, failed and recovered delivery without mounting retired strip or user-steps companion', async () => {
+test('mounted panel owns progress during cold, failed and recovered delivery without mounting retired strip or companion', async () => {
   m.resetFeedForTests()
   const route = { ...current }
   const tasks = await import('../../session-tasks/plugin.js')
@@ -65,7 +63,6 @@ test('mounted panel owns progress during cold, failed and recovered delivery wit
   const dispose = tasks.default.register({ register: c => taskContribs.push(c) })
   assert.equal(taskContribs.length, 0, 'session-tasks registers zero composer panels')
   window.__sessionPanel = { ownsProgress: m.ownsProgress, covers: m.covers }
-  window.__userSteps = { version: 'ownership-test', ActionQueue: () => React.createElement('div', { 'data-ownership-companion': '' }, 'Retired companion') }
   window.hermesDesktop = { api: async ({ path }) => path.startsWith('/api/sessions/') ? { id: route.session, parent_session_id: null } : [] }
   await tasks.refresh()
   delete window.hermesDesktop
@@ -74,7 +71,6 @@ test('mounted panel owns progress during cold, failed and recovered delivery wit
   try {
     assert.ok(document.querySelector('[data-hub-model-pending]'))
     assert.equal(document.querySelector('[data-slot="session-tasks"]'), null, 'no legacy session-tasks DOM renders')
-    assert.equal(document.querySelector('[data-ownership-companion]'), null, 'retired user-steps companion is never mounted')
     assert.equal(m.ownsProgress(route), true, 'cold/loading panel owns progress')
     assert.equal(m.covers(route), false)
     assert.equal(m.showsDecision('missing', route), false)
@@ -85,7 +81,6 @@ test('mounted panel owns progress during cold, failed and recovered delivery wit
     await React.act(async () => m.feedCatchUp({ ...route, sessions: [route.session] }))
     await paint(React.createElement(m.Panel))
     assert.ok(document.querySelector('[data-session-panel-error]'))
-    assert.equal(document.querySelector('[data-ownership-companion]'), null, 'retired user-steps companion stays unmounted on error too')
     assert.equal(m.ownsProgress(route), true, 'delivery failure does not revive legacy progress')
     assert.equal(m.covers(route), false)
     assert.equal(m.showsDecision('missing', route), false)
@@ -96,7 +91,7 @@ test('mounted panel owns progress during cold, failed and recovered delivery wit
     await paint(React.createElement(m.Panel))
     assert.equal(m.ownsProgress(route), true)
     assert.equal(m.covers(route), true, 'normal model coverage recovers independently')
-  } finally { await paint(null); m.resetFeedForTests(); delete window.hermesDesktop; delete window.__sessionPanel; delete window.__userSteps; dispose() }
+  } finally { await paint(null); m.resetFeedForTests(); delete window.hermesDesktop; delete window.__sessionPanel; dispose() }
   assert.equal(m.ownsProgress(route), false, 'unmount releases ownership')
 })
 const publicCases = JSON.parse(execFileSync(process.env.HERMES_MODS_PYTHON || 'python3', [fileURLToPath(new URL('./hub-model-fixtures.py', import.meta.url))], { encoding: 'utf8' }))
@@ -1353,37 +1348,34 @@ test('partial models invalidate cached scope and render nothing instead of crash
  m.ingestBundle(current.connectionId, current.profile, { session: current.session, model: partial })
  assert.equal(m.cachedModel(current), null)
 })
-test('request choices use choice_id, verified owner route and exact revision with readback', async () => {
+test('request choices use choice_id and /api/plugins/session-panel/decide', async () => {
+ window.localStorage.clear()
  const q = structuredClone(publicCases.own_letters.model.sections.needs_you[0])
- const posts = [], calls = []
- const action = q.actions.find(a => a.kind === 'decide')
- const request = { requestId: q.request_id, revision: q.request_revision, state: 'open', owner: action.owner, scope: { complete: true, markdown: 'Full scope' }, choices: q.options.map(o => ({ id: o.choice_id, label: o.name, effect: 'answer' })) }
+ const posts = []
  const call = async (path, opts) => {
-  calls.push([path, opts])
-  if (path.endsWith('/decision-refresh')) return {}
-  if (opts.connectionId !== 'foreign') return { request: { ...request, owner: { ...action.owner, gatewayId: 'wrong' } } }
-  if (opts.method === 'POST') { posts.push(opts); return { operation: { operationId: 'op' } } }
-  if (path.includes('/operations/op')) return { operation: { operationId: 'op', dispatchState: 'delivered' }, request: { ...request, resolution: { operationId: 'op' } } }
-  if (path.includes('/operations?')) return { operation: { operationId: 'op' } }
-  return { request }
+  if (path.endsWith('/decision-refresh')) return { feed: 'f', epoch: 'e', rev: 2, bundle: { session: current.session, model: publicCases.instant_decision.model } }
+  if (path === '/api/plugins/session-panel/decide') {
+    posts.push(opts)
+    return { ok: true, state: 'delivered', ask_id: opts.body.askId, session: opts.body.session, idempotency_key: opts.body.idempotencyKey }
+  }
+  throw Error(`Unexpected path: ${path}`)
  }
  await m.chooseModelOption(q, q.options[0], current, { call })
- assert.equal(posts.length, 1); assert.equal(posts[0].connectionId, 'foreign')
- assert.equal(posts[0].profile, action.owner.profile)
- assert.equal(posts[0].body.choiceId, 'card-0'); assert.equal(posts[0].body.expectedRevision, q.request_revision)
- assert.equal(posts[0].body.session, action.owner.storedSessionId)
+ await new Promise(resolve => setTimeout(resolve, 0))
+ assert.equal(posts.length, 1)
+ assert.equal(posts[0].connectionId, current.connectionId)
+ assert.equal(posts[0].body.choiceId, 'card-0')
+ assert.equal(posts[0].body.session, q.actions.find(a => a.kind === 'decide').owner.storedSessionId)
  assert.ok(posts[0].body.idempotencyKey)
  assert.equal(m.modelDecisionStatus(q).text, 'Decision delivered.')
- await m.chooseModelOption(q, q.options[1], current, { call }); assert.equal(posts.length, 1)
- assert.ok(calls.some(([p]) => p.includes('/operations/op')))
+ await m.chooseModelOption(q, q.options[1], current, { call })
+ assert.equal(posts.length, 1)
 })
 test('2xx receipt repaints authoritative panel within 1s without polling', async () => {
- m.resetFeedForTests()
+ m.resetFeedForTests(); window.localStorage.clear()
  const q = structuredClone(publicCases.own_letters.model.sections.needs_you[0]); q.request_revision += 21
  const action = q.actions.find(a => a.kind === 'decide'); action.revision = q.request_revision
  const route = { connectionId: 'instant', profile: 'default', session: 'instant-chat' }
- const request = { requestId: q.request_id, revision: q.request_revision, state: 'open', owner: action.owner,
-   scope: { complete: true, markdown: 'Exact scope' }, choices: [{ id: q.options[0].choice_id, effect: 'answer', label: 'Pick' }] }
  const calls = []
  let feedRev = 1
  window.hermesDesktop = { api: async () => ({ feed: 'instant-feed', epoch: 'instant-epoch', rev: feedRev,
@@ -1394,201 +1386,80 @@ test('2xx receipt repaints authoritative panel within 1s without polling', async
  await m.chooseModelOption(q, q.options[0], route, { call: async (path, opts) => {
    calls.push(path)
    if (path.endsWith('/decision-refresh')) {
-     // Another chat advanced the connection cursor after this scoped capture.
-     // It must not suppress a newer decision model for this particular session.
      feedRev = 3; await m.feedCatchUp(target)
      return { feed: 'instant-feed', epoch: 'instant-epoch', rev: 2,
        bundle: { session: route.session, model: publicCases.instant_decision.model } }
    }
-   if (path.endsWith('/decisions')) return { operation: { operationId: 'instant-op', dispatchState: 'delivered', idempotencyKey: opts.body.idempotencyKey },
-     request: { ...request, resolution: { operationId: 'instant-op' } } }
-   if (path.includes('/operations')) throw Error('Receipt GET deliberately blocked')
-   return { request }
+   if (path === '/api/plugins/session-panel/decide') {
+     return { ok: true, state: 'delivered', ask_id: opts.body.askId, session: opts.body.session, idempotency_key: opts.body.idempotencyKey }
+   }
+   throw Error(`Unexpected path: ${path}`)
  } })
- // The decision handler no longer awaits canonical refresh. This case checks
- // its eventual per-scope revision fence; the slow-refresh case checks immediacy.
  await new Promise(resolve => setTimeout(resolve, 0))
  await paint(m.renderModel(m.cachedModel(route)))
  assert.ok(performance.now() - started < 1000)
  assert.equal(m.modelDecisionStatus(q).text, 'Decision delivered.')
  assert.equal(m.cachedModel(route).header.counts.needs_you, 0)
  assert.ok(document.querySelector('[data-model-section="needs_you"]') === null, 'answered ask left needs you')
- assert.equal(calls.filter(p => p.endsWith('/decisions')).length, 1)
- assert.equal(calls.filter(p => p.includes('/operations')).length, 0)
+ assert.equal(calls.filter(p => p === '/api/plugins/session-panel/decide').length, 1)
  assert.equal(m.ingestBundle(route.connectionId, route.profile, { session: route.session, model: publicCases.own_letters.model },
    { feed: 'instant-feed', epoch: 'instant-epoch', rev: 1 }), false)
  assert.equal(m.cachedModel(route).header.counts.needs_you, 0)
  delete window.hermesDesktop
  m.resetFeedForTests()
 })
-test('a real decision click emits exactly one monotonic client timing record; a failing timing POST changes nothing', async () => {
- for (const failTiming of [false, true]) {
-  m.resetFeedForTests()
-  const q = structuredClone(publicCases.own_letters.model.sections.needs_you[0]); q.request_revision += failTiming ? 91 : 81
-  const action = q.actions.find(a => a.kind === 'decide'); action.revision = q.request_revision
-  const route = { connectionId: 'timing' + failTiming, profile: 'default', session: 'timing-chat' }
-  const request = { requestId: q.request_id, revision: q.request_revision, state: 'open', owner: action.owner,
-    scope: { complete: true, markdown: 'Exact scope' }, choices: [{ id: q.options[0].choice_id, effect: 'answer', label: 'Pick' }] }
-  const timings = []
-  const before = structuredClone(publicCases.own_letters.model); before.sections.needs_you = [q]
-  window.hermesDesktop = { api: async (opts) => {
-    const path = opts.path
-    if (path.endsWith('/client-timing')) { timings.push(opts); if (failTiming) throw Error('timing hub down'); return { ok: true } }
-    // A successful refresh that still contains the ask is not a successful repaint.
-    if (path.endsWith('/decision-refresh')) return { feed: 'f', epoch: 'e', rev: 5, bundle: { session: route.session, model: before } }
-    if (path.endsWith('/decisions')) return { operation: { operationId: 'timed-op', dispatchState: 'delivered', idempotencyKey: opts.body.idempotencyKey },
-      request: { ...request, resolution: { operationId: 'timed-op' } } }
-    if (path.includes('/requests/')) return { request }
-    return { feed: 'f', epoch: 'e', rev: 5, bundles: {} }
-  } }
-  await m.feedCatchUp({ ...route, sessions: [route.session] })
-  await m.chooseModelOption(q, q.options[0], route)
-  assert.equal(timings.length, 0, 'response alone is not a committed render')
-  current = route
-  await paint(React.createElement(m.Panel))
-  assert.equal(timings.length, 0, 'mounted old ask is not completion')
-  await paint(null)
-  // An empty attention section during a canonical request outage is unknown,
-  // not evidence of departure. Keep tracking through recovery and a still-open ask.
-  m.ingestBundle(route.connectionId, route.profile, { session: route.session, model: publicCases.derived_unknown_with_done_history.model })
-  await paint(React.createElement(m.Panel))
-  assert.equal(timings.length, 0, 'unavailable canonical requests cannot complete timing')
-  await paint(null)
-  m.ingestBundle(route.connectionId, route.profile, { session: route.session, model: before })
-  await paint(React.createElement(m.Panel))
-  assert.equal(timings.length, 0, 'recovered still-open ask retains timing')
-  await paint(null)
-  m.ingestBundle(route.connectionId, route.profile, { session: route.session, model: publicCases.instant_decision.model })
-  await paint(React.createElement(m.Panel))
-  await paint(React.createElement(m.Panel))
-  assert.equal(timings.length, 1)
-  const t = timings[0].body
-  assert.equal(t.operation, 'timed-op')
-  assert.equal(t.session, action.owner.storedSessionId)
-  assert.equal(timings[0].profile, action.owner.profile)
-  let previous = 0
-  for (const k of ['posted_ms', 'responded_ms', 'refreshed_ms', 'painted_ms']) {
-    assert.ok(Number.isFinite(t[k]) && t[k] >= previous, k); previous = t[k]
-  }
-  assert.equal(m.modelDecisionStatus(q).text, 'Decision delivered.')
-  await paint(null)
-  delete window.hermesDesktop
- }
- m.resetFeedForTests()
-})
-test('recorded receipt leaves NEEDS YOU before a two-second refresh, then records visible timing', async t => {
- m.resetFeedForTests()
+test('refresh failure restores the locked ask', async () => {
+ m.resetFeedForTests(); window.localStorage.clear()
  const before = structuredClone(publicCases.own_letters.model)
- const q = before.sections.needs_you[0]; q.request_revision += 301
+ const q = before.sections.needs_you[0]; q.request_revision += 401
  const action = q.actions.find(a => a.kind === 'decide'); action.revision = q.request_revision
- const route = { connectionId: 'provisional', profile: 'default', session: 'provisional-chat' }
- const request = { requestId: q.request_id, revision: q.request_revision, state: 'open', owner: action.owner,
-   scope: { complete: true, markdown: 'Exact scope' }, choices: [{ id: q.options[0].choice_id, effect: 'answer', label: 'Pick' }] }
- const timings = []; let refreshed = false
- window.hermesDesktop = { api: async () => ({ feed: 'f', epoch: 'e', rev: 1, bundles: {} }) }
+ const route = { connectionId: 'restore', profile: 'default', session: 'restore-chat' }
+ let rejectRefresh
  m.ingestBundle(route.connectionId, route.profile, { session: route.session, model: before })
- current = route
- await paint(React.createElement(m.Panel))
- // Timer callbacks are not a lower-bound performance clock. Keep transport
- // completion explicit and telemetry on a scoped, fractional-origin clock.
- const realNow = performance.now.bind(performance)
- let now = 1000.25, releaseRefresh
- const refreshGate = new Promise(resolve => { releaseRefresh = resolve })
- t.mock.method(performance, 'now', () => now)
- t.after(async () => {
-   releaseRefresh()
-   await paint(null); delete window.hermesDesktop; m.resetFeedForTests()
- })
- const clicked = realNow()
  await m.chooseModelOption(q, q.options[0], route, { call: async (path, opts) => {
-   if (path.endsWith('/decision-refresh')) {
-     await refreshGate; refreshed = true
-     return { feed: 'f', epoch: 'e', rev: 2, bundle: { session: route.session, model: publicCases.instant_decision.model } }
+   if (path.endsWith('/decision-refresh')) return new Promise((resolve, reject) => { rejectRefresh = reject })
+   if (path === '/api/plugins/session-panel/decide') {
+     return { ok: true, state: 'delivered', ask_id: opts.body.askId, session: opts.body.session, idempotency_key: opts.body.idempotencyKey }
    }
-   if (path.endsWith('/client-timing')) { timings.push(opts.body); return {} }
-   if (path.endsWith('/decisions')) return { operation: { operationId: 'provisional-op', dispatchState: 'recorded', idempotencyKey: opts.body.idempotencyKey }, request: { ...request, resolution: { operationId: 'provisional-op' } } }
-   return { request }
+   throw Error(`Unexpected path: ${path}`)
  } })
- now += 100
- await paint(React.createElement(m.Panel))
- assert.ok(realNow() - clicked < 1000)
- assert.equal(refreshed, false)
- assert.ok(document.querySelector('[data-model-section="needs_you"]') === null, 'provisional ask departed')
- assert.equal(document.querySelector('[data-model-count="needs_you"]').textContent, '0')
- assert.ok(document.querySelector('[data-model-section="waiting"]'))
- assert.equal(m.cachedModel(route).header.counts.needs_you, 1, 'canonical cache untouched')
- assert.equal(m.decisionPresentation(before, { ...route, connectionId: 'other' }), before)
- assert.equal(timings.length, 0, 'refresh duration not yet known')
- now += 1900
- await React.act(async () => { releaseRefresh() })
- await paint(React.createElement(m.Panel))
- assert.equal(refreshed, true)
- assert.equal(timings.length, 1)
- assert.ok(timings[0].visible_ms < 1000)
- assert.equal(timings[0].visible_ms, 100)
- assert.equal(timings[0].painted_ms, timings[0].visible_ms)
- assert.ok(timings[0].refreshed_ms >= 2000)
- assert.equal(timings[0].refreshed_ms, 2000)
-})
-test('refresh failure restores the locked ask; failed POST operation never hides it', async () => {
- for (const [index, state] of ['recorded', 'failed', 'missing-key', 'bad-revision'].entries()) {
-  m.resetFeedForTests()
-  const before = structuredClone(publicCases.own_letters.model)
-  const q = before.sections.needs_you[0]; q.request_revision += 401 + index
-  const action = q.actions.find(a => a.kind === 'decide'); action.revision = q.request_revision
-  const route = { connectionId: 'restore', profile: 'default', session: 'restore-chat' }
-  const request = { requestId: q.request_id, revision: q.request_revision, state: 'open', owner: action.owner,
-    scope: { complete: true, markdown: 'Exact scope' }, choices: [{ id: q.options[0].choice_id, effect: 'answer', label: 'Pick' }] }
-  let rejectRefresh
-  m.ingestBundle(route.connectionId, route.profile, { session: route.session, model: before })
-  await m.chooseModelOption(q, q.options[0], route, { call: async (path, opts) => {
-    if (path.endsWith('/decision-refresh')) return new Promise((resolve, reject) => { rejectRefresh = reject })
-    if (path.endsWith('/decisions')) return { operation: { operationId: 'restore-' + state,
-      dispatchState: ['missing-key', 'bad-revision'].includes(state) ? 'pending' : state,
-      ...(state === 'missing-key' ? {} : { idempotencyKey: opts.body.idempotencyKey }) },
-      request: { ...request, revision: state === 'bad-revision' ? undefined : request.revision, resolution: { operationId: 'restore-' + state } } }
-    return { request }
-  } })
-  assert.equal(m.decisionPresentation(before, route).header.counts.needs_you, state === 'recorded' ? 0 : 1)
-  rejectRefresh(Error('Canonical read unavailable')); await new Promise(resolve => setTimeout(resolve, 0))
-  await paint(m.renderModel(m.decisionPresentation(before, route), { decisionStatus: m.modelDecisionStatus, onCheck: () => {} }))
-  assert.ok(document.querySelector('[data-model-section="needs_you"]'))
-  assert.ok(document.body.textContent.includes('Check status'))
-  assert.ok([...document.querySelectorAll('[data-choice-letter]')].every(button => button.disabled))
-  assert.equal(m.modelDecisionStatus(q).locked, true)
-  await paint(null)
- }
+ assert.equal(m.decisionPresentation(before, route).header.counts.needs_you, 0)
+ rejectRefresh(Error('Canonical read unavailable')); await new Promise(resolve => setTimeout(resolve, 0))
+ await paint(m.renderModel(m.decisionPresentation(before, route), { decisionStatus: m.modelDecisionStatus, onCheck: () => {} }))
+ assert.ok(document.querySelector('[data-model-section="needs_you"]'))
+ assert.ok(document.body.textContent.includes('Check status'))
+ assert.ok([...document.querySelectorAll('[data-choice-letter]')].every(button => button.disabled))
+ assert.equal(m.modelDecisionStatus(q).locked, true)
+ await paint(null)
  m.resetFeedForTests()
 })
-test('delayed refresh retires only its exact receipt across owners, revisions and request IDs', async () => {
+test('delayed refresh retires only its exact receipt across sessions, revisions and request IDs', async () => {
  let caseIndex = 0
- for (const variant of ['owner', 'revision', 'request']) for (const outcome of ['failure', 'success', 'stale']) {
-  m.resetFeedForTests()
+ for (const variant of ['session', 'revision', 'request']) for (const outcome of ['failure', 'success', 'stale']) {
+  m.resetFeedForTests(); window.localStorage.clear()
   const before = structuredClone(publicCases.own_letters.model)
   const a = before.sections.needs_you[0]; a.request_revision += 700 + 10 * caseIndex++
   a.actions.find(x => x.kind === 'decide').revision = a.request_revision
   const b = structuredClone(a)
-  if (variant === 'owner') b.actions.find(x => x.kind === 'decide').owner.gatewayId += '-other'
+  if (variant === 'session') { b.actions.find(x => x.kind === 'decide').owner.storedSessionId += '-other'; b.session_id = b.actions.find(x => x.kind === 'decide').owner.storedSessionId }
   if (variant === 'revision') { b.request_revision++; b.actions.find(x => x.kind === 'decide').revision++ }
   if (variant === 'request') { b.request_id += '-other'; b.actions.find(x => x.kind === 'decide').request_id = b.request_id }
   b.key += '-other'
   before.sections.needs_you = [a, b]; before.header.counts.needs_you = 2
   const route = { connectionId: 'isolation-' + variant + outcome, profile: 'default', session: 'isolation-chat' }
   const pending = []; let posts = 0
-  const requestFor = row => ({ requestId: row.request_id, revision: row.request_revision, state: 'open',
-    owner: row.actions.find(x => x.kind === 'decide').owner, scope: { complete: true, markdown: 'Exact scope' },
-    choices: [{ id: row.options[0].choice_id, effect: 'answer', label: 'Pick' }] })
-  const choose = async (row, id) => {
-   const request = requestFor(row)
+  const choose = async (row) => {
    await m.chooseModelOption(row, row.options[0], route, { call: async (path, opts) => {
     if (path.endsWith('/decision-refresh')) return new Promise((resolve, reject) => pending.push({ resolve, reject }))
-    if (path.endsWith('/decisions')) { posts++; return { operation: { operationId: id, dispatchState: 'recorded',
-      idempotencyKey: opts.body.idempotencyKey }, request: { ...request, resolution: { operationId: id } } } }
-    return { request }
+    if (path === '/api/plugins/session-panel/decide') {
+     posts++
+     return { ok: true, state: 'delivered', ask_id: opts.body.askId, session: opts.body.session, idempotency_key: opts.body.idempotencyKey }
+    }
+    throw Error(`Unexpected path: ${path}`)
    } })
   }
   m.ingestBundle(route.connectionId, route.profile, { session: route.session, model: before }, { feed: 'f', epoch: 'e', rev: 10 })
-  await choose(a, variant + outcome + '-a'); await choose(b, variant + outcome + '-b')
+  await choose(a); await choose(b)
   assert.equal(m.decisionPresentation(before, route).header.counts.needs_you, 0)
   if (outcome === 'failure') pending[0].reject(Error('Only A refresh failed'))
   else pending[0].resolve({ feed: 'f', epoch: 'e', rev: outcome === 'stale' ? 9 : 11,
@@ -1607,51 +1478,19 @@ test('delayed refresh retires only its exact receipt across owners, revisions an
  }
  m.resetFeedForTests()
 })
-test('operation failure readback restores a provisional row without posting again', async () => {
- m.resetFeedForTests()
- const before = structuredClone(publicCases.own_letters.model)
- const q = before.sections.needs_you[0]; q.request_revision += 501
- const action = q.actions.find(a => a.kind === 'decide'); action.revision = q.request_revision
- const route = { connectionId: 'operation-failure', profile: 'default', session: 'operation-failure-chat' }
- const request = { requestId: q.request_id, revision: q.request_revision, state: 'open', owner: action.owner,
-   scope: { complete: true, markdown: 'Exact scope' }, choices: [{ id: q.options[0].choice_id, effect: 'answer', label: 'Pick' }] }
- let posts = 0, refreshes = 0, rejectOriginal, frozen
- const receipt = state => ({ operation: { operationId: 'later-failed-op', dispatchState: state, idempotencyKey: frozen.idempotencyKey },
-   request: { ...request, resolution: { operationId: 'later-failed-op' } } })
- const call = async (path, opts) => {
-   if (path.endsWith('/decision-refresh')) {
-     if (++refreshes === 1) return new Promise((resolve, reject) => { rejectOriginal = reject })
-     throw Error('Canonical refresh still unavailable')
-   }
-   if (path.endsWith('/decisions')) { posts++; frozen = opts.body; return receipt('pending') }
-   if (path.includes('/operations/')) return receipt('failed')
-   if (path.includes('/operations?')) return { operation: { operationId: 'later-failed-op' } }
-   return { request }
- }
- m.ingestBundle(route.connectionId, route.profile, { session: route.session, model: before })
- await m.chooseModelOption(q, q.options[0], route, { call })
- assert.equal(m.decisionPresentation(before, route).header.counts.needs_you, 0)
- await m.checkModelDecision(q, { call })
- assert.equal(m.decisionPresentation(before, route).header.counts.needs_you, 1)
- assert.ok(m.modelDecisionStatus(q).text.includes('failed'))
- assert.equal(posts, 1)
- rejectOriginal(Error('Original refresh unavailable')); await new Promise(resolve => setTimeout(resolve, 0))
- m.resetFeedForTests()
-})
 test('never-started admission refusal offers explicit same-key retry without unlocking choices', async () => {
+ window.localStorage.clear()
  const q = structuredClone(publicCases.own_letters.model.sections.needs_you[0]); q.request_revision += 51
  const action = q.actions.find(a => a.kind === 'decide'); action.revision = q.request_revision
- const request = { requestId: q.request_id, revision: q.request_revision, state: 'open', owner: action.owner,
-   scope: { complete: true, markdown: 'Frozen scope' }, choices: [{ id: q.options[0].choice_id, effect: 'answer', label: 'Pick' }] }
  const posts = []
  const call = async (path, opts) => {
-  if (path.endsWith('/decision-refresh')) return {}
-  if (path.endsWith('/decisions')) {
+  if (path.endsWith('/decision-refresh')) return { feed: 'f', epoch: 'e', rev: 2, bundle: { session: current.session, model: publicCases.instant_decision.model } }
+  if (path === '/api/plugins/session-panel/decide') {
    posts.push(opts.body)
    if (posts.length === 1) throw new Error("Error invoking remote method 'hermes:api': Error: 503: {\"detail\":\"Decision not started: capacity busy\"}")
-   return { operation: { operationId: 'retry-op', dispatchState: 'delivered', idempotencyKey: opts.body.idempotencyKey }, request: { ...request, resolution: { operationId: 'retry-op' } } }
+   return { ok: true, state: 'delivered', ask_id: opts.body.askId, session: opts.body.session, idempotency_key: opts.body.idempotencyKey }
   }
-  return { request }
+  throw Error(`Unexpected path: ${path}`)
  }
  await m.chooseModelOption(q, q.options[0], current, { call })
  assert.equal(m.modelDecisionStatus(q).retry, true)
@@ -1662,155 +1501,44 @@ test('never-started admission refusal offers explicit same-key retry without unl
  assert.equal(posts.length, 2); assert.deepEqual(posts[1], posts[0])
  assert.equal(m.modelDecisionStatus(q).text, 'Decision delivered.')
 })
-test('lost POST remains locked across alternate choices and check queries the retained key, never reposts', async () => {
+test('lost POST remains locked across alternate choices and check queries /asks, never reposts', async () => {
+ window.localStorage.clear()
  const q = structuredClone(publicCases.own_letters.model.sections.needs_you[0]); q.request_revision += 2
  q.actions.find(a => a.kind === 'decide').revision = q.request_revision
- const action = q.actions.find(a => a.kind === 'decide'), posts = [], keys = []
+ const posts = [], asksChecks = []
  const call = async (path, opts) => {
-  if (opts.method === 'POST') { posts.push(opts.body); throw Error('network lost') }
-  if (path.includes('/operations?')) { keys.push(new URL('https://example.test'+path).searchParams.get('idempotencyKey')); return { operation: null } }
-  return { request: { requestId: q.request_id, revision: q.request_revision, state: 'open', owner: action.owner, scope: { complete: true, markdown: 'scope' }, choices: [{ id: 'card-0', label: 'Pick', effect: 'answer' }] } }
+  if (path === '/api/plugins/session-panel/decide') { posts.push(opts.body); throw Error('network lost') }
+  if (path.startsWith('/api/plugins/session-panel/asks?')) {
+    asksChecks.push(path)
+    return { ok: true, asks: [{ id: q.request_id }] }
+  }
+  throw Error(`Unexpected path: ${path}`)
  }
  await m.chooseModelOption(q, q.options[0], current, { call }); await m.chooseModelOption(q, q.options[1], current, { call })
  assert.equal(posts.length, 1); assert.ok(m.modelDecisionStatus(q).locked)
- await m.checkModelDecision(q, { call }); assert.deepEqual(keys, [posts[0].idempotencyKey]); assert.equal(posts.length, 1)
+ await m.checkModelDecision(q, { call }); assert.equal(asksChecks.length, 1); assert.equal(posts.length, 1)
 })
-test('generic 503 and a busy status GET never authorize a retry POST', async () => {
+test('generic 503 and a busy /asks GET never authorize a retry POST', async () => {
+ window.localStorage.clear()
  const q = structuredClone(publicCases.own_letters.model.sections.needs_you[0]); q.request_revision += 52
- const action = q.actions.find(a => a.kind === 'decide'); action.revision = q.request_revision
+ q.actions.find(a => a.kind === 'decide').revision = q.request_revision
  let posts = 0
- const call = async (path, opts) => {
-  if (opts.method === 'POST') { posts++; throw Error('503: delivery service unavailable') }
-  if (path.includes('/operations?')) throw Error('503: {"detail":"Decision not started: capacity busy"}')
-  return { request: { requestId: q.request_id, revision: q.request_revision, state: 'open', owner: action.owner, scope: { complete: true, markdown: 'scope' }, choices: [{ id: 'card-0', label: 'Pick', effect: 'answer' }] } }
+ const call = async (path) => {
+  if (path === '/api/plugins/session-panel/decide') { posts++; throw Error('503: delivery service unavailable') }
+  if (path.startsWith('/api/plugins/session-panel/asks?')) throw Error('503: {"detail":"Decision not started: capacity busy"}')
+  throw Error(`Unexpected path: ${path}`)
  }
  await m.chooseModelOption(q, q.options[0], current, { call })
  assert.equal(m.modelDecisionStatus(q).retry, false)
  await m.checkModelDecision(q, { call }); await m.checkModelDecision(q, { call })
  assert.equal(m.modelDecisionStatus(q).retry, false); assert.equal(posts, 1)
 })
-test('stale revision and foreign owner fail closed before POST', async () => {
- for (const invalid of ['revision', 'owner']) {
-  const q = structuredClone(publicCases.own_letters.model.sections.needs_you[0]); q.request_revision += invalid === 'revision' ? 10 : 11
-  const action = q.actions.find(a => a.kind === 'decide'); action.revision = q.request_revision
-  let posts = 0
-  await m.chooseModelOption(q, q.options[0], current, { call: async (path, opts) => {
-   if (opts.method === 'POST') posts++
-   return { request: { requestId: q.request_id, revision: invalid === 'revision' ? 1 : q.request_revision, owner: invalid === 'owner' ? {} : action.owner, state: 'open' } }
-  } })
-  assert.equal(posts, 0)
- }
-})
-test('owner lookup retries a restarting gateway, then explains a real outage in plain words without posting', async () => {
- const q = structuredClone(publicCases.own_letters.model.sections.needs_you[0])
- const action = q.actions.find(a => a.kind === 'decide')
- const request = { requestId: q.request_id, revision: q.request_revision, state: 'open', owner: action.owner }
- let fails = 1
- const flaky = async (path, opts) => { if (opts.connectionId !== current.connectionId || fails-- > 0) throw Error("Error invoking remote method 'hermes:api': RemoteBackendDownError: backend is down"); return { request } }
- const got = await m.modelRequestRoute(action, current, flaky, { delays: [0, 1] })
- assert.equal(got.request.requestId, q.request_id); assert.equal(got.route.connectionId, current.connectionId)
- let tries = 0
- const down = async () => { tries++; throw Error("Error invoking remote method 'hermes:api': RemoteBackendDownError: backend is down") }
- await assert.rejects(m.modelRequestRoute(action, current, down, { delays: [0, 1, 1] }), e => {
-  assert.match(e.message, /^Couldn't reach the gateway that holds this question \(RemoteBackendDownError: backend is down\)\. Nothing was sent/)
-  assert.doesNotMatch(e.message, /exact decision owner/); return true })
- assert.equal(tries, 6) // source + foreign candidate, three passes
- let tries404 = 0
- await assert.rejects(m.modelRequestRoute(action, current, async () => { tries404++; throw Error('404: {"detail":"Unknown stored session on this profile"}') }, { delays: [0, 1, 1] }))
- assert.equal(tries404, 2) // a definitive 4xx is not retried
-})
-test('bound decision bypasses a two-second background owner read and leaves needs you under one second', async () => {
- m.resetFeedForTests()
- const model = structuredClone(publicCases.bound_source.model)
- const q = model.sections.needs_you[0]; q.request_revision += 1000
- const a = q.actions.find(a => a.kind === 'decide'); a.revision = q.request_revision
- assert.equal(a.source_owner, true)
- assert.equal(a.admission.scope_complete, true)
- const route = { connectionId: 'bound-fast', profile: 'default', session: 'bound-chat' }
- let release, backgroundDone = false
- const background = new Promise(r => { release = () => { backgroundDone = true; r() } })
- const timer = setTimeout(release, 2000)
- const calls = []
- const call = async (path, opts) => {
-   calls.push(path)
-   if (!path.endsWith('/decisions')) { await background; return { request: { requestId: q.request_id, revision: q.request_revision,
-     owner: a.owner, state: 'open', scope: { complete: true, markdown: 'scope' }, choices: a.admission.choices } } }
-   return { request: { requestId: q.request_id, revision: q.request_revision, owner: a.owner, resolution: { operationId: 'bound-op' } },
-     operation: { operationId: 'bound-op', dispatchState: 'pending', idempotencyKey: opts.body.idempotencyKey } }
- }
- try {
-   let submitted
-   await paint(m.renderModel(model, { onChoose: (row, option) => { submitted = m.chooseModelOption(row, option, route, { call }) } }))
-   const started = performance.now()
-   await React.act(async () => { document.querySelector('[data-choice-letter]').click(); await submitted })
-   await paint(m.renderModel(m.decisionPresentation(model, route)))
-   assert.ok(performance.now() - started < 1000, 'click must not await background owner GET')
-   assert.equal(backgroundDone, false)
-   assert.ok(document.querySelector('[data-model-section="needs_you"]') === null, 'receipt moved the ask')
-   assert.equal(calls.filter(p => p.includes('?session=')).length, 0)
-   assert.equal(calls.filter(p => p.endsWith('/decisions')).length, 1)
- } finally { clearTimeout(timer); release(); await paint(null); m.resetFeedForTests() }
-})
-test('connected foreign install owner uses real gateway-name lookup and verified discovery before POST', async () => {
- window.localStorage.clear()
- const { connectionForHubGateway } = await import('../../session-tasks/plugin.js')
- const q = structuredClone(publicCases.bound_foreign.model.sections.needs_you[0])
- q.request_revision += 1900
- const a = q.actions.find(a => a.kind === 'decide'); a.revision = q.request_revision
- assert.equal(a.source_owner, false)
- assert.ok(a.owner.gatewayId.startsWith('install:'))
- const storage = { getItem: () => JSON.stringify({ foreign: 'remote-gateway-name' }) }
- window.__sessionTasks = { connectionForHubGateway: id => connectionForHubGateway(id, storage) }
- assert.equal(window.__sessionTasks.connectionForHubGateway(a.owner.gatewayId), null)
- const posts = [], reads = []
- try {
-   await m.chooseModelOption(q, q.options[0], current, { call: async (path, opts) => {
-     if (path.endsWith('/decision-refresh')) return {}
-     if (!path.endsWith('/decisions')) {
-       reads.push(opts.connectionId)
-       return { request: { requestId: q.request_id, owner: opts.connectionId === 'foreign' ? a.owner : { ...a.owner, gatewayId: 'wrong' } } }
-     }
-     posts.push(opts)
-     return { request: { owner: a.owner, requestId: q.request_id, revision: q.request_revision, resolution: { operationId: 'real-foreign-op' } },
-       operation: { operationId: 'real-foreign-op', dispatchState: 'delivered', idempotencyKey: opts.body.idempotencyKey } }
-   } })
-   assert.equal(posts.length, 1, 'connected installation owner must not be reported disconnected')
-   assert.equal(posts[0].connectionId, 'foreign')
-   assert.equal(posts[0].body.session, a.owner.storedSessionId)
-   assert.deepEqual(reads, [current.connectionId, 'foreign'])
- } finally { delete window.__sessionTasks; window.localStorage.clear(); m.resetFeedForTests() }
-})
-test('partial local identity retains verified discovery on the source connection', async () => {
- window.localStorage.clear()
- const q = structuredClone(publicCases.bound_partial_identity.model.sections.needs_you[0])
- q.request_revision += 1950
- const a = q.actions.find(a => a.kind === 'decide'); a.revision = q.request_revision
- assert.equal(a.source_owner, false, 'missing installation aliases cannot establish source ownership')
- const reads = [], posts = []
- try {
-   await m.chooseModelOption(q, q.options[0], current, { call: async (path, opts) => {
-     if (path.endsWith('/decision-refresh')) return {}
-     if (!path.endsWith('/decisions')) {
-       reads.push(opts.connectionId)
-       return { request: { requestId: q.request_id, owner: a.owner } }
-     }
-     posts.push(opts)
-     return { request: { owner: a.owner, requestId: q.request_id, revision: q.request_revision, resolution: { operationId: 'partial-op' } },
-       operation: { operationId: 'partial-op', dispatchState: 'delivered', idempotencyKey: opts.body.idempotencyKey } }
-   } })
-   assert.deepEqual(reads, [current.connectionId])
-   assert.equal(posts.length, 1)
-   assert.equal(posts[0].connectionId, current.connectionId)
- } finally { window.localStorage.clear(); m.resetFeedForTests() }
-})
-test('canonical click admission preserves foreign routing and rejects incomplete or changed bindings', async () => {
- let index = 0
- for (const variant of ['foreign', 'disconnected', 'scope', 'state', 'resolved', 'choice', 'effect', 'malformed', 'revision', 'server-stale', 'lost-post']) {
+test('canonical click admission rejects incomplete or mismatched bindings before POST', async () => {
+ for (const variant of ['scope', 'state', 'resolved', 'choice', 'effect', 'malformed', 'revision', 'missing-id']) {
    window.localStorage.clear()
-   const q = structuredClone(publicCases.bound_foreign.model.sections.needs_you[0])
-   q.request_revision += 2000 + index++
+   const q = structuredClone(publicCases.bound_source.model.sections.needs_you[0])
+   q.request_revision += 2000
    const a = q.actions.find(a => a.kind === 'decide'); a.revision = q.request_revision
-   assert.equal(a.source_owner, false)
    if (variant === 'scope') a.admission.scope_complete = false
    if (variant === 'state') a.admission.state = 'withdrawn'
    if (variant === 'resolved') a.admission.resolved = true
@@ -1818,33 +1546,17 @@ test('canonical click admission preserves foreign routing and rejects incomplete
    if (variant === 'effect') a.admission.choices[0].effect = 'invented'
    if (variant === 'malformed') a.admission = null
    if (variant === 'revision') a.revision--
-   const posts = []
-   const call = async (path, opts) => {
-     if (path.endsWith('/decision-refresh')) return {}
-     if (!path.endsWith('/decisions')) {
-       assert.ok(path.includes('?session='), 'only canonical owner discovery may precede POST')
-       return { request: { requestId: q.request_id, owner: variant !== 'disconnected' && opts.connectionId === 'foreign' ? a.owner : { ...a.owner, gatewayId: 'wrong' } } }
-     }
-     posts.push(opts)
-     if (variant === 'server-stale') throw Error('409: Request revision changed')
-     if (variant === 'lost-post') throw Error('Response lost')
-     return { request: { owner: a.owner, requestId: q.request_id, revision: q.request_revision, resolution: { operationId: 'foreign-op' } },
-       operation: { operationId: 'foreign-op', dispatchState: 'delivered', idempotencyKey: opts.body.idempotencyKey } }
+   if (variant === 'missing-id') { delete q.request_id; delete a.request_id; delete a.ask_id; delete a.card_id }
+   let posts = 0
+   const call = async () => { posts++; return { ok: true } }
+   if (variant === 'revision' || variant === 'missing-id') {
+     await assert.rejects(m.chooseModelOption(q, q.options[0], current, { call }), /No canonical decision binding/)
+   } else {
+     await m.chooseModelOption(q, q.options[0], current, { call })
    }
-   if (variant === 'revision') await assert.rejects(m.chooseModelOption(q, q.options[0], current, { call }), /No canonical decision binding/)
-   else await m.chooseModelOption(q, q.options[0], current, { call })
-   const sent = ['foreign', 'server-stale', 'lost-post'].includes(variant)
-   assert.equal(posts.length, sent ? 1 : 0, variant)
-   if (sent) {
-     assert.equal(posts[0].connectionId, 'foreign')
-     assert.equal(posts[0].body.session, a.owner.storedSessionId)
-     assert.equal(posts[0].body.expectedRevision, a.revision)
-     assert.equal(posts[0].body.revisionText, a.admission.choices[0].label)
-     await m.chooseModelOption(q, q.options[1], current, { call })
-     assert.equal(posts.length, 1, 'never repost uncertain or stale decision')
-   }
+   assert.equal(posts, 0, variant)
  }
- delete window.__sessionTasks; window.localStorage.clear(); m.resetFeedForTests()
+ window.localStorage.clear(); m.resetFeedForTests()
 })
 test('structured waiting rows expose ordered blocker facts and preserve source prose only in tooltips', async () => {
  const model = structuredClone(cases.eta_ci_normal.model), now = cases.eta_ci_normal.now

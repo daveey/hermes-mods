@@ -288,7 +288,7 @@ DENY_RE = re.compile(r"\b(?:do not|don't|not approved|no approval|never|deny|den
 BRIEF_RE = re.compile(r"# Kanban task|\[IMPORTANT:|\[System|<system|task notification|subagent result", re.I)
 # Only text the user typed carries authority. Runtime notices and agent relays arrive as user rows and quote other
 # people's figures ("[chat-closeout] ... Approve or decline $36 total", "⏸ [hub:default] ... blocked: approve $36");
-# a typed reply doesn't open with "[" or "<" (user-steps' answer-evidence rule). Steers arrive wrapped.
+# a typed reply doesn't open with "[" or "<" (answer-evidence rule). Steers arrive wrapped.
 STEER_RE = re.compile(r"\[OUT-OF-BAND USER MESSAGE[^\]]*\]\s*(.*?)\s*\[/OUT-OF-BAND USER MESSAGE\]", re.S)
 NOTICE_RE = re.compile(r"^\s*[\[<]")
 _NOTICE_TAIL = re.compile(r"\ufe0f?\s*\[")

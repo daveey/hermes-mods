@@ -421,8 +421,8 @@ def build(store=None, checkout=None, selfheal_sync=False, selfheal_llm=None, sel
             return None
 
     def envelope_gate(session_id="", platform="", final_response="", attempt=0, turn_origin=None, **_):
-        """pre_final_gate: hold an in-envelope compute/spend ask once, ahead of ordinary gates (user-steps would
-        otherwise push it into a formal approval request and replace it before pre_verify sees it). A fork turn
+        """pre_final_gate: hold an in-envelope compute/spend ask once, ahead of ordinary gates (before later gates
+        replace or formalize it before pre_verify sees it). A fork turn
         (`turn_origin` set: background review, side question) is not a reply to the user: never judged."""
         if turn_origin or attempt or not session_id or platform in ("cron",) or not isinstance(final_response, str):
             return None

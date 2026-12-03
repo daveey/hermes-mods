@@ -44,7 +44,6 @@ _SUBSYSTEM_WORDS = {
     "session-state": "session status",
     "SessionState": "session status",
     "tui_gateway": "chat backend",
-    "user-steps": "decision queue",
 }
 _INFLIGHT_KEYS: set[str] = set()
 _INFLIGHT_LOCK = threading.Lock()

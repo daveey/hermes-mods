@@ -30,7 +30,6 @@ def predicates():
         ('chat-closeout/core.py', 'runtime_notice'),
         ('kanban-honest-done/acceptance.py', 'runtime_notice'),
         ('follow-through/core.py', 'runtime_notice'),
-        ('user-steps/core.py', '_runtime_message'),
     ]]
 
 
@@ -72,14 +71,3 @@ def test_status_plain_category_and_human_warning():
     assert mod.status_plain_hint('🧪\ufe0f [new] how goes?') is None
     assert mod.status_plain_hint('⚠ careful, but go; how goes?')
     assert not mod.synthetic_user_turn('[OUT-OF-BAND USER MESSAGE]\nhow goes?\n[/OUT-OF-BAND USER MESSAGE]')
-
-
-def test_user_steps_runtime_kinds_and_exception():
-    mod = load('user-steps/__init__.py')
-    for kind in ['internal_notification', 'process_complete', 'async_delegation_complete',
-                 'loop_tick', 'kanban_notice', 'auto_continue']:
-        assert mod._turn_message('notice', [{'role': 'user', 'display_kind': kind}]).startswith(mod.AUTOMATIC_PREFIX)
-    text = 'Canonical user decision. Proceed.'
-    assert mod._turn_message(text, [{'role': 'user', 'content': text, 'display_kind': 'internal_notification'}]) == text
-    assert mod._turn_message('yes', [{'role': 'user', 'display_kind': 'steer'}]) == 'yes'
-    assert not load('user-steps/core.py')._runtime_message('[OUT-OF-BAND USER MESSAGE]\nyes\n[/OUT-OF-BAND USER MESSAGE]')

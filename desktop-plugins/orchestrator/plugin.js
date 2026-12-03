@@ -23,13 +23,7 @@ const pct = (value) =>
   value == null ? "unknown" : `${Math.round(value * 100)}%`;
 const money = (value) =>
   value == null ? "unknown" : `$${Number(value).toFixed(2)}`;
-const BASE = "/api/plugins/user-steps/v1";
 const SESSION_PANEL_DECIDE = "/api/plugins/session-panel/decide";
-const isAuroraRequest = (request) =>
-  !!request &&
-  (request.target === "aurora" ||
-    request.source === "aurora" ||
-    (!!(request.ask_id || request.card_id) && request.target !== "user-steps"));
 export function applyFrame(previous, frame) {
   if (frame.type === "snapshot") return frame.snapshot;
   if (frame.type !== "delta" || previous?.cursor !== frame.base_cursor)
@@ -81,50 +75,31 @@ const call = (path, route, options = {}) => {
 const decisions = new Map();
 export async function decide(ctx, row, choice) {
   const request = row.request;
-  if (isAuroraRequest(request)) {
-    const rawAskId =
-      request.ask_id ??
-      (request.requestId && !String(request.requestId).startsWith("card:")
-        ? request.requestId
-        : null);
-    const cardId = request.card_id || null;
-    if (
-      request.state !== "open" ||
-      (!rawAskId && !cardId) ||
-      !choice?.id ||
-      choice.effect === "revise" ||
-      choice.id === "answer-text"
-    )
-      throw Error("Request is not actionable; open the owning session");
-    const session =
-      request.session_id || request.owner?.storedSessionId || row.session_id;
-    const key = `decision:aurora:${session || ""}:${rawAskId || cardId}:${request.revision || 1}`;
-    if (decisions.has(key)) return decisions.get(key);
-    const pending = submitAuroraDecision(ctx, row, choice, key, {
-      session,
-      askId: rawAskId,
-      cardId,
-    });
-    decisions.set(key, pending);
-    try {
-      return await pending;
-    } finally {
-      decisions.delete(key);
-    }
-  }
+  const rawAskId =
+    request?.ask_id ??
+    (request?.requestId && !String(request.requestId).startsWith("card:")
+      ? request.requestId
+      : null);
+  const cardId = request?.card_id || null;
+  const session =
+    request?.session_id || request?.owner?.storedSessionId || row.session_id;
   if (
     !request ||
     request.state !== "open" ||
-    !request.scope?.complete ||
-    !request.scope?.markdown?.trim() ||
-    !request.choices?.some(
-      (c) => c.id === choice.id && !["answer", "revise"].includes(c.effect),
-    )
+    (!rawAskId && !cardId) ||
+    !session ||
+    !choice?.id ||
+    choice.effect === "revise" ||
+    choice.id === "answer-text"
   )
     throw Error("Request is not actionable; open the owning session");
-  const key = `decision:${request.owner.gatewayId}:${request.owner.profile}:${request.requestId}:${request.revision}`;
+  const key = `decision:aurora:${session}:${rawAskId || cardId}:${request.revision || 1}`;
   if (decisions.has(key)) return decisions.get(key);
-  const pending = submitDecision(ctx, row, choice, key);
+  const pending = submitAuroraDecision(ctx, row, choice, key, {
+    session,
+    askId: rawAskId,
+    cardId,
+  });
   decisions.set(key, pending);
   try {
     return await pending;
@@ -171,48 +146,6 @@ async function submitAuroraDecision(
     request,
     result,
   };
-}
-async function submitDecision(ctx, row, choice, key) {
-  const request = row.request;
-  let intent = await ctx.storage.get(key, null);
-  if (!intent) {
-    intent = {
-      session: request.owner.storedSessionId,
-      expectedRevision: request.revision,
-      choiceId: choice.id,
-      idempotencyKey: crypto.randomUUID(),
-    };
-    await ctx.storage.set(key, intent); // fail closed before POST if durable retry storage fails
-  }
-  const route = await resolveRoute(row.route),
-    query = `?session=${encodeURIComponent(intent.session)}`;
-  let result = await call(
-    `${BASE}/operations${query}&idempotencyKey=${encodeURIComponent(intent.idempotencyKey)}`,
-    route,
-  ).catch((error) => {
-    if (/404/.test(String(error))) return null;
-    throw error;
-  });
-  if (!result?.operation)
-    result = await call(
-      `${BASE}/requests/${encodeURIComponent(request.requestId)}/decisions`,
-      route,
-      { method: "POST", body: intent },
-    );
-  const id = result?.operation?.operationId;
-  if (!id) throw Error("No operation receipt; retain intent and check again");
-  const receipt = await call(
-    `${BASE}/operations/${encodeURIComponent(id)}${query}`,
-    route,
-  );
-  if (
-    receipt.operation?.operationId !== id ||
-    receipt.request?.requestId !== request.requestId ||
-    receipt.request?.owner?.storedSessionId !== intent.session ||
-    receipt.request?.revision < request.revision
-  )
-    throw Error("Invalid decision readback");
-  return receipt;
 }
 export async function steer(route, lane, field, value) {
   const authority = await call("/api/plugins/lanes/v1/lanes/steering", route);
@@ -826,11 +759,8 @@ export function FlightDeck({ ctx, source: supplied }) {
                             disabled:
                               busy ||
                               !!receipt ||
-                              (isAuroraRequest(selected.request)
-                                ? choice.effect === "revise" ||
-                                  choice.id === "answer-text"
-                                : !selected.request.scope?.complete ||
-                                  ["answer", "revise"].includes(choice.effect)),
+                              choice.effect === "revise" ||
+                              choice.id === "answer-text",
                             onClick: () =>
                               void act(() => decide(ctx, selected, choice)),
                             children: choice.label,

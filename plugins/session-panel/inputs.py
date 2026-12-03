@@ -135,16 +135,14 @@ def read(reader, session, lineage):
     # Like the fast lane, a successfully queried absent own row has no
     # request authority. Do not resurrect surviving store rows for deleted chats.
     canonical = [] if known_absent else None
-    direct_aurora = bool(getattr(reader, '_use_direct_aurora_asks', lambda: False)())
     if not known_absent and hasattr(reader, 'user_step_requests'):
         try:
             canonical = reader.user_step_requests(session, lineage)
         except Exception:
             if getattr(reader, 'home_context', None) is not None:
-                raise  # explicit refusal cannot become a raw-store fallback
-            out['input_errors'].append('aurora asks unavailable' if direct_aurora else 'user-steps requests unavailable')
+                raise  # explicit refusal cannot become an empty fallback
+            out['input_errors'].append('aurora asks unavailable')
             log.debug('panel canonical requests unavailable', exc_info=True)
-    store = reader.conn(home / 'user-steps' / 'actions.sqlite3') if (canonical is None and not direct_aurora) else None
     out['profile'] = profile
     explicit = getattr(reader, 'home_context', None) is not None
     if explicit:
@@ -155,7 +153,7 @@ def read(reader, session, lineage):
     else:
         try:
             out['gateway'] = reader.ksc.load_identity().gateway
-            # user-steps owns local requests as `install:<id>`: the same gateway under its other name.
+            # Local requests may carry `install:<id>`: the same gateway under its install identity.
             try:
                 from hermes_cli.install_identity import get_install_id
                 install = get_install_id()
@@ -168,22 +166,6 @@ def read(reader, session, lineage):
             out['gateway'] = ''
     if canonical is not None:
         out['requests'] = canonical
-    elif store is not None:
-        try:
-            marks = ','.join('?' for _ in lineage)
-            rows = store.execute('SELECT r.state,r.resolution,v.body FROM requests r JOIN revisions v '
-                                 'ON r.namespace=v.namespace AND r.id=v.id AND r.revision=v.revision '
-                                 f'WHERE r.session IN ({marks}) ORDER BY r.rowid', tuple(lineage)).fetchall()
-            for row in rows:
-                body = _obj(row['body'])
-                body.update(state=row['state'], resolution=_obj(row['resolution']) if row['resolution'] else None)
-                # The path is profile-scoped and owner is still verified against its own row.
-                owner = _obj(body.get('owner'))
-                if owner.get('storedSessionId') in lineage and owner.get('profile', 'default') == profile:
-                    out['requests'].append(body)
-        except Exception:
-            out['input_errors'].append('user-steps requests unavailable')
-            log.debug('panel requests unavailable', exc_info=True)
     profile = home.name if home.parent.name == 'profiles' else 'default'
     annotated = {'id': session, 'profile': profile, '_lineage_ids': list(lineage)}
     if explicit:
