@@ -3,6 +3,19 @@ from __future__ import annotations
 import json
 from pathlib import Path
 import sqlite3
+import importlib.util
+
+
+def _pg_bridge():
+    spec = importlib.util.spec_from_file_location('_compute_ledger_pg', Path(__file__).with_name('pg_bridge.py'))
+    if spec is None or spec.loader is None:
+        raise RuntimeError('cannot load CP ledger adapter')
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+_PG = _pg_bridge()
 
 
 def identity_value(value):
@@ -46,7 +59,8 @@ class _ClosingConnection(sqlite3.Connection):
 class OwnershipStore:
     def __init__(self, path):
         self.path = Path(path)
-        self.path.parent.mkdir(parents=True, exist_ok=True)
+        if _PG.ledger_config(self.path, 'compute_rentals') is None:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
         with self.connect() as db:
             db.execute('CREATE TABLE IF NOT EXISTS bindings (machine_key TEXT NOT NULL, gateway_id TEXT NOT NULL, profile TEXT NOT NULL, session_id TEXT NOT NULL, source TEXT NOT NULL DEFAULT \'manual\', PRIMARY KEY(machine_key,gateway_id,profile,session_id))')
             # 'source' (manual|auto) distinguishes explicit links from evidence
@@ -58,6 +72,9 @@ class OwnershipStore:
     def connect(self, timeout=30):
         # Use as `with store.connect() as db:`; leaving the block commits or
         # rolls back and then closes the connection.
+        pg = _PG.open_ledger_pg(self.path, 'compute_rentals', timeout=timeout, closing=True)
+        if pg is not None:
+            return pg
         return sqlite3.connect(self.path, timeout=timeout, factory=_ClosingConnection)
 
     def _values(self, key, gateway_id, profile, session_id):
@@ -76,6 +93,22 @@ class OwnershipStore:
         with self.connect() as db:
             db.execute('DELETE FROM bindings WHERE machine_key=? AND gateway_id=? AND profile=? AND session_id=?', values)
         return self.owners(machine_key)
+
+    def owners_many(self, machine_keys):
+        """Bounded batch read; inventory polls must not make one CP trip per machine."""
+        keys = sorted({validate_key(key) for key in machine_keys})
+        out = {key: [] for key in keys}
+        if not keys:
+            return out
+        with self.connect() as db:
+            for offset in range(0, len(keys), 500):
+                batch = keys[offset:offset + 500]
+                rows = db.execute('SELECT machine_key,gateway_id,profile,session_id FROM bindings '
+                                  f'WHERE machine_key IN ({",".join("?" for _ in batch)}) '
+                                  'ORDER BY gateway_id,profile,session_id', batch)
+                for key, gateway, profile, session in rows:
+                    out[key].append(dict(gateway_id=gateway, profile=profile, session_id=session))
+        return out
 
     def owners(self, machine_key):
         validate_key(machine_key)

@@ -21,9 +21,10 @@ def live_path(home):
     return home / 'runners' / 'state.sqlite'
 
 
-def test_without_a_token_aurora_is_not_enabled(home, monkeypatch):
+def test_primary_without_a_token_refuses_sqlite(home, monkeypatch):
     monkeypatch.setenv('HERMES_AURORA_PRIMARY', 'true')
-    assert pg_client.aurora_runners_config(live_path(home)) is None
+    with pytest.raises(pg_client.CPHTTPError, match='SQLite fallback refused'):
+        pg_client.aurora_runners_config(live_path(home))
     monkeypatch.setenv('HERMES_AURORA_RUNNERS', '1')  # explicit enable does not invent a credential either
     assert pg_client.aurora_runners_config(home / 'elsewhere.sqlite') is None
 
@@ -137,3 +138,16 @@ def test_request_does_not_retry_non_transient_http_400(monkeypatch):
     assert excinfo.value.status == 400
     assert calls == 1
     assert sleeps == []
+
+def test_primary_and_token_from_cp_file_only(home, monkeypatch):
+    monkeypatch.setenv('HERMES_AURORA_CP_URL', 'http://127.0.0.1:1')
+    (home / 'aurora-cp.env').write_text('HERMES_AURORA_PRIMARY=1\nHERMES_AURORA_CP_TOKEN=offline-fixture\n')
+    assert pg_client.aurora_runners_config(live_path(home)) == ('http://127.0.0.1:1', 'offline-fixture', 'default')
+
+def test_primary_cannot_opt_back_into_retired_sqlite(home, monkeypatch):
+    monkeypatch.setenv('HERMES_AURORA_CP_URL', 'http://127.0.0.1:1')
+    monkeypatch.setenv('HERMES_AURORA_PRIMARY', '1')
+    monkeypatch.setenv('HERMES_AURORA_CP_TOKEN', 'offline-fixture')
+    monkeypatch.setenv('HERMES_AURORA_RUNNERS', '0')
+    assert pg_client.aurora_runners_config(live_path(home)) is not None
+
