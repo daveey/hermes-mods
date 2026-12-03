@@ -197,7 +197,7 @@ def validate(spec: Any, name: Optional[str] = None) -> dict[str, Any]:
     """Normalize a type spec or raise TypeError_ (a ValueError) naming the problem."""
     if not isinstance(spec, dict):
         raise TypeError_("type spec must be a mapping")
-    unknown = set(spec) - {"name", "label", "description", "fields", "actions"}
+    unknown = set(spec) - {"name", "label", "description", "fields", "actions", "recommended_action"}
     if unknown:
         raise TypeError_(f"unknown type keys: {[_r(k) for k in unknown]}")
     tname = spec.get("name", name)
@@ -259,7 +259,7 @@ def validate(spec: Any, name: Optional[str] = None) -> dict[str, Any]:
             raise TypeError_(f"duplicate action id {aid!r}")
         seen.add(aid)
         bad = set(a) - {"id", "label", "kind", "prompt", "input", "confirm", "style", "icon", "row",
-                        "assignee", "board", "title", "skills"}
+                        "assignee", "board", "title", "skills", "keep_in_inbox"}
         if bad:
             raise TypeError_(f"action {aid}: unknown options {[_r(k) for k in bad]}")
         kind = a.get("kind")
@@ -305,6 +305,11 @@ def validate(spec: Any, name: Optional[str] = None) -> dict[str, Any]:
                 act["skills"] = list(dict.fromkeys(sk))
         elif any(a.get(o) is not None for o in ("assignee", "board", "title", "skills")):
             raise TypeError_(f"action {aid}: assignee/board/title/skills are only for kind task")
+        if "keep_in_inbox" in a and a["keep_in_inbox"] is not None:
+            if kind != "prompt":
+                raise TypeError_(f"action {aid}: keep_in_inbox is only for kind prompt")
+            if _bool(a["keep_in_inbox"], f"action {aid}.keep_in_inbox"):
+                act["keep_in_inbox"] = True
         inp = a.get("input")
         if inp is not None:
             if inp is True:
@@ -356,6 +361,11 @@ def validate(spec: Any, name: Optional[str] = None) -> dict[str, Any]:
             act["row"] = True
         actions.append(act)
     out["actions"] = actions
+    if spec.get("recommended_action") is not None:
+        rec_act = spec["recommended_action"]
+        if not isinstance(rec_act, str) or rec_act not in seen:
+            raise TypeError_(f"recommended_action {_r(rec_act)} must match one of the declared action ids {sorted(seen)}")
+        out["recommended_action"] = rec_act
     return out
 
 
@@ -527,4 +537,4 @@ def is_builtin_default(snap: dict[str, Any]) -> bool:
 
 def snapshot(tdef: dict[str, Any]) -> dict[str, Any]:
     """What a card stores: everything a renderer needs, nothing about where it came from."""
-    return {k: copy.deepcopy(tdef[k]) for k in ("name", "label", "fields", "actions") if k in tdef}
+    return {k: copy.deepcopy(tdef[k]) for k in ("name", "label", "fields", "actions", "recommended_action") if k in tdef}

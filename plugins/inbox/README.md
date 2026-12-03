@@ -299,13 +299,14 @@ Tests: `tests/test_aurora_primary.py` (fake Aurora SessionDB; asserts `state.db`
 |---|---|
 | Agent tools (deferred: call via `tool_call`) | `inbox_post(title, body, accept_prompt?, key?, cwd?, prompt_label?, type?, fields?)`; `inbox_outcome(key)`; `inbox_types(action=list\|get\|define, name?, spec?)`. The poster label (`cron · <job title>`, `kanban · …`) and cwd come from the calling session. |
 | CLI | `hermes inbox post "<title>" --body "<md>" (or '-' for stdin) [--prompt "<instruction>"] [--key K] [--poster P] [--cwd D] [--prompt-label L] [--type T] [--field k=v ...]`; `hermes inbox list`; `hermes inbox archive <sid>`; `hermes inbox act <sid> <action> [--input TEXT\|-]`; `hermes inbox outcome <key>`; `hermes inbox types [name]` |
-| REST `/api/plugins/inbox` (`api: 3`) | `GET /items` (each with `type, type_label, fields, field_specs, actions`), `POST /items` (`type`, `fields`), `GET /items/{sid}`, `POST /items/{sid}/act {action, input?}`, `POST /items/{sid}/accept` (= act on the first prompt action; 409 on a card with resolve actions, so an older Desktop's Do it can't run it), `POST /items/{sid}/archive`, `GET /outcome?key=`, `GET /types`, `GET\|PUT /types/{name}`. Item routes and `/outcome`, `/types` take `?profile=`. |
+| REST `/api/plugins/inbox` (`api: 4`) | `GET /items` (returns `items` with `type, type_label, fields, field_specs, actions, recommended, riff_count, drafting`, plus `asks` from Aurora CP when configured and `social_sessions` in `pr`), `POST /items` (`type`, `fields`), `GET /items/{sid}`, `POST /items/{sid}/act {action, input?}`, `POST /items/{sid}/riff {input}` (in-place revision keeping `state='open'` and `hidden=true`), `POST /items/{sid}/accept` (= act on the first prompt action; 409 on a card with resolve actions, so an older Desktop's Do it can't run it), `POST /items/{sid}/archive`, `POST /decide`, `POST /card-action`, `GET /peek?session=`, `GET /outcome?key=`, `GET /types`, `GET\|PUT /types/{name}`. Item routes and `/outcome`, `/types`, `/peek` take `?profile=`. |
 
-`accept_prompt` is required only when the type has a prompt action that uses `{{accept_prompt}}` (the default type does).
+`accept_prompt` is required only when the type has a prompt action that uses `{{accept_prompt}}` (the default type does). `prompt` actions may set `keep_in_inbox: true` so running them updates `riff_count` and leaves the card open in the Inbox instead of un-hiding it to Recents.
 
-## Desktop half
+## Desktop half & Unified Attention Inbox (`/attention`)
 
 `desktop-plugins/inbox/plugin.js`:
+- Registers the full-page **Attention Inbox** (`ROUTES_AREA` at `/attention`, `SIDEBAR_NAV_AREA`, `PALETTE_AREA`, `KEYBINDS_AREA` `Mod+Shift+I`) unifying Inbox proposals, social/tweet sessions (`::social-card` and active `pr` chats), Aurora human asks/holds, and hands-on verification steps with a mandatory **Recommended + Why** callout, Split Triage & Focused Stream views, inline `decide` / `riff` / `edit` / `peek` (`worker_session_id`), a 5-second Undo window on live social publish, and a Calm Sidebar toggle.
 - Registers a `SIDEBAR_SECTIONS_AREA` section (order 5, ahead of Kanban's Blocked at 10).
 - Reads `/items` on every gateway (`ctx.rest(…, {connectionId})`) on load, after each action, and when a gateway
   pushes `plugin.inbox.changed` {feed, seq}. Each `/items` answer carries `feed` (the gateway process, hostname:pid);

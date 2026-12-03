@@ -256,6 +256,15 @@ def is_aurora_cp_configured(
     return bool(tok)
 
 
+def is_configured(
+    *,
+    env: Optional[Mapping[str, str]] = None,
+    home: Optional[Path] = None,
+) -> bool:
+    """Alias for ``is_aurora_cp_configured`` used by sibling dashboard plugins."""
+    return is_aurora_cp_configured(env=env, home=home)
+
+
 def control_plane_url(
     *,
     env: Optional[Mapping[str, str]] = None,
@@ -616,12 +625,17 @@ def _extract_asks_from_state(payload: Any, session_id: str) -> tuple[list[dict[s
             'why_human',
             'if_skipped',
             'recommended_choice_id',
+            'recommendation_reason',
             'unblock_effect',
             'archive_effect',
         ):
             val = card.get(k) if card.get(k) is not None else hr_src.get(k)
             if isinstance(val, str) and val.strip():
                 synth[k] = val.strip()
+        if card.get('worker_session_id'):
+            synth['worker_session_id'] = str(card['worker_session_id']).strip()
+        if card.get('unblocks_count') is not None:
+            synth['unblocks_count'] = card.get('unblocks_count')
         ctx_val = card.get('context') if isinstance(card.get('context'), Mapping) else hr_src.get('context')
         if isinstance(ctx_val, Mapping) and ctx_val:
             synth['context'] = dict(ctx_val)
@@ -644,6 +658,118 @@ def _extract_asks_from_state(payload: Any, session_id: str) -> tuple[list[dict[s
         counts = dict(counts)
         counts.setdefault('needs_you', len(asks))
     return asks, counts, cards_by_id
+
+
+def _normalize_peek_messages(raw: Any) -> list[dict[str, Any]]:
+    if not isinstance(raw, list):
+        return []
+    out: list[dict[str, Any]] = []
+    for item in raw:
+        if not isinstance(item, Mapping):
+            continue
+        role = str(item.get('role') or '').strip()
+        content = str(item.get('content') or '').strip()
+        if not role and not content:
+            continue
+        created_at = item.get('created_at') if item.get('created_at') is not None else item.get('timestamp')
+        out.append({
+            'role': role or 'assistant',
+            'content': content,
+            'created_at': created_at,
+        })
+    return out
+
+
+def _derive_panel_recommendation(
+    ask: Mapping[str, Any],
+    *,
+    choices: list[dict[str, Any]],
+    structural_fields: Mapping[str, Any],
+    raw_ctx: Any,
+    recommendation_reason: Optional[str],
+    card_id: Optional[str],
+    title: str,
+    question: str,
+) -> dict[str, Any]:
+    existing = ask.get('recommendation')
+    if isinstance(existing, Mapping):
+        ex_label = str(existing.get('label') or '').strip()
+        ex_why = str(existing.get('why') or '').strip()
+        if ex_label and ex_why:
+            ex_cid = str(existing.get('choice_id') or '').strip() or None
+            ex_act = str(existing.get('action') or '').strip()
+            if not ex_act:
+                if ex_cid:
+                    hit = next((c for c in choices if c['id'] == ex_cid), None)
+                    ex_act = str((hit or {}).get('choice_action') or (hit or {}).get('action') or 'decide')
+                else:
+                    ex_act = 'release' if card_id else 'answer'
+            return {
+                'choice_id': ex_cid,
+                'label': ex_label,
+                'why': ex_why,
+                'action': ex_act,
+            }
+
+    ctx_reason = (
+        str(raw_ctx.get('recommendation_reason') or raw_ctx.get('reason') or '').strip()
+        if isinstance(raw_ctx, Mapping)
+        else ''
+    )
+    eff_reason = recommendation_reason or ctx_reason or None
+    unblock_effect = str(structural_fields.get('unblock_effect') or '').strip()
+    why_human = str(structural_fields.get('why_human') or '').strip()
+    situation = str(structural_fields.get('situation') or '').strip()
+
+    if choices:
+        rec_cid = str(
+            structural_fields.get('recommended_choice_id')
+            or (raw_ctx.get('recommended_choice_id') if isinstance(raw_ctx, Mapping) else '')
+            or ''
+        ).strip()
+        picked: Optional[dict[str, Any]] = None
+        if rec_cid:
+            picked = next(
+                (c for c in choices if c['id'] == rec_cid or c.get('value') == rec_cid),
+                None,
+            )
+        if picked is None:
+            picked = next((c for c in choices if c.get('recommended') is True), None)
+        if picked is None:
+            picked = next((c for c in choices if '(recommended)' in c['label'].lower()), None)
+        if picked is None:
+            picked = choices[0]
+
+        why = (
+            eff_reason
+            or picked.get('reason')
+            or picked.get('consequence')
+            or picked.get('explain')
+            or unblock_effect
+            or why_human
+            or situation
+            or question
+            or title
+            or 'Recommended option to unblock waiting work.'
+        )
+        act = str(picked.get('choice_action') or picked.get('action') or 'decide').strip() or 'decide'
+        return {
+            'choice_id': picked['id'],
+            'label': picked['label'],
+            'why': str(why).strip(),
+            'action': act,
+        }
+
+    label = unblock_effect or title or 'Complete step & unblock'
+    why = eff_reason or why_human or situation or 'Required human step to unblock waiting work.'
+    ask_kind_norm = str(structural_fields.get('ask_kind') or '').strip().lower()
+    act = 'answer' if ask_kind_norm == 'free_text' else ('release' if card_id else 'answer')
+    return {
+        'choice_id': None,
+        'label': str(label).strip(),
+        'why': str(why).strip(),
+        'action': act,
+    }
 
 
 def to_panel_request(
@@ -701,6 +827,24 @@ def to_panel_request(
     if wip_commit_sha:
         structural_fields['wip_commit_sha'] = wip_commit_sha
 
+    raw_rr = (
+        ask.get('recommendation_reason')
+        or (raw_ctx.get('recommendation_reason') if isinstance(raw_ctx, Mapping) else None)
+        or hr.get('recommendation_reason')
+    )
+    recommendation_reason = str(raw_rr).strip() if isinstance(raw_rr, str) and raw_rr.strip() else None
+
+    peek_session_id = worker_session_id or resolved_session or None
+    peek_messages = _normalize_peek_messages(ask.get('peek_messages'))
+    try:
+        unblocks_count = max(0, int(ask.get('unblocks_count') or card_dict.get('unblocks_count') or 0))
+    except (TypeError, ValueError):
+        unblocks_count = 0
+    raw_stitle = ask.get('session_title')
+    session_title = str(raw_stitle).strip() if isinstance(raw_stitle, str) and raw_stitle.strip() else None
+    raw_scwd = ask.get('session_cwd')
+    session_cwd = str(raw_scwd).strip() if isinstance(raw_scwd, str) and raw_scwd.strip() else None
+
     raw_scope = ask.get('scope')
     if isinstance(raw_scope, Mapping):
         explicit_scope_md = str(raw_scope.get('markdown') or '').strip()
@@ -754,6 +898,16 @@ def to_panel_request(
         scope_md = fallback_scope_md or structural_fields.get('situation') or question or title
 
     choices = normalize_choices(ask.get('choices'))
+    recommendation = _derive_panel_recommendation(
+        ask,
+        choices=choices,
+        structural_fields=structural_fields,
+        raw_ctx=raw_ctx,
+        recommendation_reason=recommendation_reason,
+        card_id=card_id,
+        title=title,
+        question=question,
+    )
     gw = str(gateway or 'aurora').strip() or 'aurora'
     prof = str(profile or 'default').strip() or 'default'
     lane = str(card_dict.get('lane') or ask.get('lane') or 'default').strip() or 'default'
@@ -812,6 +966,14 @@ def to_panel_request(
         'ask_id': ask_id,
         'card_id': card_id,
         'session_id': resolved_session,
+        'worker_session_id': worker_session_id,
+        'peek_session_id': peek_session_id,
+        'peek_messages': peek_messages,
+        'unblocks_count': unblocks_count,
+        'session_title': session_title,
+        'session_cwd': session_cwd,
+        'recommendation_reason': recommendation_reason,
+        'recommendation': recommendation,
         'revision': revision,
         'state': state,
         'resolution': resolution,
@@ -1003,6 +1165,102 @@ class AuroraAsksClient:
             query={'include_archived': include_archived, 'limit': limit},
         )
         return data if isinstance(data, dict) else {}
+
+    def list_open_asks(
+        self,
+        *,
+        profile: str = 'default',
+        gateway: Optional[str] = None,
+        limit: int = 200,
+    ) -> list[dict[str, Any]]:
+        """Fetch all open human asks across sessions and cards for the Attention Inbox."""
+        out: list[dict[str, Any]] = []
+        seen: set[str] = set()
+
+        def _append(req: dict[str, Any]) -> None:
+            dedup = str(req.get('ask_id') or req.get('card_id') or req.get('requestId') or '')
+            if dedup and dedup in seen:
+                return
+            if dedup:
+                seen.add(dedup)
+            out.append(req)
+
+        try:
+            data = self._request('GET', '/v1/asks', query={'limit': limit})
+            if isinstance(data, list):
+                raw_asks = data
+            elif isinstance(data, Mapping) and isinstance(data.get('asks'), list):
+                raw_asks = data['asks']
+            elif isinstance(data, Mapping) and isinstance(data.get('items'), list):
+                raw_asks = data['items']
+            else:
+                raw_asks = []
+            for ask in raw_asks:
+                if not isinstance(ask, Mapping):
+                    continue
+                st = str(ask.get('state') or 'open').strip().lower()
+                if st not in ('open', 'needs_context'):
+                    continue
+                card_obj = ask.get('card') if isinstance(ask.get('card'), Mapping) else None
+                req = to_panel_request(
+                    ask,
+                    session_id=ask.get('session_id'),
+                    card=card_obj,
+                    profile=profile,
+                    gateway=gateway,
+                )
+                _append(req)
+            return out[: max(1, int(limit))]
+        except AuroraAsksError as exc:
+            if exc.status not in (404, 405, 501):
+                raise
+
+        snap = self.get_all_state(limit=limit)
+        seen_card_ids: set[str] = set()
+        sessions_list = snap.get('sessions') if isinstance(snap.get('sessions'), list) else []
+        for entry in sessions_list:
+            if not isinstance(entry, dict):
+                continue
+            ident = entry.get('identity') if isinstance(entry.get('identity'), Mapping) else {}
+            sid = str(ident.get('id') or entry.get('session_id') or entry.get('id') or '').strip()
+            sess_title = ident.get('title') or entry.get('title')
+            sess_cwd = ident.get('cwd') or entry.get('cwd')
+            asks_list, _, cards_by_id = _extract_asks_from_state(entry, sid)
+            for ask_item in asks_list:
+                if sess_title and not ask_item.get('session_title'):
+                    ask_item['session_title'] = sess_title
+                if sess_cwd and not ask_item.get('session_cwd'):
+                    ask_item['session_cwd'] = sess_cwd
+                cid = str(ask_item.get('card_id') or '').strip()
+                if cid:
+                    seen_card_ids.add(cid)
+                req = to_panel_request(
+                    ask_item,
+                    session_id=ask_item.get('session_id') or sid,
+                    card=cards_by_id.get(cid),
+                    profile=profile,
+                    gateway=gateway,
+                )
+                _append(req)
+
+        open_cards = snap.get('open_cards') if isinstance(snap.get('open_cards'), list) else []
+        unseen_cards = [
+            c for c in open_cards
+            if isinstance(c, dict) and str(c.get('id') or '').strip() not in seen_card_ids
+        ]
+        if unseen_cards:
+            card_asks, _, open_cards_by_id = _extract_asks_from_state({'cards': unseen_cards, 'asks': []}, '')
+            for ask_item in card_asks:
+                cid = str(ask_item.get('card_id') or '').strip()
+                req = to_panel_request(
+                    ask_item,
+                    session_id=ask_item.get('session_id'),
+                    card=open_cards_by_id.get(cid),
+                    profile=profile,
+                    gateway=gateway,
+                )
+                _append(req)
+        return out[: max(1, int(limit))]
 
     def panel_requests(
         self,
@@ -1284,6 +1542,21 @@ class AuroraAsksClient:
 
 def default_client(*, env: Optional[Mapping[str, str]] = None, home: Optional[Path] = None) -> AuroraAsksClient:
     return AuroraAsksClient(env=env, home=home)
+
+
+def list_open_asks(
+    *,
+    profile: str = 'default',
+    gateway: Optional[str] = None,
+    limit: int = 200,
+    env: Optional[Mapping[str, str]] = None,
+    home: Optional[Path] = None,
+) -> list[dict[str, Any]]:
+    return default_client(env=env, home=home).list_open_asks(
+        profile=profile,
+        gateway=gateway,
+        limit=limit,
+    )
 
 
 def get_session_asks(

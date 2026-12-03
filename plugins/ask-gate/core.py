@@ -16,6 +16,7 @@ import threading
 import time
 import types
 import unicodedata
+from collections.abc import Mapping
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Iterable
@@ -1532,6 +1533,10 @@ def structural_ask_gaps(value: Any, *, tool_name: str = "") -> list[str]:
     ask_kind = str(value.get("ask_kind") or "").strip()
     if ask_kind and ask_kind not in VALID_STRUCTURAL_ASK_KINDS:
         gaps.append(f"ask_kind must be one of {sorted(VALID_STRUCTURAL_ASK_KINDS)} (got {ask_kind!r})")
+    if "recommendation_reason" in value and value["recommendation_reason"] is not None:
+        raw_rr = value["recommendation_reason"]
+        if not isinstance(raw_rr, str) or len(raw_rr.strip()) < 8:
+            gaps.append("recommendation_reason must be at least 8 characters explaining why")
     rec_cid = str(value.get("recommended_choice_id") or "").strip()
     has_choices_key = "choices" in value and value["choices"] is not None
     effective_kind = ask_kind or ("decision" if has_choices_key else "")
@@ -1578,10 +1583,112 @@ def validate_structural_ask(value: Any) -> dict[str, Any]:
     if gaps:
         raise ValueError("; ".join(gaps))
     out: dict[str, Any] = dict(value)
-    for k in ("situation", "tried", "why_human", "title", "ask_kind", "if_skipped", "unblock_effect", "archive_effect"):
+    for k in (
+        "situation",
+        "tried",
+        "why_human",
+        "title",
+        "ask_kind",
+        "if_skipped",
+        "unblock_effect",
+        "archive_effect",
+        "recommendation_reason",
+    ):
         if isinstance(out.get(k), str):
             out[k] = out[k].strip()
     return out
+
+
+def synthesize_recommendation(request: Mapping[str, Any]) -> dict[str, Any]:
+    """Deterministically synthesize ``{choice_id, label, why}`` for any human ask payload."""
+    if not isinstance(request, Mapping):
+        return {
+            "choice_id": None,
+            "label": "Complete step & unblock",
+            "why": "Required human step to unblock waiting work.",
+        }
+    existing = request.get("recommendation")
+    if isinstance(existing, Mapping):
+        ex_label = str(existing.get("label") or "").strip()
+        ex_why = str(existing.get("why") or "").strip()
+        if ex_label and ex_why:
+            ex_cid = str(existing.get("choice_id") or "").strip() or None
+            return {"choice_id": ex_cid, "label": ex_label, "why": ex_why}
+
+    raw_ctx = request.get("context") if isinstance(request.get("context"), Mapping) else {}
+    rec_reason = str(
+        request.get("recommendation_reason")
+        or raw_ctx.get("recommendation_reason")
+        or raw_ctx.get("reason")
+        or ""
+    ).strip()
+    unblock_effect = str(request.get("unblock_effect") or "").strip()
+    why_human = str(request.get("why_human") or "").strip()
+    situation = str(request.get("situation") or "").strip()
+    raw_title = str(request.get("title") or request.get("action") or request.get("question") or "").strip()
+    title = raw_title.splitlines()[0].strip() if raw_title else ""
+
+    raw_choices = request.get("choices")
+    if isinstance(raw_choices, list) and len(raw_choices) > 0:
+        rec_cid = str(request.get("recommended_choice_id") or raw_ctx.get("recommended_choice_id") or "").strip()
+        picked: Any = None
+        picked_idx = 0
+        if rec_cid:
+            for idx, item in enumerate(raw_choices):
+                if isinstance(item, Mapping):
+                    cand_ids = {
+                        str(item.get("id") or "").strip(),
+                        str(item.get("choice_id") or "").strip(),
+                        str(item.get("value") or "").strip(),
+                    }
+                    if rec_cid in cand_ids:
+                        picked, picked_idx = item, idx
+                        break
+        if picked is None:
+            for idx, item in enumerate(raw_choices):
+                if isinstance(item, Mapping) and item.get("recommended") is True:
+                    picked, picked_idx = item, idx
+                    break
+        if picked is None:
+            for idx, item in enumerate(raw_choices):
+                lbl = str(item.get("label") if isinstance(item, Mapping) else item or "")
+                if "(recommended)" in lbl.lower():
+                    picked, picked_idx = item, idx
+                    break
+        if picked is None:
+            picked, picked_idx = raw_choices[0], 0
+
+        if isinstance(picked, Mapping):
+            cid = str(
+                picked.get("id") or picked.get("choice_id") or picked.get("value") or f"choice_{picked_idx}"
+            ).strip() or None
+            label = str(
+                picked.get("label") or picked.get("name") or picked.get("text") or cid or "Recommended option"
+            ).strip()
+            consequence = str(
+                picked.get("reason")
+                or picked.get("consequence")
+                or picked.get("explain")
+                or picked.get("detail")
+                or ""
+            ).strip()
+        else:
+            cid = f"choice_{picked_idx}"
+            label = str(picked or "").strip() or "Recommended option"
+            consequence = ""
+        why = (
+            rec_reason
+            or consequence
+            or unblock_effect
+            or why_human
+            or situation
+            or "Recommended option to unblock waiting work."
+        )
+        return {"choice_id": cid, "label": label, "why": why}
+
+    label = unblock_effect or title or "Complete step & unblock"
+    why = rec_reason or why_human or situation or "Required human step to unblock waiting work."
+    return {"choice_id": None, "label": label, "why": why}
 
 
 def validate_human_request(value: Any) -> dict[str, Any]:

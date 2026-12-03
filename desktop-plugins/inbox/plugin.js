@@ -1,9 +1,10 @@
 /**
- * Hermes Inbox — a left-pane section (above Blocked) listing proposals of work
- * Hermes posted for you, plus a "Do it / Archive" bar above the composer when
- * the open chat is one of them.
+ * Hermes Inbox & Unified Attention Inbox:
+ * - Left-pane Inbox section + composer action bar for open Inbox proposals & social cards
+ * - Full-page Unified Attention Inbox (`/attention`) combining Inbox proposals, social cards,
+ *   Aurora human asks / card holds, and active `pr` social drafting sessions into one calm surface.
  *
- * Each message is a real session (hidden from Recents) whose first message is
+ * Each Inbox message is a real session (hidden from Recents) whose first message is
  * the proposal; see plugins/inbox/store.py. Data: GET /api/plugins/inbox/items
  * on EVERY gateway (`ctx.rest(path, { connectionId })`), read on load, after each
  * action, and when a gateway pushes `plugin.inbox.changed` {feed, seq} (a card was
@@ -11,46 +12,15 @@
  * carried that `feed` is read again (coalesced; an unknown feed reads them all).
  * A 5-minute safety poll covers missed pushes and the hub replica; nothing is
  * read while the window is hidden, and one pass runs when it is shown again
- * (a push that arrived while hidden is kept for then). Opening a row opens that session on its own
- * gateway (owner route), which marks it read. Do it = POST …/accept (the session
- * moves to Recents) then submit the proposal's prompt into the chat. Typing a
- * reply accepts it too (agent-side hook). Archive = POST …/archive.
- * ⌘⇧A on a message archives it and opens the next message; on the last one it
- * steps to the next session like core's ⌘⇧A (ctx.registerArchiveHotkeyHandler).
- * An empty inbox shows one muted "Nothing to review" row.
+ * (a push that arrived while hidden is kept for then).
  *
  * Offline gateways: open cards of a gateway whose live /items read failed (or
  * that this Desktop has no connection for) come from the routed gateway's
- * hermes-hub replica (GET /api/plugins/hub-sync/inbox), greyed with "<gw> ·
+ * hub-sync replica (GET /api/plugins/hub-sync/inbox), greyed with "<gw> ·
  * synced Xm ago". Their resolve/task actions and Archive become hub owner
  * requests (POST /api/plugins/hub-sync/request {coll:'inbox', action:'act'|
  * 'archive', base_version}); the card stays, marked pending, until the owner
  * applies it. Prompt / Do it actions need the chat and are not offered there.
- *
- * Card types (gateway api 3): an item carries its type's `actions`; the bar
- * renders them (primary first, Archive last) and runs them via POST …/act
- * {action, input}. `prompt` actions submit the returned prompt into the chat
- * (like Do it); `resolve` actions close the card and open the next message.
- * Actions with `input` open an inline editor (prefilled from input.field,
- * char counter vs max, Esc cancels, ⌘Enter saves); `confirm` asks first;
- * `row: true` actions (without input) also show as row-hover buttons. Items
- * from older gateways (no `actions`) keep Do it / Archive.
- *
- * Keys: on an open card, ⌥1…⌥9 (Alt+1…9 off macOS) run the bar's buttons in
- * order (Archive stays ⌘⇧A); each button shows its hint. Matched on
- * `event.code` (⌥digit types ¡™£… on macOS), from the composer too, never
- * while the inline editor is open, during IME composition, or from another
- * editable outside the chat (dialogs, terminals). Archive / resolve / task on
- * the open card step to the next message, and on the last one to the session
- * core's ⌘⇧A would open (`ctx.openNextSession`, fork core; older cores open a
- * fresh draft).
- *
- * Social cards: an item whose fields carry `thread` (JSON turns) is posted as
- * `::social-card{session}`; the directive draws it as a chat (their posts
- * left, yours right, the answered post outlined, older turns folded), the
- * selected option as a dashed draft bubble, then the options to pick. Click or
- * a bare 1…9 (not in an editable) selects; the bar's per-option buttons
- * collapse into the selected one, and Edit opens prefilled with it.
  */
 import {
   atom,
@@ -62,6 +32,7 @@ import {
   TRANSCRIPT_DIRECTIVE_AREA,
   useValue
 } from '@hermes/plugin-sdk'
+import * as sdk from '@hermes/plugin-sdk'
 import { useEffect, useState } from 'react'
 import { jsx, jsxs } from 'react/jsx-runtime'
 
@@ -69,16 +40,71 @@ const ID = 'inbox'
 // Safety net only: pushes (`plugin.inbox.changed`) drive refreshes. Was a 30 s poll of every gateway + the hub.
 const POLL_MS = 5 * 60_000
 export const CHANGED_EVENT = 'plugin.inbox.changed'
+export const SESSION_PANEL_CHANGED_EVENT = 'plugin.session-panel.changed'
+export const ROUTES_AREA = sdk.ROUTES_AREA || 'routes'
+export const SIDEBAR_NAV_AREA = sdk.SIDEBAR_NAV_AREA || 'sidebarNav'
+export const PALETTE_AREA = sdk.PALETTE_AREA || 'palette'
+export const KEYBINDS_AREA = sdk.KEYBINDS_AREA || 'keybinds'
+export const ATTENTION_PATH = '/attention'
+
 // A burst of pushes (a poster updating several cards) becomes one read per connection.
 const COALESCE_MS = 400
 const FIRST = 5
 const STEP = 10
 const LOCAL = 'local'
+const UNDO_PUBLISH_MS = 5_000
+const VERIFY_POLL_MS = 2_500
+const VERIFY_MAX_TICKS = 24
+
+export const CATEGORIES = [
+  { id: 'all', label: 'All Needs You' },
+  { id: 'tweets', label: 'Tweets & Social' },
+  { id: 'decisions', label: 'Decisions & PRs' },
+  { id: 'handson', label: 'Hands-On / Auth' },
+  { id: 'proposals', label: 'Proposals' }
+]
+
+export const CALM_SIDEBAR_ATTR = 'data-hermes-calm-sidebar'
+export const CALM_SIDEBAR_CSS =
+  '[data-slot="session-status-stripe"][data-status-stripe="stuck"], [data-slot="session-status-stripe"][data-status-stripe="attention"] { --session-status-color: var(--color-zinc-400, #a1a1aa) !important; opacity: 0.45; }'
 
 const str = v => (typeof v === 'string' ? v : v == null ? '' : String(v))
+const firstLine = v => str(v).split('\n').map(s => s.trim()).find(Boolean) || ''
 const log = (...a) => console.info(`[${ID}]`, ...a)
 
 const isHidden = () => typeof document !== 'undefined' && !!document.hidden
+
+/** Mount or remove the Calm Sidebar `<style>` tag without touching JS observation atoms. */
+export function syncCalmSidebarStyle(enabled) {
+  if (typeof document === 'undefined' || typeof document.createElement !== 'function' || !document.head) return null
+  const head = document.head
+  const selector = `style[${CALM_SIDEBAR_ATTR}="true"]`
+  let existing = typeof head.querySelector === 'function' ? head.querySelector(selector) : null
+  if (!existing && Array.isArray(head.children)) {
+    existing = head.children.find(n => n && (n.getAttribute?.(CALM_SIDEBAR_ATTR) === 'true' || n.dataset?.hermesCalmSidebar === 'true')) || null
+  }
+  if (!enabled) {
+    if (existing) {
+      if (typeof existing.remove === 'function') existing.remove()
+      else existing.parentNode?.removeChild?.(existing)
+      if (Array.isArray(head.children)) {
+        const idx = head.children.indexOf(existing)
+        if (idx >= 0) head.children.splice(idx, 1)
+      }
+    }
+    return null
+  }
+  if (existing) {
+    existing.textContent = CALM_SIDEBAR_CSS
+    return existing
+  }
+  const el = document.createElement('style')
+  el.setAttribute?.(CALM_SIDEBAR_ATTR, 'true')
+  if (el.dataset) el.dataset.hermesCalmSidebar = 'true'
+  el.textContent = CALM_SIDEBAR_CSS
+  head.appendChild?.(el)
+  return el
+}
 
 /** Run `tick` every `ms` while the window is visible, and `onShow` when it is shown again. Exported for tests. */
 export function pollWhileVisible(ctx, tick, ms, onShow = tick) {
@@ -91,8 +117,20 @@ export function pollWhileVisible(ctx, tick, ms, onShow = tick) {
 
 // ── pure helpers (exported for tests) ───────────────────────────────────────
 
+export function toUnixSec(v) {
+  if (typeof v === 'number' && Number.isFinite(v)) return v > 1e11 ? Math.floor(v / 1000) : v
+  const s = str(v).trim()
+  if (!s) return 0
+  if (/^\d+(\.\d+)?$/.test(s)) {
+    const n = Number(s)
+    return n > 1e11 ? Math.floor(n / 1000) : n
+  }
+  const ms = Date.parse(s)
+  return Number.isFinite(ms) ? Math.floor(ms / 1000) : 0
+}
+
 export function ago(sec, nowMs = Date.now()) {
-  const t = Number(sec)
+  const t = toUnixSec(sec)
   if (!t) return ''
   const s = Math.max(0, Math.floor(nowMs / 1000 - t))
   if (s < 60) return 'now'
@@ -120,6 +158,59 @@ export function mergeItems(answers) {
     }
   }
   return out.sort((a, b) => Number(!!b.unread) - Number(!!a.unread) || Number(b.updated_at) - Number(a.updated_at))
+}
+
+/** Global deduplication key for an Aurora ask or card hold across gateways. */
+export function askDedupeKey(ask) {
+  if (!ask || typeof ask !== 'object') return ''
+  const rawAsk = str(ask.ask_id).trim()
+  const cardId = str(ask.card_id || (rawAsk.startsWith('card:') ? rawAsk.slice(5) : '')).trim()
+  const realAsk = rawAsk && !rawAsk.startsWith('card:') ? rawAsk : ''
+  const reqId = str(ask.requestId || ask.request_id || ask.id || '').trim()
+  return realAsk || cardId || reqId
+}
+
+/** Flatten per-gateway Aurora asks, deduplicating globally by ask_id || card_id || requestId. */
+export function mergeAsks(answers) {
+  const seen = new Set()
+  const out = []
+  for (const { gateway, profile, asks } of answers || []) {
+    for (const ask of Array.isArray(asks) ? asks : []) {
+      if (!ask || typeof ask !== 'object') continue
+      const dedupe = askDedupeKey(ask) || `${gateway}:${str(ask.session_id)}`
+      if (!dedupe || seen.has(dedupe)) continue
+      seen.add(dedupe)
+      out.push({
+        ...ask,
+        gateway: ask.gateway || gateway || LOCAL,
+        profile: ask.profile || ask.owner?.profile || profile || 'default'
+      })
+    }
+  }
+  return out
+}
+
+/** Flatten per-gateway active `pr` social sessions. */
+export function mergeSocialSessions(answers) {
+  const seen = new Set()
+  const out = []
+  for (const { gateway, profile, social_sessions: socialSessions } of answers || []) {
+    for (const s of Array.isArray(socialSessions) ? socialSessions : []) {
+      if (!s || typeof s !== 'object') continue
+      const sid = str(s.session_id || s.id).trim()
+      const gw = s.gateway || gateway || LOCAL
+      const key = `${gw}:${sid}`
+      if (!sid || seen.has(key)) continue
+      seen.add(key)
+      out.push({
+        ...s,
+        session_id: sid,
+        gateway: gw,
+        profile: s.profile || profile || 'default'
+      })
+    }
+  }
+  return out
 }
 
 /** Owner route for an item on another gateway; null = the routed gateway. */
@@ -163,9 +254,7 @@ const unroutedRest = e => /no such api endpoint|endpoint is likely missing/i.tes
 
 /** One fenced session write, core's protocol (web_server_sessions.py::_mutate_session_request,
  *  desktop sdk setPersistedSessionHidden): read the session's mutation snapshot on the same
- *  connection, then PATCH with request_id + expected_revision (+ expected_generation). A write
- *  without that identity is refused with 409 client_upgrade_required. Only a gateway with no
- *  snapshot route at all (pre-fence runtime) gets the bare write. */
+ *  connection, then PATCH with request_id + expected_revision (+ expected_generation). */
 export async function patchSessionFenced(api, item, via, payload) {
   const profile = item.profile && item.profile !== 'default' ? item.profile : ''
   const q = profile ? `?profile=${encodeURIComponent(profile)}` : ''
@@ -304,13 +393,7 @@ export function counterText(value, max) {
 }
 
 // ── social cards (::social-card directive) ──────────────────────────────────
-// Social cards (Bluesky/X replies, drafts, DMs) carry the conversation as a
-// `thread` field (JSON turns, oldest first). The store posts `::social-card`
-// for them and this plugin draws it as a chat: their posts left, yours right,
-// the post being answered outlined, your draft as the next bubble, then the
-// options to pick from. All text is untrusted and rendered as text only.
 
-// Types whose `text` field is the (first) draft; elsewhere `text` is the incoming post.
 const DRAFT_TEXT_TYPES = new Set(['bsky-reply-draft', 'x-reply-draft'])
 const KEEP_SHOWN = 3
 
@@ -393,7 +476,7 @@ export function parseSources(raw) {
   })
 }
 
-const PLATFORM = t => (str(t).startsWith('bsky') ? 'Bluesky' : str(t).startsWith('x-') ? 'X' : '')
+const PLATFORM = t => (str(t).startsWith('bsky') || str(t).startsWith('bluesky') ? 'Bluesky' : str(t).startsWith('x-') ? 'X' : '')
 
 /** "Bluesky · reply draft" style header label, without repeating the platform. */
 export function kindLabel(item) {
@@ -404,10 +487,385 @@ export function kindLabel(item) {
   return label.toLowerCase().startsWith(plat.toLowerCase()) ? label : `${plat} · ${label}`
 }
 
-// ── hermes-hub replica (hub-sync plugin) ────────────────────────────────────
-// Open cards of gateways whose live /items read failed (unreachable) or that
-// this Desktop has no connection for, from the routed gateway's hub replica.
-// Their actions become hub owner requests (queued locally while the hub is down).
+/** True when an Inbox item represents a tweet / Bluesky / social post or reply card. */
+export function isSocialItem(item) {
+  if (!item || typeof item !== 'object') return false
+  const t = str(item.type).trim().toLowerCase()
+  const k = str(item.key).trim().toLowerCase()
+  if (/^(?:x-|bsky-|bluesky-|social-)/.test(t) || /^(?:x-|bsky-|bluesky-|social-)/.test(k)) return true
+  return Boolean(parseThread(item))
+}
+
+/** True when an action on a social card publishes publicly and should use the 5-second Undo Toast. */
+export function isLiveSocialPublishAction(entry, action) {
+  if (!entry || !action) return false
+  if (entry.category !== 'tweets' && !isSocialItem(entry.raw || entry)) return false
+  const id = str(action.id).trim().toLowerCase()
+  if (optionOfAction(action) > 0) return true
+  if (id === 'post' || id === 'publish' || id === 'send' || id === 'approve') return true
+  if (action.confirm) return true
+  if (id === 'edit' && (action.kind === 'resolve' || /post|reply|publish|send/i.test(str(action.label)))) return true
+  return false
+}
+
+// ── Unified Attention Inbox normalization ───────────────────────────────────
+
+const HANDSON_ASK_KINDS = new Set(['physical_step', 'user_terminal'])
+const HANDSON_HOLD_KINDS = new Set(['human_physical_step', 'capability_tcc', 'auth_revoked'])
+
+function ensureRecommended(rec, fallback) {
+  const r = rec && typeof rec === 'object' ? rec : {}
+  const id = str(r.id || r.choice_id || fallback.id || 'approve').trim() || 'approve'
+  const choiceId = str(r.choice_id || r.id || fallback.choice_id || id).trim() || id
+  const label = str(r.label || fallback.label || 'Accept recommended').trim() || 'Accept recommended'
+  const why = str(r.why || r.reason || fallback.why || 'Recommended action proposed by Hermes.').trim() || 'Recommended action proposed by Hermes.'
+  const action = str(r.action || fallback.action || '').trim() || undefined
+  return { id, choice_id: choiceId, label, why, ...(action ? { action } : {}) }
+}
+
+function normalizeInboxEntry(item) {
+  const gw = str(item.gateway || LOCAL)
+  const profile = str(item.profile || 'default')
+  const sid = str(item.session_id)
+  const social = isSocialItem(item)
+  const interaction = str(item.ask && item.ask.interaction).trim().toLowerCase()
+  const category = social
+    ? 'tweets'
+    : interaction === 'approval'
+      ? 'decisions'
+      : interaction === 'physical' || interaction === 'credential'
+        ? 'handson'
+        : 'proposals'
+
+  const baseArchetype = social
+    ? kindLabel(item) || 'Social Post'
+    : (str(item.type_label).trim() && item.type !== 'default'
+        ? str(item.type_label).trim()
+        : category === 'decisions'
+          ? 'Approval'
+          : category === 'handson'
+            ? 'Hands-On'
+            : 'Proposal')
+  const riffCount = Number(item.riff_count) || 0
+  const drafting = !!item.drafting
+  const archetypeLabel = drafting
+    ? `${baseArchetype} · Drafting…`
+    : riffCount > 0
+      ? `${baseArchetype} · v${1 + riffCount}`
+      : baseArchetype
+
+  const f = (item && item.fields) || {}
+  const turns = parseThread(item)
+  const targetTurn = turns ? (turns.find(t => t.target && !t.self) || turns.find(t => !t.self)) : null
+  const origin = social
+    ? (targetTurn && targetTurn.author
+        ? `pr · ${str(targetTurn.author).replace(/\.bsky\.social$/, '')}`
+        : f.handle || f.account
+          ? `pr · ${str(f.handle || f.account)}`
+          : posterShort(item.poster) || 'pr')
+    : str(item.poster).trim() || gw
+
+  const primary = socialBarActions(item, {})[0] || barActions(item)[0] || LEGACY_DO_IT
+  const fallbackWhy =
+    str(f.recommendation_why).trim() ||
+    str(f.option_1_angle).trim() ||
+    str(f.grounding).trim() ||
+    str(item.ask && item.ask.why_human).trim() ||
+    str(item.prompt_label).trim() ||
+    str(item.accept_prompt).trim() ||
+    'Recommended action proposed by Hermes.'
+  const recommended = ensureRecommended(item.recommended, {
+    id: primary.id || 'do_it',
+    choice_id: primary.id || 'do_it',
+    label: str(primary.label || item.prompt_label || 'Accept proposal').trim() || 'Accept proposal',
+    why: fallbackWhy
+  })
+
+  const unblocks = Number(item.unblocks_count) || 0
+  const impact = str(item.impact).trim() || (
+    unblocks > 0
+      ? `Unblocks ${unblocks} card${unblocks === 1 ? '' : 's'}`
+      : social
+        ? 'Public post'
+        : category === 'decisions'
+          ? 'Awaiting approval'
+          : category === 'handson'
+            ? 'Needs hands-on step'
+            : 'Proposal'
+  )
+
+  const situation = str(item.situation || f.summary || item.body || f.text || item.title || 'Hermes prepared an item for your review.').trim()
+  const tried = str(item.tried || f.grounding || (social ? 'Drafted grounded reply options from conversation context.' : 'Validated context before posting to your Inbox.')).trim()
+  const ifSkipped = str(item.if_skipped || item.ifSkipped || (social ? 'Nothing is published unless you approve.' : 'Remains in Inbox; no changes are applied.')).trim()
+  const evidence = Array.isArray(item.evidence) ? item.evidence : parseSources(f.sources)
+  const updatedAt = toUnixSec(item.updated_at ?? item.created_at)
+  const createdAt = toUnixSec(item.created_at ?? item.updated_at)
+
+  return {
+    uid: `inbox:${gw}:${sid}`,
+    kind: 'inbox',
+    category,
+    archetypeLabel,
+    gateway: gw,
+    profile,
+    session_id: sid,
+    title: str(item.title).trim() || firstLine(f.summary || f.text || f.option_1) || 'Untitled proposal',
+    origin,
+    impact,
+    recommended,
+    situation,
+    tried,
+    ifSkipped,
+    evidence,
+    peekMessages: Array.isArray(item.peek_messages) ? item.peek_messages : [],
+    latestAssistantText: str(item.latest_assistant_text || ''),
+    drafting,
+    riffCount,
+    lastRiffPrompt: str(item.last_riff_prompt || ''),
+    workerSessionId: str(item.worker_session_id || '').trim() || null,
+    peekSessionId: str(item.peek_session_id || item.worker_session_id || sid).trim(),
+    unread: !!item.unread,
+    urgent: !!item.unread || category === 'handson' || category === 'decisions',
+    updated_at: updatedAt,
+    created_at: createdAt,
+    raw: item
+  }
+}
+
+function normalizeAskEntry(ask) {
+  const gw = str(ask.gateway || ask.owner?.connectionId || LOCAL)
+  const profile = str(ask.profile || ask.owner?.profile || 'default')
+  const rawAskId = str(ask.ask_id).trim()
+  const cardId = str(ask.card_id || (rawAskId.startsWith('card:') ? rawAskId.slice(5) : '')).trim() || null
+  const askId = rawAskId && !rawAskId.startsWith('card:') ? rawAskId : null
+  const requestId = str(ask.requestId || ask.request_id || rawAskId || (cardId ? `card:${cardId}` : '') || ask.id || '').trim()
+  const sessionId = str(ask.session_id || ask.owner?.storedSessionId || '').trim()
+
+  const askKind = str(ask.ask_kind || ask.kind || '').trim().toLowerCase()
+  const holdKind = str(ask.hold_kind || ask.hold?.kind || ask.reason_kind || '').trim().toLowerCase()
+  const interaction = str(ask.interaction || '').trim().toLowerCase()
+  const isHandsOn =
+    HANDSON_ASK_KINDS.has(askKind) ||
+    HANDSON_HOLD_KINDS.has(holdKind) ||
+    HANDSON_HOLD_KINDS.has(askKind) ||
+    interaction === 'physical' ||
+    interaction === 'credential'
+  const category = isHandsOn ? 'handson' : 'decisions'
+
+  const archetypeLabel = isHandsOn
+    ? (holdKind === 'auth_revoked' || askKind === 'auth_revoked'
+        ? 'Auth / Credential'
+        : holdKind === 'capability_tcc' || askKind === 'capability_tcc'
+          ? 'System Permission'
+          : 'Hands-On Step')
+    : askKind === 'pr_approval'
+      ? 'PR Approval'
+      : cardId && !askId
+        ? 'Card Hold'
+        : str(ask.type_label).trim() || 'Decision'
+
+  const lane = str(ask.lane || ask.repo || ask.board || ask.aliases?.[0]?.board || 'default').trim() || 'default'
+  const origin = cardId
+    ? `${lane} · ${cardId}`
+    : str(ask.session_title).trim() || sessionId || lane
+
+  const unblocksCount = Number(ask.unblocks_count ?? ask.unblocksCount ?? 0) || 0
+  const impact = unblocksCount > 0
+    ? `Unblocks ${unblocksCount} card${unblocksCount === 1 ? '' : 's'}`
+    : askKind === 'pr_approval'
+      ? 'Ready to merge'
+      : 'Waiting on you'
+
+  const rawChoices = Array.isArray(ask.choices) ? ask.choices : []
+  const recChoiceId = str(ask.recommended_choice_id || ask.recommendation?.choice_id || ask.recommendation?.id || '').trim()
+  const choices = rawChoices
+    .filter(c => c && typeof c === 'object' && str(c.id || c.choice_id).trim())
+    .map(c => {
+      const id = str(c.id || c.choice_id).trim()
+      return {
+        id,
+        choice_id: id,
+        label: str(c.label || c.name || c.title || id).trim() || id,
+        consequence: str(c.consequence || c.description || '').trim(),
+        action: str(c.action || c.choice_action || '').trim(),
+        effect: str(c.effect || '').trim(),
+        recommended: Boolean(c.recommended || (recChoiceId && id === recChoiceId))
+      }
+    })
+
+  const pickedChoice = choices.find(c => c.recommended) || choices[0] || null
+  const fallbackRec = pickedChoice
+    ? {
+        id: pickedChoice.id,
+        choice_id: pickedChoice.id,
+        action: pickedChoice.action,
+        label: pickedChoice.label,
+        why: str(ask.recommendation_why || pickedChoice.consequence || ask.unblock_effect || ask.why_human || 'Recommended option to unblock waiting work.').trim()
+      }
+    : {
+        id: 'release',
+        choice_id: 'release',
+        action: 'release',
+        label: isHandsOn
+          ? str(ask.action_label || 'Verify & unblock worker').trim()
+          : str(ask.action_label || 'Approve & unblock').trim(),
+        why: str(ask.unblock_effect || ask.why_human || 'Unblocks the waiting worker so execution can resume.').trim()
+      }
+  const recommended = ensureRecommended(ask.recommendation, fallbackRec)
+
+  const situation = str(ask.situation || ask.scope?.markdown || ask.question || ask.title || 'Worker needs your input to continue.').trim()
+  const tried = str(ask.tried || ask.why_human || 'Worker validated preconditions before escalating to you.').trim()
+  const ifSkipped = str(ask.if_skipped || ask.archive_effect || 'Card remains parked waiting on your input.').trim()
+  const command = str(ask.command || ask.step_command || ask.context?.command || '').trim()
+  const stepInstructions = str(ask.instructions || ask.context?.instructions || ask.action || '').trim()
+  const workerSessionId = str(ask.worker_session_id || '').trim() || null
+  const peekSessionId = str(ask.peek_session_id || workerSessionId || sessionId).trim()
+  const updatedAt = toUnixSec(ask.updated_at ?? ask.created_at)
+  const createdAt = toUnixSec(ask.created_at ?? ask.updated_at)
+  const dedupe = askDedupeKey(ask) || `${gw}:${sessionId}`
+
+  return {
+    uid: `ask:${dedupe}`,
+    kind: 'ask',
+    category,
+    archetypeLabel,
+    gateway: gw,
+    profile,
+    session_id: sessionId,
+    ask_id: askId,
+    card_id: cardId,
+    requestId,
+    ask_kind: askKind,
+    hold_kind: holdKind,
+    title: str(ask.title || firstLine(ask.question) || (cardId ? `Card ${cardId}` : 'Needs your decision')).trim(),
+    question: str(ask.question || '').trim(),
+    origin,
+    impact,
+    unblocksCount,
+    choices,
+    recommended,
+    command,
+    stepInstructions,
+    situation,
+    tried,
+    ifSkipped,
+    evidence: Array.isArray(ask.evidence) ? ask.evidence : [],
+    workerSessionId,
+    peekSessionId,
+    peekMessages: Array.isArray(ask.peek_messages) ? ask.peek_messages : [],
+    latestAssistantText: str(ask.latest_assistant_text || ''),
+    drafting: false,
+    unread: ask.unread !== false,
+    urgent: true,
+    updated_at: updatedAt,
+    created_at: createdAt,
+    raw: ask
+  }
+}
+
+function normalizeSocialSessionEntry(s) {
+  const gw = str(s.gateway || LOCAL)
+  const profile = str(s.profile || 'default')
+  const sid = str(s.session_id || s.id).trim()
+  const drafting = !!s.drafting
+  const archetypeLabel = drafting ? 'Tweet Session · Drafting…' : 'Tweet Session'
+  const recommended = ensureRecommended(s.recommended, {
+    id: 'riff',
+    choice_id: 'riff',
+    label: 'Review & steer draft inline',
+    why: 'Active social drafting session in your pr workspace.'
+  })
+  const origin = str(s.origin || (s.handle ? `pr · ${s.handle}` : '') || s.project || 'pr').trim()
+  const latest = str(s.latest_assistant_text || '')
+  const situation = str(s.situation || s.summary || firstLine(latest) || s.title || 'Active social drafting session in your pr workspace.').trim()
+  const tried = str(s.tried || 'Hermes started drafting options in your social workspace.').trim()
+  const ifSkipped = str(s.if_skipped || 'Draft remains unpublished in your pr session.').trim()
+  const updatedAt = toUnixSec(s.updated_at ?? s.last_active ?? s.created_at)
+  const createdAt = toUnixSec(s.created_at ?? s.updated_at ?? s.last_active)
+
+  return {
+    uid: `social:${gw}:${sid}`,
+    kind: 'social_session',
+    category: 'tweets',
+    archetypeLabel,
+    gateway: gw,
+    profile,
+    session_id: sid,
+    title: str(s.title || firstLine(latest) || 'Active tweet draft').trim(),
+    origin,
+    impact: drafting ? 'Drafting in progress' : 'Active draft session',
+    recommended,
+    situation,
+    tried,
+    ifSkipped,
+    evidence: Array.isArray(s.evidence) ? s.evidence : [],
+    peekMessages: Array.isArray(s.peek_messages) ? s.peek_messages : [],
+    latestAssistantText: latest,
+    drafting,
+    riffCount: Number(s.riff_count) || 0,
+    lastRiffPrompt: str(s.last_riff_prompt || ''),
+    workerSessionId: null,
+    peekSessionId: str(s.peek_session_id || sid).trim(),
+    unread: !!s.unread,
+    urgent: !!s.unread,
+    updated_at: updatedAt,
+    created_at: createdAt,
+    raw: s
+  }
+}
+
+/** Normalize Inbox cards, Aurora asks, and active `pr` social sessions into one sorted Attention Inbox list. */
+export function buildAttentionItems({ items = [], asks = [], socialSessions = [] } = {}) {
+  const out = []
+  const inboxSessionIds = new Set()
+
+  for (const item of Array.isArray(items) ? items : []) {
+    if (!item || !item.session_id) continue
+    inboxSessionIds.add(str(item.session_id))
+    out.push(normalizeInboxEntry(item))
+  }
+
+  const seenAsks = new Set()
+  for (const ask of Array.isArray(asks) ? asks : []) {
+    if (!ask || typeof ask !== 'object') continue
+    const key = askDedupeKey(ask) || `${str(ask.gateway || LOCAL)}:${str(ask.session_id)}`
+    if (!key || seenAsks.has(key)) continue
+    seenAsks.add(key)
+    out.push(normalizeAskEntry(ask))
+  }
+
+  const seenSocial = new Set()
+  for (const s of Array.isArray(socialSessions) ? socialSessions : []) {
+    if (!s || typeof s !== 'object') continue
+    const sid = str(s.session_id || s.id).trim()
+    if (!sid || inboxSessionIds.has(sid)) continue
+    const gw = str(s.gateway || LOCAL)
+    const key = `${gw}:${sid}`
+    if (seenSocial.has(key)) continue
+    seenSocial.add(key)
+    out.push(normalizeSocialSessionEntry(s))
+  }
+
+  return out.sort((a, b) => {
+    const urgA = a.kind === 'ask' || a.unread ? 1 : 0
+    const urgB = b.kind === 'ask' || b.unread ? 1 : 0
+    if (urgB !== urgA) return urgB - urgA
+    const timeA = a.updated_at || a.created_at || 0
+    const timeB = b.updated_at || b.created_at || 0
+    return timeB - timeA
+  })
+}
+
+export function categoryCounts(attention) {
+  const counts = { all: 0, tweets: 0, decisions: 0, handson: 0, proposals: 0 }
+  for (const e of Array.isArray(attention) ? attention : []) {
+    counts.all++
+    if (counts[e.category] != null) counts[e.category]++
+  }
+  return counts
+}
+
+// ── hub-sync replica (offline gateways) ─────────────────────────────────────
 
 const HUB_NAMES_KEY = 'hermes.desktop.hubGatewayNames.v1' // connection id -> hub gateway name (core store/hub-sync.ts)
 const HUB_ACTION_KINDS = new Set(['resolve', 'task']) // prompt/accept need the chat on its own gateway
@@ -470,25 +928,96 @@ function gatewayIds() {
   return ids.length < 2 ? [routed] : [routed, ...ids.filter(id => id !== routed)]
 }
 
+function hookAtom(a, afterSet) {
+  try {
+    const orig = a.set.bind(a)
+    a.set = v => {
+      orig(v)
+      afterSet()
+    }
+  } catch {}
+  return a
+}
+
 export function createStore(ctx) {
   const $items = atom([])
+  const $asks = atom([])
+  const $socialSessions = atom([])
+  const $attention = atom([])
+  const $selectedUid = atom(null)
+  const $category = atom('all')
+  const $layout = atom(ctx.storage?.get?.('attention.layout', 'split') || 'split')
+  const $calmSidebar = atom(ctx.storage?.get?.('attention.calmSidebar', true) ?? true)
+  const $peekOpen = atom({})
+  const $peekCache = atom({})
+  const $peekLoading = atom({})
+  const $nuanceDraft = atom(null)
+  const $verifying = atom({})
+  const $undoQueue = atom([])
+
   const $open = atom(ctx.storage?.get?.('open', true) ?? true)
   const $busy = atom('')
-  // The inline editor ({sid, action, value}); in the store so the action keys
-  // can open it and stay off while it is open.
   const $editing = atom(null)
-  // Social cards: selected option per session id, and items fetched for cards
-  // that are no longer open (accepted/resolved chats still draw their card).
   const $selected = atom({})
   const $cards = atom({})
+
+  const hiddenUndoUids = new Set()
+  const undoTimers = new Map()
+  const verifyTimers = new Map()
+  const localRiffs = new Map() // session_id -> { drafting, riff_count, last_riff_prompt, baseUpdatedAt }
+
+  const applyLocalRiff = item => {
+    const ov = item && localRiffs.get(item.session_id)
+    if (!ov) return item
+    const curStamp = toUnixSec(item.updated_at)
+    if (curStamp > ov.baseUpdatedAt && item.drafting === false) {
+      localRiffs.delete(item.session_id)
+      return item
+    }
+    if (curStamp > ov.baseUpdatedAt && item.drafting == null && str(item.fields?.option_1 || item.fields?.text)) {
+      localRiffs.delete(item.session_id)
+      return item
+    }
+    return {
+      ...item,
+      drafting: item.drafting ?? ov.drafting,
+      riff_count: Math.max(Number(item.riff_count) || 0, ov.riff_count),
+      last_riff_prompt: item.last_riff_prompt || ov.last_riff_prompt
+    }
+  }
+
+  const syncAttention = () => {
+    const items = ($items.get() || []).map(applyLocalRiff)
+    const asks = $asks.get() || []
+    const socialSessions = ($socialSessions.get() || []).map(applyLocalRiff)
+    const all = buildAttentionItems({ items, asks, socialSessions }).filter(e => !hiddenUndoUids.has(e.uid))
+    $attention.set(all)
+    const curSel = $selectedUid.get()
+    if (all.length && (!curSel || !all.some(e => e.uid === curSel))) {
+      $selectedUid.set(all[0].uid)
+    } else if (!all.length && curSel) {
+      $selectedUid.set(null)
+    }
+  }
+
+  hookAtom($items, syncAttention)
+  hookAtom($asks, syncAttention)
+  hookAtom($socialSessions, syncAttention)
+
+  const advanceSelectionFrom = uid => {
+    const cur = $attention.get()
+    const cat = $category.get()
+    const visible = cat === 'all' ? cur : cur.filter(e => e.category === cat)
+    const idx = visible.findIndex(e => e.uid === uid)
+    const next = (idx >= 0 && visible[idx + 1]) || visible.find(e => e.uid !== uid) || cur.find(e => e.uid !== uid) || null
+    $selectedUid.set(next ? next.uid : null)
+  }
+
   const fetching = new Set()
   let inflight = null
   let again = false
-  // Read generations: every /items read (a full pass, or one gateway's) takes the next number when it starts, and
-  // a gateway's rows are only replaced by an answer from a read that started later than the one shown.
   let readGen = 0
-  const shownGen = new Map() // connection id -> generation of the rows shown for it
-  // feed (gateway process, from its /items answer) -> connection ids, to route a push to its connection.
+  const shownGen = new Map()
   const feeds = new Map()
   const noteFeed = (gateway, feed) => {
     if (typeof feed !== 'string' || !feed) return
@@ -497,7 +1026,6 @@ export function createStore(ctx) {
     feeds.get(feed).add(gateway)
   }
 
-  // hub-sync REST on the routed gateway (ctx.hubRest: test seam).
   const hubRest = (path, opts = {}) => {
     if (ctx.hubRest) return ctx.hubRest(path, opts)
     const api = typeof window !== 'undefined' ? window.hermesDesktop?.api : null
@@ -513,7 +1041,6 @@ export function createStore(ctx) {
     return null
   }
 
-  // Owner request for a replica card; the card stays, marked pending.
   const hubSend = async (item, action, args) => {
     $busy.set(item.session_id)
     try {
@@ -543,16 +1070,30 @@ export function createStore(ctx) {
           .rest('/items', gateway === routed ? { timeoutMs: 8000 } : { connectionId: gateway, timeoutMs: 8000 })
           .then(r => {
             noteFeed(gateway, r && r.feed)
-            return { gateway, profile: r && r.profile, items: r && r.items }
+            return {
+              gateway,
+              profile: r && r.profile,
+              items: r && r.items,
+              asks: Array.isArray(r && r.asks) ? r.asks : [],
+              social_sessions: Array.isArray(r && r.social_sessions) ? r.social_sessions : []
+            }
           })
-          .catch(() => ({ gateway, items: [], failed: true }))
+          .catch(() => ({ gateway, items: [], asks: [], social_sessions: [], failed: true }))
       )
     )
       .then(async answers => {
-        // A single-gateway read that started after this pass and already landed is newer: keep its rows.
         const cur = $items.get()
+        const curAsks = $asks.get()
+        const curSocial = $socialSessions.get()
         answers = answers.map(a => {
-          if ((shownGen.get(a.gateway) || 0) > pass) return { gateway: a.gateway, items: cur.filter(i => !i.hub && i.gateway === a.gateway) }
+          if ((shownGen.get(a.gateway) || 0) > pass) {
+            return {
+              gateway: a.gateway,
+              items: cur.filter(i => !i.hub && i.gateway === a.gateway),
+              asks: curAsks.filter(x => x.gateway === a.gateway),
+              social_sessions: curSocial.filter(s => s.gateway === a.gateway)
+            }
+          }
           if (!a.failed) shownGen.set(a.gateway, pass)
           return a
         })
@@ -565,6 +1106,8 @@ export function createStore(ctx) {
           const seen = new Set(live.map(i => `${hubName(i.gateway) || i.gateway}:${i.session_id}`))
           extra = hubInboxItems(hub.items, liveNames, connForHub).filter(i => !seen.has(`${i.hub.gateway}:${i.session_id}`))
         }
+        $asks.set(mergeAsks(answers))
+        $socialSessions.set(mergeSocialSessions(answers))
         $items.set(extra.length ? [...live, ...extra] : live)
         markRead(itemFor($items.get(), host.state.focusedStoredSessionId?.get?.()), { poll: true })
       })
@@ -578,8 +1121,6 @@ export function createStore(ctx) {
     return inflight
   }
 
-  // One connection's live cards again (a push from it); the rest of the list stays. A failed or odd answer
-  // falls back to the full pass (which also brings in that gateway's hub replica rows).
   const refreshGateway = gateway => {
     if (inflight) {
       again = true
@@ -592,7 +1133,6 @@ export function createStore(ctx) {
       .then(r => {
         if (!r || !Array.isArray(r.items)) return refresh()
         noteFeed(gateway, r.feed)
-        // A read (full pass or single) that started after this one already landed: this answer is older.
         if ((shownGen.get(gateway) || 0) > mine) return
         shownGen.set(gateway, mine)
         const name = hubName(gateway)
@@ -600,13 +1140,25 @@ export function createStore(ctx) {
         const others = cur.filter(i => !i.hub && i.gateway !== gateway)
         const hubRows = cur.filter(i => i.hub && !(name && i.hub.gateway === name) && i.gateway !== gateway)
         const live = mergeItems([{ gateway, profile: r.profile, items: r.items }, ...others.map(i => ({ gateway: i.gateway, profile: i.profile, items: [i] }))])
+
+        const otherAsks = $asks.get().filter(a => a.gateway !== gateway)
+        const nextAsks = mergeAsks([
+          { gateway, profile: r.profile, asks: Array.isArray(r.asks) ? r.asks : [] },
+          ...otherAsks.map(a => ({ gateway: a.gateway, profile: a.profile, asks: [a] }))
+        ])
+        const otherSocial = $socialSessions.get().filter(s => s.gateway !== gateway)
+        const nextSocial = mergeSocialSessions([
+          { gateway, profile: r.profile, social_sessions: Array.isArray(r.social_sessions) ? r.social_sessions : [] },
+          ...otherSocial.map(s => ({ gateway: s.gateway, profile: s.profile, social_sessions: [s] }))
+        ])
+        $asks.set(nextAsks)
+        $socialSessions.set(nextSocial)
         $items.set(hubRows.length ? [...live, ...hubRows] : live)
         markRead(itemFor($items.get(), host.state.focusedStoredSessionId?.get?.()), { poll: true })
       })
       .catch(() => refresh())
   }
 
-  // Pushes: coalesced per connection; while hidden they wait for the window to show.
   const dirty = new Set()
   let dirtyAll = false
   let flushTimer = null
@@ -624,22 +1176,19 @@ export function createStore(ctx) {
     const feed = ev && ev.payload && ev.payload.feed
     const ids = typeof feed === 'string' ? feeds.get(feed) : null
     if (ids && ids.size) for (const id of ids) dirty.add(id)
-    else dirtyAll = true // a gateway we have not read yet: read them all
+    else dirtyAll = true
     if (!flushTimer && !isHidden()) flushTimer = setTimeout(flush, COALESCE_MS)
   }
-  // Shown again: one pass (pushes that arrived while hidden are folded into it).
+  const onPanelChanged = ev => {
+    if (ev && ev.payload && ev.payload.heartbeat) return
+    onChanged(ev)
+  }
   const onShow = () => {
     dirty.clear()
     dirtyAll = false
     return refresh()
   }
 
-  // Desktop's own read state is client-side only, so the inbox keeps the
-  // server watermark itself (any door that focuses the chat counts). Inbox
-  // sessions are hidden from Recents (and may live on another gateway), so
-  // core's clearUnreadOnOpen, which only acts on $sessions rows, never sees them.
-  // A refresh re-marks the focused chat only once per activity stamp: a
-  // write that failed must not re-fire every poll (it did, as 409s in desktop.log).
   const polledRead = new Set()
   const markRead = (item, { poll = false } = {}) => {
     if (!item || !item.unread || item.hub) return
@@ -647,7 +1196,6 @@ export function createStore(ctx) {
     if (poll && polledRead.has(key)) return
     polledRead.add(key)
     $items.set($items.get().map(i => (i === item ? { ...i, unread: false } : i)))
-    // Core's fenced session PATCH (`unread: false` → SessionDB.set_session_read) on the owning gateway.
     const api = typeof window !== 'undefined' ? window.hermesDesktop?.api : null
     if (!api) return
     const via = item.gateway && item.gateway !== routedGateway() ? { connectionId: item.gateway } : {}
@@ -656,12 +1204,31 @@ export function createStore(ctx) {
 
   const open = item => {
     if (item.hub && str(item.gateway).startsWith('hub:')) {
-      host.notify?.({ kind: 'info', message: `${item.hub.gateway} is not registered on this Desktop; acting on it through hermes-hub.` })
+      host.notify?.({ kind: 'info', message: `${item.hub.gateway} is not registered on this Desktop; acting on it through hub-sync.` })
       return
     }
     const route = routeFor(item, routedGateway(), host.state.gateways?.get?.() ?? [])
     markRead(item)
     void host.openSession(item.session_id, route ? { route } : {}).catch(e => host.notifyError?.(e, 'Could not open inbox message'))
+  }
+
+  const openWorkingSession = entry => {
+    if (!entry) return
+    const targetSid = str(entry.workerSessionId || entry.session_id).trim()
+    if (!targetSid) return
+    if (entry.kind === 'inbox' && entry.raw) markRead(entry.raw)
+    const route = routeFor({ gateway: entry.gateway, profile: entry.profile }, routedGateway(), host.state.gateways?.get?.() ?? [])
+    void host.openSession?.(targetSid, route ? { route } : {})?.catch?.(e => host.notifyError?.(e, 'Could not open working session'))
+  }
+
+  const openInAttention = uid => {
+    if (uid) {
+      const cat = $category.get()
+      const found = $attention.get().find(e => e.uid === uid)
+      if (found && cat !== 'all' && found.category !== cat) $category.set('all')
+      $selectedUid.set(uid)
+    }
+    host.navigate?.(ATTENTION_PATH)
   }
 
   const archive = async item => {
@@ -701,8 +1268,6 @@ export function createStore(ctx) {
     }
   }
 
-  // The open card just closed: the next message, else the session core's ⌘⇧A
-  // would open (fork core), else a fresh draft (older cores).
   const leave = (item, next) => {
     if (next) return open(next)
     if (ctx.openNextSession?.(item.session_id)) return
@@ -751,8 +1316,6 @@ export function createStore(ctx) {
       const body = input == null ? { action: action.id } : { action: action.id, input: str(input) }
       const r = await ctx.rest(itemPath(item, 'act'), restOpts(item, routedGateway(), { method: 'POST', body }))
       $items.set($items.get().filter(i => i !== item))
-      // Only navigate if the card is still the open chat after the request
-      // (the user may have moved on meanwhile); pick the next from now.
       const stillFocused = wasFocused && host.state.focusedStoredSessionId?.get?.() === item.session_id
       if (action.kind === 'prompt') await submitPrompt(item, str(r && r.prompt))
       else if (stillFocused) {
@@ -770,9 +1333,335 @@ export function createStore(ctx) {
     }
   }
 
-  // ⌘⇧A on an inbox message (core `session.archive` hotkey → handler): archive
-  // it through the inbox (owner gateway/profile) and open the next message;
-  // on the last one, hand back to core's own next-session step.
+  // ── Attention Inbox actions ─────────────────────────────────────────────
+
+  const stopVerifyAsk = uid => {
+    const t = verifyTimers.get(uid)
+    if (t) {
+      clearInterval(t)
+      verifyTimers.delete(uid)
+    }
+    const cur = $verifying.get()
+    if (cur[uid]) {
+      const next = { ...cur }
+      delete next[uid]
+      $verifying.set(next)
+    }
+  }
+
+  /** Decide an Aurora ask inline via `POST /decide` on the owning gateway. */
+  const decideAsk = async (entry, choice = null) => {
+    if (!entry) return false
+    const c = choice || entry.recommended || {}
+    const choiceId = str(c.choice_id || c.id || entry.recommended?.choice_id || entry.recommended?.id || 'approve').trim() || 'approve'
+    const choiceAction = str(c.action || c.choice_action || entry.recommended?.action || '').trim() || undefined
+    const answerText = str(c.answerText ?? c.answer_text ?? c.label ?? entry.recommended?.label ?? '')
+    const session = str(entry.session_id || (entry.card_id ? `card:${entry.card_id}` : 'inbox'))
+    const profileQ = entry.profile && entry.profile !== 'default' ? `?profile=${encodeURIComponent(entry.profile)}` : ''
+    const dedupe = askDedupeKey(entry.raw || entry)
+
+    stopVerifyAsk(entry.uid)
+    advanceSelectionFrom(entry.uid)
+    const prevAsks = $asks.get()
+    $asks.set(prevAsks.filter(a => askDedupeKey(a) !== dedupe && a !== entry.raw))
+    if ($nuanceDraft.get()?.uid === entry.uid) $nuanceDraft.set(null)
+    $busy.set(entry.uid)
+    try {
+      const body = {
+        session,
+        ...(entry.ask_id ? { askId: entry.ask_id, ask_id: entry.ask_id } : {}),
+        ...(entry.card_id ? { cardId: entry.card_id, card_id: entry.card_id } : {}),
+        choiceId,
+        choice_id: choiceId,
+        ...(choiceAction ? { choiceAction, choice_action: choiceAction } : {}),
+        answerText,
+        answer_text: answerText,
+        idempotencyKey: uuid()
+      }
+      await ctx.rest(`/decide${profileQ}`, restOpts(entry, routedGateway(), { method: 'POST', body }))
+      return true
+    } catch (e) {
+      $asks.set(prevAsks)
+      host.notifyError?.(e, 'Could not submit decision')
+      return false
+    } finally {
+      $busy.set('')
+      void refresh()
+    }
+  }
+
+  /** Explicit "Done → Unblock Now": calls `POST /decide` when bound to an ask, or `POST /card-action { action: 'release' }` for a card hold. */
+  const unblockAskNow = async entry => {
+    if (!entry) return false
+    if (entry.ask_id || !entry.card_id) {
+      const ok = await decideAsk(entry, entry.recommended || { id: 'approve', action: 'release', label: 'Verified & done' })
+      if (ok) host.notify?.({ kind: 'success', message: '✓ Verified & unblocked' })
+      return ok
+    }
+    const profileQ = entry.profile && entry.profile !== 'default' ? `?profile=${encodeURIComponent(entry.profile)}` : ''
+    const dedupe = askDedupeKey(entry.raw || entry)
+    stopVerifyAsk(entry.uid)
+    advanceSelectionFrom(entry.uid)
+    const prevAsks = $asks.get()
+    $asks.set(prevAsks.filter(a => askDedupeKey(a) !== dedupe && a !== entry.raw))
+    $busy.set(entry.uid)
+    try {
+      const body = {
+        cardId: entry.card_id,
+        card_id: entry.card_id,
+        action: 'release',
+        ...(entry.session_id ? { session: entry.session_id } : {})
+      }
+      await ctx.rest(`/card-action${profileQ}`, restOpts(entry, routedGateway(), { method: 'POST', body }))
+      host.notify?.({ kind: 'success', message: '✓ Verified & unblocked' })
+      return true
+    } catch (e) {
+      if (/404/.test(str(e && e.message ? e.message : e))) {
+        $asks.set(prevAsks)
+        const ok = await decideAsk(entry, { id: 'release', action: 'release', label: 'Release hold' })
+        if (ok) host.notify?.({ kind: 'success', message: '✓ Verified & unblocked' })
+        return ok
+      }
+      $asks.set(prevAsks)
+      host.notifyError?.(e, 'Could not release card hold')
+      return false
+    } finally {
+      $busy.set('')
+      void refresh()
+    }
+  }
+
+  /** Hands-On verification loop: copies command if present, optionally opens session, and polls refresh up to 24 ticks. */
+  const startVerifyAsk = async (entry, { openSession = false } = {}) => {
+    if (!entry) return false
+    if (entry.command) {
+      try {
+        await ctx.os?.writeClipboard?.(entry.command)
+      } catch {}
+    }
+    if (openSession) openWorkingSession(entry)
+    stopVerifyAsk(entry.uid)
+    const dedupe = askDedupeKey(entry.raw || entry)
+    $verifying.set({ ...$verifying.get(), [entry.uid]: { active: true, ticks: 0, copied: !!entry.command } })
+
+    const step = async () => {
+      const st = $verifying.get()[entry.uid]
+      if (!st || !st.active) return false
+      const ticks = st.ticks + 1
+      await refresh()
+      const stillPresent = $asks.get().some(a => askDedupeKey(a) === dedupe)
+      if (!stillPresent) {
+        stopVerifyAsk(entry.uid)
+        advanceSelectionFrom(entry.uid)
+        host.notify?.({ kind: 'success', message: '✓ Verified & unblocked' })
+        return true
+      }
+      if (ticks >= VERIFY_MAX_TICKS) {
+        stopVerifyAsk(entry.uid)
+        $verifying.set({ ...$verifying.get(), [entry.uid]: { active: false, ticks, timedOut: true } })
+        return false
+      }
+      $verifying.set({ ...$verifying.get(), [entry.uid]: { ...st, ticks } })
+      return false
+    }
+
+    const ms = Number(ctx.verifyIntervalMs) > 0 ? Number(ctx.verifyIntervalMs) : VERIFY_POLL_MS
+    const timer = setInterval(() => { void step() }, ms)
+    timer.unref?.()
+    verifyTimers.set(entry.uid, timer)
+    return true
+  }
+
+  /** Inline Riff with Hermes: keeps item right inside Attention Inbox marked `drafting: true`! */
+  const riffItem = async (entry, text) => {
+    const trimmed = str(text).trim()
+    if (!entry || !trimmed) return false
+    const sid = entry.session_id
+    if (!sid) return false
+
+    $busy.set(sid)
+    if ($nuanceDraft.get()?.uid === entry.uid) $nuanceDraft.set(null)
+
+    const raw = entry.raw || { session_id: sid, gateway: entry.gateway, profile: entry.profile }
+    const nextCount = (Number(raw.riff_count) || 0) + 1
+    const baseUpdatedAt = toUnixSec(raw.updated_at)
+    localRiffs.set(sid, { drafting: true, riff_count: nextCount, last_riff_prompt: trimmed, baseUpdatedAt })
+
+    if (entry.kind === 'inbox') {
+      $items.set($items.get().map(i => (i.session_id === sid && i.gateway === entry.gateway
+        ? { ...i, drafting: true, riff_count: nextCount, last_riff_prompt: trimmed }
+        : i)))
+    } else if (entry.kind === 'social_session') {
+      $socialSessions.set($socialSessions.get().map(s => (s.session_id === sid && s.gateway === entry.gateway
+        ? { ...s, drafting: true, riff_count: nextCount, last_riff_prompt: trimmed }
+        : s)))
+    }
+
+    try {
+      let prompt = trimmed
+      try {
+        const r = await ctx.rest(itemPath(raw, 'riff'), restOpts(raw, routedGateway(), { method: 'POST', body: { input: trimmed } }))
+        if (r && typeof r === 'object') {
+          if (r.prompt) prompt = str(r.prompt)
+          const mergedCount = Number(r.riff_count) || nextCount
+          localRiffs.set(sid, { drafting: r.drafting !== false, riff_count: mergedCount, last_riff_prompt: str(r.last_riff_prompt || trimmed), baseUpdatedAt })
+          if (entry.kind === 'inbox') {
+            $items.set($items.get().map(i => (i.session_id === sid && i.gateway === entry.gateway
+              ? { ...i, ...r, gateway: entry.gateway, profile: i.profile || 'default', drafting: r.drafting !== false, riff_count: mergedCount, last_riff_prompt: str(r.last_riff_prompt || trimmed) }
+              : i)))
+          }
+        }
+      } catch (e) {
+        if (entry.kind === 'inbox' || !/404/.test(str(e && e.message ? e.message : e))) throw e
+      }
+      await submitPrompt({ session_id: sid }, prompt)
+      return true
+    } catch (e) {
+      localRiffs.delete(sid)
+      if (entry.kind === 'inbox') {
+        $items.set($items.get().map(i => (i.session_id === sid && i.gateway === entry.gateway
+          ? { ...i, drafting: !!raw.drafting, riff_count: raw.riff_count, last_riff_prompt: raw.last_riff_prompt }
+          : i)))
+      }
+      host.notifyError?.(e, 'Could not send riff to Hermes')
+      return false
+    } finally {
+      $busy.set('')
+    }
+  }
+
+  /** 5-second Undo Toast on live social publish: optimistically hides card, dispatches `act(..., { confirm: false })` after 5s unless cancelled. */
+  const schedulePublishWithUndo = (entry, action, input, opts = {}) => {
+    if (!entry || !entry.raw || !action) return null
+    const delayMs = Number(opts.delayMs ?? ctx.undoDelayMs ?? UNDO_PUBLISH_MS)
+    const toastId = uuid()
+    advanceSelectionFrom(entry.uid)
+    hiddenUndoUids.add(entry.uid)
+    if ($nuanceDraft.get()?.uid === entry.uid) $nuanceDraft.set(null)
+    syncAttention()
+
+    const execute = async () => {
+      const timer = undoTimers.get(toastId)
+      if (timer) {
+        clearTimeout(timer)
+        undoTimers.delete(toastId)
+      }
+      $undoQueue.set($undoQueue.get().filter(u => u.id !== toastId))
+      const ok = await act(entry.raw, { ...action, confirm: false }, input)
+      hiddenUndoUids.delete(entry.uid)
+      syncAttention()
+      return ok
+    }
+
+    const timer = setTimeout(() => { void execute() }, delayMs)
+    timer.unref?.()
+    undoTimers.set(toastId, { timer, execute, entry })
+    $undoQueue.set([
+      ...$undoQueue.get(),
+      {
+        id: toastId,
+        uid: entry.uid,
+        title: entry.title,
+        label: `Publishing reply in ${Math.max(1, Math.round(delayMs / 1000))}s…`,
+        action,
+        input
+      }
+    ])
+    return toastId
+  }
+
+  const undoPublish = toastId => {
+    const rec = undoTimers.get(toastId)
+    if (!rec) return false
+    clearTimeout(rec.timer)
+    undoTimers.delete(toastId)
+    hiddenUndoUids.delete(rec.entry.uid)
+    $undoQueue.set($undoQueue.get().filter(u => u.id !== toastId))
+    syncAttention()
+    $selectedUid.set(rec.entry.uid)
+    return true
+  }
+
+  const flushPublishNow = async toastId => {
+    const rec = undoTimers.get(toastId)
+    if (!rec) return false
+    return rec.execute()
+  }
+
+  /** Inline Peek Drawer: toggles transcript drawer and fetches `GET /peek?session=<peekSessionId>` if `peekMessages` is empty. */
+  const peekKeyFor = entry => `${entry.gateway || LOCAL}:${entry.profile || 'default'}:${entry.peekSessionId || entry.workerSessionId || entry.session_id || ''}`
+
+  const fetchPeek = async entry => {
+    if (!entry) return []
+    const sid = str(entry.peekSessionId || entry.workerSessionId || entry.session_id).trim()
+    if (!sid) return []
+    const key = peekKeyFor(entry)
+    $peekLoading.set({ ...$peekLoading.get(), [key]: true })
+    try {
+      const p = entry.profile && entry.profile !== 'default' ? `&profile=${encodeURIComponent(entry.profile)}` : ''
+      const r = await ctx.rest(`/peek?session=${encodeURIComponent(sid)}${p}`, restOpts(entry, routedGateway(), { timeoutMs: 8000 }))
+      const msgs = Array.isArray(r?.messages)
+        ? r.messages
+        : Array.isArray(r?.peek_messages)
+          ? r.peek_messages
+          : Array.isArray(r)
+            ? r
+            : []
+      $peekCache.set({ ...$peekCache.get(), [key]: msgs })
+      return msgs
+    } catch {
+      return []
+    } finally {
+      const next = { ...$peekLoading.get() }
+      delete next[key]
+      $peekLoading.set(next)
+    }
+  }
+
+  const togglePeek = entry => {
+    if (!entry) return
+    const cur = !!$peekOpen.get()[entry.uid]
+    const next = !cur
+    $peekOpen.set({ ...$peekOpen.get(), [entry.uid]: next })
+    if (next) {
+      const key = peekKeyFor(entry)
+      const cached = $peekCache.get()[key]
+      if ((!entry.peekMessages || !entry.peekMessages.length) && !cached) {
+        void fetchPeek(entry)
+      }
+    }
+  }
+
+  const openInlineInput = (entry, mode) => {
+    if (!entry) return
+    if (mode === 'edit' && entry.raw) {
+      const editAct =
+        (Array.isArray(entry.raw.actions) && entry.raw.actions.find(a => a && a.input && (a.id === 'edit' || a.input.field))) ||
+        { id: 'edit', label: 'Edit & Post', kind: 'resolve', input: { field: 'text', multiline: true, max: 280 } }
+      const initialVal = inputDefault(entry.raw, editAct, $selected.get()) || str(entry.raw.fields?.text || selectedOption(entry.raw, $selected.get())?.text || '')
+      $nuanceDraft.set({ uid: entry.uid, mode: 'edit', value: initialVal, action: editAct })
+      return
+    }
+    $nuanceDraft.set({ uid: entry.uid, mode: mode || 'nuance', value: '' })
+  }
+
+  const setLayout = mode => {
+    const v = mode === 'stream' ? 'stream' : 'split'
+    $layout.set(v)
+    ctx.storage?.set?.('attention.layout', v)
+  }
+
+  const setCategory = cat => {
+    $category.set(cat || 'all')
+  }
+
+  const setCalmSidebar = enabled => {
+    const v = !!enabled
+    $calmSidebar.set(v)
+    ctx.storage?.set?.('attention.calmSidebar', v)
+    syncCalmSidebarStyle(v)
+  }
+
   const archiveHotkey = ({ sessionId, isFocused, openNextSession }) => {
     const items = $items.get()
     const item = itemFor(items, sessionId)
@@ -791,7 +1680,6 @@ export function createStore(ctx) {
     ctx.storage?.set?.('open', v)
   }
 
-  // Run (or open the editor for) a bar button.
   const run = (item, action) => {
     if (action.input) $editing.set({ sid: item.session_id, action, value: inputDefault(item, action, $selected.get()) })
     else void store.act(item, action)
@@ -802,10 +1690,8 @@ export function createStore(ctx) {
     $selected.set({ ...$selected.get(), [sid]: n })
   }
 
-  // The item behind a ::social-card: the open list, else the fetched copy.
   const cardItem = sid => itemFor($items.get(), sid) || $cards.get()[sid] || null
 
-  // Fetch a card that is not in the open list: routed gateway first, then the rest.
   const fetchCard = async sid => {
     if (!sid || fetching.has(sid) || cardItem(sid)) return cardItem(sid)
     fetching.add(sid)
@@ -857,11 +1743,77 @@ export function createStore(ctx) {
     return true
   }
 
-  const store = { $items, $open, $busy, $editing, $selected, $cards, refresh, refreshGateway, onChanged, onShow, open, markRead, archive, archiveHotkey, accept, act, run, onKeyDown, setOpen, select, cardItem, fetchCard }
+  const dispose = () => {
+    if (flushTimer) {
+      clearTimeout(flushTimer)
+      flushTimer = null
+    }
+    for (const { timer } of undoTimers.values()) clearTimeout(timer)
+    undoTimers.clear()
+    for (const timer of verifyTimers.values()) clearInterval(timer)
+    verifyTimers.clear()
+  }
+
+  const store = {
+    $items,
+    $asks,
+    $socialSessions,
+    $attention,
+    $selectedUid,
+    $category,
+    $layout,
+    $calmSidebar,
+    $peekOpen,
+    $peekCache,
+    $peekLoading,
+    $nuanceDraft,
+    $verifying,
+    $undoQueue,
+    $open,
+    $busy,
+    $editing,
+    $selected,
+    $cards,
+    refresh,
+    refreshGateway,
+    onChanged,
+    onPanelChanged,
+    onShow,
+    open,
+    openWorkingSession,
+    openInAttention,
+    markRead,
+    archive,
+    archiveHotkey,
+    accept,
+    act,
+    decideAsk,
+    unblockAskNow,
+    startVerifyAsk,
+    stopVerifyAsk,
+    riffItem,
+    schedulePublishWithUndo,
+    undoPublish,
+    flushPublishNow,
+    togglePeek,
+    fetchPeek,
+    peekKeyFor,
+    openInlineInput,
+    setLayout,
+    setCategory,
+    setCalmSidebar,
+    run,
+    onKeyDown,
+    setOpen,
+    select,
+    cardItem,
+    fetchCard,
+    dispose
+  }
   return store
 }
 
-// ── UI ──────────────────────────────────────────────────────────────────────
+// ── UI (Sidebar Section & Composer Bar) ─────────────────────────────────────
 
 function ArchiveButton({ onClick }) {
   return jsx('button', {
@@ -907,53 +1859,119 @@ export function RowActions({ store, item }) {
   })
 }
 
-function Section({ store }) {
+export function Section({ store }) {
   const items = useValue(store.$items)
+  const asks = useValue(store.$asks)
+  const socialSessions = useValue(store.$socialSessions)
+  const attention = useValue(store.$attention)
   const open = useValue(store.$open)
   const focused = useValue(host.state.focusedStoredSessionId)
   const [visible, setVisible] = useState(FIRST)
-  if (!items.length) {
+
+  // Preserve exact legacy behavior when asks & socialSessions are empty.
+  if (!asks.length && !socialSessions.length) {
+    if (!items.length) {
+      return jsx(SidebarSection, {
+        label: 'Inbox',
+        open,
+        onToggle: () => store.setOpen(!open),
+        children: jsx(SidebarSectionRow, {
+          label: 'Nothing to review',
+          muted: true,
+          icon: 'inbox',
+          tip: 'Hermes posts proposals of work here (inbox_post)',
+          onSelect: () => void store.refresh()
+        })
+      })
+    }
+    const unread = items.filter(i => i.unread).length
     return jsx(SidebarSection, {
       label: 'Inbox',
+      count: unread || items.length,
       open,
       onToggle: () => store.setOpen(!open),
-      children: jsx(SidebarSectionRow, {
-        label: 'Nothing to review',
-        muted: true,
-        icon: 'inbox',
-        tip: 'Hermes posts proposals of work here (inbox_post)',
-        onSelect: () => void store.refresh()
+      hiddenCount: Math.max(0, items.length - visible),
+      loadMoreStep: STEP,
+      onLoadMore: () => setVisible(n => n + STEP),
+      children: items.slice(0, visible).map(item => {
+        const who = posterShort(item.poster)
+        return jsx(
+          SidebarSectionRow,
+          {
+            label: item.title || 'Untitled proposal',
+            tip: [item.title, item.poster && `from ${item.poster}`, item.hub && `on ${item.hub.gateway} (offline) · ${syncedAgo(item.hub.synced_at)} · actions go through hub-sync`].filter(Boolean).join(' — '),
+            accentColor: item.unread ? 'var(--accent)' : 'var(--ui-text-tertiary)',
+            strong: !!item.unread,
+            muted: !!item.hub,
+            icon: item.hub ? (isPending(item) ? 'sync' : 'cloud') : undefined,
+            active: focused === item.session_id,
+            meta: item.hub ? rowMeta(item) : [ago(item.updated_at), who].filter(Boolean).join(' · '),
+            actions: jsx(RowActions, { store, item }),
+            onSelect: () => store.open(item)
+          },
+          `${item.gateway}:${item.session_id}`
+        )
       })
     })
   }
-  const unread = items.filter(i => i.unread).length
+
+  const urgentCount = attention.filter(e => e.unread || e.kind === 'ask').length || attention.length
   return jsx(SidebarSection, {
     label: 'Inbox',
-    count: unread || items.length,
+    count: urgentCount,
     open,
     onToggle: () => store.setOpen(!open),
-    hiddenCount: Math.max(0, items.length - visible),
+    hiddenCount: Math.max(0, attention.length - visible),
     loadMoreStep: STEP,
     onLoadMore: () => setVisible(n => n + STEP),
-    children: items.slice(0, visible).map(item => {
-      const who = posterShort(item.poster)
-      return jsx(
+    children: [
+      jsx(
         SidebarSectionRow,
         {
-          label: item.title || 'Untitled proposal',
-          tip: [item.title, item.poster && `from ${item.poster}`, item.hub && `on ${item.hub.gateway} (offline) · ${syncedAgo(item.hub.synced_at)} · actions go through hermes-hub`].filter(Boolean).join(' — '),
-          accentColor: item.unread ? 'var(--accent)' : 'var(--ui-text-tertiary)',
-          strong: !!item.unread,
-          muted: !!item.hub,
-          icon: item.hub ? (isPending(item) ? 'sync' : 'cloud') : undefined,
-          active: focused === item.session_id,
-          meta: item.hub ? rowMeta(item) : [ago(item.updated_at), who].filter(Boolean).join(' · '),
-          actions: jsx(RowActions, { store, item }),
-          onSelect: () => store.open(item)
+          label: 'Open Attention Inbox',
+          icon: 'inbox',
+          meta: `${attention.length} total`,
+          tip: 'Open full-page Unified Attention Inbox (/attention)',
+          onSelect: () => host.navigate?.(ATTENTION_PATH)
         },
-        `${item.gateway}:${item.session_id}`
-      )
-    })
+        'open-attention-inbox'
+      ),
+      ...attention.slice(0, visible).map(entry => {
+        if (entry.kind === 'inbox' && entry.category !== 'tweets') {
+          const item = entry.raw
+          const who = posterShort(item.poster)
+          return jsx(
+            SidebarSectionRow,
+            {
+              label: entry.title,
+              tip: [entry.title, entry.origin && `from ${entry.origin}`].filter(Boolean).join(' — '),
+              accentColor: entry.unread ? 'var(--accent)' : 'var(--ui-text-tertiary)',
+              strong: !!entry.unread,
+              muted: !!item.hub,
+              active: focused === item.session_id,
+              meta: item.hub ? rowMeta(item) : [ago(entry.updated_at), who].filter(Boolean).join(' · '),
+              actions: jsx(RowActions, { store, item }),
+              onSelect: () => store.openInAttention(entry.uid)
+            },
+            entry.uid
+          )
+        }
+        return jsx(
+          SidebarSectionRow,
+          {
+            label: entry.title,
+            tip: `${entry.archetypeLabel} · ${entry.origin} — ★ ${entry.recommended.label}`,
+            accentColor: entry.category === 'handson' ? '#f59e0b' : entry.kind === 'ask' ? '#ef4444' : 'var(--accent)',
+            strong: entry.unread || entry.kind === 'ask',
+            icon: entry.category === 'tweets' ? 'comment-discussion' : entry.category === 'handson' ? 'terminal' : 'bell',
+            active: focused === entry.session_id,
+            meta: [ago(entry.updated_at), entry.archetypeLabel].filter(Boolean).join(' · '),
+            onSelect: () => store.openInAttention(entry.uid)
+          },
+          entry.uid
+        )
+      })
+    ]
   })
 }
 
@@ -1091,7 +2109,6 @@ export function Bar({ store }) {
         jsx(ActionButton, {
           action,
           disabled,
-          // Prompt actions show what they will send (the template), so nothing runs unseen.
           title: action.kind === 'accept' || action.id === 'do_it' ? item.accept_prompt : action.kind === 'prompt' || action.kind === 'task' ? str(action.prompt) || action.label : action.label,
           hint: keyHint(item, action, IS_MAC, selected),
           onClick: () => run(action)
@@ -1264,17 +2281,1162 @@ export function SocialCard({ store, attrs, sessionId }) {
   return jsx(SocialCardView, { item, selected, onSelect: n => store.select(sid, n) })
 }
 
+// ── Full-Page Unified Attention Inbox (`/attention`) ────────────────────────
+
+const CAT_ACCENT = {
+  tweets: '#0ea5e9',
+  decisions: '#8b5cf6',
+  handson: '#f59e0b',
+  proposals: '#10b981'
+}
+
+const AI_STYLES = {
+  page: {
+    display: 'flex',
+    flexDirection: 'column',
+    height: '100%',
+    minHeight: 0,
+    width: '100%',
+    color: 'var(--foreground)',
+    background: 'var(--background, transparent)',
+    fontSize: '0.8125rem',
+    lineHeight: 1.45,
+    outline: 'none'
+  },
+  topBar: {
+    display: 'flex',
+    flexWrap: 'wrap',
+    alignItems: 'center',
+    gap: 10,
+    padding: '12px 18px',
+    borderBottom: `1px solid ${C.border}`
+  },
+  filterBar: {
+    display: 'flex',
+    flexWrap: 'wrap',
+    alignItems: 'center',
+    gap: 6,
+    padding: '8px 18px',
+    borderBottom: `1px solid ${C.border}`
+  },
+  pillBtn: active => ({
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: 6,
+    height: 26,
+    padding: '0 10px',
+    borderRadius: 999,
+    fontSize: '0.75rem',
+    fontWeight: active ? 600 : 500,
+    cursor: 'pointer',
+    border: `1px solid ${active ? C.accent : C.border}`,
+    background: active ? 'color-mix(in srgb, var(--accent) 14%, transparent)' : 'transparent',
+    color: active ? 'var(--foreground)' : C.muted
+  }),
+  splitWrap: {
+    display: 'grid',
+    gridTemplateColumns: '340px minmax(0, 1fr)',
+    flex: 1,
+    minHeight: 0,
+    overflow: 'hidden'
+  },
+  queueCol: {
+    borderRight: `1px solid ${C.border}`,
+    overflowY: 'auto',
+    minHeight: 0,
+    display: 'flex',
+    flexDirection: 'column'
+  },
+  stageCol: {
+    overflowY: 'auto',
+    minHeight: 0,
+    padding: '20px 24px'
+  },
+  streamWrap: {
+    flex: 1,
+    overflowY: 'auto',
+    minHeight: 0,
+    padding: '20px 24px',
+    display: 'flex',
+    flexDirection: 'column',
+    gap: 16,
+    alignItems: 'center'
+  },
+  card: {
+    width: '100%',
+    maxWidth: 780,
+    border: `1px solid ${C.border}`,
+    borderRadius: 12,
+    padding: '16px 18px',
+    background: 'color-mix(in srgb, var(--foreground) 2%, transparent)',
+    display: 'flex',
+    flexDirection: 'column',
+    gap: 12
+  },
+  recommended: {
+    padding: '10px 12px',
+    borderRadius: 10,
+    border: `1px solid color-mix(in srgb, var(--accent) 55%, ${C.border})`,
+    background: 'color-mix(in srgb, var(--accent) 9%, transparent)',
+    display: 'flex',
+    flexDirection: 'column',
+    gap: 4
+  },
+  brief: {
+    display: 'grid',
+    gridTemplateColumns: 'repeat(auto-fit, minmax(190px, 1fr))',
+    gap: 10,
+    padding: '10px 12px',
+    borderRadius: 10,
+    border: `1px solid ${C.border}`,
+    background: 'color-mix(in srgb, var(--foreground) 3%, transparent)'
+  },
+  briefLabel: {
+    fontSize: '0.6875rem',
+    fontWeight: 600,
+    textTransform: 'uppercase',
+    letterSpacing: '0.06em',
+    color: C.muted,
+    marginBottom: 3
+  }
+}
+
+function parseTweetPreviewPosts(entry) {
+  const raw = entry.raw || {}
+  const f = raw.fields || {}
+  if (str(raw.type) === 'x-post-thread' || f.posts || f.thread_posts) {
+    const src = str(f.posts || f.thread_posts || f.text || '')
+    try {
+      const parsed = JSON.parse(src)
+      if (Array.isArray(parsed) && parsed.length) return parsed.map(x => str(typeof x === 'object' ? x.text : x)).filter(Boolean)
+    } catch {}
+    const split = src.split(/\n{2,}|\n---\n/).map(s => s.trim()).filter(Boolean)
+    if (split.length > 1) return split
+  }
+  const single = str(f.text || f.option_1 || entry.latestAssistantText || raw.body || '').trim()
+  return single ? [single] : []
+}
+
+export function AttentionQueueRow({ entry, active, onSelect }) {
+  const color = CAT_ACCENT[entry.category] || C.accent
+  return jsxs('button', {
+    type: 'button',
+    'data-slot': 'attention-queue-row',
+    'data-uid': entry.uid,
+    'aria-selected': active ? 'true' : 'false',
+    onClick: onSelect,
+    style: {
+      display: 'flex',
+      flexDirection: 'column',
+      gap: 4,
+      width: '100%',
+      textAlign: 'left',
+      padding: '11px 14px',
+      border: 0,
+      borderBottom: `1px solid ${C.border}`,
+      borderLeft: `3px solid ${active ? color : 'transparent'}`,
+      background: active ? 'color-mix(in srgb, var(--accent) 10%, transparent)' : 'transparent',
+      color: 'inherit',
+      cursor: 'pointer'
+    },
+    children: [
+      jsxs('div', {
+        style: { display: 'flex', alignItems: 'center', gap: 6, fontSize: '0.6875rem', color: C.muted },
+        children: [
+          jsx('span', {
+            style: { color, fontWeight: 700, textTransform: 'uppercase', letterSpacing: '0.04em' },
+            children: entry.archetypeLabel
+          }),
+          jsx('span', { style: { marginLeft: 'auto', fontVariantNumeric: 'tabular-nums' }, children: ago(entry.updated_at || entry.created_at) })
+        ]
+      }),
+      jsx('div', {
+        style: { fontWeight: entry.unread || entry.kind === 'ask' ? 600 : 500, fontSize: '0.8125rem', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
+        children: entry.title
+      }),
+      jsxs('div', {
+        style: { display: 'flex', alignItems: 'center', gap: 6, fontSize: '0.6875rem', color: C.muted },
+        children: [
+          jsx('span', { style: { overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', flex: 1 }, children: entry.origin }),
+          jsx('span', {
+            style: {
+              padding: '1px 6px',
+              borderRadius: 999,
+              border: `1px solid ${C.border}`,
+              fontSize: '0.65rem',
+              whiteSpace: 'nowrap'
+            },
+            children: entry.impact
+          })
+        ]
+      })
+    ]
+  })
+}
+
+export function AttentionCardDetail({ store, entry }) {
+  const busy = useValue(store.$busy)
+  const selected = useValue(store.$selected)
+  const peekOpenMap = useValue(store.$peekOpen)
+  const peekCacheMap = useValue(store.$peekCache)
+  const peekLoadingMap = useValue(store.$peekLoading)
+  const nuanceDraft = useValue(store.$nuanceDraft)
+  const verifyingMap = useValue(store.$verifying)
+
+  if (!entry) return null
+  const disabled = busy === entry.uid || busy === entry.session_id
+  const isPeekOpen = !!peekOpenMap[entry.uid]
+  const peekKey = store.peekKeyFor(entry)
+  const peekMessages = peekCacheMap[peekKey] || entry.peekMessages || []
+  const isPeekLoading = !!peekLoadingMap[peekKey]
+  const draft = nuanceDraft && nuanceDraft.uid === entry.uid ? nuanceDraft : null
+  const verifyState = verifyingMap[entry.uid] || null
+  const badgeColor = CAT_ACCENT[entry.category] || C.accent
+
+  const runPrimaryTweetAction = action => {
+    if (!action || !entry.raw) return
+    if (isLiveSocialPublishAction(entry, action)) {
+      store.schedulePublishWithUndo(entry, action)
+    } else {
+      store.run(entry.raw, action)
+    }
+  }
+
+  // Build category-specific interactive body
+  let interactiveBody = null
+  if (entry.kind === 'ask') {
+    const choiceButtons = entry.choices && entry.choices.length >= 2
+      ? jsxs('div', {
+          'data-slot': 'attention-ask-choices',
+          style: { display: 'flex', flexDirection: 'column', gap: 8 },
+          children: entry.choices.map(choice => {
+            const isRec = choice.recommended || choice.id === entry.recommended?.choice_id
+            return jsxs('div', {
+              'data-slot': 'attention-ask-choice',
+              style: {
+                display: 'flex',
+                alignItems: 'center',
+                gap: 10,
+                padding: '8px 12px',
+                borderRadius: 10,
+                border: `1px solid ${isRec ? C.accent : C.border}`,
+                background: isRec ? 'color-mix(in srgb, var(--accent) 6%, transparent)' : 'transparent'
+              },
+              children: [
+                jsxs('div', {
+                  style: { flex: 1, minWidth: 0 },
+                  children: [
+                    jsxs('div', {
+                      style: { display: 'flex', alignItems: 'center', gap: 6, fontWeight: 600 },
+                      children: [
+                        jsx('span', { children: choice.label }),
+                        isRec ? jsx('span', { style: { fontSize: '0.6875rem', color: C.accent }, children: '(Recommended)' }) : null
+                      ]
+                    }),
+                    choice.consequence ? jsx('div', { style: { fontSize: '0.75rem', color: C.muted }, children: choice.consequence }) : null
+                  ]
+                }),
+                jsx('button', {
+                  type: 'button',
+                  className: BTN,
+                  'data-action': `decide-${choice.id}`,
+                  style: isRec ? ACCENT : undefined,
+                  disabled,
+                  onClick: () => void store.decideAsk(entry, choice),
+                  children: choice.label
+                })
+              ]
+            }, choice.id)
+          })
+        })
+      : null
+
+    const handsOnBox = entry.category === 'handson'
+      ? jsxs('div', {
+          'data-slot': 'attention-handson-box',
+          style: { display: 'flex', flexDirection: 'column', gap: 8, padding: '10px 12px', borderRadius: 10, border: `1px solid ${C.border}` },
+          children: [
+            entry.stepInstructions ? jsx('div', { style: { fontSize: '0.8125rem' }, children: entry.stepInstructions }) : null,
+            entry.command
+              ? jsxs('div', {
+                  style: { display: 'flex', alignItems: 'center', gap: 8 },
+                  children: [
+                    jsx('code', {
+                      'data-slot': 'attention-handson-command',
+                      style: { flex: 1, padding: '6px 10px', borderRadius: 6, background: 'color-mix(in srgb, var(--foreground) 7%, transparent)', fontFamily: 'monospace', fontSize: '0.75rem', overflowX: 'auto' },
+                      children: entry.command
+                    }),
+                    jsx('button', {
+                      type: 'button',
+                      className: BTN,
+                      'data-action': 'copy-command',
+                      onClick: () => void store.startVerifyAsk(entry),
+                      children: 'Copy'
+                    })
+                  ]
+                })
+              : null,
+            verifyState && verifyState.active
+              ? jsxs('div', {
+                  'data-slot': 'attention-verify-status',
+                  style: { display: 'flex', alignItems: 'center', gap: 8, fontSize: '0.75rem', color: '#f59e0b' },
+                  children: [
+                    jsx('span', { children: 'Polling for verification…' }),
+                    jsx('button', {
+                      type: 'button',
+                      className: BTN,
+                      'data-action': 'stop-verify',
+                      onClick: () => store.stopVerifyAsk(entry.uid),
+                      children: 'Stop'
+                    })
+                  ]
+                })
+              : null,
+            jsxs('div', {
+              style: { display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8 },
+              children: [
+                jsx('button', {
+                  type: 'button',
+                  className: BTN,
+                  'data-action': 'verify-ask',
+                  style: ACCENT,
+                  disabled,
+                  onClick: () => void store.startVerifyAsk(entry),
+                  children: 'Run / Verify & Unblock (⏎)'
+                }),
+                jsx('button', {
+                  type: 'button',
+                  className: BTN,
+                  'data-action': 'unblock-now',
+                  disabled,
+                  onClick: () => void store.unblockAskNow(entry),
+                  children: 'Done → Unblock Now'
+                }),
+                jsx('button', {
+                  type: 'button',
+                  className: BTN,
+                  'data-action': 'reply-nuance',
+                  disabled,
+                  onClick: () => store.openInlineInput(entry, 'nuance'),
+                  children: 'Reply with Nuance… (r)'
+                })
+              ]
+            })
+          ]
+        })
+      : null
+
+    const singleDecisionBar = entry.category !== 'handson'
+      ? jsxs('div', {
+          style: { display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8 },
+          children: [
+            (!entry.choices || entry.choices.length < 2)
+              ? jsx('button', {
+                  type: 'button',
+                  className: BTN,
+                  'data-action': 'decide-recommended',
+                  style: ACCENT,
+                  disabled,
+                  onClick: () => void store.decideAsk(entry, entry.recommended),
+                  children: `${entry.recommended.label} (⏎)`
+                })
+              : null,
+            jsx('button', {
+              type: 'button',
+              className: BTN,
+              'data-action': 'reply-nuance',
+              disabled,
+              onClick: () => store.openInlineInput(entry, 'nuance'),
+              children: 'Reply with Nuance… (r)'
+            })
+          ]
+        })
+      : null
+
+    interactiveBody = jsxs('div', {
+      'data-slot': 'attention-actions',
+      style: { display: 'flex', flexDirection: 'column', gap: 10 },
+      children: [
+        choiceButtons,
+        handsOnBox,
+        singleDecisionBar,
+        draft && draft.mode === 'nuance'
+          ? jsxs('div', {
+              'data-slot': 'attention-nuance-box',
+              style: { display: 'flex', alignItems: 'center', gap: 8 },
+              children: [
+                jsx('input', {
+                  type: 'text',
+                  autoFocus: true,
+                  'data-slot': 'attention-nuance-input',
+                  value: draft.value,
+                  placeholder: 'Add nuance or custom instruction to unblock…',
+                  className: 'h-7 min-w-0 flex-1 rounded-md border border-(--border) bg-transparent px-2 text-[0.8125rem] outline-none focus:border-(--accent)',
+                  onChange: e => store.$nuanceDraft.set({ ...draft, value: e.target.value }),
+                  onKeyDown: e => {
+                    if (e.key === 'Escape') {
+                      e.preventDefault()
+                      store.$nuanceDraft.set(null)
+                    } else if (e.key === 'Enter' && !e.isComposing && str(draft.value).trim()) {
+                      e.preventDefault()
+                      void store.decideAsk(entry, {
+                        id: entry.recommended?.choice_id || entry.recommended?.id || 'answer',
+                        action: entry.recommended?.action,
+                        answerText: str(draft.value).trim()
+                      })
+                    }
+                  }
+                }),
+                jsx('button', {
+                  type: 'button',
+                  className: BTN,
+                  'data-action': 'submit-nuance',
+                  style: ACCENT,
+                  disabled: disabled || !str(draft.value).trim(),
+                  onClick: () => void store.decideAsk(entry, {
+                    id: entry.recommended?.choice_id || entry.recommended?.id || 'answer',
+                    action: entry.recommended?.action,
+                    answerText: str(draft.value).trim()
+                  }),
+                  children: 'Send & Unblock'
+                }),
+                jsx('button', {
+                  type: 'button',
+                  className: BTN,
+                  onClick: () => store.$nuanceDraft.set(null),
+                  children: 'Cancel'
+                })
+              ]
+            })
+          : null
+      ]
+    })
+  } else if (entry.category === 'tweets') {
+    const hasThread = entry.raw && Boolean(parseThread(entry.raw))
+    const previewPosts = hasThread ? [] : parseTweetPreviewPosts(entry)
+    const primary = entry.kind === 'inbox' ? (socialBarActions(entry.raw, selected)[0] || null) : null
+    const editMax =
+      (draft?.action?.input?.max) ||
+      (entry.raw?.field_specs?.text?.max) ||
+      (entry.raw?.field_specs?.option_1?.max) ||
+      280
+    const editOver = editMax && draft?.mode === 'edit' && charCount(draft.value) > editMax
+
+    interactiveBody = jsxs('div', {
+      'data-slot': 'attention-actions',
+      style: { display: 'flex', flexDirection: 'column', gap: 10 },
+      children: [
+        entry.drafting
+          ? jsx('div', {
+              'data-slot': 'attention-drafting-banner',
+              style: { padding: '8px 12px', borderRadius: 8, border: '1px dashed var(--accent)', color: 'var(--accent)', fontSize: '0.75rem', fontWeight: 500 },
+              children: 'Hermes is drafting updated options in-place…'
+            })
+          : null,
+        entry.lastRiffPrompt
+          ? jsx('div', {
+              'data-slot': 'attention-last-riff',
+              style: { fontSize: '0.75rem', color: C.muted },
+              children: `Prior riff: “${entry.lastRiffPrompt}”`
+            })
+          : null,
+        hasThread
+          ? jsx(SocialCardView, {
+              item: entry.raw,
+              selected,
+              onSelect: n => store.select(entry.session_id, n)
+            })
+          : previewPosts.length
+            ? jsxs('div', {
+                'data-slot': 'attention-tweet-preview',
+                style: { display: 'flex', flexDirection: 'column', gap: 8, padding: '10px 12px', borderRadius: 10, border: `1px solid ${C.border}` },
+                children: previewPosts.map((postText, idx) =>
+                  jsxs('div', {
+                    style: { whiteSpace: 'pre-wrap', paddingBottom: idx < previewPosts.length - 1 ? 8 : 0, borderBottom: idx < previewPosts.length - 1 ? `1px dashed ${C.border}` : 0 },
+                    children: [
+                      previewPosts.length > 1 ? jsx('div', { style: { fontSize: '0.6875rem', color: C.muted, marginBottom: 2 }, children: `Post ${idx + 1}/${previewPosts.length} · ${counterText(postText, editMax)}` }) : null,
+                      jsx('div', { children: postText })
+                    ]
+                  }, idx)
+                )
+              })
+            : null,
+        draft && draft.mode === 'edit'
+          ? jsxs('div', {
+              'data-slot': 'attention-tweet-editor',
+              style: { display: 'flex', flexDirection: 'column', gap: 6, padding: '10px 12px', borderRadius: 10, border: `1px solid ${C.accent}` },
+              children: [
+                jsx('textarea', {
+                  rows: 4,
+                  autoFocus: true,
+                  'data-slot': 'attention-edit-textarea',
+                  value: str(draft.value),
+                  className: 'w-full resize-y rounded-md border border-(--border) bg-transparent px-2 py-1 text-[0.8125rem] outline-none focus:border-(--accent)',
+                  onChange: e => store.$nuanceDraft.set({ ...draft, value: e.target.value }),
+                  onKeyDown: e => {
+                    if (e.key === 'Escape') {
+                      e.preventDefault()
+                      store.$nuanceDraft.set(null)
+                    } else if (e.key === 'Enter' && (e.metaKey || e.ctrlKey) && !editOver && str(draft.value).trim()) {
+                      e.preventDefault()
+                      if (isLiveSocialPublishAction(entry, draft.action)) {
+                        store.schedulePublishWithUndo(entry, draft.action, str(draft.value))
+                      } else if (entry.raw) {
+                        void store.act(entry.raw, draft.action, str(draft.value))
+                        store.$nuanceDraft.set(null)
+                      }
+                    }
+                  }
+                }),
+                jsxs('div', {
+                  style: { display: 'flex', alignItems: 'center', gap: 8 },
+                  children: [
+                    jsx('span', {
+                      'data-slot': 'attention-edit-count',
+                      style: { flex: 1, fontSize: '0.75rem', fontVariantNumeric: 'tabular-nums', color: editOver ? 'var(--destructive, #e5484d)' : C.muted },
+                      children: counterText(draft.value, editMax)
+                    }),
+                    jsx('button', {
+                      type: 'button',
+                      className: BTN,
+                      onClick: () => store.$nuanceDraft.set(null),
+                      children: 'Cancel'
+                    }),
+                    jsx('button', {
+                      type: 'button',
+                      className: BTN,
+                      'data-action': 'submit-tweet-edit',
+                      style: ACCENT,
+                      disabled: disabled || !!editOver || !str(draft.value).trim(),
+                      onClick: () => {
+                        if (isLiveSocialPublishAction(entry, draft.action)) {
+                          store.schedulePublishWithUndo(entry, draft.action, str(draft.value))
+                        } else if (entry.raw) {
+                          void store.act(entry.raw, draft.action, str(draft.value))
+                          store.$nuanceDraft.set(null)
+                        }
+                      },
+                      children: 'Post (5s Undo)'
+                    })
+                  ]
+                })
+              ]
+            })
+          : null,
+        draft && draft.mode === 'riff'
+          ? jsxs('div', {
+              'data-slot': 'attention-riff-box',
+              style: { display: 'flex', alignItems: 'center', gap: 8 },
+              children: [
+                jsx('input', {
+                  type: 'text',
+                  autoFocus: true,
+                  'data-slot': 'attention-riff-input',
+                  value: draft.value,
+                  placeholder: 'Steer Hermes inline (e.g. shorter, punchier, reference benchmark)…',
+                  className: 'h-7 min-w-0 flex-1 rounded-md border border-(--border) bg-transparent px-2 text-[0.8125rem] outline-none focus:border-(--accent)',
+                  onChange: e => store.$nuanceDraft.set({ ...draft, value: e.target.value }),
+                  onKeyDown: e => {
+                    if (e.key === 'Escape') {
+                      e.preventDefault()
+                      store.$nuanceDraft.set(null)
+                    } else if (e.key === 'Enter' && !e.isComposing && str(draft.value).trim()) {
+                      e.preventDefault()
+                      void store.riffItem(entry, draft.value)
+                    }
+                  }
+                }),
+                jsx('button', {
+                  type: 'button',
+                  className: BTN,
+                  'data-action': 'submit-riff',
+                  style: ACCENT,
+                  disabled: disabled || !str(draft.value).trim(),
+                  onClick: () => void store.riffItem(entry, draft.value),
+                  children: 'Send Riff'
+                }),
+                jsx('button', {
+                  type: 'button',
+                  className: BTN,
+                  onClick: () => store.$nuanceDraft.set(null),
+                  children: 'Cancel'
+                })
+              ]
+            })
+          : null,
+        jsxs('div', {
+          style: { display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8 },
+          children: [
+            primary
+              ? jsx('button', {
+                  type: 'button',
+                  className: BTN,
+                  'data-action': 'publish-primary',
+                  style: ACCENT,
+                  disabled,
+                  onClick: () => runPrimaryTweetAction(primary),
+                  children: `${primary.label} (⏎)`
+                })
+              : null,
+            entry.kind === 'inbox'
+              ? jsx('button', {
+                  type: 'button',
+                  className: BTN,
+                  'data-action': 'edit-tweet',
+                  disabled,
+                  onClick: () => store.openInlineInput(entry, 'edit'),
+                  children: 'Edit & Post (e)'
+                })
+              : null,
+            jsx('button', {
+              type: 'button',
+              className: BTN,
+              'data-action': 'riff-tweet',
+              style: entry.kind === 'social_session' ? ACCENT : undefined,
+              disabled,
+              onClick: () => store.openInlineInput(entry, 'riff'),
+              children: 'Riff with Hermes (r)'
+            }),
+            entry.kind === 'inbox'
+              ? jsx('button', {
+                  type: 'button',
+                  className: BTN,
+                  'data-action': 'junk-item',
+                  disabled,
+                  onClick: () => void store.act(entry.raw, JUNK),
+                  children: 'Junk (Mute Poster)'
+                })
+              : null,
+            entry.kind === 'inbox'
+              ? jsx('button', {
+                  type: 'button',
+                  className: BTN,
+                  'data-action': 'archive-item',
+                  disabled,
+                  onClick: () => void store.act(entry.raw, ARCHIVE),
+                  children: 'Archive (⌘⇧A)'
+                })
+              : null
+          ]
+        })
+      ]
+    })
+  } else {
+    // Proposals
+    const actions = entry.raw ? barActions(entry.raw) : [LEGACY_DO_IT, ARCHIVE]
+    const primary = actions[0] || LEGACY_DO_IT
+    const others = actions.slice(1).filter(a => a.kind !== 'archive')
+    const previewText = str(entry.raw?.body || entry.raw?.accept_prompt || entry.situation).trim()
+
+    interactiveBody = jsxs('div', {
+      'data-slot': 'attention-actions',
+      style: { display: 'flex', flexDirection: 'column', gap: 10 },
+      children: [
+        previewText
+          ? jsx('div', {
+              'data-slot': 'attention-proposal-preview',
+              style: { whiteSpace: 'pre-wrap', padding: '10px 12px', borderRadius: 10, border: `1px solid ${C.border}`, fontSize: '0.8125rem' },
+              children: previewText
+            })
+          : null,
+        jsxs('div', {
+          style: { display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8 },
+          children: [
+            jsx('button', {
+              type: 'button',
+              className: BTN,
+              'data-action': 'accept-proposal',
+              style: ACCENT,
+              disabled,
+              onClick: () => store.run(entry.raw, primary),
+              children: `${primary.label || 'Accept Recommended'} (⏎)`
+            }),
+            ...others.map(actItem =>
+              jsx('button', {
+                type: 'button',
+                className: BTN,
+                'data-action': `proposal-${actItem.id}`,
+                disabled,
+                onClick: () => store.run(entry.raw, actItem),
+                children: actItem.label
+              }, actItem.id)
+            ),
+            jsx('button', {
+              type: 'button',
+              className: BTN,
+              'data-action': 'junk-proposal',
+              disabled,
+              onClick: () => void store.act(entry.raw, JUNK),
+              children: 'Junk (Mute Poster)'
+            }),
+            jsx('button', {
+              type: 'button',
+              className: BTN,
+              'data-action': 'archive-proposal',
+              disabled,
+              onClick: () => void store.act(entry.raw, ARCHIVE),
+              children: 'Archive (⌘⇧A)'
+            })
+          ]
+        })
+      ]
+    })
+  }
+
+  return jsxs('article', {
+    'data-slot': 'attention-card-detail',
+    'data-uid': entry.uid,
+    'data-category': entry.category,
+    style: AI_STYLES.card,
+    children: [
+      // 1. Header
+      jsxs('header', {
+        'data-slot': 'attention-card-header',
+        style: { display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8, fontSize: '0.75rem', color: C.muted },
+        children: [
+          jsx('span', {
+            'data-slot': 'attention-archetype',
+            style: {
+              padding: '2px 8px',
+              borderRadius: 999,
+              border: `1px solid ${badgeColor}`,
+              color: badgeColor,
+              fontWeight: 700,
+              fontSize: '0.6875rem',
+              textTransform: 'uppercase',
+              letterSpacing: '0.04em'
+            },
+            children: entry.archetypeLabel
+          }),
+          jsx('span', { 'data-slot': 'attention-origin', children: entry.origin }),
+          ago(entry.updated_at || entry.created_at) ? jsx('span', { children: `· ${ago(entry.updated_at || entry.created_at)}` }) : null,
+          jsx('span', {
+            'data-slot': 'attention-impact',
+            style: { padding: '1px 7px', borderRadius: 999, border: `1px solid ${C.border}`, fontSize: '0.6875rem' },
+            children: entry.impact
+          }),
+          jsxs('div', {
+            style: { marginLeft: 'auto', display: 'flex', alignItems: 'center', gap: 6 },
+            children: [
+              jsx('button', {
+                type: 'button',
+                className: BTN,
+                'data-action': 'peek-session',
+                'aria-expanded': isPeekOpen ? 'true' : 'false',
+                onClick: () => store.togglePeek(entry),
+                children: 'Peek Session (p)'
+              }),
+              jsx('button', {
+                type: 'button',
+                className: BTN,
+                'data-action': 'open-working-session',
+                onClick: () => store.openWorkingSession(entry),
+                children: 'Open Working Session ↗'
+              })
+            ]
+          })
+        ]
+      }),
+
+      // Title
+      jsx('h2', {
+        style: { margin: 0, fontSize: '1.05rem', fontWeight: 650, lineHeight: 1.3 },
+        children: entry.title
+      }),
+
+      // 2. ★ Recommended Callout
+      jsxs('div', {
+        'data-slot': 'attention-recommended',
+        style: AI_STYLES.recommended,
+        children: [
+          jsxs('div', {
+            style: { display: 'flex', alignItems: 'center', gap: 8, fontWeight: 650, fontSize: '0.8125rem' },
+            children: [
+              jsx('span', { style: { color: C.accent }, children: `★ Recommended: ${entry.recommended.label}` }),
+              jsx('kbd', {
+                style: { marginLeft: 'auto', padding: '1px 6px', borderRadius: 4, border: `1px solid ${C.border}`, fontSize: '0.6875rem', color: C.muted },
+                children: '⏎'
+              })
+            ]
+          }),
+          jsx('div', {
+            style: { fontSize: '0.75rem', color: C.muted },
+            children: `Why: ${entry.recommended.why}`
+          })
+        ]
+      }),
+
+      // 3. Context Brief
+      jsxs('section', {
+        'data-slot': 'attention-brief',
+        style: AI_STYLES.brief,
+        children: [
+          jsxs('div', {
+            children: [
+              jsx('div', { style: AI_STYLES.briefLabel, children: 'Situation' }),
+              jsx('div', { style: { whiteSpace: 'pre-wrap' }, children: entry.situation })
+            ]
+          }),
+          jsxs('div', {
+            children: [
+              jsx('div', { style: AI_STYLES.briefLabel, children: 'What Hermes Already Tried' }),
+              jsx('div', { style: { whiteSpace: 'pre-wrap' }, children: entry.tried })
+            ]
+          }),
+          jsxs('div', {
+            children: [
+              jsx('div', { style: AI_STYLES.briefLabel, children: 'If skipped' }),
+              jsx('div', { style: { whiteSpace: 'pre-wrap' }, children: entry.ifSkipped })
+            ]
+          })
+        ]
+      }),
+
+      // 4. Inline Interactive Body & Actions
+      interactiveBody,
+
+      // 5. Inline Peek Drawer
+      isPeekOpen
+        ? jsxs('section', {
+            'data-slot': 'attention-peek',
+            style: {
+              marginTop: 4,
+              padding: '10px 12px',
+              borderRadius: 10,
+              border: `1px solid ${C.border}`,
+              background: 'color-mix(in srgb, var(--foreground) 4%, transparent)',
+              display: 'flex',
+              flexDirection: 'column',
+              gap: 8,
+              maxHeight: 280,
+              overflowY: 'auto'
+            },
+            children: [
+              jsxs('div', {
+                style: { display: 'flex', alignItems: 'center', gap: 8, fontSize: '0.75rem', color: C.muted },
+                children: [
+                  jsx('strong', { style: { color: 'var(--foreground)' }, children: `Transcript Peek · ${entry.peekSessionId || entry.session_id}` }),
+                  jsx('button', {
+                    type: 'button',
+                    className: BTN,
+                    style: { marginLeft: 'auto' },
+                    onClick: () => void store.fetchPeek(entry),
+                    children: 'Refresh'
+                  })
+                ]
+              }),
+              isPeekLoading && !peekMessages.length
+                ? jsx('div', { style: { fontSize: '0.75rem', color: C.muted }, children: 'Loading transcript…' })
+                : !peekMessages.length
+                  ? jsx('div', { style: { fontSize: '0.75rem', color: C.muted }, children: 'No transcript messages available.' })
+                  : peekMessages.map((msg, idx) =>
+                      jsxs('div', {
+                        'data-slot': 'attention-peek-message',
+                        style: { padding: '6px 8px', borderRadius: 6, border: `1px solid ${C.border}`, fontSize: '0.75rem' },
+                        children: [
+                          jsx('div', {
+                            style: { fontWeight: 600, fontSize: '0.6875rem', color: C.muted, textTransform: 'uppercase', marginBottom: 2 },
+                            children: str(msg.role || 'assistant')
+                          }),
+                          jsx('div', { style: { whiteSpace: 'pre-wrap' }, children: str(msg.content ?? msg.text ?? '') })
+                        ]
+                      }, idx)
+                    )
+            ]
+          })
+        : null
+    ]
+  })
+}
+
+export function AttentionUndoToast({ store }) {
+  const queue = useValue(store.$undoQueue)
+  if (!queue.length) return null
+  return jsx('div', {
+    'data-slot': 'attention-undo-toast',
+    style: {
+      position: 'fixed',
+      right: 20,
+      bottom: 20,
+      zIndex: 50,
+      display: 'flex',
+      flexDirection: 'column',
+      gap: 8
+    },
+    children: queue.map(item =>
+      jsxs('div', {
+        'data-slot': 'attention-undo-item',
+        style: {
+          display: 'flex',
+          alignItems: 'center',
+          gap: 10,
+          padding: '10px 14px',
+          borderRadius: 10,
+          border: `1px solid ${C.accent}`,
+          background: 'var(--background, #18181b)',
+          color: 'var(--foreground)',
+          boxShadow: '0 8px 24px rgba(0,0,0,0.28)',
+          fontSize: '0.8125rem'
+        },
+        children: [
+          jsx('span', { children: item.label }),
+          jsx('button', {
+            type: 'button',
+            className: BTN,
+            'data-action': 'undo-publish',
+            onClick: () => store.undoPublish(item.id),
+            children: 'Undo'
+          }),
+          jsx('button', {
+            type: 'button',
+            className: BTN,
+            'data-action': 'send-now-publish',
+            style: ACCENT,
+            onClick: () => void store.flushPublishNow(item.id),
+            children: 'Send Now'
+          })
+        ]
+      }, item.id)
+    )
+  })
+}
+
+export function AttentionInboxPage({ store }) {
+  const attention = useValue(store.$attention)
+  const selectedUid = useValue(store.$selectedUid)
+  const category = useValue(store.$category)
+  const layout = useValue(store.$layout)
+  const calmSidebar = useValue(store.$calmSidebar)
+  const selected = useValue(store.$selected)
+
+  const counts = categoryCounts(attention)
+  const filtered = category === 'all' ? attention : attention.filter(e => e.category === category)
+  const activeEntry = filtered.find(e => e.uid === selectedUid) || filtered[0] || null
+
+  const onPageKeyDown = e => {
+    if (!e || e.defaultPrevented || e.metaKey || e.ctrlKey || e.altKey) return
+    if (isEditable(e.target)) return
+    if (!filtered.length) return
+    const idx = activeEntry ? filtered.findIndex(x => x.uid === activeEntry.uid) : 0
+    if (e.key === 'j' || e.key === 'ArrowDown') {
+      e.preventDefault()
+      const next = filtered[Math.min(filtered.length - 1, idx + 1)]
+      if (next) store.$selectedUid.set(next.uid)
+    } else if (e.key === 'k' || e.key === 'ArrowUp') {
+      e.preventDefault()
+      const prev = filtered[Math.max(0, idx - 1)]
+      if (prev) store.$selectedUid.set(prev.uid)
+    } else if (e.key === 'p' && activeEntry) {
+      e.preventDefault()
+      store.togglePeek(activeEntry)
+    } else if (e.key === 'r' && activeEntry) {
+      e.preventDefault()
+      store.openInlineInput(activeEntry, activeEntry.category === 'tweets' ? 'riff' : 'nuance')
+    } else if (e.key === 'e' && activeEntry && activeEntry.category === 'tweets' && activeEntry.kind === 'inbox') {
+      e.preventDefault()
+      store.openInlineInput(activeEntry, 'edit')
+    } else if (e.key === 'Enter' && activeEntry) {
+      e.preventDefault()
+      if (activeEntry.kind === 'ask') {
+        if (activeEntry.category === 'handson') void store.startVerifyAsk(activeEntry)
+        else void store.decideAsk(activeEntry, activeEntry.recommended)
+      } else if (activeEntry.category === 'tweets' && activeEntry.kind === 'inbox') {
+        const primary = socialBarActions(activeEntry.raw, selected)[0]
+        if (primary) {
+          if (isLiveSocialPublishAction(activeEntry, primary)) store.schedulePublishWithUndo(activeEntry, primary)
+          else store.run(activeEntry.raw, primary)
+        }
+      } else if (activeEntry.category === 'tweets' && activeEntry.kind === 'social_session') {
+        store.openInlineInput(activeEntry, 'riff')
+      } else if (activeEntry.raw) {
+        const primary = barActions(activeEntry.raw)[0]
+        if (primary) store.run(activeEntry.raw, primary)
+      }
+    }
+  }
+
+  return jsxs('div', {
+    'data-slot': 'attention-inbox-page',
+    tabIndex: -1,
+    style: AI_STYLES.page,
+    onKeyDown: onPageKeyDown,
+    children: [
+      // Top Header
+      jsxs('div', {
+        'data-slot': 'attention-header',
+        style: AI_STYLES.topBar,
+        children: [
+          jsx('span', { className: 'codicon codicon-inbox', style: { color: C.accent, fontSize: '1rem' }, 'aria-hidden': true }),
+          jsx('h1', { style: { margin: 0, fontSize: '1rem', fontWeight: 700 }, children: 'Attention Inbox' }),
+          jsx('span', {
+            'data-slot': 'attention-total-count',
+            style: { fontSize: '0.75rem', color: C.muted },
+            children: counts.all ? `${counts.all} needing you` : 'All clear'
+          }),
+          jsxs('div', {
+            style: { marginLeft: 'auto', display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8 },
+            children: [
+              jsxs('div', {
+                'data-slot': 'attention-layout-toggle',
+                style: { display: 'inline-flex', borderRadius: 8, border: `1px solid ${C.border}`, overflow: 'hidden' },
+                children: [
+                  jsx('button', {
+                    type: 'button',
+                    'data-layout': 'split',
+                    'aria-pressed': layout === 'split' ? 'true' : 'false',
+                    onClick: () => store.setLayout('split'),
+                    style: {
+                      padding: '4px 10px',
+                      border: 0,
+                      fontSize: '0.75rem',
+                      cursor: 'pointer',
+                      background: layout === 'split' ? 'color-mix(in srgb, var(--accent) 16%, transparent)' : 'transparent',
+                      color: layout === 'split' ? 'var(--foreground)' : C.muted
+                    },
+                    children: 'Split Triage'
+                  }),
+                  jsx('button', {
+                    type: 'button',
+                    'data-layout': 'stream',
+                    'aria-pressed': layout === 'stream' ? 'true' : 'false',
+                    onClick: () => store.setLayout('stream'),
+                    style: {
+                      padding: '4px 10px',
+                      border: 0,
+                      borderLeft: `1px solid ${C.border}`,
+                      fontSize: '0.75rem',
+                      cursor: 'pointer',
+                      background: layout === 'stream' ? 'color-mix(in srgb, var(--accent) 16%, transparent)' : 'transparent',
+                      color: layout === 'stream' ? 'var(--foreground)' : C.muted
+                    },
+                    children: 'Focused Stream'
+                  })
+                ]
+              }),
+              jsx('button', {
+                type: 'button',
+                className: BTN,
+                'data-slot': 'calm-sidebar-toggle',
+                'aria-pressed': calmSidebar ? 'true' : 'false',
+                title: 'Quiet red/amber session status stripes in the sidebar so attention lives in one calm place',
+                onClick: () => store.setCalmSidebar(!calmSidebar),
+                children: calmSidebar ? 'Calm Sidebar: On' : 'Calm Sidebar: Off'
+              }),
+              jsx('button', {
+                type: 'button',
+                className: BTN,
+                'data-action': 'refresh-attention',
+                onClick: () => void store.refresh(),
+                children: 'Refresh'
+              })
+            ]
+          })
+        ]
+      }),
+
+      // Category Filter Bar
+      jsx('div', {
+        'data-slot': 'attention-filter-bar',
+        style: AI_STYLES.filterBar,
+        children: CATEGORIES.map(cat => {
+          const active = category === cat.id
+          return jsxs('button', {
+            type: 'button',
+            'data-category': cat.id,
+            'aria-pressed': active ? 'true' : 'false',
+            style: AI_STYLES.pillBtn(active),
+            onClick: () => store.setCategory(cat.id),
+            children: [
+              jsx('span', { children: cat.label }),
+              jsx('span', {
+                'data-slot': `attention-count-${cat.id}`,
+                style: { fontVariantNumeric: 'tabular-nums', opacity: 0.8 },
+                children: String(counts[cat.id] ?? 0)
+              })
+            ]
+          }, cat.id)
+        })
+      }),
+
+      // Main Body: Empty / Split Triage / Focused Stream
+      !filtered.length
+        ? jsxs('div', {
+            'data-slot': 'attention-empty',
+            style: { flex: 1, display: 'grid', placeItems: 'center', padding: 32, textAlign: 'center', color: C.muted },
+            children: [
+              jsxs('div', {
+                style: { display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 8 },
+                children: [
+                  jsx('div', { style: { fontSize: '0.95rem', fontWeight: 600, color: 'var(--foreground)' }, children: 'Nothing waiting on you right now' }),
+                  jsx('div', { style: { fontSize: '0.8125rem' }, children: category === 'all' ? 'Workers, PRs, and social drafts are all clear.' : 'No items in this category.' }),
+                  category !== 'all'
+                    ? jsx('button', {
+                        type: 'button',
+                        className: BTN,
+                        onClick: () => store.setCategory('all'),
+                        children: 'Show All Needs You'
+                      })
+                    : null
+                ]
+              })
+            ]
+          })
+        : layout === 'stream'
+          ? jsx('div', {
+              'data-slot': 'attention-stream-view',
+              style: AI_STYLES.streamWrap,
+              children: filtered.map(entry => jsx(AttentionCardDetail, { store, entry }, entry.uid))
+            })
+          : jsxs('div', {
+              'data-slot': 'attention-split-view',
+              style: AI_STYLES.splitWrap,
+              children: [
+                jsx('div', {
+                  'data-slot': 'attention-queue',
+                  style: AI_STYLES.queueCol,
+                  children: filtered.map(entry =>
+                    jsx(
+                      AttentionQueueRow,
+                      {
+                        entry,
+                        active: Boolean(activeEntry && activeEntry.uid === entry.uid),
+                        onSelect: () => store.$selectedUid.set(entry.uid)
+                      },
+                      entry.uid
+                    )
+                  )
+                }),
+                jsx('div', {
+                  'data-slot': 'attention-stage',
+                  style: AI_STYLES.stageCol,
+                  children: activeEntry ? jsx(AttentionCardDetail, { store, entry: activeEntry }) : null
+                })
+              ]
+            }),
+
+      // Bottom-Right Undo Toast
+      jsx(AttentionUndoToast, { store })
+    ]
+  })
+}
+
 export default {
   id: ID,
   name: 'Inbox',
-  description: 'Left-pane Inbox of work Hermes proposes: read, Do it, or archive.',
+  description: 'Unified Attention Inbox + left-pane Inbox of work needing you.',
   register(ctx) {
     const store = createStore(ctx)
     if (typeof window !== 'undefined') window.__inbox = { store, refresh: store.refresh }
+    syncCalmSidebarStyle(store.$calmSidebar.get())
+    ctx.onDispose?.(() => syncCalmSidebarStyle(false))
+    ctx.onDispose?.(() => store.dispose())
     void store.refresh()
     const subscribe = typeof ctx.onEvent === 'function' ? ctx.onEvent : host?.onEvent
     const offChanged = typeof subscribe === 'function' ? subscribe(CHANGED_EVENT, store.onChanged) : null
     if (typeof offChanged === 'function') ctx.onDispose?.(offChanged)
+    const canSubPanel = typeof subscribe === 'function' && (typeof window !== 'undefined' || typeof host?.onEvent === 'function' || !ctx.hubRest)
+    const offPanel = canSubPanel ? subscribe(SESSION_PANEL_CHANGED_EVENT, store.onPanelChanged) : null
+    if (typeof offPanel === 'function') ctx.onDispose?.(offPanel)
     pollWhileVisible(ctx, () => void store.refresh(), POLL_MS, () => void store.onShow())
     // Focusing a message (from any door) marks it read.
     const unsub = host.state.focusedStoredSessionId?.listen?.(sid => store.markRead(itemFor(store.$items.get(), sid)))
@@ -1283,7 +3445,6 @@ export default {
     ctx.registerArchiveHotkeyHandler?.(store.archiveHotkey)
     // ⌥1…⌥9: card actions. Capture phase, so the composer never types ¡™£ for them.
     if (typeof window !== 'undefined' && window.addEventListener) {
-      // A reload without onDispose (older cores) must not stack listeners.
       if (window.__inboxKeyDown) window.removeEventListener('keydown', window.__inboxKeyDown, true)
       window.__inboxKeyDown = store.onKeyDown
       window.addEventListener('keydown', store.onKeyDown, true)
@@ -1294,6 +3455,19 @@ export default {
     }
     ctx.register({ id: 'section', area: SIDEBAR_SECTIONS_AREA, order: 5, render: () => jsx(Section, { store }) })
     ctx.register({ id: 'bar', area: COMPOSER_AREAS.top, order: -30, render: () => jsx(Bar, { store }) })
+    ctx.register({ id: 'attention-page', area: ROUTES_AREA, data: { path: ATTENTION_PATH }, render: () => jsx(AttentionInboxPage, { store }) })
+    ctx.register({ id: 'nav', area: SIDEBAR_NAV_AREA, data: { path: ATTENTION_PATH, label: 'Attention', codicon: 'inbox' } })
+    const openAttention = () => host.navigate?.(ATTENTION_PATH)
+    ctx.register({
+      id: 'open-attention',
+      area: PALETTE_AREA,
+      data: { id: 'inbox.openAttention', title: 'Open Attention Inbox', label: 'Open Attention Inbox', handler: openAttention, onSelect: openAttention, run: openAttention }
+    })
+    ctx.register({
+      id: 'keybind-attention',
+      area: KEYBINDS_AREA,
+      data: { id: 'inbox.openAttention', label: 'Open Attention Inbox', defaultBinding: 'Mod+Shift+I', handler: openAttention, run: openAttention }
+    })
     if (TRANSCRIPT_DIRECTIVE_AREA) {
       ctx.register({ id: 'social-card', area: TRANSCRIPT_DIRECTIVE_AREA, data: { name: 'social-card', render: props => jsx(SocialCard, { store, ...props }) } })
     }

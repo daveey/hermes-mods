@@ -1,16 +1,19 @@
-"""/api/plugins/inbox — REST for the Desktop Inbox section (see ../store.py, ../card_types.py).
+"""/api/plugins/inbox — REST for the Desktop Unified Attention Inbox (see ../store.py, ../card_types.py).
 
-GET  /ping                      {ok, api}   (api 3 = card types)
-GET  /items                     {items:[...], profile, feed}  (root + every profile with an inbox; item.profile,
-                                 item.type/type_label/fields/field_specs/actions)
+GET  /ping                      {ok, api}   (api 4 = unified attention inbox: items + asks + social_sessions + riff)
+GET  /items                     {items:[...], asks:[...], social_sessions:[...], profile, feed}
 POST /items                     {title, body, accept_prompt?, key?, poster?, cwd?, prompt_label?, type?, fields?}
                                  -> {session_id, updated}
 GET  /items/{sid}[?profile=p]    item (any state) or 404
 POST /items/{sid}/act[?profile=p]      {action, input?} run a card action; prompt actions return {prompt}
+POST /items/{sid}/riff[?profile=p]     {input} revise an open card or social session in-place; returns {prompt, keep_in_inbox: true}
 POST /items/{sid}/accept[?profile=p]   alias for act(first prompt action); returns {accept_prompt, ...};
                                  409 on a card with resolve actions (an older Desktop's Do it)
 POST /items/{sid}/archive[?profile=p]  archive the session (outcome 'archived')
 POST /items/{sid}/junk[?profile=p]     archive + mute the poster family + file a five-whys card
+POST /decide                     proxy human ask decision to Aurora CP
+POST /card-action                proxy human card action (release/retry/archive/undefer) to Aurora CP
+GET  /peek?session=S[&profile=p] {ok, session_id, messages:[...]} last 8 user/assistant messages
 GET  /outcome?key=K[&profile=p]  {found, state, outcome, value, fields, at, session_id, type, task}
 GET  /types[?profile=p]          {types:[...]}
 GET  /types/{name}[?profile=p]   the resolved type (with source) or 404
@@ -44,10 +47,46 @@ from fastapi import APIRouter, Body, HTTPException
 
 router = APIRouter()
 _STORE = Path(__file__).resolve().parents[1] / "store.py"
+_AURORA_ASKS = Path(__file__).resolve().parents[2] / "session-panel" / "aurora_asks.py"
 PLUGIN_ID = "inbox"
 FEED_ID = f"{socket.gethostname()}:{os.getpid()}"
 WATCH_TICK_S = float(os.environ.get("HERMES_INBOX_WATCH_TICK_S", "2"))
 log = logging.getLogger("inbox.push")
+_HELPER_CACHE: dict[str, tuple[tuple[int, int], Any]] = {}
+_HELPER_LOCK = threading.Lock()
+
+
+def _load_helper(path: Path):
+    """Load a sibling helper module by file path without touching ``sys.argv``."""
+    p = Path(path)
+    key = str(p)
+    with _HELPER_LOCK:
+        st = p.stat()
+        stamp = (st.st_mtime_ns, st.st_size)
+        hit = _HELPER_CACHE.get(key)
+        if hit is not None and hit[0] == stamp:
+            return hit[1]
+        mod_name = f"_hermes_inbox_helper_{p.stem}_{st.st_mtime_ns}"
+        spec = importlib.util.spec_from_file_location(mod_name, p)
+        if spec is None or spec.loader is None:
+            raise ImportError(f"cannot load helper {p}")
+        mod = importlib.util.module_from_spec(spec)
+        prev = sys.modules.get(mod_name)
+        sys.modules[mod_name] = mod
+        try:
+            spec.loader.exec_module(mod)
+        except BaseException:
+            if prev is None:
+                sys.modules.pop(mod_name, None)
+            else:
+                sys.modules[mod_name] = prev
+            raise
+        _HELPER_CACHE[key] = (stamp, mod)
+        return mod
+
+
+def _aurora_asks():
+    return _load_helper(_AURORA_ASKS)
 
 
 def _store():
@@ -85,7 +124,9 @@ def _profile() -> str:
 
 _KEEP = ("session_id", "key", "title", "poster", "accept_prompt", "created_at", "updated_at", "state", "unread",
          "type", "type_label", "fields", "field_specs", "actions", "outcome", "outcome_value", "resolved_at",
-         "prompt", "action", "kind", "outcome_task")
+         "prompt", "action", "kind", "outcome_task", "keep_in_inbox",
+         "riff_count", "last_riff_prompt", "last_riff_at",
+         "drafting", "peek_messages", "latest_assistant_text", "recommended")
 
 
 def _public(item: Dict[str, Any]) -> Dict[str, Any]:
@@ -107,6 +148,14 @@ def _inbox(profile: Optional[str] = None):
         raise HTTPException(status_code=400, detail=str(exc))
 
 
+def _aurora_allowed_in_items() -> bool:
+    if os.environ.get("HERMES_INBOX_ENABLE_AURORA_IN_TESTS") == "1":
+        return True
+    if os.environ.get("PYTEST_CURRENT_TEST") or os.environ.get("HERMES_INBOX_TEST"):
+        return False
+    return True
+
+
 def _all_items() -> list:
     st = _store()
     own = _profile()
@@ -115,6 +164,36 @@ def _all_items() -> list:
         for name, home in st.profile_homes(st._home())[1:]:
             try:
                 out += [dict(_public(r), profile=name) for r in st.Inbox.for_home(home).list()]
+            except Exception:
+                continue
+    return out
+
+
+def _all_asks(prof: str) -> list:
+    if not _aurora_allowed_in_items():
+        return []
+    try:
+        aa = _aurora_asks()
+        home = _store()._home()
+        if not aa.is_configured(home=home):
+            return []
+        return list(aa.list_open_asks(profile=prof, home=home))
+    except Exception:
+        log.debug("inbox: list_open_asks failed", exc_info=True)
+        return []
+
+
+def _all_social_sessions(prof: str) -> list:
+    st = _store()
+    out = []
+    try:
+        out += [dict(r, profile=prof) for r in st.Inbox().social_sessions()]
+    except Exception:
+        log.debug("inbox: social_sessions failed", exc_info=True)
+    if prof == "default":
+        for name, home in st.profile_homes(st._home())[1:]:
+            try:
+                out += [dict(r, profile=name) for r in st.Inbox.for_home(home).social_sessions()]
             except Exception:
                 continue
     return out
@@ -257,16 +336,29 @@ async def _run(fn):
 
 @router.get("/ping")
 async def ping() -> Dict[str, Any]:
-    return {"ok": True, "api": 3}
+    return {"ok": True, "api": 4}
 
 
 @router.get("/items")
 async def items() -> Dict[str, Any]:
-    rows = await asyncio.to_thread(_all_items)
+    def _gather():
+        prof = _profile()
+        rows = _all_items()
+        asks_rows = _all_asks(prof)
+        social_rows = _all_social_sessions(prof)
+        return rows, asks_rows, social_rows, prof
+
+    rows, asks_rows, social_rows, prof = await asyncio.to_thread(_gather)
     watcher = _watch()
     if watcher.thread is None:
         await asyncio.to_thread(watcher.start)
-    return {"items": rows, "profile": _profile(), "feed": FEED_ID}
+    return {
+        "items": rows,
+        "asks": asks_rows,
+        "social_sessions": social_rows,
+        "profile": prof,
+        "feed": FEED_ID,
+    }
 
 
 @router.post("/items")
@@ -359,6 +451,262 @@ async def junk(session_id: str, profile: Optional[str] = None) -> Dict[str, Any]
     if not result:
         raise HTTPException(status_code=404, detail="not an inbox message")
     return result
+
+
+@router.post("/items/{session_id}/riff")
+async def riff(session_id: str, payload: Dict[str, Any] = Body(...), profile: Optional[str] = None) -> Dict[str, Any]:
+    """Revise an open Inbox card or active social session in-place without closing or un-hiding it."""
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="payload must be an object")
+    raw_input = payload.get("input")
+    if not isinstance(raw_input, str) or not raw_input.strip():
+        raise HTTPException(status_code=400, detail="input must be a non-empty string")
+    clean = raw_input.strip()
+    st = _store()
+    if len(clean) > st.MAX_PROMPT:
+        raise HTTPException(status_code=400, detail=f"input is {len(clean)} chars, over the max of {st.MAX_PROMPT}")
+    inbox = _inbox(profile)
+
+    def _do_riff():
+        cur = inbox.get(session_id)
+        if cur is not None:
+            if cur.get("state") != "open":
+                raise _Conflict("inbox message is no longer open")
+            res = inbox.riff(session_id, clean)
+            if res is None:
+                raise _Conflict("inbox message is no longer open")
+            return res, True
+        can_open_local = (
+            inbox._read_factory is not None
+            or inbox._db_factory is not None
+            or os.environ.get("HERMES_AURORA_PRIMARY", "").strip().lower() in ("1", "true", "yes", "on")
+            or (inbox.home / "state.db").is_file()
+        )
+        if not can_open_local:
+            return None, False
+        db = inbox._reader()
+        try:
+            sess = db.get_session(session_id)
+        finally:
+            inbox._close(db)
+        if not sess or sess.get("archived"):
+            return None, False
+        return {
+            "session_id": session_id,
+            "state": "open",
+            "kind": "riff",
+            "keep_in_inbox": True,
+            "prompt": clean,
+        }, False
+
+    try:
+        res, wrote_sidecar = await _run(_do_riff)
+    except _Conflict as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+    if wrote_sidecar:
+        await _changed()
+    if res is None:
+        raise HTTPException(status_code=404, detail="not an open inbox message or active session")
+    return res
+
+
+@router.post("/decide")
+async def decide(payload: Dict[str, Any] = Body(...)) -> Dict[str, Any]:
+    """Proxy a human ask decision directly to Aurora Control Plane."""
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="payload must be an object")
+    aa = _aurora_asks()
+    session = str(payload.get("session") or payload.get("session_id") or "").strip()
+    ask_id = payload.get("askId") or payload.get("ask_id")
+    card_id = payload.get("cardId") or payload.get("card_id")
+    choice_id = payload.get("choiceId") or payload.get("choice_id")
+    choice_action = payload.get("choiceAction") or payload.get("choice_action")
+    answer_text = (
+        payload.get("answerText")
+        if payload.get("answerText") is not None
+        else payload.get("answer_text")
+    )
+    idempotency_key = payload.get("idempotencyKey") or payload.get("idempotency_key")
+    if not ask_id and not card_id:
+        raise HTTPException(status_code=400, detail="decide requires askId or cardId")
+
+    def _submit():
+        home = _store()._home()
+        try:
+            res = aa.decide(
+                session_id=session,
+                ask_id=ask_id,
+                card_id=card_id,
+                choice_id=choice_id,
+                choice_action=choice_action,
+                answer_text=answer_text,
+                idempotency_key=idempotency_key,
+                actor="human:desktop",
+                home=home,
+            )
+        except aa.AuroraAsksError as exc:
+            code = exc.status if (exc.status is not None and 400 <= exc.status < 500) else 502
+            raise HTTPException(status_code=code, detail=str(exc)) from exc
+        norm_ask_id, norm_card_id = aa.normalize_decide_ids(ask_id, card_id)
+        return {
+            "ok": True,
+            "state": "delivered",
+            "ask_id": norm_ask_id,
+            "card_id": norm_card_id,
+            "session": session,
+            "idempotency_key": idempotency_key,
+            "result": res,
+        }
+
+    try:
+        return await asyncio.to_thread(_submit)
+    finally:
+        await _changed()
+
+
+@router.post("/card-action")
+async def card_action(payload: Dict[str, Any] = Body(...)) -> Dict[str, Any]:
+    """Proxy a direct human card action (release/retry/archive/undefer) to Aurora Control Plane."""
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="payload must be an object")
+    aa = _aurora_asks()
+    card_id = str(payload.get("cardId") or payload.get("card_id") or "").strip()
+    act = str(payload.get("action") or "").strip().lower()
+    session = str(payload.get("session") or payload.get("session_id") or "").strip() or None
+    note = payload.get("note")
+    if not card_id:
+        raise HTTPException(status_code=400, detail="card-action requires cardId")
+    if act not in ("release", "retry", "archive", "undefer"):
+        raise HTTPException(status_code=400, detail=f"Unsupported card action: {payload.get('action')}")
+
+    def _submit():
+        home = _store()._home()
+        try:
+            res = aa.card_action(
+                card_id=card_id,
+                action=act,
+                session_id=session,
+                note=note,
+                actor="human:desktop",
+                home=home,
+            )
+        except aa.AuroraAsksError as exc:
+            code = exc.status if (exc.status is not None and 400 <= exc.status < 500) else 502
+            raise HTTPException(status_code=code, detail=str(exc)) from exc
+        return {
+            "ok": True,
+            "action": act,
+            "card_id": card_id,
+            "session": session,
+            "result": res,
+        }
+
+    try:
+        return await asyncio.to_thread(_submit)
+    finally:
+        await _changed()
+
+
+@router.get("/peek")
+async def peek(session: str, profile: Optional[str] = None) -> Dict[str, Any]:
+    """Return the last 8 active user/assistant messages for a session (local SessionDB or Aurora CP)."""
+    sid = str(session or "").strip()
+    if not sid:
+        raise HTTPException(status_code=400, detail="session is required")
+    inbox = _inbox(profile)
+    st = _store()
+
+    def _read_peek():
+        found_local = False
+        messages: list[Dict[str, Any]] = []
+        can_open_local = (
+            inbox._read_factory is not None
+            or inbox._db_factory is not None
+            or os.environ.get("HERMES_AURORA_PRIMARY", "").strip().lower() in ("1", "true", "yes", "on")
+            or (inbox.home / "state.db").is_file()
+        )
+        if can_open_local:
+            try:
+                db = inbox._reader()
+                try:
+                    sess = db.get_session(sid)
+                    if sess is not None:
+                        found_local = True
+                        raw_msgs = db.get_messages(sid) or []
+                        active = [
+                            m for m in raw_msgs
+                            if isinstance(m, dict)
+                            and m.get("active", 1) not in (0, False)
+                            and m.get("role") in ("user", "assistant")
+                        ]
+                        messages = [
+                            {
+                                "role": str(m["role"]),
+                                "content": st.plain_message_text(m.get("content") or "")[:1200],
+                                "created_at": (
+                                    m.get("created_at")
+                                    if m.get("created_at") is not None
+                                    else m.get("timestamp")
+                                ),
+                            }
+                            for m in active[-8:]
+                        ]
+                finally:
+                    inbox._close(db)
+            except Exception:
+                log.debug("inbox: local peek failed for %s", sid, exc_info=True)
+
+        if not found_local and _aurora_allowed_in_items():
+            try:
+                aa = _aurora_asks()
+                if aa.is_configured(home=inbox.home):
+                    client = aa.default_client(home=inbox.home)
+                    state = client.get_session_state(sid, include_lineage=False)
+                    raw_remote = None
+                    if isinstance(state, dict):
+                        for k in ("messages", "recent_messages", "peek_messages"):
+                            if isinstance(state.get(k), list):
+                                raw_remote = state[k]
+                                break
+                    if raw_remote is None:
+                        import urllib.parse
+                        try:
+                            mresp = client._request(
+                                "GET",
+                                f"/v1/sessions/{urllib.parse.quote(sid, safe='')}/messages",
+                                query={"limit": 16},
+                            )
+                            if isinstance(mresp, dict) and isinstance(mresp.get("messages"), list):
+                                raw_remote = mresp["messages"]
+                            elif isinstance(mresp, list):
+                                raw_remote = mresp
+                        except Exception:
+                            raw_remote = []
+                    if isinstance(raw_remote, list):
+                        ua = [
+                            m for m in raw_remote
+                            if isinstance(m, dict)
+                            and m.get("active", 1) not in (0, False)
+                            and m.get("role") in ("user", "assistant")
+                        ]
+                        messages = [
+                            {
+                                "role": str(m["role"]),
+                                "content": st.plain_message_text(m.get("content") or "")[:1200],
+                                "created_at": (
+                                    m.get("created_at")
+                                    if m.get("created_at") is not None
+                                    else m.get("timestamp")
+                                ),
+                            }
+                            for m in ua[-8:]
+                        ]
+            except Exception:
+                log.debug("inbox: aurora peek failed for %s", sid, exc_info=True)
+
+        return {"ok": True, "session_id": sid, "messages": messages}
+
+    return await asyncio.to_thread(_read_peek)
 
 
 @router.get("/outcome")

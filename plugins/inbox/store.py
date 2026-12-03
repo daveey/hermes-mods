@@ -333,7 +333,10 @@ _COLUMNS = (("type", "TEXT"), ("fields_json", "TEXT"), ("actions_json", "TEXT"),
             ("cwd_explicit", "INTEGER"), ("ask_json", "TEXT"),
             # The chat that posted the card (tool call session or the terminal's HERMES_SESSION_ID). Consumers
             # (user-steps) use it to know which chat owns a reply-draft card. NULL = cron/no chat/legacy.
-            ("origin_session", "TEXT"))  # NULL = legacy/unknown
+            ("origin_session", "TEXT"),  # NULL = legacy/unknown
+            ("riff_count", "INTEGER NOT NULL DEFAULT 0"),
+            ("last_riff_prompt", "TEXT"),
+            ("last_riff_at", "REAL"))
 # Not "types.py": a sibling named like the stdlib module shadows it whenever this dir is on sys.path.
 _TYPES = Path(__file__).resolve().parent / "card_types.py"
 
@@ -1432,10 +1435,97 @@ class Inbox:
         side.commit()
 
     # ── reading ─────────────────────────────────────────────────────────────
+    def _active_turn_lease_ids(self, side, db, *, use_conn_sessions: bool = False) -> set[str]:
+        if _aurora(db):
+            return set()
+        now = self.clock()
+        if use_conn_sessions and side is not None:
+            try:
+                return {
+                    str(r[0])
+                    for r in side.execute(
+                        "SELECT conversation_id FROM session_turn_leases WHERE expires_at > ?",
+                        (now,),
+                    )
+                    if r and r[0]
+                }
+            except Exception:
+                return set()
+        sp = _state_db_path(db)
+        if sp is None or not sp.is_file():
+            return set()
+        con = None
+        try:
+            con = _ro_connect(sp, timeout=2)
+            return {
+                str(r[0])
+                for r in con.execute(
+                    "SELECT conversation_id FROM session_turn_leases WHERE expires_at > ?",
+                    (now,),
+                )
+                if r and r[0]
+            }
+        except Exception:
+            return set()
+        finally:
+            if con is not None:
+                try:
+                    con.close()
+                except Exception:
+                    pass
+
+    @staticmethod
+    def _session_peek_context(
+        side,
+        db,
+        sid: str,
+        *,
+        use_conn_sessions: bool = False,
+        for_card: bool = True,
+    ) -> tuple[list[dict[str, str]], Optional[str]]:
+        try:
+            if use_conn_sessions and side is not None and not _aurora(db):
+                raw_msgs = [
+                    dict(r)
+                    for r in side.execute(
+                        "SELECT role, content, active FROM messages WHERE session_id=? ORDER BY id",
+                        (sid,),
+                    )
+                ]
+            elif callable(getattr(db, "get_messages", None)):
+                raw_msgs = db.get_messages(sid) or []
+            else:
+                raw_msgs = []
+            active_msgs = [
+                m for m in raw_msgs
+                if isinstance(m, dict) and m.get("active", 1) not in (0, False)
+            ]
+            ua_msgs = [m for m in active_msgs if m.get("role") in ("user", "assistant")]
+            peek = [
+                {
+                    "role": str(m["role"]),
+                    "content": plain_message_text(m.get("content") or "")[:600],
+                }
+                for m in ua_msgs[-6:]
+            ]
+            latest_assistant: Optional[str] = None
+            min_len = 2 if for_card else 1
+            if len(active_msgs) >= min_len and active_msgs[-1].get("role") == "assistant":
+                txt = plain_message_text(active_msgs[-1].get("content") or "").strip()
+                latest_assistant = txt or None
+            return peek, latest_assistant
+        except Exception:
+            return [], None
+
     def _open_items(self, side, db, *, use_conn_sessions: bool = False) -> list[dict[str, Any]]:
         out = []
-        for row in side.execute("SELECT * FROM items WHERE state='open' ORDER BY updated_at DESC"):
-            s = self._session_row(side, db, row["session_id"]) if use_conn_sessions else db.get_session(row["session_id"])
+        rows = side.execute("SELECT * FROM items WHERE state='open' ORDER BY updated_at DESC").fetchall()
+        if not rows:
+            return out
+        active_leases = self._active_turn_lease_ids(side, db, use_conn_sessions=use_conn_sessions)
+        for row in rows:
+            sid = row["session_id"]
+            s = self._session_row(side, db, sid) if use_conn_sessions else db.get_session(sid)
             if not s:
                 continue
             if s.get("archived") or not s.get("hidden"):
@@ -1445,8 +1535,149 @@ class Inbox:
             item = dict(row)
             item["unread"] = float(last_read or 0) < float(row["updated_at"])
             item["session_title"] = s.get("title") or row["title"]
+            ats = s.get("active_turn_state")
+            item["drafting"] = bool(
+                (ats is not None and str(ats).strip() not in ("", "idle"))
+                or (sid in active_leases)
+            )
+            peek_msgs, latest_asst = self._session_peek_context(
+                side, db, sid, use_conn_sessions=use_conn_sessions, for_card=True
+            )
+            item["peek_messages"] = peek_msgs
+            item["latest_assistant_text"] = latest_asst
             out.append(item)
         return out
+
+    def social_sessions(self) -> list[dict[str, Any]]:
+        """Discover active non-inbox social drafting sessions inside this home's ``pr`` workspace."""
+        rt = routing_module()
+        pr_dir = rt.project_path(self.home, "pr")
+        if not pr_dir:
+            return []
+        if self._read_factory is None and self._db_factory is None:
+            aurora_env = os.environ.get("HERMES_AURORA_PRIMARY", "").strip().lower() in ("1", "true", "yes", "on")
+            if not aurora_env and not (self.home / "state.db").is_file():
+                return []
+        tracked_ids: set[str] = set()
+        if self.exists():
+            con = None
+            try:
+                con = _ro_connect(self.path, timeout=2)
+                tracked_ids = {str(r[0]) for r in con.execute("SELECT session_id FROM items") if r and r[0]}
+            except Exception:
+                tracked_ids = set()
+            finally:
+                if con is not None:
+                    try:
+                        con.close()
+                    except Exception:
+                        pass
+        with _lock:
+            try:
+                db = self._reader()
+            except Exception:
+                return []
+            try:
+                if callable(getattr(db, "list_sessions_rich", None)):
+                    cand = db.list_sessions_rich(
+                        cwd_prefix=pr_dir,
+                        limit=80,
+                        order_by_last_active=True,
+                        include_archived=False,
+                        include_hidden=False,
+                        include_pinned=True,
+                    )
+                elif callable(getattr(db, "list_sessions", None)):
+                    cand = db.list_sessions(limit=80)
+                elif isinstance(getattr(db, "sessions", None), dict):
+                    cand = list(db.sessions.values())
+                else:
+                    sp = None if _aurora(db) else _state_db_path(db)
+                    cand = []
+                    if sp is not None and sp.is_file():
+                        scon = None
+                        try:
+                            scon = _ro_connect(sp, timeout=2)
+                            scon.row_factory = sqlite3.Row
+                            cand = [
+                                dict(r)
+                                for r in scon.execute(
+                                    "SELECT * FROM sessions WHERE COALESCE(archived, 0)=0 AND COALESCE(hidden, 0)=0"
+                                )
+                            ]
+                        except Exception:
+                            cand = []
+                        finally:
+                            if scon is not None:
+                                scon.close()
+
+                matched: list[tuple[float, dict[str, Any]]] = []
+                for s in cand or []:
+                    if not isinstance(s, dict):
+                        continue
+                    sid = str(s.get("id") or s.get("session_id") or "").strip()
+                    if not sid or sid in tracked_ids:
+                        continue
+                    if s.get("archived") or s.get("hidden"):
+                        continue
+                    s_cwd = str(s.get("cwd") or "")
+                    if not rt.within(s_cwd, pr_dir):
+                        continue
+                    title = str(s.get("title") or "").strip()
+                    if not rt.is_social(title=title):
+                        continue
+                    updated_at = float(
+                        s.get("updated_at")
+                        or s.get("last_active")
+                        or s.get("last_activity_at")
+                        or s.get("started_at")
+                        or 0.0
+                    )
+                    matched.append((updated_at, s))
+
+                if not matched:
+                    return []
+                matched.sort(key=lambda pair: pair[0], reverse=True)
+                top = matched[:15]
+                active_leases = self._active_turn_lease_ids(None, db, use_conn_sessions=False)
+                out: list[dict[str, Any]] = []
+                for updated_at, s in top:
+                    sid = str(s.get("id") or s.get("session_id") or "").strip()
+                    title = str(s.get("title") or "").strip()
+                    ats = s.get("active_turn_state")
+                    drafting = bool(
+                        (ats is not None and str(ats).strip() not in ("", "idle"))
+                        or (sid in active_leases)
+                    )
+                    if isinstance(s.get("unread"), bool):
+                        unread = s["unread"]
+                    elif s.get("last_read_at") is not None:
+                        unread = float(s.get("last_read_at") or 0.0) < updated_at
+                    else:
+                        unread = False
+                    peek_msgs, latest_asst = self._session_peek_context(
+                        None, db, sid, use_conn_sessions=False, for_card=False
+                    )
+                    out.append({
+                        "session_id": sid,
+                        "source": "social_session",
+                        "title": title,
+                        "updated_at": updated_at,
+                        "unread": bool(unread),
+                        "drafting": drafting,
+                        "latest_assistant_text": latest_asst,
+                        "peek_messages": peek_msgs,
+                        "recommended": {
+                            "id": "open_or_riff",
+                            "label": "Review latest draft in session",
+                            "why": "Active social drafting session in your pr workspace.",
+                        },
+                    })
+                return out
+            except Exception:
+                return []
+            finally:
+                self._close(db)
 
     def list(self) -> list[dict[str, Any]]:
         if not self.exists():
@@ -1569,6 +1800,44 @@ class Inbox:
                                                        accept_prompt=item.get("accept_prompt") or ""))
                 if len(prompt) > ct.MAX_RENDERED:
                     raise ValueError(f"rendered prompt is {len(prompt)} chars, over {ct.MAX_RENDERED}")
+                if act.get("keep_in_inbox") is True:
+                    if stale_claim:
+                        return None
+                    last_riff_prompt = value or prompt[:500]
+                    fjson = json.dumps(fields)
+                    side = self._side()
+                    try:
+                        won = side.execute(
+                            "UPDATE items SET riff_count=COALESCE(riff_count, 0) + 1, "
+                            "last_riff_prompt=?, last_riff_at=?, updated_at=?, fields_json=? "
+                            "WHERE session_id=? AND state='open'",
+                            (last_riff_prompt, now, now, fjson, session_id),
+                        ).rowcount == 1
+                        cnt_row = (
+                            side.execute("SELECT riff_count FROM items WHERE session_id=?", (session_id,)).fetchone()
+                            if won
+                            else None
+                        )
+                        side.commit()
+                    finally:
+                        side.close()
+                    if not won:
+                        return None
+                    new_count = int(cnt_row["riff_count"]) if cnt_row else int(item.get("riff_count") or 0) + 1
+                    return dict(
+                        item,
+                        state="open",
+                        updated_at=now,
+                        fields_json=fjson,
+                        action=act["id"],
+                        kind="prompt",
+                        keep_in_inbox=True,
+                        prompt=prompt,
+                        accept_prompt=prompt,
+                        riff_count=new_count,
+                        last_riff_prompt=last_riff_prompt,
+                        last_riff_at=now,
+                    )
             state = "accepted" if prompt is not None else "resolved"
             task_args = None
             if act["kind"] == "task":
@@ -1652,6 +1921,73 @@ class Inbox:
             item.update(outcome=act["id"], outcome_value=value, fields_json=json.dumps(fields),
                         action=act["id"], kind=act["kind"])
             return item
+
+    def riff(self, session_id: str, instruction: str) -> Optional[dict[str, Any]]:
+        """Revise an open Inbox card in-place without un-hiding or accepting it."""
+        if not isinstance(instruction, str) or not instruction.strip():
+            raise ValueError("riff instruction must be a non-empty string")
+        clean = instruction.strip()
+        if len(clean) > MAX_PROMPT:
+            raise ValueError(f"riff instruction is {len(clean)} chars, over the max of {MAX_PROMPT}")
+        with _lock:
+            item = self.get(session_id)
+            if not item or item.get("state") != "open":
+                return None
+            db = self._reader()
+            try:
+                s = db.get_session(session_id)
+            finally:
+                self._close(db)
+            if not s or s.get("archived") or not s.get("hidden"):
+                return None
+            now = self.clock()
+            side = self._side()
+            try:
+                won = side.execute(
+                    "UPDATE items SET riff_count=COALESCE(riff_count, 0) + 1, "
+                    "last_riff_prompt=?, last_riff_at=?, updated_at=? "
+                    "WHERE session_id=? AND state='open'",
+                    (clean, now, now, session_id),
+                ).rowcount == 1
+                cnt_row = (
+                    side.execute("SELECT riff_count FROM items WHERE session_id=?", (session_id,)).fetchone()
+                    if won
+                    else None
+                )
+                side.commit()
+            finally:
+                side.close()
+            if not won:
+                return None
+            new_count = int(cnt_row["riff_count"]) if cnt_row else int(item.get("riff_count") or 0) + 1
+            item_key = (item.get("key") or "").strip()
+            item_type_name = (item.get("type") or "default").strip() or "default"
+            item_title = (item.get("title") or "").strip()
+            if item_key and item_type_name != "default":
+                prompt = (
+                    f"Revise Inbox card `{item_key}` (type `{item_type_name}`"
+                    + (f", title: {item_title!r}" if item_title else "")
+                    + f") in-place per this instruction:\n\n{clean}\n\n"
+                    f"Revise the draft options/fields in-place and re-post/refresh the same Inbox key `{item_key}` "
+                    f"so the card remains in the Inbox for review. Never publish externally yet."
+                )
+            else:
+                prompt = (
+                    f"Revise this proposal/draft in-place per this instruction:\n\n{clean}\n\n"
+                    + (f"If tracked by Inbox key `{item_key}`, refresh that same key. " if item_key else "")
+                    + "Keep the revised draft in review and never execute irreversible external actions yet."
+                )
+            return {
+                "session_id": session_id,
+                "state": "open",
+                "kind": "riff",
+                "keep_in_inbox": True,
+                "prompt": prompt,
+                "accept_prompt": prompt,
+                "riff_count": new_count,
+                "last_riff_prompt": clean,
+                "last_riff_at": now,
+            }
 
     def settle(self, session_id: str, *, key: str, poster: str, outcome: str,
                body: str) -> dict[str, Any]:
@@ -1747,12 +2083,38 @@ class Inbox:
         with self._atomic() as (conn, db):
             return self._snapshot(conn, str(key), db)
 
+    def _is_active_riff_turn(self, item: dict[str, Any]) -> bool:
+        riff_at = item.get("last_riff_at")
+        if not riff_at:
+            return False
+        last_riff = (item.get("last_riff_prompt") or "").strip()
+        try:
+            db = self._reader()
+            try:
+                msgs = db.get_messages(item["session_id"]) or []
+            finally:
+                self._close(db)
+            user_msgs = [
+                m for m in msgs
+                if isinstance(m, dict)
+                and m.get("active", 1) not in (0, False)
+                and m.get("role") == "user"
+            ]
+            if user_msgs:
+                latest_user = str(user_msgs[-1].get("content") or "")
+                return bool(last_riff and last_riff in latest_user)
+        except Exception:
+            pass
+        return (self.clock() - float(riff_at)) <= 60.0
+
     def on_user_turn(self, session_id: str) -> bool:
-        """A user turn started in *session_id*: if it is an open message, accept it."""
+        """A user turn started in *session_id*: if it is an open message (and not an in-place riff), accept it."""
         if not session_id or not self.exists():
             return False
         item = self.get(session_id)
         if not item or item["state"] != "open":
+            return False
+        if self._is_active_riff_turn(item):
             return False
         return self.accept(session_id) is not None
 
@@ -1818,9 +2180,91 @@ def item_fields(item: dict[str, Any]) -> dict[str, str]:
         return {}
 
 
+def _item_recommendation(item: dict[str, Any], snap: dict[str, Any], fields: dict[str, str]) -> dict[str, str]:
+    actions = snap.get("actions") or []
+    rec_act_id = str(fields.get("recommended_action") or snap.get("recommended_action") or "").strip()
+    picked: Optional[dict[str, Any]] = None
+    if rec_act_id:
+        picked = next((a for a in actions if a.get("id") == rec_act_id), None)
+    if picked is None:
+        picked = next((a for a in actions if a.get("style") == "primary"), None)
+    if picked is None and actions:
+        picked = actions[0]
+    if picked is None:
+        picked = {"id": "do_it", "label": "Do it"}
+
+    rec_id = str(picked.get("id") or "do_it").strip() or "do_it"
+    rec_label = str(picked.get("label") or rec_id).strip() or "Do it"
+
+    ask_obj: dict[str, Any] = {}
+    raw_ask = item.get("ask_json")
+    if isinstance(raw_ask, str) and raw_ask.strip():
+        try:
+            parsed_ask = json.loads(raw_ask)
+            if isinstance(parsed_ask, dict):
+                ask_obj = parsed_ask
+        except ValueError:
+            ask_obj = {}
+    elif isinstance(item.get("ask"), dict):
+        ask_obj = item["ask"]
+
+    explicit_why = str(
+        fields.get("recommendation_why")
+        or fields.get("recommended_reason")
+        or fields.get("why")
+        or ask_obj.get("recommendation_reason")
+        or ""
+    ).strip()
+    angle = str(fields.get("option_1_angle") or "").strip()
+    grounding = str(fields.get("grounding") or "").strip()
+    summary = str(fields.get("summary") or "").strip()
+    ask_why_human = str(ask_obj.get("why_human") or "").strip()
+    ask_action = str(ask_obj.get("action") or "").strip()
+
+    if explicit_why:
+        why = explicit_why[:300]
+    elif angle and grounding:
+        why = f"{angle} — {grounding}"[:300]
+    elif grounding:
+        why = grounding[:300]
+    elif angle:
+        why = f"Recommended angle: {angle}"[:300]
+    elif summary:
+        why = summary[:300]
+    elif ask_why_human:
+        why = ask_why_human[:300]
+    elif ask_action:
+        why = ask_action[:300]
+    else:
+        tname = str(item.get("type") or snap.get("name") or "default").strip().lower()
+        type_label = str(snap.get("label") or tname or "Proposal").strip()
+        if tname.startswith(("x-reply", "bsky-reply", "bluesky-reply", "slack-reply")):
+            target = str(fields.get("author") or fields.get("channel") or "").strip()
+            why = f"Send the drafted reply{f' to {target}' if target else ''} once you confirm tone and accuracy."
+        elif tname.startswith(("x-post-thread", "bsky-thread", "bluesky-thread")):
+            why = "Publish the drafted thread after reviewing sequence and phrasing."
+        elif tname.startswith(("x-", "bsky-", "bluesky-", "social-")):
+            slot = str(fields.get("slot") or "").strip()
+            why = f"Approve this {type_label} draft{f' ({slot})' if slot else ''} for publication."
+        elif tname.startswith("selfheal") or str(item.get("poster") or "").strip().lower() == "self-heal":
+            fp = str(fields.get("fp") or "").strip()
+            why = f"Queue the self-heal repair card{f' ({fp})' if fp else ''} so an agent fixes this defect."
+        else:
+            ap = " ".join(str(item.get("accept_prompt") or "").split())[:200]
+            ttl = " ".join(str(item.get("title") or "").split())[:140]
+            if ap and tname == "default":
+                why = f"Run proposed action: {ap}"
+            elif ttl:
+                why = f"{rec_label} for {type_label}: {ttl}"
+            else:
+                why = f"{rec_label} on this {type_label} item."
+
+    return {"id": rec_id, "label": rec_label, "why": why}
+
+
 def public_item(item: dict[str, Any]) -> dict[str, Any]:
     """REST/tool view: adds ``type``, ``type_label``, ``fields``, ``actions`` (Archive excluded:
-    every card has it) and ``field_specs``; drops the raw json columns."""
+    every card has it), ``field_specs``, riff state, and ``recommended``; drops raw json columns."""
     out = {k: v for k, v in item.items() if k not in ("fields_json", "actions_json")}
     snap = item_type(item)
     out["type"] = item.get("type") or "default"
@@ -1828,6 +2272,10 @@ def public_item(item: dict[str, Any]) -> dict[str, Any]:
     out["fields"] = item_fields(item)
     out["field_specs"] = snap.get("fields") or {}
     out["actions"] = snap["actions"]
+    out["riff_count"] = int(item.get("riff_count") or 0)
+    out["last_riff_prompt"] = item.get("last_riff_prompt")
+    out["last_riff_at"] = item.get("last_riff_at")
+    out["recommended"] = _item_recommendation(item, snap, out["fields"])
     return out
 
 
