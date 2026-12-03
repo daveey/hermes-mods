@@ -360,6 +360,9 @@ class Execution(unittest.TestCase):
         manager = PluginManager()
         manager._middleware['llm_execution'] = [integration.middleware]
         with module_override('tui_gateway.server', self.server), patch('hermes_cli.plugins._delivery_manager', return_value=manager), \
+                patch('agent.model_metadata.get_model_context_length', return_value=128000), \
+                patch('agent.context_compressor.get_model_context_length', return_value=128000), \
+                patch('agent.usage_pricing.fetch_endpoint_model_metadata', return_value={}), \
                 patch.object(httpx.Client, 'send', side_effect=AssertionError('provider must not be called')) as send, \
                 patch('agent.turn_api_error.interruptible_backoff_sleep', return_value=False):
             result = a.run_conversation('hi')

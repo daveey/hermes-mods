@@ -164,19 +164,31 @@ MANAGED_ROUTING_REFUSAL = ('Account selection is unavailable while managed model
 def managed_routing_refusal(agent=None):
     """Refusal text when core model routing owns credential choice, else None.
 
-    Core's subscription fence (model_routing_managed.verify_main_sdk and
-    model_routing_runtime.verify_class_runtime) requires the request client to
-    carry the pool's CURRENT OAuth entry, and a class-routed pool may restrict
-    auth types. A request-local snapshot of another account can satisfy neither,
-    so a manual choice is refused here, visibly, instead of failing inside core
-    (or, with a class route but no enforcement, bypassing the auth-type fence).
+    Core's subscription fence (model_routing_managed.verify_main_sdk /
+    model_routing_runtime.verify_class_runtime on fork main, or
+    class_routing.gateway.verify_agent_request / class_routing.wire.fence_sdk_client
+    on upstream-cutover) requires the request client to carry the pool's CURRENT
+    OAuth entry, and a class-routed pool may restrict auth types. A request-local
+    snapshot of another account can satisfy neither, so a manual choice is refused
+    here, visibly, instead of failing inside core (or, with a class route but no
+    enforcement, bypassing the auth-type fence).
     """
-    if agent is not None and getattr(agent, 'model_routing', None):
+    if agent is not None and (getattr(agent, 'model_routing', None)
+                              or getattr(agent, '_subscription_class_route', None)):
         return MANAGED_ROUTING_REFUSAL
     try:
         from agent.model_routing_managed import managed_config
-    except ImportError:  # core predates managed routing
-        return None
+    except ImportError:
+        try:
+            from agent.class_routing.gateway import managed as class_managed
+        except ImportError:  # core predates managed/class routing
+            return None
+        try:
+            from hermes_cli.config_effective import load_user_config_effective
+            enforced = bool(class_managed(load_user_config_effective()))
+        except Exception:
+            return MANAGED_ROUTING_REFUSAL  # an invalid policy never widens access
+        return MANAGED_ROUTING_REFUSAL if enforced else None
     try:
         enforced = managed_config() is not None
     except Exception:
@@ -227,7 +239,8 @@ def anthropic_factory(original):
         from agent.client_lifecycle import get_provider_request_timeout
         key = ('direct', snapshot.token, snapshot.base_url,
                get_provider_request_timeout(snapshot.provider, snapshot.model),
-               bool(getattr(agent, '_oauth_1m_beta_disabled', False)))
+               bool(getattr(agent, '_oauth_1m_beta_disabled', False)),
+               snapshot.provider)
         client = agent._build_anthropic_client_for_key(key)
         # The core builder allows configured headers to override SDK auth. Check
         # the constructed client (not a second config read) before returning it

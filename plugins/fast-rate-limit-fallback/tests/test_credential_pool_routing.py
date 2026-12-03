@@ -105,9 +105,13 @@ class TestPoolRotationCycle:
         for i in range(pool_entries):
             e = MagicMock(name=f"entry_{i}")
             e.id = f"cred-{i}"
+            e.runtime_api_key = f"key-{i}"
+            e.last_status = "ok"
+            e.model_cooldowns = None
             entries.append(e)
 
         pool = MagicMock()
+        pool.entries.return_value = entries
         pool.has_credentials.return_value = True
         # Must be set explicitly — MagicMock.provider returns a truthy
         # child mock, which would trigger the provider-mismatch guard.

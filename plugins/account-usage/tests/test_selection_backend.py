@@ -84,7 +84,42 @@ class Backend(unittest.TestCase):
         db = SessionDB(self.home / 'state.db')
         self.addCleanup(db.close)
         db.create_session('durable-A', source='desktop', model=self.agent.model)
-        return db
+        if hasattr(db, 'publish_compression_child'):
+            return db
+        from persistence_assembly import open_persistence, profile_scope
+        store = open_persistence(profile_scope(home=self.home), eager=True)
+        self.addCleanup(store.close)
+
+        class _PersistenceAdapter:
+            def publish_compression_child(self, *, parent_session_id, child_session_id, source,
+                                          messages, require_compression_lease=True):
+                from persistence.conversation.lineage import CompressionChild
+                from persistence.conversation.messages import NewMessage
+                handoff = [NewMessage(role=m['role'], content=m['content']) for m in messages]
+                return store.lineage.publish_compression_child(
+                    parent_session_id,
+                    CompressionChild(session_id=child_session_id, source=source),
+                    handoff,
+                    require_compression_lease=require_compression_lease,
+                )
+
+            def create_session(self, session_id, *, source='desktop', parent_session_id=None, model_config=None):
+                from persistence.conversation.sessions import NewSession, SessionLineageKind
+                kind = (SessionLineageKind.BRANCH
+                        if isinstance(model_config, dict) and model_config.get('_branched_from')
+                        else SessionLineageKind.NONE)
+                return store.sessions.create(NewSession(
+                    session_id=session_id, source=source, parent_session_id=parent_session_id,
+                    lineage_kind=kind, model_config=model_config,
+                ))
+
+            def update_session_meta(self, session_id, model_config_json, model):
+                from persistence.conversation.sessions import ReplaceSessionConfig
+                cfg = json.loads(model_config_json) if isinstance(model_config_json, str) else model_config_json
+                return store.sessions.replace_session_config(
+                    session_id, ReplaceSessionConfig(model_config=cfg, model=model))
+
+        return _PersistenceAdapter()
 
     def test_compute_borrowed_rotation_keeps_runtime_key(self):
         lease = self.lease()

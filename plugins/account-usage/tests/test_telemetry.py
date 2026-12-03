@@ -171,7 +171,10 @@ def test_real_core_borrowed_empty_token_and_failed_refresh(monkeypatch, tmp_path
     import hermes_cli.auth as auth
     import agent.account_usage as usage
     import agent.account_usage_cache as cache
-    import agent.credential_pool_disabled as disabled
+    try:
+        import agent.credential_pool_disabled as disabled
+    except ImportError:
+        disabled = None
     from agent.credential_persistence import sanitize_borrowed_credential_payload
     from datetime import datetime, timezone
     borrowed = sanitize_borrowed_credential_payload(dict(
@@ -179,7 +182,8 @@ def test_real_core_borrowed_empty_token_and_failed_refresh(monkeypatch, tmp_path
         access_token='fixture-token', last_status='ok'), 'openai-codex')
     assert not borrowed.get('access_token')
     monkeypatch.setattr(auth, 'read_credential_pool', lambda p: [borrowed] if p == 'openai-codex' else [])
-    monkeypatch.setattr(disabled, 'is_credential_disabled', lambda *a: False)
+    if disabled is not None:
+        monkeypatch.setattr(disabled, 'is_credential_disabled', lambda *a: False)
     monkeypatch.setattr(cache, 'cached_account_usage', lambda *a, **kw: None)
     def forbidden(*a, **kw):
         raise AssertionError('ambient credential resolver or network reached')

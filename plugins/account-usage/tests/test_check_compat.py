@@ -155,8 +155,10 @@ class CoreImportIsolation(unittest.TestCase):
         with tempfile.TemporaryDirectory() as scratch:
             home = Path(scratch) / 'home'
             home.mkdir()
+            site = [p for p in os.environ.get('PYTHONPATH', '').split(os.pathsep)
+                    if p and Path(p).name == 'site-packages']
             env = {'HOME': str(home), 'TMPDIR': scratch, 'PATH': os.defpath,
-                   'PYTHONPATH': str(Path(__file__).parent),
+                   'PYTHONPATH': os.pathsep.join([str(Path(__file__).parent), *site]),
                    'HERMES_HOME': str(Path(scratch) / 'state')}
             if route == 'explicit':
                 env['HERMES_TEST_CORE'] = str(core)
