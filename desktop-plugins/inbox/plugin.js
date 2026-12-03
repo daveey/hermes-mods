@@ -144,14 +144,15 @@ export function posterShort(poster) {
   return str(poster).split('·')[0].trim()
 }
 
-/** Flatten per-gateway answers into one list: unread first, then newest. */
+/** Flatten per-gateway answers into one list: unread first, then newest, deduped across gateways. */
 export function mergeItems(answers) {
   const seen = new Set()
   const out = []
   for (const { gateway, profile, items } of answers) {
     for (const item of Array.isArray(items) ? items : []) {
       const sid = str(item && item.session_id)
-      const key = `${gateway}:${sid}`
+      const itemKey = str(item && item.key).trim()
+      const key = itemKey || sid || `${gateway}:${sid}`
       if (!sid || seen.has(key)) continue
       seen.add(key)
       out.push({ ...item, session_id: sid, gateway, profile: item.profile || profile || 'default' })
@@ -190,7 +191,7 @@ export function mergeAsks(answers) {
   return out
 }
 
-/** Flatten per-gateway active `pr` social sessions. */
+/** Flatten per-gateway active `pr` social sessions, deduped globally by session_id. */
 export function mergeSocialSessions(answers) {
   const seen = new Set()
   const out = []
@@ -199,9 +200,8 @@ export function mergeSocialSessions(answers) {
       if (!s || typeof s !== 'object') continue
       const sid = str(s.session_id || s.id).trim()
       const gw = s.gateway || gateway || LOCAL
-      const key = `${gw}:${sid}`
-      if (!sid || seen.has(key)) continue
-      seen.add(key)
+      if (!sid || seen.has(sid)) continue
+      seen.add(sid)
       out.push({
         ...s,
         session_id: sid,
@@ -653,6 +653,51 @@ function normalizeInboxEntry(item) {
   }
 }
 
+const WORKING_SESSION_FOOTER_RE = /\n{1,3}\*\*Working session\*\*\s*\n\s*`?[a-zA-Z0-9_:-]+`?\s*$/i
+const BOILERPLATE_ASK_RE = /^(?:hold \([^)]+\) requires human action|required human step to unblock waiting work|recommended (?:default )?(?:option|action) to unblock waiting work|recommended action proposed by hermes|worker validated preconditions before escalating to you)\.?$/i
+
+function cleanAskText(value) {
+  return str(value)
+    .replace(/\r\n/g, '\n')
+    .replace(WORKING_SESSION_FOOTER_RE, '')
+    .replace(/\*\*([^*\n]+)\*\*/g, '$1')
+    .replace(/^\s*Situation:\s*/i, '')
+    .trim()
+}
+
+function isBoilerplateAskText(value, title = '') {
+  const s = cleanAskText(value)
+  if (!s) return true
+  if (BOILERPLATE_ASK_RE.test(s)) return true
+  const t = cleanAskText(title)
+  return Boolean(t && s.toLowerCase() === t.toLowerCase())
+}
+
+function splitTriedFromWhy(text) {
+  const raw = cleanAskText(text)
+  if (!raw) return { tried: '', rest: '' }
+  const match = raw.match(/^(?:What\s+Hermes\s+(?:already\s+)?tried|Tried):\s*([^\n]+)(?:\n+([\s\S]*))?$/i)
+  if (!match) return { tried: '', rest: raw }
+  const triedLine = str(match[1]).trim()
+  const after = str(match[2] || '').trim()
+  if (after) return { tried: triedLine, rest: after }
+  // Inline "Tried: X. Next sentence..." -> keep second part if distinct sentence exists after Evidence/Tried
+  return { tried: triedLine, rest: '' }
+}
+
+function summarizePeekAssistant(peekMessages) {
+  const msgs = Array.isArray(peekMessages) ? peekMessages : []
+  for (let i = msgs.length - 1; i >= 0; i--) {
+    const m = msgs[i]
+    if (!m || str(m.role).toLowerCase() !== 'assistant') continue
+    const content = cleanAskText(m.content ?? m.text ?? '')
+    if (!content || content.startsWith('[tool_calls]')) continue
+    const firstPara = content.split(/\n{2,}/).map(s => s.trim()).find(Boolean) || content
+    return firstPara.length > 260 ? `${firstPara.slice(0, 257).trimEnd()}…` : firstPara
+  }
+  return ''
+}
+
 function normalizeAskEntry(ask) {
   const gw = str(ask.gateway || ask.owner?.connectionId || LOCAL)
   const profile = str(ask.profile || ask.owner?.profile || 'default')
@@ -697,6 +742,9 @@ function normalizeAskEntry(ask) {
       ? 'Ready to merge'
       : 'Waiting on you'
 
+  const title = cleanAskText(ask.title || firstLine(ask.question) || (cardId ? `Card ${cardId}` : 'Needs your decision'))
+  const question = cleanAskText(ask.question || '')
+  const peekMessages = Array.isArray(ask.peek_messages) ? ask.peek_messages : []
   const rawChoices = Array.isArray(ask.choices) ? ask.choices : []
   const recChoiceId = str(ask.recommended_choice_id || ask.recommendation?.choice_id || ask.recommendation?.id || '').trim()
   const choices = rawChoices
@@ -714,29 +762,82 @@ function normalizeAskEntry(ask) {
       }
     })
 
-  const pickedChoice = choices.find(c => c.recommended) || choices[0] || null
-  const fallbackRec = pickedChoice
-    ? {
-        id: pickedChoice.id,
-        choice_id: pickedChoice.id,
-        action: pickedChoice.action,
-        label: pickedChoice.label,
-        why: str(ask.recommendation_why || pickedChoice.consequence || ask.unblock_effect || ask.why_human || 'Recommended option to unblock waiting work.').trim()
-      }
-    : {
-        id: 'release',
-        choice_id: 'release',
-        action: 'release',
-        label: isHandsOn
-          ? str(ask.action_label || 'Verify & unblock worker').trim()
-          : str(ask.action_label || 'Approve & unblock').trim(),
-        why: str(ask.unblock_effect || ask.why_human || 'Unblocks the waiting worker so execution can resume.').trim()
-      }
-  const recommended = ensureRecommended(ask.recommendation, fallbackRec)
+  const rawWhyHuman = cleanAskText(ask.why_human || '')
+  const rawRecWhy = cleanAskText(ask.recommendation_why || ask.recommendation_reason || ask.recommendation?.why || ask.recommendation?.reason || '')
+  const whyHumanSplit = splitTriedFromWhy(rawWhyHuman)
+  const recWhySplit = splitTriedFromWhy(rawRecWhy)
+  const situationRaw = cleanAskText(ask.situation || ask.scope?.markdown || question || title || 'Worker needs your input to continue.')
+  const situationSplit = splitTriedFromWhy(situationRaw)
+  const situation = situationSplit.rest || situationRaw
 
-  const situation = str(ask.situation || ask.scope?.markdown || ask.question || ask.title || 'Worker needs your input to continue.').trim()
-  const tried = str(ask.tried || ask.why_human || 'Worker validated preconditions before escalating to you.').trim()
-  const ifSkipped = str(ask.if_skipped || ask.archive_effect || 'Card remains parked waiting on your input.').trim()
+  const explicitTried = cleanAskText(ask.tried || '')
+  const triedCandidate =
+    (!isBoilerplateAskText(explicitTried, title) ? explicitTried : '') ||
+    recWhySplit.tried ||
+    whyHumanSplit.tried ||
+    situationSplit.tried ||
+    summarizePeekAssistant(peekMessages)
+  const tried = !isBoilerplateAskText(triedCandidate, title) ? triedCandidate : ''
+
+  const concreteWhyCandidate =
+    (!isBoilerplateAskText(recWhySplit.rest, title) ? recWhySplit.rest : '') ||
+    (!isBoilerplateAskText(ask.unblock_effect, title) ? cleanAskText(ask.unblock_effect) : '') ||
+    (!isBoilerplateAskText(whyHumanSplit.rest, title) ? whyHumanSplit.rest : '') ||
+    (!isBoilerplateAskText(question, title) ? firstLine(question) : '') ||
+    (!isBoilerplateAskText(situation, title) ? firstLine(situation) : '') ||
+    (tried ? firstLine(tried) : '')
+
+  const pickedChoice = choices.find(c => c.recommended) || choices[0] || null
+  let recommended
+  if (pickedChoice) {
+    const recOnlyReason = !isBoilerplateAskText(recWhySplit.rest, title) ? recWhySplit.rest : ''
+    const fallbackRec = {
+      id: pickedChoice.id,
+      choice_id: pickedChoice.id,
+      action: pickedChoice.action,
+      label: pickedChoice.label,
+      why: recOnlyReason || str(pickedChoice.consequence || '').trim() || concreteWhyCandidate || 'Recommended option to unblock waiting work.'
+    }
+    recommended = ensureRecommended(ask.recommendation, fallbackRec)
+    if (isBoilerplateAskText(recommended.why, title)) {
+      recommended = { ...recommended, why: fallbackRec.why }
+    }
+  } else if (isHandsOn) {
+    const rawLabel = cleanAskText(ask.recommendation?.label || ask.unblock_effect || ask.action_label || '')
+    const conciseLabel =
+      rawLabel && rawLabel.toLowerCase() !== title.toLowerCase() && rawLabel.length <= 64
+        ? rawLabel
+        : 'Mark step done & unblock'
+    recommended = {
+      id: str(ask.recommendation?.choice_id || ask.recommendation?.id || 'release').trim() || 'release',
+      choice_id: str(ask.recommendation?.choice_id || '').trim() || null,
+      action: 'release',
+      label: conciseLabel,
+      why: concreteWhyCandidate || 'Complete this hands-on step so the worker can resume.'
+    }
+  } else {
+    const upRec = ask.recommendation && typeof ask.recommendation === 'object' ? ask.recommendation : {}
+    const upCid = str(upRec.choice_id || '').trim() || null
+    const upLabel = cleanAskText(upRec.label || '')
+    const hasCustomLabel = Boolean(upCid || (upLabel && upLabel.toLowerCase() !== title.toLowerCase() && upLabel.length <= 64))
+    recommended = hasCustomLabel
+      ? {
+          id: str(upCid || upRec.id || 'approve').trim() || 'approve',
+          choice_id: upCid,
+          action: str(upRec.action || 'answer').trim() || 'answer',
+          label: upLabel || 'Approve & unblock',
+          why: concreteWhyCandidate || 'Unblocks the waiting worker so execution can resume.'
+        }
+      : {
+          id: 'open_nuance',
+          choice_id: null,
+          action: 'open_nuance',
+          label: 'Reply with guidance',
+          why: concreteWhyCandidate || 'Needs your short direction or override to unblock waiting work.'
+        }
+  }
+
+  const ifSkipped = cleanAskText(ask.if_skipped || ask.archive_effect || 'Card remains parked waiting on your input.')
   const command = str(ask.command || ask.step_command || ask.context?.command || '').trim()
   const stepInstructions = str(ask.instructions || ask.context?.instructions || ask.action || '').trim()
   const workerSessionId = str(ask.worker_session_id || '').trim() || null
@@ -758,8 +859,8 @@ function normalizeAskEntry(ask) {
     requestId,
     ask_kind: askKind,
     hold_kind: holdKind,
-    title: str(ask.title || firstLine(ask.question) || (cardId ? `Card ${cardId}` : 'Needs your decision')).trim(),
-    question: str(ask.question || '').trim(),
+    title,
+    question,
     origin,
     impact,
     unblocksCount,
@@ -773,7 +874,7 @@ function normalizeAskEntry(ask) {
     evidence: Array.isArray(ask.evidence) ? ask.evidence : [],
     workerSessionId,
     peekSessionId,
-    peekMessages: Array.isArray(ask.peek_messages) ? ask.peek_messages : [],
+    peekMessages,
     latestAssistantText: str(ask.latest_assistant_text || ''),
     drafting: false,
     unread: ask.unread !== false,
@@ -839,10 +940,15 @@ function normalizeSocialSessionEntry(s) {
 export function buildAttentionItems({ items = [], asks = [], socialSessions = [] } = {}) {
   const out = []
   const inboxSessionIds = new Set()
+  const seenItemKeys = new Set()
 
   for (const item of Array.isArray(items) ? items : []) {
     if (!item || !item.session_id) continue
-    inboxSessionIds.add(str(item.session_id))
+    const sid = str(item.session_id).trim()
+    const itemKey = str(item.key).trim() || sid
+    if (seenItemKeys.has(itemKey)) continue
+    seenItemKeys.add(itemKey)
+    inboxSessionIds.add(sid)
     out.push(normalizeInboxEntry(item))
   }
 
@@ -859,11 +965,8 @@ export function buildAttentionItems({ items = [], asks = [], socialSessions = []
   for (const s of Array.isArray(socialSessions) ? socialSessions : []) {
     if (!s || typeof s !== 'object') continue
     const sid = str(s.session_id || s.id).trim()
-    if (!sid || inboxSessionIds.has(sid)) continue
-    const gw = str(s.gateway || LOCAL)
-    const key = `${gw}:${sid}`
-    if (seenSocial.has(key)) continue
-    seenSocial.add(key)
+    if (!sid || inboxSessionIds.has(sid) || seenSocial.has(sid)) continue
+    seenSocial.add(sid)
     out.push(normalizeSocialSessionEntry(s))
   }
 
@@ -1466,9 +1569,14 @@ export function createStore(ctx) {
   const decideAsk = async (entry, choice = null) => {
     if (!entry) return false
     const c = choice || entry.recommended || {}
-    const choiceId = str(c.choice_id || c.id || entry.recommended?.choice_id || entry.recommended?.id || 'approve').trim() || 'approve'
+    if (c.action === 'open_nuance' && c.answerText == null && c.answer_text == null) {
+      openInlineInput(entry, 'nuance')
+      return true
+    }
+    const choiceId = str(c.choice_id || (c.id === 'open_nuance' ? 'answer' : c.id) || entry.recommended?.choice_id || 'answer').trim() || 'approve'
     const rawAction = str(c.choice_action ?? c.action ?? entry.recommended?.choice_action ?? entry.recommended?.action ?? '').trim().toLowerCase()
-    const choiceAction = VALID_CHOICE_ACTIONS.has(rawAction) ? rawAction : undefined
+    const mappedAction = rawAction === 'open_nuance' ? 'answer' : rawAction
+    const choiceAction = VALID_CHOICE_ACTIONS.has(mappedAction) ? mappedAction : undefined
     const answerText = str(c.answerText ?? c.answer_text ?? c.label ?? entry.recommended?.label ?? '')
     const session = str(entry.session_id || (entry.card_id ? `card:${entry.card_id}` : 'inbox'))
     const profileQ = entry.profile && entry.profile !== 'default' ? `?profile=${encodeURIComponent(entry.profile)}` : ''
@@ -2776,30 +2884,39 @@ export function AttentionCardDetail({ store, entry }) {
       : null
 
     const singleDecisionBar = entry.category !== 'handson'
-      ? jsxs('div', {
-          style: { display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8 },
-          children: [
-            (!entry.choices || entry.choices.length < 2)
-              ? jsx('button', {
-                  type: 'button',
-                  className: BTN,
-                  'data-action': 'decide-recommended',
-                  style: ACCENT,
-                  disabled,
-                  onClick: () => void store.decideAsk(entry, entry.recommended),
-                  children: `${entry.recommended.label} (⏎)`
-                })
-              : null,
-            jsx('button', {
-              type: 'button',
-              className: BTN,
-              'data-action': 'reply-nuance',
-              disabled,
-              onClick: () => store.openInlineInput(entry, 'nuance'),
-              children: 'Reply with Nuance… (r)'
-            })
-          ]
-        })
+      ? (() => {
+          const isOpenNuance = entry.recommended?.action === 'open_nuance'
+          const showPrimaryBtn = !entry.choices || entry.choices.length < 2
+          return jsxs('div', {
+            style: { display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8 },
+            children: [
+              showPrimaryBtn
+                ? jsx('button', {
+                    type: 'button',
+                    className: BTN,
+                    'data-action': isOpenNuance ? 'reply-nuance' : 'decide-recommended',
+                    style: ACCENT,
+                    disabled,
+                    onClick: () => {
+                      if (isOpenNuance) store.openInlineInput(entry, 'nuance')
+                      else void store.decideAsk(entry, entry.recommended)
+                    },
+                    children: `${entry.recommended.label} (⏎)`
+                  })
+                : null,
+              !isOpenNuance
+                ? jsx('button', {
+                    type: 'button',
+                    className: BTN,
+                    'data-action': 'reply-nuance',
+                    disabled,
+                    onClick: () => store.openInlineInput(entry, 'nuance'),
+                    children: 'Reply with Nuance… (r)'
+                  })
+                : null
+            ]
+          })
+        })()
       : null
 
     interactiveBody = jsxs('div', {
@@ -2828,9 +2945,10 @@ export function AttentionCardDetail({ store, entry }) {
                       store.$nuanceDraft.set(null)
                     } else if (e.key === 'Enter' && !e.isComposing && str(draft.value).trim()) {
                       e.preventDefault()
+                      const rec = entry.recommended || {}
                       void store.decideAsk(entry, {
-                        id: entry.recommended?.choice_id || entry.recommended?.id || 'answer',
-                        action: entry.recommended?.action,
+                        id: rec.choice_id || (rec.action === 'open_nuance' ? 'answer' : rec.id) || 'answer',
+                        action: rec.action === 'open_nuance' ? 'answer' : rec.action,
                         answerText: str(draft.value).trim()
                       })
                     }
@@ -2842,11 +2960,14 @@ export function AttentionCardDetail({ store, entry }) {
                   'data-action': 'submit-nuance',
                   style: ACCENT,
                   disabled: disabled || !str(draft.value).trim(),
-                  onClick: () => void store.decideAsk(entry, {
-                    id: entry.recommended?.choice_id || entry.recommended?.id || 'answer',
-                    action: entry.recommended?.action,
-                    answerText: str(draft.value).trim()
-                  }),
+                  onClick: () => {
+                    const rec = entry.recommended || {}
+                    void store.decideAsk(entry, {
+                      id: rec.choice_id || (rec.action === 'open_nuance' ? 'answer' : rec.id) || 'answer',
+                      action: rec.action === 'open_nuance' ? 'answer' : rec.action,
+                      answerText: str(draft.value).trim()
+                    })
+                  },
                   children: 'Send & Unblock'
                 }),
                 jsx('button', {
@@ -3352,12 +3473,14 @@ export function AttentionCardDetail({ store, entry }) {
               jsx('div', { style: { whiteSpace: 'pre-wrap' }, children: entry.situation })
             ]
           }),
-          jsxs('div', {
-            children: [
-              jsx('div', { style: AI_STYLES.briefLabel, children: 'What Hermes Already Tried' }),
-              jsx('div', { style: { whiteSpace: 'pre-wrap' }, children: entry.tried })
-            ]
-          }),
+          entry.tried
+            ? jsxs('div', {
+                children: [
+                  jsx('div', { style: AI_STYLES.briefLabel, children: 'What Hermes Already Tried' }),
+                  jsx('div', { style: { whiteSpace: 'pre-wrap' }, children: entry.tried })
+                ]
+              })
+            : null,
           jsxs('div', {
             children: [
               jsx('div', { style: AI_STYLES.briefLabel, children: 'If skipped' }),
