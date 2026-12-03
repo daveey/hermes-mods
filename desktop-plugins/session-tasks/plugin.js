@@ -35,6 +35,7 @@
  */
 import { host } from '@hermes/plugin-sdk'
 import * as SDK from '@hermes/plugin-sdk' // namespace: the optional projector exports are absent on older hosts
+import * as React from 'react'
 import { jsx, jsxs } from 'react/jsx-runtime'
 
 // Identical in the two standalone disk plugins; matches core lib/wait-eta.ts.
@@ -1626,9 +1627,276 @@ export function progressChips(chips, lookup = () => null) {
   })
 }
 
+// ── Sidebar session status filter boxes (sessions.tabStrip + sessions.filter) ───────────────
+// Mirrors Desktop's session-row-card-squares.tsx categories so every numbered square in the
+// Sessions tab strip matches the exact colours painted on sidebar session rows, with no backend
+// polling required.
+export const FILTER_CATEGORIES = [
+  ['red', 'blocked on you', 'Red'],
+  ['pink', 'held', 'Pink'],
+  ['orange', 'stuck', 'Orange'],
+  ['green', 'waiting for a worker', 'Green'],
+  ['amber', 'needs attention', 'Yellow'],
+  ['deploy', 'waiting on deploy', 'Purple'],
+  ['blue', 'running', 'Blue'],
+  ['grey', 'waiting on other cards', 'Grey'],
+  ['violet', 'done, not yet seen', 'Violet'],
+]
+const FILTER_SQUARE_BORDER = {
+  red: '#ef4444', pink: '#ec4899', orange: '#f97316', green: '#10b981', amber: '#f59e0b',
+  deploy: '#a371f7', blue: '#0ea5e9', grey: '#71717a', violet: '#8b5cf6',
+  unknown: '#71717a', outline: 'var(--ui-text-tertiary)', dashed: 'var(--ui-text-tertiary)',
+}
+const FILTER_STATUS_KEY = 'hermes.sessionTasks.statusFilter'
+const FILTER_NOCARDS_KEY = 'hermes.sessionTasks.noCardsFilter'
+const VALID_FILTER_KEYS = new Set(FILTER_CATEGORIES.map(([key]) => key))
+
+function loadFilterStatus() {
+  try {
+    const raw = JSON.parse(localStorage.getItem(FILTER_STATUS_KEY) || '[]')
+    return Array.isArray(raw) ? raw.filter(k => VALID_FILTER_KEYS.has(k)) : []
+  } catch { return [] }
+}
+function saveFilterStatus(keys) {
+  try { localStorage.setItem(FILTER_STATUS_KEY, JSON.stringify(keys)) } catch {}
+}
+function loadFilterNoCards() {
+  try { return localStorage.getItem(FILTER_NOCARDS_KEY) === '1' } catch { return false }
+}
+function saveFilterNoCards(on) {
+  try { if (on) localStorage.setItem(FILTER_NOCARDS_KEY, '1'); else localStorage.removeItem(FILTER_NOCARDS_KEY) } catch {}
+}
+
+function hasFreshKanbanObs(session, now = Date.now() / 1000) {
+  const observed = session?.kanban_observed_at
+  const age = typeof observed === 'number' ? now - observed : NaN
+  return Number.isFinite(age) && age >= 0 && age <= 180
+}
+
+function sidebarCardWorkFromSession(session, now = Date.now() / 1000) {
+  const values = Array.isArray(session?.execution_observations) ? session.execution_observations : []
+  if (!values.length || typeof SDK.executionIdentityKey !== 'function' || typeof SDK.selectExecutionObservation !== 'function') {
+    return { queued: 0, quiet: 0 }
+  }
+  const identities = new Map()
+  for (const value of values) {
+    if (!value || typeof value !== 'object' || !('identity' in value)) continue
+    const identity = value.identity
+    const key = SDK.executionIdentityKey(identity)
+    if (key && identity && typeof identity === 'object' && identity.kind === 'card') identities.set(key, identity)
+  }
+  let queued = 0, quiet = 0
+  for (const identity of identities.values()) {
+    const evidence = SDK.selectExecutionObservation(values, identity, now)
+    if (evidence?.state === 'queued') queued++
+    const at = evidence?.last_activity
+    if (evidence?.state === 'running' && typeof at === 'number' && Number.isFinite(at) && at > 0 && now - at >= 7200) quiet++
+  }
+  return { queued, quiet }
+}
+
+const DOWN_EXTERNAL_HEALTH = new Set(['auth_failed', 'down', 'host_silent', 'probe_broken', 'unreachable', 'watch_missing'])
+
+function isExternalDown(external, now) {
+  if (!external) return false
+  if (DOWN_EXTERNAL_HEALTH.has(external.health)) return true
+  if (external.health === 'rate_limited') return false
+  const due = external.next_due_at
+  if (due == null) return false
+  const every = external.observed_at == null ? 300 : Math.max(120, due - external.observed_at)
+  return now > due + every
+}
+
+function deployCardCountFromSession(session, now = Date.now() / 1000) {
+  const cards = Array.isArray(session?.kanban_external_cards) ? session.kanban_external_cards : []
+  if (!cards.length) return 0
+  const ids = new Set()
+  for (const card of cards) {
+    if (!card || !card.task_id) continue
+    if (card.eta?.wait_kind !== 'deploy' && card.external?.adapter !== 'deploy') continue
+    if (isExternalDown(card.external, now)) continue
+    ids.add(card.task_id)
+  }
+  return ids.size
+}
+
+function sessionHasOpenCardsSafe(session) {
+  if (typeof SDK.sessionHasOpenCards === 'function') return SDK.sessionHasOpenCards(session)
+  return (
+    (session?.kanban_active ?? 0) > 0 ||
+    (session?.kanban_blocked ?? 0) > 0 ||
+    (session?.kanban_held ?? 0) > 0 ||
+    (session?.kanban_parked ?? 0) > 0 ||
+    (session?.kanban_stalled ?? 0) > 0 ||
+    (session?.needs_you?.length ?? 0) > 0
+  )
+}
+
+export function sessionFilterCounts(session, now = Date.now() / 1000) {
+  const attention = hasFreshKanbanObs(session, now) ? session?.kanban_triage_attention : undefined
+  const aged = attention?.count ?? 0
+  const agedParked = attention?.parked ?? 0
+  const agedHeld = attention?.held ?? 0
+  const parked = Math.max(0, (session?.kanban_parked ?? 0) - agedParked)
+  const held = Math.max(0, (session?.kanban_held ?? 0) - agedHeld)
+  const stalled = Math.max(0, (session?.kanban_stalled ?? 0) - (attention?.stalled ?? 0))
+  const live = Math.max(0, (session?.kanban_active ?? 0) - parked - held - aged)
+  const work = sidebarCardWorkFromSession(session, now)
+  const queued = Math.min(live, work.queued)
+  const quiet = Math.min(Math.max(0, live - queued), work.quiet)
+  const deployCount = deployCardCountFromSession(session, now)
+  const parkedDeploy = Math.min(Math.max(0, parked - stalled), deployCount)
+  const liveDeploy = Math.min(live - queued - quiet, Math.max(0, deployCount - parkedDeploy))
+  return {
+    red: (Array.isArray(session?.needs_you) ? session.needs_you.length : (session?.kanban_blocked ?? 0)) + aged,
+    pink: held,
+    orange: stalled + quiet,
+    green: queued,
+    amber: session?.kanban_attention ?? 0,
+    deploy: parkedDeploy + liveDeploy,
+    blue: live - queued - quiet - liveDeploy,
+    grey: Math.max(0, parked - stalled) - parkedDeploy + Number(Boolean(session?.kanban_unknown)),
+    violet: session?.kanban_unseen ?? 0,
+  }
+}
+
+export function aggregateFilterCounts(sessions, now = Date.now() / 1000) {
+  const totals = Object.fromEntries(FILTER_CATEGORIES.map(([key]) => [key, 0]))
+  let noCardsCount = 0
+  for (const session of Array.isArray(sessions) ? sessions : []) {
+    if (!session) continue
+    const counts = sessionFilterCounts(session, now)
+    for (const [key] of FILTER_CATEGORIES) totals[key] += counts[key] || 0
+    if (!sessionHasOpenCardsSafe(session)) noCardsCount++
+  }
+  return { totals, noCardsCount }
+}
+
+export function sessionMatchesFilter(session, picked, noCards, now = Date.now() / 1000) {
+  const keys = Array.isArray(picked) ? picked : []
+  if (!keys.length && !noCards) return true
+  if (noCards && !sessionHasOpenCardsSafe(session)) return true
+  if (!keys.length) return false
+  const counts = sessionFilterCounts(session, now)
+  return keys.some(key => (counts[key] || 0) > 0)
+}
+
+function FilterCountSquare({ category, count }) {
+  if (typeof SDK.CardCountSquare === 'function') return jsx(SDK.CardCountSquare, { category, count })
+  return jsx('span', {
+    'data-card-colour': category,
+    style: {
+      display: 'inline-flex', alignItems: 'center', justifyContent: 'center', boxSizing: 'border-box',
+      height: 16, minWidth: 16, padding: '0 2px', borderRadius: 2, flex: 'none', fontSize: 10, lineHeight: 1,
+      fontVariantNumeric: 'tabular-nums', color: 'var(--ui-text-secondary)',
+      border: `1px ${category === 'dashed' ? 'dashed' : 'solid'} ${FILTER_SQUARE_BORDER[category] || FILTER_SQUARE_BORDER.unknown}`,
+    },
+    children: count,
+  })
+}
+
+const pluralCount = (n, word) => `${n} ${n === 1 ? word : `${word}s`}`
+
+export function SessionFilterBoxes({ ctx }) {
+  const sessions = typeof SDK.useSidebarSessions === 'function' ? SDK.useSidebarSessions() : []
+  const [picked, setPicked] = React.useState(loadFilterStatus)
+  const [noCards, setNoCards] = React.useState(loadFilterNoCards)
+  const anySelected = picked.length > 0 || noCards
+  const filterKey = JSON.stringify([picked, noCards])
+
+  const clearAll = () => {
+    setPicked([]); saveFilterStatus([])
+    setNoCards(false); saveFilterNoCards(false)
+  }
+  const toggleCategory = (key) => setPicked(prev => {
+    const next = prev.includes(key) ? prev.filter(k => k !== key) : [...prev, key]
+    saveFilterStatus(next)
+    return next
+  })
+  const toggleNoCards = () => setNoCards(prev => {
+    const next = !prev
+    saveFilterNoCards(next)
+    return next
+  })
+
+  React.useEffect(() => {
+    if (!SDK.SESSION_FILTER_AREA || !anySelected || typeof ctx?.register !== 'function') return undefined
+    const parts = [
+      ...picked.map(key => FILTER_CATEGORIES.find(([k]) => k === key)?.[1] || key),
+      ...(noCards ? ['no cards'] : []),
+    ]
+    const unregister = ctx.register({
+      id: 'session-filter',
+      area: SDK.SESSION_FILTER_AREA,
+      data: {
+        label: `Cards: ${parts.join(', ')}`,
+        match: session => sessionMatchesFilter(session, picked, noCards),
+        onClear: clearAll,
+      },
+    })
+    return () => { if (typeof unregister === 'function') unregister() }
+  }, [ctx, filterKey, anySelected])
+
+  const list = Array.isArray(sessions) ? sessions : []
+  if (!list.length && !anySelected) return null
+  const { totals, noCardsCount } = aggregateFilterCounts(list)
+  const items = FILTER_CATEGORIES.filter(([key]) => (totals[key] || 0) > 0 || picked.includes(key))
+
+  return jsxs('span', {
+    className: 'st-filter-strip',
+    role: 'group',
+    'aria-label': 'Card categories',
+    'data-slot': 'session-status-filters',
+    children: [
+      jsx('button', {
+        type: 'button',
+        className: 'st-filter-cat st-filter-all',
+        'data-status-all': '1',
+        'aria-pressed': !anySelected,
+        'data-selected': anySelected ? '0' : '1',
+        title: 'All: clear every card category filter',
+        onClick: event => { event.stopPropagation(); clearAll() },
+        children: 'all',
+      }),
+      ...items.map(([key, label, colorWord]) => {
+        const on = picked.includes(key)
+        const n = totals[key] || 0
+        return jsx('button', {
+          type: 'button',
+          className: 'st-filter-cat',
+          'data-status': key,
+          'aria-pressed': on,
+          'data-selected': on ? '1' : '0',
+          'data-dimmed': anySelected && !on ? '1' : '0',
+          title: `${colorWord}: ${label}, ${pluralCount(n, 'card')}. Click to ${on ? 'deselect' : 'select'}`,
+          onClick: event => { event.stopPropagation(); toggleCategory(key) },
+          children: jsx('span', { className: 'st-filter-n', children: jsx(FilterCountSquare, { category: key, count: n }) }),
+        }, key)
+      }),
+      SDK.SESSION_FILTER_AREA ? jsx('button', {
+        type: 'button',
+        className: 'st-filter-cat',
+        'data-status': 'nocards',
+        'aria-pressed': noCards,
+        'data-selected': noCards ? '1' : '0',
+        'data-dimmed': anySelected && !noCards ? '1' : '0',
+        title: `Dashed: sessions with no open cards, ${pluralCount(noCardsCount, 'session')} in your list. Click to ${noCards ? 'deselect' : 'select'}`,
+        onClick: event => { event.stopPropagation(); toggleNoCards() },
+        children: jsx('span', { className: 'st-filter-n', children: jsx(FilterCountSquare, { category: 'dashed', count: noCardsCount }) }),
+      }) : null,
+    ],
+  })
+}
+
 const STYLE = `@keyframes session-tasks-pulse{0%,100%{opacity:1}50%{opacity:.35}}
 .session-tasks-pulse{animation:session-tasks-pulse 1.6s ease-in-out infinite}
-@media (prefers-reduced-motion: reduce){.session-tasks-pulse{animation:none}}`
+@media (prefers-reduced-motion: reduce){.session-tasks-pulse{animation:none}}
+.st-filter-strip{display:inline-flex;align-items:center;gap:2px;padding:0 4px;font-size:12px;white-space:nowrap}
+.st-filter-cat{display:inline-flex;align-items:center;gap:4px;height:20px;padding:0 4px;border:1px solid transparent;border-radius:999px;background:transparent;color:inherit;font:inherit;cursor:pointer}
+.st-filter-cat[data-selected="1"]{border-color:var(--ui-text-tertiary);background:var(--ui-stroke-secondary)}
+.st-filter-cat[data-dimmed="1"]{opacity:.45}
+.st-filter-all{font-size:11px;color:var(--ui-text-secondary)}
+.st-filter-n{display:inline-flex}`
 
 export default {
   id: ID,
@@ -1641,6 +1909,15 @@ export default {
       document.head.appendChild(el)
     }
     // Never register a composer.top panel: session-panel is the sole session status panel.
+    // Register the card-status filter boxes in the Sessions tab strip when the host provides it.
+    const unregisterTabStrip = SDK.SESSIONS_TAB_STRIP_AREA && typeof SDK.useSidebarSessions === 'function'
+      ? ctx.register?.({
+          id: 'session-status-filters',
+          area: SDK.SESSIONS_TAB_STRIP_AREA,
+          order: 10,
+          render: () => jsx(SessionFilterBoxes, { ctx }),
+        })
+      : null
     // Hosts with the fork's archive confirmation ask before archiving a chat
     // that still holds rented machines (Kanban tasks are core's own check).
     ctx.registerArchiveGuard?.(archiveGuard)
@@ -1661,6 +1938,7 @@ export default {
     offEvents.push(host.state.gateway?.listen?.(onGateway) || host.state.gateway?.subscribe?.(onGateway))
     const surface = { version: 'wait-visible-v1', get snapshot() { return snapshot }, refresh, subscribe, openTaskChip, lineageIds, focusedRoute, warm, cachedSnapshot, ingestFeed, touchFeed, feedFresh, kanbanRows, activityLabel, connectionForHubGateway }
     const dispose = () => {
+      if (typeof unregisterTabStrip === 'function') unregisterTabStrip()
       for (const stop of stops) stop?.()
       for (const off of offEvents) if (typeof off === 'function') off()
       clearTimeout(rpcEventTimer)
