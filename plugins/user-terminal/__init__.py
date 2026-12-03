@@ -1439,15 +1439,42 @@ def expiry_reason(minutes: float) -> str:
     return f"expired after {minutes:g} min; ask again if still needed"
 
 
-def _ro_connect(path: Any, timeout: float = 2, *, check_same_thread: bool = True, retained: bool = False):
-    """Read-only open of a live board: URI with the path percent-quoted (a '?', '#' or '%' in it would otherwise
-    end the path), mode=ro first; a WAL db whose -wal/-shm sidecars are gone fails that, so fall back to mode=rw
-    (never rwc: a missing db is never created) with PRAGMA query_only=ON, which never writes rows.
-    ``retained=True`` (a connection kept across sweeps) opens through core's guarded, WAL-generation-registered
-    reader when core has one (``kanban_generation.open_ro``); older cores use the plain open below."""
-    import sqlite3
-    from urllib.parse import quote
+def _load_helper_vars(path):
+    """Load a sibling helper file and return its namespace without touching ``sys.argv``.
 
+    ``runpy.run_path`` rewrites the process-global ``sys.argv[0]`` while the helper executes,
+    which corrupts concurrent readers (gateway publication). importlib has no such side effect.
+    The module is registered in ``sys.modules`` only while executing (dataclasses/typing look
+    ``cls.__module__`` up there) under a unique name, so consumers keep isolated copies.
+    """
+    import importlib.util
+    import os
+    import sys
+    import uuid
+
+    path = os.fspath(path)
+    name = "_hermes_helper_%s_%s" % (os.path.splitext(os.path.basename(path))[0], uuid.uuid4().hex)
+    spec = importlib.util.spec_from_file_location(name, path)
+    if spec is None or spec.loader is None:
+        raise ImportError("cannot load helper %s" % path)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    try:
+        spec.loader.exec_module(module)
+    finally:
+        sys.modules.pop(name, None)
+    return vars(module)
+
+
+_sqlite_ro_connect = _load_helper_vars(str(Path(__file__).resolve().parents[1] / "sqlite_ro.py"))["ro_connect"]
+
+
+def _ro_connect(path: Any, timeout: float = 2, *, check_same_thread: bool = True, retained: bool = False):
+    """Read-only open of a live board: URI with metacharacters escaped, mode=ro first; a WAL db
+    whose -wal/-shm sidecars are gone falls back to mode=rw (never rwc: a missing db is never created)
+    with PRAGMA query_only=ON, which never writes rows.
+    ``retained=True`` (a connection kept across sweeps) opens through core's guarded, WAL-generation-registered
+    reader when core has one (``kanban_generation.open_ro``); older cores use the shared open below."""
     if retained:
         try:
             from hermes_cli.kanban_generation import open_ro
@@ -1455,18 +1482,7 @@ def _ro_connect(path: Any, timeout: float = 2, *, check_same_thread: bool = True
             pass
         else:
             return open_ro(Path(path), check_same_thread=check_same_thread)
-    uri = "file:" + quote(str(path))
-    try:
-        c = sqlite3.connect(uri + "?mode=ro", uri=True, timeout=timeout, check_same_thread=check_same_thread)
-        try:
-            c.execute("select 1 from sqlite_master limit 1")
-        except sqlite3.OperationalError:
-            c.close()
-            raise
-    except sqlite3.OperationalError:
-        c = sqlite3.connect(uri + "?mode=rw", uri=True, timeout=timeout, check_same_thread=check_same_thread)
-    c.execute("PRAGMA query_only=ON")
-    return c
+    return _sqlite_ro_connect(path, timeout=timeout, check_same_thread=check_same_thread)
 
 
 def board_event_cursor(db: str | None) -> int | None:

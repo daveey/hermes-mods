@@ -26,7 +26,6 @@ import re
 import sqlite3
 from pathlib import Path
 from typing import Any, Callable
-from urllib.parse import quote
 
 log = logging.getLogger("user_terminal")
 
@@ -39,15 +38,38 @@ NEXT_STEP = ("This card's ask was an owner-terminal step (interaction=user_termi
              "on the card, then let the card verify. Do not report 'ready'/'queued' or a priority raise as progress.")
 
 
-def _ro(path: str) -> sqlite3.Connection:
-    uri = "file:" + quote(str(path))
+def _load_helper_vars(path):
+    """Load a sibling helper file and return its namespace without touching ``sys.argv``.
+
+    ``runpy.run_path`` rewrites the process-global ``sys.argv[0]`` while the helper executes,
+    which corrupts concurrent readers (gateway publication). importlib has no such side effect.
+    The module is registered in ``sys.modules`` only while executing (dataclasses/typing look
+    ``cls.__module__`` up there) under a unique name, so consumers keep isolated copies.
+    """
+    import importlib.util
+    import os
+    import sys
+    import uuid
+
+    path = os.fspath(path)
+    name = "_hermes_helper_%s_%s" % (os.path.splitext(os.path.basename(path))[0], uuid.uuid4().hex)
+    spec = importlib.util.spec_from_file_location(name, path)
+    if spec is None or spec.loader is None:
+        raise ImportError("cannot load helper %s" % path)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
     try:
-        con = sqlite3.connect(uri + "?mode=ro", uri=True, timeout=2)
-        con.execute("select 1 from sqlite_master limit 1")
-    except sqlite3.OperationalError:
-        con = sqlite3.connect(uri + "?mode=rw", uri=True, timeout=2)  # WAL without sidecars; never creates a db
-    con.execute("PRAGMA query_only=ON")
-    return con
+        spec.loader.exec_module(module)
+    finally:
+        sys.modules.pop(name, None)
+    return vars(module)
+
+
+_sqlite_ro_connect = _load_helper_vars(str(Path(__file__).resolve().parents[1] / "sqlite_ro.py"))["ro_connect"]
+
+
+def _ro(path: str) -> sqlite3.Connection:
+    return _sqlite_ro_connect(path, timeout=2)
 
 
 def owner_terminal_request(payload: dict) -> dict | None:
