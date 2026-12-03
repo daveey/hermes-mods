@@ -476,3 +476,26 @@ test('requestRefresh preserves prior board freshness when response omits freshne
  assert.equal(await m.requestRefresh(route('S2'), { nowMs: t }), true)
  assert.equal(m.feedVouches(route('S2')), true)
 })
+test('gap/invalidation pushes mark feed live once, deduplicate multi-socket deliveries, and do not vouch ahead of catch-up', async () => {
+ const logs = []
+ window.hermesDesktop.logLine = line => logs.push(line)
+ await m.feedCatchUp(target())
+ calls.length = 0
+ logs.length = 0
+ // Duplicate old push before live does not log live or trigger catch-up.
+ push({ prev: 2, rev: 3, fresh: ['S1'] })
+ assert.equal(logs.filter(l => l.includes('live rev=')).length, 0)
+ assert.equal(calls.length, 0)
+ // Multi-socket fanout delivering the same gap push 5 times logs live once, triggers one catch-up,
+ // marks transport live, and does not prematurely vouch for S1 before bundles land.
+ let release
+ reply = () => new Promise(r => { release = () => r(answer({ rev: 7 })) })
+ for (let i = 0; i < 5; i++) push({ prev: 6, rev: 7, fresh: ['S1'] })
+ assert.equal(m.feedIsLive(route()), true)
+ assert.equal(m.feedVouches(route('S1')), false, 'gap push must not vouch before catch-up delivers bundles')
+ assert.equal(logs.filter(l => l.includes('live rev=7')).length, 1)
+ await settle()
+ assert.equal(calls.length, 1)
+ release()
+ await settle()
+})

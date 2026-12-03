@@ -332,19 +332,34 @@ export function onFeedEvent(ev) {
   const target = { connectionId: st.connectionId, profile: st.profile, sessions: st.sessions }
   if (p.epoch !== st.epoch) { void feedCatchUp(target, { reset: true }); return }
   const rev = Number(p.rev)
+  if (!p.heartbeat && rev <= st.rev) return // already have it (a catch-up answered first or duplicate socket delivery)
   const wasLive = feedIsLive(st)
-  if (!wasLive) feedLog(`${st.connectionId}/${st.profile} live rev=${rev} ${p.heartbeat ? 'heartbeat' : 'push'} vouched=${(p.fresh || []).length}`)
   if (p.heartbeat) {
     if (rev === st.rev) {
+      if (!wasLive) feedLog(`${st.connectionId}/${st.profile} live rev=${rev} heartbeat vouched=${(p.fresh || []).length}`)
       confirmFeed(st, p.fresh)
       // Pushes just started reaching us: what the catch-up gave before was untrusted; fetch it all again, trusted.
       if (!wasLive) void feedCatchUp(target, { full: true })
-    } else if (rev > st.rev) void feedCatchUp(target)
+    } else if (rev > st.rev) {
+      if (st.catchUpRev === rev && wasLive) return
+      if (!wasLive) feedLog(`${st.connectionId}/${st.profile} live rev=${rev} heartbeat vouched=${(p.fresh || []).length}`)
+      st.liveAt = Date.now()
+      st.catchUpRev = rev
+      void feedCatchUp(target)
+    }
     return
   }
-  if (rev <= st.rev) return // already have it (a catch-up answered first)
-  if (Number(p.prev) !== st.rev || (Array.isArray(p.sessions) && p.sessions.length)) { void feedCatchUp(target); return }
+  if (Number(p.prev) !== st.rev || (Array.isArray(p.sessions) && p.sessions.length)) {
+    if (st.catchUpRev === rev && wasLive) return
+    if (!wasLive) feedLog(`${st.connectionId}/${st.profile} live rev=${rev} push vouched=${(p.fresh || []).length}`)
+    st.liveAt = Date.now()
+    st.catchUpRev = rev
+    void feedCatchUp(target)
+    return
+  }
+  if (!wasLive) feedLog(`${st.connectionId}/${st.profile} live rev=${rev} push vouched=${(p.fresh || []).length}`)
   st.rev = rev
+  st.catchUpRev = null
   for (const b of Object.values(p.bundles || {})) ingestBundle(st.connectionId, st.profile, b, p)
   confirmFeed(st, p.fresh)
   if (!wasLive) void feedCatchUp(target, { full: true })
