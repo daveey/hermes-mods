@@ -11,8 +11,8 @@ the outcome and feeds core durable person-wait controls and a summary judge.
 ## Answered-in-chat decisions
 
 An accepted `wait` or `done` declaration returns `superseded_decisions` (`[]` now that legacy JSON/SQLite
-user-steps ledgers are retired). `tests/test_supersession.py` exercises the supersession helper and Aurora
-message filtering; `tests/test_supersession_core.py` covers outcome transitions against real core.
+user-steps ledgers are retired). `tests/test_supersession.py` exercises Aurora message filtering in
+`supersession.py`; `tests/test_supersession_core.py` covers outcome transitions against real core.
 
 ## Named-person dependencies versus passive watches
 

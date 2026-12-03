@@ -129,26 +129,33 @@ def read_sessions():
     return snap
 
 
+_AURORA_CP_PATH = Path(__file__).resolve().parents[2] / 'aurora_cp.py'
+
+
+def _load_aurora_cp():
+    key = '_orchestrator_aurora_cp'
+    with _LOAD_LOCK:
+        existing = sys.modules.get(key)
+        if existing is not None and Path(getattr(existing, '__file__', '')).resolve() == _AURORA_CP_PATH.resolve():
+            return existing
+        spec = importlib.util.spec_from_file_location(key, _AURORA_CP_PATH)
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules[key] = mod
+        try:
+            spec.loader.exec_module(mod)
+        except BaseException:
+            sys.modules.pop(key, None)
+            raise
+        return mod
+
+
 def _aurora_asks():
     """Load session-panel's zero-LLM Aurora asks adapter if present."""
     path = ROOT / 'session-panel' / 'aurora_asks.py'
     if not path.is_file():
         return None
-    key = '_orchestrator_aurora_asks'
-    with _LOAD_LOCK:
-        existing = sys.modules.get(key)
-        if existing is not None and Path(getattr(existing, '__file__', '')).resolve() == path.resolve():
-            return existing
-        spec = importlib.util.spec_from_file_location(key, path)
-        assert spec is not None and spec.loader is not None
-        module = importlib.util.module_from_spec(spec)
-        sys.modules[key] = module
-        try:
-            spec.loader.exec_module(module)
-        except BaseException:
-            sys.modules.pop(key, None)
-            raise
-        return module
+    return _load_aurora_cp().load_cached_module(path, prefix='_orchestrator_aurora_asks')
 
 
 def _serving_gateway(sessions=None):

@@ -22,9 +22,12 @@ truthy, ``opt_out_env`` (if provided) is not falsy, and a bearer token is presen
 """
 from __future__ import annotations
 
+import hashlib
+import importlib.util
 import json
 import os
 import sys
+import threading
 from collections.abc import Mapping
 from datetime import datetime, timezone
 from pathlib import Path
@@ -681,6 +684,62 @@ def lanes_held(
                 "created_at": int(created_ts) if created_ts is not None else None,
             })
     return {"cards": held_rows, "source": "aurora"}
+
+
+_ENV_FILE_LOCK = threading.Lock()
+_ENV_FILE_CACHE: dict[str, tuple[int, dict[str, str]]] = {}
+_MOD_LOCK = threading.RLock()
+_MOD_CACHE: dict[tuple[str, str], tuple[tuple[int, int], Any]] = {}
+
+
+def read_env_file_cached(path: Path) -> dict[str, str]:
+    """Return a cached mtime-keyed parse of *path* via ``read_env_file``."""
+    p = Path(path)
+    key = str(p)
+    try:
+        st = p.stat()
+    except OSError:
+        with _ENV_FILE_LOCK:
+            _ENV_FILE_CACHE.pop(key, None)
+        return {}
+    with _ENV_FILE_LOCK:
+        hit = _ENV_FILE_CACHE.get(key)
+        if hit is not None and hit[0] == st.st_mtime_ns:
+            return dict(hit[1])
+    parsed = read_env_file(p)
+    with _ENV_FILE_LOCK:
+        _ENV_FILE_CACHE[key] = (st.st_mtime_ns, parsed)
+    return dict(parsed)
+
+
+def load_cached_module(path: str | Path, *, prefix: str = "_hermes_helper"):
+    """Load *path* with mtime+size caching without mutating ``sys.argv``."""
+    p = Path(path)
+    key = (prefix, str(p))
+    with _MOD_LOCK:
+        st = p.stat()
+        stamp = (st.st_mtime_ns, st.st_size)
+        hit = _MOD_CACHE.get(key)
+        if hit is not None and hit[0] == stamp:
+            return hit[1]
+        digest = hashlib.sha256(f"{prefix}:{p}".encode("utf-8")).hexdigest()[:12]
+        name = f"{prefix}_{p.stem}_{digest}"
+        spec = importlib.util.spec_from_file_location(name, p)
+        if spec is None or spec.loader is None:
+            raise ImportError(f"cannot load helper {p}")
+        mod = importlib.util.module_from_spec(spec)
+        previous = sys.modules.get(name)
+        sys.modules[name] = mod
+        try:
+            spec.loader.exec_module(mod)
+        except BaseException:
+            if previous is None:
+                sys.modules.pop(name, None)
+            else:
+                sys.modules[name] = previous
+            raise
+        _MOD_CACHE[key] = (stamp, mod)
+        return mod
 
 
 def update_lane(

@@ -38,12 +38,3 @@ def user_rows(us, rows):
                 and not text.startswith(('Canonical user decision.', 'Go\n\nCanonical user decision.'))):
             out.append(row)
     return out
-
-
-def mark_declared(us, session_id, steps):
-    return None
-
-
-def retire(us, session_id, kind):
-    """Legacy user-steps ledger retirement is removed; returns no retired legacy steps."""
-    return []

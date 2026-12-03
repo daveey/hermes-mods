@@ -123,7 +123,7 @@ class SqliteRoGuard(unittest.TestCase):
                 pass
             else:
                 self.skipTest("this SQLite build opens a WAL db read-only without -wal/-shm")
-            for rel in ("plugins/open-asks/core.py", "plugins/follow-through/core.py",
+            for rel in ("plugins/follow-through/core.py",
                         "plugins/coach/origin_authority.py",
                         "plugins/skill-outcomes/outcomes.py"):
                 helper = _load(rel, "_ro_guard_" + rel.replace("/", "_").replace("-", "_")[:-3]).__dict__.get("_ro_connect")
@@ -160,7 +160,7 @@ class SqliteRoGuard(unittest.TestCase):
     def test_helper_never_creates_a_missing_db(self):
         with tempfile.TemporaryDirectory() as tmp:
             missing = Path(tmp) / "nope.db"
-            helper = _load("plugins/open-asks/core.py", "_ro_guard_missing")._ro_connect
+            helper = _load("plugins/follow-through/core.py", "_ro_guard_missing")._ro_connect
             with self.assertRaises(sqlite3.OperationalError):
                 helper(missing, timeout=1)
             self.assertFalse(missing.exists())

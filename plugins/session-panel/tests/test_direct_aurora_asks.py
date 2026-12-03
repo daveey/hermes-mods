@@ -1,6 +1,6 @@
 """Direct Aurora Control Plane ask read/resolve tests for session-panel.
 
-Proves that when HERMES_AURORA_PRIMARY=1 or plugins/user-steps is disabled/absent:
+Proves that when HERMES_AURORA_PRIMARY=1:
 - session-panel never imports plugins/user-steps;
 - panel_reconcile / reconcile_sources are zero-LLM no-ops;
 - active asks are read directly from Aurora CP (/v1/state/sessions/{id} and /v1/state);
@@ -287,33 +287,6 @@ def test_aurora_primary_never_imports_user_steps_and_panel_reconcile_is_noop(fak
     assert readers.decision_store_stamp() is None
     assert not any('user_steps' in k or 'user-steps' in k for k in sys.modules)
     assert fake_cp.requests_log == []
-
-
-def test_user_steps_disabled_in_config_returns_none_without_aurora_primary(monkeypatch, tmp_path):
-    monkeypatch.setenv('HERMES_HOME', str(tmp_path))
-    monkeypatch.setenv('HERMES_AURORA_PRIMARY', '0')
-    monkeypatch.delenv('HERMES_AURORA_CP_URL', raising=False)
-    monkeypatch.delenv('HERMES_CONTROL_PLANE_URL', raising=False)
-    monkeypatch.delenv('HERMES_CONTROL_PLANE_TOKEN', raising=False)
-    (tmp_path / 'config.yaml').write_text('plugins:\n  disabled:\n    - user-steps\n', encoding='utf-8')
-
-    aa = _load('_sp_direct_aa_cfg', 'aurora_asks.py')
-    assert aa.user_steps_disabled(home=tmp_path) is True
-
-    api = _load('_sp_direct_api_cfg', 'dashboard/plugin_api.py')
-    assert not hasattr(api.CoreReaders, '_user_step_api')
-    readers = _make_reader(api, tmp_path)
-    assert readers.user_step_requests('sess-x', ['sess-x']) == []
-    assert readers.reconcile_sources(['sess-x']) == set()
-
-
-def test_absent_user_steps_directory_on_disk_disables_import(monkeypatch, tmp_path):
-    monkeypatch.setenv('HERMES_HOME', str(tmp_path))
-    monkeypatch.setenv('HERMES_AURORA_PRIMARY', '0')
-    aa = _load('_sp_direct_aa_absent', 'aurora_asks.py')
-    empty_plugins_root = tmp_path / 'plugins-without-user-steps'
-    empty_plugins_root.mkdir()
-    assert aa.user_steps_disabled(home=tmp_path, plugins_root=empty_plugins_root) is True
 
 
 def test_named_profile_inherits_parent_aurora_env_file(monkeypatch, tmp_path):

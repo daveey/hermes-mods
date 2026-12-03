@@ -57,15 +57,23 @@ place() { # src dst
 }
 
 echo "agent plugins -> $H/plugins"
-for legacy in blocked-panel user-steps; do
+for legacy in blocked-panel user-steps open-asks __pycache__; do
   if [ -L "$H/plugins/$legacy" ]; then
     rm "$H/plugins/$legacy"
     echo "  $legacy: retired, removed symlink"
   fi
   hermes plugins disable "$legacy" >/dev/null 2>&1 || true
 done
+for link in "$H"/plugins/*; do
+  if [ -L "$link" ] && [ ! -e "$link" ]; then
+    rm "$link"
+    echo "  $(basename "$link"): pruned dangling symlink"
+  fi
+done
 for d in "$M"/plugins/*/; do
   n="$(basename "$d")"
+  [ "$n" = "__pycache__" ] && continue
+  [ -f "$d/plugin.yaml" ] || continue
   if grep -q '^retired:' "$d/plugin.yaml" 2>/dev/null; then
     if [ -L "$H/plugins/$n" ]; then
       rm "$H/plugins/$n"
@@ -79,7 +87,7 @@ for d in "$M"/plugins/*/; do
 done
 
 echo "desktop plugins -> $H/desktop-plugins"
-for legacy in blocked-panel user-steps; do
+for legacy in blocked-panel user-steps open-asks __pycache__; do
   if [ -L "$H/desktop-plugins/$legacy" ]; then
     rm "$H/desktop-plugins/$legacy"
     echo "  $legacy: retired, removed symlink"
@@ -93,6 +101,7 @@ for link in "$H"/desktop-plugins/*; do
 done
 for d in "$M"/desktop-plugins/*/; do
   n="$(basename "$d")"
+  [ "$n" = "__pycache__" ] && continue
   place "${d%/}" "$H/desktop-plugins/$n" && echo "  $n"
 done
 
