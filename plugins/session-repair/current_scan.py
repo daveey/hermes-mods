@@ -85,6 +85,8 @@ def clock_wait(e, now):
         raise EvidenceUnavailable('not a pure typed clock wait')
     if any(w.get(k) is not None for k in ('target', 'target_card_id', 'repo', 'pr_number', 'git_sha', 'gh_run_id', 'probe_name')):
         raise EvidenceUnavailable('clock carries producer targeting')
+    if any(w.get(k) is not None for k in ('satisfied_at', 'satisfied_by', 'satisfied_reason')):
+        raise EvidenceUnavailable('clock waiting projection contradicts satisfaction evidence')
     created, due = stamp(w.get('created_at')), stamp(w.get('wake_deadline_at'))
     if created > now or due < created:
         raise EvidenceUnavailable('clock chronology unavailable')
