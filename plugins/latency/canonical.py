@@ -54,26 +54,17 @@ def update(raw, rows, coverage, until, now, physical_limit=MAX_SERIES):
         _LOG.warning('canonical future window refused')
         raise ValueError('canonical future window refused')
     previous = state.get('until', until)
-    if until < previous:
+    if until < previous and (now >= previous or now - until > 60):
         _LOG.warning('canonical backwards window refused')
         raise ValueError('canonical window cannot move backwards')
-    # Consecutive bad wall-clock samples are not independent confirmation.
-    # Only elapsed monotonic time can justify a long idle interval on the same
-    # boot. A reboot/legacy state lacking this witness is refused, not guessed.
-    monotonic = time.monotonic()
-    owner = socket.gethostname()
-    elapsed = (max(0, monotonic - state.get('clock_monotonic', monotonic))
-               if state.get('clock_owner') == owner else 0)
-    state.pop('clock_candidate', None)
-    anomalous = until - previous > MAX_FORWARD_STEP + elapsed
-    if anomalous:
+    from . import export_clock
+    trusted, reanchored, _ = export_clock.assess(state, until, previous)
+    anomalous = not trusted or reanchored
+    if not trusted:
         _LOG.warning('canonical clock leap quarantined; window incomplete')
         until = previous
         now = min(now, state['at'] / 1000 + 60)
         lower = until - WINDOW_SECONDS
-    else:
-        state['clock_monotonic'] = monotonic
-        state['clock_owner'] = owner
     covered = not anomalous and lower >= (coverage or 0) and lower >= math.floor((now - MIN_RETENTION_SECONDS) / 60) * 60
     totals, ledger_hist = {}, {}
     if covered:
@@ -105,10 +96,12 @@ def update(raw, rows, coverage, until, now, physical_limit=MAX_SERIES):
         state['metrics'][metric] = 1
     state['drops'] += dropped
     # Delivery timestamps are monotonic; reject backdated windows at the source.
-    if until < state.get('until', until):
+    if until < state.get('until', until) and not reanchored:
         raise ValueError('canonical window cannot move backwards')
     state['until'] = until
-    state['at'] = max(int(now * 1000), state['at'] + 1)
+    # Gauges may re-anchor delivery time on a real wall correction. Never keep
+    # an accepted bad wall timestamp poisoning later current-window gauges.
+    state['at'] = int(now * 1000) if anomalous else max(int(now * 1000), state['at'] + 1)
     points = []
     def gauge(name, labels, value):
         points.append((PREFIX + name, dict(attributes=[

@@ -73,6 +73,10 @@ def update(raw, observations, physical_limit=PHYSICAL_SERIES):
                                             drops={reason: 0 for reason, _ in DROP_GAUGES})
     if state.get('version') != VERSION:
         raise LegacyHistogramState('unversioned/legacy histogram state is preserved untouched; export refused')
+    from . import export_clock
+    wall_ms = time.time_ns() // 1000000
+    trusted, reanchored, elapsed = export_clock.assess(state, wall_ms / 1000, state['at'] / 1000 if state['at'] else wall_ms / 1000)
+    clock_loss = not trusted or reanchored
     row_counts = {name: sum(json.loads(key)[0] == name for key in state['rows'])
                   for name in ('hermes_latency_seconds', 'hermes_turn_stage_seconds')}
     def drop(reason, name):
@@ -80,7 +84,7 @@ def update(raw, observations, physical_limit=PHYSICAL_SERIES):
         if name == 'hermes_turn_stage_seconds':
             state['drops']['stage_' + reason] += 1
     for name, labels, seconds in observations:
-        if (name not in ('hermes_latency_seconds', 'hermes_turn_stage_seconds')
+        if (clock_loss or name not in ('hermes_latency_seconds', 'hermes_turn_stage_seconds')
                 or not isinstance(seconds, (int, float)) or isinstance(seconds, bool)
                 or not math.isfinite(seconds) or not 0 <= seconds <= MAX_SECONDS):  # > domain: counted loss
             drop('range', name)
@@ -108,7 +112,12 @@ def update(raw, observations, physical_limit=PHYSICAL_SERIES):
             row['buckets'][index] = row['buckets'].get(index, 0) + 1
         row['count'] += 1
         row['sum'] = total
-    state['at'] = max(time.time_ns() // 1000000, state['at'] + 1)
+    if not trusted:
+        # Publish the loss at the held, previously trusted time, not 24h ahead.
+        # A real backwards correction may lower timestamps; counters never reset.
+        state['at'] = min(wall_ms, max(state['at'] + 1, int((state.get('clock_value', state['at'] / 1000) + elapsed) * 1000)))
+    else:
+        state['at'] = wall_ms if reanchored else max(wall_ms, state['at'] + 1)
     points = []
     # Both drop gauges, even on empty ticks: a stable origin with zero defaults.
     gauges = [(name, dict(attributes=[], timeUnixNano=str(state['at'] * 1000000),
