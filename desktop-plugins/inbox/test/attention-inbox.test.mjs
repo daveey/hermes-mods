@@ -1207,3 +1207,191 @@ test('weekly drafts batch UI: parses numbered drafts & threads, supports Yes/No/
   assert.equal(submitBtn.length, 0, 'weekly-submit replaces Approve all only once a selection is made')
   wStore.dispose()
 })
+
+test('AttentionCardDetail, SocialCardView, VetterHistoryPanel, Bar, and Editor opt into text selection and scope Mod+A to each surface', async () => {
+  host.activeConnectionId = () => 'local'
+  host.state.gateways = { get: () => [{ id: 'local', kind: 'local' }] }
+  host.state.focusedStoredSessionId = { get: () => 'prop-sel-1' }
+
+  const store = m.createStore({
+    rest: async path => {
+      if (path === '/items') {
+        return {
+          ok: true,
+          items: [{ session_id: 'prop-sel-1', title: 'Proposal bar item', accept_prompt: 'do it', actions: [{ id: 'edit', label: 'Edit', kind: 'resolve', input: { field: 'text' } }] }],
+          asks: [
+            {
+              ask_id: 'ask-token',
+              card_id: 'c_101',
+              session_id: 'sess-acme',
+              lane: 'default',
+              ask_kind: 'decision',
+              title: 'acme-sdk baseline: supported Python env',
+              situation: 'Acme PR #3 (head 1111111111111111111111111111111111111111) adds pinned setup.',
+              tried: 'Worker rechecked repo secrets, reran CI, and read the logs.',
+              if_skipped: 'Card remains parked waiting on your input.',
+              user_steps: [
+                'Open https://example.com/settings/tokens/new.',
+                'Set secret ACME_READ_TOKEN and click Release.'
+              ],
+              choices: [
+                { id: 'release', label: 'I added ACME_READ_TOKEN - Release', consequence: 'Agent re-runs PR #3 CI', recommended: true },
+                { id: 'drop', label: 'Drop this card', consequence: 'PR #3 stays unmerged' }
+              ]
+            }
+          ],
+          asks_ok: true,
+          social_sessions: []
+        }
+      }
+      return { ok: true }
+    }
+  })
+  await store.refresh()
+  store.$selectedUid.set('ask:ask-token')
+
+  // 1. AttentionCardDetail opts into Hermes Desktop's selectable-text contract + brief column wrap
+  const pageTree = render(m.AttentionInboxPage({ store }))
+  const card = slot(pageTree, 'attention-card-detail')[0]
+  assert.ok(card, 'attention-card-detail renders')
+  assert.equal(card.props['data-selectable-text'], 'true')
+  assert.equal(card.props.style.userSelect, 'text')
+  assert.equal(card.props.style.WebkitUserSelect, 'text')
+  const brief = slot(card, 'attention-brief')[0]
+  for (const col of brief.props.children.filter(Boolean)) {
+    assert.equal(col.props.style.minWidth, 0)
+    assert.equal(col.props.style.overflowWrap, 'anywhere')
+  }
+
+  // 2. SocialCardView, VetterHistoryPanel, Bar, and Editor also opt into selectable text
+  const socialTree = render(m.SocialCardView({
+    item: {
+      type: 'x-reply-draft',
+      fields: {
+        thread: JSON.stringify([{ author: '@bob', text: 'Thread post', target: true }]),
+        option_1: 'Option one text',
+        option_2: 'Option two text'
+      },
+      actions: [
+        { id: 'post', label: 'Post 1', kind: 'prompt' },
+        { id: 'post_2', label: 'Post 2', kind: 'prompt' }
+      ]
+    }
+  }))
+  assert.equal(socialTree.props['data-selectable-text'], 'true')
+  assert.equal(socialTree.props.style.userSelect, 'text')
+
+  const vetTree = render(m.VetterHistoryPanel({ store }))
+  assert.equal(vetTree.props['data-selectable-text'], 'true')
+  assert.equal(vetTree.props.style.userSelect, 'text')
+
+  const barTree = render(m.Bar({ store }))
+  assert.equal(barTree.props['data-selectable-text'], 'true')
+  assert.equal(barTree.props.style.userSelect, 'text')
+  let stopped = 0
+  barTree.props.onMouseDown({ stopPropagation: () => { stopped++ } })
+  assert.equal(stopped, 1, 'Bar stops mousedown propagation so ComposerPrimitive.Root does not cancel text selection')
+
+  const editorTree = render(m.Editor({
+    item: { session_id: 'prop-sel-1', type_label: 'Draft' },
+    action: { id: 'edit', label: 'Edit', input: { max: 280 } },
+    value: 'hello',
+    disabled: false,
+    onChange: () => {},
+    onSave: () => {},
+    onCancel: () => {}
+  }))
+  assert.equal(editorTree.props['data-selectable-text'], 'true')
+  assert.equal(editorTree.props.style.userSelect, 'text')
+
+  // 3. Injected style sheet covers selectable slots while keeping buttons/kbd non-selectable
+  const fakeHead = { children: [], querySelector: () => null, appendChild(el) { this.children.push(el) } }
+  const prevDoc = globalThis.document
+  const prevWin = globalThis.window
+  try {
+    const selectedNodes = []
+    const stageCardNode = { id: 'stage-card' }
+    globalThis.document = {
+      head: fakeHead,
+      createElement: tag => ({ tag, dataset: {}, setAttribute(k, v) { this[k] = v }, remove() {} }),
+      createRange: () => ({
+        node: null,
+        selectNodeContents(n) { this.node = n }
+      })
+    }
+    globalThis.window = {
+      getSelection: () => ({
+        removeAllRanges() {},
+        addRange(r) { selectedNodes.push(r.node) }
+      })
+    }
+    const styleEl = m.syncVetterStyle(true)
+    assert.match(styleEl.textContent, /\[data-slot="attention-card-detail"\].*user-select:text/)
+    assert.match(styleEl.textContent, /\[data-slot="attention-card-detail"\] button:not\(\[data-slot="social-option"\]\).*user-select:none/)
+
+    // 4. Mod+A on non-editable page target selects only the Attention Inbox stage card
+    let prevented = false
+    pageTree.props.onKeyDown({
+      key: 'a',
+      metaKey: true,
+      ctrlKey: false,
+      altKey: false,
+      shiftKey: false,
+      defaultPrevented: false,
+      target: { tagName: 'DIV' },
+      currentTarget: {
+        querySelector: sel => sel.includes('attention-card-detail') ? stageCardNode : null
+      },
+      preventDefault: () => { prevented = true }
+    })
+    assert.equal(prevented, true, 'Mod+A prevents global window select-all when Attention Inbox handles it')
+    assert.deepEqual(selectedNodes, [stageCardNode])
+
+    // 5. Independently mounted surfaces (Bar, SocialCardView, VetterHistoryPanel, Editor) also scope Mod+A to themselves
+    for (const [label, surfaceNode] of [
+      ['bar', barTree],
+      ['social', socialTree],
+      ['vetter', vetTree],
+      ['editor', editorTree]
+    ]) {
+      const mountEl = { id: `mount-${label}` }
+      let surfPrevented = false
+      surfaceNode.props.onKeyDown({
+        key: 'a',
+        metaKey: true,
+        ctrlKey: false,
+        altKey: false,
+        shiftKey: false,
+        defaultPrevented: false,
+        target: { tagName: 'SPAN' },
+        currentTarget: mountEl,
+        preventDefault: () => { surfPrevented = true }
+      })
+      assert.equal(surfPrevented, true, `${label} scopes Mod+A on non-editable text`)
+      assert.equal(selectedNodes.at(-1), mountEl)
+    }
+
+    // Mod+A inside an <input> must NOT be hijacked by page or surface handlers
+    const countBefore = selectedNodes.length
+    for (const tree of [pageTree, barTree, vetTree, editorTree]) {
+      let inputPrevented = false
+      tree.props.onKeyDown({
+        key: 'a',
+        metaKey: true,
+        ctrlKey: false,
+        altKey: false,
+        shiftKey: false,
+        defaultPrevented: false,
+        target: { tagName: 'INPUT' },
+        currentTarget: { id: 'any', querySelector: () => stageCardNode },
+        preventDefault: () => { inputPrevented = true }
+      })
+      assert.equal(inputPrevented, false, 'Mod+A inside <input> leaves native input select-all intact')
+    }
+    assert.equal(selectedNodes.length, countBefore)
+  } finally {
+    globalThis.document = prevDoc
+    globalThis.window = prevWin
+    store.dispose()
+  }
+})

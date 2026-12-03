@@ -91,7 +91,11 @@ const VETTER_CHIP_CSS = [
   `.hermes-vet-dot[data-health="degraded"]{background:#f59e0b}`,
   `.hermes-vet-dot[data-health="unhealthy"]{background:#ef4444}`,
   `.hermes-vet-spark{display:inline-block;vertical-align:middle;color:var(--accent, #22c55e);opacity:0.9}`,
-  `.hermes-vet-queue{color:#f59e0b;font-weight:600}`
+  `.hermes-vet-queue{color:#f59e0b;font-weight:600}`,
+  // Hermes Desktop sets `body { -webkit-user-select: none; user-select: none }` app-wide.
+  // Opt readable Inbox surfaces back into text selection while keeping action buttons/kbd chrome non-selectable.
+  `[data-slot="attention-card-detail"],[data-slot="attention-card-detail"] *,[data-slot="social-card"],[data-slot="social-card"] *,[data-slot="vetter-history-panel"],[data-slot="vetter-history-panel"] *,[data-slot="inbox-bar"],[data-slot="inbox-bar"] *,[data-slot="inbox-editor"],[data-slot="inbox-editor"] *{-webkit-user-select:text;user-select:text}`,
+  `[data-slot="attention-card-detail"] button:not([data-slot="social-option"]),[data-slot="attention-card-detail"] button:not([data-slot="social-option"]) *,[data-slot="attention-card-detail"] [role="button"],[data-slot="attention-card-detail"] [role="button"] *,[data-slot="attention-card-detail"] kbd,[data-slot="social-card"] button:not([data-slot="social-option"]),[data-slot="social-card"] button:not([data-slot="social-option"]) *,[data-slot="vetter-history-panel"] button:not([data-action="vetter-toggle-row"]),[data-slot="vetter-history-panel"] button:not([data-action="vetter-toggle-row"]) *,[data-slot="inbox-bar"] button,[data-slot="inbox-bar"] button *,[data-slot="inbox-editor"] button,[data-slot="inbox-editor"] button *{-webkit-user-select:none;user-select:none}`
 ].join('')
 
 export function syncVetterStyle(enabled) {
@@ -409,6 +413,49 @@ export function actionKeyDigit(e) {
 
 const isEditable = el =>
   !!el && (!!el.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(str(el.tagName)))
+
+// ComposerPrimitive.Root cancels left mousedown on non-interactive children (`preventDefault` + focus editor).
+// Stop propagation at composer-mounted frames so text inside them stays drag-selectable.
+export const keepTextSelectable = e => { e?.stopPropagation?.() }
+
+/** True when the user dragged a non-empty text selection inside `e.currentTarget` (suppress accidental click-toggle). */
+function hasSelectionWithin(e) {
+  if (!e || typeof window === 'undefined' || typeof window.getSelection !== 'function') return false
+  const sel = window.getSelection()
+  if (!sel || sel.isCollapsed || !str(sel).trim()) return false
+  const root = e.currentTarget
+  if (!root || typeof root.contains !== 'function') return false
+  return Boolean((sel.anchorNode && root.contains(sel.anchorNode)) || (sel.focusNode && root.contains(sel.focusNode)))
+}
+
+/** Select all readable text inside `scope`. */
+export function selectElementText(scope) {
+  if (!scope || typeof window === 'undefined' || typeof window.getSelection !== 'function') return false
+  if (typeof document === 'undefined' || typeof document.createRange !== 'function') return false
+  const sel = window.getSelection()
+  if (!sel) return false
+  const range = document.createRange()
+  range.selectNodeContents(scope)
+  sel.removeAllRanges()
+  sel.addRange(range)
+  return true
+}
+
+/** Select all readable card text inside the active Attention Inbox stage or stream container. */
+export function selectAttentionStageText(pageEl) {
+  if (!pageEl || typeof pageEl.querySelector !== 'function') return false
+  const scope = pageEl.querySelector('[data-slot="attention-stage"] [data-slot="attention-card-detail"], [data-slot="attention-stream-view"]')
+    || pageEl.querySelector('[data-slot="attention-stage"]')
+  return selectElementText(scope)
+}
+
+/** Scope Mod+A (when not inside an editable input/textarea) to `e.currentTarget`. */
+export function onScopedSelectAllKeyDown(e) {
+  if (!e || e.defaultPrevented) return
+  if ((e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey && str(e.key).toLowerCase() === 'a' && !isEditable(e.target)) {
+    if (selectElementText(e.currentTarget)) e.preventDefault()
+  }
+}
 
 const isInteractiveTarget = el => {
   if (isEditable(el)) return true
@@ -2917,6 +2964,11 @@ export function Editor({ item, action, value, disabled, onChange, onSave, onCanc
       })
   return jsxs('div', {
     'data-slot': 'inbox-editor',
+    'data-selectable-text': 'true',
+    tabIndex: -1,
+    onMouseDown: keepTextSelectable,
+    onKeyDown: onScopedSelectAllKeyDown,
+    style: { userSelect: 'text', WebkitUserSelect: 'text', outline: 'none' },
     className: 'flex w-full flex-col gap-1 px-2 pb-1.5 pt-1 text-[0.75rem]',
     children: [
       jsx('span', { className: 'text-(--ui-text-tertiary)', children: `${action.label}${item.type_label ? ` · ${item.type_label}` : ''}` }),
@@ -2972,6 +3024,11 @@ export function Bar({ store }) {
   const label = item.type_label && item.type !== 'default' ? item.type_label : 'Inbox proposal'
   return jsxs('div', {
     'data-slot': 'inbox-bar',
+    'data-selectable-text': 'true',
+    tabIndex: -1,
+    onMouseDown: keepTextSelectable,
+    onKeyDown: onScopedSelectAllKeyDown,
+    style: { userSelect: 'text', WebkitUserSelect: 'text', outline: 'none' },
     className: 'flex w-full flex-wrap items-center gap-2 px-2 pb-1.5 pt-1 text-[0.75rem]',
     children: [
       jsx('span', { className: 'codicon codicon-inbox', style: { color: 'var(--accent)' }, 'aria-hidden': true }),
@@ -3002,7 +3059,7 @@ const C = {
   target: '#f0b429'
 }
 const SC = {
-  card: { maxWidth: 680, margin: '4px 0 8px', fontSize: '0.875rem', lineHeight: 1.45 },
+  card: { maxWidth: 680, margin: '4px 0 8px', fontSize: '0.875rem', lineHeight: 1.45, userSelect: 'text', WebkitUserSelect: 'text' },
   head: { display: 'flex', gap: 6, alignItems: 'baseline', fontSize: '0.75rem', color: C.muted, marginBottom: 8 },
   kind: { color: 'var(--foreground)', fontWeight: 600 },
   summary: { margin: '0 0 10px' },
@@ -3023,7 +3080,7 @@ const SC = {
   bh: { display: 'flex', gap: 8, alignItems: 'center', fontSize: '0.6875rem', color: C.muted, marginBottom: 2 },
   link: { marginLeft: 'auto', color: C.muted, textDecoration: 'none' },
   sec: { margin: '14px 0 6px', fontSize: '0.6875rem', letterSpacing: '0.07em', textTransform: 'uppercase', color: C.muted },
-  opt: on => ({ display: 'flex', width: '100%', gap: 10, alignItems: 'flex-start', textAlign: 'left', font: 'inherit', color: 'inherit', border: `1px solid ${on ? C.accent : C.border}`, background: on ? 'color-mix(in srgb, var(--accent) 8%, transparent)' : 'transparent', borderRadius: 10, padding: '8px 12px', cursor: 'pointer', marginBottom: 6 }),
+  opt: on => ({ display: 'flex', width: '100%', gap: 10, alignItems: 'flex-start', textAlign: 'left', font: 'inherit', color: 'inherit', border: `1px solid ${on ? C.accent : C.border}`, background: on ? 'color-mix(in srgb, var(--accent) 8%, transparent)' : 'transparent', borderRadius: 10, padding: '8px 12px', cursor: 'pointer', marginBottom: 6, userSelect: 'text', WebkitUserSelect: 'text' }),
   num: on => ({ flex: 'none', width: 20, height: 20, borderRadius: '50%', display: 'grid', placeItems: 'center', fontSize: '0.6875rem', border: `1px solid ${on ? C.accent : C.muted}`, background: on ? C.accent : 'transparent', color: on ? 'var(--accent-foreground, white)' : C.muted }),
   angle: on => ({ display: 'block', fontSize: '0.75rem', fontWeight: 600, color: on ? C.accent : C.muted }),
   count: { flex: 'none', fontSize: '0.6875rem', color: C.muted, fontVariantNumeric: 'tabular-nums' },
@@ -3106,7 +3163,10 @@ export function SocialCardView({ item, selected, onSelect, maxChars }) {
                 'data-option': String(o.n),
                 'aria-pressed': on ? 'true' : 'false',
                 style: SC.opt(on),
-                onClick: () => onSelect && onSelect(o.n),
+                onClick: e => {
+                  if (hasSelectionWithin(e)) return
+                  onSelect && onSelect(o.n)
+                },
                 children: [
                   jsx('span', { style: SC.num(on), children: String(o.n) }),
                   jsxs('span', { style: { flex: 1 }, children: [o.angle ? jsx('span', { style: SC.angle(on), children: o.angle }) : null, jsx('span', { children: o.text })] }),
@@ -3138,7 +3198,14 @@ export function SocialCardView({ item, selected, onSelect, maxChars }) {
         })
       : null
   ]
-  return jsx('div', { 'data-slot': 'social-card', style: SC.card, children })
+  return jsx('div', {
+    'data-slot': 'social-card',
+    'data-selectable-text': 'true',
+    tabIndex: -1,
+    onKeyDown: onScopedSelectAllKeyDown,
+    style: { ...SC.card, outline: 'none' },
+    children
+  })
 }
 
 export function SocialCard({ store, attrs, sessionId }) {
@@ -3246,7 +3313,10 @@ const AI_STYLES = {
     background: 'color-mix(in srgb, var(--foreground) 2%, transparent)',
     display: 'flex',
     flexDirection: 'column',
-    gap: 12
+    gap: 12,
+    overflowWrap: 'anywhere',
+    userSelect: 'text',
+    WebkitUserSelect: 'text'
   },
   recommended: {
     padding: '10px 12px',
@@ -3265,6 +3335,10 @@ const AI_STYLES = {
     borderRadius: 10,
     border: `1px solid ${C.border}`,
     background: 'color-mix(in srgb, var(--foreground) 3%, transparent)'
+  },
+  briefCol: {
+    minWidth: 0,
+    overflowWrap: 'anywhere'
   },
   briefLabel: {
     fontSize: '0.6875rem',
@@ -4527,6 +4601,7 @@ export function AttentionCardDetail({ store, entry }) {
 
   return jsxs('article', {
     'data-slot': 'attention-card-detail',
+    'data-selectable-text': 'true',
     'data-uid': entry.uid,
     'data-category': entry.category,
     style: AI_STYLES.card,
@@ -4624,7 +4699,8 @@ export function AttentionCardDetail({ store, entry }) {
               flexDirection: 'column',
               gap: 6,
               fontSize: '0.8125rem',
-              lineHeight: 1.45
+              lineHeight: 1.45,
+              overflowWrap: 'anywhere'
             },
             children: [
               jsx('div', {
@@ -4665,6 +4741,7 @@ export function AttentionCardDetail({ store, entry }) {
         style: AI_STYLES.brief,
         children: [
           jsxs('div', {
+            style: AI_STYLES.briefCol,
             children: [
               jsx('div', { style: AI_STYLES.briefLabel, children: 'Situation' }),
               jsx('div', { style: { whiteSpace: 'pre-wrap' }, children: entry.situation })
@@ -4672,6 +4749,7 @@ export function AttentionCardDetail({ store, entry }) {
           }),
           entry.tried
             ? jsxs('div', {
+                style: AI_STYLES.briefCol,
                 children: [
                   jsx('div', { style: AI_STYLES.briefLabel, children: 'What Hermes Already Tried' }),
                   jsx('div', { style: { whiteSpace: 'pre-wrap' }, children: entry.tried })
@@ -4679,6 +4757,7 @@ export function AttentionCardDetail({ store, entry }) {
               })
             : null,
           jsxs('div', {
+            style: AI_STYLES.briefCol,
             children: [
               jsx('div', { style: AI_STYLES.briefLabel, children: 'If skipped' }),
               jsx('div', { style: { whiteSpace: 'pre-wrap' }, children: entry.ifSkipped })
@@ -4809,7 +4888,12 @@ export function AttentionInboxPage({ store }) {
   const activeEntry = filtered.find(e => e.uid === selectedUid) || filtered[0] || null
 
   const onPageKeyDown = e => {
-    if (!e || e.defaultPrevented || e.metaKey || e.ctrlKey || e.altKey) return
+    if (!e || e.defaultPrevented) return
+    if ((e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey && str(e.key).toLowerCase() === 'a' && !isEditable(e.target)) {
+      if (selectAttentionStageText(e.currentTarget)) e.preventDefault()
+      return
+    }
+    if (e.metaKey || e.ctrlKey || e.altKey) return
     if (isInteractiveTarget(e.target)) return
     if (!filtered.length) return
     const idx = activeEntry ? filtered.findIndex(x => x.uid === activeEntry.uid) : 0
@@ -5180,13 +5264,19 @@ export function VetterHistoryPanel({ store }) {
 
   return jsxs('div', {
     'data-slot': 'vetter-history-panel',
+    'data-selectable-text': 'true',
+    tabIndex: -1,
+    onKeyDown: onScopedSelectAllKeyDown,
     style: {
       display: 'flex',
       flexDirection: 'column',
       gap: 10,
       padding: 12,
       fontSize: '0.8125rem',
-      color: 'var(--foreground)'
+      color: 'var(--foreground)',
+      userSelect: 'text',
+      WebkitUserSelect: 'text',
+      outline: 'none'
     },
     children: [
       // Header + Range Selector
@@ -5395,7 +5485,10 @@ export function VetterHistoryPanel({ store }) {
                             type: 'button',
                             'data-action': 'vetter-toggle-row',
                             'aria-expanded': expanded ? 'true' : 'false',
-                            onClick: () => store.toggleVettingRow(runId),
+                            onClick: e => {
+                              if (hasSelectionWithin(e)) return
+                              store.toggleVettingRow(runId)
+                            },
                             style: {
                               flex: 1,
                               minWidth: 0,
@@ -5407,7 +5500,9 @@ export function VetterHistoryPanel({ store }) {
                               color: 'inherit',
                               display: 'flex',
                               flexDirection: 'column',
-                              gap: 3
+                              gap: 3,
+                              userSelect: 'text',
+                              WebkitUserSelect: 'text'
                             },
                             children: [
                               jsxs('div', {
