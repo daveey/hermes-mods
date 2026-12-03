@@ -13,6 +13,9 @@ POST /items/{sid}/archive[?profile=p]  archive the session (outcome 'archived')
 POST /items/{sid}/junk[?profile=p]     archive + mute the poster family + file a five-whys card
 POST /decide                     proxy human ask decision to Aurora CP
 POST /card-action                proxy human card action (release/retry/archive/undefer) to Aurora CP
+GET  /vetting/summary            proxy auto-vetter summary metrics to Aurora CP
+GET  /vetting/history            proxy auto-vetter run history to Aurora CP
+POST /vetting/{run_id}/feedback  proxy human spot-check feedback to Aurora CP
 GET  /peek?session=S[&profile=p] {ok, session_id, messages:[...]} last 8 user/assistant messages
 GET  /outcome?key=K[&profile=p]  {found, state, outcome, value, fields, at, session_id, type, task}
 GET  /types[?profile=p]          {types:[...]}
@@ -40,6 +43,7 @@ import os
 import socket
 import sys
 import threading
+import urllib.parse
 from pathlib import Path
 from typing import Any, Dict, Optional
 
@@ -608,6 +612,114 @@ async def card_action(payload: Dict[str, Any] = Body(...), profile: Optional[str
         return await asyncio.to_thread(_submit)
     finally:
         await _changed()
+
+
+def _aurora_vetting_client(home: Path):
+    aa = _aurora_asks()
+    if not aa.is_configured(home=home):
+        raise HTTPException(status_code=503, detail="Aurora Control Plane is not configured")
+    return aa, aa.default_client(home=home)
+
+
+@router.get("/vetting/summary")
+async def vetting_summary(range: str = "6h", profile: Optional[str] = None) -> Dict[str, Any]:
+    """Proxy GET /v1/vetting/summary to Aurora Control Plane."""
+    inbox = _inbox(profile)
+    rng = str(range or "6h").strip() or "6h"
+
+    def _fetch():
+        aa, client = _aurora_vetting_client(inbox.home)
+        try:
+            res = client._request("GET", "/v1/vetting/summary", query={"range": rng})
+        except aa.AuroraAsksError as exc:
+            code = exc.status if (exc.status is not None and 400 <= exc.status < 500) else 502
+            raise HTTPException(status_code=code, detail=str(exc)) from exc
+        if not isinstance(res, dict):
+            raise HTTPException(status_code=502, detail="Unexpected vetting summary response from Aurora CP")
+        return res
+
+    return await asyncio.to_thread(_fetch)
+
+
+@router.get("/vetting/history")
+async def vetting_history(
+    filter: Optional[str] = None,
+    card_id: Optional[str] = None,
+    range: Optional[str] = None,
+    limit: int = 50,
+    offset: Optional[int] = None,
+    profile: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Proxy GET /v1/vetting/history to Aurora Control Plane."""
+    inbox = _inbox(profile)
+    query: Dict[str, Any] = {"limit": max(1, min(int(limit or 50), 200))}
+    if filter and str(filter).strip() and str(filter).strip().lower() != "all":
+        query["filter"] = str(filter).strip()
+    if card_id and str(card_id).strip():
+        query["card_id"] = str(card_id).strip()
+    if range and str(range).strip():
+        query["range"] = str(range).strip()
+    if offset is not None and int(offset) >= 0:
+        query["offset"] = int(offset)
+
+    def _fetch():
+        aa, client = _aurora_vetting_client(inbox.home)
+        try:
+            res = client._request("GET", "/v1/vetting/history", query=query)
+        except aa.AuroraAsksError as exc:
+            code = exc.status if (exc.status is not None and 400 <= exc.status < 500) else 502
+            raise HTTPException(status_code=code, detail=str(exc)) from exc
+        if isinstance(res, list):
+            return {"runs": res, "items": res}
+        if not isinstance(res, dict):
+            raise HTTPException(status_code=502, detail="Unexpected vetting history response from Aurora CP")
+        return res
+
+    return await asyncio.to_thread(_fetch)
+
+
+@router.post("/vetting/{run_id}/feedback")
+async def vetting_feedback(
+    run_id: str,
+    payload: Dict[str, Any] = Body(...),
+    profile: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Proxy POST /v1/vetting/{run_id}/feedback to Aurora Control Plane."""
+    rid = str(run_id or "").strip()
+    if not rid:
+        raise HTTPException(status_code=400, detail="run_id is required")
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="payload must be an object")
+    verdict = str(payload.get("verdict") or "").strip().lower()
+    if verdict not in ("agree", "disagree"):
+        raise HTTPException(status_code=400, detail=f"Unsupported feedback verdict: {payload.get('verdict')}")
+    body: Dict[str, Any] = {"verdict": verdict, "actor": "human:desktop"}
+    if payload.get("note") is not None:
+        note = str(payload.get("note")).strip()
+        if note:
+            body["note"] = note
+    recall = bool(payload.get("recall_to_inbox"))
+    if recall or "recall_to_inbox" in payload:
+        body["recall_to_inbox"] = recall
+    inbox = _inbox(profile)
+
+    def _submit():
+        aa, client = _aurora_vetting_client(inbox.home)
+        path = f"/v1/vetting/{urllib.parse.quote(rid, safe='')}/feedback"
+        try:
+            res = client._request("POST", path, body=body)
+        except aa.AuroraAsksError as exc:
+            code = exc.status if (exc.status is not None and 400 <= exc.status < 500) else 502
+            raise HTTPException(status_code=code, detail=str(exc)) from exc
+        if not isinstance(res, dict):
+            raise HTTPException(status_code=502, detail="Unexpected Aurora CP vetting feedback payload")
+        return res
+
+    try:
+        return await asyncio.to_thread(_submit)
+    finally:
+        if recall:
+            await _changed()
 
 
 @router.get("/peek")
