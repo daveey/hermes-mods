@@ -933,15 +933,10 @@ function normalizeAskEntry(ask) {
 
   const ifSkipped = cleanAskText(ask.if_skipped || ask.archive_effect || 'Card remains parked waiting on your input.')
   const command = str(ask.command || ask.step_command || ask.context?.command || '').trim()
-  const rawStepsArr = Array.isArray(ask.steps)
-    ? ask.steps
-    : Array.isArray(ask.context?.steps)
-      ? ask.context.steps
-      : Array.isArray(ask.user_steps)
-        ? ask.user_steps
-        : Array.isArray(ask.context?.user_steps)
-          ? ask.context.user_steps
-          : []
+  const rawStepsArr =
+    [ask.steps, ask.context?.steps, ask.user_steps, ask.context?.user_steps].find(
+      arr => Array.isArray(arr) && arr.length > 0
+    ) || []
   const explicitStepList = rawStepsArr
     .map(s => (typeof s === 'string' ? s : str(s?.text || s?.step || s?.label || '')))
     .map(s => cleanAskText(s).replace(/^\s*(?:\d+[.)]\s+|[-*•]\s+)/, '').trim())
@@ -958,9 +953,11 @@ function normalizeAskEntry(ask) {
     explicitInstructions ||
     (explicitStepList.length ? explicitStepList.map((s, i) => `${i + 1}. ${s}`).join('\n') : '') ||
     (isHandsOn && question ? question : '')
-  const parsedNumberedSteps = !explicitStepList.length && stepInstructions
+  const actionQuestion = !stepInstructions && questionDistinctFromBrief ? question : ''
+  const numberedSource = stepInstructions || actionQuestion
+  const parsedNumberedSteps = !explicitStepList.length && numberedSource
     ? (() => {
-        const lines = stepInstructions.split(/\r?\n/).map(l => l.trim()).filter(Boolean)
+        const lines = numberedSource.split(/\r?\n/).map(l => l.trim()).filter(Boolean)
         if (lines.length >= 2 && lines.every(l => /^(?:\d+[.)]\s+|[-*•]\s+)/.test(l))) {
           return lines.map(l => l.replace(/^(?:\d+[.)]\s+|[-*•]\s+)/, '').trim()).filter(Boolean)
         }
@@ -968,7 +965,6 @@ function normalizeAskEntry(ask) {
       })()
     : []
   const stepList = explicitStepList.length ? explicitStepList : parsedNumberedSteps
-  const actionQuestion = !stepInstructions && questionDistinctFromBrief ? question : ''
   const workerSessionId = str(ask.worker_session_id || '').trim() || null
   const peekSessionId = str(ask.peek_session_id || workerSessionId || sessionId).trim()
   const updatedAt = toUnixSec(ask.updated_at ?? ask.created_at)
