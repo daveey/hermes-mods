@@ -62,6 +62,41 @@ def test_runtime_bootstrap_without_core_fails_before_collection(tmp_path):
     assert not list(tmp_path.iterdir())
 
 
+def test_production_launcher_collects_without_optional_repair_module(tmp_path):
+    from plugins.runners.tests.test_supervisor import files, GATEWAY
+    from plugins.runners.service import Service
+    cfg, config, private = files(tmp_path)
+    cfg['features']['repair_sessions'] = True
+    config.write_text(json.dumps(cfg))
+    root = tmp_path / 'core'
+    sources = {
+        'pm/__init__.py': '',
+        'pm/environments.py': 'def activate_dependencies(root): pass\n',
+        'hermes_state.py': 'class SessionDB:\n def __init__(self, **kw): raise AssertionError("no session store needed")\n',
+        'hermes_cli/__init__.py': '',
+        'hermes_cli/profiles.py': 'def get_profile_dir(profile): raise AssertionError("no profile lookup needed")\n',
+        'gateway/__init__.py': '',
+        'gateway/hosted_rooms.py': 'def local_authority_gateway_id(): return "example-authority"\n',
+    }
+    for name, source in sources.items():
+        target = root / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(source)
+    script = Path(collector.__file__).with_name('runtime_collector.py')
+    # The real isolated launcher, supervisor and repair domain; no provider scopes.
+    # Startup delay is the production restart-pacing guard, not bypassed by this test.
+    result = subprocess.run([sys.executable, '-I', str(script), '--core-root', str(root),
+        '--config', str(config), '--runtime', str(private), '--state-dir', str(tmp_path / 'state'),
+        '--owner-gateway-id', GATEWAY, '--owner-profile', 'example', '--owner-epoch', '1', '--once'],
+        capture_output=True, text=True, timeout=60)
+    assert result.returncode == 0, result.stderr
+    assert Service(tmp_path / 'state/state.sqlite', cfg).inventory()['meta']['observed_at'] is not None
+    check = subprocess.run([sys.executable, '-I', str(script), '--core-root', str(root), '--check-core'],
+                           capture_output=True, text=True)
+    assert check.returncode == 1
+    assert check.stderr.strip() == 'repair_core_unavailable'
+
+
 @pytest.mark.parametrize('exception', ['RuntimeError', 'SystemExit'])
 def test_activation_failure_never_leaks_output_or_runs_full_bootstrap(tmp_path, exception):
     (tmp_path / 'pm').mkdir()

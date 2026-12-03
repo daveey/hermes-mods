@@ -41,24 +41,31 @@ class StatusOnlyCore:
 
 @contextmanager
 def repair_reconciler(service):
-    """Open exactly the configured owner's canonical SessionDB, never plugin DB."""
-    from hermes_cli.profiles import get_profile_dir
-    from hermes_state import SessionDB
+    """Open the owner's canonical session store only when a repair needs status.
+
+    Empty repair ledgers and inventory/verification collection need no legacy
+    session-start API. Missing receipts still fail closed when actually queried.
+    """
     from .repairs import RepairService, core_gateway_id
 
     profile = service.config['owner_profile']
-    path = Path(get_profile_dir(profile)) / 'state.db'
-    if not path.is_file():
-        raise RuntimeError('repair_session_store_unavailable')
-    db = SessionDB(db_path=path)
+    db = None
+    core = None
     repairs = None
     try:
         authority = core_gateway_id()
-        core = StatusOnlyCore(db, authority, profile)
-
         def factory(requested):
+            nonlocal db, core
             if requested != profile:
                 raise ValueError('owner_conflict')
+            if core is None:
+                from hermes_cli.profiles import get_profile_dir
+                from hermes_state import SessionDB
+                path = Path(get_profile_dir(profile)) / 'state.db'
+                if not path.is_file():
+                    raise RuntimeError('repair_session_store_unavailable')
+                db = SessionDB(db_path=path)
+                core = StatusOnlyCore(db, authority, profile)
             return core
 
         repairs = RepairService(service, core_factory=factory, core_gateway=authority)
@@ -68,4 +75,5 @@ def repair_reconciler(service):
             if repairs is not None:
                 repairs.close()
         finally:
-            db.close()
+            if db is not None:
+                db.close()

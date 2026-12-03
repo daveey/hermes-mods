@@ -66,6 +66,46 @@ def test_reconcile_failure_retries_without_advancing_clock(tmp_path):
         assert repairs.reconcile_all.call_count == 2
 
 
+@pytest.mark.parametrize('reason', ['repair_core_unavailable', 'repair_session_store_unavailable'])
+def test_missing_receipt_reader_keeps_inventory_and_reservations(tmp_path, caplog, reason):
+    cfg = config()
+    cfg['features']['repair_sessions'] = True
+    repairs = Mock()
+    repairs.reconcile_all.side_effect = RuntimeError(reason)
+    repairs.verification_targets.return_value = []
+    now = [0]
+    with Store(tmp_path / 'state.sqlite') as store:
+        collector = Collector(store, cfg, Adapter(), clock=lambda: 1000,
+                              monotonic=lambda: now[0], repair_service=repairs)
+        snapshot = collector.tick()
+        collector.tick()
+        now[0] = 30
+        collector.tick()
+        assert snapshot['at'] == 1000
+        assert repairs.reconcile_all.call_count == 2
+        repairs.reconcile_verifications.assert_called()
+        repairs.start.assert_not_called()
+        repairs._unknown.assert_not_called()
+        repairs._update_record.assert_not_called()
+        assert f'repair_reconciliation_unavailable:{reason}' in caplog.text
+
+
+def test_empty_repair_ledger_does_not_open_session_store(monkeypatch, tmp_path):
+    from plugins.runners import repairs as module
+    from plugins.runners.repair_status import repair_reconciler
+    from plugins.runners.service import Service
+    monkeypatch.setattr(module, 'core_gateway_id', lambda: 'example-gateway')
+    cfg = config()
+    cfg['features']['repair_sessions'] = True
+    service = Service(tmp_path / 'state.sqlite', cfg)
+    # No core on sys.path is needed: the real repair domain reads its empty
+    # ledger, and the real collector still commits inventory and verification.
+    with repair_reconciler(service) as repairs:
+        with Store(service.path) as store:
+            assert Collector(store, cfg, Adapter(), repair_service=repairs).tick()['at']
+    assert not (tmp_path / 'state.db').exists()
+
+
 def test_diagnosis_flag_allowed_but_mutation_refused():
     cfg = config()
     cfg['features']['repair_sessions'] = True
@@ -114,10 +154,11 @@ def test_missing_canonical_db_never_created(monkeypatch, tmp_path, core_path):
     from plugins.runners.repair_status import repair_reconciler
     from hermes_cli import profiles
     monkeypatch.setattr(profiles, 'get_profile_dir', lambda _: tmp_path / 'absent')
-    service = SimpleNamespace(config=config())
+    from plugins.runners.service import Service
+    service = Service(tmp_path / 'state.sqlite', config())
     with pytest.raises(RuntimeError, match='repair_session_store_unavailable'):
-        with repair_reconciler(service):
-            pytest.fail('opened absent database')
+        with repair_reconciler(service) as repairs:
+            repairs.core_factory(service.config['owner_profile'])
     assert not (tmp_path / 'absent').exists()
 
 
