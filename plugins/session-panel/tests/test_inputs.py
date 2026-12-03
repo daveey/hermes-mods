@@ -143,3 +143,55 @@ def test_process_inputs_and_read_forward_started_at(tmp_path, monkeypatch):
         r.close()
     proc_res = inputs.process_inputs('chat', ['chat'], 'default')
     assert proc_res[0]['started_at'] == 1700000123.5
+
+
+def test_absent_activity_modules_do_not_record_input_errors_but_runtime_errors_do(tmp_path, monkeypatch):
+    class Service:
+        def start_refresh(self):
+            pass
+
+        def inventory(self, **kw):
+            return {'gateway_id': 'g', 'machines': []}
+
+    monkeypatch.setitem(
+        sys.modules,
+        '_session_panel_rentals_api',
+        types.SimpleNamespace(_plugin=lambda: types.SimpleNamespace(get_service=Service)),
+    )
+    # Simulate Strangler-Fig Aurora cutover (#5059): activity modules do not exist in hermes_cli.
+    monkeypatch.setitem(sys.modules, 'hermes_cli.subagent_session_activity', None)
+    monkeypatch.setitem(sys.modules, 'hermes_cli.process_session_activity', None)
+
+    r = Reader(tmp_path)
+    try:
+        absent_res = inputs.read(r, 'chat', ['chat'])
+        assert 'subagent_session_activity unavailable' not in absent_res['input_errors']
+        assert 'process_session_activity unavailable' not in absent_res['input_errors']
+        assert absent_res['input_errors'] == []
+    finally:
+        r.close()
+
+    # Installed modules whose annotate_* raises at runtime still record `<name> unavailable`.
+    def broken_sub(rows):
+        raise RuntimeError('subagent probe failed')
+
+    def broken_proc(rows):
+        raise RuntimeError('process probe failed')
+
+    monkeypatch.setitem(
+        sys.modules,
+        'hermes_cli.subagent_session_activity',
+        types.SimpleNamespace(annotate_subagent_activity=broken_sub),
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        'hermes_cli.process_session_activity',
+        types.SimpleNamespace(annotate_background_activity=broken_proc),
+    )
+    r2 = Reader(tmp_path)
+    try:
+        err_res = inputs.read(r2, 'chat', ['chat'])
+        assert 'subagent_session_activity unavailable' in err_res['input_errors']
+        assert 'process_session_activity unavailable' in err_res['input_errors']
+    finally:
+        r2.close()

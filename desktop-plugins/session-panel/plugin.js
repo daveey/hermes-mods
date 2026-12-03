@@ -1492,13 +1492,15 @@ export function renderModel(model, { onChoose, onReply, onRetry, onAction, onRes
     const hasAttn = subtreeNeedsAttention(entry)
     return activeFilter === 'attention' ? hasAttn : !hasAttn
   }
-  const momentumStrip = !collapsed && allTotal > 0 && (() => {
+  const momentumStrip = !collapsed && allTotal > 0 && (openTotal > 0 || state === 'done' || state === 'idle') && (() => {
     const pct = n => `${Math.max(0, Math.min(100, (n / allTotal) * 100)).toFixed(1)}%`
+    const headerDecisionPending = openTotal > 0 && !needsYouCount && (state === 'decision' || state === 'needs-you')
     const verdictParts = []
     if (needsYouCount) verdictParts.push(`${needsYouCount} needs you`)
+    else if (headerDecisionPending) verdictParts.push('Decision pending')
     if (liveLooping) verdictParts.push(`↻ ${liveLooping} looping`)
     if (liveStalled) verdictParts.push(`⚠ ${liveStalled} stalled`)
-    const verdictColor = (needsYouCount || liveLooping) ? ALERT_TEXT
+    const verdictColor = (needsYouCount || headerDecisionPending || liveLooping) ? ALERT_TEXT
       : liveStalled ? SECTION_COLOR.waiting
       : healthyRunning ? SECTION_COLOR.ready
       : DELIVERY_COLOR

@@ -99,3 +99,32 @@ def test_needs_context_is_visible_but_cannot_approve():
     row, = model.reduce_panel(b, now=NOW)['sections']['needs_you']
     assert row['title'] == QUESTION and not row['actions']
     assert all(o['choice_id'] is None for o in row['options'])
+
+
+def test_runtime_only_input_errors_preserve_unmatched_control_questions():
+    b = source()
+    b['input_errors'] = [
+        'rentals unavailable',
+        'subagent_session_activity unavailable',
+        'process_session_activity unavailable',
+        'subagent title unavailable',
+        'subagent inventory adapter unavailable',
+        'process inventory unknown: missing identity',
+        'rental inventory adapter unavailable',
+    ]
+    got = model.reduce_panel(b, now=NOW)
+    row, = got['sections']['needs_you']
+    assert row['kind'] == 'control'
+    assert row['title'] == QUESTION
+    assert [o['name'] for o in row['options']] == ['Europe', 'America']
+
+    for ask_err in (
+        'canonical inputs unavailable',
+        'aurora asks unavailable',
+        'user-steps requests unavailable',
+        'session outcome unavailable',
+        'cards unavailable',
+    ):
+        blocked = source()
+        blocked['input_errors'] = ['rentals unavailable', ask_err]
+        assert not model.reduce_panel(blocked, now=NOW)['sections']['needs_you']

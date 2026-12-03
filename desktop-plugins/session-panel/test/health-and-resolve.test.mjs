@@ -284,3 +284,64 @@ test('header wait_summary renders when collapsed with shortest ETA, clickable PR
   assert.equal(staleRes.container.querySelector('[data-wait-summary]'), null)
   staleRes.unmount()
 })
+
+test('momentum bar suppresses All done when openTotal === 0 unless header state is done or idle', async () => {
+  const onlyDoneModel = state => ({
+    version: 1,
+    revision: `rev-only-done-${state}`,
+    freshness: { computed_at: NOW },
+    header: {
+      state,
+      source: 'derived',
+      label: state,
+      counts: { needs_you: 0, stuck: 0, running: 0, waiting: 0, ready: 0, done: 1 },
+      pips: [{ section: 'done', count: 1, label: 'done' }],
+      momentum: { done: 1, open: 0, total: 1, last_progress_at: NOW - 120, looping: 0, stalled: 0, needs_you: 0, running: 0 }
+    },
+    sections: {
+      needs_you: [],
+      stuck: [],
+      running: [],
+      ready: [],
+      waiting: [],
+      done: [{ id: 't_d1', key: 'local:default:default:t_d1', kind: 'card', title: 'Bootstrap', detail: '2m ago', details: [], actions: [] }]
+    },
+    groups: [],
+    diagnostics: []
+  })
+
+  for (const state of ['decision', 'unresolved', 'running', 'waiting', 'unknown']) {
+    const { container, unmount } = paint(renderModel(onlyDoneModel(state), { now: NOW, vouched: true }))
+    await flush()
+    assert.equal(container.querySelector('[data-momentum-bar]'), null, `momentum bar must not render All done when state=${state}`)
+    assert.doesNotMatch(container.textContent, /All done/)
+    unmount()
+  }
+
+  for (const state of ['done', 'idle']) {
+    const { container, unmount } = paint(renderModel(onlyDoneModel(state), { now: NOW, vouched: true }))
+    await flush()
+    const bar = container.querySelector('[data-momentum-bar]')
+    assert.ok(bar, `momentum bar must render when state=${state}`)
+    assert.equal(container.querySelector('[data-momentum-verdict]').textContent, 'All done')
+    assert.match(bar.textContent, /1\/1 done/)
+    unmount()
+  }
+})
+
+test('momentum verdict shows Decision pending instead of Waiting cleanly when openTotal > 0 and header state is decision', async () => {
+  const m = sampleModel()
+  m.header.state = 'decision'
+  m.header.label = 'decision'
+  m.sections.waiting = [{ ...m.sections.waiting[1], waiting_since: NOW - 300 }] // 1 healthy waiting row, 0 needs_you rows
+  m.header.counts = { needs_you: 0, stuck: 0, running: 0, waiting: 1, ready: 0, done: 2 }
+  m.header.momentum = { done: 2, open: 1, total: 3, last_progress_at: NOW - 300, looping: 0, stalled: 0, needs_you: 0, running: 0 }
+
+  const { container, unmount } = paint(renderModel(m, { now: NOW, vouched: true }))
+  await flush()
+  const verdict = container.querySelector('[data-momentum-verdict]')
+  assert.ok(verdict)
+  assert.equal(verdict.textContent, 'Decision pending')
+  assert.doesNotMatch(container.querySelector('[data-momentum-bar]').textContent, /Waiting cleanly/)
+  unmount()
+})

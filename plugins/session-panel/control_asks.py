@@ -1,5 +1,15 @@
 """Display-only fallback for canonical human controls absent from the request mirror."""
 
+_NON_ASK_INPUT_ERROR_PREFIXES = (
+    'rentals unavailable',
+    'subagent_session_activity unavailable',
+    'process_session_activity unavailable',
+    'subagent title unavailable',
+    'subagent inventory ',
+    'process inventory ',
+    'rental inventory ',
+)
+
 
 def project(status, bundle, requests, *, now):
     if not status or status.get('kind') != 'decision':
@@ -8,7 +18,11 @@ def project(status, bundle, requests, *, now):
         return []
     identity = status['identity']
     # A failed/stale capture or another chat's envelope cannot supply current attention.
-    if bundle.get('input_errors') or bundle.get('stale') or bundle.get('partial_source_unknown'):
+    has_ask_input_error = any(
+        not str(e).startswith(_NON_ASK_INPUT_ERROR_PREFIXES)
+        for e in (bundle.get('input_errors') or ())
+    )
+    if has_ask_input_error or bundle.get('stale') or bundle.get('partial_source_unknown'):
         return []
     stamp = bundle.get('computed_at')
     if type(stamp) not in (int, float) or not 0 <= now - stamp <= 60:
