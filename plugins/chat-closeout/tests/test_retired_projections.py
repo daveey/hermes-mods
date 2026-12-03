@@ -72,7 +72,11 @@ def test_current_core_registers_supported_hooks(monkeypatch):
     hooks = []
     monkeypatch.setattr(plugin, "start_thread", lambda: None)
     plugin.register(SimpleNamespace(register_hook=lambda name, _: hooks.append(name)))
-    assert hooks == ["post_llm_call", "pre_llm_call"]
+    from hermes_cli.plugins import VALID_HOOKS
+    expected = ["post_llm_call", "pre_llm_call"]
+    if "pre_final_gate" in VALID_HOOKS:
+        expected.append("pre_final_gate")
+    assert hooks == expected
 
 
 def test_aurora_lineage_never_falls_back_to_sqlite(tmp_path, monkeypatch):
