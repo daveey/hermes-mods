@@ -10,7 +10,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from test_coordinator_observation import observed, graph, api, board
+from test_coordinator_observation import observed, api, board
 
 
 def receipts():
@@ -313,7 +313,7 @@ def test_real_post_transform_emission_is_separate_from_authenticated_catchup(obs
     try:
         f.install_receipts(log)
         c.execute("UPDATE tasks SET title='callback source write' WHERE id=?", (remote,)); c.commit()
-        lane._capture_one(r, lane.external, ('callback-write',))
+        lane._capture_one(r, lane.sources[0], r.board_stamps())
         lane.service()
         for worker in list(lane.active.values()):
             worker.join(3)
@@ -343,7 +343,7 @@ def test_wire_packet_custody_remains_exact_after_later_publication(observed, tmp
         first, = custody
         first_value = first.publication
         c.execute("UPDATE tasks SET title='later exact model' WHERE id=?", (remote,)); c.commit()
-        lane._capture_one(r, lane.external, ('newer-semantic-write',))
+        lane._capture_one(r, lane.sources[0], r.board_stamps())
         lane.service()
         for worker in list(lane.active.values()):
             worker.join(3)

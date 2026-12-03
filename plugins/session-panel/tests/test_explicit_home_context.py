@@ -42,13 +42,12 @@ def home_mod():
     return load_module(ROOT / 'dashboard' / 'home_context.py', '_explicit_home_context')
 
 
-def outcome_marker(readers, session: str) -> str:
+def session_title(readers, session: str) -> str:
     conn = readers.conn(readers.state_db())
     assert conn is not None
-    row = conn.execute('SELECT outcome_json FROM sessions WHERE id=?', (session,)).fetchone()
+    row = conn.execute('SELECT title FROM sessions WHERE id=?', (session,)).fetchone()
     assert row is not None
-    payload = json.loads(row['outcome_json'] or '{}')
-    return payload['marker']
+    return row['title']
 
 
 def seed_home(home: Path, *, session: str, marker: str):
@@ -56,16 +55,12 @@ def seed_home(home: Path, *, session: str, marker: str):
     (home / 'install_id').write_text('a' * 32)
     (home / 'config.yaml').write_text(json.dumps({'kanban': {'sync': {'gateway': 'gw-explicit'}}}))
     kanban_db = pytest.importorskip('hermes_cli.kanban_db')
-    from hermes_state import SessionDB
     from hermes_constants import set_hermes_home_override, reset_hermes_home_override
-    db = SessionDB(db_path=home / 'state.db')
-    try:
-        db.create_session(session, source='desktop')
-    finally:
-        db.close()
-    with sqlite3.connect(home / 'state.db') as db:
-        db.execute('UPDATE sessions SET outcome_json=? WHERE id=?',
-                   (json.dumps({'marker': marker, 'kind': 'outcome'}), session))
+    from persistence_assembly import open_persistence, profile_scope
+    from persistence.conversation.sessions import NewSession
+    with open_persistence(profile_scope(home=home), eager=True) as store:
+        store.sessions.create(NewSession(session_id=session, source='desktop'))
+        store.sessions.set_title(session, marker)
     from hermes_cli.kanban_db_connect import connect
     # Core creation resolves authority in the owning profile, not the ambient
     # process home. Keep this multi-home fixture honest at the writer too.
@@ -76,18 +71,6 @@ def seed_home(home: Path, *, session: str, marker: str):
     finally:
         conn.close()
         reset_hermes_home_override(token)
-    ledger = home / 'kanban' / 'origin-ledger.db'
-    ledger.parent.mkdir(parents=True, exist_ok=True)
-    with sqlite3.connect(ledger) as db:
-        db.execute("""CREATE TABLE IF NOT EXISTS origin_obligations (
-            binding_id TEXT PRIMARY KEY, binding_hash TEXT NOT NULL,
-            binding_json TEXT NOT NULL, resolved_session TEXT NOT NULL,
-            task_json TEXT NOT NULL, observation_version INTEGER NOT NULL,
-            released INTEGER NOT NULL DEFAULT 0)""")
-        db.execute("""CREATE TABLE IF NOT EXISTS origin_receipts (
-            request_id TEXT PRIMARY KEY NOT NULL, binding_hash TEXT NOT NULL,
-            receipt_json TEXT NOT NULL)""")
-    (home / 'origin-work.db').write_bytes(marker.encode())
     return tid
 
 
@@ -180,7 +163,8 @@ def test_omitted_context_legacy_reads_ambient_complete_data(api, tmp_path, monke
     after = dict(os.environ)
     assert before == after
     payload = readers.decision_inputs('chat', [])
-    assert payload['outcome_json']['marker'] == 'AMBIENT-MARKER'
+    assert payload == {'outcome_json': None, 'requests': []}
+    assert session_title(readers, 'chat') == 'AMBIENT-MARKER'
     assert readers.state_db() == ambient / 'state.db'
     readers.release()
 
@@ -200,7 +184,7 @@ def test_explicit_home_returns_that_homes_complete_data_not_ambient(api, tmp_pat
     try:
         assert dict(os.environ) == env_before
         assert os.environ.get('HERMES_HOME') == str(ambient)
-        assert outcome_marker(readers, 'chat') == 'HOME-B-DATA'
+        assert session_title(readers, 'chat') == 'HOME-B-DATA'
         rec = readers.card(tid_b, 'default')
         assert rec is not None
         assert rec['detail']['task']['title'] == 'HOME-B-DATA'
@@ -212,13 +196,13 @@ def test_explicit_home_returns_that_homes_complete_data_not_ambient(api, tmp_pat
         watch = [Path(p).resolve() for p in readers.watch_paths()]
         assert ctx.home / 'state.db' in watch
         assert ambient / 'state.db' not in watch
-        assert any(p == ctx.home / 'kanban' / 'origin-ledger.db' for p in watch)
+        assert ctx.home / 'kanban.db' in watch
         assert all(ambient not in p.parents and p != ambient for p in watch)
         dirs = [Path(p).resolve() for p in readers.watch_directories()]
         assert all(ctx.home == d or ctx.home in d.parents for d in dirs)
         with sqlite3.connect(readers.state_db()) as db:
-            row = db.execute('SELECT outcome_json FROM sessions WHERE id=?', ('chat',)).fetchone()
-        assert json.loads(row[0])['marker'] == 'HOME-B-DATA'
+            row = db.execute('SELECT title FROM sessions WHERE id=?', ('chat',)).fetchone()
+        assert row[0] == 'HOME-B-DATA'
     finally:
         readers.release()
     assert dict(os.environ) == env_before
@@ -235,8 +219,8 @@ def test_equal_labels_in_distinct_homes_do_not_collide(api, tmp_path, monkeypatc
     ra = api.CoreReaders(home_context=ctx_for(home_a))
     rb = api.CoreReaders(home_context=ctx_for(home_b))
     try:
-        assert outcome_marker(ra, 'chat') == 'LABEL-A'
-        assert outcome_marker(rb, 'chat') == 'LABEL-B'
+        assert session_title(ra, 'chat') == 'LABEL-A'
+        assert session_title(rb, 'chat') == 'LABEL-B'
         assert ra.state_db() != rb.state_db()
         assert ra.snapshot_path() != rb.snapshot_path()
     finally:
@@ -281,7 +265,7 @@ def test_concurrent_readers_with_different_homes(api, tmp_path, monkeypatch):
             readers = api.CoreReaders(home_context=ctx_for(home))
             start.wait(timeout=5)
             try:
-                results[name] = outcome_marker(readers, 'chat')
+                results[name] = session_title(readers, 'chat')
                 ctx = readers.home_context
                 ctx.lifecycle_generation  # still readable
             finally:
@@ -340,7 +324,7 @@ def test_provider_uses_server_trusted_context_not_browser_or_env(api, tmp_path, 
     try:
         assert dict(os.environ) == env_before
         assert produced.readers.state_db() == ctx.home / 'state.db'
-        assert outcome_marker(produced.readers, 'chat') == 'PROVIDER-HOME'
+        assert session_title(produced.readers, 'chat') == 'PROVIDER-HOME'
         with pytest.raises(Exception) as raised:
             produced.readers.require_scope('hub_db')
         assert type(raised.value).__name__ == 'UnsupportedHomeAdapter'
@@ -375,7 +359,7 @@ def test_provider_ignores_browser_payload_home_fields(tmp_path, monkeypatch):
         assert dict(os.environ) == env_before
         assert produced.readers.state_db() == ctx.home / 'state.db'
         assert produced.readers.home_context.home == ctx.home
-        assert outcome_marker(produced.readers, 'chat') == 'TRUSTED'
+        assert session_title(produced.readers, 'chat') == 'TRUSTED'
         assert body['home'] == str(decoy)
     finally:
         produced.close()

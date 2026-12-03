@@ -95,8 +95,10 @@ def test_real_sessiondb_reparent_retires_old_ancestor_consent_and_keeps_aurora_a
         assert {rc, rp} == {x['requestId'] for x in old['requests']} == asked(old)
         stored = {rid: get_ask(store_asks, rid) for rid in (rp, rq, rc)}
 
-        # A genuine SessionDB write moves C from parent P to parent Q.
-        db._execute_write(lambda c: c.execute('UPDATE sessions SET parent_session_id=? WHERE id=?', ('Q', 'C')))
+        # Reparent the disposable store while the reader holds the old lineage.
+        import sqlite3
+        with sqlite3.connect(r.state_db()) as state:
+            state.execute('UPDATE sessions SET parent_session_id=? WHERE id=?', ('Q', 'C'))
         f._publish(f._compute_all(['C'], refresh=True))
         now = f.bundles['C']['bundle']
         expected = identity(views(store_asks, 'C') + views(store_asks, 'Q'))

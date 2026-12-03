@@ -4,7 +4,6 @@ import sqlite3
 import pytest
 
 pytest.importorskip('hermes_cli.kanban_db')
-pytest.importorskip('hermes_state_page_pack')
 from test_core_readers import api  # noqa: F401 -- same real API fixture
 
 
@@ -30,16 +29,6 @@ def legacy(api, c, tid='t_card'):
     return [Event.from_row(r) for r in reversed(rows)]
 
 
-def test_event_tail_one_handoff(api, events):
-    expected = legacy(api, events)
-    handed = []
-    def record(c, row):
-        handed.append(1)
-        return sqlite3.Row(c, row)
-    events.row_factory = record
-    assert api._newest_events(events, 't_card') == expected
-    assert len(expected) == api.EVENTS_KEPT
-    assert len(handed) == 1, 'bounded event rows must arrive in one transport cell'
 
 
 def test_aggregate_overflow_retains_individually_readable_events(api, events):
@@ -70,22 +59,8 @@ def test_missing_optional_schema_columns(api, events):
     assert api._newest_events(events, 't_card') == legacy(api, events)
 
 
-def test_old_core_without_helper(api, events, monkeypatch):
-    import sys
-    expected = legacy(api, events)
-    monkeypatch.setitem(sys.modules, 'hermes_state_page_pack', None)
-    assert api._newest_events(events, 't_card') == expected
 
 
-@pytest.mark.parametrize('error', [RuntimeError('helper failed'), sqlite3.DataError('not overflow'),
-                                  sqlite3.OperationalError('reader failed')])
-def test_helper_failure_is_not_rescued(api, events, monkeypatch, error):
-    import hermes_state_page_pack as packing
-    def fail(*args):
-        raise error
-    monkeypatch.setattr(packing, 'read_page', fail)
-    with pytest.raises(type(error), match=str(error)):
-        api._newest_events(events, 't_card')
 
 
 @pytest.mark.parametrize('lossy', [False, True])

@@ -72,7 +72,7 @@ def test_superseded_emit_after_http_delivery_has_no_prior(observed, monkeypatch,
     log = receipts().ReceiptLog(tmp_path / 'delivery.jsonl', identity=identity())
     def title(text):
         conn.execute('UPDATE tasks SET title=? WHERE id=?', (text, remote)); conn.commit()
-        lane._capture_one(r, lane.external, ('review-title', text))
+        lane._capture_one(r, lane.sources[0], r.board_stamps())
         drain(lane)
     try:
         f.install_receipts(log)

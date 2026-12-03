@@ -102,7 +102,7 @@ RUNTIME_REPROBE_S = 45       # a chat holding live processes is re-probed this o
 RUNTIME_SUPERSEDED_S = 1     # a capture that lost its publication race is retried this soon
 LANE_WARN_EVERY_S = 600      # a chat's continuing decision/runtime read failure is re-logged at WARNING this often
 OPEN_KEYS = ('tasks', 'requests', 'subagents', 'processes', 'rentals')  # a bundle with any of these ages
-SNAPSHOT_VERSION = 1         # the on-disk shape of Feed.snapshot()
+SNAPSHOT_VERSION = 2         # the on-disk shape of Feed.snapshot()
 RESTORE_REV_GAP = 1_000_000  # a restored feed's revisions start this far past the snapshot's (see Feed.restore)
 CHAIN_DEPTH = 6              # hops per chain (session-panel walks at most six cards)
 CHAIN_CARDS = 80             # cards per bundle
@@ -301,6 +301,7 @@ class Feed:
                  full_every_s: float = FULL_EVERY_S, interest_ttl_s: float = INTEREST_TTL_S,
                  heartbeat_s: float = HEARTBEAT_S):
         self.readers = readers
+        self.source_contract = getattr(type(readers), 'source_contract', None)
         self.emit = emit
         self.clock = clock
         self.full_every_s = full_every_s
@@ -604,7 +605,12 @@ class Feed:
             self.last_tick_s = getattr(prev, 'last_tick_s', 0.0)
             self.timing.update(getattr(prev, 'timing', None) or {})
             bundles = getattr(prev, 'bundles', {})
-            self.bundles = {s: dict(b) for s, b in bundles.items()}
+            current_contract = self.source_contract
+            prior_contract = getattr(prev, 'source_contract', None)
+            self.bundles = (
+                {} if current_contract is not None and current_contract != prior_contract
+                else {s: dict(b) for s, b in bundles.items()}
+            )
             self.interest = dict(getattr(prev, 'interest', {}))
             old_tokens = getattr(prev, '_watch_tokens', {})
             self._watch_tokens = {s: old_tokens.get(s, object()) if predecessor is not None else object()
@@ -2417,30 +2423,6 @@ def _run_cost(usage: dict, route: dict) -> Optional[float]:
     return float(result.amount_usd) if result.amount_usd is not None and result.status == 'estimated' else None
 
 
-def _done_event_rows(conn, sql, ids):
-    """Transport long receipt histories in 64-row cells; never cache across reads.
-
-    The query/order and caller's snapshot stay unchanged. Older core and custom
-    SQLite factories retain the literal cursor path (including their callbacks).
-    """
-    import sqlite3
-    try:
-        from hermes_state_page_pack import read_chunks
-        from hermes_cli.kanban_db_values import _lossy_text
-    except ImportError:
-        return conn.execute(sql, ids)
-    if (getattr(conn, 'text_factory', None) not in (str, _lossy_text)
-            or getattr(conn, 'row_factory', None) not in (None, sqlite3.Row)):
-        return conn.execute(sql, ids)
-    try:
-        rows = read_chunks(conn, sql, ids)
-    except sqlite3.OperationalError:
-        # A SQLite build without the packing functions keeps the old read path;
-        # genuine query errors still propagate to done_run_stats' fail-closed path.
-        return conn.execute(sql, ids)
-    return ((r['task_id'], r['run_id'], r['kind'], r['payload']) for r in rows)
-
-
 def done_run_stats(conn, ids: Iterable[str]) -> dict[str, dict]:
     """``id -> {runs, run_seconds, cost_usd, priced_runs, usage_runs, tokens}`` for finished cards on one board connection.
 
@@ -2466,7 +2448,7 @@ def done_run_stats(conn, ids: Iterable[str]) -> dict[str, dict]:
             return out
         usage: dict[tuple, dict] = {}
         route: dict[tuple, dict] = {}
-        for tid, run_id, kind, raw in _done_event_rows(conn,
+        for tid, run_id, kind, raw in conn.execute(
                 f"SELECT task_id, run_id, kind, payload FROM task_events WHERE task_id IN ({marks}) "
                 f"AND kind IN ('worker_result', 'run_route') AND run_id IS NOT NULL ORDER BY id", ids):
             try:
@@ -2504,28 +2486,3 @@ def with_done_run_stats(rows: list[dict], conn) -> list[dict]:
         if str(row['id']) in stats:
             row['run_stats'] = stats[str(row['id'])]
     return rows
-
-
-def with_terminal_history(tasks: list[dict], history: list[dict], ids: Iterable[str]) -> list[dict]:
-    """Union live session tasks with core's receipt projection, so `done` includes settled remote receipts."""
-    def identity(row):
-        if all(row.get(k) for k in ('gateway', 'profile', 'board', 'id')):
-            return '/'.join(str(row[k]) for k in ('gateway', 'profile', 'board', 'id'))
-        return row.get('key') or None
-
-    out = list(tasks)
-    seen = {identity(row) for row in tasks} - {None}
-    wanted = set(ids)
-    for row in history:
-        if row.get('status') not in ('done', 'archived') or row.get('unfinished') is not False:
-            continue
-        if not wanted.intersection((row.get('session'), row.get('origin_session'))):
-            continue
-        if not all(row.get(k) for k in ('gateway', 'profile', 'board', 'id', 'origin_gateway', 'origin_profile')):
-            continue
-        key = identity(row)
-        if key in seen:
-            continue
-        seen.add(key)
-        out.append(dict(row, session_id=row['session'], source='origin-history'))
-    return out

@@ -154,7 +154,12 @@ def test_absence_needs_owner_coverage_and_cannot_regress(measured, mutation):
     oracle = oracle_module.Oracle(one)
     assert oracle.check(event['window_id'], pub, body) is True
     if mutation == 'regression':
-        body['model']['sections'][case['rows'][0]['section']][0]['title'] = 'wrong'
+        expected = case['rows'][0]
+        # The section may include other cards. Corrupt this exact owner row,
+        # otherwise this negative control can mutate an unrelated card.
+        row = next(row for row in body['model']['sections'][expected['section']]
+                   if all(row.get(k) == v for k, v in expected['owner'].items()))
+        row['title'] = expected['title'] + ' (wrong)'
     elif mutation == 'unrelated_coverage':
         for source, demand in pub['covered_scopes']['entries']:
             source['gateway'] = 'unrelated'

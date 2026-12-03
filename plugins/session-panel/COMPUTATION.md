@@ -71,10 +71,8 @@ Run the whole backend suite with `scripts/test-all -k session-panel` (includes r
 The real-reader tests require Hermes core; public core-free CI intentionally skips them. A core-free
 CI pass is not evidence of the integration cases.
 
-Run `tests/benchmark_readers.py --output <private-result.json>` with the managed core test Python,
-core plus the canonical runner's test site on `PYTHONPATH`, and `HERMES_DISABLE_LAZY_INSTALLS=1`.
-To compare before/after, `git archive` the baseline plugin into a separate directory and copy
-`benchmark_readers.py` and `test_reader_batch.py` there; do not stash or modify the live checkout.
+The comparison below records the historical replica-backed implementation.
+Current-core local batching is covered by `tests/test_reader_batch.py`.
 
 One paired Linux worker run, Python 3.14.9, core
 `d912ee96dd38edbaad1c455f6899bca4a8437a71`, used 23 synthetic sessions, 24 local cards,

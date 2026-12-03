@@ -19,8 +19,6 @@ def test_paired_readers_ignore_unreadable_process_home(api, worlds, tripwires, m
     monkeypatch.setenv('HERMES_HOME', str(sentinel))
     monkeypatch.setenv('HERMES_KANBAN_HOME', str(sentinel))
     monkeypatch.setenv('HERMES_HUB_STATE', str(sentinel))
-    from hermes_cli import kanban_chat_links as links
-    from hermes_cli.kanban_execution_observations import add_cards
     try:
         assert reader.user_step_requests('chat', ['chat']) == []
         assert reader.linked(['chat'])
@@ -30,10 +28,8 @@ def test_paired_readers_ignore_unreadable_process_home(api, worlds, tripwires, m
         assert reader.decision_inputs('chat', ['chat'])['requests'] == []
         result = reader.panel_inputs('chat', ['chat'])
         assert result['input_errors']  # unsupported runtime inventory is never certified empty
-        assert links.replica_cards(['chat'], 'gw-explicit', replicas=[], profile='default', origin_cards=[]) == []
-        rows = add_cards([{'id': 't_explicit', 'board': 'default', 'status': 'ready'}],
-                         gateway='gw-explicit', profile='default')
-        assert rows[0]['execution_observations'][0]['identity']['gateway'] == 'gw-explicit'
+        assert result['subagents'] == result['processes'] == []
+        assert result['outcome_json'] is None
         assert 'chat' in reader.reconcile_sources(['chat'])
         assert tripwires == []
     finally:
@@ -65,7 +61,7 @@ def test_explicit_board_selection_and_outside_store_refusal(api, worlds):
     (home / 'config.yaml').write_text(json.dumps({'kanban': {'sync': {'boards': []}}}))
     reader = api.CoreReaders(home_context=ctx_for(home))
     try:
-        assert reader.boards() == []
+        assert reader.boards() == [('default', home / 'kanban.db')]
         with pytest.raises(api._home_context_mod().UnsupportedHomeAdapter):
             reader.conn(worlds['ambient'] / 'state.db')
     finally:

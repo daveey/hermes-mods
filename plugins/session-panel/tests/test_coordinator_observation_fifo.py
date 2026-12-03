@@ -48,66 +48,6 @@ def test_settle_local_between_acquisitions_classifies_deadline(monkeypatch, stat
     assert lane._local_requested, 'timeout must not consume the outstanding source request'
 
 
-def _remote(f, s, remote):
-    return next(row for row in f.bundles[s]['bundle']['tasks'] if row['id'] == remote)
-
-
-def test_clock_only_pull_through_coordinator_keeps_semantic_and_execution_clocks(observed, monkeypatch):
-    """A later composed scheduling pass (not ``_capture_one``) renews only synced_at."""
-    import hermes_cli.kanban_execution_observations as observations
-    r, f, lane, c, remote, now = observed
-    sessions = ('S0', 'S1')
-    before = {s: copy.deepcopy(f.bundles[s]['bundle']) for s in sessions}
-    dirty = dict(lane.canonical_dirty)
-    # Wall clock moves (within the canonical staleness window, so no legitimate
-    # semantic change): a renewed computed or
-    # execution clock would now differ from the retained one.
-    now[0] += 5.
-    forbidden_calls = []
-    def forbid(name):
-        def fail(*a, **kw):
-            forbidden_calls.append(name)
-            raise AssertionError(f'clock-only pull reached {name}')
-        return fail
-    add_cards, renewed = observations.add_cards, []
-    def spy(rows, *a, **kw):
-        # An empty refresh list (nothing re-read) is a no-op; any row is a renewal.
-        renewed.extend(row.get('id') for row in rows)
-        return add_cards(rows, *a, **kw)
-    monkeypatch.setattr(observations, 'add_cards', spy)
-    monkeypatch.setattr(r, '_detail', forbid('_detail'))
-    monkeypatch.setattr(r, 'capture_external', forbid('capture_external'))
-    monkeypatch.setattr(f, 'project_board', forbid('project_board'))
-    raw, original = [], r.external_capture
-    def counted(*a, **kw):
-        raw.append(1)
-        return original(*a, **kw)
-    monkeypatch.setattr(r, 'external_capture', counted)
-    for stamp in (1800000001., 1799999999.):  # advance, then legitimate regression
-        c.execute('UPDATE kanban_sync_state SET pulled_at=?', (stamp,)); c.commit()
-        lane.step()
-        for worker in list(lane.acquiring.values()) + list(lane.active.values()):
-            worker.join(5)
-            assert not worker.is_alive()
-        lane.service()
-        for s in sessions:
-            assert _remote(f, s, remote)['synced_at'] == stamp
-        assert not lane.pending and not lane.active and not lane.acquiring
-        assert lane.canonical_dirty == dirty
-    assert not forbidden_calls and not renewed, renewed
-    assert len(raw) == 2, 'exactly one union strict read per pull; never per chat'
-    for s in sessions:
-        after = f.bundles[s]['bundle']
-        for key in ('computed_at', 'computed_seq', 'canonical_seq', 'cards', 'model', 'requests'):
-            assert after[key] == before[s][key], key
-        strip = lambda rows: [{k: v for k, v in row.items() if k != 'synced_at'} for row in rows]
-        assert strip(after['done']) == strip(before[s]['done'])
-        new = _remote(f, s, remote)
-        old = next(row for row in before[s]['tasks'] if row['id'] == remote)
-        assert new['execution_observations'] == old['execution_observations']
-        assert {k: v for k, v in new.items() if k != 'synced_at'} == {k: v for k, v in old.items() if k != 'synced_at'}
-
-
 class Gate:
     """Per-chat projection barrier: each pure worker blocks until released."""
 

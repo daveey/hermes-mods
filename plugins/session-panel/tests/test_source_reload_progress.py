@@ -1,7 +1,7 @@
 """Reload must settle composed observation parents and current source inventory."""
 import pytest
 
-from test_coordinator_observation import observed, graph, api, board
+from test_coordinator_observation import observed, api, board
 from test_source_coordinator_core import compose, drain, readers_for, strict_empty, kanban_db
 from test_feed import feedmod
 
@@ -42,13 +42,9 @@ def settle(owner, now):
     pytest.fail('reload failed to settle in 60 manual service rounds')
 
 
-@pytest.mark.parametrize('external', ['healthy', 'unavailable', 'no_observation', 'diagnostic_clear_old_projection'])
-def test_reload_after_observation_settles_at_unchanged_stamps(observed, monkeypatch, external):
+@pytest.mark.parametrize('external', ['healthy', 'unavailable', 'diagnostic_clear_old_projection'])
+def test_reload_settles_at_unchanged_stamps(observed, monkeypatch, external):
     r, f, lane, c, remote, now = observed
-    if external != 'no_observation':
-        c.execute('UPDATE kanban_sync_state SET pulled_at=1800000001'); c.commit()
-        lane._capture_one(r, lane.external, (r.board_stamps(), r.external_stamps()))
-        assert f.bundles['S0']['board_projection'].observation_parent is not None
     drain(lane)
     successor, owner = install(f, r, now, monkeypatch)
     if external != 'healthy':
@@ -120,44 +116,3 @@ def test_reload_reconciles_removed_source_retry(api, board, monkeypatch, mode):
         if successor is not None:
             successor.stopped.set(); successor._source_coordinator.close()
         r.release(); conn.close()
-
-
-@pytest.mark.parametrize('remove_source', [False, True])
-@pytest.mark.parametrize('unavailable', [False, True])
-def test_observation_reload_and_source_removal_compose_finitely(observed, monkeypatch, remove_source, unavailable):
-    r, f, lane, c, remote, now = observed
-    c.execute('UPDATE kanban_sync_state SET pulled_at=1799999999'); c.commit()
-    lane._capture_one(r, lane.external, (r.board_stamps(), r.external_stamps()))
-    assert f.bundles['S0']['board_projection'].observation_parent is not None
-    drain(lane)
-    if remove_source:
-        # Establish actual failed-source custody before it leaves the inventory.
-        original = r.capture_local
-        def fail_local(*args, **kwargs):
-            raise RuntimeError('local unavailable')
-        monkeypatch.setattr(r, 'capture_local', fail_local)
-        source = lane.sources[0]
-        lane._capture_one(r, source, ('new local write',))
-        assert lane.attempts[source].retry_at is not None
-        monkeypatch.setattr(r, 'capture_local', original)
-        monkeypatch.setattr(r, 'boards', lambda: [])
-    successor, owner = install(f, r, now, monkeypatch)
-    if unavailable:
-        def fail_external(*args, **kwargs):
-            raise RuntimeError('strict unavailable')
-        monkeypatch.setattr(r, 'external_capture', fail_external)
-    try:
-        now[0] += 100
-        successor.queue_keyed(['S0', 'S1'])
-        assert settle(owner, now) < 60
-        assert all(s in owner.sources or s == owner.external for s in owner.attempts)
-        assert not owner.pending and not owner.active and not owner.acquiring
-        assert owner.retry_at() is None
-        for session in ('S0', 'S1'):
-            projection = successor.bundles[session]['board_projection']
-            assert projection.feed_owner is successor._projection_owner
-            assert projection.feed_epoch == successor.epoch
-            # A partial result may not certify missing current source scopes.
-            assert owner.store.current(projection.admission)
-    finally:
-        successor.stopped.set(); owner.close()

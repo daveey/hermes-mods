@@ -1119,7 +1119,7 @@ def human_owned(row):
     """Use the shared attention contract only for readable card snapshots."""
     # Partial source coverage is panel-local evidence: an old mirror ask cannot
     # become current merely because core can still validate its stored request.
-    if row.get('stale') or row.get('partial_source_unknown'):
+    if row.get('source') == 'local-board' or row.get('stale') or row.get('partial_source_unknown'):
         return False
     if row.get('source') == 'aurora':
         state = row.get('status')
@@ -1876,7 +1876,7 @@ def _matches(row, alias, same_gateway=()):
     """`same_gateway`: other names of the serving gateway (its `install:<id>` owner id). Local card
     refs may stamp the install id while board rows carry the hub gateway name; without this the card
     and its own mirrored request both show as separate asks."""
-    if str(alias.get('id')) != str(row.get('id')):
+    if row.get('source') == 'local-board' or str(alias.get('id')) != str(row.get('id')):
         return False
     if row.get('source') == 'aurora' or alias.get('source') == 'aurora' or alias.get('target') == 'aurora':
         # Aurora card IDs are globally unique across lanes; match regardless of lane vs 'default'
@@ -1913,16 +1913,20 @@ def _parked(row, on):
 
 
 def diagnostic(row, now):
-    """A task-scoped diagnostic is independent of an execution generation.
-
-    The acquisition path owns writer authentication. Selection here must never
-    infer execution identity or turn a machine restriction into fleet authority.
-    """
-    try:
-        from hermes_cli.kanban_nonrunning_reason import select
-    except ImportError:
-        return None  # older core; no invented reason or execution identity
-    return select(row.get('execution_observations'), row, now=now)
+    """Use only diagnostics bound to a qualified current execution."""
+    if row.get('status') != 'ready' or row.get('stale') or row.get('partial_source_unknown'):
+        return None
+    selected = observation(row, now, 'card')
+    identity = obj(selected.get('identity'))
+    owner = obj(selected.get('owner'))
+    if any(not row.get(k) or row[k] != identity.get(k) for k in ('gateway', 'profile', 'board')):
+        return None
+    if any(owner.get(k) != identity[k] for k in ('gateway', 'profile')):
+        return None
+    reason = selected.get('non_running_reason')
+    if selected.get('state') == 'unknown' and selected.get('unknown_reason') != 'source_unknown':
+        return None
+    return reason if isinstance(reason, dict) else None
 
 
 def _epoch(value):
@@ -2496,7 +2500,7 @@ def reduce_panel(bundle, *, now, requests=None, subagents=None, processes=None, 
     done_seen = set()
     surfaced_failed_cards = set()
     for row in sorted(bundle.get('done') or [], key=lambda r: number(r.get('completed_at')), reverse=True):
-        if row.get('status') not in ('done', 'archived') or row.get('unfinished') or row.get('stale') or row.get('partial_source_unknown'):
+        if row.get('source') == 'local-board' or row.get('status') not in ('done', 'archived') or row.get('unfinished') or row.get('stale') or row.get('partial_source_unknown'):
             continue
         k = key(row)
         if k in done_seen or k in seen:

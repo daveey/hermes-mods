@@ -297,6 +297,7 @@ class SourceCoordinator:
         self.feed, self.reader_factory = feed, reader_factory
         self.gateway, self.profile = gateway, profile
         rd = feed.readers if readers is None else readers
+        self.source_contract = getattr(type(rd), 'source_contract', None)
         modules = rd.snapshot_modules()
         self.capture, self.module = modules, modules.snapshot
         self.store = self.module.SnapshotStore()
@@ -358,6 +359,10 @@ class SourceCoordinator:
         the Python module has a new content-qualified identity. Reader objects,
         role ownership and canonical input bases are deliberately not inherited.
         """
+        if self.source_contract != getattr(retirement.owner, 'source_contract', None):
+            # Old coverage can include replica rows and task-scoped evidence.
+            # The predecessor still owns the reader and worker retirement fence.
+            return
         from collections.abc import Mapping
         from dataclasses import is_dataclass
         def value(v) -> Any:

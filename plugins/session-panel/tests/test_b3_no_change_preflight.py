@@ -10,7 +10,7 @@ import sys
 
 import pytest
 
-from test_coordinator_observation import observed, graph, api, board
+from test_coordinator_observation import observed, api, board
 from test_source_coordinator_core import drain
 from test_source_receipts import receipts, identity, read_log
 from test_source_analysis import A
@@ -35,7 +35,7 @@ def test_unchanged_model_names_only_actual_prior_success(observed, monkeypatch, 
         f.install_receipts(log)
         conn.execute("UPDATE tasks SET title='B3 actual prior publication' WHERE id=?", (remote,))
         conn.commit()
-        lane._capture_one(r, lane.external, ('b3-prior-success-control',))
+        lane._capture_one(r, lane.sources[0], r.board_stamps())
         drain(lane)
         for _ in range(2):
             lane._admit(['S0', 'S1'], 0)

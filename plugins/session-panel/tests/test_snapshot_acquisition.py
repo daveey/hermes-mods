@@ -99,37 +99,7 @@ def test_parent_change_invalidates_child_enrichment_and_detail(acquisition):
     assert successor.details[key] == fresh.details[key]
 
 
-@pytest.mark.parametrize('operation', ['insert', 'update', 'delete'])
-def test_remote_parent_projection_changes_invalidate_without_hydrated_parent(acquisition, operation):
-    r, cap, m, source, store, conn = acquisition
-    child = kanban_db.create_task(conn, title='Dependent', session_id='S')
-    with conn:
-        conn.execute('CREATE TABLE IF NOT EXISTS kanban_sync_remote_parents '
-                     '(parent_id TEXT PRIMARY KEY,status TEXT NOT NULL,refreshed_at INTEGER NOT NULL)')
-        conn.execute('INSERT INTO task_links(parent_id,child_id) VALUES (?,?)', ('remote-parent', child))
-        if operation != 'insert':
-            conn.execute('INSERT INTO kanban_sync_remote_parents VALUES (?,?,?)', ('remote-parent', 'running', 1))
-    chat = m.ChatKey('fixture', 'default', 'S')
-    store.register([m.Watch(chat, '', ('S',), 0)])
-    first, _ = acquire(acquisition)
-    with conn:
-        if operation == 'insert':
-            conn.execute('INSERT INTO kanban_sync_remote_parents VALUES (?,?,?)', ('remote-parent', 'running', 2))
-        elif operation == 'update':
-            conn.execute('UPDATE kanban_sync_remote_parents SET status=?,refreshed_at=?', ('done', 3))
-        else:
-            conn.execute('DELETE FROM kanban_sync_remote_parents')
-    changed, _ = acquire(acquisition, first)
-    fresh, _ = acquire(acquisition)
-    assert changed.receipt.remote_parent_digest != first.receipt.remote_parent_digest
-    assert changed.metrics['details_materialized'] >= 1
-    key = m.CardKey('fixture', 'default', 'default', child)
-    assert changed.rows[key] == fresh.rows[key]
-    assert changed.details[key] == fresh.details[key]
-    assert changed.remote_parents == fresh.remote_parents
-
-
-def test_unchanged_and_changed_only_detail_reuse(acquisition):
+def test_unchanged_details_reuse_and_board_change_refresh(acquisition):
     r, mod, m, source, store, conn = acquisition
     tasks = [kanban_db.create_task(conn, title=name, session_id='S', initial_status='running') for name in ('one', 'two')]
     conn.execute("UPDATE tasks SET status='ready'")
@@ -145,7 +115,7 @@ def test_unchanged_and_changed_only_detail_reuse(acquisition):
     conn.execute('UPDATE tasks SET title=? WHERE id=?', ('changed', tasks[0]))
     conn.commit()
     third, snapshot = acquire(acquisition, second)
-    assert third.metrics['details_materialized'] == 1
+    assert third.metrics['details_materialized'] == 2
     unchanged = m.CardKey('fixture', 'default', 'default', tasks[1])
     assert third.details[unchanged] is second.details[unchanged]
     assert m.SnapshotReaders(snapshot, chat).card(tasks[0], 'default')['detail']['task']['title'] == 'changed'
@@ -187,32 +157,21 @@ def test_membership_removal_is_authoritative_and_missing_source_not_empty(acquis
 
 
 def test_real_canonical_local_differential_pinned_clock(acquisition, monkeypatch):
-    from hermes_cli import kanban_session_activity as ksa
-    from hermes_cli.kanban_execution_observations import add_cards
     r, mod, m, source, store, conn = acquisition
     tasks = [kanban_db.create_task(conn, title=name, session_id='S', initial_status='running')
              for name in ('one', 'two')]
     conn.execute("UPDATE tasks SET status='ready'")
     conn.execute("INSERT INTO kanban_notify_subs(task_id,platform,chat_id,created_at) VALUES (?,'tui','B',1)", (tasks[0],))
     conn.commit()
-    monkeypatch.setattr(ksa.time, 'time', lambda: 1800000000.0)
     chats = [m.ChatKey('fixture', 'default', name) for name in ('S', 'B')]
     store.register([m.Watch(chat, '', (chat.session_id,), 0) for chat in chats])
-    baseline = {}
-    for chat in chats:
-        rows = ksa._read_session_tasks(r.boards()[0][1], [chat.session_id], tuple(ksa.LISTED_STATUSES))
-        for row in rows:
-            row.setdefault('key', f"default/{row['id']}")
-            row.pop('last_heartbeat_at', None)
-        baseline[chat] = add_cards(rows, now=1800000000.0)
+    baseline = {chat: r.linked([chat.session_id]) for chat in chats}
     part, snapshot = acquire(acquisition)
     for chat in chats:
         actual = m.SnapshotReaders(snapshot, chat).linked([chat.session_id])
         assert actual == baseline[chat]
         for row in actual:
             detail = r._detail(conn, row['id'], 'default', False, snapshot_at=1800000000.0, parent_connection=None)
-            assert detail.pop('actionability')['version'] == 1
-            assert detail.pop('actionability_inputs')
             captured = m.SnapshotReaders(snapshot, chat).card(row['id'], 'default')['detail']
             assert 'actionability' not in captured, 'inactive acquisition must not certify diagnostics'
             assert 'actionability_inputs' not in captured

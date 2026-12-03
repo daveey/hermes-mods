@@ -14,8 +14,7 @@ def join_workers(lane):
         assert not worker.is_alive()
 
 
-@pytest.mark.parametrize('carry_clock', [False, True])
-def test_reviewer_retry_parent_cas(observed, monkeypatch, carry_clock):
+def test_reviewer_retry_parent_cas(observed, monkeypatch):
     r, f, lane, c, remote, now = observed
     original_base = lane._base
     def fail(*args):
@@ -40,26 +39,12 @@ def test_reviewer_retry_parent_cas(observed, monkeypatch, carry_clock):
     monkeypatch.setattr(f, 'publish_projections', held)
     try:
         lane.service(); assert entered.wait(3)
-        if carry_clock:
-            old_admission = lane.store.pin(lane.chats['S0'])[1]
-            c.execute('UPDATE kanban_sync_state SET pulled_at=1799999999'); c.commit()
-            lane._capture_one(r, lane.external, (r.board_stamps(), r.external_stamps()))
-            assert lane.store.pin(lane.chats['S0'])[1] == old_admission
         release.set(); join_workers(lane); lane.service()
         # Parent-CAS supersession is not another projector failure and must
         # retain the already-consumed finite failure budget until settlement.
         if 'S0' in lane.projection_attempts:
             assert lane.projection_attempts['S0'].count == 1
-        if carry_clock:
-            assert results[0] == 'superseded'
-            with lane.lock:
-                runnable = ('S0' in lane.active or 'S0' not in lane.projection_attempts
-                            or lane._projection_ready('S0'))
-            assert runnable, 'same-admission observation CAS stranded a real retry'
-            drain(lane)
-            assert 'S0' not in lane.pending
-        else:
-            assert 'S0' not in lane.pending
+        assert 'S0' not in lane.pending
     finally:
         release.set(); join_workers(lane)
 

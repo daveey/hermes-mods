@@ -103,9 +103,7 @@ def test_real_stale_full_route_later_sequence_cannot_resurrect_waiting(api, boar
     r = readers_for(api, path, monkeypatch)
     monkeypatch.setattr(r, 'external_capture', strict_empty)
     task = kanban_db.create_task(conn, title='Waiting work', session_id='S')
-    # Ready cards have their own section; use an actual clock wait instead.
-    assert kanban_db.schedule_task(conn, task, reason='Fixture release window', clock_only=True,
-                                   awaiting={'kind': 'clock', 'why': 'Fixture release window'})
+    conn.execute("UPDATE tasks SET status='scheduled' WHERE id=?", (task,))
     f = feedmod.Feed(r, emit=lambda _: None)
     f.watch(['S'])
     lane = compose(f, r)
@@ -621,55 +619,6 @@ def test_real_all_routes_share_materialization_and_pure_projection(api, board, m
         assert all('board_admission' in f.bundles[s] for s in sessions)
     finally:
         f.stopped.set(); lane.close(); r.release(); conn.close()
-
-
-def test_composed_keyed_recovery_keeps_real_watcher_alive(api, board, monkeypatch):
-    from types import SimpleNamespace
-    path, conn = board
-    r = readers_for(api, path, monkeypatch)
-    monkeypatch.setattr(r, 'external_capture', strict_empty)
-    kanban_db.create_task(conn, title='Watcher recovery', session_id='S')
-    f = feedmod.Feed(r, emit=lambda _: None)
-    f.watch(['S']); lane = compose(f, r)
-    f.changes(['S']); drain(lane)
-    continued, closed = threading.Event(), threading.Event()
-    class Hints:
-        next_reconcile = 0.
-        reader = SimpleNamespace(source_dirty=False)
-        calls = 0
-        def due(self):
-            self.calls += 1
-            return self.calls == 1
-    hints = Hints()
-    monkeypatch.setattr(api, '_keyed_hints', lambda: hints)
-    class Watch:
-        stale = False
-        calls = 0
-        def set_paths(self, *args, **kwargs):
-            pass
-        def wait(self, timeout):
-            self.calls += 1
-            if self.calls > 1:
-                continued.set()
-                f.stopped.wait(5)
-            return False
-        def close(self):
-            closed.set()
-    thread = threading.Thread(target=api._watch, args=(f, Watch(), lambda: [path]),
-                              name='fixture-composed-keyed-watch')
-    f._watching = True
-    try:
-        thread.start()
-        assert continued.wait(2), 'keyed recovery killed the actual watcher before its next wait'
-        assert thread.is_alive() and not closed.is_set() and f._watching
-        assert f._keyed_pending == {'S'}
-        f.refresh_keyed()
-        assert not getattr(f, '_keyed_pending', set())
-        assert f.bundles['S']['bundle']['tasks'][0]['title'] == 'Watcher recovery'
-    finally:
-        f.stopped.set(); thread.join(3)
-        lane.close(); r.release(); conn.close()
-    assert not thread.is_alive() and closed.is_set()
 
 
 def test_keyed_admission_failure_does_not_mutate_pending(api, board, monkeypatch):
