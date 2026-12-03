@@ -911,7 +911,42 @@ function normalizeAskEntry(ask) {
 
   const ifSkipped = cleanAskText(ask.if_skipped || ask.archive_effect || 'Card remains parked waiting on your input.')
   const command = str(ask.command || ask.step_command || ask.context?.command || '').trim()
-  const stepInstructions = str(ask.instructions || ask.context?.instructions || ask.action || '').trim()
+  const rawStepsArr = Array.isArray(ask.steps)
+    ? ask.steps
+    : Array.isArray(ask.context?.steps)
+      ? ask.context.steps
+      : Array.isArray(ask.user_steps)
+        ? ask.user_steps
+        : Array.isArray(ask.context?.user_steps)
+          ? ask.context.user_steps
+          : []
+  const explicitStepList = rawStepsArr
+    .map(s => (typeof s === 'string' ? s : str(s?.text || s?.step || s?.label || '')))
+    .map(s => cleanAskText(s).replace(/^\s*(?:\d+[.)]\s+|[-*•]\s+)/, '').trim())
+    .filter(Boolean)
+  const explicitInstructions = cleanAskText(ask.instructions || ask.context?.instructions || ask.action || '')
+  const questionDistinctFromBrief = Boolean(
+    question &&
+    !isBoilerplateAskText(question, title) &&
+    question.toLowerCase() !== title.toLowerCase() &&
+    question.toLowerCase() !== situation.toLowerCase() &&
+    !situation.toLowerCase().includes(question.toLowerCase())
+  )
+  const stepInstructions =
+    explicitInstructions ||
+    (explicitStepList.length ? explicitStepList.map((s, i) => `${i + 1}. ${s}`).join('\n') : '') ||
+    (isHandsOn && question ? question : '')
+  const parsedNumberedSteps = !explicitStepList.length && stepInstructions
+    ? (() => {
+        const lines = stepInstructions.split(/\r?\n/).map(l => l.trim()).filter(Boolean)
+        if (lines.length >= 2 && lines.every(l => /^(?:\d+[.)]\s+|[-*•]\s+)/.test(l))) {
+          return lines.map(l => l.replace(/^(?:\d+[.)]\s+|[-*•]\s+)/, '').trim()).filter(Boolean)
+        }
+        return []
+      })()
+    : []
+  const stepList = explicitStepList.length ? explicitStepList : parsedNumberedSteps
+  const actionQuestion = !stepInstructions && questionDistinctFromBrief ? question : ''
   const workerSessionId = str(ask.worker_session_id || '').trim() || null
   const peekSessionId = str(ask.peek_session_id || workerSessionId || sessionId).trim()
   const updatedAt = toUnixSec(ask.updated_at ?? ask.created_at)
@@ -940,6 +975,8 @@ function normalizeAskEntry(ask) {
     recommended,
     command,
     stepInstructions,
+    stepList,
+    actionQuestion,
     situation,
     tried,
     ifSkipped,
@@ -3379,7 +3416,6 @@ export function AttentionCardDetail({ store, entry }) {
           'data-slot': 'attention-handson-box',
           style: { display: 'flex', flexDirection: 'column', gap: 8, padding: '10px 12px', borderRadius: 10, border: `1px solid ${C.border}` },
           children: [
-            entry.stepInstructions ? jsx('div', { style: { fontSize: '0.8125rem' }, children: entry.stepInstructions }) : null,
             entry.command
               ? jsxs('div', {
                   style: { display: 'flex', alignItems: 'center', gap: 8 },
@@ -4018,6 +4054,54 @@ export function AttentionCardDetail({ store, entry }) {
           })
         ]
       }),
+
+      // 2b. What You Need To Do (explicit steps, hands-on instructions, or actionable question)
+      (Array.isArray(entry.stepList) && entry.stepList.length > 0) || entry.stepInstructions || entry.actionQuestion
+        ? jsxs('section', {
+            'data-slot': 'attention-user-steps',
+            style: {
+              padding: '10px 12px',
+              borderRadius: 10,
+              border: `1px solid color-mix(in srgb, ${entry.category === 'handson' ? '#f59e0b' : 'var(--accent)'} 38%, ${C.border})`,
+              background: `color-mix(in srgb, ${entry.category === 'handson' ? '#f59e0b' : 'var(--accent)'} 7%, transparent)`,
+              display: 'flex',
+              flexDirection: 'column',
+              gap: 6,
+              fontSize: '0.8125rem',
+              lineHeight: 1.45
+            },
+            children: [
+              jsx('div', {
+                style: {
+                  ...AI_STYLES.briefLabel,
+                  color: entry.category === 'handson' ? '#f59e0b' : C.accent,
+                  marginBottom: 0
+                },
+                children: entry.category === 'handson' || entry.stepInstructions ? 'What You Need To Do' : 'What’s Needed'
+              }),
+              Array.isArray(entry.stepList) && entry.stepList.length > 0
+                ? jsx('ol', {
+                    'data-slot': 'attention-user-steps-list',
+                    style: {
+                      margin: 0,
+                      paddingLeft: 18,
+                      display: 'flex',
+                      flexDirection: 'column',
+                      gap: 4,
+                      listStyleType: 'decimal'
+                    },
+                    children: entry.stepList.map((stepText, idx) =>
+                      jsx('li', { style: { whiteSpace: 'pre-wrap' }, children: stepText }, idx)
+                    )
+                  })
+                : jsx('div', {
+                    'data-slot': 'attention-user-steps-text',
+                    style: { whiteSpace: 'pre-wrap' },
+                    children: entry.stepInstructions || entry.actionQuestion
+                  })
+            ]
+          })
+        : null,
 
       // 3. Context Brief
       jsxs('section', {

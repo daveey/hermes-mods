@@ -862,3 +862,74 @@ test('signal hygiene: cross-gateway global dedup and clean non-repetitive open a
 
   store.dispose()
 })
+
+test('user-step instructions render prominently as numbered steps or actionable question', () => {
+  const s = m.createStore({ rest: () => Promise.resolve({ ok: true, items: [], asks: [], asks_ok: true, social_sessions: [] }) })
+  s.$asks.set([
+    {
+      ask_id: 'ask-steps-array',
+      card_id: 'c_steps_arr',
+      session_id: 'sess-steps-1',
+      ask_kind: 'physical_step',
+      title: 'Unlock login Keychain on mini',
+      situation: 'Keychain is locked.',
+      context: {
+        steps: [
+          'Open Screen Sharing to my-mac.example.local.',
+          'Select "login" in Keychain Access and click Unlock.',
+          'Enter your Mac password in the macOS dialog and click Done here.'
+        ]
+      }
+    },
+    {
+      ask_id: 'ask-steps-question-fallback',
+      card_id: 'c_steps_q',
+      session_id: 'sess-steps-2',
+      ask_kind: 'physical_step',
+      title: 'Record Ring probe phrases',
+      situation: 'PR #1418 landed; 0/3 holds verified.',
+      question: '1. Hold the Ring button and say "Probe blue notebook".\n2. Repeat for the other two phrases.\n3. Click Done and reply with approximate times.'
+    },
+    {
+      ask_id: 'ask-decision-action-question',
+      card_id: 'c_dec_q',
+      session_id: 'sess-steps-3',
+      ask_kind: 'decision',
+      title: 'Wedding album verification',
+      situation: 'PR #1341 is installed; no matching request seen yet.',
+      question: 'Open Baby Bear on your iPhone, ask for both wedding album share links, then click Request sent.',
+      choices: [
+        { id: 'sent', label: 'Request sent', choice_action: 'release', recommended: true },
+        { id: 'later', label: 'Not sent yet', choice_action: 'keep_parked' }
+      ]
+    }
+  ])
+
+  const entries = s.$attention.get()
+
+  // 1. Structured context.steps renders as an <ol>
+  const e1 = entries.find(e => e.ask_id === 'ask-steps-array')
+  assert.equal(e1.stepList.length, 3)
+  const t1 = render(m.AttentionCardDetail({ store: s, entry: e1 }))
+  const ol1 = all(t1, n => n.type === 'ol' && n.props?.['data-slot'] === 'attention-user-steps-list')[0]
+  assert.ok(ol1, 'structured context.steps renders as numbered <ol>')
+  assert.equal(all(ol1, n => n.type === 'li').length, 3)
+
+  // 2. physical_step with numbered ask.question (no context.instructions) falls back & parses into <ol>
+  const e2 = entries.find(e => e.ask_id === 'ask-steps-question-fallback')
+  assert.equal(e2.stepList.length, 3)
+  const t2 = render(m.AttentionCardDetail({ store: s, entry: e2 }))
+  const ol2 = all(t2, n => n.type === 'ol' && n.props?.['data-slot'] === 'attention-user-steps-list')[0]
+  assert.ok(ol2, 'numbered physical_step ask.question parses into <ol>')
+  assert.equal(all(ol2, n => n.type === 'li').length, 3)
+
+  // 3. decision ask with distinct actionable question surfaces it in attention-user-steps
+  const e3 = entries.find(e => e.ask_id === 'ask-decision-action-question')
+  assert.ok(e3.actionQuestion.includes('Open Baby Bear on your iPhone'))
+  const t3 = render(m.AttentionCardDetail({ store: s, entry: e3 }))
+  const stepsText3 = all(t3, n => n.props?.['data-slot'] === 'attention-user-steps-text')[0]
+  assert.ok(stepsText3, 'decision ask with distinct actionable question renders attention-user-steps')
+  assert.ok(String(stepsText3.props?.children || '').includes('Open Baby Bear on your iPhone'))
+
+  s.dispose()
+})
