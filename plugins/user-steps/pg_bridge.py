@@ -37,6 +37,8 @@ def _read_env_file(path: Path) -> dict[str, str]:
         with path.open("r", encoding="utf-8") as fh:
             for line in fh:
                 s = line.strip()
+                if s.startswith("export "):
+                    s = s[7:].lstrip()
                 if not s or s.startswith("#") or "=" not in s:
                     continue
                 k, v = s.split("=", 1)
@@ -82,9 +84,12 @@ def aurora_user_steps_config(path: Path | str) -> Optional[tuple[str, str]]:
         return None
     hermes_root = Path(os.environ.get("HERMES_HOME", "").strip() or (Path.home() / ".hermes")).expanduser()
     dot_env = _read_env_file(hermes_root / ".env") if is_live else {}
+    cp_env = _read_env_file(hermes_root / "aurora-cp.env") if is_live else {}
     primary_raw = (
         os.environ.get("HERMES_AURORA_PRIMARY", "").strip().lower()
         or os.environ.get("HERMES_AURORA_STORES", "").strip().lower()
+        or cp_env.get("HERMES_AURORA_PRIMARY", "").strip().lower()
+        or cp_env.get("HERMES_AURORA_STORES", "").strip().lower()
         or dot_env.get("HERMES_AURORA_PRIMARY", "").strip().lower()
         or dot_env.get("HERMES_AURORA_STORES", "").strip().lower()
     )
@@ -92,6 +97,7 @@ def aurora_user_steps_config(path: Path | str) -> Optional[tuple[str, str]]:
         return None
     cp_url = (
         os.environ.get("HERMES_AURORA_CP_URL", "").strip()
+        or cp_env.get("HERMES_AURORA_CP_URL", "").strip()
         or dot_env.get("HERMES_AURORA_CP_URL", "").strip()
         or _DEFAULT_CP_URL
     ).rstrip("/")
@@ -101,7 +107,6 @@ def aurora_user_steps_config(path: Path | str) -> Optional[tuple[str, str]]:
         or os.environ.get("HERMES_CONTROL_PLANE_TOKEN", "").strip()
     )
     if not token:
-        cp_env = _read_env_file(hermes_root / "aurora-cp.env")
         token = (
             cp_env.get("HERMES_AURORA_CP_TOKEN", "")
             or cp_env.get("HERMES_CP_API_TOKEN", "")
