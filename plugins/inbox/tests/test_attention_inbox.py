@@ -428,3 +428,231 @@ actions:
     other_items = [it for it in res2.json()["items"] if it["session_id"] == other["session_id"]]
     assert len(other_items) == 1
     assert "body" not in other_items[0]
+
+
+def test_inline_discussion_session_lazy_seed_resume_and_cli_decide(inbox_env, monkeypatch, capsys):
+    tmp_path, fake_db, pr_dir = inbox_env
+    worker_dir = tmp_path / "worker-repo"
+    worker_dir.mkdir(parents=True)
+    fake_db.create_session("worker-sess-42", "kanban", cwd=str(worker_dir))
+    fake_db.append_message("worker-sess-42", "assistant", "Checked PR #56: retirement test still missing.")
+
+    ib = store_mod.Inbox(tmp_path, db_factory=lambda: fake_db, read_factory=lambda: fake_db)
+    monkeypatch.setattr(api_mod, "_store", lambda: store_mod)
+    monkeypatch.setattr(store_mod, "Inbox", lambda *a, **kw: ib)
+    app = FastAPI()
+    app.include_router(api_mod.router)
+    client = TestClient(app)
+
+    # 1. Before any message is sent, GET /discuss returns found=False and creates zero sessions
+    pre = client.get("/discuss", params={"target_key": "card:t_7df9443f66f94ab9"})
+    assert pre.status_code == 200
+    assert pre.json() == {
+        "ok": True,
+        "found": False,
+        "target_key": "card:t_7df9443f66f94ab9",
+        "session_id": None,
+        "running": False,
+        "messages": [],
+    }
+
+    # 2. POST /discuss lazily creates a hidden session inheriting worker cwd, pre-seeded with context + CLI commands
+    created = client.post(
+        "/discuss",
+        json={
+            "target_key": "card:t_7df9443f66f94ab9",
+            "title": "MBP enrollment-only recording rollout after daemon PR44",
+            "context": {
+                "kind": "ask",
+                "category": "decisions",
+                "archetype": "Decision",
+                "origin": "default · t_7df9443f66f94ab9",
+                "card_id": "t_7df9443f66f94ab9",
+                "ask_id": "ask_mbp_1",
+                "session_id": "sess-owner-1",
+                "worker_session_id": "worker-sess-42",
+                "recommended": {
+                    "id": "park",
+                    "choice_id": "park",
+                    "action": "defer",
+                    "label": "Park rollout; require executable safe route",
+                    "why": "Keep deployment NO-GO until natural retirement is reviewed.",
+                },
+                "choices": [
+                    {
+                        "id": "park",
+                        "choice_id": "park",
+                        "action": "defer",
+                        "label": "Park rollout; require executable safe route",
+                        "consequence": "Keeps deployment NO-GO.",
+                        "recommended": True,
+                    },
+                    {
+                        "id": "archive",
+                        "choice_id": "archive",
+                        "action": "archive",
+                        "label": "Archive this rollout",
+                        "consequence": "Stops rollout.",
+                    },
+                ],
+                "situation": "Pass 4 of MBP rollout; PR #56 has no natural-idle retirement proof.",
+                "tried": "Inspected live rollout and prior vetter runs.",
+                "if_skipped": "Card remains parked waiting on your input.",
+                "vetter": {
+                    "passes": 1,
+                    "escalationCategory": "loop_escalation",
+                    "vettedBy": "vetter:dca4abc4",
+                    "whyNotDecided": "Requires human scope call between parking vs archiving.",
+                },
+            },
+        },
+    )
+    assert created.status_code == 200
+    body = created.json()
+    assert body["ok"] is True
+    assert body["created"] is True
+    assert body["cwd"] == str(worker_dir)
+    assert body["messages"] == []  # Seed brief is hidden from UI message list
+    disc_sid = body["session_id"]
+
+    sess_row = fake_db.get_session(disc_sid)
+    assert sess_row is not None
+    assert sess_row["hidden"] == 1
+    assert sess_row["archived"] == 0
+    raw_msgs = fake_db.get_messages(disc_sid)
+    assert len(raw_msgs) == 1
+    seed_content = raw_msgs[0]["content"]
+    assert seed_content.startswith(store_mod.DISCUSS_SEED_PREFIX)
+    assert "Checked PR #56: retirement test still missing." in seed_content
+    assert "hermes inbox decide --session sess-owner-1 --ask-id ask_mbp_1 --card-id t_7df9443f66f94ab9" in seed_content
+    assert "hermes inbox card-action --card-id t_7df9443f66f94ab9" in seed_content
+
+    # 3. User + assistant turns persist, on_user_turn leaves session hidden, and GET /items + GET /discuss return it
+    assert ib.on_user_turn(disc_sid, user_message="What does PR #56 actually change?") is False
+    assert fake_db.get_session(disc_sid)["hidden"] == 1
+    fake_db.append_message(disc_sid, "user", "What does PR #56 actually change?")
+    fake_db.append_message(disc_sid, "assistant", "PR #56 adds enrollment guards, but omits natural-idle retirement.")
+
+    resumed = client.post("/discuss", json={"target_key": "card:t_7df9443f66f94ab9", "title": "Ignored on resume"})
+    assert resumed.status_code == 200
+    assert resumed.json()["created"] is False
+    assert resumed.json()["session_id"] == disc_sid
+    assert [m["role"] for m in resumed.json()["messages"]] == ["user", "assistant"]
+
+    fetched = client.get("/discuss", params={"target_key": "card:t_7df9443f66f94ab9"})
+    assert fetched.status_code == 200
+    assert fetched.json()["found"] is True
+    assert fetched.json()["session_id"] == disc_sid
+    assert [m["content"] for m in fetched.json()["messages"]] == [
+        "What does PR #56 actually change?",
+        "PR #56 adds enrollment guards, but omits natural-idle retirement.",
+    ]
+
+    items_resp = client.get("/items")
+    assert items_resp.status_code == 200
+    assert items_resp.json()["discussions"]["card:t_7df9443f66f94ab9"] == disc_sid
+
+    # Discussion sessions inside pr_dir must never leak into social_sessions()
+    fake_db.create_session("pr-disc-1", "desktop", cwd=str(pr_dir))
+    fake_db.set_session_title("pr-disc-1", "Discuss · Reply to @alice on X")
+    assert all(s["session_id"] != disc_sid for s in ib.social_sessions())
+
+    # 4. CLI `hermes inbox decide` and `hermes inbox card-action` execute via aurora_asks and touch sidecar
+    init_mod = _load("_inbox_init_cli_test", HERE / "__init__.py")
+    monkeypatch.setattr(init_mod, "store_module", lambda: store_mod)
+    cli_calls = []
+
+    class FakeAA:
+        @staticmethod
+        def decide(**kwargs):
+            cli_calls.append(("decide", kwargs))
+            return {"status": "answered"}
+
+        @staticmethod
+        def card_action(**kwargs):
+            cli_calls.append(("card_action", kwargs))
+            return {"status": "released"}
+
+    import argparse
+    parser = argparse.ArgumentParser()
+    init_mod._setup_cli(parser)
+    monkeypatch.setattr(init_mod, "_aurora_asks_module", lambda: FakeAA)
+
+    rc1 = init_mod._run_cli(
+        parser.parse_args([
+            "decide",
+            "--session", "sess-owner-1",
+            "--ask-id", "ask_mbp_1",
+            "--card-id", "t_7df9443f66f94ab9",
+            "--choice-id", "park",
+            "--choice-action", "defer",
+            "--answer", "Park rollout until retirement route lands",
+        ])
+    )
+    assert rc1 == 0
+    out1 = json.loads(capsys.readouterr().out.strip())
+    assert out1["ok"] is True
+    assert cli_calls[0][0] == "decide"
+    assert cli_calls[0][1]["actor"] == "human:inbox-discuss"
+    assert cli_calls[0][1]["choice_id"] == "park"
+
+    rc2 = init_mod._run_cli(
+        parser.parse_args([
+            "card-action",
+            "--card-id", "t_7df9443f66f94ab9",
+            "--action", "release",
+            "--note", "Verified manually",
+        ])
+    )
+    assert rc2 == 0
+    out2 = json.loads(capsys.readouterr().out.strip())
+    assert out2["ok"] is True
+    assert cli_calls[1][0] == "card_action"
+    assert cli_calls[1][1]["action"] == "release"
+
+    # 5. Prompt-based Inbox action uses `discuss-dispatch` + `/discuss/ack-action` and >40-message window stats
+    inbox_seed = store_mod.build_discussion_seed(
+        "Reply to @alice",
+        target_key="inbox:tw-1",
+        context={
+            "kind": "inbox",
+            "inbox_session_id": "tw-1",
+            "actions": [
+                {"id": "post", "label": "Post option 1", "kind": "prompt"},
+                {"id": "skip", "label": "Skip", "kind": "resolve"},
+            ],
+        },
+    )
+    assert "hermes inbox discuss-dispatch --target-key inbox:tw-1 --action post" in inbox_seed
+    assert "hermes inbox act tw-1 skip" in inbox_seed
+
+    rc3 = init_mod._run_cli(
+        parser.parse_args([
+            "discuss-dispatch",
+            "--target-key", "card:t_7df9443f66f94ab9",
+            "--action", "__riff__",
+            "--input", "Make it 30% shorter",
+        ])
+    )
+    assert rc3 == 0
+    out3 = json.loads(capsys.readouterr().out.strip())
+    nonce = out3["nonce"]
+    with_pending = client.get("/discuss", params={"target_key": "card:t_7df9443f66f94ab9"}).json()
+    assert with_pending["pending_action"]["nonce"] == nonce
+    assert with_pending["pending_action"]["action"] == "__riff__"
+    assert with_pending["pending_action"]["input"] == "Make it 30% shorter"
+
+    ack = client.post("/discuss/ack-action", json={"target_key": "card:t_7df9443f66f94ab9", "nonce": nonce})
+    assert ack.status_code == 200
+    assert ack.json()["cleared"] is True
+    after_ack = client.get("/discuss", params={"target_key": "card:t_7df9443f66f94ab9"}).json()
+    assert after_ack["pending_action"] is None
+
+    # Sliding >40-message history still reports full assistant_count and last_assistant_id
+    for turn_i in range(25):
+        fake_db.append_message(disc_sid, "user", f"Q {turn_i}")
+        fake_db.append_message(disc_sid, "assistant", f"A {turn_i}")
+    capped = client.get("/discuss", params={"target_key": "card:t_7df9443f66f94ab9", "limit": 40}).json()
+    assert len(capped["messages"]) == 40
+    assert capped["assistant_count"] == 26
+    assert capped["last_assistant_id"] is not None

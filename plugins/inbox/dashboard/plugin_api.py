@@ -203,6 +203,22 @@ def _all_social_sessions(prof: str) -> list:
     return out
 
 
+def _all_discussions(prof: str) -> dict[str, str]:
+    st = _store()
+    out: dict[str, str] = {}
+    if prof == "default":
+        for _, home in st.profile_homes(st._home())[1:]:
+            try:
+                out.update(st.Inbox.for_home(home).list_discussions())
+            except Exception:
+                continue
+    try:
+        out.update(st.Inbox().list_discussions())
+    except Exception:
+        log.debug("inbox: list_discussions failed", exc_info=True)
+    return out
+
+
 # ── change push ──────────────────────────────────────────────────────────────
 
 def _sidecar_paths() -> list:
@@ -350,9 +366,10 @@ async def items() -> Dict[str, Any]:
         rows = _all_items()
         asks_rows, asks_ok = _all_asks(prof)
         social_rows = _all_social_sessions(prof)
-        return rows, asks_rows, asks_ok, social_rows, prof
+        discussions = _all_discussions(prof)
+        return rows, asks_rows, asks_ok, social_rows, discussions, prof
 
-    rows, asks_rows, asks_ok, social_rows, prof = await asyncio.to_thread(_gather)
+    rows, asks_rows, asks_ok, social_rows, discussions, prof = await asyncio.to_thread(_gather)
     watcher = _watch()
     if watcher.thread is None:
         await asyncio.to_thread(watcher.start)
@@ -361,6 +378,7 @@ async def items() -> Dict[str, Any]:
         "asks": asks_rows,
         "asks_ok": asks_ok,
         "social_sessions": social_rows,
+        "discussions": discussions,
         "profile": prof,
         "feed": FEED_ID,
     }
@@ -822,6 +840,133 @@ async def peek(session: str, profile: Optional[str] = None) -> Dict[str, Any]:
         return {"ok": True, "session_id": sid, "messages": messages}
 
     return await asyncio.to_thread(_read_peek)
+
+
+def _aurora_remote_session_reader(home: Path, sid: str, *, limit: int = 40) -> Optional[Dict[str, Any]]:
+    """Read session metadata + recent messages from Aurora CP when not found in local state.db."""
+    if not _aurora_allowed_in_items():
+        return None
+    aa = _aurora_asks()
+    if not aa.is_configured(home=home):
+        return None
+    client = aa.default_client(home=home)
+    state = client.get_session_state(sid, include_lineage=False)
+    if state is None:
+        return {"exists": False}
+    raw_remote = None
+    sess_meta = state.get("session") if isinstance(state, dict) and isinstance(state.get("session"), dict) else (state if isinstance(state, dict) else {})
+    if isinstance(state, dict):
+        for k in ("messages", "recent_messages", "peek_messages"):
+            if isinstance(state.get(k), list):
+                raw_remote = state[k]
+                break
+    if raw_remote is None:
+        try:
+            mresp = client._request(
+                "GET",
+                f"/v1/sessions/{urllib.parse.quote(sid, safe='')}/messages",
+                query={"limit": max(8, min(int(limit or 40), 100))},
+            )
+            if isinstance(mresp, dict) and isinstance(mresp.get("messages"), list):
+                raw_remote = mresp["messages"]
+            elif isinstance(mresp, list):
+                raw_remote = mresp
+        except Exception:
+            raw_remote = []
+    turn_state = str(sess_meta.get("active_turn_state") or "idle").strip().lower()
+    return {
+        "exists": True,
+        "archived": bool(sess_meta.get("archived")),
+        "running": turn_state not in ("", "idle") or bool(sess_meta.get("is_active_turn")),
+        "cwd": str(sess_meta.get("cwd") or "").strip(),
+        "messages": raw_remote if isinstance(raw_remote, list) else [],
+    }
+
+
+@router.get("/discuss")
+async def get_discuss(target_key: str, limit: int = 40, profile: Optional[str] = None) -> Dict[str, Any]:
+    """Read-only lookup of an existing per-card inline discussion session and its non-seed messages."""
+    key = str(target_key or "").strip()
+    if not key:
+        raise HTTPException(status_code=400, detail="target_key is required")
+    inbox = _inbox(profile)
+    lim = max(1, min(int(limit or 40), 100))
+
+    def _read():
+        res = inbox.get_discussion(
+            key,
+            limit=lim,
+            fallback_reader=lambda sid: _aurora_remote_session_reader(inbox.home, sid, limit=lim),
+        )
+        if not res:
+            return {"ok": True, "found": False, "target_key": key, "session_id": None, "running": False, "messages": []}
+        return {"ok": True, "found": True, **res}
+
+    return await asyncio.to_thread(_read)
+
+
+@router.post("/discuss")
+async def ensure_discuss(payload: Dict[str, Any] = Body(...), profile: Optional[str] = None) -> Dict[str, Any]:
+    """Lazily create (or resume) a hidden per-card discussion session pre-seeded with the card's context."""
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="payload must be an object")
+    key = str(payload.get("target_key") or payload.get("targetKey") or "").strip()
+    if not key:
+        raise HTTPException(status_code=400, detail="target_key is required")
+    title = str(payload.get("title") or "").strip()
+    cwd = payload.get("cwd")
+    model = payload.get("model")
+    context = payload.get("context") if isinstance(payload.get("context"), dict) else {}
+    inbox = _inbox(profile)
+    st = _store()
+
+    def _ensure():
+        extra_peek: list[Dict[str, Any]] = []
+        if not context.get("peek_messages") and _aurora_allowed_in_items():
+            for ref_key in ("peek_session_id", "worker_session_id", "session_id"):
+                ref_sid = str(context.get(ref_key) or "").strip()
+                if not ref_sid:
+                    continue
+                try:
+                    remote = _aurora_remote_session_reader(inbox.home, ref_sid, limit=8)
+                    if remote and remote.get("messages"):
+                        extra_peek = inbox._format_discussion_messages(remote["messages"], limit=6)
+                        break
+                except Exception:
+                    continue
+
+        def _remote_cwd(ref_sid: str) -> Optional[str]:
+            remote = _aurora_remote_session_reader(inbox.home, ref_sid, limit=1)
+            return str(remote.get("cwd") or "").strip() if isinstance(remote, dict) else None
+
+        return inbox.ensure_discussion(
+            key,
+            title=title,
+            cwd=str(cwd).strip() if isinstance(cwd, str) and cwd.strip() else None,
+            model=str(model).strip() if isinstance(model, str) and model.strip() else None,
+            context=context,
+            extra_peek_messages=extra_peek,
+            fallback_cwd_fn=_remote_cwd,
+        )
+
+    res = await _run(_ensure)
+    if res.get("created"):
+        await _changed()
+    return res
+
+
+@router.post("/discuss/ack-action")
+async def ack_discuss_action(payload: Dict[str, Any] = Body(...), profile: Optional[str] = None) -> Dict[str, Any]:
+    """Acknowledge and clear a Desktop-dispatched pending_action on a discussion row."""
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="payload must be an object")
+    key = str(payload.get("target_key") or payload.get("targetKey") or "").strip()
+    nonce = str(payload.get("nonce") or "").strip()
+    if not key or not nonce:
+        raise HTTPException(status_code=400, detail="target_key and nonce are required")
+    inbox = _inbox(profile)
+    cleared = await asyncio.to_thread(lambda: inbox.ack_discussion_action(key, nonce))
+    return {"ok": True, "cleared": cleared}
 
 
 @router.get("/outcome")
