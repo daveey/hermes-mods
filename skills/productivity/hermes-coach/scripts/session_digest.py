@@ -296,10 +296,15 @@ def inbox_prompts(db):
     session, so a turn equal to it is the poster's text, not the user's (plugin-9ab6e8e868). A labelled card shows only
     "**Do it:** <label>", so the store is the only provenance. Missing or unreadable store -> {}."""
     p = Path(db).parent / "inbox" / "inbox.db"
-    if not p.exists():
-        return {}
     try:
-        con = _ro_connect(p)
+        import importlib.util
+        import sys
+        path = Path(__file__).resolve().parents[4] / 'plugins' / 'inbox' / 'pg_bridge.py'
+        spec = importlib.util.spec_from_file_location('_coach_inbox_cp', path)
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = module
+        spec.loader.exec_module(module)
+        con = module.read_connection(p.parent.parent)
         try:
             rows = con.execute("select session_id, accept_prompt from items").fetchall()
         finally:

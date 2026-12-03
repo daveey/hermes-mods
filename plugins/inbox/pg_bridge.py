@@ -28,7 +28,7 @@ def _load(path, name):
     return sys.modules[name]
 
 
-_base = _load(Path(__file__).resolve().parents[1] / 'user-steps' / 'pg_bridge.py', '_inbox_cp_dbapi')
+_base = _load(Path(__file__).with_name('dbapi.py'), '_inbox_cp_dbapi')
 _guard = _load(Path(__file__).resolve().parents[1] / 'aurora_cp.py', '_inbox_cp_guard')
 
 
@@ -142,6 +142,26 @@ class Connection(_base.CPPostgresConnection):
     def executemany(self, sql, parameters):
         self.begin()
         return super().executemany(sql, parameters)
+
+
+def read_connection(home, *, timeout=10):
+    remote = open_connection(home)
+    if remote is not None:
+        remote.read_only = True
+        remote.timeout = timeout
+        return remote
+    path = Path(home) / 'inbox' / 'inbox.db'
+    conn = None
+    try:
+        conn = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True, timeout=timeout)
+        conn.execute('SELECT 1 FROM sqlite_master LIMIT 1')
+        return conn
+    except sqlite3.OperationalError:
+        if conn is not None:
+            conn.close()
+        conn = sqlite3.connect(f"{path.resolve().as_uri()}?mode=rw", uri=True, timeout=timeout)
+        conn.execute('PRAGMA query_only=ON')
+        return conn
 
 
 def open_connection(home):

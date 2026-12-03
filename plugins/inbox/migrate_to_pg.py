@@ -41,12 +41,20 @@ def backfill(home, *, apply=False):
             cols = [r[1] for r in db.execute(f'PRAGMA table_info({table})')]
             names = ','.join('"' + c + '"' for c in cols)
             key_sql = ','.join('"' + k + '"' for k in keys)
-            rows = db.execute(f'SELECT {names} FROM {table} ORDER BY rowid').fetchall()
+            ordering = 'rowid' if table == 'items' else key_sql
+            rows = db.execute(f'SELECT {names} FROM {table} ORDER BY {ordering}').fetchall()
             source_keys = {tuple(r) for r in db.execute(f'SELECT {key_sql} FROM {table}')}
             before = int(remote.execute(f'SELECT COUNT(*) FROM {table}').fetchone()[0])
+            if before:
+                existing = [tuple(r) for r in remote.execute(f'SELECT {names} FROM {table} ORDER BY {ordering}')]
+                if existing != [tuple(r) for r in rows]:
+                    raise RuntimeError(f'{table}: nonempty target differs in content or ordering; stop cutover and reconcile the fenced source snapshot')
             sql = f'INSERT INTO {table} ({names}) VALUES ({",".join("?" for _ in cols)}) ON CONFLICT DO NOTHING'
             for offset in range(0, len(rows), 500):
                 remote.executemany(sql, rows[offset:offset+500])
+            actual = [tuple(r) for r in remote.execute(f'SELECT {names} FROM {table} ORDER BY {ordering}')]
+            if actual != [tuple(r) for r in rows]:
+                raise RuntimeError(f'{table}: full-row/order parity failed; stop cutover')
             target_keys = {tuple(r) for r in remote.execute(f'SELECT {key_sql} FROM {table}')}
             after = int(remote.execute(f'SELECT COUNT(*) FROM {table}').fetchone()[0])
             missing = source_keys - target_keys

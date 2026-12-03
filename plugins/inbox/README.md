@@ -301,11 +301,17 @@ otherwise Linux uses `/etc/machine-id` and macOS uses its stable LocalHostName. 
 identity during backfill and deployment. Do not rename/move a home without migrating its namespace.
 
 Deploy CP migration `020_inbox_store.sql` before the plugin. Before activating the plugin,
-run `python plugins/inbox/migrate_to_pg.py --home <canonical-home>` (inserts, verifies keys/counts,
-then rolls back and reads counts back). Review it, repeat with `--apply`, then activate the plugin
-and repeat the backfill to collect any last pre-activation writes. Existing keys are never replaced.
+first drain/fence ALL old Inbox writers for that home, keeping them fenced through activation.
+Run `python plugins/inbox/migrate_to_pg.py --home <canonical-home>` (inserts, verifies full rows,
+relative item ordering and keys/counts, rolls back, and reads counts back). Review it, repeat with
+`--apply` on that same frozen source, then activate the plugin before releasing writers.
+Existing keys are never replaced. A nonempty target is accepted only when every full source row,
+key, count and relative item order is identical. Partial targets, changed/deleted source rows,
+or post-cutover changes fail closed: STOP and reconcile the fenced snapshot, never blindly
+retry/overwrite CP changes. This helper is not an online incremental synchronizer.
 Keep the original SQLite database until a full 24-hour no-write observation (include WAL/journal)
-and key/count parity; quarantine it for 14 days, never delete it during cutover.
+and verified frozen-snapshot full-row/key/count/order parity; quarantine it for 14 days, never
+delete it during cutover. Do not use a post-activation backfill to merge live histories.
 
 The existing dashboard watcher reads one durable CP change watermark per endpoint instead of
 SQLite mtimes, including cross-process writes and rollback-safe updates, without per-profile queries.
