@@ -336,7 +336,8 @@ _COLUMNS = (("type", "TEXT"), ("fields_json", "TEXT"), ("actions_json", "TEXT"),
             ("origin_session", "TEXT"),  # NULL = legacy/unknown
             ("riff_count", "INTEGER NOT NULL DEFAULT 0"),
             ("last_riff_prompt", "TEXT"),
-            ("last_riff_at", "REAL"))
+            ("last_riff_at", "REAL"),
+            ("pending_riff", "INTEGER NOT NULL DEFAULT 0"))
 # Not "types.py": a sibling named like the stdlib module shadows it whenever this dir is on sys.path.
 _TYPES = Path(__file__).resolve().parent / "card_types.py"
 
@@ -1809,7 +1810,7 @@ class Inbox:
                     try:
                         won = side.execute(
                             "UPDATE items SET riff_count=COALESCE(riff_count, 0) + 1, "
-                            "last_riff_prompt=?, last_riff_at=?, updated_at=?, fields_json=? "
+                            "last_riff_prompt=?, last_riff_at=?, pending_riff=1, updated_at=?, fields_json=? "
                             "WHERE session_id=? AND state='open'",
                             (last_riff_prompt, now, now, fjson, session_id),
                         ).rowcount == 1
@@ -1945,7 +1946,7 @@ class Inbox:
             try:
                 won = side.execute(
                     "UPDATE items SET riff_count=COALESCE(riff_count, 0) + 1, "
-                    "last_riff_prompt=?, last_riff_at=?, updated_at=? "
+                    "last_riff_prompt=?, last_riff_at=?, pending_riff=1, updated_at=? "
                     "WHERE session_id=? AND state='open'",
                     (clean, now, now, session_id),
                 ).rowcount == 1
@@ -2083,40 +2084,55 @@ class Inbox:
         with self._atomic() as (conn, db):
             return self._snapshot(conn, str(key), db)
 
-    def _is_active_riff_turn(self, item: dict[str, Any]) -> bool:
-        riff_at = item.get("last_riff_at")
-        if not riff_at:
+    def _consume_pending_riff_turn(self, item: dict[str, Any], user_message: Optional[str] = None) -> bool:
+        if not item.get("pending_riff"):
             return False
+        sid = item["session_id"]
+        riff_at = float(item.get("last_riff_at") or 0)
         last_riff = (item.get("last_riff_prompt") or "").strip()
+        matched = False
+        if riff_at > 0 and (self.clock() - riff_at) <= 120.0:
+            if isinstance(user_message, str) and user_message.strip():
+                matched = bool(last_riff and last_riff in user_message)
+            else:
+                try:
+                    db = self._reader()
+                    try:
+                        msgs = db.get_messages(sid) or []
+                    finally:
+                        self._close(db)
+                    user_msgs = [
+                        m for m in msgs
+                        if isinstance(m, dict)
+                        and m.get("active", 1) not in (0, False)
+                        and m.get("role") == "user"
+                    ]
+                    if user_msgs:
+                        latest_user = str(user_msgs[-1].get("content") or "")
+                        matched = bool(last_riff and last_riff in latest_user)
+                    else:
+                        matched = True
+                except Exception:
+                    matched = True
+        side = self._side()
         try:
-            db = self._reader()
-            try:
-                msgs = db.get_messages(item["session_id"]) or []
-            finally:
-                self._close(db)
-            user_msgs = [
-                m for m in msgs
-                if isinstance(m, dict)
-                and m.get("active", 1) not in (0, False)
-                and m.get("role") == "user"
-            ]
-            if user_msgs:
-                latest_user = str(user_msgs[-1].get("content") or "")
-                return bool(last_riff and last_riff in latest_user)
-        except Exception:
-            pass
-        return (self.clock() - float(riff_at)) <= 60.0
+            side.execute("UPDATE items SET pending_riff=0 WHERE session_id=?", (sid,))
+            side.commit()
+        finally:
+            side.close()
+        return matched
 
-    def on_user_turn(self, session_id: str) -> bool:
+    def on_user_turn(self, session_id: str, user_message: Optional[str] = None) -> bool:
         """A user turn started in *session_id*: if it is an open message (and not an in-place riff), accept it."""
         if not session_id or not self.exists():
             return False
-        item = self.get(session_id)
-        if not item or item["state"] != "open":
-            return False
-        if self._is_active_riff_turn(item):
-            return False
-        return self.accept(session_id) is not None
+        with _lock:
+            item = self.get(session_id)
+            if not item or item["state"] != "open":
+                return False
+            if self._consume_pending_riff_turn(item, user_message=user_message):
+                return False
+            return self.accept(session_id) is not None
 
 
 def _set_title(db, sid: str, title: str) -> None:

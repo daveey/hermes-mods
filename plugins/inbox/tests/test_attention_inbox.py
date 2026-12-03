@@ -200,6 +200,20 @@ def test_riff_and_keep_in_inbox_preserve_open_hidden_state(inbox_env):
     assert refreshed["riff_count"] == 2
     assert "Push feeds cut idle CPU" in (refreshed.get("latest_assistant_text") or "")
 
+    # 4. Riff #2 ALSO stays protected (multi-round riffing), while a subsequent manual user reply un-hides & accepts!
+    res_riff2 = ib.riff(sid, "Add concrete latency numbers")
+    assert res_riff2 is not None
+    assert res_riff2["riff_count"] == 3
+    assert ib.on_user_turn(sid, user_message=res_riff2["prompt"]) is False
+    assert fake_db.get_session(sid)["hidden"] == 1
+    assert len(ib.list()) == 1
+
+    # Manual user reply immediately after Riff #2 is NOT swallowed by a 60s window — it accepts the card cleanly!
+    fake_db.append_message(sid, "user", "Actually run a full thread rewrite in chat")
+    assert ib.on_user_turn(sid, user_message="Actually run a full thread rewrite in chat") is True
+    assert fake_db.get_session(sid)["hidden"] == 0
+    assert ib.list() == []
+
 
 def test_social_sessions_discovers_active_pr_tweet_chats_and_rest_routes(inbox_env, monkeypatch):
     tmp_path, fake_db, pr_dir = inbox_env
@@ -233,3 +247,33 @@ def test_social_sessions_discovers_active_pr_tweet_chats_and_rest_routes(inbox_e
     riff_resp = client.post("/items/chat-tweet-1/riff", json={"input": "Tighten post 2"})
     assert riff_resp.status_code == 200
     assert riff_resp.json()["keep_in_inbox"] is True
+
+    # /decide and /card-action forward profile-scoped home to aurora_asks
+    captured_homes: list[tuple[str, Path]] = []
+    prof_home = tmp_path / "profiles" / "social"
+    (prof_home / "inbox").mkdir(parents=True)
+
+    class StubAuroraAsks:
+        class AuroraAsksError(Exception):
+            status = 502
+
+        @staticmethod
+        def normalize_decide_ids(ask_id, card_id):
+            return ask_id, card_id
+
+        @staticmethod
+        def decide(**kwargs):
+            captured_homes.append(("decide", Path(kwargs["home"])))
+            return {"answered": True}
+
+        @staticmethod
+        def card_action(**kwargs):
+            captured_homes.append(("card_action", Path(kwargs["home"])))
+            return {"released": True}
+
+    monkeypatch.setattr(api_mod, "_aurora_asks", lambda: StubAuroraAsks)
+    r_dec = client.post("/decide?profile=social", json={"askId": "ask-prof-1", "choiceId": "approve", "session": "s1"})
+    assert r_dec.status_code == 200
+    r_act = client.post("/card-action?profile=social", json={"cardId": "c-prof-1", "action": "release"})
+    assert r_act.status_code == 200
+    assert captured_homes == [("decide", prof_home), ("card_action", prof_home)]

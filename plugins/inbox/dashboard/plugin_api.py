@@ -511,11 +511,12 @@ async def riff(session_id: str, payload: Dict[str, Any] = Body(...), profile: Op
 
 
 @router.post("/decide")
-async def decide(payload: Dict[str, Any] = Body(...)) -> Dict[str, Any]:
+async def decide(payload: Dict[str, Any] = Body(...), profile: Optional[str] = None) -> Dict[str, Any]:
     """Proxy a human ask decision directly to Aurora Control Plane."""
     if not isinstance(payload, dict):
         raise HTTPException(status_code=400, detail="payload must be an object")
     aa = _aurora_asks()
+    inbox = _inbox(profile)
     session = str(payload.get("session") or payload.get("session_id") or "").strip()
     ask_id = payload.get("askId") or payload.get("ask_id")
     card_id = payload.get("cardId") or payload.get("card_id")
@@ -531,7 +532,7 @@ async def decide(payload: Dict[str, Any] = Body(...)) -> Dict[str, Any]:
         raise HTTPException(status_code=400, detail="decide requires askId or cardId")
 
     def _submit():
-        home = _store()._home()
+        home = inbox.home
         try:
             res = aa.decide(
                 session_id=session,
@@ -565,11 +566,12 @@ async def decide(payload: Dict[str, Any] = Body(...)) -> Dict[str, Any]:
 
 
 @router.post("/card-action")
-async def card_action(payload: Dict[str, Any] = Body(...)) -> Dict[str, Any]:
+async def card_action(payload: Dict[str, Any] = Body(...), profile: Optional[str] = None) -> Dict[str, Any]:
     """Proxy a direct human card action (release/retry/archive/undefer) to Aurora Control Plane."""
     if not isinstance(payload, dict):
         raise HTTPException(status_code=400, detail="payload must be an object")
     aa = _aurora_asks()
+    inbox = _inbox(profile)
     card_id = str(payload.get("cardId") or payload.get("card_id") or "").strip()
     act = str(payload.get("action") or "").strip().lower()
     session = str(payload.get("session") or payload.get("session_id") or "").strip() or None
@@ -580,7 +582,7 @@ async def card_action(payload: Dict[str, Any] = Body(...)) -> Dict[str, Any]:
         raise HTTPException(status_code=400, detail=f"Unsupported card action: {payload.get('action')}")
 
     def _submit():
-        home = _store()._home()
+        home = inbox.home
         try:
             res = aa.card_action(
                 card_id=card_id,

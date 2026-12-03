@@ -42,7 +42,7 @@ const POLL_MS = 5 * 60_000
 export const CHANGED_EVENT = 'plugin.inbox.changed'
 export const SESSION_PANEL_CHANGED_EVENT = 'plugin.session-panel.changed'
 export const ROUTES_AREA = sdk.ROUTES_AREA || 'routes'
-export const SIDEBAR_NAV_AREA = sdk.SIDEBAR_NAV_AREA || 'sidebarNav'
+export const SIDEBAR_NAV_AREA = sdk.SIDEBAR_NAV_AREA || 'sidebar.nav'
 export const PALETTE_AREA = sdk.PALETTE_AREA || 'palette'
 export const KEYBINDS_AREA = sdk.KEYBINDS_AREA || 'keybinds'
 export const ATTENTION_PATH = '/attention'
@@ -1260,12 +1260,25 @@ export function createStore(ctx) {
   }
 
   const submitPrompt = async (item, prompt) => {
-    if (!prompt) return
-    const sent = prompt && host.composer?.submit?.(item.session_id, prompt)
-    if (!sent) {
-      await host.composer?.setDraft?.(item.session_id, prompt)
-      host.notify?.({ kind: 'info', message: 'Proposal placed in the composer — press Enter to run it.' })
+    if (!prompt || !item || !item.session_id) return
+    const sent = host.composer?.submit?.(item.session_id, prompt)
+    if (sent) return
+    const route = routeFor(item, routedGateway(), host.state.gateways?.get?.() ?? [])
+    const profile = item.profile || 'default'
+    if (route && typeof host.requestProfile === 'function') {
+      const attached = await host.requestProfile(route, 'session.resume', { session_id: item.session_id, lazy: true, omit_messages: true }, 30000)
+      const runtimeSid = str(attached?.session_id || item.session_id).trim() || item.session_id
+      await host.requestProfile(route, 'prompt.submit', { session_id: runtimeSid, text: prompt, profile }, 30000)
+      return
     }
+    if (!route && typeof host.request === 'function') {
+      const attached = await host.request('session.resume', { session_id: item.session_id, profile, lazy: true, omit_messages: true }, 30000)
+      const runtimeSid = str(attached?.session_id || item.session_id).trim() || item.session_id
+      await host.request('prompt.submit', { session_id: runtimeSid, text: prompt, profile }, 30000)
+      return
+    }
+    await host.composer?.setDraft?.(item.session_id, prompt)
+    host.notify?.({ kind: 'info', message: 'Proposal placed in the composer — press Enter to run it.' })
   }
 
   const leave = (item, next) => {
@@ -1315,6 +1328,17 @@ export function createStore(ctx) {
     try {
       const body = input == null ? { action: action.id } : { action: action.id, input: str(input) }
       const r = await ctx.rest(itemPath(item, 'act'), restOpts(item, routedGateway(), { method: 'POST', body }))
+      if (r && r.keep_in_inbox === true) {
+        const mergedCount = Number(r.riff_count) || (Number(item.riff_count) || 0) + 1
+        const lastPrompt = str(r.last_riff_prompt || input || '')
+        const baseUpdatedAt = toUnixSec(r.updated_at ?? item.updated_at)
+        localRiffs.set(item.session_id, { drafting: true, riff_count: mergedCount, last_riff_prompt: lastPrompt, baseUpdatedAt })
+        $items.set($items.get().map(i => (i === item || (i.session_id === item.session_id && i.gateway === item.gateway)
+          ? { ...i, ...r, gateway: item.gateway, profile: item.profile || 'default', drafting: true, riff_count: mergedCount, last_riff_prompt: lastPrompt }
+          : i)))
+        if (action.kind === 'prompt' && r.prompt) await submitPrompt(item, str(r.prompt))
+        return true
+      }
       $items.set($items.get().filter(i => i !== item))
       const stillFocused = wasFocused && host.state.focusedStoredSessionId?.get?.() === item.session_id
       if (action.kind === 'prompt') await submitPrompt(item, str(r && r.prompt))
@@ -1514,7 +1538,7 @@ export function createStore(ctx) {
       } catch (e) {
         if (entry.kind === 'inbox' || !/404/.test(str(e && e.message ? e.message : e))) throw e
       }
-      await submitPrompt({ session_id: sid }, prompt)
+      await submitPrompt({ ...raw, session_id: sid, gateway: entry.gateway || raw.gateway, profile: entry.profile || raw.profile || 'default' }, prompt)
       return true
     } catch (e) {
       localRiffs.delete(sid)
@@ -1541,11 +1565,10 @@ export function createStore(ctx) {
     syncAttention()
 
     const execute = async () => {
-      const timer = undoTimers.get(toastId)
-      if (timer) {
-        clearTimeout(timer)
-        undoTimers.delete(toastId)
-      }
+      const rec = undoTimers.get(toastId)
+      if (!rec) return false
+      clearTimeout(rec.timer)
+      undoTimers.delete(toastId)
       $undoQueue.set($undoQueue.get().filter(u => u.id !== toastId))
       const ok = await act(entry.raw, { ...action, confirm: false }, input)
       hiddenUndoUids.delete(entry.uid)
@@ -1632,10 +1655,11 @@ export function createStore(ctx) {
     }
   }
 
-  const openInlineInput = (entry, mode) => {
+  const openInlineInput = (entry, mode, explicitAction = null) => {
     if (!entry) return
     if (mode === 'edit' && entry.raw) {
       const editAct =
+        explicitAction ||
         (Array.isArray(entry.raw.actions) && entry.raw.actions.find(a => a && a.input && (a.id === 'edit' || a.input.field))) ||
         { id: 'edit', label: 'Edit & Post', kind: 'resolve', input: { field: 'text', multiline: true, max: 280 } }
       const initialVal = inputDefault(entry.raw, editAct, $selected.get()) || str(entry.raw.fields?.text || selectedOption(entry.raw, $selected.get())?.text || '')
@@ -1643,6 +1667,17 @@ export function createStore(ctx) {
       return
     }
     $nuanceDraft.set({ uid: entry.uid, mode: mode || 'nuance', value: '' })
+  }
+
+  const runAttentionAction = (entry, action) => {
+    if (!entry || !entry.raw || !action) return
+    if (action.input) {
+      openInlineInput(entry, 'edit', action)
+    } else if (isLiveSocialPublishAction(entry, action)) {
+      schedulePublishWithUndo(entry, action)
+    } else {
+      void act(entry.raw, action)
+    }
   }
 
   const setLayout = mode => {
@@ -1799,6 +1834,7 @@ export function createStore(ctx) {
     fetchPeek,
     peekKeyFor,
     openInlineInput,
+    runAttentionAction,
     setLayout,
     setCategory,
     setCalmSidebar,
@@ -2493,15 +2529,6 @@ export function AttentionCardDetail({ store, entry }) {
   const verifyState = verifyingMap[entry.uid] || null
   const badgeColor = CAT_ACCENT[entry.category] || C.accent
 
-  const runPrimaryTweetAction = action => {
-    if (!action || !entry.raw) return
-    if (isLiveSocialPublishAction(entry, action)) {
-      store.schedulePublishWithUndo(entry, action)
-    } else {
-      store.run(entry.raw, action)
-    }
-  }
-
   // Build category-specific interactive body
   let interactiveBody = null
   if (entry.kind === 'ask') {
@@ -2714,7 +2741,9 @@ export function AttentionCardDetail({ store, entry }) {
   } else if (entry.category === 'tweets') {
     const hasThread = entry.raw && Boolean(parseThread(entry.raw))
     const previewPosts = hasThread ? [] : parseTweetPreviewPosts(entry)
-    const primary = entry.kind === 'inbox' ? (socialBarActions(entry.raw, selected)[0] || null) : null
+    const tweetBar = entry.kind === 'inbox' ? socialBarActions(entry.raw, selected) : []
+    const primary = tweetBar[0] || null
+    const secondaryTweetActions = tweetBar.slice(1).filter(a => a && a.kind !== 'archive' && a.id !== 'edit')
     const editMax =
       (draft?.action?.input?.max) ||
       (entry.raw?.field_specs?.text?.max) ||
@@ -2874,10 +2903,20 @@ export function AttentionCardDetail({ store, entry }) {
                   'data-action': 'publish-primary',
                   style: ACCENT,
                   disabled,
-                  onClick: () => runPrimaryTweetAction(primary),
+                  onClick: () => store.runAttentionAction(entry, primary),
                   children: `${primary.label} (⏎)`
                 })
               : null,
+            ...secondaryTweetActions.map(actItem =>
+              jsx('button', {
+                type: 'button',
+                className: BTN,
+                'data-action': `tweet-${actItem.id}`,
+                disabled,
+                onClick: () => store.runAttentionAction(entry, actItem),
+                children: actItem.label
+              }, actItem.id)
+            ),
             entry.kind === 'inbox'
               ? jsx('button', {
                   type: 'button',
@@ -2927,6 +2966,8 @@ export function AttentionCardDetail({ store, entry }) {
     const primary = actions[0] || LEGACY_DO_IT
     const others = actions.slice(1).filter(a => a.kind !== 'archive')
     const previewText = str(entry.raw?.body || entry.raw?.accept_prompt || entry.situation).trim()
+    const propEditMax = draft?.action?.input?.max || 4000
+    const propEditOver = propEditMax && draft?.mode === 'edit' && charCount(draft.value) > propEditMax
 
     interactiveBody = jsxs('div', {
       'data-slot': 'attention-actions',
@@ -2939,6 +2980,105 @@ export function AttentionCardDetail({ store, entry }) {
               children: previewText
             })
           : null,
+        draft && draft.mode === 'edit'
+          ? jsxs('div', {
+              'data-slot': 'attention-proposal-editor',
+              style: { display: 'flex', flexDirection: 'column', gap: 6, padding: '10px 12px', borderRadius: 10, border: `1px solid ${C.accent}` },
+              children: [
+                jsx('textarea', {
+                  rows: 3,
+                  autoFocus: true,
+                  'data-slot': 'attention-edit-textarea',
+                  value: str(draft.value),
+                  className: 'w-full resize-y rounded-md border border-(--border) bg-transparent px-2 py-1 text-[0.8125rem] outline-none focus:border-(--accent)',
+                  onChange: e => store.$nuanceDraft.set({ ...draft, value: e.target.value }),
+                  onKeyDown: e => {
+                    if (e.key === 'Escape') {
+                      e.preventDefault()
+                      store.$nuanceDraft.set(null)
+                    } else if (e.key === 'Enter' && (e.metaKey || e.ctrlKey) && !propEditOver && str(draft.value).trim()) {
+                      e.preventDefault()
+                      if (entry.raw && draft.action) {
+                        void store.act(entry.raw, draft.action, str(draft.value))
+                        store.$nuanceDraft.set(null)
+                      }
+                    }
+                  }
+                }),
+                jsxs('div', {
+                  style: { display: 'flex', alignItems: 'center', gap: 8 },
+                  children: [
+                    jsx('span', {
+                      'data-slot': 'attention-edit-count',
+                      style: { flex: 1, fontSize: '0.75rem', fontVariantNumeric: 'tabular-nums', color: propEditOver ? 'var(--destructive, #e5484d)' : C.muted },
+                      children: counterText(draft.value, propEditMax)
+                    }),
+                    jsx('button', {
+                      type: 'button',
+                      className: BTN,
+                      onClick: () => store.$nuanceDraft.set(null),
+                      children: 'Cancel'
+                    }),
+                    jsx('button', {
+                      type: 'button',
+                      className: BTN,
+                      'data-action': 'submit-proposal-edit',
+                      style: ACCENT,
+                      disabled: disabled || !!propEditOver || !str(draft.value).trim(),
+                      onClick: () => {
+                        if (entry.raw && draft.action) {
+                          void store.act(entry.raw, draft.action, str(draft.value))
+                          store.$nuanceDraft.set(null)
+                        }
+                      },
+                      children: str(draft.action?.label || 'Submit')
+                    })
+                  ]
+                })
+              ]
+            })
+          : null,
+        draft && draft.mode === 'nuance'
+          ? jsxs('div', {
+              'data-slot': 'attention-nuance-box',
+              style: { display: 'flex', alignItems: 'center', gap: 8 },
+              children: [
+                jsx('input', {
+                  type: 'text',
+                  autoFocus: true,
+                  'data-slot': 'attention-nuance-input',
+                  value: draft.value,
+                  placeholder: 'Steer Hermes inline on this proposal…',
+                  className: 'h-7 min-w-0 flex-1 rounded-md border border-(--border) bg-transparent px-2 text-[0.8125rem] outline-none focus:border-(--accent)',
+                  onChange: e => store.$nuanceDraft.set({ ...draft, value: e.target.value }),
+                  onKeyDown: e => {
+                    if (e.key === 'Escape') {
+                      e.preventDefault()
+                      store.$nuanceDraft.set(null)
+                    } else if (e.key === 'Enter' && !e.isComposing && str(draft.value).trim()) {
+                      e.preventDefault()
+                      void store.riffItem(entry, draft.value)
+                    }
+                  }
+                }),
+                jsx('button', {
+                  type: 'button',
+                  className: BTN,
+                  'data-action': 'submit-proposal-riff',
+                  style: ACCENT,
+                  disabled: disabled || !str(draft.value).trim(),
+                  onClick: () => void store.riffItem(entry, draft.value),
+                  children: 'Send Riff'
+                }),
+                jsx('button', {
+                  type: 'button',
+                  className: BTN,
+                  onClick: () => store.$nuanceDraft.set(null),
+                  children: 'Cancel'
+                })
+              ]
+            })
+          : null,
         jsxs('div', {
           style: { display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8 },
           children: [
@@ -2948,7 +3088,7 @@ export function AttentionCardDetail({ store, entry }) {
               'data-action': 'accept-proposal',
               style: ACCENT,
               disabled,
-              onClick: () => store.run(entry.raw, primary),
+              onClick: () => store.runAttentionAction(entry, primary),
               children: `${primary.label || 'Accept Recommended'} (⏎)`
             }),
             ...others.map(actItem =>
@@ -2957,10 +3097,18 @@ export function AttentionCardDetail({ store, entry }) {
                 className: BTN,
                 'data-action': `proposal-${actItem.id}`,
                 disabled,
-                onClick: () => store.run(entry.raw, actItem),
+                onClick: () => store.runAttentionAction(entry, actItem),
                 children: actItem.label
               }, actItem.id)
             ),
+            jsx('button', {
+              type: 'button',
+              className: BTN,
+              'data-action': 'riff-proposal',
+              disabled,
+              onClick: () => store.openInlineInput(entry, 'nuance'),
+              children: 'Riff with Hermes (r)'
+            }),
             jsx('button', {
               type: 'button',
               className: BTN,
@@ -3242,15 +3390,12 @@ export function AttentionInboxPage({ store }) {
         else void store.decideAsk(activeEntry, activeEntry.recommended)
       } else if (activeEntry.category === 'tweets' && activeEntry.kind === 'inbox') {
         const primary = socialBarActions(activeEntry.raw, selected)[0]
-        if (primary) {
-          if (isLiveSocialPublishAction(activeEntry, primary)) store.schedulePublishWithUndo(activeEntry, primary)
-          else store.run(activeEntry.raw, primary)
-        }
+        if (primary) store.runAttentionAction(activeEntry, primary)
       } else if (activeEntry.category === 'tweets' && activeEntry.kind === 'social_session') {
         store.openInlineInput(activeEntry, 'riff')
       } else if (activeEntry.raw) {
         const primary = barActions(activeEntry.raw)[0]
-        if (primary) store.run(activeEntry.raw, primary)
+        if (primary) store.runAttentionAction(activeEntry, primary)
       }
     }
   }
@@ -3461,12 +3606,12 @@ export default {
     ctx.register({
       id: 'open-attention',
       area: PALETTE_AREA,
-      data: { id: 'inbox.openAttention', title: 'Open Attention Inbox', label: 'Open Attention Inbox', handler: openAttention, onSelect: openAttention, run: openAttention }
+      data: { id: 'inbox.openAttention', action: 'inbox.openAttention', title: 'Open Attention Inbox', label: 'Open Attention Inbox', handler: openAttention, onSelect: openAttention, run: openAttention }
     })
     ctx.register({
       id: 'keybind-attention',
       area: KEYBINDS_AREA,
-      data: { id: 'inbox.openAttention', label: 'Open Attention Inbox', defaultBinding: 'Mod+Shift+I', handler: openAttention, run: openAttention }
+      data: { id: 'inbox.openAttention', label: 'Open Attention Inbox', defaultBinding: 'Mod+Shift+I', defaults: ['mod+shift+i'], category: 'navigation', handler: openAttention, run: openAttention }
     })
     if (TRANSCRIPT_DIRECTIVE_AREA) {
       ctx.register({ id: 'social-card', area: TRANSCRIPT_DIRECTIVE_AREA, data: { name: 'social-card', render: props => jsx(SocialCard, { store, ...props }) } })

@@ -9,7 +9,7 @@ export async function resolve(spec, ctx, next) {
     'export const host = globalThis.__host = { state: {} };' +
     'export const atom = v => { let x = v; return { get: () => x, set: n => { x = n } } };' +
     'export const COMPOSER_AREAS = { top: "composer.top" }; export const SIDEBAR_SECTIONS_AREA = "sidebar.sections";' +
-    'export const ROUTES_AREA = "routes"; export const SIDEBAR_NAV_AREA = "sidebarNav";' +
+    'export const ROUTES_AREA = "routes";' +
     'export const PALETTE_AREA = "palette"; export const KEYBINDS_AREA = "keybinds";' +
     'export const TRANSCRIPT_DIRECTIVE_AREA = "transcript.directives";' +
     'export const SidebarSection = props => ({ type: "SidebarSection", props });' +
@@ -274,6 +274,149 @@ test('AttentionInboxPage renders Split Triage & Focused Stream, decideAsk, in-pl
   store.schedulePublishWithUndo(afterRiff, afterRiff.raw.actions[0], undefined, { delayMs: 30 })
   await sleep(80)
   assert.equal(restCalls.filter(([p]) => p === '/items/tw-1/act').length, actCallsBefore + 1, 'fires after undo window expires')
+  store.dispose()
+})
+
+test('submitPrompt headless RPC fallback, Send Now single-fire, keep_in_inbox act(), secondary Tweet Skip, inline Proposal input, and registration shapes', async () => {
+  // 0. SIDEBAR_NAV_AREA fallback when SDK omits symbol, plus PALETTE_AREA and KEYBINDS_AREA registration shapes
+  assert.equal(m.SIDEBAR_NAV_AREA, 'sidebar.nav')
+  const registrations = []
+  m.default.register({
+    register: r => registrations.push(r),
+    rest: async () => ({ items: [], asks: [], social_sessions: [] }),
+    setInterval: () => {},
+    onDispose: () => {}
+  })
+  const paletteReg = registrations.find(r => r.id === 'open-attention')
+  const keybindReg = registrations.find(r => r.id === 'keybind-attention')
+  assert.equal(paletteReg.data.action, 'inbox.openAttention')
+  assert.deepEqual(keybindReg.data.defaults, ['mod+shift+i'])
+  assert.equal(keybindReg.data.category, 'navigation')
+
+  // 1. Unmounted composer on /attention: submitPrompt falls back to host.request / host.requestProfile (session.resume + prompt.submit)
+  host.activeConnectionId = () => 'local'
+  host.state.gateways = {
+    get: () => [
+      { id: 'local', kind: 'local' },
+      { id: 'hub-remote', kind: 'remote' }
+    ]
+  }
+  host.composer = { submit: () => false } // unmounted session composer!
+  const rpcCalls = []
+  host.request = async (method, params) => {
+    rpcCalls.push(['local', method, params])
+    if (method === 'session.resume') return { session_id: `rt_${params.session_id}` }
+    return { ok: true }
+  }
+  host.requestProfile = async (route, method, params) => {
+    rpcCalls.push([route, method, params])
+    if (method === 'session.resume') return { session_id: `rt_${params.session_id}` }
+    return { ok: true }
+  }
+
+  const restCalls = []
+  const serverItems = [
+    {
+      session_id: 'tw-remote',
+      type: 'x-reply-draft',
+      type_label: 'X reply draft',
+      title: 'Remote reply draft',
+      unread: true,
+      updated_at: 300,
+      fields: {
+        author: '@bob',
+        text: 'Draft option 1',
+        thread: JSON.stringify([{ author: '@bob', text: 'Question?', target: true }])
+      },
+      actions: [
+        { id: 'post', label: 'Post option 1', style: 'primary', kind: 'prompt', confirm: 'Post?', prompt: 'POST:{{text}}' },
+        { id: 'alternatives', label: 'Three new options', kind: 'prompt', keep_in_inbox: true, prompt: 'ALT:{{text}}' },
+        { id: 'skip', label: 'Skip', kind: 'resolve' }
+      ]
+    },
+    {
+      session_id: 'prop-input',
+      type: 'custom-proposal',
+      title: 'Configure deployment note',
+      unread: true,
+      updated_at: 290,
+      fields: { note: 'Initial note' },
+      actions: [
+        { id: 'run_note', label: 'Deploy with note', style: 'primary', kind: 'resolve', input: { field: 'note', max: 200 } }
+      ]
+    }
+  ]
+
+  const ctx = {
+    rest: async (path, opts = {}) => {
+      restCalls.push([path, opts])
+      if (path === '/items') {
+        if (opts.connectionId === 'hub-remote') {
+          return { items: [serverItems[0]], asks: [], social_sessions: [], profile: 'social', feed: 'f-rem' }
+        }
+        return { items: [serverItems[1]], asks: [], social_sessions: [], profile: 'default', feed: 'f-loc' }
+      }
+      if (path === '/items/tw-remote/riff?profile=social') {
+        return { session_id: 'tw-remote', state: 'open', kind: 'riff', keep_in_inbox: true, riff_count: 1, last_riff_prompt: opts.body.input, prompt: `RIFF_REMOTE:${opts.body.input}` }
+      }
+      if (path === '/items/tw-remote/act?profile=social') {
+        if (opts.body.action === 'alternatives') {
+          return { session_id: 'tw-remote', state: 'open', kind: 'prompt', keep_in_inbox: true, riff_count: 2, last_riff_prompt: 'ALT:Draft option 1', prompt: 'ALT:Draft option 1' }
+        }
+        return { session_id: 'tw-remote', state: 'resolved', action: opts.body.action }
+      }
+      if (path === '/items/prop-input/act') {
+        return { session_id: 'prop-input', state: 'resolved', action: opts.body.action, outcome_value: opts.body.input }
+      }
+      return { ok: true }
+    }
+  }
+
+  const store = m.createStore(ctx)
+  await store.refresh()
+
+  // Remote riff dispatches through host.requestProfile with connectionId='hub-remote' and profile='social'
+  const twEntry = store.$attention.get().find(e => e.session_id === 'tw-remote')
+  await store.riffItem(twEntry, 'Sharpen opening')
+  assert.equal(rpcCalls.length, 2)
+  assert.equal(rpcCalls[0][0].connectionId, 'hub-remote')
+  assert.equal(rpcCalls[0][0].profile, 'social')
+  assert.equal(rpcCalls[0][1], 'session.resume')
+  assert.equal(rpcCalls[1][1], 'prompt.submit')
+  assert.equal(rpcCalls[1][2].session_id, 'rt_tw-remote')
+  assert.equal(rpcCalls[1][2].text, 'RIFF_REMOTE:Sharpen opening')
+
+  // Secondary Tweet buttons render (`Three new options` + `Skip`), and `keep_in_inbox` action keeps card in Inbox!
+  const cardTree = render(m.AttentionCardDetail({ store, entry: store.$attention.get().find(e => e.session_id === 'tw-remote') }))
+  const altBtn = all(cardTree, n => n.props && n.props['data-action'] === 'tweet-alternatives')[0]
+  const skipBtn = all(cardTree, n => n.props && n.props['data-action'] === 'tweet-skip')[0]
+  assert.ok(altBtn, 'secondary Three new options button rendered on Tweet card')
+  assert.ok(skipBtn, 'secondary Skip button rendered on Tweet card')
+
+  await store.act(twEntry.raw, twEntry.raw.actions[1]) // alternatives (keep_in_inbox: true)
+  const stillInAttention = store.$attention.get().find(e => e.session_id === 'tw-remote')
+  assert.ok(stillInAttention, 'keep_in_inbox action keeps Tweet card in Attention Inbox')
+  assert.equal(stillInAttention.drafting, true)
+  assert.equal(stillInAttention.riffCount, 2)
+
+  // Proposal action with `input` opens inline editor on /attention instead of unmounted composer $editing!
+  const propEntry = store.$attention.get().find(e => e.session_id === 'prop-input')
+  store.runAttentionAction(propEntry, propEntry.raw.actions[0])
+  assert.equal(store.$editing.get(), null)
+  assert.equal(store.$nuanceDraft.get()?.uid, propEntry.uid)
+  assert.equal(store.$nuanceDraft.get()?.mode, 'edit')
+  assert.equal(store.$nuanceDraft.get()?.value, 'Initial note')
+
+  // Send Now (flushPublishNow) fires /act strictly ONCE even after delayMs expires!
+  const actCountBefore = restCalls.filter(([p]) => p === '/items/tw-remote/act?profile=social').length
+  const toastId = store.schedulePublishWithUndo(stillInAttention, stillInAttention.raw.actions[0], undefined, { delayMs: 35 })
+  await store.flushPublishNow(toastId)
+  await sleep(80)
+  assert.equal(
+    restCalls.filter(([p]) => p === '/items/tw-remote/act?profile=social').length,
+    actCountBefore + 1,
+    'flushPublishNow must clear pending timer and never double-post'
+  )
   store.dispose()
 })
 
