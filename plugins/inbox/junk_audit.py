@@ -184,9 +184,9 @@ def audit(items: list[dict], now: float) -> dict:
 
 
 def _fence_evidence():
-    """coach's shared ``fence_evidence`` (the filing plugin owns it), loaded by path; plain text if coach is absent."""
+    """Shared ``fence_evidence`` helper, loaded by path; plain text if absent."""
     for root in (Path(__file__).resolve().parents[1], Path(__file__).parents[1]):
-        helper = root / "coach" / "placement_evidence.py"
+        helper = root / "placement_evidence.py"
         if helper.is_file():
             spec = importlib.util.spec_from_file_location("_inbox_junk_placement_evidence", helper)
             mod = importlib.util.module_from_spec(spec)

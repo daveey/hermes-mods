@@ -35,16 +35,18 @@ import logging
 import os
 import re
 import sqlite3
+import sys
 import threading
 import time
 from pathlib import Path
 from typing import Any, Callable, Iterable, Optional
 
-# Use coach's single placement authority; do not infer Board identity from a hostname or duplicate discovery.
+# Shared placement authority; do not infer Board identity from a hostname or duplicate discovery.
 _pe_spec = importlib.util.spec_from_file_location(
-    "_closeout_placement_evidence", Path(__file__).resolve().parents[1] / "coach" / "placement_evidence.py")
+    "_closeout_placement_evidence", Path(__file__).resolve().parents[1] / "placement_evidence.py")
 assert _pe_spec and _pe_spec.loader
 placement_evidence = importlib.util.module_from_spec(_pe_spec)
+sys.modules[_pe_spec.name] = placement_evidence
 _pe_spec.loader.exec_module(placement_evidence)
 
 

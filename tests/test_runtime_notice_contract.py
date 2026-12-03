@@ -48,48 +48,22 @@ def load(root, relative):
 
 def consumers(root=ROOT):
     """Entry points also usable against historical trees for RED/replay proof."""
-    ce = load(root, 'coach/compute_envelope.py')
-    rc = load(root, 'coach/reply_check.py')
-    rs = load(root, 'coach/refusal_streak.py')
-    rr = load(root, 'coach/relay_repeat.py')
-    sh = load(root, 'coach/self_heal.py')
     so = load(root, 'skill-outcomes/outcomes.py')
     cc = load(root, 'chat-closeout/core.py')
     kh = load(root, 'kanban-honest-done/acceptance.py')
     ft = load(root, 'follow-through/core.py')
-    ag = load(root, 'ask-gate/core.py')
-    # Resolve coach from the selected tree, never a deployed sibling.
-    rr._rc = lambda: rc
-    so._coach_synth = [getattr(sh, 'synthetic', sh.SYNTHETIC_RE.search),
-                       getattr(rc, 'notice_turn', rc.NOTICE_RE.search)]
-    # Historical outcomes expects regex objects; do not replace its cache there.
-    if not hasattr(so, 'runtime_notice'):
-        so._coach_synth = [sh.SYNTHETIC_RE, rc.NOTICE_RE]
-    af = load(root, 'coach/answer_first.py') if (root / 'plugins/coach/answer_first.py').exists() else None
     return {
-        **({'coach.answer_first': lambda t, k=None: bool(af.runtime_notice(t) if hasattr(af, 'runtime_notice') else af._NOTICE.match(t))} if af else {}),
-        'coach.compute_envelope': lambda t, k=None: ce.typed_text(t) is None,
-        'coach.reply_check': lambda t, k=None: bool(rc.synthetic_user_turn(t) if hasattr(rc, 'synthetic_user_turn') else rc.SYNTHETIC_USER_RE.match(t)),
-        'coach.notice_turn': lambda t, k=None: rc.notice_turn(t),
-        'coach.refusal_streak': lambda t, k=None: rs.automated(t),
-        'coach.relay_repeat': lambda t, k=None: rr._automated(t),
-        'coach.self_heal': lambda t, k=None: bool(sh.synthetic(t) if hasattr(sh, 'synthetic') else sh.SYNTHETIC_RE.match(t)),
         'skill-outcomes.local': lambda t, k=None: bool(so.runtime_notice(t) if hasattr(so, 'runtime_notice') else so.SYNTHETIC_RE.match(t)),
         'skill-outcomes': lambda t, k=None: not so.is_real_user_message(t, k),
         'chat-closeout': lambda t, k=None: bool(cc.runtime_notice(t) if hasattr(cc, 'runtime_notice') else cc.NOTICE_RE.match(t)),
         'kanban-honest-done': lambda t, k=None: kh.typed_text(t, k) is None,
         'follow-through': lambda t, k=None: bool(ft.runtime_notice(t) if hasattr(ft, 'runtime_notice') else False),
-        'ask-gate': lambda t, k=None: ag.runtime_notice(t),
     }
 
 
 # Legacy unbracket receipts are intentionally retained only in corpus-covered
 # predicates. No other function/module may grow a private closed glyph class.
 APPROVED = {
-    ('plugins/coach/answer_first.py', 'runtime_notice'),
-    ('plugins/coach/reply_check.py', 'synthetic_user_turn'),
-    ('plugins/coach/self_heal.py', 'synthetic'),
-    ('plugins/coach/relay_repeat.py', '_automated'),
     ('plugins/skill-outcomes/outcomes.py', 'runtime_notice'),
     ('plugins/kanban-honest-done/acceptance.py', 'runtime_notice'),
 }
@@ -181,52 +155,6 @@ class RuntimeNoticeContract(unittest.TestCase):
                        'def new_private():\n    return r"[✔⏸]"'):
             self.assertTrue(private_glyph_lists(source, 'plugins/new/core.py'))
         self.assertFalse(private_glyph_lists('PATTERN = r"[a-z]"', 'plugins/new/core.py'))
-
-
-class CoachCurriculumNoticeContract(unittest.TestCase):
-    """Exercise the store called by coach's live user hook, not just a predicate."""
-
-    @classmethod
-    def setUpClass(cls):
-        cls.core = load(ROOT, 'coach/core.py')
-
-    def check_turn(self, text, human):
-        with tempfile.TemporaryDirectory() as tmp:
-            store = self.core.Store(Path(tmp))
-            store.curriculum = lambda: [{
-                'id': 'correction', 'trigger': {'text': 'still not working'},
-                'adopted': {}, 'tip': 'Use a reproducible done-check.',
-            }]
-            with self.subTest(entrypoint='is_still_broken'):
-                self.assertEqual(human, bool(self.core.is_still_broken(text)))
-            state = store.user_turn('contract', text)
-            self.assertEqual(1, state['turns'])
-            with self.subTest(entrypoint='Store.user_turn.still_broken'):
-                self.assertEqual(int(human), state.get('still_broken', 0))
-            with self.subTest(entrypoint='Store.user_turn.tip_text'):
-                self.assertEqual({'correction': 1} if human else {}, state.get('tip_text', {}))
-            self.assertEqual(state, store.session('contract'))
-
-    def test_curriculum_runtime_glyph_notices(self):
-        for glyph in GLYPHS + '☃🧪🜁':
-            for suffix in (' [default]', '\ufe0f [default]', '\t[default]', '[default]'):
-                text = glyph + suffix + ' @default Kanban t_abcdef: still not working'
-                for wrapped in (False, True):
-                    with self.subTest(glyph=glyph, suffix=suffix, wrapped=wrapped):
-                        turn = ('[OUT-OF-BAND USER MESSAGE]\n' + text +
-                                '\n[/OUT-OF-BAND USER MESSAGE]') if wrapped else text
-                        self.check_turn(turn, human=False)
-
-    def test_curriculum_human_corrections_and_steers(self):
-        for prefix in ('', '👍 yes, ', '✅ done, ', '⚠ careful, ',
-                       'Canonical user decision. ', 'I saw ⏳ [default]; ',
-                       'A [default] ', '⏳ words [default] '):
-            text = prefix + 'still not working'
-            for wrapped in (False, True):
-                with self.subTest(prefix=prefix, wrapped=wrapped):
-                    turn = ('[OUT-OF-BAND USER MESSAGE]\n' + text +
-                            '\n[/OUT-OF-BAND USER MESSAGE]') if wrapped else text
-                    self.check_turn(turn, human=True)
 
 
 if __name__ == '__main__':

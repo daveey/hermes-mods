@@ -435,100 +435,6 @@ class TestAll(unittest.TestCase):
         self.assertIn('repo-guards', r.stdout)
         self.assertEqual(run(self.root, '-k', 'no-such-suite', '--list').stdout.split(), [])
 
-    def test_coach_workstealing_is_outer_argv_not_inherited_by_nested_pytest(self):
-        runner = runpy.run_path(str(RUNNER))
-        make_tree(self.root, {"coach": '''
-            import os
-            import subprocess
-            import sys
-            def test_nested_pytest(tmp_path):
-                # Lifecycle probes deliberately disable autoload and do not load xdist.
-                assert '--dist' not in os.environ.get('PYTEST_ADDOPTS', '')
-                probe = tmp_path / 'test_probe.py'
-                probe.write_text('def test_probe(): pass\\n')
-                env = dict(os.environ, PYTEST_DISABLE_PLUGIN_AUTOLOAD='1')
-                child = subprocess.run([sys.executable, '-m', 'pytest', '-q', str(probe)],
-                                       cwd=tmp_path, env=env, capture_output=True, text=True, timeout=30)
-                assert child.returncode == 0, child.stdout + child.stderr
-        '''})
-        coach = next(s for s in runner['discover'](self.root, None, False)
-                     if s['name'] == 'plugins/coach')
-        self.assertEqual(coach['args'], ['-n', '4', '--dist=worksteal', '--durations=30'])
-        with patch.dict(os.environ):
-            os.environ.pop('PYTEST_ADDOPTS', None)
-            report = self.root / 'coach.json'
-            result = run(self.root, '--exact', '-k', 'plugins/coach', '--json', str(report))
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        row = json.loads(report.read_text())['suites'][0]
-        self.assertEqual((row['passed'], row['failed'], row['errors']), (1, 0, 0))
-
-    def test_coach_ci_shards_partition_every_file_once_without_more_workers(self):
-        runner = runpy.run_path(str(RUNNER))
-        make_tree(self.root, {"coach": "def test_coach(): pass\n"})
-        plugin = self.root / 'plugins' / 'coach'
-        for i in range(40):
-            (plugin / f'test_case_{i}.py').write_text('def test_case(): pass\n')
-        original = next(s for s in runner['discover'](self.root, None, False)
-                        if s['name'] == 'plugins/coach')
-        expand = runner.get('coach_shards')
-        self.assertIsNotNone(expand, 'CI needs two independently bounded coach suites')
-        shards = expand([original], 2)
-        self.assertEqual([s['name'] for s in shards], ['plugins/coach/1', 'plugins/coach/2'])
-        left, right = [set(s['targets']) for s in shards]
-        self.assertFalse(left & right)
-        self.assertEqual(left | right, set(original['targets']))
-        self.assertTrue(left and right)
-        for s in shards:
-            self.assertEqual(s['dir'], original['dir'])
-            self.assertEqual(s['args'], ['-n', '2', '--dist=worksteal', '--durations=30'])
-        self.assertEqual(expand([original], 1), [original])
-        self.assertEqual(expand([original], 2), shards, 'partition must be deterministic')
-        other = dict(name='plugins/other', targets=['x'], args=[])
-        self.assertEqual(expand([other], 2), [other])
-
-    def test_coach_ci_shards_execute_both_and_propagate_second_shard_failure(self):
-        import hashlib
-        plugin = self.root / 'plugins' / 'coach'
-        plugin.mkdir(parents=True)
-        buckets = [[], []]
-        for i in range(24):
-            name = f'test_shard_{i}.py'
-            index = hashlib.sha256(name.encode()).digest()[0] % 2
-            path = plugin / name
-            path.write_text('def test_case(): pass\n')
-            buckets[index].append(path)
-        self.assertTrue(all(buckets))
-        broken = buckets[1][0]
-        broken.write_text("def test_case(): assert False, 'second shard failure'\n")
-        report = self.root / 'shards.json'
-        with patch.dict(os.environ):
-            os.environ.pop('PYTEST_ADDOPTS', None)
-            result = run(self.root, '--exact', '-k', 'plugins/coach', '--coach-shards', '2',
-                         '--json', str(report))
-        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
-        rows = json.loads(report.read_text())['suites']
-        self.assertEqual([r['name'] for r in rows], ['plugins/coach/1', 'plugins/coach/2'])
-        self.assertEqual([r['status'] for r in rows], ['PASS', 'FAIL'])
-        self.assertEqual(sum(r['passed'] for r in rows), 23)
-        self.assertEqual(sum(r['failed'] for r in rows), 1)
-        self.assertIn('second shard failure', result.stdout)
-        broken.write_text('def test_case(): pass\n')
-        with patch.dict(os.environ):
-            os.environ.pop('PYTEST_ADDOPTS', None)
-            green = run(self.root, '--exact', '-k', 'plugins/coach', '--coach-shards', '2',
-                        '--json', str(report))
-        self.assertEqual(green.returncode, 0, green.stdout + green.stderr)
-        self.assertEqual(sum(r['passed'] for r in json.loads(report.read_text())['suites']), 24)
-        # Selecting a single coach half (as sharded CI does) runs only that half and scales workers to -j 4.
-        with patch.dict(os.environ):
-            os.environ.pop('PYTEST_ADDOPTS', None)
-            half = run(self.root, '--exact', '-k', 'plugins/coach/1', '--coach-shards', '2', '-j', '4',
-                       '--json', str(report))
-        self.assertEqual(half.returncode, 0, half.stdout + half.stderr)
-        half_rows = json.loads(report.read_text())['suites']
-        self.assertEqual([r['name'] for r in half_rows], ['plugins/coach/1'])
-        self.assertEqual(half_rows[0]['passed'], len(buckets[0]))
-
     def test_file_chunks_partition_exhaustively_and_merge_into_one_suite_row(self):
         plugin = self.root / 'plugins' / 'session-panel' / 'tests'
         plugin.mkdir(parents=True)
@@ -666,14 +572,15 @@ class TestAll(unittest.TestCase):
         self.assertNotIn("test_unrelated", r.stdout)
 
     def test_suite_needing_core_is_skipped_with_reason_without_one(self):
-        (self.root / "plugins" / "fast-rate-limit-fallback").mkdir(parents=True)
-        (self.root / "plugins" / "fast-rate-limit-fallback" / "test_x.py").write_text("def test_x():\n    pass\n")
+        (self.root / "plugins" / "needs-core").mkdir(parents=True)
+        (self.root / "plugins" / "needs-core" / "test_x.py").write_text("def test_x():\n    pass\n")
         runner = runpy.run_path(str(RUNNER))
-        frl = next(s for s in runner['discover'](self.root, None, False) if s['name'] == 'plugins/fast-rate-limit-fallback')
-        self.assertIn('needs a core checkout', frl['skip'])
-        with_core = next(s for s in runner['discover'](self.root, self.root, True)
-                         if s['name'] == 'plugins/fast-rate-limit-fallback')
-        self.assertNotIn('skip', with_core)
+        with patch.dict(runner['SUITE_OVERRIDES'], {'plugins/needs-core': {'needs_core': True}}):
+            nc = next(s for s in runner['discover'](self.root, None, False) if s['name'] == 'plugins/needs-core')
+            self.assertIn('needs a core checkout', nc['skip'])
+            with_core = next(s for s in runner['discover'](self.root, self.root, True)
+                             if s['name'] == 'plugins/needs-core')
+            self.assertNotIn('skip', with_core)
 
     def test_skill_script_tests_are_one_suite_per_skill_and_a_red_one_fails_the_run(self):
         """skills/**/scripts/test_*.py were never run: a red hermes-coach askgate test sat on main unnoticed."""

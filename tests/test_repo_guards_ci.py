@@ -50,12 +50,12 @@ class RepoGuardsWorkflow(unittest.TestCase):
                          "all five reload scenarios for all three remaining guards must run under unittest")
 
     def test_plugin_only_diff_selects_guard(self):
-        """Dry run of GitHub's push filter for a plugins/coach-only diff: no paths filter => the job runs,
+        """Dry run of GitHub's push filter for a plugin-only diff: no paths filter => the job runs,
         and its discover over tests/ collects the sqlite mode=ro guard."""
         on = _section(self.text, "on")
         filtered = any(re.match(r"\s*paths:", ln) for ln in on)
-        changed = ["plugins/coach/origin_authority.py"]
-        self.assertTrue(not filtered and changed, "plugins/coach-only push would skip repo-guards")
+        changed = ["plugins/push-guard/__init__.py"]
+        self.assertTrue(not filtered and changed, "plugin-only push would skip repo-guards")
         loader = unittest.TestLoader()
         names = {t.id() for s in loader.discover(str(ROOT / "tests"), top_level_dir=str(ROOT / "tests"))
                  for c in s for t in (c if isinstance(c, unittest.TestSuite) else [c])}

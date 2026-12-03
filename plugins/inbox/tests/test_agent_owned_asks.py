@@ -72,8 +72,11 @@ def test_typed_engine_budget_card_from_coach_is_still_accepted(env):
     plugin, st, _, _ = env
     types = st.Inbox().home / "inbox" / "types"
     types.mkdir(parents=True, exist_ok=True)
-    src = HERE.parents[1] / "skills" / "productivity" / "hermes-coach" / "inbox-types" / "engine-budget.yaml"
-    (types / "engine-budget.yaml").write_text(src.read_text())
+    (types / "engine-budget.yaml").write_text(
+        "name: engine-budget\nlabel: Engine budget\nfields:\n  day: {required: true}\n"
+        "actions:\n  - {id: raise, label: Raise, style: primary, kind: task, prompt: 'Raise cap'}\n"
+        "  - {id: leave, label: Leave, kind: resolve}\n"
+    )
     r = st.Inbox().post("Engine budget hit", "b", "Raise it", key="engine-budget:2026-10-30",
                         poster="coach · engine budget", type="engine-budget", fields={"day": "2026-10-30"}, ask=ASK)
     assert r

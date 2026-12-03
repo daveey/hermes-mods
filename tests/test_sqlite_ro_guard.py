@@ -124,7 +124,6 @@ class SqliteRoGuard(unittest.TestCase):
             else:
                 self.skipTest("this SQLite build opens a WAL db read-only without -wal/-shm")
             for rel in ("plugins/follow-through/core.py",
-                        "plugins/coach/origin_authority.py",
                         "plugins/skill-outcomes/outcomes.py"):
                 helper = _load(rel, "_ro_guard_" + rel.replace("/", "_").replace("-", "_")[:-3]).__dict__.get("_ro_connect")
                 self.assertIsNotNone(helper, f"{rel} has no _ro_connect")
@@ -135,27 +134,6 @@ class SqliteRoGuard(unittest.TestCase):
                         c.execute("insert into t values (1)")
                 finally:
                     c.close()
-
-    def test_kanban_readers_open_a_board_whose_wal_sidecars_are_gone(self):
-        """The coach's origin-chat lookup (a hub worker's spend approval) and the wait-chain guard read kanban.db.
-        A bare ro open there raised 'unable to open database file' whenever the board's -wal/-shm were gone."""
-        with tempfile.TemporaryDirectory() as tmp:
-            db = Path(tmp) / "kanban.db"
-            c = sqlite3.connect(db)
-            c.execute("PRAGMA journal_mode=WAL")
-            c.execute("create table kanban_notify_subs (task_id, platform, chat_id, delivery_metadata)")
-            c.execute("insert into kanban_notify_subs values ('t_1', 'hub', 'macbook/default/s1', ?)",
-                      ('{"reason": "origin"}',))
-            c.execute("create table tasks (id)")
-            c.execute("insert into tasks values ('t_1')")
-            c.commit()
-            c.close()
-            for suffix in ("-wal", "-shm"):
-                Path(str(db) + suffix).unlink(missing_ok=True)
-            if _plain_ro_opens(db):
-                self.skipTest("this SQLite build opens a WAL db read-only without -wal/-shm")
-            oa = _load("plugins/coach/origin_authority.py", "_ro_guard_entry_origin_authority")
-            self.assertEqual(oa.card_origins("t_1", db), [("macbook", "default", "s1")])
 
     def test_helper_never_creates_a_missing_db(self):
         with tempfile.TemporaryDirectory() as tmp:

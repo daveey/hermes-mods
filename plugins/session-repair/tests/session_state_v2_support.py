@@ -17,14 +17,75 @@ GOLDEN = Path(__file__).with_name('session_state_v2_goldens.json')
 UPDATE = 'SESSION_STATE_V2_UPDATE_GOLDENS'
 AGE = 3600
 
-# Share source materialization by file identity, never a same-basename sys.modules import.
-_spec = importlib.util.spec_from_file_location('_repair_lanes_v2_sources',
-    Path(__file__).resolve().parents[2] / 'lanes/tests/session_state_v2_support.py')
-assert _spec is not None and _spec.loader is not None
-_sources = importlib.util.module_from_spec(_spec)
-_spec.loader.exec_module(_sources)
-replica_case = _sources.replica_case
-canonical_case = _sources.canonical_case
+from contextlib import closing
+
+CHAT_LINKS = '''CREATE TABLE IF NOT EXISTS task_chat_links (
+    id INTEGER PRIMARY KEY, uid TEXT, task_id TEXT NOT NULL, chat_gateway TEXT NOT NULL, chat_profile TEXT,
+    chat_session TEXT NOT NULL, kind TEXT NOT NULL, released INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL)'''
+
+
+def merged(data, scenario):
+    """The scenario's card with the file defaults applied; a ``human_request_from`` borrows another scenario's ask."""
+    card = scenario.get('card')
+    if card is None:
+        return None
+    card = {**data['defaults'], **card}
+    donor = scenario.get('human_request_from')
+    if donor:
+        card['human_request'] = next(s for s in data['scenarios'] if s['id'] == donor)['card']['human_request']
+    return card
+
+
+def link_chat(conn, tid, identity, now):
+    """The membership row a synced board holds for a chat-created card (core's own DDL, columns unchanged)."""
+    conn.execute(CHAT_LINKS)
+    conn.execute('INSERT INTO task_chat_links (task_id, chat_gateway, chat_profile, chat_session, kind, created_at) '
+                 'VALUES (?, ?, ?, ?, ?, ?)',
+                 (tid, identity['gateway'], identity['profile'], identity['session_id'], 'created', int(now - AGE)))
+
+
+def canonical_case(data, scenario):
+    from unittest.mock import patch
+    with patch.object(sys, 'argv', ['hermes', 'pm', 'repair']):
+        import hermes_bootstrap  # noqa: F401
+    path = Path(os.environ['HERMES_CORE_SOURCE']) / 'tests/hermes_state/session_state_v2_fixtures.py'
+    spec = importlib.util.spec_from_file_location('_repair_canonical_session_v2', path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module.run_case(scenario, data)
+
+
+def replica_case(data, scenario, monkeypatch, home):
+    """Seed the actual sync replica, then read freshness/ownership through core's replica reader."""
+    from hermes_cli import kanban_db, kanban_db_connect as kbc, kanban_sync_client as ksc
+    from hermes_cli import kanban_db_sync as sync, kanban_chat_links as links
+    card = merged(data, scenario)
+    if not card or not card.get('remote'):
+        return None, []
+    path = home / 'replica.db'
+    monkeypatch.setattr(ksc, 'shadow_path', lambda slug: path)
+    with closing(kbc.connect(path)) as conn:
+        sync.apply_sync_schema_steps(conn)
+        tid = kanban_db.create_task(conn, title=card['title'], initial_status='running', session_id=None,
+                                    tenant='work', assignee='default')
+        conn.execute('UPDATE tasks SET status=?,created_on=?,created_at=? WHERE id=?',
+                     (card['status'], card['gateway'], int(data['now'] - AGE), tid))
+        link_chat(conn, tid, data['identity'], data['now'])
+        conn.execute('INSERT INTO kanban_sync_state(board_id,gateway_id,hlc_last,mode,pulled_at) '
+                     'VALUES (?,?,?,?,?)', ('fixture', data['identity']['gateway'], '0', 'primary',
+                                           card['replica_synced_at']))
+        conn.commit()
+    rows = links.replica_cards([data['identity']['session_id']], data['identity']['gateway'],
+                               replicas=[('default', path)], profile=data['identity']['profile'],
+                               origin_cards=[], now=data['now'])
+    assert len(rows) == 1, rows
+    row = rows[0]
+    for key in ('remote', 'source', 'stale', 'gateway', 'status'):
+        assert row[key] == card[key], (key, row)
+    assert row['synced_at'] == card['replica_synced_at']
+    return tid, rows
 
 
 def seed_runtime(home, data, scenario, monkeypatch):
@@ -93,17 +154,6 @@ def load_scenarios():
 
 def scenario_params(data):
     return [pytest.param(s, id=s['id']) for s in (data or {}).get('scenarios', [])]
-
-
-def merged(data, scenario):
-    card = scenario.get('card')
-    if card is None:
-        return None
-    card = {**data['defaults'], **card}
-    donor = scenario.get('human_request_from')
-    if donor:
-        card['human_request'] = next(s for s in data['scenarios'] if s['id'] == donor)['card']['human_request']
-    return card
 
 
 def materialize(conn, state, data, scenario, now):
