@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import json
 import sqlite3
+from contextlib import closing
 from pathlib import Path
 
 try:
@@ -49,6 +50,25 @@ def transfer(source, target, *, commit=False, verify=False):
         source.rollback()
 
 
+def _ro_connect(path):
+    """Read an existing WAL database even when SQLite needs to recreate sidecars."""
+    uri = Path(path).resolve().as_uri()
+    conn = None
+    try:
+        conn = sqlite3.connect(uri + '?mode=ro', uri=True)
+        conn.execute('SELECT 1 FROM sqlite_master LIMIT 1')
+    except sqlite3.OperationalError:
+        if conn is not None:
+            conn.close()
+        conn = sqlite3.connect(uri + '?mode=rw', uri=True)  # never create a missing file
+    try:
+        conn.execute('PRAGMA query_only=ON')
+        return conn
+    except Exception:
+        conn.close()
+        raise
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--sqlite', required=True, type=Path)
@@ -59,7 +79,7 @@ def main():
     cfg = aurora_config(args.sqlite)
     if cfg is None:
         parser.error('source must be the live history path with Aurora primary configured')
-    with sqlite3.connect(args.sqlite.resolve().as_uri() + '?mode=ro', uri=True) as source:
+    with closing(_ro_connect(args.sqlite)) as source:
         report = transfer(source, CPConnection(*cfg, read_only=args.verify), commit=args.commit, verify=args.verify)
     print(json.dumps({'mode': 'verify' if args.verify else 'commit' if args.commit else 'dry-run-rolled-back',
                       'tables': report}, indent=2))

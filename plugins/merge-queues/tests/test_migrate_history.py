@@ -43,3 +43,33 @@ def test_backfill_failure_rolls_back_all_tables():
     assert dest.execute('SELECT COUNT(*) FROM latest').fetchone() == (0,)
     source.close()
     dest.close()
+
+
+def test_readonly_source_wal_fallback_and_missing_file(tmp_path, monkeypatch):
+    from merge_queues_under_test import migrate_history
+    path = tmp_path / 'history.sqlite'
+    with sqlite3.connect(path) as c:
+        c.execute('CREATE TABLE marker(value)')
+        c.execute('INSERT INTO marker VALUES (1)')
+    real_connect = sqlite3.connect
+    attempts = []
+    def sidecar_failure(database, **kwargs):
+        attempts.append(database)
+        if database.endswith('?mode=ro'):
+            raise sqlite3.OperationalError('fixture WAL sidecars absent')
+        return real_connect(database, **kwargs)
+    monkeypatch.setattr(migrate_history.sqlite3, 'connect', sidecar_failure)
+    c = migrate_history._ro_connect(path)
+    try:
+        assert c.execute('PRAGMA query_only').fetchone() == (1,)
+        assert c.execute('SELECT * FROM marker').fetchall() == [(1,)]
+        with pytest.raises(sqlite3.OperationalError):
+            c.execute('DELETE FROM marker')
+    finally:
+        c.close()
+    assert attempts == [path.as_uri() + '?mode=ro', path.as_uri() + '?mode=rw']
+    missing = tmp_path / 'missing.sqlite'
+    with pytest.raises(sqlite3.OperationalError):
+        migrate_history._ro_connect(missing)
+    assert not missing.exists()
+
