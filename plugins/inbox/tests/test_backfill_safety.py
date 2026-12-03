@@ -12,11 +12,18 @@ spec.loader.exec_module(migration)
 DDL = 'CREATE TABLE items(session_id TEXT PRIMARY KEY, title TEXT, key TEXT, created_at REAL, updated_at REAL, state TEXT)'
 
 
+def create_schema(db):
+    db.execute(DDL)
+    for table, keys in migration.TABLE_KEYS.items():
+        if table != 'items':
+            db.execute(f'CREATE TABLE {table} (' + ','.join('"' + key + '" TEXT' for key in keys) + ')')
+
+
 class Remote:
     namespace = 'fixture'
     def __init__(self):
         self.db = sqlite3.connect(':memory:')
-        self.db.execute(DDL)
+        create_schema(self.db)
     def begin(self):
         self.db.execute('BEGIN')
     def execute(self, *args):
@@ -36,7 +43,7 @@ def pair(tmp_path, monkeypatch):
     path = tmp_path / 'inbox' / 'inbox.db'
     path.parent.mkdir()
     source = sqlite3.connect(path)
-    source.execute(DDL)
+    create_schema(source)
     source.executemany('INSERT INTO items VALUES (?,?,?,?,?,?)', [
         ('one', 'old', 'same', 1, 1, 'open'), ('two', 'second', 'same', 1, 1, 'open')])
     source.commit()
