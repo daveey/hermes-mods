@@ -9,6 +9,9 @@ from collections.abc import Mapping
 from datetime import datetime
 import math
 import time
+import importlib.util
+from pathlib import Path
+import sys
 
 SUPPORTED = frozenset({'BS-overdue-wake', 'BS-parent-done', 'BS-stuck-run', 'BS-review-no-reviewer', 'BS-long-wait', 'BS-unexplained-wait', 'BS-no-progress'})
 PARTIAL = frozenset({'BS-long-wait', 'BS-unexplained-wait', 'BS-no-progress'})
@@ -199,7 +202,9 @@ def card_state_wait(e, now):
     ev = matching[0]
     p = ev['payload']
     if (p.get('kind') != w['kind'] or p.get('card_status') != 'scheduled'
-            or 'wake_deadline_at' not in p or p['wake_deadline_at'] != w['wake_deadline_at']
+            or 'wake_deadline_at' not in p
+            or (p['wake_deadline_at'] is None) != (due is None)
+            or (due is not None and stamp(p['wake_deadline_at']) != due)
             or p.get('target_card_id') != target
             or any(k not in p or p[k] != w[k] for k in other_fields)
             or stamp(ev['created_at']) > now):
@@ -476,24 +481,86 @@ def diagnose(e, source, wanted, now, *, clock=None):
                     {'dependencies': list(e.dependencies), 'since_last_parent_s': since})], None
 
 
+RULE_MODULES = {
+    'ready_rules': frozenset({'BS-ready-worker-free', 'BS-broken-chain'}),
+    'producer_rules': frozenset({'BS-long-wait'}),
+    'progress_rules': frozenset({'BS-no-progress'}),
+    'unexplained_rules': frozenset({'BS-unexplained-wait'}),
+}
+
+
+def rule_module(name):
+    """Load only the committed local rule, with one canonical helper identity."""
+    key = '_session_repair_' + name
+    path = Path(__file__).with_name(name + '.py')
+    module = sys.modules.get(key)
+    if module is None or getattr(module, '__file__', None) != str(path):
+        spec = importlib.util.spec_from_file_location(key, path)
+        if spec is None or spec.loader is None:
+            raise EvidenceUnavailable('rule loader unavailable: ' + name)
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[key] = module
+        try:
+            spec.loader.exec_module(module)
+        except BaseException:
+            sys.modules.pop(key, None)
+            raise
+    capabilities = getattr(module, 'CAPABILITIES', None)
+    if not isinstance(capabilities, Mapping) or set(capabilities) != RULE_MODULES[name]:
+        raise EvidenceUnavailable('missing exact rule capability map: ' + name)
+    for value in capabilities.values():
+        if (not isinstance(value, Mapping) or value.get('coverage') not in
+                {'supported', 'partial', 'retired', 'unavailable'} or
+                not isinstance(value.get('reason'), str) or not value['reason'].strip()):
+            raise EvidenceUnavailable('malformed rule capability: ' + name)
+    if not callable(getattr(module, 'diagnose', None)):
+        raise EvidenceUnavailable('missing rule diagnosis: ' + name)
+    return module
+
+
+def integrated_diagnose(e, source, wanted, now, *, clock=None):
+    """Dispatch finite rule ports; never fall back to retired fixture readers."""
+    delegated = set().union(*RULE_MODULES.values())
+    found, why = diagnose(e, source, wanted - delegated, now, clock=clock)
+    reasons = [why] if why else []
+    for name, selected in RULE_MODULES.items():
+        if not wanted & selected:
+            continue
+        module = rule_module(name)
+        current = clock() if clock is not None else now
+        rows, refusal_reason = module.diagnose(e, source, wanted & selected, current, clock=clock)
+        if (not isinstance(rows, list) or refusal_reason is not None and not isinstance(refusal_reason, str)
+                or any(not isinstance(row, dict) or row.get('id') not in selected
+                       or row.get('fix', {}).get('commands') != [] for row in rows)):
+            raise EvidenceUnavailable('malformed or authoritative rule result: ' + name)
+        found.extend(rows)
+        if refusal_reason:
+            reasons.append(refusal_reason)
+    return found, '; '.join(dict.fromkeys(reasons)) or None
+
+
 def scan(source_module, rules, retired_paths, *, source=None, target=None, client=None, now=None, clock=None):
     clock = (time.time if clock is None else clock) if now is None else lambda: now
     scanned_at = clock()
     start = time.monotonic()
     wanted = set(rules)
     errors, findings, refusals = [], [], {}
-    unsupported = wanted - SUPPORTED - {'BS-quiet-chat'}
-    coverage = {r: ('retired' if r == 'BS-quiet-chat' else 'partial' if r in PARTIAL
-                    else 'supported' if r in SUPPORTED else 'unavailable') for r in wanted}
-    if 'BS-long-wait' in wanted:
-        errors.append({'where': 'BS-long-wait', 'error':
-                       'only unpolled CI/deploy backstop diagnostics ported; rich targets, predicates and producer liveness unavailable'})
-    if 'BS-unexplained-wait' in wanted:
-        errors.append({'where': 'BS-unexplained-wait', 'error':
-                       'partial: only reasonless unheld orphan dependency blocks ported; projected-human, triage, ask repair and agent-owned hold diagnoses unavailable'})
-    if 'BS-no-progress' in wanted:
-        errors.append({'where': 'BS-no-progress', 'error':
-                       'partial: only exact live-run board-report visibility ported; semantic chat progress, snapshot predictions, noise classification and non-running observations unavailable'})
+    capabilities = {r: {'coverage': 'partial' if r in PARTIAL else 'supported',
+                        'reason': 'qualified canonical CP read observation only'} for r in SUPPORTED}
+    for name, selected in RULE_MODULES.items():
+        try:
+            capabilities.update(rule_module(name).CAPABILITIES)
+        except Exception as exc:
+            for rule in selected:
+                capabilities[rule] = {'coverage': 'unavailable',
+                    'reason': type(exc).__name__ + ': current rule module unavailable'}
+    active = set(capabilities)
+    unsupported = wanted - active - {'BS-quiet-chat'}
+    coverage = {r: ('retired' if r == 'BS-quiet-chat' else
+                   capabilities[r]['coverage'] if r in active else 'unavailable') for r in wanted}
+    for r in sorted(wanted & active):
+        if coverage[r] != 'supported':
+            errors.append({'where': r, 'error': capabilities[r]['reason']})
     for r in sorted(unsupported):
         errors.append({'where': r, 'error': 'current-source rule port incomplete; no legacy source or authority fallback'})
     cards, chats = 0, set()
@@ -501,6 +568,7 @@ def scan(source_module, rules, retired_paths, *, source=None, target=None, clien
 
     def acquire(src):
         nonlocal cards, acquisition_complete
+        rule_failed = False
         rows = src.load()
         if not src.complete:
             errors.extend(src.errors)
@@ -514,20 +582,21 @@ def scan(source_module, rules, retired_paths, *, source=None, target=None, clien
             chats.add(initial.owning_session_id)
             if str(initial.card.get('idempotency_key') or '').startswith('session-repair:'):
                 continue
-            if initial.card['status'] not in ('scheduled', 'todo', 'blocked', 'running', 'review'):
+            if initial.card['status'] not in ('scheduled', 'todo', 'ready', 'blocked', 'running', 'review'):
                 continue
             e = src.detail(initial.card['id'])
             if e is None:
                 continue
             try:
-                found, why = diagnose(e, src, wanted, clock(), clock=clock)
+                found, why = integrated_diagnose(e, src, wanted, clock(), clock=clock)
                 findings.extend(found)
                 if why:
                     refusals[e.card['id']] = why
             except EvidenceUnavailable as exc:
+                rule_failed = True
                 errors.append({'where': 'canonical rule ' + initial.card['id'], 'error': str(exc)})
         errors.extend(src.errors)
-        acquisition_complete = src.complete and not src.errors
+        acquisition_complete = src.complete and not src.errors and not rule_failed
 
     try:
         if source is not None:
@@ -544,7 +613,7 @@ def scan(source_module, rules, retired_paths, *, source=None, target=None, clien
         # a later read. Report observed source coverage, not code capability.
         # Retired paths stay retired; source absence never un-retires them.
         findings.clear()
-        for r in wanted & SUPPORTED:
+        for r in wanted & active:
             coverage[r] = 'unavailable'
     finished_at = clock()
     fresh = []
@@ -554,6 +623,10 @@ def scan(source_module, rules, retired_paths, *, source=None, target=None, clien
             errors.append({'where': 'canonical finding ' + f['card'], 'error': 'source stale before scan completion'})
         else:
             fresh.append(f)
+    if len(fresh) != len(findings):
+        fresh.clear()
+        for r in wanted & active:
+            coverage[r] = 'unavailable'
     return {'source': 'canonical_cp', 'scanned_at': scanned_at, 'finished_at': finished_at,
             'duration_s': round(time.monotonic() - start, 3),
             'chats': len(chats), 'cards': cards, 'findings': fresh,
