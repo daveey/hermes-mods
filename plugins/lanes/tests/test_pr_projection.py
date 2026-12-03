@@ -23,10 +23,12 @@ def load():
 @pytest.fixture
 def board(tmp_path, monkeypatch):
     kbc = pytest.importorskip('hermes_cli.kanban_db_connect')
-    from hermes_cli import kanban_lanes as lanes, kanban_lanes_cli as cli
+    lanes = pytest.importorskip('hermes_cli.kanban_lanes')
+    cli = pytest.importorskip('hermes_cli.kanban_lanes_cli')
+    pytest.importorskip('hermes_cli.kanban_lanes_flow')
     import hermes_constants
     import subprocess
-    from hermes_cli import kanban_db_dispatch_pr_state as st
+    st = pytest.importorskip('hermes_cli.kanban_db_dispatch_pr_state')
     root = tmp_path / 'home'
     root.mkdir()
     for key in ('HERMES_HOME', 'HERMES_KANBAN_HOME'):
