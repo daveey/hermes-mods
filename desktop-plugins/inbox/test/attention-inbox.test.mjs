@@ -1829,3 +1829,247 @@ test('extension rationale & circuit-breaker readability: deduplicates digest, sh
 
   s.dispose()
 })
+
+test('long decision choices render full-width numbered option cards with compact Choose CTAs, Alt+1..9 shortcuts, and wrap-safe action buttons', async () => {
+  host.activeConnectionId = () => 'local'
+  host.state.gateways = { get: () => [{ id: 'local', kind: 'local' }] }
+
+  const decideBodies = []
+  const longLabel1 = 'Single-transaction trigger install + UUID-only census (accept brief writer lock, init-time only)'
+  const longLabel2 = 'BEFORE UPDATE/DELETE preimage-capture triggers on all tables holding nested JSON, then batched census'
+
+  const store = m.createStore({
+    rest: async (path, opts = {}) => {
+      if (path === '/items') {
+        return {
+          ok: true,
+          items: [
+            {
+              session_id: 'prop-long-btn',
+              title: 'Long proposal button label',
+              actions: [
+                { id: 'long_primary', label: 'Apply staged schema cutover across both writer shards after canary warm-up', style: 'primary', kind: 'resolve' },
+                { id: 'long_secondary', label: 'Keep dual-write shadow verification enabled for another 24 hours', kind: 'resolve' }
+              ]
+            }
+          ],
+          asks: [
+            {
+              ask_id: 'ask-long-multi',
+              card_id: 't_long_multi',
+              session_id: 'sess-long',
+              ask_kind: 'decision',
+              title: 'Factory prerequisite: immutable former-child census',
+              recommended_choice_id: 'single_txn',
+              choices: [
+                {
+                  id: 'single_txn',
+                  label: longLabel1,
+                  explain: 'Closes the erase interleaving by construction (no gap between trigger install and snapshot).',
+                  cost_estimate: '$0 · reversible',
+                  recommended: true
+                },
+                {
+                  id: 'preimage_batched',
+                  label: longLabel2,
+                  detail: 'Short locks but larger schema surface and more code.',
+                  reason: 'Fallback if init lock contention exceeds budget.'
+                }
+              ],
+              created_at: 600
+            },
+            {
+              ask_id: 'ask-long-single',
+              card_id: 't_long_single',
+              session_id: 'sess-single',
+              ask_kind: 'decision',
+              title: 'Single verbose choice ask',
+              choices: [
+                {
+                  id: 'verbose_only',
+                  label: 'Promote canary snapshot with strict foreign-key verification enabled across all partitions',
+                  consequence: 'Runs 90s online check before flipping traffic.',
+                  recommended: true
+                }
+              ],
+              created_at: 590
+            }
+          ],
+          asks_ok: true,
+          social_sessions: []
+        }
+      }
+      if (path === '/decide') {
+        decideBodies.push(opts.body)
+        return { ok: true }
+      }
+      return { ok: true }
+    }
+  })
+
+  await store.refresh()
+  const multiEntry = store.$attention.get().find(e => e.ask_id === 'ask-long-multi')
+  assert.ok(multiEntry)
+  assert.equal(multiEntry.choices[0].consequence, 'Closes the erase interleaving by construction (no gap between trigger install and snapshot).')
+  assert.equal(multiEntry.choices[0].cost_estimate, '$0 · reversible')
+  assert.equal(multiEntry.choices[1].consequence, 'Short locks but larger schema surface and more code.')
+  assert.equal(multiEntry.choices[1].reason, 'Fallback if init lock contention exceeds budget.')
+
+  // 1. Multi-choice card renders structured grid option cards with compact Choose CTAs (never repeating long choice.label)
+  const multiCard = render(m.AttentionCardDetail({ store, entry: multiEntry }))
+  const choiceCards = slot(multiCard, 'attention-ask-choice')
+  assert.equal(choiceCards.length, 2)
+  assert.equal(choiceCards[0].props.style.display, 'grid')
+  assert.equal(choiceCards[0].props.style.gridTemplateColumns, '22px minmax(0, 1fr) auto')
+
+  const indices = slot(multiCard, 'attention-choice-index').map(text)
+  assert.deepEqual(indices, ['1', '2'])
+  assert.equal(text(slot(multiCard, 'attention-choice-cost')[0]), '$0 · reversible')
+  assert.match(text(slot(multiCard, 'attention-choice-reason')[0]), /Fallback if init lock contention/)
+
+  const cta1 = all(multiCard, n => n.type === 'button' && n.props?.['data-action'] === 'decide-single_txn')[0]
+  const cta2 = all(multiCard, n => n.type === 'button' && n.props?.['data-action'] === 'decide-preimage_batched')[0]
+  assert.ok(cta1 && cta2)
+  assert.match(text(cta1), /^Choose⏎$/)
+  assert.doesNotMatch(text(cta1), /Single-transaction/, 'CTA button must stay compact and never duplicate choice.label')
+  assert.doesNotMatch(text(cta2), /BEFORE UPDATE/, 'CTA button must stay compact and never duplicate choice.label')
+  assert.equal(cta1.props['aria-keyshortcuts'], 'Enter')
+  assert.equal(cta2.props['aria-keyshortcuts'], 'Alt+2')
+
+  // Recommended inline badge uses whiteSpace: nowrap so it never wraps mid-word
+  const recBadge = all(choiceCards[0], n => n.props?.['data-ui-chrome'] === 'true' && text(n) === 'Recommended')[0]
+  assert.ok(recBadge, 'Recommended pill renders inside recommended choice')
+  assert.equal(recBadge.props.style.whiteSpace, 'nowrap')
+
+  // 2. Single verbose choice (>48 chars / has consequence) also uses structured option card and avoids duplicate primary button
+  const singleEntry = store.$attention.get().find(e => e.ask_id === 'ask-long-single')
+  const singleCard = render(m.AttentionCardDetail({ store, entry: singleEntry }))
+  assert.equal(slot(singleCard, 'attention-ask-choice').length, 1)
+  assert.equal(
+    all(singleCard, n => n.type === 'button' && n.props?.['data-action'] === 'decide-recommended').length,
+    0,
+    'single verbose choice rendered as option card must not duplicate decide-recommended button'
+  )
+
+  // 3. Long Proposal primary & secondary buttons allow wrapping inside card bounds
+  const propEntry = store.$attention.get().find(e => e.session_id === 'prop-long-btn')
+  const propCard = render(m.AttentionCardDetail({ store, entry: propEntry }))
+  const propAcceptBtn = all(propCard, n => n.type === 'button' && n.props?.['data-action'] === 'accept-proposal')[0]
+  const propSecBtn = all(propCard, n => n.type === 'button' && n.props?.['data-action'] === 'proposal-long_secondary')[0]
+  assert.equal(propAcceptBtn.props.style.whiteSpace, 'normal')
+  assert.equal(propAcceptBtn.props.style.maxWidth, '100%')
+  assert.equal(propSecBtn.props.style.whiteSpace, 'normal')
+
+  // 4. Page-level ⌥2 / Alt+2 shortcut picks the second option directly (and ignores editable inputs)
+  store.$selectedUid.set(multiEntry.uid)
+  const pageTree = render(m.AttentionInboxPage({ store }))
+  const pageEl = slot(pageTree, 'attention-inbox-page')[0]
+
+  let inputPrevented = false
+  pageEl.props.onKeyDown({
+    code: 'Digit2',
+    key: '2',
+    altKey: true,
+    metaKey: false,
+    ctrlKey: false,
+    shiftKey: false,
+    repeat: false,
+    isComposing: false,
+    defaultPrevented: false,
+    target: { tagName: 'INPUT' },
+    preventDefault: () => { inputPrevented = true }
+  })
+  assert.equal(inputPrevented, false, 'Alt+2 inside editable input must not trigger choice')
+  assert.equal(decideBodies.length, 0)
+
+  let choicePrevented = false
+  pageEl.props.onKeyDown({
+    code: 'Digit2',
+    key: '™',
+    altKey: true,
+    metaKey: false,
+    ctrlKey: false,
+    shiftKey: false,
+    repeat: false,
+    isComposing: false,
+    defaultPrevented: false,
+    target: { tagName: 'DIV' },
+    preventDefault: () => { choicePrevented = true }
+  })
+  await sleep(15)
+  assert.equal(choicePrevented, true, '⌥2 triggers choice 2 on active ask card')
+  assert.equal(decideBodies.length, 1)
+  assert.equal(decideBodies[0].choice_id, 'preimage_batched')
+
+  // 5. Hands-on asks with choices advertise Alt+1 (not Enter, which runs startVerifyAsk) and stream Choose clicks do not clobber selectedUid
+  store.$asks.set([
+    {
+      ask_id: 'ask-handson-choices',
+      session_id: 'sess-ho',
+      ask_kind: 'physical_step',
+      title: 'Unlock device and choose follow-up',
+      recommended_choice_id: 'ho_1',
+      choices: [
+        { id: 'ho_1', label: 'Unlocked — resume verification run immediately', recommended: true },
+        { id: 'ho_2', label: 'Device unavailable — park until tomorrow' }
+      ],
+      created_at: 700
+    },
+    {
+      ask_id: 'ask-stream-2',
+      session_id: 'sess-s2',
+      ask_kind: 'decision',
+      title: 'Second stream decision',
+      choices: [
+        { id: 's2_a', label: 'Option A', recommended: true },
+        { id: 's2_b', label: 'Option B' }
+      ],
+      created_at: 690
+    }
+  ])
+  const hoEntry = store.$attention.get().find(e => e.ask_id === 'ask-handson-choices')
+  const hoCard = render(m.AttentionCardDetail({ store, entry: hoEntry }))
+  const hoCta1 = all(hoCard, n => n.type === 'button' && n.props?.['data-action'] === 'decide-ho_1')[0]
+  assert.equal(hoCta1.props['aria-keyshortcuts'], 'Alt+1', 'handson choice uses Alt+1 rather than Enter')
+  assert.doesNotMatch(text(hoCta1), /⏎/)
+
+  store.setLayout('stream')
+  const s2Entry = store.$attention.get().find(e => e.ask_id === 'ask-stream-2')
+  store.$selectedUid.set(s2Entry.uid)
+  hoCard.props.onClick({
+    target: { tagName: 'BUTTON', closest: sel => (sel.includes('button') ? {} : null) }
+  })
+  assert.equal(store.$selectedUid.get(), s2Entry.uid, 'interactive button click bubbling to stream card must not overwrite selectedUid')
+
+  // 6. Window capture-phase store.onKeyDown ignores targets inside AttentionInboxPage even when focusedStoredSessionId points to a background composer item
+  host.state.focusedStoredSessionId = { get: () => 'prop-long-btn' }
+  let capturePrevented = false
+  const insideAttentionTarget = {
+    tagName: 'DIV',
+    closest: sel => (sel.includes('attention-inbox-page') ? {} : null)
+  }
+  assert.equal(m.keyTargetAllowed({ defaultPrevented: false, target: insideAttentionTarget }), false)
+  const claimedByCapture = store.onKeyDown({
+    code: 'Digit1',
+    key: '¡',
+    altKey: true,
+    metaKey: false,
+    ctrlKey: false,
+    shiftKey: false,
+    repeat: false,
+    isComposing: false,
+    defaultPrevented: false,
+    target: insideAttentionTarget,
+    preventDefault: () => { capturePrevented = true }
+  })
+  assert.equal(claimedByCapture, false, 'capture-phase store.onKeyDown must not hijack Alt+1 inside AttentionInboxPage')
+  assert.equal(capturePrevented, false)
+
+  // Resolved-in-place cards hide Choose shortcut badges while Enter means Next item
+  const resolvedCard = render(m.AttentionCardDetail({ store, entry: { ...multiEntry, resolvedByAgent: true }, isActive: true }))
+  const resolvedCta1 = all(resolvedCard, n => n.type === 'button' && n.props?.['data-action'] === 'decide-single_txn')[0]
+  assert.equal(resolvedCta1.props['aria-keyshortcuts'], undefined)
+  assert.equal(text(resolvedCta1), 'Choose')
+
+  store.dispose()
+})
