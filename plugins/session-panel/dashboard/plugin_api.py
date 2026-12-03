@@ -4925,6 +4925,29 @@ def _normalize_git_remote_identity(raw_url: str) -> str:
     return f"raw:{u}"
 
 
+def _repo_slug_from_remote_url(repo_url: str) -> str:
+    """Extract canonical repository basename from URL or SCP remote string (stripping query, fragment, and .git)."""
+    from urllib.parse import urlsplit
+
+    u = (repo_url or '').strip()
+    if not u:
+        return ''
+    if '://' in u:
+        try:
+            raw_path = urlsplit(u).path or ''
+        except ValueError:
+            return ''
+    else:
+        m_scp = re.match(r'^(?:[^@/\s]+@)?[^:/\s]+:(?!//)(.+)$', u)
+        raw_path = m_scp.group(1) if m_scp else u
+    seg = raw_path.rstrip('/').rsplit('/', 1)[-1].strip()
+    if seg.endswith('.git'):
+        seg = seg[:-4].strip()
+    if not seg or seg in ('.', '..') or '/' in seg or '\\' in seg:
+        return ''
+    return seg
+
+
 def _checkout_matches_repo_url(checkout: Path, expected_repo_url: str) -> bool:
     """Verify a local git checkout's origin remote matches ``expected_repo_url`` before takeover."""
     import subprocess as _sp
@@ -4966,6 +4989,7 @@ def _try_materialize_takeover_worktree(
 
     candidates = (
         Path(__file__).resolve().parents[3] / 'tools' / 'repo-loop' / 'hermes_repo_init.py',
+        Path.home() / 'code' / 'hermes-mods' / 'tools' / 'repo-loop' / 'hermes_repo_init.py',
         Path.home() / '.hermes' / 'tools' / 'repo-loop' / 'hermes_repo_init.py',
     )
     script = next((p for p in candidates if p.is_file()), None)
@@ -5046,11 +5070,11 @@ def _execute_open_working_session(
         repo_url = str(res.get('repo_url') or '').strip()
         res_branch = str(res.get('wip_branch') or branch_hint or '').strip() or None
         if repo_url:
-            slug = repo_url.rstrip('/').rsplit('/', 1)[-1]
-            if slug.endswith('.git'):
-                slug = slug[:-4]
-            local_checkout = Path.home() / 'code' / slug
-            if _checkout_matches_repo_url(local_checkout, repo_url):
+            slug = _repo_slug_from_remote_url(repo_url)
+            local_checkout = (Path.home() / 'code' / slug) if slug else None
+            if local_checkout is None:
+                takeover_err = f'unable to derive checkout name from {repo_url}; opened transcript only'
+            elif _checkout_matches_repo_url(local_checkout, repo_url):
                 wt_cwd, takeover_err = _try_materialize_takeover_worktree(
                     card_id,
                     repo_path=str(local_checkout),
