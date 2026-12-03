@@ -1,0 +1,66 @@
+"""Optional real CP/PG regression; only an explicit disposable loopback endpoint."""
+import importlib.util
+import os
+from pathlib import Path
+import sqlite3
+import sys
+from urllib.parse import urlparse
+import pytest
+
+spec = importlib.util.spec_from_file_location('_inbox_wire_migration', Path(__file__).resolve().parents[1] / 'migrate_to_pg.py')
+migration = importlib.util.module_from_spec(spec)
+sys.modules[spec.name] = migration
+spec.loader.exec_module(migration)
+
+
+@pytest.fixture
+def source(tmp_path, monkeypatch):
+    url = os.environ.get('HERMES_TEST_INBOX_CP_URL')
+    if not url:
+        pytest.skip('set HERMES_TEST_INBOX_CP_URL for disposable loopback CP integration')
+    parsed=urlparse(url)
+    assert parsed.hostname in ('127.0.0.1','localhost','::1') and parsed.port not in (None,8780)
+    home=tmp_path / 'home'
+    monkeypatch.setenv('HERMES_HOME',str(home))
+    monkeypatch.setenv('HERMES_AURORA_PRIMARY','0')
+    monkeypatch.setenv('HERMES_AURORA_CP_URL',url)
+    monkeypatch.setenv('HERMES_AURORA_CP_TOKEN','fixture-token')
+    c=migration.store.Inbox(home=home)._side()
+    sql='INSERT INTO items(session_id,key,title,accept_prompt,created_at,updated_at) VALUES (?,?,?,?,?,?)'
+    c.executemany(sql,[('one','same','first','prompt',1,1),('two','same','second','prompt',1,1)])
+    c.commit(); c.close()
+    monkeypatch.setenv('HERMES_AURORA_PRIMARY','1')
+    return home
+
+
+def test_wire_frozen_backfill_dry_apply_retry_and_changed_source_rejection(source):
+    before=(source/'inbox/inbox.db').stat().st_mtime_ns
+    dry=migration.backfill(source)
+    assert dry['tables']['items']['readback']==0
+    applied=migration.backfill(source,apply=True)
+    assert applied['tables']['items']['readback']==2
+    assert migration.backfill(source,apply=True)['tables']['items']['inserted']==0
+    assert (source/'inbox/inbox.db').stat().st_mtime_ns==before
+    c=sqlite3.connect(source/'inbox/inbox.db')
+    c.execute("UPDATE items SET title='revised',state='resolved',outcome='posted' WHERE session_id='one'")
+    c.commit(); c.close()
+    with pytest.raises(RuntimeError,match='differs in content or ordering'):
+        migration.backfill(source,apply=True)
+    remote=migration.bridge.open_connection(source)
+    try:
+        assert tuple(remote.execute("SELECT title,state,outcome FROM items WHERE session_id='one'").fetchone())==('first','open',None)
+        assert remote.execute('SELECT session_id FROM items ORDER BY created_at DESC,rowid DESC').fetchone()[0]=='two'
+    finally:
+        remote.close()
+
+
+def test_wire_partial_target_tie_order_is_refused(source):
+    remote=migration.bridge.open_connection(source)
+    try:
+        remote.execute('INSERT INTO items(session_id,key,title,accept_prompt,created_at,updated_at) VALUES (?,?,?,?,?,?)',('two','same','second','prompt',1,1))
+        remote.commit()
+        with pytest.raises(RuntimeError,match='differs in content or ordering'):
+            migration.backfill(source,apply=True)
+        assert remote.execute('SELECT session_id FROM items ORDER BY rowid').fetchall()==[('two',)]
+    finally:
+        remote.close()
