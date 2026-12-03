@@ -22,10 +22,10 @@ An **optimizable repository** stores its specifications, subsystem boundaries, f
 
 ## 1. Bootstrapping Any Repository
 
-Run `~/.hermes/tools/repo-loop/hermes_repo_init.py` (or `~/code/hermes-mods/tools/repo-loop/hermes_repo_init.py`):
+Run `~/code/hermes-mods/tools/repo-loop/hermes_repo_init.py`:
 
 ```sh
-python3 ~/.hermes/tools/repo-loop/hermes_repo_init.py init \
+python3 ~/code/hermes-mods/tools/repo-loop/hermes_repo_init.py init \
   --repo /path/to/repo \
   --lane <lane_slug> \
   --ensure-agents-md \
