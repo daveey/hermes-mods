@@ -158,19 +158,12 @@ test('titlebar chip foregrounds val/Mtok and product cards while showing meta ov
     assert.match(ov.textContent, /meta 88%/)
     assert.ok(ov.classList.contains('is-warn'))
 
-    // Open expanded panel and verify Product Cards chart, ValueChart meta ratio, and ConcurrencyGuidance.
+    // Open expanded panel and verify Scorecard, EfficiencyChart, ValueChart meta ratio, Product Cards chart, and ConcurrencyGuidance (in Controls tab).
     await ui.click(chip)
     await ui.flush()
 
-    const cg = document.querySelector('[data-slot="concurrency-guidance"]')
-    assert.ok(cg, 'Fleet Concurrency Guidance rendered in expanded panel')
-    assert.equal(cg.dataset.concurrencyState, 'cap_high_overhead')
-    assert.equal(cg.querySelector('[data-concurrency-target]')?.textContent, 'max_in_progress 4')
-    assert.ok(cg.querySelector('[data-concurrency-hysteresis]'), 'hysteresis damping badge shown')
-    assert.match(cg.querySelector('[data-concurrency-headroom]')?.textContent || '', /pool-llm headroom: 72% \(2\/2 healthy\)/)
-    assert.match(cg.querySelector('[data-concurrency-val-mtok]')?.textContent || '', /val\/Mtok: \+4\.5/)
-    assert.match(cg.querySelector('[data-concurrency-overhead]')?.textContent || '', /meta: 88%/)
-    assert.match(cg.querySelector('[data-concurrency-reason]')?.textContent || '', /capping at 4 slots/)
+    assert.ok(document.querySelector('[data-slot="scorecard"]'), 'Historic window scorecard rendered on Overview')
+    assert.ok(document.querySelector('[data-chart="efficiency"]'), 'Historic Efficiency chart rendered on Overview')
 
     // ValueChart shows meta % badge and product vs meta breakdown in footer.
     const valOv = document.querySelector('[data-value-overhead]')
@@ -192,6 +185,19 @@ test('titlebar chip foregrounds val/Mtok and product cards while showing meta ov
     const tipOv = cardsChart.querySelector('[data-tip-overhead]')
     assert.ok(tipOv, 'meta overhead row rendered in Product Cards tooltip')
     assert.match(tipOv.textContent, /meta overhead 9\.0/)
+
+    // Switch to Controls tab to inspect Fleet Concurrency Guidance.
+    await ui.click(document.querySelector('[data-tab="controls"]'))
+    await ui.flush()
+    const cg = document.querySelector('[data-slot="concurrency-guidance"]')
+    assert.ok(cg, 'Fleet Concurrency Guidance rendered in Controls tab')
+    assert.equal(cg.dataset.concurrencyState, 'cap_high_overhead')
+    assert.equal(cg.querySelector('[data-concurrency-target]')?.textContent, 'max_in_progress 4')
+    assert.ok(cg.querySelector('[data-concurrency-hysteresis]'), 'hysteresis damping badge shown')
+    assert.match(cg.querySelector('[data-concurrency-headroom]')?.textContent || '', /pool-llm headroom: 72% \(2\/2 healthy\)/)
+    assert.match(cg.querySelector('[data-concurrency-val-mtok]')?.textContent || '', /val\/Mtok: \+4\.5/)
+    assert.match(cg.querySelector('[data-concurrency-overhead]')?.textContent || '', /meta: 88%/)
+    assert.match(cg.querySelector('[data-concurrency-reason]')?.textContent || '', /capping at 4 slots/)
   } finally {
     await ui.close()
   }

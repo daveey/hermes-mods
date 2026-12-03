@@ -149,7 +149,7 @@ test('chip shows tokens and cards done per unit; panel renders three charts with
     assert.ok(chip.querySelector('svg polyline'), 'sparkline')
     await ui.click(chip)
     const charts = [...document.querySelectorAll('[data-chart]')].map((e) => e.dataset.chart)
-    assert.deepEqual(charts, ['tokens', 'sessions', 'cards'])
+    assert.deepEqual(charts, ['efficiency', 'tokens', 'cards', 'sessions'])
     const big = (m) => document.querySelector(`[data-now="${m}"]`).textContent
     assert.equal(big('tokens'), '600')
     assert.equal(big('cards_out'), '2.2')
@@ -244,7 +244,7 @@ test('switching range never draws the previous range: loading, then the new wind
     assert.ok(button('1h') && button('24h'))
     release(payload6h())
     await ui.flush()
-    assert.equal(document.querySelectorAll('[data-chart]').length, 3)
+    assert.equal(document.querySelectorAll('[data-chart]').length, 4)
     assert.equal(ticks()[0], P.timeLabel(END - 21600, '6h'))
     assert.equal(ticks().at(-1), P.timeLabel(END - 300, '6h'))
   } finally {
@@ -263,7 +263,7 @@ test('hovering a range button prefetches it, so the click draws at once', async 
     assert.equal(ctx.calls.at(-1)[0], '/v1/series?range=6h')
     const n = ctx.calls.length
     await React.act(async () => button('6h').dispatchEvent(new MouseEvent('click', { bubbles: true })))
-    assert.equal(document.querySelectorAll('[data-chart]').length, 3) // no flush: drawn from the prefetch
+    assert.equal(document.querySelectorAll('[data-chart]').length, 4) // no flush: drawn from the prefetch
     assert.equal(ticks()[0], P.timeLabel(END - 21600, '6h'))
     assert.equal(ctx.calls.length, n) // fresh prefetch, no second request
   } finally {
@@ -282,7 +282,7 @@ test('a failed range switch shows Unavailable for that range, not the old range'
     assert.equal(document.querySelectorAll('[data-chart]').length, 0)
     assert.match(document.body.textContent, /24h unavailable: timed out/)
     await ui.click(button('1h'))
-    assert.equal(document.querySelectorAll('[data-chart]').length, 3)
+    assert.equal(document.querySelectorAll('[data-chart]').length, 4)
   } finally {
     await ui.close()
     localStorage.clear()
@@ -447,7 +447,7 @@ test('no throttle endpoint (older backend): the panel renders without slider or 
   const ui = await mount(React.createElement(P.Throughput, { ctx }))
   try {
     await ui.click(button('Show throughput'))
-    assert.equal(document.querySelectorAll('[data-chart]').length, 3)
+    assert.equal(document.querySelectorAll('[data-chart]').length, 4)
     assert.equal(document.querySelector('[data-slot="throttle"]'), null)
     assert.equal(capLines('tokens').length, 0)
   } finally {
@@ -603,15 +603,24 @@ test('tiles maths: the choice, the three tiles, account rows, the limit field (h
   assert.equal(P.parseLimitK('lots'), undefined)
 })
 
-test('panel: three tiles on top, one row per subscription with a block per account, the limit line on Tokens only', async () => {
+test('panel: Controls tab shows tiles + subscriptions; Overview draws the limit line on Tokens only', async () => {
   P.saveView(V())
   const ctx = ctxWith(withThrottle({ value: limitT(5, { slot_gate: { allowed: 6, running: 4, per_slot_per_s: 50 } }) }))
   const ui = await mount(React.createElement(P.Throughput, { ctx }))
   try {
     assert.ok(!ctx.calls.some(([p]) => p === '/v1/throttle'), 'the limit is not polled while the panel is closed')
     await ui.click(button('Show throughput'))
-    const kids = [...document.querySelector('.hermes-tp').children]
-    assert.ok(kids.findIndex((e) => e.dataset.slot === 'spend') < kids.findIndex((e) => e.matches('[data-chart]')), 'tiles come first')
+    // Overview shows the historic scorecard + limit line on Tokens only, with a live status badge on Controls tab.
+    assert.ok(document.querySelector('[data-slot="scorecard"]'), 'scorecard comes first on Overview')
+    const [line] = capLines('tokens')
+    assert.equal(line.dataset.cap, '300')
+    assert.equal(Number(line.getAttribute('y1')), 43)  // H 96, baseline 82, 300/m half the 600/m peak
+    assert.match(document.querySelector('[data-chart="tokens"] .hermes-tp-capl').textContent, /^limit 300\/m$/)
+    assert.equal(capLines('sessions').length + capLines('cards').length, 0)
+    await ui.click(button('+cache'))
+    assert.equal(capLines('tokens').length, 0)
+    // Switch to Controls tab for spend tiles, limit controls, and subscriptions.
+    await ui.click(document.querySelector('[data-tab="controls"]'))
     assert.equal(tilesEl().dataset.state, 'at')
     assert.equal(tile('rate').textContent, 'Spending now600tokens / min')
     assert.equal(tile('limit').textContent, 'Limit · your limit300at the limit, calls queue')
@@ -625,13 +634,6 @@ test('panel: three tiles on top, one row per subscription with a block per accou
     assert.equal(document.querySelector('[data-slot="pacing"]'), null, 'no separate switch: Budget / No limit is the switch')
     assert.equal(tilesEl().querySelector('[data-choice="budget"]').getAttribute('aria-pressed'), 'false')
     assert.equal(tilesEl().querySelector('[data-choice="limit"]').getAttribute('aria-pressed'), 'true')
-    const [line] = capLines('tokens')
-    assert.equal(line.dataset.cap, '300')
-    assert.equal(Number(line.getAttribute('y1')), 37)  // H 84, baseline 70, 300/m half the 600/m peak
-    assert.match(document.querySelector('[data-chart="tokens"] .hermes-tp-capl').textContent, /^limit 300\/m$/)
-    assert.equal(capLines('sessions').length + capLines('cards').length, 0)
-    await ui.click(button('+cache'))
-    assert.equal(capLines('tokens').length, 0)
   } finally {
     await ui.close()
   }
@@ -639,12 +641,13 @@ test('panel: three tiles on top, one row per subscription with a block per accou
 
 test('panel: a limit above the chart pins to the top; no limit draws no line; holding sits on the baseline', async () => {
   P.saveView(V())
-  for (const [value, y] of [[limitT(18), 4], [offT(), null], [throttle({ percent: 100, cap_per_s: 0 }), 70]]) {
+  for (const [value, y] of [[limitT(18), 4], [offT(), null], [throttle({ percent: 100, cap_per_s: 0 }), 82]]) {
     const ui = await mount(React.createElement(P.Throughput, { ctx: ctxWith(withThrottle({ value })) }))
     try {
       await ui.click(button('Show throughput'))
       if (y == null) {
         assert.equal(capLines('tokens').length, 0)
+        await ui.click(document.querySelector('[data-tab="controls"]'))
         assert.equal(tile('limit').textContent, 'Limit · no limitNonenothing limits spend')
       } else assert.equal(Number(capLines('tokens')[0].getAttribute('y1')), y)
     } finally {
@@ -696,6 +699,7 @@ test('limit control: Budget / Limit / No limit send the right requests; a number
   try {
     await ui.click(button('Show throughput'))
     await ui.flush()
+    await ui.click(document.querySelector('[data-tab="controls"]'))
     assert.equal(choice('budget').getAttribute('aria-pressed'), 'true')
     await ui.click(choice('budget'))
     assert.deepEqual(be.puts(), [], 'choosing what is chosen sends nothing')
@@ -741,6 +745,7 @@ test('an older backend without the pacing switch: no Budget choice; no throttle 
   const ui = await mount(React.createElement(P.Throughput, { ctx: ctxWith(withThrottle({ value: throttle() })) }))
   try {
     await ui.click(button('Show throughput'))
+    await ui.click(document.querySelector('[data-tab="controls"]'))
     assert.equal(tilesEl().querySelector('[data-choice="budget"]'), null)
     assert.ok(tilesEl().querySelector('[data-choice="limit"]'))
     assert.equal(document.querySelector('[data-slot="forecast"]'), null, 'no budget endpoint: no forecast')
@@ -752,7 +757,7 @@ test('an older backend without the pacing switch: no Budget choice; no throttle 
   try {
     await ui2.click(button('Show throughput'))
     assert.equal(tilesEl(), null)
-    assert.equal(document.querySelectorAll('[data-chart]').length, 3)
+    assert.equal(document.querySelectorAll('[data-chart]').length, 4)
   } finally {
     await ui2.close()
   }
@@ -784,6 +789,8 @@ test('raise: one button costed on hover, choices on demand, a reserve warning in
   try {
     await ui.click(button('Show throughput'))
     await ui.flush()
+    await ui.click(document.querySelector('[data-tab="controls"]'))
+    await ui.flush()
     const raise = () => tilesEl().querySelector('[data-raise-tip]')
     assert.equal(raise().textContent, 'Raise 2× · 1 h')
     assert.match(raise().dataset.raiseTip, /^Claude: runs out ~60 min earlier at today’s rate · after the raise the planner slows to 4\.5 tok\/s/)
@@ -800,10 +807,10 @@ test('raise: one button costed on hover, choices on demand, a reserve warning in
     assert.equal(tile('limit').querySelector('.hermes-tp-tlabel').textContent, 'Limit · subscription budget · raised 3×')
     await ui.click(button('End raise'))
     assert.ok(calls.some(([p, o]) => p === '/v1/throttle/burst' && o?.method === 'DELETE'))
-    // the 7-day forecast, folded, with plain labels
+    // the 7-day forecast, expanded by default inside Controls, with plain labels
     const f = document.querySelector('[data-slot="forecast"]')
     assert.equal(f.tagName, 'DETAILS')
-    assert.equal(f.open, false)
+    assert.equal(f.open, true)
     assert.equal(f.querySelector('summary').textContent, 'Forecast · 7 days')
     assert.match(f.querySelector('.hermes-tp-blegend').textContent, /^usedplannedavailablerefillearly refillaccount addedraise$/)
     assert.deepEqual([...f.querySelectorAll('[data-budget-chart]')].map((e) => e.dataset.budgetChart), ['total', 'anthropic', 'openai-codex'])
@@ -860,6 +867,7 @@ test('review fixes: no pacing switch without a publisher; one change at a time; 
   try {
     await ui.click(button('Show throughput'))
     await ui.flush()
+    await ui.click(document.querySelector('[data-tab="controls"]'))
     assert.equal(tilesEl().querySelector('[data-choice="budget"]'), null)
     assert.equal(tilesEl().querySelector('input[aria-label^="Limit"]').value, '0.3', 'a cap under 10k shows a decimal')
     await ui.click(tilesEl().querySelector('[data-choice="no_limit"]'))
@@ -878,6 +886,7 @@ test('review fixes: no pacing switch without a publisher; one change at a time; 
   try {
     await ui.click(button('Show throughput'))
     await ui.flush()
+    await ui.click(document.querySelector('[data-tab="controls"]'))
     await ui.click(tilesEl().querySelector('[data-choice="no_limit"]'))
     assert.equal(tilesEl().querySelector('[data-choice="budget"]').disabled, true)
     await ui.click(tilesEl().querySelector('[data-choice="budget"]'))
