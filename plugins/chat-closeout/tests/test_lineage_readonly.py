@@ -2,6 +2,8 @@
 
 A writable SessionDB() per lookup (schema init + system-wide open-file scan, never closed) held the Desktop backend
 near 100% CPU; see core/backend-writable-open-guard.md."""
+import contextlib
+import types
 import pytest
 from test_closeout import plugin
 
@@ -17,20 +19,22 @@ def tracked(tmp_path, monkeypatch):
     db.end_session('root', 'compression')
     db.create_session('tip', source='cli', parent_session_id='root')
     db.close()
-    real = hermes_state.SessionDB
+    assembly = pytest.importorskip('persistence_assembly')
+    real = assembly.open_persistence_reader
     opens = []
 
-    class Spy(real):
-        def __init__(self, db_path=None, read_only=False):
-            super().__init__(db_path=db_path or tmp_path / 'state.db', read_only=read_only)
-            self.closed = False
-            opens.append(self)
+    @contextlib.contextmanager
+    def tracked_reader(*args, **kwargs):
+        record = types.SimpleNamespace(read_only=True, closed=False)
+        opens.append(record)
+        try:
+            with real(*args, **kwargs) as store:
+                yield store
+        finally:
+            record.closed = True
 
-        def close(self):
-            self.closed = True
-            super().close()
-
-    monkeypatch.setattr(hermes_state, 'SessionDB', Spy)
+    monkeypatch.setattr(assembly, 'open_persistence_reader', tracked_reader)
+    monkeypatch.setattr(assembly, 'open_persistence', lambda *a, **k: pytest.fail('lineage must not open a writer'))
     return opens
 
 
@@ -43,3 +47,19 @@ def test_owner_wake_tip_lookup_is_read_only_and_closed(tracked):
     assert plugin._compression_tip('root') == 'tip'
     assert plugin._compression_tip('nope') in (None, 'nope')
     assert all(d.read_only and d.closed for d in tracked) and len(tracked) == 2
+
+
+def test_proof_pass_keeps_reader_alive_and_closes_on_error(tracked):
+    import gc
+
+    with pytest.raises(RuntimeError, match='abort pass'):
+        with plugin._proof_pass():
+            assert plugin._compression_tip('root') == 'tip'
+            gc.collect()  # the generator context, not only its yielded handle, must stay owned
+            assert not tracked[0].closed
+            assert plugin._compression_tip('tip') == 'tip'
+            assert len(tracked) == 1
+            raise RuntimeError('abort pass')
+    assert tracked[0].closed and plugin._pass_local.res is None
+    assert plugin._compression_tip('root') == 'tip'
+    assert len(tracked) == 2 and tracked[1].closed

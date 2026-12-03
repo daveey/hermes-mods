@@ -1,5 +1,6 @@
 """Sidebar waiting pass cost: one pass reuses its reads (one state.db connection, one read-only SessionDB, one
 compression-tip lookup per chat) and proves exactly what per-proof opens proved."""
+import contextlib
 import sqlite3
 import sys
 import types
@@ -30,24 +31,25 @@ def world(tmp_path, monkeypatch):
                          'VALUES (?,?,?,?,?,1)', (sid, role, text, at, finish))
     monkeypatch.setattr(plugin, 'state_dbs', lambda: [tmp_path / 'state.db'])
 
-    real_db, real_connect = hermes_state.SessionDB, core.ro_connect
+    assembly = pytest.importorskip('persistence_assembly')
+    real_reader, real_connect = assembly.open_persistence_reader, core.ro_connect
     opens = {'sessiondb': [], 'connect': 0}
 
-    class Spy(real_db):
-        def __init__(self, db_path=None, read_only=False):
-            super().__init__(db_path=db_path or tmp_path / 'state.db', read_only=read_only)
-            self.closed = False
-            opens['sessiondb'].append(self)
-
-        def close(self):
-            self.closed = True
-            super().close()
+    @contextlib.contextmanager
+    def tracked_reader(*args, **kwargs):
+        record = types.SimpleNamespace(read_only=True, closed=False)
+        opens['sessiondb'].append(record)
+        try:
+            with real_reader(*args, **kwargs) as store:
+                yield store
+        finally:
+            record.closed = True
 
     def connect(path, *a, **kw):
         opens['connect'] += 1
         return real_connect(path, *a, **kw)
 
-    monkeypatch.setattr(hermes_state, 'SessionDB', Spy)
+    monkeypatch.setattr(assembly, 'open_persistence_reader', tracked_reader)
     monkeypatch.setattr(core, 'ro_connect', connect)
     return opens
 
