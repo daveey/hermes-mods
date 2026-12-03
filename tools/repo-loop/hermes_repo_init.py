@@ -562,10 +562,12 @@ def _scan_workflows(repo: Path) -> dict[str, Any]:
         if re.search(r"^\s*merge_group\s*:", text, re.M):
             uses_merge_queue = True
 
-        # Track job/workflow-level defaults.run.working-directory and step-level working-directory + multiline run blocks
+        # Track workflow-level and job-level defaults.run.working-directory plus step-level working-directory + run blocks
         lines = text.splitlines()
+        in_jobs = False
         in_steps = False
         steps_indent = 0
+        workflow_has_nonroot_workdir = False
         job_has_nonroot_workdir = False
         step_has_nonroot_workdir = False
         step_candidates: list[str] = []
@@ -575,7 +577,7 @@ def _scan_workflows(repo: Path) -> dict[str, Any]:
 
         def flush_step() -> None:
             nonlocal step_has_nonroot_workdir, step_candidates
-            if not job_has_nonroot_workdir and not step_has_nonroot_workdir:
+            if not workflow_has_nonroot_workdir and not job_has_nonroot_workdir and not step_has_nonroot_workdir:
                 for cand in step_candidates:
                     if cmd_patterns.match(cand) and cand not in ci_commands:
                         ci_commands.append(cand)
@@ -603,20 +605,28 @@ def _scan_workflows(repo: Path) -> dict[str, Any]:
                 flush_step()
                 in_steps = False
 
-            # Top-level job key reset (typically indent == 2 under jobs:)
-            if indent <= 2 and stripped.endswith(":") and not stripped.startswith("-"):
+            if indent == 0 and stripped.endswith(":") and not stripped.startswith("-"):
                 flush_step()
                 in_steps = False
-                if stripped != "defaults:":
-                    job_has_nonroot_workdir = False
+                in_jobs = stripped == "jobs:"
+                job_has_nonroot_workdir = False
+                continue
+
+            if in_jobs and indent == 2 and stripped.endswith(":") and not stripped.startswith("-"):
+                flush_step()
+                in_steps = False
+                job_has_nonroot_workdir = False
+                continue
 
             m_wd = re.match(r"^(?:-\s+)?working-directory\s*:\s*(.*)$", stripped)
             if m_wd:
                 if _is_nonroot_workdir(m_wd.group(1)):
                     if in_steps:
                         step_has_nonroot_workdir = True
-                    else:
+                    elif in_jobs:
                         job_has_nonroot_workdir = True
+                    else:
+                        workflow_has_nonroot_workdir = True
                 continue
 
             if stripped == "steps:":
@@ -629,20 +639,24 @@ def _scan_workflows(repo: Path) -> dict[str, Any]:
                 flush_step()
                 steps_indent = indent
 
-            m_run = re.match(r"^(?:-\s+)?run\s*:\s*(.*)$", stripped)
-            if m_run:
-                rhs = m_run.group(1).strip()
-                if rhs in {"|", ">", "|-", ">-", "|+", ">+"} or rhs == "":
-                    in_run_block = True
-                    run_block_indent = indent
-                    run_block_tainted = False
-                    continue
-                unquoted = _unescape_yaml_inline_scalar(rhs)
-                if "${{" not in unquoted and not stateful_shell_prefix.match(unquoted) and "&&" not in unquoted and ";" not in unquoted:
-                    if in_steps:
-                        step_candidates.append(unquoted)
-                    elif not job_has_nonroot_workdir and cmd_patterns.match(unquoted) and unquoted not in ci_commands:
-                        ci_commands.append(unquoted)
+            if in_steps:
+                m_run = re.match(r"^(?:-\s+)?run\s*:\s*(.*)$", stripped)
+                if m_run:
+                    rhs = m_run.group(1).strip()
+                    if rhs in {"|", ">", "|-", ">-", "|+", ">+"}:
+                        in_run_block = True
+                        run_block_indent = indent
+                        run_block_tainted = False
+                        continue
+                    if rhs:
+                        unquoted = _unescape_yaml_inline_scalar(rhs)
+                        if (
+                            "${{" not in unquoted
+                            and not stateful_shell_prefix.match(unquoted)
+                            and "&&" not in unquoted
+                            and ";" not in unquoted
+                        ):
+                            step_candidates.append(unquoted)
         flush_step()
 
     return {
@@ -736,7 +750,10 @@ def inspect_repo(repo: Path) -> dict[str, Any]:
             elif "vitest" in all_deps:
                 add_cmd("npx vitest run")
             else:
-                add_cmd(f"{runner} test")
+                for alt_script in ("check", "typecheck", "lint", "build"):
+                    if str(scripts.get(alt_script) or "").strip():
+                        add_cmd(f"{runner} run {alt_script}")
+                        break
 
     # 3. Rust (Cargo.toml)
     if (repo / "Cargo.toml").is_file():

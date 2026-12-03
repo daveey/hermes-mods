@@ -599,8 +599,16 @@ class HermesRepoInitTests(unittest.TestCase):
         )
         wf_dir = cred_repo / ".github" / "workflows"
         wf_dir.mkdir(parents=True)
+        (cred_repo / "package.json").write_text(
+            json.dumps({"name": "cred-wf-repo", "scripts": {"test": 'echo "Error: no test specified" && exit 1'}}),
+            encoding="utf-8",
+        )
         (wf_dir / "ci.yml").write_text(
-            "name: ci\non: [push]\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - name: Subdir step skipped\n        working-directory: frontend\n        run: npm test\n      - name: Cd block skipped\n        run: |\n          cd frontend\n          npm run check\n      - run: 'pytest -k ''not slow'''\n",
+            "name: ci\non: [push]\njobs:\n  subjob:\n    defaults:\n      run:\n        working-directory: packages/sub\n    steps:\n      - run: npm test\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - name: Subdir step skipped\n        working-directory: frontend\n        run: npm test\n      - name: Cd block skipped\n        run: |\n          cd frontend\n          npm run check\n      - run: 'pytest -k ''not slow'''\n",
+            encoding="utf-8",
+        )
+        (wf_dir / "wf_defaults.yml").write_text(
+            "name: wf-sub\non: [push]\ndefaults:\n  run:\n    working-directory: packages/ui\njobs:\n  ui:\n    runs-on: ubuntu-latest\n    steps:\n      - run: npm run lint\n",
             encoding="utf-8",
         )
         r_init_cred = self._run_cli("init", "--repo", str(cred_repo), "--json")
@@ -612,8 +620,10 @@ class HermesRepoInitTests(unittest.TestCase):
         self.assertNotIn("PLACEHOLDER_CRED", manifest_txt)
         self.assertNotIn("PLACEHOLDER_CRED", project_notes_txt)
         self.assertIn("https://example.invalid/org/cred-wf-repo.git", manifest_txt)
-        detected_ci_cmds = json.loads(r_init_cred.stdout)["detected"]["ci_commands"]
+        init_cred_json = json.loads(r_init_cred.stdout)
+        detected_ci_cmds = init_cred_json["detected"]["ci_commands"]
         self.assertEqual(detected_ci_cmds, ["pytest -k 'not slow'"])
+        self.assertEqual(init_cred_json["detected"]["fast_check"], "pytest -k 'not slow'")
 
         # 5. Takeover fails closed when origin fetch encounters transport/repository errors instead of returning stale local refs
         _git(repo, "remote", "set-url", "origin", str(self.tmp / "nonexistent-origin-bare.git"))
