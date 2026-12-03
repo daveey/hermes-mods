@@ -18,6 +18,7 @@ if NAME not in sys.modules:
 @pytest.fixture(autouse=True)
 def _isolated_home(tmp_path, monkeypatch):
     """Never read this machine's Hermes home or GitHub credentials."""
+    monkeypatch.setenv('HERMES_AURORA_CP_URL', 'http://127.0.0.1:1')
     monkeypatch.setenv('HERMES_HOME', str(tmp_path / 'home'))
     monkeypatch.delenv('HERMES_MERGE_QUEUES_CONFIG', raising=False)
     for k in ('HERMES_MERGE_QUEUES_TOKEN', 'GH_TOKEN', 'GITHUB_TOKEN'):
