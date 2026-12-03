@@ -146,6 +146,10 @@ test('buildAttentionItems: merges Inbox cards, deduplicated Aurora asks, and pr 
     assert.ok(entry.recommended && entry.recommended.why.length > 0, `missing why on ${entry.uid}`)
   }
 
+  const proposal = merged.find(e => e.session_id === 'prop-1')
+  assert.equal(proposal.recommended.id, 'archive')
+  assert.equal(proposal.recommended.label, 'Archive')
+
   const decision = merged.find(e => e.card_id === 'c_123')
   assert.equal(decision.impact, 'Unblocks 3 cards')
   assert.equal(decision.workerSessionId, 'card_sess_c_123')
