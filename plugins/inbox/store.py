@@ -1499,7 +1499,7 @@ class Inbox:
         *,
         use_conn_sessions: bool = False,
         for_card: bool = True,
-    ) -> dict[str, tuple[list[dict[str, str]], Optional[str]]]:
+    ) -> dict[str, tuple[list[dict[str, str]], Optional[str], Optional[str]]]:
         """Batch-fetch bounded transcript tails in ONE SQLite query (zero N+1 / unbounded reads).
 
         On Aurora-primary stores without a local SQLite ``messages`` table, returns ``{}`` and defers
@@ -1525,12 +1525,13 @@ class Inbox:
                 return {}
             active_clause = "AND COALESCE(active, 1) != 0" if "active" in cols else ""
             placeholders = ",".join("?" for _ in sids)
+            max_sql_chars = 16000 if for_card else 2000
             rows = con.execute(
                 f"""
                 WITH ranked AS (
                     SELECT session_id,
                            role,
-                           substr(COALESCE(content, ''), 1, 2000) AS content,
+                           substr(COALESCE(content, ''), 1, {max_sql_chars}) AS content,
                            id,
                            ROW_NUMBER() OVER (PARTITION BY session_id ORDER BY id DESC) AS rn
                     FROM messages
@@ -1548,7 +1549,7 @@ class Inbox:
             grouped: dict[str, list[dict[str, Any]]] = {}
             for r in rows:
                 grouped.setdefault(str(r["session_id"]), []).append(dict(r))
-            out: dict[str, tuple[list[dict[str, str]], Optional[str]]] = {}
+            out: dict[str, tuple[list[dict[str, str]], Optional[str], Optional[str]]] = {}
             min_len = 2 if for_card else 1
             for sid, msgs in grouped.items():
                 peek = [
@@ -1562,7 +1563,15 @@ class Inbox:
                 if len(msgs) >= min_len and msgs[-1].get("role") == "assistant":
                     txt = plain_message_text(msgs[-1].get("content") or "").strip()
                     latest_assistant = txt[:600] if txt else None
-                out[sid] = (peek, latest_assistant)
+                card_body: Optional[str] = None
+                if for_card:
+                    for m in reversed(msgs):
+                        if m.get("role") == "assistant":
+                            full_txt = plain_message_text(m.get("content") or "").strip()
+                            if full_txt:
+                                card_body = full_txt[:12000]
+                                break
+                out[sid] = (peek, latest_assistant, card_body)
             return out
         except Exception:
             return {}
@@ -1603,9 +1612,11 @@ class Inbox:
                 (ats is not None and str(ats).strip() not in ("", "idle"))
                 or (sid in active_leases)
             )
-            peek_msgs, latest_asst = previews_by_sid.get(str(sid), ([], None))
+            peek_msgs, latest_asst, card_body = previews_by_sid.get(str(sid), ([], None, None))
             item["peek_messages"] = peek_msgs
             item["latest_assistant_text"] = latest_asst
+            if card_body:
+                item["body"] = card_body
             out.append(item)
         return out
 
@@ -1746,7 +1757,7 @@ class Inbox:
                         unread = float(s.get("last_read_at") or 0.0) < updated_at
                     else:
                         unread = False
-                    peek_msgs, latest_asst = previews_by_sid.get(sid, ([], None))
+                    peek_msgs, latest_asst, _ = previews_by_sid.get(sid, ([], None, None))
                     out.append({
                         "session_id": sid,
                         "source": "social_session",

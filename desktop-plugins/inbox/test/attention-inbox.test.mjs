@@ -933,3 +933,143 @@ test('user-step instructions render prominently as numbered steps or actionable 
 
   s.dispose()
 })
+
+test('weekly drafts batch UI: parses numbered drafts & threads, supports Yes/No/Change per tweet, fast paths, and legacy edit fallback', async () => {
+  const weeklyBody = [
+    '**X drafts for week of Dec 7**',
+    '',
+    'All [ ] drafts, text-only, slots PST.',
+    '',
+    '1. Q-37 · Mon Dec 7 9am · alignment (original)',
+    'An alignment check tells us about an agent in a particular context.',
+    '',
+    '2. Q-38 · Tue Dec 8 9am · multi-agent RL (original) ⚠',
+    'Internal benchmark detail that needs review before posting.',
+    '',
+    '3. Q-T6 · Thread · Sun Dec 13 3pm · alignment (original)',
+    '1/ Local relationships between agents can produce a larger collective.',
+    '2/ The alignment question then repeats at the next scale.',
+    '3/ Compare agents learning through local interactions vs centrally scripted.',
+    '',
+    'Notes: 1 ⚠ item; all other sources are public.',
+    '',
+    '_X weekly drafts from x-post. Actions: **Approve all**, **Skip week**, **Edit / kill…**, **Archive**._'
+  ].join('\n')
+
+  const legacyItem = {
+    session_id: 'wk-2026-w50',
+    gateway: 'local',
+    type: 'x-weekly-drafts',
+    type_label: 'X weekly drafts',
+    poster: 'x-post',
+    title: 'X drafts for week of Dec 7',
+    body: weeklyBody,
+    fields: { week: '2026-W50' },
+    actions: [
+      { id: 'approve_all', label: 'Approve all', kind: 'task', style: 'primary' },
+      { id: 'skip_all', label: 'Skip week', kind: 'task' },
+      { id: 'edit', label: 'Edit / kill…', kind: 'prompt', input: { placeholder: 'changes' } }
+    ],
+    recommended: { id: 'approve_all', label: 'Approve all', why: 'Weekly batch review.' },
+    updated_at: 500
+  }
+
+  const entry = m.buildAttentionItems({ items: [legacyItem] })[0]
+  assert.equal(entry.category, 'tweets')
+  assert.ok(!/Drafted grounded reply options/.test(entry.tried), 'weekly batch should not show reply-draft boilerplate')
+
+  // 1. Parser extracts all 3 items (including thread parts and warning flag)
+  const parsed = m.parseWeeklyDrafts(entry)
+  assert.equal(parsed.drafts.length, 3)
+  assert.equal(parsed.drafts[0].id, 'Q-37')
+  assert.equal(parsed.drafts[0].hasWarning, false)
+  assert.equal(parsed.drafts[1].id, 'Q-38')
+  assert.equal(parsed.drafts[1].hasWarning, true)
+  assert.equal(parsed.drafts[2].id, 'Q-T6')
+  assert.equal(parsed.drafts[2].isThread, true)
+  assert.equal(parsed.drafts[2].parts.length, 3)
+  assert.ok(parsed.notes.includes('1 ⚠ item'))
+
+  // 2. Structured fields.drafts JSON also parses cleanly
+  const structuredParsed = m.parseWeeklyDrafts({
+    raw: {
+      type: 'x-weekly-drafts',
+      fields: {
+        week: '2026-W51',
+        drafts: JSON.stringify([{ id: 'Q-50', slot: 'Mon 9am', topic: 'alignment', text: 'Structured draft text.' }])
+      }
+    }
+  })
+  assert.equal(structuredParsed.drafts.length, 1)
+  assert.equal(structuredParsed.drafts[0].id, 'Q-50')
+
+  // 3. resolveWeeklyBatchSubmit: mixed Yes/No/Change on legacy card uses `edit`, flags missing change note
+  const missingPlan = m.resolveWeeklyBatchSubmit(entry, parsed.drafts, {
+    'Q-37': { choice: 'yes', note: '' },
+    'Q-38': { choice: 'no', note: '' },
+    'Q-T6': { choice: 'change', note: '   ' }
+  })
+  assert.deepEqual(missingPlan.missingChangeNotes, ['Q-T6'])
+
+  const mixedPlan = m.resolveWeeklyBatchSubmit(entry, parsed.drafts, {
+    'Q-37': { choice: 'yes', note: '' },
+    'Q-38': { choice: 'no', note: '' },
+    'Q-T6': { choice: 'change', note: 'Tighten part 3' }
+  })
+  assert.equal(mixedPlan.action.id, 'edit')
+  assert.equal(mixedPlan.missingChangeNotes.length, 0)
+  assert.ok(mixedPlan.input.includes('APPROVE (mark [x]): Q-37'))
+  assert.ok(mixedPlan.input.includes('KILL (mark [-]): Q-38'))
+  assert.ok(mixedPlan.input.includes('- Q-T6: Tighten part 3'))
+
+  // 4. Card with `apply_decisions` prefers `apply_decisions` (task action) over `edit`
+  const modernEntry = {
+    ...entry,
+    raw: {
+      ...legacyItem,
+      actions: [
+        ...legacyItem.actions,
+        { id: 'apply_decisions', label: 'Apply decisions', kind: 'task', input: { multiline: true } }
+      ]
+    }
+  }
+  const modernPlan = m.resolveWeeklyBatchSubmit(modernEntry, parsed.drafts, {
+    'Q-37': { choice: 'yes', note: '' },
+    'Q-38': { choice: 'no', note: '' },
+    'Q-T6': { choice: 'yes', note: '' }
+  })
+  assert.equal(modernPlan.action.id, 'apply_decisions')
+  assert.ok(modernPlan.input.includes('do NOT re-post x-weekly-drafts:2026-W50'))
+
+  // 5. Fast paths: all non-⚠ Yes -> approve_all; all No -> skip_all
+  const noWarnDrafts = parsed.drafts.filter(d => !d.hasWarning)
+  const allYesPlan = m.resolveWeeklyBatchSubmit(entry, noWarnDrafts, {
+    'Q-37': { choice: 'yes', note: '' },
+    'Q-T6': { choice: 'yes', note: '' }
+  })
+  assert.equal(allYesPlan.action.id, 'approve_all')
+  assert.equal(allYesPlan.input, null)
+
+  const allNoPlan = m.resolveWeeklyBatchSubmit(entry, parsed.drafts, {
+    'Q-37': { choice: 'no', note: '' },
+    'Q-38': { choice: 'no', note: '' },
+    'Q-T6': { choice: 'no', note: '' }
+  })
+  assert.equal(allNoPlan.action.id, 'skip_all')
+  assert.equal(allNoPlan.input, null)
+
+  // 6. AttentionCardDetail renders WeeklyDraftsBatchView with all 3 draft rows and hides bogus Edit & Post (e)
+  const wStore = m.createStore({
+    rest: () => Promise.resolve({ ok: true, items: [], asks: [], asks_ok: true, social_sessions: [] })
+  })
+  wStore.$items.set([legacyItem])
+  const detailTree = render(m.AttentionCardDetail({ store: wStore, entry }))
+  const draftRows = all(detailTree, n => n && n.props?.['data-slot'] === 'weekly-draft-row')
+  assert.equal(draftRows.length, 3, 'all 3 weekly drafts must render inline in Attention Inbox')
+  const editPostBtn = all(detailTree, n => n && n.type === 'button' && n.props?.['data-action'] === 'edit-tweet')
+  assert.equal(editPostBtn.length, 0, 'single-tweet Edit & Post button must not render on weekly batch')
+  const submitBtn = all(detailTree, n => n && n.type === 'button' && n.props?.['data-action'] === 'weekly-submit')[0]
+  assert.ok(submitBtn, 'weekly-submit button must render')
+  assert.equal(submitBtn.props.disabled, true, 'weekly-submit starts disabled before any selection')
+  wStore.dispose()
+})

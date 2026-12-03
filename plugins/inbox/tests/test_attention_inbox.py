@@ -346,3 +346,71 @@ def test_social_sessions_excludes_cron_automation_subagents_and_stale_idle(inbox
     ib = store_mod.Inbox(tmp_path, db_factory=lambda: fake_db, read_factory=lambda: fake_db)
     got = [s["session_id"] for s in ib.social_sessions()]
     assert got == ["chat-tweet-real"]
+
+
+def test_weekly_drafts_exposes_full_body_on_single_message_card_and_peek(inbox_env, monkeypatch):
+    tmp_path, fake_db, _ = inbox_env
+    types_dir = tmp_path / "inbox" / "types"
+    types_dir.mkdir(parents=True, exist_ok=True)
+    (types_dir / "x-weekly-drafts.yaml").write_text(
+        """
+name: x-weekly-drafts
+label: X weekly drafts
+fields:
+  week: {required: true}
+actions:
+  - {id: approve_all, label: Approve all, kind: task, style: primary, prompt: "Approve {{week}}"}
+  - {id: skip_all, label: Skip week, kind: task, prompt: "Skip {{week}}"}
+  - {id: edit, label: Edit / kill…, kind: prompt, input: {placeholder: "changes"}, prompt: "Edit {{week}}: {{input}}"}
+""".strip()
+    )
+
+    body_lines = [
+        "All [ ] drafts, text-only, slots PST.",
+        "",
+    ]
+    for i in range(1, 8):
+        body_lines.append(f"{i}. Q-{36 + i} · Day {i} 9am · alignment (original)")
+        body_lines.append(f"Draft body {i}: " + ("x" * 220))
+        body_lines.append("")
+    body_lines.append("8. Q-T6 · Thread · Sun Dec 13 3pm · alignment (original)")
+    body_lines.append("1/ First thread part about local relationships between agents.")
+    body_lines.append("2/ Second thread part about organic alignment at scale.")
+    body_lines.append("3/ Third thread part testing coordination beyond formation.")
+    full_body = "\n".join(body_lines)
+    assert len(full_body) > 2000
+
+    ib = store_mod.Inbox(tmp_path, db_factory=lambda: fake_db, read_factory=lambda: fake_db)
+    posted = ib.post(
+        "X drafts for week of Dec 7",
+        full_body,
+        poster="x-post",
+        key="x-weekly-drafts:2026-W50",
+        type="x-weekly-drafts",
+        fields={"week": "2026-W50"},
+        ask={
+            "interaction": "publish_as_david",
+            "why_human": "Drafts are published in David's name; he reviews the weekly batch.",
+            "action": "Approve, skip, or request changes on each draft.",
+        },
+    )
+    sid = posted["session_id"]
+
+    monkeypatch.setattr(api_mod, "_store", lambda: store_mod)
+    monkeypatch.setattr(store_mod, "Inbox", lambda *a, **kw: ib)
+    app = FastAPI()
+    app.include_router(api_mod.router)
+    client = TestClient(app)
+
+    res = client.get("/items")
+    assert res.status_code == 200
+    items = [it for it in res.json()["items"] if it["session_id"] == sid]
+    assert len(items) == 1
+    assert "Q-37" in (items[0].get("body") or "")
+    assert "Q-T6" in (items[0].get("body") or "")
+    assert "Third thread part testing coordination beyond formation." in (items[0].get("body") or "")
+
+    peek = client.get("/peek", params={"session": sid})
+    assert peek.status_code == 200
+    peek_text = "\n".join(m["content"] for m in peek.json()["messages"])
+    assert "Third thread part testing coordination beyond formation." in peek_text
