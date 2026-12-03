@@ -7,7 +7,7 @@ POST /state  {session_id}                    -> {nudge|null, turn, msgs, muted, 
 POST /offer  {session_id, rule}              -> same shape; for client-detected rules (screenshot_midturn)
 POST /event  {session_id, rule, event, id?, turn?}  -> {ok}; shown (peer panels) | accepted | dismissed | expired
 POST /restart {session_id}                   -> {title, message, cwd, profile} — brief for a clean restart
-POST /board   {session_id, profile?, board?} -> {board, cards} — a handoff card via spin-out's kanban_cards
+POST /board   {session_id, profile?, board?} -> {board, cards} — a handoff card via coach's kanban_cards
 POST /file-bug {session_id, sig}             -> {board: "hermes", cards}
 GET  /stats?days=7                           -> per-rule shown/accepted/dismissed/digest + precision (KPI 4)
 """
@@ -130,16 +130,16 @@ def create_router(llm=None, db_path=None, kb=None, store_root=None):
         # the creator gate skips it (a lane's daily card/spend limits still apply). It also leaves the coach
         # fixer's spend count (created_by='coach'). The key prefix and the brief's "[coach] moved to the board"
         # line keep the provenance.
-        return core.spin_out_core().kanban_cards([task], body.session_id, body.profile or b["profile"], b["cwd"],
-                                                 body.board, kb=kb, created_by=BOARD_CREATOR, key_prefix="coach-board")
+        return core.kanban_cards([task], body.session_id, body.profile or b["profile"], b["cwd"],
+                                 body.board, kb=kb, created_by=BOARD_CREATOR, key_prefix="coach-board")
 
     @router.post("/file-bug")
     def file_bug(body: BugBody):
         core = _core()
         st = store()
         card = core.bug_card(st, body.session_id, body.sig)
-        out = core.spin_out_core().kanban_cards([card], body.session_id, "default", "", bug_board(kb), kb=kb,
-                                                created_by="coach", key_prefix="coach-bug")
+        out = core.kanban_cards([card], body.session_id, "default", "", bug_board(kb), kb=kb,
+                                created_by="coach", key_prefix="coach-bug")
         good = [c for c in out.get("cards", []) if c.get("task_id")]
         if good:
             st.mark_filed(body.sig, {"task_id": good[0]["task_id"], "board": out.get("board")})

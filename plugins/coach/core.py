@@ -574,18 +574,215 @@ def stats(store: Store, since: float = 0) -> dict:
     return {"rules": per, "demoted": store.demoted()}
 
 
-# ── briefs (reuses spin-out's transcript reader) ─────────────────────────
+# ── briefs & handoff cards ────────────────────────────────────────────────
 
-def spin_out_core():
-    name = "_spin_out_core"
-    path = Path(__file__).resolve().parent.parent / "spin-out" / "core.py"
-    mod = sys.modules.get(name)
-    if mod is None or getattr(mod, "__file__", None) != str(path):
-        spec = importlib.util.spec_from_file_location(name, path)
-        mod = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(mod)
-        sys.modules[name] = mod
-    return mod
+TAIL_MSGS = 40
+LAST_REPLY_CHARS = 9000
+OLDER_MSG_CHARS = 900
+
+
+def _norm(s: str) -> str:
+    return re.sub(r"[ \t]+", " ", (s or "")).strip()
+
+
+def _is_default_state_db(db_path: Optional[Path]) -> bool:
+    if db_path is None:
+        return True
+    try:
+        return Path(db_path).expanduser().resolve() == (hermes_home() / "state.db").expanduser().resolve()
+    except Exception:
+        return False
+
+
+def _use_aurora_sessions(db_path: Optional[Path] = None) -> bool:
+    if not _is_default_state_db(db_path):
+        return False
+    try:
+        from hermes_cli import aurora_sessions as _as  # type: ignore
+        return bool(_as.is_aurora_primary_enabled())
+    except Exception:
+        return os.environ.get("HERMES_AURORA_PRIMARY", "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _aurora_kanban_enabled() -> bool:
+    try:
+        from hermes_cli import aurora_kanban as _ak  # type: ignore
+        return bool(_ak.is_primary() or _ak.is_enabled())
+    except Exception:
+        return os.environ.get("HERMES_AURORA_PRIMARY", "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _session_info_aurora(session_id: str) -> dict:
+    try:
+        from hermes_cli import aurora_sessions as _as  # type: ignore
+        row = _as.get_session(session_id)
+        if not row:
+            return {}
+        info = {k: row[k] for k in ("id", "title", "cwd", "git_branch", "git_repo_root", "model", "profile_name")
+                if k in row}
+        resp = _as.get_messages(session_id, limit=500, order="latest", channel="all", include_ancestors=True)
+        raw_msgs = (resp or {}).get("messages") or []
+        msgs: list[dict] = []
+        for m in raw_msgs:
+            role = m.get("role")
+            if role not in ("user", "assistant"):
+                continue
+            dk = m.get("display_kind")
+            if (dk if dk is not None else "user") not in ("user", ""):
+                continue
+            content = m.get("content")
+            if content is not None and not isinstance(content, str):
+                try:
+                    content = json.dumps(content, ensure_ascii=False)
+                except Exception:
+                    content = str(content)
+            tc = m.get("tool_calls")
+            if isinstance(tc, (list, dict)):
+                try:
+                    tc = json.dumps(tc, ensure_ascii=False)
+                except Exception:
+                    tc = None
+            msgs.append({"role": role, "content": content, "tool_calls": tc})
+        info["messages"] = msgs
+        return info
+    except Exception as exc:
+        return {"error": f"Aurora session read failed: {type(exc).__name__}: {exc}"[:300]}
+
+
+def session_info(session_id: str, db_path: Optional[Path] = None) -> dict:
+    if _use_aurora_sessions(db_path):
+        return _session_info_aurora(session_id)
+    con = _db(db_path)
+    if con is None:
+        return {}
+    try:
+        row = con.execute("select * from sessions where id=?", (session_id,)).fetchone()
+        if not row:
+            return {}
+        keys = row.keys()
+        info = {k: row[k] for k in ("id", "title", "cwd", "git_branch", "git_repo_root", "model", "profile_name")
+                if k in keys}
+        ids = lineage(con, session_id)
+        q = ",".join("?" * len(ids))
+        msgs = con.execute(
+            f"""select role, content, tool_calls from messages
+                where session_id in ({q}) and role in ('user','assistant')
+                and coalesce(display_kind,'user') in ('user','') order by id""", ids).fetchall()
+        info["messages"] = [dict(m) for m in msgs]
+        return info
+    finally:
+        con.close()
+
+
+def touched_files(messages: list[dict], limit: int = 20) -> list[str]:
+    seen: list[str] = []
+    for m in messages:
+        raw_tc = m.get("tool_calls")
+        if isinstance(raw_tc, list):
+            calls = raw_tc
+        else:
+            try:
+                calls = json.loads(raw_tc or "[]") or []
+            except Exception:
+                continue
+        for call in calls if isinstance(calls, list) else []:
+            fn = (call or {}).get("function") or {}
+            if fn.get("name") not in ("write_file", "patch", "read_file"):
+                continue
+            try:
+                args = fn.get("arguments")
+                path = (args if isinstance(args, dict) else json.loads(args or "{}")).get("path")
+            except Exception:
+                path = None
+            if path and path not in seen:
+                seen.append(path)
+    return seen[-limit:]
+
+
+def _transcript(messages: list[dict]) -> str:
+    msgs = [m for m in messages if (m.get("content") or "").strip()]
+    window = msgs[-TAIL_MSGS:]
+    out = []
+    for i, m in enumerate(window):
+        last = i == len(window) - 1 or (m["role"] == "assistant" and all(x["role"] != "assistant" for x in window[i + 1:]))
+        cap = LAST_REPLY_CHARS if last else OLDER_MSG_CHARS
+        text = _norm(m["content"])
+        if len(text) > cap:
+            text = text[:cap] + " …[truncated]"
+        out.append(f"### {m['role'].upper()}\n{text}")
+    return "\n\n".join(out)
+
+
+def kanban_cards(tasks: list[dict], parent_id: str, profile: str, cwd: str = "", board: Optional[str] = None,
+                 kb=None, created_by: str = "coach", key_prefix: str = "coach") -> dict:
+    """Create one Kanban card per task on ``board`` (None = active board)."""
+    if kb is None and _aurora_kanban_enabled():
+        lane = (board or "default").strip() or "default"
+        try:
+            from hermes_cli import aurora_kanban as _ak  # type: ignore
+            client = _ak.AuroraKanbanClient(timeout_s=10.0)
+        except Exception as exc:
+            error = f"Aurora card creation unavailable: {type(exc).__name__}: {exc}"[:300]
+            return {"board": lane, "cards": [
+                {"title": str(t.get("title") or "Follow-up").strip()[:80], "error": error}
+                for t in tasks]}
+        has_dir = bool(cwd and os.path.isdir(cwd))
+        ws_kind = "dir" if has_dir else "scratch"
+        meta = {"workspace_path": cwd} if has_dir else {}
+        out = []
+        for t in tasks:
+            title = str(t.get("title") or "Follow-up").strip()[:80]
+            try:
+                resp = _ak.create_card_from_fields(
+                    title=title,
+                    body=t.get("message") or t.get("prompt") or "",
+                    lane=lane,
+                    assignee=profile or "default",
+                    created_by=created_by,
+                    owning_session_id=parent_id or None,
+                    idempotency_key=t.get("key") or f"{key_prefix}:{parent_id}:{title}",
+                    workspace_kind=ws_kind,
+                    metadata=dict(meta) if meta else None,
+                    client=client,
+                )
+                card = resp.get("card") or resp.get("task") or {}
+                tid = str(card.get("id") or "")
+                if tid:
+                    out.append({"title": title, "task_id": tid})
+                else:
+                    out.append({"title": title, "error": "Aurora create_card returned no card id"})
+            except Exception as exc:
+                out.append({"title": title, "error": f"{type(exc).__name__}: {exc}"[:300]})
+        return {"board": lane, "cards": out}
+    if kb is None:
+        from hermes_cli import kanban_db, kanban_db_connect  # type: ignore
+        kb = (kanban_db, kanban_db_connect)
+    db, connect = kb
+    try:
+        db.init_db(board=board)
+    except Exception:
+        pass
+    ws = {"workspace_kind": "dir", "workspace_path": cwd} if cwd and os.path.isdir(cwd) else {}
+    out, slug = [], board
+    con = connect.connect(board=board)
+    try:
+        try:
+            slug = board or db.get_current_board()
+        except Exception:
+            slug = board or "default"
+        for t in tasks:
+            title = str(t.get("title") or "Follow-up").strip()[:80]
+            try:
+                tid = db.create_task(con, title=title, body=t.get("message") or t.get("prompt") or "",
+                                     assignee=profile or "default", created_by=created_by, session_id=parent_id,
+                                     idempotency_key=t.get("key") or f"{key_prefix}:{parent_id}:{title}",
+                                     board=board, **ws)
+                out.append({"title": title, "task_id": tid})
+            except Exception as exc:
+                out.append({"title": title, "error": f"{type(exc).__name__}: {exc}"[:300]})
+    finally:
+        con.close()
+    return {"board": slug, "cards": out}
 
 
 BRIEF_SYSTEM = """You write the FIRST message of a fresh AI agent session that takes over work from a long session.
@@ -606,15 +803,16 @@ Reply with ONLY JSON: {{"title": "<=7 words", "brief": "..."}}"""
 
 
 def brief(sid: str, llm: LLM, mode: str = "restart", db_path: Optional[Path] = None) -> dict:
-    so = spin_out_core()
-    info = so.session_info(sid, db_path)
+    info = session_info(sid, db_path)
+    if info.get("error"):
+        return {"error": info["error"]}
     if not info:
         return {"error": "unknown session"}
-    files = so.touched_files(info["messages"])
+    files = touched_files(info["messages"])
     user = (f"Session title: {info.get('title') or '(none)'}\nWorking dir: {info.get('cwd') or '(none)'}\n"
             f"Repo: {info.get('git_repo_root') or '(none)'}  branch: {info.get('git_branch') or '(none)'}\n"
             f"Files the session read/edited: {', '.join(files) or 'none'}\n\n"
-            f"TRANSCRIPT (latest messages, oldest first):\n\n{so._transcript(info['messages'])[-60000:]}")
+            f"TRANSCRIPT (latest messages, oldest first):\n\n{_transcript(info['messages'])[-60000:]}")
     try:
         raw = llm([{"role": "system", "content": BRIEF_SYSTEM.format(mode=mode)}, {"role": "user", "content": user}], 4000)
         m = re.search(r"\{.*\}", raw or "", re.S)
