@@ -902,6 +902,58 @@ test('user-step instructions render prominently as numbered steps or actionable 
         { id: 'sent', label: 'Request sent', choice_action: 'release', recommended: true },
         { id: 'later', label: 'Not sent yet', choice_action: 'keep_parked' }
       ]
+    },
+    {
+      ask_id: 'ask-empty-steps-fallthrough',
+      card_id: 'c_steps_empty',
+      session_id: 'sess-steps-4',
+      ask_kind: 'physical_step',
+      title: 'Reconnect USB hub on desk',
+      situation: 'Device disconnected after sleep.',
+      steps: [],
+      context: {
+        steps: [
+          'Unplug the USB-C cable from the hub.',
+          'Plug it back in and wait for the green LED.'
+        ]
+      }
+    },
+    {
+      ask_id: 'ask-decision-numbered-question',
+      card_id: 'c_dec_num',
+      session_id: 'sess-steps-5',
+      ask_kind: 'decision',
+      title: 'Confirm staging smoke test',
+      situation: 'Build #402 is live on staging.example.local.',
+      question: '1. Open staging.example.local in Safari.\n2. Trigger one checkout flow.\n3. Click Verified to promote to production.',
+      choices: [
+        { id: 'verified', label: 'Verified', choice_action: 'release', recommended: true },
+        { id: 'hold', label: 'Hold', choice_action: 'keep_parked' }
+      ]
+    },
+    {
+      ask_id: 'ask-decision-dup-situation',
+      card_id: 'c_dec_dup_sit',
+      session_id: 'sess-steps-6',
+      ask_kind: 'decision',
+      title: 'Merge release PR #912',
+      situation: 'Approve release PR #912 to deploy to staging?',
+      question: 'Approve release PR #912 to deploy to staging?',
+      choices: [
+        { id: 'approve', label: 'Approve', choice_action: 'release', recommended: true }
+      ]
+    },
+    {
+      ask_id: 'ask-decision-dup-title',
+      card_id: 'c_dec_dup_title',
+      session_id: 'sess-steps-7',
+      ask_kind: 'decision',
+      title: 'Rotate staging API token now?',
+      situation: 'Current staging token expires in 2 days.',
+      question: 'Rotate staging API token now?',
+      choices: [
+        { id: 'rotate', label: 'Rotate now', choice_action: 'release', recommended: true }
+      ]
     }
   ])
 
@@ -930,6 +982,46 @@ test('user-step instructions render prominently as numbered steps or actionable 
   const stepsText3 = all(t3, n => n.props?.['data-slot'] === 'attention-user-steps-text')[0]
   assert.ok(stepsText3, 'decision ask with distinct actionable question renders attention-user-steps')
   assert.ok(String(stepsText3.props?.children || '').includes('Open Baby Bear on your iPhone'))
+
+  // 4. Empty ask.steps: [] falls through to populated ask.context.steps
+  const e4 = entries.find(e => e.ask_id === 'ask-empty-steps-fallthrough')
+  assert.deepEqual(e4.stepList, [
+    'Unplug the USB-C cable from the hub.',
+    'Plug it back in and wait for the green LED.'
+  ])
+  const t4 = render(m.AttentionCardDetail({ store: s, entry: e4 }))
+  const ol4 = all(t4, n => n.type === 'ol' && n.props?.['data-slot'] === 'attention-user-steps-list')[0]
+  assert.ok(ol4, 'empty ask.steps falls through to context.steps <ol>')
+  assert.equal(all(ol4, n => n.type === 'li').length, 2)
+
+  // 5. Multi-line numbered decision ask.question parses into <ol>
+  const e5 = entries.find(e => e.ask_id === 'ask-decision-numbered-question')
+  assert.equal(e5.stepList.length, 3)
+  const t5 = render(m.AttentionCardDetail({ store: s, entry: e5 }))
+  const ol5 = all(t5, n => n.type === 'ol' && n.props?.['data-slot'] === 'attention-user-steps-list')[0]
+  assert.ok(ol5, 'multi-line numbered decision ask.question renders as <ol>')
+  assert.equal(all(ol5, n => n.type === 'li').length, 3)
+
+  // 6. Negative: decision ask whose question duplicates situation or title does NOT render attention-user-steps
+  const e6 = entries.find(e => e.ask_id === 'ask-decision-dup-situation')
+  assert.equal(e6.actionQuestion, '')
+  assert.equal(e6.stepList.length, 0)
+  const t6 = render(m.AttentionCardDetail({ store: s, entry: e6 }))
+  assert.equal(
+    all(t6, n => n.props?.['data-slot'] === 'attention-user-steps').length,
+    0,
+    'decision ask duplicating situation does not render attention-user-steps'
+  )
+
+  const e7 = entries.find(e => e.ask_id === 'ask-decision-dup-title')
+  assert.equal(e7.actionQuestion, '')
+  assert.equal(e7.stepList.length, 0)
+  const t7 = render(m.AttentionCardDetail({ store: s, entry: e7 }))
+  assert.equal(
+    all(t7, n => n.props?.['data-slot'] === 'attention-user-steps').length,
+    0,
+    'decision ask duplicating title does not render attention-user-steps'
+  )
 
   s.dispose()
 })
