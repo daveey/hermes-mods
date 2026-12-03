@@ -18,7 +18,7 @@ metadata:
 
 # Operating a Per-Repo Manager Session (`project_inbox_<lane>`)
 
-Each optimizable repository has one standing **Repo Manager session** on `hermes-hub` (`project_inbox_<lane>`, `cwd = /home/ubuntu/code/<repo>`). Workers never invent tasks ad-hoc; the Repo Manager feeds orthogonal cards into Aurora Kanban, scales `max_concurrent_runs`, triages worker blockers first, and escalates genuine human decisions with full context and 1-click **Open working session** access.
+Each optimizable repository has one standing **Repo Manager session** on the configured manager gateway (`project_inbox_<lane>`, `cwd = ~/code/<repo>`). Workers never invent tasks ad-hoc; the Repo Manager feeds orthogonal cards into Aurora Kanban, scales `max_concurrent_runs`, triages worker blockers first, and escalates genuine human decisions with full context and 1-click **Open working session** access.
 
 ## 1. Read Situational Telemetry & Repo Manifest First
 
