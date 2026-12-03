@@ -162,7 +162,10 @@ def test_governor_receipt_that_did_not_observe_a_governor_is_unknown_not_a_crash
 @pytest.mark.parametrize('slow_pr', [False, True])
 def test_real_board_view_and_status_push(tmp_path, monkeypatch, slow_pr, request):
     kbc = pytest.importorskip('hermes_cli.kanban_db_connect')
-    from hermes_cli import kanban_lanes as lanes, kanban_lanes_cli as cli
+    lanes = pytest.importorskip('hermes_cli.kanban_lanes')
+    cli = pytest.importorskip('hermes_cli.kanban_lanes_cli')
+    if slow_pr:
+        pytest.importorskip('hermes_cli.kanban_lanes_flow_pr')
     import hermes_constants
     root = tmp_path / 'lanes-home'
     root.mkdir()

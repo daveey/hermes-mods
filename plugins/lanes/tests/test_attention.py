@@ -13,7 +13,8 @@ def test_red_card_partition_matches_lane_total(api):
     asks = pytest.importorskip('hermes_cli.kanban_open_asks')
     if not hasattr(asks, 'needs_you'):
         pytest.skip('requires companion shared attention core')
-    from hermes_cli.kanban_lanes_flow import classify_reason, classify_step
+    flow = pytest.importorskip('hermes_cli.kanban_lanes_flow')
+    classify_reason, classify_step = flow.classify_reason, flow.classify_step
     hr = {'action': 'Choose the route', 'why_human': 'Only you know', 'interaction': 'reply', 'scope': 'This card', 'evidence': 'Choice needed'}
     cards = [{'id': name, 'title': name, 'status': status, 'human_request': hr if human else None,
               'block_kind': 'capability', 'lane': 'work'}
