@@ -2508,6 +2508,28 @@ class CoreReaders:
             cards[key] = value
         return copy.deepcopy(cards[key])
 
+    _MAX_CARD_COMMENTS = 10
+
+    @classmethod
+    def _trim_card_detail(cls, rec):
+        """Bound unused comment history on hydrated card details so high-churn cards do not bloat feed bundles."""
+        if not isinstance(rec, dict):
+            return rec
+        detail = rec.get('detail')
+        if not isinstance(detail, dict):
+            return rec
+        cap = cls._MAX_CARD_COMMENTS
+        comments = detail.get('comments')
+        if isinstance(comments, list) and len(comments) > cap:
+            detail = {**detail, 'comments': comments[-cap:]}
+            rec = {**rec, 'detail': detail}
+        task_d = detail.get('task')
+        if isinstance(task_d, dict) and isinstance(task_d.get('comments'), list) and len(task_d['comments']) > cap:
+            task_d = {**task_d, 'comments': task_d['comments'][-cap:]}
+            detail = {**detail, 'task': task_d}
+            rec = {**rec, 'detail': detail}
+        return rec
+
     def _aurora_cp_card_detail(self, card_id: str, board: str):
         """Fetch slim `{detail, board}` directly from Aurora Control Plane HTTP API when aurora_kanban lacks panel helpers."""
         import urllib.error
@@ -2544,6 +2566,10 @@ class CoreReaders:
         ]
         runs = list(resp.get('runs') or task_d.get('runs') or []) if isinstance(resp, dict) else list(task_d.get('runs') or [])
         comments = list(resp.get('comments') or task_d.get('comments') or []) if isinstance(resp, dict) else list(task_d.get('comments') or [])
+        if len(comments) > self._MAX_CARD_COMMENTS:
+            comments = comments[-self._MAX_CARD_COMMENTS:]
+        if isinstance(task_d.get('comments'), list) and len(task_d['comments']) > self._MAX_CARD_COMMENTS:
+            task_d['comments'] = task_d['comments'][-self._MAX_CARD_COMMENTS:]
         events = list(resp.get('events') or task_d.get('events') or []) if isinstance(resp, dict) else list(task_d.get('events') or [])
         detail = {
             'task': task_d,
@@ -2574,7 +2600,7 @@ class CoreReaders:
                 if active:
                     detail_fn = getattr(_ak, 'session_card_detail_for_panel', None)
                     if callable(detail_fn):
-                        return detail_fn(card_id, board=board or 'default')
+                        return self._trim_card_detail(detail_fn(card_id, board=board or 'default'))
                     return self._aurora_cp_card_detail(card_id, board or 'default')
             except ImportError:
                 if primary or self._env_aurora_kanban():
