@@ -1,22 +1,32 @@
 """Suppression-only chat lifecycle. Never creates a decision or grants permission.
 
-Only the first authentic user reply to an exact, source-bound legacy question is
-eligible. Revisions, approvals, tool notices and cross-session evidence fail closed.
+Only the first authentic user reply to an exact, source-bound question (framed via
+``::user-step{...}`` or a ``session_outcome`` tool result) is eligible. Revisions,
+approvals, tool notices and cross-session evidence fail closed.
 """
+from datetime import datetime
 import hashlib
 import json
 import re
 import sqlite3
+import urllib.error
+import urllib.parse
+import urllib.request
 from pathlib import Path
 
 try:
     from . import brief_contract as _brief_contract
+    from . import pg_bridge as _pg_bridge
 except ImportError:  # standalone plugin/spec loading
     import importlib.util
     _brief_spec = importlib.util.spec_from_file_location(
         'user_steps_brief_contract', Path(__file__).with_name('brief_contract.py'))
     _brief_contract = importlib.util.module_from_spec(_brief_spec)
     _brief_spec.loader.exec_module(_brief_contract)
+    _pg_spec = importlib.util.spec_from_file_location(
+        'user_steps_pg_bridge', Path(__file__).with_name('pg_bridge.py'))
+    _pg_bridge = importlib.util.module_from_spec(_pg_spec)
+    _pg_spec.loader.exec_module(_pg_bridge)
 
 _UNMATCHED = set()
 
@@ -108,6 +118,117 @@ def foreign_decision(text, request):
         return True  # cannot show it belongs to this request
 
 
+def _parse_iso_timestamp(value):
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        return float(value)
+    if isinstance(value, str):
+        raw = value.strip()
+        if not raw:
+            return None
+        try:
+            return float(raw)
+        except ValueError:
+            pass
+        try:
+            if raw.endswith('Z'):
+                raw = raw[:-1] + '+00:00'
+            return datetime.fromisoformat(raw).timestamp()
+        except ValueError:
+            return None
+    return None
+
+
+def _load_aurora_messages(cp_url, token, session_id, *, limit=200, timeout=5.0):
+    sid_q = urllib.parse.quote(str(session_id), safe='')
+    url = f"{cp_url.rstrip('/')}/v1/sessions/{sid_q}/messages?order=latest&limit={int(limit)}"
+    headers = {}
+    if token:
+        headers['Authorization'] = f'Bearer {token}'
+    req = urllib.request.Request(url, headers=headers, method='GET')
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            data = json.loads(resp.read().decode('utf-8'))
+    except (urllib.error.URLError, OSError, ValueError, TimeoutError):
+        return None
+    if not isinstance(data, dict) or data.get('session_found') is False:
+        return None
+    raw_msgs = data.get('messages')
+    if not isinstance(raw_msgs, list):
+        return None
+    rows = []
+    for m in raw_msgs:
+        if not isinstance(m, dict):
+            continue
+        meta = m.get('metadata') if isinstance(m.get('metadata'), dict) else {}
+        raw_active = meta.get('active', True)
+        if raw_active is False or (isinstance(raw_active, str) and raw_active.strip().lower() == 'false'):
+            continue
+        rows.append({
+            'id': m.get('id'),
+            'role': m.get('role') or '',
+            'content': m.get('content') or '',
+            'active': 1,
+            'display_kind': m.get('display_kind') or meta.get('display_kind'),
+            'tool_calls': m.get('tool_calls'),
+            'tool_name': m.get('tool_name'),
+            'timestamp': _parse_iso_timestamp(m.get('created_at') if m.get('created_at') is not None else m.get('timestamp')),
+        })
+    return rows
+
+
+def _load_session_messages(core, store, db, session_id):
+    store_path = getattr(store, 'path', None)
+    cfg = _pg_bridge.aurora_user_steps_config(store_path) if store_path else None
+    if cfg is not None:
+        aurora_rows = _load_aurora_messages(cfg[0], cfg[1], session_id)
+        if aurora_rows is not None:
+            return aurora_rows
+    c = core._ro_connect(db)
+    c.row_factory = sqlite3.Row
+    try:
+        cols = {r[1] for r in c.execute('PRAGMA table_info(messages)')}
+        select = ['id', 'role', 'content', 'active', 'display_kind', 'tool_calls']
+        if 'tool_name' in cols:
+            select.append('tool_name')
+        if 'timestamp' in cols:
+            select.append('timestamp')
+        rows = []
+        for r in c.execute(
+            f"SELECT {', '.join(select)} FROM messages WHERE session_id=? AND active=1 ORDER BY id",
+            (session_id,),
+        ):
+            d = dict(r)
+            d.setdefault('tool_name', None)
+            d['timestamp'] = _parse_iso_timestamp(d.get('timestamp'))
+            rows.append(d)
+        return rows
+    finally:
+        c.close()
+
+
+def _session_outcome_step_match(row, step_id):
+    if row.get('role') != 'tool':
+        return False
+    tool_name = row.get('tool_name')
+    if tool_name is not None and tool_name != 'session_outcome':
+        return False
+    content = row.get('content') or ''
+    if step_id not in content:
+        return False
+    try:
+        payload = json.loads(content)
+    except (ValueError, TypeError):
+        return False
+    if not isinstance(payload, dict) or payload.get('ok') is not True:
+        return False
+    if tool_name is None and payload.get('declared') is not True:
+        return False
+    steps = payload.get('steps')
+    return isinstance(steps, list) and step_id in steps
+
+
 def evidence(core, request, db, store):
     if request['kind'] not in ('choice', 'input'):
         return None
@@ -124,14 +245,7 @@ def evidence(core, request, db, store):
             and r['gatewayId'] == owner['gatewayId'] and r['profile'] == owner['profile']]
     if len(refs) != 1 or any(r['type'] == 'kanban' for r in request['aliases']):
         return None
-    c = core._ro_connect(db)
-    c.row_factory = sqlite3.Row
-    try:
-        rows = [dict(r) for r in c.execute(
-            'SELECT id,role,content,active,display_kind,tool_calls FROM messages '
-            'WHERE session_id=? AND active=1 ORDER BY id', (owner['storedSessionId'],))]
-    finally:
-        c.close()
+    rows = _load_session_messages(core, store, db, owner['storedSessionId'])
     # Require the actual framed source, not a similar title or model-supplied ID.
     source = request['scope']['markdown']
     matches = []
@@ -142,6 +256,18 @@ def evidence(core, request, db, store):
             if (refs[0]['id'] in m[1].split(',') and m[2] == owner['storedSessionId']
                     and core.dec(m[3]) == source):
                 matches.append(i)
+    if not matches:
+        step_id = refs[0]['id']
+        so_matches = [idx for idx, row in enumerate(rows) if _session_outcome_step_match(row, step_id)]
+        if len(so_matches) == 1:
+            anchor = so_matches[0]
+            for j in range(anchor + 1, len(rows)):
+                if rows[j]['role'] == 'user':
+                    break
+                if (rows[j]['role'] == 'assistant' and not rows[j]['tool_calls']
+                        and not rows[j]['display_kind'] and plain(rows[j]['content'])):
+                    anchor = j
+            matches = [anchor]
     if len(matches) != 1:
         return None
     i = matches[0]
@@ -169,7 +295,8 @@ def evidence(core, request, db, store):
     return {'question': source, 'answer': text,
             'completion': plain(completion['content']) if completion else '',
             'messageIds': [r['id'] for r in selected],
-            'hashes': [hashlib.sha256((r['content'] or '').encode()).hexdigest() for r in selected]}
+            'hashes': [hashlib.sha256((r['content'] or '').encode()).hexdigest() for r in selected],
+            'replyAt': answer.get('timestamp')}
 
 
 def stale_counts(core, store, db=None, limit=500):
@@ -317,15 +444,7 @@ def answered_open(core, store, db=None, limit=500):
             ev = evidence(core, r, db, store)
             if not ev:
                 continue
-            reply_at = None
-            c = core._ro_connect(db)
-            try:
-                got = c.execute('SELECT timestamp FROM messages WHERE id=?', (ev['messageIds'][1],)).fetchone()
-                reply_at = float(got[0]) if got and got[0] is not None else None
-            except (sqlite3.Error, TypeError, ValueError):
-                pass
-            finally:
-                c.close()
+            reply_at = ev.get('replyAt')
         except (sqlite3.Error, OSError, KeyError, ValueError):
             continue
         out.append({'requestId': r['requestId'], 'session': r['owner']['storedSessionId'],
@@ -350,6 +469,12 @@ def reconcile(core, store, owner, judge=llm, db=None, *, request_id=None, expect
         except (sqlite3.Error, OSError):
             continue  # unavailable transcript is not evidence of an answer
         if not ev:
+            continue
+        has_authorizing_choice = any(
+            isinstance(ch, dict) and ch.get('authorizes') is True
+            for ch in (r.get('choices') or ())
+        )
+        if has_authorizing_choice and not ev['completion']:
             continue
         key = (str(store.path), json.dumps(owner, sort_keys=True), r['requestId'],
                r['revision'], tuple(ev['hashes']))

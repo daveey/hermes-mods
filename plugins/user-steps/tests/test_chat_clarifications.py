@@ -447,3 +447,131 @@ def test_real_prompt_admission_wrapper_matching_owner_remains_evidence(env, pref
     with sqlite3.connect(db) as c:
         c.execute('UPDATE messages SET content=? WHERE id=2', (text,))
     assert chat.evidence(core, r, db, st)['answer'] == text
+
+
+def _aurora_http_response(payload):
+    class _Resp:
+        def __enter__(self):
+            return self
+        def __exit__(self, *args):
+            return False
+        def read(self):
+            return json.dumps(payload).encode('utf-8')
+    return _Resp()
+
+
+def _make_authorizing_choice(st, step_id='us_37ad38edc7'):
+    req = dict(
+        schemaVersion=2,
+        owner=OWNER,
+        requestId='6346281b-8226-450b-9898-6acaf750468c',
+        revision=1,
+        kind='choice',
+        title='Move PR #1493 to the front of the merge queue?',
+        scope={
+            'complete': True,
+            'markdown': 'Should I move PR #1493 to the front of the queue?\n\nOptions: Yes, do both / Leave it as is',
+            'sourceRefs': [{'gatewayId': OWNER['gatewayId'], 'profile': OWNER['profile'], 'type': 'user_step', 'id': step_id}],
+        },
+        limits=[],
+        exclusions=[],
+        outcomes={'answer': 'Record choice.'},
+        choices=[
+            {'id': 'answer-0', 'label': 'Yes, do both', 'effect': 'answer', 'authorizes': True},
+            {'id': 'answer-1', 'label': 'Leave it as is', 'effect': 'answer'},
+            {'id': 'answer-text', 'label': 'Answer in your own words', 'effect': 'answer'},
+        ],
+        aliases=[{'gatewayId': OWNER['gatewayId'], 'profile': OWNER['profile'], 'type': 'user_step', 'id': step_id}],
+        state='open',
+    )
+    st.create(OWNER, req)
+    return st.get(OWNER, req['requestId'])
+
+
+def test_aurora_session_outcome_plain_text_reply_retires_after_completion(monkeypatch, tmp_path):
+    st = core.ActionStore(tmp_path / 'actions.sqlite3')
+    req = _make_authorizing_choice(st, 'us_37ad38edc7')
+    missing_db = tmp_path / 'nonexistent_state.db'
+
+    messages = [
+        {'id': 10, 'role': 'tool', 'tool_name': 'session_outcome',
+         'content': json.dumps({'ok': True, 'steps': ['us_37ad38edc7'], 'declared': True, 'outcome': {'kind': 'decision'}}),
+         'created_at': '2026-12-02T23:36:17+00:00', 'metadata': {}},
+        {'id': 11, 'role': 'assistant', 'content': 'I would not replan the cards. Want me to move #1493?',
+         'created_at': '2026-12-02T23:36:25+00:00', 'metadata': {}},
+    ]
+
+    monkeypatch.setattr(chat._pg_bridge, 'aurora_user_steps_config', lambda _p: ('http://127.0.0.1:8780', 'tok'))
+    monkeypatch.setattr(chat.urllib.request, 'urlopen', lambda *_a, **_kw: _aurora_http_response({
+        'session_id': OWNER['storedSessionId'], 'session_found': True, 'messages': messages,
+    }))
+
+    # 1. No user reply yet: genuine open step stays open.
+    assert chat.evidence(core, req, missing_db, st) is None
+    assert chat.reconcile(core, st, OWNER, judged, missing_db) == []
+    assert st.get(OWNER, req['requestId'])['state'] == 'open'
+
+    # 2. User replies in plain text, but assistant hasn't completed its turn yet:
+    #    authorizes=True choice must NOT retire before completion.
+    messages.append({
+        'id': 12, 'role': 'user', 'content': 'Okay do those things',
+        'created_at': '2026-12-02T23:37:13+00:00', 'metadata': {},
+    })
+    ev = chat.evidence(core, req, missing_db, st)
+    assert ev is not None and ev['answer'] == 'Okay do those things' and ev['completion'] == ''
+    assert ev['replyAt'] is not None
+    answered_judge = lambda _s, u: json.dumps({'outcome': 'answered', 'quote': json.loads(u)['answer']})
+    assert chat.reconcile(core, st, OWNER, answered_judge, missing_db) == []
+    assert st.get(OWNER, req['requestId'])['state'] == 'open'
+
+    # 3. Assistant completes its turn without re-asking: now retires to superseded, non-authorizing.
+    messages.append({
+        'id': 13, 'role': 'tool', 'tool_name': 'session_outcome',
+        'content': json.dumps({'ok': True, 'declared': True, 'outcome': {'kind': 'waiting'}}),
+        'created_at': '2026-12-02T23:38:54+00:00', 'metadata': {},
+    })
+    messages.append({
+        'id': 14, 'role': 'assistant', 'content': "I didn't do either step; waiting on the merge train.",
+        'created_at': '2026-12-02T23:39:01+00:00', 'metadata': {},
+    })
+    ao = chat.answered_open(core, st, missing_db)
+    assert len(ao) == 1 and ao[0]['requestId'] == req['requestId'] and ao[0]['replyAt'] is not None
+    out = chat.reconcile(core, st, OWNER, answered_judge, missing_db)
+    assert len(out) == 1
+    assert out[0]['request']['state'] == 'superseded'
+    assert out[0]['chatEvidence']['executionAuthorized'] is False
+    assert out[0]['chatEvidence']['permissionGrants'] == []
+    assert out[0]['chatEvidence']['messageIds'] == [11, 12, 14]
+
+
+def test_aurora_reasked_session_outcome_step_fails_closed(monkeypatch, tmp_path):
+    st = core.ActionStore(tmp_path / 'actions.sqlite3')
+    req = _make_authorizing_choice(st, 'us_reasked')
+    missing_db = tmp_path / 'nonexistent_state.db'
+
+    messages = [
+        {'id': 1, 'role': 'tool', 'tool_name': 'session_outcome',
+         'content': json.dumps({'ok': True, 'steps': ['us_reasked'], 'declared': True}), 'metadata': {}},
+        {'id': 2, 'role': 'assistant', 'content': 'Move PR #1493?', 'metadata': {}},
+        {'id': 3, 'role': 'user', 'content': 'Okay do those things', 'metadata': {}},
+        {'id': 4, 'role': 'tool', 'tool_name': 'session_outcome',
+         'content': json.dumps({'ok': True, 'steps': ['us_reasked'], 'declared': True}), 'metadata': {}},
+        {'id': 5, 'role': 'assistant', 'content': 'Still need confirmation on PR #1493.', 'metadata': {}},
+    ]
+    monkeypatch.setattr(chat._pg_bridge, 'aurora_user_steps_config', lambda _p: ('http://127.0.0.1:8780', 'tok'))
+    monkeypatch.setattr(chat.urllib.request, 'urlopen', lambda *_a, **_kw: _aurora_http_response({
+        'session_id': OWNER['storedSessionId'], 'session_found': True, 'messages': messages,
+    }))
+    assert chat.evidence(core, req, missing_db, st) is None
+    assert chat.reconcile(core, st, OWNER, judged, missing_db) == []
+    assert st.get(OWNER, req['requestId'])['state'] == 'open'
+
+
+def test_aurora_unavailable_falls_back_to_sqlite(monkeypatch, env):
+    st, r, db = env
+    monkeypatch.setattr(chat._pg_bridge, 'aurora_user_steps_config', lambda _p: ('http://127.0.0.1:8780', 'tok'))
+    def fail(*_a, **_kw):
+        raise chat.urllib.error.URLError('connection refused')
+    monkeypatch.setattr(chat.urllib.request, 'urlopen', fail)
+    out = chat.reconcile(core, st, OWNER, judged, db)
+    assert len(out) == 1 and out[0]['request']['state'] == 'superseded'
