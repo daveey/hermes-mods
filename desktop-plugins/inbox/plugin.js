@@ -95,7 +95,11 @@ const VETTER_CHIP_CSS = [
   // Hermes Desktop sets `body { -webkit-user-select: none; user-select: none }` app-wide.
   // Opt readable Inbox surfaces back into text selection while keeping action buttons/kbd chrome non-selectable.
   `[data-slot="attention-card-detail"],[data-slot="attention-card-detail"] *,[data-slot="social-card"],[data-slot="social-card"] *,[data-slot="vetter-history-panel"],[data-slot="vetter-history-panel"] *,[data-slot="inbox-bar"],[data-slot="inbox-bar"] *,[data-slot="inbox-editor"],[data-slot="inbox-editor"] *{-webkit-user-select:text;user-select:text}`,
-  `[data-slot="attention-card-detail"] button:not([data-slot="social-option"]),[data-slot="attention-card-detail"] button:not([data-slot="social-option"]) *,[data-slot="attention-card-detail"] [role="button"],[data-slot="attention-card-detail"] [role="button"] *,[data-slot="attention-card-detail"] kbd,[data-slot="social-card"] button:not([data-slot="social-option"]),[data-slot="social-card"] button:not([data-slot="social-option"]) *,[data-slot="vetter-history-panel"] button:not([data-action="vetter-toggle-row"]),[data-slot="vetter-history-panel"] button:not([data-action="vetter-toggle-row"]) *,[data-slot="inbox-bar"] button,[data-slot="inbox-bar"] button *,[data-slot="inbox-editor"] button,[data-slot="inbox-editor"] button *{-webkit-user-select:none;user-select:none}`
+  `[data-slot="attention-card-detail"] button:not([data-slot="social-option"]),[data-slot="attention-card-detail"] button:not([data-slot="social-option"]) *,[data-slot="attention-card-detail"] [role="button"],[data-slot="attention-card-detail"] [role="button"] *,[data-slot="attention-card-detail"] kbd,[data-slot="attention-card-detail"] [data-ui-chrome="true"],[data-slot="attention-card-detail"] [data-ui-chrome="true"] *,[data-slot="social-card"] button:not([data-slot="social-option"]),[data-slot="social-card"] button:not([data-slot="social-option"]) *,[data-slot="vetter-history-panel"] button:not([data-action="vetter-toggle-row"]),[data-slot="vetter-history-panel"] button:not([data-action="vetter-toggle-row"]) *,[data-slot="inbox-bar"] button,[data-slot="inbox-bar"] button *,[data-slot="inbox-editor"] button,[data-slot="inbox-editor"] button *{-webkit-user-select:none;user-select:none}`,
+  `[data-slot="attention-ask-choice"]{transition:border-color 120ms ease,background-color 120ms ease}`,
+  `[data-slot="attention-ask-choice"]:hover{border-color:color-mix(in srgb,var(--foreground) 24%,var(--border))}`,
+  `[data-slot="attention-ask-choice"][data-recommended="true"]:hover{border-color:var(--accent)}`,
+  `@media (max-width: 860px){[data-slot="attention-split-view"] [data-slot="attention-ask-choice"]{grid-template-columns:22px minmax(0,1fr)!important}[data-slot="attention-split-view"] [data-slot="attention-ask-choice"]>[data-slot="attention-choice-cta"]{grid-column:2;justify-self:start;margin-top:6px}}`
 ].join('')
 
 export function syncVetterStyle(enabled) {
@@ -484,7 +488,7 @@ export function keyTargetAllowed(e) {
   if (!e || e.defaultPrevented) return false
   const t = e.target
   const closest = sel => (t && typeof t.closest === 'function' ? t.closest(sel) : null)
-  if (closest('[role="dialog"], [role="alertdialog"], [data-terminal], [data-interactive-terminal], [data-slot="inbox-editor"]')) return false
+  if (closest('[role="dialog"], [role="alertdialog"], [data-terminal], [data-interactive-terminal], [data-slot="inbox-editor"], [data-slot="attention-inbox-page"]')) return false
   return !isEditable(t) || !!closest('[data-chat-surface]')
 }
 
@@ -983,12 +987,17 @@ function normalizeAskEntry(ask) {
       const id = str(c.id || c.choice_id).trim()
       const label = str(c.label || c.name || c.title || id).trim() || id
       const action = str(c.action || c.choice_action || '').trim()
-      const explicitConsequence = cleanAskText(c.consequence || c.description || '')
+      const explicitConsequence = cleanAskText(c.consequence || c.description || c.explain || c.detail || '')
+      const consequence = explicitConsequence || defaultChoiceConsequence(id, label, action)
+      const rawReason = cleanAskText(c.reason || '')
       return {
         id,
         choice_id: id,
         label,
-        consequence: explicitConsequence || defaultChoiceConsequence(id, label, action),
+        consequence,
+        hasExplicitConsequence: Boolean(explicitConsequence),
+        cost_estimate: str(c.cost_estimate || '').trim(),
+        reason: rawReason && rawReason.toLowerCase() !== consequence.toLowerCase() ? rawReason : '',
         action,
         effect: str(c.effect || '').trim(),
         recommended: Boolean(c.recommended || (effectiveRecChoiceId && id === effectiveRecChoiceId))
@@ -2711,6 +2720,9 @@ export function createStore(ctx) {
 
   // ⌥1…⌥9 on the open card. Returns true when it ran something.
   const onKeyDown = e => {
+    if (e?.target && typeof e.target.closest === 'function' && e.target.closest('[data-slot="attention-inbox-page"]')) {
+      return false
+    }
     const d = optionKeyDigit(e)
     if (d && !e.defaultPrevented) {
       const it = itemFor($items.get(), host.state.focusedStoredSessionId?.get?.())
@@ -3770,6 +3782,17 @@ const BTN =
 
 const ACCENT = { background: 'var(--accent)', color: 'var(--accent-foreground, white)', borderColor: 'var(--accent)' }
 const DANGER = { color: 'var(--destructive, #e5484d)', borderColor: 'var(--destructive, #e5484d)' }
+const WRAP_BTN_STYLE = {
+  height: 'auto',
+  minHeight: 24,
+  maxWidth: '100%',
+  flexShrink: 1,
+  whiteSpace: 'normal',
+  textAlign: 'left',
+  lineHeight: 1.3,
+  padding: '3px 9px',
+  overflowWrap: 'anywhere'
+}
 
 function ActionButton({ action, disabled, title, hint, onClick }) {
   return jsxs('button', {
@@ -3789,7 +3812,7 @@ function ActionButton({ action, disabled, title, hint, onClick }) {
   })
 }
 
-export const hintAria = h => h.replace('⌥', 'Alt+').replace('⌘⇧', 'Meta+Shift+').replace('Ctrl+', 'Control+')
+export const hintAria = h => h.replace('⌥', 'Alt+').replace('⌘⇧', 'Meta+Shift+').replace('Ctrl+', 'Control+').replace('⏎', 'Enter')
 
 /** Inline editor for an action with `input` (controlled; Bar owns the text). */
 export function Editor({ item, action, value, disabled, onChange, onSave, onCancel }) {
@@ -4145,7 +4168,7 @@ const AI_STYLES = {
   }),
   splitWrap: {
     display: 'grid',
-    gridTemplateColumns: '340px minmax(0, 1fr)',
+    gridTemplateColumns: 'clamp(230px, 32%, 340px) minmax(0, 1fr)',
     flex: 1,
     minHeight: 0,
     overflow: 'hidden'
@@ -4629,7 +4652,7 @@ function WeeklyDraftsBatchView({ store, entry, peekMessages, isPeekLoading, disa
           ),
           counts.undecided ? jsx('span', { style: { color: C.muted }, children: `· ${counts.undecided} undecided` }) : null,
           jsxs('div', {
-            style: { marginLeft: 'auto', display: 'flex', alignItems: 'center', gap: 6 },
+            style: { marginLeft: 'auto', display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 6 },
             children: [
               jsx('button', { type: 'button', className: BTN, 'data-action': 'weekly-all-yes', disabled, onClick: () => markAll('yes'), children: 'All Yes' }),
               jsx('button', { type: 'button', className: BTN, 'data-action': 'weekly-all-no', disabled, onClick: () => markAll('no'), children: 'All No' }),
@@ -5109,7 +5132,7 @@ export function AttentionDiscussSection({ store, entry }) {
   })
 }
 
-export function AttentionCardDetail({ store, entry }) {
+export function AttentionCardDetail({ store, entry, isActive = true }) {
   const busy = useValue(store.$busy)
   const selected = useValue(store.$selected)
   const peekOpenMap = useValue(store.$peekOpen)
@@ -5131,49 +5154,221 @@ export function AttentionCardDetail({ store, entry }) {
   // Build category-specific interactive body
   let interactiveBody = null
   if (entry.kind === 'ask') {
-    const choiceButtons = entry.choices && entry.choices.length >= 2
+    const useChoiceCards =
+      Array.isArray(entry.choices) &&
+      (entry.choices.length >= 2 ||
+        (entry.choices.length === 1 &&
+          (charCount(entry.choices[0].label) > 48 || Boolean(entry.choices[0].hasExplicitConsequence))))
+
+    const shortcutsActive = Boolean(isActive && !entry.resolvedByAgent)
+    const choiceButtons = useChoiceCards
       ? jsxs('div', {
           'data-slot': 'attention-ask-choices',
           style: { display: 'flex', flexDirection: 'column', gap: 8 },
-          children: entry.choices.map(choice => {
-            const isRec = choice.recommended || choice.id === entry.recommended?.choice_id
-            return jsxs('div', {
-              'data-slot': 'attention-ask-choice',
+          children: [
+            jsxs('div', {
+              'data-slot': 'attention-ask-choices-header',
+              'data-ui-chrome': 'true',
               style: {
                 display: 'flex',
+                flexWrap: 'wrap',
                 alignItems: 'center',
-                gap: 10,
-                padding: '8px 12px',
-                borderRadius: 10,
-                border: `1px solid ${isRec ? C.accent : C.border}`,
-                background: isRec ? 'color-mix(in srgb, var(--accent) 6%, transparent)' : 'transparent'
+                gap: 8,
+                userSelect: 'none',
+                WebkitUserSelect: 'none'
               },
               children: [
-                jsxs('div', {
-                  style: { flex: 1, minWidth: 0 },
-                  children: [
-                    jsxs('div', {
-                      style: { display: 'flex', alignItems: 'center', gap: 6, fontWeight: 600 },
-                      children: [
-                        jsx('span', { children: choice.label }),
-                        isRec ? jsx('span', { style: { fontSize: '0.6875rem', color: C.accent }, children: '(Recommended)' }) : null
-                      ]
-                    }),
-                    choice.consequence ? jsx('div', { style: { fontSize: '0.75rem', color: C.muted }, children: choice.consequence }) : null
-                  ]
+                jsx('span', {
+                  style: { ...AI_STYLES.briefLabel, marginBottom: 0 },
+                  children: entry.choices.length === 1 ? 'Option' : `Options (${entry.choices.length})`
                 }),
-                jsx('button', {
-                  type: 'button',
-                  className: BTN,
-                  'data-action': `decide-${choice.id}`,
-                  style: isRec ? ACCENT : undefined,
-                  disabled,
-                  onClick: () => void store.decideAsk(entry, choice),
-                  children: choice.label
-                })
+                shortcutsActive
+                  ? jsx('span', {
+                      style: { marginLeft: 'auto', fontSize: '0.6875rem', color: C.muted },
+                      children:
+                        entry.category === 'handson'
+                          ? (entry.choices.length >= 2
+                              ? `${IS_MAC ? '⌥' : 'Alt+'}1–${Math.min(entry.choices.length, 9)} choose`
+                              : `${IS_MAC ? '⌥' : 'Alt+'}1 choose`)
+                          : entry.choices.length >= 2
+                            ? `⏎ recommended · ${IS_MAC ? '⌥' : 'Alt+'}1–${Math.min(entry.choices.length, 9)} choose`
+                            : '⏎ choose'
+                    })
+                  : null
               ]
-            }, choice.id)
-          })
+            }),
+            ...entry.choices.map((choice, idx) => {
+              const isRec = Boolean(choice.recommended || choice.id === entry.recommended?.choice_id)
+              const recUsesEnter = isRec && entry.category !== 'handson'
+              const shortcutHint = !shortcutsActive
+                ? ''
+                : recUsesEnter
+                  ? '⏎'
+                  : idx < 9
+                    ? (IS_MAC ? `⌥${idx + 1}` : `Alt+${idx + 1}`)
+                    : ''
+              const showChoiceReason =
+                Boolean(choice.reason) &&
+                choice.reason.toLowerCase() !== str(entry.recommended?.why).toLowerCase()
+
+              return jsxs('div', {
+                'data-slot': 'attention-ask-choice',
+                'data-choice-id': choice.id,
+                'data-recommended': isRec ? 'true' : undefined,
+                style: {
+                  display: 'grid',
+                  gridTemplateColumns: '22px minmax(0, 1fr) auto',
+                  columnGap: 12,
+                  alignItems: 'start',
+                  padding: '11px 14px',
+                  borderRadius: 10,
+                  border: `1px solid ${isRec ? `color-mix(in srgb, var(--accent) 55%, ${C.border})` : C.border}`,
+                  borderLeft: isRec ? `3px solid ${C.accent}` : `1px solid ${C.border}`,
+                  background: isRec
+                    ? 'color-mix(in srgb, var(--accent) 7%, transparent)'
+                    : 'color-mix(in srgb, var(--foreground) 2%, transparent)'
+                },
+                children: [
+                  jsx('span', {
+                    'data-slot': 'attention-choice-index',
+                    'data-ui-chrome': 'true',
+                    'aria-hidden': 'true',
+                    style: {
+                      width: 22,
+                      height: 22,
+                      marginTop: 1,
+                      borderRadius: 999,
+                      display: 'grid',
+                      placeItems: 'center',
+                      fontSize: '0.6875rem',
+                      fontWeight: isRec ? 700 : 600,
+                      fontVariantNumeric: 'tabular-nums',
+                      border: `1px solid ${isRec ? C.accent : C.border}`,
+                      background: isRec ? C.accent : 'color-mix(in srgb, var(--foreground) 7%, transparent)',
+                      color: isRec ? 'var(--accent-foreground, white)' : C.muted,
+                      userSelect: 'none',
+                      WebkitUserSelect: 'none'
+                    },
+                    children: String(idx + 1)
+                  }),
+                  jsxs('div', {
+                    style: { minWidth: 0, overflowWrap: 'anywhere' },
+                    children: [
+                      jsxs('div', {
+                        'data-slot': 'attention-choice-label',
+                        style: {
+                          fontWeight: 600,
+                          fontSize: '0.84375rem',
+                          lineHeight: 1.4,
+                          color: 'var(--foreground)',
+                          overflowWrap: 'anywhere'
+                        },
+                        children: [
+                          jsx('span', { style: { marginRight: isRec || choice.cost_estimate ? 6 : 0 }, children: choice.label }),
+                          isRec
+                            ? jsx('span', {
+                                'data-ui-chrome': 'true',
+                                style: {
+                                  display: 'inline-block',
+                                  verticalAlign: 'baseline',
+                                  marginRight: choice.cost_estimate ? 6 : 0,
+                                  padding: '1px 7px',
+                                  borderRadius: 999,
+                                  fontSize: '0.6875rem',
+                                  fontWeight: 600,
+                                  lineHeight: 1.35,
+                                  whiteSpace: 'nowrap',
+                                  color: C.accent,
+                                  border: `1px solid color-mix(in srgb, var(--accent) 45%, ${C.border})`,
+                                  background: 'color-mix(in srgb, var(--accent) 12%, transparent)',
+                                  userSelect: 'none',
+                                  WebkitUserSelect: 'none'
+                                },
+                                children: 'Recommended'
+                              })
+                            : null,
+                          choice.cost_estimate
+                            ? jsx('span', {
+                                'data-slot': 'attention-choice-cost',
+                                style: {
+                                  display: 'inline-block',
+                                  verticalAlign: 'baseline',
+                                  padding: '1px 6px',
+                                  borderRadius: 999,
+                                  fontSize: '0.6875rem',
+                                  fontWeight: 500,
+                                  lineHeight: 1.35,
+                                  whiteSpace: 'nowrap',
+                                  color: C.muted,
+                                  border: `1px solid ${C.border}`
+                                },
+                                children: choice.cost_estimate
+                              })
+                            : null
+                        ]
+                      }),
+                      choice.consequence
+                        ? jsx('div', {
+                            'data-slot': 'attention-choice-consequence',
+                            style: {
+                              marginTop: 4,
+                              fontSize: '0.78125rem',
+                              lineHeight: 1.45,
+                              color: C.muted,
+                              whiteSpace: 'pre-wrap',
+                              overflowWrap: 'anywhere'
+                            },
+                            children: choice.consequence
+                          })
+                        : null,
+                      showChoiceReason
+                        ? jsx('div', {
+                            'data-slot': 'attention-choice-reason',
+                            style: {
+                              marginTop: 3,
+                              fontSize: '0.75rem',
+                              lineHeight: 1.4,
+                              color: C.accent,
+                              whiteSpace: 'pre-wrap',
+                              overflowWrap: 'anywhere'
+                            },
+                            children: `Why: ${choice.reason}`
+                          })
+                        : null
+                    ]
+                  }),
+                  jsxs('button', {
+                    type: 'button',
+                    className: BTN,
+                    'data-slot': 'attention-choice-cta',
+                    'data-action': `decide-${choice.id}`,
+                    'aria-label': `Choose option ${idx + 1}: ${choice.label}`,
+                    'aria-keyshortcuts': shortcutHint ? hintAria(shortcutHint) : undefined,
+                    title: choice.label,
+                    style: isRec
+                      ? { ...ACCENT, height: 26, padding: '0 10px', fontWeight: 600, alignSelf: 'start' }
+                      : { height: 26, padding: '0 10px', fontWeight: 500, alignSelf: 'start' },
+                    disabled,
+                    onClick: () => void store.decideAsk(entry, choice),
+                    children: [
+                      'Choose',
+                      shortcutHint
+                        ? jsx('kbd', {
+                            style: {
+                              marginLeft: 3,
+                              fontFamily: 'inherit',
+                              fontSize: '0.6875rem',
+                              opacity: isRec ? 0.9 : 0.65
+                            },
+                            children: shortcutHint
+                          })
+                        : null
+                    ]
+                  })
+                ]
+              }, choice.id)
+            })
+          ]
         })
       : null
 
@@ -5254,7 +5449,7 @@ export function AttentionCardDetail({ store, entry }) {
     const singleDecisionBar = entry.category !== 'handson'
       ? (() => {
           const isOpenNuance = entry.recommended?.action === 'open_nuance'
-          const showPrimaryBtn = !entry.choices || entry.choices.length < 2
+          const showPrimaryBtn = !useChoiceCards
           return jsxs('div', {
             style: { display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8 },
             children: [
@@ -5263,7 +5458,7 @@ export function AttentionCardDetail({ store, entry }) {
                     type: 'button',
                     className: BTN,
                     'data-action': isOpenNuance ? 'reply-nuance' : 'decide-recommended',
-                    style: ACCENT,
+                    style: { ...WRAP_BTN_STYLE, ...ACCENT },
                     disabled,
                     onClick: () => {
                       if (isOpenNuance) store.openInlineInput(entry, 'nuance')
@@ -5516,7 +5711,7 @@ export function AttentionCardDetail({ store, entry }) {
                       type: 'button',
                       className: BTN,
                       'data-action': 'publish-primary',
-                      style: ACCENT,
+                      style: { ...WRAP_BTN_STYLE, ...ACCENT },
                       disabled,
                       onClick: () => store.runAttentionAction(entry, primary),
                       children: `${primary.label} (⏎)`
@@ -5527,6 +5722,7 @@ export function AttentionCardDetail({ store, entry }) {
                     type: 'button',
                     className: BTN,
                     'data-action': `tweet-${actItem.id}`,
+                    style: WRAP_BTN_STYLE,
                     disabled,
                     onClick: () => store.runAttentionAction(entry, actItem),
                     children: actItem.label
@@ -5705,7 +5901,7 @@ export function AttentionCardDetail({ store, entry }) {
               type: 'button',
               className: BTN,
               'data-action': 'accept-proposal',
-              style: ACCENT,
+              style: { ...WRAP_BTN_STYLE, ...ACCENT },
               disabled,
               onClick: () => store.runAttentionAction(entry, primary),
               children: `${primary.label || 'Accept Recommended'} (⏎)`
@@ -5715,6 +5911,7 @@ export function AttentionCardDetail({ store, entry }) {
                 type: 'button',
                 className: BTN,
                 'data-action': `proposal-${actItem.id}`,
+                style: WRAP_BTN_STYLE,
                 disabled,
                 onClick: () => store.runAttentionAction(entry, actItem),
                 children: actItem.label
@@ -5755,6 +5952,12 @@ export function AttentionCardDetail({ store, entry }) {
     'data-selectable-text': 'true',
     'data-uid': entry.uid,
     'data-category': entry.category,
+    onClick: e => {
+      if (hasSelectionWithin(e) || isInteractiveTarget(e?.target)) return
+      if (store.$layout?.get?.() === 'stream' && store.$selectedUid?.get?.() !== entry.uid) {
+        store.$selectedUid.set(entry.uid)
+      }
+    },
     style: AI_STYLES.card,
     children: [
       // 1. Header
@@ -5784,7 +5987,7 @@ export function AttentionCardDetail({ store, entry }) {
             children: entry.impact
           }),
           jsxs('div', {
-            style: { marginLeft: 'auto', display: 'flex', alignItems: 'center', gap: 6 },
+            style: { marginLeft: 'auto', display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 6 },
             children: [
               jsx('button', {
                 type: 'button',
@@ -5852,18 +6055,21 @@ export function AttentionCardDetail({ store, entry }) {
         style: AI_STYLES.recommended,
         children: [
           jsxs('div', {
-            style: { display: 'flex', alignItems: 'center', gap: 8, fontWeight: 650, fontSize: '0.8125rem' },
+            style: { display: 'flex', alignItems: 'flex-start', gap: 8, fontWeight: 650, fontSize: '0.8125rem' },
             children: [
-              jsx('span', { style: { color: C.accent }, children: `★ Recommended: ${entry.recommended.label}` }),
+              jsx('span', {
+                style: { flex: 1, minWidth: 0, lineHeight: 1.4, overflowWrap: 'anywhere', color: C.accent },
+                children: `★ Recommended: ${entry.recommended.label}`
+              }),
               jsx('kbd', {
-                style: { marginLeft: 'auto', padding: '1px 6px', borderRadius: 4, border: `1px solid ${C.border}`, fontSize: '0.6875rem', color: C.muted },
+                style: { flexShrink: 0, marginLeft: 'auto', padding: '1px 6px', borderRadius: 4, border: `1px solid ${C.border}`, fontSize: '0.6875rem', color: C.muted },
                 children: '⏎'
               })
             ]
           }),
           jsx('div', {
             'data-slot': 'attention-recommended-why',
-            style: { fontSize: '0.78125rem', lineHeight: 1.45, color: C.muted },
+            style: { fontSize: '0.78125rem', lineHeight: 1.45, color: C.muted, overflowWrap: 'anywhere' },
             children:
               entry.isExtensionRecommended || entry.whyExtendOverAlternatives
                 ? `Why extend vs alternatives: ${entry.whyExtendOverAlternatives || entry.recommended.why}`
@@ -5878,6 +6084,7 @@ export function AttentionCardDetail({ store, entry }) {
                   borderTop: `1px dashed color-mix(in srgb, ${entry.whatChanges ? 'var(--accent)' : '#f59e0b'} 35%, ${C.border})`,
                   fontSize: '0.78125rem',
                   lineHeight: 1.45,
+                  overflowWrap: 'anywhere',
                   color: entry.whatChanges ? 'var(--foreground)' : '#f59e0b'
                 },
                 children: [
@@ -6162,6 +6369,20 @@ export function AttentionInboxPage({ store }) {
       if (selectAttentionStageText(e.currentTarget)) e.preventDefault()
       return
     }
+    const altChoiceDigit = actionKeyDigit(e)
+    if (altChoiceDigit && !isEditable(e.target) && keyCharAllowed(e, altChoiceDigit)) {
+      if (activeEntry && !activeEntry.resolvedByAgent && activeEntry.kind === 'ask' && Array.isArray(activeEntry.choices)) {
+        const picked = activeEntry.choices[altChoiceDigit - 1]
+        if (picked) {
+          e.preventDefault()
+          const curBusy = store.$busy.get()
+          if (curBusy !== activeEntry.uid && curBusy !== activeEntry.session_id) {
+            void store.decideAsk(activeEntry, picked)
+          }
+          return
+        }
+      }
+    }
     if (e.metaKey || e.ctrlKey || e.altKey) return
     if (isInteractiveTarget(e.target)) return
     if (!filtered.length) return
@@ -6340,7 +6561,13 @@ export function AttentionInboxPage({ store }) {
           ? jsx('div', {
               'data-slot': 'attention-stream-view',
               style: AI_STYLES.streamWrap,
-              children: filtered.map(entry => jsx(AttentionCardDetail, { store, entry }, entry.uid))
+              children: filtered.map(entry =>
+                jsx(
+                  AttentionCardDetail,
+                  { store, entry, isActive: Boolean(activeEntry && activeEntry.uid === entry.uid) },
+                  entry.uid
+                )
+              )
             })
           : jsxs('div', {
               'data-slot': 'attention-split-view',
@@ -6365,7 +6592,7 @@ export function AttentionInboxPage({ store }) {
                 jsx('div', {
                   'data-slot': 'attention-stage',
                   style: AI_STYLES.stageCol,
-                  children: activeEntry ? jsx(AttentionCardDetail, { store, entry: activeEntry }) : null
+                  children: activeEntry ? jsx(AttentionCardDetail, { store, entry: activeEntry, isActive: true }) : null
                 })
               ]
             }),

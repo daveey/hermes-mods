@@ -69,8 +69,17 @@ const asks = [{
     why_agent_could_not_decide: 'Creating org token and Actions secret requires org admin session.'
   },
   choices: [
-    { id: 'release', label: 'I added ACME_READ_TOKEN - Release', consequence: 'Agent re-runs PR #3 CI, rebases onto merged PR #2, re-runs gates, merges if green.', recommended: true },
-    { id: 'drop', label: 'Drop this card', consequence: 'PR #3 stays unmerged; the test env is documented in the PR.' }
+    {
+      id: 'release',
+      label: 'I added ACME_READ_TOKEN — Single-transaction trigger install + UUID-only census (accept brief writer lock, init-time only) - Release',
+      consequence: 'Agent re-runs PR #3 CI, rebases onto merged PR #2, re-runs gates, merges if green.',
+      recommended: true
+    },
+    {
+      id: 'drop',
+      label: 'BEFORE UPDATE/DELETE preimage-capture triggers on all tables holding nested JSON, then batched census — Drop this card',
+      consequence: 'PR #3 stays unmerged; the test env is documented in the PR.'
+    }
   ],
   created_at: Math.floor(Date.now() / 1000) - 600
 }]
@@ -179,6 +188,35 @@ test('Attention Inbox card text is mouse-drag selectable and Select-All (⌘A / 
     })
     assert.equal(colsOverlap.overlap, false, `brief columns must not overlap (${JSON.stringify(colsOverlap)})`)
 
+    // 1b. Long 120+ char choice labels keep generous readable width (>=68% of card), compact Choose CTAs, and unbroken Recommended pill
+    const choiceMetrics = await page.evaluate(() => {
+      const card = document.querySelector('[data-slot="attention-card-detail"]').getBoundingClientRect()
+      return [...document.querySelectorAll('[data-slot="attention-ask-choice"]')].map(row => {
+        const r = row.getBoundingClientRect()
+        const label = row.querySelector('[data-slot="attention-choice-label"]').getBoundingClientRect()
+        const cta = row.querySelector('[data-slot="attention-choice-cta"]').getBoundingClientRect()
+        const recPill = row.querySelector('[data-ui-chrome="true"]:not([data-slot="attention-choice-index"])')
+        const recRect = recPill ? recPill.getBoundingClientRect() : null
+        return {
+          cardWidth: card.width,
+          rowRight: r.right,
+          labelWidth: label.width,
+          ctaWidth: cta.width,
+          ctaRight: cta.right,
+          recHeight: recRect ? recRect.height : null
+        }
+      })
+    })
+    assert.equal(choiceMetrics.length, 2)
+    for (const m of choiceMetrics) {
+      assert.ok(m.ctaWidth <= 130, `CTA button stays compact instead of duplicating long label (${JSON.stringify(m)})`)
+      assert.ok(m.ctaRight <= m.rowRight + 1, `CTA button stays within choice row bounds (${JSON.stringify(m)})`)
+      assert.ok(m.labelWidth >= m.cardWidth * 0.68, `choice text column retains >=68% card width (${JSON.stringify(m)})`)
+      if (m.recHeight != null) {
+        assert.ok(m.recHeight <= 28, `Recommended pill stays on a single unbroken line (${JSON.stringify(m)})`)
+      }
+    }
+
     // 2. Real mouse drag across WHAT YOU NEED TO DO -> SITUATION selects instructions, URLs, token name, and SHA
     const dragCoords = await page.evaluate(() => {
       const steps = document.querySelector('[data-slot="attention-user-steps"]').getBoundingClientRect()
@@ -201,13 +239,16 @@ test('Attention Inbox card text is mouse-drag selectable and Select-All (⌘A / 
     await page.evaluate(() => document.execCommand('selectAll'))
     const nativeAllText = await page.evaluate(() => String(window.getSelection()))
     assert.match(nativeAllText, /acme-sdk baseline: supported Python env/)
-    assert.match(nativeAllText, /Recommended: I added ACME_READ_TOKEN - Release/)
+    assert.match(nativeAllText, /Recommended: I added ACME_READ_TOKEN/)
+    assert.match(nativeAllText, /BEFORE UPDATE\/DELETE preimage-capture triggers/)
     assert.match(nativeAllText, /ACME_READ_TOKEN/)
     assert.match(nativeAllText, /Worker rechecked repo and org secrets/)
     assert.match(nativeAllText, /Card remains parked waiting on your input/)
     assert.doesNotMatch(nativeAllText, /SIDEBAR CHROME NON-SELECTABLE/, 'sidebar chrome stays excluded')
     assert.doesNotMatch(nativeAllText, /Peek Session \(p\)/, 'action buttons stay excluded from selection')
     assert.doesNotMatch(nativeAllText, /Reply with Nuance/, 'reply button chrome stays excluded from selection')
+    assert.doesNotMatch(nativeAllText, /Options \(2\)/i, 'options chrome header stays excluded from selection')
+    assert.doesNotMatch(nativeAllText, /Choose/, 'compact Choose CTA button stays excluded from selection')
 
     // 4. Pressing Mod+A inside AttentionInboxPage selects the active card cleanly
     await page.evaluate(() => window.getSelection().removeAllRanges())
