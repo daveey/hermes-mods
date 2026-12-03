@@ -433,12 +433,33 @@ def hub_db_path(env=None) -> Path:
     return Path(env.get("HERMES_HUB_STATE") or Path.home() / ".local" / "state" / "hermes-hub") / "hub.db"
 
 
+def _aurora_primary_active() -> bool:
+    explicit = os.environ.get("HERMES_AURORA_PRIMARY", "").strip().lower()
+    if explicit in ("1", "true", "yes", "on"):
+        return True
+    if explicit in ("0", "false", "no", "off"):
+        return False
+    from . import sampler as _sampler_mod
+    from . import store as _store_mod
+    root = _sampler_mod.hermes_root()
+    guard = _store_mod._aurora_guard()
+    allow_env = (
+        guard["env_files_allowed_under_pytest"](root, filenames=("aurora-cp.env",))
+        if guard["pytest_live_aurora_blocked"]()
+        else True
+    )
+    if not allow_env:
+        return False
+    cp_env = guard["read_env_file"](Path(root) / "aurora-cp.env")
+    return cp_env.get("HERMES_AURORA_PRIMARY", "").strip().lower() in ("1", "true", "yes", "on")
+
+
 def published(hub_db: Path) -> dict[str, dict]:
     """``{gateway: {"throttle": block or None, "updated_at": epoch s}}`` from the link's replica of each gateway's
     ``gateway/info`` record, without this gateway's own row (its level is the local file; the replica's copy of
     it can be older). ``{}`` when this host has no link, or its replica cannot be read: the gateway then obeys
     its own stored level alone."""
-    if os.environ.get("HERMES_AURORA_PRIMARY", "").strip().lower() in ("1", "true", "yes", "on"):
+    if _aurora_primary_active():
         return {}
     if not Path(hub_db).is_file():
         return {}

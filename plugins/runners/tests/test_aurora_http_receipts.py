@@ -96,3 +96,19 @@ def test_outside_live_path_keeps_sqlite_control_with_aurora_primary(tmp_path, mo
         outside.parent.mkdir(parents=True)
         sqlite3.connect(outside).close()
         receipts._ro_connect(outside).close()
+
+
+def test_aurora_cp_env_primary_and_missing_retired_store_fail_closed(tmp_path, monkeypatch):
+    store = _profile_store(tmp_path, monkeypatch, name='cp_env')
+    (tmp_path / 'hermes' / 'aurora-cp.env').write_text('HERMES_AURORA_PRIMARY=1\n')
+    monkeypatch.setattr(sqlite3, 'connect', lambda *a, **k: pytest.fail('stale SQLite fallback'))
+    with pytest.raises(sqlite3.OperationalError, match='receipt_bridge_unavailable'):
+        receipts._ro_connect(store)
+    missing = tmp_path / 'absent-user-steps' / 'actions.sqlite3'
+    res = receipts.verify_receipt(
+        '00000000-0000-4000-8000-000000000001',
+        store_path=missing,
+        owner_profile='default',
+        subject_names=['runner'],
+    )
+    assert res['verified'] is False and res['reason'] == 'receipt_store_unavailable'

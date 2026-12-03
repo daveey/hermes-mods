@@ -77,7 +77,12 @@ def _ro_connect(path, timeout=5):
             and is_live_runners_path(home / 'runners' / 'state.sqlite')[0]
         env = {}
         if live:
-            env = {**shared['read_env_file'](root / '.env'), **shared['read_env_file'](home / '.env')}
+            env = {
+                **shared['read_env_file'](root / '.env'),
+                **shared['read_env_file'](root / 'aurora-cp.env'),
+                **shared['read_env_file'](home / '.env'),
+                **shared['read_env_file'](home / 'aurora-cp.env'),
+            }
         explicit = os.environ.get('HERMES_AURORA_USER_STEPS', '').strip().lower()
         force = any(os.environ.get(k, '').strip().lower() in shared['TRUTHY']
                     for k in ('HERMES_AURORA_USER_STEPS', 'HERMES_AURORA_STORES_FORCE'))
@@ -88,6 +93,8 @@ def _ro_connect(path, timeout=5):
     except Exception as exc:
         # Aurora / fence failures must never fall back to SQLite.
         raise sqlite3.OperationalError('receipt_bridge_unavailable') from exc
+    if not Path(path).is_file():
+        raise sqlite3.OperationalError('receipt_store_unavailable')
     uri = Path(path).resolve().as_posix()
     con = None
     try:

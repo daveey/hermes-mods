@@ -107,7 +107,7 @@ def cycle(root, store=None, now=None, include_github=True):
             collect('kanban.'+str(i), lambda p=path, g=owner_gateway, pr=owner_profile, b=board:
                     collectors.collect_board(p, store, selected_board, since, now, host, g, pr, b))
         decision_board = board or ('default' if local else None)
-        if selected_decisions and decision_board:
+        if not aurora_primary and selected_decisions and decision_board:
             collect('decisions.'+str(i), lambda p=path, g=owner_gateway, pr=owner_profile, b=decision_board:
                     decisions.collect(decisions.actions_path(root), p, b, store,
                                       selected_decisions, now, host, g, pr))

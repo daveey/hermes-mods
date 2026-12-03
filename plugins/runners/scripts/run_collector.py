@@ -19,14 +19,36 @@ Config/runtime edits require an explicit supervised restart; no fence adoption.
 import argparse
 from contextlib import ExitStack
 import json
+import logging
 import math
 import os
 from pathlib import Path
+import re
 import signal
 import stat
 import sys
 from threading import Event
 import time
+import traceback
+
+log = logging.getLogger('plugins.runners.collector')
+_REDACT_PATTERNS = (
+    (re.compile(r'(?i)(bearer\s+)\S+'), r'\1[REDACTED]'),
+    (re.compile(r'(?i)\b(token|secret|password|authorization)\s*[:=]\s*\S+'), r'\1=[REDACTED]'),
+    (re.compile(r'\b(gh[pousr]_[A-Za-z0-9_]{8,}|github_pat_[A-Za-z0-9_]{8,})\b'), '[REDACTED]'),
+    (re.compile(r'(https?://)[^/@\s]+@'), r'\1[REDACTED]@'),
+)
+
+
+def _sanitize_error_message(raw: str, limit: int = 240, *, multiline: bool = False) -> str:
+    text = str(raw or '')
+    if not multiline:
+        text = ' '.join(text.split())
+    for pat, repl in _REDACT_PATTERNS:
+        text = pat.sub(repl, text)
+    if len(text) > limit:
+        return text[: limit - 3] + '...'
+    return text
 
 if __package__ in (None, ''):
     sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
@@ -250,11 +272,17 @@ def main(argv=None):
         run(args.config, args.runtime, (args.owner_gateway_id, args.owner_profile, args.owner_epoch), args.state_dir, stop=stop, once=args.once, core_root=args.core_root)
         return 0
     except Exception as exc:
-        # Never emit config, broker output, remote payloads, or arbitrary errors.
-        reason = str(exc) if str(exc) in {'collector_running', 'owner_conflict', 'configuration_changed', 'observe_only_required', 'invalid_runtime_configuration', 'missing_credential_mapping', 'missing_probe_mapping', 'repair_core_unavailable'} else 'collector_failed'
-        if isinstance(exc, CoreUnavailable):
-            reason = str(exc)
-        print(reason, file=sys.stderr)
+        # Never emit config, broker output, or raw secrets, but preserve crash diagnostics.
+        known = {'collector_running', 'owner_conflict', 'configuration_changed', 'observe_only_required', 'invalid_runtime_configuration', 'missing_credential_mapping', 'missing_probe_mapping', 'repair_core_unavailable'}
+        if isinstance(exc, CoreUnavailable) or str(exc) in known:
+            print(str(exc), file=sys.stderr)
+            return 1
+        exc_type = type(exc).__name__
+        sanitized = _sanitize_error_message(str(exc))
+        tb_text = _sanitize_error_message(''.join(traceback.format_tb(exc.__traceback__)), limit=2000, multiline=True)
+        summary = f'collector_failed:{exc_type}:{sanitized}' if sanitized else f'collector_failed:{exc_type}'
+        log.error('collector_failed (%s): %s\nTraceback (most recent call last):\n%s', exc_type, sanitized, tb_text)
+        print(f'Traceback (most recent call last):\n{tb_text}{summary}', file=sys.stderr)
         return 1
     finally:
         for sig, handler in previous.items():

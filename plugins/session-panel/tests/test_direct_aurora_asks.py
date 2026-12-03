@@ -278,6 +278,7 @@ def test_aurora_primary_never_imports_user_steps_and_reconcile_is_noop(fake_cp, 
 
     assert not hasattr(api.CoreReaders, '_user_step_api')
     assert not hasattr(api, 'panel_reconcile')
+    assert not hasattr(api.CoreReaders, 'panel_reconcile')
 
     readers = _make_reader(api, tmp_path)
     assert readers._use_direct_aurora_asks() is True
@@ -913,6 +914,63 @@ def test_stale_row_human_request_never_clobbers_aurora_request_and_synthesizes_v
         post_arch = [e for e in fake_cp.requests_log if e['method'] == 'POST' and e['path'] == '/v1/state/actions'][-1]
         assert post_arch['body']['choice_id'] is None
         assert post_arch['body']['choice_action'] == 'archive'
+
+
+def test_aurora_asks_export_env_and_panel_requests_many_no_n_plus_one(tmp_path, monkeypatch):
+    aa = _load('_sp_direct_aa_export_batch', 'aurora_asks.py')
+    env_path = tmp_path / 'aurora-cp.env'
+    env_path.write_text(
+        'export HERMES_AURORA_PRIMARY=1\n'
+        'export HERMES_CONTROL_PLANE_URL="http://127.0.0.1:18888/"\n'
+        'export HERMES_CONTROL_PLANE_TOKEN=\'tok-exp\'\n',
+        encoding='utf-8',
+    )
+    assert not hasattr(aa, 'user_steps_disabled')
+    parsed = aa._aurora_guard()['read_env_file_cached'](env_path)
+    assert parsed['HERMES_AURORA_PRIMARY'] == '1'
+    assert parsed['HERMES_CONTROL_PLANE_URL'] == 'http://127.0.0.1:18888/'
+    assert parsed['HERMES_CONTROL_PLANE_TOKEN'] == 'tok-exp'
+
+    client = aa.AuroraAsksClient(base_url='http://127.0.0.1:18888', api_token='tok-exp')
+    calls = []
+
+    def fake_request(method, path, *, query=None, body=None):
+        calls.append((method, path, query))
+        if path == '/v1/state':
+            assert query == {'include_archived': False, 'limit': 500}
+            return {
+                'sessions': [
+                    {'identity': {'id': 's1'}, 'asks': [], 'cards': []},
+                ],
+            }
+        if path == '/v1/asks':
+            assert query == {'limit': 500}
+            return {
+                'asks': [
+                    {
+                        'id': 'ask_201',
+                        'session_id': 's201',
+                        'question': 'Approve deploy?',
+                        'choices': [{'id': 'yes', 'label': 'Yes', 'effect': 'approve'}],
+                        'state': 'open',
+                    },
+                ],
+            }
+        raise AssertionError(f'unexpected N+1 call: {method} {path}')
+
+    monkeypatch.setattr(client, '_request', fake_request)
+    res = client.panel_requests_many({
+        's1': ['s1'],
+        's201': ['s201'],
+        's202': ['s202'],
+    })
+    assert res['s1'] == []
+    assert len(res['s201']) == 1 and res['s201'][0]['ask_id'] == 'ask_201'
+    assert res['s202'] == []
+    assert calls == [
+        ('GET', '/v1/state', {'include_archived': False, 'limit': 500}),
+        ('GET', '/v1/asks', {'limit': 500}),
+    ]
 
 
 

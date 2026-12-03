@@ -125,7 +125,7 @@ class AuroraAndHistMinTests(unittest.TestCase):
                 self.assertNotIn('secret-host-credentials', ' '.join(str(a) for a in call.args))
             info.assert_called_once_with('latency collector recovered')
 
-    def test_primary_keeps_decision_collector_but_skips_sqlite_board(self):
+    def test_primary_skips_decision_collector_and_sqlite_board(self):
         from latency_aurora_fixture import decisions
         with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {'HERMES_AURORA_PRIMARY': '1'}, clear=True):
             root = Path(tmp)
@@ -138,7 +138,7 @@ class AuroraAndHistMinTests(unittest.TestCase):
                  patch.object(decisions, 'collect', return_value=0) as decision:
                 sampler.cycle(root, include_github=False)
             board.assert_not_called()
-            self.assertEqual(decision.call_count, 1)
+            decision.assert_not_called()
 
     def test_reconcile_bounds_hist_min_to_2h_window_and_agrees_with_prune(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -377,6 +377,15 @@ class AuroraAndHistMinTests(unittest.TestCase):
                         sys.modules.pop(k, None)
                 sys.modules.update(saved_mods)
                 importlib.invalidate_caches()
+
+    def test_resolve_pg_dsn_reads_aurora_primary_from_env_file(self):
+        from latency_aurora_fixture import store as module
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / 'aurora-cp.env').write_text('export HERMES_AURORA_PRIMARY=1\n')
+            with patch.dict(os.environ, {'HERMES_AURORA_ALLOW_IN_PYTEST': '1'}, clear=True):
+                self.assertEqual(module.resolve_pg_dsn(tmp), 'postgresql://127.0.0.1:5432/hermes_local')
+            with patch.dict(os.environ, {'HERMES_AURORA_ALLOW_IN_PYTEST': '1', 'HERMES_AURORA_PRIMARY': '0'}, clear=True):
+                self.assertIsNone(module.resolve_pg_dsn(tmp))
 
 
 if __name__ == '__main__':
