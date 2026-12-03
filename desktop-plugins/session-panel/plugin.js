@@ -42,7 +42,7 @@ export function ProcessView({target, route, onClose}) {
   const {Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription} = sdk
   if (!Dialog || !DialogContent || !DialogTitle) return null
   return jsx(Dialog, {open: true, onOpenChange: open => {if (!open) onClose()}, children:
-    jsxs(DialogContent, {'data-process-view': target.id, children: [
+    jsxs(DialogContent, {'data-process-view': target.id, 'data-selectable-text': 'true', style: {userSelect: 'text', WebkitUserSelect: 'text'}, children: [
       jsx(DialogHeader || 'div', {children: jsx(DialogTitle, {children: value?.command || target.title || target.id})}),
       jsx(DialogDescription || 'p', {children: `${target.gateway} / ${target.profile} · ${target.id}`}),
       target.detail && jsx('p', {'data-process-snapshot': '', children: `Panel observation at open: ${target.detail}`}),
@@ -827,7 +827,7 @@ export const keepTextSelectable = event => { event.stopPropagation() }
 const bodyStyle = { minHeight: 0, minWidth: 0, flex: '1 1 auto', overflowY: 'auto', overflowX: 'hidden', overscrollBehavior: 'contain' }
 /** A frame with no model header (loading, unsupported, empty model): still bounded, still scrolls inside. */
 export function bodyFrame(...children) {
-  return jsx('section', { 'data-session-panel': '', 'data-panel-frame': 'bare', 'aria-label': 'Session status', onMouseDown: keepTextSelectable, style: { ...frameStyle, padding: '6px 12px 8px' },
+  return jsx('section', { 'data-session-panel': '', 'data-panel-frame': 'bare', 'data-selectable-text': 'true', 'aria-label': 'Session status', onMouseDown: keepTextSelectable, style: { ...frameStyle, padding: '6px 12px 8px' },
     children: jsxs('div', { 'data-panel-body': '', style: bodyStyle, children }) })
 }
 const emptyCoverage = state => ({ state, collapsed: false, drawn: {}, counted: {} })
@@ -1602,7 +1602,7 @@ export function renderModel(model, { onChoose, onReply, onRetry, onAction, onRes
       ] })
     ] })
   })()
-  return jsxs('section', { 'data-session-panel': '', 'data-hub-model': model.revision, 'aria-label': 'Session status', onMouseDown: keepTextSelectable,
+  return jsxs('section', { 'data-session-panel': '', 'data-hub-model': model.revision, 'data-selectable-text': 'true', 'aria-label': 'Session status', onMouseDown: keepTextSelectable,
     'data-collapsed': collapsed ? '' : undefined,
     // The frame never scrolls; only its body does, so the header (and its collapse control) stays reachable however
     // many rows and companion decisions the body holds.

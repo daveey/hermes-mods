@@ -164,24 +164,14 @@ class TestAll(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn('core=None', result.stdout)
 
-    def test_session_outcome_reports_real_core_results_even_on_success(self):
-        make_tree(self.root, {"session-outcome": """
-            import os
-            def test_real_core_visible():
-                assert os.environ['HERMES_DISABLE_LAZY_INSTALLS'] == '1'
-                assert os.environ['HERMES_CORE_CHECKOUT']
-        """})
-        # More than the usual 40-line failure tail: don't truncate the early integration result.
-        with (self.root / 'plugins/session-outcome/test_load.py').open('a') as f:
-            for i in range(45):
-                f.write(f'\ndef test_extra_{i}():\n    pass\n')
-        core = self.root / 'core'
-        core.mkdir()
-        (core / 'hermes_bootstrap.py').touch()
-        r = run(self.root, '-k', 'session-outcome', '--hermes-core', str(core))
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertIn('test_real_core_visible PASSED', r.stdout)
-        self.assertIn('46 passed', r.stdout)
+    def test_show_output_override_retains_full_output_even_on_success(self):
+        runner = runpy.run_path(str(RUNNER))
+        probe = 'for i in range(50): print(f"line-{i}"); print("1 passed in 0.01s")'
+        suite = dict(name='plugins/verbose', show_output=True, cmd=[sys.executable, '-c', probe])
+        res = runner['run_suite'](suite, sys.executable, None, 10, self.root, self.root / 'test-site')
+        self.assertEqual(res['status'], 'PASS', res)
+        self.assertIn('line-0', res['tail'])
+        self.assertIn('line-49', res['tail'])
 
     def test_same_named_test_modules_do_not_collide_and_all_pass(self):
         make_tree(self.root, {"a": "def test_a():\n    assert True\n", "b": "def test_b():\n    assert True\n"})

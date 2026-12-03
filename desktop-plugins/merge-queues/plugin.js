@@ -552,10 +552,10 @@ export function Panel({ v, range, setRange, nowMs, onRefresh, refreshing, refres
   const whereOpen = showWhere ?? localWhere
   const toggleWhere = setShowWhere ? () => setShowWhere(!whereOpen) : () => setLocalWhere((x) => !x)
   const s = v.status
-  if (!s) return h('div', { className: 'hermes-mq-note' }, v.error ? `Unavailable: ${v.error}` : 'Loading…')
+  if (!s) return h('div', { className: 'hermes-mq-note', 'data-selectable-text': 'true', style: { userSelect: 'text', WebkitUserSelect: 'text' } }, v.error ? `Unavailable: ${v.error}` : 'Loading…')
   const head = h(Header, { v, range, setRange, onRefresh, refreshing, refreshError, nowMs })
   if (!s.configured) {
-    return h('div', null, head, h('div', { className: 'hermes-mq-note' }, s.config_error
+    return h('div', { 'data-selectable-text': 'true', style: { userSelect: 'text', WebkitUserSelect: 'text' } }, head, h('div', { className: 'hermes-mq-note' }, s.config_error
       ? `merge-queues.yaml is invalid: ${s.config_error}`
       : 'Not configured on this gateway. List repos in ~/.hermes/merge-queues.yaml (see the merge-queues plugin README).'))
   }
@@ -563,7 +563,7 @@ export function Panel({ v, range, setRange, nowMs, onRefresh, refreshing, refres
   const globalSum = summarizeEntries(s.repos.flatMap((r) => r.entries || []), nowMs)
   const activeRepos = s.repos.filter((r) => !isIdleClearRepo(r))
   const clearRepos = s.repos.filter(isIdleClearRepo)
-  return h('div', { className: 'hermes-mq-panel' }, head,
+  return h('div', { className: 'hermes-mq-panel', 'data-selectable-text': 'true', style: { userSelect: 'text', WebkitUserSelect: 'text' } }, head,
     h(Kpis, { s, range, wait: chip.wait, globalSum }),
     h(Banner, { bottlenecks: s.bottlenecks }),
     s.stale && s.stale_reason ? h('div', { className: 'hermes-mq-stale' }, `Data may be stale: ${text(s.stale_reason, 160)}`) : null,
@@ -663,7 +663,8 @@ export function MergeQueues({ ctx }) {
         h(Chip, { model: chip }))),
     h(PopoverContent, {
       side: 'top', align: 'end', sticky: 'always', 'aria-label': 'Merge queues', className: 'hermes-mq-popover',
-      style: { width: '780px', maxWidth: 'calc(100vw - 24px)', maxHeight: '76vh', overflowY: 'auto', scrollbarGutter: 'stable' }
+      'data-selectable-text': 'true',
+      style: { width: '780px', maxWidth: 'calc(100vw - 24px)', maxHeight: '76vh', overflowY: 'auto', scrollbarGutter: 'stable', userSelect: 'text', WebkitUserSelect: 'text' }
     }, h(Panel, { v, range, setRange, nowMs, onRefresh, refreshing, refreshError, expanded, setExpanded, expandedWaiting, setExpandedWaiting, showWhere, setShowWhere })))
 }
 

@@ -56,9 +56,12 @@ class DesktopPluginCI(unittest.TestCase):
         for event in ('push', 'pull_request'):
             section = re.search(
                 rf'^  {event}:\n(.*?)(?=^  \w|^permissions:)', self.text, re.M | re.S).group(1)
-            for path in ('desktop-plugins/**', 'plugins/hub-sync/tests/fixtures/**',
+            for path in ('desktop-plugins/**', 'plugins/*/tests/*.mjs',
                          '.github/workflows/desktop-plugin-tests.yml', 'tests/test_desktop_plugin_ci.py'):
                 self.assertIn(f"- '{path}'", section)
+            self.assertNotIn('plugins/hub-sync', section)
+        self.assertNotIn('desktop-plugins/latency', self.text)
+        self.assertNotIn('playwright install', self.text)
         self.assertIn('branches: [main]', self.text)
         self.assertIn('workflow_dispatch:', self.text)
 

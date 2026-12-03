@@ -534,15 +534,8 @@ def _finding(rule: str, card: Card, variant: str, summary: str, evidence: dict, 
 
 
 def closeout_claim_ttl() -> float:
-    """chat-closeout's owner-wake CLAIM_TTL_S, read from its source (no import: its module has side effects on
-    load), else 600 s."""
-    import re
-    try:
-        text = (Path(__file__).resolve().parent.parent / 'chat-closeout' / 'owner_wake.py').read_text()
-        m = re.search(r'^CLAIM_TTL_S\s*=\s*([0-9.]+)', text, re.M)
-        return float(m.group(1)) if m else 600.0
-    except OSError:
-        return 600.0
+    """Legacy owner-wake CLAIM_TTL_S (600 s) for historical owner-wake.db rows."""
+    return 600.0
 
 
 def _core_wait():

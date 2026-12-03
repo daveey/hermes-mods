@@ -961,8 +961,7 @@ def test_classifier_failure_is_closed(workload, tmp_path):
     runner = tmp_path / "plugins" / "tailnet" / "runner.py"
     runner.parent.mkdir(parents=True)
     shutil.copyfile(HERE / "runner.py", runner)
-    classifier = runner.parent.parent / "mac-heavy-guard" / "guard.py"
-    classifier.parent.mkdir()
+    classifier = runner.parent / "heavy_classifier.py"
     classifier.write_text("raise RuntimeError('broken classifier')")
     assert_refused(workload, direct_runner(workload, runner_job(workload, command="hostname"), runner),
                    "classifier unavailable")

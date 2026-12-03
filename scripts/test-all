@@ -15,7 +15,7 @@ and no output. So this runner:
 
 Usage:
   scripts/test-all                      all suites, 4 at a time
-  scripts/test-all -k hub-sync          only suites whose name contains the substring (plus repo-guards)
+  scripts/test-all -k hub-status        only suites whose name contains the substring (plus repo-guards)
   scripts/test-all --exact -k plugins/coach -k tools/tailnet --json out.json
                                         exactly those suites (CI: .github/workflows/plugin-suites.yml);
                                         --json writes each suite's status and passed/failed/errors/skipped
@@ -113,8 +113,6 @@ SUITE_OVERRIDES: dict[str, dict] = {
     # Partition 140+ whole test files across bounded single-process pytest chunks (merged back into one suite row)
     # so 4-vCPU runners execute them in ~3-4m instead of 12-17m without xdist plugin/timing interference.
     "plugins/session-panel": {"file_chunks": 4},
-    # Required real-core coverage must be visible even when the suite succeeds.
-    "plugins/session-outcome": {"args": ["-vv", "-rs"], "show_output": True},
     # The real pre-commit publication tests (gitleaks + the repo's hooks on a bare origin) must be seen to run
     # in CI, not just counted: -vv (net -v after the base -q) names each, and "echo" prints their result lines.
     "plugins/live-checkout-guard": {"args": ["-vv"], "echo": r"tests_skill_publish\.py::\S+ (PASSED|SKIPPED|FAILED)"},

@@ -584,7 +584,7 @@ def owner_wake(env, monkeypatch, card, premise, claimed_at, result):
 def test_only_started_routed_or_live_claims_count_as_chat_closeout_handling(env, monkeypatch):
     tid = F.blocked_agent_owned(env.conn, env.now)
     premise = env.sources().bundle(F.CHAT)['tasks'][0]['wait']['premise']
-    assert env.scan_mod.closeout_claim_ttl() == 600.0, "read from chat-closeout's owner_wake.py"
+    assert env.scan_mod.closeout_claim_ttl() == 600.0
     for result, age, skipped in (('routed', 600, True), (None, 60, True), (None, 1200, False),
                                  ('error', 60, False), ('refused', 60, False), ('busy', 60, False)):
         owner_wake(env, monkeypatch, tid, premise, env.now - age, result)

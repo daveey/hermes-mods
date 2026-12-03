@@ -89,8 +89,10 @@ def _wal_db_without_sidecars(tmp):
 
 
 def _load(rel, name):
+    import sys
     spec = importlib.util.spec_from_file_location(name, ROOT / rel)
     mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod
     spec.loader.exec_module(mod)
     return mod
 
@@ -123,7 +125,8 @@ class SqliteRoGuard(unittest.TestCase):
                 pass
             else:
                 self.skipTest("this SQLite build opens a WAL db read-only without -wal/-shm")
-            for rel in ("plugins/follow-through/core.py",):
+            for rel in ("plugins/kanban-honest-done/acceptance.py",
+                        "plugins/session-rotate/core.py"):
                 helper = _load(rel, "_ro_guard_" + rel.replace("/", "_").replace("-", "_")[:-3]).__dict__.get("_ro_connect")
                 self.assertIsNotNone(helper, f"{rel} has no _ro_connect")
                 c = helper(db, timeout=1)
@@ -137,7 +140,7 @@ class SqliteRoGuard(unittest.TestCase):
     def test_helper_never_creates_a_missing_db(self):
         with tempfile.TemporaryDirectory() as tmp:
             missing = Path(tmp) / "nope.db"
-            helper = _load("plugins/follow-through/core.py", "_ro_guard_missing")._ro_connect
+            helper = _load("plugins/kanban-honest-done/acceptance.py", "_ro_guard_missing")._ro_connect
             with self.assertRaises(sqlite3.OperationalError):
                 helper(missing, timeout=1)
             self.assertFalse(missing.exists())

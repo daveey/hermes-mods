@@ -8,10 +8,7 @@
  *          across every board, in todo / ready / running / scheduled / blocked / review / triage
  *          — the same cards the sidebar row's kanban counts cover
  *          (`/api/session-kanban-tasks?ids=<lineage>`; older backends: a scan of the
- *          current `/api/plugins/kanban/board` for cards the lineage created),
- *          plus linked cards on OTHER gateways from this gateway's hermes-hub
- *          replica (`/api/plugins/hub-sync/session-links/<id>`; marked with the
- *          owner gateway + sync age; absent plugin or hub down → none)
+ *          current `/api/plugins/kanban/board` for cards the lineage created)
  *   ▣ box  rented machines linked to this session (or an ancestor in its lineage)
  *          by the compute-rentals plugin's local registry
  *          (`/api/plugins/compute-rentals/inventory`, polled every 30 s; absent → no chips; while the
@@ -130,15 +127,9 @@ const missingView = (reason, extra = {}) => ({
 
 const classOf = c => c || 'sidebar'
 
-/** No observations array. A hermes-hub replica row (current producer, but a replica is not source evidence) says so
- *  and ages from the card's own last activity (source clock; never `synced_at`, a copy time). Anything else is an
- *  older producer. Both are explicit unknown, never certain running. */
-export const REPLICA_REASON = 'hub_replica_not_source_evidence'
-export function unobservedView(chip, nowSec) {
-  const lastKnown = chip?.kind === 'kanban' ? str(chip.state) || null : null
-  if (!chip?.replica) return missingView('producer_sent_no_observations')
-  const at = Number(chip.activityAt)
-  return missingView(REPLICA_REASON, { lastKnown, ageSec: at > 0 && Number.isFinite(at) ? Math.max(0, nowSec - at) : null })
+/** No observations array: older producer without structured execution observations. */
+export function unobservedView() {
+  return missingView('producer_sent_no_observations')
 }
 
 /** One record -> view. */
@@ -421,65 +412,151 @@ export function sessionTaskChips(tasks, route) {
   return byRank(out)
 }
 
-function syncedAgo(at) {
-  const t = Number(at)
-  if (!t) return 'never synced'
-  const s = Math.max(0, Date.now() / 1000 - t)
-  if (s < 60) return 'synced just now'
-  if (s < 3600) return `synced ${Math.floor(s / 60)}m ago`
-  if (s < 86_400) return `synced ${Math.floor(s / 3600)}h ago`
-  return `synced ${Math.floor(s / 86_400)}d ago`
-}
-
-/** hermes-hub replica rows (`/api/plugins/hub-sync/session-links`): cards this
- *  lineage created/shepherds on OTHER gateways. The gateway's own cards come
- *  from the live route, so `local` rows are dropped; everything is keyed by
- *  gateway + profile + board + id (the same id can exist on multiple owners).
- *  `liveKeys`: `${gateway}:${profile}:${board}:${id}` already listed live. */
 export const taskKey = (gateway, board, id, profile) => `${str(gateway)}:${str(profile) || '?'}:${str(board) || 'default'}:${str(id)}`
 
-export function hubLinkChips(tasks, liveKeys = new Set()) {
-  const seen = new Set()
-  const out = []
-  for (const t of Array.isArray(tasks) ? tasks : []) {
-    const reported = str(t?.status)
-    const status = t?.unfinished && !KANBAN_ACTIVE.has(reported) ? 'unknown' : reported
-    const gateway = str(t?.gateway)
-    const board = str(t?.board) || 'default'
-    if (!t?.id || t.local || !gateway || (!KANBAN_ACTIVE.has(status) && status !== 'unknown')) continue
-    const k = taskKey(gateway, board, t.id, t.profile)
-    if (liveKeys.has(k) || seen.has(k)) continue
-    seen.add(k)
-    const chip = taskChip(t, status)
-    out.push({ ...chip, replica: true, syncedAt: Number(t.synced_at) || null, key: `kb:${k}`, gateway, board, title: `${chip.title}\non ${gateway} · ${syncedAgo(t.synced_at)} (hermes-hub replica)` })
-  }
-  return byRank(out)
-}
-
-/** Last-known remote chips, marked stale, for when the hub answer is missing:
- *  never "no tasks" just because the hub (or hub-sync) is down. */
+/** Last-known chips, marked stale, when a fresh task read fails. */
 export function staleChips(chips) {
-  return (chips || []).map(c => (c.stale ? c : { ...c, stale: true, title: `${c.title}\n(last known — hermes-hub replica unavailable)` }))
+  return (chips || []).map(c => (c.stale ? c : { ...c, stale: true, title: `${c.title}\n(last known — task status unavailable)` }))
 }
 
-const HUB_NAMES_KEY = 'hermes.desktop.hubGatewayNames.v1' // connection id -> hub gateway name (core store/hub-sync.ts)
+const GATEWAY_ALIASES_KEY = 'hermes.sessionTasks.gatewayAliases.v1'
+const GATEWAY_ALIAS_TTL_MS = 10 * 60_000
+const GATEWAY_ALIAS_RETRY_MS = 60_000
+const gatewayAliases = new Map() // connection id -> { at, ttl, gateway, names }
+let gatewayAliasesLoaded = false
+let gatewayDiscoveryInflight = null
 
-/** Registry connection id of a hub gateway name, from the map core learns. */
-export function connectionForHubGateway(gateway, storage = typeof localStorage !== 'undefined' ? localStorage : null) {
+const normGatewayName = v => str(v).trim().toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '')
+
+function hostNamesFromUrl(rawUrl) {
   try {
-    const map = JSON.parse(storage?.getItem(HUB_NAMES_KEY) || '{}')
-    return Object.keys(map).find(id => map[id] === gateway) || null
+    const h = new URL(str(rawUrl)).hostname.toLowerCase()
+    if (!h || h === 'localhost' || h === '127.0.0.1' || h === '::1' || h === '[::1]') return []
+    return [...new Set([normGatewayName(h.split('.')[0]), normGatewayName(h)].filter(Boolean))]
   } catch {
-    return null
+    return []
   }
 }
 
-// A card on another gateway opens in the Kanban drawer on its owner (the board
-// falls back to the hub replica when that gateway is unreachable).
+function loadGatewayAliases() {
+  if (gatewayAliasesLoaded) return
+  gatewayAliasesLoaded = true
+  try {
+    const raw = JSON.parse(storage()?.getItem(GATEWAY_ALIASES_KEY) || '{}')
+    for (const [id, entry] of Object.entries(raw || {})) {
+      if (!id || !entry) continue
+      const arr = Array.isArray(entry) ? entry : entry.names
+      const gateway = !Array.isArray(entry) ? normGatewayName(entry.gateway) : ''
+      const names = [...new Set([...(gateway ? [gateway] : []), ...(Array.isArray(arr) ? arr : []).map(normGatewayName)].filter(Boolean))]
+      if (names.length) gatewayAliases.set(id, { at: 0, ttl: 0, gateway, names })
+    }
+  } catch {
+    // corrupt or unavailable: discover live
+  }
+}
+
+function saveGatewayAliases() {
+  try {
+    const out = {}
+    for (const [id, v] of gatewayAliases) {
+      if (v?.names?.length) out[id] = { ...(v.gateway ? { gateway: v.gateway } : {}), names: v.names }
+    }
+    storage()?.setItem(GATEWAY_ALIASES_KEY, JSON.stringify(out))
+  } catch {
+    // quota or unavailable: memory map still serves this window
+  }
+}
+
+function mergeGatewayAlias(connectionId, alias) {
+  const id = str(connectionId).trim()
+  const slug = normGatewayName(alias)
+  if (!id || !slug) return false
+  loadGatewayAliases()
+  const prev = gatewayAliases.get(id)
+  if (prev?.names?.includes(slug)) return false
+  const names = [...new Set([...(prev?.names || []), slug])]
+  gatewayAliases.set(id, { at: prev?.at || 0, ttl: prev?.ttl || 0, gateway: prev?.gateway || '', names })
+  saveGatewayAliases()
+  return true
+}
+
+export function resetGatewayAliasesForTests() {
+  gatewayAliases.clear()
+  gatewayAliasesLoaded = false
+  gatewayDiscoveryInflight = null
+}
+
+function configuredGateways() {
+  try {
+    const rows = host.state?.gateways?.get?.()
+    return Array.isArray(rows) ? rows.filter(x => x && x.id) : []
+  } catch {
+    return []
+  }
+}
+
+function uniqueGatewayId(list, pred) {
+  const hits = list.filter(pred)
+  return hits.length === 1 ? hits[0].id : null
+}
+
+/** Registry connection id of a gateway name, resolved from Desktop's configured gateways and discovered backend aliases. */
+export function connectionForHubGateway(gateway, gateways) {
+  const g = str(gateway).trim()
+  if (!g) return null
+  loadGatewayAliases()
+  const rows = gateways === undefined ? configuredGateways() : gateways
+  const list = Array.isArray(rows) ? rows.filter(x => x && x.id) : []
+  if (!list.length) return null
+  const low = g.toLowerCase()
+  const slug = normGatewayName(g)
+  const exactId = list.find(x => String(x.id).toLowerCase() === low)
+  if (exactId) return exactId.id
+  if (slug) {
+    const slugId = uniqueGatewayId(list, x => normGatewayName(x.id) === slug)
+    if (slugId) return slugId
+    const byRegistry = uniqueGatewayId(list, x => {
+      const reg = normGatewayName(x.gateway) || gatewayAliases.get(x.id)?.gateway || ''
+      return reg === slug
+    })
+    if (byRegistry) return byRegistry
+    const byAlias = uniqueGatewayId(list, x => {
+      const entry = gatewayAliases.get(x.id)
+      const inline = [
+        x.gateway, x.device, x.hostname,
+        ...(Array.isArray(x.aliases) ? x.aliases : []),
+        ...hostNamesFromUrl(x.url)
+      ].flatMap(v => {
+        const s = str(v).trim()
+        return s ? [normGatewayName(s.split('.')[0]), normGatewayName(s)] : []
+      }).filter(Boolean)
+      return new Set([...(entry?.names || []), ...inline]).has(slug)
+    })
+    if (byAlias) return byAlias
+  }
+  const byExactLabel = uniqueGatewayId(list, x => str(x.label).trim().toLowerCase() === low)
+  if (byExactLabel) return byExactLabel
+  if (slug) {
+    const bySlugLabel = uniqueGatewayId(list, x => normGatewayName(x.label) === slug)
+    if (bySlugLabel) return bySlugLabel
+  }
+  if (low === 'hub' || low === 'hermes-hub') {
+    return list.find(x => x.id === 'hermes-hub')?.id ||
+      uniqueGatewayId(list, x => x.kind !== 'local' && /\bhub\b/i.test(`${x.id} ${x.label || ''}`))
+  }
+  if (low === 'local' || slug === 'this-device') {
+    const loc = list.find(x => x.kind === 'local')
+    return loc ? loc.id : null
+  }
+  return null
+}
+
+// A card on another gateway opens in the Kanban drawer on its owner.
 function openQualifiedTask(chip) {
   const open = typeof window !== 'undefined' ? window.__hermesKanbanOpenTask : null
-  const connection = chip.connectionId
-  if (typeof open !== 'function' || !connection || !chip.profile || !open.supportsQualifiedOwners) return false
+  const gw = str(chip?.gateway || chip?.gatewayId).trim()
+  const connection = chip?.connectionId || (gw ? connectionForHubGateway(gw) : null)
+  if (typeof open !== 'function' || !connection || !chip?.profile || !open.supportsQualifiedOwners) return false
   return open(chip.id, chip.board, connection, chip.profile) !== false
 }
 
@@ -774,6 +851,119 @@ export function touchFeed(connectionId, profile = 'default', sessions = [], at =
   if (n) saveCacheSoon()
   return n
 }
+function backfillChipList(chips) {
+  let changed = false
+  const next = (chips || []).map(c => {
+    if (!c || c.kind !== 'kanban' || c.connectionId) return c
+    const gw = str(c.gateway || c.gatewayId).trim()
+    if (!gw) return c
+    const connectionId = connectionForHubGateway(gw)
+    if (!connectionId) return c
+    changed = true
+    return { ...c, connectionId }
+  })
+  return { changed, chips: changed ? next : chips }
+}
+
+function backfillGatewayConnections() {
+  const k = backfillChipList(kanbanCache)
+  if (k.changed) kanbanCache = k.chips
+  for (const [kScope, chips] of taskReadCache) {
+    const r = backfillChipList(chips)
+    if (r.changed) taskReadCache.set(kScope, r.chips)
+  }
+  let cacheChanged = false
+  for (const [scope, entry] of chipCache) {
+    if (!entry || !Array.isArray(entry.kanban)) continue
+    const c = backfillChipList(entry.kanban)
+    if (c.changed) {
+      chipCache.set(scope, { ...entry, kanban: c.chips })
+      cacheChanged = true
+    }
+  }
+  if (cacheChanged) saveCacheSoon()
+  const s = backfillChipList(snapshot.chips)
+  if (s.changed) {
+    snapshot = { ...snapshot, chips: s.chips }
+    emit()
+  }
+}
+
+function needsGatewayDiscovery(conns = configuredGateways(), nowMs = Date.now()) {
+  if (!conns.length) return false
+  loadGatewayAliases()
+  return conns.some(c => {
+    const hit = gatewayAliases.get(c.id)
+    return !hit || !hit.at || nowMs - hit.at >= hit.ttl
+  })
+}
+
+export async function discoverGatewayAliases({ force = false } = {}) {
+  const conns = configuredGateways()
+  if (!conns.length) return false
+  const bridge = typeof window !== 'undefined' ? window.hermesDesktop?.api : null
+  if (typeof bridge !== 'function') return false
+  if (!force && !needsGatewayDiscovery(conns)) return false
+  if (gatewayDiscoveryInflight) return gatewayDiscoveryInflight
+  gatewayDiscoveryInflight = (async () => {
+    loadGatewayAliases()
+    const registryRows = await safe(() => host.connections?.(), null)
+    const urlById = new Map(
+      (Array.isArray(registryRows) ? registryRows : [])
+        .filter(r => r && r.id && r.url)
+        .map(r => [r.id, r.url])
+    )
+    let learned = false
+    await Promise.all(conns.map(async c => {
+      const hit = gatewayAliases.get(c.id)
+      const now = Date.now()
+      if (!force && hit && hit.at && now - hit.at < hit.ttl) return
+      const ping = await safe(() => api('/api/plugins/session-mentions/ping', c.id, 3_000), null)
+      let stats = null
+      if (!ping || (!str(ping.device).trim() && !str(ping.gateway).trim())) {
+        stats = await safe(() => api('/api/system/stats', c.id, 3_000), null)
+      }
+      const hostRaw = str(stats?.hostname).trim()
+      const hostShort = hostRaw ? hostRaw.split('.')[0] : ''
+      const urlNames = hostNamesFromUrl(c.url || urlById.get(c.id))
+      if (!ping && !stats) {
+        const fallback = [...new Set([...(hit?.names || []), ...urlNames])]
+        const prevNames = hit?.names || []
+        if (fallback.length !== prevNames.length || fallback.some((n, i) => n !== prevNames[i])) learned = true
+        gatewayAliases.set(c.id, { at: Date.now(), ttl: GATEWAY_ALIAS_RETRY_MS, gateway: hit?.gateway || '', names: fallback })
+        return
+      }
+      const gw = normGatewayName(ping?.gateway)
+      const discovered = [...new Set([
+        gw,
+        normGatewayName(ping?.device),
+        ...(Array.isArray(ping?.aliases) ? ping.aliases : []).map(normGatewayName),
+        normGatewayName(hostShort),
+        normGatewayName(hostRaw),
+        ...urlNames
+      ].filter(Boolean))]
+      const prevNames = hit?.names || []
+      if (gw !== (hit?.gateway || '') || discovered.length !== prevNames.length || discovered.some((n, i) => n !== prevNames[i])) {
+        learned = true
+      }
+      gatewayAliases.set(c.id, {
+        at: Date.now(),
+        ttl: discovered.length ? GATEWAY_ALIAS_TTL_MS : GATEWAY_ALIAS_RETRY_MS,
+        gateway: gw,
+        names: discovered
+      })
+    }))
+    if (learned) {
+      saveGatewayAliases()
+      backfillGatewayConnections()
+    }
+    return learned
+  })().finally(() => {
+    gatewayDiscoveryInflight = null
+  })
+  return gatewayDiscoveryInflight
+}
+
 /** Take one pushed bundle (`tasks` = /api/session-kanban-tasks rows, `lineage` = the chat and its ancestors). */
 export function ingestFeed({ connectionId, profile = 'default', session, lineage, tasks, trusted = true } = {}) {
   if (!connectionId || !session || !Array.isArray(tasks)) return false
@@ -781,6 +971,9 @@ export function ingestFeed({ connectionId, profile = 'default', session, lineage
   const route = { connectionId, profile }
   const scope = JSON.stringify([connectionId, profile, session])
   const chips = sessionTaskChips(tasks, route)
+  if (chips.some(c => c.kind === 'kanban' && !c.connectionId && (c.gateway || c.gatewayId)) && needsGatewayDiscovery()) {
+    void discoverGatewayAliases()
+  }
   // Seed the same owner/lineage read cache used by polling and background warming.
   const idsForDisplay = Array.isArray(lineage) && lineage.length ? lineage : [session]
   if (trusted) taskReadCache.set(taskReadKey(route, idsForDisplay), chips)
@@ -818,8 +1011,6 @@ let rerun = false
 
 const emit = () => subs.forEach(fn => fn(snapshot))
 
-// Last good hub answer for the focused lineage (shown stale while the hub is unreachable).
-let hubLinkCache = { session: null, chips: [] }
 const taskReadCache = new Map()
 const taskReadKey = (route, ids) => JSON.stringify([route.connectionId || '', route.profile, [...ids].sort()])
 
@@ -859,57 +1050,28 @@ export async function loadKanban(ids, route = focusedRoute()) {
     () => read(`/api/session-kanban-tasks?ids=${encodeURIComponent([...ids].join(','))}`),
     null
   )
-  let live = null
   if (list && Array.isArray(list.tasks)) {
     rememberRows(route, ids, list.tasks)
-    live = sessionTaskChips(list.tasks, route)
+    if (
+      list.tasks.some(t => t?.gateway && !t?.connectionId && !connectionForHubGateway(t.gateway)) &&
+      needsGatewayDiscovery()
+    ) {
+      await discoverGatewayAliases()
+    }
+    const live = sessionTaskChips(list.tasks, route)
     taskReadCache.set(cacheScope, live)
-    // Authoritative projections include remote obligations and releases.
-    // Replica inventory must not add back released or unrelated tasks.
-    hubLinkCache = { session: cacheScope, chips: [] }
     return live
-  } else {
-    const board = await safe(() => read('/api/plugins/kanban/board'), null)
-    const known = taskReadCache.has(cacheScope)
-    const previous = known ? staleChips(taskReadCache.get(cacheScope)) : []
-    const fallback = !known && board ? kanbanChips(board, ids, route) : []
-    const seen = new Set(previous.map(c => c.key))
-    // A readable legacy board cannot establish that the origin ledger is empty.
-    live = [...previous, ...fallback.filter(c => !seen.has(c.key)), {
-      key: `kb-status:${cacheScope}`, kind: 'kanban-status', state: 'unknown', stale: true,
-      label: 'Task status unavailable', title: 'Could not read authoritative session tasks; work may still be unfinished.'
-    }]
-    // Preserve the last authoritative set, including absence after release.
-    // An outage adds uncertainty, not replica resurrection of released work.
-    if (known) return live
   }
-  // Linked cards on other gateways, from this gateway's hermes-hub replica
-  // (hub-sync plugin). Absent plugin / hub down → no extra chips.
-  const [first, ...rest] = [...ids]
-  const hub = first
-    ? await safe(
-        () => read(`/api/plugins/hub-sync/session-links/${encodeURIComponent(first)}?ids=${encodeURIComponent(rest.join(','))}&origin_profile=${encodeURIComponent(route.profile || '')}`, 4_000),
-        null
-      )
-    : null
-  let remote
-  if (hub && hub.available !== false && Array.isArray(hub.tasks)) {
-    // Older plugins do not qualify the origin join. Keep their discovery rows
-    // visible as unknown, but never manufacture a clickable owner from them.
-    const rows = hub.qualified_origins === true && hub.origin_profile === route.profile
-      ? hub.tasks : hub.tasks.map(t => ({ ...t, profile: null, connectionId: null, status: 'unknown' }))
-    remote = hubLinkChips(rows)
-    hubLinkCache = { session: cacheScope, chips: remote }
-  } else {
-    remote = first && hubLinkCache.session === cacheScope ? staleChips(hubLinkCache.chips) : []
-  }
-  if (!live && !remote.length) return null
-  const seen = new Set()
-  return [...(live || []), ...remote].filter(chip => {
-    if (seen.has(chip.key)) return false
-    seen.add(chip.key)
-    return true
-  })
+  const board = await safe(() => read('/api/plugins/kanban/board'), null)
+  const known = taskReadCache.has(cacheScope)
+  const previous = known ? staleChips(taskReadCache.get(cacheScope)) : []
+  const fallback = !known && board ? kanbanChips(board, ids, route) : []
+  const seen = new Set(previous.map(c => c.key))
+  // A readable legacy board cannot establish that the origin ledger is empty.
+  return [...previous, ...fallback.filter(c => !seen.has(c.key)), {
+    key: `kb-status:${cacheScope}`, kind: 'kanban-status', state: 'unknown', stale: true,
+    label: 'Task status unavailable', title: 'Could not read authoritative session tasks; work may still be unfinished.'
+  }]
 }
 
 function focusedProfile() {
@@ -938,10 +1100,14 @@ export function sharedInventory(connectionId, profile, nowMs = Date.now(), maxAg
 async function loadMachines(ids) {
   const profile = focusedProfile()
   if (!profile) return []
+  const conn = activeConnection()
   const ambient = (() => { try { return host.state.profile?.get?.() || 'default' } catch { return 'default' } })()
-  const inv = sharedInventory(activeConnection(), ambient) ||
+  const inv = sharedInventory(conn, ambient) ||
     await safe(() => api('/api/plugins/compute-rentals/inventory?session_id=&profile=&gateway_id='), null)
   if (!inv || !Array.isArray(inv.machines)) return null
+  if (conn && str(inv.gateway_id).trim() && mergeGatewayAlias(conn, str(inv.gateway_id))) {
+    backfillGatewayConnections()
+  }
   return machineChips(inv.machines, { gatewayId: str(inv.gateway_id), profile, ids })
 }
 
@@ -978,13 +1144,10 @@ export async function warm({ connectionId, profile = 'default', session } = {}) 
   if (!connectionId || !session) return false
   const ids = await lineageIds(session, connectionId, profile)
   if (ids.incomplete) return false
-  const keepHub = hubLinkCache // the focused chat's last good hub answer must survive a warm of another chat
-  try {
-    const chips = await loadKanban(ids, { connectionId, profile })
-    if (!chips || chips.some(c => c.kind === 'kanban-status' || c.stale)) return false
-    rememberChips(JSON.stringify([connectionId, profile, session]), chips, undefined)
-    return true
-  } finally { hubLinkCache = keepHub }
+  const chips = await loadKanban(ids, { connectionId, profile })
+  if (!chips || chips.some(c => c.kind === 'kanban-status' || c.stale)) return false
+  rememberChips(JSON.stringify([connectionId, profile, session]), chips, undefined)
+  return true
 }
 
 let focusGeneration = 0
@@ -1278,6 +1441,7 @@ function scheduleRpcRefresh(delay = RPC_EVENT_DEBOUNCE_MS) {
 
 /** The gateway socket's state changed (reconnect, drop): the chat's work-source epoch moved with it. */
 export function onGatewayState() {
+  void discoverGatewayAliases()
   rpcDirty = true
   scheduleRpcRefresh()
 }
@@ -1365,6 +1529,9 @@ export default {
     try { lastGateway = host.state.gateway?.get?.() } catch {}
     const onGateway = v => { const now = typeof v === 'string' ? v : host.state.gateway?.get?.(); if (now !== lastGateway) { lastGateway = now; onGatewayState() } }
     offEvents.push(host.state.gateway?.listen?.(onGateway) || host.state.gateway?.subscribe?.(onGateway))
+    const onGateways = () => { void discoverGatewayAliases() }
+    offEvents.push(host.state.gateways?.listen?.(onGateways) || host.state.gateways?.subscribe?.(onGateways))
+    void discoverGatewayAliases()
     const surface = { version: 'wait-visible-v1', get snapshot() { return snapshot }, refresh, subscribe, openTaskChip, lineageIds, focusedRoute, warm, cachedSnapshot, ingestFeed, touchFeed, feedFresh, kanbanRows, activityLabel, connectionForHubGateway }
     const dispose = () => {
       for (const stop of stops) stop?.()

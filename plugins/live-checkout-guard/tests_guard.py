@@ -692,7 +692,7 @@ def test_shared_heredoc_block_is_byte_identical():
     plugins = Path(__file__).resolve().parents[1]
     start, end = "# ---- heredoc bodies, comments, partial lexing", "# ---- end of the shared heredoc block"
     blocks = {}
-    for rel in ["live-checkout-guard/guard.py", "mac-heavy-guard/guard.py"]:
+    for rel in ["live-checkout-guard/guard.py", "tailnet/heavy_classifier.py"]:
         src = (plugins / rel).read_text()
         blocks[rel] = src[src.index(start):src.index(end)]
     assert len(set(blocks.values())) == 1, sorted(blocks)
