@@ -754,14 +754,15 @@ def row_health(row, view, bundle, section):
     }
 
 
-def session_momentum(sections, rows_by_key, bundle):
+def session_momentum(sections, rows_by_key, bundle, row_health_map=None):
     """Additive session-level progress & health summary for the panel header."""
     done_count = len(sections['done'])
     open_sections = ('needs_you', 'stuck', 'running', 'waiting', 'ready')
     open_rows = [v for s in open_sections for v in sections[s]]
     open_count = len(open_rows)
-    looping = sum(1 for v in open_rows if obj(v.get('health')).get('state') == 'looping')
-    stalled = sum(1 for v in open_rows if obj(v.get('health')).get('state') in ('quiet', 'unknown', 'stuck'))
+    hmap = row_health_map or {}
+    looping = sum(1 for v in open_rows if obj(hmap.get(v['key']) or v.get('health')).get('state') == 'looping')
+    stalled = sum(1 for v in open_rows if obj(hmap.get(v['key']) or v.get('health')).get('state') in ('quiet', 'unknown', 'stuck'))
     timestamps = []
     for row in bundle.get('done') or []:
         if isinstance(row, dict):
@@ -782,6 +783,33 @@ def session_momentum(sections, rows_by_key, bundle):
         'stalled': stalled,
         'needs_you': len(sections['needs_you']),
         'running': len(sections['running']),
+    }
+
+
+def panel_health(bundle, reduced):
+    """Compute additive sidecar health & momentum from a bundle and its reduced PanelModel v1.
+    Kept outside PanelModel v1's frozen wire shape so shadow/golden parity is untouched."""
+    bundle = obj(bundle)
+    sections = obj(obj(reduced).get('sections'))
+    rows_by_key = {}
+    for row in bundle.get('tasks') or []:
+        if isinstance(row, dict) and row.get('id'):
+            r = dict(row)
+            r.setdefault('gateway', bundle.get('gateway') if not r.get('remote') and r.get('source') != 'replica' else None)
+            r.setdefault('profile', bundle.get('profile'))
+            r.setdefault('board', 'default')
+            rows_by_key[key(r)] = r
+    health_by_key = {}
+    for sec in ('needs_you', 'stuck', 'running', 'waiting', 'ready'):
+        for view in sections.get(sec) or []:
+            if not isinstance(view, dict) or not view.get('key'):
+                continue
+            src = rows_by_key.get(view['key']) or view
+            health_by_key[view['key']] = row_health(src, view, bundle, sec)
+    norm_sections = {s: list(sections.get(s) or []) for s in SECTIONS}
+    return {
+        'rows': health_by_key,
+        'momentum': session_momentum(norm_sections, rows_by_key, bundle, health_by_key),
     }
 
 
@@ -2261,20 +2289,11 @@ def reduce_panel(bundle, *, now, requests=None, subagents=None, processes=None, 
             detail = obj(owned_card(view, bundle).get('detail')) if view.get('kind') == 'blocker' else {}
             source_row = {**obj(detail.get('task')), **view}
         view['blocker'], view['waiting_since'] = waiting_blocker(source_row, view, bundle, now, wire=wire, requests=requests)
-    for sec in ('needs_you', 'stuck', 'running', 'waiting', 'ready'):
-        for view in sections[sec]:
-            source_row = rows_by_key.get(view['key'])
-            if source_row is None and view['key'] in runtime_rows_by_key:
-                source_row = {**runtime_rows_by_key[view['key']], **view}
-            if source_row is None:
-                source_row = view
-            view['health'] = row_health(source_row, view, bundle, sec)
     outcome = obj(bundle.get('outcome_json') or bundle.get('outcome'))
     status = published_status(outcome)
     sections['needs_you'].extend(_control_asks.project(status, bundle, requests, now=now))
     counts = {s: len(sections[s]) for s in SECTIONS}
     pips = [pip for s in SECTIONS for pip in section_pips(s, sections[s])]
-    momentum = session_momentum(sections, rows_by_key, bundle)
     # Every waiting row waits on CI or a deploy: the header dot paints light blue (live authority only).
     delivery = counts['waiting'] > 0 and all(v.get('wait_kind') for v in sections['waiting'])
     wait_kind = 'agent' if any(v.get('wait_kind') == 'agent' for v in sections['waiting']) else next((v.get('wait_kind') for v in sections['waiting']), None)
@@ -2290,7 +2309,7 @@ def reduce_panel(bundle, *, now, requests=None, subagents=None, processes=None, 
     state = status['kind'] if status else derived
     label = header_label(state, status)
     source = 'canonical' if status else 'derived'
-    header = {'state': state, 'status': status, 'source': source, 'label': label, 'counts': counts, 'pips': pips, 'momentum': momentum}
+    header = {'state': state, 'status': status, 'source': source, 'label': label, 'counts': counts, 'pips': pips}
     if aged_keys:
         header['attention'] = 'triage_overdue'
         header['label'] = 'overdue triage · ' + label

@@ -391,7 +391,9 @@ class Feed:
         out = wire_bundle(bundle)
         if isinstance(out.get('model'), dict):
             model = out['model']
-            out = {**out, 'model': {**model,
+            health_fn = getattr(_model(), 'panel_health', None)
+            extra = {'panel_health': health_fn(bundle, model)} if callable(health_fn) else {}
+            out = {**out, **extra, 'model': {**model,
                 'freshness': {'trusted': bool(fresh), 'computed_at': bundle['computed_at'],
                               'ttl_s': self.full_every_s}}}
         return out

@@ -57,7 +57,11 @@ def test_looping_and_recent_events_from_failures():
     )
     m = model.reduce_panel(b, now=NOW, wire=True)
     row = m['sections']['waiting'][0]
-    h = row['health']
+    # PanelModel v1 wire shape stays untouched (sidecar health lives in panel_health)
+    assert 'health' not in row
+    assert 'momentum' not in m['header']
+    ph = model.panel_health(b, m)
+    h = ph['rows'][row['key']]
     assert h['state'] == 'looping'
     assert '3 failed' in h['label']
     assert h['failed_runs'] == 3
@@ -67,7 +71,7 @@ def test_looping_and_recent_events_from_failures():
     # Newest first, heartbeat skipped
     assert h['recent_events'][0]['at'] == NOW - 100
     assert all('heartbeat' not in e['summary'].lower() for e in h['recent_events'])
-    mom = m['header']['momentum']
+    mom = ph['momentum']
     assert mom['done'] == 1
     assert mom['open'] == 1
     assert mom['total'] == 2
@@ -104,7 +108,8 @@ def test_ci_cycles_trigger_looping():
         },
     )
     m = model.reduce_panel(b, now=NOW, wire=True)
-    h = m['sections']['waiting'][0]['health']
+    row = m['sections']['waiting'][0]
+    h = model.panel_health(b, m)['rows'][row['key']]
     assert h['state'] == 'looping'
     assert h['ci_cycles'] == 3
     assert '3 cycles' in h['label']
@@ -126,7 +131,8 @@ def test_probe_unknown_and_revision_stability():
     m1 = model.reduce_panel(b, now=NOW, wire=True)
     m2 = model.reduce_panel(b, now=NOW + 15, wire=True)
     row = m1['sections']['waiting'][0]
-    assert row['health']['state'] == 'unknown'
-    assert row['health']['label'] == 'Probe unknown'
-    assert m1['header']['momentum']['stalled'] == 1
+    ph = model.panel_health(b, m1)
+    assert ph['rows'][row['key']]['state'] == 'unknown'
+    assert ph['rows'][row['key']]['label'] == 'Probe unknown'
+    assert ph['momentum']['stalled'] == 1
     assert m1['revision'] == m2['revision']

@@ -202,9 +202,14 @@ export function ingestBundle(connectionId, profile, b, version = null) {
     if (modelVersions.size > MODEL_CACHE_MAX) modelVersions.delete(modelVersions.keys().next().value)
   }
   modelCache.delete(scope)
+  healthCache.delete(scope)
   if (validModel(b.model)) {
     modelCache.set(scope, b.model)
     if (modelCache.size > MODEL_CACHE_MAX) modelCache.delete(modelCache.keys().next().value)
+    if (b.panel_health && typeof b.panel_health === 'object') {
+      healthCache.set(scope, b.panel_health)
+      if (healthCache.size > MODEL_CACHE_MAX) healthCache.delete(healthCache.keys().next().value)
+    }
   }
   // Card chips consume the same final display model; raw tasks provide identity only.
   tasksBridge()?.ingestFeed?.({ connectionId, profile, session: b.session,
@@ -507,6 +512,7 @@ export async function feedFocus(route, { wait = ms => new Promise(r => setTimeou
 
 // Hub PanelModel v1 presentation and owner-qualified decisions.
 const modelCache = new Map() // exact connection/profile/stored-session scope
+const healthCache = new Map() // exact scope -> additive bundle.panel_health sidecar
 const modelSubs = new Set()
 const modelChanged = () => modelSubs.forEach(fn => fn())
 export const cachedModel = route => modelCache.get(routeKey(route)) || null
@@ -866,8 +872,9 @@ const SLOW_CI_WAIT_S = 45 * 60
 const OVERDUE_CI_WAIT_S = 2 * 3600
 
 /** Structural row health + live elapsed wait anomaly detection (never regexes prose). */
-export function rowAnomaly(row, section, now, deferred = false) {
-  const h = row?.health && typeof row.health === 'object' ? row.health : {}
+export function rowAnomaly(row, section, now, deferred = false, sidecarHealth = null) {
+  const h = (row?.health && typeof row.health === 'object') ? row.health
+    : (sidecarHealth && typeof sidecarHealth === 'object') ? sidecarHealth : {}
   const attempts = Array.isArray(h.attempts) ? h.attempts : []
   const recentEvents = Array.isArray(h.recent_events) ? h.recent_events : []
   const baseState = str(h.state) || 'ok'
@@ -999,7 +1006,7 @@ function ResolveNoteBox({ resolving, onResolve }) {
   })
 }
 
-export function renderModel(model, { onChoose, onReply, onRetry, onAction, onResolve, onResolveBatch, expandedKeys = null, onToggleExpand = null, resolvingKeys = null, filterMode = 'all', onFilterChange = null, decisionStatus = () => null, onCheck, collapsed = false, onToggle, now = Date.now() / 1000, vouched = null, currentSession = null, companion = null, pausedLanes = [] } = {}) {
+export function renderModel(model, { onChoose, onReply, onRetry, onAction, onResolve, onResolveBatch, panelHealth = null, expandedKeys = null, onToggleExpand = null, resolvingKeys = null, filterMode = 'all', onFilterChange = null, decisionStatus = () => null, onCheck, collapsed = false, onToggle, now = Date.now() / 1000, vouched = null, currentSession = null, companion = null, pausedLanes = [] } = {}) {
   if (!validModel(model)) return companionFrame(companion)
   model = expireNativeWaits(expireDiagnostics(model, now), now, vouched)
   // Spec: hidden when there is neither open work nor finished history.
@@ -1129,6 +1136,7 @@ export function renderModel(model, { onChoose, onReply, onRetry, onAction, onRes
       ] })
     ] }, row.key))
   }
+  const rowHealthFor = row => panelHealth?.rows?.[row?.key] || null
   const isExpanded = key => !!(expandedKeys && (typeof expandedKeys.has === 'function' ? expandedKeys.has(key) : expandedKeys.includes?.(key)))
   const isResolving = key => !!(resolvingKeys && (typeof resolvingKeys.has === 'function' ? resolvingKeys.has(key) : resolvingKeys.includes?.(key)))
 
@@ -1252,7 +1260,7 @@ export function renderModel(model, { onChoose, onReply, onRetry, onAction, onRes
     // feed-lag expiry alone (client_stale) keeps the running facts (t_ac5b75b41785415c).
     const runUnknown = b.kind === 'RUNNING' && !!b.last_known && !b.client_stale
     const deferred = !runUnknown && isDeferredWait(row, displayNow)
-    const anom = rowAnomaly(row, 'waiting', displayNow, deferred)
+    const anom = rowAnomaly(row, 'waiting', displayNow, deferred, rowHealthFor(row))
     const compactNestedCard = isNestedChild && b.kind === 'CARD' && !historical && !deferred && anom.state === 'ok'
     const color = historical ? 'var(--muted-foreground)' : deferred ? SECTION_COLOR.waiting : b.kind === 'YOU' ? ALERT_TEXT : b.kind === 'DEPLOY' ? DEPLOY_COLOR
       : ['AGENT', 'RUNNING'].includes(b.kind) ? SECTION_COLOR.running : ['CI', 'PR', 'TIMER', 'CARD'].includes(b.kind) ? DELIVERY_COLOR : SECTION_COLOR.waiting
@@ -1326,7 +1334,7 @@ export function renderModel(model, { onChoose, onReply, onRetry, onAction, onRes
     const compact = section === 'waiting' || section === 'ready'
     const title = plain(row.title) || row.id
     const own = ownCard(row)
-    const anom = rowAnomaly(row, section, now, false)
+    const anom = rowAnomaly(row, section, now, false, rowHealthFor(row))
     const diamond = resolveDiamondBtn(row, section, anom)
     const badges = section === 'done' ? [] : healthBadges(row, anom)
     const eta = section === 'waiting' && deliveryWait(row) && renderWaitEta({ ...row.wait_eta, wait_kind: row.wait_kind }, now,
@@ -1386,7 +1394,7 @@ export function renderModel(model, { onChoose, onReply, onRetry, onAction, onRes
     if (isNestedChild && typeof row.nested_detail === 'string') row.detail = row.nested_detail
     const next = new Set([...visited, raw.key])
     const deferred = section === 'waiting' && isDeferredWait(row, now)
-    const anom = rowAnomaly(row, section, now, deferred)
+    const anom = rowAnomaly(row, section, now, deferred, rowHealthFor(row))
     const isAsk = (section === 'needs_you' && row.kind !== 'blocker') || row.kind === 'overdue'
     return jsxs('div', { 'data-tree-node': row.key, 'data-tree-depth': row.depth || 0,
       'data-tree-parent': row.parent || undefined, children: [
@@ -1412,28 +1420,19 @@ export function renderModel(model, { onChoose, onReply, onRetry, onAction, onRes
       }
     }
   }
-  // Surface looping/overdue/stalled waiting roots at the top of Waiting without changing classification.
-  const waitingRoots = roots.get('waiting')
-  if (waitingRoots.length > 1) {
-    const rank = e => {
-      const a = rowAnomaly(e.row, 'waiting', now, isDeferredWait(e.row, now))
-      return a.state === 'looping' ? 0 : a.state === 'overdue' ? 1 : a.state === 'unknown' ? 2 : a.state === 'slow' ? 3 : 4
-    }
-    waitingRoots.sort((a, b) => rank(a) - rank(b))
-  }
   // Live session momentum & anomaly rollup using mutually exclusive buckets so chip counts
   // and segmented progress bar widths never double-count or exceed 100%.
   const openEntries = entries.filter(e => e.section !== 'done')
   let needsYouCount = 0, liveLooping = 0, liveStalled = 0, healthyRunning = 0, healthyWaiting = 0
   for (const e of openEntries) {
     if (e.section === 'needs_you') { needsYouCount++; continue }
-    const a = rowAnomaly(e.row, e.section, now, e.section === 'waiting' && isDeferredWait(e.row, now))
+    const a = rowAnomaly(e.row, e.section, now, e.section === 'waiting' && isDeferredWait(e.row, now), rowHealthFor(e.row))
     if (a.state === 'looping') liveLooping++
     else if (a.state !== 'ok' || e.section === 'stuck') liveStalled++
     else if (e.section === 'running') healthyRunning++
     else healthyWaiting++
   }
-  const mom = model.header.momentum || {}
+  const mom = model.header.momentum || panelHealth?.momentum || {}
   const doneTotal = Number.isFinite(mom.done) ? mom.done : model.sections.done.length
   const openTotal = openEntries.length
   const allTotal = doneTotal + openTotal
@@ -1443,7 +1442,7 @@ export function renderModel(model, { onChoose, onReply, onRetry, onAction, onRes
   const healthyTotal = healthyRunning + healthyWaiting
   const activeFilter = openTotal >= 4 ? filterMode : 'all'
   const entryNeedsAttention = entry => {
-    const a = rowAnomaly(entry.row, entry.section, now, entry.section === 'waiting' && isDeferredWait(entry.row, now))
+    const a = rowAnomaly(entry.row, entry.section, now, entry.section === 'waiting' && isDeferredWait(entry.row, now), rowHealthFor(entry.row))
     return entry.section === 'needs_you' || entry.section === 'stuck' || a.state !== 'ok'
   }
   const subtreeNeedsAttention = (entry, visited = new Set()) => {
@@ -1557,7 +1556,7 @@ export function renderModel(model, { onChoose, onReply, onRetry, onAction, onRes
       const tallyText = [...tally].map(([kind, count]) => `${count} ${{CARD: 'card', AGENT: 'agent decision', RUNNING: 'running', DEFERRED: 'deferred'}[kind] || kind}`).join(' · ')
       const heading = jsx('h3', { 'data-section': section.replaceAll('_', '-'), style: { display: 'inline', fontSize: 11, fontWeight: 700, letterSpacing: 0.4, textTransform: 'uppercase', margin: 0, color: section === 'needs_you' ? ALERT_TEXT : section === 'stuck' ? SECTION_COLOR.stuck : 'var(--muted-foreground)' }, children: `${label} · ${model.header.counts[section]}${tallyText ? ` · ${tallyText}` : ''}` })
       const stalledInSection = (section === 'stuck' || section === 'waiting')
-        ? visibleRoots.filter(e => !isResolving(e.row.key) && (section === 'stuck' || rowAnomaly(e.row, section, now, isDeferredWait(e.row, now)).state !== 'ok'))
+        ? visibleRoots.filter(e => !isResolving(e.row.key) && (section === 'stuck' || rowAnomaly(e.row, section, now, isDeferredWait(e.row, now), rowHealthFor(e.row)).state !== 'ok'))
         : []
       const batchBtn = onResolveBatch && stalledInSection.length > 1 && jsxs('button', {
         type: 'button', 'data-resolve-all-stalled': section,
@@ -2198,9 +2197,11 @@ export function Panel() {
       })
     }, 90_000)
   }
+  const panelHealth = healthCache.get(scope) || null
   const panel = renderModel(model, {
     companion: companionFor,
     pausedLanes,
+    panelHealth,
     // Cold/legacy cache has no source clock: absence of a heartbeat is not a voucher.
     vouched: feedVouches(route),
     collapsed,
@@ -2215,14 +2216,16 @@ export function Panel() {
       return next
     }),
     onResolve: (row, { section = 'waiting', note = '' } = {}) => {
-      const prompt = buildResolvePrompt(row, { note, section })
+      const enriched = panelHealth?.rows?.[row.key] ? { ...row, health: row.health || panelHealth.rows[row.key] } : row
+      const prompt = buildResolvePrompt(enriched, { note, section })
       void sendResolveToSession(route.session, prompt).then(outcome => {
         if (outcome === 'submitted') markResolving([row.key])
       })
     },
     onResolveBatch: entries => {
       if (!entries?.length) return
-      const prompt = buildBatchResolvePrompt(entries)
+      const enriched = entries.map(e => ({ ...e, row: panelHealth?.rows?.[e.row.key] ? { ...e.row, health: e.row.health || panelHealth.rows[e.row.key] } : e.row }))
+      const prompt = buildBatchResolvePrompt(enriched)
       void sendResolveToSession(route.session, prompt).then(outcome => {
         if (outcome === 'submitted') markResolving(entries.map(e => e.row.key))
       })
