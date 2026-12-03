@@ -353,6 +353,47 @@ def test_receiver_clock_all_kinds_all_points_at_window_edges_admitted(clock):
 
 # Through the actual worker: refusals never POST, never reach VM, and warn once.
 
+def test_production_opener_never_follows_clock_redirect(monkeypatch, caplog):
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    import threading
+    requests = []
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, format, *args): pass
+        def do_HEAD(self):
+            requests.append(('HEAD', self.path))
+            self.send_response_only(301 if self.path == '/v1/metrics' else 200)
+            if self.path == '/v1/metrics':
+                self.send_header('Location', '/elsewhere')
+            self.send_header('Date', DATE)
+            self.send_header('Content-Length', '0')
+            self.end_headers()
+        def do_POST(self):
+            self.rfile.read(int(self.headers['Content-Length']))
+            requests.append(('POST', self.path))
+            self.send_response_only(200)
+            self.send_header('Content-Length', '0')
+            self.end_headers()
+    server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    local = OneShotQueue(maxsize=4)
+    monkeypatch.setattr(exporter, '_queue', local)
+    monkeypatch.setattr(exporter, '_worker', SimpleNamespace(is_alive=lambda: True))
+    caplog.set_level(logging.WARNING, logger=exporter._LOG.name)
+    try:
+        local.put_nowait((f'http://127.0.0.1:{server.server_port}/v1/metrics',
+                          as_body(real_payload(GOOD)), ''))
+        with pytest.raises(Stop):
+            exporter._run()  # Deliberately use the real production opener factory.
+        assert requests == [('HEAD', '/v1/metrics')]
+        assert [r.getMessage() for r in caplog.records if r.name == exporter._LOG.name] == [
+            'OTLP delivery failed; snapshot discarded without retry']
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+
+
 def refusal_cases():
     cases = {}
     for name, dates in DATE_REFUSALS.items():

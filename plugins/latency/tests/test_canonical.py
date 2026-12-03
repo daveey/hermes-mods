@@ -204,6 +204,30 @@ class Canonical(unittest.TestCase):
             self.assertEqual(json.loads(queued[0]), canonical.payload(snap))
             self.assertEqual(len(decode_gauges(canonical.encode(json.loads(queued[0])))[canonical.PREFIX + 'count']), 90)
 
+    def test_json_name_cap_rejects_the_first_byte_over_1026(self):
+        pairs = [(chr(1) * 170 + 'xxxx', chr(1) * 170 + 'xxxxx'),
+                 ('"' * 512, '"' * 511 + chr(1)),
+                 ('\n' * 512, '\n' * 510 + chr(31))]
+        for fit, over in pairs:
+            with self.subTest(over_bytes=len(json.dumps(over).encode())):
+                self.assertEqual(len(json.dumps(fit, ensure_ascii=False).encode()), 1026)
+                self.assertGreater(len(json.dumps(over, ensure_ascii=False).encode()), 1026)
+                self.assertLessEqual(len(over.encode()), 512)
+                row = store_module._bucket(1000)
+                raw, snap = canonical.update(None, [(fit, 'h', row, 1), (over, 'h', row, 1)],
+                                             0, UNTIL, UNTIL)
+                self.assertEqual(list(json.loads(raw)['metrics']), [fit])
+                self.assertEqual(values(snap, 'dropped_series'), [({}, 1)])
+
+    def test_existing_state_checks_bad_name_after_a_fitting_name(self):
+        row = store_module._bucket(1000)
+        raw, _ = canonical.update(None, [('a', 'h', row, 1)], 0, UNTIL, UNTIL)
+        state = json.loads(raw)
+        state['metrics']['zzzz' + chr(1) * 300] = 1
+        with self.assertRaisesRegex(ValueError, 'operator review'):
+            canonical.update(json.dumps(state), [('a', 'h', row, 1)],
+                             0, UNTIL + 60, UNTIL + 60)
+
     def test_json_expanding_names_are_counted_not_admitted_and_recover_without_reset(self):
         for char in ('\u0001', '\u001f'):
             bad = char * 512
