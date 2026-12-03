@@ -426,7 +426,7 @@ def profile_homes(root: Path) -> list[tuple[str, Path]]:
     pdir = root / "profiles"
     if pdir.is_dir():
         for p in sorted(pdir.iterdir()):
-            if p.is_dir() and _PROFILE_NAME.match(p.name) and (p / "inbox" / "inbox.db").exists():
+            if p.is_dir() and _PROFILE_NAME.match(p.name) and Inbox(home=p).exists():
                 out.append((p.name, p))
     return out
 
@@ -680,7 +680,21 @@ class Inbox:
         return cls(home=home, db_factory=factory, **kw)
 
     # ── plumbing ────────────────────────────────────────────────────────────
+    @staticmethod
+    def _pg_bridge():
+        path = Path(__file__).with_name("pg_bridge.py")
+        name = f"_hermes_inbox_pg_bridge_{path.stat().st_mtime_ns}"
+        if name not in sys.modules:
+            spec = importlib.util.spec_from_file_location(name, path)
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            sys.modules[name] = module
+        return sys.modules[name]
+
     def _side(self) -> sqlite3.Connection:
+        remote = self._pg_bridge().open_connection(self.home)
+        if remote is not None:
+            return remote
         self.path.parent.mkdir(parents=True, exist_ok=True)
         conn = sqlite3.connect(self.path, timeout=10)
         conn.row_factory = sqlite3.Row
@@ -727,7 +741,7 @@ class Inbox:
                 pass
 
     def exists(self) -> bool:
-        return self.path.exists()
+        return self._pg_bridge().config(self.home) is not None or self.path.exists()
 
     # ── social routing backfill ─────────────────────────────────────────────
     def backfill_social(self, *, apply: bool = False, include_archived: bool = False) -> list[dict[str, Any]]:
@@ -1003,6 +1017,22 @@ class Inbox:
         See README "Aurora-primary homes".
         """
         with _lock:
+            remote = self._pg_bridge().open_connection(self.home)
+            if remote is not None:
+                db = self._sessions()
+                try:
+                    if not _aurora(db):
+                        raise sqlite3.OperationalError("Aurora Inbox requires Aurora SessionDB")
+                    remote.begin()
+                    yield remote, db
+                    remote.commit()
+                except BaseException:
+                    remote.rollback()
+                    raise
+                finally:
+                    remote.close()
+                    self._close(db)
+                return
             side = self._side()
             side.close()
             db = self._sessions()

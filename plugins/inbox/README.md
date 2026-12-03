@@ -274,9 +274,10 @@ API (`get_session`, `get_messages`, `create_session`, `append_message`, `set_ses
 `update_session_cwd`); no raw SQL touches `state.db`. Homes without the flag keep the SQLite path above.
 
 What replaces the cross-file `BEGIN IMMEDIATE` for conditional post, settle and outcome:
-- `_atomic` opens an in-memory `main`, attaches only `inbox.db` and takes `BEGIN IMMEDIATE` on it.
-  That still serializes every Inbox read-check-write on the home across processes, so two Inbox
-  writers cannot both pass the same `expected`/`if_absent` check or settle twice.
+- Canonical root/profile homes route metadata through `/v1/stores/pg-schema/inbox`, never
+  opening `inbox.db`. `_atomic` opens a CP transaction and obtains a per-home PostgreSQL
+  transaction advisory lock before its first read. Ordinary metadata writes use that same lock.
+  Two Inbox writers cannot both pass the same `expected`/`if_absent` check or settle twice.
 - Control-plane writes run inside that block; the sidecar commits last. A failed call rolls the
   sidecar back: a created session may be left hidden with no item (never listed), and a retried
   refresh/settle may repeat an Update message. There is no cross-store atomicity.
@@ -291,7 +292,30 @@ On SQLite homes the transaction-bound writer (`_txn_writer`) is a subclass insta
 SessionDB's own class, not a plain proxy: core's mixins call `super().append_message(...)`, which
 raises `TypeError` on a proxy.
 
-Tests: `tests/test_aurora_primary.py` (fake Aurora SessionDB; asserts `state.db` is never created).
+Configuration is resolved per key from the process environment, the home's `aurora-cp.env`,
+then `.env`, then the root home's files for named profiles. PRIMARY selects the CP even
+without a token: authentication or network failures fail closed, never fall back to SQLite.
+Explicit disposable homes outside those roots stay on SQLite. Metadata uses a host + resolved
+home namespace with forced row-level security. `HERMES_INBOX_HOST` can pin the host label;
+otherwise Linux uses `/etc/machine-id` and macOS uses its stable LocalHostName. Preserve that
+identity during backfill and deployment. Do not rename/move a home without migrating its namespace.
+
+Deploy CP migration `020_inbox_store.sql` before the plugin. Before activating the plugin,
+run `python plugins/inbox/migrate_to_pg.py --home <canonical-home>` (inserts, verifies keys/counts,
+then rolls back and reads counts back). Review it, repeat with `--apply`, then activate the plugin
+and repeat the backfill to collect any last pre-activation writes. Existing keys are never replaced.
+Keep the original SQLite database until a full 24-hour no-write observation (include WAL/journal)
+and key/count parity; quarantine it for 14 days, never delete it during cutover.
+
+The existing dashboard watcher reads one durable CP change watermark per endpoint instead of
+SQLite mtimes, including cross-process writes and rollback-safe updates, without per-profile queries.
+Session changes and metadata changes remain separate CP transactions; this does not make session
+updates globally atomic with the sidecar.
+
+Tests: `tests/test_aurora_primary.py` covers the older injectable SessionDB fixture path;
+`tests/test_pg_sidecar.py` covers canonical-path routing, env-file selection, dead-port fail-closed,
+profile discovery and the remote `_atomic` writer. CP's integration tests exercise real PostgreSQL
+RLS, upserts, namespace locking and rollback. Tests never contact production Aurora.
 
 ## Posting
 

@@ -213,7 +213,23 @@ def _sidecar_paths() -> list:
 def _signature(paths) -> tuple:
     """(path, mtime_ns, size) of each sidecar and its -wal / -journal; None for a missing file."""
     out = []
+    remote_versions = {}
+    st = _store()
+    bridge = st.Inbox._pg_bridge()
     for path in paths:
+        home = Path(path).parent.parent
+        cfg = bridge.config(home)
+        if cfg is not None:
+            # One durable CP watermark per endpoint, not a request per profile.
+            if cfg not in remote_versions:
+                conn = bridge.open_connection(home)
+                try:
+                    conn.read_only = True
+                    remote_versions[cfg] = conn.execute('SELECT version FROM change_version').fetchone()[0]
+                finally:
+                    conn.close()
+            out.append((str(path), 'postgres', remote_versions[cfg]))
+            continue
         for f in (Path(path), Path(f"{path}-wal"), Path(f"{path}-journal")):
             try:
                 st = f.stat()
