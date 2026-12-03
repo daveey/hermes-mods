@@ -104,17 +104,17 @@ def project_missing(
             (v.get('kind'), str(v.get('id') or ''))
             for s in ('needs_you', 'stuck', 'running', 'waiting', 'ready')
             for v in sections.get(s) or []
-            if isinstance(v, dict)
+            if isinstance(v, dict) and matches_owner(v, ident, same_gateway)
         }
         subagent_meta = {
             str(r.get('id') or r.get('subagent_id') or r.get('session_id') or ''): r
             for r in (bundle.get('subagents') or [])
-            if isinstance(r, dict)
+            if isinstance(r, dict) and matches_owner(r, ident, same_gateway)
         }
         process_meta = {
             str(r.get('id') or r.get('work_id') or ''): r
             for r in (bundle.get('processes') or [])
-            if isinstance(r, dict)
+            if isinstance(r, dict) and matches_owner(r, ident, same_gateway)
         }
         session_id = ident.get('session_id') or bundle.get('session') or ''
         for kind, fid, fstate in non_cards:

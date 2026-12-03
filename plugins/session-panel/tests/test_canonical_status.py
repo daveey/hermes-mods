@@ -233,3 +233,22 @@ def test_non_card_failures_deduplicate_against_visible_runtime_rows():
     # sub_live is already surfaced in waiting (runtime row); proc_gone is missing so it surfaces in stuck.
     assert [r['id'] for r in panel['sections']['stuck']] == ['proc_gone']
     assert any(r['id'] == 'sub_live' for r in panel['sections']['waiting'] + panel['sections']['running'])
+
+    # Foreign-gateway subagent with colliding bare id must NOT suppress local failure or leak its title.
+    foreign_sub = reduce(
+        value,
+        session='chat',
+        profile='default',
+        gateway='edge',
+        subagents=[{'id': 'sub_live', 'title': 'Foreign subagent', 'gateway': 'foreign_gw', 'profile': 'default'}],
+        processes=[],
+    )
+    stuck_by_id = {r['id']: r for r in foreign_sub['sections']['stuck']}
+    assert 'sub_live' in stuck_by_id
+    assert stuck_by_id['sub_live']['title'] == 'Subagent sub_live'
+
+    # owned_card must reject a record where rec.gateway matches but detail.owner contradicts.
+    contradicting = {'t_fail': {'gateway': 'edge', 'profile': 'default', 'board': 'default',
+                                'detail': {'owner': 'foreign_gw', 'task': {'id': 't_fail', 'title': 'Foreign replica'}}}}
+    assert model.owned_card({'id': 't_fail', 'gateway': 'edge', 'profile': 'default', 'board': 'default'},
+                            {'gateway': 'edge', 'cards': contradicting}) == {}

@@ -1051,10 +1051,16 @@ def owned_card(row, bundle):
     detail = obj(rec.get('detail'))
     task = obj(detail.get('task'))
     owner = detail.get('owner')
-    gateway = (task.get('home_gateway') or task.get('gateway') or rec.get('gateway') or
-               (owner if isinstance(owner, str) else None) or
+    owner_gw = owner if isinstance(owner, str) else None
+    gateway = (task.get('home_gateway') or task.get('gateway') or owner_gw or
+               rec.get('gateway') or
                (bundle.get('gateway') if own_store(detail) else None))
     aliases = {bundle.get('gateway'), *(bundle.get('gateway_aliases') or [])} - {None, ''}
+    actual_gw = row.get('gateway')
+    if actual_gw:
+        for candidate_gw in (task.get('home_gateway'), task.get('gateway'), owner_gw, rec.get('gateway')):
+            if candidate_gw and candidate_gw != actual_gw and not (actual_gw in aliases and candidate_gw in aliases):
+                return {}
     coordinates = {'gateway': gateway, 'board': task.get('board') or rec.get('board'),
                    'profile': task.get('profile') or rec.get('profile') or bundle.get('profile')}
     for field, value in coordinates.items():
