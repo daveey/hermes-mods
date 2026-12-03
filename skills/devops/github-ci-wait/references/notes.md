@@ -1,5 +1,7 @@
 # Notes
 
+- When a replay step times out while logs still show cold dependency compilation and no test execution, separate an explicit bounded `cargo test <same package/target/profile/features> --no-run` build from the unchanged replay deadline. Verify build-time env inputs match (runtime-only media paths may differ), retain downstream proofs, and require new-head native execution; a Linux compile or test listing does not prove the native replay. Do not blindly rerun or increase the replay timeout to hide compilation cost.
+
 Reference for skill `github-ci-wait` (moved verbatim from SKILL.md).
 
 - Auditing a workflow's history (green-window soak, "every run since D", promoting a lane to required): `references/workflow-history-audit.md`. Not `gh run list -L N`: on a busy workflow it drops the oldest runs.
