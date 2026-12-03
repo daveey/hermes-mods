@@ -391,11 +391,13 @@ export function isAskOwner(row, session) {
 
 // Canonical items survive an expired needs_you display annotation. Bind them
 // to the card's gateway/profile before using the same evidence as the stripe.
+// Aurora CP emits decision status.items without a per-item `state` key (all
+// entries in `kind === 'decision'` are open asks); legacy core sets `state: 'open'`.
 export function outcomeHasAsk(row, session) {
   const status = session.outcome?.status
   const identity = status?.identity
   return Array.isArray(status?.items) && status.items.some(item =>
-    item?.card_id === row.id && item.state === 'open') &&
+    item?.card_id === row.id && (item.state === 'open' || (item.state === undefined && status?.kind === 'decision'))) &&
     (!row.target?.gateway || (row.target.gateway === identity?.gateway &&
       (row.target.profile || 'default') === identity?.profile))
 }
