@@ -167,7 +167,7 @@ def test_local_refusals_are_http_failures_but_not_upstream_attempts(endpoint):
     assert endpoint.request(token='wrong')[0] == 401
     assert endpoint.request(host='rebind.example')[0] == 403
     assert endpoint.request(path='/v1/nope')[0] == 404
-    assert endpoint.request(body={'stream': True}, path='/v1/responses')[0] == 400
+    assert endpoint.request(body={'stream': True}, path='/v1/chat/completions')[0] == 400
     text = endpoint.metrics()
     for code, n in (('401', 1), ('403', 1), ('404', 1), ('400', 1)):
         assert sample(text, 'hermes_llm_pool_http_responses_total', provider='none', status=code) == n
