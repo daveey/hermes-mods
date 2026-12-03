@@ -38,6 +38,21 @@ def retained_watch(*, kind='external', ref='job', park_check='python3 probe.py',
                        'created_at':iso(NOW+event_at)})
     if adverse:
         events.append({'id':23,'kind':'wake_check_broken','payload':{},'created_at':iso(NOW-50)})
+    if not event:
+        # No local receipt is not a failed read or a healthy watcher. A
+        # separately qualified CURRENT typed CI wait still has its manual
+        # backstop observation; the historical park adds no producer health.
+        from sr_helpers import current_wire_scan
+        from test_current_producer_wait import producer
+        row, data = producer()
+        data['events'].extend(events)
+        out = current_wire_scan([row], {'t_owned':data}, ['BS-long-wait'], now=NOW)
+        f, = out['findings']
+        assert f['variant'] == 'producer_backstop_overdue'
+        assert f['evidence']['producer_state'] == 'unobserved'
+        assert f['fix']['kind'] == 'card' and f['fix']['commands'] == []
+        assert out['coverage']['BS-long-wait'] == 'partial'
+        return out
     # Every retained variant must refuse whole-acquisition qualification, not
     # acquire a modern producer's health/completion or mint a wake receipt.
     return retained_producer_history_refusal(events)

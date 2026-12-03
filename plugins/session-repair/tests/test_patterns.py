@@ -196,6 +196,21 @@ def test_wake_probe_past_its_next_run():
     assert f['fix']['kind'] == 'card' and f['fix']['commands'] == []
     assert out['coverage']['BS-long-wait'] == 'partial'
     assert not out['refusals']
+    import copy
+    for guard in ('hold','budget','breaker','dependency','decision','lease','stop','target'):
+        changed, history = copy.deepcopy((row,data))
+        if guard=='hold': changed['holds']=[{'kind':'human_decision','clear_authority':'human'}]
+        if guard=='budget': changed['budget']['exceeded']=True
+        if guard=='breaker': changed['circuit_breaker']['tripped']=True
+        if guard=='dependency': changed['unmet_dependencies']=1
+        if guard=='decision': changed['blocking_question']='requires approval'
+        if guard=='lease': changed['current_run_id']='new-running'
+        if guard=='stop': changed['metadata']['no_followup']=True
+        if guard=='target': history['events'][0]['payload']['probe_name']='foreign-probe'
+        denied = current_wire_scan([changed], {'t_owned':history},
+                                  ['BS-overdue-wake','BS-long-wait'], now=NOW)
+        assert denied['findings']==[] and (denied['refusals'] or denied['error_count']), guard
+        assert denied['_progress_snapshots']=={}
 
 
 def test_wake_probe_on_time_is_fine():

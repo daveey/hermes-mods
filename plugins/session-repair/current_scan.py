@@ -355,6 +355,13 @@ def diagnose(e, source, wanted, now, *, clock=None):
                  'review': {'BS-review-no-reviewer'}}.get(status, set()) & wanted)
     if not relevant:
         return [], None
+    if status == 'scheduled' and len(e.waits) == 1 and e.waits[0].get('kind') in (
+            'ci', 'deploy', 'github_run', 'github_pr_checks', 'merge_queue',
+            'release_sha', 'git_ancestor', 'named_probe'):
+        # These are not clocks or dependency-promotion episodes. The delegated
+        # producer module owns their complete guard/history/metadata checks.
+        # Do not run the clock-only metadata interpreter before that module.
+        return [], None
     why = refusal(e, now, running=status == 'running')
     if why:
         return [], why
@@ -397,19 +404,6 @@ def diagnose(e, source, wanted, now, *, clock=None):
                             {'wait_id': w['id'], 'awaited': w['target_card_id'],
                              'target_status': target.card['status'], 'target_version': target.card['version'],
                              'since_satisfied_s': since})], None
-        if len(e.waits) == 1 and e.waits[0].get('kind') in ('ci', 'deploy'):
-            if 'BS-long-wait' not in relevant:
-                return [], None
-            w, due = producer_wait(e, now)
-            if e.card.get('lease_expires_at') is not None:
-                return [], 'lease_snapshot_unowned'
-            if now - due < 1800 or now - last < 2700:
-                return [], None
-            return [finding(e, 'BS-long-wait', 'producer_backstop_overdue',
-                            'typed producer backstop passed; inspect the producer without satisfying its wait',
-                            {'wait_id': w['id'], 'wait_kind': w['kind'], 'target': w['target'],
-                             'deadline_at': w['wake_deadline_at'], 'overdue_s': now - due,
-                             'quiet_s': now - last, 'producer_state': 'unobserved'})], None
         if 'BS-overdue-wake' not in relevant:
             if len(e.waits) == 1 and e.waits[0].get('kind') in ('clock', 'timer'):
                 return [], None
