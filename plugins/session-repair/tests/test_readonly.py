@@ -41,6 +41,7 @@ def test_a_scan_leaves_every_source_file_byte_identical(store):
         timed, timed_detail = clock()
         active, active_detail = running()
         active['id'] = 't_running'
+        active['last_heartbeat_at'] = active_detail['runs'][0]['last_heartbeat_at']
         review = dict(timed, id='t_review', status='review', waits=[],
                       metadata={'aurora_native': True}, updated_at=iso(NOW-7200))
         parent = dict(review, id='t_parent', status='done', completed_at=iso(NOW-700))
@@ -73,8 +74,11 @@ def test_a_scan_leaves_every_source_file_byte_identical(store):
             with C.open_canonical_sources(home, client=client, clock=lambda: NOW) as src:
                 out = S.current_scan(source=src, rules=S.RULES, now=NOW)
         unavailable = {name for name, state in out['coverage'].items() if state == 'unavailable'}
-        assert unavailable == {'BS-ready-worker-free', 'BS-broken-chain', 'BS-notice-undelivered'}
-        assert {error['where'] for error in out['errors']} == unavailable | {'BS-long-wait', 'BS-unexplained-wait', 'BS-no-progress'}
+        assert unavailable == {'BS-notice-undelivered'}
+        partial = {'BS-ready-worker-free', 'BS-broken-chain', 'BS-long-wait',
+                   'BS-unexplained-wait', 'BS-no-progress'}
+        assert {error['where'] for error in out['errors']} == unavailable | partial
+        assert all(out['coverage'][name] == 'partial' for name in partial)
         assert out['coverage']['BS-long-wait'] == 'partial'
         assert out['coverage']['BS-unexplained-wait'] == 'partial'
         assert out['coverage']['BS-no-progress'] == 'partial'
