@@ -153,6 +153,23 @@ def test_reservation_on_older_park_does_not_hide_a_genuinely_overdue_clock():
     assert f['variant'] == 'clock_overdue'
     assert f['evidence']['wait_id'] == row['waits'][0]['id']
     assert f['fix']['kind'] == 'card' and f['fix']['commands'] == []
+    # The pure-clock exclusion must reject contradictory full-row evidence,
+    # rather than lending a satisfied row to an overdue-wake observation.
+    import copy
+    from sr_helpers import current_wire_scan
+    first, first_data = clock()
+    first['id'] = 't_first'
+    first['waits'][0]['card_id'] = first['id']
+    rules = ['BS-overdue-wake','BS-long-wait']
+    baseline = current_wire_scan([first,row], {'t_first':first_data,'t_owned':data}, rules, now=NOW)
+    assert len(baseline['findings']) == 2
+    for field in ('satisfied_at','satisfied_by','satisfied_reason'):
+        changed_row, changed_data = copy.deepcopy((row,data))
+        changed_row['waits'][0][field] = iso(NOW-100) if field=='satisfied_at' else 'untrusted-satisfaction'
+        out = current_wire_scan([first,changed_row],
+            {'t_first':first_data,'t_owned':changed_data}, rules, now=NOW)
+        assert out['findings'] == [], (field,out)
+        assert out['error_count'] and all(out['coverage'][r]=='unavailable' for r in rules)
 
 
 def test_scheduled_with_no_wake_published(env):
