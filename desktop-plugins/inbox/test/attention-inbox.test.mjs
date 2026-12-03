@@ -738,5 +738,32 @@ test('signal hygiene: cross-gateway global dedup and clean non-repetitive open a
   assert.equal(decideBodies[0].choiceId, 'answer')
   assert.equal(decideBodies[0].choiceAction, undefined)
   assert.equal(decideBodies[0].answerText, 'Supersede PR5101 cleanly')
+
+  // Primary social/proposal action must not duplicate as a secondary button in the action bar
+  assert.equal(m.mergeItems(null).length, 0)
+  const dmEntry = m.buildAttentionItems({
+    items: [
+      {
+        session_id: 'dm-dup-btn',
+        gateway: 'hermes-hub',
+        type: 'x-dm',
+        title: 'X DM from @alice',
+        fields: { option_1: 'Reply 1', option_2: 'Reply 2', text: 'Hi' },
+        recommended: { id: 'send_1', label: 'Send option 1', why: 'Best fit' },
+        actions: [
+          { id: 'send_1', label: 'Send option 1', kind: 'prompt' },
+          { id: 'send_2', label: 'Send option 2', kind: 'prompt' },
+          { id: 'alternatives', label: 'Three new options', kind: 'prompt', keep_in_inbox: true },
+          { id: 'done', label: 'Skip', kind: 'resolve' }
+        ],
+        updated_at: 200
+      }
+    ]
+  })[0]
+  store.$items.set([dmEntry.raw])
+  const cardTree = render(m.AttentionCardDetail({ store, entry: dmEntry }))
+  const send1Btns = all(cardTree, n => n && n.type === 'button' && /Send option 1/.test(text(n)))
+  assert.equal(send1Btns.length, 1, 'primary Send option 1 button must appear once, not twice')
+
   store.dispose()
 })
