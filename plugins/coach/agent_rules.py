@@ -3980,9 +3980,17 @@ def wait_result_line(tool: str, args: Any, result: Any) -> Optional[str]:
 # agent-f0722b8b79: an approved run stalled 2 hours on a decide tile whose choices were "Go now: <a>" / "Go now: <b>" /
 # "Hold". Two or more go choices mean the run is settled and only a detail is open. The ask is a tool call, so the
 # reply's wording never showed it: this line puts it in the turn log, and reply_check.go_variant_ask makes `confirm`
-# a candidate from it. Go labels come from user-steps' own go_option(), the one the approval path uses.
+# a candidate from it. Go labels come from go_option(), matching the approval path.
 GO_VARIANTS_LINE = "   <- decide go_variants="
-_US_DIR = Path(__file__).resolve().parent.parent / "user-steps"
+_GO = re.compile(r"^(?:now|right\s+now|yes|go(?:\s+ahead)?|approve|do\s+it(?:\s+now)?|run\s+it(?:\s+now)?|proceed|asap|"
+                 r"when\s+(?:it'?s\s+)?idle|(?:once|after)\s+(?:it'?s\s+)?idle|tonight|immediately|start\s+now)[.!]?$", re.I)
+_GO_PREFIX = re.compile(r"^(?:approve|go(?:\s+now|\s+ahead)?|yes)(?:\s|[:,—–-]|$)", re.I)
+_NO_GO = re.compile(r"\b(?:no|not|don['’]?t|later|wait|hold|skip|never|cancel|stop|pause|defer|tomorrow|"
+                    r"if|unless|maybe|perhaps|might|pending|possibly|probably)\b", re.I)
+
+
+def _ws(s: Any) -> str:
+    return re.sub(r"\s+", " ", str(s or "")).strip()
 
 
 def _coach_off(*names: str, sid: str = "", log=None) -> bool:
@@ -4004,19 +4012,9 @@ def _coach_off(*names: str, sid: str = "", log=None) -> bool:
 
 
 def go_option(label: str) -> bool:
-    """user-steps' go_option(label); False when user-steps is not installed beside coach."""
-    try:
-        cache = sys.modules.get("_coach_module_cache")
-        if cache is None:
-            spec = importlib.util.spec_from_file_location("_coach_module_cache",
-                                                          Path(__file__).resolve().parent / "module_cache.py")
-            assert spec and spec.loader
-            cache = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(cache)
-            cache = sys.modules.setdefault("_coach_module_cache", cache)
-        return bool(cache.load_sibling(_US_DIR, "core").go_option(label))
-    except Exception:
-        return False
+    """Clear go/approve prefixes approve; negative or conditional labels never do."""
+    label = _ws(label).strip()
+    return bool(_GO.fullmatch(label) or _GO_PREFIX.match(label)) and not _NO_GO.search(label)
 
 
 def go_labels(choices: Any) -> list:

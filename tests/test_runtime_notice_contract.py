@@ -57,8 +57,6 @@ def consumers(root=ROOT):
     cc = load(root, 'chat-closeout/core.py')
     kh = load(root, 'kanban-honest-done/acceptance.py')
     ft = load(root, 'follow-through/core.py')
-    us = load(root, 'user-steps/core.py')
-    ui = load(root, 'user-steps/__init__.py')
     ag = load(root, 'ask-gate/core.py')
     # Resolve coach from the selected tree, never a deployed sibling.
     rr._rc = lambda: rc
@@ -81,8 +79,6 @@ def consumers(root=ROOT):
         'chat-closeout': lambda t, k=None: bool(cc.runtime_notice(t) if hasattr(cc, 'runtime_notice') else cc.NOTICE_RE.match(t)),
         'kanban-honest-done': lambda t, k=None: kh.typed_text(t, k) is None,
         'follow-through': lambda t, k=None: bool(ft.runtime_notice(t) if hasattr(ft, 'runtime_notice') else False),
-        'user-steps.text': lambda t, k=None: us._runtime_message(t),
-        'user-steps.row': lambda t, k=None: us._runtime_message(ui._turn_message(t, [{'role': 'user', 'content': t, 'display_kind': k}])),
         'ask-gate': lambda t, k=None: ag.runtime_notice(t),
     }
 
@@ -164,16 +160,6 @@ class RuntimeNoticeContract(unittest.TestCase):
                     continue
                 with self.subTest(consumer=name, line=text):
                     self.assertFalse(predicate(text), f'{name}: {text}')
-
-    def test_user_steps_kinds_and_canonical_exception(self):
-        predicate = self.predicates['user-steps.row']
-        for kind in ('internal_notification', 'process_complete', 'async_delegation_complete',
-                     'loop_tick', 'kanban_notice', 'auto_continue'):
-            with self.subTest(kind=kind):
-                self.assertTrue(predicate('unwrapped runtime text', kind))
-        self.assertFalse(predicate('Canonical user decision. Proceed.', 'internal_notification'))
-        self.assertFalse(predicate('yes', 'steer'))
-        self.assertFalse(predicate('[OUT-OF-BAND USER MESSAGE]\nyes\n[/OUT-OF-BAND USER MESSAGE]', 'steer'))
 
     def test_no_private_glyph_lists(self):
         failures = []

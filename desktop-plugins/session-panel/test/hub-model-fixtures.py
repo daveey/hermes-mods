@@ -17,7 +17,7 @@ cases = {
     'agent_held_human': f.held_bundle(human_request=f.human(), block_kind='needs_input'),
     'canonical_done_with_open_rows': f.bundle(f.task(human_request=f.human(), wait={'wait_state': 'human'}), outcome_json=f.canonical_outcome('done', revision=41)),
     'derived_idle_with_done_history': f.bundle(done=[f.task('t_done', status='done')], outcome_json={'kind': 'done'}),
-    'derived_unknown_with_done_history': f.bundle(done=[f.task('t_done', status='done')], input_errors=['user-steps requests unavailable']),
+    'derived_unknown_with_done_history': f.bundle(done=[f.task('t_done', status='done')], input_errors=['aurora asks unavailable']),
     'own_letters': f.bundle(f.task(human_request=f.human(), wait={'wait_state': 'human'}), requests=[f.request()]),
     'remote_card': f.bundle(f.task(human_request=f.human(), wait={'wait_state': 'human'})),
     'triage': f.bundle(f.task(status='triage', human_request=f.human(), block_kind='needs_input')),
@@ -76,6 +76,33 @@ for name, row in f.retiring_owner_cases().items():
                  delivery={'state': 'delivering', 'text': 'Delivery to remote not confirmed (120 min)' if unconfirmed else 'Delivering…'})
         cases[f'owner_delivery_{name}_{unconfirmed}'] = f.bundle(row, requests=[r])
         cases[f'owner_baseline_{name}'] = f.bundle(row)
+linked_req = f.request()
+linked_req.update(
+    target='aurora',
+    ask_id=linked_req['requestId'],
+    session_id='session-a',
+    card_id='t_test',
+    release_binding_current=True,
+    aliases=[{'type': 'kanban', 'id': 't_test', 'gatewayId': linked_req['owner']['gatewayId'], 'profile': 'default', 'board': 'default'}],
+    choices=[
+        {'id': 'card-0', 'label': 'Release', 'effect': 'approve', 'action': 'release'},
+        {'id': 'card-1', 'label': "Don't", 'effect': 'decline'},
+    ],
+)
+linked_req['owner'] = {**linked_req['owner'], 'storedSessionId': 'session-a'}
+linked_hr = {
+    'action': "Release this card? Release = resume with more runs. Don't = keep it stopped.",
+    'scope': 'Reviewer allowance exhausted. Release resumes this scope; safety holds still apply.',
+    'interaction': 'approval',
+    'choices': [{'label': 'Release', 'value': 'release'}, {'label': "Don't", 'value': 'dont'}],
+}
+cases['linked_release'] = f.bundle(
+    f.task('t_test', status='triage', title='Finish acceptance after reviewer allowance',
+           board='default', stale=True, human_request=linked_hr, unfinished=True),
+    session='session-b',
+    requests=[linked_req],
+    outcome_json={'state': 'stuck', 'reason_codes': ['linked_work_open', 'triage_overdue']},
+)
 cases['overdue_triage_card'] = f.overdue_bundle()
 _aurora_spec = importlib.util.spec_from_file_location('aurora_dependency_fixture', path.parent / 'test_aurora_dependency_wait.py')
 assert _aurora_spec is not None and _aurora_spec.loader is not None

@@ -78,7 +78,7 @@ disabled_for_burnin:
     reason: Legacy local worker renice helper (referenced by live-checkout-guard and coach tests)
   - name: open-asks
     category: redundant
-    reason: Superseded by session-panel asks view (referenced by user-steps integration suite)
+    reason: Superseded by session-panel Aurora asks view
   - name: worktree-owner
     category: retired
     reason: Legacy worktree ownership tracker (invoked by mac-worktree-gc)

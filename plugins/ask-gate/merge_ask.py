@@ -102,7 +102,7 @@ def hit(request: dict) -> dict | None:
 
 
 def action_request_hit(req: dict) -> dict | None:
-    """The same rule for a user-steps action_request (approval/choice): the title is the ask line."""
+    """The same rule for an action_request (approval/choice): the title is the ask line."""
     if not isinstance(req, dict) or str(req.get("kind") or "") not in ("approval", "choice"):
         return None
     scope = req.get("scope")

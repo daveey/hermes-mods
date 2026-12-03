@@ -1,4 +1,4 @@
-"""Tests verifying orchestrator reads asks from Aurora CP when user-steps is disabled/absent."""
+"""Tests verifying orchestrator reads asks directly from Aurora CP."""
 from __future__ import annotations
 
 import asyncio
@@ -113,7 +113,7 @@ def test_read_requests_uses_aurora_when_primary_without_importing_user_steps(mon
             [
                 {'name': 'lanes', 'state': 'healthy'},
                 {'name': 'session-panel', 'state': 'healthy'},
-                {'name': 'user-steps', 'state': 'healthy'},
+                {'name': 'aurora-asks', 'state': 'healthy'},
             ],
         )
         assert len(proj['human']) == 1
@@ -124,7 +124,7 @@ def test_read_requests_uses_aurora_when_primary_without_importing_user_steps(mon
         server.close()
 
 
-def test_read_requests_returns_empty_when_user_steps_disabled_and_no_aurora(monkeypatch, tmp_path):
+def test_read_requests_returns_empty_when_aurora_not_configured(monkeypatch, tmp_path):
     monkeypatch.setenv('HERMES_HOME', str(tmp_path))
     monkeypatch.setenv('HERMES_AURORA_PRIMARY', '0')
     monkeypatch.delenv('HERMES_AURORA_CP_URL', raising=False)
@@ -132,7 +132,6 @@ def test_read_requests_returns_empty_when_user_steps_disabled_and_no_aurora(monk
     monkeypatch.delenv('HERMES_CONTROL_PLANE_TOKEN', raising=False)
     monkeypatch.delenv('HERMES_AURORA_CP_TOKEN', raising=False)
     monkeypatch.delenv('HERMES_CP_API_TOKEN', raising=False)
-    (tmp_path / 'config.yaml').write_text('plugins:\n  disabled:\n    - user-steps\n', encoding='utf-8')
     monkeypatch.setattr(api, 'producer', lambda name: (_ for _ in ()).throw(AssertionError(f'unexpected producer({name})')))
 
     panel = {'bundles': {'chat-2': {'bundle': {'session': 'chat-2', 'lineage': ['chat-2'], 'tasks': []}}}}

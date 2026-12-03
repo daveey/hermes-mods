@@ -276,7 +276,7 @@ def test_aurora_primary_never_imports_user_steps_and_panel_reconcile_is_noop(fak
     for key in [k for k in sys.modules if 'user_steps' in k or 'user-steps' in k]:
         sys.modules.pop(key, None)
 
-    assert api.CoreReaders._user_step_api() is None
+    assert not hasattr(api.CoreReaders, '_user_step_api')
     assert api.panel_reconcile(tmp_path, 'local-sess-1', ['local-sess-1']) == []
 
     readers = _make_reader(api, tmp_path)
@@ -301,7 +301,7 @@ def test_user_steps_disabled_in_config_returns_none_without_aurora_primary(monke
     assert aa.user_steps_disabled(home=tmp_path) is True
 
     api = _load('_sp_direct_api_cfg', 'dashboard/plugin_api.py')
-    assert api.CoreReaders._user_step_api() is None
+    assert not hasattr(api.CoreReaders, '_user_step_api')
     readers = _make_reader(api, tmp_path)
     assert readers.user_step_requests('sess-x', ['sess-x']) == []
     assert readers.reconcile_sources(['sess-x']) == set()
@@ -608,9 +608,7 @@ def test_to_panel_request_surfaces_cb_digest_even_with_whitespace_hr_scope():
 
 def test_decision_refresh_uses_local_on_decision_without_user_steps(fake_cp, tmp_path, monkeypatch):
     api = _load('_sp_direct_api_refresh', 'dashboard/plugin_api.py')
-    # Verify CoreReaders._user_step_api() is None and never called during /decision-refresh.
-    called_user_steps = []
-    monkeypatch.setattr(api.CoreReaders, '_user_step_api', staticmethod(lambda: called_user_steps.append(True) or None))
+    assert not hasattr(api.CoreReaders, '_user_step_api')
     stub_reader = _make_reader(api, tmp_path)
     monkeypatch.setattr(api, 'CoreReaders', lambda: stub_reader)
 
@@ -652,7 +650,6 @@ def test_decision_refresh_uses_local_on_decision_without_user_steps(fake_cp, tmp
         data = resp.json()
         assert data['rev'] == 7
         assert data['bundle']['session'] == 'local-sess-1'
-        assert called_user_steps == []
 
 
 def test_structural_v1_ask_projects_with_zero_regex_parsing(monkeypatch):

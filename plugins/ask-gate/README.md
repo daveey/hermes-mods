@@ -153,7 +153,7 @@ recommendation and decides the path forward” in both ask and leftover detectio
 in ask detection. These are candidates for the existing judge, not automatic refusals. Descriptive UI flows,
 past decisions, and negated direct-reply requests remain negative controls.
 
-**action_request approvals (L3).** user-steps `action_request` publishes an approval/choice card directly, so `pre_tool_call` judges each `kind: approval|choice` publish (never a `withdraw`) on its COMPLETE action identity (title, requestId/expectedRevision, limits, exclusions, outcomes, choices, source refs and the full scope markdown, so the verdict never depends on where in the plan the object or limits sit) against the user's typed messages from the WHOLE session (runtime notices dropped; the most relevant ones plus the newest 8, cut to the judge's 30-message window). Large-input policy (`AR_IDENTITY_CAP` 24000 chars): structured fields come first, each item clipped at 1500 chars and all together at half the cap; the plan fills the rest, head and tail kept around an explicit marker. Any clip or cut makes the identity incomplete, and a repeat verdict on an incomplete identity never holds (`action_request_repeat_unproven`; `agent_can_do` still does). The whole request is one judge item, so sentence screens (soft-instruction routing, the "I can't" short-circuit) do not run on its plan text; the irreversible keep does. A repeat for a request whose title + plan name more than a label must cite the request's object-bearing words, and a source that names a reused stage label ("run stage b") must share one of them: a reused "Stage B" is not equivalence. `already_answered` or `agent_can_do` blocks, quoting the verdict's own validated source evidence (or saying it is unavailable, never a word-overlap pick), and tells the agent to do the work; any other verdict, or no reachable judge, lets it publish. Held at most twice per (session, title). Log events: `action_request_held|judged|released|judge_unavailable|repeat_unproven`. Tests: `tests/test_action_request_gate.py`, `tests/test_action_request_scope.py`.
+**action_request approvals (L3).** `action_request` publishes an approval/choice card directly, so `pre_tool_call` judges each `kind: approval|choice` publish (never a `withdraw`) on its COMPLETE action identity (title, requestId/expectedRevision, limits, exclusions, outcomes, choices, source refs and the full scope markdown, so the verdict never depends on where in the plan the object or limits sit) against the user's typed messages from the WHOLE session (runtime notices dropped; the most relevant ones plus the newest 8, cut to the judge's 30-message window). Large-input policy (`AR_IDENTITY_CAP` 24000 chars): structured fields come first, each item clipped at 1500 chars and all together at half the cap; the plan fills the rest, head and tail kept around an explicit marker. Any clip or cut makes the identity incomplete, and a repeat verdict on an incomplete identity never holds (`action_request_repeat_unproven`; `agent_can_do` still does). The whole request is one judge item, so sentence screens (soft-instruction routing, the "I can't" short-circuit) do not run on its plan text; the irreversible keep does. A repeat for a request whose title + plan name more than a label must cite the request's object-bearing words, and a source that names a reused stage label ("run stage b") must share one of them: a reused "Stage B" is not equivalence. `already_answered` or `agent_can_do` blocks, quoting the verdict's own validated source evidence (or saying it is unavailable, never a word-overlap pick), and tells the agent to do the work; any other verdict, or no reachable judge, lets it publish. Held at most twice per (session, title). Log events: `action_request_held|judged|released|judge_unavailable|repeat_unproven`. Tests: `tests/test_action_request_gate.py`, `tests/test_action_request_scope.py`.
 
 **Replan holds (L2/L3, no model call).** `replan.py` holds an ask that hands David "end the approved goal with its
 target unmet/unproven, or expand scope / new scope / redesign / new approach" when it names no changed limit
@@ -181,7 +181,7 @@ head" steer parked a test-only CI repair on David). Tests: `tests/test_agent_con
 
 **Merge-ask holds (L3, no model call).** `merge_ask.py` holds an ask that hands David the merge of a PR: a
 `kanban_block` / blocked `kanban_create` `human_request` whose action (before "Unblock =") reads "merge/landing
-PR N" (verb first, not past tense), or a user-steps `action_request` approval/choice whose title does, when action,
+PR N" (verb first, not past tense), or an `action_request` approval/choice whose title does, when action,
 why_human, scope (or the request's plan) name no limit only he can change: CI not green, no independent approval, a
 bypass / branch protection / admin merge, missing write access or a credential, an account setting, a red-tier merge
 policy, other people, or his own quoted words. "Owner-only", "owner identity", a card contract or a PR body that
@@ -248,7 +248,7 @@ a key `.pub`, "terminal", `launchctl`, a `hermes update`…), or a "run this:" l
 run_in_user_terminal; the user types any password there. Hand back only truly physical steps.* Two nudges, then it
 goes to the normal judge. Skipped when the user asked how to do something. Not matched: physical steps (taps, GUI and
 web sign-ins, System Settings, hardware), codes pasted into the chat, approvals ("want me to run …?"), past-tense
-reports, reversal how-tos ("To take it down, run …") and quoted speech. user-steps loads the same file to drop such
+reports, reversal how-tos ("To take it down, run …") and quoted speech. Other plugins load the same file to drop such
 steps. Replay on real replies (private set): 19/19 hand-offs caught, 0/73 false alarms; 2 of ~2,000 recent replies
 match, both in turns that had opened a terminal (exempt).
 
@@ -717,20 +717,15 @@ rejection, the existing judge-unavailable policy is unchanged.
 rejection paths and checks the non-rejection control. This does not prove old-core replacement
 support or protection before a rejection has been established.
 
-## Exact user-step source reconciliation (bounded integration)
+## Retired `::user-step` directive suppression
 
-`user_step_lifecycle.py` reads existing `::user-step` IDs through the adjacent user-steps
-revisioned source reader, using the runtime profile and compression root rather than draft
-ownership claims. Resolved state is durably latched for suppression, never authorization or
-trusted reopen. Missing/corrupt/unknown source state holds for agent-owned recovery.
-The final hook replaces already-framed requests before unrelated history/reporting can fail open.
+`user_step_lifecycle.py` rejects and strips any retired `::user-step` directive before delivery
+without depending on `plugins/user-steps/`. Malformed, oversized, or invalid directives hold
+for agent-owned recovery (`user_step_unavailable`), and well-formed retired directives hold as
+`user_step_retired` so the final hook strips them rather than delivering legacy directives.
 
-Tests: `tests/test_user_step_lifecycle.py` exercises real source ledgers, profile/root isolation,
-malformed directives, multiple IDs, rollback and final-hook suppression including exhausted budgets
-and unrelated storage failures. This is NOT complete generated-step protection: ordinary user-steps
-output transformation runs AFTER the final gate and creates new IDs/publishes cards. Source-owned
-action identity continuity and a pre-publication reconciliation boundary remain required; no
-plain-prose binding, trusted reopen or live deployment is claimed by these tests.
+Tests: `tests/test_user_step_lifecycle.py` exercises directive matching, invalid IDs, bounded
+parsing, and final-hook suppression including exhausted budgets and unrelated storage failures.
 
 Adapters own current-head lookup, authenticated proof validation and domain-specific selection. No adapter may
 mint a decision from a model claim or impersonate a user. The gate never calls decide, unblocks/completes a task,

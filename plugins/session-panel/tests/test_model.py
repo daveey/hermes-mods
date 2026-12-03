@@ -478,7 +478,7 @@ def test_derived_idle_empty_and_all_cards_settled():
 
 
 def test_derived_unknown_only_for_unreadable_row_sources():
-    for error in ('user-steps requests unavailable', 'rentals unavailable', 'process inventory unknown: missing identity'):
+    for error in ('aurora asks unavailable', 'rentals unavailable', 'process inventory unknown: missing identity'):
         assert_derived(bundle(input_errors=[error]), 'unknown')
         assert_derived(bundle(task(human_request=human(), wait={'wait_state': 'human'}), input_errors=[error]), 'unknown')
     # An unreadable source cannot override a valid canonical status.

@@ -88,7 +88,7 @@ async def _on_lane(lane, fn, *args, request=None, deadline=None, **kwargs):
 
 
 # Separate bounded capacity for interactive decision reads/writes/refreshes,
-# owned directly by session-panel (no dependency on plugins/user-steps).
+# owned directly by session-panel.
 _DECISION_LIMITERS = weakref.WeakKeyDictionary()
 
 
@@ -144,14 +144,9 @@ def _aurora_asks_module():
 
 
 def panel_reconcile(home=None, session=None, lineage=None):
-    """Zero-LLM no-op when Aurora primary or user-steps is disabled/absent."""
-    aa = _aurora_asks_module()
-    if aa.user_steps_disabled(home=home):
-        return []
-    api = CoreReaders._user_step_api()
-    if api is None:
-        return []
-    return api.panel_reconcile(home, session, lineage)
+    """Zero-LLM no-op: Aurora CP owns asks directly."""
+    del home, session, lineage
+    return []
 
 PLUGIN_ID = 'session-panel'
 TICK_S = float(os.environ.get('HERMES_SESSION_PANEL_FEED_TICK_S', '1'))
@@ -159,40 +154,6 @@ TICK_S = float(os.environ.get('HERMES_SESSION_PANEL_FEED_TICK_S', '1'))
 FAILED_RUN_OUTCOMES = ('crashed', 'spawn_failed', 'oom_killed', 'timed_out', 'gave_up', 'failed', 'signaled')
 EVENTS_KEPT = 40   # newest events per card record (heartbeats left out): the park reader needs the newest park and what followed
 log = logging.getLogger(PLUGIN_ID)
-
-
-_PG_BRIDGE_LOCK = threading.Lock()
-_PG_BRIDGE_MODULES = {}
-
-
-def _load_pg_bridge(path):
-    """Load the optional sibling once per source generation, never per connection."""
-    path = Path(path)
-    if not path.is_file():
-        return None
-    with _PG_BRIDGE_LOCK:
-        stamp = (path.stat().st_mtime_ns, path.stat().st_size)
-        key = str(path)
-        hit = _PG_BRIDGE_MODULES.get(key)
-        if hit is not None and hit[0] == stamp:
-            return hit[1]
-        name = '_session_panel_pg_bridge_' + hashlib.sha256(key.encode()).hexdigest()
-        spec = importlib.util.spec_from_file_location(name, path)
-        assert spec is not None and spec.loader is not None
-        mod = importlib.util.module_from_spec(spec)
-        # Register before executing: bridge dataclasses can resolve their module.
-        previous = sys.modules.get(name)
-        sys.modules[name] = mod
-        try:
-            exec(compile(path.read_bytes(), str(path), 'exec'), mod.__dict__)
-        except BaseException:
-            if previous is None:
-                sys.modules.pop(name, None)
-            else:
-                sys.modules[name] = previous
-            raise
-        _PG_BRIDGE_MODULES[key] = (stamp, mod)
-        return mod
 
 
 _FEED_KEY = '_session_panel_feed_core'
@@ -1118,14 +1079,6 @@ class CoreReaders:
                 return None
         except Exception:
             pass
-        if ctx is None and Path(path).name == 'actions.sqlite3':
-            bridge_path = Path(__file__).resolve().parents[2] / 'user-steps' / 'pg_bridge.py'
-            mod = _load_pg_bridge(bridge_path)
-            if mod is not None:
-                # An enabled bridge failure is unavailable, never stale SQLite success.
-                pg = mod.open_user_steps_pg(path, read_only=True, timeout=5.0)
-                if pg is not None:
-                    return pg
         conns = getattr(self._local, 'conns', None)
         if conns is None:
             conns = self._local.conns = {}
@@ -1942,9 +1895,7 @@ class CoreReaders:
                                            ids=ids, statuses=statuses)
 
     def _use_direct_aurora_asks(self) -> bool:
-        if self._explicit_home() is not None:
-            return False
-        return bool(_aurora_asks_module().user_steps_disabled(home=self.state_db().parent))
+        return self._explicit_home() is None
 
     def _aurora_profile_gateway(self) -> tuple[str, str]:
         home = self.state_db().parent
@@ -2013,26 +1964,17 @@ class CoreReaders:
                 member = (row['parent_session_id'] or '') if row else None
             except sqlite3.Error:
                 outcome = member = None
-        if self._use_direct_aurora_asks():
-            requests = self._aurora_asks_stamps([session]).get(session)
-            return (outcome, requests, member)
-        c = self.conn(self.state_db().parent / 'user-steps' / 'actions.sqlite3')
-        try:
-            requests = tuple(tuple(r) for r in c.execute('SELECT id,revision,state,resolution FROM requests WHERE session=? ORDER BY id', (session,))) if c else ()
-        except sqlite3.Error:
-            requests = None
+        requests = self._aurora_asks_stamps([session]).get(session) if self._use_direct_aurora_asks() else ()
         return (outcome, requests, member)
 
     def panel_stamps(self, sessions):
-        """`panel_stamp` for many chats in two reads per 400 (not two per chat): {session: (outcome, requests,
+        """`panel_stamp` for many chats in one batch: {session: (outcome, requests,
         membership)}, every asked chat present, each value exactly what `panel_stamp` returns for it."""
         ids = list(dict.fromkeys(str(s) for s in sessions))
         outcomes: dict = {}
         members: dict = {}
         direct_aurora = self._use_direct_aurora_asks()
-        requests: dict = {s: [] for s in ids}
         state = self.conn(self.state_db())
-        actions = None if direct_aurora else self.conn(self.state_db().parent / 'user-steps' / 'actions.sqlite3')
         if state is None:
             aurora = self._aurora_session_rows(ids)
             if aurora is not None:
@@ -2052,20 +1994,10 @@ class CoreReaders:
                 for s in part:
                     outcomes.pop(s, None)
                     members.pop(s, None)
-            if not direct_aurora:
-                try:
-                    if actions:
-                        for row in actions.execute('SELECT session,id,revision,state,resolution FROM requests '
-                                                   f'WHERE session IN ({marks}) ORDER BY id', part):
-                            row = tuple(row)
-                            requests[row[0]].append(row[1:])
-                except sqlite3.Error:
-                    for s in part:
-                        requests[s] = None
         if direct_aurora:
             aurora_stamps = self._aurora_asks_stamps(ids)
             return {s: (outcomes.get(s), aurora_stamps.get(s), members.get(s)) for s in ids}
-        return {s: (outcomes.get(s), None if requests[s] is None else tuple(requests[s]), members.get(s)) for s in ids}
+        return {s: (outcomes.get(s), (), members.get(s)) for s in ids}
 
     def board_stamps(self):
         """`stamps()` for the board files alone (no state.db)."""
@@ -2077,8 +2009,7 @@ class CoreReaders:
         # Every profile's process checkpoint, as core's process inventory reads them (a write wakes the lane).
         checkpoints = [home / 'processes.json'] + [p / 'processes.json' for p in
             sorted((home / 'profiles').glob('*')) if p.is_dir()]
-        decision_files = [] if self._use_direct_aurora_asks() else [home / 'user-steps' / 'actions.sqlite3']
-        return self.board_paths() + [self.state_db()] + decision_files + checkpoints \
+        return self.board_paths() + [self.state_db()] + checkpoints \
             + self.external_paths()
 
     def external_paths(self) -> list[Path]:
@@ -2171,10 +2102,8 @@ class CoreReaders:
         return tuple(out)
 
     def decision_store_stamp(self):
-        """Moves with every committed write to the user-steps store (requests, operations, deliveries)."""
-        if self._use_direct_aurora_asks():
-            return None
-        return self._stat(self.state_db().parent / 'user-steps' / 'actions.sqlite3')
+        """No legacy local decision store; Aurora CP owns asks."""
+        return None
 
     def user_step_requests(self, session, lineage):
         """Presentation never runs producer reconciliation or initializes stores."""
@@ -2192,82 +2121,22 @@ class CoreReaders:
     reconcile_budgeted = True  # reconcile_sources honours a deadline and names the chats it did not reach
 
     def panel_reconcile(self, home=None, session=None, lineage=None):
-        """Zero-LLM no-op under Aurora primary / disabled user-steps."""
+        """Zero-LLM no-op: Aurora CP owns asks directly."""
         return panel_reconcile(home if home is not None else self.state_db().parent, session, lineage)
 
     def reconcile_sources(self, sessions, deadline=None):
-        """Run the canonical writer only for source-admitted sessions, before reads.
-
-        This producer is deliberately separate from both presentation lanes. It
-        still uses canonical per-owner reconciliation; it is not a batched source
-        capture API. With a monotonic ``deadline`` it stops starting chats once it
-        has passed (at least one always runs) and lists the rest in
-        ``reconcile_unreached``: the feed carries them to its next pass.
-        """
+        """Zero-LLM no-op under Aurora asks; explicit-home mode preserves typed scope refusal."""
+        del deadline
         if self._explicit_home() is not None:
             ident = self._home_identity()
             if not ident.get('install_id'):
                 self._refuse('user_steps')
-            # Presentation never reconciles. The canonical producer lane still requires a
-            # home-local Mirror; until that adapter exists, do not call process-home Mirror.
             self.reconcile_unreached = list(sessions)
             self.reconcile_timings = []
             return set(self.reconcile_unreached)
-        if self._use_direct_aurora_asks():
-            # Aurora CP owns asks directly; panel_reconcile is a zero-LLM no-op.
-            self.reconcile_unreached = []
-            self.reconcile_timings = []
-            return set()
-        self.require_scope('user_steps')
-        api = self._user_step_api()
-        if api is None:
-            self.reconcile_unreached = []
-            self.reconcile_timings = []
-            return set()
-        deferred = set()
-        timings = []
-        sessions = list(sessions)
         self.reconcile_unreached = []
-        for i, session in enumerate(sessions):
-            if deadline is not None and i and time.monotonic() >= deadline:
-                self.reconcile_unreached = sessions[i:]
-                break
-            # One chat's unavailable source must not fail every other chat's pass (this phase runs
-            # before all hydration). The feed retries what is returned here; it is never certified.
-            began = time.monotonic()
-            began_ns, began_cpu = time.monotonic_ns(), time.thread_time_ns()
-            preflight_ns, preflight_cpu = began_ns, began_cpu
-            stage_timing = None
-            try:
-                home, lineage = self.state_db().parent, self.lineage(session)
-                preflight_ns, preflight_cpu = time.monotonic_ns(), time.thread_time_ns()
-                left = api.panel_reconcile(home, session, lineage)
-                stage_timing = getattr(left, 'panel_timing', None)
-            except Exception as exc:
-                stage_timing = getattr(exc, 'panel_timing', None)
-                left = [f'{type(exc).__name__}: {exc}']
-            if stage_timing is not None:
-                try:
-                    total_ns, total_cpu = time.monotonic_ns() - began_ns, time.thread_time_ns() - began_cpu
-                    stage_timing = dict(stage_timing, reader_wall_ns=total_ns, reader_cpu_ns=total_cpu,
-                                        preflight_wall_ns=preflight_ns - began_ns,
-                                        preflight_cpu_ns=preflight_cpu - began_cpu,
-                                        reader_residual_wall_ns=total_ns - (preflight_ns - began_ns) - stage_timing['wall_ns'],
-                                        reader_residual_cpu_ns=total_cpu - (preflight_cpu - began_cpu) - stage_timing['cpu_ns'])
-                except Exception:
-                    # Optional diagnostics must never alter source admission.
-                    stage_timing = None
-            timings.append({'session': session, 'reconcile_s': round(time.monotonic() - began, 4),
-                            'at': time.time(), 'unchanged': bool(getattr(left, 'unchanged', False)),
-                            'deferred': bool(left), 'stage_timing': stage_timing})
-            if left:
-                deferred.add(session)
-                log.debug('session-panel source reconciliation deferred: %s: %s', session, left)
-        self.reconcile_timings = timings
-        return deferred
-
-    def reconcile_user_steps(self, session, lineage):
-        return self._user_step_requests(session, lineage, reconcile=True)
+        self.reconcile_timings = []
+        return set()
 
     @staticmethod
     def _parse_outcome_dict(raw):
@@ -2346,40 +2215,33 @@ class CoreReaders:
 
     def decision_inputs(self, session, lineage):
         """Read authoritative owner-scoped decisions, with no unrelated board reconciliation."""
-        if self._explicit_home() is None and self._use_direct_aurora_asks():
-            aurora_outcomes = self._aurora_session_outcomes([session])
-            if aurora_outcomes is not None:
-                outcome = aurora_outcomes.get(session, {})
-            else:
-                outcome = {}
-                c = self.conn(self.state_db())
-                if c is not None:
-                    try:
-                        row = c.execute('SELECT outcome_json FROM sessions WHERE id=?', (session,)).fetchone()
-                        if row is not None:
-                            outcome = self._parse_outcome_dict(row['outcome_json'])
-                    except (sqlite3.Error, TypeError, ValueError):
-                        outcome = {}
-            return {'outcome_json': outcome,
-                    'requests': self._aurora_requests_for_session(session, lineage)}
-        if self._explicit_home() is None:
-            self.require_scope('user_steps')
+        if self._explicit_home() is not None:
+            ident = self._home_identity()
+            if not ident.get('install_id'):
+                self._refuse('user_steps')
+            c = self.conn(self.state_db())
+            if c is None:
+                raise RuntimeError('session outcome unavailable')
+            row = c.execute('SELECT outcome_json FROM sessions WHERE id=?', (session,)).fetchone()
+            if row is None:
+                return {'outcome_json': {}, 'requests': []}
+            return {'outcome_json': self._parse_outcome_dict(row['outcome_json']),
+                    'requests': self._user_step_requests(session, lineage, reconcile=False)}
         aurora_outcomes = self._aurora_session_outcomes([session])
         if aurora_outcomes is not None:
-            if session not in aurora_outcomes:
-                return {'outcome_json': {}, 'requests': []}
-            return {'outcome_json': aurora_outcomes[session],
-                    'requests': self._user_step_requests(session, lineage, reconcile=False)}
-        c = self.conn(self.state_db())
-        if c is None:
-            raise RuntimeError('session outcome unavailable')
-        row = c.execute('SELECT outcome_json FROM sessions WHERE id=?', (session,)).fetchone()
-        if row is None:
-            # user-steps cannot establish ownership without the watched session's
-            # own stored row and correctly rejects that request with 404. Do not
-            # call it for a known-deleted recent chat or infer an ancestor owner.
-            return {'outcome_json': {}, 'requests': []}
-        return {'outcome_json': self._parse_outcome_dict(row['outcome_json']),
+            outcome = aurora_outcomes.get(session, {})
+        else:
+            c = self.conn(self.state_db())
+            if c is not None:
+                row = c.execute('SELECT outcome_json FROM sessions WHERE id=?', (session,)).fetchone()
+                if row is None:
+                    return {'outcome_json': {}, 'requests': []}
+                outcome = self._parse_outcome_dict(row['outcome_json'])
+            else:
+                if not _aurora_asks_module().is_aurora_cp_configured(home=self.state_db().parent):
+                    raise RuntimeError('session outcome unavailable')
+                outcome = {}
+        return {'outcome_json': outcome,
                 'requests': self._user_step_requests(session, lineage, reconcile=False)}
 
     def decision_inputs_many(self, lineages):
@@ -2391,39 +2253,10 @@ class CoreReaders:
         if not lineages:
             return {}
         explicit = self._explicit_home() is not None
-        if not explicit and self._use_direct_aurora_asks():
-            outcomes = self._aurora_session_outcomes(lineages.keys())
-            if outcomes is None:
-                outcomes = {}
-                try:
-                    c = self.conn(self.state_db())
-                    if c is not None:
-                        rows = c.execute('SELECT id, outcome_json FROM sessions '
-                                         'WHERE id IN (SELECT value FROM json_each(?))',
-                                         (json.dumps(list(lineages)),)).fetchall()
-                        for row in rows:
-                            outcomes[row['id']] = self._parse_outcome_dict(row['outcome_json'])
-                except sqlite3.Error:
-                    pass
-                finally:
-                    self.release()
-            requests = self._aurora_requests_many(lineages)
-            result = {}
-            for session in lineages:
-                value = requests.get(session, [])
-                result[session] = value if isinstance(value, Exception) else {
-                    'outcome_json': outcomes.get(session, {}), 'requests': copy.deepcopy(value)}
-            return result
-        if not explicit:
-            self.require_scope('user_steps')
-        options = {}
         if explicit:
             ident = self._home_identity()
             if not ident.get('install_id'):
                 self._refuse('user_steps')
-            options = dict(install_id=ident['install_id'], profile=ident.get('profile'), bound=True)
-        outcomes = self._aurora_session_outcomes(lineages.keys())
-        if outcomes is None:
             try:
                 c = self.conn(self.state_db())
                 if c is None:
@@ -2434,90 +2267,63 @@ class CoreReaders:
             finally:
                 self.release()
             outcomes = {row['id']: self._parse_outcome_dict(row['outcome_json']) for row in rows}
-        scopes = {s: ids for s, ids in lineages.items() if s in outcomes}
-        api = self._user_step_api() if scopes else None
-        requests = api.panel_requests_many(self.state_db().parent, scopes, **options) if (scopes and api is not None) else {s: [] for s in scopes}
+            return {
+                session: ({'outcome_json': outcomes[session], 'requests': []}
+                          if session in outcomes else {'outcome_json': {}, 'requests': []})
+                for session in lineages
+            }
+        outcomes = self._aurora_session_outcomes(lineages.keys())
+        sqlite_outcomes = False
+        if outcomes is None:
+            c = self.conn(self.state_db())
+            if c is not None:
+                try:
+                    rows = c.execute('SELECT id, outcome_json FROM sessions '
+                                     'WHERE id IN (SELECT value FROM json_each(?))',
+                                     (json.dumps(list(lineages)),)).fetchall()
+                finally:
+                    self.release()
+                outcomes = {row['id']: self._parse_outcome_dict(row['outcome_json']) for row in rows}
+                sqlite_outcomes = True
+            else:
+                if not _aurora_asks_module().is_aurora_cp_configured(home=self.state_db().parent):
+                    raise RuntimeError('session outcome unavailable')
+                outcomes = {}
+        scopes = {s: ids for s, ids in lineages.items() if s in outcomes} if sqlite_outcomes else dict(lineages)
+        requests = self._aurora_requests_many(scopes) if scopes else {}
         result = {}
         for session in lineages:
-            if session not in outcomes:
+            if sqlite_outcomes and session not in outcomes:
                 result[session] = {'outcome_json': {}, 'requests': []}
             else:
-                value = requests[session]
+                value = requests.get(session, [])
                 result[session] = value if isinstance(value, Exception) else {
-                    'outcome_json': outcomes[session], 'requests': copy.deepcopy(value)}
+                    'outcome_json': outcomes.get(session, {}), 'requests': copy.deepcopy(value)}
         return result
 
-    @staticmethod
-    def _user_step_api():
-        aa = _aurora_asks_module()
-        if aa.user_steps_disabled():
-            return None
-        path = Path(__file__).resolve().parents[2] / 'user-steps' / 'dashboard' / 'plugin_api.py'
-        if not path.is_file():
-            return None
-        key = '_session_panel_user_steps_api_' + str(path) + ':' + str(path.stat().st_mtime_ns)
-        with _AURORA_ASKS_LOCK:
-            mod = sys.modules.get(key)
-            if mod is None:
-                spec = importlib.util.spec_from_file_location(key, path)
-                assert spec is not None and spec.loader is not None
-                mod = importlib.util.module_from_spec(spec)
-                sys.modules[key] = mod
-                try:
-                    exec(compile(path.read_bytes(), str(path), 'exec'), mod.__dict__)
-                except BaseException:
-                    sys.modules.pop(key, None)
-                    raise
-            return mod
-
-    def _user_step_requests(self, session, lineage, *, reconcile):
+    def _user_step_requests(self, session, lineage, *, reconcile=False):
+        del reconcile
         if self._explicit_home() is not None:
             ident = self._home_identity()
             if not ident.get('install_id'):
                 self._refuse('user_steps')
-            mod = self._user_step_api()
-            if mod is None:
-                return []
-            return mod.panel_requests(
-                self.state_db().parent, session, lineage, reconcile=reconcile,
-                install_id=ident['install_id'], profile=ident.get('profile'), bound=True)
-        if self._use_direct_aurora_asks():
-            scope = getattr(self._local, 'batch', None)
-            if not reconcile and scope is not None and scope['lineages'].get(session) == lineage:
-                if 'request_capture' not in scope:
-                    groups = {s: ids for s, ids in scope['lineages'].items() if isinstance(ids, list)}
-                    try:
-                        scope['request_capture'] = self._aurora_requests_many(groups)
-                    except Exception as exc:
-                        scope['request_capture'] = exc
-                captured = scope['request_capture']
-                value = captured if isinstance(captured, Exception) else captured.get(session, [])
-                if isinstance(value, Exception):
-                    raise value
-                return copy.deepcopy(value)
-            return self._aurora_requests_for_session(session, lineage)
-        self.require_scope('user_steps')
-        mod = self._user_step_api()
-        if mod is None:
             return []
-        if reconcile:
-            return mod.panel_requests(self.state_db().parent, session, lineage)
         scope = getattr(self._local, 'batch', None)
         if scope is not None and scope['lineages'].get(session) == lineage:
             if 'request_capture' not in scope:
                 groups = {s: ids for s, ids in scope['lineages'].items() if isinstance(ids, list)}
                 try:
-                    scope['request_capture'] = mod.panel_requests_many(self.state_db().parent, groups)
+                    scope['request_capture'] = self._aurora_requests_many(groups)
                 except Exception as exc:
                     # Share failure as failure for this pass, never as empty rows;
                     # the next source-admitted pass gets a fresh capture attempt.
                     scope['request_capture'] = exc
             captured = scope['request_capture']
-            value = captured if isinstance(captured, Exception) else captured[session]
+            value = captured if isinstance(captured, Exception) else captured.get(session, [])
             if isinstance(value, Exception):
                 raise value
             return copy.deepcopy(value)
-        return mod.panel_requests(self.state_db().parent, session, lineage, reconcile=False)
+        return self._aurora_requests_for_session(session, lineage)
 
     @staticmethod
     def _panel_input_module():

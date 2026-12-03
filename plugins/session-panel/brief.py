@@ -707,8 +707,7 @@ def parse_brief(request: dict) -> dict:
     choices = [c for c in choices if isinstance(c, dict)] if isinstance(choices, list) else []
     parsed_options = [_option_parts(item) for item in raw_options]
     if choices:
-        # user-steps b262ccfb: badges and answer IDs follow choice order, not
-        # scope order. Own letters are used only when ALL are present/unique.
+        # Badges and answer IDs follow choice order, not scope order.
         labels = [str(c.get('label') or '') for c in choices]
         own = [_OWN_LETTER.match(label) for label in labels]
         letters = panel_letters(labels + ['Skip', 'Other'], 2)[:len(choices)]

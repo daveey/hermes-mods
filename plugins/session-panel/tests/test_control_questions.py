@@ -121,7 +121,6 @@ def test_runtime_only_input_errors_preserve_unmatched_control_questions():
     for ask_err in (
         'canonical inputs unavailable',
         'aurora asks unavailable',
-        'user-steps requests unavailable',
         'session outcome unavailable',
         'cards unavailable',
     ):

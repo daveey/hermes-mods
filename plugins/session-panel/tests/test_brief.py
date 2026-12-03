@@ -35,7 +35,7 @@ def test_choice_labels_keep_their_own_letters_not_positions():
     assert parsed["recommend_letter"] == "D"
 
 
-def test_unlettered_choices_use_user_steps_positional_badges():
+def test_unlettered_choices_use_positional_badges():
     parsed = brief.parse_brief({"choices": [{"label": "Wait", "value": "wait"}]})
     assert parsed["options"] == [{"letter": "A", "name": "Wait", "detail": ""}]
     assert parsed["recommend_letter"] == ""

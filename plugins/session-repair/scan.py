@@ -127,31 +127,6 @@ def load_panel():
     return api, api._load_feed()
 
 
-@contextmanager
-def _canonical_ask_conn(src, path):
-    """PG authority does not depend on a retired SQLite file or panel generation.
-
-    Borrow SQLite handles from CoreReaders only when the supported bridge is
-    inactive. An enabled bridge's configuration/transport errors propagate.
-    """
-    bridge_path = Path(__file__).resolve().parent.parent / 'user-steps' / 'pg_bridge.py'
-    spec = importlib.util.spec_from_file_location('_repair_ask_pg', bridge_path)
-    assert spec is not None and spec.loader is not None
-    bridge = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(bridge)
-    pg = bridge.open_user_steps_pg(path, read_only=True, timeout=5.0)
-    if pg is not None:
-        try:
-            yield pg
-        finally:
-            pg.close()
-        return
-    c = src.readers.conn(path)
-    if c is None and path.exists():
-        raise RuntimeError('user-steps store unreadable')
-    yield c
-
-
 # ── small helpers ─────────────────────────────────────────────────────────────────────────────────────────────────
 def _json(v: Any) -> Any:
     if isinstance(v, (dict, list)):
@@ -247,23 +222,6 @@ class Sources:
                 return True
             if _process_items(sid, ids) or _subagent_items(db, ids):
                 return True
-            # Read canonical asks without importing plugin hooks or initializing their writable stores.
-            asks = self.home() / 'user-steps' / 'actions.sqlite3'
-            with _canonical_ask_conn(self, asks) as c:
-                if c is not None:
-                    marks = ','.join('?' for _ in ids)
-                    rows = c.execute(f"SELECT resolution FROM requests WHERE session IN ({marks}) "
-                                     "AND state IN ('open','needs_context')", ids)
-                    if any(not _json(r[0]) for r in rows):
-                        return True
-            # Legacy asks can predate canonical request backfill; conservatively retain their human hold too.
-            import re
-            for ancestor in ids:
-                legacy = self.home() / 'user-steps' / (re.sub(r'[^A-Za-z0-9_.-]', '_', ancestor) + '.json')
-                if legacy.exists():
-                    data = json.loads(legacy.read_text())
-                    if any(s.get('status') == 'open' for s in data.get('steps', [])):
-                        return True
             return False
 
     def home(self) -> Path:
@@ -1821,46 +1779,8 @@ def _red_chat_live(src: Sources, sid: str) -> bool:
 
 
 def _red_ask_coverage(src: Sources, sid: str) -> tuple[set[tuple[str, str]], str]:
-    """Read validated, current scoped asks; never initialize the user-steps store.
-
-    An unrelated chat ask or a mention in prose is not permission/coverage for a card.
-    Incomplete asks are not actionable. Unreadable stores abort the finding instead of
-    turning unavailable evidence into an assertion that no ask exists.
-    """
-    path = src.home() / 'user-steps' / 'actions.sqlite3'
-    covered, state = set(), []
-    with _canonical_ask_conn(src, path) as c:
-        if c is not None:
-            spec = importlib.util.spec_from_file_location('_repair_user_steps_read',
-                        Path(__file__).resolve().parent.parent / 'user-steps' / 'core.py')
-            assert spec is not None and spec.loader is not None
-            mod = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(mod)
-            for row in c.execute('SELECT r.id,r.revision,r.state,r.resolution,v.body FROM requests r '
-                                 'LEFT JOIN revisions v ON v.namespace=r.namespace AND v.id=r.id '
-                                 'AND v.revision=r.revision WHERE r.session=? ORDER BY r.namespace,r.id', (sid,)):
-                state.append(tuple(row))
-                if row[2] != 'open' or row[3]:
-                    continue
-                body = json.loads(row[4])
-                try:
-                    mod.validate_action(body)
-                except mod.ActionError:
-                    continue
-                if (body['requestId'] != row[0] or body['revision'] != row[1]
-                        or body['state'] != 'open' or body.get('resolution') or not body['scope']['complete']
-                        or body['owner']['storedSessionId'] != sid):
-                    continue
-                for ref in body['scope']['sourceRefs']:
-                    if (ref['type'] == 'kanban' and ref['gatewayId'] == body['owner']['gatewayId']
-                            and ref['profile'] == body['owner']['profile']):
-                        covered.add((ref['board'], ref['id']))
-    # Legacy asks have no validated card scope. Preserve them in the signature so
-    # their creation/change invalidates an in-flight nudge, but don't guess coverage.
-    legacy = src.home() / 'user-steps' / (re.sub(r'[^A-Za-z0-9_.-]', '_', sid) + '.json')
-    if legacy.exists():
-        state.append(json.loads(legacy.read_text()))
-    return covered, _red_signature(state)
+    """Legacy user-steps asks are retired; card ask coverage comes from _red_decision_coverage."""
+    return set(), _red_signature([])
 
 
 def _red_decision_coverage(src: Sources, refs: set) -> set[tuple[str, str]]:

@@ -5,12 +5,8 @@ import pytest
 from test_explicit_home_acquisition import api, worlds, tripwires, ctx_for
 
 
-def test_existing_action_store_does_not_resolve_ambient(api, worlds, tripwires):
+def test_explicit_requests_do_not_resolve_ambient(api, worlds, tripwires):
     readers = api.CoreReaders(home_context=ctx_for(worlds['explicit']))
-    companion = readers._user_step_api()
-    core = companion._load('core')
-    with tripwires.disarmed():
-        core.ActionStore(path=worlds['explicit'] / 'user-steps' / 'actions.sqlite3')
     try:
         requests = readers.user_step_requests('chat', ['chat'])
         assert requests == []
@@ -19,30 +15,11 @@ def test_existing_action_store_does_not_resolve_ambient(api, worlds, tripwires):
         readers.release()
 
 
-def test_action_store_with_explicit_boards_control(api, worlds, tripwires, monkeypatch):
+def test_producer_lane_cannot_certify_skipped_reconciliation(api, worlds):
     readers = api.CoreReaders(home_context=ctx_for(worlds['explicit']))
-    companion = readers._user_step_api()
-    core = companion._load('core')
-    mirror = companion._load('kanban_mirror')
-    original = mirror.Mirror
-    with tripwires.disarmed():
-        core.ActionStore(path=worlds['explicit'] / 'user-steps' / 'actions.sqlite3')
-    monkeypatch.setattr(mirror, 'Mirror', lambda c, s: original(c, s, boards={}))
-    try:
-        assert readers.user_step_requests('chat', ['chat']) == []
-        assert tripwires == []
-    finally:
-        readers.release()
-
-
-def test_producer_lane_cannot_certify_skipped_reconciliation(api, worlds, monkeypatch):
-    readers = api.CoreReaders(home_context=ctx_for(worlds['explicit']))
-    companion = readers._user_step_api()
-    calls = []
-    monkeypatch.setattr(companion, 'panel_reconcile', lambda *a, **kw: calls.append((a, kw)) or [])
     try:
         deferred = readers.reconcile_sources(['chat'])
-        assert calls or 'chat' in deferred or 'chat' in readers.reconcile_unreached
+        assert 'chat' in deferred or 'chat' in readers.reconcile_unreached
     finally:
         readers.release()
 

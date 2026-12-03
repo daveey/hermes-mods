@@ -109,7 +109,7 @@ def cycle(root, store=None, now=None, include_github=True):
         decision_board = board or ('default' if local else None)
         if selected_decisions and decision_board:
             collect('decisions.'+str(i), lambda p=path, g=owner_gateway, pr=owner_profile, b=decision_board:
-                    decisions.collect(root/'user-steps/actions.sqlite3', p, b, store,
+                    decisions.collect(decisions.actions_path(root), p, b, store,
                                       selected_decisions, now, host, g, pr))
     if selected_board and _aurora_enabled('HERMES_AURORA_KANBAN'):
         cp_url, cp_token = _aurora_cp_url(), _aurora_cp_token()

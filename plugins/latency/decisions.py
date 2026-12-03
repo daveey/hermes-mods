@@ -7,9 +7,14 @@ in SQLite: prompts, answers, frozen intents and credentials never leave sources.
 from contextlib import closing
 from datetime import datetime
 import math
+from pathlib import Path
 
 from .collectors import ro_connect, sample
 from .spans import validate_span
+
+
+def actions_path(root: Path) -> Path:
+    return root / 'state' / 'actions.sqlite3'
 
 
 def definitions_for(definitions):
@@ -36,14 +41,15 @@ def collect(actions, board_path, board, store, definitions, now,
             floor = now
             store.meta_set(key, floor)
         floors[d['id']] = max(floor, d.get('measured_since', floor), now - 30*86400)
-    if not actions.exists():
+    if not actions or not actions.exists():
         return 0
     with closing(ro_connect(actions)) as a, closing(ro_connect(board_path)) as b:
         tables = {r[0] for r in a.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         if not {'operations', 'kanban_projections'} <= tables:
             return 0
         events = b.execute('''SELECT id,task_id,created_at,
-            json_extract(payload,'$.user_steps_projection.operationId') operation
+            COALESCE(json_extract(payload,'$.operationId'),
+                     json_extract(payload,'$.decision_projection.operationId')) operation
             FROM task_events WHERE kind='unblocked' AND created_at>=? AND created_at<=?
             AND json_valid(payload) ORDER BY id''', (math.floor(min(floors.values())), now))
         spans = []

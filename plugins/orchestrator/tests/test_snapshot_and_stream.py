@@ -143,10 +143,13 @@ def test_default_adapter_calls_real_canonical_interfaces(monkeypatch):
         'lanes': SimpleNamespace(rest_view=lambda *args: calls.append(('lanes', args)) or lane_value),
         'session-panel': SimpleNamespace(load_snapshot=lambda: panel_value,
             _load_feed=lambda: SimpleNamespace(_model=lambda: None)),
-        'user-steps': SimpleNamespace(panel_requests_many=lambda home, lineages: calls.append(('requests', lineages)) or {}),
         'session-repair': SimpleNamespace(_last=lambda: {'scanned_at': 1, 'findings': []}),
     }
     monkeypatch.setattr(api, 'producer', lambda name, **kw: modules[name])
+    monkeypatch.setattr(api, '_aurora_asks', lambda: SimpleNamespace(
+        is_aurora_cp_configured=lambda **kw: True,
+        panel_requests_many=lambda lineages, **kw: calls.append(('requests', lineages)) or {},
+    ))
     monkeypatch.setitem(sys.modules, '_session_panel_feed_core', SimpleNamespace(PROCESS_FEED=None))
     assert api.read_lanes() == lane_value
     snap = api.read_sessions()
@@ -161,12 +164,15 @@ def test_sync_response_adapter_and_owner_failure(monkeypatch):
         return JSONResponse({'connected': True})
     modules = {
         'hub-sync': SimpleNamespace(get_status=status),
-        'user-steps': SimpleNamespace(panel_requests_many=lambda *args: {'chat': RuntimeError('missing owner')}),
     }
     monkeypatch.setattr(api, 'producer', lambda name, **kw: modules[name])
+    monkeypatch.setattr(api, '_aurora_asks', lambda: SimpleNamespace(
+        is_aurora_cp_configured=lambda **kw: True,
+        panel_requests_many=lambda *args, **kw: {'chat': RuntimeError('missing owner')},
+    ))
     assert asyncio.run(api.read_sync()) == {'connected': True}
-    with pytest.raises(RuntimeError, match='ownership lookup unavailable'):
-        api.read_requests({'bundles': {}})
+    with pytest.raises(RuntimeError, match='aurora asks lookup unavailable'):
+        api.read_requests({'bundles': {'chat': {'bundle': {'session': 'chat', 'lineage': ['chat']}}}})
 
 
 def test_default_cached_producers_import_and_report_missing_state(tmp_path, monkeypatch):

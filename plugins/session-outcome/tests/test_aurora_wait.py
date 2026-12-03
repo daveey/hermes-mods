@@ -170,6 +170,5 @@ def test_aurora_action_store_without_local_database(plugin, tmp_path):
             return types.SimpleNamespace(fetchall=lambda: []) if "SELECT id" in sql else []
     us = types.SimpleNamespace(is_aurora_actions=lambda: True, home=lambda: tmp_path,
         ActionStore=Store, server_owner=lambda sid: {"storedSessionId": sid}, lineage=lambda sid: [sid])
-    assert not (tmp_path / "user-steps/actions.sqlite3").exists()
     assert module.collect(us, "chat", [{"id": "legacy"}]) == ([{"id": "legacy"}], [])
     assert reads[0] == "snapshot" and len(reads) == 3

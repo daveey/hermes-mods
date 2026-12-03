@@ -461,7 +461,7 @@ test('requestRefresh preserves prior board freshness when response omits freshne
  reply = () => ({ feed: 'hub:1', epoch: 'E2', rev: 7, bundle: { session: 'S1', model: model('r-other-epoch'), tasks: [] } })
  assert.equal(await m.requestRefresh(route(), { nowMs: t }), false)
  t += m.REFRESH_COOLDOWN_MS + 1
- reply = () => ({ feed: 'hub:1', epoch: 'E1', rev: 7, bundle: { session: 'S1', model: { ...model('r-unavail'), diagnostics: ['user-steps requests unavailable'] }, tasks: [] } })
+ reply = () => ({ feed: 'hub:1', epoch: 'E1', rev: 7, bundle: { session: 'S1', model: { ...model('r-unavail'), diagnostics: ['aurora asks unavailable'] }, tasks: [] } })
  assert.equal(await m.requestRefresh(route(), { nowMs: t }), false)
  assert.equal(m.cachedModel(route()).revision, 'r-decision-only')
  // 6) Fresh trusted response with rev >= cur.rev vouches an unvouched session on a live feed; older rev (< cur.rev) does not.
@@ -475,4 +475,51 @@ test('requestRefresh preserves prior board freshness when response omits freshne
  reply = () => ({ feed: 'hub:1', profile: 'default', epoch: 'E1', rev: 6, bundle: { session: 'S2', model: { ...model('r-fresh'), freshness: { trusted: true, computed_at: nowSec, ttl_s: 60 } }, tasks: [] } })
  assert.equal(await m.requestRefresh(route('S2'), { nowMs: t }), true)
  assert.equal(m.feedVouches(route('S2')), true)
+})
+test('gap/invalidation pushes mark feed live once, deduplicate multi-socket deliveries, and do not vouch ahead of catch-up', async () => {
+ const logs = []
+ window.hermesDesktop.logLine = line => logs.push(line)
+ await m.feedCatchUp(target())
+ calls.length = 0
+ logs.length = 0
+ // Duplicate old push before live does not log live or trigger catch-up.
+ push({ prev: 2, rev: 3, fresh: ['S1'] })
+ assert.equal(logs.filter(l => l.includes('live rev=')).length, 0)
+ assert.equal(calls.length, 0)
+ // Multi-socket fanout delivering the same gap push 5 times logs live once, triggers one catch-up,
+ // marks transport live, and does not prematurely vouch for S1 before bundles land.
+ let release
+ reply = () => new Promise(r => { release = () => r(answer({ rev: 7 })) })
+ for (let i = 0; i < 5; i++) push({ prev: 6, rev: 7, fresh: ['S1'] })
+ assert.equal(m.feedIsLive(route()), true)
+ assert.equal(m.feedVouches(route('S1')), false, 'gap push must not vouch before catch-up delivers bundles')
+ assert.equal(logs.filter(l => l.includes('live rev=7')).length, 1)
+ await settle()
+ assert.equal(calls.length, 1)
+ release()
+ await settle()
+ // Failed gap catch-up clears catchUpRev on settlement so a subsequent push/heartbeat retries instead of wedging.
+ reply = () => { throw Error('timeout') }
+ push({ prev: 8, rev: 9, fresh: ['S1'] })
+ await settle(); await settle()
+ assert.equal(calls.length, 2)
+ reply = () => answer({ rev: 9 })
+ push({ heartbeat: true, rev: 9, fresh: ['S1'] })
+ await settle(); await settle()
+ assert.equal(calls.length, 3)
+ // Reconnecting after stale via gap push clears old st.fresh instead of resurrecting stale vouches.
+ push({ heartbeat: true, rev: 9, fresh: ['S1'] }); await settle(); await settle()
+ assert.equal(m.feedVouches(route('S1')), true)
+ const realNow = Date.now
+ try {
+  const future = realNow() + m.FEED_STALE_MS + 5_000
+  Date.now = () => future
+  assert.equal(m.feedIsLive(route()), false)
+  reply = () => answer({ rev: 11 })
+  push({ prev: 10, rev: 11, fresh: [] })
+  assert.equal(m.feedIsLive(route()), true)
+  assert.equal(m.feedVouches(route('S1')), false, 'stale st.fresh must not be resurrected by a gap push')
+  await settle(); await settle()
+  assert.equal(m.feedVouches(route('S1')), false)
+ } finally { Date.now = realNow }
 })

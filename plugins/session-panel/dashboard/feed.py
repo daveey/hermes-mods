@@ -13,7 +13,7 @@ saw a revision gap, or got a batch by name only.
 A bundle holds exactly what the Desktop panel would otherwise fetch itself, in the same shapes:
 - `lineage`: the chat and its compression ancestors (session-tasks `lineageIds`);
 - `tasks`: the rows of `/api/session-kanban-tasks` for that lineage;
-- `done`: the rows of `/api/plugins/user-steps/session-cards` (finished cards included);
+- `done`: finished cards and settled remote receipts for that lineage;
 - `cards`: a slim `/api/plugins/kanban/tasks/<id>` record (`{detail, board}`) for every card on a linked card's
   dependency chain: only the fields session-panel's chain and wake logic read.
 Rendering (sections, chains, "10m left", evidence freshness) stays on the Desktop, computed at render time.
@@ -1028,7 +1028,7 @@ class Feed:
                 failed = set(self._decision_failures)
             # One batched stamp of every held chat's decision inputs, taken BEFORE the reads it guards (a write
             # after it is seen by the next pass). A chat whose stamp did not move is not re-read every pass: on
-            # the hub that was one user-steps read per watched chat per second, most of the serve's lock traffic.
+            # the hub that was one ask read per watched chat per second, most of the serve's lock traffic.
             rd = self.readers if readers is None else readers
             now = self._last_decision = self.clock()
             runtime = getattr(rd, 'runtime_inputs', None)
@@ -1078,7 +1078,7 @@ class Feed:
                         if s not in runtime_due:
                             raise
                         # [t_ac5b75b41785415c] The runtime capture is an independent producer. A chat
-                        # whose user-steps read failed kept a dead process "running" and a stale green
+                        # whose decision read failed kept a dead process "running" and a stale green
                         # outcome for 40 min: every retry raised here before the process re-probe. Keep
                         # the carried requests (unvouched: the decision failure stands) and publish the
                         # fresh process inventory and outcome.
@@ -2507,8 +2507,7 @@ def with_done_run_stats(rows: list[dict], conn) -> list[dict]:
 
 
 def with_terminal_history(tasks: list[dict], history: list[dict], ids: Iterable[str]) -> list[dict]:
-    """user-steps' `/session-cards` union with core's receipt projection (plugins/user-steps/dashboard/plugin_api.py
-    `_with_terminal_history`, same rules), so `done` is exactly that route's answer."""
+    """Union live session tasks with core's receipt projection, so `done` includes settled remote receipts."""
     def identity(row):
         if all(row.get(k) for k in ('gateway', 'profile', 'board', 'id')):
             return '/'.join(str(row[k]) for k in ('gateway', 'profile', 'board', 'id'))

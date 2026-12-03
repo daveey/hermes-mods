@@ -5,7 +5,7 @@
 window. Physical steps (taps on a phone, a GUI login screen, plugging in hardware, web sign-ins, pasting a code into
 the chat) are not hand-offs and must not match.
 
-Pure stdlib, no I/O: ask-gate's ``pre_final_gate`` and user-steps (loaded by file path) share it.
+Pure stdlib, no I/O: ask-gate's ``pre_final_gate`` and other plugins share it.
 """
 from __future__ import annotations
 

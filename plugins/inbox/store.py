@@ -348,7 +348,7 @@ _COLUMNS = (("type", "TEXT"), ("fields_json", "TEXT"), ("actions_json", "TEXT"),
             ("outcome_value", "TEXT"), ("resolved_at", "REAL"), ("resolved_by", "TEXT"), ("outcome_task", "TEXT"),
             ("cwd_explicit", "INTEGER"), ("ask_json", "TEXT"),
             # The chat that posted the card (tool call session or the terminal's HERMES_SESSION_ID). Consumers
-            # (user-steps) use it to know which chat owns a reply-draft card. NULL = cron/no chat/legacy.
+            # use it to know which chat owns a reply-draft card. NULL = cron/no chat/legacy.
             ("origin_session", "TEXT"),  # NULL = legacy/unknown
             ("riff_count", "INTEGER NOT NULL DEFAULT 0"),
             ("last_riff_prompt", "TEXT"),

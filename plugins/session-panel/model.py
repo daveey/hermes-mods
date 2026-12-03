@@ -1410,7 +1410,7 @@ def _legacy_ask(row, request=None):
                                'reason': parsed['reason'] if recommended else '',
                                'choice_id': choice.get('id') if request else None})
     if request.get('state') == 'needs_context':
-        # An approval asked without a written plan: user-steps offers only "Request changes" (a text reply), and
+        # An approval asked without a written plan offers only "Request changes" (a text reply), and
         # nothing can be approved. Drawing that lone revise choice as "A · Request changes / Choose A" under an
         # "Approve ..." title read as a one-button approve/reject card. Show no choices and say what is missing.
         out['options'] = []
@@ -1842,7 +1842,7 @@ def ask(row, request=None):
 
 
 def overdue_request(request):
-    """A user-steps overdue-triage card (no human ask), not a person's question."""
+    """An overdue-triage card (no human ask), not a person's question."""
     return obj(obj(request).get('presentation')).get('kind') == 'kanban-overdue'
 
 
@@ -1873,9 +1873,9 @@ def _aliases(request):
 
 
 def _matches(row, alias, same_gateway=()):
-    """`same_gateway`: other names of the serving gateway (its `install:<id>` owner id). user-steps
-    stamps local card refs with the install id while board rows carry the hub gateway name; without
-    this the card and its own mirrored request both show as separate asks."""
+    """`same_gateway`: other names of the serving gateway (its `install:<id>` owner id). Local card
+    refs may stamp the install id while board rows carry the hub gateway name; without this the card
+    and its own mirrored request both show as separate asks."""
     if str(alias.get('id')) != str(row.get('id')):
         return False
     if row.get('source') == 'aurora' or alias.get('source') == 'aurora' or alias.get('target') == 'aurora':
@@ -1887,7 +1887,7 @@ def _matches(row, alias, same_gateway=()):
     def board_matches(row_board, alias_board):
         if row_board == alias_board:
             return True
-        # Aurora cards carry their lane (e.g. 'babybear') as board while user-steps mirrors stamp
+        # Aurora cards carry their lane (e.g. 'babybear') as board while mirrored refs may stamp
         # local kanban sourceRefs with board='default'. Aurora card IDs are globally unique across
         # lanes, so equate lane <-> 'default' on the same gateway/profile.
         if row.get('source') == 'aurora' and alias_board == 'default' and row_board:

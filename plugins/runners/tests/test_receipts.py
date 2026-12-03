@@ -1,4 +1,4 @@
-"""Decision-receipt verification for repair chats: fictional fixtures, a temp user-steps store."""
+"""Decision-receipt verification for repair chats: fictional fixtures, a temp action store."""
 import json
 import sqlite3
 from datetime import datetime, timedelta, timezone

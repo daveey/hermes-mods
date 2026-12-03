@@ -415,24 +415,6 @@ class TestAll(unittest.TestCase):
         self.assertEqual(suite['targets'], [str(self.root / "tests" / "test_top.py")])
         self.assertIn("--ignore=" + str(fleet), suite['args'])
 
-    def test_integration_f3_is_skipped_with_reason_without_a_core_checkout(self):
-        f3 = self.root / "tests" / "integration_f3"
-        f3.mkdir(parents=True)
-        (f3 / "test_f3.py").write_text("def test_f3():\n    raise SystemExit('needs core')\n")
-        (self.root / "tests" / "test_top.py").write_text("def test_top():\n    pass\n")
-        runner = runpy.run_path(str(RUNNER))
-        suite = next(s for s in runner['discover'](self.root, None, False)
-                     if s['name'] == 'tests/integration_f3')
-        result = runner['run_suite'](suite, sys.executable, None, 3, self.root)
-        self.assertEqual(result['status'], 'SKIP')
-        self.assertIn('needs a core checkout', result['reason'])
-        env = dict(os.environ, HOME=str(self.root), PATH='', HERMES_MODS_PYTHON=sys.executable)
-        env.pop('HERMES_CORE_CHECKOUT', None)
-        r = subprocess.run([sys.executable, str(RUNNER), '--root', str(self.root),
-                            '-k', 'integration_f3'], env=env, capture_output=True, text=True, timeout=30)
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertIn('skipped tests/integration_f3: needs a core checkout', r.stdout)
-
     def test_repo_guards_run_in_every_plugin_scoped_run(self):
         """A -k run (what a worker runs before pushing one plugin) must still run the repo-wide guards: the
         coach's bare mode=ro open shipped because `-k coach` never ran tests/test_sqlite_ro_guard.py."""
@@ -1238,42 +1220,6 @@ class TestAll(unittest.TestCase):
             found, explicit = runner['find_core'](None)
         self.assertEqual(found, core.resolve())
         self.assertFalse(explicit)
-        (self.root / 'tests' / 'integration_f3').mkdir(parents=True)
-        suite = next(s for s in runner['discover'](self.root, found, explicit)
-                     if s['name'] == 'tests/integration_f3')
-        self.assertNotIn('skip', suite)
-
-    def test_integration_f3_runs_with_implicitly_discovered_core(self):
-        f3 = self.root / 'tests' / 'integration_f3'
-        f3.mkdir(parents=True)
-        runner = runpy.run_path(str(RUNNER))
-        core = self.root / 'core'
-        suite = next(s for s in runner['discover'](self.root, core, False)
-                     if s['name'] == 'tests/integration_f3')
-        self.assertNotIn('skip', suite)
-        self.assertEqual(suite['args'], ['--hermes-core', str(core), '--confcutdir', str(f3)])
-        # Real subprocess: no accidental parent conftest, and both CLI/env core selection work.
-        (self.root / 'conftest.py').write_text("raise RuntimeError('parent conftest leaked')\n")
-        (core).mkdir()
-        (core / 'hermes_bootstrap.py').touch()
-        (f3 / 'conftest.py').write_text(
-            "def pytest_addoption(parser):\n    parser.addoption('--hermes-core')\n")
-        (f3 / 'test_f3.py').write_text(
-            "def test_core(request):\n    assert request.config.getoption('--hermes-core')\n")
-        for use_env in (False, True):
-            env = dict(os.environ, HERMES_MODS_PYTHON=sys.executable)
-            env.pop('HERMES_CORE_CHECKOUT', None)
-            args = []
-            if use_env:
-                env['HERMES_CORE_CHECKOUT'] = str(core)
-            else:
-                args = ['--hermes-core', str(core)]
-            r = subprocess.run([sys.executable, str(RUNNER), '--root', str(self.root),
-                                '-k', 'integration_f3', *args], env=env,
-                               capture_output=True, text=True, timeout=120)
-            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-            self.assertIn('1 PASS', r.stdout)
-            self.assertNotIn('SKIP', r.stdout)
 
 
 class TestRunDirSweep(unittest.TestCase):

@@ -1,7 +1,10 @@
-"""Core-free source tests: request resolution does not settle the answer outbox."""
+"""Aurora decision-obligation collection tests without user-steps."""
 import copy
 import json
+import sqlite3
+import types
 import uuid
+from contextlib import contextmanager
 
 import pytest
 
@@ -12,106 +15,155 @@ fake = helpers.fake
 plugin = helpers.plugin
 
 
+class FakeActionStore:
+    def __init__(self, db_path, *, read_only=False):
+        self.db_path = db_path
+        self.read_only = read_only
+        if not read_only:
+            with sqlite3.connect(db_path) as conn:
+                conn.executescript(
+                    "CREATE TABLE IF NOT EXISTS requests (namespace TEXT, id TEXT, session TEXT, body TEXT);"
+                    "CREATE TABLE IF NOT EXISTS operations (namespace TEXT, session TEXT, body TEXT);"
+                )
+
+    def _ns(self, owner):
+        return json.dumps([owner["gatewayId"], owner["profile"]], sort_keys=True)
+
+    @contextmanager
+    def _read(self):
+        try:
+            conn = sqlite3.connect(f"file:{self.db_path}?mode=ro", uri=True)
+            conn.execute("select 1 from sqlite_master limit 1")
+        except sqlite3.OperationalError:
+            conn = sqlite3.connect(f"file:{self.db_path}?mode=rw", uri=True)
+            conn.execute("PRAGMA query_only=ON")
+        conn.row_factory = sqlite3.Row
+        try:
+            yield conn
+        finally:
+            conn.close()
+
+    def _get(self, conn, owner, rid):
+        row = conn.execute(
+            "SELECT body FROM requests WHERE namespace=? AND id=? AND session=?",
+            (self._ns(owner), rid, owner["storedSessionId"]),
+        ).fetchone()
+        return json.loads(row["body"])
+
+    def put_request(self, owner, request):
+        with sqlite3.connect(self.db_path) as conn:
+            conn.execute(
+                "INSERT INTO requests VALUES (?,?,?,?)",
+                (self._ns(owner), request["requestId"], owner["storedSessionId"], json.dumps(request)),
+            )
+
+    def put_operation(self, owner, operation):
+        with sqlite3.connect(self.db_path) as conn:
+            conn.execute(
+                "INSERT INTO operations VALUES (?,?,?)",
+                (self._ns(owner), owner["storedSessionId"], json.dumps(operation)),
+            )
+
+
 @pytest.fixture
-def action(plugin, monkeypatch):
-    us = plugin._user_steps()
-    monkeypatch.setattr(us, 'server_owner', lambda sid: dict(
-        gatewayId='example-install', profile='default', storedSessionId=sid))
-    monkeypatch.setattr(us, 'lineage', lambda sid, *args: [sid])
-    owner = us.server_owner('S1')
-    step = us.add_step('S1', 'Select a configuration', ['One', 'Two'])
-    store = us.ActionStore()
-    request = store.migrate_step(owner, step)
-    return plugin, us, owner, store, request, step
-
-
-def choose(store, owner, request):
-    return store.decide(owner, dict(requestId=request['requestId'], expectedRevision=1,
-        choiceId=request['choices'][0]['id'], revisionText=request['choices'][0]['label'],
-        idempotencyKey=str(uuid.uuid4())))['operation']
-
-
-def test_provider_never_opens_writable_action_store(action, monkeypatch):
-    plugin, us, owner, store, request, step = action
-    init = us.ActionStore.__init__
+def action(plugin, tmp_path):
+    mod = plugin._load_sibling("session_outcome_decision_obligations", "session-outcome/decision_obligations.py")
+    db_path = tmp_path / "aurora-actions.sqlite3"
+    owner = dict(gatewayId="example-install", profile="default", storedSessionId="S1")
+    store = FakeActionStore(db_path)
+    rid = str(uuid.uuid4())
+    request = {
+        "requestId": rid,
+        "title": "Select a configuration",
+        "state": "open",
+        "owner": dict(owner),
+        "aliases": [],
+        "choices": [{"id": "c1", "label": "One"}, {"id": "c2", "label": "Two"}],
+    }
+    store.put_request(owner, request)
     opens = []
-    def readonly_only(self, *args, **kwargs):
-        opens.append(kwargs.get('read_only', False))
-        assert kwargs.get('read_only') is True, 'status provider must never initialize/migrate storage'
-        return init(self, *args, **kwargs)
-    monkeypatch.setattr(us.ActionStore, '__init__', readonly_only)
-    assert plugin.provider('S1')['decision_items']
+
+    def make_store(*, read_only=False):
+        opens.append(read_only)
+        assert read_only is True, "status provider must never initialize/migrate storage"
+        return FakeActionStore(db_path, read_only=True)
+
+    us = types.SimpleNamespace(
+        is_aurora_actions=lambda: True,
+        ActionStore=make_store,
+        server_owner=lambda sid: dict(owner, storedSessionId=sid),
+        lineage=lambda sid, *a: [sid],
+    )
+    return mod, us, owner, store, request, opens
+
+
+def test_collect_never_opens_writable_action_store(action):
+    mod, us, owner, store, request, opens = action
+    opened, pending = mod.collect(us, "S1", [])
+    assert len(opened) == 1
+    assert opened[0]["question" if "question" in opened[0] else "text"] == "Select a configuration"
+    assert pending == []
     assert opens == [True]
 
 
-def test_provider_uses_current_canonical_revision(action):
-    plugin, us, owner, store, request, step = action
-    replacement = copy.deepcopy(request)
-    replacement['title'] = 'Current revised question'
-    replacement['choices'][0]['label'] = 'Current revised option'
-    store.revise(owner, request['requestId'], 1, replacement)
-    item = plugin.provider('S1')['decision_items'][0]
-    assert item['id'] == step['id']
-    assert item['question'] == 'Current revised question'
-    assert item['choices'][0]['label'] == 'Current revised option'
-
-
 def test_open_and_pending_have_distinct_responsibility(action):
-    plugin, us, owner, store, request, step = action
-    assert plugin.provider('S1')['decision_items'][0]['id'] == step['id']
-    op = choose(store, owner, request)
-    got = plugin.provider('S1')
-    assert got['decision_items'] == []
-    assert got['waiting_on'] == [{'kind': 'goal', 'id': 'decision-answer:' + op['operationId'],
-        'label': 'Answer pending on agent: Select a configuration', 'state': 'pending'}]
+    mod, us, owner, store, request, _ = action
+    opened, pending = mod.collect(us, "S1", [])
+    assert [i["id"] for i in opened] == [request["requestId"]]
+    assert pending == []
+
+    op_id = str(uuid.uuid4())
+    store.put_operation(owner, {
+        "operationId": op_id,
+        "owner": dict(owner),
+        "dispatchState": "pending",
+        "intent": {"request": copy.deepcopy(request)},
+    })
+    with sqlite3.connect(store.db_path) as conn:
+        resolved = dict(request, state="resolved", resolution={"operationId": op_id})
+        conn.execute("UPDATE requests SET body=? WHERE id=?", (json.dumps(resolved), request["requestId"]))
+
+    opened, pending = mod.collect(us, "S1", [])
+    assert opened == []
+    assert pending == [{
+        "kind": "goal",
+        "id": "decision-answer:" + op_id,
+        "label": "Answer pending on agent: Select a configuration",
+        "state": "pending",
+    }]
 
 
-def test_resolved_request_with_undelivered_answer_stays_pending(action):
-    plugin, us, owner, store, request, step = action
-    op = choose(store, owner, request)
-    # Historical producer shape from the incident: request resolved before
-    # delivery. Resolution alone cannot certify settlement of the operation.
-    with store._tx() as c:
-        c.execute("UPDATE requests SET state='resolved' WHERE id=?", (request['requestId'],))
-    assert not us.open_steps('S1')
-    assert plugin.provider('S1')['waiting_on'][0]['state'] == 'pending'
-
-
-@pytest.mark.parametrize('terminal', ['delivered', 'cancelled'])
+@pytest.mark.parametrize("terminal", ["delivered", "cancelled"])
 def test_terminal_outbox_disposes_obligation(action, terminal):
-    plugin, us, owner, store, request, step = action
-    op = choose(store, owner, request)
-    with store._tx() as c:
-        op['dispatchState'] = terminal
-        c.execute('UPDATE operations SET body=? WHERE id=?', (json.dumps(op), op['operationId']))
-    assert plugin.provider('S1') is None
+    mod, us, owner, store, request, _ = action
+    op_id = str(uuid.uuid4())
+    store.put_operation(owner, {
+        "operationId": op_id,
+        "owner": dict(owner),
+        "dispatchState": terminal,
+        "intent": {"request": copy.deepcopy(request)},
+    })
+    with sqlite3.connect(store.db_path) as conn:
+        resolved = dict(request, state="resolved", resolution={"operationId": op_id})
+        conn.execute("UPDATE requests SET body=? WHERE id=?", (json.dumps(resolved), request["requestId"]))
+    assert mod.collect(us, "S1", []) == ([], [])
 
 
-def test_foreign_profile_and_session_do_not_hold_this_chat(action):
-    plugin, us, owner, store, request, step = action
-    choose(store, owner, request)
-    assert plugin.provider('T1') is None
-    other = dict(owner, profile='other')
-    value = copy.deepcopy(request)
-    value.update(owner=other, requestId=str(uuid.uuid4()), aliases=[])
-    store.create(other, value)
-    choose(store, other, value)
-    assert plugin.provider('T1') is None
+def test_foreign_session_does_not_hold_this_chat(action):
+    mod, us, owner, store, request, _ = action
+    op_id = str(uuid.uuid4())
+    store.put_operation(owner, {
+        "operationId": op_id,
+        "owner": dict(owner),
+        "dispatchState": "pending",
+        "intent": {"request": copy.deepcopy(request)},
+    })
+    assert mod.collect(us, "T1", []) == ([], [])
 
 
-def test_click_during_capture_cannot_drop_both_ask_and_answer(action, monkeypatch):
-    plugin, us, owner, store, request, step = action
-    get = us.ActionStore._get
-    clicked = []
-    def click_after_ask_read(self, conn, own, rid):
-        value = get(self, conn, own, rid)
-        if self.read_only and not clicked:
-            clicked.append(True)
-            choose(store, owner, request)
-        return value
-    monkeypatch.setattr(us.ActionStore, '_get', click_after_ask_read)
-    # WAL writer commits after the read snapshot has seen an open request.
-    # This pass retains that ask; the next observes the pending answer instead.
-    got = plugin.provider('S1')
-    assert got['decision_items'] or got['waiting_on']
-    assert plugin.provider('S1')['waiting_on'][0]['state'] == 'pending'
+def test_non_aurora_returns_legacy_unchanged(tmp_path):
+    spec = helpers._load()
+    mod = spec._load_sibling("session_outcome_decision_obligations", "session-outcome/decision_obligations.py")
+    assert mod.collect(None, "S1", [{"id": "step_1"}]) == ([{"id": "step_1"}], [])
+    non_aurora = types.SimpleNamespace(is_aurora_actions=lambda: False)
+    assert mod.collect(non_aurora, "S1", [{"id": "step_1"}]) == ([{"id": "step_1"}], [])
