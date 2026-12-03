@@ -158,43 +158,74 @@ def _is_default_state_db(db_path: Optional[Path], home: Optional[Path] = None) -
         return False
 
 
-def _use_aurora_sessions(db_path: Optional[Path] = None, home: Optional[Path] = None) -> bool:
-    if not _is_default_state_db(db_path, home):
-        return False
-    try:
-        from hermes_cli import aurora_sessions as _as  # type: ignore
-        return bool(_as.is_aurora_primary_enabled())
-    except Exception:
-        if os.environ.get("HERMES_AURORA_PRIMARY", "").strip().lower() in ("1", "true", "yes", "on"):
-            return True
-        cp = _aurora_cp()
-        if cp is not None:
-            return cp["config"](home or hermes_home(), enable_keys=("HERMES_AURORA_PRIMARY", "HERMES_AURORA_SESSIONS")) is not None
-        return False
-
-
-def _aurora_kanban_enabled(home: Optional[Path] = None) -> bool:
-    try:
-        from hermes_cli import aurora_kanban as _ak  # type: ignore
-        return bool(_ak.is_primary() or _ak.is_enabled())
-    except Exception:
-        if os.environ.get("HERMES_AURORA_PRIMARY", "").strip().lower() in ("1", "true", "yes", "on"):
-            return True
-        cp = _aurora_cp()
-        if cp is not None:
-            return cp["config"](home or hermes_home(), enable_keys=("HERMES_AURORA_PRIMARY", "HERMES_AURORA_KANBAN")) is not None
-        return False
-
-
-def _use_aurora_kanban(home: Optional[Path] = None) -> bool:
-    if not _aurora_kanban_enabled(home):
-        return False
+def _is_default_home(home: Optional[Path]) -> bool:
     if home is None:
         return True
     try:
         return Path(home).expanduser().resolve() == hermes_home().expanduser().resolve()
     except Exception:
         return False
+
+
+def _cp_config_for_home(
+    home: Optional[Path],
+    enable_keys: tuple[str, ...],
+) -> Optional[tuple[str, str]]:
+    cp = _aurora_cp()
+    if cp is None:
+        return None
+    if _is_default_home(home):
+        return cp["config"](home or hermes_home(), enable_keys=enable_keys)
+    assert home is not None
+    if cp["pytest_live_aurora_blocked"]() and not cp["env_files_allowed_under_pytest"](home, filenames=("aurora-cp.env",)):
+        return None
+    env_file = cp["read_env_file"](Path(home) / "aurora-cp.env")
+    if not env_file:
+        return None
+    truthy = cp["TRUTHY"]
+    if not any(str(env_file.get(k) or "").strip().lower() in truthy for k in enable_keys):
+        return None
+    token = next((str(env_file.get(k) or "").strip() for k in cp["TOKEN_KEYS"] if str(env_file.get(k) or "").strip()), "")
+    if not token:
+        return None
+    base_url = (
+        str(env_file.get("HERMES_AURORA_CP_URL") or "").strip()
+        or str(env_file.get("HERMES_CONTROL_PLANE_URL") or "").strip()
+        or cp["DEFAULT_CP_URL"]
+    ).rstrip("/")
+    return base_url, token
+
+
+def _use_aurora_sessions(db_path: Optional[Path] = None, home: Optional[Path] = None) -> bool:
+    if not _is_default_state_db(db_path, home):
+        return False
+    if _is_default_home(home):
+        try:
+            from hermes_cli import aurora_sessions as _as  # type: ignore
+            if _as.is_aurora_primary_enabled():
+                return True
+        except Exception:
+            pass
+        if os.environ.get("HERMES_AURORA_PRIMARY", "").strip().lower() in ("1", "true", "yes", "on"):
+            return True
+    return _cp_config_for_home(home, ("HERMES_AURORA_PRIMARY", "HERMES_AURORA_SESSIONS")) is not None
+
+
+def _aurora_kanban_enabled(home: Optional[Path] = None) -> bool:
+    if _is_default_home(home):
+        try:
+            from hermes_cli import aurora_kanban as _ak  # type: ignore
+            if _ak.is_primary() or _ak.is_enabled():
+                return True
+        except Exception:
+            pass
+        if os.environ.get("HERMES_AURORA_PRIMARY", "").strip().lower() in ("1", "true", "yes", "on"):
+            return True
+    return _cp_config_for_home(home, ("HERMES_AURORA_PRIMARY", "HERMES_AURORA_KANBAN")) is not None
+
+
+def _use_aurora_kanban(home: Optional[Path] = None) -> bool:
+    return _aurora_kanban_enabled(home)
 
 
 # ── Threshold & token budget calculation ────────────────────────────────
@@ -423,36 +454,40 @@ def _session_info_aurora(session_id: str, home: Optional[Path] = None) -> dict[s
         "profile_name", "input_tokens", "cache_read_tokens", "cache_write_tokens",
         "api_call_count", "message_count",
     )
+    if _is_default_home(home):
+        try:
+            from hermes_cli import aurora_sessions as _as  # type: ignore
+            if _as.is_aurora_primary_enabled():
+                row = _as.get_session(session_id)
+                if not row:
+                    return {}
+                info: dict[str, Any] = {k: row[k] for k in fields if k in row}
+                if isinstance(row.get("_lineage_ids"), list):
+                    info["_lineage_ids"] = list(row["_lineage_ids"])
+                resp = _as.get_messages(session_id, limit=500, order="latest", channel="all", include_ancestors=True)
+                raw_msgs = list((resp or {}).get("messages") or [])
+                info["messages"] = normalize_history_messages(raw_msgs)
+                return info
+        except ImportError:
+            pass
+        except Exception as exc:
+            return {"error": f"Aurora session read failed: {type(exc).__name__}: {exc}"[:300]}
+
+    cp = _aurora_cp()
+    cfg = _cp_config_for_home(home, ("HERMES_AURORA_PRIMARY", "HERMES_AURORA_SESSIONS"))
+    if cp is None or cfg is None:
+        return {"error": "Aurora session client unavailable"}
+    base_url, token = cfg
     try:
-        from hermes_cli import aurora_sessions as _as  # type: ignore
-        row = _as.get_session(session_id)
+        row = cp["get_session"](base_url, token, session_id, timeout=5.0)
         if not row:
             return {}
-        info: dict[str, Any] = {k: row[k] for k in fields if k in row}
-        if isinstance(row.get("_lineage_ids"), list):
-            info["_lineage_ids"] = list(row["_lineage_ids"])
-        resp = _as.get_messages(session_id, limit=500, order="latest", channel="all", include_ancestors=True)
-        raw_msgs = list((resp or {}).get("messages") or [])
+        info = {k: row[k] for k in fields if k in row}
+        raw_msgs = cp["session_messages"](base_url, token, session_id, limit=200, timeout=5.0)
         info["messages"] = normalize_history_messages(raw_msgs)
         return info
-    except ImportError:
-        cp = _aurora_cp()
-        cfg = cp["config"](home or hermes_home()) if cp is not None else None
-        if cp is None or cfg is None:
-            return {"error": "Aurora session client unavailable"}
-        base_url, token = cfg
-        try:
-            row = cp["get_session"](base_url, token, session_id, timeout=5.0)
-            if not row:
-                return {}
-            info = {k: row[k] for k in fields if k in row}
-            raw_msgs = cp["session_messages"](base_url, token, session_id, limit=200, timeout=5.0)
-            info["messages"] = normalize_history_messages(raw_msgs)
-            return info
-        except Exception as exc:
-            return {"error": f"Aurora CP session read failed: {type(exc).__name__}: {exc}"[:300]}
     except Exception as exc:
-        return {"error": f"Aurora session read failed: {type(exc).__name__}: {exc}"[:300]}
+        return {"error": f"Aurora CP session read failed: {type(exc).__name__}: {exc}"[:300]}
 
 
 def session_info(session_id: str, db_path: Optional[Path] = None, home: Optional[Path] = None) -> dict[str, Any]:
@@ -568,44 +603,58 @@ def parent_open_cards(
         candidates: list[dict[str, Any]] = []
         linked_fn = _extract_card_linked_sessions
         board_fn = lambda card: str(card.get("lane") or (card.get("metadata") or {}).get("board") or "default")
-        try:
-            from hermes_cli import aurora_kanban as _ak  # type: ignore
-            client = _ak.AuroraKanbanClient(timeout_s=5.0)
-            if hasattr(_ak, "_card_linked_sessions"):
-                linked_fn = _ak._card_linked_sessions
-            if hasattr(_ak, "_card_board_slug"):
-                board_fn = lambda card: str(card.get("lane") or _ak._card_board_slug(card) or "default")
-            if hasattr(client, "list_cards"):
-                try:
-                    candidates.extend(client.list_cards(owning_session_id=parent_id, include_terminal=False, limit=50) or [])
-                except Exception:
-                    pass
-            if hasattr(_ak, "_cached_open_cards"):
-                try:
-                    candidates.extend(_ak._cached_open_cards(client) or [])
-                except Exception:
-                    pass
-            if not candidates and wanted:
-                for tid in wanted[:MAX_LINKS]:
-                    try:
-                        resp = client.get_card(tid)
-                        if isinstance(resp, dict) and isinstance(resp.get("card"), dict):
-                            candidates.append(resp["card"])
-                    except Exception:
-                        continue
-        except ImportError:
+        used_native_ak = False
+        if _is_default_home(home):
+            try:
+                from hermes_cli import aurora_kanban as _ak  # type: ignore
+                if _ak.is_primary() or _ak.is_enabled():
+                    used_native_ak = True
+                    client = _ak.AuroraKanbanClient(timeout_s=5.0)
+                    if hasattr(_ak, "_card_linked_sessions"):
+                        linked_fn = _ak._card_linked_sessions
+                    if hasattr(_ak, "_card_board_slug"):
+                        board_fn = lambda card: str(card.get("lane") or _ak._card_board_slug(card) or "default")
+                    if hasattr(client, "list_cards"):
+                        try:
+                            candidates.extend(client.list_cards(owning_session_id=parent_id, include_terminal=False, limit=50) or [])
+                        except Exception:
+                            pass
+                    if hasattr(_ak, "_cached_open_cards"):
+                        try:
+                            candidates.extend(_ak._cached_open_cards(client) or [])
+                        except Exception:
+                            pass
+                    if not candidates and wanted:
+                        for tid in wanted[:MAX_LINKS]:
+                            try:
+                                resp = client.get_card(tid)
+                                if isinstance(resp, dict) and isinstance(resp.get("card"), dict):
+                                    candidates.append(resp["card"])
+                            except Exception:
+                                continue
+            except ImportError:
+                pass
+            except Exception:
+                return []
+        if not used_native_ak:
             cp = _aurora_cp()
-            cfg = cp["config"](home or hermes_home()) if cp is not None else None
+            cfg = _cp_config_for_home(home, ("HERMES_AURORA_PRIMARY", "HERMES_AURORA_KANBAN"))
             if cp is None or cfg is None:
                 return []
             base_url, token = cfg
             try:
                 candidates.extend(cp["list_cards"](base_url, token, owning_session_id=parent_id, include_terminal=False, limit=50) or [])
                 candidates.extend(cp["list_cards"](base_url, token, include_terminal=False, limit=200) or [])
+                if not candidates and wanted:
+                    for tid in wanted[:MAX_LINKS]:
+                        try:
+                            resp = cp["get_card"](base_url, token, tid, timeout=5.0)
+                            if isinstance(resp, dict) and isinstance(resp.get("card"), dict):
+                                candidates.append(resp["card"])
+                        except Exception:
+                            continue
             except Exception:
                 return []
-        except Exception:
-            return []
 
         for card in candidates:
             if not isinstance(card, dict):
@@ -707,20 +756,23 @@ def _run_cmd(argv: list[str]) -> tuple[int, str]:
 
 def _aurora_card_ops(home: Optional[Path] = None):
     """Return ``(get_card_fn, update_card_fn)`` backed by ``aurora_kanban`` or ``plugins/aurora_cp.py``."""
-    try:
-        from hermes_cli import aurora_kanban as _ak  # type: ignore
-        client = _ak.AuroraKanbanClient(timeout_s=5.0)
-        return client.get_card, client.update_card
-    except ImportError:
-        cp = _aurora_cp()
-        cfg = cp["config"](home or hermes_home()) if cp is not None else None
-        if cp is None or cfg is None:
-            raise RuntimeError("Aurora Kanban client unavailable")
-        base_url, token = cfg
-        return (
-            lambda tid: cp["get_card"](base_url, token, tid, timeout=5.0),
-            lambda tid, payload: cp["request_json"](base_url, token, "PATCH", f"/v1/cards/{tid}", body=payload, timeout=5.0),
-        )
+    if _is_default_home(home):
+        try:
+            from hermes_cli import aurora_kanban as _ak  # type: ignore
+            if _ak.is_primary() or _ak.is_enabled():
+                client = _ak.AuroraKanbanClient(timeout_s=5.0)
+                return client.get_card, client.update_card
+        except ImportError:
+            pass
+    cp = _aurora_cp()
+    cfg = _cp_config_for_home(home, ("HERMES_AURORA_PRIMARY", "HERMES_AURORA_KANBAN"))
+    if cp is None or cfg is None:
+        raise RuntimeError("Aurora Kanban client unavailable")
+    base_url, token = cfg
+    return (
+        lambda tid: cp["get_card"](base_url, token, tid, timeout=5.0),
+        lambda tid, payload: cp["request_json"](base_url, token, "PATCH", f"/v1/cards/{tid}", body=payload, timeout=5.0),
+    )
 
 
 def _link_rotated_cards_aurora(
