@@ -1219,7 +1219,13 @@ class AuroraAsksClient:
         if req_cwd is not None:
             sess_obj = out.get('session')
             if isinstance(sess_obj, dict):
-                server_cwd = str(sess_obj.get('cwd') or '').strip()
+                ident_obj = sess_obj.get('identity')
+                raw_scwd = (
+                    ident_obj.get('cwd')
+                    if isinstance(ident_obj, dict) and 'cwd' in ident_obj
+                    else sess_obj.get('cwd')
+                )
+                server_cwd = str(raw_scwd or '').strip()
                 out['cwd_bound'] = bool(server_cwd and server_cwd == req_cwd)
             else:
                 out['cwd_bound'] = None

@@ -5075,8 +5075,15 @@ async def post_open_working_session(body: OpenWorkingSessionBody):
         server_cwd: str | None = None
         if isinstance(res, dict):
             sess_obj = res.get('session')
-            if isinstance(sess_obj, dict) and sess_obj.get('cwd'):
-                server_cwd = str(sess_obj['cwd']).strip() or None
+            if isinstance(sess_obj, dict):
+                ident_obj = sess_obj.get('identity')
+                raw_scwd = (
+                    ident_obj.get('cwd')
+                    if isinstance(ident_obj, dict) and ident_obj.get('cwd')
+                    else sess_obj.get('cwd')
+                )
+                if raw_scwd:
+                    server_cwd = str(raw_scwd).strip() or None
             if 'cwd_bound' in res and res['cwd_bound'] is not None:
                 cwd_bound = bool(res['cwd_bound'])
         reported_cwd = eff_cwd if (cwd_bound is True) else server_cwd

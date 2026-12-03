@@ -86,9 +86,10 @@ def test_open_working_session_client_fallback_and_plugin_api_takeover(tmp_path: 
                 raw = json.dumps({"detail": "Not Found"}).encode("utf-8")
                 self.send_response(404)
             else:
-                sess_payload: dict[str, Any] = {"id": "card_sess_t_takeover_1", "hidden": False}
+                ident_payload: dict[str, Any] = {"id": "card_sess_t_takeover_1"}
                 if body.get("cwd") and not mode.get("ignore_cwd"):
-                    sess_payload["cwd"] = body["cwd"]
+                    ident_payload["cwd"] = body["cwd"]
+                sess_payload: dict[str, Any] = {"identity": ident_payload, "flags": {"hidden": False}}
                 raw = json.dumps({
                     "ok": True,
                     "card_id": "t_takeover_1",
@@ -255,22 +256,22 @@ def test_open_working_session_client_fallback_and_plugin_api_takeover(tmp_path: 
             "t_timeout_pg",
             repo_path=str(code_dir),
             wip_branch="wip/t_timeout_pg",
-            timeout_s=0.6,
+            timeout_s=1.5,
         )
         assert wt_timeout is None
         assert err_timeout and "timed out" in err_timeout
-        if marker_pid_file.is_file():
-            import os as _os
-            import time as _time
-            desc_pid = int(marker_pid_file.read_text(encoding="utf-8").strip())
-            for _ in range(20):
-                try:
-                    _os.kill(desc_pid, 0)
-                    _time.sleep(0.05)
-                except ProcessLookupError:
-                    break
-            else:
-                raise AssertionError(f"Descendant process {desc_pid} survived outer takeover timeout!")
+        assert marker_pid_file.is_file(), "git fetch must spawn slow_origin and write descendant PID before timeout"
+        import os as _os
+        import time as _time
+        desc_pid = int(marker_pid_file.read_text(encoding="utf-8").strip())
+        for _ in range(20):
+            try:
+                _os.kill(desc_pid, 0)
+                _time.sleep(0.05)
+            except ProcessLookupError:
+                break
+        else:
+            raise AssertionError(f"Descendant process {desc_pid} survived outer takeover timeout!")
         monkeypatch.delenv("GIT_SSH_COMMAND", raising=False)
         assert match_data["cwd"] and Path(match_data["cwd"]).is_dir()
         assert (Path(match_data["cwd"]) / "wrong.py").is_file()
