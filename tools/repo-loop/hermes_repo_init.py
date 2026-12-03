@@ -1,0 +1,1054 @@
+#!/usr/bin/env python3
+"""Bootstrap any repository for the Hermes optimizable repo loop, and materialize card takeover worktrees.
+
+Subcommands:
+  init      Inspect a repository and seed idempotent `.hermes/` loop config, SPEC_GUIDE.md,
+            3-altitude `.hermes/notes/{project,worker,judge}.md`, `docs/specs/{proposed,active,implemented}/`,
+            and an optional `AGENTS.md` pointer section.
+  takeover  Validate a card ID, fetch `origin <wip_branch>` when available, and create or update
+            a detached git worktree at `<worktree_root>/<card_id>` for live human/agent collaboration.
+
+Stdlib-only (Python 3.11+).
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+import tomllib
+from pathlib import Path
+from typing import Any
+
+CARD_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
+LANE_SLUG_RE = re.compile(r"[^a-z0-9_-]+")
+MERGE_MODES = ("merge_queue", "github_pr", "direct_judge")
+
+KNOWN_SUBSYSTEM_DIRS = (
+    "src",
+    "app",
+    "hub",
+    "ios",
+    "android",
+    "desktop",
+    "desktop-plugins",
+    "plugins",
+    "skills",
+    "crates",
+    "packages",
+    "services",
+    "lib",
+    "tools",
+    "scripts",
+    "server",
+    "client",
+    "web",
+    "api",
+    "core",
+    "cmd",
+    "internal",
+    "pkg",
+)
+
+IGNORED_TOP_DIRS = frozenset({
+    ".git",
+    ".github",
+    ".githooks",
+    ".hermes",
+    ".husky",
+    ".idea",
+    ".mypy_cache",
+    ".next",
+    ".pytest_cache",
+    ".ruff_cache",
+    ".tox",
+    ".venv",
+    ".vscode",
+    "__pycache__",
+    "artifacts",
+    "build",
+    "coverage",
+    "dist",
+    "docs",
+    "fixtures",
+    "node_modules",
+    "out",
+    "site",
+    "target",
+    "test",
+    "tests",
+    "tmp",
+    "vendor",
+    "venv",
+})
+
+CODE_EXTENSIONS = frozenset({
+    ".py",
+    ".ts",
+    ".tsx",
+    ".js",
+    ".jsx",
+    ".mjs",
+    ".cjs",
+    ".rs",
+    ".go",
+    ".swift",
+    ".kt",
+    ".java",
+    ".c",
+    ".cc",
+    ".cpp",
+    ".h",
+    ".hpp",
+    ".rb",
+    ".sh",
+    ".zig",
+})
+
+AGENTS_HEADING = "## Optimizable Repo Contract (.hermes/)"
+
+
+def _git(repo: Path, *args: str, timeout: int = 30) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["git", "-C", str(repo), *args],
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+        check=False,
+    )
+
+
+def validate_card_id(card_id: str) -> str:
+    raw = (card_id or "").strip()
+    if not raw or raw in {".", ".."} or raw.startswith("-") or not CARD_ID_RE.fullmatch(raw):
+        raise ValueError(
+            f"Invalid card_id {card_id!r}: must match ^[A-Za-z0-9._-]{{1,128}}$ and not start with '-'."
+        )
+    return raw
+
+
+def validate_branch_name(branch: str, repo: Path | None = None) -> str:
+    raw = (branch or "").strip()
+    if (
+        not raw
+        or len(raw) > 256
+        or raw.startswith(("-", "/"))
+        or raw.endswith(("/", ".lock", "."))
+        or ".." in raw
+        or "//" in raw
+        or "@{" in raw
+        or any(ch.isspace() or ord(ch) < 32 or ch in "~^:?*[\\" for ch in raw)
+    ):
+        raise ValueError(f"Invalid git branch name: {branch!r}")
+    if repo is not None:
+        chk = _git(repo, "check-ref-format", "--branch", raw, timeout=5)
+        if chk.returncode != 0:
+            raise ValueError(f"Invalid git branch name {branch!r}: {chk.stderr.strip()}")
+    return raw
+
+
+def _yaml_scalar(val: Any) -> str:
+    if val is True:
+        return "true"
+    if val is False:
+        return "false"
+    if val is None:
+        return "null"
+    if isinstance(val, (int, float)) and not isinstance(val, bool):
+        return str(val)
+    text = str(val)
+    if (
+        text
+        and re.fullmatch(r"[A-Za-z0-9_./-]+", text)
+        and text.lower() not in {"true", "false", "null", "yes", "no", "on", "off"}
+    ):
+        return text
+    return json.dumps(text, ensure_ascii=False)
+
+
+def dump_yaml(data: Any, indent: int = 0) -> str:
+    """Deterministic minimal YAML emitter for nested dicts, lists, and scalars."""
+    pad = " " * indent
+    if isinstance(data, dict):
+        if not data:
+            return f"{pad}{{}}"
+        lines: list[str] = []
+        for k, v in data.items():
+            key_s = _yaml_scalar(str(k))
+            if isinstance(v, dict):
+                if not v:
+                    lines.append(f"{pad}{key_s}: {{}}")
+                else:
+                    lines.append(f"{pad}{key_s}:")
+                    lines.append(dump_yaml(v, indent + 2))
+            elif isinstance(v, list):
+                if not v:
+                    lines.append(f"{pad}{key_s}: []")
+                else:
+                    lines.append(f"{pad}{key_s}:")
+                    lines.append(dump_yaml(v, indent + 2))
+            else:
+                lines.append(f"{pad}{key_s}: {_yaml_scalar(v)}")
+        return "\n".join(lines)
+    if isinstance(data, list):
+        if not data:
+            return f"{pad}[]"
+        lines = []
+        for item in data:
+            if isinstance(item, dict):
+                if not item:
+                    lines.append(f"{pad}- {{}}")
+                else:
+                    items = list(item.items())
+                    first_k, first_v = items[0]
+                    fk_s = _yaml_scalar(str(first_k))
+                    if isinstance(first_v, (dict, list)) and first_v:
+                        lines.append(f"{pad}- {fk_s}:")
+                        lines.append(dump_yaml(first_v, indent + 4))
+                    else:
+                        fv_s = "{}" if isinstance(first_v, dict) else ("[]" if isinstance(first_v, list) else _yaml_scalar(first_v))
+                        lines.append(f"{pad}- {fk_s}: {fv_s}")
+                    for rest_k, rest_v in items[1:]:
+                        rk_s = _yaml_scalar(str(rest_k))
+                        if isinstance(rest_v, (dict, list)) and rest_v:
+                            lines.append(f"{pad}  {rk_s}:")
+                            lines.append(dump_yaml(rest_v, indent + 4))
+                        else:
+                            rv_s = "{}" if isinstance(rest_v, dict) else ("[]" if isinstance(rest_v, list) else _yaml_scalar(rest_v))
+                            lines.append(f"{pad}  {rk_s}: {rv_s}")
+            elif isinstance(item, list):
+                lines.append(f"{pad}-")
+                lines.append(dump_yaml(item, indent + 2))
+            else:
+                lines.append(f"{pad}- {_yaml_scalar(item)}")
+        return "\n".join(lines)
+    return f"{pad}{_yaml_scalar(data)}"
+
+
+def _normalize_lane(raw_name: str) -> str:
+    slug = LANE_SLUG_RE.sub("-", raw_name.strip().lower()).strip("-_")
+    return slug or "default"
+
+
+def _detect_git_info(repo: Path) -> dict[str, Any]:
+    remote_url = ""
+    rem = _git(repo, "remote", "get-url", "origin", timeout=5)
+    if rem.returncode == 0 and rem.stdout.strip():
+        remote_url = rem.stdout.strip()
+    else:
+        rems = _git(repo, "remote", timeout=5)
+        if rems.returncode == 0:
+            first_remote = next((ln.strip() for ln in rems.stdout.splitlines() if ln.strip()), "")
+            if first_remote:
+                u = _git(repo, "remote", "get-url", first_remote, timeout=5)
+                if u.returncode == 0:
+                    remote_url = u.stdout.strip()
+
+    default_branch = ""
+    sym = _git(repo, "symbolic-ref", "--short", "refs/remotes/origin/HEAD", timeout=5)
+    if sym.returncode == 0 and sym.stdout.strip():
+        val = sym.stdout.strip()
+        default_branch = val.split("/", 1)[1] if val.startswith("origin/") else val
+    if not default_branch:
+        for cand in ("main", "master"):
+            if (
+                _git(repo, "show-ref", "--verify", "--quiet", f"refs/heads/{cand}", timeout=5).returncode == 0
+                or _git(repo, "show-ref", "--verify", "--quiet", f"refs/remotes/origin/{cand}", timeout=5).returncode == 0
+            ):
+                default_branch = cand
+                break
+    if not default_branch:
+        cur = _git(repo, "rev-parse", "--abbrev-ref", "HEAD", timeout=5)
+        if cur.returncode == 0 and cur.stdout.strip() not in {"", "HEAD"}:
+            default_branch = cur.stdout.strip()
+    return {
+        "remote_url": remote_url,
+        "default_branch": default_branch or "main",
+    }
+
+
+def _dir_contains_code(d: Path, max_entries: int = 400) -> bool:
+    seen = 0
+    for root, dirs, files in os.walk(d):
+        dirs[:] = [x for x in dirs if not x.startswith(".") and x not in IGNORED_TOP_DIRS]
+        for fname in files:
+            seen += 1
+            if Path(fname).suffix.lower() in CODE_EXTENSIONS:
+                return True
+            if seen >= max_entries:
+                return False
+    return False
+
+
+def _detect_subsystems(repo: Path) -> list[dict[str, Any]]:
+    found_names: list[str] = []
+    seen: set[str] = set()
+    for known in KNOWN_SUBSYSTEM_DIRS:
+        cand = repo / known
+        if cand.is_dir() and not cand.is_symlink():
+            found_names.append(known)
+            seen.add(known)
+
+    try:
+        entries = sorted(repo.iterdir(), key=lambda p: p.name)
+    except OSError:
+        entries = []
+
+    for entry in entries:
+        name = entry.name
+        if (
+            name in seen
+            or name.startswith(".")
+            or name in IGNORED_TOP_DIRS
+            or not entry.is_dir()
+            or entry.is_symlink()
+        ):
+            continue
+        if _dir_contains_code(entry):
+            found_names.append(name)
+            seen.add(name)
+
+    if not found_names:
+        return [{"name": "core", "paths": ["**"]}]
+    return [{"name": name, "paths": [f"{name}/**"]} for name in found_names]
+
+
+def _scan_workflows(repo: Path) -> dict[str, Any]:
+    wf_dir = repo / ".github" / "workflows"
+    workflows: list[str] = []
+    ci_commands: list[str] = []
+    uses_merge_queue = False
+    if not wf_dir.is_dir():
+        return {"files": workflows, "commands": ci_commands, "uses_merge_queue": False}
+
+    cmd_patterns = re.compile(
+        r"^(?:[\w./\"'$-]+\s+)?"
+        r"(?:pytest|python3?\s+-m\s+(?:pytest|unittest)|uv\s+run\s+pytest|"
+        r"(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?(?:test|check|lint|typecheck|build)|"
+        r"cargo\s+(?:test|check|clippy)|go\s+test|swift\s+test|xcodebuild|"
+        r"(?:\./)?scripts/test-all)\b.*"
+    )
+    for wf in sorted(list(wf_dir.glob("*.yml")) + list(wf_dir.glob("*.yaml"))):
+        workflows.append(wf.relative_to(repo).as_posix())
+        try:
+            text = wf.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        if re.search(r"^\s*merge_group\s*:", text, re.M):
+            uses_merge_queue = True
+        for raw_line in text.splitlines():
+            stripped = raw_line.strip()
+            if stripped.startswith("run:"):
+                stripped = stripped[len("run:"):].strip()
+                if stripped in {"|", ">", "|-", ">-"}:
+                    continue
+            if "${{" in stripped or stripped.startswith("#"):
+                continue
+            if cmd_patterns.match(stripped) and stripped not in ci_commands:
+                ci_commands.append(stripped)
+    return {
+        "files": workflows,
+        "commands": ci_commands[:8],
+        "uses_merge_queue": uses_merge_queue,
+    }
+
+
+def inspect_repo(repo: Path) -> dict[str, Any]:
+    git_info = _detect_git_info(repo)
+    languages: list[str] = []
+    frameworks: list[str] = []
+    test_commands: list[str] = []
+
+    def add_lang(lang: str) -> None:
+        if lang not in languages:
+            languages.append(lang)
+
+    def add_fw(fw: str) -> None:
+        if fw not in frameworks:
+            frameworks.append(fw)
+
+    def add_cmd(cmd: str) -> None:
+        if cmd and cmd not in test_commands:
+            test_commands.append(cmd)
+
+    # 1. Python (pyproject.toml / pytest.ini / tests)
+    pyproject_path = repo / "pyproject.toml"
+    has_py_files = (
+        pyproject_path.is_file()
+        or (repo / "setup.py").is_file()
+        or (repo / "requirements.txt").is_file()
+        or (repo / "pytest.ini").is_file()
+    )
+    pyproject_data: dict[str, Any] = {}
+    pyproject_raw = ""
+    if pyproject_path.is_file():
+        try:
+            pyproject_raw = pyproject_path.read_text(encoding="utf-8")
+            pyproject_data = tomllib.loads(pyproject_raw)
+        except (OSError, ValueError):
+            pyproject_data = {}
+
+    if has_py_files:
+        add_lang("python")
+        deps_blob = json.dumps(pyproject_data.get("project", {})).lower() + "\n" + pyproject_raw.lower()
+        for fw_key in ("fastapi", "django", "flask", "pydantic", "sqlalchemy"):
+            if fw_key in deps_blob:
+                add_fw(fw_key)
+        uses_pytest = (
+            "pytest" in deps_blob
+            or "pytest" in pyproject_data.get("tool", {})
+            or (repo / "pytest.ini").is_file()
+            or (repo / "conftest.py").is_file()
+        )
+        if (repo / "scripts" / "test-all").is_file():
+            add_cmd("scripts/test-all")
+        elif uses_pytest:
+            add_cmd("python3 -m pytest -q")
+        else:
+            add_cmd("python3 -m unittest discover")
+
+    # 2. Node / TypeScript (package.json)
+    pkg_json_path = repo / "package.json"
+    if pkg_json_path.is_file():
+        try:
+            pkg = json.loads(pkg_json_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            pkg = {}
+        if isinstance(pkg, dict):
+            all_deps = {
+                **(pkg.get("dependencies") if isinstance(pkg.get("dependencies"), dict) else {}),
+                **(pkg.get("devDependencies") if isinstance(pkg.get("devDependencies"), dict) else {}),
+            }
+            add_lang("typescript" if ("typescript" in all_deps or (repo / "tsconfig.json").is_file()) else "javascript")
+            for fw_name in ("next", "react", "vite", "electron", "express", "vitest", "playwright"):
+                if fw_name in all_deps:
+                    add_fw(fw_name)
+            runner = "npm"
+            if (repo / "pnpm-lock.yaml").is_file():
+                runner = "pnpm"
+            elif (repo / "yarn.lock").is_file():
+                runner = "yarn"
+            elif (repo / "bun.lockb").is_file() or (repo / "bun.lock").is_file():
+                runner = "bun"
+            scripts = pkg.get("scripts") if isinstance(pkg.get("scripts"), dict) else {}
+            test_script = str(scripts.get("test") or "").strip()
+            if test_script and "no test specified" not in test_script.lower():
+                add_cmd(f"{runner} test")
+            elif "vitest" in all_deps:
+                add_cmd("npx vitest run")
+            else:
+                add_cmd(f"{runner} test")
+
+    # 3. Rust (Cargo.toml)
+    if (repo / "Cargo.toml").is_file():
+        add_lang("rust")
+        add_cmd("cargo test")
+
+    # 4. Go (go.mod)
+    if (repo / "go.mod").is_file():
+        add_lang("go")
+        add_cmd("go test ./...")
+
+    # 5. Swift / iOS (Package.swift, ios/, *.xcodeproj, *.xcworkspace)
+    has_xcodeproj = any(repo.glob("*.xcodeproj")) or any(repo.glob("*.xcworkspace"))
+    has_ios_dir = (repo / "ios").is_dir() and (
+        any((repo / "ios").glob("*.xcodeproj"))
+        or any((repo / "ios").glob("*.xcworkspace"))
+        or (repo / "ios" / "Package.swift").is_file()
+        or _dir_contains_code(repo / "ios")
+    )
+    if (repo / "Package.swift").is_file():
+        add_lang("swift")
+        add_cmd("swift test")
+    elif has_xcodeproj or has_ios_dir:
+        add_lang("swift")
+        add_fw("ios")
+        if (repo / "ios" / "Package.swift").is_file():
+            add_cmd("swift test --package-path ios")
+        else:
+            add_cmd("xcodebuild -list")
+
+    wf_info = _scan_workflows(repo)
+    for wf_cmd in wf_info["commands"]:
+        if not test_commands:
+            add_cmd(wf_cmd)
+
+    if not languages:
+        # Fallback language scan from top-level code files
+        for p in repo.rglob("*"):
+            if any(part in IGNORED_TOP_DIRS or part.startswith(".") for part in p.relative_to(repo).parts):
+                continue
+            if p.is_file():
+                ext = p.suffix.lower()
+                if ext == ".py":
+                    add_lang("python")
+                    add_cmd("python3 -m unittest discover")
+                    break
+                if ext in {".ts", ".tsx", ".js", ".mjs"}:
+                    add_lang("javascript")
+                    break
+                if ext == ".rs":
+                    add_lang("rust")
+                    add_cmd("cargo test")
+                    break
+                if ext == ".swift":
+                    add_lang("swift")
+                    add_cmd("swift test")
+                    break
+
+    fast_check = test_commands[0] if test_commands else "git status --short"
+    subsystems = _detect_subsystems(repo)
+
+    return {
+        "remote_url": git_info["remote_url"],
+        "default_branch": git_info["default_branch"],
+        "languages": languages or ["unknown"],
+        "frameworks": frameworks,
+        "test_commands": test_commands,
+        "fast_check": fast_check,
+        "ci_workflows": wf_info["files"],
+        "ci_commands": wf_info["commands"],
+        "uses_merge_queue": wf_info["uses_merge_queue"],
+        "subsystems": subsystems,
+    }
+
+
+def _build_repo_loop_manifest(lane: str, merge_mode: str, detected: dict[str, Any]) -> dict[str, Any]:
+    fast_check = detected["fast_check"]
+    probes: list[dict[str, Any]] = [
+        {
+            "id": "fast_test_health",
+            "description": "Verify primary repository test suite passes cleanly on default branch",
+            "command": fast_check,
+            "cadence": "per_cycle",
+        },
+        {
+            "id": "active_specs_contract_lint",
+            "description": "Verify active specs in docs/specs/active/ declare all 5 required sections",
+            "command": (
+                "python3 -c \"import pathlib,sys; "
+                "req=('1. Problem','2. Black-Box','3. Executable','4. Subsystem','5. Decomposition'); "
+                "bad=[str(p) for p in pathlib.Path('docs/specs/active').glob('*.md') "
+                "if any(r not in p.read_text() for r in req)]; "
+                "sys.exit('Missing sections: '+','.join(bad) if bad else 0)\""
+            ),
+            "cadence": "daily",
+        },
+    ]
+    for idx, extra_cmd in enumerate(detected["test_commands"][1:3], start=2):
+        probes.append({
+            "id": f"suite_check_{idx}",
+            "description": f"Secondary detected test suite ({extra_cmd})",
+            "command": extra_cmd,
+            "cadence": "daily",
+        })
+
+    return {
+        "version": 1,
+        "lane": lane,
+        "manager_session": f"project_inbox_{lane}",
+        "merge_mode": merge_mode,
+        "repo": {
+            "default_branch": detected["default_branch"],
+            "remote_url": detected["remote_url"],
+            "languages": detected["languages"],
+            "frameworks": detected["frameworks"],
+        },
+        "concurrency": {
+            "min": 1,
+            "default": 3,
+            "max": 6,
+            "merge_queue_backpressure_limit": 5,
+        },
+        "subsystems": detected["subsystems"],
+        "verification": {
+            "fast_check": fast_check,
+            "ci_commands": detected["ci_commands"] or detected["test_commands"],
+            "blind_check_hint": (
+                "Execute Section 3 (Executable Acceptance / Blind-Check Command) of the spec "
+                "and fast_check BEFORE reading the worker's git diff."
+            ),
+        },
+        "self_assessment": probes,
+        "ideation": {
+            "approval_required": True,
+            "max_open_proposals": 3,
+            "spec_dir": "docs/specs",
+        },
+        "intake": {
+            "github_issues": {
+                "enabled": False,
+                "label": "builder:queued",
+            },
+        },
+        "memory": {
+            "notes_dir": ".hermes/notes",
+            "max_tokens_per_file": 4000,
+            "files": [
+                ".hermes/notes/project.md",
+                ".hermes/notes/worker.md",
+                ".hermes/notes/judge.md",
+            ],
+        },
+    }
+
+
+def _render_spec_guide(lane: str, detected: dict[str, Any]) -> str:
+    fast_check = detected["fast_check"]
+    subsystems_inline = ", ".join(f"`{s['name']}`" for s in detected["subsystems"])
+    return f"""# Optimizable Repository Specification Guide (`{lane}`)
+
+This repository runs an autonomous **Manager -> Worker -> Blind-First Judge** loop configured in `.hermes/repo-loop.yaml`.
+Every non-trivial change is driven by an executable black-box specification so an independent Judge can verify behavior **before** reading worker code diffs.
+
+## 1. Specification Lifecycle Directories
+
+All specifications live under `docs/specs/` and progress through three lifecycle states:
+
+- `docs/specs/proposed/<slug>.md` — Ideation or unapproved proposals. **Never executed by workers directly.** The Manager (`project_inbox_{lane}`) gates every proposed spec behind human approval (`POST /v1/cards/{{id}}/escalate-human` with `ask_kind='approval'`, capped at `ideation.max_open_proposals` concurrent proposals).
+- `docs/specs/active/<slug>.md` — Approved specs actively being decomposed and implemented by Kanban cards.
+- `docs/specs/implemented/<slug>.md` — Completed specs whose acceptance commands passed Blind-First Judge verification and landed on `{detected["default_branch"]}`.
+
+## 2. The 5 Required Sections of Every Spec
+
+Every spec file in `docs/specs/{{proposed,active,implemented}}/<slug>.md` **must** contain these exact five numbered headings so the Manager can serialize subsystem conflicts and the Blind-First Judge can verify outcomes without reading worker diffs first:
+
+### `## 1. Problem & Measurable Goal`
+State the concrete defect, bottleneck, or missing capability, current baseline evidence, and the measurable target condition when solved. Explicitly list non-goals so workers do not widen scope.
+
+### `## 2. Black-Box Behavioral Contract & Edge Cases`
+Specify observable inputs, outputs, HTTP/CLI/API schemas, state transitions, idempotency, error codes, and edge/failure cases. Describe *what* the system must do from an external caller's perspective, not internal helper names that bias implementation.
+
+### `## 3. Executable Acceptance / Blind-Check Command`
+Provide deterministic, non-interactive shell command(s) that exit `0` if and only if the behavioral contract holds, alongside the repo baseline check (`{fast_check}`).
+- A Blind-First Judge runs this command **before** inspecting `git diff`.
+- Commands must test real externally observable behavior (CLI invocations, public API calls, state invariants), never `grep` for variable names in the worker's diff.
+
+### `## 4. Subsystem Touch-Set`
+Declare the exact subsystem names from `.hermes/repo-loop.yaml` (detected subsystems: {subsystems_inline}) and path globs this spec is allowed to modify.
+- The Manager uses `Subsystem Touch-Set` to add `card_dependencies` edges across concurrent cards touching overlapping subsystems, preventing merge conflicts.
+- Judges flag out-of-touch-set edits unless justified in the card thread.
+
+### `## 5. Decomposition Slices`
+Break the work into 1 to N self-contained, independently shippable Kanban card slices:
+- Each slice names its `Subsystem Touch-Set`, dependencies on earlier slices, and slice-level acceptance command.
+- Keep one end-to-end owner card per PR (implementation -> green CI -> Judge verification -> merge).
+
+## 3. Git-Native 3-Altitude Memory (`.hermes/notes/`)
+
+Operational lessons live in Git alongside the code they describe — never hidden only in ephemeral chat history:
+
+1. `.hermes/notes/project.md` (**Manager / Architecture altitude**): Subsystem boundaries, merge policy, release invariants, historical design decisions, and recurring conflict hotspots. The Manager consults `project.md` first to resolve `clear_authority='owning_session'` worker blocks without bothering a human.
+2. `.hermes/notes/worker.md` (**Worker / Implementation altitude**): Exact build/test commands, fixture conventions, worktree rules (`wip/<card_id>`), and known repo footguns.
+3. `.hermes/notes/judge.md` (**Blind-First Judge altitude**): Independent verification recipes, anti-gaming checks, performance/security invariants, and regressions to probe before approving a PR.
+
+**Maintenance rules:**
+- Update the relevant `.hermes/notes/*.md` file **in the same commit/PR** whenever repo invariants, commands, or boundaries change.
+- Keep each notes file concise and high-signal (**`<= 4,000` tokens** per file). Prune obsolete notes when the underlying code is removed or refactored.
+
+## 4. Self-Assessment Probes & Approval-Gated Ideation
+
+- **Deterministic Self-Assessment (`.hermes/repo-loop.yaml` -> `self_assessment`)**: Lightweight, zero-LLM commands run by the Manager to measure test health, spec hygiene, or performance drift. Failing deterministic probes generate concrete Tier-3 maintenance cards.
+- **Approval-Gated Ideation (`docs/specs/proposed/`)**: When the backlog is healthy and open proposals are below `ideation.max_open_proposals` (`3`), the Manager may draft a candidate spec in `docs/specs/proposed/<slug>.md` and escalate a single approval card (`ask_kind='approval'`) summarizing impact, cost, and trade-offs. Only human-approved specs move to `docs/specs/active/`.
+"""
+
+
+def _render_project_notes(lane: str, merge_mode: str, detected: dict[str, Any]) -> str:
+    subsystems_lines = "\n".join(
+        f"- `{s['name']}`: `{', '.join(s['paths'])}`" for s in detected["subsystems"]
+    )
+    workflows_lines = (
+        "\n".join(f"- `{wf}`" for wf in detected["ci_workflows"])
+        if detected["ci_workflows"]
+        else "- None detected under `.github/workflows/`"
+    )
+    return f"""# Project Memory — `{lane}` (Manager & Architecture Altitude)
+
+> Keep concise (`<= 4,000` tokens). Update in the same commit/PR whenever subsystem boundaries, merge policy, or architectural invariants change.
+
+## Repository Overview
+- **Lane**: `{lane}` (`manager_session: project_inbox_{lane}`)
+- **Default branch**: `{detected["default_branch"]}`
+- **Remote**: `{detected["remote_url"] or "(local repository)"}`
+- **Merge mode**: `{merge_mode}`
+- **Detected languages**: `{", ".join(detected["languages"])}`
+- **Primary fast check**: `{detected["fast_check"]}`
+
+## Subsystem Map & Serialization Boundaries
+Cards touching overlapping subsystems must be serialized via `card_dependencies` by `project_inbox_{lane}`:
+{subsystems_lines}
+
+## CI Workflows
+{workflows_lines}
+
+## Architectural Invariants & Settled Decisions
+- Specifications in `docs/specs/active/` are the source of truth for behavioral acceptance.
+- One card owns each PR end-to-end (implementation, green CI, blind-first Judge check, and merge).
+"""
+
+
+def _render_worker_notes(lane: str, detected: dict[str, Any]) -> str:
+    cmds = detected["test_commands"] or [detected["fast_check"]]
+    cmd_lines = "\n".join(f"- `{c}`" for c in cmds)
+    ci_lines = (
+        "\n".join(f"- `{c}`" for c in detected["ci_commands"])
+        if detected["ci_commands"]
+        else "- Run primary test commands above before pushing."
+    )
+    return f"""# Worker Memory — `{lane}` (Implementation Altitude)
+
+> Keep concise (`<= 4,000` tokens). Update in the same commit/PR whenever build/test commands, fixtures, or local workflow rules change.
+
+## Build & Test Commands
+{cmd_lines}
+
+## CI Parity Checks
+{ci_lines}
+
+## Worker Execution & Escalation Discipline
+- Work inside an isolated git worktree/branch (`wip/<card_id>`) off `origin/{detected["default_branch"]}`.
+- Keep edits strictly within your card's declared `Subsystem Touch-Set`.
+- Run `{detected["fast_check"]}` before every commit/push, and update `.hermes/notes/*.md` in the same PR when invariants change.
+- Commit and push your WIP checkpoint (`wip/<card_id>`) before blocking or escalating so human/manager takeover has your exact working tree and `card_sess_<card_id>` context.
+- When genuinely blocked on a human trade-off, provide complete structured fields: `situation`, `tried`, `why_human`, `if_skipped`, `choices` (each with `consequence`), and `worker_session_id`.
+"""
+
+
+def _render_judge_notes(lane: str, detected: dict[str, Any]) -> str:
+    return f"""# Judge Memory — `{lane}` (Blind-First Verification Altitude)
+
+> Keep concise (`<= 4,000` tokens). Update in the same commit/PR whenever verification craft, regression traps, or acceptance invariants evolve.
+
+## Blind-First Verification Protocol (`role: judge`, `blind_first: true`)
+1. **Phase 1 — Blind Behavioral Check (BEFORE reading worker diffs)**:
+   - Read the governing spec in `docs/specs/active/<slug>.md` (Sections 1–4) and this file (`.hermes/notes/judge.md`).
+   - Do **not** read the worker's `git diff`, PR description claims, or worker transcript yet.
+   - Execute Section 3 (`Executable Acceptance / Blind-Check Command`), `{detected["fast_check"]}`, and independent black-box probes covering Section 2 edge cases (empty/malformed inputs, idempotency, error paths).
+2. **Phase 2 — Diff & Invariant Audit (ONLY after Phase 1 passes)**:
+   - Inspect `git diff origin/{detected["default_branch"]}...HEAD`.
+   - Reject test gaming (weakened assertions, mocked-out units under test, skipped suites, hardcoded fixture outputs).
+   - Verify edits stay within Section 4 (`Subsystem Touch-Set`) and `.hermes/notes/*.md` stayed accurate and `<= 4,000` tokens.
+3. **Verdict**:
+   - Emit structured PASS/FAIL evidence with exact commands run, exit codes, and observed outputs.
+"""
+
+
+def _agents_pointer_block(lane: str) -> str:
+    return f"""{AGENTS_HEADING}
+
+This repository participates in the Hermes optimizable repo loop (`lane: {lane}`):
+- **Loop manifest**: `.hermes/repo-loop.yaml` (subsystems, verification commands, concurrency, self-assessment probes)
+- **Spec guide & 5-section contract**: `.hermes/SPEC_GUIDE.md` (`docs/specs/{{proposed,active,implemented}}/`)
+- **3-altitude Git memory**: `.hermes/notes/project.md`, `.hermes/notes/worker.md`, `.hermes/notes/judge.md` — keep each `<= 4,000` tokens and update in the same commit/PR when repo invariants change.
+"""
+
+
+def run_init(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
+    repo_path = Path(args.repo).expanduser().resolve()
+    if not repo_path.is_dir():
+        return 2, {"ok": False, "error": "repo_not_found", "repo": str(repo_path)}
+
+    detected = inspect_repo(repo_path)
+    raw_lane = args.lane
+    if not raw_lane:
+        remote_url = detected["remote_url"]
+        if remote_url:
+            base = remote_url.rstrip("/").rsplit("/", 1)[-1]
+            if base.endswith(".git"):
+                base = base[:-4]
+            raw_lane = base or repo_path.name
+        else:
+            raw_lane = repo_path.name
+    lane = _normalize_lane(raw_lane)
+    merge_mode = args.merge_mode or ("merge_queue" if detected["uses_merge_queue"] else "github_pr")
+
+    created: list[str] = []
+    updated: list[str] = []
+    skipped: list[str] = []
+
+    def write_managed(rel: str, content: str) -> None:
+        dest = repo_path / rel
+        existed = dest.exists()
+        if existed and not args.force:
+            skipped.append(rel)
+            return
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_text(content, encoding="utf-8")
+        if existed:
+            updated.append(rel)
+        else:
+            created.append(rel)
+
+    manifest = _build_repo_loop_manifest(lane, merge_mode, detected)
+    manifest_yaml = (
+        "# Canonical Hermes Optimizable Repo Loop Manifest\n"
+        "# Generated/managed by tools/repo-loop/hermes_repo_init.py\n"
+        + dump_yaml(manifest)
+        + "\n"
+    )
+    write_managed(".hermes/repo-loop.yaml", manifest_yaml)
+    write_managed(".hermes/SPEC_GUIDE.md", _render_spec_guide(lane, detected))
+    write_managed(".hermes/notes/project.md", _render_project_notes(lane, merge_mode, detected))
+    write_managed(".hermes/notes/worker.md", _render_worker_notes(lane, detected))
+    write_managed(".hermes/notes/judge.md", _render_judge_notes(lane, detected))
+
+    for stage in ("proposed", "active", "implemented"):
+        rel_keep = f"docs/specs/{stage}/.gitkeep"
+        keep_path = repo_path / rel_keep
+        if not keep_path.exists():
+            keep_path.parent.mkdir(parents=True, exist_ok=True)
+            keep_path.write_text("", encoding="utf-8")
+            created.append(rel_keep)
+        else:
+            skipped.append(rel_keep)
+
+    agents_path = repo_path / "AGENTS.md"
+    block = _agents_pointer_block(lane)
+    if agents_path.is_file():
+        existing_agents = agents_path.read_text(encoding="utf-8")
+        if ".hermes/repo-loop.yaml" not in existing_agents:
+            sep = "" if existing_agents.endswith("\n\n") else ("\n" if existing_agents.endswith("\n") else "\n\n")
+            agents_path.write_text(existing_agents + sep + block, encoding="utf-8")
+            updated.append("AGENTS.md")
+        elif args.force and AGENTS_HEADING in existing_agents:
+            prefix, _, rest = existing_agents.partition(AGENTS_HEADING)
+            next_h2 = re.search(r"\n##\s+", rest)
+            tail = rest[next_h2.start():] if next_h2 else ""
+            rebuilt = prefix.rstrip() + ("\n\n" if prefix.strip() else "") + block.rstrip() + (tail if tail else "\n")
+            agents_path.write_text(rebuilt, encoding="utf-8")
+            updated.append("AGENTS.md")
+        else:
+            skipped.append("AGENTS.md")
+    elif args.ensure_agents_md:
+        agents_path.write_text(f"# Repository Agent Instructions\n\n{block}", encoding="utf-8")
+        created.append("AGENTS.md")
+
+    result = {
+        "ok": True,
+        "repo": str(repo_path),
+        "lane": lane,
+        "manager_session": f"project_inbox_{lane}",
+        "merge_mode": merge_mode,
+        "detected": detected,
+        "created": created,
+        "updated": updated,
+        "skipped": skipped,
+    }
+    return 0, result
+
+
+def _resolve_takeover_commit(repo_path: Path, branch: str | None, card_id: str) -> tuple[str, str | None]:
+    has_origin = _git(repo_path, "remote", "get-url", "origin", timeout=5).returncode == 0
+
+    if branch:
+        clean_branch = validate_branch_name(branch, repo_path)
+        if has_origin:
+            fetch_res = _git(repo_path, "fetch", "--quiet", "origin", "--", clean_branch, timeout=30)
+            if fetch_res.returncode == 0:
+                fh = _git(repo_path, "rev-parse", "--verify", "FETCH_HEAD^{commit}", timeout=5)
+                if fh.returncode == 0 and fh.stdout.strip():
+                    return fh.stdout.strip(), clean_branch
+        for candidate_ref in (
+            f"refs/remotes/origin/{clean_branch}^{{commit}}",
+            f"refs/heads/{clean_branch}^{{commit}}",
+            f"{clean_branch}^{{commit}}",
+        ):
+            rev = _git(repo_path, "rev-parse", "--verify", candidate_ref, timeout=5)
+            if rev.returncode == 0 and rev.stdout.strip():
+                return rev.stdout.strip(), clean_branch
+        raise RuntimeError(f"Branch {clean_branch!r} not found on origin or locally in {repo_path}")
+
+    # No explicit --branch provided: try wip/<card_id> first, then fall back to default branch / HEAD.
+    inferred_wip = f"wip/{card_id}"
+    if has_origin:
+        fetch_wip = _git(repo_path, "fetch", "--quiet", "origin", "--", inferred_wip, timeout=20)
+        if fetch_wip.returncode == 0:
+            fh = _git(repo_path, "rev-parse", "--verify", "FETCH_HEAD^{commit}", timeout=5)
+            if fh.returncode == 0 and fh.stdout.strip():
+                return fh.stdout.strip(), inferred_wip
+    for wip_ref in (f"refs/remotes/origin/{inferred_wip}^{{commit}}", f"refs/heads/{inferred_wip}^{{commit}}"):
+        rev = _git(repo_path, "rev-parse", "--verify", wip_ref, timeout=5)
+        if rev.returncode == 0 and rev.stdout.strip():
+            return rev.stdout.strip(), inferred_wip
+
+    for fallback_ref in ("refs/remotes/origin/HEAD^{commit}", "refs/remotes/origin/main^{commit}", "HEAD^{commit}"):
+        rev = _git(repo_path, "rev-parse", "--verify", fallback_ref, timeout=5)
+        if rev.returncode == 0 and rev.stdout.strip():
+            return rev.stdout.strip(), None
+    raise RuntimeError(f"Unable to resolve any commit in {repo_path}")
+
+
+def run_takeover(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
+    try:
+        card_id = validate_card_id(args.card_id)
+    except ValueError as exc:
+        return 2, {"ok": False, "card_id": args.card_id, "error": str(exc)}
+
+    repo_path = Path(args.repo or ".").expanduser().resolve()
+    if not repo_path.exists() or _git(repo_path, "rev-parse", "--git-dir", timeout=5).returncode != 0:
+        return 2, {
+            "ok": False,
+            "card_id": card_id,
+            "error": f"Not a git repository: {repo_path}",
+        }
+
+    wt_root = Path(args.worktree_root).expanduser().resolve() if args.worktree_root else (Path.home() / "code" / "_card_wt").resolve()
+    wt_path = (wt_root / card_id).resolve()
+    if wt_path.parent != wt_root or wt_path == repo_path:
+        return 2, {
+            "ok": False,
+            "card_id": card_id,
+            "error": f"Unsafe worktree path target: {wt_path}",
+        }
+
+    try:
+        target_sha, resolved_branch = _resolve_takeover_commit(repo_path, args.branch, card_id)
+    except (ValueError, RuntimeError) as exc:
+        return 1, {
+            "ok": False,
+            "card_id": card_id,
+            "branch": args.branch,
+            "error": str(exc),
+        }
+
+    wt_root.mkdir(parents=True, exist_ok=True)
+    _git(repo_path, "worktree", "prune", timeout=10)
+
+    if wt_path.exists():
+        inside = _git(wt_path, "rev-parse", "--is-inside-work-tree", timeout=5)
+        if inside.returncode == 0 and inside.stdout.strip() == "true":
+            status_res = _git(wt_path, "status", "--porcelain", timeout=10)
+            is_dirty = bool(status_res.stdout.strip())
+            if not is_dirty or args.force:
+                co_args = ["checkout", "--detach"]
+                if args.force:
+                    co_args.append("--force")
+                co_args.append(target_sha)
+                co = _git(wt_path, *co_args, timeout=20)
+                if co.returncode != 0:
+                    return 1, {
+                        "ok": False,
+                        "card_id": card_id,
+                        "worktree_path": str(wt_path),
+                        "branch": resolved_branch,
+                        "error": f"git checkout --detach failed: {co.stderr.strip()}",
+                    }
+            head_res = _git(wt_path, "rev-parse", "HEAD", timeout=5)
+            head_sha = head_res.stdout.strip() if head_res.returncode == 0 else target_sha
+            out: dict[str, Any] = {
+                "ok": True,
+                "card_id": card_id,
+                "worktree_path": str(wt_path),
+                "branch": resolved_branch,
+                "head_sha": head_sha,
+            }
+            if is_dirty and not args.force:
+                out["preserved_dirty_worktree"] = True
+            return 0, out
+        if wt_path.is_dir() and not any(wt_path.iterdir()):
+            wt_path.rmdir()
+        else:
+            return 1, {
+                "ok": False,
+                "card_id": card_id,
+                "worktree_path": str(wt_path),
+                "branch": resolved_branch,
+                "error": f"Target path exists and is not a git worktree: {wt_path}",
+            }
+
+    add_res = _git(repo_path, "worktree", "add", "--detach", "--", str(wt_path), target_sha, timeout=30)
+    if add_res.returncode != 0:
+        return 1, {
+            "ok": False,
+            "card_id": card_id,
+            "worktree_path": str(wt_path),
+            "branch": resolved_branch,
+            "error": f"git worktree add failed: {add_res.stderr.strip()}",
+        }
+
+    head_res = _git(wt_path, "rev-parse", "HEAD", timeout=5)
+    head_sha = head_res.stdout.strip() if head_res.returncode == 0 else target_sha
+    return 0, {
+        "ok": True,
+        "card_id": card_id,
+        "worktree_path": str(wt_path),
+        "branch": resolved_branch,
+        "head_sha": head_sha,
+    }
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="hermes_repo_init.py",
+        description="Bootstrap an optimizable repository (.hermes/) or materialize a card takeover worktree.",
+    )
+    sub = parser.add_subparsers(dest="subcommand", required=True)
+
+    p_init = sub.add_parser("init", help="Inspect a repo and bootstrap .hermes/ loop manifest, SPEC_GUIDE, and notes.")
+    p_init.add_argument("--repo", default=".", help="Repository root path (default: current directory).")
+    p_init.add_argument("--lane", default=None, help="Explicit Kanban lane slug (default: derived from repo name).")
+    p_init.add_argument(
+        "--merge-mode",
+        choices=MERGE_MODES,
+        default=None,
+        help="Merge strategy (default: merge_queue if workflow uses merge_group, else github_pr).",
+    )
+    p_init.add_argument("--force", action="store_true", help="Overwrite existing .hermes/ bootstrap files.")
+    p_init.add_argument(
+        "--ensure-agents-md",
+        action="store_true",
+        help="Create AGENTS.md with an Optimizable Repo Contract pointer if AGENTS.md does not exist.",
+    )
+    p_init.add_argument("--json", action="store_true", help="Emit JSON summary to stdout.")
+
+    p_take = sub.add_parser("takeover", help="Materialize or update a detached card worktree for live session takeover.")
+    p_take.add_argument("--card-id", required=True, help="Kanban card ID (^[A-Za-z0-9._-]{1,128}$).")
+    p_take.add_argument("--repo", default=".", help="Local git repository or mirror path.")
+    p_take.add_argument("--branch", default=None, help="WIP branch name to fetch from origin (e.g. wip/<card_id>).")
+    p_take.add_argument(
+        "--worktree-root",
+        default=None,
+        help="Parent directory for materialized card worktrees (default: ~/code/_card_wt).",
+    )
+    p_take.add_argument(
+        "--force",
+        action="store_true",
+        help="Force-update detached HEAD even if the existing takeover worktree has uncommitted changes.",
+    )
+    p_take.add_argument("--json", action="store_true", help="Emit JSON output (default output format for takeover).")
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+
+    if args.subcommand == "init":
+        rc, payload = run_init(args)
+        if args.json:
+            print(json.dumps(payload, indent=2))
+        else:
+            if not payload.get("ok"):
+                sys.stderr.write(f"hermes_repo_init init failed: {payload.get('error')} ({payload.get('repo')})\n")
+            else:
+                print(f"Initialized optimizable repo loop for lane '{payload['lane']}' at {payload['repo']}")
+                if payload["created"]:
+                    print("  Created: " + ", ".join(payload["created"]))
+                if payload["updated"]:
+                    print("  Updated: " + ", ".join(payload["updated"]))
+                if payload["skipped"]:
+                    print("  Preserved existing: " + ", ".join(payload["skipped"]))
+        return rc
+
+    if args.subcommand == "takeover":
+        rc, payload = run_takeover(args)
+        print(json.dumps(payload))
+        return rc
+
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())
