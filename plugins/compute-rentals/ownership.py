@@ -7,11 +7,18 @@ import importlib.util
 
 
 def _pg_bridge():
-    spec = importlib.util.spec_from_file_location('_compute_ledger_pg', Path(__file__).with_name('pg_bridge.py'))
+    import sys
+    import uuid
+    name = '_compute_ledger_pg_' + uuid.uuid4().hex
+    spec = importlib.util.spec_from_file_location(name, Path(__file__).with_name('pg_bridge.py'))
     if spec is None or spec.loader is None:
         raise RuntimeError('cannot load CP ledger adapter')
     module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
+    sys.modules[name] = module
+    try:
+        spec.loader.exec_module(module)
+    finally:
+        sys.modules.pop(name, None)
     return module
 
 
