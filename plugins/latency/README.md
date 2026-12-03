@@ -563,7 +563,13 @@ of latency spread or elapsed lifetime. All hosts are included, not filtered.
   recover without changing origin. `..._end_seconds` identifies the window.
 
 Persisted `ledger.canonical.v1` admits at most 90 lifetime metric names of at most
-512 UTF-8 bytes, costing three series each plus three status gauges (273 total).
+512 UTF-8 bytes and at most 1026 bytes as a JSON string including its quotes,
+costing three series each plus three status gauges (273 total). The encoding
+bound accounts for C0 controls expanding to six bytes; rejected names count as
+current-window dropped series and do not consume lifetime name slots. Previously
+admitted names exceeding either encoding bound are refused with a sanitized
+operator-review warning, without changing persisted state or origin; there is no
+authorized reset or automatic migration here.
 The 20 shipped names from metrics.yaml have permanently reserved slots; custom
 names have 70 lifetime slots. Custom churn can therefore never deny a shipped
 metric first seen later. Custom slot exhaustion remains explicit current-window

@@ -312,6 +312,9 @@ def mixed_cases():
         cases[f'{label}-explicit-after-exponential'] = envelope([exponential(GOOD), explicit(bad)])
         cases[f'{label}-second-point-of-second-family'] = envelope([gauge(GOOD), exponential(GOOD, bad)])
         cases[f'{label}-gauge-after-histograms'] = envelope([exponential(GOOD), explicit(GOOD), gauge(bad)])
+        cases[f'{label}-first-metric'] = envelope([gauge(bad), gauge(GOOD)])
+        cases[f'{label}-first-scope'] = envelope([exponential(bad)], [gauge(GOOD)])
+        cases[f'{label}-first-resource'] = envelope(resources=[[[explicit(bad)]], [[gauge(GOOD)]]])
         cases[f'{label}-later-scope'] = envelope([gauge(GOOD)], [gauge(GOOD), exponential(bad)])
         cases[f'{label}-later-resource'] = envelope(resources=[[[gauge(GOOD)]], [[exponential(GOOD)], [explicit(GOOD, bad)]]])
     return cases
@@ -375,6 +378,50 @@ def test_worker_refusal_sends_no_post_and_logs_refusal_warning(clock, worker, ca
     assert opener.posts == []
     assert [w.getMessage() for w in warnings] == [
         'metric delivery refused: receiver clock unavailable or timestamp outside freshness bounds']
+
+
+@pytest.mark.parametrize('status,date,posts', [
+    (200, DATE, True), (301, DATE, False), (401, DATE, False),
+    (404, DATE, False), (500, DATE, False), (200, 'invalid, date', False),
+])
+def test_real_urllib_worker_http_errors_warn_once_without_post_or_retry(worker, status, date, posts):
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    import threading
+    from urllib.request import build_opener, ProxyHandler
+    requests = []
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, format, *args): pass
+        def do_HEAD(self):
+            requests.append(('HEAD', b''))
+            self.send_response_only(status)
+            self.send_header('Date', date)
+            if status == 301:
+                self.send_header('Location', '/must-not-follow')
+            self.send_header('Content-Length', '0')
+            self.end_headers()
+        def do_POST(self):
+            requests.append(('POST', self.rfile.read(int(self.headers['Content-Length']))))
+            self.send_response_only(200)
+            self.send_header('Content-Length', '0')
+            self.end_headers()
+    server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        opener = build_opener(ProxyHandler({}), exporter.NoRedirect)
+        payload = real_payload(GOOD)
+        warnings = worker(opener, as_body(payload), url=f'http://127.0.0.1:{server.server_port}/v1/metrics')
+        assert [method for method, _ in requests] == (['HEAD', 'POST'] if posts else ['HEAD'])
+        if posts:
+            assert requests[1][1] == protobuf_of(payload)
+            assert warnings == []
+        else:
+            assert [r.getMessage() for r in warnings] == ['OTLP delivery failed; snapshot discarded without retry']
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+        assert not thread.is_alive()
 
 
 def protobuf_of(envelope_):

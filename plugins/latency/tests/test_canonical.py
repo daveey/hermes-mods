@@ -181,9 +181,11 @@ class Canonical(unittest.TestCase):
         exporter = importlib.import_module(pkg + '.exporter')
         config = types.ModuleType('hermes_cli.config')
         config.load_config = lambda: {'latency': {'otlp_export_ledger_window': True}}
-        for char in ('x', '\u00e9', '\U0001f600'):
+        for char in ('x', '\u00e9', '\U0001f600', '"', '\\', '\n', '\r', '\t', '\u0001', '\u001f'):
+            repetitions = min(508 // len(char.encode('utf-8')),
+                              1020 // (len(json.dumps(char, ensure_ascii=False).encode('utf-8')) - 2))
             names = list(canonical.SUPPORTED_METRICS) + [
-                str(i).zfill(4) + char * (508 // len(char.encode('utf-8')))
+                str(i).zfill(4) + char * repetitions
                 for i in range(canonical.MAX_METRICS - len(canonical.SUPPORTED_METRICS))]
             rows = [(name, 'host', store_module._bucket(1000), 1) for name in names]
             _, snap = canonical.update(None, rows, 0, UNTIL, UNTIL)
@@ -201,3 +203,32 @@ class Canonical(unittest.TestCase):
             self.assertLessEqual(len(queued[0]), exporter.MAX_PAYLOAD)
             self.assertEqual(json.loads(queued[0]), canonical.payload(snap))
             self.assertEqual(len(decode_gauges(canonical.encode(json.loads(queued[0])))[canonical.PREFIX + 'count']), 90)
+
+    def test_json_expanding_names_are_counted_not_admitted_and_recover_without_reset(self):
+        for char in ('\u0001', '\u001f'):
+            bad = char * 512
+            rows = [('safe', 'host', store_module._bucket(1000), 1),
+                    (bad, 'host', store_module._bucket(1000), 1)]
+            raw, snap = canonical.update(None, rows, 0, UNTIL, UNTIL)
+            state = json.loads(raw)
+            self.assertEqual(state['metrics'], {'safe': 1})
+            self.assertEqual(values(snap, 'complete'), [({}, 0)])
+            self.assertEqual(values(snap, 'dropped_series'), [({}, 1)])
+            raw2, recovered = canonical.update(raw, rows[:1], 0, UNTIL + 60, UNTIL + 60)
+            self.assertEqual(json.loads(raw2)['origin'], state['origin'])
+            self.assertEqual(json.loads(raw2)['drops'], 1)
+            self.assertEqual(values(recovered, 'complete'), [({}, 1)])
+            self.assertEqual(values(recovered, 'dropped_series'), [({}, 0)])
+
+    def test_previously_admitted_json_expanding_name_refuses_without_mutating_state(self):
+        self.store.ingest([sample(1, UNTIL - 100, 1000)])
+        canonical.snapshot(self.store, UNTIL)
+        state = self.store.meta_get(canonical.METADATA_NAME)
+        state['metrics']['\u0001' * 512] = 1
+        self.store.meta_set(canonical.METADATA_NAME, state)
+        with self.assertLogs(canonical.__name__, level='WARNING') as logs:
+            with self.assertRaisesRegex(ValueError, 'operator review'):
+                canonical.snapshot(self.store, UNTIL + 60)
+        self.assertEqual(self.store.meta_get(canonical.METADATA_NAME), state)
+        self.assertIn('canonical metric encoding requires operator review', logs.output[0])
+        self.assertNotIn('\u0001', ''.join(logs.output))

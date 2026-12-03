@@ -37,6 +37,13 @@ def window_bounds(until, width=WINDOW_SECONDS):
     return until - width, until, until - width
 
 
+def _metric_encoding_fits(metric):
+    # JSON queue labels may expand to six bytes per C0 character. Keep both
+    # the existing UTF-8 limit and a bound for the actual queued encoding.
+    return (len(metric.encode('utf-8')) <= 512
+            and len(json.dumps(metric, ensure_ascii=False).encode('utf-8')) <= 1026)
+
+
 def update(raw, rows, coverage, until, now, physical_limit=MAX_SERIES):
     """Called with state and histogram rows under the same store transaction."""
     from .store import _edge, _stats, MIN_RETENTION_SECONDS
@@ -48,6 +55,9 @@ def update(raw, rows, coverage, until, now, physical_limit=MAX_SERIES):
     if (state.get('admitted') or len(state['metrics']) > MAX_METRICS
             or len(set(state['metrics']) - SUPPORTED_METRICS) > MAX_METRICS - len(SUPPORTED_METRICS)) :
         raise ValueError('legacy canonical state requires operator review')
+    if any(not _metric_encoding_fits(metric) for metric in state['metrics']):
+        _LOG.warning('canonical metric encoding requires operator review; state preserved')
+        raise ValueError('canonical metric encoding requires operator review')
     state.pop('admitted', None)
     state['version'] = 2
     if until > now + 60:
@@ -88,7 +98,7 @@ def update(raw, rows, coverage, until, now, physical_limit=MAX_SERIES):
     for metric in sorted(totals):
         custom_full = (metric not in SUPPORTED_METRICS and metric not in state['metrics']
                        and len(set(state['metrics']) - SUPPORTED_METRICS) >= MAX_METRICS - len(SUPPORTED_METRICS))
-        if (len(metric.encode('utf-8')) > 512 or custom_full
+        if (not _metric_encoding_fits(metric) or custom_full
                 or (metric not in state['metrics'] and 3 + 3 * (len(state['metrics']) + 1) > limit)) :
             dropped += 1
             complete = False
