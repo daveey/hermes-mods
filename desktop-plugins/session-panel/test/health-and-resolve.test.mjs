@@ -337,11 +337,38 @@ test('momentum verdict shows Decision pending instead of Waiting cleanly when op
   m.header.counts = { needs_you: 0, stuck: 0, running: 0, waiting: 1, ready: 0, done: 2 }
   m.header.momentum = { done: 2, open: 1, total: 3, last_progress_at: NOW - 300, looping: 0, stalled: 0, needs_you: 0, running: 0 }
 
-  const { container, unmount } = paint(renderModel(m, { now: NOW, vouched: true }))
+  const { container, unmount } = paint(renderModel(m, {
+    now: NOW, vouched: true,
+    panelHealth: { rows: {}, wait_summary: { kind: 'PR', label: 'PR #755', eta_at: NOW + 17 * 60 } }
+  }))
   await flush()
   const verdict = container.querySelector('[data-momentum-verdict]')
   assert.ok(verdict)
   assert.equal(verdict.textContent, 'Decision pending')
   assert.doesNotMatch(container.querySelector('[data-momentum-bar]').textContent, /Waiting cleanly/)
+  assert.equal(container.querySelector('[data-wait-summary]'), null, 'unmirrored decision header must not append wait_summary')
   unmount()
+
+  // Provisional recorded decision (decisionPresentation output: header.state === 'decision',
+  // header.label === 'Decision recorded', moved row in waiting) must show 'Waiting cleanly', not 'Decision pending'
+  const provisional = {
+    ...m,
+    revision: 'rev-provisional-recorded',
+    header: { ...m.header, state: 'decision', label: 'Decision recorded' },
+    sections: {
+      ...m.sections,
+      waiting: [{
+        id: 't_ny_moved', key: 'local:default:default:t_ny_moved', kind: 'card', source: 'card', status: 'blocked',
+        title: 'Approve rotation', detail: '', details: [], options: [], actions: [],
+        decision: { request_id: 'req_1', text: 'Decision recorded; updating status…' }
+      }]
+    }
+  }
+  const provPaint = paint(renderModel(provisional, { now: NOW, vouched: true }))
+  await flush()
+  const provVerdict = provPaint.container.querySelector('[data-momentum-verdict]')
+  assert.ok(provVerdict)
+  assert.equal(provVerdict.textContent, 'Waiting cleanly')
+  assert.doesNotMatch(provPaint.container.querySelector('[data-momentum-bar]').textContent, /Decision pending/)
+  provPaint.unmount()
 })
