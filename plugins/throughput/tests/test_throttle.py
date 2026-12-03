@@ -183,6 +183,10 @@ def test_register_adds_the_execution_middleware_and_the_auxiliary_hold(tmp_path,
     from types import SimpleNamespace
     monkeypatch.setattr(sampler, "hermes_root", lambda: tmp_path)
     monkeypatch.setattr(sampler, "eligible_process", lambda *a, **k: False)
+    # Exercise a core advertising the optional dispatcher hook explicitly;
+    # importing the installed core's hook inventory made this unit test vary
+    # when Aurora moved card admission out of the local dispatcher.
+    monkeypatch.setattr(plugin, "_hook_supported", lambda name: True)
     registered, hooks = [], []
     plugin.register(SimpleNamespace(register_middleware=lambda kind, fn: registered.append((kind, fn)),
                                     register_hook=lambda name, fn: hooks.append((name, fn))))
@@ -212,6 +216,34 @@ def test_register_adds_the_execution_middleware_and_the_auxiliary_hold(tmp_path,
     plugin.register(SimpleNamespace(register_middleware=lambda kind, fn: registered.append((kind, fn))))
     assert [kind for kind, _ in registered] == ["llm_execution"]  # a core without hooks: the main loop still holds
     plugin.register(SimpleNamespace())  # a core without middleware: loading still succeeds
+
+
+def test_current_core_registration_keeps_model_pacing_without_local_card_dispatch(tmp_path, monkeypatch):
+    """Current-core hook inventory controls registration, never the model-call guard."""
+    import throughput_under_test as plugin
+    from throughput_under_test import sampler
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(sampler, "hermes_root", lambda: tmp_path)
+    monkeypatch.setattr(sampler, "eligible_process", lambda *a, **k: False)
+    registered, hooks = [], []
+    plugin._register_throttle(SimpleNamespace(
+        register_middleware=lambda kind, fn: registered.append((kind, fn)),
+        register_hook=lambda name, fn: hooks.append((name, fn))))
+    assert [kind for kind, _ in registered] == ["llm_execution"]
+    expected = (["kanban_start_gate"] if plugin._hook_supported("kanban_start_gate") else [])
+    assert [name for name, _ in hooks] == expected + ["pre_auxiliary_call"]
+    gate = registered[0][1].__self__
+    assert all(fn.__self__ is gate for _, fn in hooks)
+    T.write_level(tmp_path, 100)
+    waits, calls = [], []
+    def release(seconds):
+        waits.append(seconds)
+        assert calls == []
+        T.write_level(tmp_path, 0)
+    monkeypatch.setattr(gate, "_sleep", release)
+    assert registered[0][1](next_call=lambda request: calls.append(request) or "sent", request={"model": "m"}, platform="cron") == "sent"
+    assert waits and calls == [{"model": "m"}]
 
 
 # --- the fleet level ------------------------------------------------------------------------------------------
