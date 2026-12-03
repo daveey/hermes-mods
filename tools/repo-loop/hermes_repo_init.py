@@ -640,12 +640,13 @@ def _scan_workflows(repo: Path) -> dict[str, Any]:
                 steps_indent = indent
 
             if in_steps:
-                m_run = re.match(r"^(?:-\s+)?run\s*:\s*(.*)$", stripped)
+                m_run = re.match(r"^(-\s+)?run\s*:\s*(.*)$", stripped)
                 if m_run:
-                    rhs = m_run.group(1).strip()
+                    list_prefix = m_run.group(1) or ""
+                    rhs = m_run.group(2).strip()
                     if rhs in {"|", ">", "|-", ">-", "|+", ">+"}:
                         in_run_block = True
-                        run_block_indent = indent
+                        run_block_indent = indent + len(list_prefix)
                         run_block_tainted = False
                         continue
                     if rhs:
@@ -684,12 +685,13 @@ def inspect_repo(repo: Path) -> dict[str, Any]:
         if cmd and cmd not in test_commands:
             test_commands.append(cmd)
 
-    # 1. Python (pyproject.toml / pytest.ini / tests)
+    # 1. Python (pyproject.toml / requirements*.txt / pytest.ini / tests)
     pyproject_path = repo / "pyproject.toml"
+    req_files = sorted(p for p in repo.glob("requirements*.txt") if p.is_file())
     has_py_files = (
         pyproject_path.is_file()
         or (repo / "setup.py").is_file()
-        or (repo / "requirements.txt").is_file()
+        or bool(req_files)
         or (repo / "pytest.ini").is_file()
     )
     pyproject_data: dict[str, Any] = {}
@@ -700,10 +702,23 @@ def inspect_repo(repo: Path) -> dict[str, Any]:
             pyproject_data = tomllib.loads(pyproject_raw)
         except (OSError, ValueError):
             pyproject_data = {}
+    req_raw_parts: list[str] = []
+    for rf in req_files[:6]:
+        try:
+            req_raw_parts.append(rf.read_text(encoding="utf-8", errors="replace"))
+        except OSError:
+            pass
 
+    needs_py_unittest_fallback = False
     if has_py_files:
         add_lang("python")
-        deps_blob = json.dumps(pyproject_data.get("project", {})).lower() + "\n" + pyproject_raw.lower()
+        deps_blob = (
+            json.dumps(pyproject_data.get("project", {})).lower()
+            + "\n"
+            + pyproject_raw.lower()
+            + "\n"
+            + "\n".join(req_raw_parts).lower()
+        )
         for fw_key in ("fastapi", "django", "flask", "pydantic", "sqlalchemy"):
             if fw_key in deps_blob:
                 add_fw(fw_key)
@@ -718,7 +733,7 @@ def inspect_repo(repo: Path) -> dict[str, Any]:
         elif uses_pytest:
             add_cmd("python3 -m pytest -q")
         else:
-            add_cmd("python3 -m unittest discover")
+            needs_py_unittest_fallback = True
 
     # 2. Node / TypeScript (package.json)
     pkg_json_path = repo / "package.json"
@@ -788,6 +803,8 @@ def inspect_repo(repo: Path) -> dict[str, Any]:
     for wf_cmd in wf_info["commands"]:
         if not test_commands:
             add_cmd(wf_cmd)
+    if needs_py_unittest_fallback and not test_commands:
+        add_cmd("python3 -m unittest discover")
 
     if not languages:
         # Fallback language scan from top-level code files
@@ -1076,7 +1093,8 @@ def run_init(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
     if not raw_lane:
         remote_url = detected["remote_url"]
         if remote_url:
-            base = remote_url.rstrip("/").rsplit("/", 1)[-1]
+            remote_tail = remote_url.split(":", 1)[1] if ("://" not in remote_url and ":" in remote_url) else remote_url
+            base = remote_tail.rstrip("/").rsplit("/", 1)[-1]
             if base.endswith(".git"):
                 base = base[:-4]
             raw_lane = base or repo_path.name

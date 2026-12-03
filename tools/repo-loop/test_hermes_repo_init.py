@@ -604,7 +604,7 @@ class HermesRepoInitTests(unittest.TestCase):
             encoding="utf-8",
         )
         (wf_dir / "ci.yml").write_text(
-            "name: ci\non: [push]\njobs:\n  subjob:\n    defaults:\n      run:\n        working-directory: packages/sub\n    steps:\n      - run: npm test\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - name: Subdir step skipped\n        working-directory: frontend\n        run: npm test\n      - name: Cd block skipped\n        run: |\n          cd frontend\n          npm run check\n      - run: 'pytest -k ''not slow'''\n",
+            "name: ci\non: [push]\njobs:\n  subjob:\n    defaults:\n      run:\n        working-directory: packages/sub\n    steps:\n      - run: npm test\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - name: Subdir step skipped\n        working-directory: frontend\n        run: npm test\n      - run: |\n          npm test\n        working-directory: frontend\n      - name: Cd block skipped\n        run: |\n          cd frontend\n          npm run check\n      - run: 'pytest -k ''not slow'''\n",
             encoding="utf-8",
         )
         (wf_dir / "wf_defaults.yml").write_text(
