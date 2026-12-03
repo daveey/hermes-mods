@@ -245,7 +245,10 @@ class TestAuroraCpPytestGuard(unittest.TestCase):
                     tp_store._aurora_guard()["_ENV_FILE_CACHE"].clear()
                     # pg_client.aurora_runners_config ignores protected ~/.hermes/aurora-cp.env
                     os.environ["HERMES_HOME"] = str(fake_default)
-                    self.assertIsNone(pg_client.aurora_runners_config(fake_default / "runners" / "state.sqlite"))
+                    # PRIMARY is explicit but the protected token file is ignored:
+                    # fail closed, never silently route this live path to SQLite.
+                    with self.assertRaisesRegex(pg_client.CPHTTPError, "CP token; SQLite fallback refused"):
+                        pg_client.aurora_runners_config(fake_default / "runners" / "state.sqlite")
 
                     # throughput.cards._aurora_cards_config fallback path (when _aurora_throughput_config is None)
                     os.environ.pop("HERMES_HOME", None)
