@@ -189,21 +189,39 @@ def daemon_request(sock_path: str, req: dict, timeout: float = 5) -> dict:
         s.close()
 
 
-def _ro_connect(path, timeout=5):
-    """Read-only open of a live WAL db. mode=ro fails (Apple SQLite) once writers deleted -wal/-shm, so fall back
-    to mode=rw + PRAGMA query_only: same data, never writes, and mode=rw never creates a missing db."""
-    uri = Path(path).resolve().as_posix()
-    con = None
+def _load_helper_vars(path):
+    """Load a sibling helper file and return its namespace without touching ``sys.argv``.
+
+    ``runpy.run_path`` rewrites the process-global ``sys.argv[0]`` while the helper executes,
+    which corrupts concurrent readers (gateway publication). importlib has no such side effect.
+    The module is registered in ``sys.modules`` only while executing (dataclasses/typing look
+    ``cls.__module__`` up there) under a unique name, so consumers keep isolated copies.
+    """
+    import importlib.util
+    import os
+    import sys
+    import uuid
+
+    path = os.fspath(path)
+    name = "_hermes_helper_%s_%s" % (os.path.splitext(os.path.basename(path))[0], uuid.uuid4().hex)
+    spec = importlib.util.spec_from_file_location(name, path)
+    if spec is None or spec.loader is None:
+        raise ImportError("cannot load helper %s" % path)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
     try:
-        con = sqlite3.connect(f"file:{uri}?mode=ro", uri=True, timeout=timeout)
-        con.execute("select 1 from sqlite_master limit 1")
-        return con
-    except sqlite3.OperationalError:
-        if con is not None:
-            con.close()
-        con = sqlite3.connect(f"file:{uri}?mode=rw", uri=True, timeout=timeout)
-        con.execute("PRAGMA query_only=ON")
-        return con
+        spec.loader.exec_module(module)
+    finally:
+        sys.modules.pop(name, None)
+    return vars(module)
+
+
+_sqlite_ro_connect = _load_helper_vars(str(Path(__file__).resolve().parents[1] / "sqlite_ro.py"))["ro_connect"]
+
+
+def _ro_connect(path, timeout=5):
+    """Read-only open of a live WAL db via shared ``plugins/sqlite_ro.py``."""
+    return _sqlite_ro_connect(path, timeout=timeout)
 
 
 def session_activity(state_db: Path, session_id: str) -> Optional[tuple[Optional[float], float]]:
