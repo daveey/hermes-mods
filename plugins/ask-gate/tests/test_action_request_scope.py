@@ -200,9 +200,9 @@ def test_oversize_request_agent_can_do_still_holds(ar):
 def test_core_dispatch_action_request_scope(ar, monkeypatch, deferred, case):
     """Real bridge recursion and pre-dispatch hook input; no registry handler, nothing published."""
     monkeypatch.setenv("HERMES_DISABLE_LAZY_INSTALLS", "1")
-    import model_tools
+    from tools import calls as model_tools, schemas
     import hermes_cli.plugins as plugins
-    from tools import tool_search
+    from tools import deferral as tool_search
     from types import SimpleNamespace
 
     if case == "same_study":
@@ -213,7 +213,7 @@ def test_core_dispatch_action_request_scope(ar, monkeypatch, deferred, case):
         stub = _repeat(OLD_APPROVAL, "Approve Stage B")
     ar.LLM = stub
     names = {"action_request"}
-    monkeypatch.setattr(model_tools, "get_tool_definitions", lambda **_: [])
+    monkeypatch.setattr(schemas, "get_tool_definitions", lambda **_: [])
     monkeypatch.setattr(tool_search, "load_config_readonly", lambda: SimpleNamespace(
         effective_defer_tools=names, eager_tools=set(), forward_direct_calls=False))
     monkeypatch.setattr(tool_search, "session_unavailable_error", lambda *_: None)

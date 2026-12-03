@@ -220,9 +220,9 @@ def test_hook_initial_outage_keeps_fail_open_contract(iso, tool):
 def test_core_dispatch_repeat_gate(iso, monkeypatch, tool, deferred, case):
     """Real bridge recursion and pre-dispatch guards; no registry handler or other live hooks."""
     monkeypatch.setenv("HERMES_DISABLE_LAZY_INSTALLS", "1")
-    import model_tools
+    from tools import calls as model_tools, schemas
     import hermes_cli.plugins as plugins
-    from tools import tool_search
+    from tools import deferral as tool_search
     from types import SimpleNamespace
 
     _prep(iso)
@@ -251,7 +251,7 @@ def test_core_dispatch_repeat_gate(iso, monkeypatch, tool, deferred, case):
         args["human_request"]["scope"] += "\nDAVID'S LAST MESSAGES (oldest first):\n- " + quote
 
     # Pin the catalog to these synthetic invocations, keeping actual bridge parsing and recursion.
-    monkeypatch.setattr(model_tools, "get_tool_definitions", lambda **_: [])
+    monkeypatch.setattr(schemas, "get_tool_definitions", lambda **_: [])
     monkeypatch.setattr(tool_search, "load_config_readonly", lambda: SimpleNamespace(
         effective_defer_tools=set(TOOLS), eager_tools=set(), forward_direct_calls=False))
     monkeypatch.setattr(tool_search, "session_unavailable_error", lambda *_: None)

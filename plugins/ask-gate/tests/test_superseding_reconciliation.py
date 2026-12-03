@@ -72,18 +72,19 @@ def test_independent_approval_on_same_task_is_checked(hook, gate):
 @pytest.mark.parametrize("surface", ["kanban_create", "tool_call"])
 def test_real_dispatch_reconciliation_and_independent_filing(hook, gate, monkeypatch, surface):
     import json
-    import model_tools as mt
+    from tools import calls as mt, schemas
+    from tools.registry import registry
     import hermes_cli.plugins as plugins
-    import tools.tool_search as ts
+    import tools.deferral as ts
     import tools.kanban_tools  # register the real schema, never execute its writer
 
     rows = [dict(id=f"t_{i:08x}", title=MIGRATION_TITLE, body=MIGRATION_BODY,
                  status="blocked") for i in range(16, 30)]
     _board(_home(gate) / "kanban.db", FILLER + rows)
-    entry = mt.registry.get_entry("kanban_create")
+    entry = registry.get_entry("kanban_create")
     assert entry is not None
     defs = [{"type": "function", "function": dict(entry.schema, name="kanban_create")}]
-    monkeypatch.setattr(mt, "get_tool_definitions", lambda **kw: defs)
+    monkeypatch.setattr(schemas, "get_tool_definitions", lambda **kw: defs)
     monkeypatch.setattr(ts, "load_config_readonly", lambda: ts.ToolSearchConfig.from_raw({"defer": ["kanban_create"]}))
     seen, executed = [], []
 
