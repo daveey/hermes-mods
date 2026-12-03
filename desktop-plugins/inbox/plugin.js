@@ -1339,7 +1339,14 @@ export function createStore(ctx) {
     const matchesPrimary = !route || (route.connectionId === routed && profile === primaryProfile)
 
     if (matchesPrimary && typeof host.request === 'function') {
+      const checkPrimary = () => {
+        if (routedGateway() !== routed || (host.state.profile?.get?.() || 'default') !== primaryProfile) {
+          throw new Error('Active gateway or profile changed before prompt submission')
+        }
+      }
+      checkPrimary()
       const attached = await host.request('session.resume', { session_id: item.session_id, profile, lazy: true, omit_messages: true }, 30000)
+      checkPrimary()
       const runtimeSid = str(attached?.session_id || item.session_id).trim() || item.session_id
       await host.request('prompt.submit', { session_id: runtimeSid, text: prompt, profile }, 30000)
       return
@@ -1588,8 +1595,12 @@ export function createStore(ctx) {
     const sid = entry.session_id
     if (!sid) return false
 
+    const curDraft = $nuanceDraft.get()
+    const savedDraft = curDraft && curDraft.uid === entry.uid
+      ? curDraft
+      : { uid: entry.uid, mode: entry.category === 'tweets' ? 'riff' : 'nuance', value: trimmed }
     $busy.set(sid)
-    if ($nuanceDraft.get()?.uid === entry.uid) $nuanceDraft.set(null)
+    if (curDraft && curDraft.uid === entry.uid) $nuanceDraft.set(null)
 
     const raw = entry.raw || { session_id: sid, gateway: entry.gateway, profile: entry.profile }
     const nextCount = (Number(raw.riff_count) || 0) + 1
@@ -1619,6 +1630,10 @@ export function createStore(ctx) {
             $items.set($items.get().map(i => (i.session_id === sid && i.gateway === entry.gateway
               ? { ...i, ...r, gateway: entry.gateway, profile: i.profile || 'default', drafting: r.drafting !== false, riff_count: mergedCount, last_riff_prompt: str(r.last_riff_prompt || trimmed) }
               : i)))
+          } else if (entry.kind === 'social_session') {
+            $socialSessions.set($socialSessions.get().map(s => (s.session_id === sid && s.gateway === entry.gateway
+              ? { ...s, ...r, gateway: entry.gateway, profile: s.profile || 'default', drafting: r.drafting !== false, riff_count: mergedCount, last_riff_prompt: str(r.last_riff_prompt || trimmed) }
+              : s)))
           }
         }
       } catch (e) {
@@ -1632,7 +1647,13 @@ export function createStore(ctx) {
         $items.set($items.get().map(i => (i.session_id === sid && i.gateway === entry.gateway
           ? { ...i, drafting: !!raw.drafting, riff_count: raw.riff_count, last_riff_prompt: raw.last_riff_prompt }
           : i)))
+      } else if (entry.kind === 'social_session') {
+        $socialSessions.set($socialSessions.get().map(s => (s.session_id === sid && s.gateway === entry.gateway
+          ? { ...s, drafting: !!raw.drafting, riff_count: raw.riff_count, last_riff_prompt: raw.last_riff_prompt }
+          : s)))
       }
+      $selectedUid.set(entry.uid)
+      $nuanceDraft.set(savedDraft)
       host.notifyError?.(e, 'Could not send riff to Hermes')
       return false
     } finally {

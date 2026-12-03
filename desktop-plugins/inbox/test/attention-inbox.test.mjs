@@ -636,5 +636,32 @@ test('vet regression guards: button Enter isolation, choice_action filter, recom
   await sleep(30)
   assert.equal(notifications.some(n => /Verified & unblocked/.test(n.message || '')), true, 'authoritative empty read completes verify')
 
+  // 5. Primary gateway switch mid-submit aborts BEFORE prompt.submit, and social_session riff failure restores snapshot & draft!
+  let currentGw = 'local'
+  host.activeConnectionId = () => currentGw
+  host.composer = { submit: () => false }
+  const primaryRpcMethods = []
+  host.request = async method => {
+    primaryRpcMethods.push(method)
+    if (method === 'session.resume') {
+      currentGw = 'other-gw' // user switched gateway while resume was in-flight!
+      return { session_id: 'rt_soc_1' }
+    }
+    return { ok: true }
+  }
+  store.$socialSessions.set([
+    { session_id: 'soc-fail-1', gateway: 'local', profile: 'default', title: 'Draft thread', drafting: false, riff_count: 0, updated_at: 500 }
+  ])
+  const socEntry = store.$attention.get().find(e => e.session_id === 'soc-fail-1')
+  store.openInlineInput(socEntry, 'riff')
+  store.$nuanceDraft.set({ ...store.$nuanceDraft.get(), value: 'Keep this unsent riff' })
+  const riffOk = await store.riffItem(socEntry, 'Keep this unsent riff')
+  assert.equal(riffOk, false)
+  assert.deepEqual(primaryRpcMethods, ['session.resume'], 'must abort before prompt.submit if active gateway switched')
+  const restoredSoc = store.$socialSessions.get().find(s => s.session_id === 'soc-fail-1')
+  assert.equal(restoredSoc.drafting, false, 'social_session drafting restored on failure')
+  assert.equal(restoredSoc.riff_count, 0, 'social_session riff_count restored on failure')
+  assert.equal(store.$nuanceDraft.get()?.value, 'Keep this unsent riff', 'unsent riff text restored on failure')
+
   store.dispose()
 })
