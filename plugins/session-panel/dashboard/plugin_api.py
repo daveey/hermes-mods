@@ -2608,6 +2608,8 @@ class CoreReaders:
             self.require_scope('panel_runtime_inputs')
         return self._panel_input_module().read(self, session, lineage)
 
+    _DEFAULT_LISTED_STATUSES = ('todo', 'ready', 'running', 'scheduled', 'review', 'blocked', 'triage')
+
     def linked(self, ids):
         if self._explicit_home() is None:
             self.require_scope('local_card_scope')
@@ -2615,7 +2617,7 @@ class CoreReaders:
             from hermes_cli import kanban_session_activity as ksa
             statuses = tuple(ksa.LISTED_STATUSES)
         except ImportError:
-            statuses = ('ready', 'in_progress', 'review', 'blocked', 'scheduled')
+            statuses = self._DEFAULT_LISTED_STATUSES
         return _calm(self._session_tasks(list(ids)[:50], statuses))
 
     def done(self, ids):
@@ -2623,7 +2625,7 @@ class CoreReaders:
             from hermes_cli import kanban_session_activity as ksa
             statuses = tuple(ksa.LISTED_STATUSES) + ('done', 'archived')
         except ImportError:
-            statuses = ('ready', 'in_progress', 'review', 'blocked', 'scheduled', 'done', 'archived')
+            statuses = self._DEFAULT_LISTED_STATUSES + ('done', 'archived')
         ids = list(ids)[:50]
         tasks = _calm(self._session_tasks(ids, statuses))
         tasks = self._with_run_stats(tasks)
