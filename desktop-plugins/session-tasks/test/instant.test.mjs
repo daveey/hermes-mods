@@ -191,29 +191,6 @@ test('a chat ancestry walked once is reused from storage without requests', asyn
   } finally { dispose(); delete globalThis.window; delete host.request }
 })
 
-test('a card row reads as status, title, who, what happened last, note and PR', () => {
-  const now = Date.UTC(2026, 9, 27, 9, 0, 0)
-  const [chip] = m.sessionTaskChips([card('t_row', 'review', {
-    title: 'Fix the flaky wake test', assignee: 'worker', activity_kind: 'review_requested', activity_at: now / 1000 - 300,
-    note: 'Opened the PR; CI green', pr_url: 'https://github.com/o/r/pull/42', execution_observations: []
-  })], { connectionId: 'conn', profile: 'default' })
-  assert.deepEqual(m.cardRowModel(chip, now), {
-    status: 'review', onHub: false, look: null, wait: '', title: 'Fix the flaky wake test', meta: 'worker · review requested 5m ago',
-    note: 'Opened the PR; CI green', evidence: 'unknown (sdk projector unavailable) · progress unknown', prLabel: 'PR #42', prUrl: 'https://github.com/o/r/pull/42'
-  })
-  // An older producer (no execution_observations at all) cannot prove the review is current.
-  const [legacy] = m.sessionTaskChips([card('t_row', 'review')], { connectionId: 'conn', profile: 'default' })
-  assert.equal(m.cardRowModel(legacy, now).status, 'unknown')
-  const [unsafe] = m.sessionTaskChips([card('t_x', 'running', { pr_url: 'javascript:alert(1)' })], { connectionId: 'conn', profile: 'default' })
-  assert.equal(m.cardRowModel(unsafe, now).prUrl, null, 'only GitHub links render as links')
-})
-
-test('the collapsed strip names the most urgent card', () => {
-  const chips = m.sessionTaskChips([card('t_a', 'ready'), card('t_b', 'running', { title: 'Ship the sync client' })], { connectionId: 'conn', profile: 'default' })
-  assert.equal(m.progressSummary(chips), 'Agent progress (2) — no decision required · running: Ship the sync client')
-  assert.equal(m.progressSummary([{ kind: 'bg', label: 'npm test' }]), 'Agent progress (1) — no decision required')
-})
-
 // [daveey] Each parked card says what it waits on and since when; an agent-owned wait over 2 h is amber "stalled",
 // distinct from grey waiting and red needs-you (backend `wait` from core kanban_wait_info).
 test('a parked card shows waiting on <producer> since <time>, amber when stalled', () => {
@@ -228,20 +205,15 @@ test('a parked card shows waiting on <producer> since <time>, amber when stalled
   ], { connectionId: 'conn', profile: 'default' })
   assert.equal(stalled.id, 't_159f0063', 'stalled ranks first')
   assert.equal(stalled.look, 'stalled')
-  const row = m.cardRowModel(stalled, now)
-  assert.equal(row.status, 'stalled')
-  assert.equal(row.wait, `stalled: waiting on an agent to split the work (continuation budget exhausted) since ${m.sinceClock(since, now)} (5h10 ago)`)
-  assert.equal(m.chipColor(stalled.look), '#d29922', 'amber')
+  assert.equal(m.waitLine(stalled, now), `stalled: waiting on an agent to split the work (continuation budget exhausted) since ${m.sinceClock(since, now)} (5h10 ago)`)
   assert.match(stalled.title, /STALLED .* waiting on an agent to split the work/)
   const w = [waiting, human].find(c => c.id === 't_ci')
   // A CI/deploy wait is light blue, neither grey nor amber (David 2026-11-23).
   assert.equal(w.look, 'delivery')
-  assert.equal(m.cardRowModel(w, now).wait, `waiting on ci run 40577358595 since ${m.sinceClock(now / 1000 - 600, now)} (10m ago)`)
-  assert.equal(m.chipColor(w.look), '#38bdf8', 'light blue')
+  assert.equal(m.waitLine(w, now), `waiting on ci run 40577358595 since ${m.sinceClock(now / 1000 - 600, now)} (10m ago)`)
   // A hub-deploy wait is purple, apart from CI/timer light blue (David 2026-11-24).
   assert.equal(m.waitLook({ wait_state: 'external_running', waiting_on: 'deploy hermes-hub mods-pull' }), 'deploy')
   assert.equal(m.waitLook({ wait_state: 'waiting', wait_kind: 'deploy', waiting_on: 'hub mods-pull' }), 'deploy')
-  assert.equal(m.chipColor('deploy'), '#a371f7', 'purple')
   assert.equal(m.waitLook({ wait_state: 'stalled', waiting_on: 'deploy hermes-hub' }), 'stalled', 'a stalled deploy wait stays amber')
   // An unread watch (core external_unknown) is not a failure: the producer's colour holds; a down watch does not.
   assert.equal(m.waitLook({ wait_state: 'external_unknown', wait_kind: 'deploy', waiting_on: 'deploy core abc → mirror' }), 'deploy')
@@ -251,17 +223,12 @@ test('a parked card shows waiting on <producer> since <time>, amber when stalled
   assert.equal(m.waitLook({ wait_state: 'stalled', waiting_on: 'ci run 1' }), 'stalled', 'a stalled CI wait stays amber')
   const h = [waiting, human].find(c => c.id === 't_ask')
   assert.equal(h.look, 'needs-you')
-  assert.equal(m.chipColor(h.look), '#f85149', 'red')
-  assert.notEqual(m.chipColor('stalled'), m.chipColor('waiting'))
-  assert.notEqual(m.chipColor('stalled'), m.chipColor('needs-you'))
-  assert.deepEqual(m.chipFrame('stalled').border.includes('#d29922'), true, 'the stalled pill is tinted')
-  assert.equal(m.progressSummary([stalled, w]), 'Agent progress (2) — no decision required · 1 stalled · stalled: Self-hosted release route')
 })
 
 test('older backends (no wait) and stale rows render as before', () => {
   const [plain] = m.sessionTaskChips([card('t_old', 'scheduled')], { connectionId: 'conn', profile: 'default' })
   assert.equal(plain.look, null)
-  assert.equal(m.cardRowModel(plain).wait, '')
+  assert.equal(m.waitLine(plain), '')
   const [stale] = m.sessionTaskChips([card('t_stale', 'blocked', { stale: true, wait: { wait_state: 'stalled', waiting_on: 'x', waiting_since: 1 } })], { connectionId: 'conn', profile: 'default' })
   assert.equal(stale.look, null, 'a last-known row proves nothing about a stall')
 })
@@ -289,7 +256,6 @@ test('a blocked or triage card keeps its status colour under a grey wait, but st
   ], { connectionId: 'conn', profile: 'default' })
   for (const c of chips) {
     assert.equal(c.look, null)
-    assert.equal(m.chipColor(c.look || c.state), m.chipColor('blocked'))
     assert.match(m.waitLine(c), /^waiting on /)
   }
 })
@@ -300,8 +266,8 @@ test('a hub-scheduled card shows [H] in its status box; a worker card does not',
     card('t_pool', 'todo', { run_machine: 'worker-pool' }), card('t_none', 'scheduled')
   ], { connectionId: 'conn', profile: 'default' })
   const by = Object.fromEntries(chips.map(c => [c.id, c]))
-  assert.deepEqual(Object.fromEntries(chips.map(c => [c.id, [m.onHub(c), m.cardRowModel(c).onHub]])),
-    { t_hub: [true, true], t_w: [false, false], t_pool: [false, false], t_none: [false, false] })
+  assert.deepEqual(Object.fromEntries(chips.map(c => [c.id, m.onHub(c)])),
+    { t_hub: true, t_w: false, t_pool: false, t_none: false })
   assert.match(by.t_hub.title, /^t_hub · running · runs on hub/)
   assert.match(by.t_w.title, /^t_w · ready · runs on worker-1/)
   assert.match(by.t_pool.title, /runs on a pool worker/)
@@ -345,7 +311,6 @@ test('a hub-sync replica card is explicit unknown with a replica reason, aged fr
   const [chip] = m.hubLinkChips([row])
   assert.equal(chip.replica, true)
   assert.equal(chip.observations, null)
-  assert.equal(m.cardRowModel(chip).status, 'unknown')
   const v = m.unobservedView(chip, now)
   assert.deepEqual([v.state, v.reason, v.lastKnown, v.sourced], ['unknown', m.REPLICA_REASON, 'running', false])
   assert.ok(Math.abs(v.ageSec - 300) < 1, 'age from activity_at (source clock), not synced_at (copy time)')
