@@ -42,7 +42,13 @@ def register(ctx):
         description = ('Read cached runner evidence with freshness and provenance. ' if operation in ('inventory','inspect','refresh') else
             'Diagnosis-only runner repair on the owning gateway. No restart, cleanup or job cancellation. '
             'Requires a principal-bearing in-process gateway session; CLI/isolated runtimes fail explicitly. ')
+        if operation == 'repair':
+            description = 'Retired repair-chat entry point. Returns repair_sessions_retired without reserving or starting a session.'
         def handler(args, _op=operation, **context):
+            # Keep a deterministic refusal for stale tool catalogs. Retirement
+            # applies before backend lookup, reservation and runtime dispatch.
+            if _op == 'repair':
+                return json.dumps(dict(error='repair_sessions_retired'))
             from .dashboard import plugin_api as api
             try:
                 backend = api.service()
@@ -65,14 +71,6 @@ def register(ctx):
                         result = domain.verify(args, principal=principal)
                         result = tool_view.project_ack(result, backend.config, backend.inventory()['data']['runners'],
                                                        result.get('data', {}).get('target_ids') or [])
-                    else:
-                        from hashlib import sha256
-                        from uuid import uuid4
-                        requester = dict(principal_id='principal_' + sha256(principal.encode()).hexdigest()[:32],
-                            connection_id=None, session_id=None, request_id='request_' + uuid4().hex)
-                        repair = domain.reserve(args, requester, principal=principal)
-                        repair = domain.start(repair['id'], principal=principal)
-                        result = dict(meta=backend.inventory()['meta'], data=dict(repair=repair, owner_route=None, route_status='unresolved'))
                 return json.dumps(result, separators=(',', ':'))
             except (PermissionError, NotImplementedError) as exc:
                 reason = str(exc)

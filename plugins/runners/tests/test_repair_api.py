@@ -22,6 +22,19 @@ def test_legacy_token_has_no_invented_principal():
     assert error.value.status_code == 403
 
 
+def test_retired_start_does_not_open_backend_or_domain(monkeypatch):
+    def forbidden(*args):
+        pytest.fail('retired start touched backend/domain')
+    monkeypatch.setattr(api, 'service', forbidden)
+    monkeypatch.setattr(api, 'repair_domain', forbidden)
+    request = SimpleNamespace(state=SimpleNamespace(session=SimpleNamespace(provider='oidc', user_id='example')))
+    for payload in ({}, {'principal': 'forged', 'expected_owner': {'profile': 'foreign'}}):
+        with pytest.raises(HTTPException) as error:
+            api.repair_invoke(request, 'reserve', payload)
+        assert error.value.status_code == 410
+        assert error.value.detail == 'repair_sessions_retired'
+
+
 def test_repair_routes_exist_and_status_is_rest_not_unshipped_rpc():
     routes = {(r.path, m) for r in api.router.routes for m in r.methods}
     assert {('/v1/repairs', 'POST'), ('/v1/repairs/{repair_id}', 'GET'),
@@ -75,21 +88,31 @@ def test_authenticated_route_domain_roundtrip_and_cas(tmp_path, monkeypatch):
         with TestClient(app) as client:
             assert client.get('/v1/enrollment').json()['features']['repair_sessions'] is False
             headers = {'x-fixture-user':'example'}
-            assert client.get('/v1/enrollment', headers=headers).json()['features']['repair_sessions'] is True
+            enrollment = client.get('/v1/enrollment', headers=headers).json()
+            assert enrollment['features']['repair_sessions'] is False
+            assert enrollment['repair_session_policy'] == 'retired'
+            assert 'repair' not in enrollment['capabilities']
+            assert 'maintenance' in enrollment['capabilities']
             rid = backend.inventory()['data']['runners'][0]['id']
             detail = client.get('/v1/runners/'+rid, headers=headers).json()
             payload = dict(entity_id=rid, incident_id=detail['data']['incidents'][0]['id'],
                 idempotency_key='request_0000000000000001', mode='diagnose', expected_owner=domain._owner())
             assert client.post('/v1/repairs', json=payload).status_code == 403
             response = client.post('/v1/repairs', json=payload, headers=headers)
-            assert response.status_code == 202, response.text
-            repair = response.json()['data']['repair']
-            assert client.post('/v1/repairs', json=payload, headers=headers).json()['data']['repair']['id'] == repair['id']
+            assert response.status_code == 410, response.text
+            assert response.json()['detail'] == 'repair_sessions_retired'
+            assert domain.list(principal='oidc:example') == []
+            assert client.post('/v1/repairs', json=payload, headers=headers).status_code == 410
+            # A pre-retirement reservation remains queryable; retirement never
+            # deletes it, changes its same-ID alias, or releases its host lock.
+            from plugins.runners.tests.test_collector import F
+            repair = domain.reserve(payload, F['Requester'], principal='oidc:example')
             path = '/v1/repairs/'+repair['id']
             assert client.get(path, headers={'x-fixture-user':'other'}).status_code == 403
             assert client.get('/v1/runners/'+rid).json()['data']['repairs'] == []
             assert client.get('/v1/runners/'+rid, headers=headers).json()['data']['repairs'][0]['id'] == repair['id']
             domain.start(repair['id'], principal='oidc:example')
+            assert domain.reserve(payload, F['Requester'], principal='oidc:example')['id'] == repair['id']
             assert client.get(path, headers=headers).json()['data']['repair']['session']['stored_session_id'] == 'chat_first'
             assert client.post(path+'/verify', headers=headers, json=dict(expected_owner=domain._owner(), idempotency_key='verify_0000000000000001')).status_code == 202
             for state in ('active','inactive'):

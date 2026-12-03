@@ -240,11 +240,8 @@ function verifyEnvelope(value, route, expected, discovery = false) {
   return value
 }
 
-// Port of the pre-fleet repair()/openRepair(): idempotency keys, owner/epoch
-// checks, status reconciliation, and no prompt resend. The row's route and
-// owner are copied before the first await.
+// Read-only route helper plus an explicitly retired repair-chat action.
 export function createRepairClient(ctx, hostRef = host) {
-  const starts = new Set(), repairPending = new Map(), repairKeys = new Map()
   async function routes() {
     const list = await hostRef.profileRoutes()
     if (!Array.isArray(list) || list.some((r) => !repairValidRoute(r)))
@@ -273,172 +270,14 @@ export function createRepairClient(ctx, hostRef = host) {
     }
     return verifyEnvelope(response, route, expected, path === '/inventory' && !options.method)
   }
-  async function assertRoute(route) {
-    if (!(await routes()).some((r) => repairRouteKey(r) === repairRouteKey(route)))
-      throw repairSafeError('Owner gateway disconnected: route removed')
-  }
-  async function openRepair(route, owner, repair) {
-    if (
-      !repair?.owner || ownerKey(repair.owner) !== ownerKey(owner) ||
-      repair.owner.owner_epoch !== owner.owner_epoch ||
-      !ID_PATTERN.test(repair.session?.start_request_id || '')
-    )
-      throw repairSafeError('Invalid repair owner or start request')
-    if (typeof hostRef.requestProfile !== 'function' || typeof hostRef.openSession !== 'function')
-      throw repairSafeError('Repair sessions unsupported: update Hermes Desktop')
-    const params = {
-      profile: route.targetProfile, namespace: 'runners', start_request_id: repair.session.start_request_id
-    }
-    async function status() {
-      const response = await request(route, `/repairs/${encodeURIComponent(repair.id)}`, {}, owner)
-      const current = response.data.repair
-      if (current?.owner?.gateway_id !== owner.gateway_id || current.owner.profile !== owner.profile)
-        throw repairSafeError('Repair session owner identity mismatch')
-      return {
-        gateway_id: current.owner.gateway_id, profile: current.owner.profile,
-        stored_session_id: current.session.stored_session_id,
-        resolved_session_id: current.session.lineage_tip_id,
-        exists: !!current.session.stored_session_id,
-        reconciliation: current.session.state, reconciled: true
-      }
-    }
-    const key = JSON.stringify([ownerKey(owner), owner.owner_epoch, params.start_request_id])
-    await assertRoute(route)
-    let result
-    if (starts.has(key)) {
-      try {
-        result = await status()
-      } catch {
-        throw repairSafeError('Repair outcome unknown; status reconciliation unavailable. No prompt resent.')
-      }
-    } else {
-      starts.add(key)
-      try {
-        result = await hostRef.requestProfile(route, 'session.start_request', params, 10000, { spawnPriority: 'foreground' })
-      } catch {
-        await assertRoute(route)
-        try {
-          result = await status()
-        } catch {
-          throw repairSafeError('Repair outcome unknown; status reconciliation unavailable. No prompt resent.')
-        }
-      }
-    }
-    // Only an authoritative owner status of reserved/queued permits recovery of
-    // a pre-create/pre-claim crash. Reuse the durable core ID, never send text.
-    if (['reserved', 'queued'].includes(result?.reconciliation)) {
-      await assertRoute(route)
-      result = await hostRef.requestProfile(route, 'session.start_request', params, 10000, { spawnPriority: 'foreground' })
-    }
-    await assertRoute(route)
-    // Core keys its start ledger by its own install authority, not the runners
-    // owner UUID. Bind an RPC result to the verified runners owner through the
-    // owner's reconciled status for the same repair before opening anything.
-    if (result && !result.reconciled) {
-      let server
-      try {
-        server = await status()
-      } catch {
-        throw repairSafeError('Repair session started; owner status unavailable. Open again to reconcile. No prompt resent.')
-      }
-      if (
-        result.profile !== owner.profile || !server.exists ||
-        server.stored_session_id !== result.stored_session_id
-      )
-        throw repairSafeError('Repair session owner identity mismatch')
-      result = server
-    }
-    if (result?.gateway_id !== owner.gateway_id || result.profile !== owner.profile)
-      throw repairSafeError('Repair session owner identity mismatch')
-    const id = result.resolved_session_id || result.stored_session_id
-    if (!result.exists || !/^[A-Za-z0-9_-]{1,128}$/.test(id || ''))
-      throw repairSafeError('Repair session outcome unknown; no session available to open')
-    await hostRef.openSession(id, { route: { ...route } })
-    return repair
-  }
-  async function repair(row) {
-    if (!row?.actionable || !row.source?.snapshot || row.source.error)
-      throw repairSafeError('Owner gateway disconnected or ownership conflict')
-    if (!ID_PATTERN.test(row.id)) throw repairSafeError('Invalid runner ID')
-    const route = { ...row.source.route }, owner = { ...row.source.snapshot.meta.owner }, entity = row.id
-    const key = JSON.stringify([ownerKey(owner), owner.owner_epoch, entity])
-    const related = new Set([entity, ...row.source.snapshot.data.runners
-      .filter((r) => row.host_id && r.host_id === row.host_id).map((r) => r.id)])
-    const mappedHost = row.source.snapshot.data.hosts.find((item) => item.id === row.host_id)
-    if (ID_PATTERN.test(mappedHost?.resource_id || '')) related.add(mappedHost.resource_id)
-    if (repairPending.has(key)) return repairPending.get(key)
-    const run = async () => {
-      const detail = await request(route, `/runners/${encodeURIComponent(entity)}?history_limit=50`, {}, owner)
-      const existing = (detail.data.repairs || []).find((r) =>
-        related.has(r.entity_id) && !['closed', 'failed'].includes(r.state))
-      if (existing) {
-        starts.add(JSON.stringify([ownerKey(owner), owner.owner_epoch, existing.session?.start_request_id]))
-        return openRepair(route, owner, existing)
-      }
-      const incident = (detail.data.incidents || []).find((i) =>
-        i.entity_id === entity && !i.resolved_at && ID_PATTERN.test(i.id))
-      if (!incident) throw repairSafeError('No current incident identity; refresh runner evidence before investigating')
-      const previous = (detail.data.repairs || []).find((r) => related.has(r.entity_id))
-      const attempt = `${key}:${incident.id}:${previous?.id || 'first'}`
-      if (!repairKeys.has(attempt)) repairKeys.set(attempt, `repair_${crypto.randomUUID().replaceAll('-', '')}`)
-      const response = await request(route, '/repairs', {
-        method: 'POST',
-        body: {
-          entity_id: entity, incident_id: incident.id,
-          idempotency_key: repairKeys.get(attempt), mode: row.issue ? 'repair' : 'diagnose', expected_owner: owner
-        }
-      }, owner)
-      if (!related.has(response.data.repair?.entity_id))
-        throw repairSafeError('Invalid repair entity')
-      return openRepair(route, owner, response.data.repair)
-    }
-    const promise = run()
-    repairPending.set(key, promise)
-    try { return await promise } finally { repairPending.delete(key) }
-  }
-  // Popover enablement. Creating a session needs an open incident. Reopening an
-  // active repair does not: the reservation outlives the incident row.
-  async function prepare(route, slot, sourceError) {
-    const label = 'Repair in new session'
-    if (sourceError) return { enabled: false, label, reason: 'Owner gateway disconnected', row: null }
-    if (!repairValidRoute(route) || !ID_PATTERN.test(slot?.id || ''))
-      return { enabled: false, label, reason: 'No runner id on this slot', row: null }
-    let enrollment
-    try {
-      enrollment = await request(route, '/enrollment')
-    } catch (e) {
-      if ((e?.status ?? e?.statusCode) === 404)
-        return { enabled: false, label, reason: 'Repair sessions are not enabled for this gateway', row: null }
-      throw e?.safe ? e : repairSafeError('Could not read enrollment')
-    }
-    const features = enrollment?.features?.repair_sessions === true
-    if (!features)
-      return { enabled: false, label, reason: 'Repair sessions are not enabled for this gateway', row: null }
-    const detail = await request(route, `/runners/${encodeURIComponent(slot.id)}?history_limit=50`)
-    const runner = detail.data.runner || { id: slot.id, host_id: null }
-    const incident = (detail.data.incidents || []).find((i) =>
-      i.entity_id === slot.id && !i.resolved_at && ID_PATTERN.test(i.id || ''))
-    const active = (detail.data.repairs || []).find((r) =>
-      r.entity_id === slot.id && !['closed', 'failed'].includes(r.state))
-    const row = {
-      actionable: true,
-      id: slot.id,
-      host_id: runner.host_id || null,
-      issue: true,
-      source: {
-        route: { ...route },
-        snapshot: {
-          meta: { owner: { ...detail.meta.owner } },
-          data: { runners: [runner], hosts: detail.data.hosts || [] }
-        }
-      }
-    }
-    return {
-      enabled: !!(incident || active),
-      label: active ? 'Open repair session' : label,
-      reason: incident || active ? '' : 'No open incident',
-      row
-    }
+  // Retired product path: current core has no durable create+first-turn
+  // contract or per-lineage closed toolset pin. Never reserve, replay or open
+  // an old repair chat (resuming it could silently grant the full toolset).
+  const reason = 'Repair sessions retired: safe session-start API unavailable'
+  async function openRepair() { throw repairSafeError(reason) }
+  async function repair() { throw repairSafeError(reason) }
+  async function prepare() {
+    return { enabled: false, label: 'Repair sessions unavailable', reason, row: null }
   }
   return { prepare, repair, openRepair, request }
 }

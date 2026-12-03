@@ -99,79 +99,51 @@ async function openAction(ui, id) {
   throw Error('repair action did not resolve')
 }
 
-test('create-new: slot popover reserves a repair and opens the owner session', async () => {
+for (const state of ['reserved', 'queued', 'running', 'unknown', 'completed']) {
+  test(`retired repair action: ${state} never reserves, replays or opens`, async () => {
+    const f = harness({ repair: repairRecord({ state }) })
+    const ui = await mount(React.createElement(P.CiPanel, { view: f.view, now: NOW, repairClient: f.repairClient }))
+    try {
+      const action = await openAction(ui, ENTITY)
+      assert.equal(action.textContent, 'Repair sessions unavailable')
+      assert.equal(action.disabled, true)
+      assert.match(action.title, /retired.*safe session-start API unavailable/)
+      await ui.click(action)
+      await assert.rejects(f.repairClient.repair({}), /retired/)
+      await assert.rejects(f.repairClient.openRepair(route, OWNER, repairRecord({ state })), /retired/)
+      assert.deepEqual(f.calls, [])
+      assert.deepEqual(f.rpc, [])
+      assert.deepEqual(f.opens, [])
+    } finally { await ui.close() }
+  })
+}
+
+test('retirement ignores old enrollment flags, missing incident and disconnected owner', async () => {
+  for (const repairSessions of [true, false]) {
+    const f = harness({ incident: false, repairSessions })
+    for (const sourceError of [undefined, 'offline']) {
+      const prep = await f.repairClient.prepare(route, { id: ENTITY }, sourceError)
+      assert.equal(prep.enabled, false)
+      assert.equal(prep.row, null)
+    }
+    assert.deepEqual(f.calls, [])
+  }
+})
+
+test('hover then click retains a disabled popover', async () => {
   const f = harness()
-  const ui = await mount(React.createElement(P.CiPanel, { view: f.view, now: NOW, repairClient: f.repairClient }))
-  try {
-    const action = await openAction(ui, ENTITY)
-    assert.equal(action.textContent, 'Repair in new session')
-    assert.equal(action.disabled, false)
-    await ui.click(action)
-    const post = f.calls.find((c) => c.options?.method === 'POST')
-    assert.equal(post.path, '/v1/repairs?profile=example')
-    assert.deepEqual(Object.keys(post.options.body).sort(), ['entity_id', 'expected_owner', 'idempotency_key', 'incident_id', 'mode'])
-    assert.equal(post.options.body.entity_id, ENTITY)
-    assert.equal(post.options.body.incident_id, INCIDENT)
-    assert.equal(post.options.body.mode, 'repair')
-    assert.match(post.options.body.idempotency_key, /^repair_[0-9a-f]{32}$/)
-    assert.equal(post.options.connectionId, route.connectionId)
-    assert.deepEqual(f.rpc[0].slice(0, 3), [route, 'session.start_request', {
-      namespace: 'runners', profile: 'example', start_request_id: START
-    }])
-    assert.deepEqual(f.opens, [['same_session', { route }]])
-  } finally {
-    await ui.close()
-  }
-})
-
-test('reopen-existing: the same session id opens twice and no second repair is reserved', async () => {
-  const f = harness({ repair: repairRecord() })
-  const ui = await mount(React.createElement(P.CiPanel, { view: f.view, now: NOW, repairClient: f.repairClient }))
-  try {
-    const action = await openAction(ui, ENTITY)
-    assert.equal(action.textContent, 'Open repair session')
-    await ui.click(action)
-    await ui.click(action)
-    assert.equal(f.calls.filter((c) => c.options?.method === 'POST').length, 0)
-    assert.equal(f.rpc.length, 0)
-    assert.deepEqual(f.opens, [['same_session', { route }], ['same_session', { route }]])
-    assert.equal(f.opens[0][0], f.opens[1][0])
-  } finally {
-    await ui.close()
-  }
-})
-
-test('hover-then-click: a real pointer (mouseenter, then click) keeps the popover open', async () => {
-  const f = harness({ repair: repairRecord() })
   const ui = await mount(React.createElement(P.CiPanel, { view: f.view, now: NOW, repairClient: f.repairClient }))
   try {
     const slot = ui.container.querySelector(`[data-runner-slot="${ENTITY}"]`)
     const { MouseEvent } = ui.container.ownerDocument.defaultView
-    await React.act(async () =>
-      slot.dispatchEvent(new MouseEvent('mouseover', { bubbles: true, relatedTarget: ui.container.ownerDocument.body })))
+    await React.act(async () => slot.dispatchEvent(new MouseEvent('mouseover', {
+      bubbles: true, relatedTarget: ui.container.ownerDocument.body
+    })))
     await ui.flush()
-    assert.ok(ui.container.querySelector('[data-repair-action]'), 'hover opens the popover')
-    const action = await openAction(ui, ENTITY)
-    assert.equal(action.textContent, 'Open repair session')
-    await ui.click(action)
-    assert.deepEqual(f.opens, [['same_session', { route }]])
-  } finally {
-    await ui.close()
-  }
-})
-
-test('disabled-without-incident: the action stays disabled and opens nothing', async () => {
-  const f = harness({ incident: false })
-  const ui = await mount(React.createElement(P.CiPanel, { view: f.view, now: NOW, repairClient: f.repairClient }))
-  try {
+    assert.ok(ui.container.querySelector('[data-repair-action]'))
     const action = await openAction(ui, ENTITY)
     assert.equal(action.disabled, true)
-    assert.equal(action.title, 'No open incident')
     await ui.click(action)
-    assert.equal(f.opens.length, 0)
-    assert.equal(f.rpc.length, 0)
-    assert.equal(f.calls.filter((c) => c.options?.method === 'POST').length, 0)
-  } finally {
-    await ui.close()
-  }
+    assert.deepEqual(f.opens, [])
+  } finally { await ui.close() }
 })

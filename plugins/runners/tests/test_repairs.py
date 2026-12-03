@@ -121,6 +121,55 @@ def reserve(e, **changes):
     return e.domain.reserve({**e.request, **changes}, e.requester, principal=PRINCIPAL)
 
 
+@pytest.mark.parametrize('historical', [False, True])
+@pytest.mark.parametrize('state', ['reserved', 'queued', 'running', 'unknown'])
+def test_aurora_authority_refuses_legacy_reader_and_retains_every_reservation(env, monkeypatch, historical, state):
+    row = reserve(env)
+    row['session']['state'] = state
+    with env.domain._db(transaction=True) as db:
+        env.domain._update_record(db, row['id'], payload=json.dumps(row), attempted=1)
+    if historical:
+        env.service.config['config_revision'] += 1
+    with env.domain._db() as db:
+        before = dict(db.execute('SELECT * FROM repair_domain_records').fetchone())
+        aliases = [tuple(r) for r in db.execute('SELECT * FROM repair_domain_aliases')]
+    # Simulate canonical CP selected AFTER creating the offline pre-cutover row.
+    # The row read is authorized before refusal; no CP mutation/store fallback.
+    calls = []
+    class CanonicalCP:
+        namespace = 'fixture'
+        def request(self, method, endpoint, **kwargs):
+            calls.append((method, endpoint))
+            assert method == 'GET'  # no update, unlock, accept or claim
+            assert endpoint.endswith('/' + row['id'])
+            return {'row': copy.deepcopy(before)}
+    env.domain._cp = CanonicalCP()
+    try:
+        for operation in [lambda: env.domain.register(PRINCIPAL),
+                          lambda: env.domain.reconcile(row['id'], principal=PRINCIPAL)]:
+            with pytest.raises(RuntimeError, match='^repair_core_unavailable$'):
+                operation()
+        with pytest.raises(ValueError if historical else RuntimeError,
+                           match='owner_conflict' if historical else 'repair_core_unavailable'):
+            env.domain.start(row['id'], principal=PRINCIPAL)
+        with pytest.raises(PermissionError):
+            env.domain.reconcile(row['id'], principal='foreign')
+        for field in ['owner_gateway_id', 'owner_profile', 'owner_epoch']:
+            previous = env.service.config[field]
+            env.service.config[field] = previous + 1 if type(previous) is int else previous + '-foreign'
+            with pytest.raises(ValueError, match='owner_conflict'):
+                env.domain.reconcile(row['id'], principal=PRINCIPAL)
+            env.service.config[field] = previous
+        assert env.core.calls == 0
+        assert env.core.resolvers == {}
+        assert calls
+    finally:
+        env.domain._cp = None
+    with env.domain._db() as db:
+        assert dict(db.execute('SELECT * FROM repair_domain_records').fetchone()) == before
+        assert [tuple(r) for r in db.execute('SELECT * FROM repair_domain_aliases')] == aliases
+
+
 def test_registered_intent_carries_persisted_repair_metadata(env):
     row = reserve(env)
     owner = env.domain.register(PRINCIPAL)

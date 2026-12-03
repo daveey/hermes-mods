@@ -201,10 +201,10 @@ def enrollment(request: Request = None):
     refresh = getattr(backend, 'supports_refresh', lambda: True)()
     capabilities = ['inventory', 'inspect'] + (['refresh'] if refresh else [])
     if enabled:
-        capabilities += ['repair'] + (['verify'] if refresh else []) + ['maintenance']
+        capabilities += (['verify'] if refresh else []) + ['maintenance']
     return dict(contract_version=1, profile=profile, enrolled=True,
                 capabilities=capabilities,
-                features=dict(repair_sessions=enabled))
+                features=dict(repair_sessions=False), repair_session_policy='retired')
 
 
 @router.get('/inventory')
@@ -817,6 +817,10 @@ def repair_domain(backend):
 
 def repair_invoke(request, operation, payload):
     principal = repair_principal(request)
+    # Product retirement: refuse before opening the domain or reserving a host.
+    # Old Desktop clients cannot turn a failed start into a stranded reservation.
+    if operation == 'reserve':
+        raise HTTPException(410, 'repair_sessions_retired')
     try:
         backend = service()
         if backend.config['owner_profile'] != active_profile():
@@ -824,13 +828,6 @@ def repair_invoke(request, operation, payload):
         domain = repair_domain(backend)
         if operation == 'list':
             return dict(meta=backend.inventory()['meta'], data=domain.list(principal=principal))
-        elif operation == 'reserve':
-            from uuid import uuid4
-            from hashlib import sha256
-            requester = dict(principal_id='principal_' + sha256(principal.encode()).hexdigest()[:32], connection_id=None,
-                             session_id=None, request_id='request_' + uuid4().hex)
-            repair = domain.reserve(payload, requester, principal=principal)
-            domain.register(principal)
         elif operation == 'reconcile':
             repair = domain.reconcile(payload, principal=principal)
             repair = domain.reconcile_verification(payload, principal=principal)

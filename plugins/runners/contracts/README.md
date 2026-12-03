@@ -170,7 +170,7 @@ must be rejected, not silently ignored. All reads are cached, not inline remote 
 | GET `/inventory` | EmptyRequest | Inventory / 200 | Includes collection status, typed entities and separate counts; explicit empty/error states. |
 | GET `/runners/{id}` | InspectRequest | RunnerDetail / 200 | Bounded observations, incidents, repairs, exact jobs. |
 | POST `/refresh` | RefreshRequest | Collection / 202 | IDs only; empty targets means authorized inventory; deduplicated singleflight, no remote mutation. Poll inventory collection state. |
-| POST `/repairs` | RepairRequest | RepairResult / 202 | Explicit diagnose/repair, incident, owner and idempotency; durable reservation before session start. |
+| POST `/repairs` | RepairRequest (legacy) | 410 `repair_sessions_retired` | Retired before backend lookup/reservation; unauthenticated principal remains 403. Existing reservation IDs/locks untouched. |
 | GET `/repairs/{id}` | RepairLookupRequest | RepairResult / 200 | Session lineage/status plus verification references; route may be unresolved. |
 | POST `/repairs/{id}/verify` | VerifyRequest | Collection / 202 | Bounded independent rechecks; never accept `healthy=true`; poll repair and inventory. |
 | POST `/maintenance` | MaintenanceRequest | Maintenance / 200 | Revision CAS, future expiry required when active, reason for both start/end; no job draining. |
@@ -197,7 +197,7 @@ Path IDs are ordinary tool input fields. No ambient selected-chat target fallbac
 | `runners_list` | EmptyRequest → InventoryResponse | read |
 | `runners_inspect` | InspectRequest → InspectResponse | read |
 | `runners_refresh` | RefreshRequest → RefreshResponse | read + bounded refresh authorization |
-| `runners_repair` | RepairRequest → RepairResponse | manage + repair_sessions |
+| `runners_repair` | Legacy RepairRequest → `{error: "repair_sessions_retired"}` | Retired; no backend lookup, reservation or session start |
 | `runners_verify` | VerifyRequest → VerifyResponse | manage; independent checks only |
 | `runners_run` | JobRequest → JobResponse | dispatch + workflow allowlist + claim gate |
 | `runners_job` | JobLookupRequest → JobResponse | read |
