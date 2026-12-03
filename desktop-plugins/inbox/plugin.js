@@ -371,13 +371,11 @@ const ARCHIVE = { id: 'archive', label: 'Archive', icon: 'archive', kind: 'archi
 // Owner reports a card as noise: archive + mute its poster family + file a five-whys Kanban card.
 const JUNK = { id: 'junk', label: 'Junk (mute poster, file five-whys)', icon: 'trash', kind: 'junk' }
 const IS_MAC = typeof navigator !== 'undefined' && /Mac|iPhone|iPad/.test(str(navigator.platform || navigator.userAgent))
-const LEGACY_DO_IT = { id: 'do_it', label: 'Do it', icon: 'play', style: 'primary', kind: 'accept' }
 
 /** The bar's buttons for an item: the type's actions (primary first), then Archive.
- *  Items from gateways without card types (no `actions`) get Do it / Archive. */
+ *  Items missing an `actions` array safely fall back to [Archive]. */
 export function barActions(item) {
-  const acts = Array.isArray(item && item.actions) ? item.actions.filter(a => a && a.id && a.id !== 'archive') : null
-  if (!acts) return [LEGACY_DO_IT, ARCHIVE]
+  const acts = Array.isArray(item && item.actions) ? item.actions.filter(a => a && a.id && a.id !== 'archive') : []
   const primary = acts.filter(a => a.style === 'primary')
   return [...primary, ...acts.filter(a => a.style !== 'primary'), ARCHIVE]
 }
@@ -658,7 +656,7 @@ function normalizeInboxEntry(item) {
           : posterShort(item.poster) || 'pr')
     : str(item.poster).trim() || gw
 
-  const primary = socialBarActions(item, {})[0] || barActions(item)[0] || LEGACY_DO_IT
+  const primary = socialBarActions(item, {})[0] || barActions(item)[0] || ARCHIVE
   const fallbackWhy =
     str(f.recommendation_why).trim() ||
     str(f.option_1_angle).trim() ||
@@ -668,9 +666,9 @@ function normalizeInboxEntry(item) {
     str(item.accept_prompt).trim() ||
     'Recommended action proposed by Hermes.'
   const recommended = ensureRecommended(item.recommended, {
-    id: primary.id || 'do_it',
-    choice_id: primary.id || 'do_it',
-    label: str(primary.label || item.prompt_label || 'Accept proposal').trim() || 'Accept proposal',
+    id: primary.id || 'archive',
+    choice_id: primary.id || 'archive',
+    label: str(primary.label || item.prompt_label || 'Archive').trim() || 'Archive',
     why: fallbackWhy
   })
 
@@ -1120,7 +1118,7 @@ export function categoryCounts(attention) {
 // ── hub-sync replica (offline gateways) ─────────────────────────────────────
 
 const HUB_NAMES_KEY = 'hermes.desktop.hubGatewayNames.v1' // connection id -> hub gateway name (core store/hub-sync.ts)
-const HUB_ACTION_KINDS = new Set(['resolve', 'task']) // prompt/accept need the chat on its own gateway
+const HUB_ACTION_KINDS = new Set(['resolve', 'task']) // prompt actions need the chat on its own gateway
 
 function storedHubNames() {
   try {
@@ -1943,7 +1941,6 @@ export function createStore(ctx) {
       if (action.confirm && !confirmFn(str(action.confirm))) return false
       return hubSend(item, 'act', input == null ? { action: action.id } : { action: action.id, input: str(input) })
     }
-    if (action && action.kind === 'accept') return accept(item).then(() => true)
     const next = nextItemAfter($items.get(), item)
     const wasFocused = host.state.focusedStoredSessionId?.get?.() === item.session_id
     if (!action || action.kind === 'archive') {
@@ -2987,7 +2984,7 @@ export function Bar({ store }) {
         jsx(ActionButton, {
           action,
           disabled,
-          title: action.kind === 'accept' || action.id === 'do_it' ? item.accept_prompt : action.kind === 'prompt' || action.kind === 'task' ? str(action.prompt) || action.label : action.label,
+          title: action.id === 'do_it' ? item.accept_prompt : action.kind === 'prompt' || action.kind === 'task' ? str(action.prompt) || action.label : action.label,
           hint: keyHint(item, action, IS_MAC, selected),
           onClick: () => run(action)
         }, action.id)
@@ -4356,8 +4353,8 @@ export function AttentionCardDetail({ store, entry }) {
     })
   } else {
     // Proposals
-    const actions = entry.raw ? barActions(entry.raw) : [LEGACY_DO_IT, ARCHIVE]
-    const primary = (entry.raw ? recommendedInboxAction(entry, selected) : null) || actions[0] || LEGACY_DO_IT
+    const actions = entry.raw ? barActions(entry.raw) : [ARCHIVE]
+    const primary = (entry.raw ? recommendedInboxAction(entry, selected) : null) || actions[0] || ARCHIVE
     const others = actions.filter(a => a && (!primary || a.id !== primary.id) && a.kind !== 'archive')
     const previewText = str(entry.raw?.body || entry.raw?.accept_prompt || entry.situation).trim()
     const propEditMax = draft?.action?.input?.max || 4000

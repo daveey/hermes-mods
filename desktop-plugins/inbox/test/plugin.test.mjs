@@ -330,10 +330,10 @@ function find(node, pred, out = []) {
   return out
 }
 
-test('barActions: type actions with primary first and Archive last; api<3 items keep Do it / Archive', () => {
+test('barActions: type actions with primary first and Archive last; missing actions safely fall back to Archive', () => {
   const ids = m.barActions({ actions: [{ id: 'skip', kind: 'resolve' }, { id: 'ok', kind: 'resolve', style: 'primary' }] }).map(a => a.id)
   assert.deepEqual(ids, ['ok', 'skip', 'archive'])
-  assert.deepEqual(m.barActions({ session_id: 'old' }).map(a => [a.id, a.kind]), [['do_it', 'accept'], ['archive', 'archive']])
+  assert.deepEqual(m.barActions({ session_id: 'old' }).map(a => [a.id, a.kind]), [['archive', 'archive']])
   assert.deepEqual(m.barActions({ actions: [{ id: 'archive', kind: 'resolve' }] }).map(a => a.id), ['archive'])
 })
 
@@ -347,14 +347,13 @@ test('Bar renders the focused card type actions in order', () => {
   assert.match(JSON.stringify(find(tree, n => n.type === 'span' && typeof n.props.children === 'string')), /X post from cron · x/)
 })
 
-test('Bar on an api<3 item renders exactly Do it / Archive', () => {
+test('Bar on an item with missing actions safely renders only Archive', () => {
   host.state.focusedStoredSessionId = { get: () => 'old1', listen: () => () => {} }
   const store = m.createStore(fakeCtx(() => ({ items: [] })))
   store.$items.set([{ session_id: 'old1', gateway: 'local', accept_prompt: 'go' }])
   const tree = m.Bar({ store })
   const btns = find(tree, n => n.props && n.props.action)
-  assert.deepEqual(btns.map(n => n.props.action.label), ['Do it', 'Archive'])
-  assert.equal(btns[0].props.title, 'go')
+  assert.deepEqual(btns.map(n => n.props.action.label), ['Archive'])
 })
 
 test('Bar: an input action opens the editor prefilled from its field; Save runs act with the text', async () => {
@@ -615,7 +614,7 @@ test('keyTargetAllowed: composer and non-editables yes; other editables, dialogs
 
 test('keyActions / keyHint: bar order minus Archive; Archive keeps ⌘⇧A', () => {
   assert.deepEqual(m.keyActions(XPOST).map(a => a.id), ['approve', 'edit', 'skip', 'rewrite'])
-  assert.deepEqual(m.keyActions({ session_id: 'old' }).map(a => a.id), ['do_it'])
+  assert.deepEqual(m.keyActions({ session_id: 'old' }).map(a => a.id), [])
   const acts = m.barActions(XPOST)
   assert.deepEqual(acts.map(a => m.keyHint(XPOST, a, true)), ['⌥1', '⌥2', '⌥3', '⌥4', '⌘⇧A'])
   assert.deepEqual(acts.map(a => m.keyHint(XPOST, a, false)), ['Alt+1', 'Alt+2', 'Alt+3', 'Alt+4', 'Ctrl+Shift+A'])
