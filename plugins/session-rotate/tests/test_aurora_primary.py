@@ -217,3 +217,96 @@ def test_aurora_cp_env_fallback_when_cli_modules_imported_without_env(monkeypatc
     assert st["prompt_tokens"] > 0
     assert [c["task_id"] for c in core.parent_open_cards("s_env", home=tmp_path)] == ["t_9988776655443322"]
 
+    patches: list[tuple[str, str, dict]] = []
+    card_state = {
+        "id": "t_9988776655443322",
+        "title": "Env Card",
+        "status": "running",
+        "lane": "hermes",
+        "owning_session_id": "s_env",
+        "metadata": {"linked_sessions": []},
+    }
+    monkeypatch.setitem(
+        cp,
+        "get_card",
+        lambda base_url, token, tid, **_kw: {"card": dict(card_state, metadata=dict(card_state["metadata"]))},
+    )
+
+    def _patch_card(base_url, token, method, path, body=None, **_kw):
+        payload = dict(body or {})
+        patches.append((method, path, payload))
+        if "owning_session_id" in payload:
+            card_state["owning_session_id"] = payload["owning_session_id"]
+        if isinstance(payload.get("metadata"), dict) and "linked_sessions" in payload["metadata"]:
+            card_state["metadata"]["linked_sessions"] = list(payload["metadata"]["linked_sessions"])
+        return {"ok": True}
+
+    monkeypatch.setitem(cp, "request_json", _patch_card)
+    msg = core.child_message("## Active Goal\nTest", "s_env", "default", "Env", [{"task_id": "t_9988776655443322", "board": "hermes", "status": "running", "title": "Env Card"}])
+    linked = core.link_rotated_cards("s_env_cont", msg, home=tmp_path)
+    assert linked[0]["ok"] is True and linked[0]["mode"] == "owner"
+    assert patches == [("PATCH", "/v1/cards/t_9988776655443322", {"owning_session_id": "s_env_cont", "metadata": {"linked_sessions": ["s_env_cont"]}, "actor": "session-rotate"})]
+
+
+def test_explicit_non_default_home_isolates_aurora_env_and_os_environ(monkeypatch, tmp_path: Path):
+    """Explicit non-default home must neither inherit ambient os.environ Aurora settings when it lacks
+    aurora-cp.env, nor get rejected by _use_aurora_kanban when it has its own aurora-cp.env."""
+    core = _load_core()
+    default_home = tmp_path / "default_home"
+    sqlite_home = tmp_path / "sqlite_home"
+    explicit_aurora_home = tmp_path / "explicit_aurora_home"
+    for d in (default_home, sqlite_home, explicit_aurora_home):
+        d.mkdir(parents=True)
+        (d / "config.yaml").write_text("compression:\n  threshold: 0.2\n", encoding="utf-8")
+
+    monkeypatch.setenv("HERMES_HOME", str(default_home))
+    monkeypatch.setenv("HERMES_AURORA_PRIMARY", "1")
+    monkeypatch.setenv("HERMES_AURORA_CP_URL", "http://127.0.0.1:19999")
+    monkeypatch.setenv("HERMES_AURORA_CP_TOKEN", "poison-default-token")
+    (default_home / "aurora-cp.env").write_text(
+        "HERMES_AURORA_PRIMARY=1\nHERMES_AURORA_CP_URL=http://127.0.0.1:19999\nHERMES_AURORA_CP_TOKEN=poison-default-token\n",
+        encoding="utf-8",
+    )
+
+    # 1. Explicit sqlite_home without aurora-cp.env must NOT leak ambient HERMES_AURORA_PRIMARY=1
+    assert core._use_aurora_sessions(home=sqlite_home) is False
+    assert core._use_aurora_kanban(home=sqlite_home) is False
+
+    # 2. Explicit explicit_aurora_home with its own aurora-cp.env uses its own URL/token for BOTH sessions & kanban
+    (explicit_aurora_home / "aurora-cp.env").write_text(
+        "HERMES_AURORA_PRIMARY=1\n"
+        "HERMES_AURORA_SESSIONS=1\n"
+        "HERMES_AURORA_KANBAN=1\n"
+        "HERMES_AURORA_CP_URL=http://127.0.0.1:18888\n"
+        "HERMES_AURORA_CP_TOKEN=explicit-token\n",
+        encoding="utf-8",
+    )
+    assert core._use_aurora_sessions(home=explicit_aurora_home) is True
+    assert core._use_aurora_kanban(home=explicit_aurora_home) is True
+
+    cp = core._aurora_cp()
+    assert cp is not None
+    seen_urls: list[tuple[str, str]] = []
+    monkeypatch.setitem(
+        cp,
+        "get_session",
+        lambda base_url, token, sid, **_kw: seen_urls.append((base_url, token)) or {"id": sid, "title": "Explicit Home", "model": "claude-opus-5-5", "billing_provider": "anthropic"},
+    )
+    monkeypatch.setitem(cp, "session_messages", lambda base_url, token, sid, **_kw: [{"role": "user", "content": "hi"}])
+    monkeypatch.setitem(
+        cp,
+        "list_cards",
+        lambda base_url, token, owning_session_id=None, **_kw: (
+            seen_urls.append((base_url, token)) or [{"id": "t_1234567890abcdef", "title": "Profile Card", "status": "ready", "lane": "eng", "owning_session_id": "s_prof", "metadata": {}}]
+            if owning_session_id == "s_prof"
+            else []
+        ),
+    )
+
+    st = core.session_status("s_prof", home=explicit_aurora_home)
+    cards = core.parent_open_cards("s_prof", home=explicit_aurora_home)
+    assert st["title"] == "Explicit Home"
+    assert [c["task_id"] for c in cards] == ["t_1234567890abcdef"]
+    assert all(u == ("http://127.0.0.1:18888", "explicit-token") for u in seen_urls)
+
+
