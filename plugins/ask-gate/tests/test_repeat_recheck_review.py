@@ -220,7 +220,8 @@ def test_hook_initial_outage_keeps_fail_open_contract(iso, tool):
 def test_core_dispatch_repeat_gate(iso, monkeypatch, tool, deferred, case):
     """Real bridge recursion and pre-dispatch guards; no registry handler or other live hooks."""
     monkeypatch.setenv("HERMES_DISABLE_LAZY_INSTALLS", "1")
-    from tools import calls as model_tools, schemas
+    import tools.calls as model_tools
+    from tools import schemas
     import hermes_cli.plugins as plugins
     from tools import deferral as tool_search
     from types import SimpleNamespace

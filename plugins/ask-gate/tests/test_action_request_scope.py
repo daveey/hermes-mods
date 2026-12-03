@@ -200,7 +200,8 @@ def test_oversize_request_agent_can_do_still_holds(ar):
 def test_core_dispatch_action_request_scope(ar, monkeypatch, deferred, case):
     """Real bridge recursion and pre-dispatch hook input; no registry handler, nothing published."""
     monkeypatch.setenv("HERMES_DISABLE_LAZY_INSTALLS", "1")
-    from tools import calls as model_tools, schemas
+    import tools.calls as model_tools
+    from tools import schemas
     import hermes_cli.plugins as plugins
     from tools import deferral as tool_search
     from types import SimpleNamespace

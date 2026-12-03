@@ -72,7 +72,8 @@ def test_independent_approval_on_same_task_is_checked(hook, gate):
 @pytest.mark.parametrize("surface", ["kanban_create", "tool_call"])
 def test_real_dispatch_reconciliation_and_independent_filing(hook, gate, monkeypatch, surface):
     import json
-    from tools import calls as mt, schemas
+    import tools.calls as mt
+    from tools import schemas
     from tools.registry import registry
     import hermes_cli.plugins as plugins
     import tools.deferral as ts
