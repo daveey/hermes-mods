@@ -905,16 +905,6 @@ def _handle(args: dict, session_id: str = "", tool_call_id: str = "", **_: Any) 
         result.update(declared=True, outcome=outcome)
         if spec["kind"] in ("wait", "done"):
             result["superseded_decisions"] = []
-            try:
-                result["superseded_decisions"] = _load_sibling(
-                    "session_outcome_supersession", "session-outcome/supersession.py").retire(
-                        None, session_id, spec["kind"])
-                if result["superseded_decisions"]:
-                    api.refresh_outcome(session_id, trigger="notice")
-            except Exception:
-                # Evidence/store failures retain asks, never infer an answer.
-                log.warning("session-outcome: decision supersession deferred", exc_info=True)
-                result["supersession_warning"] = "Decision retirement or status refresh deferred; inspect the current asks."
         if spec["kind"] == "wait":
             cards = [w["id"] for w in spec["on"] if w["kind"] == "card"]
             if cards:
