@@ -7,8 +7,8 @@ import pytest
 @pytest.mark.parametrize("contract", [None, {"version": 1, "replace": True,
     "accepts_hold_budget": True, "needs_buffer": True}])
 def test_incompatible_core_refuses_before_adapter_or_hook(gate, monkeypatch, contract):
-    from agent import pre_final_gate
-    monkeypatch.setattr(pre_final_gate, "PRE_FINAL_GATE_CAPABILITIES", contract, raising=False)
+    from agent import final_admission
+    monkeypatch.setattr(final_admission, "PRE_FINAL_GATE_CAPABILITIES", contract, raising=False)
     effects = []
     monkeypatch.setattr(gate.approval_adapter_loading, "install", lambda *a: effects.append("adapter"))
     ctx = SimpleNamespace(register_hook=lambda *a: effects.append(a[0]))
