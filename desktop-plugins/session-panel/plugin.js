@@ -87,7 +87,7 @@ export function renderWaitEta(eta, now, props = {}) {
 }
 
 const ID = 'session-panel'
-const VERSION = 'session-panel-v30-selectable'
+const VERSION = 'session-panel-v31-health-resolve'
 const str = v => (typeof v === 'string' ? v : v == null ? '' : String(v))
 // Emoji-presentation glyphs the Desktop fonts draw as tofu (a Hermes-bug title carried "⛔"); the model strips them
 // too, this covers a cached older model.
@@ -202,9 +202,14 @@ export function ingestBundle(connectionId, profile, b, version = null) {
     if (modelVersions.size > MODEL_CACHE_MAX) modelVersions.delete(modelVersions.keys().next().value)
   }
   modelCache.delete(scope)
+  healthCache.delete(scope)
   if (validModel(b.model)) {
     modelCache.set(scope, b.model)
     if (modelCache.size > MODEL_CACHE_MAX) modelCache.delete(modelCache.keys().next().value)
+    if (b.panel_health && typeof b.panel_health === 'object') {
+      healthCache.set(scope, b.panel_health)
+      if (healthCache.size > MODEL_CACHE_MAX) healthCache.delete(healthCache.keys().next().value)
+    }
   }
   // Card chips consume the same final display model; raw tasks provide identity only.
   tasksBridge()?.ingestFeed?.({ connectionId, profile, session: b.session,
@@ -507,6 +512,7 @@ export async function feedFocus(route, { wait = ms => new Promise(r => setTimeou
 
 // Hub PanelModel v1 presentation and owner-qualified decisions.
 const modelCache = new Map() // exact connection/profile/stored-session scope
+const healthCache = new Map() // exact scope -> additive bundle.panel_health sidecar
 const modelSubs = new Set()
 const modelChanged = () => modelSubs.forEach(fn => fn())
 export const cachedModel = route => modelCache.get(routeKey(route)) || null
@@ -616,6 +622,9 @@ const PANEL_CSS = `[data-session-panel] [data-choice-letter]:not(:disabled):hove
 [data-session-panel] [data-choice-letter][data-recommended-row]:not(:disabled):hover{background:color-mix(in srgb,${ACCENT_FILL} 15%,transparent)}
 [data-session-panel] [data-choice-letter]:disabled{cursor:default;opacity:.6}
 [data-session-panel] [data-line-row]{border-radius:5px}[data-session-panel] [data-line-row]:hover{background:color-mix(in srgb,var(--foreground) 5%,transparent)}
+[data-session-panel] [data-resolve-in-session]:not(:disabled):hover{color:${ACCENT_TEXT}!important;background:color-mix(in srgb,${ACCENT_FILL} 16%,transparent)!important}
+[data-session-panel] [data-resolve-in-session][data-resolving]{animation:sp-pulse 1.6s ease-in-out infinite}
+@keyframes sp-pulse{0%,100%{opacity:1}50%{opacity:.38}}
 [data-session-panel] summary{cursor:pointer}`
 const STATE_LABEL = { decision: 'needs your decision', needs_input: 'needs you', needs_user: 'needs you', working: 'working', done: 'done', stuck: 'stuck', idle: 'idle' }
 
@@ -858,7 +867,146 @@ function InlineReplyBox({ disabled = false, onSubmit }) {
     ]
   })
 }
-export function renderModel(model, { onChoose, onReply, onRetry, onAction, decisionStatus = () => null, onCheck, collapsed = false, onToggle, now = Date.now() / 1000, vouched = null, currentSession = null, companion = null, pausedLanes = [] } = {}) {
+
+const SLOW_CI_WAIT_S = 45 * 60
+const OVERDUE_CI_WAIT_S = 2 * 3600
+
+/** Structural row health + live elapsed wait anomaly detection (never regexes prose). */
+export function rowAnomaly(row, section, now, deferred = false, sidecarHealth = null) {
+  const h = (row?.health && typeof row.health === 'object') ? row.health
+    : (sidecarHealth && typeof sidecarHealth === 'object') ? sidecarHealth : {}
+  const attempts = Array.isArray(h.attempts) ? h.attempts : []
+  const recentEvents = Array.isArray(h.recent_events) ? h.recent_events : []
+  const baseState = str(h.state) || 'ok'
+  if (section === 'done') return { state: 'ok', label: null, severity: 'ok', attempts, recentEvents }
+  if (baseState === 'looping') return { state: 'looping', label: str(h.label) || 'Looping', severity: 'error', attempts, recentEvents }
+  if (baseState === 'quiet') return { state: 'quiet', label: str(h.label) || 'Quiet run', severity: 'warning', attempts, recentEvents }
+  if (baseState === 'unknown') return { state: 'unknown', label: str(h.label) || 'Probe unknown', severity: 'warning', attempts, recentEvents }
+  if (baseState === 'stuck' || section === 'stuck' || row?.attention === 'triage_overdue') {
+    return { state: 'stuck', label: str(h.label) || (row?.attention === 'triage_overdue' ? 'Overdue triage' : 'Stuck'), severity: 'error', attempts, recentEvents }
+  }
+  const b = row?.blocker
+  const isExternalWait = section === 'waiting' && !deferred && b && !b.last_known && ['CI', 'PR', 'DEPLOY'].includes(b.kind)
+  if (isExternalWait && Number.isFinite(row.waiting_since) && row.waiting_since > 0 && row.waiting_since <= now) {
+    const waited = now - row.waiting_since
+    const exp = Number.isFinite(row.wait_eta?.expected_s) && row.wait_eta.expected_s > 0 ? row.wait_eta.expected_s : null
+    const overdueAt = exp ? Math.max(exp * 2, OVERDUE_CI_WAIT_S) : OVERDUE_CI_WAIT_S
+    const slowAt = exp ? Math.max(exp * 1.5, SLOW_CI_WAIT_S) : SLOW_CI_WAIT_S
+    const kindWord = b.kind === 'DEPLOY' ? 'deploy' : b.kind
+    if (waited >= overdueAt) return { state: 'overdue', label: `Overdue ${kindWord}`, severity: 'error', attempts, recentEvents }
+    if (waited >= slowAt) return { state: 'slow', label: `Slow ${kindWord}`, severity: 'warning', attempts, recentEvents }
+  }
+  return { state: 'ok', label: null, severity: 'ok', attempts, recentEvents }
+}
+
+/** Build a structured prompt asking the active session to inspect and resolve one card. */
+export function buildResolvePrompt(row, { note = '', now = Date.now() / 1000, section = 'waiting' } = {}) {
+  const title = plain(row?.title) || str(row?.id) || 'this task'
+  const idPart = row?.id ? `card ${row.id} ("${title}")` : `"${title}"`
+  const deferred = section === 'waiting' && isDeferredWait(row, now)
+  const anom = rowAnomaly(row, section, now, deferred)
+  const b = row?.blocker
+  const waited = Number.isFinite(row?.waiting_since) && row.waiting_since > 0 && row.waiting_since <= now
+    ? formatClockText([{ timestamp: row.waiting_since, format: 'elapsed' }], now)
+    : null
+  const parts = []
+  if (anom.label) parts.push(anom.label)
+  if (waited) parts.push(`waiting ${waited}`)
+  if (b?.target?.label) parts.push(`on ${b.kind} ${b.target.label}${b.status?.word ? ` (${b.status.word})` : ''}`)
+  else if (row?.detail) parts.push(str(row.detail))
+  const ctx = parts.length ? ` — ${parts.join(', ')}` : ''
+  const trimmedNote = str(note).trim()
+  return `Look at ${idPart}${ctx}. Inspect its recent runs, events, and blocker, figure out why it isn't progressing, and do what you think is best (unblock, adjust scope, fix, or archive; only ask me if it needs a genuine product or spend decision).${trimmedNote ? `\n\nGuidance: ${trimmedNote}` : ''}`
+}
+
+/** Build a structured prompt asking the active session to inspect and resolve multiple stalled/looping cards. */
+export function buildBatchResolvePrompt(rows, { now = Date.now() / 1000 } = {}) {
+  const list = rows.map(({ row, section }) => {
+    const title = plain(row?.title) || str(row?.id)
+    const anom = rowAnomaly(row, section, now, section === 'waiting' && isDeferredWait(row, now))
+    const waited = Number.isFinite(row?.waiting_since) && row.waiting_since > 0 && row.waiting_since <= now
+      ? formatClockText([{ timestamp: row.waiting_since, format: 'elapsed' }], now)
+      : null
+    const tag = [anom.label, waited ? `waiting ${waited}` : null].filter(Boolean).join(', ')
+    return `• ${row?.id ? `${row.id}: ` : ''}"${title}"${tag ? ` (${tag})` : ''}`
+  }).join('\n')
+  return `Look at these ${rows.length} stalled/looping cards in this session:\n${list}\n\nInspect each one's runs, events, and blockers, figure out what's stuck or looping, and do what you think is best to get the session moving again (unblock, adjust, fix, or archive duplicates; only ask me if something needs a genuine product or spend decision).`
+}
+
+async function sendResolveToSession(sessionId, prompt) {
+  if (!sessionId || !prompt) return null
+  try {
+    const sent = host.composer?.submit?.(sessionId, prompt)
+    if (sent) return 'submitted'
+  } catch {}
+  try {
+    if (typeof host.composer?.setDraft === 'function') {
+      await host.composer.setDraft(sessionId, prompt)
+      host.composer?.focus?.(sessionId)
+      host.notify?.({ kind: 'info', message: 'Prompt placed in composer — press Enter to send.' })
+      return 'drafted'
+    }
+  } catch (e) {
+    host.notify?.({ kind: 'error', message: `Could not hand off to session: ${e?.message || e}` })
+  }
+  return null
+}
+
+const aiDiamondSvg = () => jsx('svg', {
+  width: 13, height: 13, viewBox: '0 0 16 16', fill: 'currentColor', 'aria-hidden': true,
+  children: jsx('path', { d: 'M8 1.2L9.8 6.2L14.8 8L9.8 9.8L8 14.8L6.2 9.8L1.2 8L6.2 6.2L8 1.2Z' })
+})
+
+function formatEventClock(ts) {
+  if (!Number.isFinite(ts) || ts <= 0) return ''
+  try {
+    const d = new Date(ts * 1000)
+    return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`
+  } catch { return '' }
+}
+
+/** Optional 1-line guidance input + Resolve in session submit button (no nested <form>). */
+function ResolveNoteBox({ resolving, onResolve }) {
+  const [note, setNote] = useState('')
+  const submit = () => {
+    if (resolving) return
+    onResolve(note.trim())
+    setNote('')
+  }
+  return jsxs('div', {
+    'data-resolve-note-box': '',
+    onClick: e => e.stopPropagation(),
+    style: { display: 'flex', gap: 6, alignItems: 'center', marginTop: 6, flexWrap: 'wrap' },
+    children: [
+      jsx('input', {
+        type: 'text', value: note, disabled: resolving,
+        placeholder: 'Optional note for the session (or leave blank to let it decide)…',
+        'aria-label': 'Optional guidance for Resolve in session',
+        onChange: e => setNote(e.target.value),
+        onKeyDown: e => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); e.stopPropagation(); submit() } },
+        style: {
+          flex: '1 1 200px', minWidth: 0, padding: '4px 8px', borderRadius: 6, fontSize: 11.5,
+          border: '1px solid var(--border)', background: 'var(--background, transparent)',
+          color: 'var(--foreground)', font: 'inherit'
+        }
+      }),
+      jsxs('button', {
+        type: 'button', disabled: resolving, onClick: submit,
+        'data-drawer-resolve': '',
+        style: {
+          ...ghostBtn, minHeight: 24, fontSize: 11.5, padding: '2px 10px',
+          display: 'inline-flex', alignItems: 'center', gap: 5,
+          borderColor: ACCENT_FILL, background: resolving ? 'transparent' : ACCENT_FILL,
+          color: resolving ? ACCENT_TEXT : '#fff', fontWeight: 600,
+          cursor: resolving ? 'default' : 'pointer', opacity: resolving ? 0.75 : 1
+        },
+        children: [aiDiamondSvg(), jsx('span', { children: resolving ? 'Resolving in session…' : 'Resolve in session' })]
+      })
+    ]
+  })
+}
+
+export function renderModel(model, { onChoose, onReply, onRetry, onAction, onResolve, onResolveBatch, panelHealth = null, expandedKeys = null, onToggleExpand = null, resolvingKeys = null, filterMode = 'all', onFilterChange = null, decisionStatus = () => null, onCheck, collapsed = false, onToggle, now = Date.now() / 1000, vouched = null, currentSession = null, companion = null, pausedLanes = [] } = {}) {
   if (!validModel(model)) return companionFrame(companion)
   model = expireNativeWaits(expireDiagnostics(model, now), now, vouched)
   // Spec: hidden when there is neither open work nor finished history.
@@ -988,8 +1136,123 @@ export function renderModel(model, { onChoose, onReply, onRetry, onAction, decis
       ] })
     ] }, row.key))
   }
+  const rowHealthFor = row => panelHealth?.rows?.[row?.key] || null
+  const isExpanded = key => !!(expandedKeys && (typeof expandedKeys.has === 'function' ? expandedKeys.has(key) : expandedKeys.includes?.(key)))
+  const isResolving = key => !!(resolvingKeys && (typeof resolvingKeys.has === 'function' ? resolvingKeys.has(key) : resolvingKeys.includes?.(key)))
+
+  const handleRowToggle = key => {
+    if (!onToggleExpand) return
+    if (typeof window !== 'undefined' && window.getSelection?.()?.toString()) return
+    onToggleExpand(key)
+  }
+
+  const resolveDiamondBtn = (row, section, anom) => {
+    if (section === 'done' || !onResolve) return null
+    const resolving = isResolving(row.key)
+    const urgent = anom.state !== 'ok' || section === 'stuck' || section === 'needs_you'
+    return jsx('button', {
+      type: 'button',
+      'data-resolve-in-session': row.id || row.key,
+      ...(resolving ? { 'data-resolving': '' } : {}),
+      disabled: resolving,
+      title: resolving ? 'Resolving in session…' : 'Resolve in session — ask this session to inspect this card and do what it thinks is best',
+      'aria-label': resolving ? 'Resolving in session' : 'Resolve in session',
+      onClick: e => { e.stopPropagation(); onResolve(row, { section, note: '' }) },
+      style: {
+        width: 22, height: 22, padding: 0, borderRadius: 5, border: 0, flex: 'none',
+        display: 'inline-flex', alignItems: 'center', justifyContent: 'center',
+        background: resolving || urgent ? `color-mix(in srgb, ${ACCENT_FILL} 12%, transparent)` : 'transparent',
+        color: resolving || urgent ? ACCENT_TEXT : 'var(--muted-foreground)',
+        cursor: resolving ? 'default' : 'pointer', transition: 'background 120ms, color 120ms'
+      },
+      children: aiDiamondSvg()
+    })
+  }
+
+  const healthBadges = (row, anom) => {
+    const resolving = isResolving(row.key)
+    const badges = []
+    if (resolving) {
+      badges.push(jsx('span', {
+        'data-resolving-badge': '',
+        style: { fontSize: 10, fontWeight: 600, color: ACCENT_TEXT, border: `1px solid color-mix(in srgb, ${ACCENT_FILL} 45%, transparent)`, background: `color-mix(in srgb, ${ACCENT_FILL} 10%, transparent)`, borderRadius: 3, padding: '0 5px', whiteSpace: 'nowrap' },
+        children: 'Resolving in session…'
+      }, 'resolving'))
+    } else if (anom.label && anom.state !== 'ok') {
+      const col = anom.severity === 'error' ? ALERT_TEXT : SECTION_COLOR.waiting
+      const glyph = anom.state === 'looping' ? '↻ ' : '⚠ '
+      badges.push(jsx('span', {
+        'data-health-badge': anom.state,
+        style: { fontSize: 10, fontWeight: 600, color: col, border: `1px solid color-mix(in srgb, ${col} 50%, transparent)`, background: `color-mix(in srgb, ${col} 10%, transparent)`, borderRadius: 3, padding: '0 5px', whiteSpace: 'nowrap' },
+        children: `${glyph}${anom.label}`
+      }, 'health'))
+    }
+    if (anom.attempts.length > 1) {
+      badges.push(jsx('span', {
+        'data-attempt-sparkline': '',
+        title: `Recent attempts (${anom.attempts.length}): ${anom.attempts.join(', ')}`,
+        style: { display: 'inline-flex', alignItems: 'center', gap: 2, padding: '2px 4px', borderRadius: 3, border: '1px solid var(--border)', flex: 'none' },
+        children: anom.attempts.map((a, i) => jsx('span', {
+          'aria-hidden': true,
+          style: { width: 4, height: 8, borderRadius: 1, background: a === 'fail' ? ALERT_TEXT : a === 'warn' ? SECTION_COLOR.waiting : a === 'ok' ? SECTION_COLOR.ready : DELIVERY_COLOR }
+        }, i))
+      }, 'spark'))
+    }
+    return badges
+  }
+
+  const rowDrawer = (row, section, anom) => {
+    if (!isExpanded(row.key) || section === 'done') return null
+    const own = ownCard(row)
+    const b = row.blocker
+    const url = /^https?:\/\//.test(str(b?.url)) ? b.url : (row.actions || []).find(a => a.kind === 'open_url' && /^https?:\/\//.test(str(a.url)))?.url || null
+    const deferred = section === 'waiting' && isDeferredWait(row, now)
+    const canActCard = !!onAction && !!str(row?.id) && (row.source === 'card' || row.kind === 'card' || row.kind === 'overdue' || !!own)
+    const target = cardTarget(row)
+    return jsxs('div', {
+      'data-row-drawer': row.key,
+      onClick: e => e.stopPropagation(),
+      style: {
+        margin: '2px 4px 6px 20px', padding: '8px 10px', borderRadius: 6,
+        border: '1px solid var(--border)', background: 'color-mix(in srgb, var(--foreground) 3%, transparent)',
+        fontSize: 11.5, display: 'grid', gap: 6
+      },
+      children: [
+        anom.recentEvents.length > 0 && jsxs('div', { style: { display: 'grid', gap: 3 }, children: [
+          jsx('div', { style: { fontSize: 10.5, fontWeight: 600, textTransform: 'uppercase', letterSpacing: 0.4, ...muted }, children: 'Recent events' }),
+          ...anom.recentEvents.map((ev, i) => jsxs('div', { style: { display: 'flex', alignItems: 'baseline', gap: 6, minWidth: 0 }, children: [
+            ev.at && jsx('span', { style: { fontFamily: 'var(--font-mono, ui-monospace, monospace)', fontSize: 10.5, ...muted, flex: 'none' }, children: formatEventClock(ev.at) }),
+            jsx('span', { 'aria-hidden': true, style: { width: 5, height: 5, borderRadius: '50%', flex: 'none', alignSelf: 'center', background: ev.kind === 'warn' ? SECTION_COLOR.waiting : ev.kind === 'ok' ? SECTION_COLOR.ready : 'var(--muted-foreground)' } }),
+            jsx('span', { style: { minWidth: 0, overflowWrap: 'anywhere' }, children: ev.summary })
+          ] }, i))
+        ] }),
+        onResolve && jsx(ResolveNoteBox, {
+          resolving: isResolving(row.key),
+          onResolve: note => onResolve(row, { section, note })
+        }),
+        jsxs('div', { style: { display: 'flex', flexWrap: 'wrap', gap: 6, alignItems: 'center', paddingTop: 2 }, children: [
+          canActCard && deferred && jsx('button', { type: 'button', 'data-drawer-undefer': row.id,
+            style: { ...ghostBtn, minHeight: 22, fontSize: 11, padding: '1px 8px', cursor: 'pointer', borderColor: SECTION_COLOR.waiting, color: SECTION_COLOR.waiting },
+            onClick: () => onAction(row, { kind: 'operator_undefer', target }), children: 'Undefer' }),
+          canActCard && !deferred && jsx('button', { type: 'button', 'data-drawer-release': row.id,
+            style: { ...ghostBtn, minHeight: 22, fontSize: 11, padding: '1px 8px', cursor: 'pointer' },
+            onClick: () => onAction(row, { kind: 'operator_release', target }), children: 'Release to ready' }),
+          url && onAction && jsx('button', { type: 'button', 'data-drawer-open-url': '',
+            style: { ...ghostBtn, minHeight: 22, fontSize: 11, padding: '1px 8px', cursor: 'pointer', color: askLinkBtn.color },
+            onClick: () => onAction(row, { kind: 'open_url', url, label: 'Open blocker' }), children: `Open ${b?.kind || 'link'} ↗` }),
+          own && onAction && jsx('button', { type: 'button', 'data-drawer-open-card': row.id,
+            style: { ...ghostBtn, minHeight: 22, fontSize: 11, padding: '1px 8px', cursor: 'pointer' },
+            onClick: () => onAction(row, own), children: 'Open card' }),
+          canActCard && jsx('button', { type: 'button', 'data-drawer-archive': row.id,
+            style: { ...ghostBtn, minHeight: 22, fontSize: 11, padding: '1px 8px', cursor: 'pointer', marginLeft: 'auto', borderColor: `color-mix(in srgb, ${ALERT_TEXT} 45%, transparent)`, color: ALERT_TEXT },
+            onClick: () => onAction(row, { kind: 'operator_archive', target }), children: 'Archive' })
+        ] })
+      ]
+    })
+  }
+
   // Structured waits never parse the compatibility prose; it remains available in the tooltip.
-  const waitingRow = row => {
+  const waitingRow = (row, isNestedChild = false) => {
     const b = row.blocker, own = ownCard(row), title = plain(row.title) || row.id
     const historical = !!b.last_known
     const displayNow = historical && Number.isFinite(model.freshness?.computed_at) && model.freshness.computed_at <= now ? model.freshness.computed_at : now
@@ -997,11 +1260,14 @@ export function renderModel(model, { onChoose, onReply, onRetry, onAction, decis
     // feed-lag expiry alone (client_stale) keeps the running facts (t_ac5b75b41785415c).
     const runUnknown = b.kind === 'RUNNING' && !!b.last_known && !b.client_stale
     const deferred = !runUnknown && isDeferredWait(row, displayNow)
+    const anom = rowAnomaly(row, 'waiting', displayNow, deferred, rowHealthFor(row))
+    const compactNestedCard = isNestedChild && b.kind === 'CARD' && !historical && !deferred && anom.state === 'ok'
     const color = historical ? 'var(--muted-foreground)' : deferred ? SECTION_COLOR.waiting : b.kind === 'YOU' ? ALERT_TEXT : b.kind === 'DEPLOY' ? DEPLOY_COLOR
       : ['AGENT', 'RUNNING'].includes(b.kind) ? SECTION_COLOR.running : ['CI', 'PR', 'TIMER', 'CARD'].includes(b.kind) ? DELIVERY_COLOR : SECTION_COLOR.waiting
     const statusColor = historical ? color : ({failed: ALERT_TEXT, overdue: ALERT_TEXT, passed: SECTION_COLOR.ready, succeeded: SECTION_COLOR.ready, merged: SECTION_COLOR.ready, approved: SECTION_COLOR.ready}[b.status?.word] || color)
     const age = timestamp => Number.isFinite(timestamp) && timestamp > 0 && timestamp <= now
       ? formatClockText([{ timestamp, format: 'elapsed' }], displayNow) : '—'
+    const ageColor = historical ? 'var(--muted-foreground)' : anom.severity === 'error' ? ALERT_TEXT : anom.severity === 'warning' ? SECTION_COLOR.waiting : 'var(--foreground)'
     const status = b.status || {}, statusText = status.clock_text?.text
       ? formatClockText(status.clock_text.text, displayNow) : status.text || null
     const hover = [title, row.detail, ...(row.details || [])].filter(Boolean).join('\n')
@@ -1010,19 +1276,28 @@ export function renderModel(model, { onChoose, onReply, onRetry, onAction, decis
     const token = { minWidth: 0, overflowWrap: 'anywhere' }
     const checks = b.checks
     const canUndefer = deferred && !!onAction && !!str(row?.id) && (row.source === 'card' || row.kind === 'card' || !!own)
+    const diamond = resolveDiamondBtn(row, 'waiting', anom)
+    const badges = healthBadges(row, anom)
+    const accentBorder = !historical && anom.state !== 'ok' ? `2px solid ${anom.severity === 'error' ? ALERT_TEXT : SECTION_COLOR.waiting}` : undefined
     return withMenu(row, jsxs('article', { 'data-panel-row': row.key, 'data-line-row': '', 'data-waiting-row': b.kind,
       'data-deferred': deferred ? '' : undefined,
       'data-last-known': historical ? '' : undefined, title: hover,
-      style: { display: 'grid', gridTemplateColumns: '12px minmax(0,1fr) 64px', columnGap: 8, rowGap: 2, alignItems: 'start', padding: '3px 4px', fontSize: 13, minWidth: 0 }, children: [
+      onClick: onToggleExpand ? () => handleRowToggle(row.key) : undefined,
+      style: { display: 'grid', gridTemplateColumns: diamond ? '12px minmax(0,1fr) 64px 22px' : '12px minmax(0,1fr) 64px', columnGap: 8, rowGap: 2, alignItems: 'start', padding: accentBorder ? '3px 4px 3px 6px' : '3px 4px', borderLeft: accentBorder, fontSize: 13, minWidth: 0, cursor: onToggleExpand ? 'pointer' : undefined }, children: [
       jsx('span', { 'aria-hidden': true, 'data-row-pip': 'waiting', 'data-wait-kind': row.wait_kind || undefined, 'data-wait-category': waitCategory(row) || undefined,
-        ...(own ? { 'data-open-own-card': '', title: 'Double-click to open card', onDoubleClick: () => onAction?.(row, own) } : {}),
+        ...(own ? { 'data-open-own-card': '', title: 'Double-click to open card', onDoubleClick: e => { e.stopPropagation(); onAction?.(row, own) } } : {}),
         style: { ...box('waiting', row), ...(historical ? { border: `1.5px dashed ${waitColor(row)}` } : {}), justifySelf: 'center', marginTop: 5, ...(own && onAction ? {cursor: 'pointer'} : {}) } }),
-      jsx('strong', { 'data-ask-title': '', title: hover, style: { minWidth: 0, fontWeight: 400, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }, children: title }),
-      jsxs('span', { 'data-wait-age': '', style: { gridColumn: 3, gridRow: '1 / 3', textAlign: 'right', color: historical ? 'var(--muted-foreground)' : 'var(--foreground)', fontVariantNumeric: 'tabular-nums', fontSize: 13, minWidth: 0 }, children: [
+      jsxs('div', { style: { minWidth: 0, display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '2px 6px' }, children: [
+        jsx('strong', { 'data-ask-title': '', title: hover, style: { minWidth: 0, fontWeight: 400, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', maxWidth: '100%' }, children: title }),
+        ...badges
+      ] }),
+      jsxs('span', { 'data-wait-age': '', style: { gridColumn: 3, gridRow: '1 / 3', textAlign: 'right', color: ageColor, fontWeight: anom.state !== 'ok' && !historical ? 600 : 400, fontVariantNumeric: 'tabular-nums', fontSize: 13, minWidth: 0 }, children: [
         jsx('span', { style: {display: 'block'}, children: age(b.kind === 'RUNNING' ? status.since : row.waiting_since) }),
-        jsx('span', { style: {display: 'block', fontSize: 10.5, ...muted}, children: b.kind === 'RUNNING' ? (runUnknown ? 'last known' : 'running') : deferred ? 'deferred' : 'waiting' })] }),
+        jsx('span', { style: {display: 'block', fontSize: 10.5, ...muted}, children: b.kind === 'RUNNING' ? (runUnknown ? 'last known' : 'running') : deferred ? 'deferred' : compactNestedCard ? 'queued' : 'waiting' })] }),
+      diamond && jsx('span', { style: { gridColumn: 4, gridRow: '1 / 3', display: 'inline-flex', alignItems: 'flex-start', justifyContent: 'center', paddingTop: 1 }, children: diamond }),
       jsxs('div', { 'data-row-detail': '', 'data-blocker-line': '', style: { ...muted, gridColumn: 2, gridRow: 2, display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '3px 7px', minWidth: 0, fontVariantNumeric: 'tabular-nums' }, children: [
         jsx('span', { 'data-blocker-kind': '', 'data-deferred-badge': deferred ? '' : undefined, style: {fontSize: 10, fontWeight: 600, color, border: '1px solid currentColor', borderRadius: 3, padding: '0 4px', ...(deferred && !historical ? { background: 'color-mix(in srgb, #d29922 14%, transparent)' } : {})}, children: runUnknown ? 'UNKNOWN' : deferred ? 'DEFERRED' : b.kind }),
+        ...(compactNestedCard ? [jsx('span', { 'data-blocker-target': '', style: token, children: 'queued behind parent' })] : [
         jsx('span', { 'data-blocker-target': '', style: token, children: b.target?.label }),
         jsxs('span', { 'data-blocker-status': '', style: {...token, display: 'inline-flex', alignItems: 'baseline', flexWrap: 'wrap', gap: 4}, children: [
           jsx('span', { 'data-blocker-dot': historical ? 'hollow' : 'solid', 'aria-hidden': true, style: {display: 'inline-block', width: 6, height: 6, borderRadius: '50%', border: `1px solid ${statusColor}`, background: historical ? 'transparent' : statusColor, flex: 'none'}, children: null }),
@@ -1042,16 +1317,16 @@ export function renderModel(model, { onChoose, onReply, onRetry, onAction, decis
           b.then.status?.word && jsx('span', { 'data-blocker-leaf-status': '', children: b.then.status.clock_text?.text ? formatClockText(b.then.status.clock_text.text, displayNow) : b.then.status.word })] }),
         canUndefer && jsx('button', { type: 'button', 'data-operator-undefer': row.id, title: 'Undefer and release card to ready',
           style: { ...ghostBtn, minHeight: 20, fontSize: 11, padding: '0 7px', cursor: 'pointer', borderColor: SECTION_COLOR.waiting, color: SECTION_COLOR.waiting },
-          onClick: () => onAction(row, { kind: 'operator_undefer', target: cardTarget(row) }), children: 'Undefer' }),
+          onClick: e => { e.stopPropagation(); onAction(row, { kind: 'operator_undefer', target: cardTarget(row) }) }, children: 'Undefer' }),
         action && jsx('button', { type: 'button', 'data-open-url': '', 'data-blocker-link': '', title: url, 'aria-label': 'Open blocker', disabled: !onAction,
-          style: {...askLinkBtn, fontSize: 12}, onClick: () => onAction?.(row, action), children: '↗' })] }),
+          style: {...askLinkBtn, fontSize: 12}, onClick: e => { e.stopPropagation(); onAction?.(row, action) }, children: '↗' })])] }),
       row.decision?.text && jsx('div', { 'data-decision-status': row.decision.request_id || '', role: 'status', style: { ...muted, gridColumn: '2 / 4', overflowWrap: 'anywhere' }, children: row.decision.text })
     ] }, row.key))
   }
   // Every other section: one compact line per row — state box, title, short detail; details/open on the right.
   // In progress keeps the old one-line shape: title, then where · model · how long right-aligned beside it.
-  const lineRow = (row, section) => {
-    if (section === 'waiting' && row.blocker) return waitingRow(row)
+  const lineRow = (row, section, isNestedChild = false) => {
+    if (section === 'waiting' && row.blocker) return waitingRow(row, isNestedChild)
     // A finished row is already under "Done": its own `done`/`archived` label says nothing.
     const detail = section === 'done' && /^(done|archived)$/i.test(str(row.detail).trim()) ? '' : str(row.detail)
     // One line per row: title left, detail right. Only Stuck keeps its (orange) reason on a line of its own.
@@ -1059,8 +1334,11 @@ export function renderModel(model, { onChoose, onReply, onRetry, onAction, decis
     const compact = section === 'waiting' || section === 'ready'
     const title = plain(row.title) || row.id
     const own = ownCard(row)
+    const anom = rowAnomaly(row, section, now, false, rowHealthFor(row))
+    const diamond = resolveDiamondBtn(row, section, anom)
+    const badges = section === 'done' ? [] : healthBadges(row, anom)
     const eta = section === 'waiting' && deliveryWait(row) && renderWaitEta({ ...row.wait_eta, wait_kind: row.wait_kind }, now,
-      own ? { 'data-open-own-card': '', onDoubleClick: () => onAction?.(row, own) } : {})
+      own ? { 'data-open-own-card': '', onDoubleClick: e => { e.stopPropagation(); onAction?.(row, own) } } : {})
     // The backend names the word of the detail that opens a link (`inline: "CI"`): that word is the link, no button.
     const word = action => {
       const w = str(action.inline).replace(/[^A-Za-z0-9 ]/g, '')
@@ -1070,19 +1348,21 @@ export function renderModel(model, { onChoose, onReply, onRetry, onAction, decis
     const linked = row.actions.find(action => action.kind === 'open_url' && /^https?:\/\//.test(str(action.url)) && word(action))
     const hit = linked && word(linked)
     const detailText = hit ? [detail.slice(0, hit.index),
-      jsx('button', { type: 'button', 'data-open-url': '', 'data-inline-link': '', title: linked.label, disabled: !onAction, onClick: () => onAction?.(row, linked),
+      jsx('button', { type: 'button', 'data-open-url': '', 'data-inline-link': '', title: linked.label, disabled: !onAction, onClick: e => { e.stopPropagation(); onAction?.(row, linked) },
         style: { ...askLinkBtn, fontSize: 'inherit', padding: 0, cursor: onAction ? 'pointer' : 'default' }, children: hit.text }, 'inline'),
       detail.slice(hit.index + hit.text.length)] : detail
     const hover = [title, ...(row.details || [])].join('\n')
     return withMenu(row, jsxs('article', { 'data-panel-row': row.key, 'data-line-row': '',
-      style: { display: 'grid', gridTemplateColumns: '12px minmax(0,1fr) auto', columnGap: 8, alignItems: 'start', padding: '3px 4px', fontSize: 13, minWidth: 0 }, children: [
+      onClick: onToggleExpand && section !== 'done' ? () => handleRowToggle(row.key) : undefined,
+      style: { display: 'grid', gridTemplateColumns: '12px minmax(0,1fr) auto', columnGap: 8, alignItems: 'start', padding: '3px 4px', fontSize: 13, minWidth: 0, cursor: onToggleExpand && section !== 'done' ? 'pointer' : undefined }, children: [
       // The state box always draws (light blue for CI/clock, purple for deploy): the ETA readout sits at the far
       // right of a wide panel, so dropping the box left a delivery wait with no colour at all.
-      jsx('span', { 'aria-hidden': true, 'data-row-pip': section, 'data-wait-kind': row.wait_kind || undefined, 'data-wait-category': (section === 'waiting' && waitCategory(row)) || undefined, ...(own ? { 'data-open-own-card': '', title: 'Double-click to open card', onDoubleClick: () => onAction?.(row, own) } : {}),
+      jsx('span', { 'aria-hidden': true, 'data-row-pip': section, 'data-wait-kind': row.wait_kind || undefined, 'data-wait-category': (section === 'waiting' && waitCategory(row)) || undefined, ...(own ? { 'data-open-own-card': '', title: 'Double-click to open card', onDoubleClick: e => { e.stopPropagation(); onAction?.(row, own) } } : {}),
         style: { ...box(section, row), justifySelf: 'center', marginTop: 5, ...(own && onAction ? { cursor: 'pointer' } : {}) } }),
       jsxs('div', { style: { minWidth: 0 }, children: [
         jsxs('div', { style: { display: 'flex', alignItems: 'baseline', gap: 10, minWidth: 0, flexWrap: 'wrap', rowGap: 1 }, children: [
           jsx('strong', { 'data-ask-title': '', title: hover, style: { flex: 1, minWidth: 0, fontWeight: 400, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }, children: title }),
+          ...badges,
           inline && jsx('span', { 'data-row-detail': '', 'data-run-meta': '', title: row.details?.join('\n') || detail,
             // Runtime ends in an elapsed clock. An unshrinkable metadata line
             // can extend past the clipped panel even though its DOM text exists.
@@ -1093,7 +1373,7 @@ export function renderModel(model, { onChoose, onReply, onRetry, onAction, decis
         // An answered ask: one status line on its own card ("Done · delivers when this turn ends"); gone once delivered.
         row.decision?.text && jsx('div', { 'data-decision-status': row.decision.request_id || '', role: 'status', style: { ...muted, overflowWrap: 'anywhere' }, children: row.decision.text })
       ] }),
-      jsxs('span', { style: { display: 'flex', gap: 8, paddingTop: 2, alignItems: 'center' }, children: [eta, ...operatorButtons(row, section), ...openLinks(row, own, hit ? linked : null)] })
+      jsxs('span', { onClick: e => e.stopPropagation(), style: { display: 'flex', gap: 6, paddingTop: 1, alignItems: 'center' }, children: [eta, ...operatorButtons(row, section), ...openLinks(row, own, hit ? linked : null), diamond] })
     ] }, row.key))
   }
   // The backend owns parent/depth. Keep classification/counts on the original
@@ -1110,11 +1390,16 @@ export function renderModel(model, { onChoose, onReply, onRetry, onAction, decis
   const drawTree = ({ row: raw, section }, visited = new Set(), hidden = section === 'done') => {
     if (visited.has(raw.key)) return null
     const row = clockRow(raw, now)
-    if (raw.parent && nodes.has(raw.parent) && typeof row.nested_detail === 'string') row.detail = row.nested_detail
+    const isNestedChild = !!(raw.parent && nodes.has(raw.parent))
+    if (isNestedChild && typeof row.nested_detail === 'string') row.detail = row.nested_detail
     const next = new Set([...visited, raw.key])
+    const deferred = section === 'waiting' && isDeferredWait(row, now)
+    const anom = rowAnomaly(row, section, now, deferred, rowHealthFor(row))
+    const isAsk = (section === 'needs_you' && row.kind !== 'blocker') || row.kind === 'overdue'
     return jsxs('div', { 'data-tree-node': row.key, 'data-tree-depth': row.depth || 0,
       'data-tree-parent': row.parent || undefined, children: [
-      (section === 'needs_you' && row.kind !== 'blocker') || row.kind === 'overdue' ? askRow(row, hidden) : lineRow(row, section),
+      isAsk ? askRow(row, hidden) : lineRow(row, section, isNestedChild),
+      !isAsk && !hidden && rowDrawer(row, section, anom),
       children.has(row.key) && jsx('div', { 'data-tree-guide': '', style: {
         // Desktop publishes --dt-border, not the legacy --border alias. Keep
         // geometry independent of color resolution so missing tokens cannot erase guides.
@@ -1135,6 +1420,84 @@ export function renderModel(model, { onChoose, onReply, onRetry, onAction, decis
       }
     }
   }
+  // Live session momentum & anomaly rollup using mutually exclusive buckets so chip counts
+  // and segmented progress bar widths never double-count or exceed 100%.
+  const openEntries = entries.filter(e => e.section !== 'done')
+  let needsYouCount = 0, liveLooping = 0, liveStalled = 0, healthyRunning = 0, healthyWaiting = 0
+  for (const e of openEntries) {
+    if (e.section === 'needs_you') { needsYouCount++; continue }
+    const a = rowAnomaly(e.row, e.section, now, e.section === 'waiting' && isDeferredWait(e.row, now), rowHealthFor(e.row))
+    if (a.state === 'looping') liveLooping++
+    else if (a.state !== 'ok' || e.section === 'stuck') liveStalled++
+    else if (e.section === 'running') healthyRunning++
+    else healthyWaiting++
+  }
+  const mom = model.header.momentum || panelHealth?.momentum || {}
+  const doneTotal = Number.isFinite(mom.done) ? mom.done : model.sections.done.length
+  const openTotal = openEntries.length
+  const allTotal = doneTotal + openTotal
+  const lastProgressAt = Number.isFinite(mom.last_progress_at) && mom.last_progress_at > 0 && mom.last_progress_at <= now ? mom.last_progress_at : null
+  const lastProgressText = lastProgressAt ? formatClockText([{ timestamp: lastProgressAt, format: 'ago' }], now) : null
+  const attentionTotal = needsYouCount + liveLooping + liveStalled
+  const healthyTotal = healthyRunning + healthyWaiting
+  const activeFilter = openTotal >= 4 ? filterMode : 'all'
+  const entryNeedsAttention = entry => {
+    const a = rowAnomaly(entry.row, entry.section, now, entry.section === 'waiting' && isDeferredWait(entry.row, now), rowHealthFor(entry.row))
+    return entry.section === 'needs_you' || entry.section === 'stuck' || a.state !== 'ok'
+  }
+  const subtreeNeedsAttention = (entry, visited = new Set()) => {
+    if (visited.has(entry.row.key)) return false
+    if (entryNeedsAttention(entry)) return true
+    const next = new Set([...visited, entry.row.key])
+    return (children.get(entry.row.key) || []).some(child => subtreeNeedsAttention(child, next))
+  }
+  const matchesFilter = entry => {
+    if (activeFilter === 'all' || entry.section === 'done') return true
+    const hasAttn = subtreeNeedsAttention(entry)
+    return activeFilter === 'attention' ? hasAttn : !hasAttn
+  }
+  const momentumStrip = !collapsed && allTotal > 0 && (() => {
+    const pct = n => `${Math.max(0, Math.min(100, (n / allTotal) * 100)).toFixed(1)}%`
+    const verdictParts = []
+    if (needsYouCount) verdictParts.push(`${needsYouCount} needs you`)
+    if (liveLooping) verdictParts.push(`↻ ${liveLooping} looping`)
+    if (liveStalled) verdictParts.push(`⚠ ${liveStalled} stalled`)
+    const verdictColor = (needsYouCount || liveLooping) ? ALERT_TEXT
+      : liveStalled ? SECTION_COLOR.waiting
+      : healthyRunning ? SECTION_COLOR.ready
+      : DELIVERY_COLOR
+    const verdictText = verdictParts.length ? verdictParts.join(' · ')
+      : healthyRunning ? `Making progress · ${healthyRunning} running`
+      : openTotal ? 'Waiting cleanly' : 'All done'
+    const filterChip = (id, text, count) => jsx('button', {
+      type: 'button', 'data-filter-chip': id,
+      onClick: () => onFilterChange(id),
+      style: {
+        border: 0, borderRadius: 4, padding: '1px 6px', fontSize: 10.5, font: 'inherit', cursor: 'pointer',
+        background: activeFilter === id ? 'color-mix(in srgb, var(--foreground) 12%, transparent)' : 'transparent',
+        color: activeFilter === id ? 'var(--foreground)' : 'var(--muted-foreground)', fontWeight: activeFilter === id ? 600 : 400
+      },
+      children: `${text} ${count}`
+    }, id)
+    return jsxs('div', { 'data-momentum-bar': '', style: { marginTop: 4, display: 'grid', gap: 4, flexShrink: 0 }, children: [
+      jsxs('div', { style: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', fontSize: 11, fontVariantNumeric: 'tabular-nums' }, children: [
+        jsx('span', { 'data-momentum-verdict': '', style: { color: verdictColor, fontWeight: 600 }, children: verdictText }),
+        jsx('span', { style: { ...muted }, children: `${doneTotal}/${allTotal} done${lastProgressText ? ` · last progress ${lastProgressText}` : ''}` }),
+        openTotal >= 4 && onFilterChange && jsxs('span', { style: { marginLeft: 'auto', display: 'inline-flex', gap: 2, border: '1px solid var(--border)', borderRadius: 5, padding: 1 }, children: [
+          filterChip('all', 'All', openTotal),
+          filterChip('attention', 'Attention', attentionTotal),
+          filterChip('healthy', 'Healthy', healthyTotal)
+        ] })
+      ] }),
+      jsxs('div', { 'aria-hidden': true, style: { height: 3, width: '100%', borderRadius: 99, overflow: 'hidden', display: 'flex', background: 'color-mix(in srgb, var(--foreground) 10%, transparent)' }, children: [
+        doneTotal > 0 && jsx('span', { style: { width: pct(doneTotal), background: SECTION_COLOR.ready } }),
+        healthyRunning > 0 && jsx('span', { style: { width: pct(healthyRunning), background: `color-mix(in srgb, ${SECTION_COLOR.ready} 55%, transparent)` } }),
+        healthyWaiting > 0 && jsx('span', { style: { width: pct(healthyWaiting), background: DELIVERY_COLOR } }),
+        liveStalled > 0 && jsx('span', { style: { width: pct(liveStalled), background: SECTION_COLOR.waiting } }),
+        (liveLooping + needsYouCount) > 0 && jsx('span', { style: { width: pct(liveLooping + needsYouCount), background: ALERT_TEXT } })
+      ] })
+    ] })
+  })()
   return jsxs('section', { 'data-session-panel': '', 'data-hub-model': model.revision, 'aria-label': 'Session status', onMouseDown: keepTextSelectable,
     'data-collapsed': collapsed ? '' : undefined,
     // The frame never scrolls; only its body does, so the header (and its collapse control) stays reachable however
@@ -1153,13 +1516,14 @@ export function renderModel(model, { onChoose, onReply, onRetry, onAction, decis
         jsx('span', { children: 'This session' })
       ] }),
       jsx('span', { 'data-session-status': '', title: STATE_LABEL[state] || state, style: { color: statusColor }, children: label }),
-      jsx('span', { 'data-panel-freshness': '', title: dated ? `Source snapshot ${ageText} old` : 'Source snapshot age unavailable', style: { ...muted, marginLeft: 'auto', fontSize: 11 }, children: dated ? `data ${Math.floor(freshness.age / 60)}m old` : 'data age unknown' }),
+      jsx('span', { 'data-panel-freshness': '', title: dated ? `Source snapshot ${ageText} old` : 'Source snapshot age unavailable', style: { ...muted, marginLeft: 'auto', fontSize: 11, opacity: dated && freshness.age < 60 && !freshness.stale ? 0.45 : 1, color: freshness.stale ? SECTION_COLOR.waiting : muted.color }, children: dated ? `data ${Math.floor(freshness.age / 60)}m old` : 'data age unknown' }),
       // Header counts are numbered card squares (the Desktop's shared look); the section words are the tooltip.
       ...model.header.pips.map((pip, i) => jsx('span', { 'data-model-pip': pip.section, 'data-pip-category': pipCategory(pip), title: `${pip.count} ${pip.label}`, 'aria-label': `${pip.count} ${pip.label}`,
         style: { display: 'inline-flex' }, children: jsx(CountSquare, { category: pipCategory(pip), count: pip.count }) }, i)),
       // Counts are the hub's values, not row lengths, even if a test deliberately makes them disagree.
       ...MODEL_SECTIONS.map(([section]) => jsx('span', { 'data-model-count': section, hidden: true, children: model.header.counts[section] }, section))
     ] }),
+    momentumStrip,
     // Collapsing removes the rows and every ask the header still counts. The body itself stays visible: what the
     // header does not count (delivery Check status / Retry, an ask the model omits, a queue error) is drawn by the
     // companion and must not disappear behind a quiet header.
@@ -1181,7 +1545,8 @@ export function renderModel(model, { onChoose, onReply, onRetry, onAction, decis
       ]
     }),
     ...MODEL_SECTIONS.map(([section, label]) => {
-      if (collapsed || !roots.get(section).length) return false
+      const visibleRoots = roots.get(section).filter(matchesFilter)
+      if (collapsed || !visibleRoots.length) return false
       const tally = new Map()
       if (section === 'waiting') for (const row of model.sections.waiting) if (row.blocker?.kind) {
         const displayNow = row.blocker.last_known && Number.isFinite(model.freshness?.computed_at) && model.freshness.computed_at <= now ? model.freshness.computed_at : now
@@ -1190,12 +1555,26 @@ export function renderModel(model, { onChoose, onReply, onRetry, onAction, decis
       }
       const tallyText = [...tally].map(([kind, count]) => `${count} ${{CARD: 'card', AGENT: 'agent decision', RUNNING: 'running', DEFERRED: 'deferred'}[kind] || kind}`).join(' · ')
       const heading = jsx('h3', { 'data-section': section.replaceAll('_', '-'), style: { display: 'inline', fontSize: 11, fontWeight: 700, letterSpacing: 0.4, textTransform: 'uppercase', margin: 0, color: section === 'needs_you' ? ALERT_TEXT : section === 'stuck' ? SECTION_COLOR.stuck : 'var(--muted-foreground)' }, children: `${label} · ${model.header.counts[section]}${tallyText ? ` · ${tallyText}` : ''}` })
-      const rows = roots.get(section).map(entry => drawTree(entry))
+      const stalledInSection = (section === 'stuck' || section === 'waiting')
+        ? visibleRoots.filter(e => !isResolving(e.row.key) && (section === 'stuck' || rowAnomaly(e.row, section, now, isDeferredWait(e.row, now), rowHealthFor(e.row)).state !== 'ok'))
+        : []
+      const batchBtn = onResolveBatch && stalledInSection.length > 1 && jsxs('button', {
+        type: 'button', 'data-resolve-all-stalled': section,
+        title: `Ask this session to inspect all ${stalledInSection.length} stalled/looping cards and resolve them`,
+        onClick: () => onResolveBatch(stalledInSection),
+        style: {
+          marginLeft: 'auto', border: 0, background: 'transparent', color: ACCENT_TEXT,
+          display: 'inline-flex', alignItems: 'center', gap: 4, fontSize: 11, fontWeight: 600,
+          padding: '1px 6px', borderRadius: 4, cursor: 'pointer', font: 'inherit'
+        },
+        children: [aiDiamondSvg(), jsx('span', { children: `Resolve all (${stalledInSection.length})` })]
+      })
+      const rows = visibleRoots.map(entry => drawTree(entry))
       // Finished history stays one click away (closed by default), as before the cutover.
       if (section === 'done') return jsxs('details', { 'data-model-section': section, style: { marginTop: 12 }, children: [
         jsx('summary', { style: { margin: '0 0 6px', listStylePosition: 'inside', color: 'var(--muted-foreground)' }, children: heading }), ...rows
       ] }, section)
-      return jsxs('div', { 'data-model-section': section, children: [jsx('div', { style: { margin: '12px 0 6px' }, children: heading }), ...rows] }, section)
+      return jsxs('div', { 'data-model-section': section, children: [jsxs('div', { style: { margin: '12px 0 6px', display: 'flex', alignItems: 'center', gap: 8 }, children: [heading, batchBtn] }), ...rows] }, section)
     }),
     // Evaluated after the sections above (array order), so `drawn` holds exactly the asks this render drew.
     companion?.({ state: 'presented', collapsed: !!collapsed, drawn: collapsed ? {} : { ...drawn }, counted: modelAsks(model) }) || null
@@ -1749,6 +2128,9 @@ export function Panel() {
   const [retry, setRetry] = useState(0)
   const [pending, setPending] = useState(null)
   const [process, setProcess] = useState(null)
+  const [expandedKeys, setExpandedKeys] = useState(() => new Set())
+  const [resolvingKeys, setResolvingKeys] = useState(() => new Set())
+  const [filterMode, setFilterMode] = useState('all')
   const [pausedLanes, setPausedLanes] = useState(() => (typeof window !== 'undefined' && Array.isArray(window.__hermesPausedLanes) ? window.__hermesPausedLanes : []))
   useEffect(() => {
     if (typeof window === 'undefined') return
@@ -1761,7 +2143,7 @@ export function Panel() {
   useValue(host.state.connectionId)
   useValue(host.state.profile || host.state.connectionId)
   const route = panelRoute(), scope = routeKey(route)
-  useEffect(() => setProcess(null), [scope])
+  useEffect(() => { setProcess(null); setExpandedKeys(new Set()); setResolvingKeys(new Set()); setFilterMode('all') }, [scope])
   useEffect(() => watchPanel(route), [scope])
   useEffect(() => {
     if (!route.session) return
@@ -1806,13 +2188,48 @@ export function Panel() {
   if (!model) return bodyFrame(jsx(PendingModel, { waiting: pending?.scope !== scope || pending.waiting, onRetry: () => setRetry(v => v + 1) }, 'pending'),
     companionFor({ state: 'loading', collapsed: false, drawn: {}, counted: {} }))
   const collapsed = isCollapsed(model, readCollapsed(scope))
+  const markResolving = keys => {
+    setResolvingKeys(prev => { const next = new Set(prev); for (const k of keys) next.add(k); return next })
+    setTimeout(() => {
+      setResolvingKeys(prev => {
+        if (!keys.some(k => prev.has(k))) return prev
+        const next = new Set(prev); for (const k of keys) next.delete(k); return next
+      })
+    }, 90_000)
+  }
+  const panelHealth = healthCache.get(scope) || null
   const panel = renderModel(model, {
     companion: companionFor,
     pausedLanes,
+    panelHealth,
     // Cold/legacy cache has no source clock: absence of a heartbeat is not a voucher.
     vouched: feedVouches(route),
     collapsed,
     currentSession: route.session,
+    expandedKeys,
+    resolvingKeys,
+    filterMode,
+    onFilterChange: setFilterMode,
+    onToggleExpand: key => setExpandedKeys(prev => {
+      const next = new Set(prev)
+      if (next.has(key)) next.delete(key); else next.add(key)
+      return next
+    }),
+    onResolve: (row, { section = 'waiting', note = '' } = {}) => {
+      const enriched = panelHealth?.rows?.[row.key] ? { ...row, health: row.health || panelHealth.rows[row.key] } : row
+      const prompt = buildResolvePrompt(enriched, { note, section })
+      void sendResolveToSession(route.session, prompt).then(outcome => {
+        if (outcome === 'submitted') markResolving([row.key])
+      })
+    },
+    onResolveBatch: entries => {
+      if (!entries?.length) return
+      const enriched = entries.map(e => ({ ...e, row: panelHealth?.rows?.[e.row.key] ? { ...e.row, health: e.row.health || panelHealth.rows[e.row.key] } : e.row }))
+      const prompt = buildBatchResolvePrompt(enriched)
+      void sendResolveToSession(route.session, prompt).then(outcome => {
+        if (outcome === 'submitted') markResolving(entries.map(e => e.row.key))
+      })
+    },
     onToggle: () => { writeCollapsed(scope, collapsed ? null : attentionKeys(model)); tick(v => v + 1) },
     onChoose: (row, option) => void chooseModelOption(row, option, route),
     onReply: (row, text) => void replyToAuroraAsk(row, text, route),
