@@ -395,7 +395,12 @@ An empty re-anchor tick increments both range gauges by one clock-discontinuity
 event (not a dropped observation). Otherwise range losses count the rejected
 observations. <=1h jumps are tolerated by the local clock policy, but not by
 transport: e.g. +59m snapshots are refused before receiver ingestion, not shown
-as an under-counted stage window. A failed snapshot delivery is not retried;
+as an under-counted stage window. Transport refusal can outlast the wrong-clock
+period: +59m for 40 minute ticks was refused for 98 ticks (40 wrong, 58 while
+corrected time caught the retained high-water mark); these transport losses are
+warnings, not observation-drop counters. A 30s rollback can refuse delivery for
+26s; a producer over 5s ahead stays dark for as long as the skew lasts. Warnings
+are per refused queue item, not rate-limited. A failed snapshot delivery is not retried;
 every subsequent snapshot includes all rows, including idle sampler ticks,
 so a later successful delivery repairs cumulative totals without new observations.
 Stage quantiles remain hidden during the existing 15m loss/baseline warm-up.
@@ -412,8 +417,17 @@ is logged. JSON remains inspectable until this check; unchecked pre-encoded
 metrics are not accepted. Wire metrics are still protobuf.
 
 This assumes the receiver or trusted authenticated front proxy has correct UTC
-and supplies a fresh Date (and supports HEAD at the metrics path). Stability of
-the producer clock alone cannot establish UTC. Bad future payloads are refused
+independent of the publisher and supplies a fresh Date (and supports HEAD at the
+metrics path). A publisher on the receiver's host is NOT protected against their
+shared clock going wrong: Date follows the same wrong clock and admits future
+samples. This includes the loopback metrics_url mapping to local VM :8428;
+loopback routing or authentication is not an independent time reference. The
+stable-wrong-clock finding remains open on that path. Before enabling such a
+publisher, the landing owner must establish an independent trustworthy time
+reference or explicitly decide its unresolved clock-safety acceptance; this
+source change grants neither acceptance nor an enablement waiver. The committed
+shared-clock receiver regression pins admission and later resurrection, not
+protection. With an independent correct Date only, bad future payloads are refused
 BEFORE ingestion so they cannot resurrect when the receiver reaches their old
 stamps, even if the publisher dies after correction. The Date check does not
 repair already ingested poison from an older exporter; inventory/rollout must
@@ -573,8 +587,12 @@ recoveries and each logs a warning. One or two transient 24h spikes recover
 immediately on normal time; <=1h steps remain within the explicit tolerance.
 A stable but incorrect UTC clock can be accepted after 15m: stability is not clock
 synchronization. The worker's receiver-Date admission rejects these payloads
-before ingestion; source stability plus a future-end query gate alone cannot
-stop old future samples reappearing a day later. Receiver gates also require
+before ingestion ONLY with an independent, correct receiver/proxy Date. A
+publisher sharing the receiver host's clock (including the local VM loopback
+path) is unprotected; the stable-wrong-clock finding remains open for it and
+requires an explicit landing-owner acceptance decision or an independent time
+reference before enablement. Source stability plus a future-end query gate alone
+cannot stop old future samples reappearing a day later. Receiver gates also require
 end <= time()+60; backwards/future
 request refusals are logged. No origin reset is authorized.
 Legacy canonical state with nonempty retired bucket admissions or over 90 names is
