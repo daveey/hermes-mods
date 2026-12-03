@@ -37,29 +37,47 @@ const status = (over = {}) => ({
 })
 const hostWith = (ids = ['c1']) => ({ profileRoutes: async () => ids.map((id) => ({ connectionId: id, targetProfile: 'default' })) })
 
-test('train backlog counts original PRs and keeps testing candidates separate', async () => {
+test('train backlog collapses waiting PRs by default, shows aggregation counts, and expands on click', async () => {
   const rows = [
     entry({ number: 1, position: null, train_state: 'testing', lane: 'priority', lane_position: null,
       position_text: 'in line candidate abc (CI PR #90, validating)', enqueued_at: T - 8 * 3600, slowest: null, segments: null }),
     entry({ number: 2, position: 2, state: 'UNMERGEABLE', train_state: 'held', lane: 'priority', lane_position: 2,
       hold_reason: 'validate failed', slowest: null, segments: null }),
-    entry({ number: 3, position: 10, train_state: 'queued', lane: 'priority', lane_position: 10, slowest: null, segments: null })
+    entry({ number: 3, position: 10, state: 'QUEUED', train_state: 'queued', lane: 'priority', lane_position: 10,
+      enqueued_at: T - 3 * 3600, slowest: null, segments: null }),
+    entry({ number: 4, position: 12, state: 'QUEUED', train_state: 'queued', lane: 'priority', lane_position: 12,
+      enqueued_at: T - 1800, slowest: null, segments: null })
   ]
-  const s = status({ summary: { ...status().summary, total_queued: 3, oldest_wait_s: 8 * 3600 },
-    repos: [{ repo: 'acme/widgets', mode: 'merge_train', depth: 3, entries: rows,
+  const s = status({ summary: { ...status().summary, total_queued: 4, oldest_wait_s: 8 * 3600 },
+    repos: [{ repo: 'acme/widgets', mode: 'merge_train', depth: 4, entries: rows,
       train_candidates: [entry({ number: 90, title: 'CI candidate', candidates: [1], enqueued_at: T - 600 })] }] })
   const chip = P.chipModel({ status: s }, NOW)
-  assert.equal(chip.count, 3)
+  assert.equal(chip.count, 4)
   assert.equal(chip.wait, 8 * 3600)
-  assert.equal(chip.pips.length, 3)
+  assert.equal(chip.pips.length, 4)
   const ui = await mount(React.createElement(P.Panel, { v: { status: s }, range: '24h', nowMs: NOW,
     expanded: {}, setExpanded: () => {}, setRange: () => {} }))
   try {
     const txt = ui.container.textContent
-    for (const want of ['3 queued', 'oldest 8h', 'testing', 'held', 'queued', 'priority #2', 'priority #10',
-      'validate failed', 'Testing now', 'CI candidate', 'in line candidate abc']) assert.ok(txt.includes(want), `missing ${want}: ${txt}`)
-    assert.equal(ui.container.querySelectorAll('.hermes-mq-entries [data-entry]').length, 3)
+    for (const want of ['4 queued', '1 held', '1 testing', '2 waiting', 'oldest 8h', 'priority #2',
+      'validate failed', 'Testing now', 'CI candidate', 'in line candidate abc', 'priority · #10–#12', 'oldest 3h']) {
+      assert.ok(txt.includes(want), `missing ${want}: ${txt}`)
+    }
+    // Active entries (testing + held) visible immediately; waiting entries collapsed until clicked
+    assert.equal(ui.container.querySelectorAll('.hermes-mq-entries [data-entry]').length, 2)
     assert.equal(ui.container.querySelectorAll('.hermes-mq-testing [data-entry]').length, 1)
+    assert.equal(ui.container.querySelectorAll('.hermes-mq-waiting-list [data-entry]').length, 0)
+    assert.ok(!txt.includes('priority #10'))
+    const toggle = ui.container.querySelector('[data-waiting-toggle="acme/widgets"]')
+    assert.equal(toggle.getAttribute('aria-expanded'), 'false')
+    await ui.click(toggle)
+    assert.equal(toggle.getAttribute('aria-expanded'), 'true')
+    assert.equal(ui.container.querySelectorAll('.hermes-mq-waiting-list [data-entry]').length, 2)
+    assert.ok(ui.container.textContent.includes('priority #10'))
+    assert.ok(ui.container.textContent.includes('priority #12'))
+    // Collapses again on second click
+    await ui.click(toggle)
+    assert.equal(ui.container.querySelectorAll('.hermes-mq-waiting-list [data-entry]').length, 0)
     assert.equal(P.liveWait(rows[0], NOW + 60000), 8 * 3600 + 60)
   } finally { await ui.close() }
 })
@@ -76,9 +94,10 @@ test('chip: count, oldest wait, pips, tone', () => {
   const m = P.chipModel({ status: status() }, NOW)
   assert.equal(m.count, 2)
   assert.equal(m.wait, 2400)
-  assert.deepEqual(m.pips, ['blocked', 'checks'])
+  assert.deepEqual(m.pips, [{ state: 'blocked', count: 1 }, { state: 'checks', count: 1 }])
   assert.equal(m.tone, 'bad')
   assert.equal(m.dim, false)
+  assert.match(m.title, /1 blocked, 1 checks/)
   const idle = P.chipModel({ status: status({ summary: { ...status().summary, total_queued: 0, severity: 'ok' }, bottlenecks: [],
     repos: [{ repo: 'a/b', entries: [] }] }) }, NOW)
   assert.equal(idle.dim, true)
@@ -88,6 +107,36 @@ test('chip: count, oldest wait, pips, tone', () => {
   const old = P.chipModel({ status: status({ generated_at: T - 600, bottlenecks: [], summary: { ...status().summary, severity: 'ok' } }) }, NOW)
   assert.equal(old.tone, 'warn')
   assert.equal(P.chipModel({ status: { contract_version: 1, configured: false, repos: [], summary: {} } }, NOW).dim, true)
+})
+
+test('compactPips merges large state buckets into bounded count pips and renders in Chip', async () => {
+  const small = [entry({ state: 'AWAITING_CHECKS' }), entry({ state: 'QUEUED' }), entry({ state: 'QUEUED' })]
+  assert.deepEqual(P.compactPips(small), [
+    { state: 'checks', count: 1 },
+    { state: 'queued', count: 1 },
+    { state: 'queued', count: 1 }
+  ])
+  // 2 testing + 37 waiting -> 2 individual blue pips + 1 merged grey count pip "37"
+  const large = [
+    entry({ state: 'AWAITING_CHECKS' }),
+    entry({ state: 'AWAITING_CHECKS' }),
+    ...Array.from({ length: 37 }, (_, i) => entry({ number: 100 + i, state: 'QUEUED', slowest: null }))
+  ]
+  assert.deepEqual(P.compactPips(large), [
+    { state: 'checks', count: 1 },
+    { state: 'checks', count: 1 },
+    { state: 'queued', count: 37 }
+  ])
+  const ui = await mount(React.createElement(P.Chip, {
+    model: { label: 'MQ', count: 39, wait: 3 * 86400 + 13 * 3600, pips: P.compactPips(large), dim: false }
+  }))
+  try {
+    assert.equal(ui.container.querySelectorAll('.hermes-mq-pip.is-checks').length, 2)
+    const countPips = ui.container.querySelectorAll('.hermes-mq-pip-count')
+    assert.equal(countPips.length, 1)
+    assert.equal(countPips[0].textContent, '37')
+    assert.ok(countPips[0].classList.contains('is-queued'))
+  } finally { await ui.close() }
 })
 
 test('pip states', () => {
