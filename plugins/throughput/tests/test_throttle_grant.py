@@ -186,7 +186,9 @@ def test_concurrent_waiters_on_the_real_lock_are_spaced_and_bounded(tmp_path, mo
         th.join(60)
     assert len(grants) == n and len(waits) == n
     starts = sorted(grants)
-    assert all(b - a >= interval for a, b in zip(starts, starts[1:]))
+    # Compare deadlines as the pacer does: subtracting epoch-sized floats
+    # can round a valid 0.3s interval down (e.g. 0.2999999523162842).
+    assert all(b >= a + interval for a, b in zip(starts, starts[1:]))
     assert max(waits) <= n * interval
 
 
