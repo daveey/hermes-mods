@@ -155,7 +155,9 @@ Paste the output as-is (plain text). `--run-checks` runs the auto-checks so alre
 "Already done" section; `--no-unblock` is right inside a Kanban worker or delegate child, where the
 `hermes kanban unblock` CLI is refused anyway. Drop `--no-unblock` in a normal session to let passing
 checks unblock their cards. Other flags: `--json`, `--max-chars N` (shrinks item text to fit a chat post),
-`--checks-only` (silent unless it unblocked something; for a frequent cron), `--dry-run`, `--home`.
+`--checks-only` (silent unless it unblocked something; for a frequent cron), `--dry-run`, `--home`,
+`--no-graph-health` (skip the Aurora board-health section). The health section counts against
+`--max-chars`; a run with no blocked cards and a verified-healthy board still prints nothing.
 
 ## What it reads
 

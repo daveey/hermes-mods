@@ -598,7 +598,8 @@ def cp_endpoint(env=None) -> tuple[str, str]:
 
 
 def fetch_graph_health(url: str, token: str = "", timeout: float = 15.0, opener=None) -> dict:
-    """GET <cp>/v1/health/graph. Returns the report, or {"error": ...} — never raises."""
+    """GET <cp>/v1/health/graph. Returns the report, or {"error": ...}; never raises."""
+    import http.client
     import urllib.error
     import urllib.request
 
@@ -607,43 +608,55 @@ def fetch_graph_health(url: str, token: str = "", timeout: float = 15.0, opener=
         req.add_header("Authorization", f"Bearer {token}")
     try:
         with (opener or urllib.request.urlopen)(req, timeout=timeout) as resp:
-            return json.loads(resp.read().decode("utf-8"))
+            report = json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as e:
         # 404 = control plane predates the endpoint; say so instead of implying health.
         return {"error": f"HTTP {e.code} from {url}/v1/health/graph"}
-    except (OSError, ValueError) as e:
+    except (OSError, ValueError, http.client.HTTPException) as e:
         return {"error": f"{type(e).__name__}: {e}"}
+    if not isinstance(report, dict) or "healthy" not in report:
+        return {"error": f"unexpected reply from {url}/v1/health/graph"}
+    return report
 
 
-def render_graph_health(report: dict, per_issue: int = 5) -> str:
-    if not report:
-        return ""
-    if report.get("error"):
-        return f"\nBoard health: UNKNOWN ({report['error']}). Zero asks does not mean nothing is stuck.\n"
+def render_graph_health(report: dict | None, per_issue: int = 5, max_chars: int | None = None) -> str:
+    """Board-health section. Anything but an explicit healthy/unhealthy report is UNKNOWN."""
+    if not isinstance(report, dict) or report.get("error") or "healthy" not in report:
+        why = report.get("error") if isinstance(report, dict) and report.get("error") else "no report"
+        return f"\nBoard health: UNKNOWN ({why}). Zero asks does not mean nothing is stuck.\n"
+    g = lambda d, k, default="?": d.get(k, default) if isinstance(d, dict) else default  # noqa: E731
     if report.get("healthy"):
-        return (f"\nBoard health: OK ({report.get('blocked_cards', 0)} blocked, "
-                f"{report.get('open_asks', 0)} open asks, none stranded or looping).\n")
-    out = [f"\nBoard health: NOT HEALTHY ({report.get('blocked_cards', 0)} blocked, "
-           f"{report.get('open_asks', 0)} open asks)"]
+        return (f"\nBoard health: OK ({g(report, 'blocked_cards', 0)} blocked, "
+                f"{g(report, 'open_asks', 0)} open asks, none stranded or looping).\n")
+    head = (f"\nBoard health: NOT HEALTHY ({g(report, 'blocked_cards', 0)} blocked, "
+            f"{g(report, 'open_asks', 0)} open asks)")
     lists = {
         "stranded_blocked_cards": [
-            f"{c['card_id']} [{c.get('owner_kind')}/{c.get('block_kind')}] {c.get('title', '')}"
-            for c in report.get("stranded_blocked", [])],
+            f"{g(c, 'card_id')} [{g(c, 'owner_kind')}/{g(c, 'block_kind')}] {g(c, 'title', '')}"
+            for c in report.get("stranded_blocked") or []],
         "asks_on_unwatched_chats": [
-            f"{a['card_id']} on {a['session_id']} ({a.get('owner_kind')})" for a in report.get("unwatched_asks", [])],
+            f"{g(a, 'card_id')} on {g(a, 'session_id')} ({g(a, 'owner_kind')})"
+            for a in report.get("unwatched_asks") or []],
         "high_run_cards": [
-            f"{c['card_id']} {c['status']} {c['run_count']} runs caps={c.get('required_capabilities')} {c.get('title', '')}"
-            for c in report.get("high_run_cards", [])],
+            f"{g(c, 'card_id')} {g(c, 'status')} {g(c, 'run_count')} runs "
+            f"caps={g(c, 'required_capabilities')} {g(c, 'title', '')}"
+            for c in report.get("high_run_cards") or []],
         "dependency_bottlenecks": [
-            f"{c['card_id']} {c['status']} holds {c['blocked_dependents']} {c.get('title', '')}"
-            for c in report.get("dependency_bottlenecks", [])],
+            f"{g(c, 'card_id')} {g(c, 'status')} holds {g(c, 'blocked_dependents')} {g(c, 'title', '')}"
+            for c in report.get("dependency_bottlenecks") or []],
     }
-    for issue in report.get("issues", []):
-        code = issue.get("code", "")
-        out.append(f"- {GRAPH_HEALTH_LABELS.get(code, code)}: {issue.get('count')}")
-        for line in lists.get(code, [])[:per_issue]:
-            out.append(f"    {line[:160]}")
-    return "\n".join(out) + "\n"
+    issues = [i for i in report.get("issues") or [] if isinstance(i, dict)]
+    # Shrink detail (items per issue, then line width) until the section fits its budget.
+    for n, width in ((per_issue, 160), (3, 120), (2, 90), (1, 70), (0, 0)):
+        out = [head]
+        for issue in issues:
+            code = issue.get("code", "")
+            out.append(f"- {GRAPH_HEALTH_LABELS.get(code, code)}: {issue.get('count')}")
+            out.extend(f"    {line[:width]}" for line in lists.get(code, [])[:n])
+        text = "\n".join(out) + "\n"
+        if not max_chars or len(text) <= max_chars:
+            break
+    return text
 
 
 # ---------------------------------------------------------------- main
@@ -700,7 +713,16 @@ def main(argv=None):
             out["graph_health"] = health
         print(json.dumps(out, indent=1), end="")
     else:
-        print(render(digest, cfg, a.max_chars) + (render_graph_health(health) if health is not None else ""), end="")
+        # The health section counts against --max-chars (Slack posts cap ~3.5k); it gets up
+        # to a third of the budget and the digest gets the rest.
+        section = ""
+        if health is not None:
+            section = render_graph_health(health, max_chars=a.max_chars // 3 if a.max_chars else None)
+        budget = max(200, a.max_chars - len(section)) if a.max_chars else None
+        body = render(digest, cfg, budget)
+        if not body and health is not None and health.get("healthy") is True:
+            section = ""  # nothing blocked and a verified-healthy board: stay silent, as before
+        print((body + section) if body else section.lstrip("\n"), end="")
     return 0
 
 

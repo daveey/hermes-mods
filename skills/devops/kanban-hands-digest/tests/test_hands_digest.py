@@ -311,3 +311,59 @@ def test_main_appends_graph_health_when_cp_configured(tmp_path, monkeypatch, cap
     assert json.loads(capsys.readouterr().out)["graph_health"]["blocked_cards"] == 69
     assert hd.main(["--home", str(home), "--no-graph-health", "--json"]) == 0
     assert "graph_health" not in json.loads(capsys.readouterr().out)
+
+
+def test_graph_health_odd_replies_render_unknown_not_blank():
+    assert "UNKNOWN" in hd.render_graph_health({})
+    assert "UNKNOWN" in hd.render_graph_health(None)
+    assert "UNKNOWN" in hd.render_graph_health(["not", "a", "dict"])
+    sparse = {"healthy": False, "issues": [{"code": "high_run_cards", "count": 1}], "high_run_cards": [{}]}
+    assert "? ? ? runs" in hd.render_graph_health(sparse)
+
+
+def test_fetch_graph_health_non_dict_and_incomplete_read():
+    import http.client
+
+    class Resp:
+        def __init__(self, body=None, exc=None):
+            self.body, self.exc = body, exc
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def read(self):
+            if self.exc:
+                raise self.exc
+            return self.body
+
+    assert "error" in hd.fetch_graph_health("http://cp", opener=lambda r, timeout: Resp(b"[1]"))
+    assert "error" in hd.fetch_graph_health("http://cp", opener=lambda r, timeout: Resp(b"{}"))
+    inc = http.client.IncompleteRead(b"")
+    assert "error" in hd.fetch_graph_health("http://cp", opener=lambda r, timeout: Resp(exc=inc))
+
+
+def test_graph_health_fits_max_chars_budget(tmp_path, monkeypatch, capsys):
+    big = dict(UNHEALTHY)
+    big["stranded_blocked"] = [{"card_id": f"t_{i}", "owner_kind": "project_inbox", "block_kind": "dependency",
+                                "title": "x" * 300} for i in range(40)]
+    big["issues"] = [{"code": "stranded_blocked_cards", "count": 40}, {"code": "high_run_cards", "count": 1}]
+    assert len(hd.render_graph_health(big, max_chars=600)) <= 600
+    monkeypatch.setenv("HERMES_AURORA_CP_URL", "http://cp:8780")
+    monkeypatch.setattr(hd, "fetch_graph_health", lambda url, token: big)
+    home = tmp_path / "home"
+    (home / "kanban").mkdir(parents=True)
+    assert hd.main(["--home", str(home), "--max-chars", "1500"]) == 0
+    out = capsys.readouterr().out
+    assert out.startswith("Board health: NOT HEALTHY") and len(out) <= 1500
+
+
+def test_empty_digest_and_healthy_board_stays_silent(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("HERMES_AURORA_CP_URL", "http://cp:8780")
+    monkeypatch.setattr(hd, "fetch_graph_health", lambda url, token: {"healthy": True, "issues": []})
+    home = tmp_path / "home"
+    (home / "kanban").mkdir(parents=True)
+    assert hd.main(["--home", str(home)]) == 0
+    assert capsys.readouterr().out == ""

@@ -41,7 +41,7 @@ Never wait on a worker inside a turn and never predict its result. For a user-re
    `--status review` (and `hermes kanban boards list` for other boards). `hermes kanban show <id>`
    for one card.
 3. **Inbox:** `hermes inbox list` (open proposals waiting on the user).
-4. **Board health:** `GET $HERMES_AURORA_CP_URL/v1/health/graph`. Zero open asks is not evidence that nothing
+4. **Board health:** `GET $HERMES_AURORA_CP_URL/v1/health/graph` (bearer `$HERMES_AURORA_CP_TOKEN`). Zero open asks is not evidence that nothing
    is stuck; report its `issues` (stranded blocked cards, asks on idle chats, high-run loops, dependency
    bottlenecks). Procedure: `kanban-hands-digest`, "Zero open asks is not a healthy board".
 
