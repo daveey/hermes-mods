@@ -57,11 +57,15 @@ def test_every_connection_the_scanner_uses_refuses_writes(tmp_path, monkeypatch)
 def test_a_rule_that_tries_to_write_is_an_error_not_a_write(tmp_path, monkeypatch):
     env = Env(tmp_path, monkeypatch)
     tid = F.overdue_clock(env.conn, env.now)
+    before = tuple(env.conn.execute('SELECT title, status FROM tasks WHERE id = ?', (tid,)).fetchone())
 
     def writer(card, src):
-        card.conn.execute("UPDATE tasks SET status = 'ready' WHERE id = ?", (card.id,))
+        # An unguarded column reaches SQLite's query_only fence rather than
+        # failing during statement preparation on a writer-protocol UDF.
+        card.conn.execute("UPDATE tasks SET title = 'illegal write' WHERE id = ?", (card.id,))
     writer.__name__ = 'rule_overdue_wake'  # runs under a real rule id
     monkeypatch.setattr(env.scan_mod, 'CARD_RULES', (writer,) + env.scan_mod.CARD_RULES)
     out = env.scan()
     assert out['error_count'] >= 1 and 'readonly' in out['errors'][0]['error'].lower()
-    assert env.conn.execute('SELECT status FROM tasks WHERE id = ?', (tid,)).fetchone()[0] == 'scheduled'
+    assert tuple(env.conn.execute('SELECT title, status FROM tasks WHERE id = ?', (tid,)).fetchone()) == before
+    assert before[1] == 'scheduled'

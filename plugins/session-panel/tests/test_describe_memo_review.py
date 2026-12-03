@@ -7,7 +7,7 @@ import sqlite3
 
 from test_core_readers import api, board, kanban_db  # noqa: F401  (fixtures)
 from test_reader_batch import graph  # noqa: F401  (fixture)
-from test_describe_memo import REAL_DESCRIBE, _enroll, _mid_pass, calls, fresh, kas, run_pass  # noqa: F401
+from test_describe_memo import board_writer, REAL_DESCRIBE, _enroll, _mid_pass, calls, fresh, kas, run_pass  # noqa: F401
 
 
 def test_any_id_format_is_a_dependency(api):
@@ -128,12 +128,11 @@ def test_a_replica_that_appears_later_misses(graph, board, calls, tmp_path, monk
     child = _foreign_child(c, remote)
     before = run_pass(r, child)
     src = sqlite3.connect(tmp_path / 'replica.db')
-    dest = sqlite3.connect(late)
-    src.backup(dest)
-    src.close()
-    dest.execute("UPDATE tasks SET status='done' WHERE id=?", (remote,))
-    dest.commit()
-    dest.close()
+    with contextlib.closing(board_writer(late)) as dest:
+        src.backup(dest)
+        src.close()
+        dest.execute("UPDATE tasks SET status='done' WHERE id=?", (remote,))
+        dest.commit()
     after = run_pass(r, child)
     assert calls.count(child) == 2
     assert after == fresh(path, child) and after != before
@@ -173,10 +172,9 @@ def test_a_pull_racing_describe_misses(graph, board, tmp_path, monkeypatch):
         seen.append(tid)
         out = REAL_DESCRIBE(conn, tid, **kw)
         if len(seen) == 1:
-            rc = sqlite3.connect(tmp_path / 'replica.db')
-            rc.execute("UPDATE tasks SET status='done' WHERE id=?", (remote,))
-            rc.commit()
-            rc.close()
+            with contextlib.closing(board_writer(tmp_path / 'replica.db')) as rc:
+                rc.execute("UPDATE tasks SET status='done' WHERE id=?", (remote,))
+                rc.commit()
         return out
     monkeypatch.setattr(kas, 'describe', describe_then_pull)
     run_pass(r, child)
@@ -198,22 +196,21 @@ def test_a_rebuilt_replica_misses(graph, board, calls, tmp_path):
     top = old.execute(f'SELECT revision FROM {rev.REVISION_TABLE} WHERE id=1').fetchone()[0]
     cookie = old.execute('PRAGMA schema_version').fetchone()[0]
     rebuilt = tmp_path / 'rebuilt.db'
-    dest = sqlite3.connect(rebuilt)
-    old.backup(dest)
-    old.close()
-    # The rebuilt file's counter and change rows look exactly like the old file's: only its identity differs.
-    was = dest.execute(f'SELECT rev FROM {rev.CHANGE_TABLE} WHERE task_id=?', (remote,)).fetchone()
-    dest.execute("UPDATE tasks SET status='done' WHERE id=?", (remote,))
-    if was is None:
-        dest.execute(f'DELETE FROM {rev.CHANGE_TABLE} WHERE task_id=?', (remote,))
-    else:
-        dest.execute(f'UPDATE {rev.CHANGE_TABLE} SET rev=? WHERE task_id=?', (was[0], remote))
-    dest.execute(f'UPDATE {rev.REVISION_TABLE} SET revision=? WHERE id=1', (top,))
-    assert dest.execute(f'SELECT MAX(rev) FROM {rev.CHANGE_TABLE}').fetchone()[0] == top
-    dest.commit()
-    dest.execute('PRAGMA journal_mode=DELETE')
-    dest.execute(f'PRAGMA schema_version={cookie}')
-    dest.close()
+    with contextlib.closing(board_writer(rebuilt)) as dest:
+        old.backup(dest)
+        old.close()
+        # The rebuilt file's counter and change rows look exactly like the old file's: only its identity differs.
+        was = dest.execute(f'SELECT rev FROM {rev.CHANGE_TABLE} WHERE task_id=?', (remote,)).fetchone()
+        dest.execute("UPDATE tasks SET status='done' WHERE id=?", (remote,))
+        if was is None:
+            dest.execute(f'DELETE FROM {rev.CHANGE_TABLE} WHERE task_id=?', (remote,))
+        else:
+            dest.execute(f'UPDATE {rev.CHANGE_TABLE} SET rev=? WHERE task_id=?', (was[0], remote))
+        dest.execute(f'UPDATE {rev.REVISION_TABLE} SET revision=? WHERE id=1', (top,))
+        assert dest.execute(f'SELECT MAX(rev) FROM {rev.CHANGE_TABLE}').fetchone()[0] == top
+        dest.commit()
+        dest.execute('PRAGMA journal_mode=DELETE')
+        dest.execute(f'PRAGMA schema_version={cookie}')
     os.remove(replica)
     for suffix in ('-wal', '-shm'):
         with contextlib.suppress(FileNotFoundError):

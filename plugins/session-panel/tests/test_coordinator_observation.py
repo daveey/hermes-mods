@@ -1,5 +1,6 @@
 """Composed strict-capture custody over real replica SQL and CoreReaders."""
 from collections import Counter
+from test_describe_memo import board_writer
 from contextlib import closing
 import sqlite3
 import threading
@@ -19,22 +20,22 @@ def observed(graph, monkeypatch, tmp_path):
     now = [1800000000.]
     monkeypatch.setattr(ksa.time, 'time', lambda: now[0])
     path = r.ksc.shadow_path('default')
-    c = sqlite3.connect(path)
-    columns = {row[1] for row in c.execute('PRAGMA table_info(kanban_sync_state)')}
-    if 'pulled_at' not in columns:
-        c.execute('ALTER TABLE kanban_sync_state ADD COLUMN pulled_at REAL')
-    if not c.execute('SELECT 1 FROM kanban_sync_state').fetchone():
-        c.execute("INSERT INTO kanban_sync_state(board_id,gateway_id,hlc_last,mode,pulled_at) VALUES ('default','remote-test','0','replica',?)", (now[0],))
-    c.execute('UPDATE kanban_sync_state SET pulled_at=?', (now[0],)); c.commit()
-    f = feedmod.Feed(r, emit=lambda _: None, clock=lambda: now[0])
-    f.watch(['S0', 'S1'])
-    lane = compose(f, r)
-    try:
-        f.changes(['S0', 'S1']); drain(lane)
-        assert all(remote in {row['id'] for row in f.bundles[s]['bundle']['tasks']} for s in ('S0', 'S1'))
-        yield r, f, lane, c, remote, now
-    finally:
-        f.stopped.set(); lane.close(); c.close()
+    with closing(board_writer(path)) as c:
+        columns = {row[1] for row in c.execute('PRAGMA table_info(kanban_sync_state)')}
+        if 'pulled_at' not in columns:
+            c.execute('ALTER TABLE kanban_sync_state ADD COLUMN pulled_at REAL')
+        if not c.execute('SELECT 1 FROM kanban_sync_state').fetchone():
+            c.execute("INSERT INTO kanban_sync_state(board_id,gateway_id,hlc_last,mode,pulled_at) VALUES ('default','remote-test','0','replica',?)", (now[0],))
+        c.execute('UPDATE kanban_sync_state SET pulled_at=?', (now[0],)); c.commit()
+        f = feedmod.Feed(r, emit=lambda _: None, clock=lambda: now[0])
+        f.watch(['S0', 'S1'])
+        lane = compose(f, r)
+        try:
+            f.changes(['S0', 'S1']); drain(lane)
+            assert all(remote in {row['id'] for row in f.bundles[s]['bundle']['tasks']} for s in ('S0', 'S1'))
+            yield r, f, lane, c, remote, now
+        finally:
+            f.stopped.set(); lane.close()
 
 
 def test_observation_only_real_replica(observed, monkeypatch):

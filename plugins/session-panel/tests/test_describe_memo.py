@@ -46,6 +46,14 @@ def run_pass(r, tid, board='default'):
     return rec['detail'].get('actionability') if rec else None
 
 
+def board_writer(path):
+    """Genuine core writer functions without schema migration on physical restore fixtures."""
+    from hermes_cli.kanban_db_connect import _sqlite_connect
+    conn = _sqlite_connect(path)
+    conn.isolation_level = "DEFERRED"  # preserve fixture transactions across counter restoration
+    return conn
+
+
 def fresh(path, tid):
     c = sqlite3.connect(path)
     c.row_factory = sqlite3.Row
@@ -137,12 +145,11 @@ def test_a_replaced_board_file_misses(graph, board, calls, tmp_path):
     path, c = board
     run_pass(r, local)
     copy_path = tmp_path / 'replacement.db'
-    dest = sqlite3.connect(copy_path)
-    c.backup(dest)
-    dest.execute("UPDATE tasks SET status='blocked' WHERE id=?", (local,))
-    dest.commit()
-    dest.execute('PRAGMA journal_mode=DELETE')
-    dest.close()
+    with contextlib.closing(board_writer(copy_path)) as dest:
+        c.backup(dest)
+        dest.execute("UPDATE tasks SET status='blocked' WHERE id=?", (local,))
+        dest.commit()
+        dest.execute('PRAGMA journal_mode=DELETE')
     assert c.execute('PRAGMA wal_checkpoint(TRUNCATE)').fetchone()[0] == 0
     os.replace(copy_path, path)
     for suffix in ('-wal', '-shm'):
@@ -272,9 +279,9 @@ def test_a_replica_parent_change_misses(graph, board, calls, tmp_path, monkeypat
     assert terminal == [remote]  # the replica was really read
     run_pass(r, child)
     assert calls.count(child) == 1
-    rc = sqlite3.connect(tmp_path / 'replica.db')
-    rc.execute("UPDATE tasks SET status='done' WHERE id=?", (remote,))
-    rc.commit(); rc.close()
+    with contextlib.closing(board_writer(tmp_path / 'replica.db')) as rc:
+        rc.execute("UPDATE tasks SET status='done' WHERE id=?", (remote,))
+        rc.commit()
     after = run_pass(r, child)
     assert calls.count(child) == 2
     assert after == fresh(path, child) and after != before
@@ -314,17 +321,16 @@ def test_a_file_replaced_after_the_pass_refresh_misses(graph, board, calls, tmp_
     c.commit()
     run_pass(r, local)
     copy_path = tmp_path / 'other-file.db'
-    dest = sqlite3.connect(copy_path)
-    c.backup(dest)
-    top = dest.execute(f'SELECT revision FROM {rev.REVISION_TABLE} WHERE id=1').fetchone()[0]
-    dest.execute("UPDATE tasks SET status='blocked' WHERE id=?", (local,))
-    dest.execute(f'DELETE FROM {rev.CHANGE_TABLE} WHERE rev > ?', (top,))
-    dest.execute(f'UPDATE {rev.REVISION_TABLE} SET revision=? WHERE id=1', (top,))
-    dest.commit()
-    dest.execute('PRAGMA journal_mode=DELETE')
-    # Same schema cookie as the file it replaces, so neither the schema nor the counter tells them apart.
-    dest.execute(f"PRAGMA schema_version={c.execute('PRAGMA schema_version').fetchone()[0]}")
-    dest.close()
+    with contextlib.closing(board_writer(copy_path)) as dest:
+        c.backup(dest)
+        top = dest.execute(f'SELECT revision FROM {rev.REVISION_TABLE} WHERE id=1').fetchone()[0]
+        dest.execute("UPDATE tasks SET status='blocked' WHERE id=?", (local,))
+        dest.execute(f'DELETE FROM {rev.CHANGE_TABLE} WHERE rev > ?', (top,))
+        dest.execute(f'UPDATE {rev.REVISION_TABLE} SET revision=? WHERE id=1', (top,))
+        dest.commit()
+        dest.execute('PRAGMA journal_mode=DELETE')
+        # Same schema cookie as the file it replaces, so neither the schema nor the counter tells them apart.
+        dest.execute(f"PRAGMA schema_version={c.execute('PRAGMA schema_version').fetchone()[0]}")
     assert c.execute('PRAGMA wal_checkpoint(TRUNCATE)').fetchone()[0] == 0
 
     def replace():
