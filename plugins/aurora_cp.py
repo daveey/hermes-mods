@@ -555,7 +555,8 @@ def lanes_view(
             by_suffix = f" ({max_conc_set_by})" if max_conc_set_by else ""
             lane_holds.append({
                 "id": "lane_max_workers",
-                "label": f"max {max_workers}w{by_suffix}",
+                "group": "lane_dial",
+                "name": f"max {max_workers}w{by_suffix}",
                 "count": held_n,
                 "cap": max_workers,
                 "set_by": max_conc_set_by,
@@ -718,6 +719,7 @@ def lanes_held(
         if (
             meta.get("paused")
             or _lane_is_capped(meta)
+            or bool(meta.get("concurrency_capped"))
             or (meta.get("require_human_approval") and not c.get("human_approved", True))
         ):
             created_ts = parse_ts(c.get("created_at"))

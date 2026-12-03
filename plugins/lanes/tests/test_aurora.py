@@ -208,9 +208,21 @@ def test_max_workers_set_clear_and_enrichment(aurora, monkeypatch):
     assert bb['limits'] == {'max_workers': 4}
     assert bb['concurrency_capped'] is True
     assert bb['strip']['cap'] == 4 and bb['strip']['cap_kind'] == 'max'
-    assert any(h['id'] == 'lane_max_workers' and h['set_by'] == 'repo-manager:babybear' for h in bb['holds'])
+    assert any(
+        h['id'] == 'lane_max_workers'
+        and h['group'] == 'lane_dial'
+        and 'max 4w' in h['name']
+        and h['set_by'] == 'repo-manager:babybear'
+        for h in bb['holds']
+    )
 
     cleared = api.change('babybear', {'max_workers': None})
     assert cp_writes == [('babybear', {'max_workers': None})]
     assert cleared['lanes']['babybear']['limits'] == {'max_workers': None}
     assert cleared['lanes']['babybear']['concurrency_capped'] is False
+
+    # Missing max_workers in read-back must fail closed with 409 even when clearing to None.
+    monkeypatch.setattr(api, '_aurora_cp_config', lambda: (None, None))
+    with pytest.raises(HTTPException) as exc:
+        api.change('babybear', {'max_workers': None})
+    assert exc.value.status_code == 409

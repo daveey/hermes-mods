@@ -769,7 +769,8 @@ def _enrich_aurora_lanes_view(value, cp_mod, cp_cfg):
                 by_suffix = f" ({set_by})" if set_by else ""
                 holds.append({
                     "id": "lane_max_workers",
-                    "label": f"max {max_workers}w{by_suffix}",
+                    "group": "lane_dial",
+                    "name": f"max {max_workers}w{by_suffix}",
                     "count": int(row.get("ready") or 0) or int(row.get("held") or 0),
                     "cap": max_workers,
                     "set_by": set_by,
@@ -816,6 +817,9 @@ def _aurora_view(hours, window, expanded):
         return deepcopy(_aurora_cache[key][1])
 
 
+_AURORA_MISSING = object()
+
+
 def _aurora_actual_value(actual, key):
     if key == 'max_workers':
         if 'max_workers' in actual:
@@ -823,6 +827,7 @@ def _aurora_actual_value(actual, key):
         limits = actual.get('limits')
         if isinstance(limits, dict) and 'max_workers' in limits:
             return limits.get('max_workers')
+        return _AURORA_MISSING
     return actual.get(key)
 
 
