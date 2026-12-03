@@ -234,3 +234,53 @@ def test_list_open_asks_skips_owning_session_only_holds_even_with_stale_human_bl
     asks = client.list_open_asks()
     assert [a["requestId"] for a in asks] == ["card:c_human_hold"]
 
+
+def test_extension_rationale_propagation_and_unvetted_retry_guard():
+    aa = _load_aurora_asks()
+
+    # 1. Unvetted circuit-breaker ask without extension rationale prefers 'release' and filters CB boilerplate
+    unvetted = aa.to_panel_request(
+        {
+            "id": "ask_cb_unvetted",
+            "card_id": "t_2dfefe",
+            "ask_kind": "decision",
+            "title": "CP-1 recovery implementation",
+            "question": "Circuit breaker tripped: card reached max comments (25/25).",
+            "why_human": "Circuit breaker tripped (max_comments_exceeded). Only you can extend caps/retry, release with guidance, or archive.",
+            "choices": [
+                {"id": "retry", "label": "Approve & extend caps (retry)", "choice_action": "retry"},
+                {"id": "release", "label": "Release with guidance", "choice_action": "release"},
+                {"id": "archive", "label": "Archive", "choice_action": "archive"},
+            ],
+        }
+    )
+    assert unvetted["recommendation"]["choice_id"] == "release"
+    assert "Circuit breaker tripped" not in unvetted["recommendation"]["why"]
+
+    # 2. Justified extension ask preserves what_changes and why_extend_over_alternatives
+    justified = aa.to_panel_request(
+        {
+            "id": "ask_cb_justified",
+            "card_id": "t_5134",
+            "ask_kind": "decision",
+            "title": "Cron Aurora cutover",
+            "question": "Extend max_runs 10 -> 20?",
+            "why_human": "Only a human actor can extend caps or clear a max_runs circuit-breaker hold.",
+            "recommended_choice_id": "retry",
+            "context": {
+                "what_changes": "Next run addresses the P2 review comment on commit a0254dde.",
+                "why_extend_over_alternatives": "Finishes PR #5134 in 1 pass on its existing branch instead of re-cloning.",
+            },
+            "choices": [
+                {"id": "retry", "label": "Approve & extend caps (retry)", "choice_action": "retry", "recommended": True},
+                {"id": "release", "label": "Release with guidance", "choice_action": "release"},
+            ],
+        }
+    )
+    assert justified["what_changes"] == "Next run addresses the P2 review comment on commit a0254dde."
+    assert justified["why_extend_over_alternatives"].startswith("Finishes PR #5134")
+    assert justified["recommendation"]["choice_id"] == "retry"
+    assert justified["recommendation"]["why"].startswith("Finishes PR #5134")
+    assert justified["recommendation"]["what_changes"].startswith("Next run addresses")
+
+

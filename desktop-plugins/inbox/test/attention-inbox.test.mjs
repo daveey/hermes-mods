@@ -1728,3 +1728,104 @@ test('Inline Discussion vet guards: pre-submit Stop cancellation, failed interru
     store.dispose()
   }
 })
+
+test('extension rationale & circuit-breaker readability: deduplicates digest, shortens mixed hex SHAs, prevents blind retry, and surfaces What’s different + Why extend vs alternatives', () => {
+  const s = m.createStore({ rest: () => Promise.resolve({ ok: true, items: [], asks: [], asks_ok: true, social_sessions: [] }) })
+  s.$asks.set([
+    // 1. Exact reproduction of t_2dfefe2b45614180 unvetted circuit-breaker ask from screenshot
+    {
+      ask_id: 'ask_286ea824e4fd4533',
+      card_id: 't_2dfefe2b45614180',
+      session_id: '20261203_085040_edec6c',
+      ask_kind: 'decision',
+      title: 'CP-1 recovery implementation: reviewed explicit old-generation adapter and pre-mutation startup gate',
+      question:
+        'Circuit breaker tripped: card reached max comments (25/25). Review thread for agent spiral and override (retry/raise_caps to extend comments), release, or archive.\n' +
+        '• Runs 6/10 — recent: worker-a2 blocked (11m), worker-a4 blocked (27m), vetter-hub auto_resolved (39s)\n' +
+        '• Latest note: FINAL independent REQUEST_CHANGES for EXACT PR51 f440f65f2b548639c100f47fba99857844f8804f/base b60b49ebab7f3a43a43d0df07ebd26d30cc04fed.\n' +
+        '• Last run: NOT COMPLETE; NO HOST RECOVERY EXECUTED. Resume after independent exact-head review t_2196dfd22f264b73',
+      situation:
+        'Runs 6/10 — recent: worker-a2 blocked (11m), worker-a4 blocked (27m), vetter-hub auto_resolved (39s)\n' +
+        'Latest note: FINAL independent REQUEST_CHANGES for EXACT PR51 f440f65f2b548639c100f47fba99857844f8804f/base b60b49ebab7f3a43a43d0df07ebd26d30cc04fed.\n' +
+        'Last run: NOT COMPLETE; NO HOST RECOVERY EXECUTED. Resume after independent exact-head review t_2196dfd22f264b73',
+      tried: null,
+      why_human: 'Circuit breaker tripped (max_comments_exceeded). Only you can extend caps/retry, release with guidance, or archive.',
+      choices: [
+        { id: 'retry', label: 'Approve & extend caps (retry)', choice_action: 'retry' },
+        { id: 'release', label: 'Release with guidance', choice_action: 'release' },
+        { id: 'archive', label: 'Archive', choice_action: 'archive' }
+      ]
+    },
+    // 2. Properly justified extension ask with what_changes + why_extend_over_alternatives
+    {
+      ask_id: 'ask_justified_ext',
+      card_id: 't_ext_ok',
+      session_id: 'sess-ext-ok',
+      ask_kind: 'decision',
+      title: 'SQLite→Aurora B1: cron/executions.db',
+      question: 'Extend max_runs 10 → 20 on t_ext_ok ($2.10 spent) to finish PR #5134?',
+      situation: 'PR #5134 has green CI and 1 remaining P2 review note on f440f65f2b548639c100f47fba99857844f8804f.',
+      tried: '10/10 runs ($2.10) landed CP PR #86 and resolved all P1 findings.',
+      why_human: 'Only a human actor can extend caps or clear a max_runs circuit-breaker hold.',
+      recommended_choice_id: 'retry',
+      what_changes: 'Next run addresses the single remaining P2 alias-precedence note from review t_9670d380.',
+      why_extend_over_alternatives: 'Extending max_runs 10 → 20 finishes PR #5134 in one pass on its verified worktree rather than re-cloning on a new card or stranding CP PR #86.',
+      choices: [
+        { id: 'retry', label: 'Approve & extend caps (retry)', choice_action: 'retry', recommended: true },
+        { id: 'release', label: 'Release with guidance', choice_action: 'release' },
+        { id: 'archive', label: 'Archive', choice_action: 'archive' }
+      ]
+    },
+    // 3. Legacy ask explicitly forcing recommended_choice_id='retry' WITHOUT what_changes -> warns user
+    {
+      ask_id: 'ask_legacy_forced_ext',
+      card_id: 't_ext_legacy',
+      session_id: 'sess-ext-legacy',
+      ask_kind: 'decision',
+      title: 'Legacy forced retry card',
+      situation: 'Worker hit max_runs 6/6.',
+      tried: '6 runs failed.',
+      why_human: 'Circuit breaker tripped (max_runs_exceeded). Only you can extend caps/retry, release with guidance, or archive.',
+      recommended_choice_id: 'retry',
+      choices: [
+        { id: 'retry', label: 'Approve & extend caps (retry)', choice_action: 'retry', recommended: true },
+        { id: 'archive', label: 'Archive', choice_action: 'archive' }
+      ]
+    }
+  ])
+
+  const entries = s.$attention.get()
+
+  // Verify #1 (unvetted screenshot reproduction)
+  const e1 = entries.find(e => e.ask_id === 'ask_286ea824e4fd4533')
+  assert.equal(e1.recommended.choice_id, 'release', 'unvetted cap trip without extension rationale recommends Release with guidance, never blind retry')
+  assert.doesNotMatch(e1.recommended.why, /Circuit breaker tripped/i)
+  assert.equal(e1.actionQuestion, '', 'duplicate digest + generic CB prompt suppressed from What’s Needed')
+  assert.match(e1.tried, /^Runs 6\/10/, 'Runs history moved cleanly into What Hermes Already Tried')
+  assert.doesNotMatch(e1.situation, /^Runs 6\/10/, 'Situation no longer repeats Runs 6/10')
+  assert.doesNotMatch(e1.situation, /f440f65f2b548639c100f47fba99857844f8804f/, '40-char mixed SHA shortened')
+  assert.match(e1.situation, /f440f65f\/base b60b49eb/, '8-char readable SHAs preserved')
+  assert.doesNotMatch(e1.situation, /NOT COMPLETE; NO HOST RECOVERY EXECUTED/i, 'scream-caps status boilerplate stripped')
+  assert.ok(e1.choices.every(c => c.consequence.length > 10), 'every choice has a helpful consequence subtitle')
+
+  const t1 = render(m.AttentionCardDetail({ store: s, entry: e1 }))
+  assert.equal(slot(t1, 'attention-user-steps').length, 0, 'duplicate What’s Needed section omitted')
+
+  // Verify #2 (justified extension ask)
+  const e2 = entries.find(e => e.ask_id === 'ask_justified_ext')
+  assert.equal(e2.recommended.choice_id, 'retry')
+  assert.equal(e2.isExtensionRecommended, true)
+  const t2 = render(m.AttentionCardDetail({ store: s, entry: e2 }))
+  const recText2 = text(slot(t2, 'attention-recommended')[0])
+  assert.match(recText2, /Why extend vs alternatives: Extending max_runs 10 → 20/)
+  assert.match(recText2, /What’s different this time: Next run addresses the single remaining P2/)
+
+  // Verify #3 (legacy forced retry without what_changes surfaces explicit warning)
+  const e3 = entries.find(e => e.ask_id === 'ask_legacy_forced_ext')
+  const t3 = render(m.AttentionCardDetail({ store: s, entry: e3 }))
+  const whatNode3 = slot(t3, 'attention-what-changes')[0]
+  assert.ok(whatNode3, 'warning slot rendered when extension lacks whatChanges')
+  assert.match(text(whatNode3), /What’s different this time: Not specified/)
+
+  s.dispose()
+})

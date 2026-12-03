@@ -793,15 +793,67 @@ function normalizeInboxEntry(item) {
 }
 
 const WORKING_SESSION_FOOTER_RE = /\n{1,3}\*\*Working session\*\*\s*\n\s*`?[a-zA-Z0-9_:-]+`?\s*$/i
-const BOILERPLATE_ASK_RE = /^(?:hold \([^)]+\) requires human action|required human step to unblock waiting work|recommended (?:default )?(?:option|action) to unblock waiting work|recommended action proposed by hermes|worker validated preconditions before escalating to you)\.?$/i
+const BOILERPLATE_ASK_RE = /^(?:hold \([^)]+\) requires human action|required human step to unblock waiting work|recommended (?:default )?(?:option|action) to unblock waiting work|recommended action proposed by hermes|worker validated preconditions before escalating to you|circuit\s+breaker\s+tripped\b[\s\S]*?(?:only\s+you\s+can|review\s+(?:prior\s+runs|thread|card\s+state)|approve\s+a\s+(?:budget|token))\b[\s\S]*|only\s+(?:you|a\s+human(?:\s+actor)?|david|the\s+owner)\s+can\s+(?:(?:extend|raise|bump)\s+(?:caps|max_runs|max_comments|budget|tokens)|clear\s+(?:a\s+)?[^\n]*?(?:circuit[- ]breaker|hold)|override\s+caps)[^\n]*|card\s+(?:exhausted\s+automatic\s+retries|reached\s+max\s+(?:runs|comments|budget|tokens))[^\n]*|deadline\s+elapsed\s+\d+\/\d+\s+consecutive\s+times[^\n]*)\.?$/i
+const STANDALONE_MIXED_SHA_RE = /(?<![0-9A-Za-z_-])(?=[0-9a-fA-F]{16,40}(?![0-9A-Za-z_-]))(?=[0-9a-fA-F]*[0-9])(?=[0-9a-fA-F]*[a-fA-F])([0-9a-fA-F]{16,40})(?![0-9A-Za-z_-])/g
+const NOISY_RUN_PREFIX_RE = /(?:^|(?<=:\s))NOT\s+COMPLETE;\s*NO\s+HOST\s+RECOVERY\s+EXECUTED\.?\s*/gi
+const GENERIC_CB_PROMPT_RE = /^circuit\s+breaker\s+tripped:\s*card\s+reached\s+max\b[^\n]*\boverride\b[^\n]*$/i
+
+function shortenMixedHexShas(value) {
+  const s = str(value)
+  if (!s) return ''
+  return s
+    .split(/(https?:\/\/\S+)/gi)
+    .map((part, idx) => (idx % 2 === 1 ? part : part.replace(STANDALONE_MIXED_SHA_RE, m => m.slice(0, 8))))
+    .join('')
+}
 
 function cleanAskText(value) {
-  return str(value)
-    .replace(/\r\n/g, '\n')
-    .replace(WORKING_SESSION_FOOTER_RE, '')
-    .replace(/\*\*([^*\n]+)\*\*/g, '$1')
-    .replace(/^\s*Situation:\s*/i, '')
+  return shortenMixedHexShas(
+    str(value)
+      .replace(/\r\n/g, '\n')
+      .replace(WORKING_SESSION_FOOTER_RE, '')
+      .replace(/\*\*([^*\n]+)\*\*/g, '$1')
+      .replace(/^\s*Situation:\s*/i, '')
+      .replace(NOISY_RUN_PREFIX_RE, '')
+  ).trim()
+}
+
+function isExtensionChoiceItem(c) {
+  if (!c || typeof c !== 'object') return false
+  const act = str(c.action || c.choice_action).trim().toLowerCase()
+  if (act === 'retry' || act === 'raise_caps') return true
+  const cid = str(c.id || c.choice_id).trim().toLowerCase()
+  if (['retry', 'extend', 'extend_caps', 'raise_caps', 'bump_caps'].includes(cid)) return true
+  return /\b(?:extend\s+caps|raise\s+(?:caps|max_runs|max_comments|budget))\b/i.test(str(c.label || ''))
+}
+
+function defaultChoiceConsequence(id, label, action) {
+  const act = str(action).trim().toLowerCase()
+  const cid = str(id).trim().toLowerCase()
+  const lbl = str(label).trim().toLowerCase()
+  if (act === 'raise_caps' || (act === 'retry' && /extend\s+caps/.test(lbl)) || cid === 'extend' || cid === 'extend_caps') {
+    return 'Raises card caps and immediately queues a new worker run.'
+  }
+  if (act === 'retry' || cid === 'retry') {
+    return /extend\s+caps/.test(lbl)
+      ? 'Raises card caps and immediately queues a new worker run.'
+      : 'Clears the hold and immediately queues a fresh retry run.'
+  }
+  if (act === 'release' || cid === 'release' || cid === 'release_guidance') {
+    return 'Unblocks the card so you can steer scope or add guidance first.'
+  }
+  if (act === 'archive' || cid === 'archive') {
+    return 'Stops work and archives this card without running again.'
+  }
+  return ''
+}
+
+function normalizeCompareLine(line) {
+  return cleanAskText(line)
+    .replace(/^\s*(?:[-*•]|\d+[.)])\s*/, '')
+    .replace(/\s+/g, ' ')
     .trim()
+    .toLowerCase()
 }
 
 function isBoilerplateAskText(value, title = '') {
@@ -885,61 +937,164 @@ function normalizeAskEntry(ask) {
   const question = cleanAskText(ask.question || '')
   const peekMessages = Array.isArray(ask.peek_messages) ? ask.peek_messages : []
   const rawChoices = Array.isArray(ask.choices) ? ask.choices : []
-  const recChoiceId = str(ask.recommended_choice_id || ask.recommendation?.choice_id || ask.recommendation?.id || '').trim()
-  const choices = rawChoices
-    .filter(c => c && typeof c === 'object' && str(c.id || c.choice_id).trim())
-    .map(c => {
-      const id = str(c.id || c.choice_id).trim()
-      return {
-        id,
-        choice_id: id,
-        label: str(c.label || c.name || c.title || id).trim() || id,
-        consequence: str(c.consequence || c.description || '').trim(),
-        action: str(c.action || c.choice_action || '').trim(),
-        effect: str(c.effect || '').trim(),
-        recommended: Boolean(c.recommended || (recChoiceId && id === recChoiceId))
-      }
-    })
+  const explicitRecChoiceId = str(ask.recommended_choice_id || '').trim()
+  const upRecChoiceId = str(ask.recommendation?.choice_id || ask.recommendation?.id || '').trim()
+  const hasExplicitChoiceFlag = rawChoices.some(c => c && typeof c === 'object' && c.recommended === true)
+
+  const rawWhatChanges = cleanAskText(ask.what_changes || ask.context?.what_changes || ask.recommendation?.what_changes || '')
+  const whatChanges = !isBoilerplateAskText(rawWhatChanges, title) ? rawWhatChanges : ''
+  const rawWhyExtend = cleanAskText(
+    ask.why_extend_over_alternatives ||
+    ask.context?.why_extend_over_alternatives ||
+    ask.recommendation?.why_extend_over_alternatives ||
+    ''
+  )
+  const whyExtendOverAlternatives = !isBoilerplateAskText(rawWhyExtend, title) ? rawWhyExtend : ''
 
   const rawWhyHuman = cleanAskText(ask.why_human || '')
   const rawRecWhy = cleanAskText(ask.recommendation_why || ask.recommendation_reason || ask.recommendation?.why || ask.recommendation?.reason || '')
   const whyHumanSplit = splitTriedFromWhy(rawWhyHuman)
   const recWhySplit = splitTriedFromWhy(rawRecWhy)
+  const recOnlyReason = !isBoilerplateAskText(recWhySplit.rest, title) ? recWhySplit.rest : ''
+
+  // Never auto-promote an unvetted retry/extend choice when neither explicit recommendation nor extension rationale exists.
+  const hasJustificationForExtend = Boolean(whatChanges || whyExtendOverAlternatives || recOnlyReason || explicitRecChoiceId || hasExplicitChoiceFlag)
+  const effectiveRecChoiceId = (() => {
+    if (explicitRecChoiceId) return explicitRecChoiceId
+    if (hasExplicitChoiceFlag) return ''
+    if (upRecChoiceId) {
+      const upMatch = rawChoices.find(c => c && str(c.id || c.choice_id).trim() === upRecChoiceId)
+      if (upMatch && isExtensionChoiceItem(upMatch) && !hasJustificationForExtend) {
+        const rel = rawChoices.find(c => {
+          const cid = str(c?.id || c?.choice_id).trim().toLowerCase()
+          const act = str(c?.action || c?.choice_action).trim().toLowerCase()
+          return cid === 'release' || cid === 'release_guidance' || act === 'release'
+        })
+        if (rel) return str(rel.id || rel.choice_id).trim()
+      }
+      return upRecChoiceId
+    }
+    return ''
+  })()
+
+  const choices = rawChoices
+    .filter(c => c && typeof c === 'object' && str(c.id || c.choice_id).trim())
+    .map(c => {
+      const id = str(c.id || c.choice_id).trim()
+      const label = str(c.label || c.name || c.title || id).trim() || id
+      const action = str(c.action || c.choice_action || '').trim()
+      const explicitConsequence = cleanAskText(c.consequence || c.description || '')
+      return {
+        id,
+        choice_id: id,
+        label,
+        consequence: explicitConsequence || defaultChoiceConsequence(id, label, action),
+        action,
+        effect: str(c.effect || '').trim(),
+        recommended: Boolean(c.recommended || (effectiveRecChoiceId && id === effectiveRecChoiceId))
+      }
+    })
+
   const situationRaw = cleanAskText(ask.situation || ask.scope?.markdown || question || title || 'Worker needs your input to continue.')
   const situationSplit = splitTriedFromWhy(situationRaw)
-  const situation = situationSplit.rest || situationRaw
-
+  let situation = situationSplit.rest || situationRaw
+  let extractedRunsTried = ''
   const explicitTried = cleanAskText(ask.tried || '')
+  if (!explicitTried && situation.includes('\n')) {
+    const sitLines = situation.split('\n').map(l => l.trim()).filter(Boolean)
+    const runLines = sitLines.filter(l => /^(?:[-*•]\s*)?Runs\s+\d+\/\d+\b/i.test(l))
+    const otherLines = sitLines.filter(l => !/^(?:[-*•]\s*)?Runs\s+\d+\/\d+\b/i.test(l))
+    if (runLines.length > 0 && otherLines.length > 0) {
+      extractedRunsTried = runLines.map(l => l.replace(/^(?:[-*•]\s*)/, '')).join('\n')
+      situation = otherLines.map(l => l.replace(/^(?:[-*•]\s*)/, '')).join('\n')
+    }
+  }
+
   const triedCandidate =
     (!isBoilerplateAskText(explicitTried, title) ? explicitTried : '') ||
+    extractedRunsTried ||
     recWhySplit.tried ||
     whyHumanSplit.tried ||
     situationSplit.tried ||
     summarizePeekAssistant(peekMessages)
   const tried = !isBoilerplateAskText(triedCandidate, title) ? triedCandidate : ''
 
+  // Deduplicate any digest lines in `question` that already appear in `situation` or `tried`.
+  const knownBriefLines = new Set(
+    [...situation.split('\n'), ...tried.split('\n')]
+      .map(normalizeCompareLine)
+      .filter(Boolean)
+  )
+  const dedupedQuestionLines = question
+    .split('\n')
+    .map(l => l.trim())
+    .filter(l => {
+      if (!l) return false
+      const norm = normalizeCompareLine(l)
+      if (!norm || knownBriefLines.has(norm)) return false
+      for (const known of knownBriefLines) {
+        if (known.length >= 24 && (known.includes(norm) || norm.includes(known))) return false
+      }
+      return true
+    })
+  const dedupedQuestion = dedupedQuestionLines.join('\n').trim()
+
   const concreteWhyCandidate =
-    (!isBoilerplateAskText(recWhySplit.rest, title) ? recWhySplit.rest : '') ||
+    whyExtendOverAlternatives ||
+    recOnlyReason ||
     (!isBoilerplateAskText(ask.unblock_effect, title) ? cleanAskText(ask.unblock_effect) : '') ||
     (!isBoilerplateAskText(whyHumanSplit.rest, title) ? whyHumanSplit.rest : '') ||
-    (!isBoilerplateAskText(question, title) ? firstLine(question) : '') ||
+    (!isBoilerplateAskText(dedupedQuestion, title) && !GENERIC_CB_PROMPT_RE.test(dedupedQuestion) ? firstLine(dedupedQuestion) : '') ||
     (!isBoilerplateAskText(situation, title) ? firstLine(situation) : '') ||
     (tried ? firstLine(tried) : '')
 
-  const pickedChoice = choices.find(c => c.recommended) || choices[0] || null
+  let pickedChoice = choices.find(c => c.recommended) || null
+  if (!pickedChoice && choices.length > 0) {
+    if (isExtensionChoiceItem(choices[0]) && !hasJustificationForExtend) {
+      pickedChoice =
+        choices.find(c => {
+          const cid = c.id.toLowerCase()
+          const act = c.action.toLowerCase()
+          return cid === 'release' || cid === 'release_guidance' || act === 'release'
+        }) || choices[0]
+    } else {
+      pickedChoice = choices[0]
+    }
+  }
+
   let recommended
   if (pickedChoice) {
-    const recOnlyReason = !isBoilerplateAskText(recWhySplit.rest, title) ? recWhySplit.rest : ''
+    const pickedIsExt = isExtensionChoiceItem(pickedChoice)
+    const fallbackWhy = pickedIsExt
+      ? (
+          whyExtendOverAlternatives ||
+          recOnlyReason ||
+          (!hasJustificationForExtend
+            ? 'No explanation was provided for why extending beats releasing with guidance or archiving — check What Hermes Already Tried before restarting.'
+            : str(pickedChoice.consequence || '').trim() || concreteWhyCandidate)
+        )
+      : (
+          (!hasJustificationForExtend && choices.some(isExtensionChoiceItem) && !recOnlyReason)
+            ? 'No change since the last run was recorded — steer with guidance rather than restarting against the same state.'
+            : (recOnlyReason || str(pickedChoice.consequence || '').trim() || concreteWhyCandidate || 'Recommended option to unblock waiting work.')
+        )
     const fallbackRec = {
       id: pickedChoice.id,
       choice_id: pickedChoice.id,
       action: pickedChoice.action,
       label: pickedChoice.label,
-      why: recOnlyReason || str(pickedChoice.consequence || '').trim() || concreteWhyCandidate || 'Recommended option to unblock waiting work.'
+      why: fallbackWhy
     }
-    recommended = ensureRecommended(ask.recommendation, fallbackRec)
+    const useUpstreamRec =
+      ask.recommendation &&
+      typeof ask.recommendation === 'object' &&
+      (!effectiveRecChoiceId || str(ask.recommendation.choice_id || ask.recommendation.id || '').trim() === pickedChoice.id)
+    recommended = ensureRecommended(useUpstreamRec ? ask.recommendation : null, fallbackRec)
     if (isBoilerplateAskText(recommended.why, title)) {
       recommended = { ...recommended, why: fallbackRec.why }
+    }
+    if (pickedIsExt && whyExtendOverAlternatives) {
+      recommended = { ...recommended, why: whyExtendOverAlternatives }
     }
   } else if (isHandsOn) {
     const rawLabel = cleanAskText(ask.recommendation?.label || ask.unblock_effect || ask.action_label || '')
@@ -987,18 +1142,25 @@ function normalizeAskEntry(ask) {
     .map(s => cleanAskText(s).replace(/^\s*(?:\d+[.)]\s+|[-*•]\s+)/, '').trim())
     .filter(Boolean)
   const explicitInstructions = cleanAskText(ask.instructions || ask.context?.instructions || ask.action || '')
+  const isGenericCbPrompt = choices.length >= 2 && GENERIC_CB_PROMPT_RE.test(dedupedQuestion)
   const questionDistinctFromBrief = Boolean(
-    question &&
-    !isBoilerplateAskText(question, title) &&
-    question.toLowerCase() !== title.toLowerCase() &&
-    question.toLowerCase() !== situation.toLowerCase() &&
-    !situation.toLowerCase().includes(question.toLowerCase())
+    dedupedQuestion &&
+    !isGenericCbPrompt &&
+    !isBoilerplateAskText(dedupedQuestion, title) &&
+    dedupedQuestion.toLowerCase() !== title.toLowerCase() &&
+    dedupedQuestion.toLowerCase() !== situation.toLowerCase() &&
+    !situation.toLowerCase().includes(dedupedQuestion.toLowerCase())
   )
   const stepInstructions =
     explicitInstructions ||
     (explicitStepList.length ? explicitStepList.map((s, i) => `${i + 1}. ${s}`).join('\n') : '') ||
-    (isHandsOn && question ? question : '')
-  const actionQuestion = !stepInstructions && questionDistinctFromBrief ? question : ''
+    (isHandsOn && dedupedQuestion ? dedupedQuestion : '')
+  const actionQuestion = !stepInstructions && questionDistinctFromBrief ? dedupedQuestion : ''
+  const isExtensionRecommended = Boolean(
+    pickedChoice &&
+    isExtensionChoiceItem(pickedChoice) &&
+    str(recommended?.choice_id || recommended?.id || '').trim() === pickedChoice.id
+  )
   const numberedSource = stepInstructions || actionQuestion
   const parsedNumberedSteps = !explicitStepList.length && numberedSource
     ? (() => {
@@ -1036,6 +1198,9 @@ function normalizeAskEntry(ask) {
     unblocksCount,
     choices,
     recommended,
+    isExtensionRecommended,
+    whatChanges,
+    whyExtendOverAlternatives,
     command,
     stepInstructions,
     stepList,
@@ -5697,9 +5862,37 @@ export function AttentionCardDetail({ store, entry }) {
             ]
           }),
           jsx('div', {
-            style: { fontSize: '0.75rem', color: C.muted },
-            children: `Why: ${entry.recommended.why}`
-          })
+            'data-slot': 'attention-recommended-why',
+            style: { fontSize: '0.78125rem', lineHeight: 1.45, color: C.muted },
+            children:
+              entry.isExtensionRecommended || entry.whyExtendOverAlternatives
+                ? `Why extend vs alternatives: ${entry.whyExtendOverAlternatives || entry.recommended.why}`
+                : `Why: ${entry.recommended.why}`
+          }),
+          entry.whatChanges || entry.isExtensionRecommended
+            ? jsxs('div', {
+                'data-slot': 'attention-what-changes',
+                style: {
+                  marginTop: 4,
+                  paddingTop: 6,
+                  borderTop: `1px dashed color-mix(in srgb, ${entry.whatChanges ? 'var(--accent)' : '#f59e0b'} 35%, ${C.border})`,
+                  fontSize: '0.78125rem',
+                  lineHeight: 1.45,
+                  color: entry.whatChanges ? 'var(--foreground)' : '#f59e0b'
+                },
+                children: [
+                  jsx('strong', {
+                    style: { fontWeight: 650 },
+                    children: 'What’s different this time: '
+                  }),
+                  jsx('span', {
+                    children:
+                      entry.whatChanges ||
+                      'Not specified — restarting without new guidance may repeat the previous run.'
+                  })
+                ]
+              })
+            : null
         ]
       }),
 
@@ -5755,13 +5948,28 @@ export function AttentionCardDetail({ store, entry }) {
       // 3. Context Brief
       jsxs('section', {
         'data-slot': 'attention-brief',
-        style: AI_STYLES.brief,
+        style: {
+          ...AI_STYLES.brief,
+          gridTemplateColumns: entry.tried ? 'minmax(0, 1.2fr) minmax(0, 1fr)' : 'minmax(0, 1fr)',
+          gap: 12,
+          fontSize: '0.8125rem',
+          lineHeight: 1.48
+        },
         children: [
           jsxs('div', {
             style: AI_STYLES.briefCol,
             children: [
               jsx('div', { style: AI_STYLES.briefLabel, children: 'Situation' }),
-              jsx('div', { style: { whiteSpace: 'pre-wrap' }, children: entry.situation })
+              jsx('div', {
+                style: { display: 'flex', flexDirection: 'column', gap: 4, whiteSpace: 'pre-wrap' },
+                children: str(entry.situation).includes('\n')
+                  ? str(entry.situation)
+                      .split('\n')
+                      .map(l => l.trim())
+                      .filter(Boolean)
+                      .map((line, i) => jsx('div', { children: line.startsWith('•') || line.startsWith('-') ? line : `• ${line}` }, i))
+                  : entry.situation
+              })
             ]
           }),
           entry.tried
@@ -5769,15 +5977,35 @@ export function AttentionCardDetail({ store, entry }) {
                 style: AI_STYLES.briefCol,
                 children: [
                   jsx('div', { style: AI_STYLES.briefLabel, children: 'What Hermes Already Tried' }),
-                  jsx('div', { style: { whiteSpace: 'pre-wrap' }, children: entry.tried })
+                  jsx('div', {
+                    style: { display: 'flex', flexDirection: 'column', gap: 4, whiteSpace: 'pre-wrap' },
+                    children: str(entry.tried).includes('\n')
+                      ? str(entry.tried)
+                          .split('\n')
+                          .map(l => l.trim())
+                          .filter(Boolean)
+                          .map((line, i) => jsx('div', { children: line.startsWith('•') || line.startsWith('-') ? line : `• ${line}` }, i))
+                      : entry.tried
+                  })
                 ]
               })
             : null,
           jsxs('div', {
-            style: AI_STYLES.briefCol,
+            style: {
+              ...AI_STYLES.briefCol,
+              gridColumn: '1 / -1',
+              paddingTop: 8,
+              borderTop: `1px solid ${C.border}`,
+              display: 'flex',
+              flexWrap: 'wrap',
+              alignItems: 'baseline',
+              gap: 6,
+              fontSize: '0.75rem',
+              color: C.muted
+            },
             children: [
-              jsx('div', { style: AI_STYLES.briefLabel, children: 'If skipped' }),
-              jsx('div', { style: { whiteSpace: 'pre-wrap' }, children: entry.ifSkipped })
+              jsx('span', { style: { ...AI_STYLES.briefLabel, marginBottom: 0 }, children: 'If skipped:' }),
+              jsx('span', { style: { whiteSpace: 'pre-wrap' }, children: entry.ifSkipped })
             ]
           })
         ]
