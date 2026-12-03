@@ -134,11 +134,6 @@ SUITE_OVERRIDES: dict[str, dict] = {
         # Every test runs inside a snapshot of core: without one, run_tests.py dies on `--repo ""`.
         "needs_core": True,
     },
-    # unittest suite (its README); pytest mistakes the plugin's package __init__ for a test module.
-    "plugins/mcp-file-access": {
-        "cmd": ["{py}", "-m", "unittest", "discover", "-s", "tests"],
-        "cwd": "plugins/mcp-file-access",
-    },
     # CI runs it standalone (.github/workflows/runners.yml): core's own `plugins` package would
     # shadow plugins/ on the path, and it needs jsonschema + yaml, which core's venv lacks.
     "plugins/runners": {

@@ -124,7 +124,7 @@ class SqliteRoGuard(unittest.TestCase):
             else:
                 self.skipTest("this SQLite build opens a WAL db read-only without -wal/-shm")
             for rel in ("plugins/open-asks/core.py", "plugins/user-steps/cards.py", "plugins/follow-through/core.py",
-                        "plugins/coach/origin_authority.py", "plugins/kanban-wait-chain-guard/__init__.py",
+                        "plugins/coach/origin_authority.py",
                         "plugins/skill-outcomes/outcomes.py"):
                 helper = _load(rel, "_ro_guard_" + rel.replace("/", "_").replace("-", "_")[:-3]).__dict__.get("_ro_connect")
                 self.assertIsNotNone(helper, f"{rel} has no _ro_connect")
@@ -156,15 +156,6 @@ class SqliteRoGuard(unittest.TestCase):
                 self.skipTest("this SQLite build opens a WAL db read-only without -wal/-shm")
             oa = _load("plugins/coach/origin_authority.py", "_ro_guard_entry_origin_authority")
             self.assertEqual(oa.card_origins("t_1", db), [("macbook", "default", "s1")])
-            wc = _load("plugins/kanban-wait-chain-guard/__init__.py", "_ro_guard_entry_wait_chain")
-            with mock.patch.dict(os.environ, {"HERMES_KANBAN_DB": str(db)}):
-                conn = wc._connect()
-            try:
-                self.assertEqual(conn.execute("select id from tasks").fetchone()["id"], "t_1")
-                with self.assertRaises(sqlite3.OperationalError):  # still read-only
-                    conn.execute("insert into tasks values ('t_2')")
-            finally:
-                conn.close()
 
     def test_helper_never_creates_a_missing_db(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -37,102 +37,48 @@ load_bearing:
     role: Quota-vs-traffic split chip and model routing weight synchronization
 
 disabled_for_burnin:
-  # Reactive *-guard plugins (19) — disabled during burn-in; fix root causes in core instead
-  - name: backend-restart-guard
-    category: guard
-    reason: Reactive restart guard; redundant under managed upstream lifecycle
-  - name: branch-pin-guard
-    category: guard
-    reason: Reactive git branch-pin guard
-  - name: busy-tree-guard
-    category: guard
-    reason: Reactive git worktree guard
+  # Remaining reactive *-guard plugins (6) — kept while referenced by active/excluded suites or guards
   - name: chrome-recycle-guard
     category: guard
     reason: Reactive Chrome recycle guard
-  - name: cpu-load-guard
-    category: guard
-    reason: Reactive host CPU throttle guard
-  - name: crontab-guard
-    category: guard
-    reason: Reactive crontab mutation guard
-  - name: denial-substitution-guard
-    category: guard
-    reason: Reactive tool-denial substitution guard
-  - name: evidence-clobber-guard
-    category: guard
-    reason: Reactive evidence-file overwrite guard
-  - name: kanban-pr-wake-guard
-    category: guard
-    reason: Fork-specific kanban PR wake guard
-  - name: kanban-wait-chain-guard
-    category: guard
-    reason: Fork-specific kanban wait-chain guard
   - name: live-checkout-guard
     category: guard
     reason: Reactive live-checkout edit guard
   - name: mac-heavy-guard
     category: guard
-    reason: Reactive local heavy-process guard
+    reason: Reactive local heavy-process guard (shared shell lexer used by tailnet)
   - name: owner-recommendation-guard
     category: guard
-    reason: Reactive owner-recommendation guard
+    reason: Reactive owner-recommendation guard (referenced by ask-gate tests)
   - name: push-guard
     category: guard
     reason: Reactive git push/PR merge guard
-  - name: service-owner-guard
-    category: guard
-    reason: Reactive systemd/launchd service ownership guard
   - name: ship-only-guard
     category: guard
     reason: Reactive worker ship-only guard
-  - name: sqlite-live-guard
-    category: guard
-    reason: Reactive SQLite live-access guard; retired after Aurora primary cutover
-  - name: stash-worktree-guard
-    category: guard
-    reason: Reactive git stash/worktree guard
-  - name: user-chat-probe-guard
-    category: guard
-    reason: Reactive user-chat probe guard
 
-  # Retired / redundant / fork-coupled plugins (13) — disabled for 72h burn-in before deletion
-  - name: anthropic-pool-status
-    category: redundant
-    reason: Superseded by account-usage + pool-llm
+  # Remaining retired / redundant / fork-coupled plugins (8) — kept while referenced by active/excluded suites or scripts
   - name: ask-gate
     category: retired
     reason: Fork-specific pre-final ask gate
-  - name: blocked-panel
-    category: redundant
-    reason: Superseded by session-panel + Aurora asks
   - name: chat-closeout
     category: redundant
-    reason: Overlaps with session-outcome
+    reason: Overlaps with session-outcome (required by hub-required-plugins)
   - name: fast-rate-limit-fallback
     category: fork-coupled
-    reason: AST-pinned core monkeypatch; superseded by pool-llm and core failover
-  - name: kanban-db-hint
-    category: retired
-    reason: Legacy SQLite kanban hint; retired after Aurora primary cutover
+    reason: AST-pinned core monkeypatch (tested in account-usage compatibility suite)
   - name: kanban-drift
     category: retired
-    reason: Legacy SQLite kanban drift monitor
+    reason: Legacy SQLite kanban drift monitor (referenced by hub drift launcher and coach tests)
   - name: kanban-honest-done
     category: retired
     reason: Legacy fork kanban completion gate
   - name: kanban-worker-nice
     category: retired
-    reason: Legacy local worker renice helper
-  - name: loop-watch
-    category: retired
-    reason: Legacy event-loop stall monitor
+    reason: Legacy local worker renice helper (referenced by live-checkout-guard and coach tests)
   - name: open-asks
     category: redundant
-    reason: Superseded by session-panel asks view
-  - name: workflow-state-hint
-    category: retired
-    reason: Legacy kanban workflow state hint
+    reason: Superseded by session-panel asks view (referenced by user-steps integration suite)
   - name: worktree-owner
     category: retired
-    reason: Legacy worktree ownership tracker
+    reason: Legacy worktree ownership tracker (invoked by mac-worktree-gc)
