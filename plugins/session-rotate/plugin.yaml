@@ -1,0 +1,13 @@
+name: session-rotate
+version: 0.1.0
+description: >
+  Pre-compaction context rotator (paired with spin-out): once an interactive session reaches 75% of its
+  compaction threshold, pre-stages an active structured continuation brief in the background via pool-llm
+  (falling back to auxiliary/deterministic extraction). Surfaces a 1-click Rotate banner above the Desktop
+  composer to launch <Title> (Cont.) in the same cwd/profile with @session pointer, adopt open Kanban cards,
+  and archive the bloated parent session before compaction degrades quality.
+author: daveey
+provides_hooks:
+  - post_api_request
+  - post_llm_call
+  - pre_llm_call
