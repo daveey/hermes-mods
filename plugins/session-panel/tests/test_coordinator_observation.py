@@ -8,6 +8,7 @@ import json
 import pytest
 from test_core_readers import api, board
 from test_reader_batch import graph
+from test_describe_memo import register_connection
 from test_source_coordinator_core import compose, drain
 from test_feed import feedmod
 
@@ -20,6 +21,7 @@ def observed(graph, monkeypatch, tmp_path):
     monkeypatch.setattr(ksa.time, 'time', lambda: now[0])
     path = r.ksc.shadow_path('default')
     c = sqlite3.connect(path)
+    register_connection(c)
     columns = {row[1] for row in c.execute('PRAGMA table_info(kanban_sync_state)')}
     if 'pulled_at' not in columns:
         c.execute('ALTER TABLE kanban_sync_state ADD COLUMN pulled_at REAL')

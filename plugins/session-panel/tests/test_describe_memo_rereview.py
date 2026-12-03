@@ -13,7 +13,7 @@ import pytest
 
 from test_core_readers import api, board, kanban_db, readers_for  # noqa: F401  (fixtures)
 from test_reader_batch import graph  # noqa: F401  (fixture)
-from test_describe_memo import REAL_DESCRIBE, _enroll, calls, fresh, kas, run_pass  # noqa: F401
+from test_describe_memo import REAL_DESCRIBE, register_connection, _enroll, calls, fresh, kas, run_pass  # noqa: F401
 from test_describe_memo_review import _foreign_child
 
 monitoring = sys.monitoring
@@ -148,6 +148,7 @@ def test_a_replica_restored_in_place_with_an_older_counter_misses(graph, board, 
     (entry,) = [e for k, e in r._describe_memo.entries.items() if k[1] == child]
     stored = entry['replica'][5]
     rc = sqlite3.connect(tmp_path / 'replica.db')  # same file, same inode: rolled back to an older counter
+    register_connection(rc)
     rc.execute("UPDATE tasks SET status='done' WHERE id=?", (remote,))
     rc.execute(f'UPDATE {rev.CHANGE_TABLE} SET rev=? WHERE task_id=?', (stored - 1, remote))
     rc.execute(f'DELETE FROM {rev.CHANGE_TABLE} WHERE rev >= ?', (stored,))

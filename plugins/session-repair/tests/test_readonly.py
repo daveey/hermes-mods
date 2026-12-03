@@ -58,10 +58,15 @@ def test_a_rule_that_tries_to_write_is_an_error_not_a_write(tmp_path, monkeypatc
     env = Env(tmp_path, monkeypatch)
     tid = F.overdue_clock(env.conn, env.now)
 
+    title = env.conn.execute('SELECT title FROM tasks WHERE id = ?', (tid,)).fetchone()[0]
+
     def writer(card, src):
-        card.conn.execute("UPDATE tasks SET status = 'ready' WHERE id = ?", (card.id,))
+        # Use an unguarded column: a lifecycle write can fail during SQL
+        # preparation on the writer-protocol fence before query_only is tested.
+        card.conn.execute("UPDATE tasks SET title = 'forbidden write' WHERE id = ?", (card.id,))
     writer.__name__ = 'rule_overdue_wake'  # runs under a real rule id
     monkeypatch.setattr(env.scan_mod, 'CARD_RULES', (writer,) + env.scan_mod.CARD_RULES)
     out = env.scan()
     assert out['error_count'] >= 1 and 'readonly' in out['errors'][0]['error'].lower()
     assert env.conn.execute('SELECT status FROM tasks WHERE id = ?', (tid,)).fetchone()[0] == 'scheduled'
+    assert env.conn.execute('SELECT title FROM tasks WHERE id = ?', (tid,)).fetchone()[0] == title

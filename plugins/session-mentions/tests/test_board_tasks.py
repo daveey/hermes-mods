@@ -6,6 +6,17 @@ from types import SimpleNamespace
 import pytest
 
 
+def register_connection(conn):
+    """Register the canonical writer protocol, absent only on older cores."""
+    try:
+        from hermes_cli.kanban_usage_protocol import register
+    except ModuleNotFoundError as exc:
+        if exc.name != 'hermes_cli.kanban_usage_protocol':
+            raise
+    else:
+        register(conn)
+
+
 def module(name, filename):
     spec = importlib.util.spec_from_file_location(name, Path(__file__).parents[1] / filename)
     mod = importlib.util.module_from_spec(spec)
@@ -50,6 +61,7 @@ def replica(tmp_path, monkeypatch):
     shadow_path = tmp_path / 'shadow.db'
     kbc.init_db(shadow_path)
     with sqlite3.connect(shadow_path) as conn:
+        register_connection(conn)
         conn.execute('ALTER TABLE tasks ADD COLUMN created_on TEXT')
         conn.execute("INSERT INTO tasks(id,title,body,assignee,status,created_at,created_on) VALUES ('t_123','parent','body','default','done',1,'owner')")
     @contextmanager
@@ -94,6 +106,7 @@ def test_real_replica_read_and_filters(replica):
 def test_receipt_survives_truncated_replica_history(replica, payload):
     import sqlite3
     with sqlite3.connect(replica) as conn:
+        register_connection(conn)
         for index, (kind, data) in enumerate([
             ('completed', {'artifact_receipt': [{'path': 'stale'}]}),
             ('completed', payload),
@@ -113,6 +126,7 @@ def test_receipt_survives_truncated_replica_history(replica, payload):
 def test_non_list_completion_receipt_projects_empty(replica, bad):
     import sqlite3
     with sqlite3.connect(replica) as conn:
+        register_connection(conn)
         conn.execute('INSERT INTO task_events(task_id,kind,payload,created_at) VALUES (?,?,?,?)',
                      ('t_123', 'completed', json.dumps({'artifact_receipt': bad}), 1))
     result = bt.handle({'action': 'read', 'target': 't_123'})
@@ -132,6 +146,7 @@ def test_headless_replica_preserves_recorded_pacing_queue(replica, monkeypatch):
         pytest.skip('recorded-only pacing requires newer core')
     import sqlite3
     with sqlite3.connect(replica) as conn:
+        register_connection(conn)
         conn.execute("UPDATE tasks SET status='ready' WHERE id='t_123'")
         conn.execute('INSERT INTO task_events(task_id,kind,payload,created_at) VALUES (?,?,?,?)',
                      ('t_123', 'dispatch_skipped', json.dumps({'reason': 'llm_paced',

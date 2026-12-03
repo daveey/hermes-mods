@@ -7,7 +7,7 @@ import sqlite3
 
 from test_core_readers import api, board, kanban_db  # noqa: F401  (fixtures)
 from test_reader_batch import graph  # noqa: F401  (fixture)
-from test_describe_memo import REAL_DESCRIBE, _enroll, _mid_pass, calls, fresh, kas, run_pass  # noqa: F401
+from test_describe_memo import REAL_DESCRIBE, register_connection, _enroll, _mid_pass, calls, fresh, kas, run_pass  # noqa: F401
 
 
 def test_any_id_format_is_a_dependency(api):
@@ -130,6 +130,7 @@ def test_a_replica_that_appears_later_misses(graph, board, calls, tmp_path, monk
     src = sqlite3.connect(tmp_path / 'replica.db')
     dest = sqlite3.connect(late)
     src.backup(dest)
+    register_connection(dest)
     src.close()
     dest.execute("UPDATE tasks SET status='done' WHERE id=?", (remote,))
     dest.commit()
@@ -174,6 +175,7 @@ def test_a_pull_racing_describe_misses(graph, board, tmp_path, monkeypatch):
         out = REAL_DESCRIBE(conn, tid, **kw)
         if len(seen) == 1:
             rc = sqlite3.connect(tmp_path / 'replica.db')
+            register_connection(rc)
             rc.execute("UPDATE tasks SET status='done' WHERE id=?", (remote,))
             rc.commit()
             rc.close()
@@ -200,6 +202,7 @@ def test_a_rebuilt_replica_misses(graph, board, calls, tmp_path):
     rebuilt = tmp_path / 'rebuilt.db'
     dest = sqlite3.connect(rebuilt)
     old.backup(dest)
+    register_connection(dest)
     old.close()
     # The rebuilt file's counter and change rows look exactly like the old file's: only its identity differs.
     was = dest.execute(f'SELECT rev FROM {rev.CHANGE_TABLE} WHERE task_id=?', (remote,)).fetchone()

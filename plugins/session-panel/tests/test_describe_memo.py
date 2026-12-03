@@ -25,6 +25,17 @@ def calls(monkeypatch):
     return seen
 
 
+def register_connection(conn):
+    """Register the canonical writer protocol, absent only on older cores."""
+    try:
+        from hermes_cli.kanban_usage_protocol import register
+    except ModuleNotFoundError as exc:
+        if exc.name != 'hermes_cli.kanban_usage_protocol':
+            raise
+    else:
+        register(conn)
+
+
 def _enroll(c, mode='primary'):
     """The board's sync state row, as an enrolled board has it (schema steps only; no capture triggers)."""
     from hermes_cli import kanban_db_sync as sync, kanban_activity_revision as rev
@@ -139,6 +150,7 @@ def test_a_replaced_board_file_misses(graph, board, calls, tmp_path):
     copy_path = tmp_path / 'replacement.db'
     dest = sqlite3.connect(copy_path)
     c.backup(dest)
+    register_connection(dest)
     dest.execute("UPDATE tasks SET status='blocked' WHERE id=?", (local,))
     dest.commit()
     dest.execute('PRAGMA journal_mode=DELETE')
@@ -273,6 +285,7 @@ def test_a_replica_parent_change_misses(graph, board, calls, tmp_path, monkeypat
     run_pass(r, child)
     assert calls.count(child) == 1
     rc = sqlite3.connect(tmp_path / 'replica.db')
+    register_connection(rc)
     rc.execute("UPDATE tasks SET status='done' WHERE id=?", (remote,))
     rc.commit(); rc.close()
     after = run_pass(r, child)
@@ -316,6 +329,7 @@ def test_a_file_replaced_after_the_pass_refresh_misses(graph, board, calls, tmp_
     copy_path = tmp_path / 'other-file.db'
     dest = sqlite3.connect(copy_path)
     c.backup(dest)
+    register_connection(dest)
     top = dest.execute(f'SELECT revision FROM {rev.REVISION_TABLE} WHERE id=1').fetchone()[0]
     dest.execute("UPDATE tasks SET status='blocked' WHERE id=?", (local,))
     dest.execute(f'DELETE FROM {rev.CHANGE_TABLE} WHERE rev > ?', (top,))
