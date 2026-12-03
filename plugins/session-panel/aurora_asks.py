@@ -376,6 +376,8 @@ def _synthesize_structured_scope_markdown(
     situation: str = '',
     tried: str = '',
     why_human: str = '',
+    what_changes: str = '',
+    why_extend_over_alternatives: str = '',
     if_skipped: str = '',
     worker_session_id: str = '',
     wip_branch: str = '',
@@ -402,6 +404,8 @@ def _synthesize_structured_scope_markdown(
         situation=situation,
         tried=tried,
         why_human=why_human,
+        what_changes=what_changes,
+        why_extend_over_alternatives=why_extend_over_alternatives,
         if_skipped=if_skipped,
         worker_session_id=worker_session_id,
         wip_branch=wip_branch,
@@ -500,6 +504,8 @@ def _extract_asks_from_state(payload: Any, session_id: str) -> tuple[list[dict[s
             'if_skipped',
             'recommended_choice_id',
             'recommendation_reason',
+            'what_changes',
+            'why_extend_over_alternatives',
             'unblock_effect',
             'archive_effect',
         ):
@@ -562,6 +568,10 @@ _PANEL_BOILERPLATE_RE = re.compile(
     r"|needs your short direction or override to unblock waiting work"
     r"|recommended (?:default action|option) to unblock waiting work"
     r"|card\s+\S+\s+requires human action"
+    r"|circuit\s+breaker\s+tripped\b[\s\S]*?(?:only\s+you\s+can|review\s+(?:prior\s+runs|thread|card\s+state)|approve\s+a\s+(?:budget|token))\b[\s\S]*"
+    r"|only\s+(?:you|a\s+human(?:\s+actor)?|david|the\s+owner)\s+can\s+(?:(?:extend|raise|bump)\s+(?:caps|max_runs|max_comments|budget|tokens)|clear\s+(?:a\s+)?[^\n]*?(?:circuit[- ]breaker|hold)|override\s+caps)[^\n]*"
+    r"|card\s+(?:exhausted\s+automatic\s+retries|reached\s+max\s+(?:runs|comments|budget|tokens))[^\n]*"
+    r"|deadline\s+elapsed\s+\d+/\d+\s+consecutive\s+times[^\n]*"
     r")\.?$",
     re.IGNORECASE,
 )
@@ -576,6 +586,16 @@ def _clean_panel_ask_text(val: Any, *, title: str = '') -> str:
     return s
 
 
+def _is_extension_choice_dict(ch: Optional[Mapping[str, Any]]) -> bool:
+    if not isinstance(ch, Mapping):
+        return False
+    act = str(ch.get('choice_action') or ch.get('action') or '').strip().lower()
+    if act in ('retry', 'raise_caps'):
+        return True
+    cid = str(ch.get('id') or ch.get('value') or '').strip().lower()
+    return cid in ('retry', 'extend', 'extend_caps', 'raise_caps', 'bump_caps')
+
+
 def _derive_panel_recommendation(
     ask: Mapping[str, Any],
     *,
@@ -587,10 +607,23 @@ def _derive_panel_recommendation(
     title: str,
     question: str,
 ) -> dict[str, Any]:
+    what_changes = _clean_panel_ask_text(
+        structural_fields.get('what_changes')
+        or (raw_ctx.get('what_changes') if isinstance(raw_ctx, Mapping) else ''),
+        title=title,
+    )
+    why_extend = _clean_panel_ask_text(
+        structural_fields.get('why_extend_over_alternatives')
+        or (raw_ctx.get('why_extend_over_alternatives') if isinstance(raw_ctx, Mapping) else ''),
+        title=title,
+    )
+
     existing = ask.get('recommendation')
     if isinstance(existing, Mapping):
         ex_label = _clean_panel_ask_text(existing.get('label'), title=title)
         ex_why = _clean_panel_ask_text(existing.get('why'), title=title)
+        ex_what = _clean_panel_ask_text(existing.get('what_changes'), title=title) or what_changes
+        ex_why_ext = _clean_panel_ask_text(existing.get('why_extend_over_alternatives'), title=title) or why_extend
         if ex_label and ex_why:
             ex_cid = str(existing.get('choice_id') or '').strip() or None
             ex_act = str(existing.get('action') or '').strip()
@@ -600,12 +633,17 @@ def _derive_panel_recommendation(
                     ex_act = str((hit or {}).get('choice_action') or (hit or {}).get('action') or 'decide')
                 else:
                     ex_act = 'release' if card_id else 'answer'
-            return {
+            rec_dict: dict[str, Any] = {
                 'choice_id': ex_cid,
                 'label': ex_label,
-                'why': ex_why,
+                'why': ex_why_ext if (ex_why_ext and ex_act in ('retry', 'raise_caps')) else ex_why,
                 'action': ex_act,
             }
+            if ex_what:
+                rec_dict['what_changes'] = ex_what
+            if ex_why_ext:
+                rec_dict['why_extend_over_alternatives'] = ex_why_ext
+            return rec_dict
 
     ctx_reason = (
         str(raw_ctx.get('recommendation_reason') or raw_ctx.get('reason') or '').strip()
@@ -635,10 +673,32 @@ def _derive_panel_recommendation(
         if picked is None:
             picked = next((c for c in choices if '(recommended)' in c['label'].lower()), None)
         if picked is None:
-            picked = choices[0]
+            if (
+                _is_extension_choice_dict(choices[0])
+                and not why_extend
+                and not what_changes
+                and not eff_reason
+            ):
+                release_alt = next(
+                    (
+                        c for c in choices
+                        if c['id'].lower() in ('release', 'release_guidance')
+                        or str(c.get('choice_action') or c.get('action') or '').lower() == 'release'
+                    ),
+                    None,
+                )
+                if release_alt is not None:
+                    picked = release_alt
+                    if not eff_reason:
+                        eff_reason = 'No change since the last run was recorded — release with guidance rather than restarting unchanged.'
+            if picked is None:
+                picked = choices[0]
 
+        is_ext = _is_extension_choice_dict(picked)
         why = (
-            eff_reason
+            (why_extend if is_ext else '')
+            or eff_reason
+            or why_extend
             or _clean_panel_ask_text(picked.get('reason'), title=title)
             or _clean_panel_ask_text(picked.get('consequence'), title=title)
             or _clean_panel_ask_text(picked.get('explain'), title=title)
@@ -649,12 +709,17 @@ def _derive_panel_recommendation(
             or 'Recommended option to unblock waiting work.'
         )
         act = str(picked.get('choice_action') or picked.get('action') or 'decide').strip() or 'decide'
-        return {
+        out_rec: dict[str, Any] = {
             'choice_id': picked['id'],
             'label': picked['label'],
             'why': str(why).strip(),
             'action': act,
         }
+        if what_changes:
+            out_rec['what_changes'] = what_changes
+        if why_extend:
+            out_rec['why_extend_over_alternatives'] = why_extend
+        return out_rec
 
     ask_kind_norm = str(structural_fields.get('ask_kind') or '').strip().lower()
     is_handson = ask_kind_norm in ('physical_step', 'user_terminal')
@@ -710,6 +775,7 @@ def to_panel_request(
     hr = meta.get('human_request') if isinstance(meta.get('human_request'), Mapping) else {}
 
     structural_fields: dict[str, Any] = {}
+    raw_ctx = ask.get('context') if isinstance(ask.get('context'), Mapping) else hr.get('context')
     for k in (
         'ask_kind',
         'situation',
@@ -717,13 +783,16 @@ def to_panel_request(
         'why_human',
         'if_skipped',
         'recommended_choice_id',
+        'what_changes',
+        'why_extend_over_alternatives',
         'unblock_effect',
         'archive_effect',
     ):
         raw_val = ask.get(k) if ask.get(k) is not None else hr.get(k)
+        if raw_val is None and isinstance(raw_ctx, Mapping):
+            raw_val = raw_ctx.get(k)
         if isinstance(raw_val, str) and raw_val.strip():
             structural_fields[k] = raw_val.strip()
-    raw_ctx = ask.get('context') if isinstance(ask.get('context'), Mapping) else hr.get('context')
     if isinstance(raw_ctx, Mapping) and raw_ctx:
         structural_fields['context'] = dict(raw_ctx)
     if isinstance(ask.get('brief'), Mapping):
@@ -798,6 +867,8 @@ def to_panel_request(
                 situation=structural_fields.get('situation', ''),
                 tried=structural_fields.get('tried', ''),
                 why_human=structural_fields.get('why_human', ''),
+                what_changes=structural_fields.get('what_changes', ''),
+                why_extend_over_alternatives=structural_fields.get('why_extend_over_alternatives', ''),
                 if_skipped=structural_fields.get('if_skipped', ''),
                 worker_session_id=worker_session_id,
                 wip_branch=wip_branch,

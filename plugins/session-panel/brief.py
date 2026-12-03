@@ -146,6 +146,8 @@ _V1_TOP_LEVEL_KEYS = (
     "tried",
     "if_skipped",
     "recommended_choice_id",
+    "what_changes",
+    "why_extend_over_alternatives",
     "unblock_effect",
     "archive_effect",
 )
@@ -183,6 +185,8 @@ def render_structured_brief_markdown(
     situation: str = "",
     tried: str = "",
     why_human: str = "",
+    what_changes: str = "",
+    why_extend_over_alternatives: str = "",
     if_skipped: str = "",
     worker_session_id: str = "",
     wip_branch: str = "",
@@ -197,6 +201,10 @@ def render_structured_brief_markdown(
         sections.append(fallback_body.strip())
     if tried.strip():
         sections.append(f"**What was tried**\n{tried.strip()}")
+    if what_changes.strip():
+        sections.append(f"**What changes next run**\n{what_changes.strip()}")
+    if why_extend_over_alternatives.strip():
+        sections.append(f"**Why extend vs alternatives**\n{why_extend_over_alternatives.strip()}")
     if why_human.strip():
         sections.append(f"**Why human decision is needed**\n{why_human.strip()}")
     if if_skipped.strip():
@@ -257,11 +265,17 @@ def _project_v1_structural(
     ctx_raw = request.get("context") if isinstance(request.get("context"), dict) else hr.get("context")
     context_obj = dict(ctx_raw) if isinstance(ctx_raw, dict) else {}
     ws_info = _extract_working_session_info(request, hr)
+    what_changes = _pick_str("what_changes") or _flat(str(context_obj.get("what_changes") or ""))
+    why_extend = (
+        _pick_str("why_extend_over_alternatives")
+        or _flat(str(context_obj.get("why_extend_over_alternatives") or ""))
+    )
 
     rec_cid = _pick_str("recommended_choice_id") or str(context_obj.get("recommended_choice_id") or "").strip()
     rec_reason = (
         _pick_str("recommendation_reason")
         or _flat(str(context_obj.get("recommendation_reason") or context_obj.get("reason") or ""))
+        or why_extend
     )
 
     projected_options: list[dict] = []
@@ -345,6 +359,8 @@ def _project_v1_structural(
         "why_you": only_you,
         "only_you": only_you,
         "tried": tried,
+        "what_changes": what_changes,
+        "why_extend_over_alternatives": why_extend,
         "if_skipped": if_skipped,
         "unblock_effect": unblock_effect,
         "archive_effect": archive_effect,
