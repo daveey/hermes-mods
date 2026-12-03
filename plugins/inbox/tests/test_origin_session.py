@@ -1,6 +1,6 @@
 """A card records the chat that posted it (``origin_session``), so a consumer can tell which chat owns it.
 
-Incident: a chat made a Bluesky reply-draft card, then also asked "press Post" as a chat step. user-steps
+Incident: a chat made a Bluesky reply-draft card, then also asked "press Post" as a chat step. Consumers
 could only link that step to the card by words in its title, because the card did not say which chat
 made it. The posting chat's id comes from the terminal's per-command ``HERMES_SESSION_ID`` (the
 ``hermes inbox post`` CLI and scripts importing the store) or the tool call's session.

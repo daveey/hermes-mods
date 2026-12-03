@@ -26,11 +26,11 @@ def test_request_capture_once_per_batch_and_new_pass_refreshes(tmp_path):
     r = reader(tmp_path)
     calls = []
 
-    def capture(home, scopes):
+    def capture(scopes):
         calls.append(scopes)
         return {sid: [{'title': str(len(calls))}] for sid in scopes}
 
-    r._user_step_api = lambda: SimpleNamespace(panel_requests_many=capture)
+    r._aurora_requests_many = capture
     for version in ('1', '2'):
         with r.batch(['left', 'right']):
             first = r.user_step_requests('left', ['left', 'parent'])
@@ -50,7 +50,7 @@ def test_failed_capture_is_not_certified_or_retried_per_session(tmp_path):
         calls.append(1)
         raise RuntimeError('source unavailable')
 
-    r._user_step_api = lambda: SimpleNamespace(panel_requests_many=capture)
+    r._aurora_requests_many = capture
     with r.batch(['left', 'right']):
         for sid in ('left', 'right'):
             with pytest.raises(RuntimeError, match='source unavailable'):

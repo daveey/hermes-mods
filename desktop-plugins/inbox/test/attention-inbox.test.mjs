@@ -665,3 +665,148 @@ test('vet regression guards: button Enter isolation, choice_action filter, recom
 
   store.dispose()
 })
+
+test('signal hygiene: cross-gateway global dedup and clean non-repetitive open ask normalization', async () => {
+  const items = m.mergeItems([
+    { gateway: 'hermes-hub', profile: 'default', items: [{ session_id: 'dm-1', key: 'x-dm:42', updated_at: 20 }] },
+    { gateway: 'local', profile: 'default', items: [{ session_id: 'dm-1', key: 'x-dm:42', updated_at: 20 }] },
+    { gateway: 'mac-mini', profile: 'default', items: [{ session_id: 'dm-1', key: 'x-dm:42', updated_at: 20 }] }
+  ])
+  assert.equal(items.length, 1, 'same item key across 3 gateways must dedupe globally to 1')
+  assert.equal(items[0].gateway, 'hermes-hub')
+
+  const social = m.mergeSocialSessions([
+    { gateway: 'hermes-hub', profile: 'default', social_sessions: [{ session_id: 'soc-1', updated_at: 20 }] },
+    { gateway: 'local', profile: 'default', social_sessions: [{ session_id: 'soc-1', updated_at: 20 }] },
+    { gateway: 'mac-mini', profile: 'default', social_sessions: [{ session_id: 'soc-1', updated_at: 20 }] }
+  ])
+  assert.equal(social.length, 1, 'same social session_id across 3 gateways must dedupe globally to 1')
+
+  const merged = m.buildAttentionItems({
+    asks: [
+      {
+        card_id: 't_clean_1',
+        gateway: 'hermes-hub',
+        ask_kind: 'decision',
+        title: 'Restore safe hub dashboard promotion blocked by lanes_fleet_sanity 404',
+        question: 'Owning-session repo coordination required, decide PR5101 supersession.',
+        why_human: 'Hold (human_decision) requires human action.',
+        choices: [],
+        recommendation: {
+          choice_id: null,
+          label: 'Restore safe hub dashboard promotion blocked by lanes_fleet_sanity 404',
+          why: 'Required human step to unblock waiting work.',
+          action: 'answer'
+        },
+        scope: {
+          markdown: 'Owning-session repo coordination required, decide **PR5101** supersession.\n\n**Working session**\n`card_sess_t_clean_1`'
+        },
+        peek_messages: [
+          { role: 'assistant', content: 'Verified PR #5107 restored lanes; PR #5101 still needs coordination.' }
+        ]
+      }
+    ]
+  })
+  assert.equal(merged.length, 1)
+  const entry = merged[0]
+  assert.equal(entry.recommended.action, 'open_nuance')
+  assert.equal(entry.recommended.label, 'Reply with guidance', 'must not repeat card title as recommendation label')
+  assert.doesNotMatch(entry.recommended.why, /Required human step|requires human action/i)
+  assert.doesNotMatch(entry.situation, /\*\*Working session\*\*/i)
+  assert.doesNotMatch(entry.situation, /\*\*PR5101\*\*/)
+  assert.match(entry.tried, /Verified PR #5107 restored lanes/, 'extracts concise peek assistant summary instead of boilerplate')
+
+  // Clicking Reply with guidance (or pressing Enter) opens inline nuance input instead of submitting card title!
+  host.activeConnectionId = () => 'hermes-hub'
+  host.state.gateways = { get: () => [{ id: 'hermes-hub', kind: 'ssh' }] }
+  const decideBodies = []
+  const store = m.createStore({
+    rest: async (path, opts) => {
+      if (path === '/items') return { items: [], asks: [], asks_ok: true, social_sessions: [] }
+      if (path.startsWith('/decide')) { decideBodies.push(opts.body); return { ok: true } }
+      return {}
+    }
+  })
+  const openOk = await store.decideAsk(entry, entry.recommended)
+  assert.equal(openOk, true)
+  assert.equal(decideBodies.length, 0, 'open_nuance must open inline input rather than posting card title as answer')
+  assert.equal(store.$nuanceDraft.get()?.uid, entry.uid)
+
+  const submitOk = await store.decideAsk(entry, { id: 'answer', action: 'answer', answerText: 'Supersede PR5101 cleanly' })
+  assert.equal(submitOk, true)
+  assert.equal(decideBodies.length, 1)
+  assert.equal(decideBodies[0].choiceId, 'answer')
+  assert.equal(decideBodies[0].choiceAction, undefined)
+  assert.equal(decideBodies[0].answerText, 'Supersede PR5101 cleanly')
+
+  // Primary social/proposal action must not duplicate as a secondary button in the action bar
+  assert.equal(m.mergeItems(null).length, 0)
+  const dmEntry = m.buildAttentionItems({
+    items: [
+      {
+        session_id: 'dm-dup-btn',
+        gateway: 'hermes-hub',
+        type: 'x-dm',
+        title: 'X DM from @alice',
+        fields: { option_1: 'Reply 1', option_2: 'Reply 2', text: 'Hi' },
+        recommended: { id: 'send_1', label: 'Send option 1', why: 'Best fit' },
+        actions: [
+          { id: 'send_1', label: 'Send option 1', kind: 'prompt' },
+          { id: 'send_2', label: 'Send option 2', kind: 'prompt' },
+          { id: 'alternatives', label: 'Three new options', kind: 'prompt', keep_in_inbox: true },
+          { id: 'done', label: 'Skip', kind: 'resolve' }
+        ],
+        updated_at: 200
+      }
+    ]
+  })[0]
+  store.$items.set([dmEntry.raw])
+  const cardTree = render(m.AttentionCardDetail({ store, entry: dmEntry }))
+  const send1Btns = all(cardTree, n => n && n.type === 'button' && /Send option 1/.test(text(n)))
+  assert.equal(send1Btns.length, 1, 'primary Send option 1 button must appear once, not twice')
+
+  // Section keeps Open Attention Inbox reachable even at 0 items (e.g. when sidebar.nav is hidden)
+  const navCalls = []
+  host.navigate = p => navCalls.push(p)
+  host.state.focusedStoredSessionId = host.state.focusedStoredSessionId || { get: () => null }
+  store.$items.set([])
+  store.$asks.set([])
+  store.$socialSessions.set([])
+  const emptySec = render(m.Section({ store }))
+  const openRow = all(emptySec, n => n.type === 'SidebarSectionRow' && n.props?.label === 'Open Attention Inbox')[0]
+  assert.ok(openRow, 'Open Attention Inbox row must render even when empty')
+  openRow.props.onSelect()
+  assert.deepEqual(navCalls, ['/attention'])
+
+  // Progressive refresh(): fast gateway publishes immediately without waiting for slow/hung secondary gateways
+  host.activeConnectionId = () => 'fast-gw'
+  host.state.gateways = { get: () => [{ id: 'fast-gw', kind: 'ssh' }, { id: 'hung-gw', kind: 'ssh' }] }
+  let releaseHung
+  const progStore = m.createStore({
+    refreshTimeoutMs: 60,
+    rest: (path, opts = {}) => {
+      if (path === '/items' && opts.connectionId === 'hung-gw') {
+        return new Promise(r => { releaseHung = r }) // never settles within timeoutMs
+      }
+      if (path === '/items') {
+        return Promise.resolve({
+          items: [{ session_id: 'fast-dm', key: 'x-dm:fast', type: 'x-dm', title: 'Fast DM', updated_at: 10 }],
+          asks: [{ ask_id: 'ask-fast', title: 'Fast decision', created_at: 20 }],
+          asks_ok: true,
+          social_sessions: []
+        })
+      }
+      return Promise.resolve({ ok: true })
+    }
+  })
+  const refPromise = progStore.refresh()
+  await sleep(15)
+  assert.equal(progStore.$attention.get().length, 2, 'fast gateway asks+items appear immediately before slow gateway finishes')
+  await refPromise
+  assert.equal(progStore.$asksHealthy.get()['fast-gw'], true)
+  assert.equal(progStore.$asksHealthy.get()['hung-gw'], false)
+  releaseHung?.({ items: [] })
+  progStore.dispose()
+
+  store.dispose()
+})

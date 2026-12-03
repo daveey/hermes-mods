@@ -1,7 +1,7 @@
 """This turn's tool log must survive a plugin reload in the middle of the turn (self-heal agent-85e085f99e).
 
 hermes-sync's mods-reload force-reloads every plugin in a running gateway/serve when any linked plugin changes
-(16:06:52-16:07:01 UTC on 2026-11-14 it reloaded for a user-steps README edit). The manager purges ask-gate's
+(16:06:52-16:07:01 UTC on 2026-11-14 it reloaded for a sibling plugin README edit). The manager purges ask-gate's
 package and re-executes it, so a module-level TurnLog started empty, pre_llm_call (which would refill nothing
 anyway) does not run again until the next turn, and every explicit human_request of the rest of the turn was
 refused as "human_request.evidence matches no tool call made this turn" although the turn had made the calls.

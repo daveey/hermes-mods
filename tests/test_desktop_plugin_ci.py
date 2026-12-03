@@ -102,15 +102,11 @@ class DesktopPluginCI(unittest.TestCase):
         self.assertEqual(uncollected_node_tests(found, ci_node_globs(self.text)), [],
                          'move these into desktop-plugins/<n>/test/ so node-tests runs them')
 
-    def test_retired_legacy_panels_are_removed_and_marked_retired(self):
-        self.assertFalse((ROOT / 'desktop-plugins/blocked-panel').exists(),
-                         'legacy desktop-plugins/blocked-panel must remain removed')
-        self.assertFalse((ROOT / 'desktop-plugins/user-steps').exists(),
-                         'legacy desktop-plugins/user-steps must remain removed')
-        for legacy in ('blocked-panel', 'user-steps'):
-            manifest = (ROOT / 'plugins' / legacy / 'plugin.yaml').read_text(encoding='utf-8')
-            self.assertRegex(manifest, r'(?m)^retired:\s*session-panel\s*$',
-                             f'plugins/{legacy}/plugin.yaml must stay retired in favor of session-panel')
+    def test_retired_legacy_panels_are_removed_everywhere(self):
+        for kind in ('desktop-plugins', 'plugins'):
+            for legacy in ('blocked-panel', 'user-steps'):
+                self.assertFalse((ROOT / kind / legacy).exists(),
+                                 f'legacy {kind}/{legacy} must remain removed')
         with tempfile.TemporaryDirectory() as tmp:
             t = Path(tmp)
             bin_dir = t / 'bin'
@@ -123,8 +119,8 @@ class DesktopPluginCI(unittest.TestCase):
             home = t / 'hermes_home'
             (home / 'plugins').mkdir(parents=True)
             (home / 'desktop-plugins').mkdir(parents=True)
-            (home / 'plugins' / 'blocked-panel').symlink_to(ROOT / 'plugins' / 'blocked-panel')
-            (home / 'plugins' / 'user-steps').symlink_to(ROOT / 'plugins' / 'user-steps')
+            (home / 'plugins' / 'blocked-panel').symlink_to(t / 'nonexistent-plugin-bp')
+            (home / 'plugins' / 'user-steps').symlink_to(t / 'nonexistent-plugin-us')
             (home / 'desktop-plugins' / 'blocked-panel').symlink_to(t / 'nonexistent-bp')
             (home / 'desktop-plugins' / 'user-steps').symlink_to(t / 'nonexistent-us')
             (home / 'desktop-plugins' / 'dangling-old').symlink_to(t / 'nonexistent-dangling')

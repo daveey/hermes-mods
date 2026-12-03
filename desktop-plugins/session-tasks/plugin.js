@@ -28,7 +28,7 @@
  * changed (`subagent.start` / `.complete`, a `terminal` / `process_manage` tool call finishing, a `status.update` of
  * kind `process`, the turn's `message.complete`), when the socket reconnects (`gateway.ready`, the gateway state, a
  * moved work-source epoch), on a new runtime or chat, after a failed read, and otherwise every 15 s (RPC_FALLBACK_MS).
- * blocked-panel takes this plugin's lineage and raw kanban rows (`kanbanRows`) instead of reading them again.
+ * Exposes this plugin's lineage and raw kanban rows (`kanbanRows`) for sibling plugins via `window.__sessionTasks`.
  * Known-owner kanban chips open the qualified Kanban drawer (never ambient
  * task mentions); unresolved owners are non-clickable. A machine chip opens the
  * Compute Rentals status-bar popover. Hover any chip for the full title.
@@ -935,8 +935,7 @@ function retainModelDisplay(chips, previous) {
 }
 
 // The raw `/api/session-kanban-tasks` rows of the last authoritative answer per (owner route, lineage), from this
-// plugin's own read or a trusted feed bundle. blocked-panel reads the same list for the same chat every 10 s; it
-// takes these rows instead while they are current (kanbanRows) and reads for itself otherwise. Memory only.
+// plugin's own read or a trusted feed bundle, exposed via `kanbanRows` while current. Memory only.
 export const ROWS_FRESH_MS = 15_000 // one KANBAN_POLL_MS plus slack: a visible strip re-reads every 10 s
 const ROWS_MAX = 100
 const rowsCache = new Map()
@@ -1514,8 +1513,8 @@ export function Chip({ chip: rawChip, now }) {
 
 export function subscribeDecisionChanges(fn, target = window) {
   // Subscribe to the stable window, not a replaceable plugin incarnation.
-  target.addEventListener('hermes:user-steps-changed', fn)
-  return () => target.removeEventListener('hermes:user-steps-changed', fn)
+  target.addEventListener('hermes:decision-changes', fn)
+  return () => target.removeEventListener('hermes:decision-changes', fn)
 }
 
 const ACTIVITY_LABEL = {

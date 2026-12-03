@@ -44,7 +44,7 @@ def test_missing_parent_creation_is_an_immediate_watch_event(tmp_path):
     if not w.ok or w._libc is None:
         w.close()
         pytest.skip('inotify only')
-    db = tmp_path / 'late-profile' / 'user-steps' / 'actions.sqlite3'
+    db = tmp_path / 'late-profile' / 'kanban' / 'tasks.sqlite3'
     try:
         w.set_paths([db])
         assert not w.wait(0.01)
@@ -110,7 +110,7 @@ def test_missing_sources_remain_in_watch_inventory(tmp_path):
     assert board in paths and shadow in paths
     assert tmp_path / 'origin-ledger.db' in paths
     assert r.state_db() in paths
-    assert tmp_path / 'user-steps' / 'actions.sqlite3' in paths
+    assert tmp_path / 'user-steps' / 'actions.sqlite3' not in paths
 
 
 def test_inventory_directory_entry_changes_rearm_without_content_polling(tmp_path):

@@ -6,7 +6,6 @@ import pytest
 from test_core_readers import api, board, kanban_db, readers_for as core_readers_for
 from test_feed import feedmod
 from test_snapshot_acquisition import acquisition
-from test_partial_projection_core import action_core
 
 
 def readers_for(api, path, monkeypatch):
@@ -17,22 +16,28 @@ def readers_for(api, path, monkeypatch):
 
 
 @pytest.mark.parametrize('retirement', ['withdraw', 'deleted_session', 'approve'])
-def test_all_route_cutover_retains_real_current_actionstore_and_consent(acquisition, tmp_path, monkeypatch, retirement):
+def test_all_route_cutover_retains_real_current_aurora_ask_and_consent(acquisition, tmp_path, monkeypatch, retirement):
     import uuid
     from hermes_state import SessionDB
     r, cap, m, source, store, conn = acquisition
     monkeypatch.setattr(r, 'external_capture', strict_empty)
     db = SessionDB(db_path=tmp_path / 'state.db')
     db.create_session('S', 'desktop')
-    core = action_core()
-    owner, rid = core.server_owner('S'), str(uuid.uuid4())
-    actions = core.ActionStore()
-    actions.create(owner, dict(schemaVersion=2, owner=dict(owner), requestId=rid, revision=1,
+    owner = {'gatewayId': 'local-test', 'profile': 'default', 'storedSessionId': 'S'}
+    rid = str(uuid.uuid4())
+    active_ask = dict(
+        schemaVersion=2, target='aurora', ask_id=rid, session_id='S',
+        owner=dict(owner), requestId=rid, revision=1,
         kind='approval', title='Authorize the precise fixture scope',
         scope=dict(markdown='Only change example.py.', complete=True, sourceRefs=[]),
         limits=[dict(key='cost', value='0', permissionRequired=True)], exclusions=['No network changes'],
         outcomes=dict(approve='Authorize only this scope', revise='Keep blocked', decline='Cancel'),
-        choices=[dict(id=e, label=e.title(), effect=e) for e in ('approve', 'revise', 'decline')], aliases=[], state='open'))
+        choices=[dict(id=e, label=e.title(), effect=e) for e in ('approve', 'revise', 'decline')],
+        aliases=[], state='open',
+    )
+    store_asks = [active_ask]
+    monkeypatch.setattr(r, '_aurora_requests_for_session', lambda s, lin: [dict(x) for x in store_asks] if s == 'S' else [])
+    monkeypatch.setattr(r, '_aurora_requests_many', lambda lins: {s: ([dict(x) for x in store_asks] if s == 'S' else []) for s in lins})
     task = kanban_db.create_task(conn, title='Unstarted board work', session_id='S')
     f = feedmod.Feed(r, emit=lambda _: None)
     f.watch(['S'])
@@ -46,7 +51,7 @@ def test_all_route_cutover_retains_real_current_actionstore_and_consent(acquisit
         base = f.bundles['S']['bundle']
         ask = next(row for row in base['model']['sections']['needs_you'] if row.get('request_id') == rid)
         assert ask['options'] and base['requests'][0]['requestId'] == rid
-        assert actions.get(owner, rid)['state'] == 'open' and not actions.get(owner, rid).get('resolution'), 'board acquisition executed consent'
+        assert store_asks[0]['state'] == 'open' and not store_asks[0].get('resolution'), 'board acquisition executed consent'
         original_inputs = r.panel_inputs
         def held_inputs(*args):
             value = original_inputs(*args)
@@ -58,12 +63,12 @@ def test_all_route_cutover_retains_real_current_actionstore_and_consent(acquisit
         caller.start()
         assert read_entered.wait(2)
         if retirement == 'withdraw':
-            core.withdraw_request(actions, None, owner, rid, by='agent', reason='fixture request is moot')
+            store_asks[:] = [{**active_ask, 'state': 'withdrawn'}]
         elif retirement == 'deleted_session':
             assert db.delete_session('S')
         else:
-            operation = actions.decide(owner, dict(requestId=rid, expectedRevision=1, choiceId='approve',
-                idempotencyKey=str(uuid.uuid4())))['operation']
+            operation = {'operationId': str(uuid.uuid4()), 'intent': {'executionAuthorized': True}, 'dispatchState': 'pending'}
+            store_asks[:] = [{**active_ask, 'state': 'resolved', 'resolution': {'choiceId': 'approve', 'revision': 1}}]
             assert operation['intent']['executionAuthorized'] and operation['dispatchState'] == 'pending'
         f.refresh_decisions()
         current = f.bundles['S']['bundle']['requests']
@@ -82,9 +87,9 @@ def test_all_route_cutover_retains_real_current_actionstore_and_consent(acquisit
         assert not value['model']['sections']['running'] and 'S' in f._decision_failures
         if retirement == 'approve':
             assert operation is not None
-            assert actions.operation(owner, oid=operation['operationId'])['operation']['dispatchState'] == 'pending'
+            assert operation['dispatchState'] == 'pending' and store_asks[0]['state'] == 'resolved'
         elif retirement == 'withdraw':
-            assert actions.get(owner, rid)['state'] == 'withdrawn'
+            assert store_asks[0]['state'] == 'withdrawn'
     finally:
         read_release.set()
         if caller is not None:

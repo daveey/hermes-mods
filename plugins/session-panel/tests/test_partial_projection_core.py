@@ -130,33 +130,27 @@ def test_real_terminal_immediately_after_old_pin_cannot_be_revived_by_later_seq(
     assert not f.bundles['S']['bundle']['model']['sections']['waiting']
 
 
-def action_core():
-    path = Path(__file__).resolve().parents[2] / 'user-steps' / 'core.py'
-    name = '_b2a_real_action_store'
-    if name not in sys.modules:
-        spec = importlib.util.spec_from_file_location(name, path)
-        mod = importlib.util.module_from_spec(spec)
-        sys.modules[name] = mod
-        spec.loader.exec_module(mod)
-    return sys.modules[name]
-
-
 @pytest.mark.parametrize('retirement', ['withdraw', 'deleted_session', 'approve'])
-def test_real_current_actionstore_cannot_be_revived_or_errors_cleared_by_board(acquisition, tmp_path, monkeypatch, retirement):
+def test_retired_aurora_ask_cannot_be_revived_or_errors_cleared_by_board(acquisition, tmp_path, monkeypatch, retirement):
     from hermes_state import SessionDB
     r, cap, m, source, store, conn = acquisition
     db = SessionDB(db_path=tmp_path / 'state.db')
     db.create_session('S', 'desktop')
-    core = action_core()
-    owner = core.server_owner('S')
-    actions = core.ActionStore()
+    owner = {'gatewayId': 'local-test', 'profile': 'default', 'storedSessionId': 'S'}
     rid = str(uuid.uuid4())
-    actions.create(owner, dict(schemaVersion=2, owner=dict(owner), requestId=rid, revision=1,
+    active_ask = dict(
+        schemaVersion=2, target='aurora', ask_id=rid, session_id='S',
+        owner=dict(owner), requestId=rid, revision=1,
         kind='approval', title='Authorize exactly the synthetic scope',
         scope=dict(markdown='Only change example.py; run the tests.', complete=True, sourceRefs=[]),
         limits=[dict(key='cost', value='0', permissionRequired=True)], exclusions=['No network changes'],
         outcomes=dict(approve='Authorize this scope only', revise='Keep blocked', decline='Cancel'),
-        choices=[dict(id=e, label=e.title(), effect=e) for e in ('approve', 'revise', 'decline')], aliases=[], state='open'))
+        choices=[dict(id=e, label=e.title(), effect=e) for e in ('approve', 'revise', 'decline')],
+        aliases=[], state='open',
+    )
+    store_asks = [active_ask]
+    monkeypatch.setattr(r, '_aurora_requests_for_session', lambda s, lin: [dict(x) for x in store_asks] if s == 'S' else [])
+    monkeypatch.setattr(r, '_aurora_requests_many', lambda lins: {s: ([dict(x) for x in store_asks] if s == 'S' else []) for s in lins})
     chat = m.ChatKey('fixture', 'default', 'S')
     store.register([m.Watch(chat, '', ('S',), 0)])
     task = kanban_db.create_task(conn, title='Board work', session_id='S')
@@ -171,14 +165,11 @@ def test_real_current_actionstore_cannot_be_revived_or_errors_cleared_by_board(a
         assert f.bundles['S']['bundle']['model']['sections']['needs_you']
         old_base = f.bundles['S']['bundle']
         if retirement == 'withdraw':
-            core.withdraw_request(actions, None, owner, rid, by='agent', reason='fixture scope is moot')
+            store_asks[:] = [{**active_ask, 'state': 'withdrawn'}]
         elif retirement == 'deleted_session':
             assert db.delete_session('S')
         else:
-            operation = actions.decide(owner, dict(requestId=rid, expectedRevision=1, choiceId='approve',
-                idempotencyKey=str(uuid.uuid4())))['operation']
-            assert operation['intent']['executionAuthorized']
-            assert operation['dispatchState'] == 'pending'
+            store_asks[:] = [{**active_ask, 'state': 'resolved', 'resolution': {'choiceId': 'approve', 'revision': 1}}]
         current = r.decision_inputs('S', ['S'])
         f._publish({'S': {**old_base, **current, 'canonical_seq': 50}}, canonical_only=True)
         assert not f.bundles['S']['bundle']['model']['sections']['needs_you']

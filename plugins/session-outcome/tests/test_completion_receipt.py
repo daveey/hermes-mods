@@ -40,12 +40,14 @@ def test_unsupported_loaded_core_refuses_before_declaration(plugin, monkeypatch,
 
 @pytest.mark.parametrize("kind", ["wait", "decide"])
 def test_receipt_on_non_done_refused_before_side_effects(plugin, monkeypatch, kind):
-    monkeypatch.setattr(plugin, "_user_steps", lambda: pytest.fail("must not create decisions"))
+    calls = []
+    monkeypatch.setattr(plugin, "_outcome_api", lambda: SimpleNamespace(declare_outcome=lambda *a: calls.append(a)))
     args = {"kind": kind, "completion_receipt": receipt(), "on": [{"kind": "time", "id": "later"}],
             "items": [{"question": "Choose", "choices": [{"label": "A", "value": "a"}, {"label": "B", "value": "b"}]}]}
     result = json.loads(plugin.handle(args, session_id="chat"))
     assert not result["ok"]
     assert "completion_receipt" in result["error"]
+    assert not calls
 
 
 def test_schema_exposes_bounded_receipt(plugin):

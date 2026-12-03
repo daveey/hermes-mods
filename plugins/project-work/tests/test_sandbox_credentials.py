@@ -209,7 +209,7 @@ def test_real_core_config_credential_file_mounts_profile_env(monkeypatch, real_c
     (home / 'config.yaml').write_text("terminal:\n  credential_files: ['.env']\n")
     # Precondition: core before 7b1217bdee6 (the alpha-askeve runtime's) bind-mounts it (the RED route);
     # later core skips it itself. The gate refuses on both, and the skill route refuses it on both.
-    expected = [] if hasattr(cf, '_is_read_denied') else ['/root/.hermes/.env']
+    expected = [] if (hasattr(cf, '_is_read_denied') or hasattr(cf, '_read_guard_allows_mount')) else ['/root/.hermes/.env']
     assert [m['container_path'] for m in cf.get_credential_file_mounts()] == expected
     assert cf.register_credential_file('.env') is False
     with pytest.raises(PermissionError, match=r'forbids terminal\.credential_files: \.env$'):

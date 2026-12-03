@@ -1464,7 +1464,7 @@ def pre_tool_call(tool_name: str = "", args: Any = None, session_id: str = "", *
         return None
 
 
-# action_request (user-steps) publishes an approval/choice card directly, so it is an explicit ask like a blocked
+# action_request publishes an approval/choice card directly, so it is an explicit ask like a blocked
 # card. Held at most twice per (session, title): the third identical publish passes, so a wrong verdict on a real
 # new decision costs two nudges, never a silent wait.
 _AR_HELD: dict[tuple[str, str], int] = {}

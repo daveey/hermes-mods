@@ -89,7 +89,7 @@ def assert_core_mounts(cf, expected):
     bind-mounts a master store listed in terminal.credential_files; core from 7b1217bdee6 on skips it
     via _is_read_denied. The gate must refuse on both, so the precondition follows the core in use."""
     mounts = core_mounts(cf)
-    if hasattr(cf, '_is_read_denied'):
+    if (hasattr(cf, '_is_read_denied') or hasattr(cf, '_read_guard_allows_mount')):
         assert mounts == {}
     elif isinstance(expected, dict):
         assert mounts == expected

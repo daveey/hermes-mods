@@ -67,13 +67,10 @@ def test_a_busy_lane_cannot_delay_a_published_read(api, monkeypatch):
 
 
 def test_decision_refresh_route_publishes_compact_canonical_model_and_releases_reader(api, monkeypatch):
-    steps = load('_spf_interactive_steps_api', HERE.parents[2] / 'user-steps' / 'dashboard' / 'plugin_api.py')
     released = []
     BaseReaders = api.CoreReaders
 
     class InteractiveReaders(BaseReaders):
-        _user_step_api = staticmethod(lambda: steps)
-
         def decision_inputs(self, session, lineage):
             return {'outcome_json': None, 'requests': []}
 

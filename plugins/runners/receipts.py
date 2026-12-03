@@ -1,6 +1,6 @@
 """Read-only verification of a recorded user decision (action_request receipt) for a repair chat.
 
-A relayed "David approved this" is a chat claim and is never evidence. A recorded decision is: the user-steps
+A relayed "David approved this" is a chat claim and is never evidence. A recorded decision is: the action
 store holds the operation (effect, executionAuthorized, frozen request scope). This module only READS it, with a
 read-only SQLite connection, and answers: does that receipt authorize management operations for this repair's
 subject, and which ones. It cannot create, change or consume a decision, and it never executes anything.
@@ -66,39 +66,11 @@ def _names_subject(markdown, names):
 
 
 def _ro_connect(path, timeout=5):
-    """Read-only open of a live WAL db (or Postgres CP bridge when Aurora user-steps is active)."""
+    """Read-only open of a live WAL db; fails closed when Aurora receipt enforcement is active."""
     try:
-        import importlib.util
-        bridge_path = Path(__file__).resolve().parents[1] / "user-steps" / "pg_bridge.py"
-        if bridge_path.is_file():
-            spec = importlib.util.spec_from_file_location("user_steps_pg_bridge", bridge_path)
-            if spec and spec.loader:
-                import sys as _hermes_sys, threading as _hermes_threading
-                mod = importlib.util.module_from_spec(spec)
-                _mod_name = getattr(spec, "name", None) or getattr(mod, "__name__", None) or "user_steps_pg_bridge"
-                with _hermes_sys.__dict__.setdefault("_hermes_mods_load_lock", _hermes_threading.RLock()):
-                    _prev_mod = _hermes_sys.modules.get(_mod_name)
-                    _hermes_sys.modules[_mod_name] = mod
-                    try:
-                        spec.loader.exec_module(mod)
-                    except BaseException:
-                        if _prev_mod is None:
-                            _hermes_sys.modules.pop(_mod_name, None)
-                        else:
-                            _hermes_sys.modules[_mod_name] = _prev_mod
-                        raise
-                pg = mod.open_user_steps_pg(path, read_only=True, timeout=timeout)
-                if pg is not None:
-                    return pg
-        # A present bridge may decline a path (including named profiles).
-        # Apply the Aurora fence before EVERY SQLite fallback, not just when absent.
-        # Ordinary SQLite installations need no bridge; Aurora receipts must not
-        # authorize against a stale local store when that bridge is unavailable.
         from .pg_client import _shared, is_live_runners_path
         shared = _shared()
         root = Path(os.environ.get('HERMES_HOME') or Path.home() / '.hermes')
-        # Reuse the supported live-path discovery: <home>/user-steps/actions.sqlite3 is live when
-        # <home>/runners/state.sqlite is (default home, HERMES_HOME, or a named profiles/<name> home).
         store = Path(path).expanduser().resolve()
         home = store.parent.parent
         live = store.name == 'actions.sqlite3' and store.parent.name == 'user-steps' \
@@ -114,7 +86,7 @@ def _ro_connect(path, timeout=5):
         if explicit not in shared['FALSY'] and (force or (live and primary)):
             raise sqlite3.OperationalError('receipt_bridge_unavailable')
     except Exception as exc:
-        # Bridge import/network/contract failures must never fall back to SQLite.
+        # Aurora / fence failures must never fall back to SQLite.
         raise sqlite3.OperationalError('receipt_bridge_unavailable') from exc
     uri = Path(path).resolve().as_posix()
     con = None

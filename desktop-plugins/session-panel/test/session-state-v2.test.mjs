@@ -63,7 +63,7 @@ if (available) {
    panel.resetFeedForTests(); window.localStorage.clear()
    const posts = []
    window.hermesDesktop = { api: async req => {
-     if (req.path.endsWith('/decisions')) { posts.push(req); return { operation: { operationId: 'fixture-receipt', state: 'queued' } } }
+     if (req.path === '/api/plugins/session-panel/decide') { posts.push(req); return { ok: true, state: 'delivered', ask_id: req.body?.askId || null, card_id: req.body?.cardId || null, session: req.body?.session, idempotency_key: req.body?.idempotencyKey } }
      if (req.body?.subscriber) return {}
      return { feed: 'fixture-feed', epoch: 'fixture-epoch', profile: 'default', rev: 1,
        bundles: { 'fixture-chat': { session: 'fixture-chat', model } } }
@@ -123,8 +123,8 @@ if (available) {
          // Exercise the actual mounted Panel callback, with only the transport substituted.
          await React.act(async () => buttons[0].click())
          assert.equal(posts.length, 1)
-         assert.ok(posts[0].path.includes(encodeURIComponent(request.requestId)))
-         assert.equal(posts[0].body.expectedRevision, request.revision)
+         assert.equal(posts[0].path, '/api/plugins/session-panel/decide')
+         assert.equal(posts[0].body.askId, request.requestId)
          assert.equal(posts[0].body.choiceId, row.options[0].choice_id)
          assert.equal(posts[0].connectionId, route.connectionId)
          assert.equal(posts[0].profile, request.owner.profile)

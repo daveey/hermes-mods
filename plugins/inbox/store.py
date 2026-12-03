@@ -145,6 +145,22 @@ _JUNK_KEY = re.compile(r"(?:^|[:_./-])(?:TEST|E2E|SCRATCH|PROBE|SMOKE)(?:[:_./-]
 # Shared with ask_contract._TEST_HANDLE (kept identical; test_policy_layer_also_rejects_handle_markers covers both).
 _TEST_HANDLE = re.compile(r"@(?:[\w.\-]*scratch|(?:[\w.\-]*[_.\-])?test\d*(?![A-Za-z]))", re.I)
 
+_NON_INTERACTIVE_SOCIAL_SOURCES = frozenset({
+    "cron",
+    "kanban",
+    "daemon",
+    "webhook",
+    "heartbeat",
+    "system",
+    "subagent",
+    "background",
+})
+_SOCIAL_AUTOMATION_TITLE_RE = re.compile(
+    r"^(?:bsky|bluesky|x|twitter)[-_](?:reply[-_]discovery|reply[-_]watch|daily[-_]post(?:-and-engage)?|engage|mention[-_]scan|weekly[-_]drafts)\b",
+    re.I,
+)
+_SOCIAL_MAX_IDLE_SECONDS = 14 * 86400
+
 
 def _ro_connect(path: Path, timeout: float = 5):
     """Read-only open of a live WAL db. mode=ro fails (Apple SQLite) once writers deleted -wal/-shm, so fall back
@@ -332,7 +348,7 @@ _COLUMNS = (("type", "TEXT"), ("fields_json", "TEXT"), ("actions_json", "TEXT"),
             ("outcome_value", "TEXT"), ("resolved_at", "REAL"), ("resolved_by", "TEXT"), ("outcome_task", "TEXT"),
             ("cwd_explicit", "INTEGER"), ("ask_json", "TEXT"),
             # The chat that posted the card (tool call session or the terminal's HERMES_SESSION_ID). Consumers
-            # (user-steps) use it to know which chat owns a reply-draft card. NULL = cron/no chat/legacy.
+            # use it to know which chat owns a reply-draft card. NULL = cron/no chat/legacy.
             ("origin_session", "TEXT"),  # NULL = legacy/unknown
             ("riff_count", "INTEGER NOT NULL DEFAULT 0"),
             ("last_riff_prompt", "TEXT"),
@@ -1687,6 +1703,7 @@ class Inbox:
                                 scon.close()
 
                 matched: list[tuple[float, dict[str, Any]]] = []
+                now_ts = time.time()
                 for s in cand or []:
                     if not isinstance(s, dict):
                         continue
@@ -1695,10 +1712,17 @@ class Inbox:
                         continue
                     if s.get("archived") or s.get("hidden"):
                         continue
+                    source_kind = str(s.get("source") or "").strip().lower()
+                    if source_kind in _NON_INTERACTIVE_SOCIAL_SOURCES:
+                        continue
+                    if s.get("cron_job_id") or s.get("parent_session_id"):
+                        continue
                     s_cwd = str(s.get("cwd") or "")
                     if not rt.within(s_cwd, pr_dir):
                         continue
                     title = str(s.get("title") or "").strip()
+                    if _SOCIAL_AUTOMATION_TITLE_RE.search(title):
+                        continue
                     if not rt.is_social(title=title):
                         continue
                     updated_at = float(
@@ -1708,6 +1732,24 @@ class Inbox:
                         or s.get("started_at")
                         or 0.0
                     )
+                    ats = s.get("active_turn_state")
+                    is_drafting = bool(ats is not None and str(ats).strip() not in ("", "idle"))
+                    if isinstance(s.get("unread"), bool):
+                        is_unread = s["unread"]
+                    elif s.get("last_read_at") is not None:
+                        is_unread = float(s.get("last_read_at") or 0.0) < updated_at
+                    else:
+                        is_unread = False
+                    msg_count = s.get("message_count")
+                    if msg_count is not None and int(msg_count or 0) == 0 and not is_unread and not is_drafting:
+                        continue
+                    if (
+                        updated_at > 1_000_000_000
+                        and (now_ts - updated_at) > _SOCIAL_MAX_IDLE_SECONDS
+                        and not is_unread
+                        and not is_drafting
+                    ):
+                        continue
                     matched.append((updated_at, s))
 
                 if not matched:

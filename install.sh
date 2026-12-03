@@ -57,6 +57,13 @@ place() { # src dst
 }
 
 echo "agent plugins -> $H/plugins"
+for legacy in blocked-panel user-steps; do
+  if [ -L "$H/plugins/$legacy" ]; then
+    rm "$H/plugins/$legacy"
+    echo "  $legacy: retired, removed symlink"
+  fi
+  hermes plugins disable "$legacy" >/dev/null 2>&1 || true
+done
 for d in "$M"/plugins/*/; do
   n="$(basename "$d")"
   if grep -q '^retired:' "$d/plugin.yaml" 2>/dev/null; then

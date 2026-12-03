@@ -36,9 +36,6 @@ class Reader:
 def test_presentation_reads_canonical_requests_without_reconciling(tmp_path, monkeypatch):
     events = []
     class FeedReader(Reader):
-        def reconcile_user_steps(self, session, lineage):
-            raise AssertionError('presentation must not invoke the source producer')
-
         def user_step_requests(self, session, lineage):
             events.append(('read-only', session, tuple(lineage)))
             return [{'requestId': 'canonical-new', 'state': 'open'}]
@@ -63,14 +60,6 @@ def test_reads_current_lifecycle_without_writes_and_reuses_runtime_producers(tmp
         c.execute('CREATE TABLE sessions(id TEXT,title TEXT,outcome_json TEXT)')
         c.execute('INSERT INTO sessions VALUES (?,?,?)', ('chat', 'Chat', '{"kind":"waiting"}'))
         c.execute('INSERT INTO sessions VALUES (?,?,?)', ('child', 'Research child', '{}'))
-    (h / 'user-steps').mkdir()
-    with sqlite3.connect(h / 'user-steps' / 'actions.sqlite3') as c:
-        c.execute('CREATE TABLE requests(namespace TEXT,id TEXT,session TEXT,revision INT,state TEXT,resolution TEXT)')
-        c.execute('CREATE TABLE revisions(namespace TEXT,id TEXT,revision INT,body TEXT)')
-        for rid, state in [('open', 'open'), ('old', 'withdrawn')]:
-            body = {'requestId': rid, 'state': 'open', 'owner': {'profile': 'default', 'storedSessionId': 'chat'}}
-            c.execute('INSERT INTO requests VALUES (?,?,?,?,?,?)', ('ns', rid, 'chat', 1, state, None))
-            c.execute('INSERT INTO revisions VALUES (?,?,?,?)', ('ns', rid, 1, json.dumps(body)))
     def sub(rows):
         rows[0]['execution_observations'] = [{'identity': {'kind': 'subagent', 'work_id': 'child'}}]
     def proc(rows):
@@ -85,6 +74,10 @@ def test_reads_current_lifecycle_without_writes_and_reuses_runtime_producers(tmp
             return {'gateway_id': 'g', 'machines': [{'key': 'box', 'display_name': 'Test box', 'ownership': [{'gateway_id': 'g', 'profile': 'default', 'session_id': 'chat'}]}, {'key': 'other', 'ownership': []}]}
     monkeypatch.setitem(sys.modules, '_session_panel_rentals_api', types.SimpleNamespace(_plugin=lambda: types.SimpleNamespace(get_service=Service)))
     r = Reader(h)
+    r.user_step_requests = lambda session, lineage: [
+        {'requestId': 'open', 'state': 'open', 'owner': {'profile': 'default', 'storedSessionId': 'chat'}},
+        {'requestId': 'old', 'state': 'withdrawn', 'owner': {'profile': 'default', 'storedSessionId': 'chat'}},
+    ]
     try:
         result = inputs.read(r, 'chat', ['chat'])
         assert result['input_errors'] == []
@@ -134,7 +127,6 @@ def test_process_inputs_and_read_forward_started_at(tmp_path, monkeypatch):
     producer = types.SimpleNamespace(_invalidate_cache=lambda: None, annotate_background_activity=proc)
     monkeypatch.setitem(sys.modules, 'hermes_cli.process_session_activity', producer)
 
-    (tmp_path / 'user-steps').mkdir()
     r = Reader(tmp_path)
     try:
         read_res = inputs.read(r, 'chat', ['chat'])
