@@ -59,10 +59,12 @@ test('train backlog collapses waiting PRs by default, shows aggregation counts, 
     expanded: {}, setExpanded: () => {}, setRange: () => {} }))
   try {
     const txt = ui.container.textContent
-    for (const want of ['4 queued', '1 held', '1 testing', '2 waiting', 'oldest 8h', 'priority #2',
+    for (const want of ['1 held', '1 testing', '2 waiting', 'oldest 8h', 'priority #2',
       'validate failed', 'Testing now', 'CI candidate', 'in line candidate abc', 'priority · #10–#12', 'oldest 3h']) {
       assert.ok(txt.includes(want), `missing ${want}: ${txt}`)
     }
+    // No redundant "4 queued" next to the state badges
+    assert.ok(!ui.container.querySelector('[data-agg="acme/widgets"]').textContent.includes('4 queued'))
     // Active entries (testing + held) visible immediately; waiting entries collapsed until clicked
     assert.equal(ui.container.querySelectorAll('.hermes-mq-entries [data-entry]').length, 2)
     assert.equal(ui.container.querySelectorAll('.hermes-mq-testing [data-entry]').length, 1)
@@ -72,7 +74,10 @@ test('train backlog collapses waiting PRs by default, shows aggregation counts, 
     assert.equal(toggle.getAttribute('aria-expanded'), 'false')
     await ui.click(toggle)
     assert.equal(toggle.getAttribute('aria-expanded'), 'true')
-    assert.equal(ui.container.querySelectorAll('.hermes-mq-waiting-list [data-entry]').length, 2)
+    const waitRows = ui.container.querySelectorAll('.hermes-mq-waiting-list [data-entry]')
+    assert.equal(waitRows.length, 2)
+    assert.ok(waitRows[0].classList.contains('hermes-mq-entry-compact'))
+    assert.equal(waitRows[0].querySelector('.hermes-mq-state'), null)
     assert.ok(ui.container.textContent.includes('priority #10'))
     assert.ok(ui.container.textContent.includes('priority #12'))
     // Collapses again on second click
@@ -240,10 +245,20 @@ test('panel renders header, KPIs, banner, entries, breakdown; no native title to
   }))
   const txt = ui.container.textContent
   for (const want of ['MERGE QUEUES', '6h', '7d', 'Backed up', '12 merged', '0.5 PRs/hr', '30m median', 'p90 1h 30m', 'GH macOS 11m',
-    'widgets #9 is blocking 1 PR', 'Open ↗', 'Native MQ · HEADGREEN', 'main ✓', '2 queued', 'Where time goes · 24h',
-    '40% waiting for runners', 'CI / macos · running 29m', 'API 4.2k'])
+    'widgets #9 is blocking 1 PR', 'Open ↗', 'Native MQ · HEADGREEN', 'main ✓', '1 blocked', '1 checks', 'Where time goes · 24h',
+    'widgets 40% runner wait', 'CI / macos · running 29m', 'API 4.2k'])
     assert.ok(txt.includes(want), `missing ${want}: ${txt}`)
-  assert.equal(ui.container.querySelectorAll('[data-entry]').length, 2) // widgets expanded, gadgets collapsed
+  // Idle clear repos collapse into the compact Clear strip instead of full repo cards
+  assert.equal(ui.container.querySelectorAll('[data-repo]').length, 1)
+  assert.ok(ui.container.querySelector('[data-clear-repos]').textContent.includes('gadgets'))
+  // Where time goes is collapsed by default and expands on click
+  const whereToggle = ui.container.querySelector('[data-where-toggle]')
+  assert.equal(whereToggle.getAttribute('aria-expanded'), 'false')
+  assert.ok(!txt.includes('40% waiting for runners'))
+  await ui.click(whereToggle)
+  assert.equal(whereToggle.getAttribute('aria-expanded'), 'true')
+  assert.ok(ui.container.textContent.includes('40% waiting for runners'))
+  assert.equal(ui.container.querySelectorAll('[data-entry]').length, 2)
   assert.equal(ui.container.querySelectorAll('[title]').length, 0)
   assert.ok(ui.container.querySelector('.hermes-mq-wait.is-warn'))
   const sevenD = [...ui.container.querySelectorAll('button')].find((b) => b.textContent === '7d')

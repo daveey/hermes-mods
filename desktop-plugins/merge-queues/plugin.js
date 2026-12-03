@@ -285,6 +285,10 @@ export function waitTone(sec) {
 export function expandedByDefault(r) {
   return (r.depth || 0) > 0 || r.main_health?.state === 'failure' || r.severity === 'blocked'
 }
+export function isIdleClearRepo(r) {
+  return !(r.depth > 0) && !(r.entries?.length) && !(r.train_candidates?.length) &&
+    !r.error && r.severity !== 'blocked' && r.main_health?.state !== 'failure'
+}
 
 // -- components -----------------------------------------------------------------------------------------------------
 // CSS tooltips only (data-tip): native `title` tooltips are not used inside the popover.
@@ -340,6 +344,7 @@ export function runnerWaitLine(pools) {
 function Kpis({ s, range, wait, globalSum }) {
   const sum = s.summary
   const rw = runnerWaitLine(sum.runner_wait)
+  const hasQueuedJobs = (sum.runner_wait || []).some((p) => p.queued > 0)
   const aggText = globalSum.badges.length ? globalSum.badges.map((b) => b.label).join(' · ') : 'nothing waiting'
   const backedVal = wait != null
     ? h('span', { className: 'hermes-mq-kpi-valrow' }, String(sum.total_queued), h('span', { className: 'hermes-mq-kpi-inline' }, `oldest ${fmtDur(wait)}`))
@@ -350,7 +355,8 @@ function Kpis({ s, range, wait, globalSum }) {
     h(Kpi, { label: `Throughput · ${range}`, value: `${sum.merged} merged`, sub: `${sum.merges_per_hour} PRs/hr` }),
     h(Kpi, { label: 'Cycle time', value: sum.cycle_median_s != null ? `${fmtDur(sum.cycle_median_s)} median` : '—',
       sub: sum.cycle_p90_s != null ? `p90 ${fmtDur(sum.cycle_p90_s)}` : 'no merges yet' }),
-    h(Kpi, { label: 'Runner wait', value: rw || 'no CI jobs', sub: rw ? 'queued jobs: longest wait' : null,
+    h(Kpi, { label: 'Runner wait', value: rw || 'no CI jobs',
+      sub: rw ? (hasQueuedJobs ? 'queued jobs: longest wait' : 'median start wait') : null,
       tone: (sum.runner_wait || []).some((p) => p.queued && p.max_wait_s >= 300) ? 'warn' : null }))
 }
 
@@ -409,7 +415,22 @@ function waitingMetaText(sum) {
   return null
 }
 
-function WaitingGroup({ repo, sum, nowMs, maxS, open, onToggle }) {
+function WaitingRow({ e, nowMs }) {
+  const wait = liveWait(e, nowMs)
+  const line = checkLine(e)
+  const pos = e.lane_position != null ? `${e.lane || ''} #${e.lane_position}`.trim() : e.train_state ? (e.lane || '—') : `#${e.position}`
+  return h('div', { className: 'hermes-mq-entry hermes-mq-entry-compact is-muted', 'data-entry': e.number ?? '', 'data-state': 'queued' },
+    h('span', { className: 'hermes-mq-pos', ...tip(e.position_text) }, pos),
+    h('span', { className: 'hermes-mq-pr' },
+      e.number ? h(Ext, { url: e.url, className: 'hermes-mq-link hermes-mq-prnum', label: `Open PR ${e.number}` }, `#${e.number}`) : null,
+      h('span', { className: 'hermes-mq-prtitle', ...tip(e.title) }, text(e.title, 110))),
+    h('span', { className: `hermes-mq-wait ${e.alarm === false ? '' : waitTone(wait)}` }, fmtDur(wait)),
+    e.hold_reason ? h('div', { className: 'hermes-mq-check is-failed' }, text(e.hold_reason, 300)) : null,
+    line ? h('div', { className: `hermes-mq-check is-${e.slowest.phase}` },
+      h(Ext, { url: e.slowest.url, label: `Open check ${e.slowest.name}` }, `${line} ↗`)) : null)
+}
+
+function WaitingGroup({ repo, sum, nowMs, open, onToggle }) {
   if (!sum.waiting.length) return null
   const meta = waitingMetaText(sum)
   const oldest = sum.waitingOldestS
@@ -430,7 +451,7 @@ function WaitingGroup({ repo, sum, nowMs, maxS, open, onToggle }) {
     oldest != null ? h('span', { className: `hermes-mq-waiting-age ${tone}` }, `oldest ${fmtDur(oldest)}`) : null,
     h('span', { className: 'hermes-mq-waiting-action' }, open ? 'Hide' : 'Show')),
     open ? h('div', { className: 'hermes-mq-waiting-list' },
-      ...sum.waiting.map((e, i) => h(EntryRow, { key: `wait-${e.number}-${i}`, e, nowMs, maxS, muted: true }))) : null)
+      ...sum.waiting.map((e, i) => h(WaitingRow, { key: `wait-${e.number}-${i}`, e, nowMs }))) : null)
 }
 
 function RepoCard({ r, nowMs, open, onToggle, waitingOpen, onToggleWaiting }) {
@@ -441,7 +462,8 @@ function RepoCard({ r, nowMs, open, onToggle, waitingOpen, onToggleWaiting }) {
   const wait = entries.filter((e) => e.alarm !== false).map((e) => liveWait(e, nowMs)).filter((x) => x != null)
   const oldest = wait.length ? Math.max(...wait) : null
   const maxS = Math.max(0, ...entries.map((e) => (e.segments ? e.segments.wait_s + e.segments.run_s : 0)))
-  const pools = Object.entries(r.runner_wait || {}).filter(([, w]) => w.queued || w.in_progress)
+  // Only surface runner pool pills in the repo header when jobs are actually queued.
+  const pools = Object.entries(r.runner_wait || {}).filter(([, w]) => w.queued > 0)
   const hasBody = open && (Boolean(r.error) || entries.length > 0 || Boolean(r.train_candidates?.length) || !entries.length)
   return h('section', { className: `hermes-mq-repo is-${r.severity || 'idle'}${open ? ' is-open' : ''}`, 'data-repo': r.repo },
     h('div', { className: 'hermes-mq-repo-head' },
@@ -451,16 +473,17 @@ function RepoCard({ r, nowMs, open, onToggle, waitingOpen, onToggleWaiting }) {
       mh ? h('span', { className: `hermes-mq-main is-${mh.state}`, ...tip(`${mh.workflow || 'main health'}: ${mh.conclusion || mh.state}${mh.running ? ' (a run is in progress)' : ''}`) },
         h(Ext, { url: mh.url, label: `Open ${r.branch} health` }, `${r.branch} ${mh.state === 'success' ? '✓' : '✗'}`)) : null,
       r.depth
-        ? h('span', { className: 'hermes-mq-agg', 'data-agg': r.repo },
-          h('span', { className: 'hermes-mq-depth' }, `${r.depth} queued`),
-          ...sum.badges.map((b) => h('span', { key: b.state, className: `hermes-mq-badge is-${b.state}` }, b.label)),
-          oldest != null ? h('span', { className: `hermes-mq-oldest ${waitTone(oldest)}` }, `· ${fmtDur(oldest)}`) : null)
+        ? h('span', { className: 'hermes-mq-agg', 'data-agg': r.repo, ...tip(`${r.depth} total in queue`) },
+          ...(sum.badges.length
+            ? sum.badges.map((b) => h('span', { key: b.state, className: `hermes-mq-badge is-${b.state}` }, b.label))
+            : [h('span', { key: 'depth', className: 'hermes-mq-depth' }, `${r.depth} queued`)]),
+          oldest != null ? h('span', { className: `hermes-mq-oldest ${waitTone(oldest)}` }, fmtDur(oldest)) : null)
         : h('span', { className: 'hermes-mq-depth is-clear' }, 'clear'),
       h('span', { className: 'hermes-mq-spacer' }),
-      tp.merged != null ? h('span', { className: 'hermes-mq-tp', ...tip(`Merged in range: ${tp.merged} · 24h: ${tp.merged_24h}`) },
-        `${tp.cycle_median_s != null ? `${fmtDur(tp.cycle_median_s)} median · ` : ''}${tp.merged} merged`) : null,
-      ...pools.map(([pool, w]) => h('span', { key: pool, className: `hermes-mq-poolpill${w.queued && w.max_wait_s >= 300 ? ' is-warn' : ''}`,
-        ...tip(`${pool}: ${w.queued} queued, ${w.in_progress} running`) }, `${pool.replace(/^Blacksmith /, '').replace(/^GitHub /, 'GH ').replace(/^Self-hosted /, 'SH ')} ${fmtDur(w.queued ? w.max_wait_s : w.median_wait_s)}`))),
+      tp.merged != null ? h('span', { className: 'hermes-mq-tp', ...tip(`Merged in range: ${tp.merged} · 24h: ${tp.merged_24h}${tp.cycle_median_s != null ? ` · median cycle ${fmtDur(tp.cycle_median_s)}` : ''}`) },
+        `${tp.merged} merged${tp.cycle_median_s != null ? ` · ${fmtDur(tp.cycle_median_s)}` : ''}`) : null,
+      ...pools.map(([pool, w]) => h('span', { key: pool, className: `hermes-mq-poolpill${w.max_wait_s >= 300 ? ' is-warn' : ''}`,
+        ...tip(`${pool}: ${w.queued} queued, ${w.in_progress} running`) }, `${pool.replace(/^Blacksmith /, '').replace(/^GitHub /, 'GH ').replace(/^Self-hosted /, 'SH ')} ${fmtDur(w.max_wait_s)}`))),
     hasBody ? h('div', { className: 'hermes-mq-repo-body' },
       r.error ? h('div', { className: 'hermes-mq-error' }, text(r.error, 200)) : null,
       sum.active.length ? h('div', { className: 'hermes-mq-entries' },
@@ -468,37 +491,66 @@ function RepoCard({ r, nowMs, open, onToggle, waitingOpen, onToggleWaiting }) {
       r.train_candidates?.length ? h('div', { className: 'hermes-mq-testing' },
         h('div', { className: 'hermes-mq-subsection' }, 'Testing now'),
         ...r.train_candidates.map((e, i) => h(EntryRow, { key: `train-${e.number}-${i}`, e, nowMs, maxS }))) : null,
-      h(WaitingGroup, { repo: r.repo, sum, nowMs, maxS, open: waitingOpen, onToggle: onToggleWaiting }),
+      h(WaitingGroup, { repo: r.repo, sum, nowMs, open: waitingOpen, onToggle: onToggleWaiting }),
       !entries.length && !r.error ? h('div', { className: 'hermes-mq-clear' }, 'Queue is clear.') : null) : null)
 }
 
-function Breakdown({ s, range }) {
-  const rows = s.repos.map((r) => [r.repo, s.time_breakdown?.[r.repo]]).filter(([, b]) => b && (b.jobs?.length || b.pools?.length))
-  return h('section', { className: 'hermes-mq-where' },
-    h('div', { className: 'hermes-mq-section' }, `Where time goes · ${range}`),
-    rows.length ? null : h('div', { className: 'hermes-mq-clear' }, 'No completed CI jobs recorded in this range yet (the history fills as runs finish).'),
-    ...rows.map(([repo, b]) => h('div', { key: repo, className: 'hermes-mq-where-repo' },
-      h('div', { className: 'hermes-mq-where-head' },
-        h('span', { className: 'hermes-mq-repo-name' }, shortRepo(repo)),
-        b.queue_share != null ? h('span', { className: 'hermes-mq-share', ...tip(`Runner queue ${fmtDur(b.queue_s)} vs running ${fmtDur(b.run_s)} (job-seconds)`) },
-          h('span', { className: 'is-wait', style: { width: `${(b.queue_share * 100).toFixed(1)}%` } }),
-          h('span', { className: 'is-run', style: { width: `${((1 - b.queue_share) * 100).toFixed(1)}%` } })) : null,
-        b.queue_share != null ? h('span', { className: 'hermes-mq-sharetext' }, `${Math.round(b.queue_share * 100)}% waiting for runners`) : null),
-      b.pools?.length ? h('div', { className: 'hermes-mq-where-pools' },
-        ...b.pools.map((p) => h('span', { key: p.pool, className: 'hermes-mq-poolpill' }, `${p.pool} wait ${fmtDur(p.median_queue_s)} (p90 ${fmtDur(p.p90_queue_s)})`))) : null,
-      h('div', { className: 'hermes-mq-jobs' },
-        ...(b.jobs || []).map((j, i) => h('div', { key: i, className: 'hermes-mq-job' },
-          h('span', { className: 'hermes-mq-jobname' }, text(j.workflow && j.workflow !== j.job ? `${j.workflow} / ${j.job}` : j.job, 80)),
-          h('span', { className: 'hermes-mq-jobpool' }, j.pool || ''),
-          h('span', { className: 'hermes-mq-jobq' }, `wait ${fmtDur(j.median_queue_s)}`),
-          h('span', { className: 'hermes-mq-jobr' }, `run ${fmtDur(j.median_run_s)}`),
-          h('span', { className: 'hermes-mq-jobn' }, `×${j.n}`)))))))
+function ClearRepos({ repos }) {
+  if (!repos.length) return null
+  return h('div', { className: 'hermes-mq-clear-strip', 'data-clear-repos': true },
+    h('span', { className: 'hermes-mq-clear-label' }, 'Clear'),
+    ...repos.map((r) => h(Ext, {
+      key: r.repo,
+      url: r.queue_url || r.url,
+      className: 'hermes-mq-clear-chip',
+      label: `Open ${r.repo}`
+    }, shortRepo(r.repo), r.main_health?.state === 'success' ? ' ✓' : '')))
 }
 
-export function Panel({ v, range, setRange, nowMs, onRefresh, refreshing, refreshError, expanded, setExpanded, expandedWaiting, setExpandedWaiting }) {
+function Breakdown({ s, range, open, onToggle }) {
+  const rows = s.repos.map((r) => [r.repo, s.time_breakdown?.[r.repo]]).filter(([, b]) => b && (b.jobs?.length || b.pools?.length))
+  const summary = rows.filter(([, b]) => b.queue_share != null)
+    .map(([repo, b]) => `${shortRepo(repo)} ${Math.round(b.queue_share * 100)}% runner wait`)
+  return h('section', { className: `hermes-mq-where${open ? ' is-open' : ''}` },
+    h('button', {
+      type: 'button',
+      className: 'hermes-mq-where-toggle',
+      'aria-expanded': open,
+      'data-where-toggle': true,
+      onClick: onToggle
+    },
+    h('span', { className: 'hermes-mq-waiting-chev', 'aria-hidden': true }, open ? '▾' : '▸'),
+    h('span', { className: 'hermes-mq-where-title' }, `Where time goes · ${range}`),
+    summary.length ? h('span', { className: 'hermes-mq-waiting-meta' }, summary.join(' · ')) : null,
+    h('span', { className: 'hermes-mq-spacer' }),
+    h('span', { className: 'hermes-mq-waiting-action' }, open ? 'Hide' : 'Show')),
+    open ? h('div', { className: 'hermes-mq-where-body' },
+      rows.length ? null : h('div', { className: 'hermes-mq-clear' }, 'No completed CI jobs recorded in this range yet (the history fills as runs finish).'),
+      ...rows.map(([repo, b]) => h('div', { key: repo, className: 'hermes-mq-where-repo' },
+        h('div', { className: 'hermes-mq-where-head' },
+          h('span', { className: 'hermes-mq-repo-name' }, shortRepo(repo)),
+          b.queue_share != null ? h('span', { className: 'hermes-mq-share', ...tip(`Runner queue ${fmtDur(b.queue_s)} vs running ${fmtDur(b.run_s)} (job-seconds)`) },
+            h('span', { className: 'is-wait', style: { width: `${(b.queue_share * 100).toFixed(1)}%` } }),
+            h('span', { className: 'is-run', style: { width: `${((1 - b.queue_share) * 100).toFixed(1)}%` } })) : null,
+          b.queue_share != null ? h('span', { className: 'hermes-mq-sharetext' }, `${Math.round(b.queue_share * 100)}% waiting for runners`) : null),
+        b.pools?.length ? h('div', { className: 'hermes-mq-where-pools' },
+          ...b.pools.map((p) => h('span', { key: p.pool, className: 'hermes-mq-poolpill' }, `${p.pool} wait ${fmtDur(p.median_queue_s)} (p90 ${fmtDur(p.p90_queue_s)})`))) : null,
+        h('div', { className: 'hermes-mq-jobs' },
+          ...(b.jobs || []).map((j, i) => h('div', { key: i, className: 'hermes-mq-job' },
+            h('span', { className: 'hermes-mq-jobname' }, text(j.workflow && j.workflow !== j.job ? `${j.workflow} / ${j.job}` : j.job, 80)),
+            h('span', { className: 'hermes-mq-jobpool' }, j.pool || ''),
+            h('span', { className: 'hermes-mq-jobq' }, `wait ${fmtDur(j.median_queue_s)}`),
+            h('span', { className: 'hermes-mq-jobr' }, `run ${fmtDur(j.median_run_s)}`),
+            h('span', { className: 'hermes-mq-jobn' }, `×${j.n}`))))))) : null)
+}
+
+export function Panel({ v, range, setRange, nowMs, onRefresh, refreshing, refreshError, expanded, setExpanded, expandedWaiting, setExpandedWaiting, showWhere, setShowWhere }) {
   const [localWaiting, setLocalWaiting] = useState({})
+  const [localWhere, setLocalWhere] = useState(false)
   const waitingMap = expandedWaiting || localWaiting
   const updateWaiting = setExpandedWaiting || setLocalWaiting
+  const whereOpen = showWhere ?? localWhere
+  const toggleWhere = setShowWhere ? () => setShowWhere(!whereOpen) : () => setLocalWhere((x) => !x)
   const s = v.status
   if (!s) return h('div', { className: 'hermes-mq-note' }, v.error ? `Unavailable: ${v.error}` : 'Loading…')
   const head = h(Header, { v, range, setRange, onRefresh, refreshing, refreshError, nowMs })
@@ -509,12 +561,14 @@ export function Panel({ v, range, setRange, nowMs, onRefresh, refreshing, refres
   }
   const chip = chipModel(v, nowMs)
   const globalSum = summarizeEntries(s.repos.flatMap((r) => r.entries || []), nowMs)
+  const activeRepos = s.repos.filter((r) => !isIdleClearRepo(r))
+  const clearRepos = s.repos.filter(isIdleClearRepo)
   return h('div', { className: 'hermes-mq-panel' }, head,
     h(Kpis, { s, range, wait: chip.wait, globalSum }),
     h(Banner, { bottlenecks: s.bottlenecks }),
     s.stale && s.stale_reason ? h('div', { className: 'hermes-mq-stale' }, `Data may be stale: ${text(s.stale_reason, 160)}`) : null,
     h('div', { className: 'hermes-mq-repos' },
-      ...s.repos.map((r) => {
+      ...activeRepos.map((r) => {
         const open = expanded[r.repo] ?? expandedByDefault(r)
         const waitingOpen = Boolean(waitingMap[r.repo])
         return h(RepoCard, {
@@ -526,8 +580,9 @@ export function Panel({ v, range, setRange, nowMs, onRefresh, refreshing, refres
           waitingOpen,
           onToggleWaiting: () => updateWaiting({ ...waitingMap, [r.repo]: !waitingOpen })
         })
-      })),
-    h(Breakdown, { s, range }))
+      }),
+      h(ClearRepos, { repos: clearRepos })),
+    h(Breakdown, { s, range, open: whereOpen, onToggle: toggleWhere }))
 }
 
 function useVisible() {
@@ -561,6 +616,7 @@ export function MergeQueues({ ctx }) {
   const [range, setRange] = useState('24h')
   const [expanded, setExpanded] = useState({})
   const [expandedWaiting, setExpandedWaiting] = useState({})
+  const [showWhere, setShowWhere] = useState(false)
   const [refreshing, setRefreshing] = useState(false)
   const [refreshError, setRefreshError] = useState(null)
   const visible = useVisible()
@@ -608,7 +664,7 @@ export function MergeQueues({ ctx }) {
     h(PopoverContent, {
       side: 'top', align: 'end', sticky: 'always', 'aria-label': 'Merge queues', className: 'hermes-mq-popover',
       style: { width: '780px', maxWidth: 'calc(100vw - 24px)', maxHeight: '76vh', overflowY: 'auto', scrollbarGutter: 'stable' }
-    }, h(Panel, { v, range, setRange, nowMs, onRefresh, refreshing, refreshError, expanded, setExpanded, expandedWaiting, setExpandedWaiting })))
+    }, h(Panel, { v, range, setRange, nowMs, onRefresh, refreshing, refreshError, expanded, setExpanded, expandedWaiting, setExpandedWaiting, showWhere, setShowWhere })))
 }
 
 export const CSS = `
@@ -688,6 +744,7 @@ export const CSS = `
 .hermes-mq-clear{font-size:11px;color:var(--ui-text-tertiary);padding:2px 0 2px 18px}
 .hermes-mq-entries{display:flex;flex-direction:column;gap:2px}
 .hermes-mq-entry{display:grid;grid-template-columns:72px minmax(0,1fr) 66px 58px 136px;align-items:center;gap:7px;padding:3.5px 6px;border-radius:5px}
+.hermes-mq-entry-compact{grid-template-columns:76px minmax(0,1fr) 58px}
 .hermes-mq-entry:hover{background:rgba(255,255,255,.035)}
 .hermes-mq-entry.is-muted{opacity:.88}
 .hermes-mq-position-text{font-size:10.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--ui-text-tertiary)}
@@ -726,8 +783,16 @@ export const CSS = `
 .hermes-mq-waiting-age.is-warn{color:#d29922}.hermes-mq-waiting-age.is-crit{color:#f85149}
 .hermes-mq-waiting-action{font-size:10px;color:var(--ui-text-tertiary);padding:1px 6px;border-radius:4px;background:rgba(255,255,255,.05);flex-shrink:0}
 .hermes-mq-waiting-list{border-top:1px solid rgba(255,255,255,.06);padding:4px 4px 5px 8px;display:flex;flex-direction:column;gap:1px;max-height:260px;overflow-y:auto;background:rgba(0,0,0,.12)}
+.hermes-mq-clear-strip{display:flex;align-items:center;gap:6px;flex-wrap:wrap;padding:5px 9px;border:1px solid rgba(255,255,255,.06);border-radius:7px;background:rgba(255,255,255,.012)}
+.hermes-mq-clear-label{font-size:10px;font-weight:600;text-transform:uppercase;letter-spacing:.06em;color:var(--ui-text-tertiary)}
+.hermes-mq-clear-chip{font-size:11px;padding:1px 7px;border-radius:9px;background:rgba(255,255,255,.04);color:var(--ui-text-secondary);text-decoration:none;cursor:pointer}
+.hermes-mq-clear-chip:hover{background:rgba(255,255,255,.09);color:var(--ui-text-primary)}
 .hermes-mq-section{font-size:10px;font-weight:600;text-transform:uppercase;letter-spacing:.06em;color:var(--ui-text-tertiary);margin:4px 0 4px}
-.hermes-mq-where{padding-top:2px}
+.hermes-mq-where{border:1px solid rgba(255,255,255,.07);border-radius:7px;background:rgba(255,255,255,.012);overflow:hidden}
+.hermes-mq-where-toggle{width:100%;display:flex;align-items:center;gap:7px;padding:6px 9px;border:none;background:transparent;color:inherit;cursor:pointer;text-align:left}
+.hermes-mq-where-toggle:hover{background:rgba(255,255,255,.035)}
+.hermes-mq-where-title{font-size:10.5px;font-weight:600;text-transform:uppercase;letter-spacing:.06em;color:var(--ui-text-secondary);white-space:nowrap}
+.hermes-mq-where-body{border-top:1px solid rgba(255,255,255,.06);padding:8px 10px}
 .hermes-mq-where-repo{margin-bottom:8px}
 .hermes-mq-where-head{display:flex;align-items:center;gap:8px}
 .hermes-mq-share{display:flex;width:140px;height:6px;border-radius:3px;overflow:hidden}
