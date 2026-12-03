@@ -45,6 +45,7 @@ _relative = _load_panel_part('_panel_relative_text', 'relative_text.py')
 relative = _relative.relative
 _hierarchy = _load_panel_part('_panel_hierarchy', 'hierarchy.py')
 _actionability = _load_panel_part('_panel_actionability', 'actionability.py')
+_control_asks = _load_panel_part('_panel_control_asks', 'control_asks.py')
 
 SECTIONS = ('needs_you', 'stuck', 'running', 'waiting', 'ready', 'done')
 TERMINAL = {'done', 'archived', 'cancelled', 'canceled', 'resolved', 'withdrawn'}
@@ -2122,6 +2123,8 @@ def reduce_panel(bundle, *, now, requests=None, subagents=None, processes=None, 
             source_row = {**obj(detail.get('task')), **view}
         view['blocker'], view['waiting_since'] = waiting_blocker(source_row, view, bundle, now, wire=wire, requests=requests)
     outcome = obj(bundle.get('outcome_json') or bundle.get('outcome'))
+    status = published_status(outcome)
+    sections['needs_you'].extend(_control_asks.project(status, bundle, requests, now=now))
     counts = {s: len(sections[s]) for s in SECTIONS}
     pips = [pip for s in SECTIONS for pip in section_pips(s, sections[s])]
     # Every waiting row waits on CI or a deploy: the header dot paints light blue (live authority only).
