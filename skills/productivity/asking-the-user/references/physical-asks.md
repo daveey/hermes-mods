@@ -1,5 +1,12 @@
 # One physical act, one ask; keep prerequisites current
 
+## Mandatory step-by-step format for every user action
+
+Whenever an ask requires David to perform a hands-on or interactive step (`physical_step`, `user_terminal`, or a `decision` ask that requires doing something first), **always spell out exact numbered steps (`1. ... 2. ... 3. ...`)** in both `question` and `context.steps` (a JSON array of plain-English step strings). Each step must name:
+- **Where to go:** exact device/host (with verified IP/URL), app, or chat to open.
+- **What to do:** exact button/menu to click, exact phrase/message to type or speak, or exact dialog to approve (never internal PIDs, SHAs, or jargon in the steps — keep debug evidence in `situation`/`tried`).
+- **How to finish:** exact button to click in the Attention Inbox (and what short info, if any, to reply with).
+
 Before filing a physical, on-device or sign-in `human_request`:
 
 1. Search **all boards and profiles on every relevant gateway**, not only the current board, for open asks

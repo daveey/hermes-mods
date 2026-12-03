@@ -41,9 +41,10 @@ A block may escalate to David **only** when it falls into one of these five cate
 
 ## 3. Escalation brief (when a human-only gate is reached)
 
-Provide enough concrete context that David can decide from the panel alone:
+Provide enough concrete context that David can decide or act from the panel alone:
 - **Situation:** One or two sentences naming what is stuck and citing URLs for any PR/issue/ticket.
 - **Tried:** Concrete live checks already run (and why an agent route cannot clear it).
+- **What You Need To Do (mandatory for any user-action / `physical_step` ask):** Spell out clear, numbered step-by-step instructions (`1. ... 2. ... 3. ...`) in `question` and `context.steps` (string array) naming the exact device/app/chat/URL, the exact action/message/click to perform, and which Inbox button to click when done — no internal jargon or dense prose walls.
 - **Options & Recommend:** Each choice states what happens, its cost/size, whether it is reversible, and marks one `(recommended)` option.
 - **Unblock / Archive effects:** State explicitly what happens on Unblock vs. Archive.
 
