@@ -355,13 +355,6 @@ def diagnose(e, source, wanted, now, *, clock=None):
                  'review': {'BS-review-no-reviewer'}}.get(status, set()) & wanted)
     if not relevant:
         return [], None
-    if status == 'scheduled' and len(e.waits) == 1 and e.waits[0].get('kind') in (
-            'ci', 'deploy', 'github_run', 'github_pr_checks', 'merge_queue',
-            'release_sha', 'git_ancestor', 'named_probe'):
-        # These are not clocks or dependency-promotion episodes. The delegated
-        # producer module owns their complete guard/history/metadata checks.
-        # Do not run the clock-only metadata interpreter before that module.
-        return [], None
     why = refusal(e, now, running=status == 'running')
     if why:
         return [], why
@@ -404,6 +397,10 @@ def diagnose(e, source, wanted, now, *, clock=None):
                             {'wait_id': w['id'], 'awaited': w['target_card_id'],
                              'target_status': target.card['status'], 'target_version': target.card['version'],
                              'since_satisfied_s': since})], None
+        if len(e.waits) == 1 and e.waits[0].get('kind') in ('ci', 'deploy'):
+            # This narrow generic path has already checked metadata/guards;
+            # external diagnoses themselves belong to the delegated rule.
+            return [], None
         if 'BS-overdue-wake' not in relevant:
             if len(e.waits) == 1 and e.waits[0].get('kind') in ('clock', 'timer'):
                 return [], None
@@ -517,7 +514,17 @@ def rule_module(name):
 def integrated_diagnose(e, source, wanted, now, *, clock=None):
     """Dispatch finite rule ports; never fall back to retired fixture readers."""
     delegated = set().union(*RULE_MODULES.values())
-    found, why = diagnose(e, source, wanted - delegated, now, clock=clock)
+    generic = wanted - delegated
+    if ('BS-long-wait' in wanted and e.card['status'] == 'scheduled'
+            and len(e.waits) == 1 and e.waits[0].get('kind') in (
+                'ci', 'deploy', 'github_run', 'github_pr_checks', 'merge_queue',
+                'release_sha', 'git_ancestor', 'named_probe')):
+        # Only a SELECTED producer rule replaces clock/dependency parsing for
+        # this external episode. It performs the full qualification below.
+        # An overdue-wake-only scan retains the generic refusal diagnostics;
+        # it cannot silently treat a malformed/unsupported producer as fine.
+        generic -= {'BS-overdue-wake', 'BS-parent-done'}
+    found, why = diagnose(e, source, generic, now, clock=clock)
     reasons = [why] if why else []
     for name, selected in RULE_MODULES.items():
         if not wanted & selected:
