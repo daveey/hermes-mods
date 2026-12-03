@@ -199,6 +199,8 @@ def test_eligible_process():
     assert not S.eligible_process(["hermes", "chat", "-q", "hi"], {})
     assert not S.eligible_process(["hermes"], {})
     assert not S.eligible_process(["hermes", "gateway", "run"], {"HERMES_KANBAN_TASK": "t_1"})
+    assert not S.eligible_process(["hermes", "gateway", "run"], {"HERMES_CONTROL_PLANE_RUN_ID": "run-1"})
+    assert not S.eligible_process(["hermes", "gateway", "run"], {"HERMES_DISABLE_LAZY_INSTALLS": "1"})
 
 
 def test_one_sampler_per_root(tmp_path, monkeypatch):
