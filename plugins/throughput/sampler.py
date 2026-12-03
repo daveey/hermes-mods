@@ -773,7 +773,7 @@ def eligible_process(argv: Optional[list[str]] = None, env: Optional[Mapping[str
         env.get("HERMES_KANBAN_TASK")
         or env.get("HERMES_KANBAN_WORKER_TASK")
         or env.get("HERMES_CONTROL_PLANE_RUN_ID")
-        or env.get("HERMES_DISABLE_LAZY_INSTALLS")
+        or env.get("HERMES_VETTER_RUN")
     ):
         return False
     role = next((a for a in argv[1:] if not a.startswith("-")), "")
