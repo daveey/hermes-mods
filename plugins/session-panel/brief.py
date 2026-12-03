@@ -166,6 +166,50 @@ def _has_v1_structural(request: dict, hr: dict, real_choices: list[dict]) -> boo
     return False
 
 
+def _extract_working_session_info(request: dict, hr: dict) -> dict[str, str]:
+    req_ctx = request.get("context") if isinstance(request.get("context"), dict) else {}
+    hr_ctx = hr.get("context") if isinstance(hr.get("context"), dict) else {}
+    out: dict[str, str] = {}
+    for key in ("worker_session_id", "wip_branch", "wip_commit_sha"):
+        for cand in (request.get(key), req_ctx.get(key), hr.get(key), hr_ctx.get(key)):
+            if isinstance(cand, str) and cand.strip():
+                out[key] = cand.strip()
+                break
+    return out
+
+
+def render_structured_brief_markdown(
+    *,
+    situation: str = "",
+    tried: str = "",
+    why_human: str = "",
+    if_skipped: str = "",
+    worker_session_id: str = "",
+    wip_branch: str = "",
+    wip_commit_sha: str = "",
+) -> str:
+    """Format structured ask fields into a scannable markdown brief for Desktop's ask drawer."""
+    sections: list[str] = []
+    if situation.strip():
+        sections.append(f"**Situation**\n{situation.strip()}")
+    if tried.strip():
+        sections.append(f"**What was tried**\n{tried.strip()}")
+    if why_human.strip():
+        sections.append(f"**Why human decision is needed**\n{why_human.strip()}")
+    if if_skipped.strip():
+        sections.append(f"**If skipped**\n{if_skipped.strip()}")
+    ws_parts: list[str] = []
+    if worker_session_id.strip():
+        ws_parts.append(f"`{worker_session_id.strip()}`")
+    if wip_branch.strip():
+        ws_parts.append(f"branch `{wip_branch.strip()}`")
+    if wip_commit_sha.strip():
+        ws_parts.append(f"commit `{wip_commit_sha.strip()[:12]}`")
+    if ws_parts:
+        sections.append(f"**Working session**\n{' / '.join(ws_parts)}")
+    return "\n\n".join(sections)
+
+
 def _project_v1_structural(
     request: dict,
     hr: dict,
@@ -204,6 +248,7 @@ def _project_v1_structural(
     archive_effect = _pick_str("archive_effect")
     ctx_raw = request.get("context") if isinstance(request.get("context"), dict) else hr.get("context")
     context_obj = dict(ctx_raw) if isinstance(ctx_raw, dict) else {}
+    ws_info = _extract_working_session_info(request, hr)
 
     rec_cid = _pick_str("recommended_choice_id") or str(context_obj.get("recommended_choice_id") or "").strip()
     rec_reason = (
@@ -307,6 +352,7 @@ def _project_v1_structural(
         "legacy_free_text_option": legacy_free_text_option,
         "details": {},
         "structured": True,
+        **ws_info,
     }
 
 
@@ -483,6 +529,7 @@ def project_brief(request: dict | None, hr: dict | None, title: str = "") -> dic
 
     only_you = brief_why or parsed["only_you"]
     tried = brief_tried or parsed["tried"]
+    ws_info = _extract_working_session_info(request, hr)
 
     return {
         "ask_kind": ask_kind,
@@ -501,6 +548,7 @@ def project_brief(request: dict | None, hr: dict | None, title: str = "") -> dic
         "legacy_free_text_option": legacy_free_text_option,
         "details": parsed["details"],
         "structured": has_structured,
+        **ws_info,
     }
 
 

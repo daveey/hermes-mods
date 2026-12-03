@@ -451,6 +451,90 @@ def normalize_choices(raw_choices: Any) -> list[dict[str, Any]]:
     return out
 
 
+def _first_nonempty_str(*values: Any) -> str:
+    for val in values:
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    return ''
+
+
+def _working_session_fields(
+    ask: Mapping[str, Any],
+    card: Optional[Mapping[str, Any]] = None,
+) -> tuple[str, str, str]:
+    """Extract ``(worker_session_id, wip_branch, wip_commit_sha)`` from an ask and optional card."""
+    card_map = card if isinstance(card, Mapping) else {}
+    meta = card_map.get('metadata') if isinstance(card_map.get('metadata'), Mapping) else {}
+    hr = meta.get('human_request') if isinstance(meta.get('human_request'), Mapping) else {}
+    ask_ctx = ask.get('context') if isinstance(ask.get('context'), Mapping) else {}
+    card_ctx = card_map.get('context') if isinstance(card_map.get('context'), Mapping) else {}
+    hr_ctx = hr.get('context') if isinstance(hr.get('context'), Mapping) else {}
+
+    worker_session_id = _first_nonempty_str(
+        ask.get('worker_session_id'),
+        card_map.get('worker_session_id'),
+        ask_ctx.get('worker_session_id'),
+        card_ctx.get('worker_session_id'),
+        meta.get('worker_session_id'),
+        hr.get('worker_session_id'),
+        hr_ctx.get('worker_session_id'),
+    )
+    wip_branch = _first_nonempty_str(
+        ask.get('wip_branch'),
+        ask_ctx.get('wip_branch'),
+        meta.get('wip_branch'),
+        card_map.get('wip_branch'),
+        card_ctx.get('wip_branch'),
+        hr.get('wip_branch'),
+        hr_ctx.get('wip_branch'),
+    )
+    wip_commit_sha = _first_nonempty_str(
+        ask.get('wip_commit_sha'),
+        ask_ctx.get('wip_commit_sha'),
+        meta.get('wip_commit_sha'),
+        card_map.get('wip_commit_sha'),
+        card_ctx.get('wip_commit_sha'),
+        hr.get('wip_commit_sha'),
+        hr_ctx.get('wip_commit_sha'),
+    )
+    return worker_session_id, wip_branch, wip_commit_sha
+
+
+def _synthesize_structured_scope_markdown(
+    *,
+    situation: str = '',
+    tried: str = '',
+    why_human: str = '',
+    if_skipped: str = '',
+    worker_session_id: str = '',
+    wip_branch: str = '',
+    wip_commit_sha: str = '',
+    fallback_body: str = '',
+) -> str:
+    """Render a crisp, scannable markdown brief when structured ask/session fields are present."""
+    sections: list[str] = []
+    if situation:
+        sections.append(f'**Situation**\n{situation}')
+    elif fallback_body:
+        sections.append(fallback_body)
+    if tried:
+        sections.append(f'**What was tried**\n{tried}')
+    if why_human:
+        sections.append(f'**Why human decision is needed**\n{why_human}')
+    if if_skipped:
+        sections.append(f'**If skipped**\n{if_skipped}')
+    ws_parts: list[str] = []
+    if worker_session_id:
+        ws_parts.append(f'`{worker_session_id}`')
+    if wip_branch:
+        ws_parts.append(f'branch `{wip_branch}`')
+    if wip_commit_sha:
+        ws_parts.append(f'commit `{wip_commit_sha[:12]}`')
+    if ws_parts:
+        sections.append(f'**Working session**\n{" / ".join(ws_parts)}')
+    return '\n\n'.join(sections)
+
+
 def _extract_asks_from_state(payload: Any, session_id: str) -> tuple[list[dict[str, Any]], dict[str, Any], dict[str, dict[str, Any]]]:
     """Extract normalized raw asks, counts, and cards-by-id from a CP response."""
     if not isinstance(payload, dict):
@@ -477,6 +561,18 @@ def _extract_asks_from_state(payload: Any, session_id: str) -> tuple[list[dict[s
         ask_dict.setdefault('session_id', session_id)
         ask_dict['choices'] = normalize_choices(ask_dict.get('choices'))
         cid = ask_dict.get('card_id')
+        card_for_ask = cards_by_id.get(str(cid)) if cid else None
+        ws_id, wip_branch, wip_sha = _working_session_fields(ask_dict, card_for_ask)
+        if ws_id:
+            ask_dict['worker_session_id'] = ws_id
+            avail = list(ask_dict.get('available_actions') or [])
+            if 'open_working_session' not in avail:
+                avail.append('open_working_session')
+            ask_dict['available_actions'] = avail
+        if wip_branch:
+            ask_dict['wip_branch'] = wip_branch
+        if wip_sha:
+            ask_dict['wip_commit_sha'] = wip_sha
         if cid:
             seen_card_ids.add(str(cid))
         asks.append(ask_dict)
@@ -525,6 +621,15 @@ def _extract_asks_from_state(payload: Any, session_id: str) -> tuple[list[dict[s
         ctx_val = card.get('context') if isinstance(card.get('context'), Mapping) else hr_src.get('context')
         if isinstance(ctx_val, Mapping) and ctx_val:
             synth['context'] = dict(ctx_val)
+        ws_id, wip_branch, wip_sha = _working_session_fields(synth, card)
+        if ws_id:
+            synth['worker_session_id'] = ws_id
+            if 'open_working_session' not in synth['available_actions']:
+                synth['available_actions'].append('open_working_session')
+        if wip_branch:
+            synth['wip_branch'] = wip_branch
+        if wip_sha:
+            synth['wip_commit_sha'] = wip_sha
         asks.append(synth)
 
     header = payload.get('header') if isinstance(payload.get('header'), dict) else {}
@@ -584,25 +689,65 @@ def to_panel_request(
     if isinstance(ask.get('brief'), Mapping):
         structural_fields['brief'] = dict(ask['brief'])
 
+    worker_session_id, wip_branch, wip_commit_sha = _working_session_fields(ask, card_dict)
+    if worker_session_id:
+        structural_fields['worker_session_id'] = worker_session_id
+    if wip_branch:
+        structural_fields['wip_branch'] = wip_branch
+    if wip_commit_sha:
+        structural_fields['wip_commit_sha'] = wip_commit_sha
+
     raw_scope = ask.get('scope')
     if isinstance(raw_scope, Mapping):
-        scope_md = str(raw_scope.get('markdown') or '').strip()
+        explicit_scope_md = str(raw_scope.get('markdown') or '').strip()
     else:
-        scope_md = str(ask.get('scope_markdown') or '').strip()
-    if not scope_md and meta:
+        explicit_scope_md = str(ask.get('scope_markdown') or '').strip()
+
+    fallback_scope_md = ''
+    if not explicit_scope_md and meta:
         cb = meta.get('circuit_breaker')
         hr_scope = str(hr.get('scope') or '').strip()
         if isinstance(cb, Mapping) and isinstance(cb.get('digest'), list) and cb['digest']:
             lines = [str(line).strip() for line in cb['digest'] if str(line).strip()]
             if lines:
-                scope_md = '\n'.join(f'- {line}' for line in lines)
-        if not scope_md:
+                fallback_scope_md = '\n'.join(f'- {line}' for line in lines)
+        if not fallback_scope_md:
             if question and question != title:
-                scope_md = question
+                fallback_scope_md = question
             elif hr_scope:
-                scope_md = hr_scope
-    if not scope_md:
-        scope_md = structural_fields.get('situation') or question or title
+                fallback_scope_md = hr_scope
+
+    has_rich_brief_fields = bool(
+        any(structural_fields.get(k) for k in ('situation', 'tried', 'why_human', 'if_skipped'))
+        or wip_branch
+        or worker_session_id
+    )
+    if explicit_scope_md:
+        scope_md = explicit_scope_md
+    elif has_rich_brief_fields:
+        has_prose_v1 = any(structural_fields.get(k) for k in ('situation', 'tried', 'why_human', 'if_skipped'))
+        base_body = fallback_scope_md or question or title
+        if not has_prose_v1 and 'options:' in base_body.lower():
+            # Preserve legacy inline `Options:` grammar untouched at the tail while prepending session context.
+            ws_header = _synthesize_structured_scope_markdown(
+                worker_session_id=worker_session_id,
+                wip_branch=wip_branch,
+                wip_commit_sha=wip_commit_sha,
+            )
+            scope_md = f'{ws_header}\n\n{base_body}' if ws_header else base_body
+        else:
+            scope_md = _synthesize_structured_scope_markdown(
+                situation=structural_fields.get('situation', ''),
+                tried=structural_fields.get('tried', ''),
+                why_human=structural_fields.get('why_human', ''),
+                if_skipped=structural_fields.get('if_skipped', ''),
+                worker_session_id=worker_session_id,
+                wip_branch=wip_branch,
+                wip_commit_sha=wip_commit_sha,
+                fallback_body=base_body if not structural_fields.get('situation') else '',
+            )
+    else:
+        scope_md = fallback_scope_md or structural_fields.get('situation') or question or title
 
     choices = normalize_choices(ask.get('choices'))
     gw = str(gateway or 'aurora').strip() or 'aurora'
@@ -633,6 +778,29 @@ def to_panel_request(
             'answered_at': ask.get('answered_at'),
         }
 
+    available_actions = list(ask.get('available_actions') or [])
+    if worker_session_id and state in ('open', 'needs_context') and not resolution:
+        if 'open_working_session' not in available_actions:
+            available_actions.append('open_working_session')
+
+    source_refs: list[dict[str, Any]] = list(aliases)
+    if worker_session_id:
+        ws_ref: dict[str, Any] = {
+            'type': 'working_session',
+            'id': worker_session_id,
+            'gatewayId': gw,
+            'profile': prof,
+            'target': 'aurora',
+            'source': 'aurora',
+        }
+        if card_id:
+            ws_ref['card_id'] = card_id
+        if wip_branch:
+            ws_ref['branch'] = wip_branch
+        if wip_commit_sha:
+            ws_ref['commit_sha'] = wip_commit_sha
+        source_refs.append(ws_ref)
+
     out_req: dict[str, Any] = {
         'source': 'aurora',
         'target': 'aurora',
@@ -647,7 +815,7 @@ def to_panel_request(
         'explicit_title': explicit_ask_title or None,
         'question': question or title,
         'choices': choices,
-        'available_actions': list(ask.get('available_actions') or []),
+        'available_actions': available_actions,
         'created_at': ask.get('created_at'),
         'owner': {
             'gatewayId': gw,
@@ -658,7 +826,7 @@ def to_panel_request(
         'scope': {
             'complete': True,
             'markdown': scope_md or title,
-            'sourceRefs': list(aliases),
+            'sourceRefs': source_refs,
         },
     }
     out_req.update(structural_fields)
@@ -1011,6 +1179,41 @@ class AuroraAsksClient:
         invalidate_missing_session_cache(self.base_url, session_id)
         return res if isinstance(res, dict) else {'ok': True, 'raw': res}
 
+    def open_working_session(
+        self,
+        *,
+        card_id: str,
+        cwd: Optional[str] = None,
+        actor: str = 'human:desktop',
+    ) -> dict[str, Any]:
+        """Materialize or re-open a card's working session via ``POST /v1/cards/{card_id}/open-working-session``.
+
+        Falls back to ``POST /v1/state/actions`` with ``{"action": "open_working_session", "card_id": ..., "actor": ...}``
+        when the dedicated endpoint returns 404/405/501.
+        """
+        cid = str(card_id or '').strip()
+        if cid.startswith('card:'):
+            cid = cid[len('card:'):].strip()
+        if not cid:
+            raise AuroraAsksError(400, 'open_working_session requires card_id')
+        quoted = urllib.parse.quote(cid, safe='')
+        body: dict[str, Any] = {'actor': actor}
+        if cwd is not None and str(cwd).strip():
+            body['cwd'] = str(cwd).strip()
+        try:
+            res = self._request('POST', f'/v1/cards/{quoted}/open-working-session', body=body)
+        except AuroraAsksError as exc:
+            if exc.status not in (404, 405, 501):
+                raise
+            fallback_payload: dict[str, Any] = {
+                'action': 'open_working_session',
+                'card_id': cid,
+                'actor': actor,
+            }
+            res = self._request('POST', '/v1/state/actions', body=fallback_payload)
+        invalidate_missing_session_cache(self.base_url)
+        return res if isinstance(res, dict) else {'ok': True, 'raw': res}
+
     def card_action(
         self,
         *,
@@ -1173,5 +1376,20 @@ def card_action(
         action=action,
         session_id=session_id,
         note=note,
+        actor=actor,
+    )
+
+
+def open_working_session(
+    *,
+    card_id: str,
+    cwd: Optional[str] = None,
+    actor: str = 'human:desktop',
+    env: Optional[Mapping[str, str]] = None,
+    home: Optional[Path] = None,
+) -> dict[str, Any]:
+    return default_client(env=env, home=home).open_working_session(
+        card_id=card_id,
+        cwd=cwd,
         actor=actor,
     )

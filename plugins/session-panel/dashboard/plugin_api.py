@@ -4852,26 +4852,142 @@ async def post_withdraw(body: WithdrawBody):
     return await _on_decision(_submit)
 
 
-@router.post('/card-action')
-async def post_card_action(body: CardActionBody):
-    """Unified direct human card action (release/retry/archive/undefer) via Aurora CP."""
+class OpenWorkingSessionBody(BaseModel):
+    cardId: Optional[str] = Field(default=None, max_length=256)
+    card_id: Optional[str] = Field(default=None, max_length=256)
+    repoPath: Optional[str] = Field(default=None, max_length=1024)
+    repo_path: Optional[str] = Field(default=None, max_length=1024)
+    wipBranch: Optional[str] = Field(default=None, max_length=256)
+    wip_branch: Optional[str] = Field(default=None, max_length=256)
+    cwd: Optional[str] = Field(default=None, max_length=1024)
+
+
+def _try_materialize_takeover_worktree(
+    card_id: str,
+    *,
+    repo_path: Optional[str] = None,
+    wip_branch: Optional[str] = None,
+) -> Optional[str]:
+    """Best-effort materialize ~/code/_card_wt/<card_id> via tools/repo-loop/hermes_repo_init.py takeover."""
+    import subprocess as _sp
+
+    candidates = (
+        Path(__file__).resolve().parents[3] / 'tools' / 'repo-loop' / 'hermes_repo_init.py',
+        Path.home() / '.hermes' / 'tools' / 'repo-loop' / 'hermes_repo_init.py',
+    )
+    script = next((p for p in candidates if p.is_file()), None)
+    if script is None:
+        return None
+    cand_repo: Optional[Path] = None
+    if repo_path and str(repo_path).strip():
+        p = Path(str(repo_path).strip()).expanduser()
+        if (p / '.git').exists():
+            cand_repo = p
+    if cand_repo is None:
+        return None
+    cmd = [sys.executable, str(script), 'takeover', '--card-id', card_id, '--repo', str(cand_repo), '--json']
+    if wip_branch and str(wip_branch).strip():
+        cmd.extend(['--branch', str(wip_branch).strip()])
+    try:
+        proc = _sp.run(cmd, capture_output=True, text=True, timeout=20)
+        if proc.returncode == 0 and proc.stdout.strip():
+            parsed = json.loads(proc.stdout.strip().splitlines()[-1])
+            wt = parsed.get('worktree_path') if isinstance(parsed, dict) else None
+            if isinstance(wt, str) and wt.strip():
+                return wt.strip()
+    except Exception:
+        return None
+    return None
+
+
+@router.post('/open-working-session')
+async def post_open_working_session(body: OpenWorkingSessionBody):
+    """Unhide and open a card's durable working session (optionally materializing its local WIP worktree)."""
     aa = _aurora_asks_module()
     card_id = (body.cardId or body.card_id or '').strip()
-    act = (body.action or '').strip().lower()
+    if not card_id:
+        raise HTTPException(400, 'open-working-session requires cardId')
+    repo_hint = body.repoPath or body.repo_path
+    branch_hint = body.wipBranch or body.wip_branch
+    explicit_cwd = (body.cwd or '').strip() or None
+
+    def _submit():
+        eff_cwd = explicit_cwd or _try_materialize_takeover_worktree(
+            card_id,
+            repo_path=repo_hint,
+            wip_branch=branch_hint,
+        )
+        try:
+            res = aa.open_working_session(
+                card_id=card_id,
+                cwd=eff_cwd,
+                actor='human:desktop',
+            )
+        except aa.AuroraAsksError as exc:
+            code = exc.status if (exc.status is not None and 400 <= exc.status < 500) else 502
+            raise HTTPException(code, str(exc)) from exc
+        if eff_cwd is None and isinstance(res, dict):
+            repo_url = str(res.get('repo_url') or '').strip()
+            res_branch = str(res.get('wip_branch') or branch_hint or '').strip() or None
+            if repo_url:
+                slug = repo_url.rstrip('/').rsplit('/', 1)[-1]
+                if slug.endswith('.git'):
+                    slug = slug[:-4]
+                local_checkout = Path.home() / 'code' / slug
+                if (local_checkout / '.git').exists():
+                    wt_cwd = _try_materialize_takeover_worktree(
+                        card_id,
+                        repo_path=str(local_checkout),
+                        wip_branch=res_branch,
+                    )
+                    if wt_cwd:
+                        try:
+                            res = aa.open_working_session(
+                                card_id=card_id,
+                                cwd=wt_cwd,
+                                actor='human:desktop',
+                            )
+                            eff_cwd = wt_cwd
+                        except aa.AuroraAsksError:
+                            pass
+        return json_safe({
+            'ok': True,
+            'action': 'open_working_session',
+            'card_id': card_id,
+            'worker_session_id': res.get('worker_session_id') if isinstance(res, dict) else f'card_sess_{card_id}',
+            'cwd': eff_cwd,
+            'result': res,
+        })
+
+    return await _on_decision(_submit)
+
+
+@router.post('/card-action')
+async def post_card_action(body: CardActionBody):
+    """Unified direct human card action (release/retry/archive/undefer/open_working_session) via Aurora CP."""
+    aa = _aurora_asks_module()
+    card_id = (body.cardId or body.card_id or '').strip()
+    act = (body.action or '').strip().lower().replace('-', '_')
     if not card_id:
         raise HTTPException(400, 'card-action requires cardId')
-    if act not in ('release', 'retry', 'archive', 'undefer'):
+    if act not in ('release', 'retry', 'archive', 'undefer', 'open_working_session'):
         raise HTTPException(400, f'Unsupported card action: {body.action}')
 
     def _submit():
         try:
-            res = aa.card_action(
-                card_id=card_id,
-                action=act,
-                session_id=body.session,
-                note=body.note,
-                actor='human:desktop',
-            )
+            if act == 'open_working_session':
+                res = aa.open_working_session(
+                    card_id=card_id,
+                    actor='human:desktop',
+                )
+            else:
+                res = aa.card_action(
+                    card_id=card_id,
+                    action=act,
+                    session_id=body.session,
+                    note=body.note,
+                    actor='human:desktop',
+                )
         except aa.AuroraAsksError as exc:
             code = exc.status if (exc.status is not None and 400 <= exc.status < 500) else 502
             raise HTTPException(code, str(exc)) from exc
