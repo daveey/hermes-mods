@@ -230,17 +230,12 @@ def panel_bundle(session, lineage, tasks, done, cards, *, computed_at, computed_
     return bundle
 
 
-def _reduce_with_health(bundle: dict, now, reducer=None) -> dict:
-    if reducer is None:
-        mod = _model()
-        reducer = mod.reduce_panel
-        health_fn = getattr(mod, 'panel_health', None)
-    else:
-        health_fn = getattr(reducer, '__globals__', {}).get('panel_health')
-    reduced = reducer(bundle, now=now, wire=True)
-    if callable(health_fn):
-        return {**bundle, 'model': reduced, 'panel_health': health_fn(bundle, reduced)}
-    return {**bundle, 'model': reduced}
+def _panel_health_for(bundle: dict, reducer=None):
+    if not isinstance(bundle, dict) or not isinstance(bundle.get('model'), dict):
+        return None
+    health_fn = (getattr(reducer, '__globals__', {}).get('panel_health')
+                 if reducer is not None else getattr(_model(), 'panel_health', None))
+    return health_fn(bundle, bundle['model']) if callable(health_fn) else None
 
 
 def _hash(bundle: dict) -> str:
@@ -404,7 +399,10 @@ class Feed:
         out = wire_bundle(bundle)
         if isinstance(out.get('model'), dict):
             model = out['model']
-            out = {**out, 'model': {**model,
+            held = self.bundles.get(session)
+            ph = held.get('panel_health') if isinstance(held, dict) and held.get('bundle') is bundle else None
+            extra = {'panel_health': ph} if ph is not None else {}
+            out = {**out, **extra, 'model': {**model,
                 'freshness': {'trusted': bool(fresh), 'computed_at': bundle['computed_at'],
                               'ttl_s': self.full_every_s}}}
         return out
@@ -1401,7 +1399,7 @@ class Feed:
         observation = (getattr(self, '_external_observations', None) or {}).get(session)
         if not authoritative and observation and not board_current and bundle.get('computed_seq', 0) <= observation[0]:
             bundle = self.readers.advance_external(bundle, observation[1])
-            bundle = _reduce_with_health(bundle, self.clock(), reducer=reducer)
+            bundle = {**bundle, 'model': (reducer or _model().reduce_panel)(bundle, now=self.clock(), wire=True)}
         prev = self.bundles.get(session)
         if canonical_only and (not prev or prev['bundle']['lineage'] != bundle['lineage']):
             return False  # expired/re-watched or reparented while the cheap read was in flight
@@ -1437,12 +1435,8 @@ class Feed:
             if merged and bundle.get('canonical_seq'):
                 # Evaluate ageing execution against current time, but retain computed_at:
                 # a fresh decision is never fresh board evidence or a renewed lease.
-                bundle = _reduce_with_health(bundle, self.clock(), reducer=reducer)
-        if not authoritative and isinstance(bundle.get('model'), dict) and 'panel_health' not in bundle:
-            health_fn = (getattr(reducer, '__globals__', {}).get('panel_health')
-                         if reducer is not None else getattr(_model(), 'panel_health', None))
-            if callable(health_fn):
-                bundle = {**bundle, 'panel_health': health_fn(bundle, bundle['model'])}
+                bundle = {**bundle, 'model': (reducer or _model().reduce_panel)(bundle, now=self.clock(), wire=True)}
+        ph = None if authoritative else _panel_health_for(bundle, reducer=reducer)
         h = _hash(bundle)
         rows = bundle['tasks'] + bundle['done']
         refs = set(bundle['cards']) | {str(t.get('id')) for t in rows if t.get('id')}
@@ -1468,11 +1462,13 @@ class Feed:
             repush = (board_refresh and not source_stale and (visible or requested)
                       and (not prev_was_fresh or not_yet_vouched or age_refreshed))
             if not repush:
-                prev.update(bundle=bundle, refs=refs, lineage=set(bundle['lineage']), source_stale=source_stale)
+                prev.update(bundle=bundle, refs=refs, lineage=set(bundle['lineage']), source_stale=source_stale,
+                            **({'panel_health': ph} if ph is not None else {}))
                 return False
         self.rev += 1
         self.bundles[session] = {'rev': self.rev, 'hash': h, 'bundle': bundle, 'refs': refs,
                                  'lineage': set(bundle['lineage']), 'source_stale': source_stale,
+                                 **({'panel_health': ph} if ph is not None else {}),
                                  **({k: prev[k] for k in ('board_admission', 'board_projection') if k in prev} if prev else {})}
         return True
 
@@ -1525,11 +1521,13 @@ class Feed:
                                     or (latest is not None and latest[0] > observation[0])):
                                 continue  # a later source capture owns a newer observation
                             base = self.readers.advance_external(base, observation[1])
-                        bundle = _reduce_with_health(base, now, reducer=reducer)
+                        bundle = {**base, 'model': reducer(base, now=now, wire=True)}
                         digest = _hash(bundle)
                         if digest != held['hash']:
                             self.rev += 1
-                            self.bundles[s] = {**held, 'bundle': bundle, 'hash': digest, 'rev': self.rev}
+                            ph = _panel_health_for(bundle, reducer=reducer)
+                            self.bundles[s] = {**held, 'bundle': bundle, 'hash': digest, 'rev': self.rev,
+                                               **({'panel_health': ph} if ph is not None else {})}
                             changed[s] = bundle
                 else:
                     for s, b in computed.items():
