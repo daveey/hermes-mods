@@ -1,5 +1,21 @@
 # PanelModel v1
 
+## Unmatched canonical human controls
+
+A valid, complete current v1 canonical `decision` envelope with `human_ask`
+may contain `status.items` for ledger controls absent from the request mirror.
+The reducer projects their exact nonempty `question` and choice labels into
+`needs_you` rows of kind/source `control`. These are display-only: no request
+binding, choice IDs or lifecycle actions are inferred. Desktop draws disabled
+choices and explains that the exact owner ask must be mirrored before answering.
+A canonical request with the exact owner-qualified `request_ref` supersedes its
+control even after resolution/withdrawal. Legacy user-step aliases deduplicate
+only within the same owner/session. Card asks remain owned by task hydration.
+Malformed, incomplete, foreign-identity or stale (>60 s)/future captures cannot
+mint human controls; pending-answer waits never become human tiles. This does
+not change the canonical header envelope or reopen stored requests.
+
+
 ## Live-run source refresh
 
 The legacy feed schedules a scoped source recapture for watched bundles holding

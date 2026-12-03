@@ -102,6 +102,34 @@ test('mounted panel owns progress during cold, failed and recovered delivery wit
   assert.equal(m.ownsProgress(route), false, 'unmount releases ownership')
 })
 const publicCases = JSON.parse(execFileSync(process.env.HERMES_MODS_PYTHON || 'python3', [fileURLToPath(new URL('./hub-model-fixtures.py', import.meta.url))], { encoding: 'utf8' }))
+const controlQuestions = JSON.parse(execFileSync(process.env.HERMES_MODS_PYTHON || 'python3', [fileURLToPath(new URL('../../../plugins/session-panel/tests/control_question_fixtures.py', import.meta.url))], { encoding: 'utf8' }))
+test('real ledger to canonical refresh to mounted renderer preserves unmatched questions without inventing a binding', { skip: !Object.keys(controlQuestions).length }, async () => {
+  const selected = []
+  for (const name of ['ledger_only', 'mirror_missing', 'mirrored', 'pending_answer']) {
+    const { model, now } = controlQuestions[name]
+    await paint(m.renderModel(model, { now, onChoose: (...args) => selected.push(args) }))
+    const asks = [...document.querySelectorAll('[data-ask-row]')]
+    assert.equal(asks.length, name === 'pending_answer' ? 0 : 1, name)
+    if (name === 'pending_answer') continue
+    assert.equal(document.querySelector('[data-ask-title]').textContent, 'Which release region should we use?')
+    const options = [...document.querySelectorAll('[data-choice-letter]')]
+    assert.equal(options.length, name === 'ledger_only' ? 2 : 3, name)
+    if (name !== 'mirrored') {
+      assert.equal(asks[0].hasAttribute('data-ask-binding'), false)
+      assert.match(asks[0].textContent, /Answer unavailable until the exact owner ask is mirrored/)
+      for (const option of options) {
+        assert.equal(option.disabled, true)
+        await React.act(async () => option.click())
+      }
+      assert.equal(selected.length, 0)
+    } else {
+      assert.equal(options[0].disabled, false)
+      await React.act(async () => options[0].click())
+      assert.ok(selected[0][0].request_id)
+      assert.equal(selected[0][1].choice_id, 'answer-0')
+    }
+  }
+})
 const privateCases = process.env.HERMES_PANEL_GOLDENS ? JSON.parse(readFileSync(process.env.HERMES_PANEL_GOLDENS, 'utf8')) : {}
 for (const [name, lead] of [['clock_reason', /waiting on Event watch on service owners/], ['clock_unreasoned', /reason unavailable/]]) {
   test(`clock wait ${name} paints the prerequisite before the timer`, async () => {
