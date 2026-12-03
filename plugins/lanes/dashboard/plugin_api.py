@@ -651,15 +651,41 @@ def _unset_admit_per_day(lane: str) -> None:
         raise HTTPException(status_code=409, detail="admit_per_day was not cleared (read-back still shows a value)")
 
 
+def _load_helper_vars(path):
+    """Load a sibling helper file and return its namespace without touching ``sys.argv``.
+
+    ``runpy.run_path`` rewrites the process-global ``sys.argv[0]`` while the helper executes,
+    which corrupts concurrent readers (gateway publication). importlib has no such side effect.
+    The module is registered in ``sys.modules`` only while executing (dataclasses/typing look
+    ``cls.__module__`` up there) under a unique name, so consumers keep isolated copies.
+    """
+    import importlib.util
+    import os
+    import sys
+    import uuid
+
+    path = os.fspath(path)
+    name = "_hermes_helper_%s_%s" % (os.path.splitext(os.path.basename(path))[0], uuid.uuid4().hex)
+    spec = importlib.util.spec_from_file_location(name, path)
+    if spec is None or spec.loader is None:
+        raise ImportError("cannot load helper %s" % path)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    try:
+        spec.loader.exec_module(module)
+    finally:
+        sys.modules.pop(name, None)
+    return vars(module)
+
+
 def _aurora_cp_config():
     try:
-        import runpy
         from pathlib import Path
         from hermes_constants import get_hermes_home
         cp_path = Path(__file__).resolve().parents[2] / "aurora_cp.py"
         if not cp_path.is_file():
             return None, None
-        mod = runpy.run_path(str(cp_path))
+        mod = _load_helper_vars(str(cp_path))
         cfg = mod["config"](
             Path(get_hermes_home()),
             enable_keys=("HERMES_AURORA_KANBAN", "HERMES_AURORA_PRIMARY"),
