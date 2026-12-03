@@ -42,3 +42,43 @@ This runs the plugin's complete pytest suite and repository guards. Set `HOME` a
 `XDG_CACHE_HOME`, `UV_CACHE_DIR`, and `TMPDIR` can keep tooling writes isolated too.
 Privacy regressions live under `tests/test_privacy*.py`. All Slack calls are fakes;
 these tests neither require a Slack token nor contact a workspace.
+
+## Aurora persistence and cutover
+
+With PRIMARY selected, canonical `<HERMES_HOME>/slack-workspace/observed.sqlite`
+(and configured root/profile homes) use the CP `slack_workspace` schema instead.
+Selection reads process environment, that home's `aurora-cp.env`, `.env`, then
+root-home files for named profiles. Authentication/connection failures never
+fall back to SQLite. Explicit noncanonical fixture stores keep SQLite.
+Namespaces combine stable host identity and resolved home; preserve both when
+backfilling. `HERMES_SLACK_WORKSPACE_HOST` optionally pins the host label.
+
+Deploy CP migration `022_slack_workspace.sql` and the namespaced bridge first.
+Fence/drain old writers for EACH home, keeping them fenced through activation:
+
+    python plugins/slack-workspace/migrate_to_pg.py --home <canonical-home>
+    python plugins/slack-workspace/migrate_to_pg.py --home <canonical-home> --apply
+
+The first invocation inserts in a real transaction, checks full-row/key/count
+parity, rolls back and reads the target counts back. The second explicitly
+commits. Both use `ON CONFLICT DO NOTHING`: retries require an identical target;
+partial targets or changed/deleted rows fail closed and require reconciliation,
+not a blind overwrite of post-cutover data. This is not an online synchronizer.
+Then activate the caller and release the writer fence. Observe main DB and
+WAL/journal for 24 hours with no new writes before moving originals to a
+14-day quarantine. This PR does not authorize deletion. Audit root AND profiles:
+an old/empty root store does not prove a named-profile store is dormant.
+
+All ten tables include forced namespace RLS, including engagement failure,
+reply and courier claims. BEGIN IMMEDIATE uses a namespace advisory transaction
+lock; implicit writes commit/roll back with their connection context. New CP
+event IDs are negative, so preserved positive SQLite IDs cannot collide; event
+presentation continues ordering by `at`, not ID. SQL adaptation preserves SQLite
+REAL timestamp precision and the `user` column without rewriting literal text.
+
+`tests_pg.py` verifies dead-port selection/failure and fixture isolation.
+`tests_pg_wire.py` exercises backfill rollback/apply/replay, claims, timestamp
+precision, event IDs, atomic rollback and profile isolation over a real local CP.
+It skips unless `HERMES_TEST_SLACK_CP_URL` names a disposable loopback non-8780
+endpoint, with the fixture token; never point it at production Aurora.
+

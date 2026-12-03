@@ -4,6 +4,8 @@ store, policy, and approval requests. No Hermes imports here, so it is unit-test
 from __future__ import annotations
 
 import fnmatch
+import importlib.util
+import sys
 import json
 import sqlite3
 import threading
@@ -167,7 +169,20 @@ class Store:
         with self._conn() as c:
             c.executescript(SCHEMA)
 
+    @staticmethod
+    def _pg_bridge():
+        name = '_slack_workspace_pg_bridge'
+        if name not in sys.modules:
+            spec = importlib.util.spec_from_file_location(name, Path(__file__).with_name('pg_bridge.py'))
+            module = importlib.util.module_from_spec(spec)
+            sys.modules[spec.name] = module
+            spec.loader.exec_module(module)
+        return sys.modules[name]
+
     def _conn(self) -> sqlite3.Connection:
+        remote = self._pg_bridge().open_connection(self.root.parent) if self.root.name == 'slack-workspace' else None
+        if remote is not None:
+            return remote
         c = sqlite3.connect(self.db_path, timeout=10)
         c.execute("PRAGMA journal_mode=WAL").fetchone()
         c.row_factory = sqlite3.Row
@@ -224,8 +239,8 @@ class Store:
                 if files:
                     text += "".join(f"\n[file: {n}]" for n in files if n)
                 c.execute(
-                    "INSERT OR REPLACE INTO messages(team,channel,ts,thread_ts,user,bot,text,subtype,seen_at)"
-                    " VALUES (?,?,?,?,?,?,?,?,?)",
+                    "INSERT OR REPLACE INTO messages(team,channel,ts,thread_ts,user,bot,text,subtype,seen_at,edited,deleted,reply_count)"
+                    " VALUES (?,?,?,?,?,?,?,?,?,0,0,0)",
                     (team or event.get("team") or "", ch, ts, event.get("thread_ts") or "",
                      event.get("user") or "", event.get("bot_id") or
                      (event.get("bot_profile") or {}).get("name") or "", text, st, now))
