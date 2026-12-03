@@ -95,9 +95,8 @@ def is_live_runners_path(path: Path) -> tuple[bool, str]:
 def aurora_runners_config(path: Path | str) -> Optional[tuple[str, str, str]]:
     """Return (base_url, token, namespace) when runners should use Postgres via control plane.
 
-    Like ``aurora_cp.config`` this is enabled only with a bearer token: without one it
-    returns ``None`` (runners keep their local store) instead of building a client whose
-    every request would be refused by the control plane.
+    Live primary paths require a bearer token and fail closed if it is missing.
+    Non-primary paths and explicit offline fixtures can retain their local store.
     """
     shared = _shared()
     truthy, falsy = shared["TRUTHY"], shared["FALSY"]

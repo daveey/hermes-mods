@@ -591,6 +591,34 @@ def test_fleet_route_gateway_section_carries_worker_events_from_the_scaler_ledge
                                           launched_at=now - 10, slots=6, running=[])
 
 
+def test_production_fleet_loader_reads_remote_without_sqlite(disk_api, monkeypatch, tmp_path):
+    """Use the dashboard's standalone loader, not the package import that hid F1."""
+    import io
+    import urllib.request
+    module, _, _, _, _, _ = disk_api
+    monkeypatch.setenv('HERMES_HOME', str(tmp_path))
+    monkeypatch.setenv('HERMES_AURORA_PRIMARY', '1')
+    monkeypatch.setenv('HERMES_AURORA_CP_URL', 'http://127.0.0.1:1')
+    monkeypatch.setenv('HERMES_AURORA_CP_TOKEN', 'offline-fixture')
+    calls = []
+    def post(req, timeout=None):
+        assert req.full_url.startswith('http://127.0.0.1:1/v1/stores/pg-schema/worker_scaler/')
+        calls.append((req.full_url, json.loads(req.data)))
+        assert req.full_url.endswith('/exec')
+        result = dict(results=[dict(columns=['at', 'slot', 'iid', 'kind', 'reason'],
+                                    rows=[[10., 'fixture', 'i-fixture', 'ready', 'fixture']], rowcount=1)])
+        return io.BytesIO(json.dumps(result).encode())
+    monkeypatch.setattr(urllib.request, 'urlopen', post)
+    fleet = module._fleet()
+    monkeypatch.setattr(fleet, '_ro_connect', lambda *a, **kw: pytest.fail('SQLite opened'))
+    path = tmp_path / 'state/worker-scaler.db'
+    assert fleet.worker_events(path, 0, 20) == [
+        dict(at=10., worker='fixture', instance='i-fixture', kind='ready', reason='fixture')]
+    assert len(calls) == 1
+    assert calls[0][1]['read_only'] is True
+    assert not path.exists()
+
+
 def test_fleet_route_gateway_section_ignores_unsynced_board_replicas(disk_api, monkeypatch, tmp_path):
     """REST path: the real ``_gateway_section`` passes core ``board_paths()`` to both replica scans, so a frozen
     replica of a board dropped from kanban.sync.boards adds neither waiting cards nor running leases."""

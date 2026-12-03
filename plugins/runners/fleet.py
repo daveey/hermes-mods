@@ -72,9 +72,22 @@ def scaler_ledger_path(env=None):
 
 
 def _scaler_pg(path):
-    from .pg_client import _load_helper_vars
+    # The dashboard loads fleet.py standalone, so package-relative imports fail.
+    import importlib.util
+    import sys
+    import uuid
     helper = Path(__file__).resolve().parents[1] / 'compute-rentals/pg_bridge.py'
-    return _load_helper_vars(helper)['open_ledger_pg'](path, 'worker_scaler', read_only=True, timeout=1)
+    name = '_fleet_ledger_pg_' + uuid.uuid4().hex
+    spec = importlib.util.spec_from_file_location(name, helper)
+    if spec is None or spec.loader is None:
+        raise ImportError('cannot load CP ledger adapter')
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    try:
+        spec.loader.exec_module(module)
+    finally:
+        sys.modules.pop(name, None)
+    return module.open_ledger_pg(path, 'worker_scaler', read_only=True, timeout=1)
 
 
 def worker_events(ledger_path, since_s, now_s, limit=EVENTS_LIMIT):
