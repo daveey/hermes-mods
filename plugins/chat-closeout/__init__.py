@@ -1237,15 +1237,17 @@ def _proof_pass():
     if getattr(_pass_local, "res", None) is not None:
         yield
         return
-    res: dict[str, Any] = {"pool": core.ReadPool(), "tips": {}, "db": None}
+    res: dict[str, Any] = {"pool": core.ReadPool(), "tips": {}, "db": None,
+                           "reader_stack": contextlib.ExitStack()}
     _pass_local.res = res
     try:
         yield
     finally:
         _pass_local.res = None
-        res["pool"].close()
-        if res["db"] is not None:
-            res["db"].close()
+        try:
+            res["pool"].close()
+        finally:
+            res["reader_stack"].close()
 
 
 def state_dbs() -> list[Path]:
@@ -3020,23 +3022,34 @@ def wake_log() -> "owner_wake.WakeLog":
     return _state["wake_log"]
 
 
+@contextlib.contextmanager
+def _lineage_reader():
+    """Yield a tip lookup while retaining its read-only store context (including across a proof pass)."""
+    try:
+        from persistence_assembly import open_persistence_reader, profile_scope
+    except ImportError:  # pre-storage-interface cores
+        from hermes_state import SessionDB
+        db = SessionDB(read_only=True)
+        try:
+            yield db.get_compression_tip
+        finally:
+            db.close()
+    else:
+        with open_persistence_reader(profile_scope().profile_dir) as store:
+            yield store.lineage.tip
+
+
 def _compression_tip(sid: str) -> Optional[str]:
-    """Read-only and closed. The sidebar's waiting pass asks once per finished card, and a writable SessionDB()
-    runs schema init plus a system-wide open-file scan (~60 ms CPU) and was never closed: 23 of them per sidebar
-    poll held the Desktop backend near 100% CPU (core/backend-writable-open-guard.md)."""
-    from hermes_state import SessionDB
+    """One read-only store and one lookup per session in a proof pass; always closed on pass exit."""
     res = getattr(_pass_local, "res", None)
-    if res is not None:  # one read-only SessionDB and one lookup per session for the whole waiting pass
+    if res is not None:
         if sid not in res["tips"]:
             if res["db"] is None:
-                res["db"] = SessionDB(read_only=True)
-            res["tips"][sid] = res["db"].get_compression_tip(sid)
+                res["db"] = res["reader_stack"].enter_context(_lineage_reader())
+            res["tips"][sid] = res["db"](sid)
         return res["tips"][sid]
-    db = SessionDB(read_only=True)
-    try:
-        return db.get_compression_tip(sid)
-    finally:
-        db.close()
+    with _lineage_reader() as tip:
+        return tip(sid)
 
 
 def owner_wake_tick(*, now: Optional[float] = None, cards: Optional[list[dict]] = None,
