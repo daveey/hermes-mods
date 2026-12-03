@@ -4,23 +4,17 @@
  * - Full-page Unified Attention Inbox (`/attention`) combining Inbox proposals, social cards,
  *   Aurora human asks / card holds, and active `pr` social drafting sessions into one calm surface.
  *
+ * Auto-Vetter titlebar chip & history panel live in standalone `desktop-plugins/vetter/plugin.js`.
+ *
  * Each Inbox message is a real session (hidden from Recents) whose first message is
  * the proposal; see plugins/inbox/store.py. Data: GET /api/plugins/inbox/items
  * on EVERY gateway (`ctx.rest(path, { connectionId })`), read on load, after each
  * action, and when a gateway pushes `plugin.inbox.changed` {feed, seq} (a card was
  * posted, updated or archived there): only the connection whose /items answer
  * carried that `feed` is read again (coalesced; an unknown feed reads them all).
- * A 5-minute safety poll covers missed pushes and the hub replica; nothing is
- * read while the window is hidden, and one pass runs when it is shown again
- * (a push that arrived while hidden is kept for then).
- *
- * Offline gateways: open cards of a gateway whose live /items read failed (or
- * that this Desktop has no connection for) come from the routed gateway's
- * hub-sync replica (GET /api/plugins/hub-sync/inbox), greyed with "<gw> ·
- * synced Xm ago". Their resolve/task actions and Archive become hub owner
- * requests (POST /api/plugins/hub-sync/request {coll:'inbox', action:'act'|
- * 'archive', base_version}); the card stays, marked pending, until the owner
- * applies it. Prompt / Do it actions need the chat and are not offered there.
+ * A 5-minute safety poll covers missed pushes; nothing is read while the window
+ * is hidden, and one pass runs when it is shown again (a push that arrived while
+ * hidden is kept for then).
  */
 import {
   atom,
@@ -37,7 +31,7 @@ import { useEffect, useState } from 'react'
 import { jsx, jsxs } from 'react/jsx-runtime'
 
 const ID = 'inbox'
-// Safety net only: pushes (`plugin.inbox.changed`) drive refreshes. Was a 30 s poll of every gateway + the hub.
+// Safety net only: pushes (`plugin.inbox.changed`) drive refreshes.
 const POLL_MS = 5 * 60_000
 export const CHANGED_EVENT = 'plugin.inbox.changed'
 export const SESSION_PANEL_CHANGED_EVENT = 'plugin.session-panel.changed'
@@ -68,70 +62,18 @@ export const CALM_SIDEBAR_ATTR = 'data-hermes-calm-sidebar'
 export const CALM_SIDEBAR_CSS =
   '[data-slot="session-status-stripe"][data-status-stripe="stuck"], [data-slot="session-status-stripe"][data-status-stripe="attention"] { --session-status-color: var(--color-zinc-400, #a1a1aa) !important; opacity: 0.45; }'
 
-export const VETTING_RANGES = ['1h', '6h', '24h', '7d']
-export const VETTING_POLL_MS = 30_000
-export const VETTER_TITLEBAR_SPAN = 4
-export const VETTER_TOGGLE_EVENT = 'hermes-toggle-vetter'
-export const VETTER_SHOW_EVENT = 'hermes-show-vetter'
-export const VETTER_STYLE_ATTR = 'data-hermes-vetter-style'
-export const VETTING_FILTERS = [
-  { id: 'all', label: 'All' },
-  { id: 'auto_resolved', label: 'Auto-resolved' },
-  { id: 'escalated', label: 'Escalated' },
-  { id: 'reapproved', label: 'Re-approved (2×+)' },
-  { id: 'needs_check', label: 'Needs spot-check' },
-  { id: 'disagreed', label: 'Disagreed' },
-  { id: 'failed', label: 'Failed' }
-]
-const VETTER_CHIP_CSS = [
-  `.hermes-vet-tool{width:max-content!important;min-width:calc(${VETTER_TITLEBAR_SPAN}*var(--titlebar-control-size,24px))!important;max-width:240px!important;padding:0 6px!important}`,
-  `.hermes-vet-tbchip{display:inline-flex;align-items:center;gap:5px;font-size:11px;font-weight:500;font-variant-numeric:tabular-nums;line-height:1;white-space:nowrap;color:var(--foreground);cursor:pointer}`,
-  `.hermes-vet-dot{width:7px;height:7px;border-radius:999px;flex:0 0 auto;display:inline-block}`,
-  `.hermes-vet-dot[data-health="healthy"]{background:#22c55e}`,
-  `.hermes-vet-dot[data-health="degraded"]{background:#f59e0b}`,
-  `.hermes-vet-dot[data-health="unhealthy"]{background:#ef4444}`,
-  `.hermes-vet-spark{display:inline-block;vertical-align:middle;color:var(--accent, #22c55e);opacity:0.9}`,
-  `.hermes-vet-queue{color:#f59e0b;font-weight:600}`,
+export const INBOX_STYLE_ATTR = 'data-hermes-inbox-style'
+export const INBOX_REFRESH_EVENT = 'hermes-inbox-refresh'
+export const INBOX_SELECTION_CSS = [
   // Hermes Desktop sets `body { -webkit-user-select: none; user-select: none }` app-wide.
   // Opt readable Inbox surfaces back into text selection while keeping action buttons/kbd chrome non-selectable.
-  `[data-slot="attention-card-detail"],[data-slot="attention-card-detail"] *,[data-slot="social-card"],[data-slot="social-card"] *,[data-slot="vetter-history-panel"],[data-slot="vetter-history-panel"] *,[data-slot="inbox-bar"],[data-slot="inbox-bar"] *,[data-slot="inbox-editor"],[data-slot="inbox-editor"] *{-webkit-user-select:text;user-select:text}`,
-  `[data-slot="attention-card-detail"] button:not([data-slot="social-option"]),[data-slot="attention-card-detail"] button:not([data-slot="social-option"]) *,[data-slot="attention-card-detail"] [role="button"],[data-slot="attention-card-detail"] [role="button"] *,[data-slot="attention-card-detail"] kbd,[data-slot="attention-card-detail"] [data-ui-chrome="true"],[data-slot="attention-card-detail"] [data-ui-chrome="true"] *,[data-slot="social-card"] button:not([data-slot="social-option"]),[data-slot="social-card"] button:not([data-slot="social-option"]) *,[data-slot="vetter-history-panel"] button:not([data-action="vetter-toggle-row"]),[data-slot="vetter-history-panel"] button:not([data-action="vetter-toggle-row"]) *,[data-slot="inbox-bar"] button,[data-slot="inbox-bar"] button *,[data-slot="inbox-editor"] button,[data-slot="inbox-editor"] button *{-webkit-user-select:none;user-select:none}`,
-  `[data-slot="attention-ask-choice"]{transition:border-color 120ms ease,background-color 120ms ease}`,
-  `[data-slot="attention-ask-choice"]:hover{border-color:color-mix(in srgb,var(--foreground) 24%,var(--border))}`,
-  `[data-slot="attention-ask-choice"][data-recommended="true"]:hover{border-color:var(--accent)}`,
-  `@media (max-width: 860px){[data-slot="attention-split-view"] [data-slot="attention-ask-choice"]{grid-template-columns:22px minmax(0,1fr)!important}[data-slot="attention-split-view"] [data-slot="attention-ask-choice"]>[data-slot="attention-choice-cta"]{grid-column:2;justify-self:start;margin-top:6px}}`
+  '[data-slot="attention-card-detail"],[data-slot="attention-card-detail"] *,[data-slot="attention-discuss"],[data-slot="attention-discuss"] *,[data-slot="social-card"],[data-slot="social-card"] *,[data-slot="inbox-bar"],[data-slot="inbox-bar"] *,[data-slot="inbox-editor"],[data-slot="inbox-editor"] *{-webkit-user-select:text;user-select:text}',
+  '[data-slot="attention-card-detail"] button:not([data-slot="social-option"]),[data-slot="attention-card-detail"] button:not([data-slot="social-option"]) *,[data-slot="attention-card-detail"] [role="button"],[data-slot="attention-card-detail"] [role="button"] *,[data-slot="attention-card-detail"] kbd,[data-slot="attention-card-detail"] [data-ui-chrome="true"],[data-slot="attention-card-detail"] [data-ui-chrome="true"] *,[data-slot="attention-discuss"] button,[data-slot="attention-discuss"] button *,[data-slot="social-card"] button:not([data-slot="social-option"]),[data-slot="social-card"] button:not([data-slot="social-option"]) *,[data-slot="inbox-bar"] button,[data-slot="inbox-bar"] button *,[data-slot="inbox-editor"] button,[data-slot="inbox-editor"] button *{-webkit-user-select:none;user-select:none}',
+  '[data-slot="attention-ask-choice"]{transition:border-color 120ms ease,background-color 120ms ease}',
+  '[data-slot="attention-ask-choice"]:hover{border-color:color-mix(in srgb,var(--foreground) 24%,var(--border))}',
+  '[data-slot="attention-ask-choice"][data-recommended="true"]:hover{border-color:var(--accent)}',
+  '@media (max-width: 860px){[data-slot="attention-split-view"] [data-slot="attention-ask-choice"]{grid-template-columns:22px minmax(0,1fr)!important}[data-slot="attention-split-view"] [data-slot="attention-ask-choice"]>[data-slot="attention-choice-cta"]{grid-column:2;justify-self:start;margin-top:6px}}'
 ].join('')
-
-export function syncVetterStyle(enabled) {
-  if (typeof document === 'undefined' || typeof document.createElement !== 'function' || !document.head) return null
-  const head = document.head
-  const selector = `style[${VETTER_STYLE_ATTR}="true"]`
-  let existing = typeof head.querySelector === 'function' ? head.querySelector(selector) : null
-  if (!existing && Array.isArray(head.children)) {
-    existing = head.children.find(n => n && (n.getAttribute?.(VETTER_STYLE_ATTR) === 'true' || n.dataset?.hermesVetterStyle === 'true')) || null
-  }
-  if (!enabled) {
-    if (existing) {
-      if (typeof existing.remove === 'function') existing.remove()
-      else existing.parentNode?.removeChild?.(existing)
-      if (Array.isArray(head.children)) {
-        const idx = head.children.indexOf(existing)
-        if (idx >= 0) head.children.splice(idx, 1)
-      }
-    }
-    return null
-  }
-  if (existing) {
-    existing.textContent = VETTER_CHIP_CSS
-    return existing
-  }
-  const el = document.createElement('style')
-  el.setAttribute?.(VETTER_STYLE_ATTR, 'true')
-  if (el.dataset) el.dataset.hermesVetterStyle = 'true'
-  el.textContent = VETTER_CHIP_CSS
-  head.appendChild?.(el)
-  return el
-}
 
 const str = v => (typeof v === 'string' ? v : v == null ? '' : String(v))
 const firstLine = v => str(v).split('\n').map(s => s.trim()).find(Boolean) || ''
@@ -139,14 +81,14 @@ const log = (...a) => console.info(`[${ID}]`, ...a)
 
 const isHidden = () => typeof document !== 'undefined' && !!document.hidden
 
-/** Mount or remove the Calm Sidebar `<style>` tag without touching JS observation atoms. */
-export function syncCalmSidebarStyle(enabled) {
+/** Mount or remove a `<style>` tag identified by `attr` / `datasetKey`. */
+export function syncStyleTag(attr, datasetKey, css, enabled) {
   if (typeof document === 'undefined' || typeof document.createElement !== 'function' || !document.head) return null
   const head = document.head
-  const selector = `style[${CALM_SIDEBAR_ATTR}="true"]`
+  const selector = `style[${attr}="true"]`
   let existing = typeof head.querySelector === 'function' ? head.querySelector(selector) : null
   if (!existing && Array.isArray(head.children)) {
-    existing = head.children.find(n => n && (n.getAttribute?.(CALM_SIDEBAR_ATTR) === 'true' || n.dataset?.hermesCalmSidebar === 'true')) || null
+    existing = head.children.find(n => n && (n.getAttribute?.(attr) === 'true' || (datasetKey && n.dataset?.[datasetKey] === 'true'))) || null
   }
   if (!enabled) {
     if (existing) {
@@ -160,16 +102,22 @@ export function syncCalmSidebarStyle(enabled) {
     return null
   }
   if (existing) {
-    existing.textContent = CALM_SIDEBAR_CSS
+    existing.textContent = css
     return existing
   }
   const el = document.createElement('style')
-  el.setAttribute?.(CALM_SIDEBAR_ATTR, 'true')
-  if (el.dataset) el.dataset.hermesCalmSidebar = 'true'
-  el.textContent = CALM_SIDEBAR_CSS
+  el.setAttribute?.(attr, 'true')
+  if (el.dataset && datasetKey) el.dataset[datasetKey] = 'true'
+  el.textContent = css
   head.appendChild?.(el)
   return el
 }
+
+export const syncCalmSidebarStyle = enabled =>
+  syncStyleTag(CALM_SIDEBAR_ATTR, 'hermesCalmSidebar', CALM_SIDEBAR_CSS, enabled)
+
+export const syncInboxSelectionStyle = enabled =>
+  syncStyleTag(INBOX_STYLE_ATTR, 'hermesInboxStyle', INBOX_SELECTION_CSS, enabled)
 
 /** Run `tick` every `ms` while the window is visible, and `onShow` when it is shown again. Exported for tests. */
 export function pollWhileVisible(ctx, tick, ms, onShow = tick) {
@@ -811,86 +759,39 @@ function shortenMixedHexShas(value) {
     .join('')
 }
 
-function cleanAskText(value) {
-  return shortenMixedHexShas(
-    str(value)
-      .replace(/\r\n/g, '\n')
-      .replace(WORKING_SESSION_FOOTER_RE, '')
-      .replace(/\*\*([^*\n]+)\*\*/g, '$1')
-      .replace(/^\s*Situation:\s*/i, '')
-      .replace(NOISY_RUN_PREFIX_RE, '')
+const cleanAskText = v =>
+  shortenMixedHexShas(
+    str(v).replace(/\r\n/g, '\n').replace(WORKING_SESSION_FOOTER_RE, '').replace(/\*\*([^*\n]+)\*\*/g, '$1').replace(/^\s*Situation:\s*/i, '').replace(NOISY_RUN_PREFIX_RE, '')
   ).trim()
-}
 
-function isExtensionChoiceItem(c) {
+const isExtensionChoiceItem = c => {
   if (!c || typeof c !== 'object') return false
   const act = str(c.action || c.choice_action).trim().toLowerCase()
   if (act === 'retry' || act === 'raise_caps') return true
   const cid = str(c.id || c.choice_id).trim().toLowerCase()
-  if (['retry', 'extend', 'extend_caps', 'raise_caps', 'bump_caps'].includes(cid)) return true
-  return /\b(?:extend\s+caps|raise\s+(?:caps|max_runs|max_comments|budget))\b/i.test(str(c.label || ''))
+  return ['retry', 'extend', 'extend_caps', 'raise_caps', 'bump_caps'].includes(cid) || /\b(?:extend\s+caps|raise\s+(?:caps|max_runs|max_comments|budget))\b/i.test(str(c.label || ''))
 }
 
-function defaultChoiceConsequence(id, label, action) {
-  const act = str(action).trim().toLowerCase()
-  const cid = str(id).trim().toLowerCase()
-  const lbl = str(label).trim().toLowerCase()
-  if (act === 'raise_caps' || (act === 'retry' && /extend\s+caps/.test(lbl)) || cid === 'extend' || cid === 'extend_caps') {
-    return 'Raises card caps and immediately queues a new worker run.'
-  }
-  if (act === 'retry' || cid === 'retry') {
-    return /extend\s+caps/.test(lbl)
-      ? 'Raises card caps and immediately queues a new worker run.'
-      : 'Clears the hold and immediately queues a fresh retry run.'
-  }
-  if (act === 'release' || cid === 'release' || cid === 'release_guidance') {
-    return 'Unblocks the card so you can steer scope or add guidance first.'
-  }
-  if (act === 'archive' || cid === 'archive') {
-    return 'Stops work and archives this card without running again.'
-  }
+const defaultChoiceConsequence = (id, label, action) => {
+  const act = str(action).trim().toLowerCase(), cid = str(id).trim().toLowerCase(), lbl = str(label).trim().toLowerCase()
+  if (act === 'raise_caps' || (act === 'retry' && /extend\s+caps/.test(lbl)) || cid === 'extend' || cid === 'extend_caps') return 'Raises card caps and immediately queues a new worker run.'
+  if (act === 'retry' || cid === 'retry') return /extend\s+caps/.test(lbl) ? 'Raises card caps and immediately queues a new worker run.' : 'Clears the hold and immediately queues a fresh retry run.'
+  if (act === 'release' || cid === 'release' || cid === 'release_guidance') return 'Unblocks the card so you can steer scope or add guidance first.'
+  if (act === 'archive' || cid === 'archive') return 'Stops work and archives this card without running again.'
   return ''
 }
 
-function normalizeCompareLine(line) {
-  return cleanAskText(line)
-    .replace(/^\s*(?:[-*•]|\d+[.)])\s*/, '')
-    .replace(/\s+/g, ' ')
-    .trim()
-    .toLowerCase()
+const normalizeCompareLine = line => cleanAskText(line).replace(/^\s*(?:[-*•]|\d+[.)])\s*/, '').replace(/\s+/g, ' ').trim().toLowerCase()
+
+const isBoilerplateAsk = (v, title = '') => {
+  const s = cleanAskText(v)
+  return !s || BOILERPLATE_ASK_RE.test(s) || Boolean(title && s.toLowerCase() === cleanAskText(title).toLowerCase())
 }
 
-function isBoilerplateAskText(value, title = '') {
-  const s = cleanAskText(value)
-  if (!s) return true
-  if (BOILERPLATE_ASK_RE.test(s)) return true
-  const t = cleanAskText(title)
-  return Boolean(t && s.toLowerCase() === t.toLowerCase())
-}
-
-function splitTriedFromWhy(text) {
+const splitTried = text => {
   const raw = cleanAskText(text)
-  if (!raw) return { tried: '', rest: '' }
-  const match = raw.match(/^(?:What\s+Hermes\s+(?:already\s+)?tried|Tried):\s*([^\n]+)(?:\n+([\s\S]*))?$/i)
-  if (!match) return { tried: '', rest: raw }
-  const triedLine = str(match[1]).trim()
-  const after = str(match[2] || '').trim()
-  if (after) return { tried: triedLine, rest: after }
-  // Inline "Tried: X. Next sentence..." -> keep second part if distinct sentence exists after Evidence/Tried
-  return { tried: triedLine, rest: '' }
-}
-
-function summarizePeekAssistant(peekMessages) {
-  const msgs = Array.isArray(peekMessages) ? peekMessages : []
-  for (let i = msgs.length - 1; i >= 0; i--) {
-    const m = msgs[i]
-    if (!m || str(m.role).toLowerCase() !== 'assistant') continue
-    const content = cleanAskText(m.content ?? m.text ?? '')
-    if (!content || content.startsWith('[tool_calls]')) continue
-    const firstPara = content.split(/\n{2,}/).map(s => s.trim()).find(Boolean) || content
-    return firstPara.length > 260 ? `${firstPara.slice(0, 257).trimEnd()}…` : firstPara
-  }
-  return ''
+  const m = raw && raw.match(/^(?:What\s+Hermes\s+(?:already\s+)?tried|Tried):\s*([^\n]+)(?:\n+([\s\S]*))?$/i)
+  return m ? { tried: str(m[1]).trim(), rest: str(m[2] || '').trim() } : { tried: '', rest: raw }
 }
 
 function normalizeAskEntry(ask) {
@@ -901,84 +802,100 @@ function normalizeAskEntry(ask) {
   const askId = rawAskId && !rawAskId.startsWith('card:') ? rawAskId : null
   const requestId = str(ask.requestId || ask.request_id || rawAskId || (cardId ? `card:${cardId}` : '') || ask.id || '').trim()
   const sessionId = str(ask.session_id || ask.owner?.storedSessionId || '').trim()
-
   const askKind = str(ask.ask_kind || ask.kind || '').trim().toLowerCase()
   const holdKind = str(ask.hold_kind || ask.hold?.kind || ask.reason_kind || '').trim().toLowerCase()
+  const peekMessages = Array.isArray(ask.peek_messages) ? ask.peek_messages : []
+  const workerSessionId = str(ask.worker_session_id || '').trim() || null
+  const peekSessionId = str(ask.peek_session_id || workerSessionId || sessionId).trim()
+  const updatedAt = toUnixSec(ask.updated_at ?? ask.created_at)
+  const createdAt = toUnixSec(ask.created_at ?? ask.updated_at)
+  const dedupe = askDedupeKey(ask) || `${gw}:${sessionId}`
+
+  // Prefer canonical server normalization from `plugins/inbox/dashboard/plugin_api.py`, with compact fallback for raw asks in tests.
+  if (ask.attention_normalized) {
+    const rec = ask.recommendation && typeof ask.recommendation === 'object' ? ask.recommendation : {}
+    return {
+      uid: `ask:${dedupe}`,
+      kind: 'ask',
+      category: ask.category === 'handson' ? 'handson' : 'decisions',
+      archetypeLabel: str(ask.archetype_label || 'Decision'),
+      gateway: gw,
+      profile,
+      session_id: sessionId,
+      ask_id: askId,
+      card_id: cardId,
+      requestId,
+      ask_kind: askKind,
+      hold_kind: holdKind,
+      title: str(ask.title || (cardId ? `Card ${cardId}` : 'Needs your decision')),
+      question: str(ask.question || ''),
+      origin: str(ask.origin || cardId || sessionId || 'default'),
+      impact: str(ask.impact || 'Waiting on you'),
+      unblocksCount: Number(ask.unblocks_count) || 0,
+      choices: Array.isArray(ask.choices) ? ask.choices : [],
+      recommended: {
+        id: str(rec.id || rec.choice_id || 'approve'),
+        choice_id: rec.choice_id !== undefined ? rec.choice_id : str(rec.id || 'approve'),
+        ...(rec.action ? { action: str(rec.action) } : {}),
+        label: str(rec.label || 'Accept recommended'),
+        why: str(rec.why || 'Recommended action proposed by Hermes.')
+      },
+      isExtensionRecommended: Boolean(ask.is_extension_recommended),
+      whatChanges: str(ask.what_changes || ''),
+      whyExtendOverAlternatives: str(ask.why_extend_over_alternatives || ''),
+      command: str(ask.command || ''),
+      stepInstructions: str(ask.step_instructions || ''),
+      stepList: Array.isArray(ask.step_list) ? ask.step_list : [],
+      actionQuestion: str(ask.action_question || ''),
+      situation: str(ask.situation || ''),
+      tried: str(ask.tried || ''),
+      ifSkipped: str(ask.if_skipped || 'Card remains parked waiting on your input.'),
+      evidence: Array.isArray(ask.evidence) ? ask.evidence : [],
+      workerSessionId,
+      peekSessionId,
+      peekMessages,
+      latestAssistantText: str(ask.latest_assistant_text || ''),
+      drafting: false,
+      unread: ask.unread !== false,
+      urgent: true,
+      updated_at: updatedAt,
+      created_at: createdAt,
+      raw: ask
+    }
+  }
+
   const interaction = str(ask.interaction || '').trim().toLowerCase()
-  const isHandsOn =
-    HANDSON_ASK_KINDS.has(askKind) ||
-    HANDSON_HOLD_KINDS.has(holdKind) ||
-    HANDSON_HOLD_KINDS.has(askKind) ||
-    interaction === 'physical' ||
-    interaction === 'credential'
+  const isHandsOn = HANDSON_ASK_KINDS.has(askKind) || HANDSON_HOLD_KINDS.has(holdKind) || HANDSON_HOLD_KINDS.has(askKind) || interaction === 'physical' || interaction === 'credential'
   const category = isHandsOn ? 'handson' : 'decisions'
-
   const archetypeLabel = isHandsOn
-    ? (holdKind === 'auth_revoked' || askKind === 'auth_revoked'
-        ? 'Auth / Credential'
-        : holdKind === 'capability_tcc' || askKind === 'capability_tcc'
-          ? 'System Permission'
-          : 'Hands-On Step')
-    : askKind === 'pr_approval'
-      ? 'PR Approval'
-      : cardId && !askId
-        ? 'Card Hold'
-        : str(ask.type_label).trim() || 'Decision'
-
+    ? (holdKind === 'auth_revoked' || askKind === 'auth_revoked' ? 'Auth / Credential' : holdKind === 'capability_tcc' || askKind === 'capability_tcc' ? 'System Permission' : 'Hands-On Step')
+    : askKind === 'pr_approval' ? 'PR Approval' : cardId && !askId ? 'Card Hold' : str(ask.type_label).trim() || 'Decision'
   const lane = str(ask.lane || ask.repo || ask.board || ask.aliases?.[0]?.board || 'default').trim() || 'default'
-  const origin = cardId
-    ? `${lane} · ${cardId}`
-    : str(ask.session_title).trim() || sessionId || lane
-
+  const origin = cardId ? `${lane} · ${cardId}` : str(ask.session_title).trim() || sessionId || lane
   const unblocksCount = Number(ask.unblocks_count ?? ask.unblocksCount ?? 0) || 0
-  const impact = unblocksCount > 0
-    ? `Unblocks ${unblocksCount} card${unblocksCount === 1 ? '' : 's'}`
-    : askKind === 'pr_approval'
-      ? 'Ready to merge'
-      : 'Waiting on you'
-
+  const impact = unblocksCount > 0 ? `Unblocks ${unblocksCount} card${unblocksCount === 1 ? '' : 's'}` : askKind === 'pr_approval' ? 'Ready to merge' : 'Waiting on you'
   const title = cleanAskText(ask.title || firstLine(ask.question) || (cardId ? `Card ${cardId}` : 'Needs your decision'))
   const question = cleanAskText(ask.question || '')
-  const peekMessages = Array.isArray(ask.peek_messages) ? ask.peek_messages : []
   const rawChoices = Array.isArray(ask.choices) ? ask.choices : []
   const explicitRecChoiceId = str(ask.recommended_choice_id || '').trim()
   const upRecChoiceId = str(ask.recommendation?.choice_id || ask.recommendation?.id || '').trim()
   const hasExplicitChoiceFlag = rawChoices.some(c => c && typeof c === 'object' && c.recommended === true)
-
   const rawWhatChanges = cleanAskText(ask.what_changes || ask.context?.what_changes || ask.recommendation?.what_changes || '')
-  const whatChanges = !isBoilerplateAskText(rawWhatChanges, title) ? rawWhatChanges : ''
-  const rawWhyExtend = cleanAskText(
-    ask.why_extend_over_alternatives ||
-    ask.context?.why_extend_over_alternatives ||
-    ask.recommendation?.why_extend_over_alternatives ||
-    ''
-  )
-  const whyExtendOverAlternatives = !isBoilerplateAskText(rawWhyExtend, title) ? rawWhyExtend : ''
-
-  const rawWhyHuman = cleanAskText(ask.why_human || '')
-  const rawRecWhy = cleanAskText(ask.recommendation_why || ask.recommendation_reason || ask.recommendation?.why || ask.recommendation?.reason || '')
-  const whyHumanSplit = splitTriedFromWhy(rawWhyHuman)
-  const recWhySplit = splitTriedFromWhy(rawRecWhy)
-  const recOnlyReason = !isBoilerplateAskText(recWhySplit.rest, title) ? recWhySplit.rest : ''
-
-  // Never auto-promote an unvetted retry/extend choice when neither explicit recommendation nor extension rationale exists.
+  const whatChanges = !isBoilerplateAsk(rawWhatChanges, title) ? rawWhatChanges : ''
+  const rawWhyExtend = cleanAskText(ask.why_extend_over_alternatives || ask.context?.why_extend_over_alternatives || ask.recommendation?.why_extend_over_alternatives || '')
+  const whyExtendOverAlternatives = !isBoilerplateAsk(rawWhyExtend, title) ? rawWhyExtend : ''
+  const whyS = splitTried(ask.why_human), recS = splitTried(ask.recommendation_why || ask.recommendation_reason || ask.recommendation?.why || ask.recommendation?.reason)
+  const recOnlyReason = !isBoilerplateAsk(recS.rest, title) ? recS.rest : ''
   const hasJustificationForExtend = Boolean(whatChanges || whyExtendOverAlternatives || recOnlyReason || explicitRecChoiceId || hasExplicitChoiceFlag)
   const effectiveRecChoiceId = (() => {
     if (explicitRecChoiceId) return explicitRecChoiceId
-    if (hasExplicitChoiceFlag) return ''
-    if (upRecChoiceId) {
-      const upMatch = rawChoices.find(c => c && str(c.id || c.choice_id).trim() === upRecChoiceId)
-      if (upMatch && isExtensionChoiceItem(upMatch) && !hasJustificationForExtend) {
-        const rel = rawChoices.find(c => {
-          const cid = str(c?.id || c?.choice_id).trim().toLowerCase()
-          const act = str(c?.action || c?.choice_action).trim().toLowerCase()
-          return cid === 'release' || cid === 'release_guidance' || act === 'release'
-        })
-        if (rel) return str(rel.id || rel.choice_id).trim()
-      }
-      return upRecChoiceId
+    if (hasExplicitChoiceFlag || !upRecChoiceId) return ''
+    const upMatch = rawChoices.find(c => c && str(c.id || c.choice_id).trim() === upRecChoiceId)
+    if (upMatch && isExtensionChoiceItem(upMatch) && !hasJustificationForExtend) {
+      const rel = rawChoices.find(c => ['release', 'release_guidance'].includes(str(c?.id || c?.choice_id).trim().toLowerCase()) || str(c?.action || c?.choice_action).trim().toLowerCase() === 'release')
+      if (rel) return str(rel.id || rel.choice_id).trim()
     }
-    return ''
+    return upRecChoiceId
   })()
 
   const choices = rawChoices
@@ -987,15 +904,15 @@ function normalizeAskEntry(ask) {
       const id = str(c.id || c.choice_id).trim()
       const label = str(c.label || c.name || c.title || id).trim() || id
       const action = str(c.action || c.choice_action || '').trim()
-      const explicitConsequence = cleanAskText(c.consequence || c.description || c.explain || c.detail || '')
-      const consequence = explicitConsequence || defaultChoiceConsequence(id, label, action)
+      const expCons = cleanAskText(c.consequence || c.description || c.explain || c.detail || '')
+      const consequence = expCons || defaultChoiceConsequence(id, label, action)
       const rawReason = cleanAskText(c.reason || '')
       return {
         id,
         choice_id: id,
         label,
         consequence,
-        hasExplicitConsequence: Boolean(explicitConsequence),
+        hasExplicitConsequence: Boolean(expCons),
         cost_estimate: str(c.cost_estimate || '').trim(),
         reason: rawReason && rawReason.toLowerCase() !== consequence.toLowerCase() ? rawReason : '',
         action,
@@ -1004,12 +921,11 @@ function normalizeAskEntry(ask) {
       }
     })
 
-  const situationRaw = cleanAskText(ask.situation || ask.scope?.markdown || question || title || 'Worker needs your input to continue.')
-  const situationSplit = splitTriedFromWhy(situationRaw)
-  let situation = situationSplit.rest || situationRaw
-  let extractedRunsTried = ''
-  const explicitTried = cleanAskText(ask.tried || '')
-  if (!explicitTried && situation.includes('\n')) {
+  const sitRaw = cleanAskText(ask.situation || ask.scope?.markdown || question || title || 'Worker needs your input to continue.')
+  const sitS = splitTried(sitRaw)
+  let situation = sitS.rest || sitRaw, extractedRunsTried = ''
+  const expTried = cleanAskText(ask.tried || '')
+  if (!expTried && situation.includes('\n')) {
     const sitLines = situation.split('\n').map(l => l.trim()).filter(Boolean)
     const runLines = sitLines.filter(l => /^(?:[-*•]\s*)?Runs\s+\d+\/\d+\b/i.test(l))
     const otherLines = sitLines.filter(l => !/^(?:[-*•]\s*)?Runs\s+\d+\/\d+\b/i.test(l))
@@ -1018,174 +934,85 @@ function normalizeAskEntry(ask) {
       situation = otherLines.map(l => l.replace(/^(?:[-*•]\s*)/, '')).join('\n')
     }
   }
-
-  const triedCandidate =
-    (!isBoilerplateAskText(explicitTried, title) ? explicitTried : '') ||
-    extractedRunsTried ||
-    recWhySplit.tried ||
-    whyHumanSplit.tried ||
-    situationSplit.tried ||
-    summarizePeekAssistant(peekMessages)
-  const tried = !isBoilerplateAskText(triedCandidate, title) ? triedCandidate : ''
-
-  // Deduplicate any digest lines in `question` that already appear in `situation` or `tried`.
-  const knownBriefLines = new Set(
-    [...situation.split('\n'), ...tried.split('\n')]
-      .map(normalizeCompareLine)
-      .filter(Boolean)
-  )
-  const dedupedQuestionLines = question
+  const peekTried = (() => {
+    for (let i = peekMessages.length - 1; i >= 0; i--) {
+      const m = peekMessages[i]
+      if (!m || str(m.role).toLowerCase() !== 'assistant') continue
+      const txt = cleanAskText(m.content ?? m.text ?? '')
+      if (!txt || txt.startsWith('[tool_calls]')) continue
+      const p = txt.split(/\n{2,}/).map(s => s.trim()).find(Boolean) || txt
+      return p.length > 260 ? `${p.slice(0, 257).trimEnd()}…` : p
+    }
+    return ''
+  })()
+  const triedCand = (!isBoilerplateAsk(expTried, title) ? expTried : '') || extractedRunsTried || recS.tried || whyS.tried || sitS.tried || peekTried
+  const tried = !isBoilerplateAsk(triedCand, title) ? triedCand : ''
+  const knownBriefLines = new Set([...situation.split('\n'), ...tried.split('\n')].map(normalizeCompareLine).filter(Boolean))
+  const dedupedQuestion = question
     .split('\n')
     .map(l => l.trim())
     .filter(l => {
-      if (!l) return false
-      const norm = normalizeCompareLine(l)
+      const norm = l ? normalizeCompareLine(l) : ''
       if (!norm || knownBriefLines.has(norm)) return false
-      for (const known of knownBriefLines) {
-        if (known.length >= 24 && (known.includes(norm) || norm.includes(known))) return false
-      }
+      for (const known of knownBriefLines) if (known.length >= 24 && (known.includes(norm) || norm.includes(known))) return false
       return true
     })
-  const dedupedQuestion = dedupedQuestionLines.join('\n').trim()
+    .join('\n')
+    .trim()
 
-  const concreteWhyCandidate =
+  const whyCand =
     whyExtendOverAlternatives ||
     recOnlyReason ||
-    (!isBoilerplateAskText(ask.unblock_effect, title) ? cleanAskText(ask.unblock_effect) : '') ||
-    (!isBoilerplateAskText(whyHumanSplit.rest, title) ? whyHumanSplit.rest : '') ||
-    (!isBoilerplateAskText(dedupedQuestion, title) && !GENERIC_CB_PROMPT_RE.test(dedupedQuestion) ? firstLine(dedupedQuestion) : '') ||
-    (!isBoilerplateAskText(situation, title) ? firstLine(situation) : '') ||
+    (!isBoilerplateAsk(ask.unblock_effect, title) ? cleanAskText(ask.unblock_effect) : '') ||
+    (!isBoilerplateAsk(whyS.rest, title) ? whyS.rest : '') ||
+    (!isBoilerplateAsk(dedupedQuestion, title) && !GENERIC_CB_PROMPT_RE.test(dedupedQuestion) ? firstLine(dedupedQuestion) : '') ||
+    (!isBoilerplateAsk(situation, title) ? firstLine(situation) : '') ||
     (tried ? firstLine(tried) : '')
 
   let pickedChoice = choices.find(c => c.recommended) || null
   if (!pickedChoice && choices.length > 0) {
-    if (isExtensionChoiceItem(choices[0]) && !hasJustificationForExtend) {
-      pickedChoice =
-        choices.find(c => {
-          const cid = c.id.toLowerCase()
-          const act = c.action.toLowerCase()
-          return cid === 'release' || cid === 'release_guidance' || act === 'release'
-        }) || choices[0]
-    } else {
-      pickedChoice = choices[0]
-    }
+    pickedChoice = (isExtensionChoiceItem(choices[0]) && !hasJustificationForExtend)
+      ? (choices.find(c => ['release', 'release_guidance'].includes(c.id.toLowerCase()) || c.action.toLowerCase() === 'release') || choices[0])
+      : choices[0]
   }
-
   let recommended
   if (pickedChoice) {
     const pickedIsExt = isExtensionChoiceItem(pickedChoice)
-    const fallbackWhy = pickedIsExt
-      ? (
-          whyExtendOverAlternatives ||
-          recOnlyReason ||
-          (!hasJustificationForExtend
-            ? 'No explanation was provided for why extending beats releasing with guidance or archiving — check What Hermes Already Tried before restarting.'
-            : str(pickedChoice.consequence || '').trim() || concreteWhyCandidate)
-        )
-      : (
-          (!hasJustificationForExtend && choices.some(isExtensionChoiceItem) && !recOnlyReason)
-            ? 'No change since the last run was recorded — steer with guidance rather than restarting against the same state.'
-            : (recOnlyReason || str(pickedChoice.consequence || '').trim() || concreteWhyCandidate || 'Recommended option to unblock waiting work.')
-        )
-    const fallbackRec = {
-      id: pickedChoice.id,
-      choice_id: pickedChoice.id,
-      action: pickedChoice.action,
-      label: pickedChoice.label,
-      why: fallbackWhy
-    }
-    const useUpstreamRec =
-      ask.recommendation &&
-      typeof ask.recommendation === 'object' &&
-      (!effectiveRecChoiceId || str(ask.recommendation.choice_id || ask.recommendation.id || '').trim() === pickedChoice.id)
-    recommended = ensureRecommended(useUpstreamRec ? ask.recommendation : null, fallbackRec)
-    if (isBoilerplateAskText(recommended.why, title)) {
-      recommended = { ...recommended, why: fallbackRec.why }
-    }
-    if (pickedIsExt && whyExtendOverAlternatives) {
-      recommended = { ...recommended, why: whyExtendOverAlternatives }
-    }
+    const fbWhy = pickedIsExt
+      ? (whyExtendOverAlternatives || recOnlyReason || (!hasJustificationForExtend ? 'No explanation was provided for why extending beats releasing with guidance or archiving — check What Hermes Already Tried before restarting.' : str(pickedChoice.consequence).trim() || whyCand))
+      : ((!hasJustificationForExtend && choices.some(isExtensionChoiceItem) && !recOnlyReason) ? 'No change since the last run was recorded — steer with guidance rather than restarting against the same state.' : (recOnlyReason || str(pickedChoice.consequence).trim() || whyCand || 'Recommended option to unblock waiting work.'))
+    const fb = { id: pickedChoice.id, choice_id: pickedChoice.id, action: pickedChoice.action, label: pickedChoice.label, why: fbWhy }
+    const useUp = ask.recommendation && typeof ask.recommendation === 'object' && (!effectiveRecChoiceId || str(ask.recommendation.choice_id || ask.recommendation.id || '').trim() === pickedChoice.id)
+    recommended = ensureRecommended(useUp ? ask.recommendation : null, fb)
+    if (isBoilerplateAsk(recommended.why, title)) recommended = { ...recommended, why: fb.why }
+    if (pickedIsExt && whyExtendOverAlternatives) recommended = { ...recommended, why: whyExtendOverAlternatives }
   } else if (isHandsOn) {
-    const rawLabel = cleanAskText(ask.recommendation?.label || ask.unblock_effect || ask.action_label || '')
-    const conciseLabel =
-      rawLabel && rawLabel.toLowerCase() !== title.toLowerCase() && rawLabel.length <= 64
-        ? rawLabel
-        : 'Mark step done & unblock'
+    const rl = cleanAskText(ask.recommendation?.label || ask.unblock_effect || ask.action_label || '')
     recommended = {
       id: str(ask.recommendation?.choice_id || ask.recommendation?.id || 'release').trim() || 'release',
       choice_id: str(ask.recommendation?.choice_id || '').trim() || null,
       action: 'release',
-      label: conciseLabel,
-      why: concreteWhyCandidate || 'Complete this hands-on step so the worker can resume.'
+      label: rl && rl.toLowerCase() !== title.toLowerCase() && rl.length <= 64 ? rl : 'Mark step done & unblock',
+      why: whyCand || 'Complete this hands-on step so the worker can resume.'
     }
   } else {
-    const upRec = ask.recommendation && typeof ask.recommendation === 'object' ? ask.recommendation : {}
-    const upCid = str(upRec.choice_id || '').trim() || null
-    const upLabel = cleanAskText(upRec.label || '')
-    const hasCustomLabel = Boolean(upCid || (upLabel && upLabel.toLowerCase() !== title.toLowerCase() && upLabel.length <= 64))
-    recommended = hasCustomLabel
-      ? {
-          id: str(upCid || upRec.id || 'approve').trim() || 'approve',
-          choice_id: upCid,
-          action: str(upRec.action || 'answer').trim() || 'answer',
-          label: upLabel || 'Approve & unblock',
-          why: concreteWhyCandidate || 'Unblocks the waiting worker so execution can resume.'
-        }
-      : {
-          id: 'open_nuance',
-          choice_id: null,
-          action: 'open_nuance',
-          label: 'Reply with guidance',
-          why: concreteWhyCandidate || 'Needs your short direction or override to unblock waiting work.'
-        }
+    const up = ask.recommendation && typeof ask.recommendation === 'object' ? ask.recommendation : {}
+    const upCid = str(up.choice_id || '').trim() || null, upLbl = cleanAskText(up.label || '')
+    recommended = (upCid || (upLbl && upLbl.toLowerCase() !== title.toLowerCase() && upLbl.length <= 64))
+      ? { id: str(upCid || up.id || 'approve').trim() || 'approve', choice_id: upCid, action: str(up.action || 'answer').trim() || 'answer', label: upLbl || 'Approve & unblock', why: whyCand || 'Unblocks the waiting worker so execution can resume.' }
+      : { id: 'open_nuance', choice_id: null, action: 'open_nuance', label: 'Reply with guidance', why: whyCand || 'Needs your short direction or override to unblock waiting work.' }
   }
 
-  const ifSkipped = cleanAskText(ask.if_skipped || ask.archive_effect || 'Card remains parked waiting on your input.')
-  const command = str(ask.command || ask.step_command || ask.context?.command || '').trim()
-  const rawStepsArr =
-    [ask.steps, ask.context?.steps, ask.user_steps, ask.context?.user_steps].find(
-      arr => Array.isArray(arr) && arr.length > 0
-    ) || []
-  const explicitStepList = rawStepsArr
-    .map(s => (typeof s === 'string' ? s : str(s?.text || s?.step || s?.label || '')))
-    .map(s => cleanAskText(s).replace(/^\s*(?:\d+[.)]\s+|[-*•]\s+)/, '').trim())
-    .filter(Boolean)
-  const explicitInstructions = cleanAskText(ask.instructions || ask.context?.instructions || ask.action || '')
+  const rawSteps = [ask.steps, ask.context?.steps, ask.user_steps, ask.context?.user_steps].find(a => Array.isArray(a) && a.length > 0) || []
+  const expSteps = rawSteps.map(s => cleanAskText(typeof s === 'string' ? s : s?.text || s?.step || s?.label || '').replace(/^\s*(?:\d+[.)]\s+|[-*•]\s+)/, '').trim()).filter(Boolean)
+  const expInstr = cleanAskText(ask.instructions || ask.context?.instructions || ask.action || '')
   const isGenericCbPrompt = choices.length >= 2 && GENERIC_CB_PROMPT_RE.test(dedupedQuestion)
-  const questionDistinctFromBrief = Boolean(
-    dedupedQuestion &&
-    !isGenericCbPrompt &&
-    !isBoilerplateAskText(dedupedQuestion, title) &&
-    dedupedQuestion.toLowerCase() !== title.toLowerCase() &&
-    dedupedQuestion.toLowerCase() !== situation.toLowerCase() &&
-    !situation.toLowerCase().includes(dedupedQuestion.toLowerCase())
-  )
-  const stepInstructions =
-    explicitInstructions ||
-    (explicitStepList.length ? explicitStepList.map((s, i) => `${i + 1}. ${s}`).join('\n') : '') ||
-    (isHandsOn && dedupedQuestion ? dedupedQuestion : '')
-  const actionQuestion = !stepInstructions && questionDistinctFromBrief ? dedupedQuestion : ''
-  const isExtensionRecommended = Boolean(
-    pickedChoice &&
-    isExtensionChoiceItem(pickedChoice) &&
-    str(recommended?.choice_id || recommended?.id || '').trim() === pickedChoice.id
-  )
-  const numberedSource = stepInstructions || actionQuestion
-  const parsedNumberedSteps = !explicitStepList.length && numberedSource
-    ? (() => {
-        const lines = numberedSource.split(/\r?\n/).map(l => l.trim()).filter(Boolean)
-        if (lines.length >= 2 && lines.every(l => /^(?:\d+[.)]\s+|[-*•]\s+)/.test(l))) {
-          return lines.map(l => l.replace(/^(?:\d+[.)]\s+|[-*•]\s+)/, '').trim()).filter(Boolean)
-        }
-        return []
-      })()
-    : []
-  const stepList = explicitStepList.length ? explicitStepList : parsedNumberedSteps
-  const workerSessionId = str(ask.worker_session_id || '').trim() || null
-  const peekSessionId = str(ask.peek_session_id || workerSessionId || sessionId).trim()
-  const updatedAt = toUnixSec(ask.updated_at ?? ask.created_at)
-  const createdAt = toUnixSec(ask.created_at ?? ask.updated_at)
-  const dedupe = askDedupeKey(ask) || `${gw}:${sessionId}`
+  const qDistinct = Boolean(dedupedQuestion && !isGenericCbPrompt && !isBoilerplateAsk(dedupedQuestion, title) && dedupedQuestion.toLowerCase() !== title.toLowerCase() && dedupedQuestion.toLowerCase() !== situation.toLowerCase() && !situation.toLowerCase().includes(dedupedQuestion.toLowerCase()))
+  const stepInstructions = expInstr || (expSteps.length ? expSteps.map((s, i) => `${i + 1}. ${s}`).join('\n') : '') || (isHandsOn && dedupedQuestion ? dedupedQuestion : '')
+  const actionQuestion = !stepInstructions && qDistinct ? dedupedQuestion : ''
+  const isExtensionRecommended = Boolean(pickedChoice && isExtensionChoiceItem(pickedChoice) && str(recommended?.choice_id || recommended?.id || '').trim() === pickedChoice.id)
+  const numLines = !expSteps.length && (stepInstructions || actionQuestion) ? (stepInstructions || actionQuestion).split(/\r?\n/).map(l => l.trim()).filter(Boolean) : []
+  const stepList = expSteps.length ? expSteps : (numLines.length >= 2 && numLines.every(l => /^(?:\d+[.)]\s+|[-*•]\s+)/.test(l)) ? numLines.map(l => l.replace(/^(?:\d+[.)]\s+|[-*•]\s+)/, '').trim()).filter(Boolean) : [])
 
   return {
     uid: `ask:${dedupe}`,
@@ -1210,13 +1037,13 @@ function normalizeAskEntry(ask) {
     isExtensionRecommended,
     whatChanges,
     whyExtendOverAlternatives,
-    command,
+    command: str(ask.command || ask.step_command || ask.context?.command || '').trim(),
     stepInstructions,
     stepList,
     actionQuestion,
     situation,
     tried,
-    ifSkipped,
+    ifSkipped: cleanAskText(ask.if_skipped || ask.archive_effect || 'Card remains parked waiting on your input.'),
     evidence: Array.isArray(ask.evidence) ? ask.evidence : [],
     workerSessionId,
     peekSessionId,
@@ -1336,51 +1163,9 @@ export function categoryCounts(attention) {
   return counts
 }
 
-// ── hub-sync replica (offline gateways) ─────────────────────────────────────
-
-const HUB_NAMES_KEY = 'hermes.desktop.hubGatewayNames.v1' // connection id -> hub gateway name (core store/hub-sync.ts)
-const HUB_ACTION_KINDS = new Set(['resolve', 'task']) // prompt actions need the chat on its own gateway
-
-function storedHubNames() {
-  try {
-    return JSON.parse((typeof localStorage !== 'undefined' && localStorage.getItem(HUB_NAMES_KEY)) || '{}') || {}
-  } catch {
-    return {}
-  }
-}
-
-export function isPending(item) {
-  return Array.isArray(item && item.pending) && item.pending.some(p => p && (p.state === 'local' || p.state === 'queued'))
-}
-
-export function syncedAgo(sec, nowMs = Date.now()) {
-  const a = ago(sec, nowMs)
-  return !a ? 'never synced' : a === 'now' ? 'synced just now' : `synced ${a} ago`
-}
-
-/** Replica rows -> inbox items. `liveNames`: hub names of gateways answered live
- *  (their own list is primary); `connFor(name)`: registry connection id or null. */
-export function hubInboxItems(rows, liveNames, connFor) {
-  const out = []
-  for (const r of Array.isArray(rows) ? rows : []) {
-    if (!r || r.local || !r.session_id || !r.gateway || liveNames.has(r.gateway)) continue
-    if (r.state !== 'open' && r.state !== 'queuing') continue
-    out.push({
-      ...r,
-      gateway: connFor(r.gateway) || `hub:${r.gateway}`,
-      profile: r.profile || 'default',
-      unread: false,
-      actions: (Array.isArray(r.actions) ? r.actions : []).filter(a => a && a.id && HUB_ACTION_KINDS.has(a.kind)),
-      hub: { gateway: r.gateway, key: r.key, version: r.version ?? null, synced_at: r.synced_at ?? null }
-    })
-  }
-  return out
-}
-
-/** Sidebar row meta: replica cards show their sync age (or pending). */
+/** Sidebar row meta. */
 export function rowMeta(item, nowMs = Date.now()) {
-  if (item && item.hub) return isPending(item) ? 'pending' : `${item.hub.gateway} · ${syncedAgo(item.hub.synced_at, nowMs)}`
-  return [ago(item.updated_at, nowMs), posterShort(item.poster)].filter(Boolean).join(' · ')
+  return [ago(item && item.updated_at, nowMs), posterShort(item && item.poster)].filter(Boolean).join(' · ')
 }
 
 // ── store ───────────────────────────────────────────────────────────────────
@@ -1410,216 +1195,12 @@ function hookAtom(a, afterSet) {
   return a
 }
 
-// ── Auto-Vetter pure helpers (exported for tests) ───────────────────────────
+// ── Per-card vetting metadata helper ────────────────────────────────────────
 
 function finiteNum(v) {
   if (v == null || v === '') return null
   const n = Number(v)
   return Number.isFinite(n) ? n : null
-}
-
-function pctNum(pctVal, rateVal) {
-  const p = finiteNum(pctVal)
-  if (p != null) return p
-  const r = finiteNum(rateVal)
-  if (r != null) return r <= 1 ? r * 100 : r
-  return null
-}
-
-export function vettingQueueCounts(summary) {
-  const q = summary && typeof summary.queue === 'object' && summary.queue ? summary.queue : {}
-  const queued = finiteNum(q.queued ?? summary?.queued) || 0
-  const inFlight = finiteNum(q.in_flight ?? summary?.in_flight) || 0
-  return { queued, inFlight, total: queued + inFlight }
-}
-
-export function formatVetRate(summary, { loading = false, error = null } = {}) {
-  if (!summary || typeof summary !== 'object') return '— vet/m'
-  if (loading && !summary) return '— vet/m'
-  if (error && !summary) return '— vet/m'
-  const raw = finiteNum(
-    summary.rate_per_min ??
-    summary.vet_per_min ??
-    summary.vets_per_min ??
-    summary.rolling_rate_per_min ??
-    summary.auto_resolved_per_min
-  )
-  if (raw == null) return '— vet/m'
-  if (raw <= 0) return '0 vet/m'
-  const txt = raw < 10 ? raw.toFixed(2) : raw < 100 ? raw.toFixed(1) : String(Math.round(raw))
-  return `${txt} vet/m`
-}
-
-export function vettingHealthStatus(summary, { error = null } = {}) {
-  if (error && !summary) return 'unhealthy'
-  if (!summary || typeof summary !== 'object') return 'degraded'
-  const raw = str(
-    typeof summary.health === 'string'
-      ? summary.health
-      : summary.health?.status ?? summary.health_status ?? summary.status
-  ).trim().toLowerCase()
-  if (raw === 'healthy' || raw === 'ok' || raw === 'green') return 'healthy'
-  if (raw === 'degraded' || raw === 'warn' || raw === 'warning' || raw === 'amber') return 'degraded'
-  if (raw === 'unhealthy' || raw === 'error' || raw === 'down' || raw === 'red') return 'unhealthy'
-  const total = finiteNum(summary.total ?? summary.total_runs) || 0
-  const failed = finiteNum(summary.failed ?? summary.failed_count) || 0
-  const { total: qTotal } = vettingQueueCounts(summary)
-  if (total > 0 && failed / total >= 0.25) return 'unhealthy'
-  if (failed > 0 || qTotal >= 10) return 'degraded'
-  return 'healthy'
-}
-
-export function vettingSparkValues(summary) {
-  if (!summary || typeof summary !== 'object') return []
-  const raw = summary.sparkline ?? summary.spark ?? summary.buckets ?? summary.series
-  if (!Array.isArray(raw) || !raw.length) return []
-  return raw.map(item => {
-    if (typeof item === 'number') return Number.isFinite(item) ? item : 0
-    if (item && typeof item === 'object') {
-      return finiteNum(item.auto_resolved ?? item.resolved ?? item.count ?? item.value ?? item.rate) || 0
-    }
-    return 0
-  })
-}
-
-export function formatVetTokens(n) {
-  const v = finiteNum(n)
-  if (v == null) return '—'
-  if (v >= 1_000_000) return `${(v / 1_000_000).toFixed(2)}M`
-  if (v >= 1_000) return `${(v / 1_000).toFixed(1)}k`
-  return String(Math.round(v))
-}
-
-export function formatVetCost(usd) {
-  const v = finiteNum(usd)
-  if (v == null) return '—'
-  if (v === 0) return '$0.00'
-  if (v < 0.01) return `$${v.toFixed(4)}`
-  if (v < 1) return `$${v.toFixed(3)}`
-  return `$${v.toFixed(2)}`
-}
-
-export function formatVetLatency(ms, sec = null) {
-  const s = sec != null ? finiteNum(sec) : (finiteNum(ms) != null ? finiteNum(ms) / 1000 : null)
-  if (s == null) return '—'
-  if (s < 1) return `${Math.round(s * 1000)}ms`
-  if (s < 60) return `${s < 10 ? s.toFixed(1) : Math.round(s)}s`
-  const m = Math.floor(s / 60)
-  const rem = Math.round(s % 60)
-  return rem ? `${m}m${rem}s` : `${m}m`
-}
-
-export function formatVetPct(v) {
-  const n = finiteNum(v)
-  if (n == null) return '—'
-  return `${Math.round(n)}%`
-}
-
-export function extractVettingMetrics(summary) {
-  if (!summary || typeof summary !== 'object') {
-    return {
-      total: 0, autoResolved: 0, escalated: 0, failed: 0, deflectionPct: null,
-      queued: 0, inFlight: 0, p50Ms: null, p50Sec: null,
-      totalTokens: null, costUsd: null, avgTokens: null, avgCostUsd: null,
-      stickRatePct: null, reapprovedCount: 0,
-      agreementPct: null, agreedCount: 0, disagreedCount: 0
-    }
-  }
-  const totals = summary.totals && typeof summary.totals === 'object' ? summary.totals : {}
-  const spend = summary.spend && typeof summary.spend === 'object' ? summary.spend : (summary.tokens && typeof summary.tokens === 'object' ? summary.tokens : {})
-  const latency = summary.latency && typeof summary.latency === 'object' ? summary.latency : {}
-  const fb = summary.feedback && typeof summary.feedback === 'object' ? summary.feedback : {}
-
-  const autoResolved = finiteNum(totals.auto_resolved ?? summary.auto_resolved ?? summary.resolved_count) ?? 0
-  const escalated = finiteNum(totals.escalated ?? summary.escalated ?? summary.escalated_count) ?? 0
-  const failed = finiteNum(totals.failed ?? summary.failed ?? summary.failed_count) ?? 0
-  const total = finiteNum(totals.total ?? summary.total ?? summary.total_runs) ?? (autoResolved + escalated + failed)
-  const deflectionPct = pctNum(
-    totals.deflection_pct ?? summary.deflection_pct ?? summary.auto_resolved_pct,
-    summary.deflection_rate ?? (total > 0 ? autoResolved / total : null)
-  )
-  const { queued, inFlight } = vettingQueueCounts(summary)
-  const p50Ms = finiteNum(latency.p50_ms ?? summary.p50_latency_ms ?? summary.latency_p50_ms)
-  const p50Sec = finiteNum(latency.p50_s ?? summary.p50_latency_s ?? summary.latency_p50_s)
-  const totalTokens = finiteNum(spend.total_tokens ?? summary.total_tokens ?? spend.total)
-  const costUsd = finiteNum(spend.cost_usd ?? summary.cost_usd ?? summary.total_cost_usd)
-  const avgTokens = finiteNum(spend.avg_tokens_per_decision ?? summary.avg_tokens_per_decision ?? summary.avg_tokens ?? spend.avg_per_decision)
-    ?? (totalTokens != null && total > 0 ? totalTokens / total : null)
-  const avgCostUsd = finiteNum(spend.avg_cost_usd_per_decision ?? summary.avg_cost_per_decision_usd ?? summary.avg_cost_usd ?? spend.avg_cost_usd)
-    ?? (costUsd != null && total > 0 ? costUsd / total : null)
-  const stickRatePct = pctNum(totals.stick_rate_pct ?? summary.stick_rate_pct, summary.stick_rate)
-  const reapprovedCount = finiteNum(totals.reapproved_2plus_cards ?? summary.reapproved_2plus_cards ?? summary.reapproved_count ?? summary.re_approved_count) ?? 0
-  const agreedCount = finiteNum(totals.agreed ?? summary.agreed_count ?? fb.agreed ?? fb.agree) ?? 0
-  const disagreedCount = finiteNum(totals.disagreed ?? summary.disagreed_count ?? fb.disagreed ?? fb.disagree) ?? 0
-  const fbTotal = agreedCount + disagreedCount
-  const agreementPct = pctNum(
-    totals.agreement_pct ?? summary.agreement_pct ?? fb.agreement_pct,
-    summary.agreement_rate ?? fb.agreement_rate ?? (fbTotal > 0 ? agreedCount / fbTotal : null)
-  )
-  return {
-    total, autoResolved, escalated, failed, deflectionPct,
-    queued, inFlight, p50Ms, p50Sec,
-    totalTokens, costUsd, avgTokens, avgCostUsd,
-    stickRatePct, reapprovedCount,
-    agreementPct, agreedCount, disagreedCount
-  }
-}
-
-export function vettingTooltipText(summary, { loading = false, error = null } = {}) {
-  if (error && !summary) return `Auto-Vetter unavailable: ${str(error).slice(0, 120)}`
-  if (!summary) return loading ? 'Auto-Vetter: loading…' : 'Auto-Vetter: no data yet (click for history)'
-  const m = extractVettingMetrics(summary)
-  const parts = [
-    `Auto-Vetter`,
-    `Deflection: ${formatVetPct(m.deflectionPct)}`,
-    `Tokens: ${formatVetTokens(m.totalTokens)} (${formatVetCost(m.costUsd)})`,
-    `p50: ${formatVetLatency(m.p50Ms, m.p50Sec)}`,
-    `Stick rate: ${formatVetPct(m.stickRatePct)}`
-  ]
-  return parts.join(' · ')
-}
-
-export function vettingOutcomeMeta(run) {
-  const outcomeRaw = str(run?.outcome ?? run?.decision ?? run?.status ?? '').trim().toLowerCase()
-  const actionRaw = str(run?.action_taken ?? run?.action ?? '').trim().toLowerCase()
-  const raw = (outcomeRaw === 'auto_resolved' || outcomeRaw === 'resolved') && actionRaw ? actionRaw : (outcomeRaw || actionRaw)
-  if (raw === 'approved' || raw === 'approve' || raw === 'auto_approved' || raw === 'auto_resolved' || raw === 'resolved' || raw === 'answer' || raw === 'decide') {
-    return { label: 'Approved', tone: 'green' }
-  }
-  if (raw === 'rerouted' || raw === 're_routed' || raw === 're-routed' || raw === 'reroute' || raw === 'reassign') {
-    return { label: 'Re-routed', tone: 'blue' }
-  }
-  if (raw === 'linked_dep' || raw === 'link_dep' || raw === 'link_dependency' || raw === 'linked' || raw === 'dependency') {
-    return { label: 'Linked dep', tone: 'purple' }
-  }
-  if (raw === 'archived' || raw === 'archive') {
-    return { label: 'Archived', tone: 'muted' }
-  }
-  if (raw === 'escalated' || raw === 'escalate' || raw === 'needs_human') {
-    return { label: 'Escalated', tone: 'amber' }
-  }
-  if (raw === 'failed' || raw === 'error') {
-    return { label: 'Failed', tone: 'red' }
-  }
-  return { label: raw ? raw.replace(/_/g, ' ') : 'Unknown', tone: 'muted' }
-}
-
-export function vettingDownstreamMeta(run) {
-  const raw = str(run?.downstream_outcome ?? run?.downstream_status ?? run?.card_status ?? '').trim().toLowerCase()
-  if (!raw) return null
-  if (raw === 'done' || raw === 'completed' || raw === 'merged' || raw === 'resolved') {
-    return { label: '→ Done', tone: 'green' }
-  }
-  if (raw === 'running' || raw === 'in_progress' || raw === 'active') {
-    return { label: '→ Running', tone: 'blue' }
-  }
-  if (raw === 'waiting' || raw === 'queued' || raw === 'scheduled' || raw === 'pending') {
-    return { label: '→ Waiting', tone: 'muted' }
-  }
-  if (raw === 're_blocked' || raw === 'reblocked' || raw === 'blocked' || raw === 'needs_human') {
-    return { label: '→ Re-blocked', tone: 'amber' }
-  }
-  return { label: `→ ${raw.replace(/_/g, ' ')}`, tone: 'muted' }
 }
 
 export function extractCardVettingInfo(entry, cachedRuns = null) {
@@ -1701,20 +1282,7 @@ export function createStore(ctx) {
   const $selected = atom({})
   const $cards = atom({})
 
-  // Auto-Vetter state
-  const $vettingRange = atom(ctx.storage?.get?.('vetter.range', '6h') || '6h')
-  const $vettingFilter = atom('all')
-  const $vettingSummary = atom(null)
-  const $vettingSummaryLoading = atom(false)
-  const $vettingSummaryError = atom(null)
-  const $vettingHistory = atom([])
-  const $vettingHistoryLoading = atom(false)
-  const $vettingHistoryError = atom(null)
-  const $vettingOpen = atom(false)
-  const $vettingExpanded = atom({})
-  const $vettingDisagreeDraft = atom(null)
-  const $vettingFeedbackBusy = atom({})
-  const $vettingFeedbackError = atom({})
+  // Per-card vetting badge cache
   const $cardVettingCache = atom({})
   const $cardVettingExpanded = atom({})
 
@@ -1830,37 +1398,6 @@ export function createStore(ctx) {
     feeds.get(feed).add(gateway)
   }
 
-  const hubRest = (path, opts = {}) => {
-    if (ctx.hubRest) return ctx.hubRest(path, opts)
-    const api = typeof window !== 'undefined' ? window.hermesDesktop?.api : null
-    if (!api) return Promise.reject(new Error('Hermes desktop bridge unavailable'))
-    return api({ path: `/api/plugins/hub-sync${path}`, timeoutMs: 6000, ...opts })
-  }
-  const safeHub = path => Promise.resolve().then(() => hubRest(path)).catch(() => null)
-  const hubName = cid => (ctx.hubGatewayName ? ctx.hubGatewayName(cid) : storedHubNames()[cid]) || ''
-  const connForHub = name => {
-    const ids = new Set((host.state.gateways?.get?.() ?? []).map(g => g.id))
-    ids.add(routedGateway())
-    for (const id of ids) if (hubName(id) === name) return id
-    return null
-  }
-
-  const hubSend = async (item, action, args) => {
-    $busy.set(item.session_id)
-    try {
-      const body = { gateway: item.hub.gateway, coll: 'inbox', key: item.hub.key, action, ...(args ? { args } : {}), base_version: item.hub.version }
-      const r = await hubRest('/request', { method: 'POST', body })
-      const mark = { id: str(r && r.id), action, state: str(r && r.state) || 'local' }
-      $items.set($items.get().map(i => (i.hub && i.hub.key === item.hub.key && i.hub.gateway === item.hub.gateway ? { ...i, pending: [...(i.pending || []), mark] } : i)))
-      return true
-    } catch (e) {
-      host.notifyError?.(e, `Could not queue the change for ${item.hub.gateway}`)
-      return false
-    } finally {
-      $busy.set('')
-    }
-  }
-
   const restWithTimeout = (promise, ms = 8500) =>
     new Promise((resolve, reject) => {
       const timer = setTimeout(() => reject(new Error(`Inbox request timed out after ${ms}ms`)), ms)
@@ -1877,7 +1414,7 @@ export function createStore(ctx) {
     const curHealth = $asksHealthy.get()
     return {
       gateway,
-      items: cur.filter(i => !i.hub && i.gateway === gateway),
+      items: cur.filter(i => i.gateway === gateway),
       asks: curAsks.filter(x => x.gateway === gateway),
       asks_ok: !!curHealth[gateway],
       social_sessions: curSocial.filter(s => s.gateway === gateway),
@@ -1950,7 +1487,7 @@ export function createStore(ctx) {
           })
       )
     )
-      .then(async answers => {
+      .then(answers => {
         const curHealth = $asksHealthy.get()
         answers = answers.map(a => {
           if ((shownGen.get(a.gateway) || 0) > pass) return snapshotAnswer(a.gateway)
@@ -1969,18 +1506,9 @@ export function createStore(ctx) {
         }
         if (discChanged) $discussionsByGw.set(nextDiscByGw)
         $asksHealthy.set(nextHealth)
-        const live = mergeItems(answers)
-        const hub = await safeHub('/inbox')
-        let extra = []
-        if (hub && hub.available !== false && Array.isArray(hub.items)) {
-          const liveNames = new Set(answers.filter(a => !a.failed).map(a => hubName(a.gateway)).filter(Boolean))
-          if (hub.gateway) liveNames.add(hub.gateway)
-          const seen = new Set(live.map(i => `${hubName(i.gateway) || i.gateway}:${i.session_id}`))
-          extra = hubInboxItems(hub.items, liveNames, connForHub).filter(i => !seen.has(`${i.hub.gateway}:${i.session_id}`))
-        }
         $asks.set(mergeAsks(answers))
         $socialSessions.set(mergeSocialSessions(answers))
-        $items.set(extra.length ? [...live, ...extra] : live)
+        $items.set(mergeItems(answers))
         markRead(itemFor($items.get(), host.state.focusedStoredSessionId?.get?.()), { poll: true })
       })
       .finally(() => {
@@ -2007,10 +1535,7 @@ export function createStore(ctx) {
         noteFeed(gateway, r.feed)
         if ((shownGen.get(gateway) || 0) > mine) return
         shownGen.set(gateway, mine)
-        const name = hubName(gateway)
-        const cur = $items.get()
-        const others = cur.filter(i => !i.hub && i.gateway !== gateway)
-        const hubRows = cur.filter(i => i.hub && !(name && i.hub.gateway === name) && i.gateway !== gateway)
+        const others = $items.get().filter(i => i.gateway !== gateway)
         const live = mergeItems([{ gateway, profile: r.profile, items: r.items }, ...others.map(i => ({ gateway: i.gateway, profile: i.profile, items: [i] }))])
 
         const otherAsks = $asks.get().filter(a => a.gateway !== gateway)
@@ -2029,7 +1554,7 @@ export function createStore(ctx) {
         $asksHealthy.set({ ...$asksHealthy.get(), [gateway]: r.asks_ok !== false })
         $asks.set(nextAsks)
         $socialSessions.set(nextSocial)
-        $items.set(hubRows.length ? [...live, ...hubRows] : live)
+        $items.set(live)
         markRead(itemFor($items.get(), host.state.focusedStoredSessionId?.get?.()), { poll: true })
       })
       .catch(() => refresh())
@@ -2067,7 +1592,7 @@ export function createStore(ctx) {
 
   const polledRead = new Set()
   const markRead = (item, { poll = false } = {}) => {
-    if (!item || !item.unread || item.hub) return
+    if (!item || !item.unread) return
     const key = `${item.gateway}:${item.profile || 'default'}:${item.session_id}:${item.updated_at ?? ''}`
     if (poll && polledRead.has(key)) return
     polledRead.add(key)
@@ -2079,10 +1604,6 @@ export function createStore(ctx) {
   }
 
   const open = item => {
-    if (item.hub && str(item.gateway).startsWith('hub:')) {
-      host.notify?.({ kind: 'info', message: `${item.hub.gateway} is not registered on this Desktop; acting on it through hub-sync.` })
-      return
-    }
     const route = routeFor(item, routedGateway(), host.state.gateways?.get?.() ?? [])
     markRead(item)
     void host.openSession(item.session_id, route ? { route } : {}).catch(e => host.notifyError?.(e, 'Could not open inbox message'))
@@ -2228,7 +1749,6 @@ export function createStore(ctx) {
   // Run one of the item's card-type actions. Returns false when cancelled.
   const act = async (item, action, input) => {
     if (action && action.kind === 'junk') {
-      if (item && item.hub) return hubSend(item, 'junk')
       $busy.set(item.session_id)
       $items.set($items.get().filter(i => i !== item))
       try {
@@ -2241,12 +1761,6 @@ export function createStore(ctx) {
         $busy.set('')
         void refresh()
       }
-    }
-    if (item && item.hub) {
-      if (!action || action.kind === 'archive') return hubSend(item, 'archive')
-      if (!HUB_ACTION_KINDS.has(action.kind)) return false
-      if (action.confirm && !confirmFn(str(action.confirm))) return false
-      return hubSend(item, 'act', input == null ? { action: action.id } : { action: action.id, input: str(input) })
     }
     const next = nextItemAfter($items.get(), item)
     const wasFocused = host.state.focusedStoredSessionId?.get?.() === item.session_id
@@ -2671,7 +2185,7 @@ export function createStore(ctx) {
     const item = itemFor(items, sessionId)
     if (!item) return false
     const next = nextItemAfter(items, item)
-    void (item.hub ? hubSend(item, 'archive') : archive(item))
+    void archive(item)
     if (isFocused) {
       if (next) open(next)
       else openNextSession?.()
@@ -2750,152 +2264,7 @@ export function createStore(ctx) {
     return true
   }
 
-  // ── Auto-Vetter actions ───────────────────────────────────────────────────
-
-  const fetchVettingSummary = async (rangeArg = null) => {
-    const rng = VETTING_RANGES.includes(rangeArg) ? rangeArg : ($vettingRange.get() || '6h')
-    $vettingSummaryLoading.set(true)
-    $vettingSummaryError.set(null)
-    try {
-      const res = await ctx.rest(`/vetting/summary?range=${encodeURIComponent(rng)}`, { timeoutMs: 8000 })
-      if (res && typeof res === 'object') {
-        $vettingSummary.set(res)
-      }
-      return res
-    } catch (e) {
-      $vettingSummaryError.set(str(e && e.message ? e.message : e))
-      return null
-    } finally {
-      $vettingSummaryLoading.set(false)
-    }
-  }
-
-  const fetchVettingHistory = async (opts = {}) => {
-    const filt = opts.filter !== undefined ? opts.filter : ($vettingFilter.get() || 'all')
-    const rng = opts.range !== undefined ? opts.range : ($vettingRange.get() || '6h')
-    const limit = opts.limit ?? 50
-    const qs = new URLSearchParams()
-    if (filt && filt !== 'all') qs.set('filter', filt)
-    if (rng) qs.set('range', rng)
-    qs.set('limit', String(limit))
-    $vettingHistoryLoading.set(true)
-    $vettingHistoryError.set(null)
-    try {
-      const res = await ctx.rest(`/vetting/history?${qs.toString()}`, { timeoutMs: 8000 })
-      const rows = Array.isArray(res) ? res : (Array.isArray(res?.runs) ? res.runs : (Array.isArray(res?.items) ? res.items : []))
-      $vettingHistory.set(rows)
-      return rows
-    } catch (e) {
-      $vettingHistoryError.set(str(e && e.message ? e.message : e))
-      return null
-    } finally {
-      $vettingHistoryLoading.set(false)
-    }
-  }
-
-  const setVettingOpen = open => {
-    const next = Boolean(open)
-    $vettingOpen.set(next)
-    if (next) {
-      void fetchVettingSummary()
-      void fetchVettingHistory()
-    }
-  }
-
-  const toggleVettingOpen = () => setVettingOpen(!$vettingOpen.get())
-
-  const setVettingRange = range => {
-    const next = VETTING_RANGES.includes(range) ? range : '6h'
-    $vettingRange.set(next)
-    ctx.storage?.set?.('vetter.range', next)
-    void fetchVettingSummary(next)
-    if ($vettingOpen.get()) void fetchVettingHistory({ range: next })
-  }
-
-  const setVettingFilter = filter => {
-    const next = VETTING_FILTERS.some(f => f.id === filter) ? filter : 'all'
-    $vettingFilter.set(next)
-    void fetchVettingHistory({ filter: next })
-  }
-
-  const toggleVettingRow = runId => {
-    const id = str(runId).trim()
-    if (!id) return
-    const cur = $vettingExpanded.get() || {}
-    $vettingExpanded.set({ ...cur, [id]: !cur[id] })
-  }
-
-  const openVettingDisagree = runId => {
-    const id = str(runId).trim()
-    if (!id) return
-    $vettingDisagreeDraft.set({ run_id: id, note: '', recall_to_inbox: false })
-  }
-
-  const closeVettingDisagree = () => {
-    $vettingDisagreeDraft.set(null)
-  }
-
-  const updateVettingDisagree = patch => {
-    const cur = $vettingDisagreeDraft.get()
-    if (!cur) return
-    $vettingDisagreeDraft.set({ ...cur, ...patch })
-  }
-
-  const submitVettingFeedback = async (runId, { verdict, note = '', recall_to_inbox = false } = {}) => {
-    const id = str(runId).trim()
-    if (!id || (verdict !== 'agree' && verdict !== 'disagree')) return null
-    $vettingFeedbackBusy.set({ ...($vettingFeedbackBusy.get() || {}), [id]: true })
-    const errMap = { ...($vettingFeedbackError.get() || {}) }
-    delete errMap[id]
-    $vettingFeedbackError.set(errMap)
-    try {
-      const body = { verdict }
-      if (verdict === 'disagree') {
-        if (str(note).trim()) body.note = str(note).trim()
-        body.recall_to_inbox = Boolean(recall_to_inbox)
-      }
-      const res = await ctx.rest(`/vetting/${encodeURIComponent(id)}/feedback`, {
-        method: 'POST',
-        body,
-        timeoutMs: 8000
-      })
-      const trimmedNote = str(note).trim()
-      const recalledFlag = res?.recalled ?? res?.recall_to_inbox
-      const updatedRows = ($vettingHistory.get() || []).map(row => {
-        const rid = str(row?.run_id || row?.id).trim()
-        if (rid !== id) return row
-        const nextNote = res?.note !== undefined ? str(res.note) : trimmedNote
-        const nextRecalled = recalledFlag !== undefined
-          ? Boolean(recalledFlag)
-          : (verdict === 'disagree' ? Boolean(recall_to_inbox) : row.recalled_to_inbox)
-        return {
-          ...row,
-          human_verdict: res?.verdict ?? verdict,
-          human_note: nextNote,
-          feedback_verdict: res?.verdict ?? verdict,
-          feedback_note: nextNote,
-          recalled_to_inbox: nextRecalled,
-          human_feedback: {
-            verdict: res?.verdict ?? verdict,
-            note: nextNote,
-            recall_to_inbox: Boolean(nextRecalled)
-          }
-        }
-      })
-      $vettingHistory.set(updatedRows)
-      if ($vettingDisagreeDraft.get()?.run_id === id) $vettingDisagreeDraft.set(null)
-      void fetchVettingSummary()
-      if (verdict === 'disagree' && recall_to_inbox && recalledFlag !== false) void refresh()
-      return res || { ok: true, run_id: id, verdict }
-    } catch (e) {
-      $vettingFeedbackError.set({ ...($vettingFeedbackError.get() || {}), [id]: str(e && e.message ? e.message : e) })
-      return null
-    } finally {
-      const nextBusy = { ...($vettingFeedbackBusy.get() || {}) }
-      delete nextBusy[id]
-      $vettingFeedbackBusy.set(nextBusy)
-    }
-  }
+  // ── Per-card vetting badge actions ────────────────────────────────────────
 
   const cardVettingInFlight = new Set()
   const fetchCardVetting = async cardId => {
@@ -3616,32 +2985,8 @@ export function createStore(ctx) {
     select,
     cardItem,
     fetchCard,
-    $vettingRange,
-    $vettingFilter,
-    $vettingSummary,
-    $vettingSummaryLoading,
-    $vettingSummaryError,
-    $vettingHistory,
-    $vettingHistoryLoading,
-    $vettingHistoryError,
-    $vettingOpen,
-    $vettingExpanded,
-    $vettingDisagreeDraft,
-    $vettingFeedbackBusy,
-    $vettingFeedbackError,
     $cardVettingCache,
     $cardVettingExpanded,
-    fetchVettingSummary,
-    fetchVettingHistory,
-    setVettingOpen,
-    toggleVettingOpen,
-    setVettingRange,
-    setVettingFilter,
-    toggleVettingRow,
-    openVettingDisagree,
-    closeVettingDisagree,
-    updateVettingDisagree,
-    submitVettingFeedback,
     fetchCardVetting,
     toggleCardVettingExpanded,
     dispose
@@ -3714,10 +3059,8 @@ export function Section({ store }) {
               tip: [entry.title, entry.origin && `from ${entry.origin}`].filter(Boolean).join(' — '),
               accentColor: entry.unread ? 'var(--accent)' : 'var(--ui-text-tertiary)',
               strong: !!entry.unread,
-              muted: !!item.hub,
-              icon: item.hub ? (isPending(item) ? 'sync' : 'cloud') : undefined,
               active: focused === item.session_id,
-              meta: item.hub ? rowMeta(item) : [ago(entry.updated_at), who].filter(Boolean).join(' · '),
+              meta: [ago(entry.updated_at), who].filter(Boolean).join(' · '),
               actions: jsx(RowActions, { store, item }),
               onSelect: () => store.openInAttention(entry.uid)
             },
@@ -6603,7 +5946,7 @@ export function AttentionInboxPage({ store }) {
   })
 }
 
-// ── Auto-Vetter UI (Titlebar Chip, History Panel, Per-Card Vetting Badge) ───
+// ── Per-Card Vetting Badge ──────────────────────────────────────────────────
 
 const VET_TONE_COLOR = {
   green: '#22c55e',
@@ -6630,31 +5973,6 @@ function vetBadgeStyle(tone) {
     lineHeight: 1.3,
     whiteSpace: 'nowrap'
   }
-}
-
-export function VetterSpark({ values = [], w = 28, h = 14 }) {
-  const list = Array.isArray(values) && values.length ? values.map(x => Number(x) || 0) : [0, 0]
-  const ptsArr = list.length === 1 ? [list[0], list[0]] : list
-  const mn = Math.min(...ptsArr, 0)
-  const mx = Math.max(...ptsArr, 1e-9)
-  const span = Math.max(mx - mn, 1e-9)
-  const pts = ptsArr
-    .map((x, i) => `${((i / Math.max(ptsArr.length - 1, 1)) * w).toFixed(1)},${(h - 1 - ((x - mn) / span) * (h - 2)).toFixed(1)}`)
-    .join(' ')
-  return jsx('svg', {
-    width: w,
-    height: h,
-    viewBox: `0 0 ${w} ${h}`,
-    'aria-hidden': 'true',
-    'data-slot': 'vetter-spark',
-    className: 'hermes-vet-spark',
-    children: jsx('polyline', {
-      points: pts,
-      fill: 'none',
-      stroke: 'currentColor',
-      strokeWidth: 1.4
-    })
-  })
 }
 
 export function CardVettingBadge({ store, entry }) {
@@ -6741,589 +6059,6 @@ export function CardVettingBadge({ store, entry }) {
   })
 }
 
-export function VetterHistoryPanel({ store }) {
-  const range = useValue(store.$vettingRange)
-  const filter = useValue(store.$vettingFilter)
-  const summary = useValue(store.$vettingSummary)
-  const summaryLoading = useValue(store.$vettingSummaryLoading)
-  const summaryError = useValue(store.$vettingSummaryError)
-  const history = useValue(store.$vettingHistory)
-  const historyLoading = useValue(store.$vettingHistoryLoading)
-  const historyError = useValue(store.$vettingHistoryError)
-  const expandedMap = useValue(store.$vettingExpanded)
-  const disagreeDraft = useValue(store.$vettingDisagreeDraft)
-  const feedbackBusy = useValue(store.$vettingFeedbackBusy)
-  const feedbackError = useValue(store.$vettingFeedbackError)
-
-  const m = extractVettingMetrics(summary)
-  const health = vettingHealthStatus(summary, { error: summaryError })
-
-  const metricBoxStyle = {
-    display: 'flex',
-    flexDirection: 'column',
-    gap: 2,
-    padding: '7px 9px',
-    borderRadius: 8,
-    border: `1px solid ${C.border}`,
-    background: 'color-mix(in srgb, var(--foreground) 3%, transparent)',
-    minWidth: 0
-  }
-
-  return jsxs('div', {
-    'data-slot': 'vetter-history-panel',
-    'data-selectable-text': 'true',
-    tabIndex: -1,
-    onKeyDown: onScopedSelectAllKeyDown,
-    style: {
-      display: 'flex',
-      flexDirection: 'column',
-      gap: 10,
-      padding: 12,
-      fontSize: '0.8125rem',
-      color: 'var(--foreground)',
-      userSelect: 'text',
-      WebkitUserSelect: 'text',
-      outline: 'none'
-    },
-    children: [
-      // Header + Range Selector
-      jsxs('div', {
-        style: { display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8 },
-        children: [
-          jsxs('div', {
-            style: { display: 'flex', alignItems: 'center', gap: 6, fontWeight: 650, fontSize: '0.875rem' },
-            children: [
-              jsx('span', { className: 'hermes-vet-dot', 'data-health': health, 'aria-hidden': 'true' }),
-              jsx('span', { children: 'Auto-Vetter' }),
-              jsx('span', {
-                style: { fontSize: '0.75rem', fontWeight: 500, color: C.muted, fontVariantNumeric: 'tabular-nums' },
-                children: formatVetRate(summary, { loading: summaryLoading, error: summaryError })
-              })
-            ]
-          }),
-          jsxs('div', {
-            'data-slot': 'vetter-range-selector',
-            role: 'group',
-            'aria-label': 'Vetter time range',
-            style: { marginLeft: 'auto', display: 'inline-flex', alignItems: 'center', gap: 4 },
-            children: [
-              ...VETTING_RANGES.map(r =>
-                jsx('button', {
-                  type: 'button',
-                  className: BTN,
-                  'data-action': `vetter-range-${r}`,
-                  'aria-pressed': range === r ? 'true' : 'false',
-                  style: range === r ? { ...ACCENT, padding: '2px 7px', fontSize: '0.6875rem' } : { padding: '2px 7px', fontSize: '0.6875rem' },
-                  onClick: () => store.setVettingRange(r),
-                  children: r
-                }, r)
-              ),
-              jsx('button', {
-                type: 'button',
-                className: BTN,
-                'data-action': 'vetter-refresh',
-                style: { padding: '2px 7px', fontSize: '0.6875rem' },
-                onClick: () => {
-                  void store.fetchVettingSummary()
-                  void store.fetchVettingHistory()
-                },
-                children: '↻'
-              })
-            ]
-          })
-        ]
-      }),
-
-      summaryError
-        ? jsx('div', {
-            'data-slot': 'vetter-summary-error',
-            style: { padding: '6px 9px', borderRadius: 6, border: '1px solid #ef4444', color: '#ef4444', fontSize: '0.75rem' },
-            children: `Summary unavailable: ${summaryError}`
-          })
-        : null,
-
-      // Health Strip (5 compact metrics)
-      jsxs('div', {
-        'data-slot': 'vetter-health-strip',
-        style: {
-          display: 'grid',
-          gridTemplateColumns: 'repeat(5, minmax(0, 1fr))',
-          gap: 6
-        },
-        children: [
-          // 1. Auto-resolved %
-          jsxs('div', {
-            'data-slot': 'vetter-metric-autoresolved',
-            style: metricBoxStyle,
-            children: [
-              jsx('div', { style: { fontSize: '0.625rem', textTransform: 'uppercase', color: C.muted, fontWeight: 600 }, children: 'Auto-resolved' }),
-              jsx('div', { style: { fontSize: '0.95rem', fontWeight: 700, fontVariantNumeric: 'tabular-nums' }, children: formatVetPct(m.deflectionPct) }),
-              jsx('div', { style: { fontSize: '0.6875rem', color: C.muted, fontVariantNumeric: 'tabular-nums' }, children: `${m.autoResolved}/${m.total} · ${m.escalated} esc · ${m.failed} fail` })
-            ]
-          }),
-          // 2. Queue & Latency
-          jsxs('div', {
-            'data-slot': 'vetter-metric-queue',
-            style: metricBoxStyle,
-            children: [
-              jsx('div', { style: { fontSize: '0.625rem', textTransform: 'uppercase', color: C.muted, fontWeight: 600 }, children: 'Queue & p50' }),
-              jsx('div', { style: { fontSize: '0.95rem', fontWeight: 700, fontVariantNumeric: 'tabular-nums' }, children: formatVetLatency(m.p50Ms, m.p50Sec) }),
-              jsx('div', { style: { fontSize: '0.6875rem', color: C.muted, fontVariantNumeric: 'tabular-nums' }, children: `${m.queued}q · ${m.inFlight} active` })
-            ]
-          }),
-          // 3. Token Spend & Cost
-          jsxs('div', {
-            'data-slot': 'vetter-metric-cost',
-            style: metricBoxStyle,
-            children: [
-              jsx('div', { style: { fontSize: '0.625rem', textTransform: 'uppercase', color: C.muted, fontWeight: 600 }, children: 'Spend' }),
-              jsx('div', { style: { fontSize: '0.95rem', fontWeight: 700, fontVariantNumeric: 'tabular-nums' }, children: `${formatVetCost(m.costUsd)}` }),
-              jsx('div', { style: { fontSize: '0.6875rem', color: C.muted, fontVariantNumeric: 'tabular-nums' }, children: `${formatVetTokens(m.totalTokens)} · ${formatVetTokens(m.avgTokens)} / ${formatVetCost(m.avgCostUsd)}` })
-            ]
-          }),
-          // 4. Stick Rate & Re-approvals
-          jsxs('div', {
-            'data-slot': 'vetter-metric-stick',
-            style: metricBoxStyle,
-            children: [
-              jsx('div', { style: { fontSize: '0.625rem', textTransform: 'uppercase', color: C.muted, fontWeight: 600 }, children: 'Stick Rate' }),
-              jsx('div', { style: { fontSize: '0.95rem', fontWeight: 700, fontVariantNumeric: 'tabular-nums' }, children: formatVetPct(m.stickRatePct) }),
-              jsx('div', { style: { fontSize: '0.6875rem', color: m.reapprovedCount > 0 ? '#f59e0b' : C.muted, fontVariantNumeric: 'tabular-nums' }, children: `${m.reapprovedCount} re-approved 2×+` })
-            ]
-          }),
-          // 5. Your Agreement Rate
-          jsxs('div', {
-            'data-slot': 'vetter-metric-agreement',
-            style: metricBoxStyle,
-            children: [
-              jsx('div', { style: { fontSize: '0.625rem', textTransform: 'uppercase', color: C.muted, fontWeight: 600 }, children: 'Agreement' }),
-              jsx('div', { style: { fontSize: '0.95rem', fontWeight: 700, fontVariantNumeric: 'tabular-nums' }, children: formatVetPct(m.agreementPct) }),
-              jsx('div', { style: { fontSize: '0.6875rem', color: C.muted, fontVariantNumeric: 'tabular-nums' }, children: `👍 ${m.agreedCount} · 👎 ${m.disagreedCount}` })
-            ]
-          })
-        ]
-      }),
-
-      // Filter Pills
-      jsx('div', {
-        'data-slot': 'vetter-filters',
-        style: { display: 'flex', flexWrap: 'wrap', gap: 5 },
-        children: VETTING_FILTERS.map(f =>
-          jsx('button', {
-            type: 'button',
-            className: BTN,
-            'data-action': `vetter-filter-${f.id}`,
-            'aria-pressed': filter === f.id ? 'true' : 'false',
-            style: filter === f.id ? { ...ACCENT, padding: '2px 8px', fontSize: '0.6875rem' } : { padding: '2px 8px', fontSize: '0.6875rem' },
-            onClick: () => store.setVettingFilter(f.id),
-            children: f.label
-          }, f.id)
-        )
-      }),
-
-      // History List
-      jsxs('div', {
-        'data-slot': 'vetter-history-list',
-        style: { display: 'flex', flexDirection: 'column', gap: 6, maxHeight: 380, overflowY: 'auto' },
-        children: [
-          historyError
-            ? jsx('div', {
-                'data-slot': 'vetter-history-error',
-                style: { padding: '6px 9px', borderRadius: 6, border: '1px solid #ef4444', color: '#ef4444', fontSize: '0.75rem' },
-                children: `History unavailable: ${historyError}`
-              })
-            : null,
-          historyLoading && !history.length
-            ? jsx('div', { style: { padding: 12, textAlign: 'center', color: C.muted, fontSize: '0.75rem' }, children: 'Loading vetter history…' })
-            : !history.length
-              ? jsx('div', { 'data-slot': 'vetter-history-empty', style: { padding: 12, textAlign: 'center', color: C.muted, fontSize: '0.75rem' }, children: 'No vetting runs match this filter.' })
-              : history.map((run, idx) => {
-                  const runId = str(run.run_id || run.id || `run-${idx}`).trim()
-                  const cardTitle = str(run.card_title || run.title || run.card_id || runId)
-                  const cardId = str(run.card_id || '').trim()
-                  const lane = str(run.lane || run.repo || '').trim()
-                  const session = str(run.owning_session_id || run.session_id || '').trim()
-                  const outcome = vettingOutcomeMeta(run)
-                  const downstream = vettingDownstreamMeta(run)
-                  const reapprovalCount = finiteNum(run.reapproval_count) ?? 0
-                  const passNum = finiteNum(run.pass_number ?? run.vetting_passes ?? run.pass_count) ?? 1
-                  const passes = Math.max(reapprovalCount, passNum, 1)
-                  const isReapproved = passes >= 2
-                  const latText = formatVetLatency(run.latency_ms, run.latency_s)
-                  const runTotalTokens = finiteNum(run.total_tokens ?? run.tokens)
-                    ?? ((finiteNum(run.input_tokens) != null || finiteNum(run.output_tokens) != null)
-                      ? (finiteNum(run.input_tokens) || 0) + (finiteNum(run.output_tokens) || 0)
-                      : null)
-                  const tokText = formatVetTokens(runTotalTokens)
-                  const costText = formatVetCost(run.cost_usd)
-                  const expanded = Boolean(expandedMap[runId])
-                  const fbVerdict = str(run.human_verdict ?? run.feedback_verdict ?? run.human_feedback?.verdict ?? '').trim().toLowerCase()
-                  const fbNote = str(run.human_note ?? run.feedback_note ?? run.human_feedback?.note ?? '').trim()
-                  const recalled = Boolean(run.recalled_to_inbox ?? run.human_feedback?.recall_to_inbox)
-                  const isDisagreeOpen = disagreeDraft && disagreeDraft.run_id === runId
-                  const busy = Boolean(feedbackBusy[runId])
-                  const rowErr = feedbackError[runId]
-                  const sources = Array.isArray(run.context_sources)
-                    ? run.context_sources
-                    : Array.isArray(run.sources)
-                      ? run.sources
-                      : []
-                  const question = str(run.worker_question || run.question || run.original_question || '').trim()
-                  const rationale = str(run.rationale || run.vetter_rationale || run.why_agent_could_not_decide || run.summary || '').trim()
-
-                  return jsxs('div', {
-                    'data-slot': 'vetter-history-row',
-                    'data-run-id': runId,
-                    style: {
-                      display: 'flex',
-                      flexDirection: 'column',
-                      gap: 6,
-                      padding: '8px 10px',
-                      borderRadius: 8,
-                      border: `1px solid ${C.border}`,
-                      background: 'color-mix(in srgb, var(--foreground) 2%, transparent)'
-                    },
-                    children: [
-                      // Top row: title, metadata, badges
-                      jsxs('div', {
-                        style: { display: 'flex', alignItems: 'flex-start', gap: 8 },
-                        children: [
-                          jsxs('button', {
-                            type: 'button',
-                            'data-action': 'vetter-toggle-row',
-                            'aria-expanded': expanded ? 'true' : 'false',
-                            onClick: e => {
-                              if (hasSelectionWithin(e)) return
-                              store.toggleVettingRow(runId)
-                            },
-                            style: {
-                              flex: 1,
-                              minWidth: 0,
-                              textAlign: 'left',
-                              background: 'transparent',
-                              border: 0,
-                              padding: 0,
-                              cursor: 'pointer',
-                              color: 'inherit',
-                              display: 'flex',
-                              flexDirection: 'column',
-                              gap: 3,
-                              userSelect: 'text',
-                              WebkitUserSelect: 'text'
-                            },
-                            children: [
-                              jsxs('div', {
-                                style: { display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 5 },
-                                children: [
-                                  jsx('span', { style: { fontWeight: 600, fontSize: '0.8125rem' }, children: cardTitle }),
-                                  jsx('span', { 'data-slot': 'vetter-outcome-badge', style: vetBadgeStyle(outcome.tone), children: outcome.label }),
-                                  jsx('span', {
-                                    'data-slot': 'vetter-pass-badge',
-                                    style: vetBadgeStyle(isReapproved ? 'amber' : 'muted'),
-                                    children: isReapproved ? `${passes}× re-approved` : '1st pass'
-                                  }),
-                                  downstream
-                                    ? jsx('span', {
-                                        'data-slot': 'vetter-downstream-badge',
-                                        style: vetBadgeStyle(downstream.tone),
-                                        children: downstream.label
-                                      })
-                                    : null
-                                ]
-                              }),
-                              jsxs('div', {
-                                style: { display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 6, fontSize: '0.6875rem', color: C.muted, fontVariantNumeric: 'tabular-nums' },
-                                children: [
-                                  cardId ? jsx('span', { children: cardId }) : null,
-                                  lane ? jsx('span', { children: `· ${lane}` }) : null,
-                                  session ? jsx('span', { children: `· ${session}` }) : null,
-                                  jsx('span', { 'data-slot': 'vetter-row-cost', children: `· ${latText} · ${tokText} tok · ${costText}` }),
-                                  ago(run.ended_at || run.started_at || run.created_at || run.completed_at) ? jsx('span', { children: `· ${ago(run.ended_at || run.started_at || run.created_at || run.completed_at)}` }) : null
-                                ]
-                              })
-                            ]
-                          }),
-
-                          // Spot-check controls
-                          jsxs('div', {
-                            'data-slot': 'vetter-feedback-controls',
-                            style: { display: 'flex', alignItems: 'center', gap: 4, flexShrink: 0 },
-                            children: [
-                              jsx('button', {
-                                type: 'button',
-                                className: BTN,
-                                'data-action': 'vetter-agree',
-                                'aria-pressed': fbVerdict === 'agree' ? 'true' : 'false',
-                                disabled: busy,
-                                style: fbVerdict === 'agree'
-                                  ? { ...vetBadgeStyle('green'), padding: '2px 7px' }
-                                  : { padding: '2px 7px', fontSize: '0.6875rem' },
-                                onClick: () => void store.submitVettingFeedback(runId, { verdict: 'agree' }),
-                                children: fbVerdict === 'agree' ? '👍 Agreed' : '👍 Agree'
-                              }),
-                              jsx('button', {
-                                type: 'button',
-                                className: BTN,
-                                'data-action': 'vetter-disagree',
-                                'aria-pressed': fbVerdict === 'disagree' || isDisagreeOpen ? 'true' : 'false',
-                                disabled: busy,
-                                style: fbVerdict === 'disagree'
-                                  ? { ...vetBadgeStyle('red'), padding: '2px 7px' }
-                                  : { padding: '2px 7px', fontSize: '0.6875rem' },
-                                onClick: () => isDisagreeOpen ? store.closeVettingDisagree() : store.openVettingDisagree(runId),
-                                children: fbVerdict === 'disagree' ? '👎 Disagreed' : '👎 Disagree'
-                              })
-                            ]
-                          })
-                        ]
-                      }),
-
-                      // Existing feedback note / recall status
-                      fbVerdict === 'disagree' && (fbNote || recalled)
-                        ? jsx('div', {
-                            'data-slot': 'vetter-feedback-summary',
-                            style: { fontSize: '0.6875rem', color: '#ef4444' },
-                            children: [fbNote ? `Note: ${fbNote}` : '', recalled ? 'Recalled to Inbox' : ''].filter(Boolean).join(' · ')
-                          })
-                        : null,
-
-                      rowErr
-                        ? jsx('div', {
-                            'data-slot': 'vetter-feedback-error',
-                            style: { fontSize: '0.6875rem', color: '#ef4444' },
-                            children: `Feedback error: ${rowErr}`
-                          })
-                        : null,
-
-                      // Inline Disagree form
-                      isDisagreeOpen
-                        ? jsxs('div', {
-                            'data-slot': 'vetter-disagree-form',
-                            style: {
-                              display: 'flex',
-                              flexWrap: 'wrap',
-                              alignItems: 'center',
-                              gap: 6,
-                              padding: '6px 8px',
-                              borderRadius: 6,
-                              border: `1px solid ${C.border}`,
-                              background: 'color-mix(in srgb, var(--foreground) 4%, transparent)'
-                            },
-                            children: [
-                              jsx('input', {
-                                type: 'text',
-                                'data-slot': 'vetter-disagree-note',
-                                value: disagreeDraft.note,
-                                placeholder: 'Why do you disagree? (optional 1-line note)…',
-                                className: 'h-7 min-w-0 flex-1 rounded-md border border-(--border) bg-transparent px-2 text-[0.75rem] outline-none focus:border-(--accent)',
-                                onChange: e => store.updateVettingDisagree({ note: e.target.value })
-                              }),
-                              jsxs('label', {
-                                style: { display: 'inline-flex', alignItems: 'center', gap: 4, fontSize: '0.6875rem', cursor: 'pointer', whiteSpace: 'nowrap' },
-                                children: [
-                                  jsx('input', {
-                                    type: 'checkbox',
-                                    'data-slot': 'vetter-disagree-recall',
-                                    checked: Boolean(disagreeDraft.recall_to_inbox),
-                                    onChange: e => store.updateVettingDisagree({ recall_to_inbox: Boolean(e.target.checked) })
-                                  }),
-                                  jsx('span', { children: 'Recall card to Inbox' })
-                                ]
-                              }),
-                              jsx('button', {
-                                type: 'button',
-                                className: BTN,
-                                'data-action': 'vetter-disagree-submit',
-                                style: ACCENT,
-                                disabled: busy,
-                                onClick: () =>
-                                  void store.submitVettingFeedback(runId, {
-                                    verdict: 'disagree',
-                                    note: disagreeDraft.note,
-                                    recall_to_inbox: disagreeDraft.recall_to_inbox
-                                  }),
-                                children: 'Submit'
-                              }),
-                              jsx('button', {
-                                type: 'button',
-                                className: BTN,
-                                'data-action': 'vetter-disagree-cancel',
-                                onClick: () => store.closeVettingDisagree(),
-                                children: 'Cancel'
-                              })
-                            ]
-                          })
-                        : null,
-
-                      // Expanded details: worker's original question, Vetter's rationale, context sources consulted
-                      expanded
-                        ? jsxs('div', {
-                            'data-slot': 'vetter-row-details',
-                            style: {
-                              display: 'flex',
-                              flexDirection: 'column',
-                              gap: 6,
-                              paddingTop: 6,
-                              borderTop: `1px dashed ${C.border}`,
-                              fontSize: '0.75rem'
-                            },
-                            children: [
-                              question
-                                ? jsxs('div', {
-                                    'data-slot': 'vetter-detail-question',
-                                    children: [
-                                      jsx('div', { style: { fontSize: '0.625rem', textTransform: 'uppercase', color: C.muted, fontWeight: 600 }, children: 'Worker Question' }),
-                                      jsx('div', { style: { whiteSpace: 'pre-wrap' }, children: question })
-                                    ]
-                                  })
-                                : null,
-                              rationale
-                                ? jsxs('div', {
-                                    'data-slot': 'vetter-detail-rationale',
-                                    children: [
-                                      jsx('div', { style: { fontSize: '0.625rem', textTransform: 'uppercase', color: C.muted, fontWeight: 600 }, children: 'Vetter Rationale' }),
-                                      jsx('div', { style: { whiteSpace: 'pre-wrap' }, children: rationale })
-                                    ]
-                                  })
-                                : null,
-                              sources.length
-                                ? jsxs('div', {
-                                    'data-slot': 'vetter-detail-sources',
-                                    children: [
-                                      jsx('div', { style: { fontSize: '0.625rem', textTransform: 'uppercase', color: C.muted, fontWeight: 600 }, children: 'Context Sources Consulted' }),
-                                      jsx('div', {
-                                        style: { display: 'flex', flexWrap: 'wrap', gap: 4, marginTop: 2 },
-                                        children: sources.map((src, sIdx) =>
-                                          jsx('span', {
-                                            style: { padding: '1px 6px', borderRadius: 4, border: `1px solid ${C.border}`, fontSize: '0.6875rem', color: C.muted },
-                                            children: typeof src === 'string' ? src : str(src?.label || src?.name || src?.path || src?.kind || JSON.stringify(src))
-                                          }, sIdx)
-                                        )
-                                      })
-                                    ]
-                                  })
-                                : null
-                            ]
-                          })
-                        : null
-                    ]
-                  }, runId)
-                })
-        ]
-      })
-    ]
-  })
-}
-
-export function VetterTitlebarChip({ store, placement = 'titlebar' }) {
-  const summary = useValue(store.$vettingSummary)
-  const loading = useValue(store.$vettingSummaryLoading)
-  const error = useValue(store.$vettingSummaryError)
-  const open = useValue(store.$vettingOpen)
-
-  useEffect(() => {
-    void store.fetchVettingSummary()
-    const timer = typeof setInterval === 'function'
-      ? setInterval(() => { if (!isHidden()) void store.fetchVettingSummary() }, VETTING_POLL_MS)
-      : null
-    const onToggle = () => store.toggleVettingOpen()
-    const onShow = () => store.setVettingOpen(true)
-    if (typeof window !== 'undefined' && window.addEventListener) {
-      window.addEventListener(VETTER_TOGGLE_EVENT, onToggle)
-      window.addEventListener(VETTER_SHOW_EVENT, onShow)
-    }
-    return () => {
-      if (timer != null && typeof clearInterval === 'function') clearInterval(timer)
-      if (typeof window !== 'undefined' && window.removeEventListener) {
-        window.removeEventListener(VETTER_TOGGLE_EVENT, onToggle)
-        window.removeEventListener(VETTER_SHOW_EVENT, onShow)
-      }
-    }
-  }, [store])
-
-  const health = vettingHealthStatus(summary, { error })
-  const rateText = formatVetRate(summary, { loading, error })
-  const q = vettingQueueCounts(summary)
-  const sparkVals = vettingSparkValues(summary)
-  const tip = vettingTooltipText(summary, { loading, error })
-  const inTitlebar = placement === 'titlebar'
-
-  const chipNode = jsxs(inTitlebar ? 'span' : 'button', {
-    ...(inTitlebar ? {} : { type: 'button', onClick: () => store.toggleVettingOpen() }),
-    className: 'hermes-vet-tbchip',
-    'data-slot': 'vetter-titlebar-chip',
-    'data-health': health,
-    'aria-label': `Auto-Vetter: ${rateText}`,
-    title: tip,
-    children: [
-      jsx('span', { className: 'hermes-vet-dot', 'data-slot': 'vetter-health-dot', 'data-health': health, 'aria-hidden': 'true' }),
-      jsx(VetterSpark, { values: sparkVals }),
-      jsx('span', { 'data-slot': 'vetter-rate', children: rateText }),
-      q.total > 0
-        ? jsx('span', { className: 'hermes-vet-queue', 'data-slot': 'vetter-queue', children: `· ${q.total}q` })
-        : null
-    ]
-  })
-
-  const PopoverComp = sdk.Popover
-  const PopoverTriggerComp = sdk.PopoverTrigger
-  const PopoverContentComp = sdk.PopoverContent
-  if (PopoverComp && PopoverTriggerComp && PopoverContentComp) {
-    const stop = e => e.stopPropagation()
-    return jsxs(PopoverComp, {
-      open,
-      onOpenChange: v => store.setVettingOpen(v),
-      children: [
-        jsx(PopoverTriggerComp, { asChild: true, children: chipNode }),
-        jsx(PopoverContentComp, {
-          onOpenAutoFocus: e => e.preventDefault(),
-          side: inTitlebar ? 'bottom' : 'top',
-          align: 'end',
-          sticky: 'always',
-          'aria-label': 'Auto-Vetter History',
-          onFocus: stop,
-          onClick: stop,
-          onPointerDown: stop,
-          onPointerMove: stop,
-          onPointerUp: stop,
-          onKeyDown: e => { if (e.key !== 'Escape') e.stopPropagation() },
-          onFocusOutside: e => e.preventDefault(),
-          style: { width: 'min(680px, calc(100vw - 24px))', maxHeight: '84vh', overflowY: 'auto', padding: 0 },
-          children: jsx(VetterHistoryPanel, { store })
-        })
-      ]
-    })
-  }
-
-  return jsxs('span', {
-    'data-slot': 'vetter-chip-wrap',
-    children: [
-      chipNode,
-      open ? jsx(VetterHistoryPanel, { store }) : null
-    ]
-  })
-}
-
-export function vetterTitlebarTool(store) {
-  return {
-    id: 'vetter',
-    label: 'Auto-Vetter',
-    title: 'Auto-Vetter rate & history. Click to inspect decisions and spot-check.',
-    span: VETTER_TITLEBAR_SPAN,
-    className: 'hermes-vet-tool',
-    icon: jsx(VetterTitlebarChip, { store, placement: 'titlebar' }),
-    onSelect: event => {
-      if (!event || event.detail === 0 || (event.currentTarget && event.target === event.currentTarget)) {
-        if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function' && typeof window.Event === 'function') {
-          window.dispatchEvent(new window.Event(VETTER_TOGGLE_EVENT))
-        } else {
-          store.toggleVettingOpen()
-        }
-      }
-    }
-  }
-}
-
 export default {
   id: ID,
   name: 'Inbox',
@@ -7333,17 +6068,16 @@ export default {
     if (typeof window !== 'undefined') window.__inbox = { store, refresh: store.refresh }
     syncCalmSidebarStyle(store.$calmSidebar.get())
     ctx.onDispose?.(() => syncCalmSidebarStyle(false))
-    syncVetterStyle(true)
-    ctx.onDispose?.(() => syncVetterStyle(false))
+    syncInboxSelectionStyle(true)
+    ctx.onDispose?.(() => syncInboxSelectionStyle(false))
     ctx.onDispose?.(() => store.dispose())
     void store.refresh()
     const subscribe = typeof ctx.onEvent === 'function' ? ctx.onEvent : host?.onEvent
     const offChanged = typeof subscribe === 'function' ? subscribe(CHANGED_EVENT, store.onChanged) : null
     if (typeof offChanged === 'function') ctx.onDispose?.(offChanged)
-    const canSubPanel = typeof subscribe === 'function' && (typeof window !== 'undefined' || typeof host?.onEvent === 'function' || !ctx.hubRest)
-    const offPanel = canSubPanel ? subscribe(SESSION_PANEL_CHANGED_EVENT, store.onPanelChanged) : null
+    const offPanel = typeof subscribe === 'function' ? subscribe(SESSION_PANEL_CHANGED_EVENT, store.onPanelChanged) : null
     if (typeof offPanel === 'function') ctx.onDispose?.(offPanel)
-    const offGateway = canSubPanel ? subscribe('*', store.onGatewayEvent) : null
+    const offGateway = typeof subscribe === 'function' ? subscribe('*', store.onGatewayEvent) : null
     if (typeof offGateway === 'function') ctx.onDispose?.(offGateway)
     pollWhileVisible(ctx, () => void store.refresh(), POLL_MS, () => void store.onShow())
     // Focusing a message (from any door) marks it read.
@@ -7351,14 +6085,23 @@ export default {
     if (unsub) ctx.onDispose?.(unsub)
     // ⌘⇧A: archive + next inbox message (fork core; older cores archive via core).
     ctx.registerArchiveHotkeyHandler?.(store.archiveHotkey)
-    // ⌥1…⌥9: card actions. Capture phase, so the composer never types ¡™£ for them.
+    // ⌥1…⌥9: card actions (capture phase) + cross-plugin recall refresh (`hermes-inbox-refresh` from `vetter`).
     if (typeof window !== 'undefined' && window.addEventListener) {
       if (window.__inboxKeyDown) window.removeEventListener('keydown', window.__inboxKeyDown, true)
       window.__inboxKeyDown = store.onKeyDown
       window.addEventListener('keydown', store.onKeyDown, true)
+      if (window.__inboxRefresh) window.removeEventListener(INBOX_REFRESH_EVENT, window.__inboxRefresh)
+      const onInboxRefresh = ev => {
+        if (ev && ev.__alreadyRefreshed) return
+        void store.refresh()
+      }
+      window.__inboxRefresh = onInboxRefresh
+      window.addEventListener(INBOX_REFRESH_EVENT, onInboxRefresh)
       ctx.onDispose?.(() => {
         window.removeEventListener('keydown', store.onKeyDown, true)
         if (window.__inboxKeyDown === store.onKeyDown) window.__inboxKeyDown = null
+        window.removeEventListener(INBOX_REFRESH_EVENT, onInboxRefresh)
+        if (window.__inboxRefresh === onInboxRefresh) window.__inboxRefresh = null
       })
     }
     ctx.register({ id: 'section', area: SIDEBAR_SECTIONS_AREA, order: 5, render: () => jsx(Section, { store }) })
@@ -7379,20 +6122,6 @@ export default {
     if (TRANSCRIPT_DIRECTIVE_AREA) {
       ctx.register({ id: 'social-card', area: TRANSCRIPT_DIRECTIVE_AREA, data: { name: 'social-card', render: props => jsx(SocialCard, { store, ...props }) } })
     }
-    // Auto-Vetter titlebar chip (right of throughput order 40, left of llm-split order 50)
-    ctx.register({ id: 'vetter-titlebar-chip', area: 'titleBar.tools.right', order: 45, data: vetterTitlebarTool(store) })
-    const showVetter = () => {
-      if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function' && typeof window.Event === 'function') {
-        window.dispatchEvent(new window.Event(VETTER_SHOW_EVENT))
-      } else {
-        store.setVettingOpen(true)
-      }
-    }
-    ctx.register({
-      id: 'show-vetter',
-      area: PALETTE_AREA,
-      data: { id: 'inbox.showVetter', action: 'inbox.showVetter', title: 'Show Auto-Vetter History', label: 'Show Auto-Vetter History', keywords: ['vetter', 'autovet', 'vet', 'history', 'inbox'], handler: showVetter, onSelect: showVetter, run: showVetter }
-    })
     log('registered')
   }
 }
