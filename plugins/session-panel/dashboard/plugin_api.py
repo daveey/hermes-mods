@@ -4887,19 +4887,22 @@ def _normalize_git_remote_identity(raw_url: str) -> str:
         return f"scp://{auth_prefix}{host_part}:{clean_path}"
 
     if '://' in u:
-        parsed = urllib.parse.urlparse(u)
-        scheme = (parsed.scheme or '').lower()
-        if scheme == 'file':
-            p_str = urllib.parse.unquote(parsed.path or '')
-            if not p_str:
-                return ''
-            try:
-                return f"file://{Path(p_str).resolve()}"
-            except OSError:
-                return f"file://{p_str.rstrip('/')}"
-        host_part = (parsed.hostname or '').lower()
-        user_part = parsed.username or ''
-        port = parsed.port
+        try:
+            parsed = urllib.parse.urlparse(u)
+            scheme = (parsed.scheme or '').lower()
+            if scheme == 'file':
+                p_str = urllib.parse.unquote(parsed.path or '')
+                if not p_str:
+                    return ''
+                try:
+                    return f"file://{Path(p_str).resolve()}"
+                except OSError:
+                    return f"file://{p_str.rstrip('/')}"
+            host_part = (parsed.hostname or '').lower()
+            user_part = parsed.username or ''
+            port = parsed.port
+        except ValueError:
+            return ''
         is_default_port = port is None or port == default_ports.get(scheme)
         host_with_port = host_part if is_default_port else f"{host_part}:{port}"
         raw_path = (parsed.path or '').rstrip('/')
@@ -4935,7 +4938,7 @@ def _sanitize_remote_url_for_display(repo_url: str) -> str:
         try:
             parts = urlsplit(u)
         except ValueError:
-            return '[redacted-url]'
+            return '<redacted-url>'
         netloc = parts.netloc.rsplit('@', 1)[-1] if '@' in parts.netloc else parts.netloc
         return urlunsplit((parts.scheme, netloc, parts.path, '', ''))
     m_scp = re.match(r'^([^@/\s]+)@([^:/\s]+:.*)$', u)

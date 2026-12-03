@@ -256,6 +256,8 @@ def test_open_working_session_client_fallback_and_plugin_api_takeover(tmp_path: 
         assert papi._repo_slug_from_remote_url("https://example.org/org/repo.git?auth=PLACEHOLDER#frag") == "repo"
         assert papi._repo_slug_from_remote_url("git@host.example:repo.git") == "repo"
         assert papi._repo_slug_from_remote_url("git@github.com:softmax-universe/babybear.git") == "babybear"
+        assert papi._normalize_git_remote_identity("https://example.invalid:badport/org/repo.git") == ""
+        assert papi._sanitize_remote_url_for_display("https://[invalid-ipv6/org/repo.git") == "<redacted-url>"
 
         # 5. Outer takeover timeout kills both hermes_repo_init.py and any descendant process in its process group
         marker_pid_file = tmp_path / "descendant.pid"
