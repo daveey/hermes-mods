@@ -90,6 +90,22 @@ def test_missing_receipt_reader_keeps_inventory_and_reservations(tmp_path, caplo
         assert f'repair_reconciliation_unavailable:{reason}' in caplog.text
 
 
+def test_cp_error_cannot_impersonate_missing_receipt_reader(tmp_path):
+    from plugins.runners.pg_client import CPHTTPError
+    cfg = config()
+    cfg['features']['repair_sessions'] = True
+    repairs = Mock()
+    error = CPHTTPError(503, 'repair_core_unavailable')
+    repairs.reconcile_all.side_effect = error
+    repairs.verification_targets.return_value = []
+    with Store(tmp_path / 'state.sqlite') as store:
+        collector = Collector(store, cfg, Adapter(), repair_service=repairs)
+        with pytest.raises(CPHTTPError) as raised:
+            collector.tick()
+        assert raised.value is error
+        assert collector._repair_checked_at is None
+
+
 def test_empty_repair_ledger_does_not_open_session_store(monkeypatch, tmp_path):
     from plugins.runners import repairs as module
     from plugins.runners.repair_status import repair_reconciler

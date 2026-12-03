@@ -335,7 +335,8 @@ class Collector:
                     # An unavailable optional receipt reader cannot freeze
                     # inventory. Preserve every reservation; never invent an
                     # absent/terminal receipt, start a turn, or hide CP errors.
-                    if str(exc) not in ('repair_core_unavailable', 'repair_session_store_unavailable'):
+                    if type(exc) is not RuntimeError or str(exc) not in (
+                            'repair_core_unavailable', 'repair_session_store_unavailable'):
                         raise
                     logging.getLogger(__name__).warning('repair_reconciliation_unavailable:%s', exc)
                 self._repair_checked_at = now
