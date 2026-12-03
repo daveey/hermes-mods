@@ -3,8 +3,10 @@
 Validation, persistence, pure health rules, bounded GitHub/SSH collection and a
 cached authenticated dashboard API. Import and `register(ctx)` remain inert:
 collection starts only through the explicit supervised entry script. Mutation,
-dispatch and workspace execution remain disabled. Repair sessions have a separate
-default-off gate: enable only after live owner-routed duplicate-click acceptance.
+dispatch and workspace execution remain disabled. The Desktop repair-chat path is
+retired, including on older cores. The stored `repair_sessions` flag still gates
+legacy reservation visibility, independent verification and maintenance; it no
+longer advertises or enables chat creation.
 
 Optional [App inventory routing and shared PAT budget](APP-INVENTORY.md) includes
 runtime fields, incomplete-cache semantics, and the required ledger-safe rollback
@@ -48,6 +50,52 @@ requires quiescing the old writer first; multi-host writers need CP CAS support.
 Receipt reads depend on user-steps' read-only `pg_bridge.py` (PR #684). Missing or
 broken Aurora bridges refuse authorization, never fall back to stale SQLite.
 Landing this PR alone does not establish that #684 is installed or deployed.
+
+## Repair-chat retirement policy
+
+The current core/Aurora realignment removed `session.start_request` and its
+`StartOwner` / `StartIntent` / `StartStore` contract. `session.create` plus
+`prompt.submit` is NOT a replacement: create deduplication is process-local,
+admission receipts address an existing session, and the agent builder has no
+per-session/lineage closed toolset pin. A generic repair chat could acquire the
+profile's full toolset. Runners must not synthesize receipts or recreate that
+ledger privately.
+
+Product disposition: retire the unsupported UI path, rather than silently
+weakening its safety contract. Enrollment reports `repair_sessions: false`, no
+`repair` capability, and `repair_session_policy: retired`. Authenticated POST
+`/v1/repairs` returns 410 `repair_sessions_retired` before any backend/domain
+lookup or reservation; unauthenticated callers still receive 403. The Desktop
+popover explains the retirement and is disabled. Direct stale UI callbacks also
+refuse without REST, RPC, chat creation, prompt submission or opening a stored
+repair chat. Opening a pre-cutover chat is not safe merely because its first
+turn was restricted: current core cannot guarantee that pin on resume.
+
+Existing reservations, immutable request IDs/aliases, principal/gateway/profile/
+epoch/config fences and locks are retained. No retirement migration changes or
+releases them. Canonical Aurora repairs refuse both current and historical
+legacy receipt reads; stale local state.db is not authority. Non-Aurora legacy
+reader compatibility remains only for existing records, not as an advertised
+chat creation path. Missing optional readers are resolved before opening the
+legacy session DB and never mean absent, completed or cancelled.
+
+Re-enabling requires a separately reviewed supported core contract with durable
+owner-keyed create+first-turn deduplication, canonical read-only status,
+no replay of claimed/ambiguous requests, and a closed runners/clarify/todo
+allowlist enforced on every resume/branch/compression descendant. Port and test
+against that actual contract before reverting this policy. Do not enable by
+changing a config flag or by restoring only the old Python module.
+
+Supported current persistence entry points are `persistence_assembly.profile_scope`,
+`open_persistence(scope)` and `open_persistence_reader(profile_name)`; an explicit
+state.db file reader names SQLite even with Aurora selected, so it must not be
+used as an Aurora fallback. These APIs do not expose the retired start ledger.
+This change therefore does not claim to restore real start/status support.
+
+Regression coverage: `tests/test_repair_api.py`, `tests/test_repairs.py`,
+`tests/test_repair_collector.py`, and Desktop `tests/repair.test.mjs` exercise
+retirement, retained same-ID reservations, owner refusals, canonical authority,
+missing readers, and no replay/open of reserved, claimed or unknown sessions.
 
 ## Collector and API deployment
 
@@ -157,7 +205,8 @@ Validate before rollout with that executable:
 `/absolute/runtime-python -I scripts/runtime_collector.py --core-root
 /path/to/hermes-core --check-core`. This checks activation/imports without runner
 config, credentials or collection, and reports sanitized error class/module names.
-A compatible core must support `StartIntent.metadata`.
+`--check-core` is a strict legacy compatibility diagnostic, not permission to
+re-enable the retired repair-chat product path. On current core it fails closed.
 
 For a separately managed interpreter, install PyYAML, `jsonschema[format]` and
 core's status-layer dependencies (including `python-dotenv` and `ruamel.yaml`),
@@ -303,26 +352,19 @@ not establish live installation. See `dashboard/README.md` for API details.
 
 ## Diagnosis-only repair transactions
 
-Repair operations require a verified principal shared by REST and the core
-`session.start_request` transport. An inventory token without a principal is not
-enough. Enrollment advertises `features.repair_sessions` per owner and principal;
-the Desktop never takes the selected chat's gateway as action authority.
+Repair-chat creation and opening are retired as specified above. Enrollment
+never advertises the repair capability; POST `/repairs` returns 410 without a
+reservation, and `runners_repair` returns `repair_sessions_retired` without even
+opening the backend. Stale clients and old in-process runtimes cannot re-enable
+these entry points. No replacement `session.create`/`prompt.submit` is used.
 
-POST `/repairs` reserves the physical host (or unmapped registration), persists an
-immutable quoted diagnosis brief, and registers its stable core request ID.
-Desktop invokes `session.start_request` in namespace `runners` on the captured
-owner route, then opens the returned stored/lineage session on that same route.
-GET `/repairs/{id}` reconciles via core; GET `/repairs` supplies a principal-scoped,
-active-first latest-100 list for badges without per-row polling. Inspect includes
-that principal's related host repairs. Collector-created Incident records with
-dimension `investigation` identify diagnostic contexts, not confirmed failures.
-
-The collector uses the owner's canonical SessionDB status service every 30 seconds;
-it never dispatches a turn. Paused/completed initial turns retain the reservation.
-Archival, cancellation or failure releases it only after an authoritative receipt.
-Missing runtime or unreachable owner is not completion. Unknown outcomes do not
-replay prompts. Only an authoritative absent/queued mapping permits an explicit
-retry of the same durable request ID, recovering a pre-create/pre-claim crash.
+Existing records remain principal-scoped in GET `/repairs` and runner inspect.
+GET `/repairs/{id}` requires an authoritative supported reader and fails closed
+when absent. Current Aurora repairs cannot use the legacy local ledger for
+current or historical revisions. The collector keeps inventory available while
+logging bounded reader unavailability; it never dispatches, replays or releases
+a reservation because status is unavailable. The old non-Aurora reader remains
+only for compatibility with retained records on a core that supplies it.
 
 POST `/repairs/{id}/verify` durably queues bounded independent rechecks. Two distinct
 fresh provider cycles, fresh host/service/tool checks and all required capability
@@ -336,8 +378,8 @@ This overlay has an expiry and reason, silences alerts and excludes ready capaci
 but never drains jobs or alters provider evidence. Staleness stays visible.
 
 The tools `runners_list`, `runners_inspect`, `runners_refresh`, `runners_repair` and
-`runners_verify` use these domain services. Repair/verify require the actual owning
-gateway runtime session; unsupported CLI/isolated runtimes fail explicitly.
+`runners_verify` use these domain services. `runners_repair` is a retired refusal-only entry; verify requires the actual
+owning gateway runtime session and unsupported CLI/isolated runtimes fail explicitly.
 There are no authorized restarts, cleanup, job cancellation or signing operations;
 the only mutation path is the broker-guarded canary `service_start` below.
 The separate repair ledger is additive and bounded to 100 active reservations and

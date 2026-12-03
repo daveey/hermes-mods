@@ -59,6 +59,16 @@ def repair_reconciler(service):
             if requested != profile:
                 raise ValueError('owner_conflict')
             if core is None:
+                # The retired ledger is not Aurora authority. Never open a local
+                # state.db (even a stale existing one) for canonical CP repairs.
+                if repairs is not None and repairs._cp is not None:
+                    raise RuntimeError('repair_core_unavailable')
+                # Resolve the optional reader BEFORE a deprecated SessionDB can
+                # create/migrate anything. Current core removed this API.
+                try:
+                    from tui_gateway.session_start_requests import StartStore
+                except ImportError as exc:
+                    raise RuntimeError('repair_core_unavailable') from exc
                 from hermes_cli.profiles import get_profile_dir
                 from hermes_state import SessionDB
                 path = Path(get_profile_dir(profile)) / 'state.db'

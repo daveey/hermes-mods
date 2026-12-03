@@ -33,7 +33,7 @@ def test_runtime_stored_compressed_identity_and_profile(runtime):
         tool_principal('runtime_a','example')
 
 
-def test_tool_dispatch_passes_domain_identity_and_fails_closed(runtime, monkeypatch):
+def test_retired_tool_never_opens_backend_or_domain_even_on_old_runtime(runtime, monkeypatch):
     from plugins.runners.dashboard import plugin_api as api
     calls=[]
     backend=SimpleNamespace(config={'owner_profile':'example'}, inventory=lambda:{'meta':{}})
@@ -45,9 +45,10 @@ def test_tool_dispatch_passes_domain_identity_and_fails_closed(runtime, monkeypa
     tools={}
     register(SimpleNamespace(register_tool=lambda **kw:tools.update({kw['name']:kw['handler']})))
     args={'principal':'forged'}  # only real domain schema may accept input; not used as authority
-    tools['runners_repair'](args,session_id='stored_a')
-    assert calls[-1][1] == {'principal':'oidc:example'}
-    before=len(calls)
-    result=json.loads(tools['runners_repair'](args))
-    assert result['error']=='owning_gateway_runtime_required'
-    assert len(calls)==before
+    for sid in ('stored_a', 'compressed_a', 'foreign', None):
+        result = json.loads(tools['runners_repair'](args, session_id=sid))
+        assert result['error'] == 'repair_sessions_retired'
+    assert calls == []
+    monkeypatch.setattr(api, 'service', lambda: pytest.fail('retired tool opened backend'))
+    monkeypatch.setattr(api, 'repair_domain', lambda _: pytest.fail('retired tool opened domain'))
+    assert json.loads(tools['runners_repair'](args, session_id='stored_a'))['error'] == 'repair_sessions_retired'

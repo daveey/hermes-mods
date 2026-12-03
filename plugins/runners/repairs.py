@@ -527,6 +527,10 @@ class RepairService:
         self._check(principal)
         if principal is None:
             raise PermissionError('unauthorized')
+        if self._cp is not None:
+            # No supported Aurora create+first-turn or closed-toolset contract.
+            # A leftover legacy module is not permission to use SQLite authority.
+            raise RuntimeError('repair_core_unavailable')
         try:
             from tui_gateway.session_start_requests import StartOwner, StartIntent, get_service
         except ImportError as exc:
@@ -652,6 +656,9 @@ class RepairService:
         with self._db() as db:
             repair = json.loads(self._row(db, repair_id, principal, historical=True)['payload'])
         historical = repair['owner'] != self._owner()
+        if self._cp is not None:
+            # Historical revisions have the same canonical-authority restriction.
+            raise RuntimeError('repair_core_unavailable')
         if historical:
             try:
                 from tui_gateway.session_start_requests import StartOwner, get_service

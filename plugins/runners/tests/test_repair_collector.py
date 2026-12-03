@@ -106,6 +106,34 @@ def test_cp_error_cannot_impersonate_missing_receipt_reader(tmp_path):
         assert collector._repair_checked_at is None
 
 
+@pytest.mark.parametrize('canonical', [False, True])
+def test_unavailable_reader_refuses_before_session_store_import(monkeypatch, tmp_path, canonical):
+    import builtins
+    from plugins.runners import repairs as module
+    from plugins.runners.repair_status import repair_reconciler
+    from plugins.runners.service import Service
+    monkeypatch.setattr(module, 'core_gateway_id', lambda: 'example-gateway')
+    cfg = config()
+    cfg['features']['repair_sessions'] = True
+    service = Service(tmp_path / 'state.sqlite', cfg)
+    original = builtins.__import__
+    def guarded(name, *args, **kwargs):
+        if name == 'tui_gateway.session_start_requests':
+            raise ModuleNotFoundError(name=name)
+        if name in ('hermes_state', 'hermes_cli.profiles'):
+            pytest.fail('unavailable reader touched legacy session store')
+        return original(name, *args, **kwargs)
+    with repair_reconciler(service) as repairs:
+        if canonical:
+            repairs._cp = object()
+        monkeypatch.setattr(builtins, '__import__', guarded)
+        with pytest.raises(ValueError, match='owner_conflict'):
+            repairs.core_factory('foreign-profile')
+        with pytest.raises(RuntimeError, match='^repair_core_unavailable$'):
+            repairs.core_factory(cfg['owner_profile'])
+    assert not (tmp_path / 'state.db').exists()
+
+
 def test_empty_repair_ledger_does_not_open_session_store(monkeypatch, tmp_path):
     from plugins.runners import repairs as module
     from plugins.runners.repair_status import repair_reconciler
