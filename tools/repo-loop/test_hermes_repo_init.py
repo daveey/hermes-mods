@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import unittest.mock
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -399,6 +400,18 @@ class HermesRepoInitTests(unittest.TestCase):
         self.assertNotEqual(r_take.returncode, 0)
         self.assertFalse(json.loads(r_take.stdout)["ok"])
         self.assertEqual(_git(enclosing, "symbolic-ref", "HEAD"), enclosing_head_before)
+
+        # 4. Inherited GIT_SSH_COMMAND without BatchMode receives -oBatchMode=yes automatically
+        cli = _load_cli()
+        with unittest.mock.patch.dict(os.environ, {"GIT_SSH_COMMAND": "ssh -i /tmp/key"}, clear=False):
+            with unittest.mock.patch.object(cli.subprocess, "Popen") as mock_popen:
+                mock_popen.return_value.communicate.return_value = ("", "")
+                mock_popen.return_value.returncode = 0
+                mock_popen.return_value.args = ["git"]
+                cli._git(repo, "status")
+                passed_env = mock_popen.call_args.kwargs["env"]
+                self.assertIn("-oBatchMode=yes", passed_env["GIT_SSH_COMMAND"])
+                self.assertTrue(mock_popen.call_args.kwargs.get("start_new_session"))
 
 
 if __name__ == "__main__":

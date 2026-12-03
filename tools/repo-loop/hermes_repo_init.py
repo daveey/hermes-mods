@@ -111,6 +111,8 @@ AGENTS_HEADING = "## Optimizable Repo Contract (.hermes/)"
 
 
 def _git(repo: Path, *args: str, timeout: int = 30) -> subprocess.CompletedProcess[str]:
+    import signal
+
     env = {
         **os.environ,
         "GIT_TERMINAL_PROMPT": "0",
@@ -119,15 +121,31 @@ def _git(repo: Path, *args: str, timeout: int = 30) -> subprocess.CompletedProce
         "SSH_ASKPASS": "/usr/bin/false",
         "SSH_ASKPASS_REQUIRE": "never",
     }
-    env.setdefault("GIT_SSH_COMMAND", "ssh -oBatchMode=yes")
-    return subprocess.run(
+    inherited_ssh = str(env.get("GIT_SSH_COMMAND") or "").strip()
+    if not inherited_ssh:
+        env["GIT_SSH_COMMAND"] = "ssh -oBatchMode=yes"
+    elif "batchmode" not in inherited_ssh.lower():
+        env["GIT_SSH_COMMAND"] = f"{inherited_ssh} -oBatchMode=yes"
+
+    proc = subprocess.Popen(
         ["git", "-C", str(repo), *args],
-        capture_output=True,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
         text=True,
         env=env,
-        timeout=timeout,
-        check=False,
+        start_new_session=True,
     )
+    try:
+        out, err = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            proc.kill()
+        out, err = proc.communicate()
+        return subprocess.CompletedProcess(proc.args, 124, out or "", (err or "") + "\ngit command timed out")
+    return subprocess.CompletedProcess(proc.args, proc.returncode, out, err)
 
 
 def validate_card_id(card_id: str) -> str:
@@ -881,7 +899,7 @@ def _resolve_takeover_commit(repo_path: Path, branch: str | None, card_id: str) 
     if branch:
         clean_branch = validate_branch_name(branch, repo_path)
         if has_origin:
-            fetch_res = _git(repo_path, "fetch", "--quiet", "origin", "--", clean_branch, timeout=30)
+            fetch_res = _git(repo_path, "fetch", "--quiet", "origin", "--", clean_branch, timeout=10)
             if fetch_res.returncode == 0:
                 fh = _git(repo_path, "rev-parse", "--verify", "FETCH_HEAD^{commit}", timeout=5)
                 if fh.returncode == 0 and fh.stdout.strip():
@@ -899,7 +917,7 @@ def _resolve_takeover_commit(repo_path: Path, branch: str | None, card_id: str) 
     # No explicit --branch provided: try wip/<card_id> first, then fall back to default branch / HEAD.
     inferred_wip = f"wip/{card_id}"
     if has_origin:
-        fetch_wip = _git(repo_path, "fetch", "--quiet", "origin", "--", inferred_wip, timeout=20)
+        fetch_wip = _git(repo_path, "fetch", "--quiet", "origin", "--", inferred_wip, timeout=10)
         if fetch_wip.returncode == 0:
             fh = _git(repo_path, "rev-parse", "--verify", "FETCH_HEAD^{commit}", timeout=5)
             if fh.returncode == 0 and fh.stdout.strip():
@@ -1038,7 +1056,7 @@ def run_takeover(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
                 "error": f"Target path exists and is not a registered worktree of {repo_path}: {wt_path}",
             }
 
-    add_res = _git(repo_path, "worktree", "add", "--detach", "--", str(wt_path), target_sha, timeout=30)
+    add_res = _git(repo_path, "worktree", "add", "--detach", "--", str(wt_path), target_sha, timeout=10)
     if add_res.returncode != 0:
         return 1, {
             "ok": False,
