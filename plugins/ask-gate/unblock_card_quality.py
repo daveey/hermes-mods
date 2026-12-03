@@ -104,7 +104,8 @@ def is_decision(request: dict) -> bool:
 STRUCTURAL_HOLD_MESSAGE = (
     "ask-gate: unblock_card_hold. Structural ask is incomplete ({missing}). "
     "Provide non-empty situation, tried, and why_human; when choices are supplied, include at least 2 choices "
-    "with non-empty consequence and mark exactly 1 choice recommended=True."
+    "with non-empty consequence and mark exactly 1 choice recommended=True; if recommendation_reason is supplied, "
+    "make it at least 8 characters explaining why."
 )
 
 _CORE_MOD = None
@@ -130,6 +131,14 @@ def is_structural_ask(request: dict) -> bool:
 
 def structural_ask_gaps(request: dict) -> list[str]:
     return list(_core_mod().structural_ask_gaps(request))
+
+
+def validate_structural_ask(request: dict) -> dict:
+    return dict(_core_mod().validate_structural_ask(request))
+
+
+def synthesize_recommendation(request: dict) -> dict:
+    return dict(_core_mod().synthesize_recommendation(request))
 
 
 def missing(request: dict) -> list[str]:

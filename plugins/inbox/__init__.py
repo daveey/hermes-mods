@@ -252,7 +252,7 @@ def _pre_llm_call(session_id=None, **context):
     except Exception:
         log.warning("inbox: first-turn project routing failed", exc_info=True)
     try:
-        if session_id and store_module().Inbox().on_user_turn(session_id):
+        if session_id and store_module().Inbox().on_user_turn(session_id, user_message=context.get("user_message")):
             log.info("inbox: %s accepted by a user turn", session_id)
     except Exception:
         log.debug("inbox: accept hook failed", exc_info=True)

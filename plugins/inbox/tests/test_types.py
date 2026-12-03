@@ -747,7 +747,7 @@ def client(tmp_path, monkeypatch, skills):
 @pytest.mark.needs_core
 def test_rest_items_act_outcome(client):
     c, api, root, _ = client
-    assert c.get("/ping").json() == {"ok": True, "api": 3}
+    assert c.get("/ping").json() == {"ok": True, "api": 4}
     r = c.post("/items", json={"poster": "t", "ask": __import__("ask_fixtures").ASK, "title": "X post pending: Q1", "body": "", "type": "x-post", "key": "x-post:Q1",
                                "fields": {"id": "Q1", "text": "draft"}})
     assert r.status_code == 200, r.text

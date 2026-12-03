@@ -1,0 +1,667 @@
+// node --test: Unified Attention Inbox (merging, dedup, recommendations, Split/Stream UI, inline decide/riff/undo/peek, Calm Sidebar).
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import { register } from 'node:module'
+
+register('data:text/javascript,' + encodeURIComponent(`
+export async function resolve(spec, ctx, next) {
+  if (spec === '@hermes/plugin-sdk') return { url: 'data:text/javascript,' + encodeURIComponent(
+    'export const host = globalThis.__host = { state: {} };' +
+    'export const atom = v => { let x = v; return { get: () => x, set: n => { x = n } } };' +
+    'export const COMPOSER_AREAS = { top: "composer.top" }; export const SIDEBAR_SECTIONS_AREA = "sidebar.sections";' +
+    'export const ROUTES_AREA = "routes";' +
+    'export const PALETTE_AREA = "palette"; export const KEYBINDS_AREA = "keybinds";' +
+    'export const TRANSCRIPT_DIRECTIVE_AREA = "transcript.directives";' +
+    'export const SidebarSection = props => ({ type: "SidebarSection", props });' +
+    'export const SidebarSectionRow = props => ({ type: "SidebarSectionRow", props });' +
+    'export const useValue = a => a.get();'), shortCircuit: true }
+  if (spec === 'react' || spec === 'react/jsx-runtime') return { url: 'data:text/javascript,export const useState=v=>[v,()=>{}];export const useEffect=()=>{};export const jsx=(type,props,key)=>({type,props,key});export const jsxs=(type,props,key)=>({type,props,key})', shortCircuit: true }
+  return next(spec, ctx)
+}`))
+
+const m = await import('../plugin.js')
+const host = globalThis.__host
+const sleep = ms => new Promise(r => setTimeout(r, ms))
+
+function render(node) {
+  if (node == null || node === false || typeof node === 'string' || typeof node === 'number') return node
+  if (Array.isArray(node)) return node.map(render)
+  if (typeof node.type === 'function') return render(node.type(node.props || {}))
+  const kids = node.props && node.props.children
+  return { type: node.type, props: { ...node.props, children: Array.isArray(kids) ? kids.map(render) : render(kids) } }
+}
+
+function all(tree, pred, out = []) {
+  if (tree == null || typeof tree !== 'object') return out
+  if (Array.isArray(tree)) { for (const t of tree) all(t, pred, out); return out }
+  if (pred(tree)) out.push(tree)
+  all(tree.props && tree.props.children, pred, out)
+  return out
+}
+
+function text(tree) {
+  if (tree == null || tree === false) return ''
+  if (typeof tree === 'string' || typeof tree === 'number') return String(tree)
+  if (Array.isArray(tree)) return tree.map(text).join('')
+  return text(tree.props && tree.props.children)
+}
+
+const slot = (tree, s) => all(tree, n => n.props && n.props['data-slot'] === s)
+
+test('buildAttentionItems: merges Inbox cards, deduplicated Aurora asks, and pr social sessions with guaranteed recommendations', () => {
+  const items = [
+    {
+      session_id: 'tw-1',
+      gateway: 'local',
+      type: 'x-reply-draft',
+      type_label: 'X reply draft',
+      title: 'Reply to @alice on push feeds',
+      unread: true,
+      updated_at: 100,
+      fields: {
+        author: '@alice',
+        text: 'Push feeds cut client CPU.',
+        option_1_angle: 'Concrete numbers',
+        grounding: 'Verified against benchmark run.',
+        thread: JSON.stringify([{ author: '@alice', text: 'Polling SQLite hurts laptops.', target: true }])
+      },
+      actions: [{ id: 'post', label: 'Post option 1', style: 'primary', kind: 'prompt', confirm: 'Post now?', prompt: 'post {{text}}' }]
+    },
+    {
+      session_id: 'prop-1',
+      gateway: 'local',
+      type: 'default',
+      title: 'Stop idle GPU rental',
+      accept_prompt: 'Stop instance vast-101 and keep volume',
+      unread: false,
+      updated_at: 90
+    }
+  ]
+
+  const asks = [
+    {
+      ask_id: 'ask-99',
+      card_id: 'c_123',
+      session_id: 'sess-hub-1',
+      worker_session_id: 'card_sess_c_123',
+      gateway: 'hub-1',
+      lane: 'acme-api',
+      ask_kind: 'decision',
+      title: 'Archive stale rows or backfill?',
+      situation: 'Found 3 legacy rows before removing fallback reader.',
+      tried: 'Inspected all 3 rows; all belong to merged PRs.',
+      if_skipped: 'PR #42 stays parked.',
+      unblocks_count: 3,
+      recommended_choice_id: 'opt-a',
+      choices: [
+        { id: 'opt-a', label: 'Archive 3 stale rows', consequence: '0m downtime, reversible via backup', recommended: true },
+        { id: 'opt-b', label: 'Write backfill script', consequence: '+25m worker run' }
+      ],
+      created_at: '2026-12-03T05:00:00Z'
+    },
+    // Duplicate of ask-99 reported from a second gateway connection: must dedupe!
+    {
+      ask_id: 'ask-99',
+      card_id: 'c_123',
+      session_id: 'sess-hub-1',
+      gateway: 'local',
+      title: 'Duplicate copy'
+    },
+    {
+      requestId: 'card:c_tty',
+      card_id: 'c_tty',
+      session_id: 'sess-tty',
+      gateway: 'hub-1',
+      ask_kind: 'user_terminal',
+      title: 'Refresh expired CLI token',
+      why_human: 'Requires interactive browser passkey.',
+      unblock_effect: 'Run auth login & auto-verify',
+      context: { command: 'acme-cli auth login' },
+      created_at: 110
+    }
+  ]
+
+  const socialSessions = [
+    // Duplicate of tw-1 already in inbox items: must skip!
+    { session_id: 'tw-1', gateway: 'local', title: 'Duplicate social session', updated_at: 105 },
+    {
+      session_id: 'tw-chat-2',
+      gateway: 'local',
+      title: 'Draft X thread on context rotation',
+      unread: true,
+      drafting: false,
+      latest_assistant_text: '1/3 Rotate before compaction...',
+      updated_at: 95
+    }
+  ]
+
+  const merged = m.buildAttentionItems({ items, asks, socialSessions })
+  assert.equal(merged.length, 5)
+  const counts = m.categoryCounts(merged)
+  assert.deepEqual(counts, { all: 5, tweets: 2, decisions: 1, handson: 1, proposals: 1 })
+
+  // Every single entry MUST carry non-empty recommended.label and recommended.why
+  for (const entry of merged) {
+    assert.ok(entry.recommended && entry.recommended.label.length > 0, `missing label on ${entry.uid}`)
+    assert.ok(entry.recommended && entry.recommended.why.length > 0, `missing why on ${entry.uid}`)
+  }
+
+  const decision = merged.find(e => e.card_id === 'c_123')
+  assert.equal(decision.impact, 'Unblocks 3 cards')
+  assert.equal(decision.workerSessionId, 'card_sess_c_123')
+  assert.equal(decision.peekSessionId, 'card_sess_c_123')
+  assert.match(decision.recommended.why, /reversible via backup/)
+})
+
+test('AttentionInboxPage renders Split Triage & Focused Stream, decideAsk, in-place riffItem, 5s Undo toast, and Peek worker session', async () => {
+  host.activeConnectionId = () => 'local'
+  host.state.gateways = { get: () => [{ id: 'local', kind: 'local' }] }
+  const submittedPrompts = []
+  host.composer = { submit: (sid, p) => { submittedPrompts.push([sid, p]); return true } }
+  const openedSessions = []
+  host.openSession = async (sid, opts) => { openedSessions.push([sid, opts]) }
+
+  const restCalls = []
+  const stored = new Map()
+  const serverItems = [
+    {
+      session_id: 'tw-1',
+      type: 'x-reply-draft',
+      type_label: 'X reply draft',
+      title: 'Reply to @alice',
+      unread: true,
+      updated_at: 200,
+      fields: {
+        author: '@alice',
+        text: 'Option one text',
+        thread: JSON.stringify([{ author: '@alice', text: 'Target post', target: true }])
+      },
+      actions: [
+        { id: 'post', label: 'Post option 1', style: 'primary', kind: 'prompt', confirm: 'Post now?', prompt: 'POST:{{text}}' },
+        { id: 'skip', label: 'Skip', kind: 'resolve' }
+      ]
+    }
+  ]
+  const serverAsks = [
+    {
+      ask_id: 'ask-1',
+      card_id: 'c_1',
+      session_id: 'project_inbox_acme',
+      worker_session_id: 'card_sess_c_1',
+      lane: 'acme',
+      ask_kind: 'decision',
+      title: 'Choose rollout mode',
+      situation: 'Ready to roll out.',
+      tried: 'Canary green.',
+      recommended_choice_id: 'fast',
+      choices: [
+        { id: 'fast', label: 'Fast rollout', consequence: 'Ships in 2m', recommended: true },
+        { id: 'slow', label: 'Staged rollout', consequence: 'Ships in 1h' }
+      ],
+      created_at: 210
+    }
+  ]
+
+  const ctx = {
+    undoDelayMs: 60,
+    storage: {
+      get: (k, f) => (stored.has(k) ? stored.get(k) : f),
+      set: (k, v) => stored.set(k, v)
+    },
+    rest: async (path, opts = {}) => {
+      restCalls.push([path, opts])
+      if (path === '/items') return { items: serverItems, asks: serverAsks, social_sessions: [], profile: 'default', feed: 'f1' }
+      if (path === '/decide') return { ok: true, state: 'delivered' }
+      if (path === '/items/tw-1/riff') return { session_id: 'tw-1', state: 'open', kind: 'riff', keep_in_inbox: true, riff_count: 1, last_riff_prompt: opts.body.input, prompt: `RIFF:${opts.body.input}` }
+      if (path === '/items/tw-1/act') return { session_id: 'tw-1', state: 'accepted', prompt: 'POST:Option one text' }
+      if (path.startsWith('/peek?session=card_sess_c_1')) return { ok: true, messages: [{ role: 'assistant', content: 'Worker log from card_sess_c_1' }] }
+      return { ok: true }
+    }
+  }
+
+  const store = m.createStore(ctx)
+  await store.refresh()
+  assert.equal(store.$attention.get().length, 2)
+
+  // 1. Default Split Triage renders queue + stage + mandatory ★ Recommended callout
+  const splitTree = render(m.AttentionInboxPage({ store }))
+  assert.equal(slot(splitTree, 'attention-split-view').length, 1)
+  assert.equal(slot(splitTree, 'attention-recommended').length, 1)
+  assert.match(text(slot(splitTree, 'attention-recommended')[0]), /Recommended/)
+
+  // 2. Switch to Focused Stream renders all cards inline
+  store.setLayout('stream')
+  assert.equal(stored.get('attention.layout'), 'stream')
+  const streamTree = render(m.AttentionInboxPage({ store }))
+  assert.equal(slot(streamTree, 'attention-stream-view').length, 1)
+  assert.equal(slot(streamTree, 'attention-recommended').length, 2)
+
+  // 3. Peek working session loads worker_session_id (card_sess_c_1), NOT empty project_inbox_acme!
+  const askEntry = store.$attention.get().find(e => e.ask_id === 'ask-1')
+  store.togglePeek(askEntry)
+  await sleep(20)
+  assert.ok(restCalls.some(([p]) => p === '/peek?session=card_sess_c_1'))
+  store.openWorkingSession(askEntry)
+  assert.equal(openedSessions[0][0], 'card_sess_c_1')
+
+  // 4. Inline decideAsk resolves ask via POST /decide
+  serverAsks.length = 0
+  await store.decideAsk(askEntry, askEntry.recommended)
+  const decideCall = restCalls.find(([p]) => p === '/decide')
+  assert.ok(decideCall)
+  assert.equal(decideCall[1].body.askId, 'ask-1')
+  assert.equal(decideCall[1].body.choiceId, 'fast')
+
+  // 5. In-place riffItem keeps tweet session in Attention Inbox with drafting=true & submits riff prompt
+  const twEntry = store.$attention.get().find(e => e.session_id === 'tw-1')
+  await store.riffItem(twEntry, 'Make it shorter')
+  assert.ok(restCalls.some(([p]) => p === '/items/tw-1/riff'))
+  assert.deepEqual(submittedPrompts.at(-1), ['tw-1', 'RIFF:Make it shorter'])
+  const afterRiff = store.$attention.get().find(e => e.session_id === 'tw-1')
+  assert.ok(afterRiff, 'tweet card stays inside Attention Inbox after riff!')
+  assert.equal(afterRiff.drafting, true)
+  assert.equal(afterRiff.riffCount, 1)
+
+  // 6. 5-second Undo toast: cancelling restores item without firing /act; letting timer fire dispatches /act without confirm modal!
+  const actCallsBefore = restCalls.filter(([p]) => p === '/items/tw-1/act').length
+  const toast1 = store.schedulePublishWithUndo(afterRiff, afterRiff.raw.actions[0])
+  assert.equal(store.$attention.get().some(e => e.session_id === 'tw-1'), false, 'hidden while undo toast active')
+  assert.equal(store.undoPublish(toast1), true)
+  assert.equal(store.$attention.get().some(e => e.session_id === 'tw-1'), true, 'restored on Undo')
+  await sleep(90)
+  assert.equal(restCalls.filter(([p]) => p === '/items/tw-1/act').length, actCallsBefore, 'cancelled undo never posts')
+
+  store.schedulePublishWithUndo(afterRiff, afterRiff.raw.actions[0], undefined, { delayMs: 30 })
+  await sleep(80)
+  assert.equal(restCalls.filter(([p]) => p === '/items/tw-1/act').length, actCallsBefore + 1, 'fires after undo window expires')
+  store.dispose()
+})
+
+test('submitPrompt headless RPC fallback, Send Now single-fire, keep_in_inbox act(), secondary Tweet Skip, inline Proposal input, and registration shapes', async () => {
+  // 0. SIDEBAR_NAV_AREA fallback when SDK omits symbol, plus PALETTE_AREA and KEYBINDS_AREA registration shapes
+  assert.equal(m.SIDEBAR_NAV_AREA, 'sidebar.nav')
+  const registrations = []
+  m.default.register({
+    register: r => registrations.push(r),
+    rest: async () => ({ items: [], asks: [], social_sessions: [] }),
+    setInterval: () => {},
+    onDispose: () => {}
+  })
+  const paletteReg = registrations.find(r => r.id === 'open-attention')
+  const keybindReg = registrations.find(r => r.id === 'keybind-attention')
+  assert.equal(paletteReg.data.action, 'inbox.openAttention')
+  assert.deepEqual(keybindReg.data.defaults, ['mod+shift+i'])
+  assert.equal(keybindReg.data.category, 'navigation')
+
+  // 1. Unmounted composer on /attention: submitPrompt falls back to host.request / host.requestProfile (with profile + retainProfile!)
+  assert.deepEqual(m.routeFor({ profile: 'social' }, 'local', [{ id: 'local', kind: 'local' }]), {
+    connectionId: 'local',
+    mode: 'local',
+    profile: 'social',
+    targetProfile: 'social'
+  })
+  host.activeConnectionId = () => 'local'
+  host.state.gateways = {
+    get: () => [
+      { id: 'local', kind: 'local' },
+      { id: 'hub-remote', kind: 'remote' }
+    ]
+  }
+  host.composer = { submit: () => false } // unmounted session composer!
+  const rpcCalls = []
+  let retainAcquired = 0
+  let retainReleased = 0
+  let remoteRunning = false
+  host.retainProfile = async route => {
+    retainAcquired++
+    rpcCalls.push([route, 'retainProfile', {}])
+    return () => { retainReleased++ }
+  }
+  host.request = async (method, params) => {
+    rpcCalls.push(['local', method, params])
+    if (method === 'session.resume') return { session_id: `rt_${params.session_id}`, running: false }
+    return { ok: true }
+  }
+  host.requestProfile = async (route, method, params) => {
+    rpcCalls.push([route, method, params])
+    if (method === 'session.resume') return { session_id: `rt_${params.session_id}`, running: remoteRunning }
+    if (method === 'prompt.submit') remoteRunning = true
+    return { ok: true }
+  }
+
+  const restCalls = []
+  const serverItems = [
+    {
+      session_id: 'tw-remote',
+      type: 'x-reply-draft',
+      type_label: 'X reply draft',
+      title: 'Remote reply draft',
+      unread: true,
+      updated_at: 300,
+      fields: {
+        author: '@bob',
+        text: 'Draft option 1',
+        thread: JSON.stringify([{ author: '@bob', text: 'Question?', target: true }])
+      },
+      actions: [
+        { id: 'post', label: 'Post option 1', style: 'primary', kind: 'prompt', confirm: 'Post?', prompt: 'POST:{{text}}' },
+        { id: 'alternatives', label: 'Three new options', kind: 'prompt', keep_in_inbox: true, prompt: 'ALT:{{text}}' },
+        { id: 'skip', label: 'Skip', kind: 'resolve' }
+      ]
+    },
+    {
+      session_id: 'prop-input',
+      type: 'custom-proposal',
+      title: 'Configure deployment note',
+      unread: true,
+      updated_at: 290,
+      fields: { note: 'Initial note' },
+      actions: [
+        { id: 'run_note', label: 'Deploy with note', style: 'primary', kind: 'resolve', input: { field: 'note', max: 200 } }
+      ]
+    }
+  ]
+
+  const ctx = {
+    retainPollMs: 15,
+    retainMaxPolls: 5,
+    rest: async (path, opts = {}) => {
+      restCalls.push([path, opts])
+      if (path === '/items') {
+        if (opts.connectionId === 'hub-remote') {
+          return { items: [serverItems[0]], asks: [], social_sessions: [], profile: 'social', feed: 'f-rem' }
+        }
+        return { items: [serverItems[1]], asks: [], social_sessions: [], profile: 'default', feed: 'f-loc' }
+      }
+      if (path === '/items/tw-remote/riff?profile=social') {
+        return { session_id: 'tw-remote', state: 'open', kind: 'riff', keep_in_inbox: true, riff_count: 1, last_riff_prompt: opts.body.input, prompt: `RIFF_REMOTE:${opts.body.input}` }
+      }
+      if (path === '/items/tw-remote/act?profile=social') {
+        if (opts.body.action === 'alternatives') {
+          return { session_id: 'tw-remote', state: 'open', kind: 'prompt', keep_in_inbox: true, riff_count: 2, last_riff_prompt: 'ALT:Draft option 1', prompt: 'ALT:Draft option 1' }
+        }
+        return { session_id: 'tw-remote', state: 'resolved', action: opts.body.action }
+      }
+      if (path === '/items/prop-input/act') {
+        return { session_id: 'prop-input', state: 'resolved', action: opts.body.action, outcome_value: opts.body.input }
+      }
+      return { ok: true }
+    }
+  }
+
+  const store = m.createStore(ctx)
+  await store.refresh()
+
+  // Remote riff retains profile socket, sends profile on both session.resume & prompt.submit, and releases once turn settles!
+  const twEntry = store.$attention.get().find(e => e.session_id === 'tw-remote')
+  await store.riffItem(twEntry, 'Sharpen opening')
+  assert.equal(retainAcquired, 1)
+  assert.equal(retainReleased, 0, 'retainProfile stays held while remote turn is running')
+  assert.equal(rpcCalls[0][1], 'retainProfile')
+  assert.equal(rpcCalls[1][0].connectionId, 'hub-remote')
+  assert.equal(rpcCalls[1][0].profile, 'social')
+  assert.equal(rpcCalls[1][1], 'session.resume')
+  assert.equal(rpcCalls[1][2].profile, 'social')
+  assert.equal(rpcCalls[2][1], 'prompt.submit')
+  assert.equal(rpcCalls[2][2].session_id, 'rt_tw-remote')
+  assert.equal(rpcCalls[2][2].profile, 'social')
+  assert.equal(rpcCalls[2][2].text, 'RIFF_REMOTE:Sharpen opening')
+  remoteRunning = false
+  await sleep(30)
+  assert.equal(retainReleased, 1, 'retainProfile releases cleanly after session settles')
+
+  // Secondary Tweet buttons render (`Three new options` + `Skip`), and `keep_in_inbox` action keeps card in Inbox!
+  const cardTree = render(m.AttentionCardDetail({ store, entry: store.$attention.get().find(e => e.session_id === 'tw-remote') }))
+  const altBtn = all(cardTree, n => n.props && n.props['data-action'] === 'tweet-alternatives')[0]
+  const skipBtn = all(cardTree, n => n.props && n.props['data-action'] === 'tweet-skip')[0]
+  assert.ok(altBtn, 'secondary Three new options button rendered on Tweet card')
+  assert.ok(skipBtn, 'secondary Skip button rendered on Tweet card')
+
+  await store.act(twEntry.raw, twEntry.raw.actions[1]) // alternatives (keep_in_inbox: true)
+  const stillInAttention = store.$attention.get().find(e => e.session_id === 'tw-remote')
+  assert.ok(stillInAttention, 'keep_in_inbox action keeps Tweet card in Attention Inbox')
+  assert.equal(stillInAttention.drafting, true)
+  assert.equal(stillInAttention.riffCount, 2)
+
+  // Proposal action with `input` opens inline editor on /attention instead of unmounted composer $editing!
+  const propEntry = store.$attention.get().find(e => e.session_id === 'prop-input')
+  store.runAttentionAction(propEntry, propEntry.raw.actions[0])
+  assert.equal(store.$editing.get(), null)
+  assert.equal(store.$nuanceDraft.get()?.uid, propEntry.uid)
+  assert.equal(store.$nuanceDraft.get()?.mode, 'edit')
+  assert.equal(store.$nuanceDraft.get()?.value, 'Initial note')
+
+  // Send Now (flushPublishNow) fires /act strictly ONCE even after delayMs expires!
+  const actCountBefore = restCalls.filter(([p]) => p === '/items/tw-remote/act?profile=social').length
+  const toastId = store.schedulePublishWithUndo(stillInAttention, stillInAttention.raw.actions[0], undefined, { delayMs: 35 })
+  await store.flushPublishNow(toastId)
+  await sleep(80)
+  assert.equal(
+    restCalls.filter(([p]) => p === '/items/tw-remote/act?profile=social').length,
+    actCountBefore + 1,
+    'flushPublishNow must clear pending timer and never double-post'
+  )
+  store.dispose()
+})
+
+test('syncCalmSidebarStyle mounts and cleanly removes the calm-sidebar stylesheet', () => {
+  const children = []
+  globalThis.document = {
+    createElement: tag => ({
+      tagName: tag,
+      attrs: {},
+      dataset: {},
+      textContent: '',
+      setAttribute(k, v) { this.attrs[k] = v },
+      getAttribute(k) { return this.attrs[k] },
+      remove() {
+        const i = children.indexOf(this)
+        if (i >= 0) children.splice(i, 1)
+      }
+    }),
+    head: {
+      children,
+      appendChild(el) { children.push(el) },
+      querySelector(sel) {
+        return sel.includes(m.CALM_SIDEBAR_ATTR) ? children.find(c => c.attrs[m.CALM_SIDEBAR_ATTR] === 'true') || null : null
+      }
+    }
+  }
+  try {
+    const el = m.syncCalmSidebarStyle(true)
+    assert.ok(el)
+    assert.equal(children.length, 1)
+    assert.match(el.textContent, /session-status-stripe/)
+    m.syncCalmSidebarStyle(false)
+    assert.equal(children.length, 0)
+  } finally {
+    delete globalThis.document
+  }
+})
+
+test('vet regression guards: button Enter isolation, choice_action filter, recommended.id execution, undo draft preservation, and authoritative verify', async () => {
+  host.activeConnectionId = () => 'local'
+  host.state.gateways = { get: () => [{ id: 'local', kind: 'local' }] }
+  const notifications = []
+  host.notify = n => notifications.push(n)
+
+  const restCalls = []
+  let serverAsks = [
+    {
+      ask_id: 'ask-handson',
+      card_id: 'c_handson',
+      session_id: 'sess-h',
+      gateway: 'local',
+      ask_kind: 'user_terminal',
+      title: 'Run CLI re-auth',
+      recommendation: { choice_id: null, label: 'Re-auth', why: 'Needed for deploy', action: 'answer' },
+      created_at: 400
+    }
+  ]
+  const serverItems = [
+    {
+      session_id: 'prop-rec-second',
+      type: 'custom-type',
+      title: 'Pick second action as recommended',
+      recommended: { id: 'safe_review', label: 'Safe review', why: 'Always review before firing actions[0]' },
+      unread: true,
+      updated_at: 350,
+      actions: [
+        { id: 'danger_first', label: 'Danger First', kind: 'prompt', prompt: 'DANGER' },
+        { id: 'safe_review', label: 'Safe Review', kind: 'resolve' }
+      ]
+    },
+    {
+      session_id: 'tw-undo-edit',
+      type: 'x-reply-draft',
+      title: 'Reply to @carol',
+      recommended: { id: 'post', label: 'Post option 1', why: 'Grounded reply' },
+      unread: true,
+      updated_at: 340,
+      fields: {
+        author: '@carol',
+        text: 'Original reply',
+        thread: JSON.stringify([{ author: '@carol', text: 'Question?', target: true }])
+      },
+      actions: [
+        { id: 'post', label: 'Post option 1', style: 'primary', kind: 'prompt', confirm: 'Post?', prompt: 'POST:{{text}}' }
+      ]
+    }
+  ]
+
+  let failItems = false
+  let asksOk = true
+  let failActOnce = false
+  const ctx = {
+    verifyIntervalMs: 15,
+    undoDelayMs: 60,
+    rest: async (path, opts = {}) => {
+      restCalls.push([path, opts])
+      if (path === '/items') {
+        if (failItems) throw new Error('gateway disconnected')
+        return { items: serverItems, asks: asksOk ? serverAsks : [], asks_ok: asksOk, social_sessions: [], profile: 'default', feed: 'f1' }
+      }
+      if (path === '/decide') return { ok: true }
+      if (path === '/items/tw-undo-edit/act') {
+        if (failActOnce) {
+          failActOnce = false
+          throw new Error('temporary 503')
+        }
+        return { session_id: 'tw-undo-edit', state: 'accepted', prompt: 'POST:Edited reply text' }
+      }
+      return { ok: true }
+    }
+  }
+
+  const store = m.createStore(ctx)
+  await store.refresh()
+
+  // 1. decision forwards valid choice_action ('release') ONLY, omitting synthesized 'answer' / 'decide'
+  const handsonEntry = store.$attention.get().find(e => e.ask_id === 'ask-handson')
+  const pageTree = render(m.AttentionInboxPage({ store }))
+  const pageEl = slot(pageTree, 'attention-inbox-page')[0]
+
+  // Pressing Enter on a focused <button> inside the page MUST NOT trigger the page-level Enter shortcut!
+  let prevented = false
+  pageEl.props.onKeyDown({
+    key: 'Enter',
+    target: { tagName: 'BUTTON', closest: sel => (sel.includes('button') ? {} : null) },
+    preventDefault: () => { prevented = true }
+  })
+  assert.equal(prevented, false)
+  assert.equal(restCalls.some(([p]) => p === '/decide'), false)
+
+  // Calling decideAsk with synthesized action='answer' omits choice_action on wire
+  await store.decideAsk(handsonEntry, { id: 'opt1', label: 'Custom text', action: 'answer' })
+  const firstDecideBody = restCalls.filter(([p]) => p === '/decide')[0][1].body
+  assert.equal('choice_action' in firstDecideBody, false, 'invalid action="answer" must be omitted')
+  assert.equal('choiceAction' in firstDecideBody, false)
+
+  // Valid choice_action='release' IS forwarded cleanly
+  await store.decideAsk(handsonEntry, { id: 'opt2', label: 'Release', action: 'release' })
+  const secondDecideBody = restCalls.filter(([p]) => p === '/decide')[1][1].body
+  assert.equal(secondDecideBody.choice_action, 'release')
+
+  // 2. Primary button & page-level Enter honor entry.recommended.id rather than hardcoded actions[0]!
+  await store.refresh()
+  const propEntry = store.$attention.get().find(e => e.session_id === 'prop-rec-second')
+  store.$selectedUid.set(propEntry.uid)
+  const propCard = render(m.AttentionCardDetail({ store, entry: propEntry }))
+  const propPrimaryBtn = all(propCard, n => n.props && n.props['data-action'] === 'accept-proposal')[0]
+  assert.match(text(propPrimaryBtn), /Safe Review \(⏎\)/)
+
+  const pageTree2 = render(m.AttentionInboxPage({ store }))
+  const pageEl2 = slot(pageTree2, 'attention-inbox-page')[0]
+  pageEl2.props.onKeyDown({
+    key: 'Enter',
+    target: { tagName: 'DIV', closest: () => null },
+    preventDefault: () => {}
+  })
+  await sleep(10)
+  const propActCall = restCalls.find(([p]) => p === '/items/prop-rec-second/act')
+  assert.ok(propActCall, 'Enter executes recommended action')
+  assert.equal(propActCall[1].body.action, 'safe_review', 'must execute entry.recommended.id, never actions[0]')
+
+  // 3. Undo & failed publish preserve and restore edited $nuanceDraft!
+  const twEntry = store.$attention.get().find(e => e.session_id === 'tw-undo-edit')
+  store.openInlineInput(twEntry, 'edit')
+  store.$nuanceDraft.set({ ...store.$nuanceDraft.get(), value: 'Edited reply text' })
+  const undoToastId = store.schedulePublishWithUndo(twEntry, twEntry.raw.actions[0], 'Edited reply text', { delayMs: 80 })
+  assert.equal(store.$nuanceDraft.get(), null)
+  assert.equal(store.undoPublish(undoToastId), true)
+  assert.equal(store.$nuanceDraft.get()?.value, 'Edited reply text', 'Undo must restore edited draft text!')
+
+  failActOnce = true
+  const failToastId = store.schedulePublishWithUndo(twEntry, twEntry.raw.actions[0], 'Edited reply text', { delayMs: 15 })
+  assert.ok(failToastId)
+  await sleep(40)
+  assert.equal(store.$nuanceDraft.get()?.value, 'Edited reply text', 'Failed publish must restore edited draft text!')
+
+  // 4. Hands-on verification NEVER emits false "Verified & unblocked" on gateway/Aurora failure!
+  await store.refresh()
+  notifications.length = 0
+  const verifyTarget = store.$attention.get().find(e => e.ask_id === 'ask-handson')
+  failItems = true
+  serverAsks = [] // empty on transient failure
+  await store.startVerifyAsk(verifyTarget)
+  await sleep(30)
+  assert.equal(notifications.some(n => /Verified/.test(n.message || '')), false, 'failed /items must not emit false success')
+
+  failItems = false
+  asksOk = false
+  await sleep(30)
+  assert.equal(notifications.some(n => /Verified/.test(n.message || '')), false, 'asks_ok=false must not emit false success')
+
+  asksOk = true
+  await sleep(30)
+  assert.equal(notifications.some(n => /Verified & unblocked/.test(n.message || '')), true, 'authoritative empty read completes verify')
+
+  // 5. Primary gateway switch mid-submit aborts BEFORE prompt.submit, and social_session riff failure restores snapshot & draft!
+  let currentGw = 'local'
+  host.activeConnectionId = () => currentGw
+  host.composer = { submit: () => false }
+  const primaryRpcMethods = []
+  host.request = async method => {
+    primaryRpcMethods.push(method)
+    if (method === 'session.resume') {
+      currentGw = 'other-gw' // user switched gateway while resume was in-flight!
+      return { session_id: 'rt_soc_1' }
+    }
+    return { ok: true }
+  }
+  store.$socialSessions.set([
+    { session_id: 'soc-fail-1', gateway: 'local', profile: 'default', title: 'Draft thread', drafting: false, riff_count: 0, updated_at: 500 }
+  ])
+  const socEntry = store.$attention.get().find(e => e.session_id === 'soc-fail-1')
+  store.openInlineInput(socEntry, 'riff')
+  store.$nuanceDraft.set({ ...store.$nuanceDraft.get(), value: 'Keep this unsent riff' })
+  const riffOk = await store.riffItem(socEntry, 'Keep this unsent riff')
+  assert.equal(riffOk, false)
+  assert.deepEqual(primaryRpcMethods, ['session.resume'], 'must abort before prompt.submit if active gateway switched')
+  const restoredSoc = store.$socialSessions.get().find(s => s.session_id === 'soc-fail-1')
+  assert.equal(restoredSoc.drafting, false, 'social_session drafting restored on failure')
+  assert.equal(restoredSoc.riff_count, 0, 'social_session riff_count restored on failure')
+  assert.equal(store.$nuanceDraft.get()?.value, 'Keep this unsent riff', 'unsent riff text restored on failure')
+
+  store.dispose()
+})
