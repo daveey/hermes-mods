@@ -224,7 +224,8 @@ class Canonical(unittest.TestCase):
         raw, _ = canonical.update(None, [('a', 'h', row, 1)], 0, UNTIL, UNTIL)
         state = json.loads(raw)
         state['metrics']['zzzz' + chr(1) * 300] = 1
-        with self.assertRaisesRegex(ValueError, 'operator review'):
+        state['metrics']['zzzzz'] = 1  # bad name is between fitting names in both orders
+        with self.assertRaisesRegex(ValueError, 'metric encoding requires operator review'):
             canonical.update(json.dumps(state), [('a', 'h', row, 1)],
                              0, UNTIL + 60, UNTIL + 60)
 
