@@ -72,7 +72,7 @@ def evaluate(node, names):
     raise BindingError('unsupported managed renderer expression')
 
 
-def render(template, recovery, root):
+def render(template, recovery, root, *, inline=False):
     names = {'root': str(root), 'module': 'hermes_cli.main', 'func': 'main'}
     constants = {'INTERRUPTED_PULL_MARKER', 'RECOVERY_CLOSURE', 'RECOVERY_CLOSURE_DIR',
                  'RECOVERY_CLOSURE_INIT', 'RECOVERY_CLOSURE_MANIFEST'}
@@ -81,20 +81,54 @@ def render(template, recovery, root):
             if node.targets[0].id in constants:
                 names[node.targets[0].id] = ast.literal_eval(node.value)
     tree = ast.parse(template)
-    for node in tree.body:
-        if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
-            names[node.targets[0].id] = evaluate(node.value, names)
-        elif isinstance(node, ast.FunctionDef) and node.name == 'render':
-            for statement in node.body:
-                if isinstance(statement, ast.ImportFrom) and statement.module == 'hermes_cli._early_recovery':
-                    if any(x.name not in constants or x.asname for x in statement.names):
-                        raise BindingError('unsupported renderer import')
-                elif isinstance(statement, ast.Assign) and len(statement.targets) == 1 and isinstance(statement.targets[0], ast.Name):
-                    names[statement.targets[0].id] = evaluate(statement.value, names)
-                elif isinstance(statement, ast.Return):
-                    return evaluate(statement.value, names)
-                else:
-                    raise BindingError('unsupported renderer statement')
+    if inline:
+        # The publisher module also contains executable install/discovery code.
+        # Read only these literal data declarations, never interpret that code.
+        for key in ('PIN_DEFAULT_HOME_FLAG', '_CLOSURE_REPAIR', 'ENTRY_POINTS'):
+            declarations = [node for node in tree.body if isinstance(node, ast.Assign)
+                            and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name)
+                            and node.targets[0].id == key]
+            if len(declarations) != 1:
+                raise BindingError('missing or duplicate inline renderer data')
+            try:
+                names[key] = ast.literal_eval(declarations[0].value)
+            except (ValueError, TypeError) as exc:
+                raise BindingError('nonliteral inline renderer data') from exc
+        entry = names['ENTRY_POINTS']
+        if (not isinstance(entry, dict) or entry.get('hermes') != ('hermes_cli.main', 'main')
+                or type(names['PIN_DEFAULT_HOME_FLAG']) is not str
+                or type(names['_CLOSURE_REPAIR']) is not str):
+            raise BindingError('invalid inline renderer data')
+    else:
+        for node in tree.body:
+            if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+                names[node.targets[0].id] = evaluate(node.value, names)
+    function_name = '_launcher_script' if inline else 'render'
+    functions = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == function_name]
+    if len(functions) != 1:
+        raise BindingError('managed renderer missing or duplicated')
+    statements = functions[0].body
+    if inline:
+        # These two exact source expressions stand for pre-bound publication
+        # inputs, NOT generally allowed calls, attributes or subscripts.
+        prefix = ast.parse('module, func = ENTRY_POINTS[name]\nroot = str(repo_root.resolve())').body
+        if (len(statements) < 3 or any(ast.dump(actual) != ast.dump(expected)
+                                     for actual, expected in zip(statements[:2], prefix))):
+            raise BindingError('unsupported inline renderer inputs')
+        statements = statements[2:]
+    for index, statement in enumerate(statements):
+        if isinstance(statement, ast.ImportFrom) and statement.module == 'hermes_cli._early_recovery' and statement.level == 0:
+            if any(x.name not in constants or x.asname for x in statement.names):
+                raise BindingError('unsupported renderer import')
+        elif isinstance(statement, ast.Assign) and len(statement.targets) == 1 and isinstance(statement.targets[0], ast.Name):
+            names[statement.targets[0].id] = evaluate(statement.value, names)
+        elif isinstance(statement, ast.Return) and index == len(statements) - 1:
+            result = evaluate(statement.value, names)
+            if type(result) is not str:
+                raise BindingError('managed renderer did not produce a string')
+            return result
+        else:
+            raise BindingError('unsupported renderer statement')
     raise BindingError('managed renderer missing')
 
 
@@ -125,7 +159,10 @@ def resolve(home=None, *, _with_command=False):
         raise BindingError('invalid managed commit')
     records = {}
     sources = {}
-    has_template_file = (root / 'hermes_cli/_launch_template.py').is_file()
+    # Grammar is a property of the pinned commit, never of a dirty/missing
+    # working-tree file. A failed tree read or modern render cannot downgrade.
+    template_path = 'hermes_cli/_launch_template.py'
+    has_template_file = bool(git(root, 'ls-tree', '--full-tree', '-z', commit, '--', template_path))
     required_files = ('hermes_cli/_early_recovery.py', 'hermes_cli/_launchers.py')
     if has_template_file:
         required_files = ('hermes_cli/_launch_template.py', *required_files)
@@ -139,17 +176,11 @@ def resolve(home=None, *, _with_command=False):
     command = parse_shell(launcher)
     if len(command) != 4 or command[1:3] != ['-I', '-c'] or not Path(command[0]).is_absolute():
         raise BindingError('unexpected managed interpreter flags')
-    if has_template_file:
-        expected = render(sources['hermes_cli/_launch_template.py'], sources['hermes_cli/_early_recovery.py'], root)
-        if command[3] != expected:
-            raise BindingError('managed launcher differs from complete committed template')
-    else:
-        # Newer hermes-agent inlined _launch_template into _launchers.py; verify committed _launchers.py
-        # defines _hermes_closure_repair and the launcher binds this exact core root.
-        if (b'def _hermes_closure_repair' not in sources['hermes_cli/_launchers.py']
-                or f'sys.path.insert(0, {str(root)!r})' not in command[3]
-                or 'def _hermes_closure_repair' not in command[3]):
-            raise BindingError('managed launcher differs from committed inlined template')
+    renderer_path = template_path if has_template_file else 'hermes_cli/_launchers.py'
+    expected = render(sources[renderer_path], sources['hermes_cli/_early_recovery.py'],
+                      root, inline=not has_template_file)
+    if command[3] != expected:
+        raise BindingError('managed launcher differs from complete committed template')
     python = Path(command[0])
     if not python.is_file() or not os.access(python, os.X_OK):
         raise BindingError('managed interpreter unavailable')

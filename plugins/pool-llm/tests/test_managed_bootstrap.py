@@ -27,9 +27,12 @@ def test_real_managed_bootstrap_reexec_and_dependency_activation(tmp_path, monke
     root.mkdir()
     identities = {}
     commit = binding.git(source, 'rev-parse', 'HEAD').decode().strip()
-    for relative in ('hermes_bootstrap.py', 'hermes_cli/_launch_template.py',
-                     'hermes_cli/_early_recovery.py', 'hermes_cli/_launchers.py',
-                     'pm/environments.py', 'hermes_cli/venv_sync.py'):
+    modern = bool(binding.git(source, 'ls-tree', '-z', commit, '--', 'hermes_cli/_launch_template.py'))
+    relatives = ['hermes_bootstrap.py', 'hermes_cli/_early_recovery.py',
+                 'hermes_cli/_launchers.py', 'pm/environments.py', 'hermes_cli/venv_sync.py']
+    if modern:
+        relatives.append('hermes_cli/_launch_template.py')
+    for relative in relatives:
         data = binding.git(source, 'show', commit + ':' + relative)
         assert data == (source / relative).read_bytes()
         path = root / relative
@@ -110,11 +113,11 @@ venv.exec_launch = exec_launch
         python.parent.mkdir(parents=True)
         python.symlink_to(Path(sys.executable).resolve())
     (tmp_path / 'tools/facts.json').write_text(json.dumps({'packages': {'python': {'entry': 'python-first'}}}))
-    template = (root / 'hermes_cli/_launch_template.py').read_bytes()
+    template = (root / ('hermes_cli/_launch_template.py' if modern else 'hermes_cli/_launchers.py')).read_bytes()
     recovery = binding.git(source, 'show', commit + ':hermes_cli/_early_recovery.py')
     launcher = root / '.hermes/bin/hermes'
     launcher.parent.mkdir(parents=True)
-    launcher.write_text(binding.shell([str(first), '-I', '-c', binding.render(template, recovery, root)]))
+    launcher.write_text(binding.shell([str(first), '-I', '-c', binding.render(template, recovery, root, inline=not modern)]))
     forward = tmp_path / '.local/bin/hermes'
     forward.parent.mkdir(parents=True)
     forward.write_text(binding.shell([str(launcher)]))
