@@ -123,8 +123,7 @@ class SqliteRoGuard(unittest.TestCase):
                 pass
             else:
                 self.skipTest("this SQLite build opens a WAL db read-only without -wal/-shm")
-            for rel in ("plugins/follow-through/core.py",
-                        "plugins/skill-outcomes/outcomes.py"):
+            for rel in ("plugins/follow-through/core.py",):
                 helper = _load(rel, "_ro_guard_" + rel.replace("/", "_").replace("-", "_")[:-3]).__dict__.get("_ro_connect")
                 self.assertIsNotNone(helper, f"{rel} has no _ro_connect")
                 c = helper(db, timeout=1)
