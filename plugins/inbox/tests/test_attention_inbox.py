@@ -60,6 +60,8 @@ class FakeSessionDB:
                 archived INTEGER DEFAULT 0,
                 last_read_at REAL,
                 ended_at REAL,
+                parent_session_id TEXT,
+                message_count INTEGER,
                 updated_at REAL DEFAULT 100.0
             );
             CREATE TABLE IF NOT EXISTS messages (
@@ -305,3 +307,42 @@ def test_social_sessions_discovers_active_pr_tweet_chats_and_rest_routes(inbox_e
     assert degraded.status_code == 200
     assert degraded.json()["asks"] == []
     assert degraded.json()["asks_ok"] is False
+
+
+def test_social_sessions_excludes_cron_automation_subagents_and_stale_idle(inbox_env):
+    tmp_path, fake_db, pr_dir = inbox_env
+    # Interactive non-cron tweet session stays visible
+    fake_db.create_session("chat-tweet-real", "desktop", cwd=str(pr_dir))
+    fake_db.set_session_title("chat-tweet-real", "Draft tweet thread on loyalty attractors")
+    fake_db.append_message("chat-tweet-real", "user", "Draft a thread")
+
+    # Cron polling & automation jobs inside pr/ must NOT pollute social_sessions
+    fake_db.create_session("cron-bsky", "cron", cwd=str(pr_dir))
+    fake_db.set_session_title("cron-bsky", "bsky-reply-discovery · Nov 29 17:09")
+    fake_db.append_message("cron-bsky", "assistant", "Done")
+
+    fake_db.create_session("cron-titled", "desktop", cwd=str(pr_dir))
+    fake_db.set_session_title("cron-titled", "x-daily-post-and-engage · Dec 02 09:00")
+    fake_db.append_message("cron-titled", "assistant", "Done")
+
+    # Child subagent session & stale idle session (>14d old) excluded
+    fake_db.create_session("sub-tweet", "desktop", cwd=str(pr_dir))
+    fake_db.set_session_title("sub-tweet", "Draft tweet reply")
+    fake_db.append_message("sub-tweet", "user", "hi")
+
+    fake_db.create_session("stale-tweet", "desktop", cwd=str(pr_dir))
+    fake_db.set_session_title("stale-tweet", "Draft tweet from last month")
+    fake_db.append_message("stale-tweet", "user", "old")
+
+    # 0-message empty session excluded unless unread/drafting
+    fake_db.create_session("empty-tweet", "desktop", cwd=str(pr_dir))
+    fake_db.set_session_title("empty-tweet", "Draft tweet idea")
+
+    with fake_db._conn() as c:
+        c.execute("UPDATE sessions SET parent_session_id='chat-tweet-real' WHERE id='sub-tweet'")
+        c.execute("UPDATE sessions SET updated_at=1500000000.0, last_read_at=1500000000.0 WHERE id='stale-tweet'")
+        c.execute("UPDATE sessions SET message_count=0, last_read_at=100.0 WHERE id='empty-tweet'")
+
+    ib = store_mod.Inbox(tmp_path, db_factory=lambda: fake_db, read_factory=lambda: fake_db)
+    got = [s["session_id"] for s in ib.social_sessions()]
+    assert got == ["chat-tweet-real"]
