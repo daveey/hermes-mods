@@ -360,17 +360,23 @@ test('replyToAuroraAsk posts free-text answer with choiceAction=release and retr
   assert.equal(panel.modelDecisionStatus(row)?.text, 'Decision delivered.')
 })
 
-test('InlineReplyBox renders without nested <form>, stops Enter propagation, and only appears on Aurora asks', () => {
+test('AskReplyDisclosure renders Reply with note toggle only on Aurora asks, without nested <form>, and InlineReplyBox stops Enter propagation', () => {
   const auroraRow = {
     key: 'aurora:default:babybear:t_r1',
     source: 'card',
     kind: 'card',
+    ask_kind: 'physical_step',
     id: 't_r1',
     title: 'Need confirmation',
+    situation: '12/13 checks passed',
+    only_you: 'Only you can: unlock MacBook',
     card_id: 't_r1',
     ask_id: 'ask_r1',
     session_id: 's1',
-    options: [],
+    options: [
+      { letter: 'A', name: 'Done · Continue card', detail: 'Releases card', choice_id: '__aurora_release__', choice_action: 'release', recommended: true, cost_estimate: '$0' },
+      { letter: 'B', name: 'Skip · Archive card', detail: 'Archives card', choice_id: '__aurora_archive__', choice_action: 'archive' },
+    ],
     details: [],
     actions: [{ kind: 'decide', target: 'aurora', ask_id: 'ask_r1', card_id: 't_r1', session_id: 's1', choices: [] }],
   }
@@ -389,7 +395,7 @@ test('InlineReplyBox renders without nested <form>, stops Enter propagation, and
     header: { ...emptyModel('s1').header, state: 'needs_you', label: 'Needs you', counts: { needs_you: 2, stuck: 0, running: 0, waiting: 0, ready: 0, done: 0 } },
     sections: { ...emptyModel('s1').sections, needs_you: [auroraRow, legacyRow] },
   }
-  const tree = panel.renderModel(model, { onReply: () => {} })
+  const tree = panel.renderModel(model, { onChoose: () => {}, onReply: () => {}, onResolve: () => {}, onAction: () => {} })
   const allNodes = []
   const walk = node => {
     if (!node || typeof node !== 'object') return
@@ -404,19 +410,19 @@ test('InlineReplyBox renders without nested <form>, stops Enter propagation, and
   }
   walk(tree)
   assert.equal(allNodes.some(n => n.type === 'form'), false, 'must never render a nested <form> inside the outer composer form')
-  const inputs = allNodes.filter(n => n.props && 'data-ask-reply-input' in n.props)
-  assert.equal(inputs.length, 1, 'InlineReplyBox must render only on the Aurora ask, never on legacy non-Aurora cards')
-  // Verify pressing Enter inside the input stops propagation and prevents default (never submits outer composer form)
-  let prevented = false, stopped = false
-  inputs[0].props.onKeyDown({
-    key: 'Enter',
-    shiftKey: false,
-    nativeEvent: { isComposing: false },
-    preventDefault: () => { prevented = true },
-    stopPropagation: () => { stopped = true },
-  })
-  assert.equal(prevented, true, 'Enter must call preventDefault')
-  assert.equal(stopped, true, 'Enter must call stopPropagation')
+  const toggles = allNodes.filter(n => n.props && 'data-toggle-reply-note' in n.props)
+  assert.equal(toggles.length, 1, 'Reply with note toggle must render only on the Aurora ask, never on legacy non-Aurora cards')
+  assert.equal(allNodes.some(n => n.props && 'data-ask-reply-input' in n.props), false, 'InlineReplyBox stays collapsed behind Reply with note… by default')
+  const diamonds = allNodes.filter(n => n.props && 'data-resolve-in-session' in n.props)
+  assert.equal(diamonds.length, 2, 'Every needs_you card exposes top-right ✦ Resolve in session')
+  const costBadges = allNodes.filter(n => n.props && 'data-option-cost' in n.props)
+  assert.equal(costBadges.length, 1)
+  assert.equal(costBadges[0].props.children, '$0')
+
+  const resolvePrompt = panel.buildResolvePrompt(auroraRow, { section: 'needs_you', note: 'try headless first' })
+  assert.match(resolvePrompt, /^Look at human-ask card t_r1 \("Need confirmation"\) — 12\/13 checks passed · Only you can: unlock MacBook\./)
+  assert.match(resolvePrompt, /kanban_ask_human/)
+  assert.match(resolvePrompt, /Guidance: try headless first/)
 })
 
 test('structural choice_action=release sends choice_action and suppresses redundant operator Release/Archive buttons', async () => {

@@ -60,6 +60,10 @@ echo "agent plugins -> $H/plugins"
 for d in "$M"/plugins/*/; do
   n="$(basename "$d")"
   if grep -q '^retired:' "$d/plugin.yaml" 2>/dev/null; then
+    if [ -L "$H/plugins/$n" ]; then
+      rm "$H/plugins/$n"
+    fi
+    hermes plugins disable "$n" >/dev/null 2>&1 || true
     echo "  $n: retired ($(sed -n 's/^retired: *//p' "$d/plugin.yaml")), not installed"; continue
   fi
   if place "${d%/}" "$H/plugins/$n"; then
@@ -68,6 +72,18 @@ for d in "$M"/plugins/*/; do
 done
 
 echo "desktop plugins -> $H/desktop-plugins"
+for legacy in blocked-panel user-steps; do
+  if [ -L "$H/desktop-plugins/$legacy" ]; then
+    rm "$H/desktop-plugins/$legacy"
+    echo "  $legacy: retired, removed symlink"
+  fi
+done
+for link in "$H"/desktop-plugins/*; do
+  if [ -L "$link" ] && [ ! -e "$link" ]; then
+    rm "$link"
+    echo "  $(basename "$link"): pruned dangling symlink"
+  fi
+done
 for d in "$M"/desktop-plugins/*/; do
   n="$(basename "$d")"
   place "${d%/}" "$H/desktop-plugins/$n" && echo "  $n"

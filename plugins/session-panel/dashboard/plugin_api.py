@@ -3812,9 +3812,12 @@ class FileWatch:
         self._dirs: dict[str, int] = {}      # inotify: directory -> watch descriptor
         self._names: dict[int, set] = {}     # inotify: watch descriptor -> file names wanted in it
         self._fds: dict[str, int] = {}       # kqueue: path -> descriptor
+        self._file_inodes: dict[str, tuple[int, int]] = {}  # kqueue: wanted file -> (st_dev, st_ino)
+        self._seen_missing: set[str] = set()  # kqueue: wanted files observed missing in an earlier arm
         self._wanted: list[str] = []
         self._interrupt_lock = threading.Lock()
         self._interrupt = None
+        self.coverage_changed = False
         try:
             if sys.platform.startswith('linux'):
                 import ctypes
@@ -3829,6 +3832,14 @@ class FileWatch:
                 import select
                 if hasattr(select, 'kqueue'):
                     self._kq = select.kqueue()
+                    self._interrupt = socket.socketpair()
+                    for sock in self._interrupt:
+                        sock.setblocking(False)
+                    self._kq.control(
+                        [select.kevent(self._interrupt[0].fileno(), select.KQ_FILTER_READ, select.KQ_EV_ADD)],
+                        0,
+                        0,
+                    )
                     self.ok = True
         except Exception:
             self.ok = False
@@ -3859,6 +3870,7 @@ class FileWatch:
         files = self._files(paths)
         self._inventory_dirs = {str(p) for p in directories}
         if self._kq is not None:
+            self.stale = False
             self._wanted = files
             self._arm()
             return
@@ -3929,7 +3941,7 @@ class FileWatch:
         self._dirs, self._names, self._aliases = new_dirs, names_by_wd, aliases
         self._path_names = want
 
-    def _arm(self) -> None:
+    def _arm(self) -> set[str]:
         import select
         flags = select.KQ_NOTE_WRITE | select.KQ_NOTE_EXTEND | select.KQ_NOTE_DELETE | select.KQ_NOTE_RENAME
         dirs = list(dict.fromkeys([os.path.dirname(f) for f in self._wanted] +
@@ -3941,9 +3953,41 @@ class FileWatch:
             if str(parent) not in dirs:
                 dirs.append(str(parent))
         self._directory_fds = set(dirs)
-        for p in [p for p in self._fds if p not in self._wanted and p not in dirs]:
+        wanted_set = set(self._wanted)
+        for p in [p for p in list(self._fds) if p not in wanted_set and p not in self._directory_fds]:
             os.close(self._fds.pop(p))
-        for p in self._wanted + dirs:  # a directory reports a file created or removed in it (a new -wal)
+            self._file_inodes.pop(p, None)
+        self._seen_missing.intersection_update(wanted_set)
+        newly_armed: set[str] = set()
+        for p in self._wanted:
+            try:
+                st = os.stat(p)
+                ident = (st.st_dev, st.st_ino)
+            except OSError:
+                if p in self._fds:
+                    os.close(self._fds.pop(p))
+                    self.coverage_changed = True
+                self._file_inodes.pop(p, None)
+                self._seen_missing.add(p)
+                continue
+            prev_ident = self._file_inodes.get(p)
+            if p in self._fds and prev_ident == ident:
+                continue
+            if prev_ident is not None or p in self._seen_missing:
+                self.coverage_changed = True
+            self._seen_missing.discard(p)
+            if p in self._fds:
+                os.close(self._fds.pop(p))
+            try:
+                fd = os.open(p, getattr(os, 'O_EVTONLY', os.O_RDONLY))
+            except OSError:
+                self._file_inodes.pop(p, None)
+                continue
+            self._fds[p] = fd
+            self._file_inodes[p] = ident
+            self._kq.control([select.kevent(fd, select.KQ_FILTER_VNODE, select.KQ_EV_ADD | select.KQ_EV_CLEAR, flags)], 0, 0)
+            newly_armed.add(p)
+        for p in dirs:
             if p in self._fds:
                 continue
             try:
@@ -3952,6 +3996,7 @@ class FileWatch:
                 continue
             self._fds[p] = fd
             self._kq.control([select.kevent(fd, select.KQ_FILTER_VNODE, select.KQ_EV_ADD | select.KQ_EV_CLEAR, flags)], 0, 0)
+        return newly_armed
 
     def wait(self, timeout: Optional[float]) -> bool:
         """Sleep until a watched file is written; False after `timeout` seconds without one."""
@@ -3975,17 +4020,37 @@ class FileWatch:
                 events = self._kq.control(None, 8, left)
                 if not events:
                     return False
+                int_fd = self._interrupt[0].fileno() if self._interrupt is not None else -1
+                if any(e.ident == int_fd and e.filter == select.KQ_FILTER_READ for e in events):
+                    try:
+                        self._interrupt[0].recv(65536)
+                    except BlockingIOError:
+                        pass
+                    return False
                 by_fd = {fd: p for p, fd in self._fds.items()}
-                if any(by_fd.get(e.ident) in self._directory_fds for e in events):
-                    self.stale = True
+                wanted_set = set(self._wanted)
+                inv_dirs = getattr(self, '_inventory_dirs', set())
+                file_hit = any(by_fd.get(e.ident) in wanted_set for e in events)
+                inv_hit = any(by_fd.get(e.ident) in inv_dirs for e in events)
+                dir_deleted = any(
+                    by_fd.get(e.ident) in self._directory_fds
+                    and (e.fflags & (select.KQ_NOTE_DELETE | select.KQ_NOTE_RENAME))
+                    for e in events
+                )
                 gone = [by_fd[e.ident] for e in events if e.ident in by_fd
-                        and e.fflags & (select.KQ_NOTE_DELETE | select.KQ_NOTE_RENAME)]
+                        and (e.fflags & (select.KQ_NOTE_DELETE | select.KQ_NOTE_RENAME))]
                 for p in gone:
                     os.close(self._fds.pop(p))
-                self.changed_paths = None  # directory/overflow ambiguity stays legacy
-                self.source_changed = True
-                self._arm()  # a replaced or newly created file is watched from here on
-                return True
+                    self._file_inodes.pop(p, None)
+                old_dirs = set(self._directory_fds)
+                newly_armed = self._arm()
+                if set(self._directory_fds) != old_dirs or inv_hit or dir_deleted:
+                    self.stale = True
+                if file_hit or newly_armed or inv_hit or dir_deleted:
+                    self.changed_paths = None  # directory/overflow ambiguity stays legacy
+                    self.source_changed = True
+                    return True
+                continue
             assert poller is not None  # Linux branch; kqueue returned above
             events = poller.poll(None if left is None else math.ceil(left * 1000))
             if not events:
@@ -4089,8 +4154,8 @@ def _watch(f, watch: FileWatch, paths) -> None:
         hints = _keyed_hints()
         listed_paths = None
 
-        native = getattr(watch, '_interrupt', None) is not None
-        if native:
+        native = getattr(watch, '_libc', None) is not None
+        if getattr(watch, '_interrupt', None) is not None:
             # Publish before checking stop: stop-before-publication is observed
             # by the loop, stop-after-publication makes the descriptor readable.
             f._native_stop = watch

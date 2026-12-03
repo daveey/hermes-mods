@@ -555,7 +555,8 @@ def to_panel_request(
     resolved_session = str(ask.get('session_id') or session_id or '').strip()
     card_dict = dict(card) if isinstance(card, Mapping) else {}
     question = str(ask.get('question') or '').strip()
-    raw_title = str(ask.get('title') or card_dict.get('title') or '').strip()
+    explicit_ask_title = str(ask.get('title') or '').strip()
+    raw_title = explicit_ask_title or str(card_dict.get('title') or '').strip()
     if not raw_title and question:
         raw_title = question.splitlines()[0].strip()
     title = raw_title or (f'Card {card_id}' if card_id else 'Needs your decision')
@@ -591,12 +592,15 @@ def to_panel_request(
     if not scope_md and meta:
         cb = meta.get('circuit_breaker')
         hr_scope = str(hr.get('scope') or '').strip()
-        if hr_scope:
-            scope_md = hr_scope
-        elif isinstance(cb, Mapping) and isinstance(cb.get('digest'), list) and cb['digest']:
+        if isinstance(cb, Mapping) and isinstance(cb.get('digest'), list) and cb['digest']:
             lines = [str(line).strip() for line in cb['digest'] if str(line).strip()]
             if lines:
                 scope_md = '\n'.join(f'- {line}' for line in lines)
+        if not scope_md:
+            if question and question != title:
+                scope_md = question
+            elif hr_scope:
+                scope_md = hr_scope
     if not scope_md:
         scope_md = structural_fields.get('situation') or question or title
 
@@ -640,6 +644,7 @@ def to_panel_request(
         'state': state,
         'resolution': resolution,
         'title': title,
+        'explicit_title': explicit_ask_title or None,
         'question': question or title,
         'choices': choices,
         'available_actions': list(ask.get('available_actions') or []),
@@ -658,6 +663,24 @@ def to_panel_request(
     }
     out_req.update(structural_fields)
     return out_req
+
+
+SYNTHETIC_CHOICE_ACTIONS: dict[str, str] = {
+    '__aurora_release__': 'release',
+    '__aurora_archive__': 'archive',
+}
+
+
+def normalize_choice_binding(
+    choice_id: Optional[str],
+    choice_action: Optional[str],
+) -> tuple[Optional[str], Optional[str]]:
+    """Strip panel-synthesized ``__aurora_*__`` choice IDs into clean ``choice_action`` values for Aurora CP."""
+    cid = str(choice_id).strip() if choice_id is not None and str(choice_id).strip() else None
+    cact = str(choice_action).strip() if choice_action is not None and str(choice_action).strip() else None
+    if cid in SYNTHETIC_CHOICE_ACTIONS:
+        return None, (cact or SYNTHETIC_CHOICE_ACTIONS[cid])
+    return cid, cact
 
 
 def normalize_decide_ids(ask_id: Optional[str], card_id: Optional[str]) -> tuple[Optional[str], Optional[str]]:
@@ -913,11 +936,12 @@ class AuroraAsksClient:
         aid = str(ask_id or '').strip()
         if not aid or aid.startswith('card:'):
             raise AuroraAsksError(400, 'resolve_ask requires a non-synthetic ask_id')
+        wire_choice_id, wire_choice_action = normalize_choice_binding(choice_id, choice_action)
         quoted = urllib.parse.quote(aid, safe='')
         payload: dict[str, Any] = {
-            'choice_id': choice_id,
+            'choice_id': wire_choice_id,
             'answer_text': answer_text,
-            'choice_action': choice_action,
+            'choice_action': wire_choice_action,
             'actor': actor,
         }
         res = self._request('POST', f'/v1/asks/{quoted}/resolve', body=payload)
@@ -940,13 +964,14 @@ class AuroraAsksClient:
         wire_ask_id, wire_card_id = normalize_decide_ids(ask_id, card_id)
         if not wire_ask_id and not wire_card_id:
             raise AuroraAsksError(400, 'decide requires ask_id or card_id')
+        wire_choice_id, wire_choice_action = normalize_choice_binding(choice_id, choice_action)
         payload: dict[str, Any] = {
             'action': 'answer',
             'session_id': session_id,
             'ask_id': wire_ask_id,
             'card_id': wire_card_id,
-            'choice_id': choice_id,
-            'choice_action': choice_action,
+            'choice_id': wire_choice_id,
+            'choice_action': wire_choice_action,
             'answer_text': answer_text,
             'idempotency_key': idempotency_key,
             'actor': actor,
@@ -957,8 +982,8 @@ class AuroraAsksClient:
             if wire_ask_id and exc.status in (404, 405, 501):
                 return self.resolve_ask(
                     wire_ask_id,
-                    choice_id=choice_id,
-                    choice_action=choice_action,
+                    choice_id=wire_choice_id,
+                    choice_action=wire_choice_action,
                     answer_text=answer_text,
                     actor=actor,
                 )

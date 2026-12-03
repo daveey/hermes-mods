@@ -372,3 +372,83 @@ test('momentum verdict shows Decision pending instead of Waiting cleanly when op
   assert.doesNotMatch(provPaint.container.querySelector('[data-momentum-bar]').textContent, /Decision pending/)
   provPaint.unmount()
 })
+
+test('modern askRow renders pill badge, top-right ✦ Resolve in session, structured options without duplicate Release/Archive, and 1-click Reply with note…', async () => {
+  const m = sampleModel()
+  m.header.state = 'needs_you'
+  m.header.label = 'needs you'
+  m.header.counts.needs_you = 1
+  const askCard = {
+    id: 't_e626558375bc461e',
+    key: 'card:aurora:default:default:t_e626558375bc461e',
+    kind: 'card',
+    source: 'card',
+    status: 'blocked',
+    ask_kind: 'physical_step',
+    title: 'Provide connected native Desktop access on MacBook',
+    situation: '12 of 13 Aurora QA checks passed; live Desktop capture remains.',
+    only_you: 'Only you can: unlock MacBook screen',
+    card_id: 't_e626558375bc461e',
+    ask_id: 'ask_qa_1',
+    session_id: 'sess-qa',
+    options: [
+      { letter: 'A', name: 'Done · Continue card', detail: 'Unblocks and releases this card to continue', choice_id: '__aurora_release__', choice_action: 'release', recommended: true },
+      { letter: 'B', name: 'Skip · Archive card', detail: 'Archives this card without running again', choice_id: '__aurora_archive__', choice_action: 'archive', recommended: false }
+    ],
+    details: ['Card: Finish Aurora QA and Desktop verification'],
+    actions: [
+      { kind: 'open_card', label: 'Open card', target: { id: 't_e626558375bc461e', gateway: 'aurora', profile: 'default', board: 'default' } },
+      { kind: 'decide', target: 'aurora', ask_id: 'ask_qa_1', card_id: 't_e626558375bc461e', session_id: 'sess-qa', choices: [] }
+    ]
+  }
+  m.sections.needs_you = [askCard]
+  const resolved = []
+  const replies = []
+  const chosen = []
+  const { container, unmount } = paint(renderModel(m, {
+    now: NOW,
+    vouched: true,
+    onChoose: (row, opt) => chosen.push([row.id, opt.choice_id, opt.choice_action]),
+    onReply: (row, note) => replies.push([row.id, note]),
+    onResolve: (row, opts) => resolved.push({ id: row.id, ...opts, prompt: buildResolvePrompt(row, { ...opts, now: NOW }) }),
+    onAction: () => {}
+  }))
+  await flush()
+
+  const article = container.querySelector('[data-ask-row="card"]')
+  assert.ok(article)
+  assert.equal(article.querySelector('[data-ask-kind]').textContent, 'ACTION NEEDED')
+  assert.equal(article.querySelector('[data-operator-release]'), null, 'no duplicate Release button when structured options exist')
+  assert.equal(article.querySelector('[data-operator-archive]'), null, 'no duplicate Archive button when structured options exist')
+  assert.equal(article.querySelector('[data-ask-reply-input]'), null, 'reply input collapsed by default')
+
+  // Click ✦ Resolve in session on the needs_you card
+  const diamond = article.querySelector('[data-resolve-in-session="t_e626558375bc461e"]')
+  assert.ok(diamond, 'needs_you card renders top-right ✦ Resolve in session button')
+  diamond.click()
+  assert.equal(resolved.length, 1)
+  assert.equal(resolved[0].section, 'needs_you')
+  assert.match(resolved[0].prompt, /Look at human-ask card t_e626558375bc461e/)
+  assert.match(resolved[0].prompt, /12 of 13 Aurora QA checks passed/)
+  assert.match(resolved[0].prompt, /Only you can: unlock MacBook screen/)
+
+  // Click "Reply with note…" -> expands InlineReplyBox -> submit note via Enter
+  const toggleBtn = article.querySelector('[data-toggle-reply-note]')
+  assert.ok(toggleBtn)
+  toggleBtn.click()
+  await flush()
+  const input = article.querySelector('[data-ask-reply-input]')
+  assert.ok(input, 'clicking Reply with note… expands InlineReplyBox')
+  const nativeSetter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set
+  nativeSetter.call(input, 'Screen unlocked on Space 1')
+  input.dispatchEvent(new window.Event('input', { bubbles: true }))
+  await flush()
+  const sendBtn = article.querySelector('[data-ask-reply-send]')
+  assert.equal(sendBtn.disabled, false)
+  sendBtn.click()
+  await flush()
+  assert.deepEqual(replies, [['t_e626558375bc461e', 'Screen unlocked on Space 1']])
+  assert.equal(article.querySelector('[data-ask-reply-input]'), null, 'reply box collapses cleanly after submit')
+
+  unmount()
+})

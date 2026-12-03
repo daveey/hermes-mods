@@ -1,5 +1,8 @@
 """Keep the desktop Node suites in CI without a private desktop checkout."""
+import os
 import re
+import subprocess
+import tempfile
 import unittest
 from fnmatch import fnmatchcase
 from pathlib import Path, PurePosixPath
@@ -85,8 +88,8 @@ class DesktopPluginCI(unittest.TestCase):
         for pattern in ('desktop-plugins/*/test*/*.test.mjs', 'plugins/**/*.test.mjs'):
             for f in ROOT.glob(pattern):
                 self.assertIn(f, globbed)
-        self.assertIn(ROOT / 'desktop-plugins/user-steps/test/decision-queue.test.mjs', globbed)
-        self.assertIn(ROOT / 'desktop-plugins/user-steps/test/kanban-question.test.mjs', globbed)
+        self.assertIn(ROOT / 'desktop-plugins/session-panel/test/direct-aurora-decide.test.mjs', globbed)
+        self.assertIn(ROOT / 'desktop-plugins/session-panel/test/health-and-resolve.test.mjs', globbed)
 
     def test_no_node_suite_hides_outside_the_ci_globs(self):
         # A *.test.mjs is collected only at exactly desktop-plugins/<n>/test(s)/ or plugins/<n>/tests/:
@@ -95,9 +98,48 @@ class DesktopPluginCI(unittest.TestCase):
         found = sorted(f.relative_to(ROOT).as_posix()
                        for pattern in ('desktop-plugins/**/*.test.mjs', 'plugins/**/*.test.mjs')
                        for f in ROOT.glob(pattern) if 'node_modules' not in f.parts)
-        self.assertIn('desktop-plugins/user-steps/test/decision-queue.test.mjs', found)
+        self.assertIn('desktop-plugins/session-panel/test/direct-aurora-decide.test.mjs', found)
         self.assertEqual(uncollected_node_tests(found, ci_node_globs(self.text)), [],
                          'move these into desktop-plugins/<n>/test/ so node-tests runs them')
+
+    def test_retired_legacy_panels_are_removed_and_marked_retired(self):
+        self.assertFalse((ROOT / 'desktop-plugins/blocked-panel').exists(),
+                         'legacy desktop-plugins/blocked-panel must remain removed')
+        self.assertFalse((ROOT / 'desktop-plugins/user-steps').exists(),
+                         'legacy desktop-plugins/user-steps must remain removed')
+        for legacy in ('blocked-panel', 'user-steps'):
+            manifest = (ROOT / 'plugins' / legacy / 'plugin.yaml').read_text(encoding='utf-8')
+            self.assertRegex(manifest, r'(?m)^retired:\s*session-panel\s*$',
+                             f'plugins/{legacy}/plugin.yaml must stay retired in favor of session-panel')
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            bin_dir = t / 'bin'
+            bin_dir.mkdir()
+            log_file = t / 'hermes.log'
+            for cmd in ('hermes', 'gitleaks'):
+                shim = bin_dir / cmd
+                shim.write_text(f'#!/usr/bin/env bash\necho "{cmd} $@" >> "{log_file}"\nexit 0\n')
+                shim.chmod(0o755)
+            home = t / 'hermes_home'
+            (home / 'plugins').mkdir(parents=True)
+            (home / 'desktop-plugins').mkdir(parents=True)
+            (home / 'plugins' / 'blocked-panel').symlink_to(ROOT / 'plugins' / 'blocked-panel')
+            (home / 'plugins' / 'user-steps').symlink_to(ROOT / 'plugins' / 'user-steps')
+            (home / 'desktop-plugins' / 'blocked-panel').symlink_to(t / 'nonexistent-bp')
+            (home / 'desktop-plugins' / 'user-steps').symlink_to(t / 'nonexistent-us')
+            (home / 'desktop-plugins' / 'dangling-old').symlink_to(t / 'nonexistent-dangling')
+            env = dict(os.environ, HERMES_HOME=str(home), PATH=f"{bin_dir}:{os.environ.get('PATH', '')}")
+            res = subprocess.run(['bash', str(ROOT / 'install.sh')], env=env, capture_output=True, text=True)
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            self.assertFalse((home / 'plugins' / 'blocked-panel').is_symlink())
+            self.assertFalse((home / 'plugins' / 'user-steps').is_symlink())
+            self.assertFalse((home / 'desktop-plugins' / 'blocked-panel').is_symlink())
+            self.assertFalse((home / 'desktop-plugins' / 'user-steps').is_symlink())
+            self.assertFalse((home / 'desktop-plugins' / 'dangling-old').is_symlink())
+            self.assertTrue((home / 'desktop-plugins' / 'session-panel').is_symlink())
+            calls = log_file.read_text()
+            self.assertIn('hermes plugins disable blocked-panel', calls)
+            self.assertIn('hermes plugins disable user-steps', calls)
 
     def test_guard_globs_come_from_the_workflow(self):
         self.assertEqual(ci_node_globs(self.text), [

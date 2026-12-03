@@ -87,7 +87,7 @@ export function renderWaitEta(eta, now, props = {}) {
 }
 
 const ID = 'session-panel'
-const VERSION = 'session-panel-v32-wait-summary'
+const VERSION = 'session-panel-v33-modern-asks'
 const str = v => (typeof v === 'string' ? v : v == null ? '' : String(v))
 // Emoji-presentation glyphs the Desktop fonts draw as tofu (a Hermes-bug title carried "⛔"); the model strips them
 // too, this covers a cached older model.
@@ -811,19 +811,12 @@ export function bodyFrame(...children) {
     children: jsxs('div', { 'data-panel-body': '', style: bodyStyle, children }) })
 }
 const emptyCoverage = state => ({ state, collapsed: false, drawn: {}, counted: {} })
-/** No rows to show: the companion stays mounted (it keeps polling for a new ask) inside a frame that paints nothing
- *  (no padding, no border) until the companion has something to draw. */
 function companionFrame(companion) {
   let queue = null
   try { queue = companion?.(emptyCoverage('empty')) } catch { return null }
-  if (!queue) return null
-  const us = typeof window !== 'undefined' ? window.__userSteps : null
-  if (typeof us?.queueVisible !== 'function' || us.queueVisible()) return bodyFrame(queue)
-  // Not a landmark: an unpainted idle frame must not announce an empty "Session status" region.
-  return jsx('div', { 'data-session-panel': '', 'data-panel-frame': 'idle', onMouseDown: keepTextSelectable, style: { ...frameStyle, borderBottom: 0, padding: 0 },
-    children: jsx('div', { 'data-panel-body': '', style: bodyStyle, children: queue }) })
+  return queue ? bodyFrame(queue) : null
 }
-function InlineReplyBox({ disabled = false, onSubmit }) {
+function InlineReplyBox({ disabled = false, autoFocus = false, onSubmit }) {
   const [text, setText] = useState('')
   const send = e => {
     e?.preventDefault?.()
@@ -835,14 +828,15 @@ function InlineReplyBox({ disabled = false, onSubmit }) {
   }
   return jsxs('div', {
     'data-ask-reply-form': '',
-    style: { display: 'flex', gap: 6, alignItems: 'center', minWidth: 0 },
+    style: { display: 'flex', gap: 6, alignItems: 'center', minWidth: 0, flex: '1 1 auto' },
     children: [
       jsx('input', {
         type: 'text',
         'data-ask-reply-input': '',
+        autoFocus,
         value: text,
         disabled,
-        placeholder: 'Reply to unblock & release…',
+        placeholder: 'Add a note to unblock & release…',
         onChange: e => setText(e.target.value),
         onKeyDown: e => {
           if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent?.isComposing) {
@@ -853,7 +847,7 @@ function InlineReplyBox({ disabled = false, onSubmit }) {
         },
         style: {
           flex: '1 1 auto', minWidth: 0, font: 'inherit', fontSize: 12, color: 'var(--foreground)',
-          background: 'transparent', border: '1px solid var(--border)', borderRadius: 6, padding: '5px 8px'
+          background: 'transparent', border: '1px solid var(--border)', borderRadius: 6, padding: '4px 8px'
         }
       }),
       jsx('button', {
@@ -861,8 +855,35 @@ function InlineReplyBox({ disabled = false, onSubmit }) {
         'data-ask-reply-send': '',
         disabled: disabled || !text.trim(),
         onClick: send,
-        style: { ...ghostBtn, fontSize: 11.5, padding: '5px 10px', whiteSpace: 'nowrap', cursor: disabled || !text.trim() ? 'default' : 'pointer' },
+        style: { ...ghostBtn, minHeight: 24, fontSize: 11.5, padding: '2px 10px', whiteSpace: 'nowrap', cursor: disabled || !text.trim() ? 'default' : 'pointer' },
         children: 'Reply & Release'
+      })
+    ]
+  })
+}
+function AskReplyDisclosure({ disabled = false, onSubmit }) {
+  const [open, setOpen] = useState(false)
+  if (!open) {
+    return jsx('button', {
+      type: 'button',
+      'data-toggle-reply-note': '',
+      disabled,
+      onClick: e => { e.stopPropagation(); if (!disabled) setOpen(true) },
+      style: { ...askLinkBtn, fontSize: 11.5, whiteSpace: 'nowrap', opacity: disabled ? 0.5 : 0.9, cursor: disabled ? 'default' : 'pointer' },
+      children: 'Reply with note…'
+    })
+  }
+  return jsxs('div', {
+    'data-ask-reply-expanded': '',
+    style: { flex: '1 1 100%', display: 'flex', gap: 6, alignItems: 'center', minWidth: 0, paddingTop: 2 },
+    children: [
+      jsx(InlineReplyBox, { disabled, autoFocus: true, onSubmit: text => { setOpen(false); onSubmit?.(text) } }),
+      jsx('button', {
+        type: 'button',
+        'data-cancel-reply-note': '',
+        onClick: e => { e.stopPropagation(); setOpen(false) },
+        style: { ...askLinkBtn, fontSize: 11.5, color: 'var(--muted-foreground)', whiteSpace: 'nowrap' },
+        children: 'Cancel'
       })
     ]
   })
@@ -941,6 +962,15 @@ export function buildResolvePrompt(row, { note = '', now = Date.now() / 1000, se
   const idPart = row?.id ? `card ${row.id} ("${title}")` : `"${title}"`
   const deferred = section === 'waiting' && isDeferredWait(row, now)
   const anom = rowAnomaly(row, section, now, deferred)
+  const trimmedNote = str(note).trim()
+  if (section === 'needs_you') {
+    const askParts = []
+    if (anom.label) askParts.push(anom.label)
+    if (plain(row?.situation)) askParts.push(plain(row.situation))
+    if (plain(row?.only_you) && plain(row.only_you) !== plain(row?.situation)) askParts.push(plain(row.only_you))
+    const ctx = askParts.length ? ` — ${askParts.join(' · ')}` : ''
+    return `Look at human-ask ${idPart}${ctx}. Check whether you or a worker can verify, unblock, or handle this directly without needing me; if so, resolve, release, or archive it now, and only re-ask via kanban_ask_human with concrete options if it genuinely requires my product/spend decision or physical device action.${trimmedNote ? `\n\nGuidance: ${trimmedNote}` : ''}`
+  }
   const b = row?.blocker
   const waited = Number.isFinite(row?.waiting_since) && row.waiting_since > 0 && row.waiting_since <= now
     ? formatClockText([{ timestamp: row.waiting_since, format: 'elapsed' }], now)
@@ -951,7 +981,6 @@ export function buildResolvePrompt(row, { note = '', now = Date.now() / 1000, se
   if (b?.target?.label) parts.push(`on ${b.kind} ${b.target.label}${b.status?.word ? ` (${b.status.word})` : ''}`)
   else if (row?.detail) parts.push(str(row.detail))
   const ctx = parts.length ? ` — ${parts.join(', ')}` : ''
-  const trimmedNote = str(note).trim()
   return `Look at ${idPart}${ctx}. Inspect its recent runs, events, and blocker, figure out why it isn't progressing, and do what you think is best (unblock, adjust scope, fix, or archive; only ask me if it needs a genuine product or spend decision).${trimmedNote ? `\n\nGuidance: ${trimmedNote}` : ''}`
 }
 
@@ -1115,63 +1144,6 @@ export function renderModel(model, { onChoose, onReply, onRetry, onAction, onRes
         onClick: () => onAction(row, { kind: 'operator_archive', target }), children: 'Archive' }, 'op-archive'),
     ]
   }
-  const askRow = (row, hidden = false) => {
-    const bound = boundAsk(row)
-    if (bound && !hidden) drawn[bound] = row.request_revision
-    const status = decisionStatus(row)
-    const auroraAction = (row.actions || []).find(isAuroraAction)
-    const enabled = option => !!onChoose && !!option.choice_id && !status?.locked && (
-      (!!auroraAction && !!(auroraAction.ask_id || auroraAction.card_id || row.ask_id || row.card_id || row.request_id))
-      || (!!row.request_id && row.actions.some(a => a.kind === 'decide' && a.owner && a.request_id === row.request_id && a.revision === row.request_revision))
-    )
-    const decision = row.options.length > 0
-    const canReply = !decision && !!onReply && !!auroraAction && !!(auroraAction.ask_id || auroraAction.card_id || row.ask_id || row.card_id || row.request_id)
-    const hasEnabledReleaseChoice = decision && row.options.some(o => enabled(o) && (o.choice_action === 'release' || o.choice_action === 'retry' || /release/i.test(str(o.name) || str(o.label))))
-    const fallbackOps = !hasEnabledReleaseChoice ? operatorButtons(row, 'needs_you') : []
-    return withMenu(row, jsxs('article', { 'data-panel-row': row.key, 'data-ask-row': row.source, 'data-ask-binding': bound || undefined,
-      style: { border: '1px solid var(--border)', borderLeft: `3px solid ${SECTION_COLOR.needs_you}`, borderRadius: 8, padding: '10px 12px', marginBottom: 8, minWidth: 0, display: 'grid', gap: 8 }, children: [
-      jsxs('div', { style: { display: 'flex', alignItems: 'baseline', gap: 8, minWidth: 0 }, children: [
-        jsx('span', { 'data-ask-kind': '', style: { fontSize: 10.5, fontWeight: 700, letterSpacing: 0.5, textTransform: 'uppercase', color: ALERT_TEXT, whiteSpace: 'nowrap' }, children: row.kind === 'overdue' ? 'Parked too long · decide' : decision ? 'Needs your decision' : 'Needs you' }),
-        // The card id is a link that opens the card, never text to retype.
-        row.id && (row.source === 'card' && ownCard(row) && onAction
-          ? jsx('button', { type: 'button', 'data-ask-card': '', 'data-card-link': '', title: 'Open card', onClick: () => onAction(row, ownCard(row)), style: { ...askLinkBtn, marginLeft: 'auto', fontSize: 10.5, fontFamily: 'var(--font-mono, ui-monospace, monospace)', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis', minWidth: 0 }, children: row.id })
-          : jsx('span', { 'data-ask-card': '', style: { ...muted, marginLeft: 'auto', fontSize: 10.5, fontFamily: 'var(--font-mono, ui-monospace, monospace)', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis', minWidth: 0 }, children: row.source === 'card' ? row.id : 'question' }))
-      ] }),
-      jsx('strong', { 'data-ask-title': '', style: { fontWeight: 600, fontSize: 14, lineHeight: 1.35, overflowWrap: 'anywhere', marginTop: -4 }, children: plain(row.title) || row.id }),
-      row.detail && jsx('div', { style: { ...modelSmall, ...muted }, children: row.detail }),
-      row.decision?.text && jsx('div', { 'data-decision-status': row.decision.request_id || '', role: 'status', style: { ...muted, overflowWrap: 'anywhere' }, children: row.decision.text }),
-      row.situation && jsx('div', { 'data-ask-situation': '', title: row.situation, style: { ...modelSmall, fontSize: 12.5, ...clamp(3) }, children: row.situation }),
-      decision && jsx('div', { 'data-ask-options': '', style: { display: 'grid', gap: 6 }, children: row.options.map(option => {
-        const rec = !!option.recommended, on = enabled(option)
-        return jsxs('button', { type: 'button', 'data-choice-letter': option.letter, ...(rec ? { 'data-recommended-row': '' } : {}), disabled: !on,
-          'aria-label': `Choose option ${option.letter}: ${option.name}`, onClick: () => onChoose?.(row, option),
-          style: { textAlign: 'left', font: 'inherit', color: 'inherit', border: `1px solid ${rec ? ACCENT_FILL : 'var(--border)'}`, borderRadius: 6, padding: '8px 10px',
-            background: rec ? `color-mix(in srgb, ${ACCENT_FILL} 9%, transparent)` : 'transparent', display: 'grid', gridTemplateColumns: '22px minmax(0,1fr) auto', columnGap: 10, alignItems: 'start', cursor: on ? 'pointer' : 'default', minWidth: 0 }, children: [
-          jsx('span', { 'data-option-badge': '', 'aria-hidden': true, style: { width: 22, height: 22, borderRadius: 999, display: 'grid', placeItems: 'center', fontSize: 11.5, fontWeight: 700, background: rec ? ACCENT_FILL : 'color-mix(in srgb, var(--foreground) 12%, transparent)', color: rec ? '#fff' : 'var(--foreground)' }, children: option.letter }),
-          jsxs('span', { style: { minWidth: 0 }, children: [
-            jsxs('span', { style: { display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }, children: [
-              jsx('strong', { 'data-option-label': '', style: { fontWeight: 600, fontSize: 13 }, children: option.name }),
-              rec && jsx('span', { style: pill(ACCENT_TEXT), children: 'Recommended' })
-            ] }),
-            jsx('span', { 'data-option-detail': '', title: option.detail, style: { display: 'block', fontSize: 12, lineHeight: 1.45, marginTop: 2, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis', color: 'var(--muted-foreground)' }, children: option.detail }),
-            rec && option.reason && jsx('span', { 'data-option-reason': '', style: { display: 'block', fontSize: 12, lineHeight: 1.45, marginTop: 3, color: ACCENT_TEXT }, children: `Why: ${option.reason}` })
-          ] }),
-          jsx('span', { 'aria-hidden': true, style: { ...ghostBtn, alignSelf: 'center', display: 'inline-flex', alignItems: 'center', ...(rec ? { background: ACCENT_FILL, borderColor: ACCENT_FILL, color: '#fff', fontWeight: 600 } : {}) }, children: `Choose ${option.letter}` })
-        ] }, option.letter)
-      }) }),
-      canReply && jsx(InlineReplyBox, { disabled: !!status?.locked, onSubmit: text => onReply(row, text) }),
-      row.only_you && jsx('div', { 'data-ask-only-you': '', style: { ...modelSmall, ...muted }, children: row.only_you }),
-      row.source === 'card' && !row.request_id && !auroraAction && decision && jsx('div', { role: 'status', style: { ...muted, fontSize: 11 }, children: 'Answer unavailable until the exact owner ask is mirrored. Open the card for details.' }),
-      status?.text && jsx('div', { role: 'status', style: { ...modelSmall, color: status.locked ? 'var(--foreground)' : ALERT_TEXT }, children: status.text }),
-      status?.locked && (onCheck || (status.auroraRetry && onRetry)) && jsxs('div', { style: { display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }, children: [
-        status.auroraRetry && onRetry && jsx('button', { type: 'button', 'data-retry-aurora': '', style: { ...ghostBtn, cursor: 'pointer' }, onClick: () => onRetry(row), children: 'Retry safely' }),
-        onCheck && jsx('button', { type: 'button', style: { ...ghostBtn, cursor: 'pointer' }, onClick: () => onCheck(row), children: status.retry ? 'Retry decision' : 'Check status' })
-      ] }),
-      (row.details?.length > 0 || row.actions.some(a => a.kind === 'open_card') || fallbackOps.length > 0) && jsxs('div', { style: { display: 'flex', alignItems: 'center', gap: 8, minWidth: 0, flexWrap: 'wrap' }, children: [
-        details(row), ...fallbackOps, ...openLinks(row)
-      ] })
-    ] }, row.key))
-  }
   const rowHealthFor = row => panelHealth?.rows?.[row?.key] || null
   const isExpanded = key => !!(expandedKeys && (typeof expandedKeys.has === 'function' ? expandedKeys.has(key) : expandedKeys.includes?.(key)))
   const isResolving = key => !!(resolvingKeys && (typeof resolvingKeys.has === 'function' ? resolvingKeys.has(key) : resolvingKeys.includes?.(key)))
@@ -1235,6 +1207,84 @@ export function renderModel(model, { onChoose, onReply, onRetry, onAction, onRes
       }, 'spark'))
     }
     return badges
+  }
+
+  const askRow = (row, hidden = false) => {
+    const bound = boundAsk(row)
+    if (bound && !hidden) drawn[bound] = row.request_revision
+    const status = decisionStatus(row)
+    const auroraAction = (row.actions || []).find(isAuroraAction)
+    const enabled = option => !!onChoose && !!option.choice_id && !status?.locked && (
+      (!!auroraAction && !!(auroraAction.ask_id || auroraAction.card_id || row.ask_id || row.card_id || row.request_id))
+      || (!!row.request_id && row.actions.some(a => a.kind === 'decide' && a.owner && a.request_id === row.request_id && a.revision === row.request_revision))
+    )
+    const decision = row.options.length > 0
+    const canReply = !!onReply && !!auroraAction && !status?.locked && !!(auroraAction.ask_id || auroraAction.card_id || row.ask_id || row.card_id || row.request_id)
+    const fallbackOps = !decision ? operatorButtons(row, 'needs_you') : []
+    const links = openLinks(row)
+    const askSection = row.kind === 'overdue' ? 'stuck' : 'needs_you'
+    const askAnom = rowAnomaly(row, askSection, now, false, rowHealthFor(row))
+    const askDiamond = resolveDiamondBtn(row, 'needs_you', askAnom)
+    const askBadges = healthBadges(row, askAnom)
+    const rawAskKind = str(row.ask_kind).toLowerCase()
+    const askBadgeLabel = row.kind === 'overdue'
+      ? 'Parked too long · decide'
+      : ['approval', 'pr_approval'].includes(rawAskKind)
+        ? 'APPROVAL'
+        : (rawAskKind === 'decision' || (decision && !['action', 'physical_step', 'user_terminal'].includes(rawAskKind)))
+          ? 'DECISION'
+          : 'ACTION NEEDED'
+    const showOnlyYou = !!row.only_you && plain(row.only_you) !== plain(row.situation)
+    const hasFooter = !!(row.details?.length > 0 || canReply || fallbackOps.length > 0 || links.length > 0)
+    return withMenu(row, jsxs('article', { 'data-panel-row': row.key, 'data-ask-row': row.source, 'data-ask-binding': bound || undefined,
+      style: { border: '1px solid var(--border)', borderLeft: `3px solid ${SECTION_COLOR.needs_you}`, borderRadius: 8, padding: '8px 10px', marginBottom: 6, minWidth: 0, display: 'grid', gap: 6, background: 'color-mix(in srgb, var(--card, transparent) 50%, transparent)' }, children: [
+      jsxs('div', { style: { display: 'flex', alignItems: 'center', gap: 6, minWidth: 0, flexWrap: 'wrap' }, children: [
+        jsx('span', { 'data-ask-kind': '', style: { fontSize: 10, fontWeight: 700, letterSpacing: 0.45, textTransform: 'uppercase', color: ALERT_TEXT, border: `1px solid color-mix(in srgb, ${ALERT_TEXT} 45%, transparent)`, background: `color-mix(in srgb, ${ALERT_TEXT} 10%, transparent)`, borderRadius: 999, padding: '1px 7px', whiteSpace: 'nowrap' }, children: askBadgeLabel }),
+        ...askBadges,
+        jsxs('span', { style: { marginLeft: 'auto', display: 'inline-flex', alignItems: 'center', gap: 6, minWidth: 0 }, children: [
+          row.id && (row.source === 'card' && ownCard(row) && onAction
+            ? jsx('button', { type: 'button', 'data-ask-card': '', 'data-card-link': '', title: 'Open card', onClick: () => onAction(row, ownCard(row)), style: { ...askLinkBtn, fontSize: 10.5, fontFamily: 'var(--font-mono, ui-monospace, monospace)', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis', minWidth: 0 }, children: row.id })
+            : jsx('span', { 'data-ask-card': '', style: { ...muted, fontSize: 10.5, fontFamily: 'var(--font-mono, ui-monospace, monospace)', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis', minWidth: 0 }, children: row.source === 'card' ? row.id : 'question' })),
+          askDiamond
+        ] })
+      ] }),
+      jsx('strong', { 'data-ask-title': '', style: { fontWeight: 600, fontSize: 13.5, lineHeight: 1.35, overflowWrap: 'anywhere' }, children: plain(row.title) || row.id }),
+      row.detail && jsx('div', { style: { ...modelSmall, ...muted }, children: row.detail }),
+      row.decision?.text && jsx('div', { 'data-decision-status': row.decision.request_id || '', role: 'status', style: { ...muted, overflowWrap: 'anywhere' }, children: row.decision.text }),
+      row.situation && jsx('div', { 'data-ask-situation': '', title: row.situation, style: { ...modelSmall, fontSize: 12, lineHeight: 1.45, ...clamp(3) }, children: row.situation }),
+      showOnlyYou && jsx('div', { 'data-ask-only-you': '', style: { fontSize: 11.5, lineHeight: 1.4, color: 'var(--muted-foreground)', padding: '3px 7px', borderRadius: 5, background: 'color-mix(in srgb, var(--foreground) 4%, transparent)', overflowWrap: 'anywhere' }, children: row.only_you }),
+      decision && jsx('div', { 'data-ask-options': '', style: { display: 'grid', gap: 5 }, children: row.options.map(option => {
+        const rec = !!option.recommended, on = enabled(option)
+        return jsxs('button', { type: 'button', 'data-choice-letter': option.letter, ...(rec ? { 'data-recommended-row': '' } : {}), disabled: !on,
+          'aria-label': `Choose option ${option.letter}: ${option.name}`, onClick: () => onChoose?.(row, option),
+          style: { textAlign: 'left', font: 'inherit', color: 'inherit', border: `1px solid ${rec ? ACCENT_FILL : 'var(--border)'}`, borderRadius: 6, padding: '6px 9px',
+            background: rec ? `color-mix(in srgb, ${ACCENT_FILL} 9%, transparent)` : 'transparent', display: 'grid', gridTemplateColumns: '20px minmax(0,1fr) auto', columnGap: 8, alignItems: 'center', cursor: on ? 'pointer' : 'default', minWidth: 0 }, children: [
+          jsx('span', { 'data-option-badge': '', 'aria-hidden': true, style: { width: 20, height: 20, borderRadius: 999, display: 'grid', placeItems: 'center', fontSize: 11, fontWeight: 700, background: rec ? ACCENT_FILL : 'color-mix(in srgb, var(--foreground) 12%, transparent)', color: rec ? '#fff' : 'var(--foreground)' }, children: option.letter }),
+          jsxs('span', { style: { minWidth: 0 }, children: [
+            jsxs('span', { style: { display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }, children: [
+              jsx('strong', { 'data-option-label': '', style: { fontWeight: 600, fontSize: 12.5 }, children: option.name }),
+              option.cost_estimate && jsx('span', { 'data-option-cost': '', style: pill('var(--muted-foreground)'), children: option.cost_estimate }),
+              rec && jsx('span', { style: pill(ACCENT_TEXT), children: 'Recommended' })
+            ] }),
+            jsx('span', { 'data-option-detail': '', title: option.detail || undefined, style: { display: option.detail ? 'block' : 'none', fontSize: 11.5, lineHeight: 1.4, marginTop: 1, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis', color: 'var(--muted-foreground)' }, children: option.detail }),
+            rec && option.reason && jsx('span', { 'data-option-reason': '', style: { display: 'block', fontSize: 11.5, lineHeight: 1.4, marginTop: 2, color: ACCENT_TEXT }, children: `Why: ${option.reason}` })
+          ] }),
+          jsx('span', { 'aria-hidden': true, style: { ...ghostBtn, minHeight: 23, padding: '1px 8px', fontSize: 11.5, alignSelf: 'center', display: 'inline-flex', alignItems: 'center', ...(rec ? { background: ACCENT_FILL, borderColor: ACCENT_FILL, color: '#fff', fontWeight: 600 } : {}) }, children: `Choose ${option.letter}` })
+        ] }, option.letter)
+      }) }),
+      row.source === 'card' && !row.request_id && !auroraAction && decision && jsx('div', { role: 'status', style: { ...muted, fontSize: 11 }, children: 'Answer unavailable until the exact owner ask is mirrored. Open the card for details.' }),
+      status?.text && jsx('div', { role: 'status', style: { ...modelSmall, color: status.locked ? 'var(--foreground)' : ALERT_TEXT }, children: status.text }),
+      status?.locked && (onCheck || (status.auroraRetry && onRetry)) && jsxs('div', { style: { display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }, children: [
+        status.auroraRetry && onRetry && jsx('button', { type: 'button', 'data-retry-aurora': '', style: { ...ghostBtn, cursor: 'pointer' }, onClick: () => onRetry(row), children: 'Retry safely' }),
+        onCheck && jsx('button', { type: 'button', style: { ...ghostBtn, cursor: 'pointer' }, onClick: () => onCheck(row), children: status.retry ? 'Retry decision' : 'Check status' })
+      ] }),
+      hasFooter && jsxs('div', { 'data-ask-footer': '', style: { display: 'flex', alignItems: 'center', gap: 10, minWidth: 0, flexWrap: 'wrap', paddingTop: 1 }, children: [
+        details(row),
+        canReply && jsx(AskReplyDisclosure, { disabled: !!status?.locked, onSubmit: text => onReply(row, text) }),
+        ...fallbackOps,
+        ...links
+      ] })
+    ] }, row.key))
   }
 
   const rowDrawer = (row, section, anom) => {
@@ -2152,15 +2202,9 @@ export function hostsQueue(route) {
   const own = panelRoute()
   return !!route?.session && route.session === own.session && (route.profile || 'default') === own.profile && (hostedScopes.get(routeKey(own)) || 0) > 0
 }
-/** The user-steps companion inside the panel body. Read at every render (the panel ticks each second), so a
- *  late-registered or hot-reloaded user-steps attaches without a reload; keyed by version, so exactly one mounts. */
-export function companionFor(coverage) {
-  try {
-    const us = typeof window !== 'undefined' ? window.__userSteps : null
-    return typeof us?.ActionQueue === 'function' ? jsx(us.ActionQueue, { coverage }, `user-steps:${str(us.version)}`) : null
-  } catch {
-    return null
-  }
+/** Legacy user-steps companion retired; session-panel renders Aurora asks directly. */
+export function companionFor() {
+  return null
 }
 export function watchPanel(route) {
   const subscriber = `panel-${Math.random().toString(36).slice(2)}-${Date.now()}`
@@ -2209,12 +2253,6 @@ export function Panel() {
     hostedScopes.set(scope, (hostedScopes.get(scope) || 0) + 1); hostingChanged()
     return () => { const n = (hostedScopes.get(scope) || 1) - 1; if (n > 0) hostedScopes.set(scope, n); else hostedScopes.delete(scope); hostingChanged() }
   }, [scope])
-  useEffect(() => {
-    if (typeof window === 'undefined') return
-    const fn = () => tick(v => v + 1)
-    window.addEventListener?.('hermes:user-steps-changed', fn)
-    return () => window.removeEventListener?.('hermes:user-steps-changed', fn)
-  }, [])
   useEffect(() => { const fn = () => tick(v => v + 1); modelSubs.add(fn); return () => modelSubs.delete(fn) }, [])
   useEffect(() => {
     const timer = setInterval(() => { if (!document.hidden) tick(v => v + 1) }, 1000)
@@ -2242,10 +2280,8 @@ export function Panel() {
   useEffect(() => { observeDecisionRender(route, model) })
   if (!route.session) return null
   if (unsupportedFeed(route)) return bodyFrame(jsx('div', { role: 'alert', 'data-session-panel-error': '',
-    children: `Session panel isn't served for profile ${route.profile || 'default'} on ${route.connectionId}: ${feeds.get(connKey(route.connectionId, route.profile)).reason}. Retry when this gateway/profile serves the session panel.` }, 'error'),
-    companionFor({ state: 'unsupported', collapsed: false, drawn: {}, counted: {} }))
-  if (!model) return bodyFrame(jsx(PendingModel, { waiting: pending?.scope !== scope || pending.waiting, onRetry: () => setRetry(v => v + 1) }, 'pending'),
-    companionFor({ state: 'loading', collapsed: false, drawn: {}, counted: {} }))
+    children: `Session panel isn't served for profile ${route.profile || 'default'} on ${route.connectionId}: ${feeds.get(connKey(route.connectionId, route.profile)).reason}. Retry when this gateway/profile serves the session panel.` }, 'error'))
+  if (!model) return bodyFrame(jsx(PendingModel, { waiting: pending?.scope !== scope || pending.waiting, onRetry: () => setRetry(v => v + 1) }, 'pending'))
   const collapsed = isCollapsed(model, readCollapsed(scope))
   const markResolving = keys => {
     setResolvingKeys(prev => { const next = new Set(prev); for (const k of keys) next.add(k); return next })
@@ -2258,7 +2294,7 @@ export function Panel() {
   }
   const panelHealth = healthCache.get(scope) || null
   const panel = renderModel(model, {
-    companion: companionFor,
+    companion: null,
     pausedLanes,
     panelHealth,
     // Cold/legacy cache has no source clock: absence of a heartbeat is not a voucher.

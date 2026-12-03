@@ -57,25 +57,24 @@ test('linked shepherd: actual reader and reducer paint the original bound Releas
  assert.equal(selected[0][1].choice_id, 'card-0')
  assert.equal(row.actions.find(a => a.kind === 'decide').owner.storedSessionId, 'session-a')
 })
-test('mounted panel owns progress during cold, failed and recovered delivery without granting decision coverage', async () => {
+test('mounted panel owns progress during cold, failed and recovered delivery without mounting retired strip or user-steps companion', async () => {
   m.resetFeedForTests()
   const route = { ...current }
   const tasks = await import('../../session-tasks/plugin.js')
-  let strip
-  const dispose = tasks.default.register({ register: c => { strip = c } })
+  const taskContribs = []
+  const dispose = tasks.default.register({ register: c => taskContribs.push(c) })
+  assert.equal(taskContribs.length, 0, 'session-tasks registers zero composer panels')
   window.__sessionPanel = { ownsProgress: m.ownsProgress, covers: m.covers }
-  window.__userSteps = { version: 'ownership-test', ActionQueue: () => React.createElement('div', { 'data-ownership-companion': '' }, 'Decision queue remains available') }
+  window.__userSteps = { version: 'ownership-test', ActionQueue: () => React.createElement('div', { 'data-ownership-companion': '' }, 'Retired companion') }
   window.hermesDesktop = { api: async ({ path }) => path.startsWith('/api/sessions/') ? { id: route.session, parent_session_id: null } : [] }
   await tasks.refresh()
   delete window.hermesDesktop
-  await paint(strip.render())
-  assert.ok(document.querySelector('[data-slot="session-tasks"]'), JSON.stringify(window.__sessionTasks.snapshot))
   assert.equal(m.ownsProgress(route), false, 'registration alone is not a mounted panel')
-  const both = () => React.createElement(React.Fragment, null, React.createElement(m.Panel), strip.render())
-  await paint(both())
+  await paint(React.createElement(m.Panel))
   try {
     assert.ok(document.querySelector('[data-hub-model-pending]'))
-    assert.equal(document.querySelector('[data-slot="session-tasks"]'), null, 'mounted cold panel suppresses legacy DOM')
+    assert.equal(document.querySelector('[data-slot="session-tasks"]'), null, 'no legacy session-tasks DOM renders')
+    assert.equal(document.querySelector('[data-ownership-companion]'), null, 'retired user-steps companion is never mounted')
     assert.equal(m.ownsProgress(route), true, 'cold/loading panel owns progress')
     assert.equal(m.covers(route), false)
     assert.equal(m.showsDecision('missing', route), false)
@@ -84,10 +83,9 @@ test('mounted panel owns progress during cold, failed and recovered delivery wit
     }
     window.hermesDesktop = { api: async () => { throw Error('404: test outage') } }
     await React.act(async () => m.feedCatchUp({ ...route, sessions: [route.session] }))
-    await paint(both())
+    await paint(React.createElement(m.Panel))
     assert.ok(document.querySelector('[data-session-panel-error]'))
-    assert.ok(document.querySelector('[data-ownership-companion]'), 'error ownership never hides the decision companion')
-    assert.equal(document.querySelector('[data-slot="session-tasks"]'), null, 'error panel suppresses legacy DOM')
+    assert.equal(document.querySelector('[data-ownership-companion]'), null, 'retired user-steps companion stays unmounted on error too')
     assert.equal(m.ownsProgress(route), true, 'delivery failure does not revive legacy progress')
     assert.equal(m.covers(route), false)
     assert.equal(m.showsDecision('missing', route), false)
@@ -95,7 +93,7 @@ test('mounted panel owns progress during cold, failed and recovered delivery wit
     delete window.hermesDesktop
     const model = publicCases.clock_reason.model
     await React.act(async () => m.ingestBundle(route.connectionId, route.profile, { session: route.session, model }))
-    await paint(both())
+    await paint(React.createElement(m.Panel))
     assert.equal(m.ownsProgress(route), true)
     assert.equal(m.covers(route), true, 'normal model coverage recovers independently')
   } finally { await paint(null); m.resetFeedForTests(); delete window.hermesDesktop; delete window.__sessionPanel; delete window.__userSteps; dispose() }
