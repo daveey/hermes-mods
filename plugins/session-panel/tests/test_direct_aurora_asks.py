@@ -270,14 +270,14 @@ def _make_reader(api, home: Path):
     return r
 
 
-def test_aurora_primary_never_imports_user_steps_and_panel_reconcile_is_noop(fake_cp, tmp_path):
+def test_aurora_primary_never_imports_user_steps_and_reconcile_is_noop(fake_cp, tmp_path):
     api = _load('_sp_direct_api_1', 'dashboard/plugin_api.py')
     # Ensure no cached user-steps module exists before check.
     for key in [k for k in sys.modules if 'user_steps' in k or 'user-steps' in k]:
         sys.modules.pop(key, None)
 
     assert not hasattr(api.CoreReaders, '_user_step_api')
-    assert api.panel_reconcile(tmp_path, 'local-sess-1', ['local-sess-1']) == []
+    assert not hasattr(api, 'panel_reconcile')
 
     readers = _make_reader(api, tmp_path)
     assert readers._use_direct_aurora_asks() is True
