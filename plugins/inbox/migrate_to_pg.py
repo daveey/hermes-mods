@@ -35,22 +35,29 @@ def backfill(home, *, apply=False):
     try:
         db.execute('BEGIN')
         remote.begin()
+        source_tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        missing_tables = set(TABLE_KEYS) - source_tables
+        if missing_tables:
+            raise RuntimeError('missing source tables: ' + ', '.join(sorted(missing_tables)))
+        # A snapshot is namespace-wide: an empty table within a nonempty
+        # namespace is divergence, NOT permission to resurrect deleted rows.
+        counts = {table: int(remote.execute(f'SELECT COUNT(*) FROM {table}').fetchone()[0])
+                  for table in TABLE_KEYS}
+        namespace_nonempty = any(counts.values())
         for table, keys in TABLE_KEYS.items():
-            if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone():
-                continue
             cols = [r[1] for r in db.execute(f'PRAGMA table_info({table})')]
             names = ','.join('"' + c + '"' for c in cols)
             key_sql = ','.join('"' + k + '"' for k in keys)
             ordering = 'rowid' if table == 'items' else key_sql
             rows = db.execute(f'SELECT {names} FROM {table} ORDER BY {ordering}').fetchall()
             source_keys = {tuple(r) for r in db.execute(f'SELECT {key_sql} FROM {table}')}
-            before = int(remote.execute(f'SELECT COUNT(*) FROM {table}').fetchone()[0])
-            if before:
+            before = counts[table]
+            if namespace_nonempty:
                 existing = [tuple(r) for r in remote.execute(f'SELECT {names} FROM {table} ORDER BY {ordering}')]
                 if existing != [tuple(r) for r in rows]:
                     raise RuntimeError(f'{table}: nonempty target differs in content or ordering; stop cutover and reconcile the fenced source snapshot')
             sql = f'INSERT INTO {table} ({names}) VALUES ({",".join("?" for _ in cols)}) ON CONFLICT DO NOTHING'
-            for offset in range(0, len(rows), 500):
+            for offset in range(0, 0 if namespace_nonempty else len(rows), 500):
                 remote.executemany(sql, rows[offset:offset+500])
             actual = [tuple(r) for r in remote.execute(f'SELECT {names} FROM {table} ORDER BY {ordering}')]
             if actual != [tuple(r) for r in rows]:
