@@ -786,6 +786,127 @@ def session_momentum(sections, rows_by_key, bundle, row_health_map=None):
     }
 
 
+_WAIT_SUMMARY_ORDER = {'DEPLOY': 0, 'PR': 1, 'CI': 2, 'READY': 3, 'TIMER': 4, 'AGENT': 5, 'CARD': 6, 'UNKNOWN': 7}
+
+
+def _short_phrase(value, limit=42):
+    s = clean(value)
+    if not s:
+        return ''
+    return s if len(s) <= limit else s[:limit - 1].rstrip() + '…'
+
+
+def session_wait_summary(sections, rows_by_key, ref_now=None):
+    """Additive at-a-glance wait summary + shortest next-wake ETA across root waiting/ready tasks.
+    Strictly structural (reads blocker, wait_eta, ready_since, parent); zero prose regex."""
+    all_keys = {v.get('key') for s in SECTIONS for v in sections.get(s) or [] if isinstance(v, dict) and v.get('key')}
+    waiting = [v for v in sections.get('waiting') or [] if isinstance(v, dict)]
+    ready = [v for v in sections.get('ready') or [] if isinstance(v, dict)]
+    pool = [('waiting', v) for v in waiting] + [('ready', v) for v in ready]
+    if not pool:
+        return None
+    roots = [(sec, v) for sec, v in pool if not v.get('parent') or v.get('parent') not in all_keys]
+    if not roots:
+        roots = pool
+    candidates = []
+    for sec, v in roots:
+        short_title = _short_phrase(v.get('title'), 38)
+        if sec == 'ready':
+            src = rows_by_key.get(v.get('key'), {})
+            ws = seconds(src.get('ready_since'))
+            candidates.append({
+                'kind': 'READY',
+                'phrase': f'free worker ({short_title})' if short_title else 'free worker',
+                'eta_at': None,
+                'eta_exact': False,
+                'waiting_since': ws if ws > 0 else None,
+                'deferred': False,
+                'url': None,
+            })
+            continue
+        b = obj(v.get('blocker'))
+        then = obj(b.get('then'))
+        if b.get('kind') == 'CARD' and then.get('kind'):
+            kind = str(then.get('kind')).upper()
+            target_label = clean(then.get('label'))
+            target = {}
+            status = obj(then.get('status'))
+        else:
+            kind = str(b.get('kind') or 'UNKNOWN').upper()
+            target = obj(b.get('target'))
+            target_label = clean(target.get('label'))
+            status = obj(b.get('status'))
+        pr_num = target.get('number')
+        if kind == 'DEPLOY':
+            base = _short_phrase(target_label, 32) or 'hub'
+            phrase = base if 'deploy' in base.lower() else f'{base} deploy'
+        elif kind == 'PR':
+            phrase = f'PR #{pr_num}' if pr_num else (_short_phrase(target_label, 36) or 'PR')
+        elif kind == 'CI':
+            if pr_num:
+                phrase = f'CI · PR #{pr_num}'
+            elif short_title:
+                phrase = f'CI · {short_title}'
+            else:
+                phrase = _short_phrase(target_label, 36) or 'CI'
+        elif kind == 'TIMER':
+            phrase = short_title or _short_phrase(target_label, 36) or 'timer'
+        elif kind == 'AGENT':
+            phrase = _short_phrase(v.get('wait_next_actor') or target_label, 38) or 'agent decision'
+        elif kind == 'CARD':
+            phrase = _short_phrase(target_label or short_title, 38) or 'upstream card'
+        else:
+            phrase = short_title or _short_phrase(target_label, 38) or 'external wait'
+        eta_at, eta_exact = None, False
+        # Never resurrect withdrawn/last_known ETAs when source evidence is stale or expired.
+        if not b.get('last_known'):
+            if kind == 'TIMER':
+                deadline = seconds(status.get('since'))
+                if deadline > 0:
+                    eta_at, eta_exact = deadline, True
+            else:
+                weta = obj(v.get('wait_eta'))
+                src_wait = obj(rows_by_key.get(v.get('key'), {}).get('wait'))
+                ws_eta = seconds(weta.get('waited_since')) or seconds(v.get('waiting_since')) or seconds(src_wait.get('waited_since'))
+                exp_s = number(weta.get('expected_s')) or number(src_wait.get('expected_s'))
+                if ws_eta > 0 and exp_s > 0:
+                    eta_at, eta_exact = ws_eta + exp_s, False
+        ws = seconds(v.get('waiting_since'))
+        waiting_since = ws if ws > 0 else None
+        base_clock = ref_now if (ref_now is not None and ref_now > 0) else waiting_since
+        deferred = bool(v.get('is_deferred')) or (
+            kind == 'TIMER' and eta_at is not None and base_clock is not None and (eta_at - base_clock) > 48 * 3600
+        )
+        raw_url = text(b.get('url'))
+        url = raw_url if raw_url.startswith(('http://', 'https://')) else None
+        candidates.append({
+            'kind': kind,
+            'phrase': phrase,
+            'eta_at': eta_at,
+            'eta_exact': eta_exact,
+            'waiting_since': waiting_since,
+            'deferred': deferred,
+            'url': url,
+        })
+    active = [c for c in candidates if not c['deferred']] or candidates
+    with_eta = [c for c in active if c['eta_at'] is not None]
+    if with_eta:
+        best = min(with_eta, key=lambda c: (c['eta_at'], _WAIT_SUMMARY_ORDER.get(c['kind'], 9)))
+    else:
+        best = min(active, key=lambda c: (_WAIT_SUMMARY_ORDER.get(c['kind'], 9), c['waiting_since'] if c['waiting_since'] is not None else float('inf')))
+    others = [c['phrase'] for c in candidates if c is not best][:5]
+    return {
+        'kind': best['kind'],
+        'label': best['phrase'],
+        'eta_at': best['eta_at'],
+        'eta_exact': best['eta_exact'],
+        'waiting_since': best['waiting_since'],
+        'more_count': max(0, len(candidates) - 1),
+        'others': others,
+        'url': best['url'],
+    }
+
+
 def panel_health(bundle, reduced):
     """Compute additive sidecar health & momentum from a bundle and its reduced PanelModel v1.
     Kept outside PanelModel v1's frozen wire shape so shadow/golden parity is untouched."""
@@ -807,9 +928,11 @@ def panel_health(bundle, reduced):
             src = rows_by_key.get(view['key']) or view
             health_by_key[view['key']] = row_health(src, view, bundle, sec)
     norm_sections = {s: list(sections.get(s) or []) for s in SECTIONS}
+    ref_now = seconds(bundle.get('computed_at')) or seconds(obj(obj(reduced).get('freshness')).get('computed_at')) or None
     return {
         'rows': health_by_key,
         'momentum': session_momentum(norm_sections, rows_by_key, bundle, health_by_key),
+        'wait_summary': session_wait_summary(norm_sections, rows_by_key, ref_now=ref_now),
     }
 
 

@@ -27,7 +27,7 @@ register('data:text/javascript,' + encodeURIComponent(`
 `))
 
 const ReactDOMClient = require('react-dom/client')
-const { renderModel, rowAnomaly, buildResolvePrompt, buildBatchResolvePrompt } = await import(resolve(here, '../plugin.js'))
+const { renderModel, rowAnomaly, buildResolvePrompt, buildBatchResolvePrompt, formatWaitSummary } = await import(resolve(here, '../plugin.js'))
 
 const NOW = 1800000000
 
@@ -230,4 +230,57 @@ test('review regressions: no double-count on needs_you+looping, no filter trap <
   await flush()
   assert.ok(res2.container.querySelector('[data-tree-node="local:default:default:t_overdue"]'), 'healthy row visible when openTotal < 4')
   res2.unmount()
+})
+
+test('header wait_summary renders when collapsed with shortest ETA, clickable PR link, overdue state, and +N more', async () => {
+  const f1 = formatWaitSummary({ kind: 'PR', label: 'PR #755', eta_at: NOW + 17 * 60, eta_exact: false, more_count: 2, others: ['hub deploy', 'retention check'], url: 'https://github.com/org/repo/pull/755' }, NOW)
+  assert.equal(f1.prefix, 'on')
+  assert.equal(f1.target, 'PR #755')
+  assert.equal(f1.timeText, '~17m left')
+  assert.equal(f1.overdue, false)
+  assert.equal(f1.moreCount, 2)
+
+  const fOver = formatWaitSummary({ kind: 'DEPLOY', label: 'hub deploy', eta_at: NOW - 12 * 60, eta_exact: false }, NOW)
+  assert.equal(fOver.timeText, 'overdue +12m')
+  assert.equal(fOver.overdue, true)
+
+  const m = sampleModel()
+  const opened = []
+  const { container, unmount } = paint(renderModel(m, {
+    now: NOW, vouched: true, collapsed: true,
+    panelHealth: {
+      rows: {},
+      wait_summary: { kind: 'PR', label: 'PR #755', eta_at: NOW + 17 * 60, eta_exact: false, more_count: 2, others: ['hub deploy'], url: 'https://github.com/org/repo/pull/755' }
+    },
+    onAction: (_row, act) => opened.push(act)
+  }))
+  await flush()
+
+  const summary = container.querySelector('[data-wait-summary="PR"]')
+  assert.ok(summary, 'wait summary visible even when panel is collapsed')
+  assert.match(summary.textContent, /PR #755/)
+  assert.match(summary.textContent, /~17m left/)
+  assert.match(summary.textContent, /\+2 more/)
+
+  const link = container.querySelector('[data-wait-summary-link]')
+  assert.ok(link)
+  link.click()
+  assert.equal(opened.length, 1)
+  assert.equal(opened[0].url, 'https://github.com/org/repo/pull/755')
+  unmount()
+
+  // READY prefix + waiting elapsed + javascript: URL rejected
+  const fReady = formatWaitSummary({ kind: 'READY', label: 'free worker (Deploy)', waiting_since: NOW - 360, url: 'javascript:alert(1)' }, NOW)
+  assert.equal(fReady.prefix, 'queued for')
+  assert.equal(fReady.timeText, 'waiting 6m')
+  assert.equal(fReady.url, null)
+
+  // Stale snapshot hides wait summary in header
+  const staleRes = paint(renderModel(m, {
+    now: NOW + 9999, vouched: false, collapsed: true,
+    panelHealth: { rows: {}, wait_summary: { kind: 'PR', label: 'PR #755', eta_at: NOW + 17 * 60 } }
+  }))
+  await flush()
+  assert.equal(staleRes.container.querySelector('[data-wait-summary]'), null)
+  staleRes.unmount()
 })
