@@ -3522,7 +3522,14 @@ export function resolveWeeklyBatchSubmit(entry, drafts, decisions) {
   return { action: targetAction, input, label, counts, missingChangeNotes }
 }
 
-function WeeklyDraftsBatchView({ store, entry, peekMessages, isPeekLoading, disabled }) {
+const WEEKLY_CHOICES = [
+  { id: 'yes', label: '✓ Yes', short: 'Yes', color: '#22c55e', tint: 5 },
+  { id: 'no', label: '✕ No', short: 'No', color: '#ef4444', tint: 4 },
+  { id: 'change', label: '✎ Change', short: 'Change', color: '#f59e0b', tint: 5 }
+]
+const WEEKLY_CHOICE_MAP = Object.fromEntries(WEEKLY_CHOICES.map(c => [c.id, c]))
+
+function WeeklyDraftsBatchView({ store, entry, peekMessages, isPeekLoading, disabled, primary, secondaryActions }) {
   const [decisions, setDecisions] = useState({})
   const [autoPeekedUid, setAutoPeekedUid] = useState('')
 
@@ -3530,8 +3537,7 @@ function WeeklyDraftsBatchView({ store, entry, peekMessages, isPeekLoading, disa
     setDecisions({})
   }, [entry.uid, entry.updated_at])
 
-  const parsed = parseWeeklyDrafts(entry, peekMessages)
-  const { intro, notes, drafts } = parsed
+  const { intro, notes, drafts } = parseWeeklyDrafts(entry, peekMessages)
 
   useEffect(() => {
     if (drafts.length === 0 && !isPeekLoading && autoPeekedUid !== entry.uid) {
@@ -3552,87 +3558,118 @@ function WeeklyDraftsBatchView({ store, entry, peekMessages, isPeekLoading, disa
     })
   }
 
-  const setChangeNote = (draftId, note) => {
-    setDecisions(prev => ({
-      ...prev,
-      [draftId]: { choice: 'change', note }
-    }))
-  }
+  const setChangeNote = (draftId, note) =>
+    setDecisions(prev => ({ ...prev, [draftId]: { choice: 'change', note } }))
 
-  const markAllYes = () => {
+  const markAll = choice => {
     const next = {}
     for (const d of drafts) {
-      if (!d.hasWarning) next[d.id] = { choice: 'yes', note: '' }
+      if (choice === 'yes' && d.hasWarning) continue
+      next[d.id] = { choice, note: '' }
     }
     setDecisions(next)
-  }
-
-  const markAllNo = () => {
-    const next = {}
-    for (const d of drafts) next[d.id] = { choice: 'no', note: '' }
-    setDecisions(next)
-  }
-
-  const clearAll = () => setDecisions({})
-
-  if (drafts.length === 0) {
-    return jsx('div', {
-      'data-slot': 'weekly-drafts-empty',
-      style: { padding: '12px 14px', borderRadius: 10, border: `1px solid ${C.border}`, fontSize: '0.8125rem', color: C.muted },
-      children: isPeekLoading
-        ? 'Loading weekly drafts…'
-        : 'No individual drafts found in this card yet. Click Peek Session or Open Working Session to inspect.'
-    })
   }
 
   const plan = resolveWeeklyBatchSubmit(entry, drafts, decisions)
   const { counts, missingChangeNotes } = plan
-  const canSubmit = !disabled && !!plan.action && (counts.yes + counts.no + counts.change) > 0 && missingChangeNotes.length === 0
+  const decidedCount = counts.yes + counts.no + counts.change
+  const hasSelection = decidedCount > 0
+  const canSubmitSelection = !disabled && !!plan.action && hasSelection && missingChangeNotes.length === 0
 
-  const toggleBtnStyle = (active, tone) => {
-    if (!active) {
-      return {
-        padding: '3px 9px',
-        borderRadius: 6,
-        border: `1px solid ${C.border}`,
-        background: 'transparent',
-        color: C.muted,
-        fontSize: '0.72rem',
-        fontWeight: 500,
-        cursor: 'pointer'
-      }
-    }
-    const colors = {
-      yes: { border: '#22c55e', bg: 'color-mix(in srgb, #22c55e 16%, transparent)', fg: '#22c55e' },
-      no: { border: '#ef4444', bg: 'color-mix(in srgb, #ef4444 16%, transparent)', fg: '#ef4444' },
-      change: { border: '#f59e0b', bg: 'color-mix(in srgb, #f59e0b 16%, transparent)', fg: '#f59e0b' }
-    }[tone]
-    return {
-      padding: '3px 9px',
-      borderRadius: 6,
-      border: `1px solid ${colors.border}`,
-      background: colors.bg,
-      color: colors.fg,
-      fontSize: '0.72rem',
-      fontWeight: 700,
-      cursor: 'pointer'
-    }
-  }
+  const renderUnifiedBar = () =>
+    jsxs('div', {
+      'data-slot': 'weekly-submit-bar',
+      style: { display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8, paddingTop: 4 },
+      children: [
+        hasSelection
+          ? jsx('button', {
+              type: 'button',
+              className: BTN,
+              'data-action': 'weekly-submit',
+              style: canSubmitSelection ? ACCENT : undefined,
+              disabled: !canSubmitSelection,
+              onClick: () => {
+                if (canSubmitSelection && plan.action) void store.act(entry.raw, plan.action, plan.input)
+              },
+              children: plan.label
+            })
+          : primary
+            ? jsx('button', {
+                type: 'button',
+                className: BTN,
+                'data-action': 'publish-primary',
+                style: ACCENT,
+                disabled,
+                onClick: () => store.runAttentionAction(entry, primary),
+                children: `${primary.label} (⏎)`
+              })
+            : null,
+        ...(secondaryActions || []).map(actItem =>
+          jsx('button', {
+            type: 'button',
+            className: BTN,
+            'data-action': `tweet-${actItem.id}`,
+            disabled,
+            onClick: () => store.runAttentionAction(entry, actItem),
+            children: actItem.label
+          }, actItem.id)
+        ),
+        jsx('button', {
+          type: 'button',
+          className: BTN,
+          'data-action': 'riff-tweet',
+          disabled,
+          onClick: () => store.openInlineInput(entry, 'riff'),
+          children: 'Riff with Hermes (r)'
+        }),
+        jsx('button', {
+          type: 'button',
+          className: BTN,
+          'data-action': 'junk-item',
+          disabled,
+          onClick: () => void store.act(entry.raw, JUNK),
+          children: 'Junk (Mute Poster)'
+        }),
+        jsx('button', {
+          type: 'button',
+          className: BTN,
+          'data-action': 'archive-item',
+          disabled,
+          onClick: () => void store.act(entry.raw, ARCHIVE),
+          children: 'Archive (⌘⇧A)'
+        }),
+        missingChangeNotes.length > 0
+          ? jsx('span', {
+              'data-slot': 'weekly-change-warning',
+              style: { fontSize: '0.75rem', color: '#f59e0b' },
+              children: `Add a change note for ${missingChangeNotes.join(', ')} to submit.`
+            })
+          : null
+      ]
+    })
 
-  const cardBorderFor = choice => {
-    if (choice === 'yes') return '#22c55e'
-    if (choice === 'no') return '#ef4444'
-    if (choice === 'change') return '#f59e0b'
-    return C.border
+  if (drafts.length === 0) {
+    return jsxs('div', {
+      'data-slot': 'weekly-drafts-batch',
+      style: { display: 'flex', flexDirection: 'column', gap: 10 },
+      children: [
+        jsx('div', {
+          'data-slot': 'weekly-drafts-empty',
+          style: { padding: '12px 14px', borderRadius: 10, border: `1px solid ${C.border}`, fontSize: '0.8125rem', color: C.muted },
+          children: isPeekLoading
+            ? 'Loading weekly drafts…'
+            : 'No individual drafts found in this card yet. Click Peek Session or Open Working Session to inspect.'
+        }),
+        renderUnifiedBar()
+      ]
+    })
   }
 
   return jsxs('div', {
     'data-slot': 'weekly-drafts-batch',
     style: { display: 'flex', flexDirection: 'column', gap: 10 },
     children: [
-      intro
-        ? jsx('div', { style: { fontSize: '0.75rem', color: C.muted }, children: intro })
-        : null,
+      intro ? jsx('div', { style: { fontSize: '0.75rem', color: C.muted }, children: intro }) : null,
       jsxs('div', {
         'data-slot': 'weekly-drafts-toolbar',
         style: {
@@ -3648,38 +3685,17 @@ function WeeklyDraftsBatchView({ store, entry, peekMessages, isPeekLoading, disa
         },
         children: [
           jsx('span', { style: { fontWeight: 600 }, children: `${counts.total} drafts` }),
-          counts.yes ? jsx('span', { style: { color: '#22c55e', fontWeight: 600 }, children: `· ${counts.yes} Yes` }) : null,
-          counts.no ? jsx('span', { style: { color: '#ef4444', fontWeight: 600 }, children: `· ${counts.no} No` }) : null,
-          counts.change ? jsx('span', { style: { color: '#f59e0b', fontWeight: 600 }, children: `· ${counts.change} Change` }) : null,
+          ...WEEKLY_CHOICES.map(c =>
+            counts[c.id] ? jsx('span', { style: { color: c.color, fontWeight: 600 }, children: `· ${counts[c.id]} ${c.short}` }, c.id) : null
+          ),
           counts.undecided ? jsx('span', { style: { color: C.muted }, children: `· ${counts.undecided} undecided` }) : null,
           jsxs('div', {
             style: { marginLeft: 'auto', display: 'flex', alignItems: 'center', gap: 6 },
             children: [
-              jsx('button', {
-                type: 'button',
-                className: BTN,
-                'data-action': 'weekly-all-yes',
-                disabled,
-                onClick: markAllYes,
-                children: 'All Yes'
-              }),
-              jsx('button', {
-                type: 'button',
-                className: BTN,
-                'data-action': 'weekly-all-no',
-                disabled,
-                onClick: markAllNo,
-                children: 'All No'
-              }),
-              (counts.yes + counts.no + counts.change) > 0
-                ? jsx('button', {
-                    type: 'button',
-                    className: BTN,
-                    'data-action': 'weekly-clear',
-                    disabled,
-                    onClick: clearAll,
-                    children: 'Clear'
-                  })
+              jsx('button', { type: 'button', className: BTN, 'data-action': 'weekly-all-yes', disabled, onClick: () => markAll('yes'), children: 'All Yes' }),
+              jsx('button', { type: 'button', className: BTN, 'data-action': 'weekly-all-no', disabled, onClick: () => markAll('no'), children: 'All No' }),
+              hasSelection
+                ? jsx('button', { type: 'button', className: BTN, 'data-action': 'weekly-clear', disabled, onClick: () => setDecisions({}), children: 'Clear' })
                 : null
             ]
           })
@@ -3691,6 +3707,8 @@ function WeeklyDraftsBatchView({ store, entry, peekMessages, isPeekLoading, disa
         children: drafts.map(d => {
           const dec = decisions[d.id] || null
           const choice = dec?.choice || null
+          const meta = WEEKLY_CHOICE_MAP[choice] || null
+          const border = meta ? meta.color : C.border
           return jsxs('div', {
             'data-slot': 'weekly-draft-row',
             'data-draft-id': d.id,
@@ -3701,16 +3719,9 @@ function WeeklyDraftsBatchView({ store, entry, peekMessages, isPeekLoading, disa
               gap: 6,
               padding: '10px 12px',
               borderRadius: 10,
-              border: `1px solid ${cardBorderFor(choice)}`,
-              borderLeft: `3px solid ${cardBorderFor(choice)}`,
-              background:
-                choice === 'yes'
-                  ? 'color-mix(in srgb, #22c55e 5%, transparent)'
-                  : choice === 'no'
-                    ? 'color-mix(in srgb, #ef4444 4%, transparent)'
-                    : choice === 'change'
-                      ? 'color-mix(in srgb, #f59e0b 5%, transparent)'
-                      : 'transparent',
+              border: `1px solid ${border}`,
+              borderLeft: `3px solid ${border}`,
+              background: meta ? `color-mix(in srgb, ${meta.color} ${meta.tint}%, transparent)` : 'transparent',
               opacity: choice === 'no' ? 0.72 : 1
             },
             children: [
@@ -3739,42 +3750,31 @@ function WeeklyDraftsBatchView({ store, entry, peekMessages, isPeekLoading, disa
                         children: counterText(d.text, 280)
                       }),
                   d.hasWarning
-                    ? jsx('span', {
-                        style: { fontSize: '0.6875rem', fontWeight: 700, color: '#f59e0b' },
-                        children: '⚠ review carefully'
-                      })
+                    ? jsx('span', { style: { fontSize: '0.6875rem', fontWeight: 700, color: '#f59e0b' }, children: '⚠ review carefully' })
                     : null,
                   jsxs('div', {
                     style: { marginLeft: 'auto', display: 'flex', alignItems: 'center', gap: 4 },
-                    children: [
-                      jsx('button', {
+                    children: WEEKLY_CHOICES.map(c => {
+                      const active = choice === c.id
+                      return jsx('button', {
                         type: 'button',
-                        'data-action': 'draft-yes',
-                        'aria-pressed': choice === 'yes' ? 'true' : 'false',
-                        style: toggleBtnStyle(choice === 'yes', 'yes'),
+                        'data-action': `draft-${c.id}`,
+                        'aria-pressed': active ? 'true' : 'false',
+                        style: {
+                          padding: '3px 9px',
+                          borderRadius: 6,
+                          border: `1px solid ${active ? c.color : C.border}`,
+                          background: active ? `color-mix(in srgb, ${c.color} 16%, transparent)` : 'transparent',
+                          color: active ? c.color : C.muted,
+                          fontSize: '0.72rem',
+                          fontWeight: active ? 700 : 500,
+                          cursor: 'pointer'
+                        },
                         disabled,
-                        onClick: () => setChoice(d.id, 'yes'),
-                        children: '✓ Yes'
-                      }),
-                      jsx('button', {
-                        type: 'button',
-                        'data-action': 'draft-no',
-                        'aria-pressed': choice === 'no' ? 'true' : 'false',
-                        style: toggleBtnStyle(choice === 'no', 'no'),
-                        disabled,
-                        onClick: () => setChoice(d.id, 'no'),
-                        children: '✕ No'
-                      }),
-                      jsx('button', {
-                        type: 'button',
-                        'data-action': 'draft-change',
-                        'aria-pressed': choice === 'change' ? 'true' : 'false',
-                        style: toggleBtnStyle(choice === 'change', 'change'),
-                        disabled,
-                        onClick: () => setChoice(d.id, 'change'),
-                        children: '✎ Change'
-                      })
-                    ]
+                        onClick: () => setChoice(d.id, c.id),
+                        children: c.label
+                      }, c.id)
+                    })
                   })
                 ]
               }),
@@ -3798,10 +3798,7 @@ function WeeklyDraftsBatchView({ store, entry, peekMessages, isPeekLoading, disa
                       }, pIdx)
                     )
                   })
-                : jsx('div', {
-                    style: { whiteSpace: 'pre-wrap', fontSize: '0.8125rem', lineHeight: 1.45 },
-                    children: d.text
-                  }),
+                : jsx('div', { style: { whiteSpace: 'pre-wrap', fontSize: '0.8125rem', lineHeight: 1.45 }, children: d.text }),
               choice === 'change'
                 ? jsx('input', {
                     type: 'text',
@@ -3818,34 +3815,8 @@ function WeeklyDraftsBatchView({ store, entry, peekMessages, isPeekLoading, disa
           }, d.id)
         })
       }),
-      notes
-        ? jsx('div', { style: { fontSize: '0.75rem', color: C.muted, whiteSpace: 'pre-wrap' }, children: notes })
-        : null,
-      jsxs('div', {
-        'data-slot': 'weekly-submit-bar',
-        style: { display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8, paddingTop: 4 },
-        children: [
-          jsx('button', {
-            type: 'button',
-            className: BTN,
-            'data-action': 'weekly-submit',
-            style: canSubmit ? ACCENT : undefined,
-            disabled: !canSubmit,
-            onClick: () => {
-              if (!canSubmit || !plan.action) return
-              void store.act(entry.raw, plan.action, plan.input)
-            },
-            children: plan.label
-          }),
-          missingChangeNotes.length > 0
-            ? jsx('span', {
-                'data-slot': 'weekly-change-warning',
-                style: { fontSize: '0.75rem', color: '#f59e0b' },
-                children: `Add a change note for ${missingChangeNotes.join(', ')} to submit.`
-              })
-            : null
-        ]
-      })
+      notes ? jsx('div', { style: { fontSize: '0.75rem', color: C.muted, whiteSpace: 'pre-wrap' }, children: notes }) : null,
+      renderUnifiedBar()
     ]
   })
 }
@@ -4184,7 +4155,9 @@ export function AttentionCardDetail({ store, entry }) {
               entry,
               peekMessages,
               isPeekLoading,
-              disabled
+              disabled,
+              primary,
+              secondaryActions: secondaryTweetActions
             })
           : hasThread
             ? jsx(SocialCardView, {
@@ -4312,71 +4285,73 @@ export function AttentionCardDetail({ store, entry }) {
               ]
             })
           : null,
-        jsxs('div', {
-          style: { display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8 },
-          children: [
-            primary
-              ? jsx('button', {
+        !isWeeklyBatch
+          ? jsxs('div', {
+              style: { display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8 },
+              children: [
+                primary
+                  ? jsx('button', {
+                      type: 'button',
+                      className: BTN,
+                      'data-action': 'publish-primary',
+                      style: ACCENT,
+                      disabled,
+                      onClick: () => store.runAttentionAction(entry, primary),
+                      children: `${primary.label} (⏎)`
+                    })
+                  : null,
+                ...secondaryTweetActions.map(actItem =>
+                  jsx('button', {
+                    type: 'button',
+                    className: BTN,
+                    'data-action': `tweet-${actItem.id}`,
+                    disabled,
+                    onClick: () => store.runAttentionAction(entry, actItem),
+                    children: actItem.label
+                  }, actItem.id)
+                ),
+                entry.kind === 'inbox'
+                  ? jsx('button', {
+                      type: 'button',
+                      className: BTN,
+                      'data-action': 'edit-tweet',
+                      disabled,
+                      onClick: () => store.openInlineInput(entry, 'edit'),
+                      children: 'Edit & Post (e)'
+                    })
+                  : null,
+                jsx('button', {
                   type: 'button',
                   className: BTN,
-                  'data-action': 'publish-primary',
-                  style: ACCENT,
+                  'data-action': 'riff-tweet',
+                  style: entry.kind === 'social_session' ? ACCENT : undefined,
                   disabled,
-                  onClick: () => store.runAttentionAction(entry, primary),
-                  children: `${primary.label} (⏎)`
-                })
-              : null,
-            ...secondaryTweetActions.map(actItem =>
-              jsx('button', {
-                type: 'button',
-                className: BTN,
-                'data-action': `tweet-${actItem.id}`,
-                disabled,
-                onClick: () => store.runAttentionAction(entry, actItem),
-                children: actItem.label
-              }, actItem.id)
-            ),
-            entry.kind === 'inbox' && !isWeeklyBatch
-              ? jsx('button', {
-                  type: 'button',
-                  className: BTN,
-                  'data-action': 'edit-tweet',
-                  disabled,
-                  onClick: () => store.openInlineInput(entry, 'edit'),
-                  children: 'Edit & Post (e)'
-                })
-              : null,
-            jsx('button', {
-              type: 'button',
-              className: BTN,
-              'data-action': 'riff-tweet',
-              style: entry.kind === 'social_session' ? ACCENT : undefined,
-              disabled,
-              onClick: () => store.openInlineInput(entry, 'riff'),
-              children: 'Riff with Hermes (r)'
-            }),
-            entry.kind === 'inbox'
-              ? jsx('button', {
-                  type: 'button',
-                  className: BTN,
-                  'data-action': 'junk-item',
-                  disabled,
-                  onClick: () => void store.act(entry.raw, JUNK),
-                  children: 'Junk (Mute Poster)'
-                })
-              : null,
-            entry.kind === 'inbox'
-              ? jsx('button', {
-                  type: 'button',
-                  className: BTN,
-                  'data-action': 'archive-item',
-                  disabled,
-                  onClick: () => void store.act(entry.raw, ARCHIVE),
-                  children: 'Archive (⌘⇧A)'
-                })
-              : null
-          ]
-        })
+                  onClick: () => store.openInlineInput(entry, 'riff'),
+                  children: 'Riff with Hermes (r)'
+                }),
+                entry.kind === 'inbox'
+                  ? jsx('button', {
+                      type: 'button',
+                      className: BTN,
+                      'data-action': 'junk-item',
+                      disabled,
+                      onClick: () => void store.act(entry.raw, JUNK),
+                      children: 'Junk (Mute Poster)'
+                    })
+                  : null,
+                entry.kind === 'inbox'
+                  ? jsx('button', {
+                      type: 'button',
+                      className: BTN,
+                      'data-action': 'archive-item',
+                      disabled,
+                      onClick: () => void store.act(entry.raw, ARCHIVE),
+                      children: 'Archive (⌘⇧A)'
+                    })
+                  : null
+              ]
+            })
+          : null
       ]
     })
   } else {
