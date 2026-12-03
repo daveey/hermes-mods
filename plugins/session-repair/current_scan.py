@@ -528,11 +528,24 @@ def integrated_diagnose(e, source, wanted, now, *, clock=None):
             continue
         module = rule_module(name)
         current = clock() if clock is not None else now
+        if (name == 'producer_rules' and e.card['status'] == 'scheduled'
+                and len(e.waits) == 1 and e.waits[0].get('kind') in ('clock', 'timer')):
+            # Pure clocks belong exclusively to BS-overdue-wake, not the
+            # external producer module. Validate that exclusion, rather than
+            # laundering a malformed producer as an irrelevant clock.
+            chronology(e, current)
+            clock_wait(e, current)
+            continue
         rows, refusal_reason = module.diagnose(e, source, wanted & selected, current, clock=clock)
         if (not isinstance(rows, list) or refusal_reason is not None and not isinstance(refusal_reason, str)
                 or any(not isinstance(row, dict) or row.get('id') not in selected
                        or row.get('fix', {}).get('commands') != [] for row in rows)):
             raise EvidenceUnavailable('malformed or authoritative rule result: ' + name)
+        if refusal_reason and refusal_reason.startswith('producer_evidence_unavailable: '):
+            # The producer module uses its declared refusal channel for a
+            # malformed/uninterpretable episode. This is failed qualification,
+            # not a healthy negative that lets an earlier finding survive.
+            raise EvidenceUnavailable(refusal_reason)
         found.extend(rows)
         if refusal_reason:
             reasons.append(refusal_reason)
