@@ -8,10 +8,12 @@ from __future__ import annotations
 import argparse
 import importlib.util
 import json
+import sys
 from pathlib import Path
 
 store_spec = importlib.util.spec_from_file_location('_inbox_migration_store', Path(__file__).with_name('store.py'))
 store = importlib.util.module_from_spec(store_spec)
+sys.modules[store_spec.name] = store
 store_spec.loader.exec_module(store)
 bridge = store.Inbox._pg_bridge()
 TABLE_KEYS = {'items': ('session_id',), 'unmutes': ('poster',),
