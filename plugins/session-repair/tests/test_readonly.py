@@ -109,7 +109,8 @@ def test_every_file_connection_used_for_owner_discovery_refuses_writes(store, mo
         assert observed, 'the actual reader must open the real file, not a fixture facade'
         checked = 0
         for target, uri, conn in observed:
-            assert uri and '?mode=ro' in target
+            from urllib.parse import parse_qs, urlsplit
+            assert uri and parse_qs(urlsplit(target).query).get('mode') == ['ro']
             try:
                 conn.execute('SELECT 1')
             except sqlite3.ProgrammingError:
