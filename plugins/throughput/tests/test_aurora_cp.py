@@ -189,3 +189,41 @@ def test_value_scorer_aurora_primary_enables_aurora_config(tmp_path, monkeypatch
     monkeypatch.setenv("HERMES_CONTROL_PLANE_TOKEN", "env-tok")
     monkeypatch.setenv("HERMES_CONTROL_PLANE_URL", "http://127.0.0.1:9877")
     assert value_scorer.aurora_config(tmp_path) == ("http://127.0.0.1:9877", "env-tok")
+
+
+def test_request_json_etag_304_roundtrip():
+    import io
+    from urllib.error import HTTPError
+
+    mod = _load_aurora_cp()
+    seen_headers = []
+
+    class _Resp:
+        def __init__(self, body, etag):
+            self._body = body
+            self.headers = {"ETag": etag}
+
+        def read(self):
+            return self._body
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    def fake_urlopen(req, timeout=5.0):
+        inm = req.headers.get("If-none-match") or req.headers.get("If-None-Match")
+        seen_headers.append(inm)
+        if inm == '"etag-w1"':
+            raise HTTPError(req.full_url, 304, "Not Modified", {"ETag": '"etag-w1"'}, io.BytesIO(b""))
+        return _Resp(b'{"workers":[{"worker_id":"w1"}]}', '"etag-w1"')
+
+    mod["urlopen"] = fake_urlopen
+    r1 = mod["get"]("http://127.0.0.1:19999", "tok-etag", "/v1/workers")
+    assert r1 == {"workers": [{"worker_id": "w1"}]}
+    r1["workers"].append({"worker_id": "mutated"})
+
+    r2 = mod["get"]("http://127.0.0.1:19999", "tok-etag", "/v1/workers")
+    assert r2 == {"workers": [{"worker_id": "w1"}]}
+    assert seen_headers == [None, '"etag-w1"']

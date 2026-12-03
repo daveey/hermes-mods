@@ -1938,6 +1938,8 @@ def _loop(stop: threading.Event, root: Path) -> None:
                 host = host[len("hermes-"):]
             return host or "local"
 
+        _known_cache: list[Any] = [0.0, None]
+
         def _known() -> Optional[set[str]]:
             try:
                 from hermes_cli import kanban_worker_node
@@ -1947,6 +1949,9 @@ def _loop(stop: threading.Event, root: Path) -> None:
                     return names
             except Exception:
                 pass
+            now_m = time.monotonic()
+            if _known_cache[1] is not None and (now_m - _known_cache[0]) < 60.0:
+                return set(_known_cache[1])
             try:
                 cfg = _AURORA_CP["config"](root, enable_keys=("HERMES_AURORA_PRIMARY", *_AURORA_CP["DEFAULT_ENABLE_KEYS"]))
                 if cfg is not None:
@@ -1955,6 +1960,8 @@ def _loop(stop: threading.Event, root: Path) -> None:
                     if isinstance(workers, list):
                         names = {str(r["worker_id"]) for r in workers if isinstance(r, dict) and r.get("worker_id")}
                         if names:
+                            _known_cache[0] = now_m
+                            _known_cache[1] = frozenset(names)
                             return names
             except Exception:
                 pass

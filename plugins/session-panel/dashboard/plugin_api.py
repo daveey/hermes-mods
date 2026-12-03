@@ -1713,13 +1713,35 @@ class CoreReaders:
         base_url, token = cfg
         status_set = set(statuses)
         include_terminal = bool(status_set & {'done', 'archived', 'cancelled'})
+        unique_ids = [str(sid) for sid in ids if sid]
+        if not unique_ids:
+            return []
+        cards_by_sid = None
+        if not include_terminal:
+            now_m = time.monotonic()
+            cached = getattr(self, '_aurora_open_cards_cache', None)
+            if cached is not None and cached[0] == base_url and (now_m - cached[1]) < 3.0:
+                open_cards = cached[2]
+            else:
+                open_cards = list(cp['list_cards'](base_url, token, include_terminal=False, limit=500, timeout=5.0))
+                self._aurora_open_cards_cache = (base_url, now_m, open_cards)
+            if len(open_cards) < 500:
+                sid_set = set(unique_ids)
+                cards_by_sid = {sid: [] for sid in unique_ids}
+                for card in open_cards:
+                    osid = str(card.get('owning_session_id') or '')
+                    if osid in sid_set:
+                        cards_by_sid[osid].append(card)
         out = []
         seen = set()
-        for sid in ids:
-            if not sid:
-                continue
-            for card in cp['list_cards'](base_url, token, owning_session_id=str(sid),
-                                         include_terminal=include_terminal, limit=200, timeout=5.0):
+        for sid in unique_ids:
+            card_iter = (
+                cards_by_sid[sid]
+                if cards_by_sid is not None
+                else cp['list_cards'](base_url, token, owning_session_id=sid,
+                                      include_terminal=include_terminal, limit=200, timeout=5.0)
+            )
+            for card in card_iter:
                 cid = str(card.get('id') or '')
                 if not cid or cid in seen:
                     continue
@@ -1730,7 +1752,7 @@ class CoreReaders:
                 row = dict(card)
                 row.setdefault('board', board)
                 row.setdefault('key', f'{board}/{cid}')
-                row.setdefault('session_id', str(sid))
+                row.setdefault('session_id', sid)
                 row.setdefault('via', 'owner')
                 out.append(row)
         return out

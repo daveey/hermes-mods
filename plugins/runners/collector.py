@@ -180,11 +180,39 @@ def initialize(store):
         store.connection.execute('CREATE TABLE IF NOT EXISTS collector_request_keys (key TEXT PRIMARY KEY, targets TEXT NOT NULL, collection_id TEXT NOT NULL, created REAL NOT NULL)')
 
 
+AURORA_BUDGET_FLUSH_INTERVAL_S = 30.0
+_BUDGET_LOW_REMAINING_THRESHOLD = 100
+
+
+def _budget_needs_immediate_flush(prev_state, new_state):
+    """Return True when ``new_state`` records a real error, backoff, or low-quota transition."""
+    if not isinstance(prev_state, dict) or not isinstance(new_state, dict):
+        return True
+    for key, cur in new_state.items():
+        if key == '@global-hourly-attempts' or not isinstance(cur, dict):
+            continue
+        prev = prev_state.get(key)
+        if not isinstance(prev, dict):
+            if cur.get('cause') is not None or (cur.get('failures') or 0) > 0:
+                return True
+            continue
+        if cur.get('cause') is not None and cur.get('cause') != prev.get('cause'):
+            return True
+        if (cur.get('failures') or 0) > (prev.get('failures') or 0):
+            return True
+        rem = cur.get('remaining')
+        prev_rem = prev.get('remaining')
+        if isinstance(rem, int) and rem <= _BUDGET_LOW_REMAINING_THRESHOLD and (
+                prev_rem is None or rem < prev_rem):
+            return True
+    return False
+
+
 class Collector:
     def __init__(self, store, config, adapter, *, clock=time.time, host_probe=None,
                  max_scopes=16, tick_budget=20, monotonic=time.monotonic,
                  job_repositories=None, max_job_scopes=2, repair_service=None,
-                 retire_after=RETIRE_AFTER):
+                 retire_after=RETIRE_AFTER, budget_flush_interval_s=None):
         self.store, self.config, self.adapter, self.clock = store, config, adapter, clock
         if type(retire_after) not in (int, float) or retire_after <= 0:
             raise ValueError('invalid_retire_after')
@@ -192,6 +220,17 @@ class Collector:
         self.repair_service = repair_service
         self._repair_checked_at = None
         self._pruned_at = None
+        if budget_flush_interval_s is None:
+            self.budget_flush_interval_s = (
+                AURORA_BUDGET_FLUSH_INTERVAL_S if getattr(store, 'is_aurora', False) else 0.0
+            )
+        else:
+            self.budget_flush_interval_s = max(0.0, float(budget_flush_interval_s))
+        self._last_budget_payload = None
+        self._last_budget_state = None
+        self._last_budget_flush_at = None
+        self._pending_budget_payload = None
+        self._pending_budget_state = None
         if type(max_scopes) is not int or max_scopes < 1 or tick_budget <= 0:
             raise ValueError('invalid_collection_budget')
         self.max_scopes, self.tick_budget, self.monotonic = max_scopes, tick_budget, monotonic
@@ -207,8 +246,13 @@ class Collector:
         initialize(store)
         if getattr(store, 'is_aurora', False):
             budget_payload = store.cp.get_cache('provider_budget').get('payload')
-            if budget_payload and hasattr(adapter, 'restore_state'):
-                adapter.restore_state(json.loads(budget_payload))
+            if budget_payload:
+                parsed_budget = json.loads(budget_payload)
+                self._last_budget_state = deepcopy(parsed_budget)
+                self._last_budget_payload = json.dumps(parsed_budget, sort_keys=True)
+                self._last_budget_flush_at = self.monotonic()
+                if hasattr(adapter, 'restore_state'):
+                    adapter.restore_state(parsed_budget)
             cached_payload = store.cp.get_cache('snapshot').get('payload')
             cached = (cached_payload,) if cached_payload else None
         else:
@@ -236,13 +280,57 @@ class Collector:
         if hasattr(adapter, 'state_sink'):
             adapter.state_sink = self._save_budget
 
+    def _flush_pending_budget(self, *, force=False):
+        if not getattr(self.store, 'is_aurora', False) or self._pending_budget_payload is None:
+            return
+        if self._pending_budget_payload == self._last_budget_payload:
+            self._pending_budget_payload = None
+            self._pending_budget_state = None
+            return
+        now_m = self.monotonic()
+        if not force and self._last_budget_flush_at is not None and (
+                now_m - self._last_budget_flush_at) < self.budget_flush_interval_s:
+            return
+        self.store.cp.put_cache('provider_budget', self._pending_budget_payload)
+        self._last_budget_payload = self._pending_budget_payload
+        self._last_budget_state = self._pending_budget_state
+        self._last_budget_flush_at = now_m
+        self._pending_budget_payload = None
+        self._pending_budget_state = None
+
     def _save_budget(self, state):
         if getattr(self.store, 'is_aurora', False):
-            payload = json.dumps(state)
+            payload = json.dumps(state, sort_keys=True)
             if self.store._depth > 0:
-                self.store._tx_cache['provider_budget'] = payload
-            else:
+                if payload != self._last_budget_payload:
+                    self.store._tx_cache['provider_budget'] = payload
+                    self._last_budget_payload = payload
+                    self._last_budget_state = deepcopy(state)
+                    self._last_budget_flush_at = self.monotonic()
+                self._pending_budget_payload = None
+                self._pending_budget_state = None
+                return
+            if payload == self._last_budget_payload:
+                self._pending_budget_payload = None
+                self._pending_budget_state = None
+                return
+            now_m = self.monotonic()
+            interval = self.budget_flush_interval_s
+            due = (
+                self._last_budget_flush_at is None
+                or interval <= 0
+                or (now_m - self._last_budget_flush_at) >= interval
+            )
+            if due or _budget_needs_immediate_flush(self._last_budget_state, state):
                 self.store.cp.put_cache('provider_budget', payload)
+                self._last_budget_payload = payload
+                self._last_budget_state = deepcopy(state)
+                self._last_budget_flush_at = now_m
+                self._pending_budget_payload = None
+                self._pending_budget_state = None
+            else:
+                self._pending_budget_payload = payload
+                self._pending_budget_state = deepcopy(state)
             return
         with self.store.transaction():
             self.store.connection.execute(
@@ -344,9 +432,11 @@ class Collector:
         # progress. Provider request budgets deliberately are NOT rolled back:
         # those requests happened even when persistence failed.
         previous = deepcopy((self.host_results, self.scope_results, self.refresh_progress, self.job_results, self.next_scope_lane))
+        tick_failed = False
         try:
             snapshot = self._tick()
         except BaseException:
+            tick_failed = True
             self.host_results, self.scope_results, self.refresh_progress, self.job_results, self.next_scope_lane = previous
             raise
         finally:
@@ -354,6 +444,7 @@ class Collector:
             # failed. This does not persist credentials or ETag response caches.
             if hasattr(self.adapter, 'export_state') and not hasattr(self.adapter, 'state_sink'):
                 self._save_budget(self.adapter.export_state())
+            self._flush_pending_budget(force=tick_failed)
         if self.repair_service is not None:
             self.repair_service.reconcile_verifications()
         # Existing retention policy (Store.prune); hourly, after a committed tick.
