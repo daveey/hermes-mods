@@ -1250,7 +1250,7 @@ export function Runners({ ctx }) {
     h(PopoverTrigger, { asChild: true },
       h('button', { type: 'button', className: BAR, 'data-slot': 'runners-chip', 'aria-label': `Show runners: ${label}`, title },
         s && (s.tone === 'bad' || s.tone === 'warn') ? h(StatusDot, { tone: s.tone }) : null,
-        s ? h(PipChip, { groups })
+        s ? (groups.length ? h(PipChip, { groups }) : h('span', null, 'Workers 0'))
           : h('span', null, label))),
     h(PopoverContent, {
       side: 'top', align: 'end', sticky: 'always', 'aria-label': 'Runners',
