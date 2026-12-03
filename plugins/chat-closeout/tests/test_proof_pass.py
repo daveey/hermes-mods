@@ -1,5 +1,6 @@
 """Sidebar waiting pass cost: one pass reuses its reads (one state.db connection, one read-only SessionDB, one
 compression-tip lookup per chat) and proves exactly what per-proof opens proved."""
+import contextlib
 import sqlite3
 import sys
 import types
@@ -7,19 +8,15 @@ import types
 import pytest
 from test_closeout import plugin, core
 
-hermes_state = pytest.importorskip('hermes_state')
+pytest.importorskip('persistence_assembly')
+from store_fixture import create_store
 
 
 @pytest.fixture
 def world(tmp_path, monkeypatch):
     """state.db with a compressed chat (root -> tip) whose tip answered t_acked's notice; counts every open."""
     monkeypatch.setenv('HERMES_HOME', str(tmp_path))
-    db = hermes_state.SessionDB(db_path=tmp_path / 'state.db')
-    db.create_session('root', source='cli')
-    db.end_session('root', 'compression')
-    db.create_session('tip', source='cli', parent_session_id='root')
-    db.create_session('plain', source='cli')
-    db.close()
+    create_store(tmp_path, ('plain',), compressed=True)
     with sqlite3.connect(tmp_path / 'state.db') as conn:
         cols = {r[1] for r in conn.execute('PRAGMA table_info(messages)')}
         assert {'display_kind', 'finish_reason', 'tool_calls', 'active'} <= cols
@@ -30,24 +27,25 @@ def world(tmp_path, monkeypatch):
                          'VALUES (?,?,?,?,?,1)', (sid, role, text, at, finish))
     monkeypatch.setattr(plugin, 'state_dbs', lambda: [tmp_path / 'state.db'])
 
-    real_db, real_connect = hermes_state.SessionDB, core.ro_connect
+    assembly = pytest.importorskip('persistence_assembly')
+    real_reader, real_connect = assembly.open_persistence_reader, core.ro_connect
     opens = {'sessiondb': [], 'connect': 0}
 
-    class Spy(real_db):
-        def __init__(self, db_path=None, read_only=False):
-            super().__init__(db_path=db_path or tmp_path / 'state.db', read_only=read_only)
-            self.closed = False
-            opens['sessiondb'].append(self)
-
-        def close(self):
-            self.closed = True
-            super().close()
+    @contextlib.contextmanager
+    def tracked_reader(*args, **kwargs):
+        record = types.SimpleNamespace(read_only=True, closed=False)
+        opens['sessiondb'].append(record)
+        try:
+            with real_reader(*args, **kwargs) as store:
+                yield store
+        finally:
+            record.closed = True
 
     def connect(path, *a, **kw):
         opens['connect'] += 1
         return real_connect(path, *a, **kw)
 
-    monkeypatch.setattr(hermes_state, 'SessionDB', Spy)
+    monkeypatch.setattr(assembly, 'open_persistence_reader', tracked_reader)
     monkeypatch.setattr(core, 'ro_connect', connect)
     return opens
 
@@ -86,28 +84,8 @@ def test_the_waiting_source_runs_its_pass_inside_one_proof_pass(world, tmp_path,
 
     monkeypatch.setattr(plugin, 'ledger', lambda: led)
     monkeypatch.setattr(core, 'pending_closeouts', pending)
-    monkeypatch.setattr(plugin, 'hub_db_path', lambda: None)  # no replica: only the state.db is opened
     monkeypatch.delenv('CHAT_CLOSEOUT_OFF', raising=False)
     monkeypatch.delitem(plugin._state, 'waiting_cache', raising=False)
     assert plugin.waiting_source() == {'root': ['t_acked']}
     assert seen == [True] and world['connect'] == 1 and len(world['sessiondb']) == 1
     assert world['sessiondb'][0].closed and plugin._pass_local.res is None
-
-
-def test_remote_cards_take_the_origin_rows_from_cores_cached_projection(tmp_path, monkeypatch):
-    import hermes_constants
-    (tmp_path / 'kanban').mkdir()
-    (tmp_path / 'kanban' / 'origin-ledger.db').write_bytes(b'')
-    monkeypatch.setattr(hermes_constants, 'get_hermes_home', lambda: tmp_path)
-    released = {'key': 'gw/p/b/t_released', 'via': 'origin', 'unfinished': False}
-    open_row = {'key': 'gw/p/b/t_open', 'via': 'origin', 'unfinished': True}
-    legacy = {'key': 'gw/b/t_legacy', 'via': 'shepherd'}
-    ksa = types.SimpleNamespace(
-        remote_links_and_origin_rows=lambda: ([legacy, open_row], [released, open_row]),
-        _remote_links=lambda: pytest.fail('cards come with the rows'))
-    monkeypatch.setitem(sys.modules, 'hermes_cli.kanban_session_activity', ksa)
-    import hermes_cli
-    monkeypatch.setattr(hermes_cli, 'kanban_session_activity', ksa, raising=False)
-    import hermes_cli.kanban_origin_ledger as ledger
-    monkeypatch.setattr(ledger, 'project', lambda *a, **k: pytest.fail('no second ledger projection'))
-    assert plugin.remote_cards() == [legacy, released, open_row]

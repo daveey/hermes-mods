@@ -22,8 +22,6 @@ logger = logging.getLogger("chat_closeout")
 
 # A card the chat no longer waits on for work: finished, or parked on a human.
 DONE_STATUSES = ("done", "archived")
-HUMAN_STATUSES = ("review",)
-HUMAN_BLOCK_KINDS = (None, "", "needs_input", "capability")
 USER_QUIET_S = 300.0          # skip a wake while the user typed in the chat this recently
 MAX_WAKES_PER_HOUR = 2        # hard cap per chat, whatever the cards do
 STALE_S = 1800.0              # watchdog: unseen results / missing close-out older than this
@@ -53,12 +51,24 @@ def ro_connect(path: Path, timeout: float = 2.0, *, check_same_thread: bool = Tr
             c = open_ro(Path(path), check_same_thread=check_same_thread)
             c.row_factory = sqlite3.Row
             return c
+    uri = path.resolve().as_uri()
+    c = None
     try:
-        c = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=timeout, check_same_thread=check_same_thread)
-        c.execute("select 1 from sqlite_master limit 1")
+        c = sqlite3.connect(f"{uri}?mode=ro", uri=True, timeout=timeout, check_same_thread=check_same_thread)
+        c.execute("SELECT 1 FROM sqlite_master LIMIT 1").close()
     except sqlite3.OperationalError:
-        c = sqlite3.connect(f"file:{path}?mode=rw", uri=True, timeout=timeout, check_same_thread=check_same_thread)
-        c.execute("PRAGMA query_only=ON")
+        if c is not None:
+            c.close()
+        c = sqlite3.connect(f"{uri}?mode=rw", uri=True, timeout=timeout, check_same_thread=check_same_thread)
+        try:
+            c.execute("PRAGMA query_only=ON").close()
+        except sqlite3.Error:
+            c.close()
+            raise
+    except sqlite3.Error:
+        if c is not None:
+            c.close()
+        raise
     c.row_factory = sqlite3.Row
     return c
 
@@ -147,14 +157,6 @@ def _unregister_generation_hook() -> None:
             unregister(hook)
 
 
-def _shared_reader():
-    try:
-        from hermes_cli import kanban_session_activity
-    except ImportError:
-        return None
-    return getattr(kanban_session_activity, "cached_ro", None)
-
-
 def _deleted_generation_error(message: str) -> sqlite3.OperationalError:
     try:
         from hermes_cli.kanban_generation import DeletedWalGenerationError
@@ -164,13 +166,13 @@ def _deleted_generation_error(message: str) -> sqlite3.OperationalError:
 
 
 class _StructuralReads:
-    """Per-generation structural memo, borrowing core's process-wide reader when available.
+    """Per-generation structural memo for local read-only observers.
 
     Cache only successful structural reads, never health or clock-derived decisions. No read transaction
     survives a call. A pre-read revision is rechecked after the read, so a concurrent commit cannot label
     old data with a newer revision. File, connection and WAL identity fence replacement/reopening.
 
-    Older cores use private observers. Each entry is ``(identity, conn, cached, lock, shm, last_used)``;
+    Each entry is ``(identity, conn, cached, lock, shm, last_used)``;
     a connection is used and closed only under its own lock. Idle observers expire after 300 s and
     unload permanently retires the pool. Eviction never waits on a borrowed observer.
     """
@@ -181,7 +183,6 @@ class _StructuralReads:
 
     def __init__(self):
         self.entries = OrderedDict()
-        self._shared = OrderedDict()
         self._closed = False
         self._timer = None
         self._lock = threading.Lock()
@@ -203,7 +204,6 @@ class _StructuralReads:
         with self._lock:
             entries = list(self.entries.values())
             self.entries.clear()
-            self._shared.clear()
             if self._timer is not None:
                 self._timer.cancel()
                 self._timer = None
@@ -322,9 +322,6 @@ class _StructuralReads:
         with self._lock:
             if self._closed:
                 raise OSError("chat-closeout reader is unloaded")
-        shared = _shared_reader()
-        if shared is not None:
-            return self._borrowed_read(shared, path, key, query)
         try:
             for _ in range(self._ATTEMPTS):
                 entry = self._current(path, board)
@@ -348,36 +345,6 @@ class _StructuralReads:
             return query(conn)
         finally:
             conn.close()
-
-    def _borrowed_read(self, shared, path, key, query):
-        # Core owns the lifetime and the exclusive lock, including across plugin reloads.
-        # Never close a borrowed connection or keep a cursor/transaction beyond this body.
-        with shared(Path(path)) as conn:
-            identity, shm = self.identity(path), _shm_identity(path)
-            with self._lock:
-                if self._closed:
-                    # Lifecycle refusal is not a SQLite failure: cached_ro evicts on
-                    # sqlite3.Error, which would close another consumer's reader.
-                    raise OSError("chat-closeout reader is unloaded")
-                entry = self._shared.get(path)
-                # data_version is connection-relative: the same inode/revision on a new
-                # connection is NOT a cache hit. Holding the object prevents id reuse.
-                if entry is None or entry[0] != identity or entry[1] is not conn or entry[4] != shm:
-                    entry = (identity, conn, OrderedDict(), None, shm)
-                    self._shared[path] = entry
-                self._shared.move_to_end(path)
-                while len(self._shared) > self.MAX_DATABASES:
-                    self._shared.popitem(last=False)
-            factory = conn.row_factory
-            try:
-                conn.row_factory = sqlite3.Row
-                return self._read(path, entry, key, query)
-            except Exception:
-                with self._lock:
-                    self._shared.pop(path, None)
-                raise
-            finally:
-                conn.row_factory = factory
 
     def _read(self, path, entry, key, query):
         """Caller holds ``entry[3]``."""
@@ -429,7 +396,7 @@ def card_key(card: dict[str, Any]) -> str:
 
 
 # What settlement reads (is_settled, reconcile_done, the close-out key): a light read returns only these.
-SETTLE_FIELDS = ("id", "status", "block_kind", "completed_at", "board")
+SETTLE_FIELDS = ("id", "status", "block_kind", "completed_at", "board", "human_request")
 
 
 class Cards(dict):
@@ -551,35 +518,6 @@ def rank_later_comments(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return sorted(ranked[:MAX_LATER_COMMENTS], key=lambda c: c['at'] or 0)
 
 
-def replica_later_comments(record: Any) -> list[dict[str, Any]]:
-    """The post-handoff comments of a REMOTE card, from its hub-replica task record (t_01a1d6c01b4c0633: 8e23ae92
-    covered only local boards, so a decision commented on a card another gateway owns never reached the close-out).
-    Anchor as :func:`_later_comments`: the run's ``ended_at`` when that run carries the summary, else
-    ``completed_at``; no anchor = none. ``last_comments`` is newest last. Fail-soft: anything unreadable gives []."""
-    if not isinstance(record, dict):
-        return []
-    run = record.get('run')
-    run = run if isinstance(run, dict) else {}
-    anchor: Any = run.get('ended_at') if str(run.get('summary') or "").strip() else None
-    if anchor is None:
-        anchor = record.get('completed_at')
-    try:
-        anchor = float(anchor)
-    except (TypeError, ValueError):
-        return []
-    later = []
-    for c in record.get('last_comments') or []:
-        if not isinstance(c, dict):
-            continue
-        try:
-            at = float(c.get('at'))
-        except (TypeError, ValueError):
-            continue
-        if at > anchor:
-            later.append({**c, 'at': at})
-    return rank_later_comments(later[-_LATER_SCAN:])
-
-
 def _later_comment_lines(card: dict[str, Any], budget: int) -> list[str]:
     lines = []
     for c in (card.get('later_comments') or [])[:MAX_LATER_COMMENTS]:
@@ -631,7 +569,7 @@ def _board_rows(path: Path, left: list[str], light: bool) -> tuple[list[dict[str
             if links:
                 conn.execute("EXPLAIN SELECT parent_id, child_id FROM task_links WHERE child_id IN (?) "
                              "ORDER BY parent_id", left[:1]).fetchone()
-            for r in conn.execute(f"SELECT t.id, t.status, {bk} AS block_kind, {comp} AS completed_at "
+            for r in conn.execute(f"SELECT t.id, t.status, {bk} AS block_kind, {comp} AS completed_at, {hr} AS human_request "
                                   f"FROM tasks t WHERE t.id IN ({ph})", left):
                 rows.append(dict(r))
         else:
@@ -642,29 +580,9 @@ def _board_rows(path: Path, left: list[str], light: bool) -> tuple[list[dict[str
                 for pr in conn.execute(f"SELECT parent_id, child_id FROM task_links WHERE child_id IN ({ph}) "
                                        "ORDER BY parent_id", left):
                     parents.setdefault(pr[1], []).append(pr[0])
-            try:
-                from hermes_cli.kanban_completion_receipt_projection import read_inventory
-            except ImportError:
-                read_inventory = None  # old core: acceptance remains unspecified
-            board = path.parent.name if path.parent.parent.name == 'boards' else 'default'
             later = _later_comments(conn, left, bool(has_runs), comp)
-            history = None
-            try:
-                from hermes_cli.kanban_completion_receipt_projection import read_completed_many
-                from hermes_cli.kanban_origin import gateway_names
-                gateway = gateway_names()[0]
-                if gateway:
-                    # Same authority rules as read_inventory (created_on wins), one projection per board.
-                    history = read_completed_many(conn, left, board=board, gateway=gateway)
-            except (ValueError, TypeError, ImportError, OSError, sqlite3.Error):
-                pass  # old core/schema: retain the existing per-task optional projection
             for r in conn.execute(full.format(ph=ph), left):
-                try:
-                    historical = (history.get(r['id']) if history is not None else
-                                  read_inventory(conn, r['id'], board=board) if read_inventory else None)
-                except (ValueError, TypeError, ImportError, OSError, sqlite3.Error):
-                    historical = None  # optional history cannot change settlement/readability
-                rows.append({**dict(r), 'parents': tuple(parents.get(r['id'], [])), **(historical or {}),
+                rows.append({**dict(r), 'parents': tuple(parents.get(r['id'], [])),
                              **({'later_comments': later[r['id']]} if later.get(r['id']) else {})})
         return rows
 
@@ -693,12 +611,7 @@ def is_settled(card: Optional[dict[str, Any]]) -> bool:
                 or card.get('via') in ('shepherd', 'shadow')
         # Remote review is unfinished agent/verification work, not a human ask.
         return status in ('blocked', 'triage') and card.get('block_kind') in ('needs_input', 'capability')
-    if status in DONE_STATUSES or status in HUMAN_STATUSES:
-        return True
-    if status in ("blocked", "triage"):
-        kind = card.get("block_kind")
-        return kind in HUMAN_BLOCK_KINDS if status == "blocked" else kind in ("needs_input", "capability")
-    return False
+    return status in (*DONE_STATUSES, "review") or ask_of(card) is not None
 
 
 def is_unknown(card: Optional[dict[str, Any]]) -> bool:
@@ -732,7 +645,9 @@ def is_stranded(card: Optional[dict[str, Any]]) -> bool:
 
 
 def needs_human(card: Optional[dict[str, Any]]) -> bool:
-    return bool(card) and is_settled(card) and card.get("status") not in DONE_STATUSES
+    if not card or card.get("status") in DONE_STATUSES:
+        return False
+    return is_settled(card) if card.get("remote") else ask_of(card) is not None
 
 
 # ---- ask relay: a card that needs the user, told to the chat while other batch cards still work -----------------
@@ -975,6 +890,7 @@ def reconcile(row: dict[str, Any], cards: dict[str, dict[str, Any]]) -> dict[str
     bare_aliases = {p[-1] for p in found_parts if len(p) > 1}
     remote_aliases = {"/".join((p[0], p[1], p[3])) for p in found_parts if len(p) == 4}
     aliases = {i for i in batch | covered if cards.get(i) is None
+               and i not in getattr(cards, "uncertain", ())
                and (i in bare_aliases or i in remote_aliases)}
     keep = {p for p in relayed if _premise_card(p) in batch - aliases
             and (is_unknown(cards.get(_premise_card(p))) or is_settled(cards[_premise_card(p)])
@@ -1151,89 +1067,6 @@ def retire_listed(retired: dict, listed: set[str], cards: dict[str, dict[str, An
     revived = {k for k in out if k not in uncertain and cards.get(k) is not None and not is_unresolved(cards.get(k))}
     keep = {k: v for k, v in out.items() if k in listed and k not in revived}
     return keep, set(keep)
-
-
-# ---- one-time upgrade: shepherd rows that finished before they could settle ------------------------------------
-UPGRADE_SHEPHERD_KEY = "upgrade:shepherd-settle-v1"            # set once every snapshot entry was observed
-UPGRADE_CUTOFF_KEY = "upgrade:shepherd-settle-v1:cutoff"       # wall time of the first upgrade pass
-UPGRADE_PENDING_KEY = "upgrade:shepherd-settle-v1:pending"     # {sid: [entries not observed yet]}
-
-
-def shepherd_finished(card: Optional[dict[str, Any]]) -> bool:
-    return bool(card and card.get("remote") and card.get("via") == "shepherd" and is_settled(card)
-                and card.get("status") in DONE_STATUSES)
-
-
-def _snapshot_entry(key: str, batch: set[str]) -> Optional[str]:
-    """The batch entry a snapshot entry is now: itself, or the canonical key a legacy bare / 3-part spelling was
-    rewritten to since (the one 4-part batch key with its card id). None when it left the batch."""
-    if key in batch:
-        return key
-    parts = key.split("/")
-    if len(parts) in (1, 3):
-        twins = [b for b in batch if b.count("/") == 3 and b.rsplit("/", 1)[-1] == parts[-1]]
-        if len(twins) == 1:
-            return twins[0]
-    return None
-
-
-def upgrade_shepherd_rows(ledger: "Ledger", read: Callable[[list[str]], dict], now: Optional[float] = None) -> bool:
-    """Cover, silently, the shepherd cards that finished while no release could settle them: they would otherwise
-    all close out at once on upgrade.
-
-    The first pass records a durable cutoff (its wall time) and a snapshot of every batch entry then in the ledger.
-    Only a snapshot entry can be covered here, and only when it is first observed (fresh) as a finished shepherd row
-    whose completion time is unknown or not after the cutoff. Its first fresh observation resolves it either way:
-    a card seen working, a finish after the cutoff, a local card, or an entry missing from a readable inventory is
-    left to the normal path for good. Entries added after the cutoff are never touched. Finished entries leave the
-    batch (as a close-out leaves them), one INFO line per changed row; nothing wakes. True (and the done marker
-    set) once every snapshot entry was observed or left its batch; until then it retries."""
-    now = time.time() if now is None else now
-    first = ledger.meta_get(UPGRADE_CUTOFF_KEY) is None
-    snapshot = {r["session_id"]: list(r["batch"]) for r in ledger.pending()} if first else {}
-    cutoff, pending = ledger.upgrade_begin(now, snapshot)
-    resolved: dict[str, set[str]] = {}
-    for sid, keys in pending.items():
-        row = ledger.get(sid) or {}
-        batch = set(row.get("batch") or [])
-        now_key = {k: _snapshot_entry(k, batch) for k in keys}
-        done = resolved.setdefault(sid, {k for k, b in now_key.items() if b is None})  # left the batch
-        live = {k: b for k, b in now_key.items() if b is not None}
-        if not live:
-            continue
-        cards = read(sorted(set(live.values())))
-        readable = getattr(cards, "readable", True)
-        uncertain = getattr(cards, "uncertain", frozenset())
-        fin: set[str] = set()
-        for k, b in live.items():
-            c = cards.get(b)
-            if c is None:
-                if readable and b not in uncertain:
-                    done.add(k)  # missing from a readable inventory: not a shepherd finish (unlinking handles it)
-                continue
-            if c.get("remote") and c.get("stale") is not False:
-                continue  # not observed yet: it could still turn out finished before the cutoff
-            done.add(k)
-            at = c.get("completed_at")
-            if shepherd_finished(c) and (at is None or float(at) <= cutoff):
-                fin.add(b)
-        if not fin:
-            continue
-        # Removing the old shepherd obstacle must not expose an already-settled
-        # local/origin tail as a new wake. Only this upgrade-affected snapshot is
-        # covered, never a later completion or an unresolved origin association.
-        all_cards = canonical_view(read(sorted(batch)))
-        old_settled = {b for b in live.values() if is_settled(all_cards.get(b))
-                       and ((all_cards[b].get('completed_at') is None)
-                            or float(all_cards[b]['completed_at']) <= cutoff)}
-        cover = old_settled if batch <= old_settled else fin
-        retired = {b for b in cover if all_cards.get(b, {}).get('status') in DONE_STATUSES}
-        rest = batch - retired
-        ledger.write(sid, batch=rest, covered=(set(row.get("covered") or []) | cover) - retired,
-                     relayed={p for p in row.get("relayed") or [] if _premise_card(p) in rest})
-        logger.info("chat-closeout: upgrade covered %d old settled card(s) of %s without a wake: %s",
-                    len(cover), sid, ", ".join(sorted(cover)))
-    return ledger.upgrade_resolve(resolved, now)
 
 
 def pending_key(row: dict[str, Any], cards: dict[str, dict[str, Any]]) -> Optional[str]:
@@ -1699,84 +1532,6 @@ class Ledger:
                 c.close()
         return {sid: have[sid] for sid in current}
 
-    def upgrade_begin(self, now: float, snapshot: dict[str, list[str]]) -> tuple[float, dict[str, list[str]]]:
-        """``(cutoff, entries not observed yet)`` of the one-time shepherd upgrade. The first call (any process)
-        records ``now`` as the cutoff and ``snapshot`` as the entries to observe, atomically; later calls return
-        what is stored."""
-        with self._lock:
-            c = self._conn()
-            try:
-                c.execute("BEGIN IMMEDIATE")
-                r = c.execute("SELECT v FROM meta WHERE k=?", (UPGRADE_CUTOFF_KEY,)).fetchone()
-                if r is None:
-                    c.execute("INSERT INTO meta (k, v) VALUES (?, ?)", (UPGRADE_CUTOFF_KEY, repr(float(now))))
-                    c.execute("INSERT OR REPLACE INTO meta (k, v) VALUES (?, ?)",
-                              (UPGRADE_PENDING_KEY, json.dumps({k: sorted(v) for k, v in snapshot.items() if v},
-                                                               sort_keys=True)))
-                    cutoff = float(now)
-                else:
-                    cutoff = float(r[0])
-                p = c.execute("SELECT v FROM meta WHERE k=?", (UPGRADE_PENDING_KEY,)).fetchone()
-                c.execute("COMMIT")
-            except BaseException:
-                with contextlib.suppress(sqlite3.Error):
-                    c.execute("ROLLBACK")
-                raise
-            finally:
-                c.close()
-        try:
-            pending = {str(k): list(v) for k, v in json.loads(p[0] if p else "{}").items()}
-        except (ValueError, TypeError, AttributeError):
-            pending = {}
-        return cutoff, pending
-
-    def upgrade_resolve(self, resolved: dict[str, set[str]], now: float) -> bool:
-        """Drop observed entries from the upgrade's pending snapshot (read-modify-write in one transaction, so
-        concurrent passes never resurrect an entry). Sets the done marker and returns True once none is left."""
-        with self._lock:
-            c = self._conn()
-            try:
-                c.execute("BEGIN IMMEDIATE")
-                p = c.execute("SELECT v FROM meta WHERE k=?", (UPGRADE_PENDING_KEY,)).fetchone()
-                try:
-                    pending = dict(json.loads(p[0] if p else "{}"))
-                except (ValueError, TypeError):
-                    pending = {}
-                left = {sid: sorted(set(keys) - set(resolved.get(sid) or ())) for sid, keys in pending.items()}
-                left = {sid: keys for sid, keys in left.items() if keys}
-                c.execute("INSERT OR REPLACE INTO meta (k, v) VALUES (?, ?)",
-                          (UPGRADE_PENDING_KEY, json.dumps(left, sort_keys=True)))
-                if not left:
-                    c.execute("INSERT OR IGNORE INTO meta (k, v) VALUES (?, ?)",
-                              (UPGRADE_SHEPHERD_KEY, repr(float(now))))
-                c.execute("COMMIT")
-            except BaseException:
-                with contextlib.suppress(sqlite3.Error):
-                    c.execute("ROLLBACK")
-                raise
-            finally:
-                c.close()
-        return not left
-
-    def meta_get(self, key: str) -> Optional[str]:
-        with self._lock:
-            c = self._conn()
-            try:
-                r = c.execute("SELECT v FROM meta WHERE k=?", (key,)).fetchone()
-                return r[0] if r else None
-            finally:
-                c.close()
-
-    def meta_set(self, key: str, value: str) -> None:
-        with self._lock:
-            c = self._conn()
-            try:
-                c.execute("INSERT INTO meta (k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v=excluded.v",
-                          (key, value))
-            finally:
-                c.close()
-
-
 # What settling one ledger row reads (``reconcile_done``, ``pending_key`` -> ``closeout_key``, ``unlinked_removed``).
 # The sidebar's waiting pass settles from only these, so the waker's bookkeeping writes are no input to it.
 SETTLE_ROW_FIELDS = ("batch", "covered", "unlinked", "done_sig", "done_at", "closing")
@@ -2102,7 +1857,7 @@ def handoff_refs(row: dict[str, Any], cards: dict[str, dict[str, Any]]) -> list[
 
 def _live_ref_text(ref: str, card: Optional[dict[str, Any]]) -> str:
     if card is None:
-        return f"{ref} [not found on any board this turn: unknown, not open]"
+        return f"{ref} [not found in the verified board read (unknown)]"
     state = card.get("status") or "?"
     if ask_of(card):
         state = "blocked: needs the user"
@@ -2272,7 +2027,7 @@ def last_user_at(state_dbs: Iterable[Path], ids: Iterable[str], pool: Optional[R
 
 # ---- unseen kanban results: local notify subscriptions only ----------------------------------------------------
 def _unseen_query(conn: sqlite3.Connection, kinds: tuple[str, ...]) -> dict[str, int]:
-    """Core ``kanban_session_activity._unseen_on``'s rule on one board: ``tui`` subscriptions per chat whose cursor
+    """The local notifier cursor rule on one board: ``tui`` subscriptions per chat whose cursor
     trails a terminal event. A board without the subscription/event tables (or their columns) counts nothing, as
     in core. Any other error raises where core counted nothing: an unreadable board must read as unknown."""
     tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
@@ -2324,50 +2079,6 @@ def revision_token(path: Path, board: bool = False) -> Optional[int]:
     except Exception:
         logger.debug("chat-closeout: revision of %s unavailable", path, exc_info=True)
         return None
-
-
-# ---- sync-shadow coverage --------------------------------------------------------------------------------------
-SHADOW_FIELDS = ("status", "title", "completed_at", "block_kind", "human_request", "created_on")
-
-
-class ShadowIds(frozenset):
-    """The ids present in a shadow's ``tasks`` (compares as a plain set) plus ``rows``: ``{id: {field: value}}`` of
-    the ``SHADOW_FIELDS`` that shadow has. Shared by reuse: callers copy a row before handing it on."""
-    rows: dict = {}
-
-
-def shadow_rows(path: Path, ids: Iterable[str]) -> tuple[tuple[tuple[Any, Any], ...], ShadowIds]:
-    """``(kanban_sync_state rows, ids present in tasks)`` of one sync shadow, in one read snapshot. Clock-free:
-    callers judge freshness from the rows with the current time. Reused while the shadow's committed revision is
-    unchanged (registered observer, like the boards); raises when it cannot be read, and then caches nothing.
-    The found ids carry their ``SHADOW_FIELDS`` (``ShadowIds.rows``; a column the shadow lacks is left out)."""
-    wanted = tuple(sorted(set(ids)))
-
-    def query(conn):
-        conn.execute("BEGIN")
-        try:
-            state = tuple((r[0], r[1]) for r in conn.execute("SELECT board_id, pulled_at FROM kanban_sync_state"))
-            found: set[str] = set()
-            for i in range(0, len(wanted), 500):
-                chunk = wanted[i:i + 500]
-                # Query ids, not status or links: absence is stronger than "not linked".
-                found.update(str(r[0]) for r in conn.execute(
-                    f"SELECT id FROM tasks WHERE id IN ({','.join('?' * len(chunk))})", chunk))
-            rows: dict[str, dict[str, Any]] = {}
-            cols = [c for c in SHADOW_FIELDS if c in _cols(conn, "tasks")] if found else []
-            hit = sorted(found)
-            for i in range(0, len(hit), 500) if cols else ():
-                chunk = hit[i:i + 500]
-                for r in conn.execute(f"SELECT id, {', '.join(cols)} FROM tasks "
-                                      f"WHERE id IN ({','.join('?' * len(chunk))})", chunk):
-                    rows[str(r[0])] = dict(zip(cols, tuple(r)[1:]))
-        finally:
-            conn.execute("COMMIT")
-        out = ShadowIds(found)
-        out.rows = rows
-        return state, out
-
-    return _structural_reads.read(path, ("shadow", wanted), query, board=True)
 
 
 # ---- turn-end promise lint -------------------------------------------------------------------------------------

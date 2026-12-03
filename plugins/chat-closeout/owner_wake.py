@@ -1,12 +1,7 @@
 """Owner wake: a card that parks for an agent-owned reason wakes the chat that owns it. [daveey]
 
-On 10-26 a remote card's ``continuation_exhausted`` notice landed in its owning chat and started no turn; the
-chat's tracker had narrowed its wake, and the sidebar said "waiting on N cards, 0 blocked" for ~5 h while nothing
-was producing what those cards waited for. Archived and reaped chats still owned open cards, and nothing woke them.
-
-Each tick (the chat-closeout backend thread) reads every parked card a chat created or shepherds, local and on other
-gateways (core ``kanban_session_activity.parked_waits``: what it waits on and whether only an agent can end it, from
-``kanban_wait_info``), and for each one that parked for an agent-owned reason:
+Only a caller that supplies qualified, current wait observations can drive this policy.
+The default close-out host pass has no such source on current core.
 
 - a live owning chat gets ONE supervise turn (in-process ``server._wake_session_turn``, the close-out waker's path)
   naming the cards, what each waits on and since when;
@@ -539,7 +534,7 @@ _CLOSED = ("done", "archived")
 # Fallback for older cores; the live list is core ``kanban_wait_info.PARK_EVENT_KINDS``.
 _PARK_EVENTS = ("scheduled", "blocked", "gave_up", "continuation_exhausted", "block_loop_detected", "triage_swept",
                 "supervisor_escalated", "continued", "status", "dependency_wait", "agent_block_escalated")
-UNREADABLE = "(some boards or replicas were unreadable here: check reverse dependencies before closing)"
+UNREADABLE = "(some boards were unreadable here: check reverse dependencies before closing)"
 
 
 def _names(text: Any, tid: str) -> bool:
@@ -551,27 +546,11 @@ def _ro(path: Path) -> sqlite3.Connection:
     return _ro_connect(path, timeout=2)
 
 
-def _replica_wait_text(t: dict[str, Any]) -> str:
-    """The fields of a replicated card that say what it waits on (never its body: bodies cite cards as context)."""
-    run = t.get("run") if isinstance(t.get("run"), dict) else {}
-    return json.dumps([run.get("summary"), t.get("park"), t.get("awaiting"), t.get("wake_check"),
-                       t.get("block_reason")], default=str)
-
-
-def dependents_from(board_paths: Callable[[], list[Path]], replica_path: Callable[[], Optional[Path]], *,
+def dependents_from(board_paths: Callable[[], list[Path]], *,
                     open_ro: Callable[[Path], sqlite3.Connection] = _ro,
                     park_kinds: Iterable[str] = _PARK_EVENTS) -> Callable[[dict[str, Any]], list[str]]:
-    """``dependents(card)``: open cards still waiting on ``card``.
-
-    - Local boards: open children (``task_links``), open cards whose latest park event or wake check names it.
-    - Every gateway's cards in the hub replica (``hub.db`` ``replica`` coll ``tasks``, read once per finder: build
-      one per tick): open cards whose parents list it or whose last run summary names it (``park``/``awaiting``/
-      ``wake_check``/``block_reason`` too, if a replica ever carries them). A remote card that waits only through a
-      wake check is not visible here; the wake text's rule covers it. Stale duplicate replica rows can add a false
-      "still needed by", which errs toward keeping the card open.
-    - A board or replica that cannot be read adds ``UNREADABLE``: unknown is never "nothing depends on it"."""
+    """Look for open children and explicit waits on the readable local boards."""
     park_kinds = tuple(park_kinds)
-    replica_cache: list[tuple[list[dict[str, Any]], bool]] = []
 
     def local(tid: str) -> tuple[list[str], bool]:
         found: list[str] = []
@@ -616,51 +595,10 @@ def dependents_from(board_paths: Callable[[], list[Path]], replica_path: Callabl
             found.extend(f"{board}/{i}" for i in sorted(ids - {tid}))
         return found, failed
 
-    def replica() -> tuple[list[dict[str, Any]], bool]:
-        if not replica_cache:
-            rows: list[dict[str, Any]] = []
-            failed = False
-            try:
-                path = replica_path()
-                if path is not None:
-                    c = open_ro(path)
-                    try:
-                        raw = c.execute("SELECT data FROM replica WHERE coll = 'tasks'").fetchall()
-                    finally:
-                        c.close()
-                    for (data,) in raw:
-                        try:
-                            t = json.loads(data)
-                        except (TypeError, ValueError):
-                            continue
-                        if isinstance(t, dict) and t.get("id") and str(t.get("status") or "") not in _CLOSED:
-                            rows.append(t)
-            except Exception:
-                logger.debug("owner-wake: replica unreadable for dependents", exc_info=True)
-                failed = True
-            replica_cache.append((rows, failed))
-        return replica_cache[0]
-
-    def remote(tid: str, seen: set[str]) -> tuple[list[str], bool]:
-        rows, failed = replica()
-        out = []
-        for t in rows:
-            other = str(t.get("id"))
-            if other == tid or other in seen:
-                continue
-            parents = t.get("parents") if isinstance(t.get("parents"), list) else []
-            if tid in [str(p) for p in parents] or _names(_replica_wait_text(t), tid):
-                seen.add(other)
-                where = f" on {t['gateway']}" if t.get("gateway") else ""
-                out.append(f"{t.get('board') or 'default'}/{other}{where}")
-        return out, failed
-
     def dependents(card: dict[str, Any]) -> list[str]:
         tid = str(card.get("id") or str(card.get("key") or "").rsplit("/", 1)[-1])
-        here, failed_here = local(tid)
-        there, failed_there = remote(tid, {k.rsplit("/", 1)[-1] for k in here})
-        out = list(dict.fromkeys(here + there))
-        return out + [UNREADABLE] if (failed_here or failed_there) else out
+        here, failed = local(tid)
+        return list(dict.fromkeys(here)) + ([UNREADABLE] if failed else [])
 
     return dependents
 
@@ -715,8 +653,9 @@ def supervise_on_board(cards: list[dict[str, Any]], session_id: str, why: str) -
     from hermes_cli import kanban_db as kb
     from hermes_cli.kanban_db_connect import connect_closing
 
-    machine = placement_evidence.home_machine()  # resolve before opening/writing the board; fail closed
-    runs_on = [f"machine:{machine}"] if machine else None
+    from hermes_cli import aurora_kanban
+    if aurora_kanban.is_primary() or aurora_kanban.is_enabled():
+        raise RuntimeError("No verified home placement for an owner-wake supervisor card")
     assignee = "default"
     try:
         from hermes_cli.config import load_config_readonly
@@ -726,10 +665,10 @@ def supervise_on_board(cards: list[dict[str, Any]], session_id: str, why: str) -
     basis = "|".join(sorted(f"{c.get('key')}:{(c.get('wait') or {}).get('premise')}" for c in cards))
     first = cards[0].get("key")
     more = f" +{len(cards) - 1}" if len(cards) > 1 else ""
-    with connect_closing() as conn:
+    with connect_closing(board="default") as conn:
         return kb.create_task(
             conn, title=f"Owner wake: supervise {first}{more} (owning chat {why})"[:200],
             body=supervisor_body(cards, session_id, why) + "\n\n" + placement_evidence.home_pin_note(
                 "the orphaned chat's supervision needs this gateway's live ownership state and capabilities"),
-            runs_on=runs_on, assignee=assignee, created_by="owner-wake",
+            assignee=assignee, created_by="owner-wake",
             idempotency_key=f"owner-wake:{session_id}:{hashlib.sha1(basis.encode()).hexdigest()[:16]}")

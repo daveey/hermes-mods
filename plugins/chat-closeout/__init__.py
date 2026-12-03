@@ -16,9 +16,7 @@ Every hook fails open. [daveey]
 """
 from __future__ import annotations
 
-import bisect
 import contextlib
-import hashlib
 import importlib.util
 import json
 import logging
@@ -127,7 +125,7 @@ def _flush_turn_end(session_id, timeout=_HOOK_WAIT_S):
 def _flush_gate(session_id, timeout=_HOOK_WAIT_S):
     deadline = time.monotonic() + timeout
     return all(_gate_reads.flush((_hook_key(session_id), probe), max(0, deadline - time.monotonic()))
-               for probe in ("backed", "shown", "watch"))
+               for probe in ("backed", "shown"))
 
 
 def _gate_probe(session_id, probe, call, *, signature=()):
@@ -143,7 +141,6 @@ TICK_S = float(os.environ.get("CHAT_CLOSEOUT_TICK_S", "30"))
 _state: dict[str, Any] = {}
 _thread_lock = threading.Lock()
 _waiting_lock = threading.Lock()
-_upgrade_lock = threading.Lock()
 
 
 # ---- environment -----------------------------------------------------------------------------------------------
@@ -166,822 +163,40 @@ def ledger() -> "core.Ledger":
     return _state["ledger"]
 
 
-def board_paths() -> list[Path]:
+def _aurora_kanban_selected() -> bool:
     try:
-        from hermes_cli import kanban_session_activity as ksa
-        return list(ksa._board_db_paths())
-    except Exception:
-        root = _kanban_root()
-        return [p for p in [root / "kanban.db", *_board_db_files(root / "kanban" / "boards")]
-                if p.is_file()]
-
-
-# ---- cross-pass remote inventory gate (REMOTE-GATE.md) ---------------------------------------------------------
-# Core keeps its links projection _LINKS_MAX_AGE_S (15 s), half this thread's 30 s tick, so every pass re-projected
-# the origin ledger and hub replica (native replay: ~93 ms of a ~150 ms pass) for an unchanged answer. The gate
-# reuses core's own last projection only while every input it read is unchanged and every clock verdict it took
-# still holds now; it never extends a verdict past a cut-off and has no age-based reuse.
-_REPLICA_FRESH_S = 180.0  # core project(): replica fresh / owner observation recent within 180 s
-_GATE_NEEDS = ("remote_links_and_origin_rows", "_links_fingerprint", "_origin_scope", "_links_lock", "_links_cache",
-               "one_annotation_snapshot", "_annotation_scope", "_hub_db_path", "_cache_lock", "_remote_last",
-               "_remote_scope", "HUB_STALE_AFTER_S", "parked_waits")
-_gate_lock = threading.Lock()
-_gate: dict[str, Any] = {}  # "memo": the reusable projection and the inputs it was read under
-
-
-def _gate_reset() -> None:
-    with _gate_lock:
-        _gate.clear()
-
-
-def _core_links(ksa, scope):
-    """Core's published links entry for ``scope`` (None: none, e.g. after ``_reset_cache_for_tests``). Core keeps
-    one entry (older) or a dict of entries keyed by origin scope (711eeb253e)."""
-    cache = ksa._links_cache
-    return cache.get(scope) if isinstance(cache, dict) else cache
-
-
-def _gate_ready(ksa) -> bool:
-    """Core has everything the gate keys on, and no outer ``one_annotation_snapshot`` pins a projection here."""
-    return (all(hasattr(ksa, n) for n in _GATE_NEEDS)
-            and getattr(ksa._annotation_scope, "reads", None) is None)
-
-
-def _stat_key(path: Path) -> tuple:
-    out = []
-    for p in (path, Path(str(path) + "-wal")):
-        try:
-            st = p.stat()
-            out.append((st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns))
-        except OSError:
-            out.append(None)
-    return tuple(out)
-
-
-def _replica_clock(ksa, now: float) -> Optional[tuple[tuple, Optional[float], Optional[float]]]:
-    """``(verdict, last_ok, project_last_ok)`` from the hub replica's sync meta. ``verdict`` holds every clock
-    judgement the projection takes from it (core project() freshness, replica staleness), judged at ``now`` on each
-    call, never cached. ``last_ok`` as the replica read parses it, ``project_last_ok`` as project() does (the
-    ``synced_at`` of origin rows). None when the meta cannot be read: then nothing is reused."""
-    meta = _replica_meta(ksa)
-    return None if meta is None else _judge_replica(ksa, meta, now)
-
-
-def _replica_meta(ksa) -> Optional[Any]:
-    """The replica sync meta the clock verdicts are judged from: ``"no-replica"``, or ``{last_ok, offline_since}``
-    as stored. None when unreadable."""
-    path = ksa._hub_db_path()
-    if path is None or not Path(path).is_file():
-        return "no-replica"
-    try:
-        conn = core.ro_connect(Path(path))
-        try:
-            return dict(conn.execute("SELECT k, v FROM meta WHERE k IN ('last_ok', 'offline_since')").fetchall())
-        finally:
-            conn.close()
-    except Exception:
-        return None
-
-
-def _judge_replica(ksa, meta: Any, now: float) -> Optional[tuple[tuple, Optional[float], Optional[float]]]:
-    """``_replica_clock`` of stored ``meta`` at ``now``: every verdict judged at ``now``."""
-    if meta == "no-replica":
-        return ("no-replica",), None, None
-    try:
-        raw = meta.get("last_ok")
-        last_ok = float(raw) if raw not in (None, "") else None
-        lo = float(raw or 0)
-    except Exception:
-        return None
-    since = None if last_ok is None else now - last_ok
-    verdict = (meta.get("offline_since"), last_ok is None, 0 <= now - lo, now - lo <= _REPLICA_FRESH_S,
-               since is not None and since > float(ksa.HUB_STALE_AFTER_S))
-    return verdict, last_ok, lo
-
-
-def _clock_cutoffs(replica: Optional[Path], ledger: Path) -> Optional[tuple[float, ...]]:
-    """Every wall time at which an unchanged replica and ledger could project differently: each owner collector's
-    per-scope heartbeat and its end (``scope_window`` of that owner), each obligation's owner observation and its
-    180 s end. A superset of what core judges (project() owner liveness, ``owner_attests_terminal``,
-    ``_moved_evidence``). None when unreadable."""
-    try:
-        from hermes_cli.kanban_origin_ledger import _owner_evidence
-        from hermes_cli.kanban_scope_heartbeat import scope_window
+        from hermes_cli import aurora_kanban
     except ImportError:
-        return None
-    out: set[float] = set()
+        return False
+    return aurora_kanban.is_primary() or aurora_kanban.is_enabled()
 
-    def add(at: Any, window: float) -> None:
-        if isinstance(at, (int, float)) and math.isfinite(at):
-            out.update((float(at), float(at) + window))
 
+def board_paths() -> list[Path]:
+    if _aurora_kanban_selected():
+        return []
+    root = _kanban_root()
     try:
-        if replica is not None and Path(replica).is_file():
-            conn = core.ro_connect(Path(replica))
-            try:
-                infos = conn.execute("SELECT data FROM replica WHERE coll = 'gateway'").fetchall()
-            finally:
-                conn.close()
-            for (raw,) in infos:
-                try:
-                    info = json.loads(raw)
-                except (TypeError, ValueError):
-                    continue
-                scopes = info.get("task_scopes") if isinstance(info, dict) else None
-                if isinstance(scopes, list):
-                    window = scope_window(info)
-                    for scope in scopes:
-                        if isinstance(scope, dict):
-                            add(scope.get("observed_at"), window)
-        conn = core.ro_connect(ledger)
-        try:
-            tasks = conn.execute("SELECT task_json FROM origin_obligations").fetchall()
-        finally:
-            conn.close()
-        for (raw,) in tasks:
-            try:
-                task = json.loads(raw)
-            except (TypeError, ValueError):
-                continue
-            if isinstance(task, dict):
-                add(_owner_evidence(task).get("observed_at"), _REPLICA_FRESH_S)
-    except Exception:
-        return None
-    return tuple(sorted(out))
-
-
-def _alias_sessions(legacy: Optional[list[dict]], rows: list[dict]) -> frozenset[str]:
-    """Sessions whose compression tip the projection may resolve (a superset): core's ``superseded`` resolves tips
-    only for a legacy card whose ``(key, origin gateway, origin profile)`` matches a receipt row that does not
-    already name the card's session, and then only that card's session and the row's two aliases."""
-    if not legacy:
-        return frozenset()
-    by_key: dict[tuple, list[dict]] = {}
-    for r in rows:
-        by_key.setdefault((r.get("key"), r.get("origin_gateway"), r.get("origin_profile")), []).append(r)
-    out: set[str] = set()
-    for c in legacy:
-        for r in by_key.get((c.get("key"), c.get("origin_gateway"), c.get("origin_profile")), ()):
-            if c.get("session") in (r.get("origin_session"), r.get("session")):
-                continue
-            out.update(str(s) for s in (c.get("session"), r.get("origin_session"), r.get("session")) if s)
-    return frozenset(out)
-
-
-def _alias_tips(sessions: frozenset[str]) -> Optional[tuple]:
-    """``((session, compression tip), ...)`` exactly as core's projection resolves them; None when state.db cannot
-    be opened. One short-lived connection, closed here (state.db is never observed, IDLE-READS.md)."""
-    if not sessions:
-        return ()
-    try:
-        from hermes_constants import get_hermes_home
-        from hermes_cli.kanban_origin import _ro
-        from hermes_cli.kanban_origin_adapter import _resolve_session
-        state_db = get_hermes_home() / "state.db"
-        conn = _ro(state_db)
-    except Exception:
-        return None
-    try:
-        out = []
-        for sid in sorted(sessions):
-            try:
-                out.append((sid, _resolve_session(state_db, sid, conn)))
-            except (OSError, sqlite3.Error, ValueError):
-                out.append((sid, None))  # core's tip(): unresolvable is None
-        return tuple(out)
-    finally:
-        conn.close()
-
-
-def _gate_structure(ksa, ledger: Path) -> Optional[tuple]:
-    """Every store the projection reads except state.db: core's own links fingerprint (hub replica task/gateway
-    content, each board's content revision, ledger stat) plus the ledger's committed revision (retained observer)."""
-    token = core.revision_token(ledger)
-    if token is None:
-        return None
-    return ksa._origin_scope(), ksa._links_fingerprint(), token
-
-
-def _restamp(memo: dict, last_ok: Optional[float], lo: Optional[float]):
-    """``(cards, rows)`` of ``memo`` with ``synced_at`` as the current replica meta gives it, or None when that
-    cannot be derived from the stored rows. Only ``synced_at`` follows ``last_ok`` (every hub pull) without a verdict
-    changing: origin rows carry project()'s ``last_ok``; live replica cards ``min(owner seen, last_ok)``."""
-    cards, rows = memo["cards"], memo["rows"]
-    if last_ok == memo["last_ok"] and lo == memo["lo"]:
-        return list(cards), list(rows)
-    moved = {id(r): (r if r.get("synced_at") == lo else {**r, "synced_at": lo}) for r in rows}
-    out = []
-    for c in cards:
-        if id(c) in moved:
-            out.append(moved[id(c)])  # a card core took from the origin rows (the same object)
-            continue
-        if c.get("via") == "origin":
-            return None  # an origin card that is not one of the rows: provenance unknown
-        if c.get("stale") is not False:
-            if memo["verdict"][-1]:
-                return None  # stale replica: a live row is indistinguishable from a remembered one
-            out.append(c)  # a remembered (stale) row keeps its stamp
-            continue
-        s = c.get("synced_at")
-        if s is None or memo["last_ok"] is None or not s < memo["last_ok"] or not last_ok:
-            return None  # owner seen unknown (the stamp was last_ok itself)
-        new = min(s, last_ok)
-        out.append(c if new == s else {**c, "synced_at": new})
-    return out, list(moved.values())
-
-
-def _gate_hit(ksa, ledger: Path, now: float):
-    """``(cards, rows, core entry)`` when the stored projection is still exactly what core would project now."""
-    with _gate_lock:
-        memo = _gate.get("memo")
-    if memo is None or _core_links(ksa, memo["scope"]) is None:  # core reset its caches: so does the gate
-        return None
-    if now < memo["t0"]:
-        return None
-    cut = memo["cutoffs"]
-    i = bisect.bisect_left(cut, memo["t0"])
-    if i < len(cut) and cut[i] <= now:
-        return None  # a heartbeat or observation window opened or closed since the projection
-    clock = _replica_clock(ksa, now)
-    if clock is None or clock[0] != memo["verdict"]:
-        return None
-    if _gate_structure(ksa, ledger) != memo["structure"] or _alias_tips(memo["sessions"]) != memo["tips"]:
-        return None
-    stamped = _restamp(memo, clock[1], clock[2])
-    if stamped is None:
-        return None
-    entry = memo["entry"]
-    # Core's own entry shape (expires, scope, fingerprint, cards, rows), restamped: what a pinned reader gets.
-    return stamped[0], stamped[1], (entry[0], entry[1], entry[2], stamped[0], stamped[1])
-
-
-def _gate_project(ksa, ledger: Path, now: float):
-    """Core's projection; stored for reuse only when it was projected after the inputs were read, they are unchanged
-    afterwards, and nothing in it came from a failed read."""
-    scope = ksa._origin_scope()
-    try:
-        from hermes_constants import get_hermes_home
-        state_db: Optional[Path] = get_hermes_home() / "state.db"
-    except Exception:
-        state_db = None
-    # Holding core's projection lock while reading the inputs: no projection is running, so any entry published
-    # after this block was projected from inputs at least this new.
-    with ksa._links_lock:
-        before = _core_links(ksa, scope)
-        with ksa._cache_lock:
-            legacy_before = ksa._remote_last
-        clock = _replica_clock(ksa, now)
-        structure = _gate_structure(ksa, ledger)
-        state = _stat_key(state_db) if state_db is not None else None
-    with ksa.one_annotation_snapshot():
-        cards, rows = ksa.remote_links_and_origin_rows()
-        entry = getattr(ksa._annotation_scope, "links", None)
-    with _gate_lock:
-        _gate.pop("memo", None)
-    with ksa._cache_lock:
-        legacy, legacy_scope = ksa._remote_last, ksa._remote_scope
-    if (entry is None or entry is before or clock is None or structure is None or state is None
-            or legacy is legacy_before or legacy_scope != scope):
-        return cards, rows  # a core cache hit, unreadable input, or the replica read failed (stale fallback)
-    if state_db is None or _stat_key(state_db) != state or _gate_structure(ksa, ledger) != structure:
-        return cards, rows  # an input moved while projecting
-    if _replica_clock(ksa, time.time()) != clock:
-        return cards, rows  # a pull landed or a verdict flipped while projecting: the rows may mix both
-    verdict, last_ok, lo = clock
-    if any(r.get("synced_at") != lo for r in rows):
-        return cards, rows  # project() read another sync stamp (or none): not this meta
-    if verdict[3] and verdict[0] in (None, "") and rows and all(r.get("stale") is not False for r in rows):
-        return cards, rows  # a fresh replica yet nothing current: project() may have swallowed a replica error
-    sessions = _alias_sessions(legacy, rows)
-    tips = _alias_tips(sessions)
-    cutoffs = _clock_cutoffs(ksa._hub_db_path(), ledger)
-    if tips is None or cutoffs is None:
-        return cards, rows
-    memo = {"t0": now, "scope": scope, "cutoffs": cutoffs, "verdict": verdict, "last_ok": last_ok, "lo": lo,
-            "structure": structure, "sessions": sessions, "tips": tips,
-            "cards": list(cards), "rows": list(rows), "entry": entry}
-    with _gate_lock:
-        _gate["memo"] = memo
-    return cards, rows
-
-
-def _gated_inventory(ksa, ledger: Path) -> tuple[list[dict], list[dict]]:
-    """``ksa.remote_links_and_origin_rows()``, reused across passes while unchanged (``_gate_hit``). A memo already
-    validated by ``_gate_hit``/``_gate_project`` is reused without re-reading its inputs while their cheap content
-    keys (``_gate_inputs``) are unchanged; every clock verdict and cut-off is still judged now (``_gate_fast``)."""
-    if not _gate_ready(ksa):
-        return ksa.remote_links_and_origin_rows()
-    now = time.time()
-    fast = _gate_fast(ksa, ledger, now)
-    if fast is not None:
-        return fast
-    with _gate_lock:
-        prior = _gate.get("memo")
-    # Labelled with the inputs read BEFORE validating/projecting; kept only if nothing moved by the end.
-    pre, meta = _gate_inputs(ksa, ledger), _replica_meta(ksa)
-    hit = _gate_hit(ksa, ledger, now)
-    if hit is not None:
-        _gate_remember(ksa, ledger, prior, pre, meta, now)
-        return hit[0], hit[1]
-    out = _gate_project(ksa, ledger, now)
-    with _gate_lock:
-        stored = _gate.get("memo")
-    if stored is not None and stored is not prior and stored["t0"] == now:
-        _gate_remember(ksa, ledger, stored, pre, meta, now)
-    return out
-
-
-def _gate_inputs(ksa, ledger: Path) -> Optional[tuple[tuple, Optional[tuple]]]:
-    """Cheap content keys covering everything ``_gate_hit`` re-reads, each at least as change-sensitive as the key
-    the gate compares: ``(scope, hub replica stat, each core board's and the ledger's committed revision, ledger
-    stat), state.db stat``. The hub stat also covers the replica meta (its ``last_ok``) and is the key core's own
-    ``_hub_content_signature`` memo uses; boards and the ledger use the retained observers' ``data_version``
-    (``core.revision_token``); state.db (alias tips) is only stat'ed, never opened. None: no shortcut."""
-    try:
-        if getattr(getattr(getattr(ksa, "_revalidate", None), "inputs_pin", None), "fingerprints", None) is not None:
-            return None  # an outer pin decides core's fingerprints: no shortcut under it
-        from hermes_constants import get_hermes_home
-        hub = ksa._hub_db_path()
-        boards = tuple(str(p) for p in ksa._board_db_paths())
-        tokens = tuple(core.revision_token(Path(p), board=True) for p in boards)
-        led = core.revision_token(ledger)
-        if led is None or None in tokens:
-            return None
-        main = (ksa._origin_scope(), str(hub) if hub is not None else None,
-                _stat_key(Path(hub)) if hub is not None else None, boards, tokens, led, _stat_key(ledger))
-        return main, _stat_key(get_hermes_home() / "state.db")
-    except Exception:
-        logger.debug("chat-closeout: gate input keys unavailable", exc_info=True)
-        return None
-
-
-def _gate_remember(ksa, ledger: Path, memo: Optional[dict], pre, meta, at: float) -> None:
-    """Record ``memo`` (just validated at ``at``, or stored) for ``_gate_fast`` under the input keys ``pre`` read
-    before it, only when the keys are unchanged now and ``meta`` judges to the memo's verdict at ``at``."""
-    if memo is None or pre is None or meta is None:
-        return
-    clock = _judge_replica(ksa, meta, at)
-    if clock is None or clock[0] != memo["verdict"]:
-        return
-    if _gate_inputs(ksa, ledger) != pre:
-        return  # an input moved while validating or projecting
-    with _gate_lock:
-        if _gate.get("memo") is memo:
-            _gate["fast"] = {"memo": memo, "key": pre, "meta": meta}
-
-
-def _gate_fast(ksa, ledger: Path, now: float):
-    """``(cards, rows)`` of the validated memo while every input key is unchanged; the cut-offs and the replica
-    verdicts are judged at ``now`` from the recorded meta (unchanged with the hub stat). None: full gate."""
-    with _gate_lock:
-        memo, fast = _gate.get("memo"), _gate.get("fast")
-    if memo is None or fast is None or fast["memo"] is not memo or _core_links(ksa, memo["scope"]) is None:
-        return None
-    if now < memo["t0"]:
-        return None
-    cut = memo["cutoffs"]
-    i = bisect.bisect_left(cut, memo["t0"])
-    if i < len(cut) and cut[i] <= now:
-        return None
-    clock = _judge_replica(ksa, fast["meta"], now)
-    if clock is None or clock[0] != memo["verdict"]:
-        return None
-    key = _gate_inputs(ksa, ledger)
-    if key is None or key[0] != fast["key"][0] or (memo["sessions"] and key[1] != fast["key"][1]):
-        return None
-    return _restamp(memo, clock[1], clock[2])
-
-
-_PARKED_NEEDS = ("_board_db_paths", "_parked_pairs", "_local_wait_rows", "_describe_waits", "_board_slug",
-                 "_remote_links", "_remote_wait")
-
-
-class _Uncacheable(Exception):
-    """A read core would swallow (and degrade) failed: answer it uncached, never store it."""
-
-
-class _StrictEvents:
-    """The board connection, except that a failed park-event query on a board that has ``task_events`` raises
-    ``_Uncacheable`` instead of the ``sqlite3.Error`` core's ``_local_wait_rows`` swallows into status-only info:
-    that degraded answer must not be kept until the next commit. A board without the table degrades as in core."""
-
-    def __init__(self, conn: sqlite3.Connection):
-        self._conn = conn
-
-    def execute(self, sql: str, *args: Any):
-        try:
-            return self._conn.execute(sql, *args)
-        except sqlite3.Error as exc:
-            if "task_events" in sql and self._conn.execute(
-                    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'task_events'").fetchone():
-                raise _Uncacheable(str(exc)) from exc
-            raise
-
-    def __getattr__(self, name: str):
-        return getattr(self._conn, name)
-
-
-def _board_parked_rows(ksa, conn: sqlite3.Connection, strict: bool = True) -> tuple[frozenset, tuple, dict[str, str]]:
-    """Clock-free rows of one board's parked cards: ``(pairs, (parked, events), titles)``, exactly what core
-    ``parked_waits`` reads per board before judging wait ages (``_describe_waits``). Pure in the board's content.
-    ``strict``: a transient park-event failure raises (``_StrictEvents``) rather than return a degraded answer."""
-    pairs = frozenset(ksa._parked_pairs(conn))
-    if not pairs:
-        return pairs, ({}, {}), {}
-    rows = ksa._local_wait_rows(_StrictEvents(conn) if strict else conn, {tid for _, tid in pairs})
-    titles: dict[str, str] = {}
-    ids = sorted(rows[0])  # wait info is only ever given for parked rows
-    for i in range(0, len(ids), 500):
-        chunk = ids[i:i + 500]
-        titles.update((str(t), str(n or "")) for t, n in conn.execute(
-            f"SELECT id, title FROM tasks WHERE id IN ({','.join('?' for _ in chunk)})", chunk))
-    return pairs, rows, titles
-
-
-def _local_parked(ksa, now: Optional[float]) -> list[dict]:
-    """The local half of core ``parked_waits``. Core opened a fresh connection per board per pass (native/proxy:
-    the largest cost left in the owner wake); here each board's clock-free rows come from its registered retained
-    observer and are reused while its ``data_version`` is unchanged. Wait ages are judged now, on every call."""
-    out: list[dict] = []
-    for path in ksa._board_db_paths():
-        try:
-            try:
-                pairs, rows, titles = core._structural_reads.read(
-                    path, ("parked-wait-rows",), lambda conn: _board_parked_rows(ksa, conn), board=True)
-            except _Uncacheable:  # core's degraded answer for this pass, from a one-shot read, never stored
-                conn = core.ro_connect(Path(path), board=True)
-                try:
-                    pairs, rows, titles = _board_parked_rows(ksa, conn, strict=False)
-                finally:
-                    conn.close()
-            info = ksa._describe_waits(*rows, now=now) if pairs else {}
-        except Exception as exc:  # core: a board read failure skips that board
-            logger.debug("chat-closeout: parked waits read failed for %s: %s", path, exc)
-            continue
-        board = ksa._board_slug(path)
-        for sid, tid in sorted(pairs):
-            if tid in info:
-                out.append({"session": sid, "id": tid, "board": board, "key": f"{board}/{tid}",
-                            "title": titles.get(tid, ""), "remote": False, "gateway": None, "wait": info[tid]})
-    return out
-
-
-def _parked_waits(ksa, now: Optional[float]) -> list[dict]:
-    """Core ``parked_waits``, composed from core's own helpers: local rows from retained board observers
-    (``_local_parked``), remote cards from the gated projection (``_gated_inventory``). Wait info is computed at
-    call time from the rows, never stored. Older cores: core's own ``parked_waits``."""
-    if not all(hasattr(ksa, n) for n in _PARKED_NEEDS):
-        return ksa.parked_waits(now=now)
-    out = _local_parked(ksa, now)
-    try:
-        from hermes_constants import get_hermes_home
-        ledger = get_hermes_home() / "kanban" / "origin-ledger.db"
-        if ledger.exists() and _gate_ready(ksa):
-            remote = _gated_inventory(ksa, ledger)[0]
-        else:
-            remote = ksa._remote_links()
-    except Exception as exc:
-        logger.warning("chat-closeout: parked waits: remote links unreadable, local cards only this pass: %s", exc)
-        remote = []
-    for card in remote:
-        if card.get("stale"):
-            continue
-        wait = ksa._remote_wait(card)
-        if wait is None:
-            continue
-        out.append({"session": str(card.get("session")), "id": str(card.get("id")), "board": card.get("board"),
-                    "key": str(card.get("key")), "title": str(card.get("title") or ""), "remote": True,
-                    "gateway": card.get("gateway"), "wait": wait})
-    return out
+        from hermes_cli import kanban_db
+    except ImportError:
+        paths = [root / "kanban.db", *_board_db_files(root / "kanban" / "boards")]
+    else:
+        paths = [Path(board["db_path"]) for board in kanban_db.list_boards(include_archived=False)]
+    return list(dict.fromkeys(path for path in paths if path.is_file()))
 
 
 def remote_cards() -> list[dict]:
-    """Use core's authoritative projection, including released rows (session_tasks omits those).
-
-    No replica/status-only fallback can prove a release. Older cores retain unknown
-    remote batches rather than silently treating a missing card as completed.
-    """
-    from hermes_constants import get_hermes_home
-    from hermes_cli import kanban_session_activity as ksa
-    from hermes_cli.kanban_origin_adapter import _gateway
-    from hermes_cli.kanban_origin_ledger import project
-    from hermes_cli.profiles import get_active_profile_name
-
-    path = get_hermes_home() / 'kanban' / 'origin-ledger.db'
-    if not path.exists():
-        return ksa._remote_links()
-    shared = getattr(ksa, "remote_links_and_origin_rows", None)
-    if shared is not None:
-        # Newer cores keep the ledger rows of their cached projection: same rows, no second project() per pass.
-        # Across passes the projection is reused only while every input it reads is unchanged (REMOTE-GATE.md).
-        cards, rows = _gated_inventory(ksa, path)
-        return [card for card in cards if card.get('via') != 'origin'] + rows
-    replica = ksa._hub_db_path()
-    rows = project(path, replica=replica,
-                   gateway=_gateway(replica or path.with_name('absent-replica.db')),
-                   profile=get_active_profile_name())
-    # Core alone decides which historical associations the receipts supersede.
-    # Its inventory also retains unsuperseded legacy obligations; don't lose those
-    # when adding released rows (which the open inventory deliberately omits).
-    return [card for card in ksa._remote_links() if card.get('via') != 'origin'] + rows
+    """The retired Board projections provide no card or absence evidence."""
+    return []
 
 
-def hub_db_path() -> Optional[Path]:
-    """This gateway's hermes-hub replica (core ``_hub_db_path``), or None."""
-    try:
-        from hermes_cli import kanban_session_activity as ksa
-        return ksa._hub_db_path()
-    except Exception:
-        return None
-
-
-def _hub_fresh() -> bool:
-    """The hub replica synced recently and is not offline (core's ``HUB_STALE_AFTER_S`` rule). No replica, or an
-    unreadable one, is not fresh: nothing then counts as a healthy observation of a missing entry."""
-    try:
-        from hermes_cli import kanban_session_activity as ksa
-        path = ksa._hub_db_path()
-        if path is None:
-            return False
-        conn = core.ro_connect(Path(path))
-        try:
-            meta = dict(conn.execute("SELECT k, v FROM meta").fetchall())
-        finally:
-            conn.close()
-        last_ok = float(meta.get("last_ok") or 0)
-        return not meta.get("offline_since") and 0 <= time.time() - last_ok <= float(ksa.HUB_STALE_AFTER_S)
-    except Exception:
-        logger.debug("chat-closeout: hub freshness unavailable", exc_info=True)
-        return False
-
-
-def _replica_records(cards: list[dict]) -> dict[int, dict]:
-    """``{id(card): task record}`` from the hub replica (``last_comments`` newest last, ``run``, ``completed_at``:
-    written by hermes-hub's collector) for remote rows, keyed like :func:`_replica_completed_at`. Read-only; fails
-    open: an unreadable replica gives {}, an unreadable record is skipped."""
-    path = hub_db_path()
-    if path is None or not cards:
-        return {}
-    out: dict[int, dict] = {}
-    try:
-        conn = core.ro_connect(Path(path))
-    except Exception:
-        return {}
-    try:
-        for card in cards:
-            try:
-                rk = "/".join(str(card[k]) for k in ("profile", "board", "id") if card.get(k))
-                r = conn.execute("SELECT data FROM replica WHERE gw=? AND coll='tasks' AND key=?",
-                                 (card.get("gateway"), rk)).fetchone()
-                data = json.loads(r[0]) if r is not None else None
-            except Exception:
-                logger.debug("chat-closeout: replica record unavailable", exc_info=True)
-                continue
-            if isinstance(data, dict) and str(data.get("id")) == str(card["id"]):
-                out[id(card)] = data
-    except Exception:
-        logger.debug("chat-closeout: replica comments unavailable", exc_info=True)
-    finally:
-        conn.close()
-    return out
-
-
-def _with_latest_comments(row: dict, cards: dict) -> dict:
-    """``cards`` for the close-out prompt, filled from the hub replica for batch remote cards (remote rows carry no
-    comments): ``last_comment`` on one with no handoff (self-heal agent-a679e846ca: such a card rendered as
-    "(no handoff)" though its latest comment recorded the user's decision), and ``later_comments`` (the comments
-    posted after its handoff, as the local board read gives) on one with a handoff (t_01a1d6c01b4c0633). Copies,
-    never mutates: inventory rows are core's cache. Fails open: the cards as read."""
-    try:
-        remote = [(tid, c) for tid in row.get("batch") or [] for c in [cards.get(tid)] if c and c.get("remote")]
-        bare = [(tid, c) for tid, c in remote
-                if not str(c.get("summary") or "").strip() and "last_comment" not in c]
-        handed = [(tid, c) for tid, c in remote
-                  if str(c.get("summary") or "").strip() and "later_comments" not in c]
-        got = _replica_records([c for _, c in bare + handed]) if bare or handed else {}
-        if not got:
-            return cards
-        out = dict(cards)
-        for tid, c in bare:
-            comments = [m for m in (got.get(id(c)) or {}).get("last_comments") or []
-                        if isinstance(m, dict) and str(m.get("body") or "").strip()]
-            if comments:
-                out[tid] = {**c, "last_comment": {k: comments[-1].get(k) for k in ("author", "at", "body")}}
-        for tid, c in handed:
-            later = core.replica_later_comments(got.get(id(c)))
-            if later:
-                out[tid] = {**c, "later_comments": later}
-        return out
-    except Exception:
-        logger.debug("chat-closeout: latest comments fill failed", exc_info=True)
-        return cards
-
-
-def _replica_completed_at(cards: list[dict], failed_out: Optional[list] = None) -> dict[int, float]:
-    """``{id(card): completed_at}`` from the hub replica's task records (``[profile/]board/id`` under the owner
-    gateway) for finished shepherd rows that carry no completion time. Read-only; an unreadable replica gives {}
-    (and is noted in ``failed_out``: such a read must never be reused)."""
-    path = hub_db_path()
-    if path is None or not cards:
-        return {}
-    out: dict[int, float] = {}
-    try:
-        conn = core.ro_connect(Path(path))
-    except Exception:
-        if failed_out is not None:
-            failed_out.append(path)
-        return {}
-    try:
-        for card in cards:
-            rk = "/".join(str(card[k]) for k in ("profile", "board", "id") if card.get(k))
-            r = conn.execute("SELECT data FROM replica WHERE gw=? AND coll='tasks' AND key=?",
-                             (card.get("gateway"), rk)).fetchone()
-            if r is None:
-                continue
-            data = json.loads(r[0])
-            if str(data.get("id")) == str(card["id"]) and data.get("status") in core.DONE_STATUSES \
-                    and data.get("completed_at") is not None:
-                out[id(card)] = float(data["completed_at"])
-    except Exception:
-        if failed_out is not None:
-            failed_out.append(path)
-        logger.debug("chat-closeout: replica completion times unavailable", exc_info=True)
-    finally:
-        conn.close()
-    return out
-
-
-_BOARD_SLUG = re.compile(r'[a-z0-9][a-z0-9_-]*')
-
-
-def _read_shadow(board: str, ids: set[str]) -> tuple[bool, "core.ShadowIds"]:
-    """``(fresh, ids present)`` from ``sync-shadow/<board>.db``; raises when it cannot be read. The ids compare as a
-    set and carry each found task's ``core.SHADOW_FIELDS`` (``.rows``, shared: copy before use).
-
-    Fresh = exactly one sync-state row naming this board, pulled within 120 s and not future-dated."""
-    path = _kanban_root() / 'kanban' / 'sync-shadow' / f'{board}.db'
-    # Rows are reused while the shadow's committed revision is unchanged; freshness is judged now, every call.
-    state, found = core.shadow_rows(path, ids)
-    fresh = len(state) == 1 and state[0][0] == board and state[0][1] is not None \
-        and 0 <= time.time() - float(state[0][1]) <= 120
-    return fresh, found
-
-
-def _shadow_card(key: str, board: str, row: dict) -> dict:
-    """A remote card read from a fresh full-board shadow (``via`` 'shadow'): a ledger key that neither a local board
-    nor the origin/shepherd projection resolves, e.g. a hub card a hub session created that was never origin-bound
-    to this chat. ``core.is_settled`` settles it when done/archived; otherwise it is working (or an ask)."""
-    parts = key.split('/')
-    row = {k: v for k, v in row.items() if k != 'created_on'}
-    card = {**row, 'id': parts[-1], 'board': board, 'remote': True, 'stale': False, 'via': 'shadow',
-            'unfinished': row.get('status') not in core.DONE_STATUSES, 'key': key}
-    if len(parts) == 4:
-        card.update(gateway=parts[0], profile=parts[1])
-    elif len(parts) == 3:
-        card['gateway'] = parts[0]
-    if card.get('completed_at') is not None:
-        try:
-            card['completed_at'] = float(card['completed_at'])
-        except (TypeError, ValueError):
-            card['completed_at'] = None
-    return card
-
-
-def _shadow_owner_ok(key: str, row: dict) -> bool:
-    """A key that names a gateway (three/four parts) resolves only from a shadow row that gateway created
-    (``created_on``): the shadow is shared across gateways, and another owner's card of that id is evidence against
-    absence, never permission to settle this entry. A bare id names no owner."""
-    return '/' not in key or (row.get('created_on') is not None and str(row['created_on']) == key.split('/')[0])
-
-
-def _legacy_alias(key: str) -> Optional[str]:
-    """``gateway/board/id``: the unqualified legacy owner key of a four-part ``gateway/profile/board/id`` (core
-    projects a replica record without an owner profile under it), else None."""
-    parts = key.split('/')
-    return '/'.join((parts[0], parts[2], parts[3])) if len(parts) == 4 else None
-
-
-def _board_absence_veto(keys: set[str]) -> set[str]:
-    """``_board_coverage``'s veto alone (nothing resolved): the inventory-failure path."""
-    return _board_coverage(keys, resolve=False)[1]
-
-
-def _board_coverage(keys: set[str], exclude: frozenset = frozenset(),
-                    resolve: bool = True) -> tuple[dict[str, dict], set[str]]:
-    """``(resolved, veto)`` for keys no local board or projection row resolved.
-
-    Unresolved keys need full-board coverage, not absence from a linked-card projection.
-    A Board shadow is the whole board across gateways/profiles. Any matching id
-    vetoes absence (even a different owner). Missing, stale or unreadable coverage
-    also vetoes absence. One read per board per pass.
-
-    A four-part key names its board. A bare id names none, and a three-part key's middle part meant profile or
-    board, so both are checked against every board this host knows of beyond the local boards ``core.read_cards``
-    already read: each ``sync-shadow/*.db`` and each link-only ``sync-links/*.db`` board. The id on any of them
-    vetoes; so does any of them lacking a fresh, readable shadow. A host with neither keeps the earlier rule (local
-    boards + projection are its whole coverage).
-
-    ``resolve``: a key whose id is on a FRESH shadow with a readable status comes back as a ``_shadow_card``
-    instead of a veto: a four-part key on the board it names; a bare / three-part key only when every known board
-    is fresh and exactly one holds the id; a key naming a gateway only from a row that gateway created
-    (``_shadow_owner_ok``). Such a bare / three-part key that a resolved four-part key of the same id
-    and board also names gets that key as ``canonical_key`` (``core.reconcile`` collapses it). ``exclude`` (keys
-    the read already found ambiguous) never resolves. Stale, missing or status-less coverage never resolves.
-    """
-    groups: dict[str, set[str]] = {}
-    veto: set[str] = set()
-    bare: set[str] = set()   # bare ids and three-part keys: no single board named
-    for key in keys:
-        parts = key.split('/')
-        if len(parts) in (1, 3):
-            bare.add(key)
-            continue
-        if len(parts) != 4:
-            continue
-        board = parts[2]
-        if not _BOARD_SLUG.fullmatch(board):
-            veto.add(key)
-            continue
-        groups.setdefault(board, set()).add(key)
-    three = {k for k in bare if k.count('/') == 2}
-    # Historical forms used BOTH gateway/profile/id and gateway/board/id. Without a projected canonical owner or a
-    # single fresh shadow holding the id, no one board proves absence: always uncertain unless resolved below.
-    veto.update(three)
-    bare_boards: set[str] = set()
-    if bare:
-        try:
-            kanban = _kanban_root() / 'kanban'
-            for sub in ('sync-shadow', 'sync-links'):
-                if (kanban / sub).is_dir():
-                    bare_boards.update(p.stem for p in (kanban / sub).glob('*.db')
-                                       if _BOARD_SLUG.fullmatch(p.stem))
-        except Exception:
-            logger.debug('chat-closeout: board list unavailable', exc_info=True)
-            veto.update(bare)
-            bare = set()
-    tail = lambda key: key.rsplit('/', 1)[-1]
-    bare_ids = {tail(k) for k in bare}
-    gap = False
-    resolved: dict[str, dict] = {}
-    holders: dict[str, list[tuple[str, dict]]] = {}  # bare id -> [(board, row)] on fresh boards
-    for board in sorted(set(groups) | bare_boards):
-        wanted = groups.get(board, set())
-        ids = {tail(key) for key in wanted} | (bare_ids if board in bare_boards else set())
-        try:
-            fresh, found = _read_shadow(board, ids)
-        except Exception:
-            logger.debug('chat-closeout: board absence coverage unavailable: %s', board, exc_info=True)
-            fresh, found = False, core.ShadowIds()
-        rows = getattr(found, 'rows', None) or {}
-        if not fresh:
-            veto.update(wanted)
-            gap = gap or board in bare_boards
-        for key in wanted:
-            if tail(key) not in found:
-                continue
-            row = rows.get(tail(key))
-            if resolve and fresh and key not in exclude and row and row.get('status') and _shadow_owner_ok(key, row):
-                resolved[key] = _shadow_card(key, board, dict(row))
-            else:
-                veto.add(key)
-        if board in bare_boards:
-            for key in bare:
-                if tail(key) in found:
-                    veto.add(key)
-            for cid in bare_ids & found:
-                holders.setdefault(cid, []).append((board, dict(rows.get(cid) or {}) if fresh else {}))
-    if gap:
-        veto.update(bare)  # a board this host knows of has no fresh full read: no bare id is observed absent
-    elif resolve:
-        for key in sorted(bare - exclude):
-            held = holders.get(tail(key)) or []
-            if len(held) != 1 or not held[0][1].get('status') or not _shadow_owner_ok(key, held[0][1]):
-                continue
-            board, row = held[0]
-            card = _shadow_card(key, board, row)
-            sibling = sorted(k for k in resolved if k.count('/') == 3 and tail(k) == tail(key)
-                             and k.split('/')[2] == board
-                             and (key.count('/') == 0 or k.split('/')[0] == key.split('/')[0]))
-            if len(sibling) == 1:
-                card = {**resolved[sibling[0]], 'canonical_key': sibling[0]}
-            resolved[key] = card
-            veto.discard(key)
-    return resolved, veto
-
-
-def _read_key(ids: list[str], light: bool) -> Optional[tuple]:
+def _read_key(ids: list[str], light: bool, paths: list[Path]) -> Optional[tuple]:
     """Content key of ``read_cards``'s local half: the ids, the mode, the board list and each board's committed
     revision (retained observer ``data_version``). None when a board cannot be observed: no reuse."""
-    boards = tuple(str(p) for p in board_paths())
+    boards = tuple(str(path) for path in paths)
     tokens = tuple(core.revision_token(Path(p), board=True) for p in boards)
     if None in tokens:
         return None
     return light, tuple(sorted(set(ids))), boards, tokens
-
-
-def _same_rows(a: list[dict], b: list[dict]) -> bool:
-    """The very same inventory row objects in the same order: the gate handed back its unchanged projection."""
-    return len(a) == len(b) and all(x is y for x, y in zip(a, b))
 
 
 def _fresh_card(card: dict) -> dict:
@@ -992,176 +207,38 @@ def _fresh_card(card: dict) -> dict:
 
 
 _read_memo_lock = threading.Lock()
-_read_memo: dict[bool, dict] = {}  # light -> the last reusable read (``_reused_read``)
+_read_memo: dict[bool, dict] = {}  # last successful local read by light/full mode
 
 
-def _reused_read(ids: list[str], remote_inventory: Callable[[], list[dict]], light: bool,
-                 key: Optional[tuple]) -> Optional[dict]:
-    """The stored read of exactly these ids when nothing it was derived from changed: the same board revisions
-    (``key``), the very same inventory rows (``_same_rows``) and, if the hub replica filled a completion time, the
-    same replica stat. Absence coverage is time-judged and recomputed here. None: read afresh."""
-    with _read_memo_lock:
-        snap = _read_memo.get(light)
-    if snap is None or key is None or snap["key"] != key:
-        return None
-    try:
-        remote = remote_inventory()
-    except Exception:
-        return None  # the full read reports it (and stores nothing)
-    if not _same_rows(remote, snap["rows"]):
-        return None
-    if snap["hub"] is not None:
-        hub = hub_db_path()
-        current = (str(hub), _stat_key(Path(hub))) if hub is not None else ("no-replica",)
-        if current != snap["hub"]:
-            return None
+def read_cards(ids: list[str], light: bool = False, reuse: bool = False) -> dict:
+    """Read board-qualified local ledger entries. Historical keys stay unresolved."""
     want = set(ids)
-    out = core.Cards({k: _fresh_card(c) for k, c in snap["cards"].items()})
-    shadow, veto = _board_coverage(want - set(out), exclude=snap["uncertain"])
-    out.update(shadow)
-    out.absence_veto = frozenset(veto | ((snap.get("alias_held") or frozenset()) & want) - set(shadow))
-    out.uncertain = frozenset((snap["uncertain"] & want) | out.absence_veto)
-    return out
-
-
-def read_cards(ids: list[str], remote_inventory: Optional[Callable[[], list[dict]]] = None,
-               light: bool = False, reuse: bool = False) -> dict:
-    """Local and remote cards by ledger key. ``light``: local cards carry only ``core.SETTLE_FIELDS``.
-
-    Returns a ``core.Cards``: ``uncertain`` names keys that may exist but could not be resolved (never evidence
-    they are gone), ``readable`` whether the remote inventory was read. A legacy bare / 3-part key with no local
-    match that matches exactly one inventory owner key by card id comes back as that card with ``canonical_key``
-    (``core.reconcile`` rewrites the ledger); several owners leave it unresolved and uncertain. A finished shepherd
-    row with no completion time takes it from another inventory row of the same owner key, else the hub replica,
-    so its transcript acknowledgement can be proven.
-
-    ``reuse`` (a pass's union read, IDLE-READS.md): a successful read is kept and returned again (fresh copies) while
-    its content keys are unchanged (``_reused_read``); a read with any failure is never kept."""
-    remote_inventory = remote_inventory or remote_cards
-    content = _read_key(ids, light) if reuse else None
+    qualified = {key for key in want if key.count("/") == 1}
+    paths = board_paths()
+    content = _read_key(ids, light, paths) if reuse else None
     if content is not None:
-        hit = _reused_read(ids, remote_inventory, light, content)
-        if hit is not None:
-            return hit
-    uncertain: set[str] = set()
-    failed: list = []
-    want = set(ids)
-    # Every key's card id is also looked up as a bare id on every local board: a missing 2/3/4-part key whose id
-    # some local card carries is not "matches nothing" (never unlinked), and a 3-part legacy key with a local card
-    # of that id never migrates to a remote owner.
-    probe = want | {str(i).rsplit('/', 1)[-1] for i in want if '/' in str(i)}
-    cards = core.read_cards(board_paths(), probe, light=light, uncertain_out=uncertain, failed_out=failed)
-    local_ids = {str(k).rsplit('/', 1)[-1] for k in cards} | {str(k).rsplit('/', 1)[-1] for k in uncertain}
-    cards = {k: v for k, v in cards.items() if k in want}
-    uncertain &= want
-    out = core.Cards()
-    try:
-        remote = remote_inventory()
-    except Exception:
-        # Qualified local cards remain usable. Old bare IDs have lost ownership:
-        # without the remote inventory they cannot safely resolve to local done.
-        logger.debug('chat-closeout: origin projection unavailable', exc_info=True)
-        out.update({key: card for key, card in cards.items() if '/' in key})
-        out.uncertain = frozenset(uncertain | {i for i in ids if i not in out})
-        out.absence_veto = frozenset(_board_absence_veto(want - set(out)))
-        out.readable = False
-        return out
-    # Every key shape ends in the card id except a legacy remote row's stored ``key`` (then card_key IS that key):
-    # only cards that could hit ``want`` pay for card_key (the inventory holds thousands of rows; a pass wants a
-    # few hundred ids).
-    tails = {str(i).rsplit('/', 1)[-1] for i in want}
-    merged: dict[str, dict] = {}
-    times: dict[str, float] = {}
-    by_id: dict[str, set[str]] = {}
-    alias_held: set[str] = set()
-    for card in remote:
-        cid = str(card['id'])
-        if cid in cards:
-            cards.pop(cid)  # ambiguous historical bare-ID ledger
-            uncertain.add(cid)
-        if cid not in tails and card.get('key') not in want:
-            continue
-        key = core.card_key(card)
-        by_id.setdefault(cid, set()).add(key)
-        if card.get('completed_at') is not None:
-            times.setdefault(key, float(card['completed_at']))
-        previous = merged.get(key)
-        # Several origin bindings can name one owner; no unsafe first match.
-        if previous is None or not core.is_settled(card):
-            merged[key] = card
-    for key in want & set(merged):
-        cards[key] = merged[key]
-    for key in want - set(cards):
-        parts = key.split('/')
-        owners = by_id.get(parts[-1]) or set()
-        if parts[-1] in local_ids:
-            uncertain.add(key)  # a local card has this id: neither migrated nor ever unlinked
-        elif len(parts) in (1, 3) and len(owners) == 1:
-            canonical = next(iter(owners))
-            cards[key] = {**merged[canonical], 'canonical_key': canonical}
-        elif owners and owners == {_legacy_alias(key)}:
-            # Only this card's own unqualified legacy row (gateway/board/id, owner profile unknown) names the id:
-            # not another owner. The board's fresh full shadow may still resolve the qualified key; if it does
-            # not, the alias still vetoes absence (below), so the key is never unlinked as missing.
-            alias_held.add(key)
-        elif owners:
-            uncertain.add(key)  # several owners, or another owner key than this one: not "matches nothing"
-    fill = [c for c in cards.values() if c.get('remote') and c.get('via') == 'shepherd'
-            and c.get('status') in core.DONE_STATUSES and c.get('completed_at') is None]
-    hub_key = None
-    if fill:
-        ask = [c for c in fill if core.card_key(c) not in times]
-        if ask:
-            hub = hub_db_path()
-            hub_key = (str(hub), _stat_key(Path(hub))) if hub is not None else ("no-replica",)
-        replica = _replica_completed_at(ask, failed_out=failed)
-        fill_ids = {id(c) for c in fill}
-        for key, card in list(cards.items()):
-            if id(card) in fill_ids:
-                at = times.get(core.card_key(card), replica.get(id(card)))
-                if at is not None:
-                    cards[key] = {**card, 'completed_at': at}  # a copy: inventory rows are core's cache
-    out.update(cards)
-    # Time-judged (shadow freshness), so never part of the memo below: recomputed on every reuse too.
-    shadow, veto = _board_coverage(want - set(cards), exclude=frozenset(uncertain & want))
-    out.update(shadow)
-    out.absence_veto = frozenset(veto | (alias_held - set(shadow)))
-    out.uncertain = frozenset((uncertain & want) | out.absence_veto)
-    if content is not None and not failed and _read_key(ids, light) == content:
-        # Labelled with the board revisions read BEFORE the read; nothing committed since.
-        snap = {"key": content, "rows": list(remote), "hub": hub_key, "uncertain": frozenset(uncertain & want),
-                "alias_held": frozenset(alias_held),
-                "cards": {k: _fresh_card(c) for k, c in cards.items()}}
         with _read_memo_lock:
-            _read_memo[light] = snap
+            snap = _read_memo.get(light)
+        if snap is not None and snap["key"] == content:
+            out = core.Cards({key: _fresh_card(card) for key, card in snap["cards"].items()})
+            out.uncertain = out.absence_veto = snap["uncertain"]
+            out.readable = False
+            return out
+    failures: list = []
+    cards = core.read_cards(paths, qualified, light=light,
+                            failed_out=failures)
+    out = core.Cards(cards)
+    out.uncertain = out.absence_veto = frozenset(want - set(out))
+    out.readable = False
+    if content is not None and not failures and _read_key(ids, light, board_paths()) == content:
+        with _read_memo_lock:
+            _read_memo[light] = {"key": content, "cards": {k: _fresh_card(v) for k, v in cards.items()},
+                                 "uncertain": out.uncertain}
     return out
 
 
 def _pass_reader(light: bool = False, rows: Optional[list[dict]] = None) -> Callable[[list[str]], dict]:
-    """``read_cards`` for one pass over the ledger: the remote inventory (a full hub-replica projection) and the
-    local boards are read once and reused for every row, not once per pending row. A failed read fails every row
-    the same way. ``light`` for a pass that only decides settlement (the sidebar's waiting source). ``rows``: the
-    pass covers only these ledger rows (a residual pass), so the shared board read is their ids, not every pending
-    row's.
-
-    ``read.healthy()``: the inventory was read, no replica row is stale, and the hub replica is fresh: only such a
-    pass counts as observing that an entry is missing (``core.track_unlinked``)."""
-    memo: list[tuple[Optional[list[dict]], Optional[BaseException]]] = []
-
-    def inventory() -> list[dict]:
-        if not memo:
-            try:
-                memo.append((remote_cards(), None))
-            except Exception as exc:
-                memo.append((None, exc))
-        rows, exc = memo[0]
-        if exc is not None:
-            raise exc
-        return rows
-
-    # Boards are read once per pass too: the first call reads every id the ledger's pending rows hold (one open per
-    # board) and later rows take their subset. core.read_cards judges each id on its own, so the subset equals a
-    # per-row read; ids outside the pass's union (a row written mid-pass) are read directly.
+    """Share one local board read across pending rows in this pass."""
     union: dict[str, Any] = {}
 
     def read(ids: list[str]) -> dict:
@@ -1172,58 +249,18 @@ def _pass_reader(light: bool = False, rows: Optional[list[dict]] = None) -> Call
                 union["ids"] = set()
         want = set(ids)
         if not want or not want <= union["ids"]:
-            return read_cards(ids, remote_inventory=inventory, light=light)
+            return read_cards(ids, light=light)
         if "cards" not in union:
-            union["cards"] = read_cards(sorted(union["ids"]), remote_inventory=inventory, light=light, reuse=True)
+            union["cards"] = read_cards(sorted(union["ids"]), light=light, reuse=True)
         full = union["cards"]
         out = core.Cards({key: card for key, card in full.items() if key in want})
-        out.uncertain = frozenset(set(getattr(full, "uncertain", ())) & want)
-        out.absence_veto = frozenset(set(getattr(full, "absence_veto", ())) & want)
-        out.readable = getattr(full, "readable", True)
+        out.uncertain = frozenset(full.uncertain & want)
+        out.absence_veto = frozenset(full.absence_veto & want)
+        out.readable = False
         return out
 
-    def healthy() -> bool:
-        if "healthy" not in union:
-            try:
-                rows = inventory()
-            except Exception:
-                union["healthy"] = False
-            else:
-                # A failed replica read hands back the last good rows ALL marked stale: an outage. A fresh read
-                # still carries ghost rows (cards the replica stopped publishing, kept stale by core forever, e.g.
-                # an old card archived without completion); they are evidence about those cards only, so one
-                # fresh projected row shows this read succeeded.
-                linked = [r for r in rows if r.get("via") != "origin"]
-                union["healthy"] = ((not linked or any(r.get("stale") is False for r in linked))
-                                    and _hub_fresh())
-        return union["healthy"]
-
-    read.healthy = healthy  # type: ignore[attr-defined]
+    read.healthy = lambda: False  # no authority to age out historical ledger entries
     return read
-
-
-def ensure_upgraded(read: Optional[Callable[[list[str]], dict]] = None) -> bool:
-    """Run the one-time shepherd upgrade (``core.upgrade_shepherd_rows``) before anything can wake or brief a chat.
-    Every waking path calls this first. Durable marker in the ledger; cheap once done."""
-    led = ledger()
-    if _state.get("upgraded") == str(led.path):
-        return True
-    with _upgrade_lock:
-        if _state.get("upgraded") == str(led.path):
-            return True
-        done = led.meta_get(core.UPGRADE_SHEPHERD_KEY) is not None
-        if not done:
-            done = core.upgrade_shepherd_rows(led, read or _pass_reader())
-        if done:
-            _state["upgraded"] = str(led.path)
-        return done
-
-
-def _upgraded(read: Optional[Callable[[list[str]], dict]] = None) -> None:
-    try:
-        ensure_upgraded(read)
-    except Exception:
-        logger.warning("chat-closeout: shepherd upgrade pass failed; retrying next pass", exc_info=True)
 
 
 # One waiting pass (``_proof_pass``): its connections, SessionDB and lineage lookups, reused by every proof in it.
@@ -1237,15 +274,17 @@ def _proof_pass():
     if getattr(_pass_local, "res", None) is not None:
         yield
         return
-    res: dict[str, Any] = {"pool": core.ReadPool(), "tips": {}, "db": None}
+    res: dict[str, Any] = {"pool": core.ReadPool(), "tips": {}, "db": None,
+                           "reader_stack": contextlib.ExitStack()}
     _pass_local.res = res
     try:
         yield
     finally:
         _pass_local.res = None
-        res["pool"].close()
-        if res["db"] is not None:
-            res["db"].close()
+        try:
+            res["pool"].close()
+        finally:
+            res["reader_stack"].close()
 
 
 def state_dbs() -> list[Path]:
@@ -1253,6 +292,13 @@ def state_dbs() -> list[Path]:
     if res is not None and "state_dbs" in res:
         return res["state_dbs"]
     root = _kanban_root()
+    try:
+        from persistence_assembly import profile_scope, store_location
+    except ImportError:
+        pass
+    else:
+        if store_location(profile_scope(home=root)) is None:
+            return []
     out = [root / "state.db"]
     out += sorted((root / "profiles").glob("*/state.db")) if (root / "profiles").is_dir() else []
     out = [p for p in out if p.is_file()]
@@ -1261,13 +307,35 @@ def state_dbs() -> list[Path]:
     return out
 
 
+_ACTIVE_STATUSES = ("todo", "ready", "running", "scheduled", "review")
+_LISTED_STATUSES = (*_ACTIVE_STATUSES, "blocked", "triage")
+
+
+def _session_cards(session_id: str, statuses: tuple[str, ...]) -> list[dict]:
+    chats = _lineage(session_id)
+    if _aurora_kanban_selected():
+        from hermes_cli.aurora_kanban_panel import session_tasks_for_panel
+        return session_tasks_for_panel(chats, statuses)
+
+    from hermes_cli import kanban_db
+    cards = []
+    for path in board_paths():
+        board = path.parent.name if path.parent.parent.name == "boards" else "default"
+        with contextlib.closing(core.ro_connect(path, board=True)) as conn:
+            for sid in chats:
+                tasks = kanban_db.list_tasks(conn, session_id=sid, include_archived="archived" in statuses)
+                cards.extend({"id": task.id, "board": board, "status": task.status}
+                             for task in tasks if task.status in statuses)
+    return cards
+
+
 def open_card_ids(session_id: str) -> list[str]:
-    """Cards the chat created or shepherds that are not done/archived (queued, running, blocked, review)."""
-    from hermes_cli import kanban_session_activity as ksa
-    return sorted({core.card_key(t) for t in ksa.session_tasks([session_id], ksa.LISTED_STATUSES)})
-
-
-_ACTIVE_FALLBACK = ("todo", "ready", "running", "scheduled", "review")
+    """Open cards with an authoritative local Kanban session association."""
+    # Aurora panel rows establish visibility, but the local close-out ledger
+    # has no corresponding notification cursor or owner-qualified verifier.
+    if _aurora_kanban_selected():
+        return []
+    return sorted({core.card_key(task) for task in _session_cards(session_id, _LISTED_STATUSES)})
 
 
 def subscribed_open_cards(session_id: str, db_paths: Optional[list[Path]] = None) -> list[str]:
@@ -1276,11 +344,9 @@ def subscribed_open_cards(session_id: str, db_paths: Optional[list[Path]] = None
     like a card the chat created. ``session_tasks`` only sees cards whose creator/origin is the chat, so without
     this a chat waiting on four subscribed cards was told it had none. Same link rule as ask-gate's
     ``linked_cards``; a board without the subs table (older core) contributes nothing."""
-    try:
-        from hermes_cli import kanban_session_activity as ksa
-        active = tuple(ksa.ACTIVE_STATUSES)
-    except Exception:
-        active = _ACTIVE_FALLBACK
+    if _aurora_kanban_selected():
+        return []
+    active = _ACTIVE_STATUSES
     ids = [i for i in _lineage(session_id) if i]
     if not ids:
         return []
@@ -1293,7 +359,7 @@ def subscribed_open_cards(session_id: str, db_paths: Optional[list[Path]] = None
         try:
             rows = conn.execute(
                 "SELECT DISTINCT t.id FROM tasks t JOIN kanban_notify_subs s ON s.task_id = t.id "
-                f"WHERE s.chat_id IN ({','.join('?' for _ in ids)}) "
+                f"WHERE s.platform = 'tui' AND s.chat_id IN ({','.join('?' for _ in ids)}) "
                 f"AND t.status IN ({','.join('?' for _ in active)})", (*ids, *active)).fetchall()
             found.update(str(r[0]) for r in rows)
         except sqlite3.Error:
@@ -1425,10 +491,9 @@ def post_llm_call(session_id: str = "", platform: str = "", conversation_history
 
 def _stamp_turn_end(session_id, observed, asked, succeeded):
     try:
-        _upgraded()
         out = core.record_turn_end(ledger(), session_id, open_card_ids(session_id), read_cards,
                                    observed_sig=observed, succeeded=succeeded)
-        if asked:
+        if asked and succeeded:
             row = ledger().get(session_id) or {}
             batch = set(row.get("batch") or [])
             ids = {t for t, _ in asked if t in batch}
@@ -1449,8 +514,12 @@ def _named_cards(read: Callable[[list[str]], dict], row: dict, cards: dict) -> O
     refs = core.handoff_refs(row, cards)
     if not refs:
         return {}
+    boards = {card.get("board") for card in cards.values() if not card.get("remote")}
+    board = next(iter(boards)) if len(boards) == 1 else None
+    keys = {ref: f"{board}/{ref}" if board else ref for ref in refs}
     try:
-        return dict(core.canonical_view(read(refs)))
+        current = read(list(keys.values()))
+        return {ref: current[key] for ref, key in keys.items() if key in current}
     except Exception:
         logger.debug("chat-closeout: handoff-named card read failed", exc_info=True)
         return None
@@ -1467,7 +536,6 @@ def pre_llm_call(session_id: str = "", platform: str = "", user_message: Any = N
             return None
         _state.setdefault("observed", {}).pop(session_id, None)
         _state.setdefault("observed_ask", {}).pop(session_id, None)
-        _upgraded()
         row = ledger().get(session_id)
         if not row or not (row.get("batch") or core.unlinked_removed(row)):
             return None
@@ -1489,7 +557,7 @@ def pre_llm_call(session_id: str = "", platform: str = "", user_message: Any = N
         if not key or row.get("closing") is not None:
             return None  # nothing new to report, or the waker already briefed this turn
         _state["observed"][session_id] = key
-        prompt = core.closeout_prompt(row, _with_latest_comments(row, cards), now=time.time(),
+        prompt = core.closeout_prompt(row, cards, now=time.time(),
                                       named=_named_cards(read_cards, row, cards))
         # the brief names each unlinked entry; this turn is its one mention
         ledger().write(session_id, closing=sorted(row["batch"]), unlinked=core.briefed(row.get("unlinked"), time.time()))
@@ -1501,10 +569,8 @@ def pre_llm_call(session_id: str = "", platform: str = "", user_message: Any = N
 
 def _backed(session_id: str) -> bool:
     try:
-        if open_card_ids(session_id):
-            from hermes_cli import kanban_session_activity as ksa
-            if ksa.session_tasks([session_id], ksa.ACTIVE_STATUSES):
-                return True
+        if _session_cards(session_id, _ACTIVE_STATUSES):
+            return True
     except Exception:
         logger.debug("chat-closeout: card probe failed; letting the reply through", exc_info=True)
         return True  # every hook fails open: a broken probe never blocks a reply
@@ -1514,18 +580,6 @@ def _backed(session_id: str) -> bool:
     except Exception:
         logger.debug("chat-closeout: subscription probe failed; letting the reply through", exc_info=True)
         return True
-    try:
-        from hermes_cli import process_session_activity as psa
-        if psa.background_process_counts().get(session_id):
-            return True
-    except Exception:
-        pass
-    try:
-        from hermes_cli import cron_session_activity as csa
-        if session_id in csa.cron_owner_sessions():
-            return True
-    except Exception:
-        pass
     return False
 
 
@@ -1617,80 +671,18 @@ def created_this_turn(turn_messages: Any) -> list[str]:
 
 
 def _shown_ids(session_id: str) -> set[str]:
-    """Card ids in the chat's own task list: core ``session_tasks`` over the lineage (local boards plus cards on
-    other gateways), the projection /api/session-kanban-tasks serves. Raises on a failed read."""
-    from hermes_cli import kanban_session_activity as ksa
-    statuses = tuple(dict.fromkeys(tuple(getattr(ksa, "LISTED_STATUSES", ())) + _VISIBLE_EXTRA))
-    shown: set[str] = set()
-    for row in ksa.session_tasks(_lineage(session_id), statuses):
-        if not isinstance(row, dict):
-            continue
-        for value in (row.get("id"), str(row.get("key") or "").rsplit("/", 1)[-1]):
-            if value:
-                shown.add(str(value))
-    return shown
-
-
-def _linked_to(conn: Any, tid: str, chats: list[str]) -> bool:
-    """The card belongs to one of ``chats``: it carries the chat as ``session_id``, an unreleased
-    ``task_chat_links`` row names it, or the chat is a ``tui`` subscriber. Tables a board lacks are skipped."""
-    import sqlite3
-    ph = ",".join("?" for _ in chats)
-    probes = (f"SELECT 1 FROM tasks WHERE id = ? AND session_id IN ({ph})",
-              f"SELECT 1 FROM task_chat_links WHERE task_id = ? AND released = 0 AND chat_session IN ({ph})",
-              f"SELECT 1 FROM kanban_notify_subs WHERE task_id = ? AND platform = 'tui' AND chat_id IN ({ph})")
-    for sql in probes:
-        try:
-            if conn.execute(sql, (tid, *chats)).fetchone():
-                return True
-        except sqlite3.Error:  # board predates that table
-            continue
-    return False
-
-
-def _watch_parked(session_id: str, ids: list[str]) -> dict[str, Any]:
-    """``{card: wake_at}`` for cards in ``ids`` that a local board holds as a watch park (``kanban_watch``) linked
-    to this chat's lineage. ``session_tasks`` leaves those out of the task list on purpose (kanban-85e428ecb2), so
-    they are hidden by design, not missing. Any read error answers ``{}``: the card is then treated as before."""
-    if not ids:
-        return {}
-    try:
-        from hermes_cli import kanban_session_activity as ksa
-        from hermes_cli import kanban_watch as kw
-        chats = [c for c in dict.fromkeys(str(s) for s in _lineage(session_id)) if c]
-        if not chats:
-            return {}
-        out: dict[str, Any] = {}
-        for path in ksa._board_db_paths():
-            todo = [t for t in ids if t not in out]
-            if not todo:
-                break
-            conn = core.ro_connect(path, board=True)
-            try:
-                for tid in todo:
-                    if kw.is_watch(conn, tid) and _linked_to(conn, tid, chats):
-                        out[tid] = (kw._last_scheduled(conn, tid) or {}).get("wake_at")
-            finally:
-                conn.close()
-        return out
-    except Exception:
-        logger.debug("chat-closeout: watch-park read failed; treating the cards as missing", exc_info=True)
-        return {}
+    """Card IDs listed by the selected Kanban store for this lineage."""
+    return {str(row["id"]) for row in _session_cards(session_id, (*_LISTED_STATUSES, *_VISIBLE_EXTRA))}
 
 
 def _visibility_gate(session_id: str, turn_messages: Any, attempt: int) -> Optional[dict]:
-    """Hold once (private nudge), then append a visible warning, when a card created this turn is missing from the
-    chat's task list after one re-read ``VISIBILITY_RECHECK_S`` later (replica lag). A card linked to the chat but
-    parked as a watch is hidden from the list by design and counts as shown. Fails open on any error."""
+    """Hold once, then warn when a created card stays missing after a task-list re-read."""
     created = created_this_turn(turn_messages)
     if not created:
         return None
     try:
         shown = _gate_probe(session_id, "shown", lambda: _shown_ids(session_id))
         missing = [t for t in created if t not in shown]
-        watches = _gate_probe(session_id, "watch", lambda: _watch_parked(session_id, missing),
-                              signature=tuple(sorted(missing)))
-        missing = [t for t in missing if t not in watches]
         if missing:
             _visibility_sleep(VISIBILITY_RECHECK_S)
             shown = _gate_probe(session_id, "shown", lambda: _shown_ids(session_id))
@@ -1699,10 +691,6 @@ def _visibility_gate(session_id: str, turn_messages: Any, attempt: int) -> Optio
         logger.debug("chat-closeout: task-list read failed; letting the reply through", exc_info=True)
         return None
     for tid in created:
-        if tid in watches:
-            logger.info("chat-closeout: turn-end visibility ok card=%s watch=1 wake_at=%s session=%s attempt=%d",
-                        tid, watches[tid], session_id, attempt)
-            continue
         logger.info("chat-closeout: turn-end visibility %s card=%s session=%s attempt=%d",
                     "held" if tid in missing else "ok", tid, session_id, attempt)
     if not missing:
@@ -1778,31 +766,6 @@ def _wi_get(name: str, factory: Callable[[], Any]) -> Any:
         return _wi[name]
 
 
-def _revision_digest(name: str, path: Path, read: Callable[[sqlite3.Connection], Any]) -> Any:
-    """``read(conn)`` of ``path`` as a portable value, re-read only when its committed revision in this process
-    (``core.revision_token``: the retained observer's ``data_version``) moved. A missing file is ``"absent"``."""
-    if not path.exists():
-        return "absent"
-    token = core.revision_token(path)
-    with _wi_lock:
-        hit = _wi.get(name)
-    if token is not None and hit is not None and hit[0] == (str(path), token):
-        return hit[1]
-    conn = core.ro_connect(path)
-    try:
-        conn.execute("BEGIN")
-        try:
-            value = read(conn)
-        finally:
-            conn.rollback()
-    finally:
-        conn.close()
-    if token is not None and core.revision_token(path) == token:
-        with _wi_lock:
-            _wi[name] = ((str(path), token), value)
-    return value
-
-
 def _pending_rows() -> list[dict]:
     """The ledger's pending rows, re-read only when the ledger's committed revision moved (copies: callers may
     update them)."""
@@ -1818,25 +781,6 @@ def _pending_rows() -> list[dict]:
     else:
         rows = hit[1]
     return [dict(r) for r in rows]
-
-
-def _origin_ledger_path() -> Path:
-    from hermes_constants import get_hermes_home
-    return get_hermes_home() / "kanban" / "origin-ledger.db"
-
-
-def _origin_digest() -> Any:
-    """The origin ledger's committed content (every obligation and receipt row), as a digest."""
-    def read(conn):
-        tables = [r[0] for r in conn.execute(
-            "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name")]
-        h = hashlib.sha1()
-        for t in tables:
-            h.update(t.encode())
-            for r in conn.execute(f'SELECT * FROM "{t}" ORDER BY rowid'):
-                h.update(json.dumps(list(r), default=str).encode())
-        return h.hexdigest()
-    return _revision_digest("origin", _origin_ledger_path(), read)
 
 
 def _transcript_vouched(conn: sqlite3.Connection) -> bool:
@@ -1912,186 +856,11 @@ def _lineages_locked(sids: list[str]) -> Optional[dict[str, list]]:
     return {sid: wi.lineage_key(marks, ids_of(sid)) for sid in sids}
 
 
-_host_board_lock = threading.Lock()
-
-
-def _host_board_key(path: Path, tails: set[str], tables=None, *, tail_out=None) -> tuple[str, str]:
-    """Host-only scoped/global board keys. Ignore only changes positively attributed to non-batch tasks.
-
-    The core cursor vouches for trigger coverage, file/schema identity, regression and unknown/full changes.
-    Older cores and unvouched boards retain the broad key. Read the cursor BEFORE the fresh broad key: a write
-    between them is seen again next tick, never consumed behind an older key. Waiting-source keys use separate
-    portable evidence; owner-wake keeps the global key because it reads parked cards outside every batch.
-    """
-    from hermes_cli import kanban_session_activity as ksa
-    with _host_board_lock:
-        cache = _wi.setdefault("host_boards", {})
-        ident = (str(path), tuple(tables) if tables is not None else None)
-        hit = cache.get(ident)
-        cursor = changed = None
-        full = True
-        try:
-            from hermes_cli import kanban_task_change as tc
-            with _ro(path) as conn:
-                changed, cursor = tc.changed_since(conn, hit[1] if hit else None, tables=tables)
-            full = changed is tc.FULL or cursor is None
-        except (ImportError, AttributeError, OSError, sqlite3.Error):
-            pass  # no trusted cursor: the old broad key remains the backstop, not a TTL
-        broad = wi.portable_digest(ksa._board_content_key(path, tables) if tables is not None
-                                   else ksa._board_content_key(path))
-        scoped = (hit[2] if hit is not None and hit[0] == frozenset(tails) and not full
-                  and not (set(changed) & tails) else broad)
-        # Copy tokens before advancing: previously published row snapshots must not mutate.
-        tokens = dict(hit[3]) if hit is not None and len(hit) > 3 and not full else {}
-        for tail in tails:
-            if tail not in tokens or full or tail in changed:
-                tokens[tail] = broad
-        tokens = {tail: tokens[tail] for tail in tails}
-        if tail_out is not None:
-            tail_out.update(tokens)
-        if cursor is not None:
-            cache[ident] = (frozenset(tails), cursor, scoped, tokens)
-        else:
-            cache.pop(ident, None)
-        return scoped, broad
-
-
-_waiting_board_lock = threading.Lock()
-
-
-@contextlib.contextmanager
-def _waiting_board_read(path: Path):
-    from hermes_cli import kanban_session_activity as ksa, kanban_activity_revision as rev
-    from hermes_cli.kanban_generation import BoardLifecycleBusy
-    try:
-        # A supporting core isolates these repeatedly watched boards from generic
-        # dashboard retention. Older cores retain the same fail-fresh admission.
-        reader = getattr(ksa, "waiting_ro", ksa.cached_ro)
-        with rev.probe_lock(path), reader(path, busy_budget=0) as conn:
-            yield conn
-    except BoardLifecycleBusy as exc:
-        raise wi.Unportable("waiting board lifecycle busy") from exc
-
-
-def _waiting_board_key(path: Path, tails: set[str], tables=None) -> str:
-    """Portable selected-task evidence, NOT the host's history-dependent scoped token.
-
-    Core certifies trigger coverage, revision continuity and file identity in the SAME snapshot as our
-    indexed settlement values and monotonic generations. The global revision is only a certification gate. FULL
-    after a previous observation forces a fresh pass (restore/regression/reinstall); a cold reader can
-    independently build the same key. No certifier on an older core means no memo/adoption, not silence.
-    """
-    from hermes_cli import kanban_task_change as tc, kanban_activity_revision as rev
-    with _waiting_board_lock:
-        cache = _wi.setdefault("waiting_boards", {})
-        ident = (str(path), tuple(tables) if tables is not None else None)
-        previous = cache.get(ident)
-        with _waiting_board_read(path) as conn:
-            conn.execute("BEGIN")
-            try:
-                changed, cursor = tc.changed_since(conn, previous, tables=tables)
-                if cursor is None:
-                    cache.pop(ident, None)
-                    raise wi.Unportable("uncertified waiting task inputs")
-                # Revisions certify the snapshot, but a selected task's comment/run/title
-                # change is not a settlement change. Key the light reader's actual values.
-                # Keep the unknown-change mark and schema/file identity as fail-fresh gates.
-                full_mark = conn.execute(
-                    f"SELECT rev FROM {rev.CHANGE_TABLE} WHERE task_id = ?", (rev.FULL_MARK,)).fetchone()
-                cols = {r[1] for r in conn.execute('PRAGMA table_info(tasks)')}
-                if not {'id', 'status'} <= cols:
-                    raise wi.Unportable('waiting tasks schema unavailable')
-                bk = 'block_kind' if 'block_kind' in cols else 'NULL'
-                comp = 'completed_at' if 'completed_at' in cols else 'NULL'
-                selected = sorted(tails)
-                rows = conn.execute(
-                    f'SELECT id, status, {bk}, {comp} FROM tasks WHERE id IN '
-                    '(SELECT value FROM json_each(?))', (json.dumps(selected),)).fetchall()
-                # SQLite scalars may include malformed-but-readable blobs or nonfinite
-                # floats. Preserve storage types without a JSON TypeError or lossy str().
-                found = {r[0]: [[type(v).__name__, v.hex() if isinstance(v, (bytes, float)) else v]
-                                for v in r] for r in rows}
-                values = [[tail, found.get(tail)] for tail in selected]
-                # Values can return to A after a source read of B. Every outer holder/publication
-                # must observe that intervening write, even across two declarations or an expired hit.
-                # New cores certify settlement-only generations; older cores retain broad marks.
-                narrow = getattr(tc, 'settlement_marks', None)
-                marks = narrow(conn, selected, cursor) if narrow is not None else None
-                generation_kind = 'settlement' if marks is not None else 'broad'
-                if marks is None:
-                    marks = dict(conn.execute(
-                        f'SELECT task_id, rev FROM {rev.CHANGE_TABLE} WHERE task_id IN '
-                        '(SELECT value FROM json_each(?))', (json.dumps(selected),)))
-                # A pre-install task has no mark; a first nonsettlement comment can create a
-                # default-zero mark. Those are the same generation, not a semantic write.
-                generations = [[tail, marks.get(tail, 0)] for tail in selected]
-                # changed_since rechecks path/shm identity after its read, including when the caller owns
-                # the transaction. Repeat after the values/generations, so a replacement is unknown.
-                _changed, final = tc.changed_since(conn, cursor, tables=tables)
-                if final != cursor:
-                    cache.pop(ident, None)
-                    raise wi.Unportable("waiting board changed identity during read")
-            finally:
-                conn.execute("ROLLBACK")
-        if len(cache) >= 256:
-            cache.clear()
-        cache[ident] = cursor
-        if previous is not None and changed is tc.FULL:
-            raise wi.Unportable("waiting board requires full refresh")
-        return wi.strict_digest(["settlement-values-v2", cursor.dev, cursor.ino, cursor.shm,
-                                 cursor.schema_version, cursor.tables,
-                                 list(full_mark) if full_mark is not None else None, values,
-                                 generation_kind, generations])
-
-
-def _shadow_parts(now: float, *, host_tails: Optional[set[str]] = None, global_out: Optional[list] = None,
-                  tail_out: Optional[dict] = None, waiting_tails: Optional[set[str]] = None) -> list:
-    """Each sync shadow / link-only board ``_board_coverage`` may consult: its content key and its freshness at now."""
-    from hermes_cli import kanban_session_activity as ksa
-    kanban = _kanban_root() / "kanban"
-    stems: set[str] = set()
-    for sub in ("sync-shadow", "sync-links"):
-        if (kanban / sub).is_dir():
-            stems.update(p.stem for p in (kanban / sub).glob("*.db") if _BOARD_SLUG.fullmatch(p.stem))
-    tables = getattr(getattr(ksa, "_revision", None), "SHADOW_TABLES", ("tasks", "task_chat_links"))
-    out = []
-    for stem in sorted(stems):
-        path = kanban / "sync-shadow" / f"{stem}.db"
-        if not path.is_file():
-            if tail_out is not None:
-                for tail in host_tails or ():
-                    tail_out.setdefault(tail, []).append([stem, None, False])
-            out.append([stem, None, False])
-            if global_out is not None:
-                global_out.append([stem, None, False])
-            continue
-        try:
-            # The coverage reader consumes only selected task presence/SHADOW_FIELDS and freshness.
-            # Key those actual values, not task-change coverage: dormant shadows from older writers
-            # may never acquire a change table, and must not poison every waiting declaration.
-            fresh, found = _read_shadow(stem, waiting_tails if waiting_tails is not None else set())
-        except Exception:
-            fresh = None
-        if waiting_tails is not None:
-            if fresh is None:
-                raise wi.Unportable("unknown shadow freshness")
-            scoped = broad = wi.strict_digest([
-                "shadow-values-v1", sorted(found), getattr(found, "rows", {})])
-        elif host_tails is None:
-            scoped = broad = wi.portable_digest(ksa._board_content_key(path, tables))
-        else:
-            tokens = {}
-            scoped, broad = _host_board_key(path, host_tails, tables, tail_out=tokens)
-            if tail_out is not None:
-                for tail in host_tails:
-                    tail_out.setdefault(tail, []).append([stem, tokens[tail], fresh])
-        out.append([stem, scoped, fresh])
-        if global_out is not None:
-            global_out.append([stem, broad, fresh])
-    return out
-
-
-_CLOCK_FIELDS = ("at", "mono", "pid", "clocks", "observed")  # what ``core.track_unlinked`` advances every pass
+def _board_revision(path: Path) -> int:
+    token = core.revision_token(path, board=True)
+    if token is None:
+        raise wi.Unportable("local board revision unavailable")
+    return token
 
 
 def _host_row(row: dict) -> list:
@@ -2120,78 +889,41 @@ def _settle_fields(row: dict) -> list:
 
 
 def _input_parts(rows: list[dict], now: float, *, host: bool = False) -> dict[str, Any]:
-    """Every input a waiting pass (``host``: a host wake pass) reads, as content keys; raises when one can't be
-    read. Rows: the fields settlement reads (``core.SETTLE_ROW_FIELDS``, the only fields the waiting pass hands to
-    core, so a field core newly reads fails the settlement tests rather than going unkeyed); ``host``: whole rows."""
-    from hermes_cli import kanban_session_activity as ksa
-    sids = [r["session_id"] for r in rows]
-    tails = {str(k).rsplit("/", 1)[-1] for r in rows for k in (r.get("batch") or [])}
-    replica = _wi_get("replica", wi.ReplicaWatch)
-    hub = hub_db_path()
-    replica.refresh(hub, tails, core.ro_connect, core.revision_token(Path(hub)) if hub is not None else None)
+    """Read local board revisions and transcript inputs for one reconciliation pass."""
+    sids = [row["session_id"] for row in rows]
     lineages = _lineages(sids)
     if lineages is None:
         raise LookupError("a state.db is unreadable")
-    stale_after = float(getattr(ksa, "HUB_STALE_AFTER_S", wi.HUB_STALE_AFTER_S))
-    boards, global_boards, global_shadows = [], [], []
-    tail_boards, tail_shadows = {}, {}
-    for p in board_paths():
-        path = Path(p)
-        if host:
-            tokens = {}
-            scoped, broad = _host_board_key(path, tails, tail_out=tokens)
-            for tail in tails:
-                tail_boards.setdefault(tail, []).append([str(p), tokens[tail]])
-        else:
-            scoped = broad = _waiting_board_key(path, tails)
-        boards.append([str(p), scoped])
-        global_boards.append([str(p), broad])
-    shadows = (_shadow_parts(now, host_tails=tails, global_out=global_shadows, tail_out=tail_shadows)
-               if host else _shadow_parts(now, waiting_tails=tails))
-    if host:
-        _state["host_globals"] = {"boards": global_boards, "shadows": global_shadows}
-    own_tail_sets = [{str(k).rsplit("/", 1)[-1] for k in row.get("batch") or []} for row in rows] if host else []
-    replica_keys = replica.keys(now, stale_after, tail_sets=[None, *own_tail_sets])
+    boards = [[str(path), _board_revision(path)] for path in board_paths()]
     parts = {
-        "v": [wi.VERSION, "host" if host else "waiting"],
-        "scope": list(ksa._origin_scope()) if hasattr(ksa, "_origin_scope") else None,
+        "v": [wi.VERSION, "local-host" if host else "local-waiting"],
+        "scope": _waiting_scope(),
         "ledger": str(ledger().path),
-        "rows": [[r["session_id"], _host_row(r) if host else _settle_fields(r)]
-                 for r in rows],
-        "origin": _origin_digest(),
+        "rows": [[r["session_id"], _host_row(r) if host else _settle_fields(r)] for r in rows],
         "boards": boards,
-        "shadows": shadows,
-        "replica": replica_keys[0],
-        "lineage": [[s, lineages[s]] for s in sids],
+        "lineage": [[sid, lineages[sid]] for sid in sids],
         "floor": int(now // wi.FLOOR_S),
     }
     if host:
         unseen = _unseen_counts()
         if unseen is None:
             raise LookupError("unseen subscriptions unreadable")
-        # Missing-clock observation health is inventory-wide, not batch-local: even an unrelated remote
-        # task can be the final fresh row in an otherwise stale inventory. Key the verdict, not its stamps.
-        linked = [r for r in remote_cards() if r.get("via") != "origin"]
-        parts["healthy"] = (not linked or any(r.get("stale") is False for r in linked)) and _hub_fresh()
-        parts["unseen"] = sorted(unseen.items())  # subscribed tasks need not be in any pending batch
-        keys = {}
-        for row, own_tails, replica_key in zip(rows, own_tail_sets, replica_keys[1:]):
+        parts["healthy"] = False
+        parts["unseen"] = sorted(unseen.items())
+        parts["row_inputs"] = {}
+        for row in rows:
             sid = row["session_id"]
             ids = [entry[0] for entry in lineages[sid]]
-            keys[sid] = wi.strict_digest([
+            parts["row_inputs"][sid] = wi.strict_digest([
                 _host_row(row), lineages[sid], sum(unseen.get(i, 0) for i in ids),
-                [[t, tail_boards.get(t), tail_shadows.get(t)] for t in sorted(own_tails)],
-                replica_key,
-                parts["scope"], parts["ledger"], parts["origin"], parts["floor"], parts["healthy"],
+                boards,
+                parts["scope"], parts["ledger"], parts["floor"],
             ])
-        parts["row_inputs"] = keys
     return parts
 
 
 def waiting_inputs() -> Any:
-    """``register_waiting_source(inputs=)``: a portable key that moves whenever ``waiting_source`` could answer
-    differently (WAITING-INPUTS.md). Raises (no adoption) when an input can't be read or has no portable key.
-    Core reads it on every annotation fingerprint, so it is accounted too (P1 ``chat-closeout.waiting_inputs``)."""
+    """Local fingerprint for waiting diagnostics. An unreadable input invalidates reuse."""
     if _off():
         return ["off"]
     # A failed fingerprint must never leave a successful old hit or 3-second answer eligible.
@@ -2242,11 +974,7 @@ def waiting_inputs() -> Any:
 
 
 def _waiting_scope() -> Any:
-    try:
-        from hermes_cli import kanban_session_activity as ksa
-    except ImportError:  # standalone plugin tools and old cores have no annotation seam
-        return None
-    return tuple(ksa._origin_scope()) if hasattr(ksa, "_origin_scope") else None
+    return (str(_kanban_root()), _aurora_kanban_selected())
 
 
 def _waiting_slots(name: str, scope: Any) -> dict:
@@ -2275,18 +1003,16 @@ def _own_inputs_hit(pop: bool) -> Optional[tuple]:
 
 
 def _waiting_row_key(lineages: Optional[dict[str, list]], floor: Any) -> Callable[[dict, Any], Optional[str]]:
-    """A row's key carries the floor bucket too: a missed input is recomputed within ``FLOOR_S`` per row, not only
-    per pass. It leaves out what settlement never reads: a remote card's ``synced_at`` stamp (``wi.STAMP_FIELDS``)
-    and the observation clocks of unlink entries not yet removed (``_settle_fields``)."""
+    """Key settlement on the row, card values and transcript watermark."""
     def key(row: dict, cards: Any) -> Optional[str]:
         settle = {f: v for f, v in _settle_fields(row)}
         return wi.row_key({"session_id": row["session_id"], **settle}, cards,
-                          (lineages or {}).get(row["session_id"]), extra=floor, drop=wi.STAMP_FIELDS)
+                          (lineages or {}).get(row["session_id"]), extra=floor)
     return key
 
 
 def waiting_source() -> dict[str, list[str]]:
-    """kanban_session_activity waiting source: chats whose cards all settled but whose close-out has not run yet.
+    """Local diagnostics for chats whose cards settled before their close-out ran.
     Cached for 3 s (the session list polls). Single-flight: polls that arrive while a pass runs wait for it and
     share its answer instead of each starting their own.
 
@@ -2342,7 +1068,6 @@ def waiting_source() -> dict[str, list[str]]:
                 try:
                     # Settlement only: no per-card handoff/ask subqueries.
                     reader = _pass_reader(light=True, rows=rows)
-                    _upgraded(reader)
                     if parts is None:
                         out = core.pending_closeouts(ledger(), reader, proof=session_proof, fields=core.SETTLE_ROW_FIELDS)
                     else:
@@ -2366,20 +1091,6 @@ def waiting_source() -> dict[str, list[str]]:
         return out
 
 
-def _register_waiting_source() -> None:
-    try:
-        from hermes_cli import kanban_session_activity as ksa
-    except Exception:
-        return
-    reg = getattr(ksa, "register_waiting_source", None)
-    if reg is None:  # older cores lack the seam: the row just goes green a little early
-        return
-    try:
-        reg("chat-closeout", waiting_source, inputs=waiting_inputs)
-    except TypeError:  # a core whose seam takes no inputs: every adoption re-runs the source, as before
-        reg("chat-closeout", waiting_source)
-
-
 # ---- the backend thread: close-out waker + watchdog -------------------------------------------------------------
 def _server():
     """The tui_gateway server module when this process is a Desktop/TUI backend that can wake chats, else None."""
@@ -2396,25 +1107,21 @@ def _lineage(sid: str) -> list[str]:
         tip = _compression_tip(sid)
         if tip and tip not in ids:
             ids.append(tip)
-    except Exception:
+    except ImportError:  # standalone logic has no persistence reader
         pass
+    except Exception:
+        logger.debug("chat-closeout: lineage unavailable", exc_info=True)
+        return []
     return ids
 
 
 def _unseen_counts() -> Optional[dict[str, int]]:
-    """Unseen kanban results per session, or None when unreadable: a failed read must never look like "all
-    notices delivered" (that would wake a chat before its results landed).
-
-    Reads only what that count is made of, core's local-board notify subscriptions (``core.unseen_counts`` over
-    core's board list and event kinds), not ``_all_counts``: that whole projection's remote-links refresh was
-    most of this thread's idle CPU. Cores without those names keep the old projection read."""
+    """Pending notification evidence from the local notifier's event vocabulary."""
+    if _aurora_kanban_selected():
+        return None
     try:
-        from hermes_cli import kanban_session_activity as ksa
-        kinds = getattr(ksa, "UNSEEN_KINDS", None)
-        paths = getattr(ksa, "_board_db_paths", None)
-        if kinds is None or paths is None:
-            return dict(ksa._all_counts()[2])
-        return core.unseen_counts(list(paths()), kinds)
+        from tui_gateway.session_notifications import _KANBAN_NOTIFY_KINDS
+        return core.unseen_counts(board_paths(), _KANBAN_NOTIFY_KINDS)
     except Exception:
         logger.debug("chat-closeout: unseen counts unavailable", exc_info=True)
         return None
@@ -2460,8 +1167,7 @@ def wake_tick(*, now: Optional[float] = None, wake: Optional[Callable[..., str]]
                 logger.debug("chat-closeout: host inputs unavailable; full pass", exc_info=True)
                 rows, parts = None, None
                 acct.fallback()
-            _state["host_inputs"] = ({"mono": time.monotonic(), "parts": parts, "rows": rows,
-                                      "globals": dict(_state.get("host_globals") or {})}
+            _state["host_inputs"] = ({"mono": time.monotonic(), "parts": parts, "rows": rows}
                                      if parts is not None else None)  # the tick's owner wake and watchdog reuse them
             memo = _state.get("host_memo")
             if (parts is not None and memo is not None and memo == parts
@@ -2561,10 +1267,10 @@ def _clock_tick(clock: dict, rows: list[dict], now: float, mono: float, healthy:
     its own deadline) and in which only the unlink observation clock of the rows in ``clock["cards"]`` is active:
     run ``core.track_unlinked`` on each against the cards as last read (same inputs, so the same cards) and write
     its clock. Nothing is queried, judged or proved. Returns the number of clock writes, or None when this is not
-    such a tick (an entry reached its removal, the shepherd upgrade is pending, ``healthy`` was injected): the
+    such a tick (coverage is unavailable, an entry reached removal, or ``healthy`` was injected): the
     caller then runs the full pass and nothing was written here."""
     led = ledger()
-    if healthy is not None or _state.get("upgraded") != str(led.path):
+    if healthy is not None or not clock["healthy"]:
         return None
     writes = []
     for row in rows:
@@ -2632,8 +1338,6 @@ def _wake_tick(*, now, wake, unseen, last_user, read, proof, mono=None, healthy=
     unseen = _unseen_counts() if unseen is None else unseen
     if unseen is None:
         return []
-    if not ensure_upgraded(read):
-        logger.debug("chat-closeout: shepherd upgrade incomplete (inventory unreadable or stale); retrying")
     last_user = last_user or (lambda ids: core.last_user_at(state_dbs(), ids, pool=_pass_pool()))
     led = ledger()
     live = live or set()  # chats live in this process: a refusal another process recorded does not hold them off
@@ -2752,7 +1456,7 @@ def _wake_tick(*, now, wake, unseen, last_user, read, proof, mono=None, healthy=
         # Mark the batch covered and the turn as a close-out BEFORE it starts: the turn's own end (or a card it
         # creates) must never read as a fresh settled batch.
         wakes = [t for t in row.get("wakes") or [] if 0 <= now - float(t) < 3600] + [now]
-        prompt = core.closeout_prompt(row, _with_latest_comments(row, cards), now=now,  # names each unlinked entry
+        prompt = core.closeout_prompt(row, cards, now=now,  # names each unlinked entry
                                       named=_named_cards(read, row, cards))
         led.write(sid, covered=set(row.get("covered") or []) | set(new_ids), closing=sorted(row["batch"]),
                   wakes=wakes, wake_count=int(row.get("wake_count") or 0) + 1,
@@ -2853,47 +1557,48 @@ QUOTA_RECHECK_S = 3600  # a quota-walled chat is re-tried at most hourly (the us
 
 
 def _quota_wall(sid: str, now: Optional[float] = None) -> Optional[float]:
-    """Reset time of a known quota wall on the chat's exact-pinned subscription route, else None.
-
-    An exact pin is the user's own model choice: a wake turn may not leave it, so every wake fails at agent build
-    until the pool resets (the core's automation replay already schedules one replay at that reset). That is a
-    clock wait, not a broken delivery path: the relay backs off and the watchdog files no agent card for it.
-    Only a known cooldown counts (``quota_unavailable``); any doubt (no row, other profile, unreadable pool) is
-    None, so a real failure is still retried and flagged."""
+    """Read the pinned profile's persisted OAuth cooldown without loading the live pool."""
     now = time.time() if now is None else now
     try:
+        from agent.credential_pool import AUTH_TYPE_OAUTH, CredentialPool, PooledCredential
+        from hermes_cli.auth import read_credential_pool
+        from persistence import SessionId
+        from persistence_assembly import open_persistence_reader, profile_scope, store_location
+
+        scope = profile_scope()
         path, _ = _session_scope(sid)
-        from hermes_constants import get_hermes_home
-        if path is None or path != get_hermes_home() / "state.db":
-            return None  # another profile's pool is not ours to load
-        with _ro(path) as c:
-            r = c.execute("SELECT model_config FROM sessions WHERE id=?", (sid,)).fetchone()
-        routing = (json.loads(r[0] or "{}") if r else {}).get("model_routing") or {}
-        if not routing.get("exact_pin") or routing.get("billing_group") != "subscription":
+        if path is None or path.resolve() != store_location(scope):
             return None
-        from agent.credential_pool import load_pool
-        from agent.model_routing_unavailable import quota_unavailable
-        err = quota_unavailable(load_pool(routing["selected_provider"], allowed_auth_types={"oauth"}),
-                                routing["selected_model"])
-        reset = float(getattr(err, "resets_at", 0) or 0)
+        with open_persistence_reader(scope.profile_dir) as reader:
+            route = reader.sessions.get_model_config_value(SessionId(sid), "model_routing")
+        if not isinstance(route, dict) or route.get("exact_pin") is not True or route.get("billing_group") != "subscription":
+            return None
+        provider, model = route.get("selected_provider"), route.get("selected_model")
+        if not isinstance(provider, str) or not provider or not isinstance(model, str) or not model:
+            return None
+        entries = [
+            PooledCredential.from_dict(provider, row) for row in read_credential_pool(provider)
+            if isinstance(row, dict) and row.get("auth_type") == AUTH_TYPE_OAUTH
+            and isinstance(row.get("id"), str) and row["id"]
+        ]
+        limit = CredentialPool(provider, entries).limit_state([model]) or {}
+        reset = limit.get("resets_at") if limit.get("scope") == "account" else limit.get("models", {}).get(model)
+        if isinstance(reset, (int, float)) and not isinstance(reset, bool) and math.isfinite(reset) and reset > now:
+            return float(reset)
     except Exception:
         logger.debug("chat-closeout: quota-wall probe failed for %s", sid, exc_info=True)
-        return None
-    return reset if reset > now else None
+    return None
 
 
 def _wake_failure_reset(sid: str, now: float, error: Optional[Exception] = None) -> Optional[float]:
-    """The build exception's clock, including failures on the automation-replay path.
-
-    Core records exception.resets_at in agent_failure before returning an error from
-    _wake_session_turn. A second pool probe can disagree with that actual failure.
-    """
-    import math
+    """Prefer the recorded failure clock over an independent pool snapshot."""
     try:
         if error is not None:
-            from agent.model_routing_unavailable import SubscriptionQuotaUnavailable
-            reset = getattr(error, "resets_at", None)
-            if (isinstance(error, SubscriptionQuotaUnavailable) and isinstance(reset, (int, float))
+            from agent.error_surface import build_error_surface_from_exception
+
+            surface = build_error_surface_from_exception(error) or {}
+            reset = surface.get("resets_at")
+            if (surface.get("code") in ("rate_limit", "usage_window") and isinstance(reset, (int, float))
                     and not isinstance(reset, bool) and math.isfinite(reset) and reset > now):
                 return float(reset)
             return None
@@ -3020,23 +1725,27 @@ def wake_log() -> "owner_wake.WakeLog":
     return _state["wake_log"]
 
 
+@contextlib.contextmanager
+def _lineage_reader():
+    """Yield a tip lookup while retaining its read-only store context (including across a proof pass)."""
+    from persistence import SessionId
+    from persistence_assembly import open_persistence_reader, profile_scope
+
+    with open_persistence_reader(profile_scope().profile_dir) as store:
+        yield lambda sid: store.lineage.tip(SessionId(sid))
+
+
 def _compression_tip(sid: str) -> Optional[str]:
-    """Read-only and closed. The sidebar's waiting pass asks once per finished card, and a writable SessionDB()
-    runs schema init plus a system-wide open-file scan (~60 ms CPU) and was never closed: 23 of them per sidebar
-    poll held the Desktop backend near 100% CPU (core/backend-writable-open-guard.md)."""
-    from hermes_state import SessionDB
+    """One read-only store and one lookup per session in a proof pass; always closed on pass exit."""
     res = getattr(_pass_local, "res", None)
-    if res is not None:  # one read-only SessionDB and one lookup per session for the whole waiting pass
+    if res is not None:
         if sid not in res["tips"]:
             if res["db"] is None:
-                res["db"] = SessionDB(read_only=True)
-            res["tips"][sid] = res["db"].get_compression_tip(sid)
+                res["db"] = res["reader_stack"].enter_context(_lineage_reader())
+            res["tips"][sid] = res["db"](sid)
         return res["tips"][sid]
-    db = SessionDB(read_only=True)
-    try:
-        return db.get_compression_tip(sid)
-    finally:
-        db.close()
+    with _lineage_reader() as tip:
+        return tip(sid)
 
 
 def owner_wake_tick(*, now: Optional[float] = None, cards: Optional[list[dict]] = None,
@@ -3046,47 +1755,16 @@ def owner_wake_tick(*, now: Optional[float] = None, cards: Optional[list[dict]] 
                     last_user: Optional[Callable[[str], float]] = None,
                     dependents: Optional[Callable[[dict], list[str]]] = None,
                     relay_refused: bool = False) -> list[dict]:
-    """Owner wake (owner_wake.py): a card parked for an agent-owned reason starts ONE supervise turn in the chat that
-    owns it (archived/reaped/gone chat -> a board-supervisor card). Needs core ``parked_waits``; older cores: no-op.
-    ``relay_refused``: the lease holder's host pass posts a refused wake for the process the chat is live in."""
-    try:
-        from hermes_cli import kanban_session_activity as ksa
-    except ImportError:
-        ksa = None
-    key = None
-    if (cards is None and wake is None and chat_info is None and supervise is None and last_user is None
-            and dependents is None and now is None):
-        hi = _host_inputs()
-        if hi is not None:
-            p = {**hi["parts"], **hi.get("globals", {})}  # owner wake reads parked cards outside every batch
-            key = [[p.get(k) for k in ("scope", "origin", "boards", "shadows", "replica", "floor")],
-                   bool(relay_refused), _server() is not None]
-            memo = _state.get("owner_memo")
-            if memo is not None and memo["key"] == key and time.time() < memo["until"]:
-                _state["pass_skip"] = "owner_wake_tick"  # the same parked cards, none of them due or about to be
-                return []
+    """Run the owner-wake policy only with explicitly supplied execution observations."""
+    # Local task status does not identify a qualified execution observation.
+    # An unobserved park cannot authorize a supervise turn or card creation.
     if cards is None:
-        if ksa is None or not hasattr(ksa, "parked_waits"):
-            return []
-        cards = _parked_waits(ksa, now)
-        keyed_cards = cards
-    else:
-        keyed_cards = None
-    _state.pop("owner_memo", None)
+        return []
     if wake is None:
         srv = _server()
         wake = srv._wake_session_turn if srv is not None else None
-    if dependents is None and ksa is not None and hasattr(ksa, "_board_db_paths"):
-        kw: dict = {}
-        if hasattr(ksa, "_open_ro"):
-            kw["open_ro"] = ksa._open_ro  # survives a WAL db whose -wal/-shm were just removed
-        try:
-            from hermes_cli import kanban_wait_info as kwi
-            kw["park_kinds"] = kwi.PARK_EVENT_KINDS
-        except (ImportError, AttributeError):
-            pass
-        dependents = owner_wake.dependents_from(
-            ksa._board_db_paths, getattr(ksa, "_hub_db_path", lambda: None), **kw)
+    if dependents is None:
+        dependents = owner_wake.dependents_from(board_paths)
     done = owner_wake.tick(
         dependents=dependents,
         cards=cards, wake=wake, log=wake_log(),
@@ -3094,10 +1772,6 @@ def owner_wake_tick(*, now: Optional[float] = None, cards: Optional[list[dict]] 
         supervise=supervise or owner_wake.supervise_on_board,
         last_user=last_user or (lambda sid: core.last_user_at(state_dbs(), _lineage(sid))), now=now,
         canonical=_canonical_session, relay_refused=relay_refused)
-    if key is not None and keyed_cards is not None and not done:
-        until = _owner_idle_until(keyed_cards)
-        if until is not None:
-            _state["owner_memo"] = {"key": key, "until": until}
     return done
 
 
@@ -3108,28 +1782,6 @@ def _host_inputs(max_age_s: float = 20.0) -> Optional[dict]:
     if hi is None or time.monotonic() - hi["mono"] > max_age_s:
         return None
     return hi
-
-
-def _owner_idle_until(cards: list[dict]) -> Optional[float]:
-    """When a pass that woke nobody may be skipped, until when: None when some parked card is due now (a quiet
-    period, a cap or a claim retry may then change its answer by the clock alone, so every tick judges it), else the
-    first moment a still-waiting agent-owned card turns stalled (``kanban_wait_info.STALL_AFTER_S``)."""
-    try:
-        from hermes_cli import kanban_wait_info as kwi
-        stall = float(kwi.STALL_AFTER_S)
-    except Exception:
-        return None
-    until = float("inf")
-    for card in cards:
-        if owner_wake.due(card) and card.get("session"):
-            return None
-        wait = card.get("wait") or {}
-        if wait.get("agent_owned") and wait.get("wait_state") != "stalled":
-            try:
-                until = min(until, float(wait["waiting_since"]) + stall)
-            except (KeyError, TypeError, ValueError):
-                pass  # no known age: never stalled, nothing to wait for
-    return until
 
 
 def owner_relay_tick(live: set[str], *, now: Optional[float] = None,
@@ -3170,77 +1822,14 @@ def _incident_session(key: str) -> Optional[str]:
     return None
 
 
-def _origin_ref(key: str) -> Optional[str]:
-    """``@session:<profile>@<gateway>/<chat>`` for the chat ``key`` closes out, or None when this gateway's name or
-    the chat is unknown. Without it the card's only link to its chat was its title, so every card its worker filed
-    got ``creator_chats_unresolved`` and its result reached no chat (t_01a199c830931fc5). [daveey]"""
-    sid = _incident_session(key)
-    if not sid:
-        return None
-    try:
-        from hermes_cli.kanban_origin import gateway_names
-        from hermes_cli.profiles import get_active_profile_name
-        gateway, profile = gateway_names()[0], get_active_profile_name() or "default"
-    except Exception:
-        logger.debug("chat-closeout: gateway/profile name unavailable", exc_info=True)
-        return None
-    if not gateway:
-        logger.warning("chat-closeout: this gateway has no name, so card %s is not linked to chat %s", key, sid)
-        return None
-    return f"@session:{profile}@{gateway}/{_canonical_session(sid)}"
-
-
-def _link_existing(conn, tid: str, ref: str) -> bool:
-    """Bind an existing card to its chat with core's own creation-time path (``initialize_ownership``: created link,
-    ``origin`` notify sub whose cursor starts at the card's latest event), then let core's creator-chat backfill
-    re-resolve the children its worker already filed. True when a link was added."""
-    from hermes_cli import kanban_db as kb
-    from hermes_cli.kanban_creator_chats import backfill, initialize_ownership
-    from hermes_cli.kanban_origin import parse_origin
-    origin = parse_origin(ref)
-    if not conn.execute("SELECT 1 FROM sqlite_master WHERE name='task_chat_links'").fetchone():
-        return False  # an unsynced board has no chat links to resolve children through
-    if conn.execute("SELECT 1 FROM task_chat_links WHERE task_id=? AND chat_gateway=? AND chat_session=? "
-                    "AND released=0", (tid, origin.gateway, origin.session)).fetchone():
-        return False
-    with kb.write_txn(conn):
-        initialize_ownership(conn, tid, None, (), int(time.time()), ref)
-    backfill(conn)
-    return True
-
-
-def relink_open_cards() -> list[str]:
-    """Backfill: link each card this watchdog filed to the chat it closes out, when the card is still open or (done)
-    still has an open card its worker filed that resolves to no chat. Leaves every other card alone."""
-    from hermes_cli.kanban_db_connect import connect_closing
-    linked: list[str] = []
-    with connect_closing() as conn:
-        rows = conn.execute(
-            "SELECT p.id, p.idempotency_key FROM tasks p WHERE p.created_by='chat-closeout' "
-            "AND p.idempotency_key IS NOT NULL AND (p.status NOT IN ('done','archived') OR EXISTS ("
-            "  SELECT 1 FROM task_events e JOIN tasks c ON c.id=e.task_id WHERE e.kind='created' "
-            "  AND json_valid(e.payload) AND json_extract(e.payload,'$.creator_task_id')=p.id "
-            "  AND c.status NOT IN ('done','archived') AND NOT EXISTS (SELECT 1 FROM task_events r "
-            "  WHERE r.task_id=c.id AND r.kind='creator_chats_resolved')))").fetchall()
-        for tid, key in rows:
-            # A resolved-and-refiled card's key carries ':resolved:<id>'; the incident is still its prefix.
-            key = (key or "").split(":resolved:")[0]
-            if not _WATCHDOG_KEY.match(key):
-                continue
-            ref = _origin_ref(key)
-            if ref and _link_existing(conn, tid, ref):
-                linked.append(tid)
-    return linked
-
-
 def file_card(title: str, body: str, key: str) -> str:
     """One Kanban card per stuck-chat incident on this gateway's default board (agent-fixable state belongs on the
     board, never the Inbox). ``key`` is the idempotency key, so a repeat of the same incident reuses the card."""
     from hermes_cli import kanban_db as kb
     from hermes_cli.kanban_db_connect import connect_closing
 
-    machine = owner_wake.placement_evidence.home_machine()  # discovery failure must not file unpinned
-    runs_on = [f"machine:{machine}"] if machine else None
+    if _aurora_kanban_selected():
+        raise RuntimeError("No verified home placement for a close-out watchdog card")
     assignee = "default"
     try:
         from hermes_cli.config import load_config_readonly
@@ -3261,21 +1850,37 @@ def file_card(title: str, body: str, key: str) -> str:
             "chat has reported its cards' results; the watchdog also closes it when its condition clears.")
     text += "\n\n" + owner_wake.placement_evidence.home_pin_note(
         "the stuck chat's delivery and watchdog state must be repaired and checked on this gateway")
-    ref = _origin_ref(key)
-    with connect_closing() as conn:
-        # Core create_task deduplicates even DONE rows. Preserve their incident key
-        # in an archival namespace so a genuinely cleared/recurrent signature can file anew.
-        with kb.write_txn(conn):
-            conn.execute("UPDATE tasks SET idempotency_key=idempotency_key || ':resolved:' || id "
-                         "WHERE idempotency_key=? AND created_by='chat-closeout' "
-                         "AND status IN ('done','archived')", (key,))
-        existed = conn.execute("SELECT id FROM tasks WHERE idempotency_key=? AND status != 'archived'",
-                               (key,)).fetchone()
-        tid = kb.create_task(conn, title=f"chat-closeout: {title}"[:200], body=text, assignee=assignee,
-                             created_by="chat-closeout", idempotency_key=key, chat_origin=ref, runs_on=runs_on)
-        if existed and ref:
-            _link_existing(conn, tid, ref)  # a reused pre-fix card gets the link it was filed without
-        return tid
+    session_id = _watchdog_session(key)
+    with connect_closing(board="default") as conn, kb.write_txn(conn):
+        # Preserve completed incident identities before creating a recurrence.
+        conn.execute("UPDATE tasks SET idempotency_key=idempotency_key || ':resolved:' || id "
+                     "WHERE idempotency_key=? AND created_by='chat-closeout' "
+                     "AND status IN ('done','archived')", (key,))
+        existing = conn.execute("SELECT created_by FROM tasks WHERE idempotency_key=? AND status!='archived'",
+                                (key,)).fetchall()
+        if any(row["created_by"] != "chat-closeout" for row in existing):
+            raise RuntimeError("Close-out incident key is owned by another producer")
+        return kb.create_task(conn, title=f"chat-closeout: {title}"[:200], body=text, assignee=assignee,
+                              created_by="chat-closeout", idempotency_key=key, session_id=session_id)
+
+
+def _watchdog_session(key: str) -> Optional[str]:
+    """Attach a new incident only to a session verified in the current profile store."""
+    from persistence import SessionId
+    from persistence_assembly import open_persistence_reader, profile_scope
+
+    sid = _incident_session(key)
+    if sid is None:
+        return None
+    try:
+        with open_persistence_reader(profile_scope().profile_dir) as store:
+            tip = store.lineage.tip(SessionId(sid))
+            session = store.sessions.get(tip)
+            if session and session.source and session.source.lower() not in SKIP_PLATFORMS:
+                return tip
+    except Exception:
+        logger.debug("chat-closeout: watchdog session association unavailable", exc_info=True)
+    return None
 
 
 _WATCHDOG_KEY = re.compile(r"^chat-closeout:(?:unseen|no-closeout|ask-failed|stuck):[^:]+:[^:]+$"
@@ -3330,9 +1935,12 @@ def resolve_card(key: str, resolution: dict) -> bool:
     from hermes_cli import kanban_db as kb
     from hermes_cli.kanban_db_connect import connect_closing
 
+    if _aurora_kanban_selected():
+        return False
+
     summary = (f"Watchdog incident `{key}` cleared (first observed at Unix {resolution['at']}); "
                f"evidence: {resolution['evidence']}.")
-    with connect_closing() as conn:
+    with connect_closing(board="default") as conn:
         row = conn.execute("SELECT id, status FROM tasks WHERE idempotency_key=? "
                            "AND created_by='chat-closeout' ORDER BY created_at DESC, id DESC LIMIT 1",
                            (key,)).fetchone()
@@ -3341,10 +1949,12 @@ def resolve_card(key: str, resolution: dict) -> bool:
         tid, status = row['id'], row['status']
         if status in core.DONE_STATUSES:
             return True
-        run_id = kb.live_run_id(conn, tid)
         task = kb.get_task(conn, tid)
+        if task is None:
+            return False
+        run_id = task.current_run_id
         own_claim = task.claim_lock == 'chat-closeout:resolution'
-        if run_id is not None and not own_claim:
+        if (task.claim_lock or run_id is not None) and not own_claim:
             note = summary + " A run is live; leaving it untouched and retrying on the next watchdog tick."
             # add_comment's nested savepoint keeps check + insert atomic across backends.
             with kb.write_txn(conn):
@@ -3355,8 +1965,12 @@ def resolve_card(key: str, resolution: dict) -> bool:
         if status in ('blocked', 'scheduled', 'triage'):
             if not kb.unblock_task(conn, tid):
                 return False
+        if own_claim and run_id is None:
+            return False
         if not own_claim:
             task = kb.get_task(conn, tid)
+            if task is None:
+                return False
             claim = kb.claim_review_task if task.status == 'review' else kb.claim_task
             claimed = claim(conn, tid, claimer='chat-closeout:resolution')
             if claimed is None:
@@ -3406,17 +2020,7 @@ def watchdog_tick(*, now: Optional[float] = None, mono: Optional[float] = None,
     > 30 min of monotonic time, so a lid sleep (monotonic clock stops) or a restart never fakes a stale pipeline.
     The flag is recorded only after the Kanban card was filed, so a failed filing retries next run, up to
     MAX_POST_ATTEMPTS per key; then one ERROR and no more retries until the condition changes.
-    Returns the flag keys raised. One remote-inventory read per tick, shared by every pending row."""
-    if post is None and not _state.get("relinked"):
-        # Once per process on the real route: cards filed before they carried their chat link get it now.
-        try:
-            linked = relink_open_cards()
-            _state["relinked"] = True
-            if linked:
-                logger.info("chat-closeout: linked %d open watchdog card(s) to their chats: %s", len(linked),
-                            ", ".join(linked))
-        except Exception:
-            logger.warning("chat-closeout: relinking open watchdog cards failed; retrying next tick", exc_info=True)
+    Returns the flag keys raised. Pending rows share one local board read."""
     keyed = (post is None and now is None and mono is None and unseen is None and read is None and not force)
     with _wd_scope("inputs"):
         hi = _host_inputs() if keyed else None
@@ -3428,7 +2032,6 @@ def watchdog_tick(*, now: Optional[float] = None, mono: Optional[float] = None,
     mono = time.monotonic() if mono is None else mono
     with _wd_scope("reader"):
         read = read or _pass_reader()
-        _upgraded(read)
     led = ledger()
     with _wd_scope("unseen_counts"):
         unseen = _unseen_counts() if unseen is None else unseen
@@ -3534,9 +2137,8 @@ def watchdog_tick(*, now: Optional[float] = None, mono: Optional[float] = None,
                                "working, so no close-out can run. Check whether these cards moved, were deleted, "
                                "are on a gateway this one no longer syncs, or lack their owner's release; reconcile the "
                                "ledger row or restore the "
-                               "link. Entries missing, or found but stranded (a row the fresh replica no longer publishes, or done "
-                               "without owner evidence), through 24 h of healthy inventory reads are unlinked "
-                               "automatically."))
+                               "link. Keep unresolved entries pending until their authoritative owner and status "
+                               "can be verified."))
     with _wd_scope("handoffs"):
         for handoff in routing.stalled(led, now, 0):
             key = f"chat-closeout:handoff:{handoff['id']}"
@@ -3783,10 +2385,14 @@ def register(ctx) -> None:
     logger.info("chat-closeout: loaded shepherd-settle-v7 module=%s core=%s", __file__, core.__file__)
     ctx.register_hook("post_llm_call", post_llm_call)
     ctx.register_hook("pre_llm_call", pre_llm_call)
-    ctx.register_hook("pre_final_gate", pre_final_gate)
+    try:
+        from hermes_cli.plugins import VALID_HOOKS
+    except ImportError:
+        VALID_HOOKS = ()
+    if "pre_final_gate" in VALID_HOOKS:
+        ctx.register_hook("pre_final_gate", pre_final_gate)
     on_unload = getattr(ctx, "on_unload", None)  # older core: no unload callbacks (the stopped thread releases)
     if callable(on_unload):
         on_unload(_unload)
     if not os.environ.get("HERMES_KANBAN_TASK"):
-        _register_waiting_source()
         start_thread()

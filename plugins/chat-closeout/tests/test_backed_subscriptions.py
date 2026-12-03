@@ -36,7 +36,7 @@ def _board(path: Path, cards, subs, with_subs_table: bool = True) -> Path:
 @pytest.fixture
 def isolated(monkeypatch):
     """The chat created no card itself; only the board under test is read."""
-    monkeypatch.setattr(plugin, 'open_card_ids', lambda _: [])
+    monkeypatch.setattr(plugin, '_session_cards', lambda *_: [])
     monkeypatch.setattr(plugin, '_lineage', lambda sid: [sid])
     monkeypatch.setattr(plugin, '_eligible', lambda *args, **kwargs: True)
 

@@ -1,17 +1,5 @@
 #!/usr/bin/env python3
-"""Idle host-pass replay (card t_01a1deb500fca100): CPU per 30 s tick of each host-pass loop on a gateway with no
-work, and the ledger it leaves behind, so a before/after run can be compared for equal output.
-
-Shape of the measured MacBook idle window: ``--missing`` ledger rows (default 11) whose batch holds a card no board
-or inventory knows (an unlink clock that ages on every healthy tick), a few settled rows whose close-out is held back
-(the user is typing), working rows, a healthy hub replica whose ``last_ok`` moves on every tick. Nothing else moves.
-
-    python3 bench/idle_host_bench.py --plugin plugins/chat-closeout [--ticks 12] [--json out.json]
-
-Needs core importable (PYTHONPATH=<hermes-agent checkout>), like the tests. Prints per-tick thread CPU (ms) of
-``wake_tick``, ``owner_wake_tick``, ``watchdog_tick`` and the whole ``_host_pass``, and a digest of the ledger rows
-after every tick (``ledger_digests``) plus every wake attempted (``wakes``).
-"""
+"""Measure unchanged local host passes on fixture-owned boards and transcripts."""
 from __future__ import annotations
 
 import argparse
@@ -46,7 +34,6 @@ def main() -> int:
     ap.add_argument("--sessions", type=int, default=600)
     ap.add_argument("--messages", type=int, default=60_000)
     ap.add_argument("--tasks", type=int, default=600)
-    ap.add_argument("--replica-rows", type=int, default=3000)
     ap.add_argument("--ticks", type=int, default=12)
     ap.add_argument("--unrelated-churn", action="store_true", help="change a non-batch board task each tick")
     ap.add_argument("--sibling-churn", action="store_true", help="change one working sibling card and transcript each tick")
@@ -57,12 +44,11 @@ def main() -> int:
     with rb.ReplayClock(wall=1_800_000_000.0, mono=50_000.0) as clock, tempfile.TemporaryDirectory(prefix="closeout-idle-bench-", dir=Path.home()) as tmp:
         home = Path(tmp)
         os.environ.update(HERMES_HOME=str(home), HERMES_KANBAN_HOME=str(home), HERMES_KANBAN_BOARD="default",
-                          HERMES_HUB_STATE=str(home), HERMES_MAIL_CONFIG=str(home / "mail.json"))
+                          HERMES_AURORA_PRIMARY="0", HERMES_AURORA_KANBAN="0")
         os.environ.pop("HERMES_KANBAN_DB", None)
         os.environ.pop("CHAT_CLOSEOUT_OFF", None)
-        (home / "mail.json").write_text('{"gateway":"hub"}')
         rng = random.Random(1)
-        world = rb.build(home, rng, args.sessions, args.messages, args.tasks, args.replica_rows, 0)
+        world = rb.build(home, rng, args.sessions, args.messages, args.tasks, 0)
         plugin = load_plugin(args.plugin.resolve())
         core = plugin.core
         led = core.Ledger(home / "ledger.db")
@@ -72,25 +58,20 @@ def main() -> int:
             running = [r[0] for r in conn.execute("SELECT id FROM tasks WHERE status != 'done'")]
         sids = iter(world["sids"])
         for i in range(args.missing):
-            led.write(next(sids), batch=[f"t_missing{i:02d}"], open=[f"t_missing{i:02d}"])
+            led.write(next(sids), batch=[f"default/t_missing{i:02d}"], open=[f"default/t_missing{i:02d}"])
         for i in range(args.settled):
-            batch = rng.sample(done, 2)
+            batch = [f"default/{tid}" for tid in rng.sample(done, 2)]
             led.write(next(sids), batch=batch, open=[])
         for i in range(args.working):
-            batch = rng.sample(running, 2)
+            batch = [f"default/{tid}" for tid in rng.sample(running, 2)]
             led.write(next(sids), batch=batch, open=batch)
         churn_id = None
         if args.unrelated_churn or args.sibling_churn:
-            from hermes_cli import kanban_activity_revision as rev
-            used = {k for r in led.pending() for k in r['batch']}
-            churn_id = next(t for t in tids if t not in used)
-            with sqlite3.connect(world['board']) as conn:
-                rev.ensure_revision(conn, rev.LOCAL_TABLES)
+            used = {k.rsplit("/", 1)[-1] for row in led.pending() for k in row["batch"]}
+            churn_id = next(tid for tid in tids if tid not in used)
         plugin.ledger = lambda: led
         plugin.board_paths = lambda: [world["board"]]
         plugin.state_dbs = lambda: [home / "state.db"]
-        plugin.remote_cards = lambda: []
-        plugin.hub_db_path = lambda: world["hub"]
         plugin._compression_tip = lambda sid: sid
         plugin._unseen_counts = lambda: {}
         plugin._host_lease = lambda: None
@@ -128,15 +109,13 @@ def main() -> int:
         digests, totals = [], []
         for _ in range(args.ticks):
             clock.advance(TICK_S)
-            with sqlite3.connect(world["hub"]) as conn:  # the hub syncs: last_ok moves, nothing else
-                conn.execute("INSERT OR REPLACE INTO meta VALUES ('last_ok', ?)", (str(clock.wall),))
             if churn_id is not None:
                 with sqlite3.connect(world['board']) as conn:
                     conn.execute('UPDATE tasks SET title=? WHERE id=?', (f'unrelated tick {clock.wall}', churn_id))
             if args.sibling_churn:
-                sibling = next(r for r in led.pending() if r['batch'] and r['batch'][0] in running)
+                sibling = next(r for r in led.pending() if r['batch'] and r['batch'][0].rsplit('/', 1)[-1] in running)
                 with sqlite3.connect(world['board']) as conn:
-                    conn.execute('UPDATE tasks SET title=? WHERE id=?', (f'sibling tick {clock.wall}', sibling['batch'][0]))
+                    conn.execute('UPDATE tasks SET title=? WHERE id=?', (f'sibling tick {clock.wall}', sibling['batch'][0].rsplit('/', 1)[-1]))
                 with sqlite3.connect(home / 'state.db') as conn:
                     conn.execute('INSERT INTO messages (session_id, role, content, timestamp, active) VALUES (?,?,?,?,1)',
                                  (sibling['session_id'], 'user', 'fixture sibling activity', clock.wall))

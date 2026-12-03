@@ -1,11 +1,9 @@
-"""Trace both plugin-owned and core-borrowed observers without changing ownership."""
-from contextlib import contextmanager
+"""Trace plugin-owned observers without changing their lifetime."""
 
 
 def trace_readers(monkeypatch, core):
     statements, opens = [], []
     original = core.ro_connect
-    shared = core._shared_reader()
     seen = set()
 
     def record(path, conn):
@@ -20,14 +18,4 @@ def trace_readers(monkeypatch, core):
         return conn
 
     monkeypatch.setattr(core, 'ro_connect', connect)
-    if shared is not None:
-        @contextmanager
-        def borrow(path):
-            with shared(path) as conn:
-                record(path, conn)
-                try:
-                    yield conn
-                finally:
-                    conn.set_trace_callback(None)
-        monkeypatch.setattr(core, '_shared_reader', lambda: borrow)
     return statements, opens

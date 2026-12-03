@@ -7,7 +7,7 @@ from test_waiting_inputs import world, plugin, poll, _notice
 
 def test_interleaved_fingerprints_keep_invalidation(world, monkeypatch):
     monkeypatch.setattr(plugin.time, 'monotonic', lambda: 100.0)
-    assert poll() == {'c1': ['t_1'], 'c2': ['t_2']}
+    assert poll() == {'c1': ['default/t_1'], 'c2': ['default/t_2']}
     _notice(world['state'], 'c1', 101)
     plugin.waiting_inputs()
     errors = []
@@ -20,7 +20,7 @@ def test_interleaved_fingerprints_keep_invalidation(world, monkeypatch):
     thread.start()
     thread.join()
     assert not errors
-    assert plugin.waiting_source() == {'c2': ['t_2']}
+    assert plugin.waiting_source() == {'c2': ['default/t_2']}
 
 
 def test_moved_same_answer_has_separate_cpu(world):
@@ -30,7 +30,7 @@ def test_moved_same_answer_has_separate_cpu(world):
     changes_before = la.counters()['chat-closeout.waiting']['changes']
     with sqlite3.connect(world['state']) as conn:
         conn.execute("INSERT INTO messages (session_id, role, content, timestamp, active) VALUES ('c3','user','hello',200,1)")
-    assert poll() == {'c1': ['t_1'], 'c2': ['t_2']}
+    assert poll() == {'c1': ['default/t_1'], 'c2': ['default/t_2']}
     assert la.counters()['chat-closeout.waiting']['changes'] == changes_before + 1
     moved = la.counters()['chat-closeout.waiting_moved']
     assert moved['runs'] == before + 1

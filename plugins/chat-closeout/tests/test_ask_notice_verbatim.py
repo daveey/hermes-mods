@@ -45,12 +45,14 @@ def test_closeout_and_relay_prompts_carry_full_ask():
     assert 'archiving' in core.closeout_prompt(row, _cards())
 
 
-def test_blocked_card_without_ask_still_says_so():
-    cards = {'t_bare': {'status': 'blocked', 'block_kind': 'needs_input', 'title': 'Legacy block'}}
-    text = core.notice_text({'batch': ['t_bare']}, cards)
-    assert '1 waiting on you' in text and 'names no ask' in text
 
 
 def test_no_user_block_keeps_short_notice():
     cards = {'t_done': {'status': 'done', 'title': 'Report'}}
     assert core.notice_text({'batch': ['t_done']}, cards) == 'Close-out: the 1 card this chat waited on settled'
+
+
+def test_block_kind_without_verified_ask_never_settles():
+    card = {"status": "blocked", "block_kind": "needs_input"}
+    assert not core.needs_human(card)
+    assert not core.is_settled(card)

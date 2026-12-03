@@ -1,17 +1,7 @@
 #!/usr/bin/env python3
-"""Replay benchmark of the chat-closeout waiting source and host pass (design t_01a1d563 row C, done-when).
+"""Benchmark local close-out reconciliation with isolated boards, transcripts and a virtual clock.
 
-Builds a hub-scale home in a temp dir (state.db transcripts, a board, the hub replica, the close-out ledger), then
-replays a 600 s stream in 2 s windows whose change rates are the hub's measured ones (``t01a1d563-chg1-600s.json``
-``changed_windows`` and ``t01a1d563-rf2.json``: state.db messages moved in 83 of 300 windows, the default board's
-content revision in 89, the hub replica in 111 with 67% of its changed task rows liveness-only). Each window runs one
-sidebar waiting pass (the serve's annotation adoption re-runs it) and every 30 s (``TICK_S``) one host pass
-(``_host_pass``: wake, owner wake, owner relay, watchdog). Reports each loop's process CPU as % of one core over the
-600 s replay. Run it against a plugin dir to compare (``--plugin`` the base checkout for the before number):
-
-    python3 bench/replay_bench.py --plugin plugins/chat-closeout [--messages 400000] [--json out.json]
-
-Needs core importable (PYTHONPATH=<hermes-agent checkout>), like the tests.
+Run with the current core importable. The replay uses a stub wake and writes only fixture-owned databases.
 """
 from __future__ import annotations
 
@@ -29,8 +19,7 @@ from pathlib import Path
 
 WINDOWS, STEP_S, TICK_S = 300, 2.0, 30.0
 BUDGET_PCT = {"waiting": 0.2, "host": 0.5}   # % of one core over the replay (design done-when)
-RATES = {"state_msg": 83 / 300, "board_rev": 89 / 300, "hub_seq": 111 / 300}
-ACTIVITY_ONLY = 191 / 284          # rf2: liveness-only share of changed replica task rows
+RATES = {"state_msg": 83 / 300, "board_rev": 89 / 300}
 WAITING_HIT = 0.1                  # share of transcript writes that land in a waiting chat's lineage
 
 
@@ -84,14 +73,15 @@ def load_plugin(plugin_dir: Path):
     return mod
 
 
-def build(home: Path, rng: random.Random, sessions: int, messages: int, tasks: int, replica_rows: int,
-          pending: int) -> dict:
-    import hermes_state
-    db = hermes_state.SessionDB(db_path=home / "state.db")
+def build(home: Path, rng: random.Random, sessions: int, messages: int, tasks: int, pending: int) -> dict:
+    from persistence import SessionId
+    from persistence.conversation.sessions import NewSession
+    from persistence_assembly import open_persistence, profile_scope
+
     sids = [f"s{i:05d}" for i in range(sessions)]
-    for sid in sids:
-        db.create_session(sid, source="cli")
-    db.close()
+    with open_persistence(profile_scope(home=home)) as store:
+        for sid in sids:
+            store.sessions.create(NewSession(SessionId(sid), source="cli"))
     per = max(1, messages // sessions)
     with sqlite3.connect(home / "state.db") as conn:
         rows = []
@@ -114,31 +104,7 @@ def build(home: Path, rng: random.Random, sessions: int, messages: int, tasks: i
         conn.commit()
     finally:
         conn.close()
-    hub = home / "hub.db"
-    with sqlite3.connect(hub) as conn:
-        conn.execute("CREATE TABLE replica (gw TEXT, coll TEXT, key TEXT, version INTEGER DEFAULT 1, "
-                     "seq INTEGER, data TEXT, updated_at INTEGER DEFAULT 0, "
-                     "PRIMARY KEY (gw, coll, key))")
-        conn.execute("CREATE INDEX replica_coll ON replica (coll)")  # the hub's own indexes (hermes-hub hub.db)
-        conn.execute("CREATE INDEX replica_poll_metadata ON replica (coll, gw, seq)")
-        conn.execute("CREATE TABLE meta (k TEXT PRIMARY KEY, v TEXT)")
-        seq = 0
-        rrows = []
-        for i in range(replica_rows):
-            seq += 1
-            gw = f"worker-{i % 8}"
-            rrows.append((gw, "tasks", f"default/default/t_r{i:06d}", seq,
-                          json.dumps({"id": f"t_r{i:06d}", "status": "running", "activity_at": 1.0})))
-        conn.executemany("INSERT INTO replica (gw, coll, key, seq, data) VALUES (?,?,?,?,?)", rrows)
-        for gw in ("hub", "macbook", "mini"):
-            seq += 1
-            conn.execute("INSERT INTO replica (gw, coll, key, seq, data) VALUES (?,?,?,?,?)", (gw, "gateway", "info", seq, json.dumps({})))
-        conn.execute("INSERT INTO meta VALUES ('last_ok', ?)", (str(time.time()),))
-    # Ledger: pending rows over the first sessions; half their batches settled and unreported (waiting).
-    plugin_core = None
-    waiting = sids[:pending]
-    return {"sids": sids, "tids": tids, "board": board, "hub": hub, "waiting": waiting, "seq": seq,
-            "replica_rows": replica_rows, "core": plugin_core}
+    return {"sids": sids, "tids": tids, "board": board, "waiting": sids[:pending]}
 
 
 def main() -> int:
@@ -147,14 +113,13 @@ def main() -> int:
     ap.add_argument("--sessions", type=int, default=4000)
     ap.add_argument("--messages", type=int, default=400_000)
     ap.add_argument("--tasks", type=int, default=4000)
-    ap.add_argument("--replica-rows", type=int, default=17922)
     ap.add_argument("--pending", type=int, default=36)
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--json", type=Path)
     ap.add_argument("--diagnostic", action="store_true", help="report only; do not fail on the CPU budgets")
     args = ap.parse_args()
-    env_keys = ('HERMES_HOME', 'HERMES_KANBAN_HOME', 'HERMES_KANBAN_DB', 'HERMES_KANBAN_BOARD', 'HERMES_HUB_STATE',
-                'HERMES_MAIL_CONFIG', 'CHAT_CLOSEOUT_OFF')
+    env_keys = ('HERMES_HOME', 'HERMES_KANBAN_HOME', 'HERMES_KANBAN_DB', 'HERMES_KANBAN_BOARD',
+                'HERMES_AURORA_KANBAN', 'HERMES_AURORA_PRIMARY', 'CHAT_CLOSEOUT_OFF')
     previous = {k: os.environ.get(k) for k in env_keys}
     try:
         # Start away from a floor boundary so the measured interval includes a rollover.
@@ -184,18 +149,16 @@ def _run(args, clock: ReplayClock) -> int:
         if kanban_db_path() != home / "kanban.db" or kanban_path_is_fenced(home / "kanban.db"):
             raise RuntimeError("replay board is not an unfenced, fixture-owned path")
         os.environ["HERMES_KANBAN_BOARD"] = "default"
-        os.environ["HERMES_HUB_STATE"] = str(home)
-        os.environ["HERMES_MAIL_CONFIG"] = str(home / "mail.json")
-        (home / "mail.json").write_text('{"gateway":"hub"}')
+        os.environ["HERMES_AURORA_PRIMARY"] = "0"
+        os.environ["HERMES_AURORA_KANBAN"] = "0"
         os.environ.pop("CHAT_CLOSEOUT_OFF", None)
         t0 = time.perf_counter()
-        world = build(home, rng, args.sessions, args.messages, args.tasks, args.replica_rows, args.pending)
+        world = build(home, rng, args.sessions, args.messages, args.tasks, args.pending)
         build_s = time.perf_counter() - t0
         plugin = load_plugin(args.plugin.resolve())
         core = plugin.core
         led = core.Ledger(home / "ledger.db")
         tids = world["tids"]
-        batches = {}
         with closing(connect(world["board"])) as conn, conn:
             status = dict(conn.execute("SELECT id, status FROM tasks"))
         for i, sid in enumerate(world["waiting"]):
@@ -207,25 +170,22 @@ def _run(args, clock: ReplayClock) -> int:
                                      [(t,) for t in batch])
                 for t in batch:
                     status[t] = "done"
-            batches[sid] = batch
-            led.write(sid, batch=batch, open=[t for t in batch if status[t] != "done"])
+            led.write(sid, batch=[f"default/{t}" for t in batch],
+                      open=[f"default/{t}" for t in batch if status[t] != "done"])
         plugin.ledger = lambda: led
         plugin.board_paths = lambda: [world["board"]]
         plugin.state_dbs = lambda: [home / "state.db"]
-        plugin.remote_cards = lambda: []
-        plugin.hub_db_path = lambda: world["hub"]
         plugin._compression_tip = lambda sid: sid
         plugin._unseen_counts = lambda: {}
         plugin._host_lease = lambda: None
         plugin._live_ids = lambda: set()
         plugin._server = lambda: type("Srv", (), {"_wake_session_turn": staticmethod(lambda *a, **k: "busy")})()
         plugin.owner_wake_tick = getattr(plugin, "owner_wake_tick", lambda **k: None)
-        seq = world["seq"]
         trace: dict = {}
         if os.environ.get("CLOSEOUT_BENCH_TRACE") and hasattr(plugin, "wi"):
             real_key = plugin.wi.row_key
 
-            def traced(row, cards, lineage, fields=None, extra=None):
+            def traced(row, cards, lineage, fields=None, extra=None, **kwargs):
                 keys = set(row.get("batch") or []) | set(row.get("covered") or [])
                 now = {"row": plugin.wi.digest(sorted(row.items())),
                        "cards": plugin.wi.digest(plugin.wi.card_view(cards, keys)),
@@ -242,7 +202,7 @@ def _run(args, clock: ReplayClock) -> int:
                                 trace["row_fields"].append(sorted(k for k in row if trace["rows"][sid].get(k) != row.get(k)))
                 trace["last"][sid] = now
                 trace.setdefault("rows", {})[sid] = dict(row)
-                return real_key(row, cards, lineage, fields, extra)
+                return real_key(row, cards, lineage, fields, extra, **kwargs)
             plugin.wi.row_key = traced
         # Warm-up (imports, first schema reads, first full reconcile): a process pays it once, not per window.
         plugin.waiting_source()
@@ -257,7 +217,7 @@ def _run(args, clock: ReplayClock) -> int:
         floor_s = getattr(getattr(plugin, "wi", None), "FLOOR_S", 600)
         floors = set()
         passes = {"waiting": 0, "host": 0}
-        moved = {"state_msg": 0, "board_rev": 0, "hub_seq": 0}
+        moved = {"state_msg": 0, "board_rev": 0}
         next_host = 0.0
         msg_ts = 10_000
         prof = None
@@ -285,19 +245,6 @@ def _run(args, clock: ReplayClock) -> int:
                 tid = rng.choice(tids)
                 with closing(connect(world["board"])) as conn, conn:
                     conn.execute("UPDATE tasks SET title = ? WHERE id = ?", (f"retitled {w}", tid))
-            if rng.random() < RATES["hub_seq"]:
-                moved["hub_seq"] += 1
-                with sqlite3.connect(world["hub"]) as conn:
-                    for _ in range(rng.randint(1, 30)):
-                        seq += 1
-                        i = rng.randrange(world["replica_rows"])
-                        data = {"id": f"t_r{i:06d}", "status": "running", "activity_at": float(seq)}
-                        if rng.random() > ACTIVITY_ONLY:
-                            data["status"] = rng.choice(["running", "blocked", "done"])
-                        conn.execute("UPDATE replica SET seq = ?, data = ? WHERE gw = ? AND coll = 'tasks' "
-                                     "AND key = ?", (seq, json.dumps(data), f"worker-{i % 8}",
-                                                     f"default/default/t_r{i:06d}"))
-                    conn.execute("INSERT OR REPLACE INTO meta VALUES ('last_ok', ?)", (str(time.time()),))
             plugin._state.pop("waiting_cache", None)
             c0 = time.process_time()
             inputs = getattr(plugin, "waiting_inputs", None)
@@ -332,7 +279,7 @@ def _run(args, clock: ReplayClock) -> int:
             raise RuntimeError(f"due clock off: {passes}")
         out = {
             "plugin": str(args.plugin.resolve()),
-            "scale": {k: getattr(args, k) for k in ("sessions", "messages", "tasks", "replica_rows", "pending")},
+            "scale": {k: getattr(args, k) for k in ("sessions", "messages", "tasks", "pending")},
             "build_s": round(build_s, 1), "replay_s": replay_s, "windows_moved": moved, "passes": passes,
             "clock_advance_s": clock.wall - wall0, "floor_buckets": sorted(floors),
             "cpu_s": {k: round(v, 3) for k, v in cpu.items()},

@@ -7,19 +7,13 @@ from __future__ import annotations
 import hashlib
 import importlib.util
 import json
-import logging
 from pathlib import Path
 import sys
-import time
-
-
-_fallback_cache: dict[str, tuple[float, dict | None]] = {}
 
 
 def moved_owner(sid: str, db_path: Path | None = None) -> str | None:
     try:
-        from hermes_cli import session_owner, kanban_db, kanban_db_sync, kanban_sync_client
-        from hermes_cli.kanban_db_connect import connect_closing
+        from hermes_cli import session_owner
     except ImportError:
         return None  # older core has no session moves
     if db_path is not None:
@@ -35,40 +29,6 @@ def moved_owner(sid: str, db_path: Path | None = None) -> str | None:
     if not me:
         return None
     rec = session_owner.owner(root)
-    if rec is None and kanban_db_sync.sync_enabled():
-        # A moved-away gateway can have its local board mode switched off. The
-        # Board's durable session owner remains authoritative, even then.
-        hit = _fallback_cache.get(root)
-        if hit and time.monotonic() - hit[0] < 30:
-            rec = hit[1]
-            return str(rec['gateway']) if rec and rec.get('gateway') != me else None
-        try:
-            path = kanban_db.kanban_home() / 'kanban.db'
-            board = None
-            if path.is_file():
-                with connect_closing(path) as conn:
-                    state = kanban_db_sync._state(conn)
-                    board = state['board_id'] if state else None
-            if board:
-                hub = kanban_sync_client.Hub(kanban_sync_client.load_identity())
-                rec = (hub.sessions(board, {'action': 'get', 'session_ids': [root]}).get('owners') or {}).get(root)
-                _fallback_cache[root] = (time.monotonic(), rec)
-        except Exception as exc:
-            rec = hit[1] if hit else None
-            # Match core admission's fail-open when there is no known move. A
-            # known owner from session_owner's stale cache never takes this path.
-            # Remember the failure for the same 30 s window, so one offline pass
-            # asks the Board (and logs) once, keeping any known moved owner.
-            _fallback_cache[root] = (time.monotonic(), rec)
-            unreachable = (OSError, TimeoutError, getattr(kanban_sync_client, 'SyncUnavailable', OSError))
-            log = logging.getLogger('chat_closeout')
-            if isinstance(exc, unreachable):
-                # No network / no enrollment is expected on a laptop: one line, no
-                # traceback (the errors detector files tracebacks with our frames).
-                reason = getattr(exc, 'reason', None) or exc
-                log.warning('chat-closeout: Board owner fallback unavailable (Board unreachable: %s)', reason)
-            else:
-                log.warning('chat-closeout: Board owner fallback unavailable', exc_info=True)
     return str(rec['gateway']) if rec and rec.get('gateway') and rec['gateway'] != me else None
 
 

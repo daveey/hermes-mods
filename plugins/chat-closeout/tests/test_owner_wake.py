@@ -213,53 +213,6 @@ def test_chat_info_follows_the_compression_tip(tmp_path):
 core_src = os.environ.get('HERMES_CORE_SOURCE')
 
 
-@pytest.mark.skipif(not core_src, reason='set HERMES_CORE_SOURCE to the fork checkout')
-def test_integration_parked_card_wakes_chat_and_archived_chat_gets_a_supervisor_card(tmp_path, monkeypatch):
-    import sys
-    sys.path.insert(0, core_src)
-    monkeypatch.setenv('HERMES_HOME', str(tmp_path))
-    monkeypatch.setenv('HERMES_KANBAN_HOME', str(tmp_path))
-    monkeypatch.setenv('HERMES_KANBAN_DB', str(tmp_path / 'kanban.db'))
-    # Isolated fixture board only; inherited worker DB/identity must never reach it.
-    for key in ('HERMES_KANBAN_TASK', 'HERMES_DELEGATED_CHILD_CONTEXT', 'HERMES_DELEGATED_CHILD_OWNER'):
-        monkeypatch.delenv(key, raising=False)
-    monkeypatch.setenv('HERMES_HUB_STATE', str(tmp_path / 'hub-state'))
-    monkeypatch.setenv('CHAT_CLOSEOUT_OWNER_WAKE_DB', str(tmp_path / 'ow.db'))
-    from hermes_cli import kanban_db as kb
-    from hermes_cli import kanban_session_activity as ksa
-    from hermes_cli.kanban_db_connect import connect_closing
-    ksa._reset_cache_for_tests()
-    # The real creator must exist; an unknown ID now receives a producer owner.
-    from hermes_state import SessionDB
-    db = SessionDB(db_path=tmp_path / 'state.db')
-    try:
-        for sid in ('s_live', 's_arch'):
-            db.create_session(sid, source='desktop')
-    finally:
-        db.close()
-    with connect_closing() as conn:
-        live = kb.create_task(conn, title='scratch live', session_id='s_live')
-        orphan = kb.create_task(conn, title='scratch orphan', session_id='s_arch')
-        for tid in (live, orphan):
-            conn.execute("UPDATE tasks SET status='blocked', block_kind='capability' WHERE id=?", (tid,))
-            kb._append_event(conn, tid, 'blocked', {'kind': 'capability', 'reason': 'hub role lacks ec2:Describe*'})
-        conn.commit()
-    chats = {'s_live': {'archived': False, 'end_reason': None, 'source': 'desktop'},
-             's_arch': {'archived': True, 'end_reason': None, 'source': 'desktop'}}
-    woke = []
-    out = plugin.owner_wake_tick(wake=lambda sid, text, **kw: woke.append(sid) or 'started',
-                                 chat_info=chats.get, last_user=lambda _s: 0.0)
-    assert woke == ['s_live']
-    routed = [o for o in out if o['route'] == 'supervisor']
-    assert len(routed) == 1 and routed[0]['cards'] == [f'default/{orphan}']
-    with connect_closing() as conn:
-        sup = kb.get_task(conn, routed[0]['supervisor_task'])
-    assert sup.status == 'ready' and sup.assignee == 'default' and orphan in (sup.body or '')
-    # Second pass: nothing new.
-    assert plugin.owner_wake_tick(wake=lambda *a, **k: 'started', chat_info=chats.get, last_user=lambda _s: 0.0) == []
-    ksa._reset_cache_for_tests()
-
-
 # ---- review fixes ----------------------------------------------------------------------------------------------
 def test_gateway_wide_caps_bound_a_backlog(tmp_path):
     chats = {f'c{i}': {'archived': False, 'end_reason': None, 'source': 'desktop'} for i in range(12)}
@@ -379,7 +332,7 @@ def _board(path, tasks, links=(), events=(), checks=()):
     return path
 
 
-def test_dependents_from_finds_children_park_reasons_wake_checks_and_remote_cards(tmp_path):
+def test_dependents_from_finds_local_children_park_reasons_and_wake_checks(tmp_path):
     tid = 't_159f0063'
     default = _board(tmp_path / 'kanban.db', [
         (tid, 'triage'), ('t_child', 'todo'), ('t_donechild', 'done'), ('t_parked', 'scheduled'),
@@ -392,104 +345,16 @@ def test_dependents_from_finds_children_park_reasons_wake_checks_and_remote_card
                 ('t_closed_park', 'blocked', json.dumps({'reason': f'needs {tid}'}))])
     other = _board(tmp_path / 'boards' / 'ops' / 'kanban.db', [('t_probe', 'scheduled')],
                    checks=[('t_probe', f'hermes kanban wait-check task {tid} --gateway macbook')])
-    # The hub replica in its real shape: the incident's hub card was created by a hub chat (no origin binding to
-    # this gateway) and named the card only in its last run's park summary.
-    hub = _replica(tmp_path / 'hub.db', [
-        {'id': 't_b11f0591', 'board': 'default', 'gateway': 'hub', 'status': 'scheduled', 'origin_bindings': [],
-         'parents': ['t_8c0b6765'], 'body': 'context',
-         'run': {'outcome': 'scheduled', 'summary': f'SCHEDULED_UNTIL=... waiting on MacBook acceptance in {tid}.'}},
-        {'id': 't_kid', 'board': 'ops', 'gateway': 'mini', 'status': 'todo', 'parents': [tid]},
-        {'id': 't_bodyonly', 'board': 'default', 'gateway': 'hub', 'status': 'ready', 'body': f'see {tid} history'},
-        {'id': tid, 'board': 'default', 'gateway': 'macbook', 'status': 'triage', 'run': {'summary': tid}},
-        {'id': 't_old', 'board': 'default', 'gateway': 'hub', 'status': 'done', 'parents': [tid]},
-        {'id': 't_parked', 'board': 'default', 'gateway': 'macbook', 'status': 'scheduled',
-         'run': {'summary': f'waiting on {tid}'}}])  # this gateway's own card, already found locally
-    reads = []
-
-    def replica_path():
-        reads.append(1)
-        return hub
-    deps = ow.dependents_from(lambda: [default, other], replica_path)
+    deps = ow.dependents_from(lambda: [default, other])
     assert deps({'id': tid, 'key': f'default/{tid}'}) == [
-        'default/t_child', 'default/t_parked', 'ops/t_probe', 'default/t_b11f0591 on hub', 'ops/t_kid on mini']
+        'default/t_child', 'default/t_parked', 'ops/t_probe']
     assert deps({'key': 'default/t_nothing'}) == []
-    assert reads == [1]  # the replica is read once per finder
 
 
-def _replica(path, tasks):
-    c = sqlite3.connect(path)
-    c.execute('CREATE TABLE replica (gw TEXT, coll TEXT, key TEXT, data TEXT)')
-    c.executemany('INSERT INTO replica VALUES (?,?,?,?)',
-                  [(t['gateway'], 'tasks', f"{t['board']}/{t['id']}", json.dumps(t)) for t in tasks])
-    c.commit()
-    c.close()
-    return path
-
-
-def test_unreadable_board_or_replica_is_never_no_dependents(tmp_path):
-    garbage = tmp_path / 'boards' / 'x' / 'kanban.db'
-    garbage.parent.mkdir(parents=True)
-    garbage.write_bytes(b'not a database' * 100)
-    deps = ow.dependents_from(lambda: [garbage], lambda: None)
-    assert deps({'id': 't_a'}) == [ow.UNREADABLE]
-
-    def boom():
-        raise OSError('hub state unreadable')
-    assert ow.dependents_from(lambda: [], boom)({'id': 't_a'}) == [ow.UNREADABLE]
-    assert ow.dependents_from(lambda: [], lambda: None)({'id': 't_a'}) == []  # no replica on this host: nothing
-
-
-@pytest.mark.skipif(not core_src, reason='set HERMES_CORE_SOURCE to the fork checkout')
-def test_integration_supervisor_card_names_a_card_parked_on_the_orphan(tmp_path, monkeypatch):
-    import sys
-    sys.path.insert(0, core_src)
-    monkeypatch.setenv('HERMES_HOME', str(tmp_path))
-    monkeypatch.setenv('HERMES_KANBAN_HOME', str(tmp_path))
-    monkeypatch.setenv('HERMES_KANBAN_DB', str(tmp_path / 'kanban.db'))
-    # Isolated fixture board only; inherited worker DB/identity must never reach it.
-    for key in ('HERMES_KANBAN_TASK', 'HERMES_DELEGATED_CHILD_CONTEXT', 'HERMES_DELEGATED_CHILD_OWNER'):
-        monkeypatch.delenv(key, raising=False)
-    monkeypatch.setenv('HERMES_HUB_STATE', str(tmp_path / 'hub-state'))
-    monkeypatch.setenv('CHAT_CLOSEOUT_OWNER_WAKE_DB', str(tmp_path / 'ow.db'))
-    from hermes_cli import kanban_db as kb
-    from hermes_cli import kanban_session_activity as ksa
-    from hermes_cli.kanban_db_connect import connect_closing
-    ksa._reset_cache_for_tests()
-    # The real creator must exist; an unknown ID now receives a producer owner.
-    from hermes_state import SessionDB
-    db = SessionDB(db_path=tmp_path / 'state.db')
-    try:
-        for sid in ('s_live', 's_arch'):
-            db.create_session(sid, source='desktop')
-    finally:
-        db.close()
-    with connect_closing() as conn:
-        orphan = kb.create_task(conn, title='scratch orphan', session_id='s_arch')
-        live = kb.create_task(conn, title='scratch live', session_id='s_live')
-        waiter = kb.create_task(conn, title='scratch waiter')
-        for tid in (orphan, live):
-            conn.execute("UPDATE tasks SET status='blocked', block_kind='capability' WHERE id=?", (tid,))
-            kb._append_event(conn, tid, 'blocked', {'kind': 'capability', 'reason': 'needs the MacBook DOM read'})
-        conn.execute("UPDATE tasks SET status='scheduled' WHERE id=?", (waiter,))
-        kb._append_event(conn, waiter, 'scheduled', {'reason': f'SCHEDULED_UNTIL=2026-11-01T00:00:00Z waiting on {orphan}'})
-        conn.commit()
-    (tmp_path / 'hub-state').mkdir()
-    _replica(tmp_path / 'hub-state' / 'hub.db', [
-        {'id': 't_hubwaiter', 'board': 'default', 'gateway': 'hub', 'status': 'scheduled',
-         'run': {'summary': f'waiting on acceptance in {live}'}}])
-    woke = []
-    out = plugin.owner_wake_tick(wake=lambda sid, text, **k: woke.append((sid, text)) or 'started',
-                                 last_user=lambda _s: 0.0,
-                                 chat_info={'s_arch': {'archived': True, 'end_reason': None, 'source': 'desktop'},
-                                            's_live': {'archived': False, 'end_reason': None, 'source': 'desktop'}}.get)
-    routed = [o for o in out if o['route'] == 'supervisor']
-    assert len(routed) == 1
-    with connect_closing() as conn:
-        sup = kb.get_task(conn, routed[0]['supervisor_task'])
-    assert f'still needed by default/{waiter}' in sup.body and 'do NOT close or archive' in sup.body
-    # The live chat's wake (real tick, real core reads) names the hub card from the replica.
-    assert [s for s, _ in woke] == ['s_live'] and 'still needed by default/t_hubwaiter on hub' in woke[0][1]
-    ksa._reset_cache_for_tests()
+def test_unreadable_board_is_never_no_dependents(tmp_path):
+    garbage = tmp_path / 'kanban.db'
+    garbage.write_bytes(b'not a database')
+    assert ow.dependents_from(lambda: [garbage])({'id': 't_a'}) == [ow.UNREADABLE]
 
 
 # ---- ended worker / cron owners (t_01a18ba39f9cb81a) -------------------------------------------------------------

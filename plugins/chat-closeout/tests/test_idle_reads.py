@@ -155,7 +155,6 @@ def test_commit_during_query_is_not_cached_under_new_revision(tmp_path):
 
 
 def test_observers_and_query_entries_are_bounded_and_evictions_close(tmp_path, monkeypatch):
-    monkeypatch.setattr(core, '_shared_reader', lambda: None)  # private fallback owns these entries
     cache = core._structural_reads
     monkeypatch.setattr(cache, 'MAX_DATABASES', 2)
     monkeypatch.setattr(cache, 'MAX_QUERIES', 2)
@@ -186,7 +185,6 @@ def test_reused_board_rows_are_isolated_from_caller_mutation(tmp_path):
 
 
 def test_structural_reads_do_not_write_database(tmp_path, monkeypatch):
-    monkeypatch.setattr(core, '_shared_reader', lambda: None)  # private fallback transaction assertion
     path = tmp_path / 'db'
     _board(path)
     _messages(path)
@@ -217,8 +215,6 @@ def test_session_sets_paths_and_synthetic_filter_are_independent(tmp_path):
         assert core.last_user_at([first, second], ['chat', 'other']) == 30
 
 
-from test_unlink import world
-from test_board_coverage import board_world, KEY
 
 
 def test_wake_quiet_deadline_advances_with_last_user(tmp_path, monkeypatch):
@@ -237,18 +233,3 @@ def test_wake_quiet_deadline_advances_with_last_user(tmp_path, monkeypatch):
     assert plugin.wake_tick(now=310, **args)
     assert len(wakes) == 1
     assert sum(s.startswith('SELECT content, timestamp') for s in statements) == 2  # read fresh every pass
-
-
-@pytest.mark.parametrize('light', [False, True])
-def test_new_pass_rechecks_shadow_expiry_and_disappearance(board_world, monkeypatch, light):
-    _, path = board_world
-    with sqlite3.connect(path) as conn:
-        conn.execute('UPDATE kanban_sync_state SET pulled_at=1000')
-    monkeypatch.setattr(plugin.time, 'time', lambda: 1000)
-    assert KEY not in plugin._pass_reader(light=light)([KEY]).absence_veto
-    monkeypatch.setattr(plugin.time, 'time', lambda: 1121)
-    assert KEY in plugin._pass_reader(light=light)([KEY]).absence_veto
-    monkeypatch.setattr(plugin.time, 'time', lambda: 1000)
-    assert KEY not in plugin._pass_reader(light=light)([KEY]).absence_veto
-    path.unlink()
-    assert KEY in plugin._pass_reader(light=light)([KEY]).absence_veto

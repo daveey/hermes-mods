@@ -178,7 +178,7 @@ def test_live_run_comment_only_then_later_completion(incident):
     with connect() as conn:
         assert len(kb.list_comments(conn, tid)) == 1  # no per-tick comment storm
         # Simulate the worker releasing its run to review.
-        assert kb.request_review(conn, tid, summary='condition cleared', expected_run_id=kb.live_run_id(conn, tid))
+        assert kb.request_review(conn, tid, summary='condition cleared', expected_run_id=kb.get_task(conn, tid).current_run_id)
     plugin.watchdog_tick(now=2100, mono=2100, unseen={}, force=True)
     with connect() as conn:
         assert kb.get_task(conn, tid).status == 'done'
@@ -252,13 +252,13 @@ def test_completion_failure_retains_flag_and_first_clear_time(incident, monkeypa
 def test_claim_race_never_completes_another_run(incident, monkeypatch):
     led, kb, connect = incident
     key, tid = raise_unseen(incident)
-    original = kb.live_run_id
-    def race(conn, task):
-        if kb.get_task(conn, task).status == 'ready':
-            assert kb.claim_task(conn, task, claimer='other-worker')
-            return None  # stale pre-claim observation
-        return original(conn, task)
-    monkeypatch.setattr(kb, 'live_run_id', race)
+    original = kb.claim_task
+
+    def race(conn, task_id, **kwargs):
+        assert original(conn, task_id, claimer="other-worker")
+        return original(conn, task_id, **kwargs)
+
+    monkeypatch.setattr(kb, "claim_task", race)
     plugin.watchdog_tick(now=2000, mono=2000, unseen={}, force=True)
     with connect() as conn:
         assert kb.get_task(conn, tid).status == 'running'

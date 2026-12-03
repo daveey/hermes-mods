@@ -1,8 +1,5 @@
 """A chat whose exact-pinned subscription model is quota-walled is a clock wait, not a broken relay path."""
-import json
-import sqlite3
-import sys
-import types
+import pytest
 
 from test_relay_retry import setup, plugin
 
@@ -62,58 +59,64 @@ def test_wall_lifted_while_quota_recorded_flags_again(tmp_path, monkeypatch):
     assert plugin.watchdog_tick(now=2902, mono=1902, **args)
 
 
-def _session_db(tmp_path, routing):
-    db = tmp_path / 'state.db'
-    c = sqlite3.connect(db)
-    c.execute('CREATE TABLE sessions (id TEXT, model_config TEXT, source TEXT)')
-    c.execute('INSERT INTO sessions VALUES (?,?,?)', ('chat', json.dumps({'model_routing': routing}), 'desktop'))
-    c.commit()
-    c.close()
-    return db
+PIN = {"exact_pin": True, "billing_group": "subscription", "selected_provider": "openai-codex",
+       "selected_model": "test-model"}
 
 
-def _fake_core(monkeypatch, tmp_path, resets_at):
-    seen = {}
-    hc = types.ModuleType('hermes_constants')
-    hc.get_hermes_home = lambda: tmp_path
-    cp = types.ModuleType('agent.credential_pool')
-    cp.load_pool = lambda provider, allowed_auth_types=None: seen.setdefault('pool', (provider, allowed_auth_types))
-    mru = types.ModuleType('agent.model_routing_unavailable')
-    mru.quota_unavailable = lambda pool, model: (seen.setdefault('model', model) and
-                                                  (types.SimpleNamespace(resets_at=resets_at) if resets_at else None))
-    agent = sys.modules.get('agent') or types.ModuleType('agent')
-    for name, mod in {'hermes_constants': hc, 'agent': agent, 'agent.credential_pool': cp,
-                      'agent.model_routing_unavailable': mru}.items():
-        monkeypatch.setitem(sys.modules, name, mod)
-    return seen
+def _session_db(home, route):
+    assembly = pytest.importorskip("persistence_assembly")
+    from persistence import SessionId
+    from persistence.conversation.sessions import NewSession
+
+    with assembly.open_persistence(assembly.profile_scope(home=home)) as store:
+        store.sessions.create(NewSession(SessionId("chat"), source="desktop", model_config={"model_routing": route}))
+    return home / "state.db"
 
 
-PIN = {'exact_pin': True, 'billing_group': 'subscription', 'selected_provider': 'openai-codex',
-       'selected_model': 'gpt-x'}
+def test_probe_reads_exact_pin_and_oauth_cooldown(tmp_path, monkeypatch):
+    import time
 
-
-def test_probe_reads_exact_pin_and_oauth_pool(tmp_path, monkeypatch):
+    now = time.time()
+    reset = now + 1800
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     db = _session_db(tmp_path, PIN)
-    monkeypatch.setattr(plugin, 'state_dbs', lambda: [db])
-    seen = _fake_core(monkeypatch, tmp_path, 5000.0)
-    assert plugin._quota_wall('chat', now=1000) == 5000.0
-    assert seen['pool'] == ('openai-codex', {'oauth'}) and seen['model'] == 'gpt-x'
-    assert plugin._quota_wall('chat', now=6000) is None  # a past reset is no wall
+    from hermes_cli import auth
+    from agent import credential_pool
+
+    monkeypatch.setattr(plugin, "state_dbs", lambda: [db])
+    seen = []
+
+    def pool(provider):
+        seen.append(provider)
+        return [
+            {"id": "fixture-oauth", "auth_type": "oauth", "last_status": "exhausted",
+             "last_error_code": 429, "last_error_reset_at": reset},
+            {"id": "fixture-metered", "auth_type": "api_key"},
+        ]
+
+    monkeypatch.setattr(auth, "read_credential_pool", pool)
+    monkeypatch.setattr(credential_pool, "load_pool", lambda *a, **k: pytest.fail("read-only check loaded live pool"))
+    assert plugin._quota_wall("chat", now=now) == reset
+    assert seen == ["openai-codex"]
+    assert plugin._quota_wall("chat", now=reset + 1) is None
 
 
-def test_probe_ignores_class_routes_and_missing_cooldown(tmp_path, monkeypatch):
-    db = _session_db(tmp_path, {**PIN, 'exact_pin': False})
-    monkeypatch.setattr(plugin, 'state_dbs', lambda: [db])
-    _fake_core(monkeypatch, tmp_path, 5000.0)
-    assert plugin._quota_wall('chat', now=1000) is None  # a class route fails over by itself
-    db2 = _session_db(tmp_path / 'x' if (tmp_path / 'x').mkdir() is None else tmp_path, PIN)
-    monkeypatch.setattr(plugin, 'state_dbs', lambda: [db2])
-    _fake_core(monkeypatch, tmp_path / 'x', None)
-    assert plugin._quota_wall('chat', now=1000) is None  # no known cooldown = not quota evidence
+def test_probe_ignores_class_routes_without_reading_credentials(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    db = _session_db(tmp_path, {**PIN, "exact_pin": False})
+    from hermes_cli import auth
+
+    monkeypatch.setattr(plugin, "state_dbs", lambda: [db])
+    monkeypatch.setattr(auth, "read_credential_pool", lambda *_: pytest.fail("class route is outside the quota probe"))
+    assert plugin._quota_wall("chat") is None
 
 
 def test_probe_skips_other_profile_home(tmp_path, monkeypatch):
-    db = _session_db(tmp_path, PIN)
-    monkeypatch.setattr(plugin, 'state_dbs', lambda: [db])
-    _fake_core(monkeypatch, tmp_path / 'elsewhere', 5000.0)
-    assert plugin._quota_wall('chat', now=1000) is None
+    other = tmp_path / "other"
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    db = _session_db(other, PIN)
+    from hermes_cli import auth
+
+    monkeypatch.setattr(plugin, "state_dbs", lambda: [db])
+    monkeypatch.setattr(auth, "read_credential_pool", lambda *_: pytest.fail("different profile"))
+    assert plugin._quota_wall("chat") is None

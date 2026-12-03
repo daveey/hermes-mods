@@ -6,11 +6,11 @@ from test_waiting_inputs import world, plugin, core, poll, _notice  # noqa: F401
 def test_expired_fingerprint_invalidates_answer(world, monkeypatch):
     now = [100.0]
     monkeypatch.setattr(plugin.time, 'monotonic', lambda: now[0])
-    assert poll() == {'c1': ['t_1'], 'c2': ['t_2']}
+    assert poll() == {'c1': ['default/t_1'], 'c2': ['default/t_2']}
     _notice(world['state'], 'c1', 101)
     plugin.waiting_inputs()
     now[0] = 101.5
-    assert plugin.waiting_source() == {'c2': ['t_2']}
+    assert plugin.waiting_source() == {'c2': ['default/t_2']}
 
 
 def test_lock_wait_does_not_expire_invalidation(world, monkeypatch):
@@ -32,7 +32,7 @@ def test_lock_wait_does_not_expire_invalidation(world, monkeypatch):
         plugin.waiting_inputs()
         timer = threading.Timer(plugin.INPUTS_REUSE_S + 0.3, release.set)
         timer.start()
-        assert plugin.waiting_source() == {'c2': ['t_2']}
+        assert plugin.waiting_source() == {'c2': ['default/t_2']}
     finally:
         release.set()
         worker.join(5)

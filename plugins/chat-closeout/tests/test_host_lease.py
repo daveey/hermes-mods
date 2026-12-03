@@ -47,7 +47,6 @@ class World:
         monkeypatch.setattr(plugin, '_session_gone', lambda sid: False)
         monkeypatch.setattr(plugin, '_moved_owner', lambda sid: None)
         monkeypatch.setattr(plugin, '_unseen_counts', lambda: {})
-        monkeypatch.setattr(plugin, 'ensure_upgraded', lambda read=None: True)
         monkeypatch.setattr(plugin, '_pass_reader', lambda light=False, rows=None: (lambda ids: dict(DONE)))
         monkeypatch.setattr(core, 'last_user_at', lambda *a, **k: 0)
         monkeypatch.setattr(plugin, 'owner_wake_tick', lambda **kw: self.ticks.append(('owner_wake_tick', kw)))

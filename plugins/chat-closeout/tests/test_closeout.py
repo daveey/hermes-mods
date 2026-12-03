@@ -9,6 +9,15 @@ spec.loader.exec_module(plugin)
 core = plugin.core
 
 
+HUMAN_REQUEST = {
+    "action": "Approve the change in the review page.",
+    "why_human": "The designated reviewer must approve.",
+    "interaction": "approval",
+    "scope": "This change",
+    "evidence": "Review is pending",
+}
+
+
 def test_missing_card_is_not_completion():
     assert core.settled_sig(['t_missing'], {}) is None
 
@@ -171,7 +180,7 @@ def test_sidebar_source_waiting_until_closeout_and_blocked_stays_red(tmp_path):
     sig = core.settled_sig(['t_one'], cards)
     core.record_turn_end(led, 'chat', [], lambda _: cards, now=2, observed_sig=sig)
     assert core.pending_closeouts(led, lambda _: cards) == {}
-    blocked = {'t_b': {'status': 'blocked', 'block_kind': 'needs_input'}}
+    blocked = {'t_b': {'status': 'blocked', 'block_kind': 'needs_input', 'human_request': HUMAN_REQUEST}}
     led.write('red', batch=['t_b'], open=['t_b'])
     sig = core.settled_sig(['t_b'], blocked)
     core.record_turn_end(led, 'red', ['t_b'], lambda _: blocked, now=3, observed_sig=sig)
@@ -183,7 +192,7 @@ def test_sidebar_source_waiting_until_closeout_and_blocked_stays_red(tmp_path):
 
 
 def test_blocked_human_vs_machine():
-    assert core.is_settled({'status': 'blocked', 'block_kind': 'needs_input'})
+    assert core.is_settled({'status': 'blocked', 'block_kind': 'needs_input', 'human_request': HUMAN_REQUEST})
     assert not core.is_settled({'status': 'blocked', 'block_kind': 'time'})
     assert not core.is_settled({'status': 'triage', 'block_kind': None})
 
@@ -246,7 +255,7 @@ def _waker(tmp_path, monkeypatch):
 def test_settled_status_churn_does_not_wake_again(tmp_path, monkeypatch):
     """(a) blocked -> archived (and done -> archived) is settled -> settled: no second close-out."""
     led, calls, tick = _waker(tmp_path, monkeypatch)
-    cards = {'t_b': {'status': 'blocked', 'block_kind': 'needs_input'}, 't_d': {'status': 'done'}}
+    cards = {'t_b': {'status': 'blocked', 'block_kind': 'needs_input', 'human_request': HUMAN_REQUEST}, 't_d': {'status': 'done'}}
     led.write('chat', batch=['t_b', 't_d'], open=['t_b'])
     assert tick(cards, 1000)
     core.record_turn_end(led, 'chat', ['t_b'], lambda _: cards, now=1010)  # the woken turn ends
@@ -266,7 +275,7 @@ def test_closeout_turn_creating_a_needs_input_card_does_not_wake_again(tmp_path,
     cards = {'t_one': {'status': 'done'}}
     led.write('chat', batch=['t_one'], open=['t_one'])
     assert tick(cards, 1000)
-    cards['t_new'] = {'status': 'blocked', 'block_kind': None}
+    cards['t_new'] = {'status': 'blocked', 'block_kind': None, 'human_request': HUMAN_REQUEST}
     out = core.record_turn_end(led, 'chat', ['t_new'], lambda _: cards, now=1020)
     assert out['closeout'] and 't_new' in led.get('chat')['covered']
     for now in (1050, 1080, 1500):
@@ -279,13 +288,13 @@ def test_live_182211_replay_wakes_exactly_once(tmp_path, monkeypatch):
     """(c) The live failure: two human-blocked cards, cleanup archives them, the close-out turn makes another
     blocked card. Exactly one wake, counted in the ledger."""
     led, calls, tick = _waker(tmp_path, monkeypatch)
-    cards = {'t_5d': {'status': 'blocked', 'block_kind': None},
-             't_5f': {'status': 'blocked', 'block_kind': 'needs_input'}}
+    cards = {'t_5d': {'status': 'blocked', 'block_kind': None, 'human_request': HUMAN_REQUEST},
+             't_5f': {'status': 'blocked', 'block_kind': 'needs_input', 'human_request': HUMAN_REQUEST}}
     led.write('chat', batch=['t_5d', 't_5f'], open=['t_5d', 't_5f'])
     assert tick(cards, 1000)
     assert not tick(cards, 1005)               # the woken turn is still running
     cards['t_5d'] = {'status': 'archived'}     # cleanup mid-turn
-    cards['t_d0'] = {'status': 'blocked', 'block_kind': None}  # created by the close-out turn
+    cards['t_d0'] = {'status': 'blocked', 'block_kind': None, 'human_request': HUMAN_REQUEST}  # created by the close-out turn
     core.record_turn_end(led, 'chat', ['t_5f', 't_d0'], lambda _: cards, now=1030)
     cards['t_5f'] = {'status': 'archived'}
     for now in range(1060, 1600, 30):
@@ -297,7 +306,7 @@ def test_live_182211_replay_wakes_exactly_once(tmp_path, monkeypatch):
 def test_reopened_card_gets_a_new_closeout(tmp_path, monkeypatch):
     """Control: a covered blocked card that the user unblocks and that then finishes IS new work: one more wake."""
     led, calls, tick = _waker(tmp_path, monkeypatch)
-    cards = {'t_b': {'status': 'blocked', 'block_kind': 'needs_input'}}
+    cards = {'t_b': {'status': 'blocked', 'block_kind': 'needs_input', 'human_request': HUMAN_REQUEST}}
     led.write('chat', batch=['t_b'], open=['t_b'])
     assert tick(cards, 1000)
     core.record_turn_end(led, 'chat', ['t_b'], lambda _: cards, now=1010)
@@ -338,7 +347,7 @@ def test_live_notice_turn_creating_blocked_card_is_not_rebriefed(tmp_path, monke
     monkeypatch.setattr(plugin, 'open_card_ids', lambda _: list(opened))
     led.write('chat', batch=['t_one'], open=[])
     assert plugin.pre_llm_call(session_id='chat')['context']
-    cards['t_ask'] = {'status': 'blocked', 'block_kind': 'needs_input'}
+    cards['t_ask'] = {'status': 'blocked', 'block_kind': 'needs_input', 'human_request': HUMAN_REQUEST}
     opened.append('t_ask')
     plugin.post_llm_call(session_id='chat')
     assert plugin.pre_llm_call(session_id='chat') is None

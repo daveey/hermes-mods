@@ -46,43 +46,6 @@ def test_light_read_refuses_a_board_the_full_read_cannot_query(tmp_path):
     assert full == {} and core.read_cards([tmp_path / 'kanban.db'], IDS, light=True) == {}
 
 
-def _naive_merge(cards, remote, ids):
-    """plugin.read_cards' remote merge before it skipped non-candidates (verbatim loop)."""
-    want = set(ids)
-    for card in remote:
-        key = core.card_key(card)
-        cards.pop(str(card['id']), None)
-        if key in want:
-            previous = cards.get(key)
-            if previous is None or not core.is_settled(card):
-                cards[key] = card
-    return cards
-
-
-def test_the_inventory_scan_skips_only_rows_that_cannot_match(tmp_path, monkeypatch):
-    _board(tmp_path / 'kanban.db')
-    monkeypatch.setattr(plugin, 'board_paths', lambda: [tmp_path / 'kanban.db'])
-    remote = [
-        {'id': 't_r1', 'gateway': 'hub', 'profile': 'p', 'board': 'b', 'remote': True, 'status': 'done',
-         'stale': False, 'unfinished': False, 'via': 'origin', 'binding_id': 'x', 'key': 'ignored/key'},
-        {'id': 't_r1', 'gateway': 'hub', 'profile': 'p', 'board': 'b', 'remote': True, 'status': 'running',
-         'stale': False, 'unfinished': True, 'via': 'origin', 'binding_id': 'y'},
-        {'id': 't_legacy', 'remote': True, 'key': 'hub/b/t_old', 'status': 'done', 'stale': False},  # stored key
-        {'id': 't_done', 'gateway': 'hub', 'profile': 'p', 'board': 'b', 'remote': True, 'status': 'done'},  # bare pop
-        {'id': 't_other', 'gateway': 'hub', 'profile': 'p', 'board': 'b', 'remote': True, 'status': 'done'},
-        {'id': 't_nokey', 'remote': True, 'status': 'done'},
-    ]
-    ids = ['hub/p/b/t_r1', 'hub/b/t_old', 't_done', 'default/t_blk', 'unknown/unknown/unknown/t_nokey', 't_run']
-    calls = []
-    real = core.card_key
-    monkeypatch.setattr(core, 'card_key', lambda c: calls.append(c['id']) or real(c))
-    got = plugin.read_cards(ids, remote_inventory=lambda: remote)
-    monkeypatch.setattr(core, 'card_key', real)
-    assert got == _naive_merge(core.read_cards([tmp_path / 'kanban.db'], ids), remote, ids)
-    assert got['hub/p/b/t_r1']['status'] == 'running' and 'hub/b/t_old' in got and 't_done' not in got
-    assert 't_other' not in calls and 't_nokey' in calls  # a non-candidate never pays for its key
-
-
 import pytest
 
 

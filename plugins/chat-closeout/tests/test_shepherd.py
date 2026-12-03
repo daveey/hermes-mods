@@ -5,7 +5,7 @@ import json
 import sqlite3
 
 import pytest
-from test_closeout import plugin, core
+from test_closeout import HUMAN_REQUEST, plugin, core
 
 SK = 'hub/default/build/t_shep'
 
@@ -29,10 +29,10 @@ SHAPES = [
     ('local-review', {'status': 'review'}, True, False),
     ('local-done', {'status': 'done'}, True, True),
     ('local-archived', {'status': 'archived'}, True, True),
-    ('local-blocked-human', {'status': 'blocked', 'block_kind': None}, True, False),
-    ('local-blocked-needs-input', {'status': 'blocked', 'block_kind': 'needs_input'}, True, False),
+    ('local-blocked-human', {'status': 'blocked', 'block_kind': None, 'human_request': HUMAN_REQUEST}, True, False),
+    ('local-blocked-needs-input-unverified', {'status': 'blocked', 'block_kind': 'needs_input'}, False, False),
     ('local-blocked-transient', {'status': 'blocked', 'block_kind': 'transient'}, False, False),
-    ('local-triage-capability', {'status': 'triage', 'block_kind': 'capability'}, True, False),
+    ('local-triage-capability', {'status': 'triage', 'block_kind': 'capability'}, False, False),
     ('local-triage-plain', {'status': 'triage', 'block_kind': None}, False, False),
     ('origin-bound-done', origin(), True, True),
     ('origin-bound-archived', origin('archived'), True, True),
@@ -57,13 +57,12 @@ def test_settlement_table(shape, card, settled, finished):
     assert core.is_settled(card) is settled
 
 
-def _upgraded(tmp_path, monkeypatch):
-    """A ledger whose one-time upgrade already ran (as on every host after the first tick)."""
+def _ledger(tmp_path, monkeypatch):
+    """An isolated ledger for direct wake tests."""
     led = core.Ledger(tmp_path / 'ledger.db')
     monkeypatch.setattr(plugin, 'ledger', lambda: led)
     monkeypatch.setattr(plugin, '_lineage', lambda sid: [sid])
     monkeypatch.setattr(plugin, '_session_source', lambda sid: 'desktop')
-    assert plugin.ensure_upgraded(lambda ids: {}) is True
     return led
 
 
@@ -78,7 +77,7 @@ def _tick(cards, now, calls, proof=lambda *a: False):
 
 @pytest.mark.parametrize('shape,card,settled,finished', SHAPES, ids=[s[0] for s in SHAPES])
 def test_wake_and_close_once_per_shape(tmp_path, monkeypatch, shape, card, settled, finished):
-    led = _upgraded(tmp_path, monkeypatch)
+    led = _ledger(tmp_path, monkeypatch)
     key = SK if card is not None and card.get('remote') else 'default/t_local'
     led.write('chat', batch=[key], open=[key])
     cards = {key: card}
@@ -98,7 +97,7 @@ def test_wake_and_close_once_per_shape(tmp_path, monkeypatch, shape, card, settl
 
 
 def test_shepherd_reopened_is_uncovered_and_closes_again(tmp_path, monkeypatch):
-    led = _upgraded(tmp_path, monkeypatch)
+    led = _ledger(tmp_path, monkeypatch)
     led.write('chat', batch=[SK], open=[], covered=[SK], done_sig='old', claim_sig='old')
     cards = {SK: shepherd('running', unfinished=True)}
     calls = []
@@ -111,82 +110,8 @@ def test_shepherd_reopened_is_uncovered_and_closes_again(tmp_path, monkeypatch):
 
 
 def test_origin_without_binding_never_wakes(tmp_path, monkeypatch):
-    led = _upgraded(tmp_path, monkeypatch)
+    led = _ledger(tmp_path, monkeypatch)
     led.write('chat', batch=[SK], open=[SK])
     calls = []
     _tick({SK: origin(binding=None)}, 1000, calls)
     assert not calls and led.get('chat')['batch'] == [SK]
-
-
-# ---- transcript acknowledgement: completed_at carried from the projection or the hub replica -----------------------
-def _state_db(path, sid, notice_at, reply_at):
-    with sqlite3.connect(path) as db:
-        db.execute('CREATE TABLE messages (session_id TEXT, role TEXT, content TEXT, timestamp REAL, '
-                   'display_kind TEXT, finish_reason TEXT, tool_calls TEXT, active INTEGER)')
-        db.execute('INSERT INTO messages VALUES (?,?,?,?,NULL,NULL,NULL,1)',
-                   (sid, 'user', f'✔ [build] @hub Kanban {SK} done — shipped', notice_at))
-        db.execute('INSERT INTO messages VALUES (?,?,?,?,NULL,?,NULL,1)',
-                   (sid, 'assistant', 'Checked the result.', reply_at, 'stop'))
-    return path
-
-
-def _hub(path, completed_at, key='default/build/t_shep'):
-    with sqlite3.connect(path) as db:
-        db.execute('CREATE TABLE replica (gw TEXT, coll TEXT, key TEXT, version INTEGER, data TEXT)')
-        db.execute('INSERT INTO replica VALUES (?,?,?,?,?)', ('hub', 'tasks', key, 1, json.dumps(
-            {'id': 't_shep', 'status': 'done', 'completed_at': completed_at})))
-    return path
-
-
-@pytest.fixture
-def ack_world(tmp_path, monkeypatch):
-    led = _upgraded(tmp_path, monkeypatch)
-    led.write('chat', batch=[SK], open=[])
-    monkeypatch.setattr(plugin, 'board_paths', lambda: [])
-    monkeypatch.setattr(plugin, 'state_dbs', lambda: [tmp_path / 'state.db'])
-    monkeypatch.setattr(plugin, 'hub_db_path', lambda: None)
-    _state_db(tmp_path / 'state.db', 'chat', notice_at=600, reply_at=601)
-    return led
-
-
-def _ack_tick(calls):
-    return plugin.wake_tick(now=10_000, wake=lambda sid, p, **k: calls.append(sid) or 'started', unseen={},
-                            last_user=lambda _: 0, read=plugin._pass_reader())
-
-
-def test_shepherd_ack_uses_completed_at_from_projection(ack_world, monkeypatch):
-    rows = [shepherd(), {**origin(), 'completed_at': 590}]  # same owner key; the shepherd row is the one kept
-    monkeypatch.setattr(plugin, 'remote_cards', lambda: [dict(r) for r in rows])
-    assert plugin.read_cards([SK])[SK]['completed_at'] == 590
-    calls = []
-    _ack_tick(calls)
-    assert not calls                                   # answered notice: no close-out wake
-    assert ack_world.get('chat')['batch'] == []
-
-
-def test_shepherd_ack_uses_completed_at_from_replica(ack_world, monkeypatch, tmp_path):
-    monkeypatch.setattr(plugin, 'remote_cards', lambda: [shepherd()])
-    hub = _hub(tmp_path / 'hub.db', 595)
-    monkeypatch.setattr(plugin, 'hub_db_path', lambda: hub)
-    assert plugin.read_cards([SK])[SK]['completed_at'] == 595
-    calls = []
-    _ack_tick(calls)
-    assert not calls and ack_world.get('chat')['batch'] == []
-
-
-def test_shepherd_without_completion_time_still_closes_out(ack_world, monkeypatch):
-    monkeypatch.setattr(plugin, 'remote_cards', lambda: [shepherd()])
-    assert plugin.read_cards([SK])[SK].get('completed_at') is None
-    calls = []
-    _ack_tick(calls)
-    assert calls == ['chat']                            # no proof: the handoff gets its close-out instead
-
-
-def test_shepherd_notice_after_completion_only(ack_world, monkeypatch, tmp_path):
-    """A notice older than the completion is not its acknowledgement."""
-    monkeypatch.setattr(plugin, 'remote_cards', lambda: [shepherd()])
-    hub = _hub(tmp_path / 'hub.db', 700)
-    monkeypatch.setattr(plugin, 'hub_db_path', lambda: hub)
-    calls = []
-    _ack_tick(calls)
-    assert calls == ['chat']

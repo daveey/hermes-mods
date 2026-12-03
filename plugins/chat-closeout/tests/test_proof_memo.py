@@ -10,7 +10,8 @@ import time
 import pytest
 from test_closeout import plugin, core
 
-hermes_state = pytest.importorskip('hermes_state')
+pytest.importorskip('persistence_assembly')
+from store_fixture import create_store
 
 NOTICE = '✔ [default] @default Kanban {} done — local'
 
@@ -21,13 +22,7 @@ def world(tmp_path, monkeypatch):
     tip answered t_acked's notice, an unrelated busy chat, and a counter of transcript scans."""
     monkeypatch.setenv('HERMES_HOME', str(tmp_path))
     path = tmp_path / 'state.db'
-    db = hermes_state.SessionDB(db_path=path)
-    db.create_session('root', source='cli')
-    db.end_session('root', 'compression')
-    db.create_session('tip', source='cli', parent_session_id='root')
-    db.create_session('plain', source='cli')
-    db.create_session('busy', source='cli')
-    db.close()
+    create_store(tmp_path, ('plain', 'busy'), compressed=True)
     with sqlite3.connect(path) as conn:
         names = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='trigger'")}
         assert {'messages_transcript_revision_update', 'messages_display_revision_update'} <= names
@@ -91,7 +86,6 @@ def test_the_pre_llm_hook_proves_inside_one_pass_and_shares_the_memo(world, tmp_
     card = {'id': 't_acked', 'status': 'done', 'completed_at': 100.0}
     other = {**card, 'id': 't_other'}
     monkeypatch.setattr(plugin, 'ledger', lambda: led)
-    monkeypatch.setattr(plugin, '_upgraded', lambda *a: None)
     monkeypatch.setattr(plugin, '_eligible', lambda *a: True)
     monkeypatch.setattr(plugin, 'read_cards', lambda ids, *a, **k: core.Cards(
         {k: v for k, v in {'t_acked': card, 't_other': other}.items() if k in ids}))
@@ -141,6 +135,8 @@ def test_deactivate_one_row_and_restore_another_is_reread(world):
         hidden = _say(conn, 'tip', 'user', NOTICE.format('t_other'), 103)
         conn.execute('UPDATE messages SET active = 0 WHERE id = ?', (hidden,))
         last = _say(conn, 'tip', 'assistant', 'Filler.', 105, 'stop')
+        before = conn.execute("SELECT COUNT(*), MAX(id) FROM messages WHERE session_id = 'tip' "
+                              "AND active = 1").fetchone()
     assert _pass()[1] is False
     scanned = len(world['scans'])
     with sqlite3.connect(world['path']) as conn:
@@ -149,7 +145,7 @@ def test_deactivate_one_row_and_restore_another_is_reread(world):
                      "AND role = 'user'", (hidden, last))
         count, top = conn.execute("SELECT COUNT(*), MAX(id) FROM messages WHERE session_id = 'tip' "
                                   "AND active = 1").fetchone()
-    assert (count, top) == (3, last)  # neither the count nor the highest id moved
+    assert (count, top) == before and top == last  # neither the count nor the highest id moved
     assert _pass()[1] is True and len(world['scans']) > scanned
 
 

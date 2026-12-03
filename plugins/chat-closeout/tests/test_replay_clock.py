@@ -24,21 +24,16 @@ def test_cli_budget_exit(world, monkeypatch, diagnostic, expected, tmp_path):
     previous = dict(os.environ)
     load = bench.load_plugin
     def isolated_load(path):
-        from hermes_cli import kanban_session_activity as ksa
         home = Path(os.environ['HERMES_HOME'])
         from hermes_cli.kanban_db import kanban_db_path
         assert 'HERMES_KANBAN_DB' not in os.environ
         assert kanban_db_path() == home / 'kanban.db'
-        assert ksa._hub_db_path() == home / 'hub.db'
-        import sqlite3
-        with sqlite3.connect(home / 'hub.db') as conn:
-            assert {r[1] for r in conn.execute('PRAGMA table_info(replica)')} == {
-                'gw', 'coll', 'key', 'version', 'seq', 'data', 'updated_at'}
+        assert not (home / "hub.db").exists()
         return load(path)
     monkeypatch.setattr(bench, 'load_plugin', isolated_load)
     monkeypatch.setattr(bench, 'budget_failures', lambda values: ['forced overrun'])
     argv = ['replay_bench', '--sessions', '4', '--messages', '8', '--tasks', '3',
-            '--replica-rows', '3', '--pending', '2']
+            '--pending', '2']
     if diagnostic:
         argv.append('--diagnostic')
     monkeypatch.setattr(sys, 'argv', argv)
@@ -86,7 +81,7 @@ def test_replay_preserves_descendant_fence(monkeypatch, tmp_path):
     assert kanban_path_is_fenced(root / 'kanban.db')
     monkeypatch.setattr(bench, 'budget_failures', lambda values: [])
     monkeypatch.setattr(sys, 'argv', ['replay_bench', '--sessions', '4', '--messages', '8',
-                                    '--tasks', '3', '--replica-rows', '3', '--pending', '2'])
+                                    '--tasks', '3', '--pending', '2'])
     assert bench.main() == 0
     assert os.environ['HERMES_DELEGATED_CHILD_CONTEXT'] == str(root)
 
