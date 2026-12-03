@@ -126,3 +126,11 @@ def test_list_open_asks_falls_back_to_v1_state_on_404():
     for a in asks:
         assert a["recommendation"]["label"]
         assert a["recommendation"]["why"]
+
+
+def test_normalize_choice_binding_drops_unsupported_actions():
+    aa = _load_aurora_asks()
+    assert aa.normalize_choice_binding("opt_1", "answer") == ("opt_1", None)
+    assert aa.normalize_choice_binding("opt_1", "decide") == ("opt_1", None)
+    assert aa.normalize_choice_binding("opt_1", "release") == ("opt_1", "release")
+    assert aa.normalize_choice_binding("__aurora_release__", "answer") == (None, "release")

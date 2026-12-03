@@ -152,7 +152,7 @@ def inbox_env(tmp_path, monkeypatch):
 
 def test_riff_and_keep_in_inbox_preserve_open_hidden_state(inbox_env):
     tmp_path, fake_db, _ = inbox_env
-    ib = store_mod.Inbox(tmp_path / "inbox" / "inbox.db", db_factory=lambda: fake_db, read_factory=lambda: fake_db)
+    ib = store_mod.Inbox(tmp_path, db_factory=lambda: fake_db, read_factory=lambda: fake_db)
     ib.types.define("x-reply-draft", SOCIAL_REPLY_SPEC)
     posted = ib.post(
         "Reply to @alice",
@@ -277,3 +277,31 @@ def test_social_sessions_discovers_active_pr_tweet_chats_and_rest_routes(inbox_e
     r_act = client.post("/card-action?profile=social", json={"cardId": "c-prof-1", "action": "release"})
     assert r_act.status_code == 200
     assert captured_homes == [("decide", prof_home), ("card_action", prof_home)]
+
+    # Verify zero N+1 per-session get_messages calls across ib.list() / social_sessions() AND asks_ok flag on Aurora failure
+    get_msgs_calls: list[str] = []
+    orig_get_msgs = fake_db.get_messages
+    monkeypatch.setattr(fake_db, "get_messages", lambda sid: (get_msgs_calls.append(sid), orig_get_msgs(sid))[1])
+    ib = store_mod.Inbox(tmp_path, db_factory=lambda: fake_db, read_factory=lambda: fake_db)
+    ib.types.define("x-reply-draft", SOCIAL_REPLY_SPEC)
+    ib.post("Draft 1", "Body", poster="pr", key="x-reply:900", type="x-reply-draft", fields={"reply_id": "900", "text": "Hello"})
+    items_res = client.get("/items")
+    assert items_res.status_code == 200
+    assert items_res.json()["asks_ok"] is True
+    assert get_msgs_calls == [], f"Expected 0 per-session get_messages calls on /items refresh, got {get_msgs_calls}"
+
+    class FailingAsks:
+        @staticmethod
+        def is_configured(home=None):
+            return True
+
+        @staticmethod
+        def list_open_asks(**kwargs):
+            raise RuntimeError("aurora down")
+
+    monkeypatch.setenv("HERMES_INBOX_ENABLE_AURORA_IN_TESTS", "1")
+    monkeypatch.setattr(api_mod, "_aurora_asks", lambda: FailingAsks)
+    degraded = client.get("/items")
+    assert degraded.status_code == 200
+    assert degraded.json()["asks"] == []
+    assert degraded.json()["asks_ok"] is False

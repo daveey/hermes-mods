@@ -1476,47 +1476,86 @@ class Inbox:
                     pass
 
     @staticmethod
-    def _session_peek_context(
+    def _batch_session_previews(
         side,
         db,
-        sid: str,
+        session_ids: list[str],
         *,
         use_conn_sessions: bool = False,
         for_card: bool = True,
-    ) -> tuple[list[dict[str, str]], Optional[str]]:
+    ) -> dict[str, tuple[list[dict[str, str]], Optional[str]]]:
+        """Batch-fetch bounded transcript tails in ONE SQLite query (zero N+1 / unbounded reads).
+
+        On Aurora-primary stores without a local SQLite ``messages`` table, returns ``{}`` and defers
+        transcript loading until the on-demand ``GET /peek`` drawer is opened.
+        """
+        sids = [str(s) for s in dict.fromkeys(session_ids) if s]
+        if not sids or _aurora(db):
+            return {}
+        con = None
+        close_con = False
         try:
-            if use_conn_sessions and side is not None and not _aurora(db):
-                raw_msgs = [
-                    dict(r)
-                    for r in side.execute(
-                        "SELECT role, content, active FROM messages WHERE session_id=? ORDER BY id",
-                        (sid,),
-                    )
-                ]
-            elif callable(getattr(db, "get_messages", None)):
-                raw_msgs = db.get_messages(sid) or []
+            if use_conn_sessions and side is not None:
+                con = side
             else:
-                raw_msgs = []
-            active_msgs = [
-                m for m in raw_msgs
-                if isinstance(m, dict) and m.get("active", 1) not in (0, False)
-            ]
-            ua_msgs = [m for m in active_msgs if m.get("role") in ("user", "assistant")]
-            peek = [
-                {
-                    "role": str(m["role"]),
-                    "content": plain_message_text(m.get("content") or "")[:600],
-                }
-                for m in ua_msgs[-6:]
-            ]
-            latest_assistant: Optional[str] = None
+                sp = _state_db_path(db)
+                if sp is None or not sp.is_file():
+                    return {}
+                con = _ro_connect(sp, timeout=2)
+                con.row_factory = sqlite3.Row
+                close_con = True
+            cols = {str(r[1]) for r in con.execute("PRAGMA table_info(messages)").fetchall()}
+            if "session_id" not in cols or "content" not in cols:
+                return {}
+            active_clause = "AND COALESCE(active, 1) != 0" if "active" in cols else ""
+            placeholders = ",".join("?" for _ in sids)
+            rows = con.execute(
+                f"""
+                WITH ranked AS (
+                    SELECT session_id,
+                           role,
+                           substr(COALESCE(content, ''), 1, 2000) AS content,
+                           id,
+                           ROW_NUMBER() OVER (PARTITION BY session_id ORDER BY id DESC) AS rn
+                    FROM messages
+                    WHERE session_id IN ({placeholders})
+                      {active_clause}
+                      AND role IN ('user', 'assistant')
+                )
+                SELECT session_id, role, content
+                FROM ranked
+                WHERE rn <= 6
+                ORDER BY session_id ASC, id ASC
+                """,
+                tuple(sids),
+            ).fetchall()
+            grouped: dict[str, list[dict[str, Any]]] = {}
+            for r in rows:
+                grouped.setdefault(str(r["session_id"]), []).append(dict(r))
+            out: dict[str, tuple[list[dict[str, str]], Optional[str]]] = {}
             min_len = 2 if for_card else 1
-            if len(active_msgs) >= min_len and active_msgs[-1].get("role") == "assistant":
-                txt = plain_message_text(active_msgs[-1].get("content") or "").strip()
-                latest_assistant = txt or None
-            return peek, latest_assistant
+            for sid, msgs in grouped.items():
+                peek = [
+                    {
+                        "role": str(m["role"]),
+                        "content": plain_message_text(m.get("content") or "")[:600],
+                    }
+                    for m in msgs[-6:]
+                ]
+                latest_assistant: Optional[str] = None
+                if len(msgs) >= min_len and msgs[-1].get("role") == "assistant":
+                    txt = plain_message_text(msgs[-1].get("content") or "").strip()
+                    latest_assistant = txt[:600] if txt else None
+                out[sid] = (peek, latest_assistant)
+            return out
         except Exception:
-            return [], None
+            return {}
+        finally:
+            if close_con and con is not None:
+                try:
+                    con.close()
+                except Exception:
+                    pass
 
     def _open_items(self, side, db, *, use_conn_sessions: bool = False) -> list[dict[str, Any]]:
         out = []
@@ -1524,6 +1563,13 @@ class Inbox:
         if not rows:
             return out
         active_leases = self._active_turn_lease_ids(side, db, use_conn_sessions=use_conn_sessions)
+        previews_by_sid = self._batch_session_previews(
+            side,
+            db,
+            [str(r["session_id"]) for r in rows],
+            use_conn_sessions=use_conn_sessions,
+            for_card=True,
+        )
         for row in rows:
             sid = row["session_id"]
             s = self._session_row(side, db, sid) if use_conn_sessions else db.get_session(sid)
@@ -1541,9 +1587,7 @@ class Inbox:
                 (ats is not None and str(ats).strip() not in ("", "idle"))
                 or (sid in active_leases)
             )
-            peek_msgs, latest_asst = self._session_peek_context(
-                side, db, sid, use_conn_sessions=use_conn_sessions, for_card=True
-            )
+            peek_msgs, latest_asst = previews_by_sid.get(str(sid), ([], None))
             item["peek_messages"] = peek_msgs
             item["latest_assistant_text"] = latest_asst
             out.append(item)
@@ -1641,6 +1685,10 @@ class Inbox:
                 matched.sort(key=lambda pair: pair[0], reverse=True)
                 top = matched[:15]
                 active_leases = self._active_turn_lease_ids(None, db, use_conn_sessions=False)
+                top_sids = [str(s.get("id") or s.get("session_id") or "").strip() for _, s in top]
+                previews_by_sid = self._batch_session_previews(
+                    None, db, top_sids, use_conn_sessions=False, for_card=False
+                )
                 out: list[dict[str, Any]] = []
                 for updated_at, s in top:
                     sid = str(s.get("id") or s.get("session_id") or "").strip()
@@ -1656,9 +1704,7 @@ class Inbox:
                         unread = float(s.get("last_read_at") or 0.0) < updated_at
                     else:
                         unread = False
-                    peek_msgs, latest_asst = self._session_peek_context(
-                        None, db, sid, use_conn_sessions=False, for_card=False
-                    )
+                    peek_msgs, latest_asst = previews_by_sid.get(sid, ([], None))
                     out.append({
                         "session_id": sid,
                         "source": "social_session",

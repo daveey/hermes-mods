@@ -340,6 +340,26 @@ export function actionKeyDigit(e) {
 const isEditable = el =>
   !!el && (!!el.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(str(el.tagName)))
 
+const isInteractiveTarget = el => {
+  if (isEditable(el)) return true
+  if (!el) return false
+  const tag = str(el.tagName).toUpperCase()
+  if (tag === 'BUTTON' || tag === 'A' || tag === 'SUMMARY') return true
+  if (typeof el.closest === 'function') {
+    return !!el.closest('button, a[href], summary, [role="button"], [role="link"], [role="menuitem"], [role="option"], [role="tab"], [role="dialog"], [role="alertdialog"]')
+  }
+  return false
+}
+
+const VALID_CHOICE_ACTIONS = new Set(['release', 'retry', 'archive', 'keep_parked', 'select_value'])
+
+const recommendedInboxAction = (entry, selectedMap) => {
+  if (!entry || !entry.raw) return null
+  const actions = entry.category === 'tweets' ? socialBarActions(entry.raw, selectedMap) : barActions(entry.raw)
+  const recId = str(entry.recommended?.id || entry.recommended?.choice_id).trim()
+  return (recId && actions.find(a => a && a.id === recId)) || actions[0] || null
+}
+
 /** Whether a keydown may run a card action: not already claimed, not typed
  *  into an editable outside the chat surface (the composer is inside it), not
  *  in a dialog or terminal. */
@@ -954,6 +974,7 @@ export function createStore(ctx) {
   const $peekLoading = atom({})
   const $nuanceDraft = atom(null)
   const $verifying = atom({})
+  const $asksHealthy = atom({})
   const $undoQueue = atom([])
 
   const $open = atom(ctx.storage?.get?.('open', true) ?? true)
@@ -1077,28 +1098,36 @@ export function createStore(ctx) {
               profile: r && r.profile,
               items: r && r.items,
               asks: Array.isArray(r && r.asks) ? r.asks : [],
-              social_sessions: Array.isArray(r && r.social_sessions) ? r.social_sessions : []
+              asks_ok: !!(r && r.asks_ok !== false),
+              social_sessions: Array.isArray(r && r.social_sessions) ? r.social_sessions : [],
+              failed: false
             }
           })
-          .catch(() => ({ gateway, items: [], asks: [], social_sessions: [], failed: true }))
+          .catch(() => ({ gateway, items: [], asks: [], asks_ok: false, social_sessions: [], failed: true }))
       )
     )
       .then(async answers => {
         const cur = $items.get()
         const curAsks = $asks.get()
         const curSocial = $socialSessions.get()
+        const curHealth = $asksHealthy.get()
         answers = answers.map(a => {
           if ((shownGen.get(a.gateway) || 0) > pass) {
             return {
               gateway: a.gateway,
               items: cur.filter(i => !i.hub && i.gateway === a.gateway),
               asks: curAsks.filter(x => x.gateway === a.gateway),
-              social_sessions: curSocial.filter(s => s.gateway === a.gateway)
+              asks_ok: !!curHealth[a.gateway],
+              social_sessions: curSocial.filter(s => s.gateway === a.gateway),
+              failed: false
             }
           }
           if (!a.failed) shownGen.set(a.gateway, pass)
           return a
         })
+        const nextHealth = { ...curHealth }
+        for (const a of answers) nextHealth[a.gateway] = !a.failed && a.asks_ok !== false
+        $asksHealthy.set(nextHealth)
         const live = mergeItems(answers)
         const hub = await safeHub('/inbox')
         let extra = []
@@ -1153,6 +1182,7 @@ export function createStore(ctx) {
           { gateway, profile: r.profile, social_sessions: Array.isArray(r.social_sessions) ? r.social_sessions : [] },
           ...otherSocial.map(s => ({ gateway: s.gateway, profile: s.profile, social_sessions: [s] }))
         ])
+        $asksHealthy.set({ ...$asksHealthy.get(), [gateway]: r.asks_ok !== false })
         $asks.set(nextAsks)
         $socialSessions.set(nextSocial)
         $items.set(hubRows.length ? [...live, ...hubRows] : live)
@@ -1430,7 +1460,8 @@ export function createStore(ctx) {
     if (!entry) return false
     const c = choice || entry.recommended || {}
     const choiceId = str(c.choice_id || c.id || entry.recommended?.choice_id || entry.recommended?.id || 'approve').trim() || 'approve'
-    const choiceAction = str(c.action || c.choice_action || entry.recommended?.action || '').trim() || undefined
+    const rawAction = str(c.choice_action ?? c.action ?? entry.recommended?.choice_action ?? entry.recommended?.action ?? '').trim().toLowerCase()
+    const choiceAction = VALID_CHOICE_ACTIONS.has(rawAction) ? rawAction : undefined
     const answerText = str(c.answerText ?? c.answer_text ?? c.label ?? entry.recommended?.label ?? '')
     const session = str(entry.session_id || (entry.card_id ? `card:${entry.card_id}` : 'inbox'))
     const profileQ = entry.profile && entry.profile !== 'default' ? `?profile=${encodeURIComponent(entry.profile)}` : ''
@@ -1525,8 +1556,10 @@ export function createStore(ctx) {
       if (!st || !st.active) return false
       const ticks = st.ticks + 1
       await refresh()
+      const gw = entry.gateway || routedGateway()
+      const healthy = $asksHealthy.get()[gw] === true
       const stillPresent = $asks.get().some(a => askDedupeKey(a) === dedupe)
-      if (!stillPresent) {
+      if (healthy && !stillPresent) {
         stopVerifyAsk(entry.uid)
         advanceSelectionFrom(entry.uid)
         host.notify?.({ kind: 'success', message: '✓ Verified & unblocked' })
@@ -1612,9 +1645,13 @@ export function createStore(ctx) {
     if (!entry || !entry.raw || !action) return null
     const delayMs = Number(opts.delayMs ?? ctx.undoDelayMs ?? UNDO_PUBLISH_MS)
     const toastId = uuid()
+    const curDraft = $nuanceDraft.get()
+    const savedDraft = curDraft && curDraft.uid === entry.uid
+      ? curDraft
+      : (input != null ? { uid: entry.uid, mode: 'edit', value: str(input), action } : null)
     advanceSelectionFrom(entry.uid)
     hiddenUndoUids.add(entry.uid)
-    if ($nuanceDraft.get()?.uid === entry.uid) $nuanceDraft.set(null)
+    if (curDraft && curDraft.uid === entry.uid) $nuanceDraft.set(null)
     syncAttention()
 
     const execute = async () => {
@@ -1626,12 +1663,16 @@ export function createStore(ctx) {
       const ok = await act(entry.raw, { ...action, confirm: false }, input)
       hiddenUndoUids.delete(entry.uid)
       syncAttention()
+      if (!ok) {
+        $selectedUid.set(entry.uid)
+        if (rec.savedDraft) $nuanceDraft.set(rec.savedDraft)
+      }
       return ok
     }
 
     const timer = setTimeout(() => { void execute() }, delayMs)
     timer.unref?.()
-    undoTimers.set(toastId, { timer, execute, entry })
+    undoTimers.set(toastId, { timer, execute, entry, savedDraft })
     $undoQueue.set([
       ...$undoQueue.get(),
       {
@@ -1655,6 +1696,7 @@ export function createStore(ctx) {
     $undoQueue.set($undoQueue.get().filter(u => u.id !== toastId))
     syncAttention()
     $selectedUid.set(rec.entry.uid)
+    if (rec.savedDraft) $nuanceDraft.set(rec.savedDraft)
     return true
   }
 
@@ -1850,6 +1892,7 @@ export function createStore(ctx) {
   const store = {
     $items,
     $asks,
+    $asksHealthy,
     $socialSessions,
     $attention,
     $selectedUid,
@@ -2800,8 +2843,8 @@ export function AttentionCardDetail({ store, entry }) {
     const hasThread = entry.raw && Boolean(parseThread(entry.raw))
     const previewPosts = hasThread ? [] : parseTweetPreviewPosts(entry)
     const tweetBar = entry.kind === 'inbox' ? socialBarActions(entry.raw, selected) : []
-    const primary = tweetBar[0] || null
-    const secondaryTweetActions = tweetBar.slice(1).filter(a => a && a.kind !== 'archive' && a.id !== 'edit')
+    const primary = entry.kind === 'inbox' ? recommendedInboxAction(entry, selected) : null
+    const secondaryTweetActions = tweetBar.filter(a => a && a !== primary && a.kind !== 'archive' && a.id !== 'edit')
     const editMax =
       (draft?.action?.input?.max) ||
       (entry.raw?.field_specs?.text?.max) ||
@@ -3023,8 +3066,8 @@ export function AttentionCardDetail({ store, entry }) {
   } else {
     // Proposals
     const actions = entry.raw ? barActions(entry.raw) : [LEGACY_DO_IT, ARCHIVE]
-    const primary = actions[0] || LEGACY_DO_IT
-    const others = actions.slice(1).filter(a => a.kind !== 'archive')
+    const primary = (entry.raw ? recommendedInboxAction(entry, selected) : null) || actions[0] || LEGACY_DO_IT
+    const others = actions.filter(a => a && a !== primary && a.kind !== 'archive')
     const previewText = str(entry.raw?.body || entry.raw?.accept_prompt || entry.situation).trim()
     const propEditMax = draft?.action?.input?.max || 4000
     const propEditOver = propEditMax && draft?.mode === 'edit' && charCount(draft.value) > propEditMax
@@ -3426,7 +3469,7 @@ export function AttentionInboxPage({ store }) {
 
   const onPageKeyDown = e => {
     if (!e || e.defaultPrevented || e.metaKey || e.ctrlKey || e.altKey) return
-    if (isEditable(e.target)) return
+    if (isInteractiveTarget(e.target)) return
     if (!filtered.length) return
     const idx = activeEntry ? filtered.findIndex(x => x.uid === activeEntry.uid) : 0
     if (e.key === 'j' || e.key === 'ArrowDown') {
@@ -3452,12 +3495,12 @@ export function AttentionInboxPage({ store }) {
         if (activeEntry.category === 'handson') void store.startVerifyAsk(activeEntry)
         else void store.decideAsk(activeEntry, activeEntry.recommended)
       } else if (activeEntry.category === 'tweets' && activeEntry.kind === 'inbox') {
-        const primary = socialBarActions(activeEntry.raw, selected)[0]
+        const primary = recommendedInboxAction(activeEntry, selected)
         if (primary) store.runAttentionAction(activeEntry, primary)
       } else if (activeEntry.category === 'tweets' && activeEntry.kind === 'social_session') {
         store.openInlineInput(activeEntry, 'riff')
       } else if (activeEntry.raw) {
-        const primary = barActions(activeEntry.raw)[0]
+        const primary = recommendedInboxAction(activeEntry, selected)
         if (primary) store.runAttentionAction(activeEntry, primary)
       }
     }

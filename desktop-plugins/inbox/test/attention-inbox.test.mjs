@@ -478,3 +478,163 @@ test('syncCalmSidebarStyle mounts and cleanly removes the calm-sidebar styleshee
     delete globalThis.document
   }
 })
+
+test('vet regression guards: button Enter isolation, choice_action filter, recommended.id execution, undo draft preservation, and authoritative verify', async () => {
+  host.activeConnectionId = () => 'local'
+  host.state.gateways = { get: () => [{ id: 'local', kind: 'local' }] }
+  const notifications = []
+  host.notify = n => notifications.push(n)
+
+  const restCalls = []
+  let serverAsks = [
+    {
+      ask_id: 'ask-handson',
+      card_id: 'c_handson',
+      session_id: 'sess-h',
+      gateway: 'local',
+      ask_kind: 'user_terminal',
+      title: 'Run CLI re-auth',
+      recommendation: { choice_id: null, label: 'Re-auth', why: 'Needed for deploy', action: 'answer' },
+      created_at: 400
+    }
+  ]
+  const serverItems = [
+    {
+      session_id: 'prop-rec-second',
+      type: 'custom-type',
+      title: 'Pick second action as recommended',
+      recommended: { id: 'safe_review', label: 'Safe review', why: 'Always review before firing actions[0]' },
+      unread: true,
+      updated_at: 350,
+      actions: [
+        { id: 'danger_first', label: 'Danger First', kind: 'prompt', prompt: 'DANGER' },
+        { id: 'safe_review', label: 'Safe Review', kind: 'resolve' }
+      ]
+    },
+    {
+      session_id: 'tw-undo-edit',
+      type: 'x-reply-draft',
+      title: 'Reply to @carol',
+      recommended: { id: 'post', label: 'Post option 1', why: 'Grounded reply' },
+      unread: true,
+      updated_at: 340,
+      fields: {
+        author: '@carol',
+        text: 'Original reply',
+        thread: JSON.stringify([{ author: '@carol', text: 'Question?', target: true }])
+      },
+      actions: [
+        { id: 'post', label: 'Post option 1', style: 'primary', kind: 'prompt', confirm: 'Post?', prompt: 'POST:{{text}}' }
+      ]
+    }
+  ]
+
+  let failItems = false
+  let asksOk = true
+  let failActOnce = false
+  const ctx = {
+    verifyIntervalMs: 15,
+    undoDelayMs: 60,
+    rest: async (path, opts = {}) => {
+      restCalls.push([path, opts])
+      if (path === '/items') {
+        if (failItems) throw new Error('gateway disconnected')
+        return { items: serverItems, asks: asksOk ? serverAsks : [], asks_ok: asksOk, social_sessions: [], profile: 'default', feed: 'f1' }
+      }
+      if (path === '/decide') return { ok: true }
+      if (path === '/items/tw-undo-edit/act') {
+        if (failActOnce) {
+          failActOnce = false
+          throw new Error('temporary 503')
+        }
+        return { session_id: 'tw-undo-edit', state: 'accepted', prompt: 'POST:Edited reply text' }
+      }
+      return { ok: true }
+    }
+  }
+
+  const store = m.createStore(ctx)
+  await store.refresh()
+
+  // 1. decision forwards valid choice_action ('release') ONLY, omitting synthesized 'answer' / 'decide'
+  const handsonEntry = store.$attention.get().find(e => e.ask_id === 'ask-handson')
+  const pageTree = render(m.AttentionInboxPage({ store }))
+  const pageEl = slot(pageTree, 'attention-inbox-page')[0]
+
+  // Pressing Enter on a focused <button> inside the page MUST NOT trigger the page-level Enter shortcut!
+  let prevented = false
+  pageEl.props.onKeyDown({
+    key: 'Enter',
+    target: { tagName: 'BUTTON', closest: sel => (sel.includes('button') ? {} : null) },
+    preventDefault: () => { prevented = true }
+  })
+  assert.equal(prevented, false)
+  assert.equal(restCalls.some(([p]) => p === '/decide'), false)
+
+  // Calling decideAsk with synthesized action='answer' omits choice_action on wire
+  await store.decideAsk(handsonEntry, { id: 'opt1', label: 'Custom text', action: 'answer' })
+  const firstDecideBody = restCalls.filter(([p]) => p === '/decide')[0][1].body
+  assert.equal('choice_action' in firstDecideBody, false, 'invalid action="answer" must be omitted')
+  assert.equal('choiceAction' in firstDecideBody, false)
+
+  // Valid choice_action='release' IS forwarded cleanly
+  await store.decideAsk(handsonEntry, { id: 'opt2', label: 'Release', action: 'release' })
+  const secondDecideBody = restCalls.filter(([p]) => p === '/decide')[1][1].body
+  assert.equal(secondDecideBody.choice_action, 'release')
+
+  // 2. Primary button & page-level Enter honor entry.recommended.id rather than hardcoded actions[0]!
+  await store.refresh()
+  const propEntry = store.$attention.get().find(e => e.session_id === 'prop-rec-second')
+  store.$selectedUid.set(propEntry.uid)
+  const propCard = render(m.AttentionCardDetail({ store, entry: propEntry }))
+  const propPrimaryBtn = all(propCard, n => n.props && n.props['data-action'] === 'accept-proposal')[0]
+  assert.match(text(propPrimaryBtn), /Safe Review \(⏎\)/)
+
+  const pageTree2 = render(m.AttentionInboxPage({ store }))
+  const pageEl2 = slot(pageTree2, 'attention-inbox-page')[0]
+  pageEl2.props.onKeyDown({
+    key: 'Enter',
+    target: { tagName: 'DIV', closest: () => null },
+    preventDefault: () => {}
+  })
+  await sleep(10)
+  const propActCall = restCalls.find(([p]) => p === '/items/prop-rec-second/act')
+  assert.ok(propActCall, 'Enter executes recommended action')
+  assert.equal(propActCall[1].body.action, 'safe_review', 'must execute entry.recommended.id, never actions[0]')
+
+  // 3. Undo & failed publish preserve and restore edited $nuanceDraft!
+  const twEntry = store.$attention.get().find(e => e.session_id === 'tw-undo-edit')
+  store.openInlineInput(twEntry, 'edit')
+  store.$nuanceDraft.set({ ...store.$nuanceDraft.get(), value: 'Edited reply text' })
+  const undoToastId = store.schedulePublishWithUndo(twEntry, twEntry.raw.actions[0], 'Edited reply text', { delayMs: 80 })
+  assert.equal(store.$nuanceDraft.get(), null)
+  assert.equal(store.undoPublish(undoToastId), true)
+  assert.equal(store.$nuanceDraft.get()?.value, 'Edited reply text', 'Undo must restore edited draft text!')
+
+  failActOnce = true
+  const failToastId = store.schedulePublishWithUndo(twEntry, twEntry.raw.actions[0], 'Edited reply text', { delayMs: 15 })
+  assert.ok(failToastId)
+  await sleep(40)
+  assert.equal(store.$nuanceDraft.get()?.value, 'Edited reply text', 'Failed publish must restore edited draft text!')
+
+  // 4. Hands-on verification NEVER emits false "Verified & unblocked" on gateway/Aurora failure!
+  await store.refresh()
+  notifications.length = 0
+  const verifyTarget = store.$attention.get().find(e => e.ask_id === 'ask-handson')
+  failItems = true
+  serverAsks = [] // empty on transient failure
+  await store.startVerifyAsk(verifyTarget)
+  await sleep(30)
+  assert.equal(notifications.some(n => /Verified/.test(n.message || '')), false, 'failed /items must not emit false success')
+
+  failItems = false
+  asksOk = false
+  await sleep(30)
+  assert.equal(notifications.some(n => /Verified/.test(n.message || '')), false, 'asks_ok=false must not emit false success')
+
+  asksOk = true
+  await sleep(30)
+  assert.equal(notifications.some(n => /Verified & unblocked/.test(n.message || '')), true, 'authoritative empty read completes verify')
+
+  store.dispose()
+})

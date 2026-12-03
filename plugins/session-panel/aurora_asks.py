@@ -1004,14 +1004,23 @@ SYNTHETIC_CHOICE_ACTIONS: dict[str, str] = {
     '__aurora_archive__': 'archive',
 }
 
+VALID_CHOICE_ACTIONS: frozenset[str] = frozenset({
+    'release',
+    'retry',
+    'archive',
+    'keep_parked',
+    'select_value',
+})
+
 
 def normalize_choice_binding(
     choice_id: Optional[str],
     choice_action: Optional[str],
 ) -> tuple[Optional[str], Optional[str]]:
-    """Strip panel-synthesized ``__aurora_*__`` choice IDs into clean ``choice_action`` values for Aurora CP."""
+    """Strip panel-synthesized ``__aurora_*__`` choice IDs and drop non-CP ``choice_action`` values."""
     cid = str(choice_id).strip() if choice_id is not None and str(choice_id).strip() else None
-    cact = str(choice_action).strip() if choice_action is not None and str(choice_action).strip() else None
+    raw_cact = str(choice_action).strip().lower() if choice_action is not None and str(choice_action).strip() else None
+    cact = raw_cact if raw_cact in VALID_CHOICE_ACTIONS else None
     if cid in SYNTHETIC_CHOICE_ACTIONS:
         return None, (cact or SYNTHETIC_CHOICE_ACTIONS[cid])
     return cid, cact

@@ -169,18 +169,18 @@ def _all_items() -> list:
     return out
 
 
-def _all_asks(prof: str) -> list:
+def _all_asks(prof: str) -> tuple[list, bool]:
     if not _aurora_allowed_in_items():
-        return []
+        return [], True
     try:
         aa = _aurora_asks()
         home = _store()._home()
         if not aa.is_configured(home=home):
-            return []
-        return list(aa.list_open_asks(profile=prof, home=home))
+            return [], True
+        return list(aa.list_open_asks(profile=prof, home=home)), True
     except Exception:
         log.debug("inbox: list_open_asks failed", exc_info=True)
-        return []
+        return [], False
 
 
 def _all_social_sessions(prof: str) -> list:
@@ -344,17 +344,18 @@ async def items() -> Dict[str, Any]:
     def _gather():
         prof = _profile()
         rows = _all_items()
-        asks_rows = _all_asks(prof)
+        asks_rows, asks_ok = _all_asks(prof)
         social_rows = _all_social_sessions(prof)
-        return rows, asks_rows, social_rows, prof
+        return rows, asks_rows, asks_ok, social_rows, prof
 
-    rows, asks_rows, social_rows, prof = await asyncio.to_thread(_gather)
+    rows, asks_rows, asks_ok, social_rows, prof = await asyncio.to_thread(_gather)
     watcher = _watch()
     if watcher.thread is None:
         await asyncio.to_thread(watcher.start)
     return {
         "items": rows,
         "asks": asks_rows,
+        "asks_ok": asks_ok,
         "social_sessions": social_rows,
         "profile": prof,
         "feed": FEED_ID,
