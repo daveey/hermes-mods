@@ -13,6 +13,7 @@ from collections import OrderedDict
 import json
 import logging
 import os
+import re
 import threading
 import time
 import urllib.error
@@ -583,6 +584,28 @@ def _normalize_peek_messages(raw: Any) -> list[dict[str, Any]]:
     return out
 
 
+_PANEL_BOILERPLATE_RE = re.compile(
+    r"^(?:"
+    r"hold\s*\([^)]+\)\s*requires human action"
+    r"|required human step to unblock waiting work"
+    r"|complete this hands-on step so the worker can resume"
+    r"|needs your short direction or override to unblock waiting work"
+    r"|recommended (?:default action|option) to unblock waiting work"
+    r"|card\s+\S+\s+requires human action"
+    r")\.?$",
+    re.IGNORECASE,
+)
+
+
+def _clean_panel_ask_text(val: Any, *, title: str = '') -> str:
+    s = str(val or '').strip()
+    if not s or _PANEL_BOILERPLATE_RE.match(s):
+        return ''
+    if title and s.lower() == title.strip().lower():
+        return ''
+    return s
+
+
 def _derive_panel_recommendation(
     ask: Mapping[str, Any],
     *,
@@ -596,8 +619,8 @@ def _derive_panel_recommendation(
 ) -> dict[str, Any]:
     existing = ask.get('recommendation')
     if isinstance(existing, Mapping):
-        ex_label = str(existing.get('label') or '').strip()
-        ex_why = str(existing.get('why') or '').strip()
+        ex_label = _clean_panel_ask_text(existing.get('label'), title=title)
+        ex_why = _clean_panel_ask_text(existing.get('why'), title=title)
         if ex_label and ex_why:
             ex_cid = str(existing.get('choice_id') or '').strip() or None
             ex_act = str(existing.get('action') or '').strip()
@@ -619,10 +642,11 @@ def _derive_panel_recommendation(
         if isinstance(raw_ctx, Mapping)
         else ''
     )
-    eff_reason = recommendation_reason or ctx_reason or None
-    unblock_effect = str(structural_fields.get('unblock_effect') or '').strip()
-    why_human = str(structural_fields.get('why_human') or '').strip()
-    situation = str(structural_fields.get('situation') or '').strip()
+    eff_reason = _clean_panel_ask_text(recommendation_reason or ctx_reason, title=title)
+    unblock_effect = _clean_panel_ask_text(structural_fields.get('unblock_effect'), title=title)
+    why_human = _clean_panel_ask_text(structural_fields.get('why_human'), title=title)
+    situation = _clean_panel_ask_text(structural_fields.get('situation'), title=title)
+    clean_question = _clean_panel_ask_text(question, title=title)
 
     if choices:
         rec_cid = str(
@@ -645,14 +669,13 @@ def _derive_panel_recommendation(
 
         why = (
             eff_reason
-            or picked.get('reason')
-            or picked.get('consequence')
-            or picked.get('explain')
+            or _clean_panel_ask_text(picked.get('reason'), title=title)
+            or _clean_panel_ask_text(picked.get('consequence'), title=title)
+            or _clean_panel_ask_text(picked.get('explain'), title=title)
             or unblock_effect
             or why_human
             or situation
-            or question
-            or title
+            or clean_question
             or 'Recommended option to unblock waiting work.'
         )
         act = str(picked.get('choice_action') or picked.get('action') or 'decide').strip() or 'decide'
@@ -663,15 +686,29 @@ def _derive_panel_recommendation(
             'action': act,
         }
 
-    label = unblock_effect or title or 'Complete step & unblock'
-    why = eff_reason or why_human or situation or 'Required human step to unblock waiting work.'
     ask_kind_norm = str(structural_fields.get('ask_kind') or '').strip().lower()
-    act = 'answer' if ask_kind_norm == 'free_text' else ('release' if card_id else 'answer')
+    is_handson = ask_kind_norm in ('physical_step', 'user_terminal')
+    concise_unblock = unblock_effect if unblock_effect and len(unblock_effect) <= 64 else ''
+    clean_why = eff_reason or why_human or situation or clean_question
+    if is_handson:
+        return {
+            'choice_id': None,
+            'label': concise_unblock or 'Mark step done & unblock',
+            'why': clean_why or 'Complete this hands-on step so the worker can resume.',
+            'action': 'release',
+        }
+    if concise_unblock:
+        return {
+            'choice_id': None,
+            'label': concise_unblock,
+            'why': clean_why or 'Unblocks the waiting worker so execution can resume.',
+            'action': 'release' if (card_id and ask_kind_norm == 'approval') else 'answer',
+        }
     return {
         'choice_id': None,
-        'label': str(label).strip(),
-        'why': str(why).strip(),
-        'action': act,
+        'label': 'Reply with guidance',
+        'why': clean_why or 'Needs your short direction or override to unblock waiting work.',
+        'action': 'open_nuance',
     }
 
 

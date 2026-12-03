@@ -134,3 +134,47 @@ def test_normalize_choice_binding_drops_unsupported_actions():
     assert aa.normalize_choice_binding("opt_1", "decide") == ("opt_1", None)
     assert aa.normalize_choice_binding("opt_1", "release") == ("opt_1", "release")
     assert aa.normalize_choice_binding("__aurora_release__", "answer") == (None, "release")
+
+
+def test_panel_recommendation_filters_boilerplate_and_never_echoes_title():
+    aa = _load_aurora_asks()
+    decision_panel = aa.to_panel_request(
+        {
+            "id": "ask_open_1",
+            "card_id": "c_open_1",
+            "ask_kind": "decision",
+            "title": "Resolve deployment overlap",
+            "question": "Resolve deployment overlap",
+            "why_human": "Hold (human_decision) requires human action.",
+            "choices": [],
+            "recommendation": {
+                "choice_id": None,
+                "label": "Resolve deployment overlap",
+                "why": "Required human step to unblock waiting work.",
+                "action": "answer",
+            },
+        }
+    )
+    assert decision_panel["recommendation"] == {
+        "choice_id": None,
+        "label": "Reply with guidance",
+        "why": "Needs your short direction or override to unblock waiting work.",
+        "action": "open_nuance",
+    }
+
+    handson_panel = aa.to_panel_request(
+        {
+            "id": "ask_handson_1",
+            "card_id": "c_handson_1",
+            "ask_kind": "physical_step",
+            "title": "Enable Screen Recording",
+            "why_human": "macOS TCC requires System Settings toggle.",
+            "choices": [],
+        }
+    )
+    assert handson_panel["recommendation"] == {
+        "choice_id": None,
+        "label": "Mark step done & unblock",
+        "why": "macOS TCC requires System Settings toggle.",
+        "action": "release",
+    }
