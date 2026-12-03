@@ -1438,7 +1438,7 @@ class Feed:
                 # Evaluate ageing execution against current time, but retain computed_at:
                 # a fresh decision is never fresh board evidence or a renewed lease.
                 bundle = _reduce_with_health(bundle, self.clock(), reducer=reducer)
-        if isinstance(bundle.get('model'), dict) and 'panel_health' not in bundle:
+        if not authoritative and isinstance(bundle.get('model'), dict) and 'panel_health' not in bundle:
             health_fn = (getattr(reducer, '__globals__', {}).get('panel_health')
                          if reducer is not None else getattr(_model(), 'panel_health', None))
             if callable(health_fn):
