@@ -367,6 +367,9 @@ def parse_session_id(output: str) -> str:
     return m[-1] if m else ""
 
 
+_RESUME_REFUSAL_RE = re.compile(r"^Error:\s*(permission_denied|not_found)\b", re.MULTILINE)
+
+
 class Runner:
     def __init__(self, store, engs, *, token: Callable[[], str], bot_user_id: Callable[[], str],
                  name: Callable[[str], str], root_home: Path, spawn: Optional[Callable] = None,
@@ -425,23 +428,40 @@ class Runner:
         return f"@session:{e.get('follower_profile') or DEFAULT_FOLLOWER}@{self.self_gateway}/{sid}" if sid else ""
 
     def _turn(self, e: dict, prompt: str, model: str = "") -> tuple[int, str]:
+        resumed_sid = e.get("follower_session") or ""
         try:
             rc, out = self.spawn(e, prompt, model=model) if model else self.spawn(e, prompt)
         except Exception as exc:
             rc, out = 1, f"{type(exc).__name__}: {exc}"
         if rc == 0:
             self.engs.clear_turn_failure(e["id"])
+            sid = parse_session_id(out)
+            if sid:
+                self.engs.update(e["id"], follower_session=sid)
+            return rc, out
         sid = parse_session_id(out)
-        if sid:
+        if sid and not resumed_sid:
+            # Keep a newly minted session id if the initial turn failed after session creation.
             self.engs.update(e["id"], follower_session=sid)
-        if rc != 0:
-            # Hash full diagnostics, normalizing only the per-attempt query filename.
-            stable = re.sub(r"eng_[0-9a-f]+-[0-9a-f]{6}\.txt", "eng-query.txt", out)
-            fingerprint = hashlib.sha256(f"{rc}\n{stable}".encode()).hexdigest()
-            state = self.engs.record_turn_failure(e["id"], fingerprint, time.time())
-            if state["signal"]:
-                logger.error("SLACK_FOLLOW_STALLED engagement=%s fingerprint=%s failures=%s rc=%s: %s",
-                             e["id"], fingerprint, state["consecutive"], rc, out[:1500])
+        resume_refusal = _RESUME_REFUSAL_RE.search(out) if resumed_sid else None
+        if resume_refusal and resume_refusal.group(1) == "not_found":
+            self.engs.update(e["id"], follower_session="")
+            self.engs.clear_turn_failure(e["id"])
+            logger.warning("SLACK_FOLLOW_SESSION_RESET engagement=%s reason=not_found cleared=%s",
+                           e["id"], resumed_sid)
+            return rc, out
+        # Hash full diagnostics, normalizing only the per-attempt query filename.
+        stable = re.sub(r"eng_[0-9a-f]+-[0-9a-f]{6}\.txt", "eng-query.txt", out)
+        fingerprint = hashlib.sha256(f"{rc}\n{stable}".encode()).hexdigest()
+        state = self.engs.record_turn_failure(e["id"], fingerprint, time.time())
+        if resume_refusal and resume_refusal.group(1) == "permission_denied" and state["consecutive"] >= 3:
+            self.engs.set_state(e["id"], "paused")
+            self.engs.clear_turn_failure(e["id"])
+            logger.error("SLACK_FOLLOW_PAUSED engagement=%s reason=resume_permission_denied session=%s failures=%s: %s",
+                         e["id"], resumed_sid, state["consecutive"], out[:1500])
+        elif state["signal"]:
+            logger.error("SLACK_FOLLOW_STALLED engagement=%s fingerprint=%s failures=%s rc=%s: %s",
+                         e["id"], fingerprint, state["consecutive"], rc, out[:1500])
         return rc, out
 
     def run_once(self, eid: str) -> bool:
@@ -456,11 +476,10 @@ class Runner:
         if e.get("kickoff"):
             self._join_if_public(e)
             rc, out = self._turn(e, kickoff_prompt(e))
-            sid = parse_session_id(out)
-            self.engs.update(eid, kickoff=0 if rc == 0 else 1, **({"follower_session": sid} if sid else {}))
             if rc != 0:  # stop here; the next tick retries (no tight retry loop)
                 logger.warning("slack-follow %s kickoff failed rc=%s: %s", eid, rc, out[:1500])
                 return False
+            self.engs.update(eid, kickoff=0)
             return True
         notes = self.engs.notes(eid)
         if notes and self.notes_due(notes):
@@ -499,9 +518,6 @@ class Runner:
         logger.info("slack-follow: %s turn for %d message(s) rc=%s in %.0fs (waited %.1fs from message to spawn)%s",
                     eid, len(batch["trigger"]), rc, time.time() - t0, t0 - first,
                     f" model={model}" if model else "")
-        sid = parse_session_id(out)
-        if sid and sid != e.get("follower_session"):
-            self.engs.update(eid, follower_session=sid)
         if rc != 0:
             logger.warning("slack-follow %s turn failed rc=%s: %s", eid, rc, out[:1500])
             return False
