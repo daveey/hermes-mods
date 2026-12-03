@@ -28,7 +28,7 @@ def _load(path, name):
     return sys.modules[name]
 
 
-_base = _load(Path(__file__).resolve().parents[1] / 'user-steps' / 'pg_bridge.py', '_slack_workspace_cp_dbapi')
+_base = _load(Path(__file__).with_name('dbapi.py'), '_slack_workspace_cp_dbapi')
 _guard = _load(Path(__file__).resolve().parents[1] / 'aurora_cp.py', '_slack_workspace_cp_guard')
 
 
