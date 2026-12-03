@@ -405,11 +405,42 @@ def _normalize_lane(raw_name: str) -> str:
     return slug or "default"
 
 
+def _sanitize_remote_url(raw_url: str) -> str:
+    """Strip embedded credentials, query tokens, and fragments before writing remote URLs to repo files."""
+    from urllib.parse import urlsplit, urlunsplit
+
+    cleaned = (raw_url or "").strip()
+    if not cleaned:
+        return ""
+    if "://" in cleaned:
+        try:
+            parts = urlsplit(cleaned)
+        except ValueError:
+            return ""
+        scheme = parts.scheme.lower()
+        netloc = parts.netloc
+        if "@" in netloc:
+            userinfo, hostport = netloc.rsplit("@", 1)
+            if scheme in {"http", "https", "git+http", "git+https", "ftp", "ftps"}:
+                netloc = hostport
+            elif ":" in userinfo:
+                user = userinfo.split(":", 1)[0]
+                netloc = f"{user}@{hostport}" if user else hostport
+        return urlunsplit((parts.scheme, netloc, parts.path, "", ""))
+    m_scp = re.match(r"^([^@/\s]+)@([^:/\s]+:.*)$", cleaned)
+    if m_scp:
+        userinfo, rest = m_scp.group(1), m_scp.group(2)
+        if ":" in userinfo:
+            user = userinfo.split(":", 1)[0]
+            return f"{user}@{rest}" if user else rest
+    return cleaned
+
+
 def _detect_git_info(repo: Path) -> dict[str, Any]:
     remote_url = ""
     rem = _git(repo, "remote", "get-url", "origin", timeout=5)
     if rem.returncode == 0 and rem.stdout.strip():
-        remote_url = rem.stdout.strip()
+        remote_url = _sanitize_remote_url(rem.stdout.strip())
     else:
         rems = _git(repo, "remote", timeout=5)
         if rems.returncode == 0:
@@ -417,7 +448,7 @@ def _detect_git_info(repo: Path) -> dict[str, Any]:
             if first_remote:
                 u = _git(repo, "remote", "get-url", first_remote, timeout=5)
                 if u.returncode == 0:
-                    remote_url = u.stdout.strip()
+                    remote_url = _sanitize_remote_url(u.stdout.strip())
 
     default_branch = ""
     sym = _git(repo, "symbolic-ref", "--short", "refs/remotes/origin/HEAD", timeout=5)
@@ -513,10 +544,18 @@ def _scan_workflows(repo: Path) -> dict[str, Any]:
             uses_merge_queue = True
         for raw_line in text.splitlines():
             stripped = raw_line.strip()
-            if stripped.startswith("run:"):
-                stripped = stripped[len("run:"):].strip()
-                if stripped in {"|", ">", "|-", ">-"}:
+            m_run = re.match(r"^(?:-\s+)?run\s*:\s*(.*)$", stripped)
+            if m_run:
+                stripped = m_run.group(1).strip()
+                if stripped in {"", "|", ">", "|-", ">-", "|+", ">+"}:
                     continue
+                if len(stripped) >= 2 and stripped[0] == "'" and stripped[-1] == "'":
+                    stripped = stripped[1:-1].replace("''", "'").strip()
+                elif len(stripped) >= 2 and stripped[0] == '"' and stripped[-1] == '"':
+                    try:
+                        stripped = str(json.loads(stripped)).strip()
+                    except ValueError:
+                        stripped = stripped[1:-1].strip()
             if "${{" in stripped or stripped.startswith("#"):
                 continue
             if cmd_patterns.match(stripped) and stripped not in ci_commands:
@@ -728,7 +767,7 @@ def _build_repo_loop_manifest(lane: str, merge_mode: str, detected: dict[str, An
         "merge_mode": merge_mode,
         "repo": {
             "default_branch": detected["default_branch"],
-            "remote_url": detected["remote_url"],
+            "remote_url": _sanitize_remote_url(str(detected.get("remote_url") or "")),
             "languages": detected["languages"],
             "frameworks": detected["frameworks"],
         },
@@ -851,7 +890,7 @@ def _render_project_notes(lane: str, merge_mode: str, detected: dict[str, Any]) 
 ## Repository Overview
 - **Lane**: `{lane}` (`manager_session: project_inbox_{lane}`)
 - **Default branch**: `{detected["default_branch"]}`
-- **Remote**: `{detected["remote_url"] or "(local repository)"}`
+- **Remote**: `{_sanitize_remote_url(str(detected.get("remote_url") or "")) or "(local repository)"}`
 - **Merge mode**: `{merge_mode}`
 - **Detected languages**: `{", ".join(detected["languages"])}`
 - **Primary fast check**: `{detected["fast_check"]}`

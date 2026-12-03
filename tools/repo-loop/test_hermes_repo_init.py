@@ -586,5 +586,34 @@ class HermesRepoInitTests(unittest.TestCase):
             self.assertFalse(alive, f"Expected grandchild PID {gpid} to be terminated on _git timeout")
 
 
+        # 4. Remote URL credentials are stripped from generated files/JSON, and inline '- run:' workflow steps are extracted
+        cred_repo = self.tmp / "cred-wf-repo"
+        cred_repo.mkdir()
+        _git(cred_repo, "init", "-b", "main")
+        _git(
+            cred_repo,
+            "remote",
+            "add",
+            "origin",
+            "https://ci-user:PLACEHOLDER_CRED@example.invalid/org/cred-wf-repo.git?auth=PLACEHOLDER_Q#frag",
+        )
+        wf_dir = cred_repo / ".github" / "workflows"
+        wf_dir.mkdir(parents=True)
+        (wf_dir / "ci.yml").write_text(
+            "name: ci\non: [push]\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - run: 'pytest -k ''not slow'''\n",
+            encoding="utf-8",
+        )
+        r_init_cred = self._run_cli("init", "--repo", str(cred_repo), "--json")
+        self.assertEqual(r_init_cred.returncode, 0, r_init_cred.stderr)
+        self.assertNotIn("PLACEHOLDER_CRED", r_init_cred.stdout)
+        self.assertNotIn("PLACEHOLDER_Q", r_init_cred.stdout)
+        manifest_txt = (cred_repo / ".hermes" / "repo-loop.yaml").read_text(encoding="utf-8")
+        project_notes_txt = (cred_repo / ".hermes" / "notes" / "project.md").read_text(encoding="utf-8")
+        self.assertNotIn("PLACEHOLDER_CRED", manifest_txt)
+        self.assertNotIn("PLACEHOLDER_CRED", project_notes_txt)
+        self.assertIn("https://example.invalid/org/cred-wf-repo.git", manifest_txt)
+        self.assertIn("pytest -k 'not slow'", json.loads(r_init_cred.stdout)["detected"]["ci_commands"])
+
+
 if __name__ == "__main__":
     unittest.main()
