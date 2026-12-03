@@ -93,7 +93,8 @@ def test_open_working_session_client_fallback_and_plugin_api_takeover(tmp_path: 
                     "ok": True,
                     "card_id": "t_takeover_1",
                     "worker_session_id": "card_sess_t_takeover_1",
-                    "wip_branch": "wip/t_takeover_1",
+                    "wip_branch": mode.get("wip_branch", "wip/t_takeover_1"),
+                    "repo_url": mode.get("repo_url", ""),
                     "session": sess_payload,
                 }).encode("utf-8")
                 self.send_response(200)
@@ -203,5 +204,40 @@ def test_open_working_session_client_fallback_and_plugin_api_takeover(tmp_path: 
         assert data["worker_session_id"] == "card_sess_t_takeover_1"
         assert data["cwd"] and Path(data["cwd"]).is_dir()
         assert (Path(data["cwd"]) / "app.py").is_file()
+
+        # 4. Same basename under ~/code/<slug> with DIFFERENT owner origin must NOT be hijacked
+        code_dir = tmp_path / "code" / "shared-name"
+        code_dir.mkdir(parents=True)
+        subprocess.run(["git", "-C", str(code_dir), "init", "--initial-branch=main"], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(code_dir), "config", "user.name", "Test"], check=True)
+        subprocess.run(["git", "-C", str(code_dir), "config", "user.email", "t@e.com"], check=True)
+        subprocess.run(
+            ["git", "-C", str(code_dir), "remote", "add", "origin", "https://github.com/other-owner/shared-name.git"],
+            check=True,
+        )
+        (code_dir / "wrong.py").write_text("wrong = 1\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(code_dir), "add", "-A"], check=True)
+        subprocess.run(["git", "-C", str(code_dir), "commit", "-m", "init"], check=True, capture_output=True)
+
+        mode["repo_url"] = "git@github.com:owner-a/shared-name.git"
+        mode["wip_branch"] = ""
+        resp_mismatch = tc.post("/open-working-session", json={"cardId": "t_mismatch_owner"})
+        assert resp_mismatch.status_code == 200, resp_mismatch.text
+        mismatch_data = resp_mismatch.json()
+        assert mismatch_data["takeover_worktree_path"] is None
+        assert mismatch_data["cwd"] is None
+
+        # Matching remote identity for the SAME owner/repo succeeds without hanging on prompts
+        local_origin = tmp_path / "owner-a" / "shared-name.git"
+        subprocess.run(["git", "init", "--bare", "--initial-branch=main", str(local_origin)], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(code_dir), "remote", "set-url", "origin", str(local_origin)], check=True)
+        subprocess.run(["git", "-C", str(code_dir), "push", "origin", "main"], check=True, capture_output=True)
+        mode["repo_url"] = f"file://{local_origin}"
+        resp_match = tc.post("/open-working-session", json={"cardId": "t_match_owner"})
+        assert resp_match.status_code == 200, resp_match.text
+        match_data = resp_match.json()
+        assert papi._normalize_git_remote_identity("git@github.com:Owner-A/shared-name.git") == papi._normalize_git_remote_identity("https://github.com/owner-a/shared-name")
+        assert match_data["cwd"] and Path(match_data["cwd"]).is_dir()
+        assert (Path(match_data["cwd"]) / "wrong.py").is_file()
     finally:
         server.shutdown()

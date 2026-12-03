@@ -4862,6 +4862,60 @@ class OpenWorkingSessionBody(BaseModel):
     cwd: Optional[str] = Field(default=None, max_length=1024)
 
 
+def _normalize_git_remote_identity(raw_url: str) -> str:
+    """Normalize git SSH/HTTPS/file remote URLs to a canonical host/owner/repo identity."""
+    import urllib.parse
+
+    u = str(raw_url or '').strip()
+    if not u:
+        return ''
+    if u.startswith('git@') and ':' in u:
+        host_part, path_part = u[4:].split(':', 1)
+        norm = f"{host_part.lower()}/{path_part.lstrip('/')}"
+    elif '://' in u:
+        parsed = urllib.parse.urlparse(u)
+        if parsed.scheme == 'file':
+            p_str = parsed.path
+            return str(Path(p_str).resolve()).rstrip('/').removesuffix('.git') if p_str else ''
+        host_part = (parsed.hostname or '').lower()
+        path_part = (parsed.path or '').lstrip('/')
+        norm = f"{host_part}/{path_part}" if host_part else path_part
+    else:
+        p = Path(u).expanduser()
+        if p.is_absolute() or u.startswith(('./', '../', '~')):
+            try:
+                return str(p.resolve()).rstrip('/').removesuffix('.git')
+            except OSError:
+                return u.rstrip('/').removesuffix('.git')
+        norm = u
+    norm = norm.rstrip('/')
+    if norm.endswith('.git'):
+        norm = norm[:-4]
+    return norm.lower()
+
+
+def _checkout_matches_repo_url(checkout: Path, expected_repo_url: str) -> bool:
+    """Verify a local git checkout's origin remote matches ``expected_repo_url`` before takeover."""
+    import subprocess as _sp
+
+    expected_id = _normalize_git_remote_identity(expected_repo_url)
+    if not expected_id or not (checkout / '.git').exists():
+        return False
+    try:
+        proc = _sp.run(
+            ['git', '-C', str(checkout), 'remote', 'get-url', 'origin'],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+    except Exception:
+        return False
+    if proc.returncode != 0 or not proc.stdout.strip():
+        return False
+    actual_id = _normalize_git_remote_identity(proc.stdout.strip())
+    return bool(actual_id and actual_id == expected_id)
+
+
 def _try_materialize_takeover_worktree(
     card_id: str,
     *,
@@ -4935,7 +4989,7 @@ async def post_open_working_session(body: OpenWorkingSessionBody):
                 if slug.endswith('.git'):
                     slug = slug[:-4]
                 local_checkout = Path.home() / 'code' / slug
-                if (local_checkout / '.git').exists():
+                if _checkout_matches_repo_url(local_checkout, repo_url):
                     wt_cwd = _try_materialize_takeover_worktree(
                         card_id,
                         repo_path=str(local_checkout),
