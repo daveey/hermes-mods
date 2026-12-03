@@ -22,16 +22,25 @@ truthy, ``opt_out_env`` (if provided) is not falsy, and a bearer token is presen
 """
 from __future__ import annotations
 
+import copy
+import hashlib
 import json
 import os
 import sys
 import threading
+from collections import OrderedDict
 from collections.abc import Mapping
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Optional
+from urllib.error import HTTPError
 from urllib.parse import urlencode, urlparse
 from urllib.request import Request, urlopen
+
+_ETAG_PATHS = frozenset({"/v1/cards", "/v1/workers"})
+_ETAG_CACHE_MAX = 128
+_ETAG_LOCK = threading.Lock()
+_ETAG_CACHE: OrderedDict[tuple[str, str], tuple[str, dict[str, Any]]] = OrderedDict()
 
 
 def is_real_urlopen(fn: Any) -> bool:
@@ -247,18 +256,45 @@ def request_json(
         qs = urlencode({k: v for k, v in params.items() if v is not None})
         if qs:
             url = f"{url}?{qs}"
+    method_up = method.upper()
     headers = {"Authorization": f"Bearer {token}", "Accept": "application/json"}
+    use_etag = method_up == "GET" and path in _ETAG_PATHS
+    etag_key: Optional[tuple[str, str]] = None
+    cached_data: Optional[dict[str, Any]] = None
+    if use_etag:
+        tok_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()[:16]
+        etag_key = (url, tok_hash)
+        with _ETAG_LOCK:
+            entry = _ETAG_CACHE.get(etag_key)
+            if entry is not None:
+                _ETAG_CACHE.move_to_end(etag_key)
+                headers["If-None-Match"] = entry[0]
+                cached_data = entry[1]
     payload_bytes = None
     if body is not None:
         payload_bytes = json.dumps(dict(body)).encode("utf-8")
         headers["Content-Type"] = "application/json"
-    req = Request(url, data=payload_bytes, headers=headers, method=method.upper())
-    with urlopen(req, timeout=timeout) as resp:
-        raw = resp.read().decode("utf-8")
-        if not raw.strip():
-            return {}
-        data = json.loads(raw)
-        return data if isinstance(data, dict) else {}
+    req = Request(url, data=payload_bytes, headers=headers, method=method_up)
+    try:
+        with urlopen(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8")
+            if not raw.strip():
+                return {}
+            data = json.loads(raw)
+            if use_etag and etag_key is not None and isinstance(data, dict):
+                resp_headers = getattr(resp, "headers", None)
+                etag = resp_headers.get("ETag") if resp_headers is not None and hasattr(resp_headers, "get") else None
+                if etag:
+                    with _ETAG_LOCK:
+                        _ETAG_CACHE[etag_key] = (str(etag), copy.deepcopy(data))
+                        _ETAG_CACHE.move_to_end(etag_key)
+                        while len(_ETAG_CACHE) > _ETAG_CACHE_MAX:
+                            _ETAG_CACHE.popitem(last=False)
+            return data if isinstance(data, dict) else {}
+    except HTTPError as exc:
+        if exc.code == 304 and cached_data is not None:
+            return copy.deepcopy(cached_data)
+        raise
 
 
 def get(
@@ -269,19 +305,7 @@ def get(
     timeout: float = 5.0,
 ) -> dict[str, Any]:
     """Perform an authenticated JSON ``GET`` against the Aurora Control Plane."""
-    if is_real_urlopen(urlopen):
-        refusal = live_cp_refusal_message(base_url)
-        if refusal:
-            raise RuntimeError(refusal)
-    url = base_url.rstrip("/") + path
-    if params:
-        qs = urlencode({k: v for k, v in params.items() if v is not None})
-        if qs:
-            url = f"{url}?{qs}"
-    req = Request(url, headers={"Authorization": f"Bearer {token}", "Accept": "application/json"})
-    with urlopen(req, timeout=timeout) as resp:
-        data = json.loads(resp.read().decode("utf-8"))
-        return data if isinstance(data, dict) else {}
+    return request_json(base_url, token, "GET", path, params=params, timeout=timeout)
 
 
 def parse_ts(value: Any) -> Optional[float]:
