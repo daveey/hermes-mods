@@ -813,3 +813,125 @@ def test_synthetic_kanban_owner_skip_and_negative_404_cache(fake_cp):
     assert res_after['session_state'] is not None
 
 
+def test_stale_row_human_request_never_clobbers_aurora_request_and_synthesizes_v1_choices(fake_cp, tmp_path):
+    """Regression for t_e626558375bc461e:
+    1) Stale row.human_request never clobbers Aurora CP request fields (question, situation, tried, why_human, unblock/archive effects).
+    2) Missing request.title surfaces request.question prominently (never buried behind internal card title).
+    3) Aurora card asks with choices=[] synthesize clean v1 A/B tiles (__aurora_release__ / __aurora_archive__)
+       whose submission strips synthetic IDs into clean choice_action='release'|'archive' on Aurora CP.
+    """
+    aa = _load('_sp_direct_aa_clobber', 'aurora_asks.py')
+    model_mod = _load('_sp_direct_model_clobber', 'model.py')
+    api = _load('_sp_direct_api_clobber', 'dashboard/plugin_api.py')
+
+    sid = 'local-sess-qa'
+    card_id = 't_e626558375bc461e'
+    stale_row = {
+        'id': card_id,
+        'source': 'aurora',
+        'title': 'Finish Aurora QA and Desktop verification',
+        'status': 'blocked',
+        'block_kind': 'human',
+        'owning_session_id': sid,
+        'human_request': {
+            'action': 'Finish Aurora QA and Desktop verification',
+            'scope': 'Native read-only probe lacked screen permission on earlier run.',
+        },
+    }
+    raw_ask = {
+        'id': 'ask_qa_01',
+        'session_id': sid,
+        'card_id': card_id,
+        'title': None,
+        'ask_kind': 'physical_step',
+        'question': 'Provide connected native Desktop access on MacBook so QA can verify live UI.',
+        'situation': '12 of 13 Aurora QA checks passed; only live Desktop verification remains.',
+        'tried': 'Verified API and headless JSDOM suites; Mac screen was locked.',
+        'why_human': 'Unlock MacBook or confirm native Desktop window is open.',
+        'unblock_effect': 'Runs final native Desktop check and closes QA card.',
+        'archive_effect': 'Accepts 12/13 checks and archives QA card.',
+        'choices': [],
+        'state': 'open',
+    }
+    req = aa.to_panel_request(raw_ask, session_id=sid, card=stale_row)
+    row = model_mod.ask(stale_row, req)
+
+    # Bug #1 + #2: Concise request.question promoted to title (since ask.title was None), situation & why_human preserved!
+    assert row['title'] == 'Provide connected native Desktop access on MacBook so QA can verify live UI.'
+    assert row['situation'] == '12 of 13 Aurora QA checks passed; only live Desktop verification remains.'
+    assert row['only_you'] == 'Only you can: Unlock MacBook or confirm native Desktop window is open.'
+    assert row['tried'] == 'Verified API and headless JSDOM suites; Mac screen was locked.'
+    assert any('Card: Finish Aurora QA and Desktop verification' in d for d in row['details'])
+    assert any('Native read-only probe lacked screen permission' in d for d in row['details'])
+
+    # Long request.question (>100 chars) keeps card title crisp and prepends question into situation so it is never lost!
+    long_question = (
+        'Provide connected native Desktop access on David MacBook Pro and ensure the Hermes Desktop window '
+        'is unlocked on the active Space so the QA runner can capture the live Session Status Panel.'
+    )
+    req_long = aa.to_panel_request({**raw_ask, 'question': long_question}, session_id=sid, card=stale_row)
+    row_long = model_mod.ask(stale_row, req_long)
+    assert row_long['title'] == 'Finish Aurora QA and Desktop verification'
+    assert long_question in row_long['situation']
+    assert '12 of 13 Aurora QA checks passed' in row_long['situation']
+
+    # Bug #3: Empty choices synthesize structured v1 A/B options with __aurora_release__ / __aurora_archive__
+    assert len(row['options']) == 2
+    opt_a, opt_b = row['options']
+    assert opt_a == {
+        'letter': 'A',
+        'name': 'Done · Continue card',
+        'detail': 'Runs final native Desktop check and closes QA card.',
+        'consequence': 'Runs final native Desktop check and closes QA card.',
+        'recommended': True,
+        'reason': '',
+        'choice_id': '__aurora_release__',
+        'choice_action': 'release',
+    }
+    assert opt_b == {
+        'letter': 'B',
+        'name': 'Skip · Archive card',
+        'detail': 'Accepts 12/13 checks and archives QA card.',
+        'consequence': 'Accepts 12/13 checks and archives QA card.',
+        'recommended': False,
+        'reason': '',
+        'choice_id': '__aurora_archive__',
+        'choice_action': 'archive',
+    }
+    assert row['recommend_letter'] == 'A'
+
+    # Verify /decide normalizes __aurora_release__ and __aurora_archive__ to choice_id=None + clean choice_action
+    fake_cp.sessions[sid] = {'identity': {'id': sid}, 'asks': [raw_ask], 'cards': [dict(stale_row, red=True)]}
+    app = FastAPI()
+    app.include_router(api.router, prefix='/api/plugins/session-panel')
+    with TestClient(app) as http_client:
+        resp_rel = http_client.post('/api/plugins/session-panel/decide', json={
+            'session': sid,
+            'askId': 'ask_qa_01',
+            'cardId': card_id,
+            'choiceId': '__aurora_release__',
+            'choiceAction': 'release',
+            'answerText': 'Done · Continue card',
+            'idempotencyKey': 'idem-synth-rel',
+        })
+        assert resp_rel.status_code == 200
+        post_rel = [e for e in fake_cp.requests_log if e['method'] == 'POST' and e['path'] == '/v1/state/actions'][-1]
+        assert post_rel['body']['choice_id'] is None
+        assert post_rel['body']['choice_action'] == 'release'
+        assert post_rel['body']['answer_text'] == 'Done · Continue card'
+
+        resp_arch = http_client.post('/api/plugins/session-panel/decide', json={
+            'session': sid,
+            'askId': 'ask_qa_01',
+            'cardId': card_id,
+            'choiceId': '__aurora_archive__',
+            'answerText': 'Skip · Archive card',
+            'idempotencyKey': 'idem-synth-arch',
+        })
+        assert resp_arch.status_code == 200
+        post_arch = [e for e in fake_cp.requests_log if e['method'] == 'POST' and e['path'] == '/v1/state/actions'][-1]
+        assert post_arch['body']['choice_id'] is None
+        assert post_arch['body']['choice_action'] == 'archive'
+
+
+

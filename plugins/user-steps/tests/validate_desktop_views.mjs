@@ -1,28 +1,41 @@
-// Exercise the actual renderer exports without installing React or starting Desktop.
+// Validate backend-produced canonical v2 ActionRequest views (retained after desktop-plugins/user-steps retirement).
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
-import { register } from 'node:module'
 
-// Only UI dependencies are stubbed; no validator/projection source is copied.
-register('data:text/javascript,' + encodeURIComponent(`
-  export async function load(url, context, next) {
-    // Desktop loads this ESM .js file without a package.json; do the same on
-    // older Node releases that do not yet auto-detect module syntax.
-    return next(url, url.endsWith('/desktop-plugins/user-steps/plugin.js')
-      ? { ...context, format: 'module' } : context)
+const requestKey = r => r?.owner?.gatewayId && r?.owner?.profile && r?.requestId
+  ? JSON.stringify([r.owner.gatewayId, r.owner.profile, r.requestId]) : null
+const sourceKey = r => r?.gatewayId && r?.profile && r?.id && ['message', 'user_step', 'kanban'].includes(r.type) && (r.type !== 'kanban' || r.board)
+  ? JSON.stringify([r.gatewayId, r.profile, r.type, r.type === 'kanban' ? r.board : '', r.id]) : null
+const validPermission = p => p === undefined || typeof p === 'boolean' || (typeof p === 'string' && !!p.trim())
+
+function validRequest(r) {
+  const text = s => typeof s === 'string' && !!s.trim()
+  return !!requestKey(r) && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(r.requestId) &&
+    r.schemaVersion === 2 && Number.isInteger(r.revision) && r.revision >= 1 && text(r.owner.storedSessionId) &&
+    ['approval', 'choice', 'input', 'external_step'].includes(r.kind) && text(r.title) &&
+    ['needs_context', 'open', 'resolved', 'superseded', 'cancelled', 'withdrawn'].includes(r.state) &&
+    typeof r.scope?.markdown === 'string' && typeof r.scope.complete === 'boolean' &&
+    Array.isArray(r.scope.sourceRefs) && r.scope.sourceRefs.every(sourceKey) &&
+    Array.isArray(r.aliases) && r.aliases.every(sourceKey) &&
+    Array.isArray(r.limits) && r.limits.every(l => text(l?.key) && text(l.value) && validPermission(l.permissionRequired)) &&
+    Array.isArray(r.exclusions) && r.exclusions.every(text) &&
+    (text(r.outcomes?.revise) || (['choice', 'input', 'external_step'].includes(r.kind) && text(r.outcomes?.answer))) &&
+    Array.isArray(r.choices) && r.choices.length > 0 && new Set(r.choices.map(c => c?.id)).size === r.choices.length &&
+    r.choices.every(c => text(c?.id) && text(c.label) && ['approve', 'revise', 'decline', 'answer'].includes(c.effect) &&
+      (c.explain === undefined || text(c.explain)) && (c.recommended === undefined || c.recommended === true)) &&
+    r.choices.filter(c => c.recommended === true).length <= 1
+}
+
+function projectRequests(requests) {
+  const byId = new Map()
+  for (const r of Array.isArray(requests) ? requests : []) {
+    const key = requestKey(r)
+    if (!key || !validRequest(r)) continue
+    if (!byId.has(key) || byId.get(key).revision < r.revision) byId.set(key, r)
   }
-  export async function resolve(specifier, context, next) {
-    const modules = {
-      '@hermes/plugin-sdk': 'export const COMPOSER_AREAS={}, TRANSCRIPT_DIRECTIVE_AREA="", host={}; export function useValue(){throw Error("UI used")}; export function MessageTextContent(){throw Error("UI used")}',
-      'react': 'export function useEffect(){throw Error("UI used")}; export function useState(){throw Error("UI used")}; export function useRef(){throw Error("UI used")}',
-      'react/jsx-runtime': 'export function jsx(){throw Error("UI used")}; export function jsxs(){throw Error("UI used")}'
-    }
-    return Object.hasOwn(modules, specifier)
-      ? { url: 'data:text/javascript,' + encodeURIComponent(modules[specifier]), shortCircuit: true }
-      : next(specifier, context)
-  }
-`))
-const { validRequest, projectRequests } = await import('../../../desktop-plugins/user-steps/plugin.js')
+  return [...byId.values()]
+}
+
 const requests = JSON.parse(readFileSync(0, 'utf8'))
 assert.ok(requests.length > 0, 'contract corpus must not be empty')
 const rejected = requests.filter(request => !validRequest(request))

@@ -29,7 +29,9 @@ cp "$plugins/kanban_inventory.py" "$fixtures/plugins/kanban_inventory.py"
 mkdir -p "$fixtures/tests/integration_f3"
 cp "$plugins/../tests/integration_f3/conftest.py" "$fixtures/tests/integration_f3/conftest.py"
 cp "$plugins/coach/placement_evidence.py" "$fixtures/plugins/coach/placement_evidence.py"
-cp -R "$plugins/../desktop-plugins/user-steps" "$fixtures/desktop-plugins/user-steps"
+if [ -d "$plugins/../desktop-plugins/user-steps" ]; then
+  cp -R "$plugins/../desktop-plugins/user-steps" "$fixtures/desktop-plugins/user-steps"
+fi
 cd "$core"
 if [[ "${1:-}" == --remote-card-composed ]]; then
   shift

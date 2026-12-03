@@ -33,9 +33,8 @@
  * task mentions); unresolved owners are non-clickable. A machine chip opens the
  * Compute Rentals status-bar popover. Hover any chip for the full title.
  */
-import { COMPOSER_AREAS, host, useValue } from '@hermes/plugin-sdk'
+import { host } from '@hermes/plugin-sdk'
 import * as SDK from '@hermes/plugin-sdk' // namespace: the optional projector exports are absent on older hosts
-import { useEffect, useState } from 'react'
 import { jsx, jsxs } from 'react/jsx-runtime'
 
 // Identical in the two standalone disk plugins; matches core lib/wait-eta.ts.
@@ -1610,55 +1609,6 @@ export function CardRow({ chip, now }) {
   })
 }
 
-function Strip() {
-  const [snap, setSnap] = useState(snapshot)
-  const [now, setNow] = useState(Date.now())
-  const [, setQueueTick] = useState(0)
-  useEffect(() => subscribeDecisionChanges(() => setQueueTick(t => t + 1)), [])
-  useEffect(() => {
-    const changed = () => setQueueTick(t => t + 1)
-    window.addEventListener?.('hermes:session-panel-hosting', changed)
-    return () => window.removeEventListener?.('hermes:session-panel-hosting', changed)
-  }, [])
-  const focused = useValue(host.state.focusedSessionId)
-  const stored = useValue(host.state.focusedStoredSessionId)
-  // Subscribe to owner and ambient fallback changes, not just the runtime id.
-  // Older hosts have no owner atom; their connection atom is a stable fallback.
-  useValue(host.state.focusedSessionOwner || host.state.connectionId)
-  useValue(host.state.connectionId)
-  useValue(host.state.profile || host.state.connectionId)
-  const route = focusedRoute()
-  const scope = JSON.stringify([route.connectionId || '', route.profile, stored])
-  useEffect(() => subscribe(next => (setSnap(next), setNow(Date.now()))), [])
-  useEffect(() => {
-    const timer = setInterval(() => { if (!document.hidden) setNow(Date.now()) }, 1000)
-    return () => clearInterval(timer)
-  }, [])
-  useEffect(() => void refresh(), [focused, scope])
-  const chips = snap.runtime === focused && snap.scope === scope ? progressChips(snap.chips) : []
-  // The session panel shows this work in its own sections; the strip stays subscribed so polling keeps running.
-  const panel = typeof window !== 'undefined' ? window.__sessionPanel : null
-  // Older panel versions expose only covers; an explicit ownership false must not fall back to cached coverage.
-  const owns = panel?.ownsProgress || panel?.covers
-  if (!chips.length || owns?.({ ...route, session: stored })) return null
-  const cards = chips.filter(c => c.kind === 'kanban')
-  const others = chips.filter(c => c.kind !== 'kanban')
-  return jsxs('details', {
-    'data-slot': 'session-tasks',
-    style: { width: '100%', minWidth: 0, marginBottom: 2 },
-    children: [
-      jsx('summary', { style: { minHeight: 44, cursor: 'pointer' }, children: progressSummary(chips) }),
-      jsx('div', {
-        style: { display: 'flex', flexWrap: 'wrap', gap: 4 },
-        children: [
-          ...others.map(chip => jsx(Chip, { chip, now }, chip.key)),
-          ...cards.map(chip => jsx(CardRow, { chip, now }, chip.key)) // full-width rows below the chips
-        ]
-      })
-    ]
-  })
-}
-
 /** The collapsed strip's one line: the count plus the most urgent card, so cards are readable without opening it. */
 export function progressSummary(chips) {
   const base = `Agent progress (${chips.length}) — no decision required`
@@ -1668,7 +1618,7 @@ export function progressSummary(chips) {
   return top ? `${head} · ${top.look === 'stalled' ? 'stalled' : top.state}: ${top.label}` : head
 }
 
-export function progressChips(chips, lookup = source => window.__userSteps?.requestForSource?.(source)) {
+export function progressChips(chips, lookup = () => null) {
   return (chips || []).filter(chip => {
     if (chip.kind !== 'kanban') return true
     const request = lookup({ gatewayId: chip.gatewayId || chip.gateway, profile: chip.profile, type: 'kanban', board: chip.board, id: chip.id })
@@ -1691,7 +1641,7 @@ export default {
       el.textContent = STYLE
       document.head.appendChild(el)
     }
-    ctx.register({ id: 'strip', area: COMPOSER_AREAS.top, order: -10, render: () => jsx(Strip, {}) })
+    // Never register a composer.top panel: session-panel is the sole session status panel.
     // Hosts with the fork's archive confirmation ask before archiving a chat
     // that still holds rented machines (Kanban tasks are core's own check).
     ctx.registerArchiveGuard?.(archiveGuard)

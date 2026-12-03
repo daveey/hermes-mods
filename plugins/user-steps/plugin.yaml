@@ -6,6 +6,8 @@ description: >
   ::user-step box with buttons, the Desktop 'For you' strip lists open steps, and one rolling blocked Kanban
   card per chat shows it as waiting on the user until the last step is resolved. Replaces open-asks.
 author: daveey
+# Superseded by session-panel (direct Aurora CP asks and decisions).
+retired: session-panel
 provides_hooks:
   - pre_final_gate
   - pre_llm_call

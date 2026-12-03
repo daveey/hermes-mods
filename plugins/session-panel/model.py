@@ -1456,7 +1456,9 @@ def ask(row, request=None):
     if not _is_aurora_ask(row, request):
         return _legacy_ask(row, request)
     request = request or {}
-    hr = obj(row.get('human_request'))
+    row_hr = obj(row.get('human_request'))
+    hr = dict(row_hr)
+    stale_hr_scope = text(row_hr.get('scope'))
     step = text(obj(row.get('wait')).get('owner_step'))
     if not hr and not request and step:
         # Compatibility attention for a hidden physical wait, not a new consent request.
@@ -1469,25 +1471,43 @@ def ask(row, request=None):
               'choices': row.get('blocking_choices') or [],
               'why_human': ''}
     scope = obj(request.get('scope'))
+    if request:
+        # Explicit Aurora CP request fields always take precedence over stale row.human_request.
+        for k in (
+            'ask_kind',
+            'title',
+            'question',
+            'situation',
+            'tried',
+            'why_human',
+            'if_skipped',
+            'unblock_effect',
+            'archive_effect',
+            'recommended_choice_id',
+            'recommendation_reason',
+        ):
+            val = request.get(k)
+            if isinstance(val, str) and val.strip():
+                hr[k] = val.strip()
+        if isinstance(request.get('context'), dict) and request['context']:
+            base_ctx = hr.get('context') if isinstance(hr.get('context'), dict) else {}
+            hr['context'] = {**base_ctx, **request['context']}
     has_v1_struct = _brief._has_v1_structural(
         request if isinstance(request, dict) else {},
         hr if isinstance(hr, dict) else {},
         [c for c in (request.get('choices') or hr.get('choices') or []) if isinstance(c, dict)],
     )
-    if not hr:
+    if request:
         markdown = text(scope.get('markdown') or request.get('question'))
-        if has_v1_struct:
-            hr = {
-                'action': request.get('title') or request.get('question'),
-                'scope': markdown,
-                'choices': request.get('choices') or [],
-                'why_human': text(request.get('why_human')),
-            }
-        else:
+        req_action = text(request.get('title') or request.get('question')).strip()
+        if req_action:
+            hr['action'] = req_action
+        if markdown:
+            hr['scope'] = markdown
+        if not text(hr.get('why_human')).strip() and not has_v1_struct and markdown:
             why = re.search(r'(?:^|\n)(Tried:[\s\S]*?)(?=\n\s*\n|\n\s*Situation:|$)', markdown, re.I)
-            hr = {'action': request.get('title') or request.get('question'), 'scope': markdown,
-                  'choices': request.get('choices') or [],
-                  'why_human': why[1] if why else ''}
+            if why:
+                hr['why_human'] = why[1]
     # Canonical choices control ordering/IDs; descriptions remain joined by their OWN letters.
     if request.get('choices'):
         hr = {**hr, 'choices': request['choices']}
@@ -1511,10 +1531,30 @@ def ask(row, request=None):
         else:
             out['key'] = 'question:' + ':'.join(str(obj(request.get('owner')).get(k) or '') for k in ('gatewayId', 'profile', 'storedSessionId')) + ':' + str(request.get('requestId') or request.get('ask_id') or '')
     action = text(hr.get('action'))
+    explicit_req_title = (
+        clean(text(request.get('explicit_title')))
+        if 'explicit_title' in request
+        else (
+            clean(text(request.get('title')))
+            if clean(text(request.get('title'))) and flat(text(request.get('title'))) != flat(text(row.get('title')))
+            else ''
+        )
+    )
+    raw_req_question = text(request.get('question')).strip()
+    clean_req_question = clean(raw_req_question)
     if has_v1_struct:
-        title = text(request.get('title') or hr.get('title') or action or request.get('question')).strip()
+        title = text(explicit_req_title or request.get('title') or row_hr.get('title') or action or request.get('question')).strip()
     else:
         title = re.split(r'\b(?:unblock|yes)\s*(?:\([^)]*\))?\s*=', action, maxsplit=1, flags=re.I)[0].strip()
+    if (
+        is_card
+        and not explicit_req_title
+        and clean_req_question
+        and '\n' not in raw_req_question
+        and len(clean_req_question) <= 100
+        and flat(clean_req_question).lower() != flat(title).lower()
+    ):
+        title = clean_req_question
     resolved_title = clean(title or request.get('title') or request.get('question')) or 'The exact step isn’t shown here.'
     # Pass choices via synthetic request shim when card-only Aurora row has blocking_choices
     # so brief.project_brief preserves real choice_ids on the projected options.
@@ -1522,8 +1562,26 @@ def ask(row, request=None):
     projected = _brief.project_brief(brief_req, hr, title=resolved_title)
 
     situation = projected['situation']
+    if raw_req_question and flat(clean_req_question).lower() != flat(resolved_title).lower():
+        if has_v1_struct:
+            q_prompt = _brief._flat(clean_req_question)
+        else:
+            q_prompt = _brief.synthesize_situation(
+                raw_req_question,
+                title=resolved_title,
+                strip_questions=bool(projected.get('questions')),
+            )
+        if q_prompt and flat(q_prompt).lower() != flat(resolved_title).lower():
+            if not situation:
+                situation = q_prompt
+            elif flat(q_prompt).lower() not in flat(situation).lower():
+                situation = f'{q_prompt} — {situation}'
+
     tried = projected['tried']
     details: list[str] = []
+    row_card_title = clean(text(row.get('title')))
+    if is_card and row_card_title and flat(row_card_title).lower() != flat(resolved_title).lower():
+        details.append(f'Card: {row_card_title}')
     if tried and (has_v1_struct or len(tried) > 160):
         details.append(f'Tried: {tried}' if has_v1_struct and not tried.lower().startswith('tried:') else tried)
     if projected.get('unblock_effect'):
@@ -1536,6 +1594,14 @@ def ask(row, request=None):
     hr_scope = text(hr.get('scope'))
     if hr_scope and flat(hr_scope) != flat(situation) and flat(hr_scope) != flat(resolved_title):
         details.append(hr_scope)
+    if (
+        stale_hr_scope
+        and stale_hr_scope not in details
+        and flat(stale_hr_scope) != flat(hr_scope)
+        and flat(stale_hr_scope) != flat(situation)
+        and flat(stale_hr_scope) != flat(resolved_title)
+    ):
+        details.append(stale_hr_scope)
 
     choices = request.get('choices') or hr.get('choices') or []
     choices_by_id = {str(obj(c).get('id') or ''): obj(c) for c in choices if obj(c).get('id')}
@@ -1552,6 +1618,47 @@ def ask(row, request=None):
         if c_cost:
             entry['cost_estimate'] = c_cost
         enriched_options.append(entry)
+
+    synthesized_card_choices = False
+    if (
+        is_card
+        and request.get('state') != 'needs_context'
+        and request.get('kind') != 'input'
+        and (
+            not enriched_options
+            or (
+                len(enriched_options) == 1
+                and _brief.is_free_text_choice({'id': enriched_options[0].get('choice_id'), 'label': enriched_options[0].get('name')})
+            )
+        )
+    ):
+        unblock_detail = projected.get('unblock_effect') or 'Unblocks and releases this card to continue'
+        archive_detail = projected.get('archive_effect') or 'Archives this card without running again'
+        enriched_options = [
+            {
+                'letter': 'A',
+                'name': 'Done · Continue card',
+                'detail': unblock_detail,
+                'consequence': unblock_detail,
+                'recommended': True,
+                'reason': '',
+                'choice_id': '__aurora_release__',
+                'choice_action': 'release',
+            },
+            {
+                'letter': 'B',
+                'name': 'Skip · Archive card',
+                'detail': archive_detail,
+                'consequence': archive_detail,
+                'recommended': False,
+                'reason': '',
+                'choice_id': '__aurora_archive__',
+                'choice_action': 'archive',
+            },
+        ]
+        if not projected.get('recommend_letter'):
+            projected = {**projected, 'recommend_letter': 'A'}
+        synthesized_card_choices = True
 
     brief_gaps = [text(g).strip() for g in (request.get('brief_gaps') or []) if isinstance(g, str) and text(g).strip()]
     out.update(
@@ -1640,9 +1747,27 @@ def ask(row, request=None):
         'storedSessionId': aurora_session_id,
     }
     out['gateway'] = owner.get('gatewayId') or out['gateway']
+    effective_choices = list(choices)
+    if synthesized_card_choices:
+        effective_choices = [
+            {
+                'id': '__aurora_release__',
+                'label': 'Done · Continue card',
+                'effect': 'approve',
+                'action': 'release',
+                'choice_action': 'release',
+            },
+            {
+                'id': '__aurora_archive__',
+                'label': 'Skip · Archive card',
+                'effect': 'decline',
+                'action': 'archive',
+                'choice_action': 'archive',
+            },
+        ]
     action_choices = [
         {k: obj(c).get(k) for k in ('id', 'effect', 'label', 'action', 'choice_action') if obj(c).get(k) is not None}
-        for c in choices
+        for c in effective_choices
     ]
     can_withdraw = (
         bool(raw_ask_id)
@@ -1678,7 +1803,7 @@ def ask(row, request=None):
             'state': request.get('state') or 'open',
             'resolved': bool(request.get('resolution')),
             'scope_complete': True if (not request or scope.get('complete') is not False) else False,
-            'choices': [{k: obj(c).get(k) for k in ('id', 'effect', 'label')} for c in choices],
+            'choices': [{k: obj(c).get(k) for k in ('id', 'effect', 'label')} for c in effective_choices],
         },
     })
     return out
