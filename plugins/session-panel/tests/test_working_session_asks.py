@@ -241,6 +241,37 @@ def test_open_working_session_client_fallback_and_plugin_api_takeover(tmp_path: 
         assert papi._normalize_git_remote_identity("ssh://git@git.example/org/Repo.git") != papi._normalize_git_remote_identity("ssh://git@git.example/org/repo.git")
         assert papi._normalize_git_remote_identity("file:///tmp/repos/widget.git") != papi._normalize_git_remote_identity("file:///tmp/repos/widget")
         assert papi._normalize_git_remote_identity("git@git.example:org/repo.git") != papi._normalize_git_remote_identity("ssh://git@git.example/org/repo.git")
+        assert papi._normalize_git_remote_identity("alice@git.example:repo.git") != papi._normalize_git_remote_identity("bob@git.example:repo.git")
+        assert papi._normalize_git_remote_identity("ssh://alice@git.example/org/repo.git") != papi._normalize_git_remote_identity("ssh://bob@git.example/org/repo.git")
+
+        # 5. Outer takeover timeout kills both hermes_repo_init.py and any descendant process in its process group
+        marker_pid_file = tmp_path / "descendant.pid"
+        slow_origin = tmp_path / "slow-origin"
+        slow_origin.write_text("#!/bin/sh\necho $$ > " + str(marker_pid_file) + "\nexec sleep 30\n", encoding="utf-8")
+        slow_origin.chmod(0o755)
+        monkeypatch.setenv("GIT_SSH_COMMAND", str(slow_origin))
+        subprocess.run(["git", "-C", str(code_dir), "remote", "set-url", "origin", "ssh://git@127.0.0.1:2222/owner-a/shared-name.git"], check=True)
+        wt_timeout, err_timeout = papi._try_materialize_takeover_worktree(
+            "t_timeout_pg",
+            repo_path=str(code_dir),
+            wip_branch="wip/t_timeout_pg",
+            timeout_s=0.6,
+        )
+        assert wt_timeout is None
+        assert err_timeout and "timed out" in err_timeout
+        if marker_pid_file.is_file():
+            import os as _os
+            import time as _time
+            desc_pid = int(marker_pid_file.read_text(encoding="utf-8").strip())
+            for _ in range(20):
+                try:
+                    _os.kill(desc_pid, 0)
+                    _time.sleep(0.05)
+                except ProcessLookupError:
+                    break
+            else:
+                raise AssertionError(f"Descendant process {desc_pid} survived outer takeover timeout!")
+        monkeypatch.delenv("GIT_SSH_COMMAND", raising=False)
         assert match_data["cwd"] and Path(match_data["cwd"]).is_dir()
         assert (Path(match_data["cwd"]) / "wrong.py").is_file()
     finally:

@@ -4875,14 +4875,16 @@ def _normalize_git_remote_identity(raw_url: str) -> str:
     # SCP-style SSH syntax: user@host:rel_or_abs_path (no '://')
     if '@' in u and ':' in u and '://' not in u and not u.startswith(('/', './', '../', '~')):
         user_host, path_raw = u.split(':', 1)
-        host_part = user_host.rsplit('@', 1)[-1].lower()
+        user_part, host_raw = user_host.rsplit('@', 1)
+        host_part = host_raw.lower()
         clean_path = path_raw.rstrip('/')
-        if host_part in known_hosting:
+        if host_part in known_hosting and user_part in ('', 'git'):
             slug = clean_path.lstrip('/')
             if slug.endswith('.git'):
                 slug = slug[:-4]
             return f"hosting:{host_part}/{slug.lower()}"
-        return f"scp://{host_part}:{clean_path}"
+        auth_prefix = f"{user_part}@" if user_part else ""
+        return f"scp://{auth_prefix}{host_part}:{clean_path}"
 
     if '://' in u:
         parsed = urllib.parse.urlparse(u)
@@ -4896,16 +4898,23 @@ def _normalize_git_remote_identity(raw_url: str) -> str:
             except OSError:
                 return f"file://{p_str.rstrip('/')}"
         host_part = (parsed.hostname or '').lower()
+        user_part = parsed.username or ''
         port = parsed.port
         is_default_port = port is None or port == default_ports.get(scheme)
         host_with_port = host_part if is_default_port else f"{host_part}:{port}"
         raw_path = (parsed.path or '').rstrip('/')
-        if host_part in known_hosting and is_default_port and scheme in ('ssh', 'https', 'http'):
+        if (
+            host_part in known_hosting
+            and is_default_port
+            and scheme in ('ssh', 'https', 'http')
+            and (scheme != 'ssh' or user_part in ('', 'git'))
+        ):
             slug = raw_path.lstrip('/')
             if slug.endswith('.git'):
                 slug = slug[:-4]
             return f"hosting:{host_part}/{slug.lower()}"
-        return f"{scheme}://{host_with_port}{raw_path}"
+        auth_prefix = f"{user_part}@" if user_part else ""
+        return f"{scheme}://{auth_prefix}{host_with_port}{raw_path}"
 
     p = Path(u).expanduser()
     if p.is_absolute() or u.startswith(('./', '../', '~')):
