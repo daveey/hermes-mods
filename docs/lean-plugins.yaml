@@ -57,7 +57,7 @@ disabled_for_burnin:
     category: guard
     reason: Reactive worker ship-only guard
 
-  # Remaining retired / redundant / fork-coupled plugins (8) — kept while referenced by active/excluded suites or scripts
+  # Remaining retired / redundant / fork-coupled plugins (7) — kept while referenced by active/excluded suites or scripts
   - name: ask-gate
     category: retired
     reason: Fork-specific pre-final ask gate
@@ -76,9 +76,6 @@ disabled_for_burnin:
   - name: kanban-worker-nice
     category: retired
     reason: Legacy local worker renice helper (referenced by live-checkout-guard and coach tests)
-  - name: open-asks
-    category: redundant
-    reason: Superseded by session-panel Aurora asks view
   - name: worktree-owner
     category: retired
     reason: Legacy worktree ownership tracker (invoked by mac-worktree-gc)

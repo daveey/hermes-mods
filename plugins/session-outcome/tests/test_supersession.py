@@ -27,10 +27,8 @@ def test_decide_then_wait_or_done_succeeds_with_empty_superseded(plugin, home):
         assert got["superseded_decisions"] == []
 
 
-def test_supersession_module_retire_and_user_rows_without_legacy(plugin, monkeypatch):
+def test_supersession_module_user_rows_without_legacy(plugin, monkeypatch):
     sup = plugin._load_sibling("session_outcome_supersession", "session-outcome/supersession.py")
-    assert sup.retire(None, "S1", "done") == []
-    assert sup.mark_declared(None, "S1", []) is None
 
     aurora_rows = [
         {"id": 1, "role": "user", "content": "Please investigate", "display_kind": None, "tool_calls": None},

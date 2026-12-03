@@ -192,17 +192,20 @@ def test_register_adds_the_execution_middleware_and_the_auxiliary_hold(tmp_path,
                                     register_hook=lambda name, fn: hooks.append((name, fn))))
     assert [kind for kind, _ in registered] == ["llm_execution"]
     assert registered[0][1](next_call=lambda request: ("sent", request), request={"m": 1}) == ("sent", {"m": 1})
-    assert [name for name, _ in hooks] == ["kanban_start_gate", "pre_auxiliary_call"]
-    assert hooks[0][1](task_id="t_1", lane="ready", assignee="default", board=None) is None  # off: the card starts
-    assert hooks[1][1].hermes_hook_timeout == T.AUX_HOOK_TIMEOUT_S  # core reads the budget off the callback
-    assert hooks[1][1](aux_task="title_generation", provider="p", model="m") is None  # off: returns at once
+    # kanban_start_gate is registered only on a core that still advertises it (upstream core dropped it)
+    start_gate = ["kanban_start_gate"] if plugin._hook_supported("kanban_start_gate") else []
+    assert [name for name, _ in hooks] == start_gate + ["pre_auxiliary_call"]
+    if start_gate:
+        assert hooks[0][1](task_id="t_1", lane="ready", assignee="default", board=None) is None  # off: card starts
+    assert hooks[-1][1].hermes_hook_timeout == T.AUX_HOOK_TIMEOUT_S  # core reads the budget off the callback
+    assert hooks[-1][1](aux_task="title_generation", provider="p", model="m") is None  # off: returns at once
     monkeypatch.setattr(sampler, "eligible_process", lambda *a, **k: True)  # a gateway / serve / dashboard process
     monkeypatch.setattr(sampler, "start", lambda *a, **k: False)
     registered.clear(), hooks.clear()
     plugin.register(SimpleNamespace(register_middleware=lambda kind, fn: registered.append((kind, fn)),
                                     register_hook=lambda name, fn: hooks.append((name, fn))))
     assert [kind for kind, _ in registered] == ["llm_execution"]
-    assert [name for name, _ in hooks] == ["kanban_start_gate"]  # the dispatcher lives here; no auxiliary hold in
+    assert [name for name, _ in hooks] == start_gate  # the dispatcher lives here; no auxiliary hold in
     # a server process (never block its event loop)
 
     def refuse(name, fn):

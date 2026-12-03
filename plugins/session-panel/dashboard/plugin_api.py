@@ -143,11 +143,6 @@ def _aurora_asks_module():
         return mod
 
 
-def panel_reconcile(home=None, session=None, lineage=None):
-    """Zero-LLM no-op: Aurora CP owns asks directly."""
-    del home, session, lineage
-    return []
-
 PLUGIN_ID = 'session-panel'
 TICK_S = float(os.environ.get('HERMES_SESSION_PANEL_FEED_TICK_S', '1'))
 # Run outcomes that count as a failure in a card's "N failures" (not reclaims, rate limits or host reboots).
@@ -2106,8 +2101,28 @@ class CoreReaders:
         return None
 
     def user_step_requests(self, session, lineage):
-        """Presentation never runs producer reconciliation or initializes stores."""
-        return self._user_step_requests(session, lineage, reconcile=False)
+        """Read canonical ask/decision requests for one session without reconciling."""
+        if self._explicit_home() is not None:
+            ident = self._home_identity()
+            if not ident.get('install_id'):
+                self._refuse('user_steps')
+            return []
+        scope = getattr(self._local, 'batch', None)
+        if scope is not None and scope['lineages'].get(session) == lineage:
+            if 'request_capture' not in scope:
+                groups = {s: ids for s, ids in scope['lineages'].items() if isinstance(ids, list)}
+                try:
+                    scope['request_capture'] = self._aurora_requests_many(groups)
+                except Exception as exc:
+                    # Share failure as failure for this pass, never as empty rows;
+                    # the next source-admitted pass gets a fresh capture attempt.
+                    scope['request_capture'] = exc
+            captured = scope['request_capture']
+            value = captured if isinstance(captured, Exception) else captured.get(session, [])
+            if isinstance(value, Exception):
+                raise value
+            return copy.deepcopy(value)
+        return self._aurora_requests_for_session(session, lineage)
 
     # The feed admits the producer per chat (inputs that moved), not for every chat on any source write.
     reconcile_scoped = True
@@ -2119,10 +2134,6 @@ class CoreReaders:
         return self._stamps_of(self.board_paths() + [self.state_db()] + self.external_paths())
 
     reconcile_budgeted = True  # reconcile_sources honours a deadline and names the chats it did not reach
-
-    def panel_reconcile(self, home=None, session=None, lineage=None):
-        """Zero-LLM no-op: Aurora CP owns asks directly."""
-        return panel_reconcile(home if home is not None else self.state_db().parent, session, lineage)
 
     def reconcile_sources(self, sessions, deadline=None):
         """Zero-LLM no-op under Aurora asks; explicit-home mode preserves typed scope refusal."""
@@ -2226,7 +2237,7 @@ class CoreReaders:
             if row is None:
                 return {'outcome_json': {}, 'requests': []}
             return {'outcome_json': self._parse_outcome_dict(row['outcome_json']),
-                    'requests': self._user_step_requests(session, lineage, reconcile=False)}
+                    'requests': self.user_step_requests(session, lineage)}
         aurora_outcomes = self._aurora_session_outcomes([session])
         if aurora_outcomes is not None:
             outcome = aurora_outcomes.get(session, {})
@@ -2242,7 +2253,7 @@ class CoreReaders:
                     raise RuntimeError('session outcome unavailable')
                 outcome = {}
         return {'outcome_json': outcome,
-                'requests': self._user_step_requests(session, lineage, reconcile=False)}
+                'requests': self.user_step_requests(session, lineage)}
 
     def decision_inputs_many(self, lineages):
         """One materialized capture for admitted chats; no connection crosses sources.
@@ -2300,30 +2311,6 @@ class CoreReaders:
                 result[session] = value if isinstance(value, Exception) else {
                     'outcome_json': outcomes.get(session, {}), 'requests': copy.deepcopy(value)}
         return result
-
-    def _user_step_requests(self, session, lineage, *, reconcile=False):
-        del reconcile
-        if self._explicit_home() is not None:
-            ident = self._home_identity()
-            if not ident.get('install_id'):
-                self._refuse('user_steps')
-            return []
-        scope = getattr(self._local, 'batch', None)
-        if scope is not None and scope['lineages'].get(session) == lineage:
-            if 'request_capture' not in scope:
-                groups = {s: ids for s, ids in scope['lineages'].items() if isinstance(ids, list)}
-                try:
-                    scope['request_capture'] = self._aurora_requests_many(groups)
-                except Exception as exc:
-                    # Share failure as failure for this pass, never as empty rows;
-                    # the next source-admitted pass gets a fresh capture attempt.
-                    scope['request_capture'] = exc
-            captured = scope['request_capture']
-            value = captured if isinstance(captured, Exception) else captured.get(session, [])
-            if isinstance(value, Exception):
-                raise value
-            return copy.deepcopy(value)
-        return self._aurora_requests_for_session(session, lineage)
 
     @staticmethod
     def _panel_input_module():

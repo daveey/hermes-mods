@@ -63,7 +63,6 @@ ALL_ENABLED_MODS_PLUGINS = (
     "session-panel",
     "ship-only-guard",
     "slack-workspace",
-    "spin-out",
     "tailnet",
     "throughput",
     "user-terminal",

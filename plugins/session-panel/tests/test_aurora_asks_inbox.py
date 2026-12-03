@@ -178,3 +178,59 @@ def test_panel_recommendation_filters_boilerplate_and_never_echoes_title():
         "why": "macOS TCC requires System Settings toggle.",
         "action": "release",
     }
+
+
+def test_list_open_asks_skips_owning_session_only_holds_even_with_stale_human_block_kind():
+    aa = _load_aurora_asks()
+    client = aa.AuroraAsksClient(base_url="http://127.0.0.1:19999", api_token="tok")
+
+    def fake_req(method, path, *, query=None, body=None):
+        assert method == "GET"
+        if path == "/v1/asks":
+            raise aa.AuroraAsksError(404, "Not found")
+        assert path == "/v1/state"
+        return {
+            "cursor": 10,
+            "sessions": [],
+            "open_cards": [
+                {
+                    "id": "c_vetter_only",
+                    "owning_session_id": "project_inbox_general",
+                    "status": "blocked",
+                    "block_kind": "human",
+                    "red": True,
+                    "title": "Internal Repo Manager question",
+                    "blocking_question": "Repo Manager question: internal routing",
+                    "holds": [
+                        {
+                            "id": "h1",
+                            "kind": "human_decision",
+                            "state": "active",
+                            "clear_authority": "owning_session",
+                        }
+                    ],
+                },
+                {
+                    "id": "c_human_hold",
+                    "owning_session_id": "s_human",
+                    "status": "blocked",
+                    "block_kind": "human",
+                    "red": True,
+                    "title": "Approve production deploy",
+                    "blocking_question": "Approve production deploy?",
+                    "holds": [
+                        {
+                            "id": "h2",
+                            "kind": "human_decision",
+                            "state": "active",
+                            "clear_authority": "human",
+                        }
+                    ],
+                },
+            ],
+        }
+
+    client._request = fake_req  # type: ignore[method-assign]
+    asks = client.list_open_asks()
+    assert [a["requestId"] for a in asks] == ["card:c_human_hold"]
+

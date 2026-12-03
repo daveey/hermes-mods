@@ -73,10 +73,10 @@ class CardIdRegexGuard(unittest.TestCase):
             self.assertFalse(EIGHT_ONLY.search(good), good)
 
     def test_test_paths_are_excluded(self):
-        self.assertTrue(is_test_path("plugins/open-asks/tests/test_open_asks.py"))
+        self.assertTrue(is_test_path("plugins/follow-through/tests/test_follow_through.py"))
         self.assertTrue(is_test_path("desktop-plugins/task-mentions/tests/refs.test.mjs"))
         self.assertTrue(is_test_path("tests/test_card_id_regex_guard.py"))
-        self.assertFalse(is_test_path("plugins/open-asks/core.py"))
+        self.assertFalse(is_test_path("plugins/follow-through/core.py"))
         self.assertFalse(is_test_path("desktop-plugins/task-mentions/plugin.js"))
 
     def test_no_8_hex_only_card_id_regex_in_source(self):

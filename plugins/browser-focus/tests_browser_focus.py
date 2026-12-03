@@ -347,13 +347,8 @@ class T(unittest.TestCase):
 # agent-7390286fc7 (2026-11-14): the agent opened a Google password page with browser_exec (so the tab sat in the
 # session's tab ledger), focused it and asked David to type the password through the noVNC view. Core's per-turn
 # cleanup (cleanup_browser -> close_agent_tabs) closed that tab 3 s after the reply: "i dont see a place for password".
-def _has_core():
-    try:
-        return importlib.util.find_spec("tools.browser_use_cli") is not None
-    except ImportError:
-        return False
-
-
+# Upstream core has no agent-tab ledger any more (no close_agent_tabs / idle reaper): the composed-with-core test was
+# retired, and hold_for_user stays a no-op there (no ledger dir).
 class HandoffHold(unittest.TestCase):
     def _ledger(self, d, stem, tabs, last_used=1.0):
         p = os.path.join(d, stem + ".json")
@@ -405,29 +400,6 @@ class HandoffHold(unittest.TestCase):
         self.assertIsNone(bf.hold_for_user("T1", ledger_dir=None))
         with tempfile.TemporaryDirectory() as d:
             self.assertIsNone(bf.hold_for_user("T1", ledger_dir=os.path.join(d, "missing")))
-
-    @unittest.skipUnless(_has_core(), "needs Hermes core on sys.path")
-    def test_composed_with_core_turn_end_close_and_idle_reaper(self):
-        from tools import browser_use_cli as bu
-        with tempfile.TemporaryDirectory() as rt:
-            env = {"BH_RUNTIME_DIR": rt, "HOME": rt}
-            sess = "20261114_211106_38ee27"
-            path = bu._tab_ledger_path(env, sess)
-            path.parent.mkdir(parents=True)
-            self._ledger(str(path.parent), sess, {"T1": {"created": 1, "bu_name": "default", "url": "u"}},
-                         last_used=time.time())
-            self._focus_hub_tab(str(path.parent))
-            closed = []
-            fake = lambda cmd, e, name, ids: (closed.extend(ids), (True, list(ids)))[1]
-            with mock.patch.object(bu, "_find_cli", return_value=["bh"]), \
-                    mock.patch.object(bu, "_close_tabs_via_daemon", side_effect=fake), \
-                    mock.patch.object(bu, "_read_browser_cfg", return_value={"agent_tab_idle_s": 1800}):
-                bu.close_agent_tabs(sess, env)                        # the per-turn cleanup of that chat
-                self.assertNotIn("T1", closed)
-                bu._reap_idle_agent_tabs(env, time.time() + 60)       # still within the idle window
-                self.assertNotIn("T1", closed)
-                bu._reap_idle_agent_tabs(env, time.time() + 1801)     # abandoned handoff: reaped as before
-                self.assertIn("T1", closed)
 
 
 if __name__ == "__main__":

@@ -349,28 +349,29 @@ def test_local_same_minute_and_first_pass_write_nothing(tmp_path):
 
 
 def test_local_real_core_session_model_usage(tmp_path, monkeypatch):
-    """Real typed accounting writes the schema and per-route rows the sampler consumes."""
+    """The real ledger written through core's storage interface (schema, task column, per-route rows)."""
     assembly = pytest.importorskip("persistence_assembly")
-    from persistence.conversation.sessions import NewSession
-    from persistence.conversation.usage import BillingRoute, TokenCounts, UsageDelta
-
-    # This is the local SQLite reader contract, not a second production
-    # authority when the process selects Aurora.
-    monkeypatch.delenv("HERMES_AURORA_PRIMARY", raising=False)
-    monkeypatch.delenv("HERMES_AURORA_SESSIONS", raising=False)
+    usage = pytest.importorskip("persistence.conversation.usage")
+    sessions = pytest.importorskip("persistence.conversation.sessions")
+    for flag in ("HERMES_AURORA_PRIMARY", "HERMES_AURORA_SESSIONS"):  # the local SQLite store, never a host's Aurora
+        monkeypatch.delenv(flag, raising=False)
     root, smp, clock = local_sampler(tmp_path)
     root.mkdir(parents=True)
-    with assembly.open_persistence(assembly.profile_scope(home=root)) as db:
-        db.sessions.create(NewSession(session_id="s1", source="cli"))
-        db.usage.queue_usage("s1", UsageDelta(tokens=TokenCounts(input_tokens=10, output_tokens=5, cache_read_tokens=3),
-                                            route=BillingRoute(model="m-a"), api_call_count=1))
-        assert db.usage.flush_usage()
+    store = assembly.open_persistence(assembly.profile_scope(home=root))
+
+    def account(model, **tokens):
+        store.usage.queue_usage("s1", usage.UsageDelta(tokens=usage.TokenCounts(**tokens),
+                                                       route=usage.BillingRoute(model=model), api_call_count=1))
+        store.usage.flush_usage()
+
+    try:
+        store.sessions.create(sessions.NewSession(session_id="s1", source="cli"))
+        account("m-a", input_tokens=10, output_tokens=5, cache_read_tokens=3)
         smp.tick()
-        db.usage.queue_usage("s1", UsageDelta(tokens=TokenCounts(input_tokens=20, output_tokens=2, cache_read_tokens=1),
-                                            route=BillingRoute(model="m-a"), api_call_count=1))
-        db.usage.queue_usage("s1", UsageDelta(tokens=TokenCounts(input_tokens=7, output_tokens=1),
-                                            route=BillingRoute(model="m-b"), api_call_count=1))
-        assert db.usage.flush_usage()
+        account("m-a", input_tokens=20, output_tokens=2, cache_read_tokens=1)
+        account("m-b", input_tokens=7, output_tokens=1)
+    finally:
+        store.close()
     step(smp, clock, 1)
     io = metric_rows(smp.store, "hub")
     assert io[""][M] == 30.0 and io["m-a"][M] == 22.0 and io["m-b"][M] == 8.0 and io["unreported"][M] == 0.0

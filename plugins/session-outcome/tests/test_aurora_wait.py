@@ -3,7 +3,6 @@ import copy
 import json
 import sys
 import types
-from contextlib import contextmanager
 
 import pytest
 import test_session_outcome as helpers
@@ -151,24 +150,3 @@ def test_client_unavailable(aurora, monkeypatch):
 def test_remote_bindings_skips_legacy_imports(aurora):
     plugin, _, _ = aurora
     assert plugin._remote_wait_bindings("chat") == {}
-
-
-def test_aurora_action_store_without_local_database(plugin, tmp_path):
-    module = plugin._load_sibling("session_outcome_decision_obligations", "session-outcome/decision_obligations.py")
-    reads = []
-    class Store:
-        def __init__(self, *, read_only):
-            assert read_only is True
-        @contextmanager
-        def _read(self):
-            reads.append("snapshot")
-            yield self
-        def _ns(self, owner):
-            return "namespace"
-        def execute(self, sql, args):
-            reads.append((sql, args))
-            return types.SimpleNamespace(fetchall=lambda: []) if "SELECT id" in sql else []
-    us = types.SimpleNamespace(is_aurora_actions=lambda: True, home=lambda: tmp_path,
-        ActionStore=Store, server_owner=lambda sid: {"storedSessionId": sid}, lineage=lambda sid: [sid])
-    assert module.collect(us, "chat", [{"id": "legacy"}]) == ([{"id": "legacy"}], [])
-    assert reads[0] == "snapshot" and len(reads) == 3

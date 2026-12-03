@@ -808,17 +808,57 @@ test('signal hygiene: cross-gateway global dedup and clean non-repetitive open a
   releaseHung?.({ items: [] })
   progStore.dispose()
 
-  // Unified Section renders Open Attention Inbox + proposal row actions even when asks & socialSessions are empty
+  // Unified Section renders Open Attention Inbox + proposal row actions + hub icons even when asks & socialSessions are empty
   store.$asks.set([])
   store.$socialSessions.set([])
   store.$items.set([
-    { session_id: 'prop-only-1', key: 'prop-only-1', type: 'proposal', title: 'Proposal only item', unread: true, updated_at: 300 }
+    { session_id: 'prop-only-1', key: 'prop-only-1', type: 'proposal', title: 'Proposal only item', unread: true, updated_at: 300 },
+    { session_id: 'hub-prop-1', key: 'hub-prop-1', type: 'proposal', title: 'Hub offline proposal', hub: { gateway: 'mini', version: 1, synced_at: 1 }, updated_at: 290 }
   ])
   const propSec = render(m.Section({ store }))
   const propOpenRow = all(propSec, n => n.type === 'SidebarSectionRow' && n.props?.label === 'Open Attention Inbox')[0]
   assert.ok(propOpenRow, 'Open Attention Inbox row must render when only proposal items exist')
   const propRow = all(propSec, n => n.type === 'SidebarSectionRow' && n.props?.label === 'Proposal only item')[0]
   assert.ok(propRow && propRow.props?.actions, 'Proposal row still exposes inline RowActions')
+  const hubRow = all(propSec, n => n.type === 'SidebarSectionRow' && n.props?.label === 'Hub offline proposal')[0]
+  assert.equal(hubRow?.props?.icon, 'cloud', 'Hub offline proposal row must keep cloud icon')
+
+  // mergeAsks drops malformed empty ask objects lacking identifiers and session_id
+  assert.equal(m.mergeAsks([{ gateway: 'hub', profile: 'default', asks: [{}, { ask_id: 'a-valid', title: 'Valid' }] }]).length, 1)
+
+  // Explicit Reply with Nuance on a choice-backed ask never inherits recommended choice_id or release action
+  const nuanceCalls = []
+  const nStore = m.createStore({
+    rest: (path, opts = {}) => {
+      if (path === '/decide') nuanceCalls.push(opts.body)
+      return Promise.resolve({ ok: true, items: [], asks: [], asks_ok: true, social_sessions: [] })
+    }
+  })
+  nStore.$asks.set([
+    {
+      ask_id: 'ask-nuance-override',
+      session_id: 'sess-nuance',
+      title: 'Pick rollout lane',
+      ask_kind: 'decision',
+      recommended_choice_id: 'canary',
+      choices: [
+        { id: 'canary', label: 'Canary 10%', choice_action: 'release', recommended: true },
+        { id: 'full', label: 'Full 100%', choice_action: 'release' }
+      ]
+    }
+  ])
+  const nuanceEntry = nStore.$attention.get()[0]
+  nStore.openInlineInput(nuanceEntry, 'nuance')
+  nStore.$nuanceDraft.set({ uid: nuanceEntry.uid, mode: 'nuance', value: 'Use canary at 5% only' })
+  const nuanceTree = render(m.AttentionCardDetail({ store: nStore, entry: nuanceEntry }))
+  const sendBtn = all(nuanceTree, n => n.type === 'button' && n.props?.['data-action'] === 'submit-nuance')[0]
+  assert.ok(sendBtn, 'submit-nuance button renders when nuance draft is open')
+  await sendBtn.props.onClick()
+  assert.equal(nuanceCalls.length, 1)
+  assert.equal(nuanceCalls[0].choice_id, 'answer')
+  assert.equal(nuanceCalls[0].choice_action, undefined)
+  assert.equal(nuanceCalls[0].answer_text, 'Use canary at 5% only')
+  nStore.dispose()
 
   store.dispose()
 })

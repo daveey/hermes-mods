@@ -25,6 +25,7 @@ from __future__ import annotations
 import json
 import os
 import sys
+import threading
 from collections.abc import Mapping
 from datetime import datetime, timezone
 from pathlib import Path
@@ -681,6 +682,30 @@ def lanes_held(
                 "created_at": int(created_ts) if created_ts is not None else None,
             })
     return {"cards": held_rows, "source": "aurora"}
+
+
+_ENV_FILE_LOCK = threading.Lock()
+_ENV_FILE_CACHE: dict[str, tuple[int, dict[str, str]]] = {}
+
+
+def read_env_file_cached(path: Path) -> dict[str, str]:
+    """Return a cached mtime-keyed parse of *path* via ``read_env_file``."""
+    p = Path(path)
+    key = str(p)
+    try:
+        st = p.stat()
+    except OSError:
+        with _ENV_FILE_LOCK:
+            _ENV_FILE_CACHE.pop(key, None)
+        return {}
+    with _ENV_FILE_LOCK:
+        hit = _ENV_FILE_CACHE.get(key)
+        if hit is not None and hit[0] == st.st_mtime_ns:
+            return dict(hit[1])
+    parsed = read_env_file(p)
+    with _ENV_FILE_LOCK:
+        _ENV_FILE_CACHE[key] = (st.st_mtime_ns, parsed)
+    return dict(parsed)
 
 
 def update_lane(

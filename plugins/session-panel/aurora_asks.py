@@ -64,8 +64,7 @@ DEFAULT_CP_URL = 'http://127.0.0.1:8780'
 DEFAULT_TIMEOUT_S = 5.0
 MISSING_SESSION_TTL_S = 45.0
 MISSING_SESSION_MAX = 512
-_TRUE_VALUES = frozenset({'1', 'true', 'yes', 'on'})
-_ENV_FILE_CACHE: dict[str, tuple[int, dict[str, str]]] = {}
+_ENV_FILE_CACHE = _aurora_guard()['_ENV_FILE_CACHE']
 _MISSING_SESSION_LOCK = threading.Lock()
 _MISSING_SESSION_CACHE: 'OrderedDict[tuple[str, str], float]' = OrderedDict()
 _VALID_EFFECTS = frozenset({'approve', 'answer', 'revise', 'decline'})
@@ -159,33 +158,6 @@ def _hermes_home(home: Optional[Path] = None, env: Optional[Mapping[str, str]] =
     return Path.home() / '.hermes'
 
 
-def _read_env_file_cached(env_path: Path) -> dict[str, str]:
-    key = str(env_path)
-    try:
-        st = env_path.stat()
-    except OSError:
-        _ENV_FILE_CACHE.pop(key, None)
-        return {}
-    cached = _ENV_FILE_CACHE.get(key)
-    if cached is not None and cached[0] == st.st_mtime_ns:
-        return cached[1]
-    parsed: dict[str, str] = {}
-    try:
-        for raw_line in env_path.read_text(encoding='utf-8-sig').splitlines():
-            line = raw_line.strip()
-            if not line or line.startswith('#') or '=' not in line:
-                continue
-            k, v = line.split('=', 1)
-            k = k.strip()
-            v = v.strip().strip('\'"')
-            if k:
-                parsed[k] = v
-    except OSError:
-        return {}
-    _ENV_FILE_CACHE[key] = (st.st_mtime_ns, parsed)
-    return parsed
-
-
 def _load_aurora_env_file(home: Optional[Path] = None, env: Optional[Mapping[str, str]] = None) -> dict[str, str]:
     """Read ``<HERMES_HOME>/aurora-cp.env`` if present (cached by mtime), including parent home for named profiles."""
     h = _hermes_home(home, env)
@@ -199,7 +171,7 @@ def _load_aurora_env_file(home: Optional[Path] = None, env: Optional[Mapping[str
     for env_path in reversed(candidates):
         if pytest_blocked and not guard['env_files_allowed_under_pytest'](env_path.parent, filenames=('aurora-cp.env',)):
             continue
-        merged.update(_read_env_file_cached(env_path))
+        merged.update(guard['read_env_file_cached'](env_path))
     return merged
 
 
@@ -229,15 +201,16 @@ def is_aurora_primary(
     home: Optional[Path] = None,
 ) -> bool:
     """Return True when ``HERMES_AURORA_PRIMARY=1`` selects Aurora as primary."""
+    truthy = _aurora_guard()['TRUTHY']
     src = os.environ if env is None else env
     raw = src.get('HERMES_AURORA_PRIMARY')
     if raw is not None and str(raw).strip() != '':
-        return str(raw).strip().lower() in _TRUE_VALUES
+        return str(raw).strip().lower() in truthy
     if env is not None:
         return False
     file_env = _load_aurora_env_file(home=home)
     raw_file = str(file_env.get('HERMES_AURORA_PRIMARY') or '').strip().lower()
-    return raw_file in _TRUE_VALUES
+    return raw_file in truthy
 
 
 def is_aurora_cp_configured(
@@ -251,7 +224,7 @@ def is_aurora_cp_configured(
     url = _env_lookup(('HERMES_AURORA_CP_URL', 'HERMES_CONTROL_PLANE_URL'), env=env, home=home)
     if url:
         return True
-    tok = _env_lookup(('HERMES_CONTROL_PLANE_TOKEN', 'HERMES_AURORA_CP_TOKEN', 'HERMES_CP_API_TOKEN'), env=env, home=home)
+    tok = _env_lookup(_aurora_guard()['TOKEN_KEYS'], env=env, home=home)
     return bool(tok)
 
 
@@ -270,7 +243,7 @@ def control_plane_url(
     home: Optional[Path] = None,
 ) -> str:
     """Resolve Aurora Control Plane base URL."""
-    url = _env_lookup(('HERMES_AURORA_CP_URL', 'HERMES_CONTROL_PLANE_URL'), env=env, home=home) or DEFAULT_CP_URL
+    url = _env_lookup(('HERMES_AURORA_CP_URL', 'HERMES_CONTROL_PLANE_URL'), env=env, home=home) or _aurora_guard()['DEFAULT_CP_URL']
     return url.rstrip('/')
 
 
@@ -280,23 +253,8 @@ def control_plane_token(
     home: Optional[Path] = None,
 ) -> Optional[str]:
     """Resolve optional Bearer token for Aurora Control Plane calls."""
-    tok = _env_lookup(
-        ('HERMES_CONTROL_PLANE_TOKEN', 'HERMES_AURORA_CP_TOKEN', 'HERMES_CP_API_TOKEN'),
-        env=env,
-        home=home,
-    )
+    tok = _env_lookup(_aurora_guard()['TOKEN_KEYS'], env=env, home=home)
     return tok or None
-
-
-def user_steps_disabled(
-    *,
-    home: Optional[Path] = None,
-    plugins_root: Optional[Path] = None,
-    env: Optional[Mapping[str, str]] = None,
-) -> bool:
-    """Return True: legacy ``user-steps`` plugin has been retired in favor of Aurora CP."""
-    del home, plugins_root, env
-    return True
 
 
 _STRUCTURAL_ASK_KINDS = frozenset({
@@ -497,10 +455,22 @@ def _extract_asks_from_state(payload: Any, session_id: str) -> tuple[list[dict[s
     for cid, card in cards_by_id.items():
         if cid in seen_card_ids:
             continue
-        is_red = bool(card.get('red')) or (
-            str(card.get('status') or '').lower() == 'blocked'
-            and str(card.get('block_kind') or '').lower() in ('human', 'needs_input')
-        )
+        holds = card.get('holds')
+        active_holds = [
+            h for h in holds
+            if isinstance(h, Mapping) and str(h.get('state') or 'active').strip().lower() == 'active'
+        ] if isinstance(holds, list) else []
+        if active_holds:
+            has_human_hold = any(
+                str(h.get('clear_authority') or '').strip().lower() == 'human'
+                for h in active_holds
+            )
+            is_red = str(card.get('status') or '').strip().lower() == 'blocked' and has_human_hold
+        else:
+            is_red = bool(card.get('red')) or (
+                str(card.get('status') or '').strip().lower() == 'blocked'
+                and str(card.get('block_kind') or '').strip().lower() in ('human', 'needs_input')
+            )
         if not is_red:
             continue
         question = (
