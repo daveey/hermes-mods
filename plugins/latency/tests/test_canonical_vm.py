@@ -1,5 +1,6 @@
 """Actual VM readback of full mutable Ledger windows; no filtered-population oracle."""
 import contextlib
+from datetime import datetime, timezone
 import importlib
 import json
 import math
@@ -178,7 +179,11 @@ class CanonicalReceiver(unittest.TestCase):
                 config = types.ModuleType('hermes_cli.config')
                 config.load_config = lambda: {'latency': {'otlp_export_ledger_window': True}}
                 with patch.dict(sys.modules, {'hermes_cli.config': config}), \
-                     patch.object(exporter, '_target', return_value=(base + '/opentelemetry/v1/traces', '')):
+                     patch.object(exporter, '_target', return_value=(base + '/opentelemetry/v1/traces', '')), \
+                     patch.object(exporter, 'parsedate_to_datetime', return_value=datetime.fromtimestamp(edge + 10, timezone.utc)):
+                    # This historical Ledger replay advances receiver Date with
+                    # its fixture clock. Real unpatched UTC admission is covered
+                    # by test_receiver_clock_transport on an actual VM worker.
                     self.assertTrue(exporter.export_canonical(store, edge + 10))
                     exporter._queue.join()
                 with urllib.request.urlopen(base + '/internal/force_flush') as response:
