@@ -69,3 +69,34 @@ def test_synthesize_recommendation_covers_choices_and_zero_choice_asks():
     assert tty_rec["choice_id"] is None
     assert tty_rec["label"] == "Run CLI login & resume"
     assert "TouchID" in tty_rec["why"]
+
+    decision_boilerplate = core.synthesize_recommendation(
+        {
+            "ask_kind": "decision",
+            "title": "Resolve deployment overlap",
+            "why_human": "Hold (human_decision) requires human action.",
+            "recommendation": {
+                "choice_id": None,
+                "label": "Resolve deployment overlap",
+                "why": "Required human step to unblock waiting work.",
+            },
+        }
+    )
+    assert decision_boilerplate == {
+        "choice_id": None,
+        "label": "Reply with guidance",
+        "why": "Needs your short direction or override to unblock waiting work.",
+    }
+
+    handson_no_echo = core.synthesize_recommendation(
+        {
+            "ask_kind": "physical_step",
+            "title": "Grant microphone access",
+            "why_human": "macOS TCC requires Settings approval.",
+        }
+    )
+    assert handson_no_echo == {
+        "choice_id": None,
+        "label": "Mark step done & unblock",
+        "why": "macOS TCC requires Settings approval.",
+    }

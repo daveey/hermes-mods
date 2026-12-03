@@ -247,7 +247,10 @@ export function mergeAsks(answers) {
     a => a?.asks,
     (ask, { gateway, profile }) => {
       if (!ask || typeof ask !== 'object') return null
-      const dedupe = askDedupeKey(ask) || `${gateway}:${str(ask.session_id)}`
+      const baseKey = askDedupeKey(ask)
+      const sid = str(ask.session_id).trim()
+      const dedupe = baseKey || (sid ? `${gateway}:${sid}` : '')
+      if (!dedupe) return null
       return {
         key: dedupe,
         value: {
@@ -1951,8 +1954,13 @@ export function createStore(ctx) {
       openInlineInput(entry, 'nuance')
       return true
     }
-    const choiceId = str(c.choice_id || (c.id === 'open_nuance' ? 'answer' : c.id) || entry.recommended?.choice_id || 'answer').trim() || 'approve'
-    const rawAction = str(c.choice_action ?? c.action ?? entry.recommended?.choice_action ?? entry.recommended?.action ?? '').trim().toLowerCase()
+    const explicitNuance = Boolean(c.isNuance)
+    const choiceId = explicitNuance
+      ? 'answer'
+      : str(c.choice_id || (c.id === 'open_nuance' ? 'answer' : c.id) || entry.recommended?.choice_id || 'answer').trim() || 'approve'
+    const rawAction = explicitNuance
+      ? 'answer'
+      : str(c.choice_action ?? c.action ?? entry.recommended?.choice_action ?? entry.recommended?.action ?? '').trim().toLowerCase()
     const mappedAction = rawAction === 'open_nuance' ? 'answer' : rawAction
     const choiceAction = VALID_CHOICE_ACTIONS.has(mappedAction) ? mappedAction : undefined
     const answerText = str(c.answerText ?? c.answer_text ?? c.label ?? entry.recommended?.label ?? '')
@@ -2728,6 +2736,7 @@ export function Section({ store }) {
               accentColor: entry.unread ? 'var(--accent)' : 'var(--ui-text-tertiary)',
               strong: !!entry.unread,
               muted: !!item.hub,
+              icon: item.hub ? (isPending(item) ? 'sync' : 'cloud') : undefined,
               active: focused === item.session_id,
               meta: item.hub ? rowMeta(item) : [ago(entry.updated_at), who].filter(Boolean).join(' · '),
               actions: jsx(RowActions, { store, item }),
@@ -3288,12 +3297,11 @@ export function AttentionQueueRow({ entry, active, onSelect }) {
   })
 }
 
-function nuanceSubmitChoice(entry, text) {
-  const rec = entry.recommended || {}
-  const fallbackId = rec.action === 'open_nuance' ? 'answer' : rec.id
+function nuanceSubmitChoice(_entry, text) {
   return {
-    id: rec.choice_id || fallbackId || 'answer',
-    action: rec.action === 'open_nuance' ? 'answer' : rec.action,
+    id: 'answer',
+    action: 'answer',
+    isNuance: true,
     answerText: text
   }
 }

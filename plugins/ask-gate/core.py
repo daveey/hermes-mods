@@ -1599,34 +1599,59 @@ def validate_structural_ask(value: Any) -> dict[str, Any]:
     return out
 
 
+_RECOMMENDATION_BOILERPLATE_RE = re.compile(
+    r"^(?:"
+    r"hold\s*\([^)]+\)\s*requires human action"
+    r"|required human step to unblock waiting work"
+    r"|complete this hands-on step so the worker can resume"
+    r"|needs your short direction or override to unblock waiting work"
+    r"|recommended (?:default action|option) to unblock waiting work"
+    r"|card\s+\S+\s+requires human action"
+    r")\.?$",
+    re.IGNORECASE,
+)
+
+
+def _clean_ask_text(value: Any, *, title: str = "") -> str:
+    s = str(value or "").strip()
+    if not s or _RECOMMENDATION_BOILERPLATE_RE.match(s):
+        return ""
+    if title and s.lower() == title.strip().lower():
+        return ""
+    return s
+
+
 def synthesize_recommendation(request: Mapping[str, Any]) -> dict[str, Any]:
     """Deterministically synthesize ``{choice_id, label, why}`` for any human ask payload."""
     if not isinstance(request, Mapping):
         return {
             "choice_id": None,
-            "label": "Complete step & unblock",
-            "why": "Required human step to unblock waiting work.",
+            "label": "Reply with guidance",
+            "why": "Needs your short direction or override to unblock waiting work.",
         }
+
+    raw_title = str(request.get("title") or request.get("action") or request.get("question") or "").strip()
+    title = raw_title.splitlines()[0].strip() if raw_title else ""
+
     existing = request.get("recommendation")
     if isinstance(existing, Mapping):
-        ex_label = str(existing.get("label") or "").strip()
-        ex_why = str(existing.get("why") or "").strip()
+        ex_label = _clean_ask_text(existing.get("label"), title=title)
+        ex_why = _clean_ask_text(existing.get("why"), title=title)
         if ex_label and ex_why:
             ex_cid = str(existing.get("choice_id") or "").strip() or None
             return {"choice_id": ex_cid, "label": ex_label, "why": ex_why}
 
     raw_ctx = request.get("context") if isinstance(request.get("context"), Mapping) else {}
-    rec_reason = str(
+    rec_reason = _clean_ask_text(
         request.get("recommendation_reason")
         or raw_ctx.get("recommendation_reason")
         or raw_ctx.get("reason")
-        or ""
-    ).strip()
-    unblock_effect = str(request.get("unblock_effect") or "").strip()
-    why_human = str(request.get("why_human") or "").strip()
-    situation = str(request.get("situation") or "").strip()
-    raw_title = str(request.get("title") or request.get("action") or request.get("question") or "").strip()
-    title = raw_title.splitlines()[0].strip() if raw_title else ""
+        or "",
+        title=title,
+    )
+    unblock_effect = _clean_ask_text(request.get("unblock_effect"), title=title)
+    why_human = _clean_ask_text(request.get("why_human"), title=title)
+    situation = _clean_ask_text(request.get("situation"), title=title)
 
     raw_choices = request.get("choices")
     if isinstance(raw_choices, list) and len(raw_choices) > 0:
@@ -1665,13 +1690,14 @@ def synthesize_recommendation(request: Mapping[str, Any]) -> dict[str, Any]:
             label = str(
                 picked.get("label") or picked.get("name") or picked.get("text") or cid or "Recommended option"
             ).strip()
-            consequence = str(
+            consequence = _clean_ask_text(
                 picked.get("reason")
                 or picked.get("consequence")
                 or picked.get("explain")
                 or picked.get("detail")
-                or ""
-            ).strip()
+                or "",
+                title=title,
+            )
         else:
             cid = f"choice_{picked_idx}"
             label = str(picked or "").strip() or "Recommended option"
@@ -1686,9 +1712,22 @@ def synthesize_recommendation(request: Mapping[str, Any]) -> dict[str, Any]:
         )
         return {"choice_id": cid, "label": label, "why": why}
 
-    label = unblock_effect or title or "Complete step & unblock"
-    why = rec_reason or why_human or situation or "Required human step to unblock waiting work."
-    return {"choice_id": None, "label": label, "why": why}
+    ask_kind = str(request.get("ask_kind") or "").strip().lower()
+    interaction = str(request.get("interaction") or "").strip().lower()
+    is_handson = ask_kind in ("physical_step", "user_terminal") or interaction in ("physical", "user_terminal")
+    concise_unblock = unblock_effect if unblock_effect and len(unblock_effect) <= 64 else ""
+    clean_why = rec_reason or why_human or situation
+    if is_handson:
+        return {
+            "choice_id": None,
+            "label": concise_unblock or "Mark step done & unblock",
+            "why": clean_why or "Complete this hands-on step so the worker can resume.",
+        }
+    return {
+        "choice_id": None,
+        "label": concise_unblock or "Reply with guidance",
+        "why": clean_why or "Needs your short direction or override to unblock waiting work.",
+    }
 
 
 def validate_human_request(value: Any) -> dict[str, Any]:
