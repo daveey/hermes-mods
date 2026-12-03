@@ -18,12 +18,13 @@ globalThis.window = {
 }
 globalThis.document = { hidden: false, addEventListener: () => {}, removeEventListener: () => {} }
 
+globalThis.__testHost = {}
 register('data:text/javascript,' + encodeURIComponent(`
 export async function resolve(s, c, n) {
   const m = {
     'react': 'export const useState=(v)=>[v,()=>{}],useEffect=()=>{},useRef=(v)=>({current:v})',
     'react/jsx-runtime': 'export const jsx=(t,p)=>({type:t,props:p}),jsxs=(t,p)=>({type:t,props:p})',
-    '@hermes/plugin-sdk': 'export const host={},Codicon=()=>null,DisclosureCaret=()=>null,COMPOSER_AREAS={top:"composer.top"},useValue=a=>a?.get?.()',
+    '@hermes/plugin-sdk': 'export const host=globalThis.__testHost,Codicon=()=>null,DisclosureCaret=()=>null,COMPOSER_AREAS={top:"composer.top"},useValue=a=>a?.get?.()',
   }
   return m[s] ? { url: 'data:text/javascript,' + encodeURIComponent(m[s]), shortCircuit: true } : n(s, c)
 }
@@ -505,4 +506,113 @@ test('structural choice_action=release sends choice_action and suppresses redund
   const decideCall = calls.find(c => c.path === '/api/plugins/session-panel/decide')
   assert.equal(decideCall.opts.body.choiceAction, 'archive')
   assert.equal(decideCall.opts.body.choice_action, 'archive')
+})
+
+test('Open working session button renders on Aurora card asks, materializes takeover, warns on cwd_bound=false, and opens card_sess', async () => {
+  storage.clear()
+  const model = emptyModel('project_inbox_babybear')
+  const askRow = {
+    key: 'card:aurora:default:default:t_bb_ws_1',
+    id: 't_bb_ws_1',
+    card_id: 't_bb_ws_1',
+    source: 'card',
+    kind: 'card',
+    status: 'blocked',
+    gateway: 'aurora',
+    profile: 'default',
+    board: 'default',
+    title: 'Wake-word threshold trade-off',
+    situation: 'Evaluated 140 clips on wip/t_bb_ws_1.',
+    only_you: 'Recall vs false wake.',
+    details: [],
+    request_id: 'ask_ws_1',
+    request_revision: 1,
+    worker_session_id: 'card_sess_t_bb_ws_1',
+    wip_branch: 'wip/t_bb_ws_1',
+    options: [
+      { letter: 'A', name: 'Use 0.62', choice_id: 'c1', recommended: true },
+    ],
+    actions: [
+      { kind: 'open_card', label: 'Open card', target: { id: 't_bb_ws_1', gateway: 'aurora', profile: 'default', board: 'default' } },
+      { kind: 'open_working_session', label: 'Open working session', target: { id: 't_bb_ws_1', session: 'card_sess_t_bb_ws_1', gateway: 'aurora', profile: 'default', wip_branch: 'wip/t_bb_ws_1' } },
+      { kind: 'decide', label: 'Answer', target: 'aurora', ask_id: 'ask_ws_1', card_id: 't_bb_ws_1', session_id: 'project_inbox_babybear', request_id: 'ask_ws_1', revision: 1, owner: { gatewayId: 'aurora', profile: 'default', storedSessionId: 'project_inbox_babybear' } },
+    ],
+  }
+  model.sections.needs_you = [askRow]
+  model.header.counts.needs_you = 1
+
+  const dispatchedActions = []
+  const nodes = []
+  const walk = n => {
+    if (!n || typeof n !== 'object') return
+    if (Array.isArray(n)) { n.forEach(walk); return }
+    if (typeof n.type === 'function') { walk(n.type(n.props || {})); return }
+    nodes.push(n)
+    if (n.props?.children !== undefined) walk(n.props.children)
+  }
+  walk(panel.renderModel(model, { onChoose: () => {}, onAction: (r, a) => dispatchedActions.push([r.id, a]) }))
+
+  const wsBtn = nodes.find(n => n.props && n.props['data-open-working-session'] !== undefined)
+  assert.ok(wsBtn, 'ask row renders 1-click [data-open-working-session] button')
+  assert.equal(wsBtn.props.children, 'Open working session')
+  wsBtn.props.onClick()
+  assert.equal(dispatchedActions.length, 1)
+  assert.equal(dispatchedActions[0][1].kind, 'open_working_session')
+
+  // Verify openWorkingSessionAction calls /open-working-session and host.openSession
+  const apiCalls = []
+  const opened = []
+  const notices = []
+  const prevApi = globalThis.window.hermesDesktop
+  globalThis.window.hermesDesktop = {
+    api: async req => {
+      apiCalls.push(req)
+      return { ok: true, worker_session_id: 'card_sess_t_bb_ws_1', cwd: '/home/ubuntu/code/_card_wt/t_bb_ws_1', cwd_bound: true }
+    },
+  }
+  globalThis.__testHost.openSession = async (sid, opts) => { opened.push([sid, opts]) }
+  globalThis.__testHost.notify = n => { notices.push(n) }
+  try {
+    const ok = await panel.openWorkingSessionAction(dispatchedActions[0][1], { connectionId: 'hub-1', profile: 'default', session: 'project_inbox_babybear' })
+    assert.equal(ok, true)
+    assert.equal(apiCalls.length, 1)
+    assert.equal(apiCalls[0].path, '/api/plugins/session-panel/open-working-session')
+    assert.equal(apiCalls[0].body.cardId, 't_bb_ws_1')
+    assert.equal(apiCalls[0].body.wipBranch, 'wip/t_bb_ws_1')
+    assert.equal(opened.length, 1)
+    assert.equal(opened[0][0], 'card_sess_t_bb_ws_1')
+    assert.equal(opened[0][1].route.connectionId, 'hub-1')
+    assert.equal(notices.length, 0)
+
+    // Verify explicit cwd_bound: false emits a warning notice while still opening the session
+    globalThis.window.hermesDesktop = {
+      api: async () => ({ ok: true, worker_session_id: 'card_sess_t_bb_ws_1', cwd: null, cwd_bound: false, takeover_worktree_path: '/tmp/wt_unbound' }),
+    }
+    const okWarn = await panel.openWorkingSessionAction(dispatchedActions[0][1], { connectionId: 'hub-1', profile: 'default', session: 'project_inbox_babybear' })
+    assert.equal(okWarn, true)
+    assert.equal(notices.length, 1)
+    assert.equal(notices[0].kind, 'warning')
+    assert.match(notices[0].message, /did not confirm takeover directory binding/)
+
+    // Verify skipped/missing local checkout reports transcript-only warning notice
+    globalThis.window.hermesDesktop = {
+      api: async () => ({
+        ok: true,
+        worker_session_id: 'card_sess_t_bb_ws_1',
+        cwd: null,
+        cwd_bound: false,
+        takeover_worktree_path: null,
+        takeover_error: 'no local checkout at /Users/test/code/babybear matching git@github.com:softmax-universe/babybear.git; opened transcript only',
+      }),
+    }
+    const okSkip = await panel.openWorkingSessionAction(dispatchedActions[0][1], { connectionId: 'hub-1', profile: 'default', session: 'project_inbox_babybear' })
+    assert.equal(okSkip, true)
+    assert.equal(notices.length, 2)
+    assert.equal(notices[1].kind, 'warning')
+    assert.match(notices[1].message, /Opened transcript only for card_sess_t_bb_ws_1/)
+  } finally {
+    globalThis.window.hermesDesktop = prevApi
+    delete globalThis.__testHost.openSession
+    delete globalThis.__testHost.notify
+  }
 })
