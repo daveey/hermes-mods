@@ -1912,7 +1912,7 @@ def _card_status(src: Sources) -> Callable[[str, str], Optional[str]]:
 
 
 def no_progress_findings(src: Sources, chat_cards: dict[str, list[tuple[str, str]]],
-                         flagged: set[str], red_chats: frozenset = frozenset()) -> tuple[list[Finding], dict, dict]:
+                         flagged: set[str]) -> tuple[list[Finding], dict, dict]:
     """(findings, {chat: snapshot}, {chat: verdict}). `chat_cards` = each scanned chat's open cards (linked + live
     chain). `flagged` = `board/card` targets another rule already reported this tick: their finding is the more
     specific one, so BS-no-progress records the miss but files nothing for them."""
@@ -1934,7 +1934,7 @@ def no_progress_findings(src: Sources, chat_cards: dict[str, list[tuple[str, str
                 if card.status in TERMINAL or card.ours or cid in src.ours_ids() or cid in src.copies(board):
                     continue
                 cards[cid] = prog.observe_card(sys.modules[__name__], src, card, now)
-            cur = {'chat': chat, 'cards': cards, 'red_no_ask': chat in red_chats,
+            cur = {'chat': chat, 'cards': cards,
                    'last_message_id': _last_message_id(src, chat),
                    'processes': procs.get(chat) or {}}
             if not cards and not cur['processes']:
@@ -1946,7 +1946,7 @@ def no_progress_findings(src: Sources, chat_cards: dict[str, list[tuple[str, str
         snapshots[chat], verdicts[chat] = res['snapshot'], res['verdict']
         for miss in res['missed']:
             f = _no_progress_finding(src, chat, res, miss, cards)
-            if f is not None and chat not in red_chats and not (f.card and f'{f.board}/{f.card}' in flagged):
+            if f is not None and not (f.card and f'{f.board}/{f.card}' in flagged):
                 findings.append(f)
     return findings, snapshots, verdicts
 
@@ -2247,7 +2247,7 @@ def scan(src: Optional[Sources] = None, *, rules: Optional[Iterable[str]] = None
     if 'BS-no-progress' in wanted:
         try:
             flagged = {f'{f.board}/{f.card}' for f in findings.values() if f.card}
-            found, snapshots, verdicts = no_progress_findings(src, chat_cards, flagged, frozenset())
+            found, snapshots, verdicts = no_progress_findings(src, chat_cards, flagged)
             for f in found:
                 findings.setdefault(f.fingerprint, f)
             counts: dict[str, int] = {}

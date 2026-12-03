@@ -334,11 +334,11 @@ Use a fictional, human-only topic and `-t todo`. (10-29: a live `hermes chat --o
 edit `~/.bash_profile`.) To check the judge against the real model, call `judge.judge(..., llm=judge.aux_llm)` directly;
 that runs no agent.
 
-## Unblock-card brief (L3, no model call)
+## Unblock-card brief (retired — moved to Aurora CP / `auto-vetter`)
 
-`unblock_card_hold` (`unblock_card_quality.py`): a `kanban_block` or blocked `kanban_create` whose `human_request`
-lacks the brief the skills try-to-unblock and generate-unblock-card produce is refused, with a message that names
-the missing parts, the label format and both skills.
+`unblock_card_hold` (`unblock_card_quality.py`, now retired in favor of server-side Aurora CP / `hermes-vetter.service`
+and the `auto-vetter` skill): historically refused a `kanban_block` or blocked `kanban_create` whose `human_request`
+lacked the brief `auto-vetter` produces, with a message naming the missing parts and label format.
 
 - Required: `why_human` contains `Tried:`; `scope` has `Situation:` and `Recommend:` parts (each at least 20 chars);
   a decision also has `Options:` with two or more options (`A)`, `- B:`, `1.`, `Option C:`, own lines or inline)
