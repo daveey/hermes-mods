@@ -33,7 +33,12 @@ duplicate readings); source partitions distinguish the default home from profile
 After loading the new plugin code, re-backfill, read committed counts/keys back,
 and record main DB/WAL mtimes. Require 24 hours with no writes before moving
 SQLite and its sidecars into a dated quarantine directory; retain it 14 days.
-The tool does not move or delete files. `series.sqlite` retirement additionally
+The tool does not move or delete files. It reads source bytes into a private
+DB + WAL snapshot and opens SQLite only on that copy, leaving the original
+DB/WAL/SHM footprint unchanged. Source identity, timestamps, and hashes must
+stay stable while copying; concurrent writes fail closed before destination
+inserts. Quiesce a busy writer and retry rather than ignoring its WAL.
+`series.sqlite` retirement additionally
 requires checking retained-window coverage against CP `aux_throughput_minutes`;
 its older expired samples need not be present in an actively pruned series.
 

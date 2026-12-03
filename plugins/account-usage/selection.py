@@ -102,11 +102,19 @@ def _storage_bridge():
     import importlib.util
     from pathlib import Path
     path = Path(__file__).resolve().parents[1] / 'throughput' / 'sqlite_cp.py'
-    spec = importlib.util.spec_from_file_location('_account_usage_sqlite_cp', path)
+    import uuid
+    spec = importlib.util.spec_from_file_location('_account_usage_sqlite_cp_' + uuid.uuid4().hex, path)
     if spec is None or spec.loader is None:
         raise ImportError('Cannot load CP store adapter: ' + str(path))
     mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
+    import sys
+    sys.modules[spec.name] = mod
+    try:
+        spec.loader.exec_module(mod)
+    except BaseException:
+        if sys.modules.get(spec.name) is mod:
+            sys.modules.pop(spec.name, None)
+        raise
     return mod
 
 

@@ -6,8 +6,11 @@ repeat after writer cutover and verify 24 h inactivity before quarantine.
 from __future__ import annotations
 
 import argparse
-from contextlib import closing
+from contextlib import closing, contextmanager
+import hashlib
 import json
+import shutil
+import tempfile
 from pathlib import Path
 import re
 import sqlite3
@@ -29,6 +32,49 @@ STORES = {
 }
 
 
+def _fingerprint(path):
+    """Detect replacement or writes while copying, ignoring read-only atime changes."""
+    try:
+        before = path.stat()
+        with path.open('rb') as fh:
+            digest = hashlib.file_digest(fh, 'sha256').hexdigest()
+        after = path.stat()
+    except FileNotFoundError:
+        return None
+    signature = lambda st: (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+    if signature(before) != signature(after):
+        raise RuntimeError('Source changed while snapshotting; quiesce writer and retry')
+    return signature(after), digest
+
+
+@contextmanager
+def frozen_source(path):
+    """Open only an isolated DB + WAL copy, never the original with SQLite.
+
+    Require a stable source over fingerprint/copy/revalidation; a concurrent
+    write aborts before any destination transaction. WAL is copied, not ignored
+    with immutable=1. SHM is rebuilt only in the private temporary directory.
+    No writer is paused by this helper: quiesce busy writers before retrying.
+    """
+    path = Path(path).resolve(strict=True)
+    sources = [path.with_name(path.name + suffix) for suffix in ('', '-wal', '-journal')]
+    before = [_fingerprint(p) for p in sources]
+    with tempfile.TemporaryDirectory(prefix='aux-sqlite-snapshot-') as directory:
+        snapshot = Path(directory) / path.name
+        for src, info in zip(sources, before):
+            if info is not None:
+                dest = Path(directory) / src.name
+                shutil.copyfile(src, dest)
+                if _fingerprint(dest)[1] != info[1]:
+                    raise RuntimeError('Source changed while snapshotting; quiesce writer and retry')
+        if [_fingerprint(p) for p in sources] != before:
+            raise RuntimeError('Source changed while snapshotting; quiesce writer and retry')
+        # Recovery/checkpoint/sidecars are allowed on this disposable copy only.
+        with closing(sqlite3.connect(snapshot.as_uri() + '?mode=rw', uri=True)) as db:
+            db.execute('PRAGMA query_only=ON')
+            yield db
+
+
 def migrate(path, store, pg, *, commit=False, source='default'):
     """Insert missing keys from one stable SQLite snapshot; return parity proof.
 
@@ -38,7 +84,7 @@ def migrate(path, store, pg, *, commit=False, source='default'):
     """
     tables = STORES[store][3]
     reports = {}
-    with closing(sqlite3.connect(Path(path).resolve().as_uri() + '?mode=ro', uri=True)) as db:
+    with frozen_source(path) as db:
         db.execute('BEGIN')
         pg.begin()
         try:
