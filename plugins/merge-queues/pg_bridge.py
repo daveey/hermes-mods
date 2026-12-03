@@ -42,6 +42,14 @@ def aurora_config(path):
     values = _env_file(home / 'aurora-cp.env')
     values.update(_env_file(home / '.env'))
     values.update(os.environ)
+    # This schema is a singleton, not a per-profile namespace. Admission must be
+    # explicitly configured once for its owner root; Aurora-primary alone cannot
+    # opt another active profile into the same latest/meta/history key space.
+    owner = values.get('HERMES_MERGE_QUEUES_AURORA_HOME', '').strip()
+    if not owner or not Path(owner).expanduser().is_absolute():
+        return None
+    if Path(owner).expanduser().resolve() != home:
+        return None
     if values.get('HERMES_AURORA_PRIMARY', values.get('HERMES_AURORA_STORES', '')).strip().lower() not in TRUTHY:
         return None
     url = values.get('HERMES_AURORA_CP_URL') or 'http://127.0.0.1:8780'

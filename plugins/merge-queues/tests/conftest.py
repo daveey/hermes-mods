@@ -21,6 +21,8 @@ def _isolated_home(tmp_path, monkeypatch):
     monkeypatch.setenv('HERMES_AURORA_CP_URL', 'http://127.0.0.1:1')
     monkeypatch.setenv('HERMES_HOME', str(tmp_path / 'home'))
     monkeypatch.delenv('HERMES_MERGE_QUEUES_CONFIG', raising=False)
-    for k in ('HERMES_MERGE_QUEUES_TOKEN', 'GH_TOKEN', 'GITHUB_TOKEN'):
+    for k in ('HERMES_MERGE_QUEUES_TOKEN', 'GH_TOKEN', 'GITHUB_TOKEN',
+              'HERMES_AURORA_CP_TOKEN', 'HERMES_CP_API_TOKEN', 'HERMES_CONTROL_PLANE_TOKEN',
+              'HERMES_MERGE_QUEUES_AURORA_HOME'):
         monkeypatch.delenv(k, raising=False)
     (tmp_path / 'home').mkdir()
