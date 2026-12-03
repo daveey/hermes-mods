@@ -1184,20 +1184,73 @@ export function createStore(ctx) {
     }
   }
 
+  const restWithTimeout = (promise, ms = 8500) =>
+    new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error(`Inbox request timed out after ${ms}ms`)), ms)
+      timer.unref?.()
+      Promise.resolve(promise).then(
+        val => { clearTimeout(timer); resolve(val) },
+        err => { clearTimeout(timer); reject(err) }
+      )
+    })
+
+  const snapshotAnswer = gateway => {
+    const cur = $items.get()
+    const curAsks = $asks.get()
+    const curSocial = $socialSessions.get()
+    const curHealth = $asksHealthy.get()
+    return {
+      gateway,
+      items: cur.filter(i => !i.hub && i.gateway === gateway),
+      asks: curAsks.filter(x => x.gateway === gateway),
+      asks_ok: !!curHealth[gateway],
+      social_sessions: curSocial.filter(s => s.gateway === gateway),
+      failed: false
+    }
+  }
+
   const refresh = () => {
     if (inflight) {
       again = true
       return inflight
     }
     const routed = routedGateway()
+    const gws = gatewayIds()
     const pass = ++readGen
+    const resolvedByGw = new Map()
+    const timeoutMs = Number(ctx.refreshTimeoutMs ?? 8500)
+
+    const commitPartial = () => {
+      const partial = []
+      const nextHealth = { ...$asksHealthy.get() }
+      for (const gw of gws) {
+        if ((shownGen.get(gw) || 0) > pass) {
+          const snap = snapshotAnswer(gw)
+          partial.push(snap)
+          nextHealth[gw] = !!snap.asks_ok
+        } else if (resolvedByGw.has(gw)) {
+          const a = resolvedByGw.get(gw)
+          partial.push(a)
+          if (!a.failed) nextHealth[gw] = a.asks_ok !== false
+        } else {
+          partial.push(snapshotAnswer(gw))
+        }
+      }
+      $asksHealthy.set(nextHealth)
+      $asks.set(mergeAsks(partial))
+      $socialSessions.set(mergeSocialSessions(partial))
+      $items.set(mergeItems(partial))
+    }
+
     inflight = Promise.all(
-      gatewayIds().map(gateway =>
-        ctx
-          .rest('/items', gateway === routed ? { timeoutMs: 8000 } : { connectionId: gateway, timeoutMs: 8000 })
+      gws.map(gateway =>
+        restWithTimeout(
+          ctx.rest('/items', gateway === routed ? { timeoutMs: 8000 } : { connectionId: gateway, timeoutMs: 8000 }),
+          timeoutMs
+        )
           .then(r => {
             noteFeed(gateway, r && r.feed)
-            return {
+            const ans = {
               gateway,
               profile: r && r.profile,
               items: r && r.items,
@@ -1206,26 +1259,24 @@ export function createStore(ctx) {
               social_sessions: Array.isArray(r && r.social_sessions) ? r.social_sessions : [],
               failed: false
             }
+            if ((shownGen.get(gateway) || 0) <= pass) {
+              shownGen.set(gateway, pass)
+              resolvedByGw.set(gateway, ans)
+              if (gws.length > 1 && resolvedByGw.size < gws.length) commitPartial()
+            }
+            return ans
           })
-          .catch(() => ({ gateway, items: [], asks: [], asks_ok: false, social_sessions: [], failed: true }))
+          .catch(() => {
+            const ans = { gateway, items: [], asks: [], asks_ok: false, social_sessions: [], failed: true }
+            resolvedByGw.set(gateway, ans)
+            return ans
+          })
       )
     )
       .then(async answers => {
-        const cur = $items.get()
-        const curAsks = $asks.get()
-        const curSocial = $socialSessions.get()
         const curHealth = $asksHealthy.get()
         answers = answers.map(a => {
-          if ((shownGen.get(a.gateway) || 0) > pass) {
-            return {
-              gateway: a.gateway,
-              items: cur.filter(i => !i.hub && i.gateway === a.gateway),
-              asks: curAsks.filter(x => x.gateway === a.gateway),
-              asks_ok: !!curHealth[a.gateway],
-              social_sessions: curSocial.filter(s => s.gateway === a.gateway),
-              failed: false
-            }
-          }
+          if ((shownGen.get(a.gateway) || 0) > pass) return snapshotAnswer(a.gateway)
           if (!a.failed) shownGen.set(a.gateway, pass)
           return a
         })
@@ -2135,20 +2186,36 @@ export function Section({ store }) {
   const focused = useValue(host.state.focusedStoredSessionId)
   const [visible, setVisible] = useState(FIRST)
 
-  // Preserve exact legacy behavior when asks & socialSessions are empty.
+  // Preserve exact legacy behavior when asks & socialSessions are empty, while keeping Open Attention Inbox reachable.
   if (!asks.length && !socialSessions.length) {
     if (!items.length) {
       return jsx(SidebarSection, {
         label: 'Inbox',
         open,
         onToggle: () => store.setOpen(!open),
-        children: jsx(SidebarSectionRow, {
-          label: 'Nothing to review',
-          muted: true,
-          icon: 'inbox',
-          tip: 'Hermes posts proposals of work here (inbox_post)',
-          onSelect: () => void store.refresh()
-        })
+        children: [
+          jsx(
+            SidebarSectionRow,
+            {
+              label: 'Open Attention Inbox',
+              icon: 'inbox',
+              meta: '0 total',
+              tip: 'Open full-page Unified Attention Inbox (/attention)',
+              onSelect: () => host.navigate?.(ATTENTION_PATH)
+            },
+            'open-attention-inbox'
+          ),
+          jsx(
+            SidebarSectionRow,
+            {
+              label: 'Nothing to review',
+              muted: true,
+              tip: 'Hermes posts proposals of work here (inbox_post)',
+              onSelect: () => void store.refresh()
+            },
+            'inbox-empty'
+          )
+        ]
       })
     }
     const unread = items.filter(i => i.unread).length

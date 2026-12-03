@@ -765,5 +765,48 @@ test('signal hygiene: cross-gateway global dedup and clean non-repetitive open a
   const send1Btns = all(cardTree, n => n && n.type === 'button' && /Send option 1/.test(text(n)))
   assert.equal(send1Btns.length, 1, 'primary Send option 1 button must appear once, not twice')
 
+  // Section keeps Open Attention Inbox reachable even at 0 items (e.g. when sidebar.nav is hidden)
+  const navCalls = []
+  host.navigate = p => navCalls.push(p)
+  host.state.focusedStoredSessionId = host.state.focusedStoredSessionId || { get: () => null }
+  store.$items.set([])
+  store.$asks.set([])
+  store.$socialSessions.set([])
+  const emptySec = render(m.Section({ store }))
+  const openRow = all(emptySec, n => n.type === 'SidebarSectionRow' && n.props?.label === 'Open Attention Inbox')[0]
+  assert.ok(openRow, 'Open Attention Inbox row must render even when empty')
+  openRow.props.onSelect()
+  assert.deepEqual(navCalls, ['/attention'])
+
+  // Progressive refresh(): fast gateway publishes immediately without waiting for slow/hung secondary gateways
+  host.activeConnectionId = () => 'fast-gw'
+  host.state.gateways = { get: () => [{ id: 'fast-gw', kind: 'ssh' }, { id: 'hung-gw', kind: 'ssh' }] }
+  let releaseHung
+  const progStore = m.createStore({
+    refreshTimeoutMs: 60,
+    rest: (path, opts = {}) => {
+      if (path === '/items' && opts.connectionId === 'hung-gw') {
+        return new Promise(r => { releaseHung = r }) // never settles within timeoutMs
+      }
+      if (path === '/items') {
+        return Promise.resolve({
+          items: [{ session_id: 'fast-dm', key: 'x-dm:fast', type: 'x-dm', title: 'Fast DM', updated_at: 10 }],
+          asks: [{ ask_id: 'ask-fast', title: 'Fast decision', created_at: 20 }],
+          asks_ok: true,
+          social_sessions: []
+        })
+      }
+      return Promise.resolve({ ok: true })
+    }
+  })
+  const refPromise = progStore.refresh()
+  await sleep(15)
+  assert.equal(progStore.$attention.get().length, 2, 'fast gateway asks+items appear immediately before slow gateway finishes')
+  await refPromise
+  assert.equal(progStore.$asksHealthy.get()['fast-gw'], true)
+  assert.equal(progStore.$asksHealthy.get()['hung-gw'], false)
+  releaseHung?.({ items: [] })
+  progStore.dispose()
+
   store.dispose()
 })
