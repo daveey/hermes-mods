@@ -97,6 +97,23 @@ def _load_pins():
 _pins = _load_pins()
 
 
+def _storage_bridge():
+    # Resolve symlinked plugin paths; do not depend on another plugin being enabled.
+    import importlib.util
+    from pathlib import Path
+    path = Path(__file__).resolve().parents[1] / 'throughput' / 'sqlite_cp.py'
+    spec = importlib.util.spec_from_file_location('_account_usage_sqlite_cp', path)
+    if spec is None or spec.loader is None:
+        raise ImportError('Cannot load CP store adapter: ' + str(path))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+_storage = _storage_bridge()
+
+
+
 def audited_digests(value):
     """A pin is one audited sha256 or a non-empty list of them (one per audited core
     version, so mixed-core rollouts keep working). Anything else is None: fail closed."""
@@ -317,7 +334,6 @@ class PendingStore:
     def __init__(self, path):
         from pathlib import Path
         self.path = Path(path)
-        self.path.parent.mkdir(parents=True, exist_ok=True)
         from contextlib import closing
         with closing(self._connection()) as db, db:
             db.execute('''CREATE TABLE IF NOT EXISTS selection (
@@ -327,7 +343,11 @@ class PendingStore:
 
     def _connection(self):
         import sqlite3
-        db = sqlite3.connect(self.path, timeout=10)
+        db = _storage.open_store(self.path, 'account_usage_selection.sqlite3',
+                                 'HERMES_AURORA_ACCOUNT_USAGE', 'account_usage')
+        if db is None:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            db = sqlite3.connect(self.path, timeout=10)
         db.row_factory = sqlite3.Row
         return db
 

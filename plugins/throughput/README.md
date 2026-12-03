@@ -3,6 +3,46 @@
 Per-minute tokens, sessions and cards for each gateway, shown by the Desktop throughput chip and panel
 (`desktop-plugins/throughput`).
 
+## Aurora auxiliary ledger
+
+On an Aurora-primary live home, `value.sqlite` is a legacy filename only:
+`ValueStore` uses the CP `throughput_value` schema, including events, item
+metadata and calibration examples. Multi-statement overrides are transactional;
+a transaction-scoped advisory lock preserves SQLite's cross-process write
+serialization. Unreachable CP or missing credentials fails closed, never to SQLite.
+Non-live fixture paths remain SQLite even with a feature flag set.
+Configuration is environment, then `aurora-cp.env`, then `.env`;
+`HERMES_AURORA_VALUE=0` is an explicit operator opt-out.
+The adapter reuses `user-steps/pg_bridge.py` from the same source checkout;
+that plugin need not be enabled. Series already uses CP auxiliary throughput
+stores; its primary flag and URL now also resolve from `aurora-cp.env`.
+
+After CP migration `020_throughput_accounts.sql` is deployed, backfill the
+three auxiliary stores with the same tool (run a dry-run BEFORE `--commit`):
+
+```sh
+python plugins/throughput/migrate_aux_sqlite.py --home "$HERMES_HOME" --store value
+python plugins/throughput/migrate_aux_sqlite.py --home "$HERMES_HOME" --store value --commit
+# Repeat with --store selection and --store pacing.
+```
+
+The default dry-run performs `INSERT ... ON CONFLICT DO NOTHING` and key/count
+checks inside a transaction that is rolled back. A committed retry is idempotent
+and never overwrites live rows. Pacing archives preserve SQLite rowids (including
+duplicate readings); source partitions distinguish the default home from profiles.
+After loading the new plugin code, re-backfill, read committed counts/keys back,
+and record main DB/WAL mtimes. Require 24 hours with no writes before moving
+SQLite and its sidecars into a dated quarantine directory; retain it 14 days.
+The tool does not move or delete files. `series.sqlite` retirement additionally
+requires checking retained-window coverage against CP `aux_throughput_minutes`;
+its older expired samples need not be present in an actively pruned series.
+
+Tests: `tests/test_value_aurora.py` pins CP failure, live-path gating, env-file
+selection, and optional end-to-end business semantics/backfill/competing-client
+proofs. For the latter, set `HERMES_AUX_TEST_CP_URL` to a disposable loopback CP
+on a nonproduction port with a disposable PostgreSQL DB and token `fixture`.
+Default test execution uses a dead loopback port, never live Aurora.
+
 ## Data
 
 | Series | Source | Attributed to |
