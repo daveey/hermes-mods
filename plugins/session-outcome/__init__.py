@@ -347,6 +347,29 @@ def _lineage(session_id: str, db: Optional[Path] = None) -> list[str]:
     """[session_id, parent, grandparent, ...] following only compression hops (newest first)."""
     if not session_id:
         return []
+    if db is None:
+        try:
+            from hermes_cli import aurora_sessions as _as  # type: ignore
+
+            if _as.is_aurora_primary_enabled():
+                out = [session_id]
+                try:
+                    cur = session_id
+                    row = _as.get_session(cur)
+                    for _ in range(24):
+                        parent = row.get("parent_session_id") if isinstance(row, dict) else None
+                        if not parent or parent in out:
+                            break
+                        prow = _as.get_session(parent)
+                        if not isinstance(prow, dict) or "compress" not in str(prow.get("end_reason") or "").lower():
+                            break
+                        out.append(parent)
+                        cur, row = parent, prow
+                except Exception:
+                    pass
+                return out
+        except Exception:
+            pass
     db_path = db or (_hermes_home() / "state.db")
     if not db_path.is_file():
         return [session_id]
@@ -1247,6 +1270,66 @@ def _message_text(content: Any) -> str:
     return _text(content)
 
 
+def _match_user_request(rows) -> str:
+    for content, kind, metadata in rows:
+        if isinstance(metadata, str):
+            try:
+                metadata = json.loads(metadata)
+            except (ValueError, TypeError):
+                metadata = None
+        if isinstance(metadata, dict) and (metadata.get("completion_note") or
+                (kind == "kanban_notice" and metadata.get("outcome_informational") is True)):
+            continue
+        text = _message_text(content).strip()
+        if (not text or TAG in text or (kind or "") == "auto_continue"
+                or text.startswith(RECOVERY_PREFIXES)):
+            continue
+        if (kind or "") == "kanban_notice":
+            # A notice newer than any real message started this turn: the reply answers the notice.
+            # Judged against an older, already-answered question instead, a finished report got NO
+            # every time (and still NO with both shown), flipping the chat to unresolved{no_summary}.
+            return (NOTICE_PREFIX + text)[:REQUEST_CHARS]
+        if (kind or "") not in _SYNTHETIC_KINDS:
+            return text[:REQUEST_CHARS]
+    return ""
+
+
+def _aurora_last_request(_as: Any, session_id: str, reply: Optional[str], pending: bool) -> str:
+    ids = _lineage(session_id) or [session_id]
+    cache: dict[str, list[dict[str, Any]]] = {}
+
+    def _msgs(sid: str) -> list[dict[str, Any]]:
+        if sid not in cache:
+            resp = _as.get_messages(sid, include_ancestors=False, order="latest", limit=200)
+            raw = resp.get("messages") if isinstance(resp, dict) else (resp if isinstance(resp, list) else [])
+            active_rows = [m for m in (raw or ()) if isinstance(m, dict) and m.get("active", 1)]
+            active_rows.sort(key=lambda m: int(m.get("id") or 0), reverse=True)
+            cache[sid] = active_rows
+        return cache[sid]
+
+    boundary = None
+    if reply is not None and not pending:
+        for index, sid in enumerate(ids):
+            last = next((m for m in _msgs(sid) if m.get("role") == "assistant"), None)
+            if last is not None:
+                if _message_text(last.get("content")) == _message_text(reply):
+                    boundary = (index, int(last.get("id") or 0))
+                break
+    for index, sid in enumerate(ids):
+        if boundary is not None and index < boundary[0]:
+            continue
+        rows = [
+            (m.get("content"), m.get("display_kind"), m.get("display_metadata"))
+            for m in _msgs(sid)
+            if m.get("role") == "user"
+            and (boundary is None or index != boundary[0] or int(m.get("id") or 0) < boundary[1])
+        ]
+        matched = _match_user_request(rows)
+        if matched:
+            return matched
+    return ""
+
+
 def _last_request(session_id: str, reply: Optional[str] = None, *, pending: bool = False) -> str:
     """The request answered by ``reply``, not a later notice appended without a turn.
 
@@ -1257,6 +1340,14 @@ def _last_request(session_id: str, reply: Optional[str] = None, *, pending: bool
     if not session_id:
         return ""
     try:
+        try:
+            from hermes_cli import aurora_sessions as _as  # type: ignore
+
+            aurora_enabled = bool(_as.is_aurora_primary_enabled())
+        except ImportError:
+            aurora_enabled = False
+        if aurora_enabled:
+            return _aurora_last_request(_as, session_id, reply, pending)
         db_path = _hermes_home() / "state.db"
         if not db_path.is_file():
             return ""
@@ -1283,26 +1374,9 @@ def _last_request(session_id: str, reply: Optional[str] = None, *, pending: bool
                 params = (sid, boundary[1]) if bound else (sid,)
                 rows = c.execute(f"select content, {kind_col}, {meta_col} from messages "
                                  "where session_id=? and role='user'" + active + bound + " order by id desc", params)
-                for content, kind, metadata in rows:
-                    if isinstance(metadata, str):
-                        try:
-                            metadata = json.loads(metadata)
-                        except (ValueError, TypeError):
-                            metadata = None
-                    if isinstance(metadata, dict) and (metadata.get("completion_note") or
-                            (kind == "kanban_notice" and metadata.get("outcome_informational") is True)):
-                        continue
-                    text = _message_text(content).strip()
-                    if (not text or TAG in text or (kind or "") == "auto_continue"
-                            or text.startswith(RECOVERY_PREFIXES)):
-                        continue
-                    if (kind or "") == "kanban_notice":
-                        # A notice newer than any real message started this turn: the reply answers the notice.
-                        # Judged against an older, already-answered question instead, a finished report got NO
-                        # every time (and still NO with both shown), flipping the chat to unresolved{no_summary}.
-                        return (NOTICE_PREFIX + text)[:REQUEST_CHARS]
-                    if (kind or "") not in _SYNTHETIC_KINDS:
-                        return text[:REQUEST_CHARS]
+                matched = _match_user_request(rows)
+                if matched:
+                    return matched
         finally:
             c.close()
     except Exception:

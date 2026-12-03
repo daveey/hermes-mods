@@ -23,6 +23,26 @@ def home():
 
 def root(session):
     """Follow only compression parents, with read errors propagated (never empty)."""
+    try:
+        from hermes_cli import aurora_sessions as _as  # type: ignore
+        aurora_enabled = bool(_as.is_aurora_primary_enabled())
+    except ImportError:
+        aurora_enabled = False
+    if aurora_enabled:
+        seen = {session}
+        for _ in range(64):
+            row = _as.get_session(session)
+            parent_id = row.get('parent_session_id') if isinstance(row, dict) else None
+            if not parent_id:
+                return session
+            parent = _as.get_session(parent_id)
+            if not isinstance(parent, dict) or 'compress' not in str(parent.get('end_reason') or '').lower():
+                return session
+            if parent_id in seen:
+                raise ValueError('cyclic compression lineage')
+            session = parent_id
+            seen.add(session)
+        raise ValueError('compression lineage exceeds bound')
     db = home() / 'state.db'
     if not db.exists():
         return session

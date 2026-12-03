@@ -146,8 +146,28 @@ _TRUTHY = frozenset({"1", "true", "yes", "on"})
 _FALSY = frozenset({"0", "false", "no", "off"})
 
 
-def _is_aurora_primary() -> bool:
-    return os.environ.get("HERMES_AURORA_PRIMARY", "").strip().lower() in _TRUTHY
+def _read_aurora_cp_env(root: Optional[Path]) -> dict[str, str]:
+    if root is None:
+        return {}
+    guard = _aurora_guard()
+    allow_env = (
+        guard["env_files_allowed_under_pytest"](root, filenames=("aurora-cp.env",))
+        if guard["pytest_live_aurora_blocked"]()
+        else True
+    )
+    if not allow_env:
+        return {}
+    return guard["read_env_file"](Path(root) / "aurora-cp.env")
+
+
+def _is_aurora_primary(root: Optional[Path] = None) -> bool:
+    explicit = os.environ.get("HERMES_AURORA_PRIMARY", "").strip().lower()
+    if explicit in _FALSY:
+        return False
+    if explicit in _TRUTHY:
+        return True
+    cp_env = _read_aurora_cp_env(root)
+    return cp_env.get("HERMES_AURORA_PRIMARY", "").strip().lower() in _TRUTHY
 
 
 def _aurora_cards_config(root: Path) -> Optional[tuple[str, str]]:
@@ -158,33 +178,28 @@ def _aurora_cards_config(root: Path) -> Optional[tuple[str, str]]:
     explicit_tp = os.environ.get("HERMES_AURORA_THROUGHPUT", "").strip().lower()
     if explicit_tp in _FALSY:
         return None
-    if (
-        not _is_aurora_primary()
-        and os.environ.get("HERMES_AURORA_KANBAN", "").strip().lower() not in _TRUTHY
-    ):
+    cp_env = _read_aurora_cp_env(root)
+    kanban_env = (
+        os.environ.get("HERMES_AURORA_KANBAN", "").strip().lower()
+        or cp_env.get("HERMES_AURORA_KANBAN", "").strip().lower()
+    )
+    if not _is_aurora_primary(root) and kanban_env not in _TRUTHY:
         return None
     cp_url = (
         os.environ.get("HERMES_AURORA_CP_URL", "").strip()
+        or os.environ.get("HERMES_CONTROL_PLANE_URL", "").strip()
+        or cp_env.get("HERMES_AURORA_CP_URL", "").strip()
+        or cp_env.get("HERMES_CONTROL_PLANE_URL", "").strip()
         or "http://127.0.0.1:8780"
     ).rstrip("/")
     token = (
         os.environ.get("HERMES_AURORA_CP_TOKEN", "").strip()
         or os.environ.get("HERMES_CP_API_TOKEN", "").strip()
         or os.environ.get("HERMES_CONTROL_PLANE_TOKEN", "").strip()
+        or cp_env.get("HERMES_AURORA_CP_TOKEN", "").strip()
+        or cp_env.get("HERMES_CP_API_TOKEN", "").strip()
+        or cp_env.get("HERMES_CONTROL_PLANE_TOKEN", "").strip()
     )
-    if not token:
-        guard = _aurora_guard()
-        allow_env = (
-            guard["env_files_allowed_under_pytest"](root, filenames=("aurora-cp.env",))
-            if guard["pytest_live_aurora_blocked"]()
-            else True
-        )
-        cp_env = _read_env_file(root / "aurora-cp.env") if allow_env else {}
-        token = (
-            cp_env.get("HERMES_AURORA_CP_TOKEN", "")
-            or cp_env.get("HERMES_CP_API_TOKEN", "")
-            or cp_env.get("HERMES_CONTROL_PLANE_TOKEN", "")
-        )
     return cp_url, token
 
 
@@ -198,7 +213,7 @@ def _classify_aurora_gw(name: Optional[str], known: Optional[set[str]] = None) -
 
 
 def replica_paths(root: Path) -> list[Path]:
-    if _is_aurora_primary():
+    if _is_aurora_primary(root):
         return []
     try:
         from hermes_cli import kanban_db
@@ -424,7 +439,7 @@ class Cards:
                 try:
                     return self._build_aurora(aurora[0], aurora[1], now, known)
                 except Exception:
-                    if _is_aurora_primary():
+                    if _is_aurora_primary(self.root):
                         raise
                     pass
         since = now - RETENTION_S

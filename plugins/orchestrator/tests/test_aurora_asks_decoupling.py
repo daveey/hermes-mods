@@ -41,6 +41,17 @@ class _FakeAuroraServer:
                     self.end_headers()
                     self.wfile.write(raw)
                     return
+                if parsed.path == '/v1/sessions':
+                    raw = json.dumps({
+                        'sessions': outer.sessions_payload,
+                        'total': len(outer.sessions_payload),
+                    }).encode('utf-8')
+                    self.send_response(200)
+                    self.send_header('Content-Type', 'application/json')
+                    self.send_header('Content-Length', str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+                    return
                 self.send_response(404)
                 self.end_headers()
 
@@ -136,3 +147,50 @@ def test_read_requests_returns_empty_when_aurora_not_configured(monkeypatch, tmp
 
     panel = {'bundles': {'chat-2': {'bundle': {'session': 'chat-2', 'lineage': ['chat-2'], 'tasks': []}}}}
     assert api.read_requests(panel) == {'chat-2': []}
+
+
+def test_read_inventory_and_sync_use_aurora_when_primary_without_hub_sync(monkeypatch, tmp_path):
+    outcome = {
+        'status': {
+            'status_version': 1,
+            'revision': 1,
+            'generation': 1,
+            'identity': {'gateway': 'hub', 'profile': 'default', 'session_id': 'chat-inv-1', 'owner_epoch': 'e'},
+            'kind': 'running',
+            'coverage': {'state': 'complete', 'reasons': []},
+            'presentation': {'stripe': 'none', 'reason_codes': []},
+        }
+    }
+    server = _FakeAuroraServer([
+        {
+            'id': 'chat-inv-1',
+            'profile_name': 'default',
+            'title': 'Aurora session',
+            'outcome': outcome,
+        }
+    ])
+    try:
+        monkeypatch.setenv('HERMES_HOME', str(tmp_path))
+        monkeypatch.setenv('HERMES_AURORA_PRIMARY', '1')
+        monkeypatch.setenv('HERMES_AURORA_CP_URL', server.url)
+        monkeypatch.delenv('HERMES_CONTROL_PLANE_TOKEN', raising=False)
+        monkeypatch.setattr(api, 'producer', lambda name: (_ for _ in ()).throw(AssertionError(f'unexpected producer({name})')))
+
+        inv = asyncio.run(api.read_inventory())
+        assert inv['available'] is True
+        assert inv['inventory_scope'] == 'aurora'
+        assert api.inventory_complete(inv) is True
+        rows = api.canonical_inventory_rows(inv)
+        assert len(rows) == 1
+        assert rows[0]['session_id'] == 'chat-inv-1'
+        assert rows[0]['state'] == 'running'
+
+        sync = asyncio.run(api.read_sync())
+        assert sync['available'] is True
+        assert sync['mode'] == 'aurora'
+    finally:
+        server.close()
+
+    # Fails closed when Aurora CP is unreachable.
+    with pytest.raises(RuntimeError, match='sync status unavailable'):
+        asyncio.run(api.read_sync())

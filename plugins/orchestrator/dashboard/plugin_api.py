@@ -231,8 +231,77 @@ INVENTORY_LIMIT = 5000
 INVENTORY_TIMEOUT = 2.0
 
 
+def _aurora_inventory_active():
+    try:
+        from hermes_cli import aurora_sessions as _as
+        if _as.is_aurora_primary_enabled():
+            return True
+    except Exception:
+        pass
+    aa = _aurora_asks()
+    fn = getattr(aa, 'is_aurora_primary', None)
+    return bool(callable(fn) and fn(home=home()))
+
+
+def _read_aurora_sessions_inventory(limit: int):
+    try:
+        from hermes_cli import aurora_sessions as _as
+        if _as.is_aurora_primary_enabled():
+            return _as.list_sessions(
+                profile_name='all',
+                archived='exclude',
+                limit=limit,
+                include_hidden=False,
+                full=False,
+            )
+    except ImportError:
+        pass
+    aa = _aurora_asks()
+    if aa is None:
+        raise RuntimeError('aurora session inventory unavailable')
+    client = aa.AuroraAsksClient(home=home())
+    data = client._request(
+        'GET',
+        '/v1/sessions',
+        query={'archived': 'exclude', 'limit': limit, 'include_hidden': 'false'},
+    )
+    return data if isinstance(data, dict) else {}
+
+
 async def read_inventory():
-    """Bounded canonical replica read; no direct or sibling-profile database access."""
+    """Bounded canonical replica read; reads Aurora CP when Aurora primary is active."""
+    if _aurora_inventory_active():
+        data = await asyncio.wait_for(
+            asyncio.to_thread(_read_aurora_sessions_inventory, INVENTORY_LIMIT),
+            timeout=INVENTORY_TIMEOUT,
+        )
+        default_gateway = _serving_gateway()
+        normalized = []
+        for item in (obj(data).get('sessions') or ()):
+            if not isinstance(item, dict):
+                continue
+            sid = item.get('id')
+            if not sid:
+                continue
+            profile = item.get('profile') or item.get('profile_name') or 'default'
+            outcome = item.get('outcome')
+            if isinstance(outcome, str):
+                try:
+                    outcome = json.loads(outcome)
+                except ValueError:
+                    outcome = None
+            identity = obj(obj(outcome).get('status')).get('identity')
+            gw = item.get('gateway') or obj(identity).get('gateway') or default_gateway
+            normalized.append({**item, 'id': sid, 'profile': profile, 'gateway': gw})
+        out = {
+            'available': True,
+            'sessions': normalized,
+            'inventory_scope': 'aurora',
+        }
+        total = obj(data).get('total')
+        if type(total) is int:
+            out['total'] = total
+        return out
     value = await asyncio.wait_for(producer('hub-sync').get_sessions(
         gateway=None, exclude=None, archived=0, limit=INVENTORY_LIMIT, projection='orchestrator'),
         timeout=INVENTORY_TIMEOUT)
@@ -281,6 +350,15 @@ def canonical_inventory_rows(value):
 
 
 async def read_sync():
+    if _aurora_inventory_active():
+        try:
+            await asyncio.wait_for(
+                asyncio.to_thread(_read_aurora_sessions_inventory, 1),
+                timeout=INVENTORY_TIMEOUT,
+            )
+        except Exception as exc:
+            raise RuntimeError('sync status unavailable') from exc
+        return {'available': True, 'mode': 'aurora', 'last_error': None, 'state': 'healthy'}
     value = await producer('hub-sync').get_status()
     if hasattr(value, 'body'):
         value = json.loads(value.body)
