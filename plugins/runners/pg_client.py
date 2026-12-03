@@ -9,10 +9,15 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import time
 from typing import Any, Optional
 import urllib.error
 import urllib.parse
 import urllib.request
+
+
+_TRANSIENT_HTTP_STATUSES = frozenset({502, 503, 504})
+_RETRY_DELAYS = (0.5, 1.5, 3.0)
 
 
 class CPHTTPError(RuntimeError):
@@ -180,17 +185,26 @@ class RunnersCPClient:
             data = json.dumps(payload, allow_nan=False).encode("utf-8")
             headers["Content-Type"] = "application/json"
         req = urllib.request.Request(url, data=data, headers=headers, method=method)
-        try:
-            with urllib.request.urlopen(req, timeout=timeout or self.timeout) as resp:
-                return json.loads(resp.read().decode("utf-8"))
-        except urllib.error.HTTPError as exc:
-            detail = ""
+        for attempt in range(len(_RETRY_DELAYS) + 1):
             try:
-                body = json.loads(exc.read().decode("utf-8"))
-                detail = body.get("detail", "")
-            except Exception:
-                detail = str(exc)
-            raise CPHTTPError(exc.code, detail) from exc
+                with urllib.request.urlopen(req, timeout=timeout or self.timeout) as resp:
+                    return json.loads(resp.read().decode("utf-8"))
+            except urllib.error.HTTPError as exc:
+                if exc.code in _TRANSIENT_HTTP_STATUSES and attempt < len(_RETRY_DELAYS):
+                    time.sleep(_RETRY_DELAYS[attempt])
+                    continue
+                detail = ""
+                try:
+                    body = json.loads(exc.read().decode("utf-8"))
+                    detail = body.get("detail", "")
+                except Exception:
+                    detail = str(exc)
+                raise CPHTTPError(exc.code, detail) from exc
+            except (urllib.error.URLError, TimeoutError, ConnectionError):
+                if attempt < len(_RETRY_DELAYS):
+                    time.sleep(_RETRY_DELAYS[attempt])
+                    continue
+                raise
 
     # --- cache & refresh ---
     def get_cache(

@@ -71,3 +71,69 @@ def test_flags_and_token_names_are_the_shared_helpers_not_a_copy(home):
     assert shared['TOKEN_KEYS'] == ('HERMES_AURORA_CP_TOKEN', 'HERMES_CP_API_TOKEN', 'HERMES_CONTROL_PLANE_TOKEN')
     for name in ('_TRUTHY', '_FALSY', '_DEFAULT_CP_URL', '_read_env_file', '_ENV_FILE_CACHE'):
         assert not hasattr(pg_client, name), name
+
+
+def test_request_retries_transient_connection_refused_and_503(monkeypatch):
+    import io
+    import json
+    import urllib.error
+    import urllib.request
+
+    sleeps = []
+    monkeypatch.setattr(pg_client.time, 'sleep', sleeps.append)
+
+    class _Resp:
+        def __init__(self, payload):
+            self._payload = payload
+
+        def read(self):
+            return json.dumps(self._payload).encode('utf-8')
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    attempts = []
+
+    def fake_urlopen(req, timeout=None):
+        attempts.append(req.full_url)
+        if len(attempts) == 1:
+            raise urllib.error.URLError(ConnectionRefusedError(111, 'Connection refused'))
+        if len(attempts) == 2:
+            raise urllib.error.HTTPError(
+                req.full_url, 503, 'Service Unavailable', hdrs={}, fp=io.BytesIO(b'{"detail":"restarting"}')
+            )
+        return _Resp({'ok': True})
+
+    monkeypatch.setattr(urllib.request, 'urlopen', fake_urlopen)
+    client = pg_client.RunnersCPClient('http://cp.invalid:8780', 'tok', 'default')
+    assert client.request('GET', '/v1/stores/runners/health') == {'ok': True}
+    assert len(attempts) == 3
+    assert sleeps == list(pg_client._RETRY_DELAYS[:2])
+
+
+def test_request_does_not_retry_non_transient_http_400(monkeypatch):
+    import io
+    import urllib.error
+    import urllib.request
+
+    sleeps = []
+    monkeypatch.setattr(pg_client.time, 'sleep', sleeps.append)
+    calls = 0
+
+    def fake_urlopen(req, timeout=None):
+        nonlocal calls
+        calls += 1
+        raise urllib.error.HTTPError(
+            req.full_url, 400, 'Bad Request', hdrs={}, fp=io.BytesIO(b'{"detail":"bad"}')
+        )
+
+    monkeypatch.setattr(urllib.request, 'urlopen', fake_urlopen)
+    client = pg_client.RunnersCPClient('http://cp.invalid:8780', 'tok', 'default')
+    with pytest.raises(pg_client.CPHTTPError) as excinfo:
+        client.request('POST', '/v1/stores/runners/repairs/records/query', payload={})
+    assert excinfo.value.status == 400
+    assert calls == 1
+    assert sleeps == []
