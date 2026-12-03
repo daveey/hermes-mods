@@ -3,8 +3,11 @@
 Date is receiver UTC, not the deliberately patched producer clock. No historical
 fixture bypass is used in these tests.
 """
+import copy
 import importlib
 import json
+import logging
+import queue
 import time
 from pathlib import Path
 from email.utils import formatdate
@@ -112,15 +115,318 @@ def test_receiver_clock_bounds_and_authenticated_no_retry_head(age, allowed):
     assert len(calls) == 1
 
 
-@pytest.mark.parametrize('date', ['', 'invalid', 'Thu, 03 Dec 2026 00:00:00', 'Thu, 03 Dec 2026 00:00:00 GMT, Thu, 03 Dec 2026 00:00:00 GMT'])
-def test_receiver_clock_missing_naive_ambiguous_date_refused(date):
-    class Response:
-        status = 200
-        headers = date_headers(date)
-        def __enter__(self): return self
-        def __exit__(self, *args): pass
-    assert not exporter._receiver_clock_allows(SimpleNamespace(open=lambda *a, **k: Response()),
-        'http://example.com/v1/metrics', {}, {'resourceMetrics': []})
+# ---- refusal matrix: unit (_receiver_clock_allows) and actual worker (_run) ----
+
+RECEIVER = 1800000000
+URL = 'http://example.com/v1/metrics'
+GOOD = RECEIVER - 10
+BOUNDARY = (RECEIVER - 120, RECEIVER + 5)    # inclusive edges the receiver admits
+BAD = (RECEIVER - 121, RECEIVER + 6)         # one second outside each edge
+
+
+class Clock:
+    def __init__(self):
+        self.now = 1000.0
+    def monotonic(self):
+        return self.now
+
+
+class Response:
+    def __init__(self, status=200, dates=(), body=b''):
+        self.status = status
+        self.headers = HTTPMessage()
+        for value in dates:
+            self.headers['Date'] = value  # HTTPMessage keeps separate headers
+        self.body = body
+    def __enter__(self): return self
+    def __exit__(self, *args): pass
+    def read(self, size=-1): return self.body[:size]
+
+
+class FakeOpener:
+    """Scripted receiver: HEAD answers with the given status/Date after `rtt` fake seconds."""
+    def __init__(self, clock, *, status=200, dates=None, rtt=0.0):
+        self.clock, self.status, self.rtt = clock, status, rtt
+        self.dates = [formatdate(RECEIVER, usegmt=True)] if dates is None else dates
+        self.requests = []
+    def open(self, request, timeout=None):
+        self.requests.append(request)
+        if request.get_method() == 'HEAD':
+            self.clock.now += self.rtt
+            return Response(self.status, self.dates)
+        return Response(200, [])
+    @property
+    def heads(self):
+        return [r for r in self.requests if r.get_method() == 'HEAD']
+    @property
+    def posts(self):
+        return [r for r in self.requests if r.get_method() == 'POST']
+
+
+def at_nano(at):
+    return {'timeUnixNano': str(int(at * 10**9))}
+
+
+def gauge(*stamps):
+    return {'name': 'g', 'gauge': {'dataPoints': [at_nano(a) for a in stamps]}}
+
+
+def exponential(*stamps):
+    return {'name': 'e', 'exponentialHistogram': {'dataPoints': [at_nano(a) for a in stamps]}}
+
+
+def explicit(*stamps):
+    return {'name': 'h', 'histogram': {'dataPoints': [at_nano(a) for a in stamps]}}
+
+
+def envelope(*scopes, resources=None):
+    """One resource with one scope per metric-list, unless whole resources are given."""
+    if resources is None:
+        resources = [[list(scope) for scope in scopes]]
+    return {'resourceMetrics': [{'scopeMetrics': [{'metrics': metrics} for metrics in scopes_]}
+                                for scopes_ in resources]}
+
+
+def stamps_of(body):
+    return [int(p['timeUnixNano']) / 1e9 for r in body['resourceMetrics'] for s in r['scopeMetrics']
+            for m in s['metrics'] for kind in ('gauge', 'histogram', 'exponentialHistogram') if kind in m
+            for p in m[kind]['dataPoints']]
+
+
+@pytest.fixture
+def clock(monkeypatch):
+    fake = Clock()
+    monkeypatch.setattr(exporter, 'time', SimpleNamespace(monotonic=fake.monotonic))
+    return fake
+
+
+def allows(clock, envelope_, **kwargs):
+    opener = FakeOpener(clock, **kwargs)
+    result = exporter._receiver_clock_allows(opener, URL, {'Authorization': 'Bearer t'}, envelope_)
+    assert len(opener.heads) == 1 and len(opener.requests) == 1  # exactly one probe, never a POST
+    return result
+
+
+class Stop(BaseException):
+    """Escapes _run's `except Exception`; raised by the test-local queue when drained."""
+
+
+class OneShotQueue(queue.Queue):
+    def get(self, block=True, timeout=None):
+        try:
+            return super().get(block=False)
+        except queue.Empty:
+            raise Stop from None
+
+
+@pytest.fixture
+def worker(monkeypatch, clock, caplog):
+    """Run the actual synchronous _run against a private queue and scripted opener.
+
+    The module's global queue/worker are replaced, so no thread starts, nothing
+    can block, and nothing reaches the network.
+    """
+    local = OneShotQueue(maxsize=32)
+    monkeypatch.setattr(exporter, '_queue', local)
+    monkeypatch.setattr(exporter, '_worker', SimpleNamespace(is_alive=lambda: True))
+    caplog.set_level(logging.WARNING, logger=exporter._LOG.name)
+
+    def run(opener, body, url=URL):
+        monkeypatch.setattr(exporter, 'build_opener', lambda *args, **kwargs: opener)
+        local.put_nowait((url, body, ''))
+        with pytest.raises(Stop):
+            exporter._run()
+        assert local.unfinished_tasks == 0  # task_done ran: join() could never hang
+        return [r for r in caplog.records if r.levelno >= logging.WARNING and r.name == exporter._LOG.name]
+    return run
+
+
+def as_body(envelope_):
+    return json.dumps(envelope_, separators=(',', ':')).encode()
+
+
+GOOD_ENVELOPE = envelope([gauge(GOOD)])
+DATE = formatdate(RECEIVER, usegmt=True)
+
+DATE_REFUSALS = {
+    'missing': [],
+    'empty': [''],
+    'invalid': ['invalid'],
+    'naive-no-zone': [DATE.removesuffix(' GMT')],
+    'naive-minus-zero': [formatdate(RECEIVER)],  # RFC 2822 "-0000": unknown zone, parses naive
+    'no-comma': [DATE.split(', ', 1)[1]],
+    'comma-joined': [DATE + ', ' + DATE],
+    'comma-joined-conflicting': [DATE + ', ' + formatdate(RECEIVER - 86400, usegmt=True)],
+    # Each still parses to an aware UTC datetime, so only the one-comma rule refuses it.
+    'extra-comma-after-weekday': [DATE.replace(', ', ',, ', 1)],
+    'extra-comma-before-zone': [DATE.replace(' GMT', ', GMT')],
+    'trailing-comma': [DATE + ' ,'],
+    'two-headers': [DATE, DATE],
+    'two-headers-conflicting': [DATE, formatdate(RECEIVER - 86400, usegmt=True)],
+}
+
+
+def test_refusal_cases_have_in_range_point_so_only_the_defect_can_refuse(clock):
+    # Guard against vacuity: the envelope is non-empty, in range, and a clean Date admits it.
+    assert stamps_of(GOOD_ENVELOPE) and all(BOUNDARY[0] <= at <= BOUNDARY[1] for at in stamps_of(GOOD_ENVELOPE))
+    assert allows(clock, GOOD_ENVELOPE, dates=[DATE]) is True
+
+
+@pytest.mark.parametrize('dates', DATE_REFUSALS.values(), ids=DATE_REFUSALS)
+def test_receiver_clock_missing_naive_ambiguous_date_refused(clock, dates):
+    assert allows(clock, GOOD_ENVELOPE, dates=dates) is False
+
+
+@pytest.mark.parametrize('status', [201, 202, 204, 206, 301, 404, 500, 503])
+def test_receiver_clock_non_200_refused_despite_valid_date_and_point(clock, status):
+    assert allows(clock, GOOD_ENVELOPE, status=status, dates=[DATE]) is False
+
+
+@pytest.mark.parametrize('rtt,allowed', [(0.0, True), (2.4, True), (2.5, True), (2.51, False), (10.0, False)])
+def test_receiver_clock_round_trip_over_two_and_a_half_seconds_refused(clock, rtt, allowed):
+    assert allows(clock, GOOD_ENVELOPE, dates=[DATE], rtt=rtt) is allowed
+
+
+@pytest.mark.parametrize('body', [
+    {'resourceMetrics': []},
+    {'resourceMetrics': [{'scopeMetrics': []}]},
+    {'resourceMetrics': [{'scopeMetrics': [{'metrics': []}]}]},
+    envelope([gauge()]),
+    envelope([gauge(), exponential(), explicit()]),
+], ids=['no-resources', 'no-scopes', 'no-metrics', 'no-points', 'no-points-every-kind'])
+def test_receiver_clock_empty_envelope_refused(clock, body):
+    assert stamps_of(body) == []
+    assert allows(clock, body, dates=[DATE]) is False
+
+
+def mixed_cases():
+    cases = {}
+    for label, bad in zip(('stale', 'future'), BAD):
+        cases[f'{label}-only-point'] = envelope([gauge(bad)])
+        cases[f'{label}-first-point'] = envelope([gauge(bad, GOOD, GOOD)])
+        cases[f'{label}-second-point'] = envelope([gauge(GOOD, bad)])
+        cases[f'{label}-last-of-many-points'] = envelope([gauge(GOOD, GOOD, GOOD, GOOD, bad)])
+        cases[f'{label}-later-gauge-metric'] = envelope([gauge(GOOD), gauge(bad)])
+        cases[f'{label}-exponential-after-gauge'] = envelope([gauge(GOOD), exponential(bad)])
+        cases[f'{label}-explicit-after-gauge'] = envelope([gauge(GOOD), explicit(bad)])
+        cases[f'{label}-explicit-after-exponential'] = envelope([exponential(GOOD), explicit(bad)])
+        cases[f'{label}-second-point-of-second-family'] = envelope([gauge(GOOD), exponential(GOOD, bad)])
+        cases[f'{label}-gauge-after-histograms'] = envelope([exponential(GOOD), explicit(GOOD), gauge(bad)])
+        cases[f'{label}-later-scope'] = envelope([gauge(GOOD)], [gauge(GOOD), exponential(bad)])
+        cases[f'{label}-later-resource'] = envelope(resources=[[[gauge(GOOD)]], [[exponential(GOOD)], [explicit(GOOD, bad)]]])
+    return cases
+
+
+MIXED = mixed_cases()
+
+
+def test_mixed_cases_are_otherwise_valid_and_each_has_one_bad_stamp(clock):
+    for name, body in MIXED.items():
+        bad = [at for at in stamps_of(body) if not BOUNDARY[0] <= at <= BOUNDARY[1]]
+        assert len(bad) == 1 and len(stamps_of(body)) >= 1, name
+        # Same shape with the bad stamp moved into range is admitted.
+        repaired = copy.deepcopy(body)
+        for resource in repaired['resourceMetrics']:
+            for scope in resource['scopeMetrics']:
+                for metric in scope['metrics']:
+                    for kind in ('gauge', 'histogram', 'exponentialHistogram'):
+                        for point in metric.get(kind, {}).get('dataPoints', []):
+                            point['timeUnixNano'] = str(GOOD * 10**9)
+        assert allows(clock, repaired, dates=[DATE]) is True, name
+
+
+@pytest.mark.parametrize('body', MIXED.values(), ids=MIXED)
+def test_receiver_clock_requires_every_point_in_every_family_in_range(clock, body):
+    assert allows(clock, body, dates=[DATE]) is False
+
+
+def test_receiver_clock_all_kinds_all_points_at_window_edges_admitted(clock):
+    low, high = BOUNDARY
+    body = envelope([gauge(low, GOOD, high), exponential(low, high), explicit(high, low)],
+                    [gauge(high), exponential(low)])
+    assert len(stamps_of(body)) == 9
+    assert allows(clock, body, dates=[DATE]) is True
+
+
+# Through the actual worker: refusals never POST, never reach VM, and warn once.
+
+def refusal_cases():
+    cases = {}
+    for name, dates in DATE_REFUSALS.items():
+        cases[f'date-{name}'] = dict(body=GOOD_ENVELOPE, dates=dates)
+    for status in (204, 500):
+        cases[f'status-{status}'] = dict(body=GOOD_ENVELOPE, status=status)
+    cases['rtt-2.51'] = dict(body=GOOD_ENVELOPE, rtt=2.51)
+    cases['empty-envelope'] = dict(body={'resourceMetrics': []})
+    cases['empty-points'] = dict(body=envelope([gauge(), exponential(), explicit()]))
+    for name, body in MIXED.items():
+        cases[f'mixed-{name}'] = dict(body=body)
+    return cases
+
+
+REFUSALS = refusal_cases()
+
+
+@pytest.mark.parametrize('case', REFUSALS.values(), ids=REFUSALS)
+def test_worker_refusal_sends_no_post_and_logs_refusal_warning(clock, worker, case):
+    opener = FakeOpener(clock, status=case.get('status', 200), dates=case.get('dates', [DATE]), rtt=case.get('rtt', 0.0))
+    warnings = worker(opener, as_body(case['body']))
+    assert len(opener.heads) == 1
+    assert opener.posts == []
+    assert [w.getMessage() for w in warnings] == [
+        'metric delivery refused: receiver clock unavailable or timestamp outside freshness bounds']
+
+
+def protobuf_of(envelope_):
+    return importlib.import_module(exporter.__package__ + '.otlp_metrics').encode(envelope_)
+
+
+def real_payload(at):
+    """First actual exporter JSON envelope for a histogram snapshot stamped at `at`."""
+    with patch.object(histogram.time, 'time_ns', return_value=at * 10**9):
+        _, snapshot = histogram.update(None, [('hermes_turn_stage_seconds', {'stage': 'work', 'host': 'h'}, 1.5)] * 5)
+    return json.loads(next(exporter._payloads(snapshot)))
+
+
+@pytest.mark.parametrize('rtt', [0.0, 2.5])
+def test_worker_admitted_snapshot_posts_exact_protobuf_without_warning(clock, worker, rtt):
+    payload = real_payload(GOOD)
+    assert stamps_of(payload) and all(BOUNDARY[0] <= at <= BOUNDARY[1] for at in stamps_of(payload))
+    opener = FakeOpener(clock, dates=[DATE], rtt=rtt)
+    assert worker(opener, as_body(payload)) == []
+    assert len(opener.heads) == 1 and len(opener.posts) == 1
+    post = opener.posts[0]
+    assert post.get_header('Content-type') == 'application/x-protobuf'
+    assert post.data == protobuf_of(payload)
+
+
+PREENCODED = {
+    'in-range-protobuf': lambda: protobuf_of(real_payload(GOOD)),
+    'stale-protobuf': lambda: protobuf_of(real_payload(BAD[0])),
+    'not-json': lambda: b'not json',
+    'json-list': lambda: b'[]',
+    'json-without-resource-metrics': lambda: b'{}',
+    'empty-body': lambda: b'',
+}
+
+
+@pytest.mark.parametrize('make_body', PREENCODED.values(), ids=PREENCODED)
+def test_worker_non_json_or_malformed_metrics_body_never_posts_and_warns(clock, worker, make_body):
+    body = make_body()
+    opener = FakeOpener(clock, dates=[DATE])
+    warnings = worker(opener, body)
+    assert opener.posts == []  # nothing pre-encoded or malformed bypasses admission
+    if not body.lstrip().startswith((b'{', b'[')):
+        assert opener.requests == []  # not even a clock probe: it is not a JSON envelope
+    assert [w.levelno for w in warnings] == [logging.WARNING]
+    assert warnings[0].getMessage() == 'OTLP delivery failed; snapshot discarded without retry'
+
+
+def test_worker_trace_url_is_not_receiver_clock_gated(clock, worker):
+    # Control: only /v1/metrics pays the HEAD probe; spans still POST directly.
+    opener = FakeOpener(clock, dates=[])
+    assert worker(opener, b'{"resourceSpans":[]}', url='http://example.com/v1/traces') == []
+    assert [r.get_method() for r in opener.requests] == ['POST']
 
 
 def test_separate_duplicate_http_date_headers_are_refused():

@@ -174,3 +174,30 @@ class Canonical(unittest.TestCase):
         self.assertEqual(len(snap[1]), canonical.MAX_SERIES)
         self.assertLess(len(canonical.encode(canonical.payload(snap))), 256 * 1024)
         self.assertEqual(3 * len(json.loads(raw)['metrics']) + 3, canonical.MAX_SERIES)
+
+    def test_maximum_utf8_names_fit_actual_canonical_queue_not_only_protobuf(self):
+        import sys
+        import types
+        exporter = importlib.import_module(pkg + '.exporter')
+        config = types.ModuleType('hermes_cli.config')
+        config.load_config = lambda: {'latency': {'otlp_export_ledger_window': True}}
+        for char in ('x', '\u00e9', '\U0001f600'):
+            names = list(canonical.SUPPORTED_METRICS) + [
+                str(i).zfill(4) + char * (508 // len(char.encode('utf-8')))
+                for i in range(canonical.MAX_METRICS - len(canonical.SUPPORTED_METRICS))]
+            rows = [(name, 'host', store_module._bucket(1000), 1) for name in names]
+            _, snap = canonical.update(None, rows, 0, UNTIL, UNTIL)
+            self.assertEqual(len(snap[1]), canonical.MAX_SERIES)
+            queued = []
+            def submit(url, body, token_file):
+                queued.append(body)
+                return len(body) <= exporter.MAX_PAYLOAD
+            with (patch.dict(sys.modules, {'hermes_cli.config': config}),
+                  patch.object(exporter, '_target', return_value=('http://collector/opentelemetry/v1/traces', '')),
+                  patch.object(canonical, 'snapshot', return_value=snap),
+                  patch.object(exporter, '_submit', side_effect=submit)):
+                self.assertTrue(exporter.export_canonical(self.store, UNTIL), char)
+            self.assertEqual(len(queued), 1)
+            self.assertLessEqual(len(queued[0]), exporter.MAX_PAYLOAD)
+            self.assertEqual(json.loads(queued[0]), canonical.payload(snap))
+            self.assertEqual(len(decode_gauges(canonical.encode(json.loads(queued[0])))[canonical.PREFIX + 'count']), 90)

@@ -314,7 +314,7 @@ def export_canonical(store, now):
             return False
         from . import canonical
         until = int(now // 60) * 60
-        body = json.dumps(canonical.payload(canonical.snapshot(store, until, now)), separators=(',', ':'), allow_nan=False).encode()
+        body = json.dumps(canonical.payload(canonical.snapshot(store, until, now)), ensure_ascii=False, separators=(',', ':'), allow_nan=False).encode()
         # One bounded queue item per complete snapshot; no partial chunk success.
         return _submit(endpoint, body, target[1])
     except Exception:
