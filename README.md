@@ -49,10 +49,8 @@ in Grafana/the browser, never in the URL. Existing chips and controls are unchan
 - **[Process safety](tools/process-safety/)**: Linux owned-session scheduling fault injection and an opt-in systemd user GPG SSH-agent health timer, with regression tests.
 - **[Skill trigger eval](tools/skill-trigger-eval/)**: replays natural asks against the real skills index (rendered by core's own prompt builder) and scores whether the right skill loads: recall, false loads, collisions; compares description formats and their prompt cost.
 
-- **[core/](core/)**: my changes to Hermes's own source: keyboard shortcuts, multi-gateway projects,
-  session takeover, fork-friendly `hermes update`, and more. There's one doc per feature (behavior,
-  code, tests, gotchas), plus `git am`-ready patches, so you or your agent can add them to your
-  Hermes. Start with [core/README.md](core/README.md).
+- **[core/](core/)**: historical fork-patch mirror and feature specs for Hermes's own source
+  (archived in git history before the diet cleanup; see [core/README.md](core/README.md)).
 - **[shortcuts.md](shortcuts.md)**: every keyboard shortcut these mods add, and how to get each one.
 - **[hermes-pack.yaml](hermes-pack.yaml)**: the community plugins I use, pinned
   (`hermes plugins pack install hermes-pack.yaml`).

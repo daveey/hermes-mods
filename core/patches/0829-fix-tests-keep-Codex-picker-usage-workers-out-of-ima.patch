@@ -1,9 +1,0 @@
-From aef9f9a55da8b608ac7937d4c90e4e61e8fedac8 Mon Sep 17 00:00:00 2001
-From: daveey <daveey@users.noreply.github.com>
-Date: Wed, 28 Oct 2026 23:21:08 +0000
-Subject: [PATCH] fix(tests): keep Codex picker usage workers out of image
- recorder [daveey]
-
--- 
-2.55.0
-

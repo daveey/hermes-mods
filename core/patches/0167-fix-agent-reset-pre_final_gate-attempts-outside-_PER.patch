@@ -1,9 +1,0 @@
-From 71304bd74770812580392356a65a3bebe15ddd2d Mon Sep 17 00:00:00 2001
-From: daveey <daveey@users.noreply.github.com>
-Date: Wed, 21 Oct 2026 18:36:23 -0700
-Subject: [PATCH] fix(agent): reset pre_final_gate attempts outside
- _PER_TURN_RESET_STATE so upstream merges cleanly [daveey]
-
--- 
-2.55.0
-
