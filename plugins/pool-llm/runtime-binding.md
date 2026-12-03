@@ -5,9 +5,15 @@ flags, or substitutes a MARK inside an otherwise arbitrary executable prelude.
 It reads the canonical `~/.local/bin/hermes` shell forwarder and the selected
 `<core>/.hermes/bin/hermes`. Both must match the complete POSIX publisher grammar.
 The inner script must equal the selected core commit's entire `_launch_template`
-rendering. A small data-only AST interpreter renders it without importing core or
-evaluating Python expressions. The template, recovery constants and publisher
-must match their Git blobs. The Python path must match its store's recorded Python
+rendering, or its inline `_launchers._launcher_script` rendering on older cores.
+Grammar selection uses the pinned Git tree: a committed modern template that is
+missing, dirty, invalid or unsupported refuses; it never falls back to inline.
+An untracked modern template cannot retarget an inline commit. A small data-only
+AST interpreter renders the complete program without importing core or executing
+Python expressions. Inline inputs admit only literal `PIN_DEFAULT_HOME_FLAG`,
+`_CLOSURE_REPAIR` and `ENTRY_POINTS` data, exact entry/root assignments, the named
+recovery-constant imports and the existing string-expression language. The
+selected template, recovery constants and publisher must match their Git blobs. The Python path must match its store's recorded Python
 package entry. `binding` prints paths, commit, blob IDs and SHA256 hashes only.
 
 Normal execution uses a fixed plugin-owned isolated bootstrap and the absolute
@@ -53,6 +59,14 @@ all currently deployed hosts must be proven before landing this draft.
   binding inspection. Do not run it under a no-model-call restriction.
 
 ## Verification and remaining gates
+
+`test_inline_binding.py` adds frozen real inline publisher grammar and an
+independent installed-publication oracle, complete-program prelude/body/tail
+refusals, executable AST refusals, dirty/missing source and committed-modern
+no-downgrade controls. With explicit `POOL_INSTALLED_HOME`, its offline installed
+binding test admits only fixed `/usr/bin/git` subprocesses; it never runs core,
+bootstrap, PM repair or a provider. The frozen fixtures are publication data,
+not an approval of their executable contents or a fleet availability claim.
 
 `test_runtime_binding.py` covers malicious PATH discovery/prelude nonexecution,
 complete launcher refusal, data-only rendering, unrecorded interpreter refusal,
