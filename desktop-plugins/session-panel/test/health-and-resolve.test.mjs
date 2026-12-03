@@ -1,0 +1,178 @@
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import { createRequire } from 'node:module'
+import { resolve, dirname } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { register } from 'node:module'
+
+const here = dirname(fileURLToPath(import.meta.url))
+const deps = process.env.HERMES_DESKTOP_DIR
+assert.ok(deps, 'provide HERMES_DESKTOP_DIR')
+const require = createRequire(resolve(deps, 'package.json'))
+const { JSDOM } = require('jsdom')
+const dom = new JSDOM('<!doctype html><html><body><div id="root"></div></body></html>', { url: 'http://localhost/' })
+Object.assign(globalThis, { window: dom.window, document: dom.window.document, HTMLElement: dom.window.HTMLElement, Node: dom.window.Node, Event: dom.window.Event })
+
+register('data:text/javascript,' + encodeURIComponent(`
+  export async function resolve(specifier, ctx, next) {
+    if (specifier === '@hermes/plugin-sdk') return { shortCircuit: true, url: 'data:text/javascript,' + encodeURIComponent('export const COMPOSER_AREAS={top:"top"},host={state:{}},useValue=()=>null') }
+    if (specifier === 'react' || specifier === 'react/jsx-runtime' || specifier === 'react-dom/client') {
+      const { createRequire } = await import('node:module')
+      const req = createRequire(${JSON.stringify(resolve(deps, 'package.json'))})
+      const { pathToFileURL } = await import('node:url')
+      return { shortCircuit: true, url: pathToFileURL(req.resolve(specifier)).href }
+    }
+    return next(specifier, ctx)
+  }
+`))
+
+const ReactDOMClient = require('react-dom/client')
+const { renderModel, rowAnomaly, buildResolvePrompt, buildBatchResolvePrompt } = await import(resolve(here, '../plugin.js'))
+
+const NOW = 1800000000
+
+function paint(el) {
+  const container = document.createElement('div')
+  document.body.innerHTML = ''
+  document.body.appendChild(container)
+  const root = ReactDOMClient.createRoot(container)
+  // flushSync via act-free microtask wait
+  root.render(el)
+  return { container, unmount: () => root.unmount() }
+}
+
+const flush = () => new Promise(r => setTimeout(r, 25))
+
+function sampleModel() {
+  return {
+    version: 1,
+    revision: 'rev-health-1',
+    freshness: { computed_at: NOW },
+    header: {
+      state: 'waiting',
+      source: 'derived',
+      label: 'waiting',
+      counts: { needs_you: 0, stuck: 0, running: 0, waiting: 3, ready: 0, done: 2 },
+      pips: [{ section: 'waiting', count: 3, label: 'waiting' }, { section: 'done', count: 2, label: 'done' }],
+      momentum: { done: 2, open: 3, total: 5, last_progress_at: NOW - 3600, looping: 1, stalled: 1, needs_you: 0, running: 0 }
+    },
+    sections: {
+      needs_you: [],
+      stuck: [],
+      running: [],
+      ready: [],
+      waiting: [
+        {
+          id: 't_loop', key: 'local:default:default:t_loop', kind: 'card', source: 'card', status: 'scheduled',
+          title: 'bb-sim 3/4 live mode', detail: 'waiting on PR #1304', details: [], actions: [],
+          wait_kind: 'ci', waiting_since: NOW - 44 * 3600,
+          blocker: { kind: 'PR', target: { label: 'org/repo PR #1304' }, status: { word: 'running' }, url: 'https://github.com/org/repo/pull/1304', last_known: false },
+          health: {
+            state: 'looping', label: 'Looping · 3 failed', run_count: 4, failed_runs: 3, ci_cycles: 4,
+            attempts: ['fail', 'fail', 'fail', 'wait'],
+            recent_events: [{ at: NOW - 300, kind: 'warn', summary: 'run failed: safety-guard failed' }]
+          }
+        },
+        {
+          id: 't_overdue', key: 'local:default:default:t_overdue', kind: 'card', source: 'card', status: 'scheduled',
+          title: 'bb-sim 2/4 FixtureHub', detail: 'waiting on CI', details: [], actions: [],
+          wait_kind: 'ci', waiting_since: NOW - 4 * 3600,
+          blocker: { kind: 'CI', target: { label: 'org/repo run #123' }, status: { word: 'running' }, last_known: false },
+          health: { state: 'ok', label: null, run_count: 1, failed_runs: 0, ci_cycles: 1, attempts: ['wait'], recent_events: [] }
+        },
+        {
+          id: 't_child', key: 'local:default:default:t_child', kind: 'card', source: 'card', status: 'scheduled',
+          parent: 'local:default:default:t_overdue', depth: 1,
+          title: 'bb-sim 4/4 acceptance', detail: 'waiting on bb-sim 2/4', details: [], actions: [],
+          wait_kind: 'card', waiting_since: null,
+          blocker: { kind: 'CARD', target: { label: 'bb-sim 2/4 FixtureHub' }, status: { word: 'scheduled' }, then: { kind: 'CI', label: 'org/repo run #123', status: { word: 'running' } }, last_known: false },
+          health: { state: 'ok', label: null, run_count: 0, failed_runs: 0, ci_cycles: 0, attempts: [], recent_events: [] }
+        }
+      ],
+      done: [
+        { id: 't_d1', key: 'local:default:default:t_d1', kind: 'card', title: 'Bootstrap', detail: '1h ago', details: [], actions: [] },
+        { id: 't_d2', key: 'local:default:default:t_d2', kind: 'card', title: 'Schema', detail: '2h ago', details: [], actions: [] }
+      ]
+    },
+    groups: [],
+    diagnostics: []
+  }
+}
+
+test('rowAnomaly detects looping, overdue CI, slow CI and keeps normal/deferred waits ok', () => {
+  const m = sampleModel()
+  assert.equal(rowAnomaly(m.sections.waiting[0], 'waiting', NOW, false).state, 'looping')
+  assert.equal(rowAnomaly(m.sections.waiting[1], 'waiting', NOW, false).state, 'overdue')
+  assert.equal(rowAnomaly({ ...m.sections.waiting[1], waiting_since: NOW - 50 * 60 }, 'waiting', NOW, false).state, 'slow')
+  assert.equal(rowAnomaly({ ...m.sections.waiting[1], waiting_since: NOW - 10 * 60 }, 'waiting', NOW, false).state, 'ok')
+  assert.equal(rowAnomaly(m.sections.waiting[1], 'waiting', NOW, true).state, 'ok')
+})
+
+test('renderModel renders momentum bar, anomaly badges, compact AI diamond, clean nested child, drawer and batch resolve', async () => {
+  const m = sampleModel()
+  const resolved = []
+  let batch = null
+  const toggled = []
+  const { container, unmount } = paint(renderModel(m, {
+    now: NOW,
+    vouched: true,
+    expandedKeys: new Set(['local:default:default:t_loop']),
+    onToggleExpand: k => toggled.push(k),
+    onResolve: (row, opts) => resolved.push({ id: row.id, ...opts }),
+    onResolveBatch: entries => { batch = entries.map(e => e.row.id) },
+    onAction: () => {}
+  }))
+  await flush()
+
+  // Momentum bar & verdict
+  const verdict = container.querySelector('[data-momentum-verdict]')
+  assert.ok(verdict, 'momentum verdict rendered')
+  assert.match(verdict.textContent, /1 looping/)
+  assert.match(verdict.textContent, /1 stalled/)
+  assert.match(container.querySelector('[data-momentum-bar]').textContent, /2\/5 done/)
+
+  // Anomaly badges & sparkline
+  assert.ok(container.querySelector('[data-health-badge="looping"]'))
+  assert.ok(container.querySelector('[data-health-badge="overdue"]'))
+  assert.ok(container.querySelector('[data-attempt-sparkline]'))
+
+  // Clean nested child does not repeat parent CI chain
+  const childNode = container.querySelector('[data-tree-node="local:default:default:t_child"]')
+  assert.ok(childNode)
+  assert.match(childNode.textContent, /queued behind parent/)
+  assert.doesNotMatch(childNode.textContent, /org\/repo run #123/)
+
+  // Drawer renders recent events and Resolve in session controls
+  const drawer = container.querySelector('[data-row-drawer="local:default:default:t_loop"]')
+  assert.ok(drawer)
+  assert.match(drawer.textContent, /safety-guard failed/)
+  assert.ok(drawer.querySelector('[data-drawer-resolve]'))
+  assert.ok(drawer.querySelector('[data-drawer-release]'))
+  assert.ok(drawer.querySelector('[data-drawer-archive]'))
+
+  // Clicking compact AI diamond invokes onResolve without triggering row expand
+  const diamond = container.querySelector('[data-resolve-in-session="t_overdue"]')
+  assert.ok(diamond)
+  diamond.click()
+  assert.equal(resolved.length, 1)
+  assert.equal(resolved[0].id, 't_overdue')
+  assert.equal(toggled.length, 0)
+
+  // Batch Resolve all button appears for 2 stalled/looping roots
+  const batchBtn = container.querySelector('[data-resolve-all-stalled="waiting"]')
+  assert.ok(batchBtn)
+  batchBtn.click()
+  assert.deepEqual(batch, ['t_loop', 't_overdue'])
+
+  // Prompt builders include card ID, title, anomaly and optional guidance
+  const p = buildResolvePrompt(m.sections.waiting[0], { note: 'skip macOS capture', now: NOW })
+  assert.match(p, /t_loop/)
+  assert.match(p, /Looping · 3 failed/)
+  assert.match(p, /Guidance: skip macOS capture/)
+  const bp = buildBatchResolvePrompt(m.sections.waiting.slice(0, 2).map(row => ({ row, section: 'waiting' })), { now: NOW })
+  assert.match(bp, /2 stalled\/looping cards/)
+  assert.match(bp, /t_loop/)
+  assert.match(bp, /t_overdue/)
+
+  unmount()
+})

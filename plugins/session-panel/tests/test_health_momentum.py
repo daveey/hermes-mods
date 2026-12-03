@@ -1,0 +1,132 @@
+from pathlib import Path
+import importlib.util
+import sys
+
+ROOT = Path(__file__).resolve().parents[1]
+spec = importlib.util.spec_from_file_location('sp_model_health_test', ROOT / 'model.py')
+model = importlib.util.module_from_spec(spec)
+sys.modules[spec.name] = model
+spec.loader.exec_module(model)
+
+NOW = 1800000000
+
+
+def _bundle(tasks, *, done=None, cards=None):
+    return {
+        'session': 'local-health-test',
+        'gateway': 'local',
+        'profile': 'default',
+        'computed_at': NOW,
+        'tasks': tasks,
+        'done': done or [],
+        'cards': cards or {},
+    }
+
+
+def test_looping_and_recent_events_from_failures():
+    cid = 't_loop1'
+    b = _bundle(
+        [{
+            'id': cid,
+            'title': 'bb-sim 3/4 live mode',
+            'status': 'scheduled',
+            'failed_runs': 3,
+            'wait': {
+                'wait_state': 'external',
+                'waiting_on': 'PR #1304',
+                'waiting_since': NOW - 7200,
+                'external': {'kind': 'ci', 'status': 'running', 'url': 'https://github.com/org/repo/pull/1304'},
+            },
+        }],
+        done=[{'id': 't_done1', 'title': 'Bootstrap', 'status': 'done', 'completed_at': NOW - 900}],
+        cards={
+            cid: {
+                'board': 'default',
+                'detail': {
+                    'task': {'id': cid, 'status': 'scheduled'},
+                    'events': [
+                        {'kind': 'heartbeat', 'created_at': NOW - 10, 'payload': {}},
+                        {'kind': 'run_failed', 'created_at': NOW - 1200, 'payload': {'error': 'exit 1: test_guard'}},
+                        {'kind': 'claimed', 'created_at': NOW - 600, 'payload': {}},
+                        {'kind': 'run_failed', 'created_at': NOW - 300, 'payload': {'error': 'exit 1: test_guard again'}},
+                        {'kind': 'scheduled', 'created_at': NOW - 100, 'payload': {'reason': 'waiting on PR #1304'}},
+                    ],
+                },
+            }
+        },
+    )
+    m = model.reduce_panel(b, now=NOW, wire=True)
+    row = m['sections']['waiting'][0]
+    h = row['health']
+    assert h['state'] == 'looping'
+    assert '3 failed' in h['label']
+    assert h['failed_runs'] == 3
+    assert len(h['attempts']) >= 3
+    assert 'fail' in h['attempts']
+    assert len(h['recent_events']) == 3
+    # Newest first, heartbeat skipped
+    assert h['recent_events'][0]['at'] == NOW - 100
+    assert all('heartbeat' not in e['summary'].lower() for e in h['recent_events'])
+    mom = m['header']['momentum']
+    assert mom['done'] == 1
+    assert mom['open'] == 1
+    assert mom['total'] == 2
+    assert mom['looping'] == 1
+    assert mom['last_progress_at'] == NOW - 900
+
+
+def test_ci_cycles_trigger_looping():
+    cid = 't_cycle1'
+    b = _bundle(
+        [{
+            'id': cid,
+            'title': 'CI ping-pong card',
+            'status': 'scheduled',
+            'wait': {
+                'wait_state': 'external',
+                'waiting_on': 'CI',
+                'waiting_since': NOW - 600,
+                'external': {'kind': 'ci', 'status': 'running', 'url': 'https://github.com/org/repo/actions/runs/1'},
+            },
+        }],
+        cards={
+            cid: {
+                'board': 'default',
+                'detail': {
+                    'task': {'id': cid, 'status': 'scheduled'},
+                    'events': [
+                        {'kind': 'scheduled', 'created_at': NOW - 3600, 'payload': {}},
+                        {'kind': 'scheduled', 'created_at': NOW - 2400, 'payload': {}},
+                        {'kind': 'scheduled', 'created_at': NOW - 1200, 'payload': {}},
+                    ],
+                },
+            }
+        },
+    )
+    m = model.reduce_panel(b, now=NOW, wire=True)
+    h = m['sections']['waiting'][0]['health']
+    assert h['state'] == 'looping'
+    assert h['ci_cycles'] == 3
+    assert '3 cycles' in h['label']
+
+
+def test_probe_unknown_and_revision_stability():
+    cid = 't_unk1'
+    b = _bundle([{
+        'id': cid,
+        'title': 'Drive bb-sim live-mode card',
+        'status': 'scheduled',
+        'wait': {
+            'wait_state': 'external',
+            'waiting_on': 'CI run #47016461084',
+            'waiting_since': NOW - 120,
+            'external': {'kind': 'ci', 'job': 'unknown', 'url': 'https://github.com/org/repo/actions/runs/47016461084'},
+        },
+    }])
+    m1 = model.reduce_panel(b, now=NOW, wire=True)
+    m2 = model.reduce_panel(b, now=NOW + 15, wire=True)
+    row = m1['sections']['waiting'][0]
+    assert row['health']['state'] == 'unknown'
+    assert row['health']['label'] == 'Probe unknown'
+    assert m1['header']['momentum']['stalled'] == 1
+    assert m1['revision'] == m2['revision']
