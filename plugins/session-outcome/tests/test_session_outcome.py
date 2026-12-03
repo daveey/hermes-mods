@@ -1,4 +1,4 @@
-"""session-outcome tests: a fake hermes_state_outcome records calls; the real user-steps ledger under a temp home."""
+"""session-outcome tests: a fake hermes_state_outcome records calls under a temp home."""
 import importlib.util
 import json
 import sqlite3
@@ -121,7 +121,7 @@ def plugin(home, fake):
     mod.register(Ctx())
     fake.providers.clear()
     fake.judges.clear()
-    fake.register_outcome_provider("user-steps", mod.provider)
+    fake.register_outcome_provider("person-dependencies", mod.person_provider)
     fake.register_outcome_judge(mod.judge)
     return mod
 
@@ -217,41 +217,25 @@ def test_wait_rejects_unknown_kind(plugin, fake):
     assert not out["ok"] and fake.declared == []
 
 
-def test_decide_writes_steps_with_options_then_declares(plugin, fake, home):
+def test_decide_declares_items_and_preserves_fields(plugin, fake, home):
     choices = [{"label": "Ship now", "value": "now"}, {"label": "Wait for review", "value": "wait"}]
     out = call(plugin, {"kind": "decide", "items": [{"question": "Ship build 412 to prod?", "choices": choices,
                                                     "card_id": "t_00000001"}]})
     assert out["ok"] and out["declared"] and len(out["steps"]) == 1
-    ledger = json.loads((home / "user-steps" / "S1.json").read_text())
-    step = ledger["steps"][0]
-    assert step["id"] == out["steps"][0] and step["status"] == "open" and step["session"] == "S1"
-    assert step["kind"] == "choose" and step["options"] == ["Ship now", "Wait for review"]
-    assert step["choices"] == choices
     sid, outcome = fake.declared[0]
-    assert outcome == {"kind": "decision", "items": [{"id": step["id"], "question": "Ship build 412 to prod?",
+    assert sid == "S1"
+    assert outcome == {"kind": "decision", "items": [{"id": out["steps"][0], "question": "Ship build 412 to prod?",
                                                       "choices": choices, "state": "open", "card_id": "t_00000001"}]}
 
 
 @pytest.mark.parametrize('flag', [True, False])
-def test_decide_preserves_explicit_authorization_through_real_migration(plugin, fake, home, flag):
+def test_decide_preserves_explicit_authorization_flag(plugin, fake, home, flag):
     choices = [{'label': 'Execute selected scope', 'value': 'go', 'authorizes': flag},
                {'label': 'Hold', 'value': 'hold', 'authorizes': True}]
     out = call(plugin, {'kind': 'decide', 'items': [{'question': 'Run the example migration now?',
                                                   'choices': choices}]})
     assert out['ok']
-    us = plugin._user_steps()
-    assert Path(us.__file__).resolve() == ROOT.parent / 'user-steps' / 'core.py'
-    step = json.loads((home / 'user-steps' / 'S1.json').read_text())['steps'][0]
-    assert step['choices'] == choices
-    owner = {'gatewayId': 'test-gateway', 'profile': 'default', 'storedSessionId': 'S1'}
-    store = us.ActionStore(home / 'probe-actions.sqlite3')
-    req = store.migrate_step(owner, step)
-    selected = next(c for c in req['choices'] if c['label'] == choices[0]['label'])
-    op = store.decide(owner, dict(requestId=req['requestId'], expectedRevision=1,
-                                choiceId=selected['id'], revisionText=selected['label'],
-                                idempotencyKey='explicit'))['operation']
-    assert op['intent']['executionAuthorized'] is flag
-    assert not next(c for c in req['choices'] if c['label'] == 'Hold').get('authorizes')
+    assert fake.declared[0][1]['items'][0]['choices'] == choices
     assert plugin.SCHEMA['parameters']['properties']['items']['items']['properties']['choices']['items'][
         'properties']['authorizes']['type'] == 'boolean'
 
@@ -261,13 +245,13 @@ def test_decide_invalid_authorizes_writes_nothing(plugin, fake, home, flag):
     out = call(plugin, {'kind': 'decide', 'items': [{'question': 'Run the example?', 'choices': [
         {'label': 'Go', 'value': 'go', 'authorizes': flag}, {'label': 'Hold', 'value': 'hold'}]}]})
     assert not out['ok'] and 'boolean' in out['error']
-    assert fake.declared == [] and not (home / 'user-steps' / 'S1.json').exists()
+    assert fake.declared == []
 
 
 def test_decide_needs_two_choices_and_writes_nothing(plugin, fake, home):
     out = call(plugin, {"kind": "decide", "items": [{"question": "OK?", "choices": [{"label": "Yes", "value": "y"}]}]})
     assert not out["ok"] and "2 choices" in out["error"]
-    assert fake.declared == [] and not (home / "user-steps" / "S1.json").exists()
+    assert fake.declared == []
 
 
 def test_decide_validates_every_item_before_writing(plugin, fake, home):
@@ -275,33 +259,15 @@ def test_decide_validates_every_item_before_writing(plugin, fake, home):
     bad = {"question": "Only one?", "choices": [{"label": "Yes", "value": "y"}]}
     out = call(plugin, {"kind": "decide", "items": [good, bad]})
     assert not out["ok"] and "items[1]" in out["error"]
-    assert fake.declared == [] and not (home / "user-steps" / "S1.json").exists()
+    assert fake.declared == []
 
 
-def test_decide_failed_write_or_rejection_keeps_nothing(plugin, fake, home, monkeypatch):
-    us = plugin._user_steps()
-    keep = us.add_step("S1", "Pre-existing ask?", ["x", "y"])
+def test_decide_failed_declaration_keeps_nothing(plugin, fake, home, monkeypatch):
     items = [{"question": f"Q{i}?", "choices": [{"label": "A", "value": "a"}, {"label": "B", "value": "b"}]}
              for i in range(3)]
-    real_add, n = us.add_step, {"i": 0}
-
-    def flaky(*a, **kw):
-        n["i"] += 1
-        if n["i"] == 2:
-            raise OSError("disk full")
-        return real_add(*a, **kw)
-    monkeypatch.setattr(us, "add_step", flaky)
-    out = call(plugin, {"kind": "decide", "items": items})
-    assert not out["ok"] and "nothing written" in out["error"]
-    assert [s["id"] for s in us.open_steps("S1")] == [keep["id"]] and fake.declared == []
-
-    monkeypatch.setattr(us, "add_step", real_add)
     monkeypatch.setattr(fake, "declare_outcome", lambda sid, o: (_ for _ in ()).throw(ValueError("bad item")))
-    out = call(plugin, {"kind": "decide", "items": items + [{"question": "Pre-existing ask?",
-                                                              "choices": [{"label": "x", "value": "x"},
-                                                                          {"label": "y", "value": "y"}]}]})
+    out = call(plugin, {"kind": "decide", "items": items})
     assert not out["ok"] and "nothing kept" in out["error"]
-    assert [s["id"] for s in us.open_steps("S1")] == [keep["id"]]  # the pre-existing step survives
 
 
 def test_bad_kind_is_refused(plugin, fake):
@@ -318,21 +284,8 @@ def test_core_rejection_is_reported(plugin, fake, monkeypatch):
 
 # ---- provider -----------------------------------------------------------------------------------------
 
-def test_provider_returns_open_steps(plugin, fake, monkeypatch):
-    us = plugin._user_steps()
-    monkeypatch.setattr(us, 'server_owner', lambda sid: dict(
-        gatewayId='example-install', profile='default', storedSessionId=sid))
-    prov = fake.providers["user-steps"]
-    assert prov("S1") is None
-    call(plugin, {"kind": "decide", "items": [{"question": "Which region?", "choices": [
-        {"label": "us-east", "value": "use1"}, {"label": "eu-west", "value": "euw1"}]}]})
-    got = prov("S1")
-    assert got["waiting_on"] == []
-    [item] = got["decision_items"]
-    assert item["question"] == "Which region?" and item["state"] == "open" and item["id"].startswith("us_")
-    us = plugin._user_steps()
-    request = us.ActionStore(read_only=True).requests(us.server_owner('S1'))[0]
-    assert item['choices'] == [{'label': c['label'], 'value': c['id']} for c in request['choices']]
+def test_provider_returns_none_without_legacy_ledger(plugin):
+    assert plugin.provider("S1") is None
 
 
 # ---- judge --------------------------------------------------------------------------------------------
@@ -493,12 +446,14 @@ def test_pending_reply_skips_informational_notices_and_inactive_requests(plugin,
     assert seen == [plugin._judge_input(reply, "Draft only; do not post.")]
 
 
-def test_persisted_reply_context_follows_compression_lineage(plugin, home, monkeypatch):
+def test_persisted_reply_context_follows_compression_lineage(plugin, home):
     reply = "The layout is deployed and checked."
+    with sqlite3.connect(home / "state.db") as db:
+        db.execute("UPDATE sessions SET end_reason='compressed' WHERE id='S1'")
+        db.execute("INSERT INTO sessions VALUES ('TIP', 'S1', NULL, 'desktop')")
     _messages(home, [("S1", "user", "Move the panel.", None),
                      ("S1", "assistant", reply, None),
                      ("TIP", "user", "Later unrelated notice", "kanban_notice")])
-    monkeypatch.setattr(plugin._user_steps(), "lineage", lambda sid: ["TIP", "S1"])
     seen = []
     plugin._llm = lambda s, u: seen.append(u) or "YES"
     assert plugin.judge("TIP", reply, source="desktop") is True
@@ -830,20 +785,15 @@ def test_gate_passes_when_decision_or_wait_outranks(plugin, fake):
     assert gate(plugin) is None  # a card's own ask outlives the reply: it still outranks
 
 
-def test_gate_open_user_step_does_not_vouch_for_the_reply(plugin, fake):
-    # macbook 20261026_205117_f67f0d: two open steps made the gate's derive say "decision", so it passed a reply the
-    # judge calls NO; user-steps' transform (after the gate) resolved both steps from that same reply ("answered in
-    # chat", 1 s later) and the chat fell to unresolved{no_summary} with nobody asked to declare.
+def test_gate_after_decide_still_judges_undeclared_reply(plugin, fake):
     call(plugin, {"kind": "decide", "items": [{"question": "A or B?", "choices": [
         {"label": "A", "value": "a"}, {"label": "B", "value": "b"}]}]})
     plugin._CALLED.clear()
-    assert fake.derive_outcome("S1", ignore_live_turn=True)["kind"] == "decision"  # outside the gate it counts
     plugin._llm = lambda s, u: "NO"
     held = gate(plugin, "Routed it to the clips session; it's queued there.")
     assert held and held["hold"]
     plugin._llm = lambda s, u: "YES"
     assert gate(plugin, "Published the shadow result and closed the card; nothing needs you.") is None
-    assert plugin.provider("S1")["decision_items"]  # the skip is scoped to the gate's derive only
 
 
 # ---- interactive only -----------------------------------------------------------------------------------
@@ -894,7 +844,7 @@ def test_register_wires_tool_gate_provider_and_judge(plugin, fake):
     assert ctx.tools["session_outcome"]["check_fn"] is plugin.check_fn
     assert ctx.hooks["pre_final_gate"] is plugin.pre_final_gate
     assert plugin.pre_final_gate.needs_buffer is True
-    assert set(fake.providers) == {"user-steps", "person-dependencies"} and fake.judges == [plugin.judge]
+    assert set(fake.providers) == {"person-dependencies"} and fake.judges == [plugin.judge]
 
 
 # ---- held draft: the reply after this gate's hold must still carry the answer ----------------------------------
@@ -1015,7 +965,7 @@ def test_decide_refuses_a_tile_of_go_variants_and_writes_nothing(plugin, fake, h
     assert not out["ok"]
     assert "run is settled" in out["error"] and "why_not_default" in out["error"]
     assert "Go now: example-org/example-repo" in out["error"]
-    assert fake.declared == [] and not (home / "user-steps" / "S1.json").exists()
+    assert fake.declared == []
     assert any("decide_go_variants" in r.getMessage() and "refused" in r.getMessage() for r in caplog.records)
 
 
@@ -1024,7 +974,7 @@ def test_decide_go_variants_refusal_covers_every_item_before_writing(plugin, fak
                                                       {"label": "eu-west-1", "value": "w"}]}
     out = call(plugin, {"kind": "decide", "items": [fine, GO_TILE]})
     assert not out["ok"] and "items[1]" in out["error"]
-    assert fake.declared == [] and not (home / "user-steps" / "S1.json").exists()
+    assert fake.declared == []
 
 
 def test_decide_go_variants_with_why_not_default_is_accepted_and_logged(plugin, fake, home, caplog):
@@ -1032,8 +982,7 @@ def test_decide_go_variants_with_why_not_default_is_accepted_and_logged(plugin, 
     item = {**GO_TILE, "why_not_default": "The second name moves billing to another person's account."}
     out = call(plugin, {"kind": "decide", "items": [item]})
     assert out["ok"] and out["declared"] and len(out["steps"]) == 1
-    step = json.loads((home / "user-steps" / "S1.json").read_text())["steps"][0]
-    assert step["options"] == [c["label"] for c in GO_TILE["choices"]]
+    assert [c["label"] for c in fake.declared[0][1]["items"][0]["choices"]] == [c["label"] for c in GO_TILE["choices"]]
     assert any("decide_go_variants" in r.getMessage() and "override" in r.getMessage() for r in caplog.records)
     props = plugin.SCHEMA["parameters"]["properties"]["items"]["items"]["properties"]
     assert props["why_not_default"]["type"] == "string"

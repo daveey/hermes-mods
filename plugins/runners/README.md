@@ -47,9 +47,7 @@ a bounded, reentrant `flock` beside the state path. Lock failure refuses writes.
 This is not a distributed lock: moving an owner's repair writer between hosts
 requires quiescing the old writer first; multi-host writers need CP CAS support.
 
-Receipt reads depend on user-steps' read-only `pg_bridge.py` (PR #684). Missing or
-broken Aurora bridges refuse authorization, never fall back to stale SQLite.
-Landing this PR alone does not establish that #684 is installed or deployed.
+Aurora receipt reads fail closed without falling back to stale SQLite.
 
 ## Repair-chat retirement policy
 
@@ -389,7 +387,7 @@ an ambiguous request. Generic Store retention does not prune this ledger.
 ## Verifying a relayed approval (`runners_receipt`)
 
 A repair chat cannot treat "David approved it" in a message as evidence. `runners_receipt{repair_id, operation_id}`
-is a read-only lookup of the recorded decision in the user-steps store (read-only SQLite connection, same owner
+is a read-only lookup of the recorded decision in the action store (read-only SQLite connection, same owner
 profile). It returns `verified=true` only when the operation is `effect=approve` with `executionAuthorized=true`,
 its frozen scope is complete and names this repair's subject (runner id, service ref or runner display name, whole
 token) in the granting part of the scope (the text before its Limits/Exclusions/Consequences headings, plus the

@@ -32,7 +32,7 @@ test("Chromium: geometry, sequential CDP keys, server counts, routed actions and
     window.render=()=>root.render(React.createElement(QueryClientProvider,{client:qc},React.createElement(FlightDeck,{ctx,source})));
     window.refresh=async()=>{current={...current,cursor:'refresh'};await qc.invalidateQueries()};
     window.change=async()=>{current={...current,cursor:'missing',sources:[{name:'board:secondary',state:'unknown'}],totals:{...current.totals,human:null,filtered:{...current.totals.filtered,human:null}}};await qc.invalidateQueries()};
-    window.hermesDesktop={api:async req=>{window.calls.push(['api',req]);if(req.path.includes('/steering'))return {steering:true};if(req.path.includes('/lanes?'))return {lanes:{work:{share:4,limits:{max_workers:8}}}};if(req.path.includes('/decisions'))return {operation:{operationId:'op'}};if(req.path.includes('/operations/'))return {operation:{operationId:'op',dispatchState:'pending'},request:{...request,resolution:{operationId:'op'}}};if(req.path.includes('/operations?'))return {operation:null};return {}}};
+    window.hermesDesktop={api:async req=>{window.calls.push(['api',req]);if(req.path.includes('/steering'))return {steering:true};if(req.path.includes('/lanes?'))return {lanes:{work:{share:4,limits:{max_workers:8}}}};if(req.path==='/api/plugins/session-panel/decide')return {ok:true,state:'delivered',ask_id:req.body?.askId,session:req.body?.session,idempotency_key:req.body?.idempotencyKey};return {}}};
     window.render();
   `,
     },
@@ -203,7 +203,7 @@ test("Chromium: geometry, sequential CDP keys, server counts, routed actions and
       ],
     );
     const post = calls.find(
-      (c) => c[0] === "api" && c[1].path.includes("/decisions"),
+      (c) => c[0] === "api" && c[1].path === "/api/plugins/session-panel/decide",
     );
     assert.ok(calls.findIndex((c) => c[0] === "persist") < calls.indexOf(post));
     assert.equal(post[1].profile, "work");

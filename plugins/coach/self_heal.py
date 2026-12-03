@@ -884,7 +884,7 @@ def card_names_defect(card: dict, d: dict, fp: Optional[str] = None) -> bool:
     if not want:
         return False
     # Word overlap counts against the title (and key) only: a 4000-char body shares a couple of words with almost
-    # any symptom ("reported", "tests"), which once tied 4 unrelated defects to one user-steps card.
+    # any symptom ("reported", "tests"), which once tied 4 unrelated defects to one decision card.
     head = _subject_words(" ".join(str(card.get(k) or "") for k in ("title", "idempotency_key")))
     if len(want & head) >= max(2, -(-len(want) // 3)):
         return True

@@ -36,8 +36,8 @@ class DecisionSpans(unittest.TestCase):
         (self.root/'latency').mkdir()
         (self.root/'latency/metrics.local.yaml').write_text(json.dumps({'metrics':[DEFINITION]}))
         (self.root/'latency/sources.json').write_text(json.dumps({'gateway':'gateway','profile':'default'}))
-        (self.root/'user-steps').mkdir()
-        self.actions = self.root/'user-steps/actions.sqlite3'
+        self.actions = decisions.actions_path(self.root)
+        self.actions.parent.mkdir(parents=True, exist_ok=True)
         self.board = self.root/'kanban.db'
         with sqlite3.connect(self.actions) as a:
             a.executescript('''CREATE TABLE operations(id TEXT PRIMARY KEY,namespace TEXT,session TEXT,request TEXT,body TEXT);
@@ -71,7 +71,7 @@ class DecisionSpans(unittest.TestCase):
         end = self.now+25 if end is None else end
         with sqlite3.connect(self.board) as b:
             b.execute('INSERT INTO task_events(task_id,kind,payload,created_at) VALUES (?,?,?,?)',
-                      (task,kind,json.dumps({'user_steps_projection':{'operationId':oid, 'value':SECRET}}),end))
+                      (task,kind,json.dumps({'decision_projection':{'operationId':oid, 'value':SECRET}}),end))
 
     def test_collector_http_ledger_and_otlp_roundtrip(self):
         self.operation()
@@ -113,7 +113,7 @@ class DecisionSpans(unittest.TestCase):
     def test_unrelated_partial_archive_foreign_and_remote_do_not_match(self):
         self.operation()
         for oid,task,kind in [('wrong','card-1','unblocked'),('operation-1','wrong','unblocked'),
-                              ('operation-1','card-1','archived'),('operation-1','card-1','user_steps_answer')]:
+                              ('operation-1','card-1','archived'),('operation-1','card-1','decision_answer')]:
             self.event(oid,task,kind)
         for oid,kwargs in [('foreign',{'gateway':'elsewhere'}),('board',{'board':'other'}),('remote',{'remote':True})]:
             self.operation(oid,**kwargs)

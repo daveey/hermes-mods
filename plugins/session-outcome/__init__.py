@@ -3,17 +3,16 @@
 Contract: side-session-notes session-outcome-contract.md, "Mods". Core owns storage and derivation
 (``hermes_state_outcome``); this plugin only feeds it:
 
-- tool ``session_outcome`` (desktop/tui/cli/gui/acp chats only): ``done`` (summary), ``decide`` (questions with >=2 choices,
-  written to the user-steps ledger first, so the For you tiles show them) or ``wait`` (named cards, processes,
+- tool ``session_outcome`` (desktop/tui/cli/gui/acp chats only): ``done`` (summary), ``decide`` (questions with >=2 choices)
+  or ``wait`` (named cards, processes,
   cron, times, capacity or subagents). Each call is ``declare_outcome(sid, outcome)``. A ``wait`` on a card found on
   this gateway's boards also shepherd-subscribes the chat to it (``via: outcome-wait``), so the chat's task list
   shows what it waits on; a card it cannot find comes back in ``not_linked`` with the adopt command.
-- an outcome provider: open user-steps steps -> ``decision_items``.
+- a ``person-dependencies`` outcome provider for durable person waits.
 - an outcome judge: is the last assistant message a closing summary? Pool model, ``standard`` tier, 6 s budget,
   None (core falls back to its heuristic) on any failure or timeout.
 - ``pre_final_gate``: a reply with no ``session_outcome`` call that would end ``unresolved{no_summary}`` is held
-  once with a request for the call (open user-steps steps don't count there: the reply may resolve them after the
-  gate). So is a reply the judge could not rule on (timeout, error, unclear answer) that
+  once with a request for the call. So is a reply the judge could not rule on (timeout, error, unclear answer) that
   only core's heuristic called a summary: a later refresh whose judge works can still say NO, so the agent declares
   the outcome instead. Never loops: the second miss passes. After its own hold, a reply that drops most of a held
   draft of 800+ characters (under 40% of it) is replaced by that draft (``restored held draft``; counted in
@@ -24,18 +23,20 @@ the gate passes. Off switch: HERMES_SESSION_OUTCOME_OFF=1.
 """
 from __future__ import annotations
 
+import atexit
 import hashlib
 import importlib.util
 import json
 import logging
 import os
+import re
 import sqlite3
 import sys
 import threading
 import time
 import uuid
 import contextvars
-from contextlib import closing
+from contextlib import closing, contextmanager
 from contextvars import ContextVar
 from pathlib import Path
 from typing import Any, Callable, Optional
@@ -141,86 +142,147 @@ def _load_sibling(key: str, rel: str):
     return mod
 
 
-_CONFIG_DISABLED_CACHE: dict[str, tuple[int, frozenset[str]]] = {}
+# ---- controls refresh worker ---------------------------------------------------------------------------
+
+CONTROLS_TRIGGER = "notice"
 
 
-def _user_steps_disabled() -> bool:
-    """True when ``user-steps`` is explicitly turned off via env or ``config.yaml`` ``plugins.disabled``."""
-    if os.environ.get("HERMES_USER_STEPS_OFF", "").strip().lower() in ("1", "true", "yes", "on"):
-        return True
-    home = _hermes_home()
-    candidates = [home / "config.yaml"]
-    if home.parent.name == "profiles":
-        candidates.append(home.parent.parent / "config.yaml")
-    for cfg in candidates:
-        key = str(cfg)
-        try:
-            st = cfg.stat()
-        except OSError:
-            _CONFIG_DISABLED_CACHE.pop(key, None)
-            continue
-        cached = _CONFIG_DISABLED_CACHE.get(key)
-        if cached is not None and cached[0] == st.st_mtime_ns:
-            disabled = cached[1]
-        else:
-            parsed_disabled: set[str] = set()
-            try:
-                raw_text = cfg.read_text(encoding="utf-8-sig")
-                in_plugins = False
-                in_disabled = False
-                plugins_indent = -1
-                disabled_indent = -1
-                for line in raw_text.splitlines():
-                    stripped = line.strip()
-                    if not stripped or stripped.startswith("#"):
-                        continue
-                    indent = len(line) - len(line.lstrip(" "))
-                    if stripped.startswith("plugins:"):
-                        in_plugins = True
-                        in_disabled = False
-                        plugins_indent = indent
-                        continue
-                    if in_plugins and indent <= plugins_indent:
-                        in_plugins = False
-                        in_disabled = False
-                    if in_plugins and stripped.startswith("disabled:"):
-                        rest = stripped[len("disabled:") :].strip()
-                        if rest.startswith("[") and rest.endswith("]"):
-                            for part in rest[1:-1].split(","):
-                                name = part.strip().strip("'\"")
-                                if name:
-                                    parsed_disabled.add(name)
-                            in_disabled = False
-                        else:
-                            in_disabled = True
-                            disabled_indent = indent
-                        continue
-                    if in_disabled:
-                        if indent <= disabled_indent and not stripped.startswith("-"):
-                            in_disabled = False
-                        elif stripped.startswith("-"):
-                            name = stripped[1:].strip().strip("'\"")
-                            if name:
-                                parsed_disabled.add(name)
-            except OSError:
-                parsed_disabled = set()
-            disabled = frozenset(parsed_disabled)
-            _CONFIG_DISABLED_CACHE[key] = (st.st_mtime_ns, disabled)
-        if "user-steps" in disabled:
-            return True
-    return False
-
-
-def _user_steps():
-    """user-steps core with the open_steps/add_step helpers, or None when unavailable/disabled."""
-    if _user_steps_disabled():
-        return None
+def refresh_controls(state_db: Path, sessions) -> int:
+    """Refresh each affected chat's stored outcome after a committed person-wait change."""
+    sids = [str(s) for s in dict.fromkeys(sessions or ()) if s]
+    if not sids or not Path(state_db).is_file():
+        return 0
     try:
-        mod = _load_sibling("session_outcome_user_steps_core", "user-steps/core.py")
+        import hermes_state_outcome as outcome  # type: ignore
+        from hermes_state import SessionDB  # type: ignore
     except Exception:
-        log.debug("session-outcome: user-steps unavailable", exc_info=True)
-        return None
-    return mod if callable(getattr(mod, "open_steps", None)) and callable(getattr(mod, "add_step", None)) else None
+        return 0
+    if "person-dependencies" not in getattr(outcome, "_providers", {}):
+        return 0
+    try:
+        with SessionDB(db_path=Path(state_db)) as db:
+            return outcome.refresh_outcomes_quietly(sids, CONTROLS_TRIGGER, db=db)
+    except Exception:
+        log.warning("session-outcome: controls refresh failed for %s", sids, exc_info=True)
+        return 0
+
+
+class _ControlsRefresher:
+    """One background worker per process for person-wait outcome refreshes."""
+
+    def __init__(self, cap: int = 4096, drain_s: float = 60.0):
+        self.cap, self.drain_s = cap, drain_s
+        self._cond = threading.Condition()
+        self._pending: dict = {}
+        self._busy = 0
+        self._thread = None
+
+    def submit(self, state_db: Path, sessions) -> None:
+        keys = [(str(state_db), str(s)) for s in dict.fromkeys(sessions or ()) if s]
+        if not keys:
+            return
+        with self._cond:
+            if self._thread is None or not self._thread.is_alive():
+                self._thread = threading.Thread(target=self._run, name="session-outcome-controls-refresh", daemon=True)
+                self._thread.start()
+            for key in keys:
+                if key in self._pending:
+                    continue
+                if len(self._pending) >= self.cap:
+                    self._cond.notify_all()
+                    self._cond.wait_for(lambda: len(self._pending) < self.cap)
+                self._pending[key] = None
+            self._cond.notify_all()
+
+    def _run(self) -> None:
+        while True:
+            with self._cond:
+                while not self._pending:
+                    self._cond.wait()
+                db = next(iter(self._pending))[0]
+                batch = [k for k in self._pending if k[0] == db]
+                for k in batch:
+                    del self._pending[k]
+                self._busy += 1
+                self._cond.notify_all()
+            try:
+                refresh_controls(Path(db), [sid for _, sid in batch])
+            except Exception:
+                log.warning("session-outcome: controls refresh worker failed", exc_info=True)
+            finally:
+                with self._cond:
+                    self._busy -= 1
+                    self._cond.notify_all()
+
+    def flush(self, timeout: Optional[float] = None) -> bool:
+        deadline = None if timeout is None else time.monotonic() + timeout
+        with self._cond:
+            while self._pending or self._busy:
+                left = None if deadline is None else deadline - time.monotonic()
+                if left is not None and left <= 0:
+                    return False
+                self._cond.wait(left)
+        return True
+
+    def _after_fork(self) -> None:
+        self._cond = threading.Condition()
+        self._pending, self._busy, self._thread = {}, 0, None
+
+
+class _ControlsBatch:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.active = True
+        self.pending: dict[str, set[str]] = {}
+
+
+def _controls_state():
+    import types
+    candidate = types.ModuleType("_session_outcome_controls_refresher")
+    candidate.instance = _ControlsRefresher()
+    candidate.batch = ContextVar("session_outcome_controls_batch", default=None)
+    holder = sys.modules.setdefault("_session_outcome_controls_refresher", candidate)
+    if holder is candidate:
+        worker = holder.instance
+        atexit.register(lambda: worker.flush(worker.drain_s))
+        if hasattr(os, "register_at_fork"):
+            os.register_at_fork(after_in_child=worker._after_fork)
+    return holder
+
+
+def flush_controls_refresh(timeout: Optional[float] = 60.0) -> bool:
+    return _controls_state().instance.flush(timeout)
+
+
+def queue_controls_refresh(state_db: Path, sessions) -> None:
+    holder = _controls_state()
+    batch = holder.batch.get()
+    if batch is not None:
+        with batch.lock:
+            if batch.active:
+                batch.pending.setdefault(str(state_db), set()).update(sessions)
+                return
+    holder.instance.submit(state_db, sessions)
+
+
+@contextmanager
+def defer_controls_refresh():
+    holder = _controls_state()
+    inherited = holder.batch.get()
+    if inherited is not None and inherited.active:
+        yield
+        return
+    batch = _ControlsBatch()
+    token = holder.batch.set(batch)
+    try:
+        yield
+    finally:
+        with batch.lock:
+            batch.active = False
+            pending, batch.pending = batch.pending, {}
+        holder.batch.reset(token)
+        for db, sessions in pending.items():
+            queue_controls_refresh(Path(db), sessions)
 
 
 # ---- interactive gating --------------------------------------------------------------------------------
@@ -260,12 +322,6 @@ def _ro_connect(path: Path, timeout: float = 2.0) -> sqlite3.Connection:
 def _row_source(session_id: str) -> str:
     if not session_id:
         return ""
-    us = _user_steps()
-    if us is not None:
-        try:
-            return str(us.session_source(session_id) or "").strip().lower()
-        except Exception:
-            return ""
     try:
         from hermes_cli import aurora_sessions as _as  # type: ignore
 
@@ -285,6 +341,32 @@ def _row_source(session_id: str) -> str:
     except Exception:
         pass
     return ""
+
+
+def _lineage(session_id: str, db: Optional[Path] = None) -> list[str]:
+    """[session_id, parent, grandparent, ...] following only compression hops (newest first)."""
+    if not session_id:
+        return []
+    db_path = db or (_hermes_home() / "state.db")
+    if not db_path.is_file():
+        return [session_id]
+    out = [session_id]
+    try:
+        with closing(_ro_connect(db_path, timeout=2.0)) as conn:
+            cur = session_id
+            row = conn.execute("SELECT id, parent_session_id, end_reason FROM sessions WHERE id=?", (cur,)).fetchone()
+            for _ in range(24):
+                parent = row[1] if row else None
+                if not parent or parent in out:
+                    break
+                prow = conn.execute("SELECT id, parent_session_id, end_reason FROM sessions WHERE id=?", (parent,)).fetchone()
+                if not prow or "compress" not in str(prow[2] or "").lower():
+                    break
+                out.append(parent)
+                cur, row = parent, prow
+    except Exception:
+        pass
+    return out
 
 
 def _interactive(platform: str = "", session_id: str = "") -> bool:
@@ -451,18 +533,27 @@ GO_VARIANTS_HINT = (
     "\"why_not_default\" set to one sentence saying which.")
 
 
-def _go_option() -> Optional[Callable[..., Any]]:
-    us = _user_steps()
-    fn = getattr(us, "go_option", None) if us is not None else None
-    return fn if callable(fn) else None
+_GO = re.compile(r"^(?:now|right\s+now|yes|go(?:\s+ahead)?|approve|do\s+it(?:\s+now)?|run\s+it(?:\s+now)?|proceed|asap|"
+                 r"when\s+(?:it'?s\s+)?idle|(?:once|after)\s+(?:it'?s\s+)?idle|tonight|immediately|start\s+now)[.!]?$", re.I)
+_GO_PREFIX = re.compile(r"^(?:approve|go(?:\s+now|\s+ahead)?|yes)(?:\s|[:,—–-]|$)", re.I)
+_NO_GO = re.compile(r"\b(?:no|not|don['’]?t|later|wait|hold|skip|never|cancel|stop|pause|defer|tomorrow|"
+                    r"if|unless|maybe|perhaps|might|pending|possibly|probably)\b", re.I)
+
+
+def go_option(label: str) -> bool:
+    """Clear go/approve prefixes approve; negative or conditional labels never do."""
+    normalized = re.sub(r"\s+", " ", str(label or "")).strip()
+    return bool(_GO.fullmatch(normalized) or _GO_PREFIX.match(normalized)) and not _NO_GO.search(normalized)
+
+
+def _go_option() -> Callable[[str], bool]:
+    return go_option
 
 
 def _check_go_variants(i: int, question: str, choices: list[dict], why_not_default: Any) -> None:
     """Refuse (ValueError) a decide item with two or more go choices unless it names why there is no default.
     Each refusal or override logs one ``decide_go_variants`` line."""
     is_go = _go_option()
-    if is_go is None:
-        return
     go = [c["label"] for c in choices if is_go(c["label"])]
     if len(go) < 2:
         return
@@ -511,9 +602,9 @@ def _save_people(session_id, records):
 
 
 def _queue_person_refresh(session_ids):
-    """Hand the chats to user-steps' single background controls worker: event-driven, never in the tool call, never
+    """Hand the chats to the background controls worker: event-driven, never in the tool call, never
     under the ledger lock, no polling. Skipped without the person provider here (a refresh would store an outcome
-    missing these waits). Trigger "notice" is user-steps' controls trigger: no special meaning in core."""
+    missing these waits)."""
     sids = list(dict.fromkeys(s for s in session_ids if s))
     if not sids:
         return
@@ -521,11 +612,7 @@ def _queue_person_refresh(session_ids):
     if api is None or 'person-dependencies' not in getattr(api, '_providers', {}):
         return
     try:
-        queue = getattr(_user_steps(), 'queue_controls_refresh', None)
-        if not callable(queue):
-            log.debug('session-outcome: user-steps has no controls refresh queue; person-wait refresh skipped')
-            return
-        queue(_people().home() / 'state.db', sids)
+        queue_controls_refresh(_people().home() / 'state.db', sids)
     except Exception:
         log.warning('session-outcome: person-wait outcome refresh not queued for %s', sids, exc_info=True)
 
@@ -644,55 +731,6 @@ def _validate(args: dict) -> dict:
     raise ValueError('kind must be "done", "decide" or "wait"')
 
 
-def _rollback_steps(us, session_id: str, ids: list[str]) -> None:
-    """Remove steps this call added, so a failed decide leaves no tiles behind."""
-    if not ids:
-        return
-    try:
-        lg = us.Ledger()
-        with lg.edit(lg.root(session_id)) as d:
-            d["steps"] = [s for s in d["steps"] if s.get("id") not in ids]
-    except Exception:
-        log.exception("session-outcome: rolling back decide steps failed")
-
-
-UPGRADE_NOTE = (
-    "Each entry in `requests` is one open decision. Picking one of its choices authorizes nothing. If you need the "
-    "user's approval of an exact plan or text for one of these decisions, do NOT publish a second ask: call "
-    "action_request with that entry's `sourceRef` in request.scope.sourceRefs (no requestId); it revises that same "
-    "request in place, so the user sees one tile. An entry with identity \"unavailable\" has no canonical request "
-    "yet: do not invent a ref or requestId for it.")
-
-
-def _step_identities(us, session_id: str, steps: list[dict]) -> list[dict]:
-    """Each declared step's qualified sourceRef and canonical requestId/revision, created now (idempotent: the
-    next turn's pre_llm_call migration finds the same alias). Without a server identity the entry carries only
-    the step id and ``identity: unavailable``: a ref is never fabricated."""
-    out: list[dict] = []
-    owner = None
-    try:
-        owner = us.server_owner(session_id) if us is not None else None
-    except Exception:
-        log.info("session-outcome: no server identity for decide steps", exc_info=True)
-    for step in steps:
-        entry: dict[str, Any] = {"stepId": step["id"]}
-        if owner is None or not callable(getattr(us, "ActionStore", None)):
-            out.append({**entry, "identity": "unavailable"})
-            continue
-        try:
-            req = us.ActionStore().migrate_step(owner, step)
-        except Exception:
-            log.warning("session-outcome: canonical request for step %s not created", step.get("id"), exc_info=True)
-            out.append({**entry, "identity": "unavailable"})
-            continue
-        ref = {"gatewayId": owner["gatewayId"], "profile": owner["profile"], "type": "user_step", "id": step["id"]}
-        if ref not in (req.get("aliases") or []):
-            out.append({**entry, "identity": "unavailable"})
-            continue
-        out.append({**entry, "sourceRef": ref, "requestId": req["requestId"], "revision": req["revision"]})
-    return out
-
-
 def _open_linked_cards(session_id: str) -> list[dict]:
     """Open (todo/ready/running/scheduled/review) cards this chat created or shepherds.
 
@@ -740,15 +778,12 @@ def _person_close_refusal(session_id: str, closes: list[dict]) -> Optional[str]:
 
 
 def handle(args: dict, session_id: str = "", tool_call_id: str = "", **kwargs: Any) -> str:
-    from contextlib import nullcontext
     # Reject malformed declarations before loading a writer or acquiring any ledger lock.
     try:
         _validate(args if isinstance(args, dict) else {})
     except ValueError as exc:
         return _err(str(exc))
-    us = _user_steps()
-    defer = getattr(us, 'defer_controls_refresh', nullcontext)
-    with defer():
+    with defer_controls_refresh():
         return _handle_with_people(args, session_id=session_id, tool_call_id=tool_call_id, **kwargs)
 
 
@@ -800,8 +835,6 @@ def _handle(args: dict, session_id: str = "", tool_call_id: str = "", **_: Any) 
                     '{"kind": "wait", "on": [{"kind": "card", "id": "<card>", "label": "..."}]} for them instead, '
                     "or archive a card that is truly not needed, then declare done.")
         result: dict[str, Any] = {"ok": True}
-        added: list[str] = []
-        made_steps: list[dict] = []
         if spec["kind"] == "done":
             outcome = dict(spec)
         elif spec["kind"] == "wait":
@@ -834,36 +867,18 @@ def _handle(args: dict, session_id: str = "", tool_call_id: str = "", **_: Any) 
                 result['person_waits'] = updates
             outcome = {"kind": "waiting", "on": [{k: v for k, v in w.items() if k != '_person'} for w in spec["on"]]}
         else:
-            # Every item was validated above, before any write. Writes are all or nothing: a failed write or a
-            # rejected declaration removes the steps this call added.
-            us = _user_steps()
             items = []
-            before = {s["id"] for s in us.open_steps(session_id)} if us is not None else set()
             for it in spec["items"]:
-                if us is not None:
-                    try:
-                        step = us.add_step(session_id, it["question"], it["choices"])
-                    except Exception as exc:
-                        _rollback_steps(us, session_id, added)
-                        return _err(f"decide not recorded (nothing written): {exc}")
-                    made_steps.append(step)
-                    sid = step["id"]
-                    if sid not in before:
-                        added.append(sid)
-                else:
-                    sid = "us_" + uuid.uuid4().hex[:10]
+                sid = "us_" + uuid.uuid4().hex[:10]
                 item = {"id": sid, "question": it["question"], "choices": it["choices"], "state": "open"}
                 if it.get("card_id"):
                     item["card_id"] = it["card_id"]
                 items.append(item)
             outcome = {"kind": "decision", "items": items}
             result["steps"] = [i["id"] for i in items]
-            if us is None:
-                result["note"] = "user-steps is not installed: no decision tiles were created"
         if api is None:
             result.update(declared=False, outcome=outcome,
-                          note=(result.get("note", "") + " " if result.get("note") else "")
-                          + "this Hermes core cannot store outcomes yet; nothing was declared")
+                          note="this Hermes core cannot store outcomes yet; nothing was declared")
             return json.dumps(result)
         try:
             stored = api.declare_outcome(session_id, outcome)
@@ -874,9 +889,6 @@ def _handle(args: dict, session_id: str = "", tool_call_id: str = "", **_: Any) 
             if outcome["kind"] == "done" and "released_crons" not in result:
                 result["note"] = "This core does not support cron ownership release; ownership was not changed. Upgrade core before relying on automatic release."
         except Exception as exc:
-            us = _user_steps() if added else None
-            if us is not None:
-                _rollback_steps(us, session_id, added)
             detail = 'durable person requests retained; nothing closed' if result.get('person_waits') else 'nothing kept'
             return _err(f"outcome rejected ({detail}): {exc}")
         if closes:
@@ -896,23 +908,13 @@ def _handle(args: dict, session_id: str = "", tool_call_id: str = "", **_: Any) 
             try:
                 result["superseded_decisions"] = _load_sibling(
                     "session_outcome_supersession", "session-outcome/supersession.py").retire(
-                        _user_steps(), session_id, spec["kind"])
+                        None, session_id, spec["kind"])
                 if result["superseded_decisions"]:
                     api.refresh_outcome(session_id, trigger="notice")
             except Exception:
                 # Evidence/store failures retain asks, never infer an answer.
                 log.warning("session-outcome: decision supersession deferred", exc_info=True)
                 result["supersession_warning"] = "Decision retirement or status refresh deferred; inspect the current asks."
-        if spec["kind"] == "decide" and made_steps:
-            try:
-                _load_sibling("session_outcome_supersession", "session-outcome/supersession.py").mark_declared(
-                    _user_steps(), session_id, made_steps)
-            except Exception:
-                log.warning("session-outcome: declaration provenance unavailable", exc_info=True)
-            # Hand the agent each step's exact identity so a later approval UPGRADES this request instead of
-            # publishing a second ask for the same decision (agent-d5fb2ec9c4: two Post tiles, one reply).
-            result["requests"] = _step_identities(_user_steps(), session_id, made_steps)
-            result["upgrade"] = UPGRADE_NOTE
         if spec["kind"] == "wait":
             cards = [w["id"] for w in spec["on"] if w["kind"] == "card"]
             if cards:
@@ -1109,35 +1111,10 @@ def _link_wait_cards(session_id: str, cards: list[str]) -> tuple[list[str], list
 _link_cards = _link_wait_cards
 
 
-# ---- provider: open user-steps steps -> decision items ---------------------------------------------------
+# ---- provider: decision items ---------------------------------------------------------------------------
 
 def provider(session_id: str) -> Optional[dict]:
-    us = _user_steps()
-    if us is None or not session_id:
-        return None
-    scope = _GATE_SCOPE.get()
-    if scope is not None and scope.get("skip_steps"):
-        # The gate asks what the reply leaves behind. user-steps closes the steps a reply answers in its own
-        # transform_llm_output, which runs AFTER this gate: counted here, they made the gate see "decision", pass
-        # the reply undeclared, and the chat fell to unresolved{no_summary} once that same reply resolved them
-        # (macbook 20261026_205117_f67f0d, two "answered in chat" steps closed 1 s after the gate passed).
-        return None
-    # Read outbox obligations even after the request leaves open_steps. A saved
-    # choice is not delivery, and a failed read is not a successful empty source.
-    steps, pending = _load_sibling("session_outcome_decision_obligations",
-                                   "session-outcome/decision_obligations.py").collect(
-                                       us, session_id, [
-                                           {**us.public_step(s), **({'choices': s['choices']} if s.get('choices') else {})}
-                                           for s in sorted(us.Ledger().open_steps(session_id),
-                                                           key=lambda s: s.get('created', 0))])
-    if not steps and not pending:
-        return None
-    items = []
-    for s in steps:
-        choices = s.get("choices") or [{"label": o, "value": o} for o in s.get("options") or []]
-        items.append({"id": s["id"], "question": s.get("text", ""), "choices": choices, "state": "open",
-                      **({'request_ref': s['request_ref']} if 'request_ref' in s else {})})
-    return {"decision_items": items, "waiting_on": pending}
+    return None
 
 
 def person_provider(session_id: str) -> Optional[dict]:
@@ -1287,12 +1264,14 @@ def _last_request(session_id: str, reply: Optional[str] = None, *, pending: bool
     lineage. The pre-final gate judges an unsaved candidate, so it uses current intent even if its text happens
     to equal an older reply. Legacy schemas and callers without a persisted reply retain the current-request
     fallback. Informational/completion notes never start a request (core's completion-note contract)."""
-    us = _user_steps()
-    if us is None or not session_id:
+    if not session_id:
         return ""
     try:
-        ids = us.lineage(session_id) or [session_id]
-        c = us._ro_connect(us._state_db(), timeout=2)
+        db_path = _hermes_home() / "state.db"
+        if not db_path.is_file():
+            return ""
+        ids = _lineage(session_id, db_path) or [session_id]
+        c = _ro_connect(db_path, timeout=2)
         try:
             columns = {r[1] for r in c.execute("pragma table_info(messages)")}
             active = " and active=1" if "active" in columns else ""
@@ -1481,8 +1460,7 @@ def _asked_this_turn(session_id: str, msgs: list, attempt: int) -> bool:
 def _would_be_no_summary(api, session_id: str, reply: str) -> bool:
     """Would this reply leave the chat unresolved{no_summary}, now or on a later refresh? Core's own derivation
     answers, skipping the live turn this gate runs inside and treating the unsaved candidate as the last assistant
-    message (it calls the judge, cached, with the gate's longer budget). Open user-steps steps are left out: the
-    reply itself may resolve them after this gate runs, so they never vouch for it (cards still outrank). A ``done`` that only core's heuristic gave
+    message (it calls the judge, cached, with the gate's longer budget). A ``done`` that only core's heuristic gave
     because the judge gave up counts as at risk: a later refresh whose judge works can flip it to no_summary with
     nobody asked. A core that can't derive, or any error, never holds."""
     scope: dict = {"skip_steps": True}  # see provider(): this reply may resolve them after the gate
@@ -1607,7 +1585,6 @@ def register(ctx) -> None:
         log.info("session-outcome: core has no hermes_state_outcome; tool hidden, gate and judge idle")
         return
     try:
-        api.register_outcome_provider("user-steps", provider)
         api.register_outcome_provider("person-dependencies", person_provider)
         api.register_outcome_judge(judge)
     except Exception:

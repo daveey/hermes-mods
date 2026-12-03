@@ -461,7 +461,7 @@ test('requestRefresh preserves prior board freshness when response omits freshne
  reply = () => ({ feed: 'hub:1', epoch: 'E2', rev: 7, bundle: { session: 'S1', model: model('r-other-epoch'), tasks: [] } })
  assert.equal(await m.requestRefresh(route(), { nowMs: t }), false)
  t += m.REFRESH_COOLDOWN_MS + 1
- reply = () => ({ feed: 'hub:1', epoch: 'E1', rev: 7, bundle: { session: 'S1', model: { ...model('r-unavail'), diagnostics: ['user-steps requests unavailable'] }, tasks: [] } })
+ reply = () => ({ feed: 'hub:1', epoch: 'E1', rev: 7, bundle: { session: 'S1', model: { ...model('r-unavail'), diagnostics: ['aurora asks unavailable'] }, tasks: [] } })
  assert.equal(await m.requestRefresh(route(), { nowMs: t }), false)
  assert.equal(m.cachedModel(route()).revision, 'r-decision-only')
  // 6) Fresh trusted response with rev >= cur.rev vouches an unvouched session on a live feed; older rev (< cur.rev) does not.

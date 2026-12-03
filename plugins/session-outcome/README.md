@@ -1,35 +1,18 @@
 # session-outcome
 
-For yes/go confirmation of a plan, publish **action_request**, not a free-text
-“say go” or `session_outcome(kind=decide)`. Supply the full plan in
-`scope.markdown` with `complete: true`, limits, exclusions and an approve choice
-labelled **Go** plus a revise choice labelled **Change plan**. Do not add a
-second user-step directive. Go authorizes only the frozen revision; Change plan
-keeps execution blocked. Legacy decide asks with Go / Change plan choices can
-recover a plan only when the same-turn server-recorded item is the only decide
-item and is identified by the sole final top-level user-step directive (`id`, `s`,
-`t`). Plain prose questions never authorize recovery. Parser errors, missing Node,
-source drift, multiple/nested directives and older/revised/decided publications
-fail closed. This is a compatibility backstop, not guidance to omit scope from
-an approval publication; publish a complete action_request instead.
+For yes/go confirmation of a plan, record an explicit decision with full scope or
+use `session_outcome(kind=decide)` when a choice has distinct options. Go
+authorizes only the explicit scope; Revise keeps execution blocked.
 
 Every non-archived chat should have exactly one stored outcome, and the sidebar paints from it rather than from
 idleness. Core owns the storage and the derivation (`hermes_state_outcome`). This plugin lets the agent declare
-the outcome and feeds core the two things only plugins know: open user decisions and a summary judge.
+the outcome and feeds core durable person-wait controls and a summary judge.
 
 ## Answered-in-chat decisions
 
-An accepted `wait` or `done` declaration can retire this chat's earlier
-`session_outcome` decide steps after a newer real user message, including a short
-reply such as “do it”. This is suppression only: it does not choose a button or
-grant execution permission. The result lists `superseded_decisions` with step,
-request and evidence message IDs. The canonical request is withdrawn by `agent`
-with reason `superseded by later <kind> outcome`, then its ledger step is resolved.
-Migration preserves the withdrawal. No reply, notice-only input, another session,
-recorded/pending button decisions, Kanban aliases, and current-turn re-declarations
-or citations keep the ask. Unavailable evidence retains it with a warning.
-`tests/test_supersession.py` exercises the real ActionStore and ledger;
-`tests/test_supersession_core.py` covers the actual outcome/status recomputation.
+An accepted `wait` or `done` declaration returns `superseded_decisions` (`[]` now that legacy JSON/SQLite
+user-steps ledgers are retired). `tests/test_supersession.py` exercises the supersession helper and Aurora
+message filtering; `tests/test_supersession_core.py` covers outcome transitions against real core.
 
 ## Named-person dependencies versus passive watches
 
@@ -108,29 +91,17 @@ not claimed by this plugin section.
     this releases ownership of live crons without stopping them or changing their schedules/delivery. The result
     names `released_crons`; `cron_release_error` reports partial failures. Add `"keep_crons": true` for a continuing
     watch whose chat should retain ownership. Older cores return an explicit unsupported-release note.
-  - `{"kind": "decide", "items": [{"question", "choices": [≥2 {"label", "value"}], "card_id"?}]}` writes each
-    question into the user-steps ledger with `add_step` (a `choose` step whose labels become its buttons), then
-    declares `{"kind": "decision", "items": [{id, question, choices, state: "open", card_id?}]}`. Nothing is
+  - `{"kind": "decide", "items": [{"question", "choices": [≥2 {"label", "value"}], "card_id"?}]}` declares
+    `{"kind": "decision", "items": [{id, question, choices, state: "open", card_id?}]}`. Nothing is
     written when any item is malformed. Choices accept optional boolean `authorizes`: true marks a go
-    button for the named action; false disables label inference. The selected label restricts scope.
-    Hold/negative/conditional labels never authorize. "Only hermes" needs explicit true and an action
-    question; without it, narrowing scope does not imply start-now. Omitted flags use user-steps'
-    clear go/approve-label fallback. Tests: `test_decide_preserves_explicit_authorization_through_real_migration`
+    button for the named action; false disables label inference. Tests: `test_decide_preserves_explicit_authorization_flag`
     and `test_decide_invalid_authorizes_writes_nothing` in `tests/test_session_outcome.py`.
-    An item whose choices hold two or more go labels (user-steps `go_option()`: "Go now: X" / "Go now: Y") is
+    An item whose choices hold two or more go labels (`go_option()`: "Go now: X" / "Go now: Y") is
     refused and nothing is written: the run is settled and only a detail is open, so the hint tells the agent to
     pick the default, note it and how to undo it, and proceed. A real toss-up passes with the item's
     `why_not_default` (one sentence on a money, permission, other-person or can't-undo difference). Each refusal
     or override logs one `decide_go_variants action=refused|override` line (agent-f0722b8b79; tests
     `test_decide_*go*` in `tests/test_session_outcome.py`).
-    After declaring, the result's `requests` lists each step's qualified `sourceRef`
-    (`{gatewayId, profile, type: "user_step", id}`) and the canonical `requestId`/`revision` it created now
-    (idempotent with the next turn's migration), plus an `upgrade` instruction: to ask approval of exact
-    text for the same decision, cite that `sourceRef` in `action_request` `scope.sourceRefs`, which revises the
-    request in place instead of adding a second tile. With no server identity an entry is
-    `{stepId, identity: "unavailable"}`; no ref is fabricated. user-steps' `action_request` names any open
-    declared decision of the chat a new publication does not cite (a hint; nothing merged by wording).
-    Tests: `plugins/user-steps/tests/test_cross_producer_ask.py`.
   - `{"kind": "wait", "on": [{"kind": "card|process|cron|time|capacity|subagent", "id", "label"?, "state"?,
     "eta"?}]}` declares `{"kind": "waiting", "on": [...]}`. Each `card` found on this gateway's boards also gets a
     `tui` shepherd subscription for the chat (`delivery_metadata.via = "outcome-wait"`), so the chat's task list and
@@ -142,8 +113,7 @@ not claimed by this plugin section.
     A card wait also returns `wakes_chat` (true when at least one card linked) and, for each card that did not
     link, a plain `warning` ("Nothing will wake this chat for <card>. Don't promise to watch it. ..."): `ok` and
     `declared` alone never mean a watch is armed. The coach logs it as `<- OK wait wakes_chat=...` for its judges.
-- **Provider** `user-steps`: user-steps `open_steps(sid)` → `{"decision_items": [...], "waiting_on": []}`, or None
-  when the chat has no open steps.
+- **Provider** `person-dependencies`: durable person-wait records (`{"decision_items": [], "waiting_on": [...]}`).
 - **Judge**: is the last assistant message a closing summary? Every chat is judged, including a kind never seen
   before; only a background `source=` (core passes it) or session row (`kanban`, `cron`, `oneshot`, `subagent`,
   `tool`: `BACKGROUND`) gets None with no model call. An unjudged chat falls to core's length heuristic and shows
@@ -180,10 +150,7 @@ not claimed by this plugin section.
 - **`pre_final_gate`** (buffered): when the turn made no `session_outcome` call, it asks core
   `derive_outcome(sid, ignore_live_turn=True, pending_reply=<the candidate reply>)`. Only
   `unresolved{no_summary}` holds the reply, once, with a request for the call. Core's own precedence decides, so
-  card decisions, waits and mutes pass. Open user-steps steps do not: in the gate's derive the provider returns
-  nothing, because user-steps resolves the steps a reply answers in its own `transform_llm_output`, which runs
-  after this gate (counted, they let an undeclared reply pass as `decision`, and the chat fell to
-  `unresolved{no_summary}` a second later when that reply resolved them). Inside the gate the judge gets a 15 s budget (6 s elsewhere): the gate runs in a
+  card decisions, waits and mutes pass. Inside the gate the judge gets a 15 s budget (6 s elsewhere): the gate runs in a
   busy Desktop serve process under a 30 s hook limit, with the reply already buffered. The whole derivation,
   including card/provider reads before the judge, has a 20 s budget. If it times out, the gate asks once rather
   than letting core abandon the callback and silently lose its nudge; it never declares an outcome on a timeout.
@@ -239,23 +206,18 @@ also cover receipt passthrough and the older-core warning. Actual Desktop render
 - the judge gets the user's latest real request (synthetic rows and the nudge skipped, capped), or none;
 - the default pool path turns thinking off (`pool-llm` `complete(thinking=...)` puts it in the Anthropic body);
 - the gate asks once and passes the second miss (by nudge tag and by the in-memory backup), passes after a tool
-  call, on a summary, on an undecided judge, and when a wait or a card's ask outranks; an open user-steps step
-  does not vouch for the reply (a NO reply is held, a YES passes), and outside the gate the step still counts;
+  call, on a summary, on an undecided judge, and when a wait or a card's ask outranks;
 - non-interactive sources (cron, slack, Kanban worker) get no tool and no gate; tui, cli, gui and acp do;
 - a Desktop chat's turn admitted via the gateway `local` platform (no bound source) gets the tool from its
   session row, the same predicate the gate uses, so the gate never asks for a call the chat cannot make;
 - the no-core no-op path.
-
-User-steps' `open_steps`, `add_step` and the assent-echo filter are tested in
-`plugins/user-steps/tests/test_outcome_helpers.py`.
 
 `tests/test_real_core.py` requires the REAL `hermes_state_outcome` from `HERMES_OUTCOME_CORE_DIR`,
 then `HERMES_CORE_CHECKOUT`, then `~/.hermes/hermes-agent`. It uses a temp HERMES_HOME state.db and sets
 `HERMES_DISABLE_LAZY_INSTALLS=1` before importing core, so this library test cannot relaunch pytest into
 production dependencies. Missing core or dependencies fail rather than skip. A live turn marker doesn't hide
 the reply; a non-summary is held once; a judged summary passes; core's heuristic still returns done on judge
-outage but the gate holds; and an open user-steps step makes core say `decision` while the gate still holds a
-NO reply (including the regression assertion added with the provider-suppression fix).
+outage but the gate holds.
 
 ```sh
 scripts/test-all -k session-outcome

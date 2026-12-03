@@ -7,16 +7,14 @@ Closes the three findings of the exact-head review of fd3b161a:
      explicitly referenced ActionStore operation whose request/revision/scope are verified read-only;
   3. due/conflicting restores had no consumer: they now ride the owner's next coach `pre_llm_call` context, persisted
      and deduplicated.
-Real registered coach callbacks, a real user-steps ActionStore, fixture homes only; nothing live is touched. The
+Real registered coach callbacks, a SQLite ActionStore fixture, fixture homes only; nothing live is touched. The
 descriptor is written directly (NOT through `declare_source`) so no projection exists before the first guarded call.
 """
-import importlib.util
 import json
 import os
 import sqlite3
 import time
 import uuid
-from pathlib import Path
 
 import pytest
 
@@ -24,18 +22,10 @@ from test_root_cap_guard import (FAR, KEY, OWNER, PERM, QUEUE, SET8, SURFACES, T
                                  wrap)
 from test_root_cap_hardening import _profile_hooks
 
-STEPS = Path(__file__).resolve().parents[2] / "user-steps" / "core.py"
 PHRASE = "Hub cap7 across boards/profiles"
 OWNER_SESSION = "owner-session"
 OWNER_REF = {"gatewayId": "test-gateway", "profile": "default", "storedSessionId": OWNER_SESSION}
 OWNER_CARD_REF = {"gatewayId": "test-gateway", "profile": "default", "type": "kanban", "id": OWNER, "board": "default"}
-
-
-def _steps():
-    spec = importlib.util.spec_from_file_location("steps_core_for_rootcap", STEPS)
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
 
 
 def native_source(w, message_id, **over):
@@ -56,42 +46,64 @@ def approve_native(w):
 
 
 class Steps:
-    """A real ActionStore with one approved request; the owner card is bound to the approving session."""
+    """A self-contained SQLite ActionStore fixture with one decided request; owner card bound to approving session."""
 
     def __init__(self, w, tmp_path, phrase=PHRASE, choice="approve", bound=False):
         """bound=False is the bare store-only record (no native user row, no owner sourceRef): never authority.
         bound=True adds what the real flow produces: scope.sourceRefs naming the owner card and the canonical user
-        decision row the owning runtime admitted into the owner's (human-opened) chat."""
-        self.w, self.mod, self.bound = w, _steps(), bound
+        decision row admitted into the owner's (human-opened) chat."""
+        self.w, self.bound = w, bound
         self.path = tmp_path / "actions.sqlite3"
-        self.store = self.mod.ActionStore(self.path)
         kdb = sqlite3.connect(w.kdb)
         kdb.execute("alter table tasks add column session_id text")
         kdb.execute("update tasks set session_id=? where id=?", (OWNER_SESSION, OWNER))
         kdb.commit()
         kdb.close()
-        r = dict(schemaVersion=2, owner=dict(OWNER_REF), requestId=str(uuid.uuid4()), revision=1, kind="approval",
+        ns = json.dumps([OWNER_REF["gatewayId"], OWNER_REF["profile"]], sort_keys=True, separators=(",", ":"),
+                        ensure_ascii=False)
+        rid = str(uuid.uuid4())
+        oid = str(uuid.uuid4())
+        r = dict(schemaVersion=2, owner=dict(OWNER_REF), requestId=rid, revision=1, kind="approval",
                  title="Freeze the hub capacity", scope=dict(markdown=f"{phrase}. Worker-first rollout.", complete=True,
                                                              sourceRefs=[dict(OWNER_CARD_REF)] if bound else []),
                  limits=[dict(key="spend", value="none")], exclusions=["No training"],
                  outcomes=dict(approve="Authorize this scope only", revise="Keep blocked", decline="Cancel"),
                  choices=[dict(id=e, label=e.title(), effect=e) for e in ["approve", "revise", "decline"]],
                  aliases=[], state="open")
-        self.request = self.store.create(OWNER_REF, r)
-        self.operation = self.store.decide(OWNER_REF, dict(requestId=self.request["requestId"], expectedRevision=1,
-                                                           choiceId=choice, revisionText="Needs changes" if choice == "revise" else None,
-                                                           idempotencyKey=str(uuid.uuid4())))["operation"]
+        op = dict(operationId=oid, requestId=rid, revision=1, owner=dict(OWNER_REF), dispatchState="delivered",
+                  intent=dict(effect=choice, executionAuthorized=(choice == "approve"),
+                              revisionText="Needs changes" if choice == "revise" else None, request=r),
+                  binding=dict(scopeDigest=w.rc._scope_digest(r)))
+        c = sqlite3.connect(self.path)
+        c.executescript(
+            "CREATE TABLE IF NOT EXISTS requests (namespace TEXT, id TEXT, session TEXT, revision INTEGER, "
+            "state TEXT, resolution TEXT, PRIMARY KEY(namespace, id));"
+            "CREATE TABLE IF NOT EXISTS revisions (namespace TEXT, id TEXT, revision INTEGER, body TEXT, "
+            "PRIMARY KEY(namespace, id, revision));"
+            "CREATE TABLE IF NOT EXISTS operations (id TEXT PRIMARY KEY, namespace TEXT, session TEXT, "
+            "request TEXT, revision INTEGER, idem TEXT, fingerprint TEXT, body TEXT);"
+        )
+        c.execute("INSERT INTO requests VALUES (?,?,?,?,?,?)",
+                  (ns, rid, OWNER_SESSION, 1, "resolved" if choice == "approve" else "open",
+                   json.dumps({"operationId": oid})))
+        c.execute("INSERT INTO revisions VALUES (?,?,?,?)", (ns, rid, 1, json.dumps(r)))
+        c.execute("INSERT INTO operations VALUES (?,?,?,?,?,?,?,?)",
+                  (oid, ns, OWNER_SESSION, rid, 1, str(uuid.uuid4()), "fp", json.dumps(op)))
+        c.commit()
+        c.close()
+        self.request = r
+        self.operation = op
         self.native_id = None
         if bound:
             w.session(OWNER_SESSION)  # a human-opened (desktop) chat
             self.native_id = w.message(self.native_text(), session=OWNER_SESSION)
 
     def native_text(self):
-        """Exactly what the owning runtime admits: user-steps PromptAdmission._params(op)['text']."""
-        spec = importlib.util.spec_from_file_location("pd_for_rootcap", STEPS.with_name("prompt_delivery.py"))
-        mod = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(mod)
-        return mod.PromptAdmission._params(self.operation)["text"]
+        """Canonical user decision format verified by root_cap._verify_native_operation_row."""
+        return "Canonical user decision. Act only on the frozen revision below.\n" + json.dumps(
+            {"operationId": self.operation["operationId"], **self.operation["intent"]},
+            sort_keys=True, separators=(",", ":"), ensure_ascii=False,
+        )
 
     def source(self, **over):
         auth = {"type": "action_operation", "db": str(self.path), "operation_id": self.operation["operationId"],

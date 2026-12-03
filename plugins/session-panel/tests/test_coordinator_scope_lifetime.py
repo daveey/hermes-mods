@@ -19,7 +19,6 @@ from hermes_cli import kanban_chat_links as links
 
 from test_core_readers import kanban_db
 from test_feed import feedmod
-from test_partial_projection_core import action_core
 from test_reader_batch import graph
 from test_source_coordinator_core import (
     api, board, compose, drain, readers_for, strict_empty,
@@ -237,16 +236,21 @@ def test_disk_restore_forget_rewatch_fences_old_success_and_failure(
     task = kanban_db.create_task(conn, title='Restored local row', session_id='S')
     db = SessionDB(db_path=tmp_path / 'state.db')
     db.create_session('S', 'desktop')
-    core = action_core()
-    owner, rid = core.server_owner('S'), str(uuid.uuid4())
-    actions = core.ActionStore()
-    actions.create(owner, dict(schemaVersion=2, owner=dict(owner), requestId=rid, revision=1,
+    owner = {'gatewayId': 'local-test', 'profile': 'default', 'storedSessionId': 'S'}
+    rid = str(uuid.uuid4())
+    active_ask = dict(
+        schemaVersion=2, target='aurora', ask_id=rid, session_id='S',
+        owner=dict(owner), requestId=rid, revision=1,
         kind='approval', title='Authorize the precise fixture scope',
         scope=dict(markdown='Only change example.py.', complete=True, sourceRefs=[]),
         limits=[dict(key='cost', value='0', permissionRequired=True)], exclusions=['No network changes'],
         outcomes=dict(approve='Authorize only this scope', revise='Keep blocked', decline='Cancel'),
         choices=[dict(id=e, label=e.title(), effect=e) for e in ('approve', 'revise', 'decline')],
-        aliases=[], state='open'))
+        aliases=[], state='open',
+    )
+    store_asks = [active_ask]
+    monkeypatch.setattr(r, '_aurora_requests_for_session', lambda s, lin: [dict(x) for x in store_asks] if s == 'S' else [])
+    monkeypatch.setattr(r, '_aurora_requests_many', lambda lins: {s: ([dict(x) for x in store_asks] if s == 'S' else []) for s in lins})
     snap_path = tmp_path / 'session-panel' / 'feed-restore.json'
     snap_path.parent.mkdir(parents=True)
     old = feedmod.Feed(r, emit=lambda _: None, clock=lambda: now[0])
@@ -261,8 +265,8 @@ def test_disk_restore_forget_rewatch_fences_old_success_and_failure(
         assert ask['options']
         assert api.save_snapshot(old, snap_path, claim=True)
         assert snap_path.is_file() and '\n' in snap_path.read_text()
-        core.withdraw_request(actions, None, owner, rid, by='agent', reason='fixture request is moot')
-        assert actions.get(owner, rid)['state'] == 'withdrawn'
+        store_asks[:] = [{**active_ask, 'state': 'withdrawn'}]
+        assert store_asks[0]['state'] == 'withdrawn'
         old.stopped.set(); previous.close()
         loaded = api.load_snapshot(snap_path, now=now[0])
         assert loaded and loaded['epoch'] == old.epoch
@@ -275,7 +279,7 @@ def test_disk_restore_forget_rewatch_fences_old_success_and_failure(
         restored.refresh_decisions()
         current = restored.bundles['S']['bundle']
         assert not current['model']['sections']['needs_you'], 'disk restore revived withdrawn consent'
-        assert actions.get(owner, rid)['state'] == 'withdrawn'
+        assert store_asks[0]['state'] == 'withdrawn'
         assert not current['model']['sections']['running']
         original = r.capture_local
 

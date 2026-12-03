@@ -9,31 +9,30 @@ from test_event_recovery import decision_feed
 
 def test_batch_failure_closes_state_reader(tmp_path):
     r = reader(tmp_path)
+    r._aurora_session_outcomes = lambda ids: None
     with sqlite3.connect(r.state_db()) as db:
         db.execute('CREATE TABLE unrelated(id TEXT)')
-    r.require_scope = lambda name: None
     with pytest.raises(sqlite3.OperationalError):
         r.decision_inputs_many({'left': ['left']})
     assert not r._local.conns
 
 
-def test_explicit_profile_capture_is_bound_and_errors_stay_per_chat(tmp_path):
+def test_aurora_capture_errors_stay_per_chat(tmp_path):
     r = reader(tmp_path)
-    r.home_context = SimpleNamespace(home=tmp_path)
-    r._home_identity = lambda: {'install_id': 'installation', 'profile': 'other'}
+    r._aurora_session_outcomes = lambda ids: None
     with sqlite3.connect(r.state_db()) as db:
         db.execute('CREATE TABLE sessions(id TEXT PRIMARY KEY, outcome_json TEXT)')
         db.executemany('INSERT INTO sessions VALUES (?, ?)', [('left', '{}'), ('right', '{}')])
     calls = []
     error = RuntimeError('unavailable')
-    def capture(home, groups, **options):
-        calls.append((home, groups, options))
+    def capture(groups):
+        calls.append(groups)
         return {'left': error, 'right': []}
-    r._user_step_api = lambda: SimpleNamespace(panel_requests_many=capture)
+    r._aurora_requests_many = capture
     result = r.decision_inputs_many({'left': ['left'], 'right': ['right']})
     assert result['left'] is error
     assert result['right'] == {'outcome_json': {}, 'requests': []}
-    assert calls[0][2] == {'install_id': 'installation', 'profile': 'other', 'bound': True}
+    assert calls == [{'left': ['left'], 'right': ['right']}]
 
 
 def test_batch_capture_cannot_overwrite_newer_request_decision():
@@ -69,18 +68,18 @@ def test_only_changed_chat_enters_capture():
 
 def test_decision_capture_batches_requests_and_closes_state(tmp_path):
     r = reader(tmp_path)
+    r._aurora_session_outcomes = lambda ids: None
     with sqlite3.connect(r.state_db()) as db:
         db.execute('CREATE TABLE sessions(id TEXT PRIMARY KEY, outcome_json TEXT)')
         db.executemany('INSERT INTO sessions VALUES (?, ?)', [('left', '{"v":1}'), ('right', 'invalid')])
     calls = []
 
-    def capture(home, scopes):
+    def capture(scopes):
         assert not r._local.conns, 'state reader must close before other sources open'
         calls.append(scopes)
         return {s: [{'title': 'request'}] for s in scopes}
 
-    r._user_step_api = lambda: SimpleNamespace(panel_requests_many=capture)
-    r.require_scope = lambda name: None
+    r._aurora_requests_many = capture
     groups = {s: [s, 'parent'] for s in ('left', 'right', 'deleted')}
     result = r.decision_inputs_many(groups)
     assert result['left']['outcome_json'] == {'v': 1}

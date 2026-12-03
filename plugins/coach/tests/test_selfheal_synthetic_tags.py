@@ -123,8 +123,6 @@ def test_machine_signal_quote_is_not_withdrawn():
 NOTICE_LIT = re.compile(r"""(?<![\w\\])[fF]?["']\[([a-z][a-z0-9]+(?:-[a-z0-9]{2,})*)(?=[\] :,])""")
 # Bracket literals in plugin source that are not user-role notices (log prefixes, placeholders, markers).
 NOT_NOTICES = {
-    "object": "user-steps/parser/scanner.mjs: vendored JavaScript Object.prototype string tags, not user-role notices",
-    "counter-increment": "user-steps/parser/scanner.mjs: vendored CSS property token, not a user-role notice",
     "pid": "coach/signals.py: crash-log line prefix, never a user turn",
     "bot": "ship-only-guard/guard.py: GitHub login suffix (\"name[bot]\") in a reviewer-author check, never a user turn",
     "older": "coach/reply_check.py: '[older tool calls omitted]' placeholder inside a tool log",
@@ -154,35 +152,12 @@ def _plugin_sources():
         yield p
 
 
-# Exact source-line exceptions only: these are a vendored regex character class
-# and a Markdown reference-definition fixture, not emitted user-role notices.
-PARSER_NON_NOTICE_LINES = {
-    ('user-steps/parser/scanner.mjs', 'ps'): '        before: "[ps]",',
-    ('user-steps/parser/fixtures/oracle/fuzz.mjs', 'ref'):
-        "  '| a | b |\\n|---|---|\\n| 1 | 2 |', '| a | b |', '|---|---|', '[ref]: https://example.com/a', '[^1]: footnote text', 'See [^1] here.',",
-}
-
-
-def parser_non_notice(path, tag, line):
-    return PARSER_NON_NOTICE_LINES.get((path, tag)) == line
-
-
-def test_parser_non_notice_exceptions_are_exact():
-    for (path, tag), line in PARSER_NON_NOTICE_LINES.items():
-        assert parser_non_notice(path, tag, line)
-        assert not parser_non_notice('other/source.mjs', tag, line)
-        assert not parser_non_notice(path, tag, f'"[{tag}] user-role notice"')
-        assert not sh.SYNTHETIC_RE.match(f'[{tag}] user-role notice')
-
-
 def test_every_plugin_notice_tag_is_synthetic():
     found = {}
     for p in _plugin_sources():
-        rel = str(p.relative_to(PLUGINS))
         for line in p.read_text(errors="replace").splitlines():
             for m in NOTICE_LIT.finditer(line):
-                if not parser_non_notice(rel, m.group(1), line):
-                    found.setdefault(m.group(1), rel)
+                found.setdefault(m.group(1), str(p.relative_to(PLUGINS)))
     assert {"ask-gate", "owner-wake", "chat-closeout", "coach"} <= set(found), found
     leaked = {tag: src for tag, src in found.items()
               if tag not in NOT_NOTICES and not sh.SYNTHETIC_RE.match(f"[{tag}] notice text")}

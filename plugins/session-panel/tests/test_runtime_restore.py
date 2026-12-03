@@ -3,7 +3,7 @@
 [t_ac5b75b41785415c] A serve restart restored a chat holding a process observation from the previous
 process. That process exited after the restart. The chat then kept a dead process "running" and a stale
 green outcome for 40+ minutes. The runtime capture ran only after the chat's canonical decision read
-succeeded, so a chat whose user-steps read kept failing never re-probed its processes, and the failure was
+succeeded, so a chat whose decision read kept failing never re-probed its processes, and the failure was
 logged at DEBUG only.
 """
 import json
@@ -90,7 +90,7 @@ def test_failing_decision_read_does_not_freeze_process_evidence(caplog):
     good = r.decision_inputs
     def decisions(session, lineage):
         if session == 'S1':
-            raise OSError('user-steps owner lookup unavailable')
+            raise OSError('aurora asks lookup unavailable')
         return good(session, lineage)
     r.decision_inputs = decisions
     started = t['now']

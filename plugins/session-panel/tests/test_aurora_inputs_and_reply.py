@@ -59,7 +59,7 @@ def test_inputs_read_uses_aurora_session_outcomes_when_state_db_conn_is_none(tmp
 
     out = inputs.read(FakeReader(), "sess-1", ["sess-1"])
     assert out["outcome_json"] == {"kind": "decision", "items": [{"card_id": "t_1"}]}
-    assert "user-steps requests unavailable" not in out["input_errors"]
+    assert "aurora asks unavailable" not in out["input_errors"]
     assert "session outcome unavailable" not in out["input_errors"]
 
 
@@ -121,7 +121,7 @@ def test_aurora_membership_stamp_moves_when_parent_changes(tmp_path, monkeypatch
     assert r.panel_stamp("s1") == after
 
 
-def test_explicit_home_never_loads_global_pg_bridge(tmp_path, monkeypatch):
+def test_explicit_home_refuses_outside_store(tmp_path):
     api = _load("_sp_test_explicit_bridge", "dashboard/plugin_api.py")
     home = tmp_path / "explicit"
     home.mkdir()
@@ -130,20 +130,9 @@ def test_explicit_home_never_loads_global_pg_bridge(tmp_path, monkeypatch):
     reader._local = threading.local()
     reader._unavailable_lock = threading.Lock()
     reader._unavailable_hits = set()
-    monkeypatch.setattr(api, "_load_pg_bridge", lambda path: pytest.fail("global bridge under explicit home"), raising=False)
-    assert reader.conn(home / "user-steps" / "actions.sqlite3") is None
+    assert reader.conn(home / "state.db") is None
     with pytest.raises(Exception, match="outside_home_store"):
-        reader.conn(tmp_path / "outside" / "actions.sqlite3")
-
-
-def test_pg_bridge_loader_caches_module_and_invalidates_source_change(tmp_path):
-    api = _load("_sp_test_bridge_cache", "dashboard/plugin_api.py")
-    path = tmp_path / "pg_bridge.py"
-    path.write_text("value = object()\n")
-    first = api._load_pg_bridge(path)
-    assert api._load_pg_bridge(path) is first
-    path.write_text("value = object()\nchanged = True\n")
-    assert api._load_pg_bridge(path) is not first
+        reader.conn(tmp_path / "outside" / "state.db")
 
 
 def test_aurora_read_failure_is_not_cached_as_session_deletion(tmp_path, monkeypatch):
@@ -166,18 +155,6 @@ def test_aurora_cache_is_bounded_and_results_do_not_mutate_cached_rows(tmp_path,
     assert r._aurora_session_outcomes(['s1'])['s1']['kind'] == 'done'
     r._aurora_session_outcomes([f'missing-{i}' for i in range(600)])
     assert len(r._aurora_sessions_cache) == 512
-
-
-def test_enabled_pg_bridge_failure_never_falls_back_to_sqlite(tmp_path, monkeypatch):
-    api = _load('_sp_test_bridge_unavailable', 'dashboard/plugin_api.py')
-    reader = api.CoreReaders.__new__(api.CoreReaders)
-    reader._is_legacy_kanban_sqlite_path = lambda path: False
-    def unavailable(*args, **kwargs):
-        raise RuntimeError('bridge unavailable')
-    monkeypatch.setattr(api, '_load_pg_bridge', lambda path: types.SimpleNamespace(open_user_steps_pg=unavailable))
-    monkeypatch.setattr(api.sqlite3, 'connect', lambda *a, **kw: pytest.fail('stale SQLite fallback'))
-    with pytest.raises(RuntimeError, match='bridge unavailable'):
-        reader.conn(tmp_path / 'actions.sqlite3')
 
 
 def test_aurora_session_rows_uses_batch_fetch_and_propagates_failure(tmp_path, monkeypatch):

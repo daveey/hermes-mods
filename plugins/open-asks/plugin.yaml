@@ -7,7 +7,7 @@ description: >
   answered.
 author: daveey
 # Superseded by user-steps (model-based ask extraction, Desktop 'For you' strip, one rolling card per chat).
-retired: user-steps
+retired: session-panel
 provides_hooks:
   - pre_llm_call
   - transform_tool_result

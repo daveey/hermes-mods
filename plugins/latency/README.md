@@ -222,7 +222,7 @@ Local `kind: span, source: spans` watches with `start: decision.submit` and
 `end: unblocked` use the durable canonical decision operation's `recordedAt`
 (accepted submission, not the earlier UI click). The minute collector joins its
 operation/request/session identity through the server-owned `kanban_projections`
-binding to an **unblocked** event's `user_steps_projection.operationId`, on the
+binding to an **unblocked** event's `operationId` (or `decision_projection.operationId`), on the
 same gateway and exact board/card. Partial answers, archive/release receipts,
 unrelated unblocks and remote operations without local canonical evidence do
 not produce samples. Missing joins are retried on later cycles for 30 days.

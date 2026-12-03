@@ -58,47 +58,13 @@ def test_each_card_needs_coverage_and_fingerprint_is_sorted(env):
     assert hits(env) == []
 
 
-def put_ask(env, tid, state='open'):
-    root = env.home / 'user-steps'
-    root.mkdir(exist_ok=True)
-    c = sqlite3.connect(root / 'actions.sqlite3')
-    c.executescript('CREATE TABLE IF NOT EXISTS requests(namespace,id,session,revision,state,resolution);'
-                    'CREATE TABLE IF NOT EXISTS revisions(namespace,id,revision,body);')
-    rid = str(uuid.uuid4())
-    ref = {'gatewayId': 'install:example', 'profile': 'default', 'type': 'kanban', 'board': 'default', 'id': tid}
-    body = {'schemaVersion': 2, 'owner': {'gatewayId': 'install:example', 'profile': 'default', 'storedSessionId': F.CHAT},
-            'requestId': rid, 'revision': 1, 'kind': 'choice', 'title': 'Choose scope',
-            'scope': {'markdown': 'Decide scope for the explicitly named card.', 'complete': state == 'open', 'sourceRefs': [ref]},
-            'limits': [], 'exclusions': [], 'outcomes': {'answer': 'Record the chosen scope'},
-            'choices': [{'id': 'keep', 'label': 'Keep stopped', 'effect': 'answer'}], 'aliases': [], 'state': state}
-    c.execute('INSERT INTO requests VALUES (?,?,?,?,?,NULL)', ('example', rid, F.CHAT, 1, state))
-    c.execute('INSERT INTO revisions VALUES (?,?,?,?)', ('example', rid, 1, json.dumps(body)))
-    c.commit()
-    c.close()
-
-
-def test_unrelated_and_incomplete_user_steps_do_not_suppress(env):
-    tid = card(env)
-    put_ask(env, 't_unrelated')
-    assert hits(env)
-    put_ask(env, tid, 'needs_context')
-    assert hits(env)
-    put_ask(env, tid)
-    assert hits(env) == []
-
-
-def test_new_ask_and_new_messages_change_revalidation(env):
+def test_new_messages_change_revalidation(env):
     tid = card(env)
     old, = hits(env)
-    put_ask(env, 't_unrelated')
-    current, = hits(env)
-    assert current.evidence['ask_signature'] != old.evidence['ask_signature']
     env.state.execute('INSERT INTO messages (session_id,role,content,timestamp) VALUES (?,?,?,?)',
                       (F.CHAT, 'user', 'Keep the hold.', env.now + 1))
     env.state.commit()
     assert hits(env)[0].evidence['last_message_id'] != old.evidence['last_message_id']
-    put_ask(env, tid)
-    assert hits(env) == []
 
 
 @pytest.mark.parametrize('column,value', [('muted', 1), ('archived', 1), ('source', 'cron'),
@@ -133,13 +99,8 @@ def test_invalid_ask_does_not_suppress(env):
     assert hits(env)
 
 
-def test_unreadable_store_and_outcome_fail_closed(env):
+def test_unreadable_outcome_fails_closed(env):
     card(env)
-    root = env.home / 'user-steps'
-    root.mkdir()
-    (root / 'actions.sqlite3').write_text('not sqlite')
-    assert not hits(env)
-    (root / 'actions.sqlite3').unlink()
     env.state.execute('UPDATE sessions SET outcome_json=? WHERE id=?', ('bad json', F.CHAT))
     env.state.commit()
     assert not hits(env)

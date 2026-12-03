@@ -88,7 +88,6 @@ def seed_home(home: Path, *, session: str, marker: str):
             request_id TEXT PRIMARY KEY NOT NULL, binding_hash TEXT NOT NULL,
             receipt_json TEXT NOT NULL)""")
     (home / 'origin-work.db').write_bytes(marker.encode())
-    (home / 'user-steps').mkdir(exist_ok=True)
     return tid
 
 

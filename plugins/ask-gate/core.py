@@ -1280,7 +1280,7 @@ def looks_like_answer(msg: str) -> bool:
 # Runtime and agent-written user turns: "[chat-closeout] ...", "[owner-wake] ...", "[Message from another Hermes
 # session ...]", "[System note: ...]", "⏸ [hub:default] ... blocked", "✔ [default] ... done". A prefix deny-list let
 # each new notice type through as "David answered" (89 false ledger rows on two hosts); a typed reply doesn't open
-# with "[" or "<" (user-steps' answer-evidence rule), so the shape is closed instead. The glyph before the "[" is
+# with "[" or "<" (answer-evidence rule), so the shape is closed instead. The glyph before the "[" is
 # matched by kind, not listed: a list of four (✔✖⚠⏸) let core's "⏳ [default] ... ready 30 min with no worker" notice
 # through as David's answer to an open restart ask. Any pictograph (Unicode So, plus ℹ, which Unicode files as a
 # letter) followed by "[" is a notice; a typed "👍 yes" (no bracket) is still David's.

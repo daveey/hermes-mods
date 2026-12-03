@@ -374,7 +374,7 @@ def test_one_failing_chat_does_not_stop_the_rest():
     assert 'S1' in f.bundles, 'S1 keeps its last bundle'
 
 
-def test_with_terminal_history_matches_user_steps_rules():
+def test_with_terminal_history_matches_receipt_rules():
     tasks = [{'id': 't_1', 'gateway': 'g', 'profile': 'p', 'board': 'b', 'status': 'running'}]
     history = [
         {'id': 't_2', 'gateway': 'g', 'profile': 'p', 'board': 'b', 'status': 'done', 'unfinished': False, 'session': 'S1',

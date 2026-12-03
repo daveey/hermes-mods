@@ -241,8 +241,6 @@ def test_disappeared_board_is_not_recreated_by_fallback(tmp_path, inventory, mon
 
 @pytest.mark.parametrize("relative,function", [
     ("follow-through/core.py", "kanban_dbs"),
-    ("user-steps/cards.py", "boards"),
-    ("user-steps/core.py", "kanban_boards"),
     ("coach/self_heal.py", "_board_dbs"),
 ])
 def test_consumer_inventory_ignores_placeholders(tmp_path, relative, function):

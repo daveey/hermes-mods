@@ -80,3 +80,18 @@ test('orchestrator decide() routes target=aurora directly to /api/plugins/sessio
   assert.equal(apiCalls[0].body.choiceAction, 'release')
   void route
 })
+
+test('orchestrator decide() rejects requests lacking Aurora/card metadata without calling user-steps', async () => {
+  const before = apiCalls.length
+  const ctx = { storage: { get: async () => null, set: async () => {} } }
+  const badRow = {
+    key: 'request:missing',
+    title: 'Missing metadata',
+    state: 'human',
+    session_id: 'chat-1',
+    route: { gatewayId: 'hermes-hub', targetProfile: 'default' },
+    request: { state: 'open', choices: [{ id: 'ship', label: 'Ship' }] },
+  }
+  await assert.rejects(orch.decide(ctx, badRow, { id: 'ship', label: 'Ship' }), /Request is not actionable/)
+  assert.equal(apiCalls.length, before)
+})

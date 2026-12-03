@@ -158,26 +158,6 @@ class PluginSuitesWorkflow(unittest.TestCase):
         self.assertIn("core_ref:", inputs)
         self.assertRegex(inputs, r"(?m)^        default: main$")
 
-    def test_remote_card_composed_is_unconditional_and_uses_landed_inputs(self):
-        job = self.text.split('  remote-card-composed:\n', 1)[1].split('\n  suites:', 1)[0]
-        self.assertIn('ref: ${{ github.event.pull_request.head.sha || github.sha }}', job)
-        # Core main 68da7497 on the public mirror: carries hermes_cli/kanban_release.py (the Unblock click release)
-        # and hermes_cli/kanban_selfwork_local.py (the stamped local answer's authority adapter).
-        self.assertIn('ref: 68da7497670db04be1c6cd6e5d9cc861d954784b', job)
-        self.assertNotIn('1c286c2d3b85eeb7525eda8a226aa20fb540f3e6', job)
-        self.assertNotIn('0397ba2abd1be2b28c41626152696f0901acab4f', job)
-        self.assertIn('ref: 11058ac91990624059dd4214e420334cbcc5d006', job)
-        courier_checkout = job.split('          repository: daveey/hermes-hub', 1)[1].split('      - uses:', 1)[0]
-        self.assertIn('ssh-key: ${{ secrets.HERMES_HUB_COMPOSED_READ_KEY }}', courier_checkout)
-        self.assertIn('persist-credentials: false', courier_checkout)
-        self.assertNotIn('token:', courier_checkout)
-        self.assertIn('--python 3.14 --locked --group dev --group test', job)
-        self.assertIn('bash plugins/user-steps/run-core-integration.sh', job)
-        self.assertIn('--remote-card-composed "$RUNNER_TEMP/remote-card-composed" -j 1', job)
-        self.assertEqual(re.findall(r'(?m)^\s+if: (.+)$', job), ['always()'])
-        self.assertNotIn('continue-on-error', job)
-        self.assertIn('if-no-files-found: error', job)
-
     def test_failure_uploads_full_suite_logs_only(self):
         run = self.text.split("      - name: Run selected suites", 1)[1].split("      - name: Upload", 1)[0]
         self.assertRegex(run, r'--output-dir "\$logs"')
@@ -707,7 +687,7 @@ class Summary(unittest.TestCase):
                 {"name": "plugins/a", "status": "PASS", "passed": 5, "failed": 0, "errors": 0, "skipped": 2},
                 {"name": "plugins/b", "status": "FAIL", "passed": 3, "failed": 1, "errors": 0, "skipped": 0,
                  "reason": ""},
-                {"name": "tests/integration_f3", "status": "SKIP", "reason": "needs a core checkout"}]}))
+                {"name": "plugins/c", "status": "SKIP", "reason": "needs a core checkout"}]}))
             out = StringIO()
             with patch.dict(os.environ, {"GITHUB_STEP_SUMMARY": str(Path(d, "summary.md"))}), \
                     redirect_stdout(out):
@@ -717,7 +697,7 @@ class Summary(unittest.TestCase):
             self.assertRegex(text, r"plugins/a\s+3\.11\.9\s+PASS\s+5\s+0\s+0\s+2")
             self.assertRegex(text, r"TOTAL\s+3\.11\.9\s+3 suites\s+8\s+1\s+0\s+2")
             self.assertIn("::error title=plugins/b failed on Python 3.11.9::plugins/b FAIL on Python 3.11.9: 1 failed", text)
-            self.assertIn("suite skipped: tests/integration_f3: needs a core checkout", text)
+            self.assertIn("suite skipped: plugins/c: needs a core checkout", text)
             self.assertIn("| plugins/b | 3.11.9 | FAIL | 3 | 1 | 0 | 0 |", Path(d, "summary.md").read_text())
             res.write_text(json.dumps({"python": "3.14.0", "suites": [
                 {"name": "plugins/a", "status": "PASS", "passed": 1, "failed": 0, "errors": 0, "skipped": 0}]}))

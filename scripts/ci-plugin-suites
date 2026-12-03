@@ -45,7 +45,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 WORKFLOW = ".github/workflows/plugin-suites.yml"
 ALL_PREFIXES = ("scripts/", "tests/", "lib/", "plugins/kanban_inventory.py")
-REPO_WIDE = ("tests", "repo-guards", "tests/integration_f3")  # dir tests/: run by repo-guards.yml too
+REPO_WIDE = ("tests", "repo-guards")  # dir tests/: run by repo-guards.yml too
 DEFAULT_SUITE_WEIGHT = 10
 # Measured core-seconds (3.11, 3.14) on ubuntu-latest for LPT shard balancing; unlisted suites default to 10s.
 SUITE_WEIGHTS: dict[str, tuple[int, int]] = {
@@ -78,14 +78,12 @@ SUITE_WEIGHTS: dict[str, tuple[int, int]] = {
     "plugins/ship-only-guard": (54, 88),
     "plugins/tailnet": (32, 41),
     "plugins/throughput": (100, 310),
-    "plugins/user-steps": (500, 1120),
     "plugins/user-terminal": (155, 191),
     "plugins/worktree-owner": (23, 19),
     "repo-guards": (49, 36),
     "skills/apple/invisible-chrome-agent": (103, 95),
     "skills/productivity/hermes-coach": (19, 18),
     "tests": (149, 114),
-    "tests/integration_f3": (1, 40),
 }
 
 
