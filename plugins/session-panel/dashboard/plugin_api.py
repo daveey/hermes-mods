@@ -4863,52 +4863,57 @@ class OpenWorkingSessionBody(BaseModel):
 
 
 def _normalize_git_remote_identity(raw_url: str) -> str:
-    """Normalize git SSH/HTTPS/file remote URLs preserving non-default ports and host-appropriate case."""
+    """Normalize git remote URLs without equating distinct filesystem paths, SSH path roots, or ports."""
     import urllib.parse
 
     u = str(raw_url or '').strip()
     if not u:
         return ''
     default_ports = {'ssh': 22, 'http': 80, 'https': 443}
-    case_insensitive_hosts = {'github.com', 'gitlab.com', 'bitbucket.org'}
+    known_hosting = {'github.com', 'gitlab.com', 'bitbucket.org'}
 
-    if u.startswith('git@') and ':' in u and '://' not in u:
-        host_raw, path_raw = u[4:].split(':', 1)
-        host_part = host_raw.lower()
-        path_part = path_raw.lstrip('/').rstrip('/')
-        if path_part.endswith('.git'):
-            path_part = path_part[:-4]
-        if host_part in case_insensitive_hosts:
-            path_part = path_part.lower()
-        return f"{host_part}/{path_part}"
+    # SCP-style SSH syntax: user@host:rel_or_abs_path (no '://')
+    if '@' in u and ':' in u and '://' not in u and not u.startswith(('/', './', '../', '~')):
+        user_host, path_raw = u.split(':', 1)
+        host_part = user_host.rsplit('@', 1)[-1].lower()
+        clean_path = path_raw.rstrip('/')
+        if host_part in known_hosting:
+            slug = clean_path.lstrip('/')
+            if slug.endswith('.git'):
+                slug = slug[:-4]
+            return f"hosting:{host_part}/{slug.lower()}"
+        return f"scp://{host_part}:{clean_path}"
 
     if '://' in u:
         parsed = urllib.parse.urlparse(u)
         scheme = (parsed.scheme or '').lower()
         if scheme == 'file':
-            p_str = parsed.path
-            return str(Path(p_str).resolve()).rstrip('/').removesuffix('.git') if p_str else ''
+            p_str = urllib.parse.unquote(parsed.path or '')
+            if not p_str:
+                return ''
+            try:
+                return f"file://{Path(p_str).resolve()}"
+            except OSError:
+                return f"file://{p_str.rstrip('/')}"
         host_part = (parsed.hostname or '').lower()
         port = parsed.port
-        host_with_port = (
-            f"{host_part}:{port}"
-            if (port is not None and port != default_ports.get(scheme))
-            else host_part
-        )
-        path_part = (parsed.path or '').lstrip('/').rstrip('/')
-        if path_part.endswith('.git'):
-            path_part = path_part[:-4]
-        if host_with_port in case_insensitive_hosts:
-            path_part = path_part.lower()
-        return f"{host_with_port}/{path_part}" if host_with_port else path_part
+        is_default_port = port is None or port == default_ports.get(scheme)
+        host_with_port = host_part if is_default_port else f"{host_part}:{port}"
+        raw_path = (parsed.path or '').rstrip('/')
+        if host_part in known_hosting and is_default_port and scheme in ('ssh', 'https', 'http'):
+            slug = raw_path.lstrip('/')
+            if slug.endswith('.git'):
+                slug = slug[:-4]
+            return f"hosting:{host_part}/{slug.lower()}"
+        return f"{scheme}://{host_with_port}{raw_path}"
 
     p = Path(u).expanduser()
     if p.is_absolute() or u.startswith(('./', '../', '~')):
         try:
-            return str(p.resolve()).rstrip('/').removesuffix('.git')
+            return f"file://{p.resolve()}"
         except OSError:
-            return u.rstrip('/').removesuffix('.git')
-    return u.rstrip('/').removesuffix('.git')
+            return f"file://{u.rstrip('/')}"
+    return f"raw:{u}"
 
 
 def _checkout_matches_repo_url(checkout: Path, expected_repo_url: str) -> bool:
@@ -4938,9 +4943,17 @@ def _try_materialize_takeover_worktree(
     *,
     repo_path: Optional[str] = None,
     wip_branch: Optional[str] = None,
-) -> Optional[str]:
-    """Best-effort materialize ~/code/_card_wt/<card_id> via tools/repo-loop/hermes_repo_init.py takeover."""
+    timeout_s: float = 25.0,
+) -> tuple[Optional[str], Optional[str]]:
+    """Materialize ~/code/_card_wt/<card_id> via hermes_repo_init.py takeover, returning (worktree_path, error)."""
+    import signal as _sig
     import subprocess as _sp
+
+    if not (repo_path and str(repo_path).strip()):
+        return None, None
+    cand_repo = Path(str(repo_path).strip()).expanduser()
+    if not (cand_repo / '.git').exists():
+        return None, f'Checkout not found: {cand_repo}'
 
     candidates = (
         Path(__file__).resolve().parents[3] / 'tools' / 'repo-loop' / 'hermes_repo_init.py',
@@ -4948,27 +4961,49 @@ def _try_materialize_takeover_worktree(
     )
     script = next((p for p in candidates if p.is_file()), None)
     if script is None:
-        return None
-    cand_repo: Optional[Path] = None
-    if repo_path and str(repo_path).strip():
-        p = Path(str(repo_path).strip()).expanduser()
-        if (p / '.git').exists():
-            cand_repo = p
-    if cand_repo is None:
-        return None
+        return None, 'hermes_repo_init.py not installed on gateway host'
+
     cmd = [sys.executable, str(script), 'takeover', '--card-id', card_id, '--repo', str(cand_repo), '--json']
     if wip_branch and str(wip_branch).strip():
         cmd.extend(['--branch', str(wip_branch).strip()])
+    proc = _sp.Popen(
+        cmd,
+        stdin=_sp.DEVNULL,
+        stdout=_sp.PIPE,
+        stderr=_sp.PIPE,
+        text=True,
+        start_new_session=True,
+    )
     try:
-        proc = _sp.run(cmd, capture_output=True, text=True, timeout=10)
-        if proc.returncode == 0 and proc.stdout.strip():
-            parsed = json.loads(proc.stdout.strip().splitlines()[-1])
-            wt = parsed.get('worktree_path') if isinstance(parsed, dict) else None
-            if isinstance(wt, str) and wt.strip():
-                return wt.strip()
-    except Exception:
-        return None
-    return None
+        out, err = proc.communicate(timeout=timeout_s)
+    except _sp.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, _sig.SIGKILL)
+        except OSError:
+            proc.kill()
+        proc.communicate()
+        return None, f'takeover timed out after {int(timeout_s)}s'
+    except Exception as exc:
+        try:
+            os.killpg(proc.pid, _sig.SIGKILL)
+        except OSError:
+            pass
+        return None, str(exc)
+
+    parsed: dict[str, Any] = {}
+    if out and out.strip():
+        try:
+            obj = json.loads(out.strip().splitlines()[-1])
+            if isinstance(obj, dict):
+                parsed = obj
+        except ValueError:
+            parsed = {}
+    if proc.returncode == 0:
+        wt = parsed.get('worktree_path')
+        if isinstance(wt, str) and wt.strip():
+            return wt.strip(), None
+    err_detail = str(parsed.get('error') or (err or '').strip() or f'exit {proc.returncode}')
+    return None, err_detail
 
 
 @router.post('/open-working-session')
@@ -4983,11 +5018,15 @@ async def post_open_working_session(body: OpenWorkingSessionBody):
     explicit_cwd = (body.cwd or '').strip() or None
 
     def _submit():
-        eff_cwd = explicit_cwd or _try_materialize_takeover_worktree(
-            card_id,
-            repo_path=repo_hint,
-            wip_branch=branch_hint,
-        )
+        takeover_err: Optional[str] = None
+        if explicit_cwd:
+            eff_cwd: Optional[str] = explicit_cwd
+        else:
+            eff_cwd, takeover_err = _try_materialize_takeover_worktree(
+                card_id,
+                repo_path=repo_hint,
+                wip_branch=branch_hint,
+            )
         try:
             res = aa.open_working_session(
                 card_id=card_id,
@@ -4998,7 +5037,7 @@ async def post_open_working_session(body: OpenWorkingSessionBody):
             code = exc.status if (exc.status is not None and 400 <= exc.status < 500) else 502
             raise HTTPException(code, str(exc)) from exc
         takeover_path = eff_cwd
-        if eff_cwd is None and isinstance(res, dict):
+        if eff_cwd is None and takeover_err is None and isinstance(res, dict):
             repo_url = str(res.get('repo_url') or '').strip()
             res_branch = str(res.get('wip_branch') or branch_hint or '').strip() or None
             if repo_url:
@@ -5007,7 +5046,7 @@ async def post_open_working_session(body: OpenWorkingSessionBody):
                     slug = slug[:-4]
                 local_checkout = Path.home() / 'code' / slug
                 if _checkout_matches_repo_url(local_checkout, repo_url):
-                    wt_cwd = _try_materialize_takeover_worktree(
+                    wt_cwd, takeover_err = _try_materialize_takeover_worktree(
                         card_id,
                         repo_path=str(local_checkout),
                         wip_branch=res_branch,
@@ -5021,8 +5060,8 @@ async def post_open_working_session(body: OpenWorkingSessionBody):
                                 actor='human:desktop',
                             )
                             eff_cwd = wt_cwd
-                        except aa.AuroraAsksError:
-                            pass
+                        except aa.AuroraAsksError as exc:
+                            takeover_err = str(exc)
         cwd_bound: bool | None = None
         server_cwd: str | None = None
         if isinstance(res, dict):
@@ -5038,8 +5077,9 @@ async def post_open_working_session(body: OpenWorkingSessionBody):
             'card_id': card_id,
             'worker_session_id': res.get('worker_session_id') if isinstance(res, dict) else f'card_sess_{card_id}',
             'cwd': reported_cwd,
-            'cwd_bound': cwd_bound if takeover_path else None,
+            'cwd_bound': cwd_bound if takeover_path else (False if takeover_err else None),
             'takeover_worktree_path': takeover_path,
+            'takeover_error': takeover_err,
             'result': res,
         })
 

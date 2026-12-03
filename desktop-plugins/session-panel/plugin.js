@@ -2184,11 +2184,16 @@ export async function openWorkingSessionAction(action, panel = panelRoute()) {
         connectionId,
         profile,
         method: 'POST',
-        timeoutMs: 30_000,
+        timeoutMs: 40_000,
         body,
       })
       if (str(res?.worker_session_id)) sessionId = str(res.worker_session_id)
-      if (res?.cwd_bound === false || (res?.takeover_worktree_path && res?.cwd_bound !== true)) {
+      if (str(res?.takeover_error)) {
+        host.notify?.({
+          kind: 'warning',
+          message: `Opening working session ${sessionId}; worktree takeover failed (${str(res.takeover_error)}).`,
+        })
+      } else if (res?.cwd_bound === false || (res?.takeover_worktree_path && res?.cwd_bound !== true)) {
         const wtInfo = str(res?.takeover_worktree_path) ? ` (${str(res.takeover_worktree_path)})` : ''
         host.notify?.({
           kind: 'warning',

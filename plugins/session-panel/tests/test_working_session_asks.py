@@ -239,6 +239,8 @@ def test_open_working_session_client_fallback_and_plugin_api_takeover(tmp_path: 
         assert papi._normalize_git_remote_identity("git@github.com:Owner-A/shared-name.git") == papi._normalize_git_remote_identity("https://github.com/owner-a/shared-name")
         assert papi._normalize_git_remote_identity("ssh://git@git.example:2222/org/repo.git") != papi._normalize_git_remote_identity("ssh://git@git.example:2223/org/repo.git")
         assert papi._normalize_git_remote_identity("ssh://git@git.example/org/Repo.git") != papi._normalize_git_remote_identity("ssh://git@git.example/org/repo.git")
+        assert papi._normalize_git_remote_identity("file:///tmp/repos/widget.git") != papi._normalize_git_remote_identity("file:///tmp/repos/widget")
+        assert papi._normalize_git_remote_identity("git@git.example:org/repo.git") != papi._normalize_git_remote_identity("ssh://git@git.example/org/repo.git")
         assert match_data["cwd"] and Path(match_data["cwd"]).is_dir()
         assert (Path(match_data["cwd"]) / "wrong.py").is_file()
     finally:
