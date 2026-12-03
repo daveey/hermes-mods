@@ -58,6 +58,16 @@ changes under `plugins/runners/` arrive, logging `mods-reload: service ... resta
 It never starts an uninstalled/stopped collector. Unrelated plugin changes do not
 restart it; failed restarts retry on the next sync pass.
 
+Inventory collection does not require the optional legacy session-start receipt
+API. The collector opens the canonical owner session store lazily, only when an
+active repair needs status. If that reader is unavailable, it logs
+`repair_reconciliation_unavailable` on the bounded reconciliation cadence and
+continues inventory/independent verification. Reservations remain untouched:
+missing code or a missing session store is never an absent or terminal receipt,
+and no session is dispatched. Other reconciliation/CP failures still propagate.
+`runtime_collector.py --check-core` remains an explicit repair-API compatibility
+check; its failure is not by itself evidence that inventory cannot run.
+
 ## Canonical scope generation and maintenance
 
 Generate names from current GitHub repository metadata, not a saved inventory's

@@ -107,7 +107,7 @@ class CoreUnavailable(RuntimeError):
     """Sanitized dependency diagnostic, safe for supervisor stderr."""
 
 
-def configure_core(root):
+def configure_core(root, *, repair=True):
     """Explicit supervisor-owned checkout; never infer from an ambient cwd.
 
     Append only after this plugin is loaded: core has a regular plugins package
@@ -115,16 +115,21 @@ def configure_core(root):
     in the supervisor interpreter; this performs no installs or gateway startup.
     """
     path = Path(root)
-    required = ('hermes_state.py', 'tui_gateway/session_start_requests.py', 'hermes_cli/profiles.py')
+    required = ('hermes_state.py', 'hermes_cli/profiles.py')
+    if repair:
+        required += ('tui_gateway/session_start_requests.py',)
     if not path.is_absolute() or not all((path / name).is_file() for name in required):
         raise RuntimeError('repair_core_unavailable')
     path = path.resolve()
     if str(path) not in sys.path:
         sys.path.append(str(path))
     try:
-        from tui_gateway import session_start_requests as core
+        if repair:
+            from tui_gateway import session_start_requests as core
         from hermes_state import SessionDB
         from hermes_cli.profiles import get_profile_dir
+        if not repair:
+            return
         if Path(core.__file__).resolve() != path / 'tui_gateway/session_start_requests.py':
             raise ValueError('conflicting_core')
         if 'metadata' not in core.StartIntent.__dataclass_fields__:
@@ -157,8 +162,8 @@ def run(config_path, runtime_path, identity, state_dir, *, stop=None, once=False
     source = ConfigFile(config_path)
     config = source.load()
     _readonly(config)
-    if config['features']['repair_sessions'] and core_root is not None:
-        configure_core(core_root)
+    if core_root is not None:
+        configure_core(core_root, repair=False)
     private = load_runtime(runtime_path)
     state_dir = Path(state_dir)
     state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)

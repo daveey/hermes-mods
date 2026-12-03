@@ -9,6 +9,7 @@ from dataclasses import asdict
 from datetime import datetime, timezone
 import fcntl
 import json
+import logging
 import os
 import time
 import uuid
@@ -328,7 +329,15 @@ class Collector:
                 self.repair_service is not None):
             now = self.monotonic()
             if self._repair_checked_at is None or now - self._repair_checked_at >= 30:
-                self.repair_service.reconcile_all()
+                try:
+                    self.repair_service.reconcile_all()
+                except RuntimeError as exc:
+                    # An unavailable optional receipt reader cannot freeze
+                    # inventory. Preserve every reservation; never invent an
+                    # absent/terminal receipt, start a turn, or hide CP errors.
+                    if str(exc) not in ('repair_core_unavailable', 'repair_session_store_unavailable'):
+                        raise
+                    logging.getLogger(__name__).warning('repair_reconciliation_unavailable:%s', exc)
                 self._repair_checked_at = now
         # A failed commit must not advance the in-memory scheduler or refresh
         # progress. Provider request budgets deliberately are NOT rolled back:

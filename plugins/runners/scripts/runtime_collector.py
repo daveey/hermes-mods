@@ -40,7 +40,9 @@ def main(argv=None):
                 raise RuntimeError('conflicting_activation')
             environments.activate_dependencies(root)
             from plugins.runners.scripts import run_collector
-            run_collector.configure_core(root)
+            # Inventory does not depend on the optional legacy repair ledger.
+            # Keep --check-core as an explicit repair compatibility diagnostic.
+            run_collector.configure_core(root, repair=args.check_core)
     except ImportError as exc:
         name = exc.name or 'unknown'
         if len(name) > 160 or not all(part.isidentifier() for part in name.split('.')):
