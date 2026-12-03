@@ -1514,7 +1514,26 @@ class Ledger:
         self.path = Path(path)
         self._lock = threading.Lock()
 
+    @staticmethod
+    def _pg_bridge():
+        import importlib.util
+        import sys
+        name = '_chat_closeout_pg_bridge'
+        if name not in sys.modules:
+            spec = importlib.util.spec_from_file_location(name, Path(__file__).with_name('pg_bridge.py'))
+            module = importlib.util.module_from_spec(spec)
+            sys.modules[spec.name] = module
+            spec.loader.exec_module(module)
+        return sys.modules[name]
+
+    def uses_postgres(self) -> bool:
+        return (self.path.name == 'ledger.db' and self.path.parent.name == 'chat-closeout'
+                and self.path.parent.parent.name == 'cache'
+                and self._pg_bridge().config(self.path.parents[2]) is not None)
+
     def _conn(self) -> sqlite3.Connection:
+        if self.uses_postgres():
+            return self._pg_bridge().open_connection(self.path.parents[2])
         self.path.parent.mkdir(parents=True, exist_ok=True)
         c = sqlite3.connect(self.path, timeout=10, isolation_level=None)
         c.row_factory = sqlite3.Row
@@ -1587,7 +1606,7 @@ class Ledger:
             try:
                 cur = c.execute("UPDATE waiting SET claim_sig=?, claim_at=?, claim_pid=?, wake_result='claimed' "
                                 "WHERE session_id=? AND COALESCE(claim_sig,'') != ? AND COALESCE(done_sig,'') != ? "
-                                "AND (COALESCE(retry_after,0) <= ? OR (? AND wake_result='refused' "
+                                "AND (COALESCE(retry_after,0) <= ? OR (? != 0 AND wake_result='refused' "
                                 "AND COALESCE(claim_pid,0) != ?))",
                                 (sig, now, os.getpid(), sid, sig, sig, now, int(bool(over_foreign_refusal)),
                                  os.getpid()))

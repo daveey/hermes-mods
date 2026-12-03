@@ -1807,6 +1807,10 @@ def _pending_rows() -> list[dict]:
     """The ledger's pending rows, re-read only when the ledger's committed revision moved (copies: callers may
     update them)."""
     led = ledger()
+    if getattr(led, 'uses_postgres', lambda: False)():
+        # Never reuse a frozen SQLite revision for CP data. One scoped pending
+        # query per existing pass; no extra poller or per-row queries.
+        return [dict(r) for r in led.pending()]
     token = core.revision_token(led.path)
     with _wi_lock:
         hit = _wi.get("pending")

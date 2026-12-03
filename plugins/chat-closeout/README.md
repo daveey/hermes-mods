@@ -289,6 +289,46 @@ Countermeasures: owner-aware one-shot handoff, shared retry admission, receipt r
 watchdog regression tests. Existing asks already reported elsewhere require evidence-backed acknowledgement,
 not an automatic resend on upgrade.
 
+## Aurora ledger persistence
+
+Canonical `<home>/cache/chat-closeout/ledger.db` stores select the CP
+`chat_closeout` schema when PRIMARY is set in the process environment or the
+home's `aurora-cp.env`/`.env` (named profiles also inherit root-home envfiles).
+Explicit noncanonical fixture paths retain SQLite; a selected-primary failure
+never opens SQLite. Host identity plus resolved home isolate namespaces; preserve
+both during cutover (`HERMES_CHAT_CLOSEOUT_HOST` optionally pins host identity).
+
+Deploy CP migration `023_chat_closeout.sql` and its namespaced bridge registration
+before activating the caller. Fence/drain every old writer for each home through
+backfill and activation, then run:
+
+    python plugins/chat-closeout/migrate_to_pg.py --home <canonical-home>
+    python plugins/chat-closeout/migrate_to_pg.py --home <canonical-home> --apply
+
+The default inserts in a transaction, validates full-row/key/count parity, rolls
+back, and reads counts back. Apply is explicit. Existing keys use DO NOTHING;
+nonempty targets must exactly match the frozen source, so changed/deleted rows
+or partial targets STOP cutover for reconciliation rather than silently losing
+updates or overwriting CP changes. This is not an online synchronizer. Activate
+the caller before releasing the fence, then verify parity and a full 24-hour
+no-SQLite-write observation (main/WAL/journal) before 14-day quarantine. Never
+delete sources during cutover.
+
+All seven ledger tables, including courier handoffs, have forced namespace RLS
+and compound keys. The adapter preserves the ledger's AUTOCOMMIT behavior:
+ordinary one-statement writes survive connection close; explicit BEGIN IMMEDIATE
+transactions take a namespace advisory lock and commit/roll back explicitly.
+The pending-row cache never reuses a frozen SQLite revision for CP rows; its
+existing pass makes one scoped pending query, not a new poller or per-row queries.
+Other source readers (session/board/origin ledgers) remain separate stores.
+
+`tests/test_pg_ledger.py` covers dead-port fail-closed routing, profile inheritance,
+fixture isolation and pending cache invalidation. `tests/test_pg_wire.py` runs
+only with `HERMES_TEST_CLOSEOUT_CP_URL` set to a disposable loopback non-8780 CP
+with the fixture token; it verifies all seven tables' rollback/apply/replay,
+autocommit, claims, explicit rollback, leases and profile isolation. Never run
+integration tests against production Aurora.
+
 ## Tests
 
 Unit tests use throwaway SQLite files. Core integration additionally exercises real owner observation, receipt acceptance and projection using isolated owner/replica/origin databases; set `HERMES_CORE_SOURCE` to the fork checkout to enable those cases. Keep worker safety environment pins intact.
