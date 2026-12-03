@@ -181,15 +181,46 @@ def test_scheduled_with_no_wake_just_parked_is_fine(env):
     none(env, 'BS-overdue-wake', F.scheduled_no_wake(env.conn, env.now, parked_s=300))
 
 
-def test_wake_probe_past_its_next_run(env):
-    f = one(env, 'BS-overdue-wake', F.overdue_probe(env.conn, env.now))
-    assert f['variant'] == 'probe_overdue' and f['evidence']['probe_cmd'] == 'true'
-    assert f['fix']['kind'] == 'card', 'never an automatic unblock before the probe is run'
-    assert f['fix']['commands'][0] == 'true' and 'unblock' in f['fix']['commands'][1], 'probe first, then unblock'
+def test_wake_probe_past_its_next_run():
+    from sr_helpers import current_wire_scan
+    from test_current_scan import NOW
+    row, data = current_named_probe()
+    out = current_wire_scan([row], {'t_owned':data},
+                            ['BS-overdue-wake','BS-long-wait'], now=NOW)
+    f, = out['findings']
+    assert f['id'] == 'BS-long-wait' and f['variant'] == 'producer_backstop_overdue'
+    assert f['evidence']['wait_kind'] == 'named_probe'
+    assert f['evidence']['producer_state'] == 'unobserved'
+    # The live named-probe producer is not retired. Its CP deadline only
+    # supports investigation, not the old shell-command/automatic-unblock fix.
+    assert f['fix']['kind'] == 'card' and f['fix']['commands'] == []
+    assert out['coverage']['BS-long-wait'] == 'partial'
+    assert not out['refusals']
 
 
-def test_wake_probe_on_time_is_fine(env):
-    none(env, 'BS-overdue-wake', F.overdue_probe(env.conn, env.now, late_s=-300))
+def test_wake_probe_on_time_is_fine():
+    from sr_helpers import current_wire_scan
+    from test_current_scan import NOW
+    row, data = current_named_probe(due_s=-300)
+    out = current_wire_scan([row], {'t_owned':data},
+                            ['BS-overdue-wake','BS-long-wait'], now=NOW)
+    assert out['findings'] == [] and not out['refusals']
+    assert out['coverage']['BS-long-wait'] == 'partial'
+    assert out['coverage']['BS-overdue-wake'] == 'supported'
+
+
+def current_named_probe(*, due_s=3600):
+    from test_current_producer_wait import producer
+    from test_current_scan import NOW, iso
+    row, data = producer('named_probe')
+    wait, event = row['waits'][0], data['events'][0]
+    wait.update(target='example-probe',probe_name='example-probe',
+                wake_deadline_at=iso(NOW-due_s))
+    row['metadata']['wait']['target'] = wait['target']
+    row['metadata']['scheduled_until'] = wait['wake_deadline_at']
+    event['payload'].update(probe_name=wait['probe_name'],
+                            wake_deadline_at=wait['wake_deadline_at'])
+    return row, data
 
 
 # BS-unexplained-wait. Canonical CP normalizes NULL blocked kinds to human,

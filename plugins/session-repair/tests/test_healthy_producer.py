@@ -19,6 +19,30 @@ def long_wait_hits(env, tid):
     return env.findings(rule='BS-long-wait', card=tid)
 
 
+def retained_watch(*, kind='external', ref='job', park_check='python3 probe.py',
+                   waited_s=40000, event=True, event_at=-100, overdue=False,
+                   adverse=False, **watch):
+    """Saved local receipts only; not a bridge from legacy boards to CP."""
+    from sr_helpers import retained_producer_history_refusal
+    from test_current_scan import NOW, iso
+    park = {'awaiting':{'kind':kind,'ref':ref}, 'reason':'producer',
+            'wake_at':NOW-1 if overdue else NOW+86400}
+    if park_check: park['wake_check']=park_check
+    payload = {'schema':1,'adapter':'shell','health':'ok','state':'external_unknown',
+               'observed_at':NOW-100,'next_due_at':NOW+800,'every':900,
+               'consecutive_failures':0,'failing_since':None}
+    payload.update(watch)
+    events = [{'id':21,'kind':'scheduled','payload':park,'created_at':iso(NOW-waited_s)}]
+    if event:
+        events.append({'id':22,'kind':'external_watch','payload':payload,
+                       'created_at':iso(NOW+event_at)})
+    if adverse:
+        events.append({'id':23,'kind':'wake_check_broken','payload':{},'created_at':iso(NOW-50)})
+    # Every retained variant must refuse whole-acquisition qualification, not
+    # acquire a modern producer's health/completion or mint a wake receipt.
+    return retained_producer_history_refusal(events)
+
+
 RUN = 'https://github.com/example/project/actions/runs/123'
 PR = 'https://github.com/example/project/pull/205'
 
@@ -51,10 +75,9 @@ def test_shell_watched_live_producer_is_not_a_stalled_park(env, monkeypatch, kin
 
 
 @pytest.mark.parametrize('kind', ['external', 'ci', 'deploy'])
-def test_shell_probe_reporting_degraded_does_not_hide_a_stall(env, monkeypatch, kind):
-    # nothing in core bounds a shell probe's degraded/running, so a wedged deploy must still be nudged
-    tid = watched_wait(env, monkeypatch, kind=kind, health='degraded', state='external_running')
-    assert len(long_wait_hits(env, tid)) == 1
+def test_shell_probe_reporting_degraded_does_not_hide_a_stall(kind):
+    # Degraded local receipt cannot certify current health or authorize nudge.
+    retained_watch(kind=kind, health='degraded', state='external_running')
 
 
 @pytest.mark.parametrize('ref,adapter,watch', [
@@ -78,33 +101,27 @@ def test_native_github_watcher_on_the_exact_target_is_not_a_stalled_park(env, mo
     {'event': False},                                    # no watcher event at all
     {'event_at': -50000},                                # receipt predates the park
 ])
-def test_unhealthy_silent_or_foreign_watcher_is_still_nudged(env, monkeypatch, kw):
+def test_unhealthy_silent_or_foreign_watcher_is_still_nudged(kw):
+    from test_current_scan import NOW
     if kw.get('observed_at') == 1:
-        kw = {'observed_at': env.now - 9000, 'next_due_at': env.now - 8000}
-    assert len(long_wait_hits(env, watched_wait(env, monkeypatch, **kw))) == 1
+        kw = {'observed_at': NOW - 9000, 'next_due_at': NOW - 8000}
+    retained_watch(**kw)
 
 
 @pytest.mark.parametrize('kw', [
     {'ref': RUN, 'adapter': 'github_run', 'url': RUN + '9', 'health': 'degraded', 'state': 'external_running'},  # wrong run
     {'ref': 'job', 'adapter': 'shell', 'state': 'external_running'},                                              # shell, no command
 ])
-def test_native_watcher_must_name_the_exact_target(env, monkeypatch, kw):
-    tid = watched_wait(env, monkeypatch, kind='ci', park_check='', **kw)
-    assert len(long_wait_hits(env, tid)) == 1
+def test_native_watcher_must_name_the_exact_target(kw):
+    retained_watch(kind='ci', park_check='', **kw)
 
 
-def test_adverse_event_after_healthy_watch_keeps_the_nudge(env, monkeypatch):
-    tid = watched_wait(env, monkeypatch)
-    F.event(env.conn, tid, 'wake_check_broken', {}, at=env.now - 50)
-    assert len(long_wait_hits(env, tid)) == 1
+def test_adverse_event_after_healthy_watch_keeps_the_nudge():
+    retained_watch(adverse=True)
 
 
-def test_overdue_backstop_keeps_the_nudge_despite_a_healthy_watcher(env, monkeypatch):
-    tid = watched_wait(env, monkeypatch)
-    env.conn.execute("UPDATE task_events SET payload=json_set(payload,'$.wake_at',?) WHERE task_id=? AND kind='scheduled'",
-                     (env.now - 1, tid))
-    env.conn.commit()
-    assert len(long_wait_hits(env, tid)) == 1
+def test_overdue_backstop_keeps_the_nudge_despite_a_healthy_watcher():
+    retained_watch(overdue=True)
 
 
 def producer_card_wait(env, producer_status, *, wake_in=None, run=False):
