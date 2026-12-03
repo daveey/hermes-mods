@@ -8,6 +8,7 @@ import json
 import time
 from pathlib import Path
 from email.utils import formatdate
+from http.client import HTTPMessage
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -16,6 +17,13 @@ import pytest
 from test_canonical import canonical, UNTIL
 from test_canonical_vm import BINARY, receiver, query
 from test_histogram_state import histogram, exporter
+
+
+def date_headers(value):
+    headers = HTTPMessage()
+    if value:
+        headers['Date'] = value
+    return headers
 
 
 def submit(base, body):
@@ -88,7 +96,7 @@ def test_receiver_clock_bounds_and_authenticated_no_retry_head(age, allowed):
     calls = []
     class Response:
         status = 200
-        headers = {'Date': formatdate(stamp, usegmt=True)}
+        headers = date_headers(formatdate(stamp, usegmt=True))
         def __enter__(self): return self
         def __exit__(self, *args): pass
     def open_(request, timeout):
@@ -108,11 +116,27 @@ def test_receiver_clock_bounds_and_authenticated_no_retry_head(age, allowed):
 def test_receiver_clock_missing_naive_ambiguous_date_refused(date):
     class Response:
         status = 200
-        headers = {'Date': date}
+        headers = date_headers(date)
         def __enter__(self): return self
         def __exit__(self, *args): pass
     assert not exporter._receiver_clock_allows(SimpleNamespace(open=lambda *a, **k: Response()),
         'http://example.com/v1/metrics', {}, {'resourceMetrics': []})
+
+
+def test_separate_duplicate_http_date_headers_are_refused():
+    from http.client import HTTPMessage
+    headers = HTTPMessage()
+    headers['Date'] = formatdate(1800000000, usegmt=True)
+    headers['Date'] = formatdate(1800000000 - 86400, usegmt=True)
+    class Response:
+        status = 200
+        def __enter__(self): return self
+        def __exit__(self, *args): pass
+    response = Response()
+    response.headers = headers
+    envelope = {'resourceMetrics': [{'scopeMetrics': [{'metrics': [{'gauge': {'dataPoints': [{'timeUnixNano': str(1800000000 * 10**9)}]}}]}]}]}
+    assert not exporter._receiver_clock_allows(SimpleNamespace(open=lambda *a, **k: response),
+        'http://example.com/v1/metrics', {}, envelope)
 
 
 def test_untrusted_backward_empty_tick_never_rewrites_history():

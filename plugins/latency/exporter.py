@@ -133,8 +133,11 @@ def _receiver_clock_allows(opener, url, headers, envelope):
     before = time.monotonic()
     clock_headers = {k: v for k, v in headers.items() if k == 'Authorization'}
     with opener.open(Request(url, headers=clock_headers, method='HEAD'), timeout=2) as response:
-        date = response.headers.get('Date', '')
-        if response.status != 200 or ',' not in date or date.count(',') != 1:
+        dates = response.headers.get_all('Date', [])
+        if response.status != 200 or len(dates) != 1:
+            return False
+        date = dates[0]
+        if ',' not in date or date.count(',') != 1:
             return False
         stamp = parsedate_to_datetime(date)
         if stamp.tzinfo is None:
