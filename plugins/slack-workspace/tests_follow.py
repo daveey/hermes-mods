@@ -285,6 +285,61 @@ def test_spawn_exception_uses_failure_budget(env):
     assert engs.turn_failure(e["id"])["consecutive"] == 1
 
 
+def test_resume_not_found_resets_dead_session_for_fresh_spawn(env):
+    store, engs, _, _ = env
+    for kickoff in (0, 1):
+        ch = f"C{kickoff}"
+        e = engs.create(ch, f"x-{kickoff}", private=True, last_handled_ts="1.0")
+        engs.update(e["id"], kickoff=kickoff, follower_session="dead-sid")
+        if not kickoff:
+            rec(store, ch, "2.0", "hello")
+        seen = []
+
+        def runner_spawn(eng, prompt, **_kw):
+            seen.append(eng.get("follower_session"))
+            if len(seen) == 1:
+                return 1, "Error: not_found\nsession_id: dead-sid"
+            return 0, "session_id: fresh-sid"
+
+        r = follow.Runner(store, engs, token=lambda: "x", bot_user_id=lambda: BOTSELF,
+                          name=str, root_home=store.root, spawn=runner_spawn)
+        assert not r.run_once(e["id"])
+        assert engs.get(e["id"])["follower_session"] == ""
+        assert engs.turn_failure(e["id"]) is None
+        assert r.run_once(e["id"])
+        assert seen == ["dead-sid", ""]
+        assert engs.get(e["id"])["follower_session"] == "fresh-sid"
+        assert engs.get(e["id"])["kickoff"] == 0
+
+
+def test_resume_permission_denied_pauses_engagement_after_three_failures(env, monkeypatch, caplog):
+    store, engs, _, _ = env
+    now = [1000.0]
+    monkeypatch.setattr(follow.time, "time", lambda: now[0])
+    e = engs.create("C1", "x", private=True, last_handled_ts="1.0")
+    engs.update(e["id"], kickoff=0, follower_session="archived-sid")
+    rec(store, "C1", "2.0", "hello")
+    calls = []
+
+    def denied(*_a, **_kw):
+        calls.append(1)
+        return 1, "Resumed session archived-sid\nError: permission_denied\nsession_id: archived-sid"
+
+    r = follow.Runner(store, engs, token=lambda: "x", bot_user_id=lambda: BOTSELF,
+                      name=str, root_home=store.root, spawn=denied)
+    for _ in range(3):
+        assert not r.run_once(e["id"])
+        now[0] += 60
+    assert len(calls) == 3
+    assert engs.get(e["id"])["state"] == "paused"
+    assert engs.get(e["id"])["follower_session"] == "archived-sid"
+    assert engs.turn_failure(e["id"]) is None
+    assert "SLACK_FOLLOW_PAUSED" in caplog.text
+    now[0] += 3600
+    assert not r.run_once(e["id"])
+    assert len(calls) == 3
+
+
 def test_current_cli_session_footer_is_retained(env):
     store, engs, _, _ = env
     e = engs.create("C1", "x", private=True)
