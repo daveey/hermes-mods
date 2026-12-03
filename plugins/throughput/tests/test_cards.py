@@ -149,3 +149,29 @@ def test_cards_reads_aurora_throughput_endpoint(tmp_path, monkeypatch):
     assert C.per_minute(ev["created"], M, NOW) == {"hub": {M: 1}, "ephemeral": {M + 60: 1}}
     assert C.per_minute(ev["done"], M, NOW) == {"worker-a3": {M + 120: 1}, "worker-a4": {M + 120: 1}}
     assert ev["boot_map"] == {}
+
+
+def test_cards_config_reads_control_plane_url_and_env_file(tmp_path, monkeypatch):
+    for k in (
+        "HERMES_AURORA_PRIMARY",
+        "HERMES_AURORA_KANBAN",
+        "HERMES_AURORA_THROUGHPUT",
+        "HERMES_AURORA_CP_URL",
+        "HERMES_CONTROL_PLANE_URL",
+        "HERMES_AURORA_CP_TOKEN",
+        "HERMES_CP_API_TOKEN",
+        "HERMES_CONTROL_PLANE_TOKEN",
+    ):
+        monkeypatch.delenv(k, raising=False)
+
+    (tmp_path / "aurora-cp.env").write_text(
+        "export HERMES_AURORA_PRIMARY=1\n"
+        "HERMES_CONTROL_PLANE_URL=http://127.0.0.1:9123/\n"
+        "HERMES_CONTROL_PLANE_TOKEN=file-tok\n",
+        encoding="utf-8",
+    )
+    assert C._aurora_cards_config(tmp_path) == ("http://127.0.0.1:9123", "file-tok")
+
+    monkeypatch.setenv("HERMES_CONTROL_PLANE_URL", "http://127.0.0.1:9456/")
+    monkeypatch.setenv("HERMES_CONTROL_PLANE_TOKEN", "env-tok")
+    assert C._aurora_cards_config(tmp_path) == ("http://127.0.0.1:9456", "env-tok")

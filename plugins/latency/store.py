@@ -623,6 +623,7 @@ def resolve_pg_dsn(root=None):
             if pytest_blocked and guard['is_live_postgres_dsn'](val):
                 return None
             return val
+    env_vals = {}
     if root is not None:
         allow_env = (
             guard['env_files_allowed_under_pytest'](root, filenames=('aurora-cp.env',))
@@ -638,7 +639,10 @@ def resolve_pg_dsn(root=None):
                 if pytest_blocked and guard['is_live_postgres_dsn'](val):
                     return None
                 return val
-    if os.environ.get('HERMES_AURORA_PRIMARY', '').strip().lower() in _TRUTHY:
+    primary_raw = (os.environ.get('HERMES_AURORA_PRIMARY') or '').strip().lower()
+    if not primary_raw and env_vals:
+        primary_raw = (env_vals.get('HERMES_AURORA_PRIMARY') or '').strip().lower()
+    if primary_raw in _TRUTHY:
         if pytest_blocked:
             return None
         return 'postgresql://127.0.0.1:5432/hermes_local'

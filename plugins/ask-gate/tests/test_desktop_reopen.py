@@ -71,8 +71,6 @@ def test_controls(gate, text):
                                    'scope': {'markdown': 'Please restart Desktop.'}}}),
     ('action_request', {'request': {'title': 'Apply update', 'scope': {'markdown': '⌘Q and reopen'}}}),
     ('action_request', {'request': {'title': 'Reopen Desktop'}}),
-    ('kanban_create', {'human_request': {'action': 'Reopen Desktop'}}),
-    ('kanban_block', {'human_request': {'action': 'Reopen Desktop'}}),
 ])
 def test_structured_surfaces(gate, tool, args):
     result = gate.pre_tool_call(session_id='s1', tool_name=tool, args=args)

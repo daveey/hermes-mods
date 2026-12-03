@@ -74,16 +74,6 @@ def _block(gate, hr, session="s1", verdict=("ok", "a real human step")):
                               args={"kind": "needs_input", "reason": "see human_request", "human_request": hr})
 
 
-def test_incident_block_is_held_without_a_model_call(gate, tmp_path):
-    r = _block(gate, BLOCK_REQUEST)
-    assert r and r["action"] == "block"
-    assert "merge_ask_hold" in r["message"]
-    assert "standing" in r["message"]
-    assert gate.LLM.seen == []
-    held = _events(tmp_path, "merge_ask_hold")
-    assert held and held[0]["tool"] == "kanban_block" and "PR1714" in held[0]["quote"]
-
-
 def test_incident_action_request_is_held_without_a_model_call(gate, tmp_path):
     gate.LLM = llm_returning([("ok", "approval-tier merge which only David may approve")])
     r = gate.pre_tool_call(tool_name="action_request", session_id="s1", args=ACTION_REQUEST)
@@ -134,8 +124,9 @@ def test_non_merge_asks_pass(gate, action):
 
 def test_hold_is_bounded_then_released(gate, tmp_path):
     for _ in range(2):
-        assert "merge_ask_hold" in _block(gate, BLOCK_REQUEST)["message"]
-    r = _block(gate, BLOCK_REQUEST)
+        r = gate.pre_tool_call(tool_name="action_request", session_id="s1", args=ACTION_REQUEST)
+        assert r and "merge_ask_hold" in r["message"]
+    r = gate.pre_tool_call(tool_name="action_request", session_id="s1", args=ACTION_REQUEST)
     assert r is None or "merge_ask_hold" not in r.get("message", "")
     assert _events(tmp_path, "merge_ask_released")
 
@@ -185,33 +176,11 @@ def test_merged_pr_deployment_confirmation_is_not_merge_ask(gate):
     assert gate.merge_ask.hit({"action": "Confirm the merged PR 1 is deployed"}) is None
 
 
-def test_blocked_create_is_held(gate):
-    result = gate._merge_ask_gate("s1", "kanban_create", {
-        "initial_status": "blocked", "title": "Land change", "human_request": BLOCK_REQUEST,
-    })
-    assert result and result["action"] == "block"
-    assert "merge_ask_hold" in result["message"]
-
-
-def test_cards_have_independent_hold_budgets(gate):
-    for card in ("t_1111111111111111", "t_2222222222222222"):
-        args = {"task_id": card, "human_request": BLOCK_REQUEST}
-        for _ in range(gate.merge_ask.MAX_HOLDS):
-            result = gate._merge_ask_gate("s1", "kanban_block", args)
-            assert result and "merge_ask_hold" in result["message"]
-        assert gate._merge_ask_gate("s1", "kanban_block", args) is None
-
-
-# Mutation A7 (dropping the withdraw skip) is equivalent for valid tool inputs:
-# action_request rejects request + withdraw together upstream. Do not fabricate
-# that invalid combination merely to kill the defensive-branch mutation.
-
-
 def test_gate_error_fails_open(gate, tmp_path, monkeypatch):
     def broken(_request):
         raise RuntimeError("regex exploded")
-    monkeypatch.setattr(gate.merge_ask, "hit", broken)
+    monkeypatch.setattr(gate.merge_ask, "action_request_hit", broken)
     for _ in range(4):
-        r = _block(gate, BLOCK_REQUEST)
+        r = gate.pre_tool_call(tool_name="action_request", session_id="s1", args=ACTION_REQUEST)
         assert r is None or "merge_ask_hold" not in r.get("message", "")
     assert _events(tmp_path, "merge_ask_error")

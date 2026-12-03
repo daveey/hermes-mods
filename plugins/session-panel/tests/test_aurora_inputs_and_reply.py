@@ -262,3 +262,54 @@ def test_inputs_read_batches_subagent_titles_and_isolates_fallback_errors(tmp_pa
     out_fb = inputs.read(FakeReader(), 'sess-1', ['sess-1'])
     assert [s['title'] for s in out_fb['subagents']] == ['Alpha', 'Sub-agent']
     assert out_fb['input_errors'].count('subagent title unavailable') == 1
+
+
+def test_aurora_primary_lineage_core_lineages_and_runtime_inputs(tmp_path, monkeypatch):
+    api, r, rows, calls = _fake_aurora_readers(tmp_path, monkeypatch)
+    fake = sys.modules['hermes_cli.aurora_sessions']
+    rows['root'] = {'id': 'root', 'parent_session_id': None, 'outcome': {'kind': 'done'}, '_lineage_ids': ['root', 's1']}
+    rows['s1'] = {'id': 's1', 'parent_session_id': 'root', 'outcome': {'kind': 'waiting'}, '_lineage_ids': ['root', 's1']}
+    r._local = threading.local()
+    r.home_context = None
+    r.require_scope = lambda _name: None
+
+    # No SessionDB or state.db should ever be imported/opened under Aurora primary.
+    monkeypatch.setitem(sys.modules, 'hermes_state', None)
+    monkeypatch.setitem(sys.modules, 'hermes_state_outcome', None)
+
+    assert r.lineage('s1') == ['s1', 'root']
+    assert r._core_lineages({'s1': ['s1']}) == {'s1': ['s1', 'root']}
+
+    refreshed_calls = []
+    fake.refresh_session_outcome = lambda sid, **kw: refreshed_calls.append((sid, kw)) or {
+        'session_id': sid,
+        'outcome': {'kind': 'done', 'summary': 'refreshed'},
+    }
+    monkeypatch.setattr(r, '_panel_input_module', lambda: types.SimpleNamespace(
+        invalidate_process_cache=lambda: None,
+        process_inputs=lambda s, lin, prof: [{'id': 'process:1'}],
+    ))
+    rt = r.runtime_inputs('s1', ['s1', 'root'])
+    assert rt == {'outcome_json': {'kind': 'done', 'summary': 'refreshed'}, 'processes': [{'id': 'process:1'}]}
+    assert refreshed_calls == [('s1', {'trigger': 'reap', 'profile_name': 'default'})]
+    assert r.runtime_inputs('missing-sid', ['missing-sid']) == {'outcome_json': {}, 'processes': []}
+
+
+def test_aurora_primary_session_tasks_card_fail_closed_and_done_skips_run_stats(tmp_path, monkeypatch):
+    api, r, rows, calls = _fake_aurora_readers(tmp_path, monkeypatch)
+    r._local = threading.local()
+    r.home_context = None
+    monkeypatch.setenv('HERMES_AURORA_PRIMARY', '1')
+    monkeypatch.setitem(sys.modules, 'hermes_cli.aurora_kanban', None)
+
+    monkeypatch.setattr(r, '_aurora_cp_session_tasks', lambda ids, st: (_ for _ in ()).throw(RuntimeError('cp tasks down')))
+    with pytest.raises(RuntimeError, match='cp tasks down'):
+        r._session_tasks(['s1'], ('ready',))
+
+    monkeypatch.setattr(r, '_aurora_cp_card_detail', lambda cid, board: (_ for _ in ()).throw(RuntimeError('cp card down')))
+    with pytest.raises(RuntimeError, match='cp card down'):
+        r._card('t_1', 'default')
+
+    monkeypatch.setattr(r, '_session_tasks', lambda ids, st: [{'id': 't_1', 'status': 'done', 'board': 'default'}])
+    monkeypatch.setattr(r, '_with_run_stats', lambda tasks: pytest.fail('must not open SQLite run stats under Aurora kanban'))
+    assert r.done(['s1']) == [{'id': 't_1', 'status': 'done', 'board': 'default'}]

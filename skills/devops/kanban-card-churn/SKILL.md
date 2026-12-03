@@ -10,11 +10,11 @@ triggers:
     - "this card has 20 runs and 90 comments, clean it up"
     - "what can we learn from this card, and stop it happening again"
     - "how will we avoid this failure mode in the future"
-  not_for: "many red cards at once (use kanban-red-sweep); one failed run with a clear error (use five-whys)"
+  not_for: "vetting worker blocks or human escalations (use auto-vetter); one failed run with a clear error (use five-whys)"
 metadata:
   hermes:
     tags: [kanban, churn, context, cleanup, postmortem, card-design]
-    related_skills: [five-whys, kanban-red-sweep, kanban-orchestrator]
+    related_skills: [five-whys, auto-vetter, kanban-orchestrator]
 ---
 
 # Kanban card churn: measure it, clean the card, fix what made it

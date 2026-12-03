@@ -735,3 +735,13 @@ def test_auxiliary_calls_wait_up_to_the_hook_budget_and_the_admission_judge_neve
     gate, clock = _gate(tmp_path, db)
     gate.aux_hold()
     assert clock.sleeps == []  # off: no wait
+
+
+def test_published_respects_aurora_primary_from_env_file(tmp_path, monkeypatch):
+    from throughput_under_test import sampler
+    monkeypatch.delenv("HERMES_AURORA_PRIMARY", raising=False)
+    monkeypatch.setattr(sampler, "hermes_root", lambda: tmp_path)
+    hub = _hub_db(tmp_path, {"hub": ({"throttle": {"percent": 40, "cap_per_s": 500.0, "set_at": NOW - 5}}, 5)})
+    assert "hub" in T.published(hub)
+    (tmp_path / "aurora-cp.env").write_text("export HERMES_AURORA_PRIMARY=1\n", encoding="utf-8")
+    assert T.published(hub) == {}

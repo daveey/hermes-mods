@@ -11,11 +11,11 @@ triggers:
     - "this card says waiting but nothing is running it"
     - "here's another broken session, add it"
     - "the panel says overdue / no wake published / no reviewer running"
-  not_for: "a red-card sweep of everything waiting on the user (kanban-red-sweep); one card with many runs (kanban-card-churn)"
+  not_for: "vetting worker blocks or human escalations (use auto-vetter); one card with many runs (kanban-card-churn)"
 metadata:
   hermes:
     tags: [kanban, sessions, stuck, repair, scheduled, wake, dispatcher, notices]
-    related_skills: [session-progress, kanban-red-sweep, kanban-card-churn, try-to-unblock, generate-unblock-card, hermes-workers, five-whys]
+    related_skills: [session-progress, auto-vetter, kanban-card-churn, hermes-workers, five-whys]
 ---
 
 # Broken sessions: the catalog

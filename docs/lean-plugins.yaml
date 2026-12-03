@@ -37,7 +37,7 @@ load_bearing:
     role: Quota-vs-traffic split chip and model routing weight synchronization
 
 disabled_for_burnin:
-  # Remaining reactive *-guard plugins (6) — kept while referenced by active/excluded suites or guards
+  # Remaining reactive *-guard plugins (5) — kept while referenced by active/excluded suites or guards
   - name: chrome-recycle-guard
     category: guard
     reason: Reactive Chrome recycle guard
@@ -47,9 +47,6 @@ disabled_for_burnin:
   - name: mac-heavy-guard
     category: guard
     reason: Reactive local heavy-process guard (shared shell lexer used by tailnet)
-  - name: owner-recommendation-guard
-    category: guard
-    reason: Reactive owner-recommendation guard (referenced by ask-gate tests)
   - name: push-guard
     category: guard
     reason: Reactive git push/PR merge guard

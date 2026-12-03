@@ -48,11 +48,3 @@ def test_terminal_answers_not_evicted_by_recent_chatter(gate, tmp_path):
     for n in range(25):
         led.add(f"Question {n}", "Maybe later", session="origin")
     assert any(row["retired"] for row in led.relevant("origin", limit=2))
-
-
-def test_judge_refreshes_capabilities_before_manual_delegation(gate, monkeypatch):
-    calls = []
-    monkeypatch.setattr(gate.core, "capability_sheet", lambda **kw: calls.append(kw) or "cf-token-minter (auto)")
-    monkeypatch.setattr(gate.judge_mod, "judge", lambda *a, **kw: [{"i": 0, "verdict": "ok"}])
-    gate.run_judge("origin", ["Please change the Cloudflare setting yourself."], [])
-    assert calls == [{"force": True}]

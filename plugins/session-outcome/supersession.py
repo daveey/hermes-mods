@@ -13,6 +13,9 @@ def messages(us, session_id):
 
         if _as.is_aurora_primary_enabled():
             rows = _as.get_messages(session_id)
+            if isinstance(rows, dict):
+                msgs = rows.get("messages")
+                return list(msgs) if isinstance(msgs, list) else []
             if isinstance(rows, list):
                 return rows
     except Exception:

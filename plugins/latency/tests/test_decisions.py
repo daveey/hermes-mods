@@ -139,6 +139,20 @@ class DecisionSpans(unittest.TestCase):
         self.assertEqual(self.cycle(self.now+5)['errors'],{})
         self.assertEqual(decisions.definitions_for([dict(DEFINITION,source='kanban')]),[])
 
+    def test_aurora_primary_skips_decisions_collection(self):
+        import os
+        collectors = importlib.import_module(api.pkg().__name__ + '.collectors')
+        self.operation()
+        self.event()
+        with patch.dict(os.environ, {'HERMES_AURORA_PRIMARY': '1'}), \
+             patch.object(collectors, 'collect_aurora_state', return_value=0), \
+             patch.object(collectors, 'collect_aurora_board', return_value=0), \
+             patch.object(decisions, 'collect', side_effect=AssertionError('must skip decisions.collect')) as mocked:
+            result = self.cycle(self.now + 30)
+        self.assertEqual(result['errors'], {})
+        self.assertNotIn('decisions.0', result['counts'])
+        mocked.assert_not_called()
+
 
 def math_floor(value):
     import math

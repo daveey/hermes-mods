@@ -111,3 +111,28 @@ def test_activation_failure_never_leaks_output_or_runs_full_bootstrap(tmp_path, 
     assert result.returncode == 1
     assert result.stderr.strip() == 'repair_core_unavailable'
     assert result.stdout == ''
+
+
+def test_main_logs_unexpected_crash_with_type_sanitized_message_and_traceback(tmp_path, monkeypatch, capsys, caplog):
+    def boom(*args, **kwargs):
+        raise ValueError('boom Bearer topsecret123 token=secret456 https://user:pw@example.com/api')
+
+    monkeypatch.setattr(collector, 'run', boom)
+    rc = collector.main([
+        '--config', str(tmp_path / 'cfg.yaml'),
+        '--runtime', str(tmp_path / 'rt.json'),
+        '--state-dir', str(tmp_path / 'state'),
+        '--owner-gateway-id', 'gw',
+        '--owner-profile', 'default',
+        '--owner-epoch', '1',
+    ])
+    assert rc == 1
+    err = capsys.readouterr().err
+    assert 'collector_failed:ValueError:' in err
+    assert 'Traceback (most recent call last):' in err
+    assert 'in boom' in err
+    assert 'topsecret123' not in err
+    assert 'secret456' not in err
+    assert 'user:pw' not in err
+    assert '[REDACTED]' in err
+    assert 'collector_failed (ValueError):' in caplog.text

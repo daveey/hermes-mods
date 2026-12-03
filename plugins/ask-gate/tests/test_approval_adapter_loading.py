@@ -1,6 +1,13 @@
 """Trusted deployment adapters use the actual gate registry, never a second import."""
 import pytest
-from test_approval_reconciliation import call, setup
+
+
+def call(gate):
+    return gate.pre_tool_call(
+        tool_name='clarify',
+        session_id='s1',
+        args={'questions': [{'question': 'Approve merge for example/project#123?'}]},
+    )
 
 
 class Context:
@@ -40,10 +47,11 @@ def test_configured_adapter_reaches_real_structured_hook_and_unloads(gate, tmp_p
     ctx = Context([adapter(tmp_path)])
     gate.register(ctx)
     try:
-        result = ctx.hooks['pre_tool_call'](tool_name='kanban_block', session_id='s1', args={
-            'kind': 'needs_input', 'human_request': {
-                'action': 'Approve merge', 'why_human': 'User review required',
-                'scope': 'example/project#123', 'evidence': 'inspect', 'interaction': 'approval'}})
+        result = ctx.hooks['pre_tool_call'](
+            tool_name='clarify',
+            session_id='s1',
+            args={'questions': [{'question': 'Approve merge for example/project#123?'}]},
+        )
         assert 'already approved' in result['message']
         assert 'private-store' in gate.approval_reconciliation._ADAPTERS
     finally:

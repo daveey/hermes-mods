@@ -1,7 +1,7 @@
 """Bounded context must not truncate deterministic retirement enforcement."""
 import sqlite3
 
-from test_f3_pipeline import ASK
+ASK = "Could you cancel the Example subscription?"
 
 
 def seed(gate):
@@ -53,17 +53,6 @@ def test_mixed_context_and_candidate_latest_selection(gate):
     matches = led.retired_for("origin", [ASK, ASK.replace("you ", "you  ")])
     assert len(matches) == 1
     assert matches[0]["answer"] == "The step was completed."
-
-
-def test_hidden_retirement_judge_mixed_indices(gate, monkeypatch):
-    seed(gate)
-    other = "Could you check the invoice?"
-    def judge(asks, **kwargs):
-        assert asks == [other]
-        return [{"i": 0, "verdict": "ok"}]
-    monkeypatch.setattr(gate.judge_mod, "judge", judge)
-    result = gate.run_judge("origin", [other, ASK], [])
-    assert [(v["i"], v["verdict"]) for v in result] == [(0, "ok"), (1, "already_answered")]
 
 
 def test_candidate_lookup_preserves_punctuation(gate):

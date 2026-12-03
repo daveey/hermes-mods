@@ -154,13 +154,17 @@ def _record_rotate_metrics(
                             entry["prestaged"] = _safe_int(entry.get("prestaged")) + 1
                         entry["at"] = int(time.time())
                         per[sid] = entry
+                        evicted_hits = _safe_int(m.get("evicted_sessions_count"))
                         if len(per) > 500:
                             oldest = sorted(per.items(), key=lambda kv: _safe_int(kv[1].get("at") if isinstance(kv[1], dict) else 0))
-                            for k, _ in oldest[: len(per) - 500]:
+                            for k, old_v in oldest[: len(per) - 500]:
                                 per.pop(k, None)
+                                if isinstance(old_v, dict) and _safe_int(old_v.get("hits")) > 0:
+                                    evicted_hits += 1
+                        m["evicted_sessions_count"] = evicted_hits
                     hits_list = [_safe_int(v.get("hits")) for v in per.values() if isinstance(v, dict) and _safe_int(v.get("hits")) > 0]
                     m["per_session"] = per
-                    m["sessions_affected"] = len(hits_list)
+                    m["sessions_affected"] = len(hits_list) + _safe_int(m.get("evicted_sessions_count"))
                     m["session_hits_max"] = max(hits_list) if hits_list else 0
                     m["session_hits_avg"] = round(sum(hits_list) / len(hits_list), 2) if hits_list else 0.0
                     m["updated_at"] = int(time.time())

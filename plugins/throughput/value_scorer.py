@@ -179,7 +179,7 @@ def aurora_config(root: Optional[Path]) -> Optional[tuple[str, str]]:
     """Return ``(cp_url, token)`` when Aurora Control Plane is enabled for this Hermes root."""
     return _AURORA_CP["config"](
         root,
-        enable_keys=("HERMES_AURORA_KANBAN", "HERMES_AURORA_THROUGHPUT"),
+        enable_keys=("HERMES_AURORA_PRIMARY", "HERMES_AURORA_KANBAN", "HERMES_AURORA_THROUGHPUT"),
         opt_out_env="HERMES_AURORA_VALUE",
     )
 
