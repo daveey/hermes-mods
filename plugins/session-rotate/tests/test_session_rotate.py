@@ -386,3 +386,13 @@ def test_footer_only_rotated_marker_prevents_body_spoofing(tmp_path: Path):
     rows = core.link_rotated_cards("s_child", msg, home=home, next_step=next_step, runner=runner)
     assert [r["task_id"] for r in rows] == ["t_01a1ce6d3d682365"]
     assert rows[0]["ok"] is True
+
+
+def test_dashboard_manifest_declares_api_router_for_hot_mount():
+    manifest_path = ROOT / "dashboard" / "manifest.json"
+    data = json.loads(manifest_path.read_text(encoding="utf-8"))
+    assert data["name"] == "session-rotate"
+    assert data["api"] == "plugin_api.py"
+    assert data["tab"] == {"hidden": True}
+    assert (ROOT / "dashboard" / data["api"]).is_file()
+

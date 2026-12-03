@@ -1,0 +1,9 @@
+{
+  "name": "session-rotate",
+  "label": "Session Rotate",
+  "description": "Pre-compaction active handoff rotator and Kanban card handover.",
+  "icon": "RefreshCw",
+  "version": "0.1.0",
+  "tab": {"hidden": true},
+  "api": "plugin_api.py"
+}
