@@ -69,8 +69,17 @@ def test_ready_local_lane_uses_cores_30_minute_unrecorded_rule(env):
     none(env, 'BS-ready-worker-free', F.ready_worker_free(env.conn, env.now, waited_s=20 * 60))
 
 
-def test_ready_card_not_flagged_when_recent(env):
-    none(env, 'BS-ready-worker-free', F.ready_worker_free(env.conn, env.now, waited_s=120))
+def test_ready_card_not_flagged_when_recent():
+    from sr_helpers import current_wire_scan
+    from test_canonical_sources import card, NOW
+    from test_current_scan import detail, iso
+    from test_current_ready_chain import admission
+    row = card(status='ready', updated_at=iso(NOW-120),
+               admission_hold=admission('t_owned', NOW))
+    out = current_wire_scan([row], {'t_owned':detail(row)},
+                            ['BS-ready-worker-free'], now=NOW)
+    assert out['findings'] == []
+    assert out['coverage']['BS-ready-worker-free'] == 'partial'
 
 
 def test_a_skip_recorded_in_the_episode_explains_the_wait_however_old(env):
@@ -432,10 +441,20 @@ def test_parked_on_a_card_no_board_has(env):
     assert f['variant'] == 'missing_awaited' and f['evidence']['missing'] == ['t_00000000feedface']
 
 
-def test_dependency_cycle(env):
-    a, b = F.cycle(env.conn, env.now)
-    f = one(env, 'BS-broken-chain', a)
+def test_dependency_cycle():
+    from sr_helpers import current_wire_scan
+    from test_canonical_sources import card, NOW
+    from test_current_scan import detail
+    # Current CP rejects creation of new cycles. Historical/migrated cycles
+    # remain observable by direct IDs; this is a read replay, not a writer.
+    a, b = 't_a', 't_b'
+    rows = [card(id=a, status='blocked', block_kind='dependency', unmet_dependencies=1),
+            card(id=b, status='blocked', block_kind='dependency', unmet_dependencies=1)]
+    ds = {a:detail(rows[0], dependencies=[b]), b:detail(rows[1], dependencies=[a])}
+    out = current_wire_scan(rows, ds, ['BS-broken-chain'], now=NOW)
+    f, = [f for f in out['findings'] if f['card'] == a]
     assert f['variant'] == 'cycle' and set(f['evidence']['cycle']) == {a, b}
+    assert f['fix']['commands'] == []
 
 
 def test_waiting_on_a_real_parent_is_not_a_broken_chain(env):
@@ -855,26 +874,57 @@ def test_scheduled_nudge_wakes_owner_with_exact_idempotent_receipt(env, monkeypa
 
 
 @pytest.mark.parametrize('guard', ['human','running','clock','changed_park','new_comment','containment','spend','owner_event'])
-def test_nudge_wake_transaction_refuses_changed_or_held_target(env, monkeypatch, guard):
-    from hermes_cli import kanban_db as kb, kanban_spend_decision as spend
-    mod,tid,f,text,rec = nudge_target(env,monkeypatch)
-    if guard=='human':
-        monkeypatch.setattr(env.scan_mod,'_human_request',lambda t:({},True))
-    elif guard=='running':
-        env.conn.execute("UPDATE tasks SET status='running' WHERE id=?",(tid,)); env.conn.commit()
-    elif guard in ('clock','changed_park'):
-        F.event(env.conn,tid,'scheduled',{'awaiting':{'kind':'clock' if guard=='clock' else 'ci','ref':'other'}},at=env.now)
-    elif guard=='new_comment':
-        kb.add_comment(env.conn,tid,'owner','New instructions')
-    elif guard=='containment':
-        monkeypatch.setattr(env.scan_mod,'_promotion_held',lambda *a:'containment')
-    elif guard=='spend':
-        monkeypatch.setattr(spend,'pending',lambda *a:True)
-    elif guard=='owner_event':
-        F.event(env.conn,tid,'worker_bound',at=env.now)
-    result=mod.wake_owner(env.scan_mod,env.sources(),f,rec,text)
-    assert result['outcome']=='wake_refused', result
-    assert not env.scan_mod._events(env.conn,tid,kinds=('unblocked',),limit=1)
+def test_nudge_wake_transaction_refuses_changed_or_held_target(guard):
+    import copy
+    from sr_helpers import current_wire_scan, PLUGIN, load
+    from test_current_producer_wait import producer
+    from test_current_scan import clock, iso, NOW
+    row, data = producer()
+    original = current_wire_scan([row], {'t_owned':data}, ['BS-long-wait'], now=NOW)
+    finding, = original['findings']
+    assert finding['fix']['commands'] == []
+    row, data = copy.deepcopy((row, data))
+    if guard == 'human':
+        row.update(status='blocked', block_kind='human',
+                   holds=[{'kind':'human_decision','clear_authority':'human'}])
+    elif guard == 'running':
+        row.update(status='running', current_run_id='new-run', lease_owner='worker',
+                   lease_expires_at=iso(NOW+300))
+        data['runs'] = [{'id':'new-run','worker_id':'worker','status':'running',
+            'started_at':iso(NOW-30),'last_heartbeat_at':iso(NOW-10),
+            'lease_expires_at':row['lease_expires_at'],'ended_at':None}]
+    elif guard == 'clock':
+        row, data = clock()
+    elif guard == 'changed_park':
+        wait, event = row['waits'][0], data['events'][0]
+        wait.update(id='replacement-episode', created_at=iso(NOW-30), wake_deadline_at=iso(NOW+300))
+        event.update(created_at=wait['created_at'])
+        event['payload'].update(wait_id=wait['id'], wake_deadline_at=wait['wake_deadline_at'])
+        row['metadata']['scheduled_until'] = wait['wake_deadline_at']
+    elif guard == 'new_comment':
+        data['comments'] = [{'id':1,'author':'owner','author_kind':'agent',
+            'body':'New instructions','created_at':iso(NOW-1)}]
+    elif guard == 'containment':
+        row['holds'] = [{'kind':'shared_wall','clear_authority':'owning_session'}]
+    elif guard == 'spend':
+        row['budget']['exceeded'] = True
+    elif guard == 'owner_event':
+        data['events'].append({'id':21,'kind':'lease.claimed','payload':{},'created_at':iso(NOW-10)})
+    data['card'] = row
+    guarded = current_wire_scan([row], {'t_owned':data}, ['BS-long-wait'], now=NOW)
+    assert not guarded['findings']
+
+    # Contract replacement: canonical observations never obtained the removed
+    # atomic wake permit. The old target guard matrix remains exercised above,
+    # but GET+POST revalidation cannot recreate the historical transaction.
+    class NoIO:
+        def __getattr__(self, name):
+            raise AssertionError('nudge attempted I/O: '+name)
+    mod = load('_sr_current_nudge_guard', PLUGIN/'nudge.py')
+    result = mod.wake_owner(NoIO(), NoIO(), finding, NoIO(), 'not a committed receipt')
+    assert result == {'outcome':'wake_refused',
+                      'reason':'canonical diagnostic has no atomic wake permit'}
+    assert not {'event_id','comment_id','message_id','receipt'} & result.keys()
 
 
 def test_nudge_transaction_rechecks_health_after_finding(env, monkeypatch):

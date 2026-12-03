@@ -19,6 +19,25 @@ def fixtures():
     return load('_sr_fixtures', PLUGIN / 'tests' / 'fixtures' / 'patterns.py')
 
 
+def current_wire_scan(rows, details, rules, *, now, owners=('owned',)):
+    """Explicit current CP fixtures; never translate legacy SQLite rows.
+
+    Inventory and detail objects are independent so changing one crosses the
+    real acquisition equality fence. The actual core authenticated client is
+    exercised through the disposable GET-only server.
+    """
+    import copy
+    from test_canonical_sources import C, wire
+    scan = load('_sr_current_wire_scan', PLUGIN / 'scan.py')
+    before = copy.deepcopy((rows, details))
+    with wire(copy.deepcopy(rows), details=copy.deepcopy(details)) as (client, requests):
+        with C.CanonicalSources(set(owners), client=client, clock=lambda: now) as source:
+            result = scan.current_scan(source=source, rules=rules, now=now)
+        assert all(r[0] == 'GET' and r[3] == 'Bearer fixture-token' for r in requests)
+    assert (rows, details) == before
+    return result
+
+
 class Env:
     """One test's world: board (writable, the test's own), state.db, and `scan()` with the real readers."""
 
