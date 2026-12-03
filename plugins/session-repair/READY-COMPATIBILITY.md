@@ -154,3 +154,56 @@ IDs, commands, exact head and hashes are delivered in the separate evidence
 archive. Existing broad failures are retained, not skipped or claimed green.
 The three-file implementation commit can be cherry-picked onto the parent's
 recovered/integrated source; do not publish the recovery/merge ancestry wholesale.
+## Newer committed CP source audit and unresolved owned contract
+
+The authoritative newer available CP source is
+3711f87ef7f672ed8036086fe16fd1a8ae6efb38 (2026-12-03 20:52 UTC).
+It was recovered as a committed `git archive` from the local repository mirror's
+origin/main, never from another owner's uncommitted tree. A shared-clone fetch
+failed on an unrelated missing promisor blob; scoped archive recovery succeeded.
+The earlier line references above remain explicitly the aef6f070 historical
+baseline, NOT a claim that no newer producers exist. The exact newer audit is:
+
+- routes/scheduler.py:24-107 adds live GET /v1/scheduler/eligibility,
+  /v1/leases/eligibility and pressure aliases. The route uses a read-only
+  repeatable-read transaction, explicit worker/capability envelopes and schema
+  scheduler-pressure/v1; unsupported/incomplete/stale responses are not zero.
+  _combine_template_evaluations:110-152 selects each card's best independent
+  envelope (no capability-union fabrication) and conserves distinct counts.
+- leases.py:scheduler_pressure:577-694 reads canonical running slots,
+  maintenance/bootstrap/control/affinity/hold/budget/shared predicate exclusions,
+  then emits per-card eligibility and ready_episode_age_seconds. It is a REAL
+  eligibility-observation producer, not absent or retired. It explicitly grants
+  no execution/admission credential. Claim inputs, scheduling competition and a
+  future daemon poll/claim remain unobserved. Source 485-546 shares canonical
+  predicate SQL; claim_cards starts at716. No /workers spare-slot arithmetic may
+  substitute for this producer.
+- routes/workers.py:list_workers:433 and existing maintenance/bootstrap GETs
+  remain real. Worker controls/metadata and actual canonical running slots matter;
+  advertised active_slots alone is insufficient. routes/lanes.py still owns live
+  lane pause/approval/cap observations; concurrency caps now carry set-by/reason/
+  expiry metadata, and admission_holds.py:205-260 observes expiry rather than
+  retiring the producer.
+- admission_holds.py:_make_hold:64-92 is unchanged; the pending branch moves to
+  380-415 with identical timed envelope. The actual newer pure producer was also
+  exercised offline through the real authenticated core client: equal snapshot
+  gives one manual diagnostic; regenerated timestamps still correctly refuse
+  canonical inventory/detail equality. Four actual lane-gate controls remain.
+- routes/cards.py:get_card:1447-1542 retains qualified complete direct ID lists,
+  run/event/comment histories and actionability fence. add_dependency:1715-1734
+  now calls _insert_card_dependency_checked:652-703 under the DAG advisory lock
+  (637-649), rejecting NEW cycles/self edges with409. This supersedes the earlier
+  aef6f070 insertion behavior. Existing historical/migrated/corrupt bounded cycles
+  are still readable diagnoses, not a claim that the current API creates them.
+  Missing/foreign/unqualified targets remain unknown, not nonexistence.
+
+UNRESOLVED: a full current ready-worker read-side port must acquire the live
+scheduler-pressure producer with an explicit authorized worker/capability scope,
+strict schema/freshness/completeness/row/time bounds, and retained per-card
+source fences. Owner-session identity is not that worker scope. This slice does
+not invent it, hide a raw-client forwarding shim in ready_sources.py, declare
+this surviving producer retired, or claim that its weaker pending-only helper
+finishes that contract. The parent was asked to settle this precise acquisition
+scope/source-equality integration seam; no shared Aurora locality decision was
+reopened. The bounded existing helper/cycle implementation and canonical logs
+are delivered, but unresolved ready-source coverage must not be called complete.
