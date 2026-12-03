@@ -91,3 +91,63 @@ def test_nested_wire_objects_are_not_decoded_from_strings_into_canonical_status(
         header = reduce(value)['header']
         assert header['source'] == 'derived' and header['state'] == 'idle', field
         assert header['status'] is None, field
+
+
+def test_unresolved_failed_done_card_surfaces_in_stuck_instead_of_collapsed_done():
+    value = outcome('unresolved', 'attention')
+    value['status']['reason'] = 'linked_work_unsuccessful'
+    value['status']['presentation']['reason_codes'] = ['linked_work_unsuccessful']
+    value['status']['failures'] = [{'id': 'card:t_qa_fail', 'state': 'failed', 'generation': 3}]
+    done = [
+        {'id': 't_qa_fail', 'title': 'Verify stranded-card fix live', 'status': 'done',
+         'completed_at': 900, 'gateway': 'edge', 'profile': 'default', 'board': 'default',
+         'result': 'QA verdict FAIL'},
+        {'id': 't_pass', 'title': 'Landed fix PR', 'status': 'done',
+         'completed_at': 950, 'gateway': 'edge', 'profile': 'default', 'board': 'default',
+         'result': 'Merged'},
+    ]
+    panel = reduce(value, session='chat', profile='default', done=done)
+    assert panel['header']['label'] == 'linked work needs attention'
+    assert [r['id'] for r in panel['sections']['stuck']] == ['t_qa_fail']
+    assert [r['id'] for r in panel['sections']['done']] == ['t_pass']
+    stuck_row = panel['sections']['stuck'][0]
+    assert stuck_row['reason'] == 'unsuccessful_outcome'
+    assert stuck_row['completion_outcome'] == 'failed'
+    assert stuck_row['detail'].startswith('completed · failed')
+    assert any(a['kind'] == 'open_card' for a in stuck_row['actions'])
+    assert panel['header']['counts']['stuck'] == 1
+    assert panel['header']['counts']['done'] == 1
+
+
+def test_unresolved_failed_card_missing_from_done_list_still_surfaces_fallback():
+    value = outcome('unresolved', 'attention')
+    value['status']['reason'] = 'linked_work_unsuccessful'
+    value['status']['presentation']['reason_codes'] = ['linked_work_unsuccessful']
+    value['status']['failures'] = [{'id': 'card:t_older_partial', 'state': 'partial', 'generation': 3}]
+    cards = {'t_older_partial': {'gateway': 'edge', 'profile': 'default', 'board': 'default',
+                                 'detail': {'task': {'id': 't_older_partial', 'title': 'Older QA check', 'status': 'done'}}}}
+    panel = reduce(value, session='chat', profile='default', done=[], cards=cards)
+    assert [r['id'] for r in panel['sections']['stuck']] == ['t_older_partial']
+    stuck_row = panel['sections']['stuck'][0]
+    assert stuck_row['title'] == 'Older QA check'
+    assert stuck_row['completion_outcome'] == 'partial'
+    assert stuck_row['detail'] == 'completed · partial'
+
+
+def test_unresolved_failed_card_does_not_duplicate_active_card_or_leak_foreign_session():
+    value = outcome('unresolved', 'attention')
+    value['status']['reason'] = 'linked_work_unsuccessful'
+    value['status']['presentation']['reason_codes'] = ['linked_work_unsuccessful']
+    value['status']['failures'] = [{'id': 'card:t_reopened', 'state': 'failed', 'generation': 3}]
+    task = {'id': 't_reopened', 'title': 'Reopened QA', 'status': 'ready',
+            'gateway': 'edge', 'profile': 'default', 'board': 'default'}
+    panel = reduce(value, session='chat', profile='default', tasks=[task])
+    assert [r['id'] for r in panel['sections']['ready']] == ['t_reopened']
+    assert panel['sections']['stuck'] == []
+
+    # Foreign session identity must not leak failed cards into another chat's stuck section.
+    done = [{'id': 't_reopened', 'title': 'Other chat card', 'status': 'done',
+             'completed_at': 900, 'gateway': 'edge', 'profile': 'default', 'board': 'default'}]
+    foreign = reduce(value, session='different_chat', profile='default', done=done)
+    assert foreign['sections']['stuck'] == []
+    assert [r['id'] for r in foreign['sections']['done']] == ['t_reopened']

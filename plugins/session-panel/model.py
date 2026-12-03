@@ -2468,7 +2468,22 @@ def reduce_panel(bundle, *, now, requests=None, subagents=None, processes=None, 
                                'gateway': row['gateway'], 'profile': row['profile']}})
             v.update(evidence_state=ev.get('state'), detail='rented machine' if kind == 'machine' else ev.get('state', 'unknown').replace('_', ' ') + (f' ({ev["unknown_reason"].replace("_", " ")})' if ev.get('unknown_reason') else ''))
             sections['running' if ev.get('state') == 'running' else 'waiting'].append(v)
+    outcome = obj(bundle.get('outcome_json') or bundle.get('outcome'))
+    status = published_status(outcome)
+    failed_cards = {}
+    if status and isinstance(status.get('failures'), list):
+        ident = obj(status.get('identity'))
+        same_session = not bundle.get('session') or ident.get('session_id') == bundle['session']
+        same_profile = not bundle.get('profile') or ident.get('profile') == bundle['profile']
+        if same_session and same_profile:
+            for entry in status['failures']:
+                if not isinstance(entry, dict):
+                    continue
+                fid = entry.get('id')
+                if isinstance(fid, str) and fid.startswith('card:') and len(fid) > 5:
+                    failed_cards[fid[5:]] = text(entry.get('state')) or 'failed'
     done_seen = set()
+    surfaced_failed_cards = set()
     for row in sorted(bundle.get('done') or [], key=lambda r: number(r.get('completed_at')), reverse=True):
         if row.get('status') not in ('done', 'archived') or row.get('unfinished') or row.get('stale') or row.get('partial_source_unknown'):
             continue
@@ -2489,8 +2504,41 @@ def reduce_panel(bundle, *, now, requests=None, subagents=None, processes=None, 
             v['detail'] = ' · '.join(p for p in [done_age, clipped] if p)
         if done_age:
             v['details'].insert(0, f'completed {pacific(finished)}')
-        sections['done'].append(v)
+        cid = str(row.get('id') or '')
+        if cid in failed_cards:
+            fstate = failed_cards[cid]
+            v['reason'] = 'unsuccessful_outcome'
+            v['completion_outcome'] = fstate
+            v['detail'] = ' · '.join(p for p in [f'completed · {fstate}', v['detail']] if p)
+            v['details'].insert(0, f'Unresolved completion outcome: {fstate}')
+            sections['stuck'].append(v)
+            surfaced_failed_cards.add(cid)
+        else:
+            sections['done'].append(v)
         diagnostic_rows[k] = row
+    if failed_cards:
+        active_card_ids = {str(r.get('id') or '') for k, r in rows_by_key.items() if k in seen}
+        ident = obj(status.get('identity'))
+        for cid, fstate in failed_cards.items():
+            if cid in surfaced_failed_cards or cid in active_card_ids:
+                continue
+            rec = obj(obj(bundle.get('cards')).get(cid))
+            task = obj(obj(rec.get('detail')).get('task'))
+            fallback_row = {
+                'id': cid,
+                'status': task.get('status') or 'done',
+                'title': task.get('title') or cid,
+                'gateway': task.get('gateway') or rec.get('gateway') or ident.get('gateway') or bundle.get('gateway') or '',
+                'profile': task.get('profile') or rec.get('profile') or ident.get('profile') or bundle.get('profile') or 'default',
+                'board': task.get('board') or rec.get('board') or 'default',
+            }
+            v = row_view(fallback_row)
+            v['reason'] = 'unsuccessful_outcome'
+            v['completion_outcome'] = fstate
+            v['detail'] = f'completed · {fstate}'
+            v['details'].append(f'Unresolved completion outcome: {fstate}')
+            sections['stuck'].append(v)
+            diagnostic_rows[v['key']] = fallback_row
     aged_keys = set()
     for section, views in sections.items():
         if section != 'needs_you':
@@ -2569,15 +2617,12 @@ def reduce_panel(bundle, *, now, requests=None, subagents=None, processes=None, 
             detail = obj(owned_card(view, bundle).get('detail')) if view.get('kind') == 'blocker' else {}
             source_row = {**obj(detail.get('task')), **view}
         view['blocker'], view['waiting_since'] = waiting_blocker(source_row, view, bundle, now, wire=wire, requests=requests)
-    outcome = obj(bundle.get('outcome_json') or bundle.get('outcome'))
-    status = published_status(outcome)
     sections['needs_you'].extend(_control_asks.project(status, bundle, requests, now=now))
     counts = {s: len(sections[s]) for s in SECTIONS}
     pips = [pip for s in SECTIONS for pip in section_pips(s, sections[s])]
     # Every waiting row waits on CI or a deploy: the header dot paints light blue (live authority only).
     delivery = counts['waiting'] > 0 and all(v.get('wait_kind') for v in sections['waiting'])
     wait_kind = 'agent' if any(v.get('wait_kind') == 'agent' for v in sections['waiting']) else next((v.get('wait_kind') for v in sections['waiting']), None)
-    status = published_status(outcome)
     # Presentation fallback only: legacy outcome.kind is never a status envelope.
     # An unavailable outcome does not make otherwise readable panel rows unknown.
     row_errors = [e for e in bundle.get('input_errors') or [] if e != 'session outcome unavailable']
