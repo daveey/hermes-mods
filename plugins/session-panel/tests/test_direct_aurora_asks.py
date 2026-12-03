@@ -778,6 +778,17 @@ def test_aurora_kanban_missing_is_primary_never_raises_attribute_error(fake_cp, 
     # 404 from /v1/cards/<id> must return None cleanly instead of raising HTTPError under HERMES_AURORA_PRIMARY=1.
     assert reader._card('t_nonexistent_404', 'default') is None
 
+    # High-comment cards are bounded to the newest MAX_CARD_COMMENTS entries so feed bundles stay compact.
+    fake_cp.cards['t_cp_chatty'] = {
+        'card': {'id': 't_cp_chatty', 'title': 'Chatty card', 'lane': 'babybear', 'status': 'ready'},
+        'runs': [],
+        'comments': [{'id': f'c_{i}', 'body': f'note {i}'} for i in range(50)],
+        'events': [],
+    }
+    res_chatty = reader._card('t_cp_chatty', 'default')
+    assert res_chatty is not None
+    assert [c['id'] for c in res_chatty['detail']['comments']] == [f'c_{i}' for i in range(40, 50)]
+
     kh = kh_mod.KeyedHints.__new__(kh_mod.KeyedHints)
     assert kh.sessions({}, 'default') == set()
 
