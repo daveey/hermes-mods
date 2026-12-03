@@ -210,6 +210,27 @@ test('canonical open ask covers a live-shaped owner without needs_you', () => {
   assert.deepEqual(P.uncoveredAsks({ attention: { available: true, rows: [row] } }, [session]), [])
 })
 
+test('Aurora decision status.items without state field covers linked owner without needs_you', () => {
+  const row = canonicalAskRow()
+  const auroraSession = {
+    id: 'chat',
+    outcome: {
+      status: {
+        ...outcome().status,
+        kind: 'decision',
+        items: [{ id: 'card:t_ask', card_id: 't_ask', question: 'Approve retirement?' }],
+      },
+    },
+  }
+  const view = { attention: { available: true, rows: [row] } }
+  assert.deepEqual(P.uncoveredAsks(view, [auroraSession]), [])
+  const nonDecision = {
+    ...auroraSession,
+    outcome: { status: { ...auroraSession.outcome.status, kind: 'waiting' } },
+  }
+  assert.deepEqual(P.uncoveredAsks(view, [nonDecision]), [row])
+})
+
 test('canonical ask evidence preserves red, visibility, owner and target boundaries', () => {
   const row = canonicalAskRow(), session = canonicalAskSession()
   const view = { attention: { available: true, rows: [row] } }
