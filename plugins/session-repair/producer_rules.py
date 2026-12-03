@@ -28,6 +28,7 @@ def _cap(status, reason):
 
 
 CAPABILITIES = MappingProxyType({RULE: MappingProxyType({
+    'coverage':'partial',
     'status':'partial',
     'reason':'typed backstop and card-condition observations only; external liveness and exact external completion unavailable',
     'contracts':MappingProxyType({

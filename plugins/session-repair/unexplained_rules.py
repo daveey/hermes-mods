@@ -13,6 +13,8 @@ import sys
 
 CAPABILITIES = {
     'BS-unexplained-wait': {
+        'coverage': 'partial',
+        'reason': 'manual orphan-dependency observation only; projected human and owning-session holds retain custody, other unexplained custody is unavailable',
         'status': 'partial',
         'supported': ('orphan_dependency',),
         'unavailable': ('no_reason', 'invalid_human_request', 'agent_owned_stalled', 'triage'),
