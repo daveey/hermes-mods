@@ -1091,15 +1091,11 @@ function ResolveNoteBox({ resolving, onResolve }) {
   })
 }
 
-export function renderModel(model, { onChoose, onReply, onRetry, onAction, onResolve, onResolveBatch, panelHealth = null, expandedKeys = null, onToggleExpand = null, resolvingKeys = null, filterMode = 'all', onFilterChange = null, decisionStatus = () => null, onCheck, collapsed = false, onToggle, now = Date.now() / 1000, vouched = null, currentSession = null, companion = null, pausedLanes = [] } = {}) {
+export function renderModel(model, { onChoose, onReply, onRetry, onAction, onResolve, onResolveBatch, panelHealth = null, expandedKeys = null, onToggleExpand = null, resolvingKeys = null, filterMode = 'all', onFilterChange = null, decisionStatus = () => null, onCheck, collapsed = false, onToggle, now = Date.now() / 1000, vouched = null, currentSession = null, companion = null } = {}) {
   if (!validModel(model)) return companionFrame(companion)
   model = expireNativeWaits(expireDiagnostics(model, now), now, vouched)
   // Spec: hidden when there is neither open work nor finished history.
   if (!MODEL_SECTIONS.some(([section]) => model.sections[section].length)) return companionFrame(companion)
-  const activePausedLanes = [...new Set([
-    ...(Array.isArray(model.paused_lanes) ? model.paused_lanes : []),
-    ...(Array.isArray(pausedLanes) ? pausedLanes : [])
-  ].map(s => str(s).trim()).filter(Boolean))]
   // Asks this render actually draws with their options (exact owner/request/revision), for the companion.
   const drawn = {}
   const freshness = modelFreshness(model, { now, vouched })
@@ -1657,22 +1653,6 @@ export function renderModel(model, { onChoose, onReply, onRetry, onAction, onRes
     // header does not count (delivery Check status / Retry, an ask the model omits, a queue error) is drawn by the
     // companion and must not disappear behind a quiet header.
     jsxs('div', { 'data-panel-body': '', 'data-body-collapsed': collapsed ? '' : undefined, style: bodyStyle, children: [
-    !collapsed && activePausedLanes.length > 0 && jsxs('div', {
-      'data-lane-paused-banner': activePausedLanes.join(','),
-      role: 'status',
-      style: {
-        display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap',
-        marginTop: 6, padding: '5px 8px', borderRadius: 6,
-        border: '1px solid color-mix(in srgb, #d29922 50%, transparent)',
-        borderLeft: '3px solid #d29922',
-        background: 'color-mix(in srgb, #d29922 10%, transparent)',
-        fontSize: 11.5, lineHeight: 1.35, color: 'var(--foreground)'
-      },
-      children: [
-        jsx('span', { style: { fontSize: 10, fontWeight: 700, letterSpacing: 0.4, textTransform: 'uppercase', color: '#d29922', whiteSpace: 'nowrap' }, children: activePausedLanes.length === 1 ? 'Lane paused' : 'Lanes paused' }),
-        jsx('span', { style: { minWidth: 0, overflowWrap: 'anywhere' }, children: `${activePausedLanes.join(', ')} — cards in paused ${activePausedLanes.length === 1 ? 'lane' : 'lanes'} will not start` })
-      ]
-    }),
     ...MODEL_SECTIONS.map(([section, label]) => {
       const visibleRoots = roots.get(section).filter(matchesFilter)
       if (collapsed || !visibleRoots.length) return false
@@ -2125,13 +2105,6 @@ export function Panel() {
   const [expandedKeys, setExpandedKeys] = useState(() => new Set())
   const [resolvingKeys, setResolvingKeys] = useState(() => new Set())
   const [filterMode, setFilterMode] = useState('all')
-  const [pausedLanes, setPausedLanes] = useState(() => (typeof window !== 'undefined' && Array.isArray(window.__hermesPausedLanes) ? window.__hermesPausedLanes : []))
-  useEffect(() => {
-    if (typeof window === 'undefined') return
-    const onPaused = e => setPausedLanes(Array.isArray(e?.detail?.lanes) ? e.detail.lanes : (Array.isArray(window.__hermesPausedLanes) ? window.__hermesPausedLanes : []))
-    window.addEventListener?.('hermes:paused-lanes-changed', onPaused)
-    return () => window.removeEventListener?.('hermes:paused-lanes-changed', onPaused)
-  }, [])
   useValue(host.state.focusedStoredSessionId)
   useValue(host.state.focusedSessionOwner || host.state.connectionId)
   useValue(host.state.connectionId)
@@ -2185,7 +2158,6 @@ export function Panel() {
   const panelHealth = healthCache.get(scope) || null
   const panel = renderModel(model, {
     companion: null,
-    pausedLanes,
     panelHealth,
     // Cold/legacy cache has no source clock: absence of a heartbeat is not a voucher.
     vouched: feedVouches(route),
