@@ -93,19 +93,21 @@ def test_fresh_current_run_liveness_defers_board_only_miss_without_claiming_prog
     assert hits(tick(env, env.now + 100 * M), card=tid)
 
 
-def test_continuous_heartbeat_is_eventually_runtime_unverified_not_a_proven_stall(env):
-    tid = F.running_quiet(env.conn, env.now, quiet_s=0)
-    tick(env, env.now)
+def test_continuous_heartbeat_is_eventually_runtime_unverified_not_a_proven_stall():
+    # Port the running visibility contract to the actual current producer.
+    # Automatic CP heartbeat changes card.updated_at, not card_events. This
+    # narrow port does not fabricate legacy progress snapshots or verdicts.
+    from test_current_progress import live, iso, C, S, wire, NOW
     diagnosed = []
     for minutes in range(15, 481, 15):
-        now = env.now + minutes * M
-        env.conn.execute("UPDATE task_runs SET last_heartbeat_at=? WHERE task_id=? AND status='running'",
-                         (int(now - 30), tid))
-        env.conn.commit()
-        F.event(env.conn, tid, 'heartbeat', {}, at=now - 30)
-        r = tick(env, now)
-        found = hits(r, card=tid)
-        assert not P.load_snapshot(env.home, F.CHAT)['signals']
+        now = NOW + minutes * M
+        row, data = live(minutes * M, now=now)
+        assert data['runs'][0]['started_at'] == iso(NOW)
+        with wire([row], data) as (client, requests), C.CanonicalSources({'owned'}, client=client, clock=lambda: now) as src:
+            r = S.current_scan(rules=[RULE], source=src, now=now)
+        found = hits(r, card=row['id'])
+        assert not r['progress'] and not r['_progress_snapshots']
+        assert all(req[0] == 'GET' for req in requests)
         if minutes < 240:
             assert found == [], 'row-618 shape (~100min) must remain deferred'
         elif minutes == 240:
@@ -122,23 +124,26 @@ def test_continuous_heartbeat_is_eventually_runtime_unverified_not_a_proven_stal
     assert diagnosed
 
 
-def test_runtime_ceiling_survives_a_snapshot_restart_and_real_progress_rearms_it(env):
-    tid = F.running_quiet(env.conn, env.now, quiet_s=4 * 3600)
-    # A new baseline must not grant another four hours to an old live run.
+def test_runtime_ceiling_survives_a_snapshot_restart_and_real_progress_rearms_it(tmp_path):
+    from test_current_progress import live, comment, iso, C, S, wire, NOW
+    # No carried snapshot can grant another four hours to an old live run.
+    # Current producer comments are separately acquired, not synthetic events.
+    def observe(now, report_at=None):
+        row, data = live(now - (NOW - 4 * 3600), now=now)
+        if report_at is not None:
+            data['comments'] = [comment(report_at)]
+        assert data['runs'][0]['started_at'] == iso(NOW - 4 * 3600)
+        with wire([row], data) as (client, _), C.CanonicalSources({'owned'}, client=client, clock=lambda: now) as src:
+            result = S.current_scan(rules=[RULE], source=src, now=now)
+        assert not result['_progress_snapshots'] and not result['progress']
+        return result
     for minutes in (0, 15):
-        now = env.now + minutes * M
-        env.conn.execute("UPDATE task_runs SET last_heartbeat_at=? WHERE task_id=?", (int(now - 30), tid))
-        env.conn.commit()
-        r = tick(env, now)
-    assert hits(r, card=tid)[0]['variant'] == 'runtime_unverified'
-    F.event(env.conn, tid, 'commented', {'author': 'default', 'comment_id': 77}, at=env.now + 20 * M)
+        r = observe(NOW + minutes * M)
+        assert hits(r)[0]['variant'] == 'runtime_unverified'
+    assert P.load_snapshot(tmp_path, 'owned') is None
     for minutes in (30, 61, 120):
-        now = env.now + minutes * M
-        env.conn.execute("UPDATE task_runs SET last_heartbeat_at=? WHERE task_id=?", (int(now - 30), tid))
-        env.conn.commit()
-        assert hits(tick(env, now), card=tid) == []
-    snap = P.load_snapshot(env.home, F.CHAT)
-    assert snap['cards'][tid]['prediction']['deferred'] == 'runtime_activity_unobserved'
+        assert hits(observe(NOW + minutes * M, NOW + 20 * M)) == []
+    assert hits(observe(NOW + 260 * M, NOW + 20 * M))[0]['variant'] == 'runtime_unverified'
 
 
 def test_runtime_ceiling_cannot_override_an_execution_hold():
@@ -428,8 +433,7 @@ def test_replay_chat_whose_only_waits_are_two_bare_hub_processes(env, monkeypatc
     processes (bb-land PR #858, then the land chain) whose logs stopped moving. Flagged process_only, then twice."""
     chat = 'S-ci-mini'
     last_turn = 1795813511                                   # 21:05:11Z: session_outcome waiting on the process
-    env.state.execute('INSERT INTO sessions (id, title, started_at) VALUES (?, ?, ?)',
-                      (chat, 'Add a Mac mini to Git CI', last_turn - 3600))
+    F.session(env.state, chat, 'Add a Mac mini to Git CI')
     env.state.execute('INSERT INTO messages (session_id, role, content, timestamp) VALUES (?, ?, ?, ?)',
                       (chat, 'tool', json.dumps({'ok': True, 'outcome': {'kind': 'waiting', 'on': [
                           {'kind': 'process', 'id': 'proc_bbd8faf9ece3'}]}}), last_turn))

@@ -5,15 +5,20 @@ if a worker is available, unexplained waits, etc." Each rule here is one pattern
 (skills/devops/broken-sessions/SKILL.md); its id (`BS-...`) is the skill's section id. A finding names the rule, the
 card, the chat, the evidence the rule read and the fix the skill prescribes.
 
-What is scanned: every chat of this gateway with an open linked card (`tasks.session_id`, or an unreleased
-`task_chat_links` row for this gateway), not only the chats a Desktop window watches. Each chat is walked with the
-session-panel feed (`plugins/session-panel/dashboard/feed.py` `Feed.compute` over its `CoreReaders`), so every card
-on a linked card's dependency chain is judged too; and, for BS-notice-undelivered, every chat in `state.db`.
+What is scanned in production: a bounded authenticated CP card inventory, scoped
+by exact owning_session_id reads through the configured profile's public read-only
+Persistence handle. canonical_sources.py retains immutable current card/hold/wait/
+budget/lease evidence and complete detail history; current_scan.py owns the current
+rule ports. No local SQLite board fallback is used by the default scan.
 
-Read-only by construction: every SQLite handle comes from the session-panel `CoreReaders.conn` (`mode=rw` +
-`PRAGMA query_only=ON`), so a core helper that tried to write would raise, never write. Core helpers are used
-for the views the dispatcher acts on (`kanban_continuation.park_state` / `missing_wake`, `kanban_queue_position.read`,
-`kanban_human_request.needs_human`); each is wrapped, so one card's failure is a counted error, not a crash.
+The current-source port is incomplete: supported manual diagnoses are typed clock
+expiry, prerequisite completion, current-run lease/silence and idle review. Other
+non-retired rules return explicit unavailable coverage, not healthy empty findings.
+run.py fences the entire tick when coverage/acquisition is unavailable. Diagnoses
+carry no automatic wake, hold release, dispatch or reclaim commands.
+
+The explicitly supplied legacy Sources path below remains for pending fixture/rule
+ports; it is not the production default and is not a compatibility authority.
 """
 from __future__ import annotations
 
@@ -56,6 +61,13 @@ MAX_CHATS = 1000
 RULES = ('BS-ready-worker-free', 'BS-overdue-wake', 'BS-unexplained-wait', 'BS-parent-done', 'BS-stuck-run',
          'BS-review-no-reviewer', 'BS-broken-chain', 'BS-notice-undelivered', 'BS-long-wait', 'BS-quiet-chat',
          'BS-no-progress')
+# Explicit capability retirements, not successful empty source acquisitions.
+# These entries must never mint findings, wake/exemption authority or writes.
+RETIRED_PATHS = {
+    'outcome_live_work': 'no current outcome/live-work obligation producer; no quiet-chat nudge',
+    'board_replica_reassessment': 'no current Board replica/rehome producer; no age exemption',
+    'session_state_v2_obligation_rehome': 'no current SessionState-v2 producer; no inferred obligation or rehome',
+}
 REPAIR_CHAT_TITLE = 'Session repair'
 REPAIR_KEY_PREFIX = 'session-repair:'
 READY_ENTRY_EVENTS = ('promoted', 'unblocked', 'continuation_woken', 'created', 'reclaimed', 'released', 'status',
@@ -196,28 +208,18 @@ class Sources:
         return cache[key]
 
     def outcome_rows(self) -> list[dict]:
-        import subprocess
-        r = subprocess.run(['hermes', 'sessions', 'outcome-audit', '--json', '--limit', str(MAX_CHATS)],
-                           capture_output=True, text=True, timeout=60)
-        if r.returncode:
-            raise RuntimeError('outcome-audit failed')
-        rows = json.loads(r.stdout)
-        if not isinstance(rows, list):
-            raise ValueError('outcome-audit did not return a list')
-        return rows
+        """Retired: current core has no outcome/live-work audit producer.
+
+        Historical outcome JSON is not current work or execution authority.
+        Do not launch a removed CLI or reinterpret missing coverage as idle.
+        """
+        return []
 
     def chat_obligations(self, sid: str) -> bool:
-        # Canonical liveness/cron readers include compression ancestors and live writer leases.
-        from hermes_state import SessionDB
-        from hermes_state_outcome import _lineage_ids, _live_turn, _cron_items, _process_items, _subagent_items
-        with SessionDB(self.readers.state_db(), read_only=True) as db:
-            ids = _lineage_ids(db, sid)
-            linked = self.linked_chats()
-            if any(s in linked or _live_turn(db, s) for s in ids) or _cron_items(ids):
-                return True
-            if _process_items(sid, ids) or _subagent_items(db, ids):
-                return True
-            return False
+        """Conservative refusal: absence of the retired obligation producer is
+        not proof that a session has no live work. Never authorize a wake.
+        """
+        return True
 
     def home(self) -> Path:
         return Path(Path(self.readers.state_db()).parent)
@@ -366,14 +368,10 @@ class Sources:
         return out
 
     def copies(self, board: str) -> set:
-        """Worker-node copies on this board (core `kanban_wake_check.foreign_ids`): their home board owns them."""
+        """Verified foreign ownership only; unavailable custody is not an empty set."""
         if board not in self._copies:
-            try:
-                from hermes_cli.kanban_wake_check import foreign_ids
-                self._copies[board] = set(foreign_ids(self.conn(board)))
-            except Exception as e:  # noqa: BLE001
-                self.error(f'foreign_ids {board}', e)
-                self._copies[board] = set()
+            from hermes_cli.kanban_wake_check import foreign_ids
+            self._copies[board] = set(foreign_ids(self.conn(board)))
         return self._copies[board]
 
     def error(self, where: str, exc: BaseException) -> None:
@@ -394,13 +392,13 @@ class Sources:
         return self.readers.conn(p) if p.exists() else None
 
     def own_gateway(self, board: str) -> Optional[str]:
+        """Never interpret unavailable gateway custody as every link being ours."""
         if board not in self._own:
-            try:
-                from hermes_cli.kanban_wake_check import own_gateway
-                self._own[board] = own_gateway(self.conn(board))
-            except Exception as e:  # noqa: BLE001 -- unknown gateway: every chat link counts as ours
-                self.error(f'own_gateway {board}', e)
-                self._own[board] = None
+            from hermes_cli.kanban_wake_check import own_gateway
+            value = own_gateway(self.conn(board))
+            if not value:
+                raise RuntimeError('gateway ownership unavailable; refusing legacy board scan')
+            self._own[board] = value
         return self._own[board]
 
     def linked_chats(self) -> dict[str, set[tuple[str, str]]]:
@@ -412,10 +410,10 @@ class Sources:
             if c is None:
                 continue
             try:
+                own = self.own_gateway(slug)
                 for r in c.execute(f'SELECT id, session_id FROM tasks WHERE session_id IS NOT NULL AND status NOT IN ({marks})',
                                    TERMINAL):
                     out.setdefault(str(r[1]), set()).add((slug, str(r[0])))
-                own = self.own_gateway(slug)
                 has_links = c.execute("SELECT 1 FROM sqlite_master WHERE name='task_chat_links'").fetchone()
                 if has_links:
                     rows = c.execute(f'SELECT l.task_id, l.chat_session, l.chat_gateway FROM task_chat_links l JOIN tasks t '
@@ -1368,93 +1366,13 @@ def reassessment_target(awaited: dict, live: dict, now: Optional[float] = None) 
 
 
 def canonical_age_reassessment(card: Card, src: Sources, park: dict, awaited: dict, live: dict) -> bool:
-    """Read-only, exact-episode age exemption; unavailable proof always fails closed.
+    """Retired Board-replica receipt path; never grant an age exemption.
 
-    Keep receipt, live task, adverse events and current park in one SQLite read
-    snapshot. Do not create stores, fetch/renew receipts, or trust pending JSON.
+    Current core has no canonical replica/owner-reassessment producer. A
+    historical receipt, or installing a same-name module, cannot revive its
+    authority. Preserve the conservative refusal without touching the store.
     """
-    target = reassessment_target(awaited, live, src.now)
-    if target is None:
-        return False
-    c = card.conn
-    own_snapshot = not c.in_transaction
-    try:
-        from hermes_cli.kanban_owner_reassessment import producer
-        from hermes_cli.kanban_owner_reassessment_replica import verified_for_event
-        if own_snapshot:
-            c.execute('BEGIN')
-        def row(sql, args):
-            cur = c.execute(sql, args)
-            value = cur.fetchone()
-            return dict(zip((d[0] for d in cur.description), value)) if value else None
-        task = row('SELECT * FROM tasks WHERE id=?', (card.id,))
-        event = row('SELECT * FROM task_events WHERE id=? AND task_id=?', (park['id'], card.id))
-        receipt = verified_for_event(c, event, task, now=int(src.now)) if event and task else None
-        if not event or not task or not receipt or not src.now < receipt['reassess_at']:
-            return False
-        if (receipt['target'] != target
-                or any((awaited.get(k) or '') != (receipt['producer'].get(k) or '')
-                       for k in ('kind', 'ref', 'gateway'))
-                or producer(park['payload'].get('awaiting')) != receipt['producer']):
-            return False
-        live_event = ' AND deleted_at IS NULL' if _col(c, 'task_events', 'deleted_at') else ''
-        for ref in receipt['evidence_refs']:
-            if not c.execute('SELECT 1 FROM task_events WHERE uid=? AND task_id=?' + live_event,
-                             (ref['uid'], card.id)).fetchone():
-                return False
-        # Replica ids are arrival order, not origin chronology. Only portable
-        # timestamps can prove an observation predates this exact certified park.
-        # Same-second events remain ambiguous: never use local ids or backfilled
-        # UUIDv7 clocks to turn uncertain adverse evidence into an exemption.
-        adverse_kinds = ('wake_check_broken', 'wake_check_lost', 'wake_check_stale', 'condition_met')
-        cur = c.execute("SELECT kind,created_at,payload FROM task_events WHERE task_id=? AND kind IN "
-                        "('external_watch','wake_check_broken','wake_check_lost','wake_check_stale','condition_met')"
-                        + live_event, (card.id,))
-        observations = [dict(zip((d[0] for d in cur.description), value)) for value in cur.fetchall()]
-        watches = []
-        park_at = event['created_at']
-        if type(park_at) is not int or not 0 <= park_at <= src.now:
-            return False
-        for observation in observations:
-            at = observation['created_at']
-            if type(at) is not int or not 0 <= at <= src.now:
-                return False
-            if at < park_at:
-                continue
-            if observation['kind'] in adverse_kinds:
-                return False
-            watches.append(observation)
-        # A healthy receipt must be unambiguously later than every conflicting
-        # watcher. Equal timestamps cannot be resolved by replica arrival order.
-        latest_at = max((value['created_at'] for value in watches), default=None)
-        for watch in watches:
-            if watch['created_at'] != latest_at:
-                continue
-            data = _json(watch['payload']) or {}
-            if (not isinstance(data, dict) or data.get('health') != 'ok'
-                    or data.get('consecutive_failures') != 0 or data.get('state') != 'external_running'):
-                return False
-        if task.get('lease_holder') and (_num(task.get('lease_expires')) or 0) <= src.now * 1000:
-            return False
-        if c.execute("SELECT 1 FROM task_runs WHERE task_id=? AND (status='running' OR started_at>?) LIMIT 1",
-                     (card.id, park['at'])).fetchone():
-            return False
-        if _promotion_held(c, card):
-            return False
-        from hermes_cli.kanban_spend_decision import pending, execution_refusal
-        return not (pending(c, card.id) or execution_refusal(c, card.id))
-    except ModuleNotFoundError as exc:
-        # An absent optional core capability is silent non-authority. Any other
-        # missing module (a broken dependency of a capable core) is a real error.
-        if not (exc.name or '').startswith('hermes_cli.kanban_owner_reassessment'):
-            src.error(f'owner reassessment {card.board}/{card.id}', exc)
-        return False
-    except Exception as exc:  # unreadable evidence on a capable core cannot authorize
-        src.error(f'owner reassessment {card.board}/{card.id}', exc)
-        return False
-    finally:
-        if own_snapshot and c.in_transaction:
-            c.rollback()  # ends only our read transaction; never ends a borrowed caller's transaction
+    return False
 
 
 def healthy_producer_card(ref: str, card: Card, live: dict, src: 'Sources', now: float) -> bool:
@@ -1763,59 +1681,13 @@ DESKTOP_STOP_MARKER = '[Turn stopped by Desktop before it finished.]'
 
 
 def quiet_chat_findings(src: Sources, only: Optional[str] = None) -> list[Finding]:
-    out = []
-    c = src.state_conn()
-    if c is None:
-        return out
-    try:
-        if only:
-            # outcome-audit exposes this same stored outcome; revalidation reads only the exact target.
-            stored = c.execute('SELECT outcome_json FROM sessions WHERE id=?', (only,)).fetchone()
-            rows = [{'id':only, **(_json(stored[0]) or {})}] if stored else []
-        else:
-            rows = src.outcome_rows()
-        linked = src.linked_chats()
-        for row in rows:
-            sid = str(row.get('id') or '')
-            if sid in src.exclude_chats or sid in linked or row.get('kind') not in ('unresolved', 'waiting'):
-                continue
-            status = row.get('status') or {}
-            if (isinstance(status, dict) and (status.get('coverage') or {}).get('state') == 'unknown'):
-                continue  # a failed source read is not evidence of unfinished cardless work
-            if sid.startswith('kanban_owner_') and row.get('reason') == 'no_summary':
-                continue  # synthetic service custody, not a person's unanswered chat
-            if (isinstance(status, dict) and status.get('kind') == 'done'
-                    and (status.get('coverage') or {}).get('state') == 'complete'):
-                continue  # canonical settled work overrides legacy no_summary/unresolved
-            if row.get('items') or any(x.get('kind') in ('human', 'decision', 'ask', 'cron', 'card') for x in row.get('on') or []):
-                continue
-            source_filter = " AND source IN ('desktop','tui')"
-            s = c.execute("SELECT title FROM sessions WHERE id=? AND archived=0 AND COALESCE(muted,0)=0 "
-                          "AND COALESCE(end_reason,'') NOT IN ('compression') "
-                          "AND COALESCE(end_reason,'') NOT LIKE 'moved_to_gateway:%'" + source_filter, (sid,)).fetchone()
-            last = c.execute('SELECT id,timestamp FROM messages WHERE session_id=? AND active=1 ORDER BY id DESC LIMIT 1', (sid,)).fetchone()
-            if not s or s[0] == REPAIR_CHAT_TITLE or not last:
-                continue
-            # A deliberate Desktop stop is not permission for autonomous continuation.
-            # Check the latest active user turn even if a late tool/assistant row followed it.
-            stopped = c.execute(
-                "SELECT content = ? FROM messages WHERE session_id=? AND active=1 AND role='user' "
-                "ORDER BY id DESC LIMIT 1", ('[Turn stopped by Desktop before it finished.]', sid)).fetchone()
-            if stopped and stopped[0]:
-                continue
-            age = src.now-last[1]
-            if not QUIET_CHAT_S < age <= NOTICE_LOOKBACK_S or src.chat_obligations(sid):
-                continue
-            out.append(Finding(rule='BS-quiet-chat', card=None, board=None, chat=sid, title=s[0] or '',
-                               summary=f'potentially stuck: {row["kind"]} chat quiet {_fmt_age(age)}', variant='quiet',
-                               evidence={'kind':'chat', 'ref':sid, 'waited_s':int(age), 'threshold_s':QUIET_CHAT_S,
-                                         'last_message_id':last[0], 'last_activity':last[1], 'outcome':row,
-                                         'live_producer':{'state':'no linked card, cron or live turn'}},
-                               fix={'kind':'nudge','action':'ask the chat whether it is stuck and continue',
-                                    'commands':[], 'why':'unresolved cardless chat has no executor'}, area='card'))
-    except Exception as e:
-        src.error('quiet chats', e)
-    return out
+    """Retired outcome/SessionState-v2 classifier: no current producer.
+
+    Neither stale outcome_json nor a transcript's age proves an unowned
+    obligation. Keep this historical entry point non-authoritative, including
+    exact-target nudge revalidation. Do not read, rehome, or write any store.
+    """
+    return []
 
 
 CARD_RULES: tuple[Rule, ...] = (rule_long_wait, rule_ready_worker_free, rule_overdue_wake, rule_unexplained_wait, rule_parent_done,
@@ -2090,12 +1962,15 @@ def subscription_findings(src: Sources, chats_alive: Callable[[str], bool]) -> l
             if not c.execute("SELECT 1 FROM sqlite_master WHERE name='kanban_notify_subs'").fetchone():
                 continue
             rows = c.execute(
-                "SELECT s.task_id, s.chat_id, s.last_event_id, s.inflight_from, "
+                # Current core claims delivery by atomically advancing last_event_id.
+                # Claimed events are already outside this bounded unseen range;
+                # no retired inflight_from column or guessed lease is needed.
+                "SELECT s.task_id, s.chat_id, s.last_event_id, "
                 f"(SELECT MIN(e.id) FROM task_events e WHERE e.task_id = s.task_id AND e.id > s.last_event_id "
                 f" AND e.kind IN ({','.join('?' * len(kinds))})) AS eid "
                 "FROM kanban_notify_subs s WHERE s.platform = 'tui'", kinds).fetchall()
             for r in rows:
-                if r['eid'] is None or r['inflight_from'] is not None:
+                if r['eid'] is None:
                     continue
                 e = c.execute('SELECT kind, created_at FROM task_events WHERE id = ?', (r['eid'],)).fetchone()
                 lag = _age(now, _num(e[1])) if e else None
@@ -2151,9 +2026,28 @@ def _allot_free_workers(findings: dict) -> None:
             f.evidence['slot'] = pick
 
 
+def current_scan(*, rules=None, source=None, target=None, client=None, now=None):
+    """Current production source. Explicit unavailable coverage never falls back."""
+    def load(name, filename):
+        if name not in sys.modules:
+            spec = importlib.util.spec_from_file_location(name, Path(__file__).with_name(filename))
+            if spec is None or spec.loader is None:
+                raise RuntimeError('current-source module unavailable: ' + filename)
+            mod = importlib.util.module_from_spec(spec)
+            sys.modules[name] = mod
+            spec.loader.exec_module(mod)
+        return sys.modules[name]
+    sources = load('_session_repair_canonical_sources', 'canonical_sources.py')
+    rules_module = load('_session_repair_current_scan', 'current_scan.py')
+    return rules_module.scan(sources, RULES if rules is None else rules, RETIRED_PATHS,
+                             source=source, target=target, client=client, now=now)
+
+
 def scan(src: Optional[Sources] = None, *, rules: Optional[Iterable[str]] = None) -> dict:
-    """Every finding for this gateway: `{scanned_at, chats, cards, findings: [...], errors: [...]}`."""
-    src = src or Sources()
+    """Current CP by default; an explicitly supplied legacy source is test-only."""
+    if src is None:
+        ensure_core()
+        return current_scan(rules=rules)
     wanted = set(rules or RULES)
     started = time.monotonic()
     findings: dict[str, Finding] = {}
@@ -2175,8 +2069,13 @@ def scan(src: Optional[Sources] = None, *, rules: Optional[Iterable[str]] = None
             return
         card = Card(id=cid, board=board, chat=chat, task=task, conn=conn, row=row, via=via)
         human_blocked[cid] = card.status in ('blocked', 'triage') and _human_request(task)[1]
-        if card.status in TERMINAL or card.ours or cid in src.ours_ids() or cid in src.copies(board):
-            return  # finished; filed by the repair session itself; or a worker copy its home board owns
+        try:
+            foreign = src.copies(board)
+        except Exception as exc:
+            src.error(f'card custody {board}/{cid}', exc)
+            return
+        if card.status in TERMINAL or card.ours or cid in src.ours_ids() or cid in foreign:
+            return  # finished; filed by repair; or a verified foreign owner
         for rule in CARD_RULES:
             rid = 'BS-' + rule.__name__[len('rule_'):].replace('_', '-')
             if rid not in wanted:
@@ -2208,6 +2107,12 @@ def scan(src: Optional[Sources] = None, *, rules: Optional[Iterable[str]] = None
 
     if 'BS-long-wait' in wanted:
         for board, _path in src.boards():
+            try:
+                src.own_gateway(board)
+                foreign = src.copies(board)
+            except Exception as exc:
+                src.error(f'long-wait custody {board}', exc)
+                continue
             c = src.conn(board)
             if c is not None:
                 for r in c.execute("SELECT id FROM tasks WHERE status IN ('scheduled','blocked','todo')"):
@@ -2266,7 +2171,8 @@ def scan(src: Optional[Sources] = None, *, rules: Optional[Iterable[str]] = None
     return {'scanned_at': src.now, 'duration_s': round(time.monotonic() - started, 3), 'chats': len(chats),
             'cards': len(judged), 'truncated_chats': truncated, 'excluded_chats': sorted(src.exclude_chats),
             'findings': [f.to_dict() for f in out], 'errors': src.errors[:50],
-            'error_count': len(src.errors), 'progress': progress, '_progress_snapshots': snapshots}
+            'error_count': len(src.errors), 'retired_paths': dict(RETIRED_PATHS),
+            'progress': progress, '_progress_snapshots': snapshots}
 
 
 def main(argv: Optional[list[str]] = None) -> int:

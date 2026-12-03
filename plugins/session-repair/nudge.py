@@ -134,6 +134,10 @@ def fresh_no_progress(scan, src, f):
 
 
 def fresh(scan, f):
+    # A canonical read diagnosis is not the old atomic park/comment receipt.
+    # Never route it through legacy SQL revalidation or infer wake authority.
+    if (f.get('evidence') or {}).get('source') == 'canonical_cp':
+        return None, None
     # New reader scope, never the scan's transaction/cache. Re-run canonical exclusions.
     src = scan.Sources()
     if f.get('id') == 'BS-no-progress':
@@ -176,6 +180,8 @@ def wake_owner(scan, src, f, rec, text):
     The comment alone does not wake scheduled owners. The nudge is a reassessment,
     not proof the producer happened, and cannot release a deliberate hold.
     """
+    if (f.get('evidence') or {}).get('source') == 'canonical_cp':
+        return {'outcome': 'wake_refused', 'reason': 'canonical diagnostic has no atomic wake permit'}
     if not f.get('card'):
         return {'outcome':'chat_turn'}
     from hermes_cli import kanban_db as kb

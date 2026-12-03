@@ -69,69 +69,24 @@ def test_failed_readback_still_ages(env, monkeypatch):
     monkeypatch.setattr(env.scan_mod.Sources, 'producer_state', lambda *a: {'state':'readback_failed','happened':False})
     assert hits(env, wait(env))[0]['evidence']['live_producer']['state'] == 'readback_failed'
 
-def quiet(env, monkeypatch, sid='quiet', age=3660):
-    env.state.execute('INSERT INTO sessions (id,title,started_at,outcome_json) VALUES (?,?,?,?)',(sid,'Session repair' if sid=='repair' else 'Quiet',env.now-7200,json.dumps({'kind':'waiting','on':[],'items':[]})))
-    env.state.execute('INSERT INTO messages (session_id,role,content,timestamp) VALUES (?,?,?,?)',(sid,'assistant','Waiting',env.now-age))
-    env.state.commit()
-    monkeypatch.setattr(env.scan_mod.Sources, 'outcome_rows', lambda self: [{'id':sid,'kind':'waiting','on':[],'items':[]}])
-    monkeypatch.setattr(env.scan_mod.Sources, 'chat_obligations', lambda self,sid: False)
-    return env.findings(rule='BS-quiet-chat')
-
-def test_quiet_chat_61_minutes(env, monkeypatch):
-    f = quiet(env, monkeypatch)
-    assert len(f)==1 and f[0]['fix']['kind']=='nudge' and f[0]['chat']=='quiet'
-
-def test_quiet_exact_target_revalidation_uses_stored_outcome(env, monkeypatch):
-    from sr_helpers import PLUGIN, load
-    n = load('_sr_quiet_revalidation', PLUGIN/'nudge.py')
-    f = quiet(env, monkeypatch)[0]
-    source = env.sources()
-    monkeypatch.setattr(env.scan_mod.Sources, 'outcome_rows', lambda *a: pytest.fail('must not re-audit all chats'))
-    monkeypatch.setattr(env.scan_mod, 'Sources', lambda: source)
-    current, _ = n.fresh(env.scan_mod, f)
-    assert current is not None
-    env.state.execute('UPDATE sessions SET outcome_json=? WHERE id=?',(json.dumps({'kind':'resolved'}),'quiet'))
-    env.state.commit()
-    assert n.fresh(env.scan_mod, f)[0] is None
 
 
-def test_desktop_stop_is_not_a_quiet_chat_to_resume(env, monkeypatch):
-    assert quiet(env, monkeypatch)
-    env.state.execute('INSERT INTO messages (session_id,role,content,timestamp) VALUES (?,?,?,?)',
-                      ('quiet', 'user', '[Turn stopped by Desktop before it finished.]', env.now - 3650))
-    env.state.commit()
-    assert env.findings(rule='BS-quiet-chat') == []
-    # A late result cannot revoke the user's stop.
-    env.state.execute('INSERT INTO messages (session_id,role,content,timestamp) VALUES (?,?,?,?)',
-                      ('quiet', 'tool', 'late receipt', env.now - 3640))
-    env.state.commit()
-    assert env.findings(rule='BS-quiet-chat') == []
-    # An explicit later user instruction can open a new unresolved episode.
-    env.state.execute('INSERT INTO messages (session_id,role,content,timestamp) VALUES (?,?,?,?)',
-                      ('quiet', 'user', 'Reconcile the prior result without retrying', env.now - 3630))
-    env.state.commit()
-    assert len(env.findings(rule='BS-quiet-chat')) == 1
 
 
-def test_inactive_or_quoted_stop_does_not_hide_unfinished_work(env, monkeypatch):
-    assert quiet(env, monkeypatch)
-    env.state.execute('INSERT INTO messages (session_id,role,content,timestamp,active) VALUES (?,?,?,?,?)',
-                      ('quiet', 'user', '[Turn stopped by Desktop before it finished.]', env.now - 3650, 0))
-    env.state.execute('INSERT INTO messages (session_id,role,content,timestamp) VALUES (?,?,?,?)',
-                      ('quiet', 'assistant', '[Turn stopped by Desktop before it finished.]', env.now - 3640))
-    env.state.commit()
-    assert len(env.findings(rule='BS-quiet-chat')) == 1
 
 
-def test_quiet_repair_chat_excluded(env, monkeypatch):
-    assert not quiet(env, monkeypatch, 'repair')
 
-def test_quiet_recent_chat_excluded(env, monkeypatch):
-    assert not quiet(env, monkeypatch, age=3540)
 
-def test_quiet_linked_card_excluded(env, monkeypatch):
-    F.card(env.conn, 'Work', status='scheduled', session='quiet')
-    assert not quiet(env, monkeypatch)
+
+
+
+
+
+
+
+
+
+
 
 
 def test_real_revalidation_rejects_moved_card(env, monkeypatch):
@@ -146,15 +101,3 @@ def test_real_revalidation_rejects_moved_card(env, monkeypatch):
     F.event(env.conn, tid, 'commented', {'author':'owner'}, at=env.now)
     current, _ = n.fresh(env.scan_mod, f)
     assert current is None
-
-
-def test_quiet_muted_archived_cli_and_open_ask_excluded(env, monkeypatch):
-    assert quiet(env, monkeypatch)
-    for field,value in [('muted',1),('archived',1),('source','cli')]:
-        env.state.execute(f'UPDATE sessions SET {field}=? WHERE id=?',(value,'quiet'))
-        env.state.commit()
-        assert not env.findings(rule='BS-quiet-chat')
-        env.state.execute(f'UPDATE sessions SET {field}=? WHERE id=?',('desktop' if field=='source' else 0,'quiet'))
-        env.state.commit()
-    monkeypatch.setattr(env.scan_mod.Sources,'chat_obligations',lambda *a:True)
-    assert not env.findings(rule='BS-quiet-chat')

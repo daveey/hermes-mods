@@ -304,23 +304,32 @@ def cycle(conn, now):
 
 # ── BS-notice-undelivered (state.db) ─────────────────────────────────────────────────────────────────────────────
 def state_db(path):
-    """A minimal state.db with the columns the notice rule reads (core's schema has many more)."""
+    """Real current-core schema; no invented outcome/mute columns."""
+    from persistence_assembly import open_persistence, profile_scope
+    with open_persistence(profile_scope(home=path.parent), eager=True):
+        pass
     c = sqlite3.connect(path)
-    c.executescript('''
-        CREATE TABLE IF NOT EXISTS sessions (id TEXT PRIMARY KEY, title TEXT, parent_session_id TEXT,
-            archived INTEGER DEFAULT 0, muted INTEGER DEFAULT 0, end_reason TEXT, source TEXT DEFAULT 'desktop',
-            outcome_json TEXT, model_config TEXT,
-            started_at REAL, pinned INTEGER DEFAULT 0);
-        CREATE TABLE IF NOT EXISTS messages (id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT, role TEXT,
-            content TEXT, timestamp REAL, display_kind TEXT, display_metadata TEXT, active INTEGER DEFAULT 1);
-    ''')
-    c.commit()
+    c.row_factory = sqlite3.Row
     return c
+
+
+def session(c, sid, title='Fixture chat', *, source='desktop', archived=False):
+    """Seed through public repositories, retaining a raw connection only for test observations."""
+    from pathlib import Path
+    from persistence_assembly import open_persistence, profile_scope
+    from persistence.conversation.sessions import NewSession
+    home = Path(c.execute('PRAGMA database_list').fetchone()[2]).parent
+    with open_persistence(profile_scope(home=home)) as store:
+        store.sessions.create(NewSession(session_id=sid, source=source))
+        store.sessions.set_title(sid, title)
+        if archived:
+            store.sessions.set_archived(sid, True)
+
 
 
 def notice_chat(c, sid: str, now: float, *, age_s: float, closeout: Optional[dict] = None, card_id: str = '',
                 followed: bool = False, archived: int = 0, blocked_on_human: bool = False):
-    c.execute('INSERT INTO sessions (id, title, archived, started_at) VALUES (?, ?, ?, ?)', (sid, f'Chat {sid}', archived, now - 86400))
+    session(c, sid, f'Chat {sid}', archived=bool(archived))
     c.execute('INSERT INTO messages (session_id, role, content, timestamp) VALUES (?, ?, ?, ?)',
               (sid, 'user', 'do the thing', now - age_s - 600))
     meta = {'kanban_event_keys': [f'default:{card_id}:1'] if card_id else []}

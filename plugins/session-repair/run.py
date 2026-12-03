@@ -430,6 +430,15 @@ def _ordinary_tick(*, home: Optional[Path] = None, scanner: Optional[Callable[[]
             out['skipped'] = 'locked'
             return out
         result = (scanner or (lambda: load_scan().scan()))()
+        if result.get('source') == 'canonical_cp' and result.get('error_count'):
+            # Incomplete acquisition or a rule still awaiting its current-source
+            # port is NOT a healthy empty scan. Persist/report coverage and do
+            # not spend, start a repair turn, release a hold or mark dedupe.
+            _write_json(sd / 'last.json', {**result, 'mode': m, 'tick_at': now,
+                                           'handed': [], 'new': [], 'deferred': 0})
+            out.update(failed=True, source_unavailable=True, error_count=result['error_count'],
+                       line=f"session-repair: canonical scan unavailable ({result['error_count']} diagnostic(s)); no actions")
+            return out
         findings = result.get('findings') or []
         dedupe = Dedupe(sd / f'seen-{m}.json', now)
         attempts = Attempts(sd / f'attempts-{m}.json', now)
@@ -529,6 +538,11 @@ def _tick(*, home=None, scanner=None, runner=subprocess.run, now=None, run_mode=
         if not held:
             return {**out,'skipped':'locked'}
         result = (scanner or (lambda: load_scan().scan()))()
+        if result.get('source') == 'canonical_cp' and result.get('error_count'):
+            # Fence the entire tick, including recovery of saved legacy nudges.
+            # The ordinary lane persists the explicit unavailable diagnostic.
+            return _ordinary_tick(home=home, scanner=lambda: result, runner=runner,
+                                  now=now, run_mode=m)
         snapshots = result.pop('_progress_snapshots', None)
         if snapshots:
             try:
@@ -644,7 +658,7 @@ def tick(*, home: Optional[Path] = None, scanner: Optional[Callable[[], dict]] =
         if out.get('failed'):
             errors.append(str(out.get('line') or 'repair turn failed')[:500])
         # Include a source fingerprint so a soak cannot silently span a code change.
-        build = hashlib.sha256(b''.join((HERE / name).read_bytes() for name in ('scan.py', 'run.py', 'nudge.py', 'producer.py', 'target_reader.py', 'progress.py'))).hexdigest()
+        build = hashlib.sha256(b''.join((HERE / name).read_bytes() for name in ('scan.py', 'run.py', 'nudge.py', 'producer.py', 'target_reader.py', 'progress.py', 'canonical_sources.py', 'current_scan.py'))).hexdigest()
         _tick_summary(state_dir(home), {
             'ts': ts, 'mode': m, 'build': build, 'chats': result.get('chats', 0),
             'cards': result.get('cards', 0), 'findings': len(result.get('findings') or []),

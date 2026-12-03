@@ -10,6 +10,31 @@ from sr_helpers import Env, fixtures  # noqa: E402
 F = fixtures()
 
 
+def canonical(row, data, rule):
+    """Current CP observation, not the removed local board authority helpers."""
+    from test_current_scan import run_scan
+    return run_scan(row, data, [rule])
+
+
+def canonical_parents(*, status='done', done_s=1200, child_changes=None, parent_changes=None):
+    import copy
+    from test_canonical_sources import C, card, wire, NOW
+    from test_current_scan import S, detail, iso
+    child = card(status='todo', updated_at=iso(NOW-7200), **(child_changes or {}))
+    parent = card(id='t_parent', status=status, updated_at=iso(NOW-done_s),
+                  completed_at=iso(NOW-done_s) if status in ('done','archived','cancelled') else None)
+    parent.update(parent_changes or {})
+    data = {'t_owned': detail(child, dependencies=['t_parent']), 't_parent': detail(parent)}
+    before = copy.deepcopy((child, parent, data))
+    with wire(copy.deepcopy([child, parent]), details=data) as (client, requests):
+        with C.CanonicalSources({'owned'}, client=client, clock=lambda:NOW) as src:
+            out = S.current_scan(source=src, now=NOW, rules=['BS-parent-done'])
+        assert all(r[0] == 'GET' for r in requests)
+    assert (child, parent, data) == before
+    return out
+
+
+
 @pytest.fixture
 def env(tmp_path, monkeypatch):
     return Env(tmp_path, monkeypatch)
@@ -78,14 +103,24 @@ def test_ready_card_holding_a_leftover_claim(env):
 
 
 # BS-overdue-wake
-def test_clock_wake_past_due(env):
-    f = one(env, 'BS-overdue-wake', F.overdue_clock(env.conn, env.now))
-    assert f['variant'] == 'clock_overdue' and f['evidence']['late_s'] >= 3600
-    assert f['fix']['kind'] == 'auto' and 'unblock' in f['fix']['commands'][0]
+def test_clock_wake_past_due():
+    from test_current_scan import clock
+    row, data = clock()
+    f, = canonical(row, data, 'BS-overdue-wake')['findings']
+    assert f['variant'] == 'clock_overdue' and f['evidence']['overdue_s'] >= 3600
+    # CP observations cannot replace the removed same-episode atomic unblock.
+    assert f['fix']['kind'] == 'card' and f['fix']['commands'] == []
 
 
-def test_clock_wake_only_slightly_late_is_fine(env):
-    none(env, 'BS-overdue-wake', F.overdue_clock(env.conn, env.now, late_s=600))
+def test_clock_wake_only_slightly_late_is_fine():
+    from test_current_scan import clock, iso, NOW
+    row, data = clock()
+    deadline = iso(NOW-600)
+    row['waits'][0]['wake_deadline_at'] = deadline
+    row['metadata']['scheduled_until'] = deadline
+    data['events'][0]['payload']['wake_deadline_at'] = deadline
+    out = canonical(row, data, 'BS-overdue-wake')
+    assert not out['findings'] and not out['error_count']
 
 
 @pytest.mark.parametrize('factory', [F.overdue_clock, F.overdue_probe, F.scheduled_no_wake])
@@ -128,43 +163,61 @@ def test_wake_probe_on_time_is_fine(env):
     none(env, 'BS-overdue-wake', F.overdue_probe(env.conn, env.now, late_s=-300))
 
 
-# BS-unexplained-wait
-def test_blocked_with_no_reason(env):
-    f = one(env, 'BS-unexplained-wait', F.blocked_no_reason(env.conn, env.now))
-    assert f['variant'] == 'no_reason'
+# BS-unexplained-wait. Canonical CP normalizes NULL blocked kinds to human,
+# so an untyped no-reason fixture cannot prove that its custody is agent-owned.
+# Keep that missing raw distinction explicit, not a no_reason permission shim.
+def test_untyped_reasonless_block_is_projected_human_not_unowned():
+    from test_current_unexplained_wait import case, run_case
+    out = run_case(*case(block_kind='human'))
+    assert not out['findings'] and out['refusals']['t_owned'] == 'block_kind_owned_or_uninterpreted'
+    assert out['coverage']['BS-unexplained-wait'] == 'partial' and out['error_count']
 
 
-def test_no_reason_has_its_own_30_minute_threshold(env):
-    assert env.scan_mod.NO_REASON_S == 30 * 60
-    none(env, 'BS-unexplained-wait', F.blocked_no_reason(env.conn, env.now, waited_s=20 * 60))
+def test_orphan_dependency_without_reason_has_manual_diagnosis():
+    from test_current_unexplained_wait import case, run_case
+    f, = run_case(*case())['findings']
+    assert f['variant'] == 'orphan_dependency' and f['fix']['commands'] == []
 
 
-def test_a_reason_given_as_error_is_a_reason(env):
-    none(env, 'BS-unexplained-wait', F.blocked_reason_in_error(env.conn, env.now))
+def test_no_reason_has_its_own_30_minute_threshold():
+    from test_current_unexplained_wait import case, run_case
+    from test_current_scan import S
+    assert S.NO_REASON_S == 30 * 60
+    assert not run_case(*case(age=20*60))['findings']
+    assert run_case(*case(age=30*60))['findings']
 
 
-def test_wait_vocabulary_comes_from_core(env):
+def test_a_reason_given_as_error_is_a_reason():
+    from test_current_unexplained_wait import case, run_case
+    assert not run_case(*case(last_error='explicit operational failure'))['findings']
+
+
+def test_retained_local_wait_vocabulary_comes_from_core():
+    # The retained local classifier still borrows core's vocabulary; it must
+    # not be used to classify canonical card.* events or synthesize custody.
     from hermes_cli import kanban_wait_info as kwi
-    assert env.scan_mod._core_wait() == (kwi.PARK_EVENT_KINDS, kwi.AGENT_BLOCK_KINDS)
-    assert not hasattr(env.scan_mod, 'AGENT_BLOCK_KINDS') and not hasattr(env.scan_mod, 'PARK_EVENTS')
+    from test_current_scan import S
+    assert S._core_wait() == (kwi.PARK_EVENT_KINDS, kwi.AGENT_BLOCK_KINDS)
+    assert not hasattr(S, 'AGENT_BLOCK_KINDS') and not hasattr(S, 'PARK_EVENTS')
 
 
-def test_blocked_with_an_invalid_human_request(env):
-    f = one(env, 'BS-unexplained-wait', F.blocked_invalid_ask(env.conn, env.now))
-    assert f['variant'] == 'invalid_human_request' and f['fix']['kind'] == 'card'
+@pytest.mark.parametrize('valid', [False, True])
+def test_human_ask_validity_never_clears_current_structural_hold(valid):
+    from test_current_unexplained_wait import case, run_case
+    hold = {'id':'hold-ask', 'card_id':'t_owned', 'state':'active',
+            'kind':'human_decision', 'clear_authority':'human', 'ask_id':'ask-1',
+            'details': {'question':'approve?', 'choices':[{'id':'yes','label':'approve'}]} if valid else {}}
+    out = run_case(*case(block_kind='human', holds=[hold]))
+    assert not out['findings'] and out['refusals']['t_owned'] == 'held'
 
 
-def test_blocked_on_a_valid_ask_is_the_users_move_not_a_finding(env):
-    none(env, 'BS-unexplained-wait', F.blocked_valid_ask(env.conn, env.now))
-
-
-def test_agent_owned_block_stalled_over_two_hours(env):
-    f = one(env, 'BS-unexplained-wait', F.blocked_agent_owned(env.conn, env.now))
-    assert f['variant'] == 'agent_owned_stalled'
-
-
-def test_agent_owned_block_under_two_hours_is_fine(env):
-    none(env, 'BS-unexplained-wait', F.blocked_agent_owned(env.conn, env.now, waited_s=3600))
+@pytest.mark.parametrize('age', [3600, 30*3600])
+def test_agent_owned_block_age_never_overrides_current_structural_custody(age):
+    from test_current_unexplained_wait import case, run_case
+    hold = {'id':'hold-owner', 'card_id':'t_owned', 'state':'active',
+            'kind':'shared_wall', 'clear_authority':'owning_session', 'details':{}}
+    out = run_case(*case(age=age, block_kind='owning_session', holds=[hold]))
+    assert not out['findings'] and out['refusals']['t_owned'] == 'held'
 
 
 def test_new_triage_cannot_inherit_previous_schedule_age(env):
@@ -195,63 +248,70 @@ def test_retained_spend_hold_is_explained_and_never_needs_unblock(env):
     assert env.conn.execute('SELECT status,block_kind FROM tasks WHERE id=?', (tid,)).fetchone()[:] == ('triage', 'transient')
 
 
-def test_long_live_run_time_is_not_wait_time(env):
-    from hermes_cli import kanban_db
-    tid = F.blocked_agent_owned(env.conn, env.now, waited_s=26 * 3600)
-    rid = F._run(env.conn, tid, env.now, started_s=5 * 3600, status='completed')
-    env.conn.execute('UPDATE task_runs SET ended_at=? WHERE id=?', (int(env.now - 300), rid))
-    env.conn.commit()
-    card = env.scan_mod.Card(tid, 'default', F.CHAT, kanban_db.get_task(env.conn, tid), env.conn,
-                            {'wait': {'agent_owned': True, 'waiting_since': env.now - 26 * 3600}})
-    assert env.scan_mod.rule_unexplained_wait(card, env.sources()) is None
+def test_long_live_run_time_is_not_wait_time():
+    from test_current_unexplained_wait import case, run_case
+    from test_current_scan import iso
+    from test_canonical_sources import NOW
+    row, data = case(age=26*3600)
+    data['runs'] = [{'id':'run-ended', 'worker_id':'worker', 'status':'released',
+                     'started_at':iso(NOW-5*3600), 'ended_at':iso(NOW-300),
+                     'last_heartbeat_at':iso(NOW-400), 'lease_expires_at':iso(NOW-250)}]
+    assert not run_case(row, data)['findings']
 
 
-def test_stale_display_age_is_fenced_by_latest_admission(env):
-    from hermes_cli import kanban_db
-    tid = F.blocked_agent_owned(env.conn, env.now, waited_s=26 * 3600)
-    F._run(env.conn, tid, env.now, started_s=12 * 60, status='completed')
-    card = env.scan_mod.Card(tid, 'default', F.CHAT, kanban_db.get_task(env.conn, tid), env.conn,
-                            {'wait': {'agent_owned': True, 'waiting_since': env.now - 26 * 3600}})
-    assert env.scan_mod.rule_unexplained_wait(card, env.sources()) is None
+def test_stale_display_age_is_fenced_by_latest_admission():
+    from test_current_unexplained_wait import case, run_case
+    from test_current_scan import iso
+    from test_canonical_sources import NOW
+    row, data = case(age=26*3600)
+    data['runs'] = [{'id':'run-ended', 'worker_id':'worker', 'status':'released',
+                     'started_at':iso(NOW-12*60), 'ended_at':iso(NOW-11*60),
+                     'last_heartbeat_at':iso(NOW-700), 'lease_expires_at':iso(NOW-600)}]
+    assert not run_case(row, data)['findings']
 
 
 # BS-parent-done
-def test_todo_whose_parents_finished(env):
-    f = one(env, 'BS-parent-done', F.todo_parents_done(env.conn, env.now))
-    assert f['variant'] == 'parents_done' and f['fix']['kind'] == 'card', 'a residual core miss: a card, not a promote'
+def test_todo_whose_parents_finished():
+    out = canonical_parents()
+    f, = out['findings']
+    assert f['variant'] == 'all_terminal' and f['fix']['kind'] == 'card'
+    assert f['fix']['commands'] == [] and not out['error_count']
 
 
-def test_a_cancelled_parent_does_not_satisfy_core_promotion(env):
-    none(env, 'BS-parent-done', F.todo_parent_cancelled(env.conn, env.now))
+def test_a_cancelled_parent_satisfies_current_cp_promotion():
+    # CP leases.auto_unblock_dependents explicitly includes cancelled, unlike the
+    # removed SQLite scheduler; do not pin the wrong backend's terminal set.
+    out = canonical_parents(status='cancelled')
+    f, = out['findings']
+    assert f['variant'] == 'all_terminal' and f['fix']['commands'] == []
 
 
-def test_unexplained_containment_hold_never_requests_generic_unblock(env, monkeypatch):
-    from hermes_cli import kanban_containment_connections as containment
-    tid = F.blocked_agent_owned(env.conn, env.now, waited_s=30 * 3600)
-    monkeypatch.setattr(containment, 'held', lambda conn, task_id: task_id == tid)
-    none(env, 'BS-unexplained-wait', tid)
+def test_unexplained_containment_hold_never_requests_generic_unblock():
+    from test_current_unexplained_wait import case, run_case
+    out = run_case(*case(age=30*3600, holds=[{
+        'id':'hold-containment','card_id':'t_owned','state':'active',
+        'kind':'shared_wall','clear_authority':'owning_session',
+        'details':{'scope':'independent prerequisite'}}]))
+    assert not out['findings'] and out['refusals']['t_owned'] == 'held'
 
 
-def test_core_deliberate_holds_are_not_findings(env, monkeypatch):
-    none(env, 'BS-parent-done', F.blocked_dependency_breaker(env.conn, env.now))  # recovery_held (breaker)
-    tid = F.todo_parents_done(env.conn, env.now)
-    from hermes_cli import kanban_containment_connections as containment
-    monkeypatch.setattr(containment, 'held', lambda conn, task_id: task_id == tid)
-    none(env, 'BS-parent-done', tid)
+@pytest.mark.parametrize('guard', [
+    {'circuit_breaker': {'tripped': True}},
+    {'holds': [{'kind': 'shared_wall', 'clear_authority': 'owning_session'}]},
+    {'budget': {'exceeded': True}}, {'admission_hold': {'reason':'quota'}},
+])
+def test_core_deliberate_holds_are_not_findings(guard):
+    out = canonical_parents(child_changes=guard)
+    assert not out['findings'] and out['refusals']
 
 
 @pytest.mark.parametrize('status', ['done', 'archived'])
 @pytest.mark.parametrize('cause', ['scope_stopped', 'safety_refusal'])
-def test_terminal_but_restricted_parent_does_not_authorize_promotion(env, status, cause):
-    from hermes_cli import kanban_db
-    tid = F.todo_parents_done(env.conn, env.now)
-    pid = kanban_db.parent_states(env.conn, tid)[0][0]
-    env.conn.execute('UPDATE tasks SET status=? WHERE id=?', (status, pid))
-    F.event(env.conn, pid, 'spend_budget_triaged', {'cause': cause}, at=env.now - 1800)
-    assert kanban_db.unsatisfied_parents(env.conn, tid)  # real core, not a mocked status
-    before = env.conn.total_changes
-    none(env, 'BS-parent-done', tid)
-    assert env.conn.total_changes == before
+def test_terminal_but_restricted_parent_does_not_authorize_promotion(status, cause):
+    # Canonical typed hold, not a removed spend-helper event reconstruction.
+    out = canonical_parents(status=status, parent_changes={'holds': [
+        {'kind':'human_decision', 'clear_authority':'human', 'details':{'cause':cause}}]})
+    assert not out['findings'] and out['refusals']['t_owned'] == 'dependency_guarded'
 
 
 def test_worker_copies_are_skipped_by_every_rule(env, monkeypatch):
@@ -263,34 +323,48 @@ def test_worker_copies_are_skipped_by_every_rule(env, monkeypatch):
     assert [f for f in out['findings'] if f['card'] in tids] == []
 
 
-def test_todo_whose_parent_just_finished_is_fine(env):
-    none(env, 'BS-parent-done', F.todo_parents_done(env.conn, env.now, done_s=120))
+def test_todo_whose_parent_just_finished_is_fine():
+    out = canonical_parents(done_s=120)
+    assert not out['findings'] and not out['error_count']
 
 
-def test_todo_with_an_open_parent_is_fine(env):
-    none(env, 'BS-parent-done', F.todo_parent_open(env.conn, env.now))
+def test_todo_with_an_open_parent_is_fine():
+    out = canonical_parents(status='running', child_changes={'unmet_dependencies':1})
+    assert not out['findings'] and out['refusals']['t_owned'] == 'dependency'
 
 
-def test_park_awaiting_a_finished_card(env):
-    tid, awaited = F.scheduled_awaiting_done(env.conn, env.now)
-    f = one(env, 'BS-parent-done', tid)
-    assert f['variant'] == 'awaited_done' and f['evidence']['awaited'] == awaited
+def test_park_awaiting_a_finished_card():
+    from test_current_card_wait import case, run_case
+    rows, ds = case()
+    f, = run_case(rows, ds)['findings']
+    assert f['variant'] == 'awaited_done' and f['evidence']['awaited'] == 't_target'
+    assert f['evidence']['wait_id'] == 'wait-exact' and not f['fix']['commands']
 
 
-def test_park_awaiting_a_card_that_just_finished_is_fine(env):
-    tid, _ = F.scheduled_awaiting_done(env.conn, env.now, done_s=60)
-    none(env, 'BS-parent-done', tid)
+def test_park_awaiting_a_card_that_just_finished_is_fine():
+    from test_current_card_wait import case, run_case
+    rows, ds = case(done_s=60)
+    out = run_case(rows, ds)
+    assert not out['findings'] and not out['error_count']
 
 
 # BS-stuck-run
-def test_running_with_no_event_for_an_hour(env):
-    f = one(env, 'BS-stuck-run', F.running_quiet(env.conn, env.now))
+def test_running_with_no_event_for_an_hour():
+    from test_current_scan import running, iso, NOW
+    row, data = running()
+    row['lease_expires_at'] = data['runs'][0]['lease_expires_at'] = iso(NOW+3600)
+    data['runs'][0]['last_heartbeat_at'] = iso(NOW-4000)
+    f, = canonical(row, data, 'BS-stuck-run')['findings']
     assert f['variant'] == 'quiet' and f['fix']['kind'] == 'card'
+    assert f['fix']['commands'] == []
 
 
-def test_running_whose_lease_expired(env):
-    f = one(env, 'BS-stuck-run', F.running_lease_expired(env.conn, env.now))
-    assert f['variant'] == 'lease_expired' and f['evidence']['lease_holder'] == 'worker-x'
+def test_running_whose_lease_expired():
+    from test_current_scan import running
+    row, data = running()
+    f, = canonical(row, data, 'BS-stuck-run')['findings']
+    assert f['variant'] == 'lease_expired' and f['evidence']['worker_id'] == 'worker'
+    assert f['evidence']['run_id'] == 'r1' and f['fix']['commands'] == []
 
 
 def test_running_with_no_claim_lease_or_run(env):
@@ -301,31 +375,50 @@ def test_running_whose_claim_expired(env):
     assert one(env, 'BS-stuck-run', F.running_claim_expired(env.conn, env.now))['variant'] == 'claim_expired'
 
 
-def test_running_and_heartbeating_is_fine(env):
-    none(env, 'BS-stuck-run', F.running_healthy(env.conn, env.now))
+def test_running_and_heartbeating_is_fine():
+    from test_current_scan import running, iso, NOW
+    row, data = running()
+    data['runs'][0]['last_heartbeat_at'] = iso(NOW-30)
+    row['lease_expires_at'] = data['runs'][0]['lease_expires_at'] = iso(NOW+3600)
+    out = canonical(row, data, 'BS-stuck-run')
+    assert not out['findings'] and not out['error_count']
 
 
 # BS-review-no-reviewer
-def test_review_with_no_review_run(env):
-    f = one(env, 'BS-review-no-reviewer', F.review_idle(env.conn, env.now))
-    assert f['evidence']['last_review_event'] == 'review_requested'
+def test_review_with_no_review_run():
+    from test_canonical_sources import card
+    from test_current_scan import detail, iso, NOW
+    row = card(status='review', updated_at=iso(NOW-7200))
+    ev = {'id':1,'kind':'card.review_requested','payload':{},'created_at':row['updated_at']}
+    out = canonical(row, detail(row, events=[ev]), 'BS-review-no-reviewer')
+    f, = out['findings']
+    assert f['variant'] == 'idle_manual_review' and f['evidence']['idle_s'] == 7200
+    assert not f['fix']['commands']
 
 
-def test_review_with_review_dispatch_off_is_a_card_for_its_owner(tmp_path, monkeypatch):
-    env = Env(tmp_path, monkeypatch)
-    (tmp_path / 'config.yaml').write_text('kanban:\n  max_in_progress: 4\n  review_dispatch: false\n')
-    from hermes_cli import kanban_db_dispatch
-    monkeypatch.setattr(kanban_db_dispatch, 'review_dispatch_enabled', lambda: False)
-    f = one(env, 'BS-review-no-reviewer', F.review_idle(env.conn, env.now))
-    assert f['variant'] == 'idle_manual_review' and f['fix']['kind'] == 'card' and f['area'] == 'card'
+def test_review_never_borrows_local_dispatch_policy_for_current_cp():
+    from test_canonical_sources import card
+    from test_current_scan import detail, iso, NOW
+    row = card(status='review', updated_at=iso(NOW-7200))
+    f, = canonical(row, detail(row), 'BS-review-no-reviewer')['findings']
+    assert f['variant'] == 'idle_manual_review' and f['fix']['kind'] == 'card'
+    assert f['fix']['commands'] == [], 'no local dispatch authority for a CP observation'
 
 
-def test_review_with_a_review_running_is_fine(env):
-    none(env, 'BS-review-no-reviewer', F.review_running(env.conn, env.now))
+def test_review_with_a_review_running_is_fine():
+    from test_current_scan import running
+    row, data = running()
+    row['status'] = 'review'
+    out = canonical(row, data, 'BS-review-no-reviewer')
+    assert not out['findings'] and out['refusals']['t_owned'] == 'execution_owned'
 
 
-def test_review_just_requested_is_fine(env):
-    none(env, 'BS-review-no-reviewer', F.review_idle(env.conn, env.now, idle_s=600))
+def test_review_just_requested_is_fine():
+    from test_canonical_sources import card
+    from test_current_scan import detail, iso, NOW
+    row = card(status='review', updated_at=iso(NOW-600))
+    out = canonical(row, detail(row), 'BS-review-no-reviewer')
+    assert not out['findings'] and not out['error_count']
 
 
 # BS-broken-chain
@@ -386,7 +479,7 @@ def test_notice_about_a_card_blocked_on_a_person_is_left_alone(env):
 
 def test_subscription_with_an_undelivered_event(env):
     tid = F.blocked_agent_owned(env.conn, env.now, waited_s=600)
-    env.state.execute("INSERT INTO sessions (id, title, archived) VALUES ('C10', 'x', 0)")
+    F.session(env.state, 'C10', 'x')
     env.state.commit()
     env.conn.execute("INSERT INTO kanban_notify_subs (task_id, platform, chat_id, created_at, last_event_id) "
                      "VALUES (?, 'tui', 'C10', ?, 0)", (tid, int(env.now - 7200)))

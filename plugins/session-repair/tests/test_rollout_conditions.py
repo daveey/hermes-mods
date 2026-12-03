@@ -36,14 +36,7 @@ def test_pr_terminal_is_not_a_custom_probe_result(env,monkeypatch,kind):
     env.conn.execute("UPDATE task_events SET created_at=? WHERE task_id=?",(env.now-40000,tid));env.conn.commit()
     assert env.findings(rule='BS-long-wait',card=tid)[0]['variant']=='too_long'
 
-@pytest.mark.parametrize('settled',[True,False])
-def test_canonical_settled_chat_overrides_legacy_unresolved(env,monkeypatch,settled):
-    row={'id':'quiet','kind':'unresolved','status':{'kind':'done' if settled else 'unresolved','coverage':{'state':'complete'}}}
-    env.state.execute('INSERT INTO sessions (id,title,started_at,outcome_json) VALUES (?,?,?,?)',('quiet','Quiet',env.now-7200,json.dumps(row)))
-    env.state.execute('INSERT INTO messages (session_id,role,content,timestamp) VALUES (?,?,?,?)',('quiet','assistant','Waiting',env.now-3700));env.state.commit()
-    monkeypatch.setattr(env.scan_mod.Sources,'outcome_rows',lambda *a:[row])
-    monkeypatch.setattr(env.scan_mod.Sources,'chat_obligations',lambda *a:False)
-    assert bool(env.findings(rule='BS-quiet-chat')) != settled
+
 
 @pytest.mark.parametrize('bad', [None, 'stale', 'broken', 'overdue', 'wrong_ref', 'shell_without_command'])
 def test_native_ci_receipt_does_not_require_shell_command(env, bad):
@@ -102,24 +95,9 @@ def test_completed_component_does_not_complete_widened_commit_wait(env, monkeypa
     assert bool(env.findings(rule='BS-long-wait', card=tid)) == (bad not in (None,'arrival_remap'))
 
 
-@pytest.mark.parametrize('unknown', [True, False])
-def test_unknown_coverage_is_not_positive_unfinished_work(env, monkeypatch, unknown):
-    row={'id':'quiet','kind':'unresolved','reason':'card_read_failed' if unknown else 'unfinished_work','status':{'kind':'unresolved','coverage':{'state':'unknown' if unknown else 'complete'}}}
-    env.state.execute('INSERT INTO sessions (id,title,started_at,outcome_json) VALUES (?,?,?,?)',('quiet','Quiet',env.now-7200,json.dumps(row)))
-    env.state.execute('INSERT INTO messages (session_id,role,content,timestamp) VALUES (?,?,?,?)',('quiet','assistant','Waiting',env.now-3700));env.state.commit()
-    monkeypatch.setattr(env.scan_mod.Sources,'outcome_rows',lambda *a:[row])
-    monkeypatch.setattr(env.scan_mod.Sources,'chat_obligations',lambda *a:False)
-    assert bool(env.findings(rule='BS-quiet-chat')) != unknown
 
-@pytest.mark.parametrize('placeholder', [True, False])
-def test_owner_placeholder_no_summary_is_not_a_persons_stalled_chat(env, monkeypatch, placeholder):
-    sid='kanban_owner_service' if placeholder else 'ordinary'
-    row={'id':sid,'kind':'unresolved','reason':'no_summary','on':[],'items':[]}
-    env.state.execute('INSERT INTO sessions (id,title,started_at,outcome_json) VALUES (?,?,?,?)',(sid,'Quiet',env.now-7200,json.dumps(row)))
-    env.state.execute('INSERT INTO messages (session_id,role,content,timestamp) VALUES (?,?,?,?)',(sid,'assistant','Waiting',env.now-3700));env.state.commit()
-    monkeypatch.setattr(env.scan_mod.Sources,'outcome_rows',lambda *a:[row])
-    monkeypatch.setattr(env.scan_mod.Sources,'chat_obligations',lambda *a:False)
-    assert bool(env.findings(rule='BS-quiet-chat')) != placeholder
+
+
 
 @pytest.mark.parametrize('recent', [True, False])
 @pytest.mark.parametrize('wake', ['continuation_woken','condition_met'])
