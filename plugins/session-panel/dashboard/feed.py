@@ -225,9 +225,8 @@ def panel_bundle(session, lineage, tasks, done, cards, *, computed_at, computed_
         # Snapshot projection applies acquisition age/availability/canonical
         # overlays next, then reduces once. Never carry an inherited model.
         bundle.pop('model', None)
-        bundle.pop('panel_health', None)
     else:
-        bundle = _reduce_with_health(bundle, bundle['computed_at'], reducer=reducer)
+        bundle['model'] = (reducer or _model().reduce_panel)(bundle, now=bundle['computed_at'], wire=True)
     return bundle
 
 
