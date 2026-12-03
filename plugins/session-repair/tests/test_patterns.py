@@ -142,14 +142,17 @@ def test_reserved_final_run_is_not_an_overdue_wake(env, factory):
     none(env, 'BS-overdue-wake', tid)
 
 
-def test_reservation_on_older_park_does_not_hide_a_genuinely_overdue_clock(env):
-    from hermes_cli import kanban_continuation as kc
-    tid = F.overdue_clock(env.conn, env.now)
-    old = kc.park_state(env.conn, tid)
-    F.event(env.conn, tid, 'terminal_run_reserved', {'park_event_id': old['event_id']}, at=env.now - 120)
-    F.event(env.conn, tid, 'scheduled', {'wake_at': int(env.now - 3600)}, at=env.now - 90)
-    assert not kc._reserved_for(env.conn, tid, kc.park_state(env.conn, tid))
-    assert one(env, 'BS-overdue-wake', tid)['variant'] == 'clock_overdue'
+def test_reservation_on_older_park_does_not_hide_a_genuinely_overdue_clock():
+    from test_current_scan import clock, iso, NOW
+    row, data = clock()
+    # The private reservation producer is gone. A retained reference to an old
+    # episode cannot suppress a different, fully qualified current clock.
+    data['events'].insert(0, {'id': 19, 'kind': 'terminal_run_reserved',
+        'payload': {'park_event_id': 18}, 'created_at': iso(NOW-7300)})
+    f, = canonical(row, data, 'BS-overdue-wake')['findings']
+    assert f['variant'] == 'clock_overdue'
+    assert f['evidence']['wait_id'] == row['waits'][0]['id']
+    assert f['fix']['kind'] == 'card' and f['fix']['commands'] == []
 
 
 def test_scheduled_with_no_wake_published(env):
@@ -323,13 +326,30 @@ def test_terminal_but_restricted_parent_does_not_authorize_promotion(status, cau
     assert not out['findings'] and out['refusals']['t_owned'] == 'dependency_guarded'
 
 
-def test_worker_copies_are_skipped_by_every_rule(env, monkeypatch):
-    tids = [F.todo_parents_done(env.conn, env.now), F.overdue_clock(env.conn, env.now),
-            F.blocked_no_reason(env.conn, env.now), F.running_quiet(env.conn, env.now)]
-    from hermes_cli import kanban_wake_check
-    monkeypatch.setattr(kanban_wake_check, 'foreign_ids', lambda conn, own=None: set(tids))
-    out = env.scan()
-    assert [f for f in out['findings'] if f['card'] in tids] == []
+def test_worker_copies_are_skipped_by_every_rule():
+    import copy
+    from test_canonical_sources import C, card, wire, NOW
+    from test_current_scan import S, clock, running, detail
+    from test_current_unexplained_wait import case
+    clock_row, clock_data = clock()
+    run_row, run_data = running()
+    block_row, block_data = case()
+    todo = card(status='todo')
+    rows, ds = [], {}
+    for i, (row, data) in enumerate(((clock_row,clock_data), (run_row,run_data),
+                                    (block_row,block_data), (todo,detail(todo)))):
+        row['id'] = 't_copy_' + str(i)
+        row['owning_session_id'] = 'foreign-worker-owner'
+        for w in row['waits']: w['card_id'] = row['id']
+        rows.append(row); ds[row['id']] = data
+    # Current CP has no replicated-board foreign_ids mechanism. Exact owner
+    # scope replaces it; no foreign detail GET may be attempted for ANY rule.
+    with wire(copy.deepcopy(rows), details=copy.deepcopy(ds)) as (client, requests):
+        with C.CanonicalSources({'owned'}, client=client, clock=lambda:NOW) as src:
+            out = S.current_scan(source=src, rules=S.RULES, now=NOW)
+        assert out['findings'] == [] and out['cards'] == 0
+        assert [r[1] for r in requests] == ['/v1/cards']
+        assert all(r[0] == 'GET' and r[3] == 'Bearer fixture-token' for r in requests)
 
 
 def test_todo_whose_parent_just_finished_is_fine():
@@ -521,13 +541,32 @@ def test_a_chain_card_of_another_chat_is_judged_through_the_linked_card(env):
     assert len(hits) == 1 and hits[0]['chat'] == F.CHAT, (hits, child)
 
 
-def test_a_healthy_board_has_no_findings(env):
-    F.running_healthy(env.conn, env.now)
-    F.todo_parent_open(env.conn, env.now)
-    F.blocked_valid_ask(env.conn, env.now)
-    out = env.scan()
+def test_a_healthy_board_has_no_findings():
+    from sr_helpers import current_wire_scan
+    from test_canonical_sources import card, NOW
+    from test_current_scan import S, detail, iso
+    running = card(id='t_running', status='running', current_run_id='live',
+        lease_owner='worker', lease_expires_at=iso(NOW+3600),
+        last_heartbeat_at=iso(NOW-30), updated_at=iso(NOW-30))
+    parent = card(id='t_parent', status='running', current_run_id='parent-live',
+        lease_owner='worker', lease_expires_at=iso(NOW+3600),
+        last_heartbeat_at=iso(NOW-30), updated_at=iso(NOW-30))
+    child = card(id='t_child', status='todo', unmet_dependencies=1)
+    held = card(id='t_held', status='blocked', block_kind='human', holds=[
+        {'id':'human-hold', 'kind':'human_decision', 'clear_authority':'human'}])
+    rows = [running, parent, child, held]
+    ds = {r['id']:detail(r) for r in rows}
+    ds['t_running']['runs'] = [{'id':'live','worker_id':'worker','status':'running',
+        'started_at':iso(NOW-300),'ended_at':None,'last_heartbeat_at':iso(NOW-30),
+        'lease_expires_at':iso(NOW+3600)}]
+    ds['t_parent']['runs'] = [{**ds['t_running']['runs'][0], 'id':'parent-live'}]
+    ds['t_child']['dependencies'] = ['t_parent']
+    out = current_wire_scan(rows, ds, S.RULES, now=NOW)
     assert out['findings'] == [], out
     assert out['chats'] >= 1 and out['cards'] >= 3
+    # No findings is not blanket healthy semantics: unwired readers stay visible.
+    assert out['error_count'] and out['coverage']['BS-no-progress'] == 'partial'
+    assert out['refusals']['t_held'].startswith('held')
 
 
 # BS-ready-worker-free, worker pool lane: free slots on a fitting machine, shared fairly among the waiters
@@ -583,12 +622,36 @@ def test_no_fix_kind_human_is_emitted(env):
     assert {f['fix']['kind'] for f in env.scan()['findings']} <= {'auto', 'card'}
 
 
-def test_chats_over_the_cap_are_counted_and_logged(env, monkeypatch, caplog):
-    for i in range(3):
-        F.card(env.conn, f'c{i}', status='todo', session=f'S{i}')
-    monkeypatch.setattr(env.scan_mod, 'MAX_CHATS', 2)
-    out = env.scan()
-    assert out['truncated_chats'] == 1 and any('MAX_CHATS' in e['error'] for e in out['errors'])
+def test_chats_over_the_cap_are_counted_and_logged():
+    from sr_helpers import current_wire_scan
+    from test_canonical_sources import card, NOW
+    from test_current_scan import clock, detail
+    first, first_data = clock()
+    rows = [first, card(id='t_second', owning_session_id='second', status='todo'),
+            card(id='t_third', owning_session_id='third', status='todo')]
+    ds = {'t_owned':first_data, **{r['id']:detail(r) for r in rows[1:]}}
+    # MAX_CHATS belonged to legacy local chat discovery. The current scope
+    # counts every owner verification and refuses the WHOLE acquisition at cap;
+    # it cannot publish the first owner's otherwise positive clock finding.
+    positive = current_wire_scan(rows, ds, ['BS-overdue-wake'], now=NOW,
+                                 owners=('owned','second','third'))
+    assert len(positive['findings']) == 1
+    import copy
+    from test_canonical_sources import C, wire
+    from test_current_scan import S
+    checks = []
+    def verify(owner):
+        checks.append(owner)
+        return owner in {'owned','second','third'}
+    with wire(copy.deepcopy(rows), details=copy.deepcopy(ds)) as (client, requests):
+        with C.CanonicalSources(client=client, owner_verifier=verify,
+                                clock=lambda:NOW, owner_check_budget=2) as src:
+            out = S.current_scan(source=src, rules=['BS-overdue-wake'], now=NOW)
+        assert checks == ['owned', 'owned'] and len(requests) == 1
+    assert out['findings'] == [] and out['error_count']
+    assert any('budget exhausted' in e['error'] for e in out['errors'])
+    assert out['coverage']['BS-overdue-wake'] == 'unavailable'
+    assert out['truncated_chats'] == 0, 'never mislabel a refused inventory as qualified truncation'
 
 
 # an open fix card from an earlier run (any day) is named, so the next day comments instead of filing again

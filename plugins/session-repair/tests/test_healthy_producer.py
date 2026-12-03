@@ -227,17 +227,27 @@ def test_declared_batch_exact_duration_and_deadline_boundary(env, monkeypatch, w
     assert bool(long_wait_hits(env, planned_batch(env, monkeypatch, wake_in=wake_in))) is not suppressed
 
 
-def test_dependency_lookup_failure_is_not_a_stalled_child(env, monkeypatch):
-    from hermes_cli import kanban_db
-    tid = F.long_wait(env.conn, env.now, kind='external', waited_s=9 * 3600)
-    env.conn.execute("UPDATE tasks SET status='todo' WHERE id=?", (tid,))
-    env.conn.commit()
-    def unavailable(*a, **kw):
-        raise RuntimeError('unavailable dependency evidence')
-    monkeypatch.setattr(kanban_db, 'parent_states', unavailable)
-    result = env.scan(rules=['BS-long-wait'])
-    assert not [f for f in result['findings'] if f.get('card') == tid]
-    assert any('long_wait parents' in e['where'] for e in result['errors'])
+def test_dependency_lookup_failure_is_not_a_stalled_child():
+    from sr_helpers import current_wire_scan
+    from test_current_scan import clock, NOW
+    from test_current_card_wait import case
+    first, first_data = clock()
+    first['id'] = 't_first'
+    first['waits'][0]['card_id'] = first['id']
+    rows, ds = case()
+    rows.insert(0, first)
+    ds[first['id']] = first_data
+    rules = ['BS-overdue-wake', 'BS-long-wait']
+    # Prove the prefix would publish a real manual observation. The target
+    # error below must invalidate that finding too, not merely omit the child.
+    baseline = current_wire_scan(rows, ds, rules, now=NOW)
+    assert any(f['card'] == 't_first' for f in baseline['findings'])
+    result = current_wire_scan(rows, ds, rules, now=NOW,
+                              failures={'/v1/cards/t_target': 503})
+    assert result['findings'] == []
+    assert any('t_target' in e['where'] for e in result['errors'])
+    assert all(result['coverage'][r] == 'unavailable' for r in rules)
+    assert result['_progress_snapshots'] == {}
 
 
 @pytest.mark.parametrize('change', [

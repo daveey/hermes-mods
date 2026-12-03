@@ -19,7 +19,7 @@ def fixtures():
     return load('_sr_fixtures', PLUGIN / 'tests' / 'fixtures' / 'patterns.py')
 
 
-def current_wire_scan(rows, details, rules, *, now, owners=('owned',)):
+def current_wire_scan(rows, details, rules, *, now, owners=('owned',), failures=None):
     """Explicit current CP fixtures; never translate legacy SQLite rows.
 
     Inventory and detail objects are independent so changing one crosses the
@@ -30,11 +30,47 @@ def current_wire_scan(rows, details, rules, *, now, owners=('owned',)):
     from test_canonical_sources import C, wire
     scan = load('_sr_current_wire_scan', PLUGIN / 'scan.py')
     before = copy.deepcopy((rows, details))
-    with wire(copy.deepcopy(rows), details=copy.deepcopy(details)) as (client, requests):
+    with wire(copy.deepcopy(rows), details=copy.deepcopy(details), failures=failures) as (client, requests):
         with C.CanonicalSources(set(owners), client=client, clock=lambda: now) as source:
             result = scan.current_scan(source=source, rules=rules, now=now)
         assert all(r[0] == 'GET' and r[3] == 'Bearer fixture-token' for r in requests)
     assert (rows, details) == before
+    return result
+
+
+def retained_producer_history_refusal(events):
+    """Replay explicit saved events, not a legacy-board-to-CP fixture mapper.
+
+    A typed overdue control must still be diagnosable. Retired receipts cannot
+    qualify a current producer, and malformed raw history cannot publish any
+    partial finding. This helper makes no external producer-health assertion.
+    """
+    from types import SimpleNamespace
+    from test_current_producer_wait import producer
+    from test_current_scan import clock, NOW
+    row, data = producer()
+    first, first_data = clock()
+    first['id'] = 't_first'
+    first['waits'][0]['card_id'] = first['id']
+    rows, ds = [first,row], {'t_first':first_data, row['id']:data}
+    rules = ['BS-overdue-wake','BS-long-wait']
+    positive = current_wire_scan(rows, ds, rules, now=NOW)
+    assert {f['id'] for f in positive['findings']} == set(rules)
+    f, = [f for f in positive['findings'] if f['id']=='BS-long-wait']
+    assert f['variant'] == 'producer_backstop_overdue'
+    assert f['evidence']['producer_state'] == 'unobserved'
+    assert f['fix']['kind'] == 'card' and f['fix']['commands'] == []
+    data['events'].extend(events)
+    result = current_wire_scan(rows, ds, rules, now=NOW)
+    assert result['findings'] == [] and result['error_count']
+    assert all(result['coverage'][r] == 'unavailable' for r in rules)
+    assert result['_progress_snapshots'] == {}
+    nudge = load('_sr_retained_history_nudge', PLUGIN/'nudge.py')
+    # No SQL/source/transport capability is provided: even the qualified
+    # positive control is only a manual diagnosis, never a mutation receipt.
+    response = nudge.wake_owner(SimpleNamespace(), None, f, {}, '')
+    assert response['outcome'] == 'wake_refused'
+    assert not any(response.get(k) for k in ('receipt','event_id','message_id','comment_id'))
     return result
 
 

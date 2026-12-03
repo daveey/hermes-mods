@@ -31,7 +31,7 @@ def card(**changes):
 
 
 @contextmanager
-def wire(rows=None, detail=None, *, authorized=True, pages=None, details=None):
+def wire(rows=None, detail=None, *, authorized=True, pages=None, details=None, failures=None):
     rows = [card()] if rows is None else rows
     detail = ({'card': copy.deepcopy(rows[0]), 'actionability_fence_version': 1,
                'runs_complete': True, 'runs': [], 'events': [], 'dependencies': [], 'comments': []}
@@ -45,6 +45,8 @@ def wire(rows=None, detail=None, *, authorized=True, pages=None, details=None):
             requests.append((self.command, url.path, parse_qs(url.query), self.headers.get('Authorization')))
             if self.headers.get('Authorization') != 'Bearer fixture-token' or not authorized:
                 self.send_response(401); self.end_headers(); return
+            if failures and url.path in failures:
+                self.send_response(failures[url.path]); self.end_headers(); return
             if url.path == '/v1/cards':
                 offset = int(parse_qs(url.query).get('offset', ['0'])[0])
                 body = pages[offset] if pages is not None else {'cards': rows, 'has_more': False}

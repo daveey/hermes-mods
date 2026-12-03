@@ -130,17 +130,31 @@ def test_pending_producer_gate_does_not_hide_condition_diagnostics(env, conditio
     assert env.findings(rule='BS-long-wait',card=tid)
 
 
-def test_dependency_reader_error_is_visible_and_not_claim_authority(env, monkeypatch):
-    tid=F.card(env.conn,'Unknown dependency eligibility',status='ready')
-    def broken(*a):raise OSError('synthetic missing prerequisite reader')
-    from hermes_cli import kanban_db
-    monkeypatch.setattr(kanban_db,'parent_states',broken)
-    r=env.scan(rules=['BS-no-progress'])
-    assert any('progress parents' in e['where'] for e in r['errors'])
-    P.persist(r.pop('_progress_snapshots'),env.home,env.now)
-    r=env.scan(now=env.now+3600,rules=['BS-no-progress'])
-    assert not hits(r,tid)
-    assert any('progress parents' in e['where'] for e in r['errors'])
+def test_dependency_reader_error_is_visible_and_not_claim_authority():
+    from sr_helpers import current_wire_scan
+    from test_canonical_sources import card, NOW
+    from test_current_scan import clock, detail, iso
+    first, first_data = clock()
+    first['id'] = 't_first'
+    first['waits'][0]['card_id'] = first['id']
+    child = card(status='todo', updated_at=iso(NOW-7200))
+    parent = card(id='t_parent', status='done', updated_at=iso(NOW-1200),
+                  completed_at=iso(NOW-1200))
+    rows = [first, child, parent]
+    ds = {'t_first': first_data, 't_owned': detail(child, dependencies=['t_parent']),
+          't_parent': detail(parent)}
+    # Pending semantic prediction remains unavailable; canonical parent
+    # qualification is the live replacement for the removed parent_states call.
+    rules = ['BS-overdue-wake', 'BS-parent-done', 'BS-no-progress']
+    baseline = current_wire_scan(rows, ds, rules, now=NOW)
+    assert {f['id'] for f in baseline['findings']} == {'BS-overdue-wake', 'BS-parent-done'}
+    for at in (NOW, NOW+3600):
+        result = current_wire_scan(rows, ds, rules, now=at,
+                                   failures={'/v1/cards/t_parent': 503})
+        assert result['findings'] == []
+        assert any('t_parent' in e['where'] for e in result['errors'])
+        assert all(result['coverage'][r] == 'unavailable' for r in rules)
+        assert result['_progress_snapshots'] == {}, 'no miss-rearm or promotion authority'
 
 
 def test_parent_completion_rearms_claim_window_instead_of_carrying_old_deadline(env):

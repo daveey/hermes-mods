@@ -78,12 +78,18 @@ def test_reserved_run_keeps_condition_evidence_as_investigation(env, monkeypatch
     assert fs[0]['fix']['commands'] == []
 
 
-def test_missing_private_reservation_reader_keeps_base_long_wait(env, monkeypatch):
-    from hermes_cli import kanban_continuation as kc
-    tid, _ = wait(env, monkeypatch, kind='ci')
-    monkeypatch.delattr(kc, '_reserved_for')
-    fs = env.findings(rule='BS-long-wait', card=tid)
-    assert fs and fs[0]['variant'] == 'too_long'
+def test_missing_private_reservation_reader_keeps_base_long_wait():
+    import importlib.util
+    from sr_helpers import current_wire_scan
+    from test_current_producer_wait import producer
+    from test_current_scan import NOW
+    assert importlib.util.find_spec('hermes_cli.kanban_continuation') is None
+    row, data = producer()
+    out = current_wire_scan([row], {row['id']:data}, ['BS-long-wait'], now=NOW)
+    f, = out['findings']
+    assert f['variant'] == 'producer_backstop_overdue'
+    assert f['evidence']['producer_state'] == 'unobserved'
+    assert f['fix']['kind'] == 'card' and f['fix']['commands'] == []
 
 
 @pytest.mark.parametrize('source', ['chat_wait_unclaimed', 'dispatch_skipped'])
@@ -225,10 +231,18 @@ def test_blocked_deployment_guard_is_bounded_and_not_health(env,monkeypatch,chan
     assert env.findings(rule='BS-long-wait',card=tid)
 
 
-def test_stale_reserved_episode_cannot_protect_a_successor_park(env,monkeypatch):
-    tid,pid=wait(env,monkeypatch)
-    F.event(env.conn,tid,'terminal_run_reserved',{'park_event_id':pid-1},at=env.now-100)
-    assert env.findings(rule='BS-long-wait',card=tid)
+def test_stale_reserved_episode_cannot_protect_a_successor_park():
+    from sr_helpers import current_wire_scan
+    from test_current_producer_wait import producer
+    from test_current_scan import iso, NOW
+    row, data = producer()
+    data['events'].insert(0, {'id':19,'kind':'terminal_run_reserved',
+        'payload':{'park_event_id':18},'created_at':iso(NOW-7300)})
+    out = current_wire_scan([row], {row['id']:data}, ['BS-long-wait'], now=NOW)
+    f, = out['findings']
+    assert f['evidence']['wait_id'] == 'producer-episode'
+    assert f['variant'] == 'producer_backstop_overdue'
+    assert f['fix']['kind'] == 'card' and f['fix']['commands'] == []
 
 
 def test_adverse_evidence_imported_before_older_origin_park_still_counts(env,monkeypatch):
@@ -289,74 +303,72 @@ def test_reserved_condition_negative_controls(env, monkeypatch, case):
 
 
 @pytest.mark.parametrize('case', ['down', 'auth_failed', 'mismatch', 'missing_command', 'stale', 'healthy', 'healthy_overdue'])
-def test_reserved_failure_requires_fresh_command_matched_healthy_supersession(env, monkeypatch, case):
-    tid, pid = wait(env, monkeypatch)
-    F.event(env.conn, tid, 'terminal_run_reserved', {'park_event_id': pid}, at=env.now-100)
-    F.event(env.conn, tid, 'wake_check_broken', {}, at=env.now-20)
-    data = {'adapter': 'shell', 'state': 'external_unknown', 'health': 'ok',
-            'consecutive_failures': 0, 'observed_at': env.now-10,
-            'next_due_at': env.now+290, 'every': 300,
-            'wake_check': 'python3 exact_condition.py'}
-    if case in ('down', 'auth_failed'):
-        data.update(state='external_down', health=case, consecutive_failures=3)
-    elif case == 'mismatch':
-        data['wake_check'] = 'python3 foreign_condition.py'
-    elif case == 'missing_command':
-        del data['wake_check']
-    elif case == 'stale':
-        data.update(observed_at=env.now-2000, next_due_at=env.now-1700)
-    elif case == 'healthy_overdue':
-        payload = json.loads(env.conn.execute('select payload from task_events where id=?', (pid,)).fetchone()[0])
-        payload['wake_at'] = env.now-1801
-        env.conn.execute('update task_events set payload=? where id=?', (json.dumps(payload), pid))
-        env.conn.commit()
-    F.event(env.conn, tid, 'external_watch', data, at=env.now-10)
-    fs = env.findings(rule='BS-long-wait', card=tid)
-    if case == 'healthy':
-        assert not fs
-    else:
-        assert fs and fs[0]['variant'] == 'reserved_condition_unverified'
-        assert fs[0]['fix']['kind'] == 'card' and fs[0]['fix']['commands'] == []
+def test_reserved_failure_requires_fresh_command_matched_healthy_supersession(case):
+    from sr_helpers import retained_producer_history_refusal
+    from test_current_scan import iso, NOW
+    data = {'adapter':'shell', 'state':'external_unknown', 'health':'ok',
+            'consecutive_failures':0, 'observed_at':NOW-10,
+            'next_due_at':NOW+290, 'every':300,
+            'wake_check':'python3 exact_condition.py'}
+    if case in ('down','auth_failed'):
+        data.update(state='external_down',health=case,consecutive_failures=3)
+    elif case=='mismatch': data['wake_check']='python3 foreign_condition.py'
+    elif case=='missing_command': del data['wake_check']
+    elif case=='stale': data.update(observed_at=NOW-2000,next_due_at=NOW-1700)
+    park = {'wake_at':NOW-1801 if case=='healthy_overdue' else NOW+3600,
+            'wake_check':'python3 exact_condition.py',
+            'awaiting':{'kind':'external','ref':'existing producer'}}
+    events = [
+        {'id':21,'kind':'scheduled','payload':park,'created_at':iso(NOW-7200)},
+        {'id':22,'kind':'terminal_run_reserved','payload':{'park_event_id':21},'created_at':iso(NOW-100)},
+        {'id':23,'kind':'wake_check_broken','payload':{},'created_at':iso(NOW-20)},
+        {'id':24,'kind':'external_watch','payload':data,'created_at':iso(NOW-10)}]
+    # Even the formerly healthy positive cannot supersede a failure now: that
+    # receipt/reservation producer is retired. Every original case remains an
+    # explicit refusal, with an independent typed-backstop positive control.
+    result = retained_producer_history_refusal(events)
+    assert any('retired receipt' in e['error'] for e in result['errors'])
 
 
 @pytest.mark.parametrize('field', ['observed_at', 'every', 'next_due_at', 'check_every'])
 @pytest.mark.parametrize('value', [10**400, float('inf'), float('nan')])
-def test_reserved_receipt_invalid_numbers_keep_overdue_investigation(env, monkeypatch, field, value):
-    tid, pid = wait(env, monkeypatch)
-    payload = json.loads(env.conn.execute('select payload from task_events where id=?', (pid,)).fetchone()[0])
-    payload['wake_at'] = env.now-1801
-    payload['check_every'] = value if field == 'check_every' else 300
-    env.conn.execute('update task_events set payload=? where id=?', (json.dumps(payload), pid))
-    env.conn.commit()
-    F.event(env.conn, tid, 'terminal_run_reserved', {'park_event_id': pid}, at=env.now-100)
-    data = {'adapter': 'shell', 'state': 'external_unknown', 'health': 'ok',
-            'consecutive_failures': 0, 'observed_at': env.now-10,
-            'next_due_at': env.now+290, 'every': 300,
-            'wake_check': 'python3 exact_condition.py'}
-    kind = 'external_watch'
-    if field == 'check_every':
-        kind = 'wake_check_alive'
-    else:
-        data[field] = value
-    F.event(env.conn, tid, kind, data, at=env.now-10)
-    fs = env.findings(rule='BS-long-wait', card=tid)
-    assert fs and fs[0]['variant'] == 'reserved_condition_unverified'
-    assert fs[0]['fix']['kind'] == 'card' and fs[0]['fix']['commands'] == []
+def test_reserved_receipt_invalid_numbers_keep_overdue_investigation(field, value):
+    from sr_helpers import retained_producer_history_refusal
+    from test_current_scan import iso, NOW
+    # Contract replacement: _reserved_for and its healthy-receipt writer are
+    # retired, not a current manual-investigation variant. Keep every original
+    # field/value as untrusted retained history. NaN/inf invalidate acquisition;
+    # finite huge values still cannot qualify the retired receipt mechanism.
+    park = {'awaiting':{'kind':'external','ref':'existing producer'},
+            'wake_at':NOW-1801, 'check_every':value if field=='check_every' else 300}
+    data = {'adapter':'shell', 'state':'external_unknown', 'health':'ok',
+            'consecutive_failures':0, 'observed_at':NOW-10,
+            'next_due_at':NOW+290, 'every':300,
+            'wake_check':'python3 exact_condition.py'}
+    kind = 'wake_check_alive' if field=='check_every' else 'external_watch'
+    if field!='check_every': data[field] = value
+    events = [
+        {'id':21,'kind':'scheduled','payload':park,'created_at':iso(NOW-7200)},
+        {'id':22,'kind':'terminal_run_reserved','payload':{'park_event_id':21},'created_at':iso(NOW-100)},
+        {'id':23,'kind':kind,'payload':data,'created_at':iso(NOW-10)}]
+    result = retained_producer_history_refusal(events)
+    assert any('non-finite' in e['error'] or 'retired receipt' in e['error']
+               for e in result['errors'])
 
 
-def test_core_shaped_commandless_shell_receipt_does_not_supersede_reserved_failure(env, monkeypatch):
-    tid, pid = wait(env, monkeypatch)
-    F.event(env.conn, tid, 'terminal_run_reserved', {'park_event_id': pid}, at=env.now-100)
-    F.event(env.conn, tid, 'wake_check_broken', {}, at=env.now-20)
-    # Use the actual core writer: its receipt has no command identity. Even a
-    # healthy poll cannot prove command-matched supersession on this strict path.
-    from hermes_cli import kanban_external_watch as kew
-    kew.note_probe(env.conn, tid, 'python3 exact_condition.py', 1, '', env.now-10, 300)
-    row = env.conn.execute("select payload from task_events where task_id=? and kind='external_watch' order by id desc limit 1", (tid,)).fetchone()
-    assert row is not None
-    receipt = json.loads(row[0])
-    assert receipt['adapter'] == 'shell' and receipt['health'] == 'ok'
+def test_core_shaped_commandless_shell_receipt_does_not_supersede_reserved_failure():
+    import importlib.util
+    from sr_helpers import retained_producer_history_refusal
+    from test_current_scan import iso, NOW
+    # There is no current note_probe producer to invoke. This is an explicitly
+    # retained receipt-shape replay, not a synthetic replacement writer.
+    assert importlib.util.find_spec('hermes_cli.kanban_external_watch') is None
+    receipt = {'adapter':'shell', 'health':'ok', 'state':'external_unknown',
+               'observed_at':NOW-10,'next_due_at':NOW+290,'every':300,
+               'consecutive_failures':0}
     assert not receipt.get('wake_check') and not receipt.get('_wake_episode_v1')
-    fs = env.findings(rule='BS-long-wait', card=tid)
-    assert fs and fs[0]['variant'] == 'reserved_condition_unverified'
-    assert fs[0]['fix']['kind'] == 'card' and fs[0]['fix']['commands'] == []
+    result = retained_producer_history_refusal([
+        {'id':21,'kind':'terminal_run_reserved','payload':{'park_event_id':20},'created_at':iso(NOW-100)},
+        {'id':22,'kind':'wake_check_broken','payload':{},'created_at':iso(NOW-20)},
+        {'id':23,'kind':'external_watch','payload':receipt,'created_at':iso(NOW-10)}])
+    assert any('retired receipt' in e['error'] for e in result['errors'])
