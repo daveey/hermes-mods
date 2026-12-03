@@ -401,17 +401,28 @@ class HermesRepoInitTests(unittest.TestCase):
         self.assertFalse(json.loads(r_take.stdout)["ok"])
         self.assertEqual(_git(enclosing, "symbolic-ref", "HEAD"), enclosing_head_before)
 
-        # 4. Inherited GIT_SSH_COMMAND without BatchMode receives -oBatchMode=yes automatically
+        # 4. Inherited GIT_SSH_COMMAND enforces first-match -oBatchMode=yes even when BatchMode=no or substring paths are present
         cli = _load_cli()
-        with unittest.mock.patch.dict(os.environ, {"GIT_SSH_COMMAND": "ssh -i /tmp/key"}, clear=False):
+        self.assertEqual(
+            cli._enforce_batchmode_ssh_command("ssh -i /tmp/batchmode-key"),
+            "ssh -oBatchMode=yes -i /tmp/batchmode-key",
+        )
+        self.assertEqual(
+            cli._enforce_batchmode_ssh_command("ssh -oBatchMode=no -i /tmp/key"),
+            "ssh -oBatchMode=yes -i /tmp/key",
+        )
+        self.assertEqual(
+            cli._enforce_batchmode_ssh_command("ssh -o BatchMode=no"),
+            "ssh -oBatchMode=yes",
+        )
+        with unittest.mock.patch.dict(os.environ, {"GIT_SSH_COMMAND": "ssh -oBatchMode=no -i /tmp/batchmode-key"}, clear=False):
             with unittest.mock.patch.object(cli.subprocess, "Popen") as mock_popen:
                 mock_popen.return_value.communicate.return_value = ("", "")
                 mock_popen.return_value.returncode = 0
                 mock_popen.return_value.args = ["git"]
                 cli._git(repo, "status")
                 passed_env = mock_popen.call_args.kwargs["env"]
-                self.assertIn("-oBatchMode=yes", passed_env["GIT_SSH_COMMAND"])
-                self.assertTrue(mock_popen.call_args.kwargs.get("start_new_session"))
+                self.assertEqual(passed_env["GIT_SSH_COMMAND"], "ssh -oBatchMode=yes -i /tmp/batchmode-key")
 
 
 if __name__ == "__main__":

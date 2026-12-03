@@ -110,6 +110,36 @@ CODE_EXTENSIONS = frozenset({
 AGENTS_HEADING = "## Optimizable Repo Contract (.hermes/)"
 
 
+def _enforce_batchmode_ssh_command(raw_cmd: str) -> str:
+    """Ensure GIT_SSH_COMMAND enforces OpenSSH first-match -oBatchMode=yes without honouring BatchMode=no."""
+    import shlex
+
+    cleaned = (raw_cmd or "").strip()
+    if not cleaned:
+        return "ssh -oBatchMode=yes"
+    try:
+        tokens = shlex.split(cleaned)
+    except ValueError:
+        return "ssh -oBatchMode=yes"
+    if not tokens:
+        return "ssh -oBatchMode=yes"
+    exe = tokens[0]
+    filtered: list[str] = []
+    idx = 1
+    while idx < len(tokens):
+        tok = tokens[idx]
+        low = tok.lower()
+        if low.startswith("-obatchmode="):
+            idx += 1
+            continue
+        if low == "-o" and idx + 1 < len(tokens) and tokens[idx + 1].strip().lower().startswith("batchmode="):
+            idx += 2
+            continue
+        filtered.append(tok)
+        idx += 1
+    return shlex.join([exe, "-oBatchMode=yes", *filtered])
+
+
 def _git(repo: Path, *args: str, timeout: int = 30) -> subprocess.CompletedProcess[str]:
     import signal
 
@@ -120,12 +150,18 @@ def _git(repo: Path, *args: str, timeout: int = 30) -> subprocess.CompletedProce
         "GIT_ASKPASS": "/usr/bin/false",
         "SSH_ASKPASS": "/usr/bin/false",
         "SSH_ASKPASS_REQUIRE": "never",
+        "GIT_SSH_COMMAND": _enforce_batchmode_ssh_command(str(os.environ.get("GIT_SSH_COMMAND") or "")),
     }
-    inherited_ssh = str(env.get("GIT_SSH_COMMAND") or "").strip()
-    if not inherited_ssh:
-        env["GIT_SSH_COMMAND"] = "ssh -oBatchMode=yes"
-    elif "batchmode" not in inherited_ssh.lower():
-        env["GIT_SSH_COMMAND"] = f"{inherited_ssh} -oBatchMode=yes"
+
+    # When already running as a detached session/process-group leader (e.g. spawned by
+    # session-panel's takeover supervisor with start_new_session=True), stay in the SAME
+    # process group so an outer os.killpg() terminates git and ssh descendants atomically.
+    already_group_leader = False
+    try:
+        already_group_leader = os.getpgrp() == os.getpid()
+    except OSError:
+        already_group_leader = False
+    spawn_new_session = not already_group_leader
 
     proc = subprocess.Popen(
         ["git", "-C", str(repo), *args],
@@ -134,14 +170,17 @@ def _git(repo: Path, *args: str, timeout: int = 30) -> subprocess.CompletedProce
         stderr=subprocess.PIPE,
         text=True,
         env=env,
-        start_new_session=True,
+        start_new_session=spawn_new_session,
     )
     try:
         out, err = proc.communicate(timeout=timeout)
     except subprocess.TimeoutExpired:
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except OSError:
+        if spawn_new_session:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                proc.kill()
+        else:
             proc.kill()
         out, err = proc.communicate()
         return subprocess.CompletedProcess(proc.args, 124, out or "", (err or "") + "\ngit command timed out")
