@@ -35,6 +35,7 @@ import threading
 import time
 import uuid
 import contextvars
+from contextlib import closing
 from contextvars import ContextVar
 from pathlib import Path
 from typing import Any, Callable, Optional
@@ -244,6 +245,18 @@ def _surface(platform: str = "") -> str:
         return (source or platform or "cli").strip().lower()
 
 
+def _ro_connect(path: Path, timeout: float = 2.0) -> sqlite3.Connection:
+    """Read-only SQLite open with mode=rw + PRAGMA query_only=ON fallback when WAL sidecars are absent."""
+    try:
+        conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=timeout)
+        conn.execute("select 1 from sqlite_master limit 1")
+        return conn
+    except sqlite3.OperationalError:
+        conn = sqlite3.connect(f"file:{path}?mode=rw", uri=True, timeout=timeout)
+        conn.execute("PRAGMA query_only=ON")
+        return conn
+
+
 def _row_source(session_id: str) -> str:
     if not session_id:
         return ""
@@ -265,7 +278,7 @@ def _row_source(session_id: str) -> str:
     try:
         db_path = _hermes_home() / "state.db"
         if db_path.is_file():
-            with sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=2) as conn:
+            with closing(_ro_connect(db_path, timeout=2.0)) as conn:
                 r = conn.execute("SELECT source FROM sessions WHERE id=?", (session_id,)).fetchone()
                 if r and r[0]:
                     return str(r[0]).strip().lower()

@@ -9,16 +9,38 @@ import math
 from pathlib import Path
 import re
 import sqlite3
+import sys
+import threading
 import time
 
 
 def _chat_mod():
-    path = Path(__file__).resolve().parents[1] / 'user-steps' / 'chat.py'
-    spec = importlib.util.spec_from_file_location('session_outcome_user_steps_chat', path)
-    if spec is None or spec.loader is None:
-        return None
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
+    key = 'session_outcome_user_steps_chat'
+    path = (Path(__file__).resolve().parents[1] / 'user-steps' / 'chat.py').resolve()
+    existing = sys.modules.get(key)
+    if existing is not None and not getattr(existing, '_hermes_loading', False) and Path(getattr(existing, '__file__', '')).resolve() == path:
+        return existing
+    with sys.__dict__.setdefault('_hermes_mods_load_lock', threading.RLock()):
+        existing = sys.modules.get(key)
+        if existing is not None and not getattr(existing, '_hermes_loading', False) and Path(getattr(existing, '__file__', '')).resolve() == path:
+            return existing
+        spec = importlib.util.spec_from_file_location(key, path)
+        if spec is None or spec.loader is None:
+            return None
+        mod = importlib.util.module_from_spec(spec)
+        mod._hermes_loading = True
+        prev_mod = sys.modules.get(spec.name)
+        sys.modules[spec.name] = mod
+        try:
+            spec.loader.exec_module(mod)
+        except BaseException:
+            if prev_mod is None:
+                sys.modules.pop(spec.name, None)
+            else:
+                sys.modules[spec.name] = prev_mod
+            raise
+        finally:
+            mod.__dict__.pop('_hermes_loading', None)
     return mod
 
 
