@@ -87,7 +87,7 @@ export function renderWaitEta(eta, now, props = {}) {
 }
 
 const ID = 'session-panel'
-const VERSION = 'session-panel-v31-health-resolve'
+const VERSION = 'session-panel-v32-wait-summary'
 const str = v => (typeof v === 'string' ? v : v == null ? '' : String(v))
 // Emoji-presentation glyphs the Desktop fonts draw as tofu (a Hermes-bug title carried "⛔"); the model strips them
 // too, this covers a cached older model.
@@ -871,6 +871,42 @@ function InlineReplyBox({ disabled = false, onSubmit }) {
 const SLOW_CI_WAIT_S = 45 * 60
 const OVERDUE_CI_WAIT_S = 2 * 3600
 
+/** Format compact human duration (e.g. '17m', '1h 20m', '45s') for header wait countdowns. */
+export function formatShortWait(secs) {
+  const s = Math.max(0, Math.round(Number(secs) || 0))
+  if (s < 60) return `${s}s`
+  const m = Math.floor(s / 60)
+  if (m < 60) return `${m}m`
+  const h = Math.floor(m / 60), rm = m % 60
+  if (h < 24) return rm ? `${h}h ${rm}m` : `${h}h`
+  const d = Math.floor(h / 24), rh = h % 24
+  return rh ? `${d}d ${rh}h` : `${d}d`
+}
+
+/** Format wait_summary into display parts { prefix, target, timeText, overdue, moreCount, moreTitle, url, kind }. */
+export function formatWaitSummary(ws, now) {
+  if (!ws || typeof ws !== 'object' || !str(ws.label).trim()) return null
+  const kind = str(ws.kind).toUpperCase() || 'UNKNOWN'
+  const prefix = kind === 'READY' ? 'queued for' : 'on'
+  let timeText = null, overdue = false, slow = false
+  if (Number.isFinite(ws.eta_at) && ws.eta_at > 0) {
+    const rem = ws.eta_at - now
+    if (rem > 0) timeText = `${ws.eta_exact ? '' : '~'}${formatShortWait(rem)} left`
+    else { timeText = `overdue +${formatShortWait(-rem)}`; overdue = true }
+  } else if (Number.isFinite(ws.waiting_since) && ws.waiting_since > 0 && ws.waiting_since <= now) {
+    const elapsed = now - ws.waiting_since
+    timeText = `waiting ${formatShortWait(elapsed)}`
+    if (['CI', 'PR', 'DEPLOY'].includes(kind)) {
+      if (elapsed >= OVERDUE_CI_WAIT_S) overdue = true
+      else if (elapsed >= SLOW_CI_WAIT_S) slow = true
+    }
+  }
+  const moreCount = Number.isInteger(ws.more_count) && ws.more_count > 0 ? ws.more_count : 0
+  const others = Array.isArray(ws.others) ? ws.others.filter(Boolean) : []
+  const url = /^https?:\/\//.test(str(ws.url)) ? str(ws.url) : null
+  return { kind, prefix, target: str(ws.label).trim(), timeText, overdue, slow, moreCount, moreTitle: others.length ? `Also waiting on: ${others.join(', ')}` : '', url }
+}
+
 /** Structural row health + live elapsed wait anomaly detection (never regexes prose). */
 export function rowAnomaly(row, section, now, deferred = false, sidecarHealth = null) {
   const h = (row?.health && typeof row.health === 'object') ? row.health
@@ -1516,6 +1552,27 @@ export function renderModel(model, { onChoose, onReply, onRetry, onAction, onRes
         jsx('span', { children: 'This session' })
       ] }),
       jsx('span', { 'data-session-status': '', title: STATE_LABEL[state] || state, style: { color: statusColor }, children: label }),
+      (() => {
+        const ws = !freshness.stale && (state === 'waiting' || (model.sections.needs_you.length === 0 && model.sections.running.length === 0 && (model.sections.waiting.length > 0 || model.sections.ready.length > 0)))
+          ? formatWaitSummary(panelHealth?.wait_summary, now)
+          : null
+        if (!ws) return null
+        const timeColor = ws.overdue ? ALERT_TEXT : ws.slow ? SECTION_COLOR.waiting : ws.kind === 'DEPLOY' ? DEPLOY_COLOR : DELIVERY_COLOR
+        const targetEl = ws.url && onAction
+          ? jsx('button', {
+              type: 'button', 'data-wait-summary-link': '', title: ws.url,
+              onClick: e => { e.stopPropagation(); onAction({ key: 'wait-summary', actions: [] }, { kind: 'open_url', url: ws.url, label: ws.target }) },
+              style: { ...askLinkBtn, fontSize: 12, fontWeight: 500, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', maxWidth: 260 },
+              children: ws.target
+            })
+          : jsx('span', { 'data-wait-summary-target': '', style: { color: 'var(--foreground)', fontWeight: 500, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', maxWidth: 260 }, children: ws.target })
+        return jsxs('span', { 'data-wait-summary': ws.kind, style: { display: 'inline-flex', alignItems: 'center', gap: 5, minWidth: 0, maxWidth: '100%', fontVariantNumeric: 'tabular-nums' }, children: [
+          jsx('span', { style: { ...muted }, children: `· ${ws.prefix}` }),
+          targetEl,
+          ws.timeText && jsx('span', { 'data-wait-summary-time': '', style: { color: timeColor, fontWeight: ws.overdue || ws.slow ? 600 : 500, whiteSpace: 'nowrap' }, children: `· ${ws.timeText}` }),
+          ws.moreCount > 0 && jsx('span', { 'data-wait-summary-more': '', title: ws.moreTitle, style: { ...muted, fontSize: 10.5, border: '1px solid var(--border)', borderRadius: 4, padding: '0 4px', whiteSpace: 'nowrap' }, children: `+${ws.moreCount} more` })
+        ] })
+      })(),
       jsx('span', { 'data-panel-freshness': '', title: dated ? `Source snapshot ${ageText} old` : 'Source snapshot age unavailable', style: { ...muted, marginLeft: 'auto', fontSize: 11, opacity: dated && freshness.age < 60 && !freshness.stale ? 0.45 : 1, color: freshness.stale ? SECTION_COLOR.waiting : muted.color }, children: dated ? `data ${Math.floor(freshness.age / 60)}m old` : 'data age unknown' }),
       // Header counts are numbered card squares (the Desktop's shared look); the section words are the tooltip.
       ...model.header.pips.map((pip, i) => jsx('span', { 'data-model-pip': pip.section, 'data-pip-category': pipCategory(pip), title: `${pip.count} ${pip.label}`, 'aria-label': `${pip.count} ${pip.label}`,

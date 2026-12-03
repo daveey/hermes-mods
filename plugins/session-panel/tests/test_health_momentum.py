@@ -136,3 +136,67 @@ def test_probe_unknown_and_revision_stability():
     assert ph['rows'][row['key']]['label'] == 'Probe unknown'
     assert ph['momentum']['stalled'] == 1
     assert m1['revision'] == m2['revision']
+
+
+def test_wait_summary_picks_shortest_non_deferred_root_and_formats_context():
+    b = _bundle([
+        {
+            'id': 't_pr',
+            'title': 'Land PR #755 retention',
+            'status': 'scheduled',
+            'wait': {
+                'wait_state': 'external',
+                'waiting_on': 'PR #755',
+                'waiting_since': NOW - 180,
+                'expected_s': 1200,  # ~17m left
+                'external': {'kind': 'ci', 'job': 'running', 'url': 'https://github.com/org/repo/pull/755'},
+            },
+        },
+        {
+            'id': 't_backstop',
+            'title': 'Backstop reassess Dec 5',
+            'status': 'scheduled',
+            'wait': {
+                'wait_state': 'clock',
+                'waiting_on': 'timer',
+                'waiting_since': NOW - 60,
+                'until': NOW + 72 * 3600,  # >48h deferred
+            },
+        },
+        {
+            'id': 't_deploy',
+            'title': 'Deploy retention to hub',
+            'status': 'scheduled',
+            'wait': {
+                'wait_state': 'external',
+                'waiting_on': 'deploy hub',
+                'waiting_since': NOW - 60,
+                'expected_s': 300,  # ~4m left — shortest!
+                'external': {'kind': 'deploy', 'job': 'running'},
+            },
+        },
+    ])
+    m = model.reduce_panel(b, now=NOW, wire=True)
+    ws = model.panel_health(b, m)['wait_summary']
+    assert ws is not None
+    assert ws['kind'] == 'DEPLOY'
+    assert 'deploy' in ws['label'].lower()
+    assert ws['eta_at'] == NOW - 60 + 300
+    assert ws['eta_exact'] is False
+    assert ws['more_count'] == 2
+
+
+def test_wait_summary_ready_worker_queue_and_pr_url():
+    b = _bundle([{
+        'id': 't_r1',
+        'title': 'Deploy 3-day retention + fleet verification',
+        'status': 'todo',
+        'ready_since': NOW - 360,
+    }])
+    m = model.reduce_panel(b, now=NOW, wire=True)
+    ws = model.panel_health(b, m)['wait_summary']
+    assert ws is not None
+    assert ws['kind'] == 'READY'
+    assert 'free worker' in ws['label']
+    assert ws['waiting_since'] == NOW - 360
+    assert ws['eta_at'] is None
