@@ -4925,6 +4925,26 @@ def _normalize_git_remote_identity(raw_url: str) -> str:
     return f"raw:{u}"
 
 
+def _sanitize_remote_url_for_display(repo_url: str) -> str:
+    from urllib.parse import urlsplit, urlunsplit
+
+    u = (repo_url or '').strip()
+    if not u:
+        return ''
+    if '://' in u:
+        try:
+            parts = urlsplit(u)
+        except ValueError:
+            return '[redacted-url]'
+        netloc = parts.netloc.rsplit('@', 1)[-1] if '@' in parts.netloc else parts.netloc
+        return urlunsplit((parts.scheme, netloc, parts.path, '', ''))
+    m_scp = re.match(r'^([^@/\s]+)@([^:/\s]+:.*)$', u)
+    if m_scp and ':' in m_scp.group(1):
+        user = m_scp.group(1).split(':', 1)[0]
+        return f'{user}@{m_scp.group(2)}' if user else m_scp.group(2)
+    return u
+
+
 def _repo_slug_from_remote_url(repo_url: str) -> str:
     """Extract canonical repository basename from URL or SCP remote string (stripping query, fragment, and .git)."""
     from urllib.parse import urlsplit
@@ -5070,10 +5090,11 @@ def _execute_open_working_session(
         repo_url = str(res.get('repo_url') or '').strip()
         res_branch = str(res.get('wip_branch') or branch_hint or '').strip() or None
         if repo_url:
+            safe_url = _sanitize_remote_url_for_display(repo_url)
             slug = _repo_slug_from_remote_url(repo_url)
             local_checkout = (Path.home() / 'code' / slug) if slug else None
             if local_checkout is None:
-                takeover_err = f'unable to derive checkout name from {repo_url}; opened transcript only'
+                takeover_err = f'unable to derive checkout name from {safe_url}; opened transcript only'
             elif _checkout_matches_repo_url(local_checkout, repo_url):
                 wt_cwd, takeover_err = _try_materialize_takeover_worktree(
                     card_id,
@@ -5092,9 +5113,9 @@ def _execute_open_working_session(
                     except aa.AuroraAsksError as exc:
                         takeover_err = str(exc)
             elif not (local_checkout / '.git').exists():
-                takeover_err = f'no local checkout at {local_checkout} matching {repo_url}; opened transcript only'
+                takeover_err = f'no local checkout at {local_checkout} matching {safe_url}; opened transcript only'
             else:
-                takeover_err = f'local checkout {local_checkout} origin does not match {repo_url}; opened transcript only'
+                takeover_err = f'local checkout {local_checkout} origin does not match {safe_url}; opened transcript only'
         else:
             takeover_err = 'card has no repo_url for local worktree discovery; opened transcript only'
     cwd_bound: bool | None = None

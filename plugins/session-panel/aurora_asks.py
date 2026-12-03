@@ -516,11 +516,13 @@ def _synthesize_structured_scope_markdown(
         from .brief import render_structured_brief_markdown
     except ImportError:
         import importlib.util as _ilu
+        import sys as _sys
 
         _bp = Path(__file__).resolve().with_name('brief.py')
         _spec = _ilu.spec_from_file_location('session_panel_brief_shared', _bp)
         assert _spec is not None and _spec.loader is not None
         _mod = _ilu.module_from_spec(_spec)
+        _sys.modules[_spec.name] = _mod
         _spec.loader.exec_module(_mod)
         render_structured_brief_markdown = _mod.render_structured_brief_markdown
     return render_structured_brief_markdown(
