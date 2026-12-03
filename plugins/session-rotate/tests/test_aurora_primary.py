@@ -146,3 +146,74 @@ def test_session_rotate_aurora_transfers_owned_cards_and_preserves_shared_owner(
     assert by_id["t_1111222233334444"]["ok"] is True and by_id["t_1111222233334444"]["mode"] == "subscriber"
     assert cards_store["t_1111222233334444"]["owning_session_id"] == "project_inbox_eng"
     assert "s_cont" in cards_store["t_1111222233334444"]["metadata"]["linked_sessions"]
+
+
+def test_aurora_cp_env_fallback_when_cli_modules_imported_without_env(monkeypatch, tmp_path: Path):
+    """When hermes_cli.aurora_sessions/aurora_kanban are importable in a process that has not sourced
+    aurora-cp.env into os.environ, session-rotate must fall through to <home>/aurora-cp.env via aurora_cp.py."""
+    core = _load_core()
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.delenv("HERMES_AURORA_PRIMARY", raising=False)
+    monkeypatch.delenv("HERMES_AURORA_SESSIONS", raising=False)
+    monkeypatch.delenv("HERMES_AURORA_KANBAN", raising=False)
+    (tmp_path / "config.yaml").write_text("compression:\n  threshold: 0.2\n", encoding="utf-8")
+    (tmp_path / "aurora-cp.env").write_text(
+        "HERMES_AURORA_PRIMARY=1\n"
+        "HERMES_AURORA_SESSIONS=1\n"
+        "HERMES_AURORA_KANBAN=1\n"
+        "HERMES_AURORA_CP_URL=http://127.0.0.1:18780\n"
+        "HERMES_AURORA_CP_TOKEN=test-token\n",
+        encoding="utf-8",
+    )
+
+    as_mod = types.ModuleType("hermes_cli.aurora_sessions")
+    as_mod.is_aurora_primary_enabled = lambda: False  # type: ignore[attr-defined]
+    ak_mod = types.ModuleType("hermes_cli.aurora_kanban")
+    ak_mod.is_primary = lambda: False  # type: ignore[attr-defined]
+    ak_mod.is_enabled = lambda: False  # type: ignore[attr-defined]
+
+    pkg = sys.modules.get("hermes_cli") or types.ModuleType("hermes_cli")
+    monkeypatch.setitem(sys.modules, "hermes_cli", pkg)
+    monkeypatch.setattr(pkg, "aurora_sessions", as_mod, raising=False)
+    monkeypatch.setattr(pkg, "aurora_kanban", ak_mod, raising=False)
+    monkeypatch.setitem(sys.modules, "hermes_cli.aurora_sessions", as_mod)
+    monkeypatch.setitem(sys.modules, "hermes_cli.aurora_kanban", ak_mod)
+
+    cp = core._aurora_cp()
+    assert cp is not None
+    monkeypatch.setitem(
+        cp,
+        "get_session",
+        lambda base_url, token, sid, **_kw: {
+            "id": sid,
+            "title": "Env-file Aurora Session",
+            "cwd": "/workspace/app",
+            "model": "claude-opus-5-5",
+            "billing_provider": "anthropic",
+            "profile_name": "default",
+        },
+    )
+    monkeypatch.setitem(
+        cp,
+        "session_messages",
+        lambda base_url, token, sid, **_kw: [
+            {"role": "user", "content": "Hello " * 400},
+            {"role": "assistant", "content": "World " * 400},
+        ],
+    )
+    monkeypatch.setitem(
+        cp,
+        "list_cards",
+        lambda base_url, token, owning_session_id=None, **_kw: (
+            [{"id": "t_9988776655443322", "title": "Env Card", "status": "running", "lane": "hermes", "owning_session_id": "s_env", "metadata": {}}]
+            if owning_session_id == "s_env"
+            else []
+        ),
+    )
+
+    st = core.session_status("s_env", home=tmp_path)
+    assert st["ok"] is True
+    assert st["title"] == "Env-file Aurora Session"
+    assert st["prompt_tokens"] > 0
+    assert [c["task_id"] for c in core.parent_open_cards("s_env", home=tmp_path)] == ["t_9988776655443322"]
+
