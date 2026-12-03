@@ -949,3 +949,27 @@ def test_prompts_isolate_untrusted_work_item_data(tmp_path):
         assert usr_prompt.count("</work_item_data>") == 1
         assert "< /work_item_data>" in usr_prompt
 
+
+def test_fetch_card_detail_caches_404_missing_cards(tmp_path):
+    import urllib.error
+
+    calls = []
+
+    def fake_aurora(path: str, params=None):
+        calls.append(path)
+        raise urllib.error.HTTPError(path, 404, "Not Found", {}, None)
+
+    vs = value_store.ValueStore(tmp_path / "value.sqlite")
+    scorer = value_scorer.ValueScorer(tmp_path, store=vs, aurora_fetcher=fake_aurora)
+    stamp = (1, None, "2026-12-03T00:00:00Z", "archived")
+
+    runs1, comments1 = scorer._fetch_card_detail("t_missing", stamp)
+    assert runs1 == [] and comments1 == []
+    assert len(calls) == 1
+
+    # Second lookup with same stamp hits the cache instead of re-polling a 404 card.
+    cached = scorer._get_cached_card_detail("t_missing", stamp)
+    assert cached == ([], [])
+    assert len(calls) == 1
+
+

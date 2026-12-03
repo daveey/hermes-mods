@@ -765,7 +765,7 @@ _state: dict = {}
 
 def eligible_process(argv: Optional[list[str]] = None, env: Optional[Mapping[str, str]] = None) -> bool:
     """Long-lived server processes only: ``hermes gateway …``, ``hermes serve …`` (Desktop), ``hermes dashboard``.
-    Never a CLI chat, a Kanban worker, an ephemeral worker run, or a one-shot command."""
+    Never a CLI chat, a Kanban worker, an ephemeral worker run (``--idle-exit``), or a one-shot command."""
     import sys
     argv = list(sys.argv if argv is None else argv)
     env = os.environ if env is None else env
@@ -773,8 +773,13 @@ def eligible_process(argv: Optional[list[str]] = None, env: Optional[Mapping[str
         env.get("HERMES_KANBAN_TASK")
         or env.get("HERMES_KANBAN_WORKER_TASK")
         or env.get("HERMES_CONTROL_PLANE_RUN_ID")
+        or env.get("HERMES_WORKER_RUN_ID")
         or env.get("HERMES_VETTER_RUN")
+        or "--idle-exit" in argv
     ):
+        return False
+    hermes_home = str(env.get("HERMES_HOME") or "").replace("\\", "/")
+    if "/hermes-worker/work/" in hermes_home or "/hermes-work/" in hermes_home:
         return False
     role = next((a for a in argv[1:] if not a.startswith("-")), "")
     return role in ("gateway", "serve", "dashboard")
