@@ -497,10 +497,22 @@ def _extract_asks_from_state(payload: Any, session_id: str) -> tuple[list[dict[s
     for cid, card in cards_by_id.items():
         if cid in seen_card_ids:
             continue
-        is_red = bool(card.get('red')) or (
-            str(card.get('status') or '').lower() == 'blocked'
-            and str(card.get('block_kind') or '').lower() in ('human', 'needs_input')
-        )
+        holds = card.get('holds')
+        active_holds = [
+            h for h in holds
+            if isinstance(h, Mapping) and str(h.get('state') or 'active').strip().lower() == 'active'
+        ] if isinstance(holds, list) else []
+        if active_holds:
+            has_human_hold = any(
+                str(h.get('clear_authority') or '').strip().lower() == 'human'
+                for h in active_holds
+            )
+            is_red = str(card.get('status') or '').strip().lower() == 'blocked' and has_human_hold
+        else:
+            is_red = bool(card.get('red')) or (
+                str(card.get('status') or '').strip().lower() == 'blocked'
+                and str(card.get('block_kind') or '').strip().lower() in ('human', 'needs_input')
+            )
         if not is_red:
             continue
         question = (
