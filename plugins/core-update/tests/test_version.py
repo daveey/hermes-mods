@@ -455,3 +455,42 @@ def test_monitor_lock_readback(tmp_path):
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         assert module.monitor_alive(tmp_path)
     assert not module.monitor_alive(tmp_path)
+
+
+def test_fallback_running_turn_count_reads_mode_ro_and_falls_back_query_only(tmp_path, monkeypatch):
+    import sqlite3
+    import time
+
+    module = load("version")
+    home = tmp_path / "home"
+    home.mkdir(parents=True)
+    db = home / "state.db"
+    c = sqlite3.connect(db)
+    c.execute("PRAGMA journal_mode=WAL")
+    c.execute("CREATE TABLE session_turn_leases (conversation_id TEXT PRIMARY KEY, holder TEXT, expires_at REAL)")
+    c.execute("INSERT INTO session_turn_leases VALUES ('s1', 'turn:1', ?)", (time.time() + 600,))
+    c.commit()
+    c.close()
+
+    real_connect = sqlite3.connect
+    seen = []
+
+    def spy_connect(target, *args, **kwargs):
+        seen.append(str(target))
+        return real_connect(target, *args, **kwargs)
+
+    monkeypatch.setattr(sqlite3, "connect", spy_connect)
+    assert module._fallback_running_turn_count(home) == 1
+    assert seen and seen[0].endswith("?mode=ro")
+
+    seen.clear()
+
+    def fail_ro_connect(target, *args, **kwargs):
+        seen.append(str(target))
+        if "mode=ro" in str(target):
+            raise sqlite3.OperationalError("unable to open database file")
+        return real_connect(target, *args, **kwargs)
+
+    monkeypatch.setattr(sqlite3, "connect", fail_ro_connect)
+    assert module._fallback_running_turn_count(home) == 1
+    assert [u.split("?")[-1] for u in seen] == ["mode=ro", "mode=rw"]

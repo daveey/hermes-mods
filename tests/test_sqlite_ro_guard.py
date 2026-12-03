@@ -165,6 +165,85 @@ class SqliteRoGuard(unittest.TestCase):
                 helper(missing, timeout=1)
             self.assertFalse(missing.exists())
 
+    def test_shared_sqlite_ro_helper(self):
+        mod = _load("plugins/sqlite_ro.py", "_ro_guard_sqlite_ro")
+        with tempfile.TemporaryDirectory() as tmp:
+            db = _wal_db_without_sidecars(tmp)
+            special = Path(tmp) / "board ?#%.db"
+            c0 = sqlite3.connect(special)
+            c0.execute("create table t(x)")
+            c0.execute("insert into t values (7)")
+            c0.commit()
+            c0.close()
+
+            for target, expected in ((db, [(42,)]), (special, [(7,)])):
+                c = mod.ro_connect(target, timeout=1, check_same_thread=False)
+                try:
+                    self.assertEqual(c.execute("select x from t").fetchall(), expected)
+                    self.assertEqual(c.execute("PRAGMA query_only").fetchone(), (1,))
+                    with self.assertRaises(sqlite3.OperationalError):
+                        c.execute("insert into t values (1)")
+                finally:
+                    c.close()
+
+            missing = Path(tmp) / "missing ?#%.db"
+            with self.assertRaises(sqlite3.OperationalError):
+                mod.ro_connect(missing, timeout=1)
+            self.assertFalse(missing.exists())
+
+            # Failed mode=ro probe closes ro handle before falling back to mode=rw + query_only.
+            real_connect = sqlite3.connect
+            failed_ro = mock.Mock()
+            failed_ro.execute.side_effect = sqlite3.OperationalError("missing WAL sidecar")
+
+            def fake_connect(target, *args, **kwargs):
+                if str(target).endswith("?" + NEEDLE):
+                    return failed_ro
+                failed_ro.close.assert_called_once_with()
+                return real_connect(target, *args, **kwargs)
+
+            with mock.patch.object(mod.sqlite3, "connect", side_effect=fake_connect):
+                c = mod.ro_connect(special, timeout=1)
+                try:
+                    self.assertEqual(c.execute("select x from t").fetchall(), [(7,)])
+                    self.assertEqual(c.execute("PRAGMA query_only").fetchone(), (1,))
+                finally:
+                    c.close()
+
+            # Failed PRAGMA query_only=ON closes fallback handle and propagates.
+            bad_rw = mock.Mock()
+            bad_rw.execute.side_effect = sqlite3.OperationalError("cannot set query_only")
+            with mock.patch.object(mod.sqlite3, "connect", side_effect=[
+                sqlite3.OperationalError("ro failed"), bad_rw
+            ]):
+                with self.assertRaises(sqlite3.OperationalError):
+                    mod.ro_connect(special, timeout=1)
+            bad_rw.close.assert_called_once_with()
+
+    def test_refactored_plugins_enforce_ro_and_query_only(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = _wal_db_without_sidecars(tmp)
+            for rel in (
+                "plugins/core-update/blockers.py",
+                "plugins/core-update/summary.py",
+                "plugins/user-terminal/__init__.py",
+                "plugins/session-mentions/relay_files.py",
+                "plugins/session-rotate/core.py",
+                "plugins/kanban-honest-done/acceptance.py",
+                "plugins/chrome-recycle-guard/chrome_recycle.py",
+            ):
+                mod = _load(rel, "_ro_guard_" + rel.replace("/", "_").replace("-", "_")[:-3])
+                helper = mod.__dict__.get("_ro_connect")
+                self.assertIsNotNone(helper, f"{rel} has no _ro_connect")
+                c = helper(db)
+                try:
+                    self.assertEqual(c.execute("select x from t").fetchall(), [(42,)])
+                    self.assertEqual(c.execute("PRAGMA query_only").fetchone(), (1,))
+                    with self.assertRaises(sqlite3.OperationalError):
+                        c.execute("insert into t values (1)")
+                finally:
+                    c.close()
+
 
 if __name__ == "__main__":
     unittest.main()

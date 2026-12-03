@@ -49,14 +49,42 @@ _INFLIGHT_KEYS: set[str] = set()
 _INFLIGHT_LOCK = threading.Lock()
 
 
+def _load_helper_vars(path):
+    """Load a sibling helper file and return its namespace without touching ``sys.argv``.
+
+    ``runpy.run_path`` rewrites the process-global ``sys.argv[0]`` while the helper executes,
+    which corrupts concurrent readers (gateway publication). importlib has no such side effect.
+    The module is registered in ``sys.modules`` only while executing (dataclasses/typing look
+    ``cls.__module__`` up there) under a unique name, so consumers keep isolated copies.
+    """
+    import importlib.util
+    import os
+    import sys
+    import uuid
+
+    path = os.fspath(path)
+    name = "_hermes_helper_%s_%s" % (os.path.splitext(os.path.basename(path))[0], uuid.uuid4().hex)
+    spec = importlib.util.spec_from_file_location(name, path)
+    if spec is None or spec.loader is None:
+        raise ImportError("cannot load helper %s" % path)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    try:
+        spec.loader.exec_module(module)
+    finally:
+        sys.modules.pop(name, None)
+    return vars(module)
+
+
+_sqlite_ro_connect = _load_helper_vars(str(Path(__file__).resolve().parents[1] / "sqlite_ro.py"))["ro_connect"]
+
+
 def _ro_connect(db_path: Path) -> Optional[sqlite3.Connection]:
     """Read-only SQLite connection safe on WAL DBs without sidecar files."""
     if not db_path.is_file():
         return None
     try:
-        conn = sqlite3.connect(f"file:{db_path.resolve()}?mode=rw", uri=True, timeout=2.0)
-        conn.execute("PRAGMA query_only=ON")
-        return conn
+        return _sqlite_ro_connect(db_path, timeout=2.0)
     except sqlite3.Error:
         return None
 
