@@ -111,12 +111,12 @@ def _sender_info(session_id: str | None) -> dict:
     if not session_id:
         return info
     try:
-        from hermes_state import SessionDB
-        db = SessionDB(read_only=True)  # a read: writable opens run schema init + a system-wide fd scan
-        try:
-            info["title"] = db.get_session_title(session_id) or ""
-        finally:
-            db.close()
+        from persistence_assembly import open_persistence_reader, profile_scope
+        # Bind the active profile, not a state.db filename: Aurora must never
+        # fall back to a stale local replica for sender identity.
+        with open_persistence_reader(profile_scope().profile_dir) as store:
+            row = store.sessions.get(session_id)
+            info["title"] = (row.title if row is not None else None) or ""
     except Exception:
         pass
     try:

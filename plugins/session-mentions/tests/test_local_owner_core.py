@@ -22,7 +22,7 @@ async def test_real_owner_admits_once_without_desktop_and_reads_its_stored_rows(
     from gateway.session_local import create_local_session
     from gateway.session_authority import SessionAuthority
     from hermes_cli.gateway_client import rpc_error
-    from hermes_state_runtime import list_session_admissions
+    from tests.fixtures.storage_seed import seed_messages
     monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
     monkeypatch.setattr(SessionAuthority, "_schedule", lambda self, ref: None)
     db, authority = await _owner(tmp_path, monkeypatch)
@@ -31,8 +31,8 @@ async def test_real_owner_admits_once_without_desktop_and_reads_its_stored_rows(
             pass
     conn = AuthorityConnection(authority, Transport(), {"user_id": "fixture", "profile_id": str(tmp_path)})
     ref = create_local_session(authority, conn.actor, {"request_id": "fixture", "source": "cli", "model": "fixture", "toolsets": []})
-    db.append_message(ref.session_id, "user", "stored fixture question")
-    db.append_message(ref.session_id, "assistant", "stored fixture answer")
+    seed_messages(db, ref.session_id, {"role": "user", "content": "stored fixture question"},
+                  {"role": "assistant", "content": "stored fixture answer"})
     calls = []
     class Client:
         async def rpc(self, method, **params):
@@ -60,19 +60,19 @@ async def test_real_owner_admits_once_without_desktop_and_reads_its_stored_rows(
         sent = await lo.deliver(target, req, connect=connect)
         if post_commit_failure:
             assert sent["status"] == "unknown" and not sent["retry_safe"], sent
-            rows = list_session_admissions(db, session_id=ref.session_id, pending_only=False)
-            assert len(rows) == 1 and rows[0]["payload"]["text"].endswith("fixture native send")
+            rows = db.admissions.list(session_id=ref.session_id, pending_only=False)
+            assert len(rows) == 1 and rows[0].payload["text"].endswith("fixture native send")
             return
         assert sent["ok"] and sent["delivered"], sent
         again = await lo.deliver(target, req, connect=connect)
         assert again["admission_id"] == sent["admission_id"], again
-        rows = list_session_admissions(db, session_id=ref.session_id, pending_only=False)
+        rows = db.admissions.list(session_id=ref.session_id, pending_only=False)
         assert len(rows) == 1
-        assert rows[0]["payload"]["text"].endswith("fixture native send")
+        assert rows[0].payload["text"].endswith("fixture native send")
         conn = AuthorityConnection(authority, Transport(), {"user_id": "outsider", "profile_id": str(tmp_path)})
         refused = await lo.deliver(target, dict(req, id="c" * 32), connect=connect)
         assert not refused["ok"] and refused["retry_safe"]
-        assert len(list_session_admissions(db, session_id=ref.session_id, pending_only=False)) == 1
+        assert len(db.admissions.list(session_id=ref.session_id, pending_only=False)) == 1
     finally:
         for task in getattr(original, "_notice_tasks", ()):
             await task
