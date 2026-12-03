@@ -389,6 +389,14 @@ test('status bar: per-machine slot pips; green with room, red when the pool is f
     assert.equal(chip.textContent, '', 'no Hub/Workers text labels')
     assert.equal(chip.title, 'hub: 1/4 busy · worker-1: 3/3 busy')
   } finally { await ui.close() }
+
+  const empty = fleet()
+  empty.gateways.machines = empty.gateways.machines.map((m) => ({ ...m, state: 'stopped', running: [] }))
+  const uiEmpty = await mount(React.createElement(P.Runners, { ctx: ctxWith([empty]) }))
+  try {
+    const emptyChip = document.querySelector('[data-slot="runners-chip"]')
+    assert.equal(emptyChip.textContent, 'Workers 0', 'chip stays visible when every worker is stopped')
+  } finally { await uiEmpty.close() }
 })
 
 test('draining: hover text carries the hold reason, holder and age; the row shows no reason text', async () => {
