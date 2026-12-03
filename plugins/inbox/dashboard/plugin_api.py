@@ -126,7 +126,7 @@ def _profile() -> str:
         return "default"
 
 
-_KEEP = ("session_id", "key", "title", "poster", "accept_prompt", "created_at", "updated_at", "state", "unread",
+_KEEP = ("session_id", "key", "title", "body", "poster", "accept_prompt", "created_at", "updated_at", "state", "unread",
          "type", "type_label", "fields", "field_specs", "actions", "outcome", "outcome_value", "resolved_at",
          "prompt", "action", "kind", "outcome_task", "keep_in_inbox",
          "riff_count", "last_riff_prompt", "last_riff_at",
@@ -757,7 +757,7 @@ async def peek(session: str, profile: Optional[str] = None) -> Dict[str, Any]:
                         messages = [
                             {
                                 "role": str(m["role"]),
-                                "content": st.plain_message_text(m.get("content") or "")[:1200],
+                                "content": st.plain_message_text(m.get("content") or "")[:8000],
                                 "created_at": (
                                     m.get("created_at")
                                     if m.get("created_at") is not None
@@ -807,7 +807,7 @@ async def peek(session: str, profile: Optional[str] = None) -> Dict[str, Any]:
                         messages = [
                             {
                                 "role": str(m["role"]),
-                                "content": st.plain_message_text(m.get("content") or "")[:1200],
+                                "content": st.plain_message_text(m.get("content") or "")[:8000],
                                 "created_at": (
                                     m.get("created_at")
                                     if m.get("created_at") is not None
