@@ -48,9 +48,6 @@ test('real process/subagent adapter records survive RPC chips, both consumers an
   }
   assert.match(tasks.chipEvidenceLine(procs[0], 1001), /process\.registry/)
   assert.match(tasks.chipEvidenceLine(procs[0], 1180), /source expired/)
-  const strip = renderToStaticMarkup(React.createElement(tasks.Chip, { chip: procs[0], now: 1180000 }))
-  assert.match(strip, /unknown/)
-  assert.doesNotMatch(strip, /session-tasks-pulse/)
 })
 
 test('source identity fences same work id on other owner/kind/generation; ambiguous executions never choose a winner', { skip }, () => {
@@ -65,30 +62,4 @@ test('source identity fences same work id on other owner/kind/generation; ambigu
     assert.equal(m.chipObservation({ ...chip, observations: [s] }, 1001).state, 'unknown')
     assert.equal(m.selectView([p, { ...p, identity: { ...p.identity, generation: 'old' }, observed_at: 1001 }], p.identity, 1002).state, 'running')
   }
-})
-
-test('an older producer\'s legacy running card chip renders unknown, without the running pulse; a parked wait keeps its look', () => {
-  const legacy = { key: 'kb:a', kind: 'kanban', id: 't_a', label: 'legacy card', state: 'running', title: 't_a · running', observations: null, since: 0 }
-  const strip = renderToStaticMarkup(React.createElement(tasks.Chip, { chip: legacy, now: 1001000 }))
-  assert.doesNotMatch(strip, /session-tasks-pulse/)
-  assert.match(strip, /producer sent no observations/)
-  assert.match(strip, /last known: running/)
-  const current = renderToStaticMarkup(React.createElement(tasks.Chip, { chip: { ...legacy, observations: [] }, now: 1001000 }))
-  assert.match(current, /session-tasks-pulse/, 'a current producer keeps its own (card) rendering')
-  const parked = renderToStaticMarkup(React.createElement(tasks.Chip, { chip: { ...legacy, state: 'blocked', look: 'needs-you' }, now: 1001000 }))
-  assert.doesNotMatch(parked, /producer sent no observations/)
-})
-
-test('a synced worker-homed parked replica chip reports its board state, not status unknown; unsynced or running stays unknown', () => {
-  const replica = { key: 'kb:w', kind: 'kanban', id: 't_w', label: 'parked', state: 'ready', replica: true, syncedAt: 990, gateway: 'worker-a3', title: 't_w · ready\non worker-a3 · synced 10s ago (hermes-hub replica)', observations: null, since: 0 }
-  const synced = renderToStaticMarkup(React.createElement(tasks.Chip, { chip: replica, now: 1000000 }))
-  assert.doesNotMatch(synced, /status unknown|unknown \(/)
-  assert.match(synced, /synced 10s ago/)
-  for (const syncedAt of [null, 1001, Infinity, NaN]) {
-    const unsynced = renderToStaticMarkup(React.createElement(tasks.Chip, { chip: { ...replica, syncedAt }, now: 1000000 }))
-    assert.match(unsynced, /status/)
-    assert.match(unsynced, /unknown/)
-  }
-  const running = renderToStaticMarkup(React.createElement(tasks.Chip, { chip: { ...replica, state: 'running' }, now: 1000000 }))
-  assert.match(running, /unknown/)
 })

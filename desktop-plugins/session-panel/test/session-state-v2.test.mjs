@@ -51,7 +51,7 @@ if (available) {
  }
  export async function load(u,c,n) {if(u.endsWith('/plugin.js')){const fs=await import('node:fs/promises');return {format:'module',source:await fs.readFile(new URL(u),'utf8'),shortCircuit:true}}return n(u,c)}
  `))
- const panel = await import('../plugin.js'), tasks = await import('../../session-tasks/plugin.js')
+ const panel = await import('../plugin.js')
  const { createRoot } = require('react-dom/client')
  const root = createRoot(document.getElementById('root'))
  const paint = tree => React.act(async () => root.render(tree))
@@ -129,38 +129,6 @@ if (available) {
          assert.equal(posts[0].connectionId, route.connectionId)
          assert.equal(posts[0].profile, request.owner.profile)
          assert.equal(posts[0].body.session, request.owner.storedSessionId)
-       }
-     }
-     await paint(null)
-     window.__sessionPanel = { clockRow: panel.clockRow }
-     const sourceCase = actual.cases[id]
-     const chipInputs = tasks.sessionTaskChips(sourceCase.tasks.map(t => ({ ...t, gateway: t.gateway || 'fixture-gateway', profile: t.profile || 'default' })), { connectionId: route.connectionId, profile: route.profile })
-     // Runtime source evidence is not upgraded to running merely because the scenario has that name.
-     for (const row of expectedRows.map(e => e.row).filter(r => ['subagent', 'process'].includes(r.kind))) {
-       chipInputs.push({ id: row.id, workId: row.id, kind: row.kind === 'process' ? 'bg' : 'sub',
-         state: 'unknown', title: row.title, label: row.title, observations: sourceCase.runtime_evidence.filter(o => o.identity?.work_id === row.id) })
-     }
-     const chips = tasks.withModelDisplay(chipInputs, model, actual.now)
-     // Terminal history has a panel row but the active-task strip correctly has no chip.
-     assert.equal(chips.length, expectedRows.filter(e => e.section !== 'done').length)
-     for (const chip of chips) {
-       await paint(React.createElement(tasks.Chip, { chip, now: actual.now * 1000 }))
-       const node = document.querySelector('[data-session-task]')
-       assert.ok(node)
-       if (chip.display) {
-         const row = expectedRows.find(e => e.row.id === chip.id).row
-         assert.equal(chip.display.detail, panel.clockRow(row, actual.now).detail)
-         assert.equal(node.title, `${chip.display.title}\n${chip.display.detail}`)
-       }
-       const pip = node.querySelector('[data-chip-pip]')
-       const eta = node.querySelector('[data-wait-eta]')
-       assert.ok(pip || eta)
-       if (chip.kind === 'kanban' && pip) {
-         const colors = { unknown: '#8b949e', running: 'var(--accent, #3b82f6)', ready: '#8b949e', todo: '#8b949e',
-           scheduled: '#e3b341', blocked: '#f85149', triage: '#f85149', 'agent-wait': '#38bdf8',
-           waiting: '#8b949e', delivery: '#38bdf8', deploy: '#a371f7', stalled: '#d29922', 'needs-you': '#f85149' }
-         const probe = document.createElement('span'); probe.style.background = colors[chip.look || chip.state]
-         assert.equal(pip.style.background, probe.style.background)
        }
      }
    } finally { await paint(null); delete window.__sessionPanel; panel.resetFeedForTests() }

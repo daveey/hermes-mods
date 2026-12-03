@@ -189,7 +189,6 @@ test('triage remains visible locally, through lineage fallback, and on remote ga
     assert.equal(m.kanbanChips({ columns: [{ name: 'triage', tasks: [task] }] }, new Set(['s_leaf', 's_root'])).length, 1)
     assert.equal(m.hubLinkChips([{ ...task, gateway: 'remote', local: false }]).length, 1)
   }
-  assert.equal(m.chipColor('triage'), '#f85149')
 })
 
 test('elapsed formats', () => {
@@ -253,16 +252,6 @@ test('machineChips + machineArchiveLines match ownership across the lineage only
   ]
   const chips = m.machineChips(machines, { gatewayId: 'g', profile: 'default', ids: new Set(['s_tip', 's_root']) })
   assert.deepEqual(m.machineArchiveLines(chips), [{ label: 'Rented machine', value: 'box-1 (running, $0.40/h)' }])
-})
-
-test('scheduled (timer-blocked) chips are yellow, pill included', () => {
-  assert.equal(m.chipColor('scheduled'), '#e3b341')
-  const f = m.chipFrame('scheduled')
-  assert.match(f.border, /#e3b341/)
-  assert.match(f.background, /#e3b341/)
-  // other states keep the neutral frame
-  assert.doesNotMatch(m.chipFrame('todo').border, /#e3b341/)
-  assert.equal(m.chipColor('blocked'), '#f85149')
 })
 
 test('hubLinkChips: other gateways only, deduped by gateway+board+id, gateway + sync age in the title', () => {
@@ -846,21 +835,4 @@ test('humanRequestOf no longer parses the scope into a brief; the hub PanelModel
   assert.deepEqual(r, { action: 'Choose. Unblock = A. Archive = B.', why: 'Tried: x.', interaction: 'approval' })
   assert.equal('brief' in r, false)
   for (const name of ['brief' + 'Of', 'brief' + 'Options']) assert.equal(m[name], undefined, name)
-})
-
-test('card chips read the PanelModel row display text (title/detail) verbatim', () => {
-  const model = { version: 1, header: {}, sections: {
-    needs_you: [{ id: 't_a', kind: 'card', gateway: 'hub', profile: 'default', board: 'default', title: 'Hub says: pick a path', detail: 'asked 3m ago' }, { id: 't_a', kind: 'question', title: 'not a card' }],
-    stuck: [], running: [{ id: 't_b', kind: 'card', gateway: 'other', profile: 'default', board: 'default', title: 'wrong gateway' }], waiting: [], ready: [], done: [] } }
-  const chips = [
-    { kind: 'kanban', id: 't_a', gateway: 'hub', profile: 'default', board: 'default', label: 'Raw card title' },
-    { kind: 'kanban', id: 't_b', gateway: 'hub', profile: 'default', board: 'default', label: 'Other card' },
-    { kind: 'sub', id: 't_a', label: 'sub-agent' }
-  ]
-  const out = m.withModelDisplay(chips, model)
-  assert.deepEqual(out[0].display, { title: 'Hub says: pick a path', detail: 'asked 3m ago' })
-  assert.equal(out[1].display, undefined, 'a row for another gateway is not this card')
-  assert.equal(out[2].display, undefined)
-  assert.equal(m.withModelDisplay(chips, null), chips)
-  assert.equal(m.withModelDisplay(chips, { version: 2, sections: {} })[0].display, undefined)
 })

@@ -35,89 +35,17 @@
  */
 import { host } from '@hermes/plugin-sdk'
 import * as SDK from '@hermes/plugin-sdk' // namespace: the optional projector exports are absent on older hosts
-import { jsx, jsxs } from 'react/jsx-runtime'
-
-// Identical in the two standalone disk plugins; matches core lib/wait-eta.ts.
-export function formatWaitDuration(seconds) {
-  const s = Math.max(0, Number.isFinite(seconds) ? seconds : 0)
-  for (const [size, unit] of [[86400, 'd'], [3600, 'h'], [60, 'm']]) {
-    if (s >= size) {
-      const value = s / size
-      return unit === 'm' || value >= 10 ? `${Math.round(value)}${unit}` : `${value.toFixed(1).replace(/\.0$/, '')}${unit}`
-    }
-  }
-  return `${Math.round(s)}s`
-}
-export function waitReadout(eta, now) {
-  if (!eta || !['ci', 'deploy', 'clock'].includes(eta.wait_kind) || !Number.isFinite(eta.waited_since)) return null
-  const waitedS = Math.max(0, now - eta.waited_since), waited = formatWaitDuration(waitedS)
-  const what = `Waiting on ${{ ci: 'CI', deploy: 'deploy', clock: 'timer' }[eta.wait_kind]}`
-  const source = typeof eta.estimate_source === 'string' ? eta.estimate_source.trim() : ''
-  if (!Number.isFinite(eta.expected_s)) return { waited, expected: null, left: '—', over: false,
-    title: `${what} · ${waited} so far · no estimate${source ? ` (${source})` : ''}` }
-  const leftS = eta.expected_s - waitedS, expected = formatWaitDuration(eta.expected_s), over = leftS < 0
-  const left = over ? `+${formatWaitDuration(-leftS)}` : formatWaitDuration(leftS)
-  return { waited, expected, left, over,
-    title: `${what} · waited ${waited} · expected ${expected}${source ? ` (${source})` : ''} · ${over ? `${left.slice(1)} over` : `${left} left`}` }
-}
-export function renderWaitEta(eta, now, props = {}) {
-  const r = waitReadout(eta, now)
-  return r && jsxs('span', { ...props, 'data-wait-eta': eta.wait_kind, title: r.title,
-    style: { display: 'inline-grid', gridTemplateColumns: '4ch 5ch 5ch', columnGap: 2, alignItems: 'baseline',
-      fontSize: 11, fontVariantNumeric: 'tabular-nums', whiteSpace: 'nowrap', flex: 'none', textAlign: 'right', ...props.style },
-    children: [jsx('span', { style: { opacity: .75 }, children: r.waited }),
-      jsx('span', { style: { color: 'var(--muted-foreground)', textAlign: 'left', paddingLeft: 2 }, children: `/ ${r.expected ?? '?'}` }),
-      jsx('span', { 'data-eta-left': '', style: { color: r.over ? '#f0883e' : eta.wait_kind === 'deploy' ? '#a371f7' : '#38bdf8' }, children: r.left })] })
-}
 
 const ID = 'session-tasks'
 const POLL_MS = 5_000
 const KANBAN_POLL_MS = 10_000
 const MACHINE_POLL_MS = 30_000
 const LINEAGE_TTL_MS = 5 * 60_000
-const MAX_LABEL = 38
 const KANBAN_ACTIVE = new Set(['todo', 'ready', 'running', 'scheduled', 'blocked', 'review', 'triage'])
 const REPORTED_CLOSED = new Set(['done', 'archived'])
 const SUBAGENT_DONE = new Set(['completed', 'failed', 'interrupted', 'cancelled', 'timeout', 'error'])
 
-const STATE_COLOR = {
-  running: 'var(--accent, #3b82f6)',
-  stopped: '#8b949e',
-  unknown: '#8b949e',
-  error: '#f85149',
-  ready: '#8b949e',
-  todo: '#8b949e',
-  scheduled: '#e3b341', // waiting on a timer
-  blocked: '#f85149',
-  review: '#db61a2',
-  triage: '#f85149', // unfinished agent triage, not an implied human ask
-  'agent-wait': '#38bdf8', // backend says triage is not yet overdue
-  // [daveey] Wait looks (backend `wait.wait_state`), which override the status colour of a parked card:
-  waiting: '#8b949e', // parked on a named producer, or not yet stalled: grey
-  delivery: '#38bdf8', // parked on CI or a timer: light blue (something is producing it, nothing is wrong)
-  deploy: '#a371f7', // merged, parked on a hub deploy: purple
-  stalled: '#d29922', // agent-owned wait over 2 h, nothing producing it: amber
-  'needs-you': '#f85149' // a visible human ask: red
-}
-
-// States whose whole pill (border + fill) takes the state colour, not just the dot/label.
-const TINTED_STATES = new Set(['scheduled', 'stalled'])
-
-/** Pill border/background for a chip state (exported for tests). */
-export function chipFrame(state) {
-  const c = TINTED_STATES.has(state) && STATE_COLOR[state]
-  return c
-    ? { border: `1px solid color-mix(in srgb, ${c} 60%, transparent)`, background: `color-mix(in srgb, ${c} 14%, transparent)` }
-    : {
-        border: '1px solid color-mix(in srgb, var(--border, #8884) 80%, transparent)',
-        background: 'color-mix(in srgb, var(--card, transparent) 60%, transparent)'
-      }
-}
-
-export const chipColor = state => STATE_COLOR[state] || STATE_COLOR.running
-
 const str = v => (typeof v === 'string' ? v : v == null ? '' : String(v))
-const truncate = (s, n = MAX_LABEL) => (s.length > n ? `${s.slice(0, n - 1)}…` : s)
 const log = (...a) => console.info(`[${ID}]`, ...a)
 
 // ── execution observations (consumer of the SDK's optional pure v1 projector) ───────────────────────────────
@@ -391,30 +319,6 @@ export function humanRequestOf(raw) {
   const s = k => (typeof r[k] === 'string' ? r[k].trim() : '')
   const out = { action: s('action'), why: s('why_human'), interaction: s('interaction') }
   return out.action ? out : null
-}
-
-// Display text for a card comes from the hub's PanelModel v1 row (title/detail); nothing here parses a card's scope.
-const MODEL_SECTION_KEYS = ['needs_you', 'stuck', 'running', 'waiting', 'ready', 'done']
-/** Display is owner-qualified: missing gateway/profile/board is unknown, never a wildcard. */
-export function modelRowFor(model, chip) {
-  if (!model || model.version !== 1 || !model.sections || chip?.kind !== 'kanban' || !str(chip.id)) return null
-  const same = (a, b) => !!str(a) && !!str(b) && str(a) === str(b)
-  for (const name of MODEL_SECTION_KEYS) {
-    const row = (Array.isArray(model.sections[name]) ? model.sections[name] : []).find(r => r && r.kind !== 'question' && str(r.id) === chip.id && same(r.gateway, chip.gateway) && same(r.profile, chip.profile) && same(r.board, chip.board))
-    if (row) return row
-  }
-  return null
-}
-/** Chips with `display` ({title, detail}) copied verbatim from the PanelModel row that shows them; others unchanged. */
-export function withModelDisplay(chips, model, now = Date.now() / 1000) {
-  if (!model) return chips
-  return chips.map(c => {
-    const row = modelRowFor(model, c)
-    const painted = row && typeof window !== 'undefined' && window.__sessionPanel?.clockRow ? window.__sessionPanel.clockRow(row, now) : row
-    return painted ? { ...c,
-      ...(c.state === 'triage' && !model.sections.needs_you.some(v => v.key === painted.key) ? { look: painted.attention === 'triage_overdue' ? 'triage' : 'agent-wait' } : {}),
-      display: { title: str(painted.title), detail: str(painted.detail) } } : c
-  })
 }
 
 const epochSec = v => { const n = Number(v); return Number.isFinite(n) && n > 0 ? (n > 1e11 ? n / 1000 : n) : 0 }
@@ -871,14 +775,13 @@ export function touchFeed(connectionId, profile = 'default', sessions = [], at =
   return n
 }
 /** Take one pushed bundle (`tasks` = /api/session-kanban-tasks rows, `lineage` = the chat and its ancestors). */
-export function ingestFeed({ connectionId, profile = 'default', session, lineage, tasks, model = null, trusted = true } = {}) {
+export function ingestFeed({ connectionId, profile = 'default', session, lineage, tasks, trusted = true } = {}) {
   if (!connectionId || !session || !Array.isArray(tasks)) return false
   profile = profile || 'default'
   const route = { connectionId, profile }
   const scope = JSON.stringify([connectionId, profile, session])
-  const chips = withModelDisplay(sessionTaskChips(tasks, route), model)
+  const chips = sessionTaskChips(tasks, route)
   // Seed the same owner/lineage read cache used by polling and background warming.
-  // A newer bundle without a model deliberately replaces (and clears) old display text.
   const idsForDisplay = Array.isArray(lineage) && lineage.length ? lineage : [session]
   if (trusted) taskReadCache.set(taskReadKey(route, idsForDisplay), chips)
   rememberChips(scope, chips, undefined, { feed: !!trusted })
@@ -919,20 +822,6 @@ const emit = () => subs.forEach(fn => fn(snapshot))
 let hubLinkCache = { session: null, chips: [] }
 const taskReadCache = new Map()
 const taskReadKey = (route, ids) => JSON.stringify([route.connectionId || '', route.profile, [...ids].sort()])
-// Reuse only display attached to the identical projected evidence, never an old status/ask/title.
-// Cache paint tags are not evidence. Removed cards disappear from the authoritative cache,
-// so a later reappearance cannot resurrect their old model text.
-function retainModelDisplay(chips, previous) {
-  const evidence = ({ display, cachedAt, paintedAt, boardStatus, ...chip }) => {
-    const { readAt, ...status } = boardStatus || {}
-    return JSON.stringify({ ...chip, boardStatus: status })
-  }
-  const byKey = new Map((previous || []).map(c => [c.key, c]))
-  return chips.map(chip => {
-    const old = byKey.get(chip.key)
-    return old?.display && evidence(old) === evidence(chip) ? { ...chip, display: old.display } : chip
-  })
-}
 
 // The raw `/api/session-kanban-tasks` rows of the last authoritative answer per (owner route, lineage), from this
 // plugin's own read or a trusted feed bundle, exposed via `kanbanRows` while current. Memory only.
@@ -973,9 +862,7 @@ export async function loadKanban(ids, route = focusedRoute()) {
   let live = null
   if (list && Array.isArray(list.tasks)) {
     rememberRows(route, ids, list.tasks)
-    const previous = taskReadCache.has(cacheScope) ? taskReadCache.get(cacheScope)
-      : [...ids].flatMap(id => cachedChips(JSON.stringify([route.connectionId || '', route.profile, id]))?.kanban || [])
-    live = retainModelDisplay(sessionTaskChips(list.tasks, route), previous)
+    live = sessionTaskChips(list.tasks, route)
     taskReadCache.set(cacheScope, live)
     // Authoritative projections include remote obligations and releases.
     // Replica inventory must not add back released or unrelated tasks.
@@ -1434,81 +1321,10 @@ function subscribe(fn) {
   }
 }
 
-// ── UI ──────────────────────────────────────────────────────────────────────
-
-const KIND_GLYPH = { bg: 'codicon-server-process', sub: 'codicon-agent', kanban: 'codicon-tasklist', 'kanban-status': 'codicon-warning', machine: 'codicon-vm' }
+// ── bridge helpers & plugin registration ────────────────────────────────────
 
 export function openTaskChip(chip) {
   return openQualifiedTask(chip)
-}
-
-// An older producer (no observations array at all) cannot prove live or queued card work: such a card renders
-// explicit unknown with its last known state, never the running pulse. Its waits and asks keep their look.
-const LEGACY_LIVE = new Set(['running', 'review', 'ready', 'todo'])
-// A synced worker-homed replica in a parked state (ready/todo/review) is the owner's board report, not an unobserved run:
-// its title already says where and how long ago it synced, so it is not forced to "status unknown".
-const PARKED_REPORT = new Set(['ready', 'todo', 'review'])
-const legacyLiveCard = (c, now) => c.kind === 'kanban' && !Array.isArray(c.observations) && c.look !== 'needs-you' && LEGACY_LIVE.has(str(c.state)) && !(c.replica && Number.isFinite(c.syncedAt) && c.syncedAt >= 0 && c.syncedAt <= now && PARKED_REPORT.has(str(c.state)))
-
-export function Chip({ chip: rawChip, now }) {
-  // Owner-qualified PanelModel text is authoritative, including historical ages.
-  // Legacy execution fallback applies only when no backend display was supplied.
-  rawChip = rawChip.display ? { ...rawChip, title: `${rawChip.display.title}\n${rawChip.display.detail}` } : rawChip
-  const ev = ['bg', 'sub'].includes(rawChip.kind) ? chipObservation(rawChip, now / 1000) : null
-  const chip = ev
-    ? { ...rawChip, state: ev.state, title: `${rawChip.title}\n${observationLine(ev, now / 1000)}` }
-    : !rawChip.display && legacyLiveCard(rawChip, now / 1000)
-      ? { ...rawChip, state: 'unknown', title: `${rawChip.title}\n${rawChip.replica ? `status ${observationLine(unobservedView(rawChip, now / 1000), now / 1000)}` : `status unknown (producer sent no observations) · last known: ${rawChip.state}`}` }
-      : rawChip
-  const color = chipColor(chip.look || chip.state)
-  const showMachine = chip.kind === 'machine' && typeof window.__computeRentalsShow === 'function'
-  const taskClickable = chip.kind === 'kanban' && !!chip.connectionId && !!chip.profile
-  const clickable = taskClickable || showMachine
-  const onClick = taskClickable
-    ? () => openTaskChip(chip)
-    : showMachine
-      ? () => window.__computeRentalsShow(chip.id)
-      : undefined
-  const age = elapsed(chip.since, now)
-  const eta = deliveryLook(chip.look) && renderWaitEta(chip.waitEta, now / 1000)
-  return jsxs(clickable ? 'button' : 'span', {
-    type: clickable ? 'button' : undefined,
-    onClick,
-    title: chip.title,
-    'data-session-task': chip.kind,
-    style: {
-      ...(chip.stale || chip.gateway ? { opacity: chip.stale ? 0.5 : 0.75 } : {}),
-      display: 'inline-flex',
-      alignItems: 'center',
-      gap: 5,
-      maxWidth: 280,
-      minHeight: clickable ? 44 : undefined,
-      padding: '1px 8px',
-      borderRadius: 999,
-      ...chipFrame(chip.look || chip.state),
-      color: 'var(--muted-foreground, inherit)',
-      fontSize: 11,
-      lineHeight: '18px',
-      whiteSpace: 'nowrap',
-      cursor: clickable ? 'pointer' : 'default',
-      fontFamily: 'inherit'
-    },
-    children: [
-      !eta && jsx('span', {
-        'aria-hidden': true,
-        'data-chip-pip': '',
-        className: chip.state === 'running' ? 'session-tasks-pulse' : undefined,
-        style: { width: 6, height: 6, borderRadius: 999, background: color, flex: 'none' }
-      }),
-      onHub(chip) && jsx('span', { 'data-on-hub': '', style: { color, fontSize: 10, fontWeight: 600, flex: 'none' }, children: '[H]' }),
-      jsx('i', { 'aria-hidden': true, className: `codicon ${KIND_GLYPH[chip.kind]}`, style: { fontSize: 12, flex: 'none', opacity: 0.8 } }),
-      chip.kind === 'kanban' && jsx('span', { style: { opacity: 0.7, fontFamily: 'var(--font-mono, ui-monospace, monospace)', fontSize: 10.5 }, children: chip.id }),
-      jsx('span', { style: { overflow: 'hidden', textOverflow: 'ellipsis', fontSize: 11 }, children: truncate(chip.display?.title || chip.label) }),
-      chip.extra && jsx('span', { style: { opacity: 0.7, fontSize: 10.5, fontVariantNumeric: 'tabular-nums' }, children: chip.extra }),
-      chip.state !== 'running' && jsx('span', { style: { color, fontSize: 10.5 }, children: chip.look === 'stalled' ? 'stalled' : chip.state }),
-      eta || (age && jsx('span', { style: { opacity: 0.6, fontSize: 10.5, fontVariantNumeric: 'tabular-nums' }, children: age }))
-    ]
-  })
 }
 
 export function subscribeDecisionChanges(fn, target = window) {
@@ -1526,120 +1342,10 @@ const ACTIVITY_LABEL = {
 /** An event kind in the words the task rows use (`continued` -> `checkpointed`); session-panel reads it via the bridge. */
 export const activityLabel = kind => (kind ? (ACTIVITY_LABEL[kind] || String(kind).replace(/_/g, ' ')) : '')
 
-/** One linked card as a readable row (exported for tests): status, full title, who, what happened last, PR. */
-export function cardRowModel(chip, now = Date.now()) {
-  const activity = activityLabel(chip.activity)
-  const age = elapsed(chip.activityAt || chip.since, now)
-  const pr = chip.prUrl ? chip.prUrl.match(/\/pull\/(\d+)$/) : null
-  return {
-    status: chip.look === 'stalled' ? 'stalled' : legacyLiveCard(chip) ? 'unknown' : chip.state,
-    onHub: onHub(chip),
-    look: chip.look || null,
-    wait: waitLine(chip, now),
-    title: chip.label,
-    meta: [chip.assignee, chip.gateway ? `on ${chip.gateway}` : '', activity && age ? `${activity} ${age} ago` : activity || (age ? `${age}` : '')]
-      .filter(Boolean).join(' · '),
-    note: chip.note || '',
-    evidence: chipEvidenceLine(chip, now / 1000),
-    prLabel: pr ? `PR #${pr[1]}` : chip.prUrl ? 'PR' : '',
-    prUrl: chip.prUrl || null
-  }
-}
-
-export function CardRow({ chip, now }) {
-  const m = cardRowModel(chip, now)
-  const color = chipColor(chip.look || (m.status === 'unknown' ? 'unknown' : chip.state))
-  const clickable = !!chip.connectionId && !!chip.profile
-  return jsxs(clickable ? 'button' : 'div', {
-    type: clickable ? 'button' : undefined,
-    onClick: clickable ? () => openTaskChip(chip) : undefined,
-    title: chip.title,
-    'data-session-task': 'kanban-row',
-    'data-wait-look': chip.look || undefined,
-    style: {
-      display: 'grid', gridTemplateColumns: 'auto 1fr auto', columnGap: 8, alignItems: 'start', width: '100%',
-      textAlign: 'left', padding: '5px 8px', borderRadius: 8, border: '1px solid color-mix(in srgb, var(--border, #8884) 70%, transparent)',
-      background: 'color-mix(in srgb, var(--card, transparent) 70%, transparent)', color: 'var(--foreground, inherit)',
-      cursor: clickable ? 'pointer' : 'default', opacity: chip.stale ? 0.6 : 1, fontFamily: 'inherit'
-    },
-    children: [
-      jsx('span', {
-        className: chip.state === 'running' && m.status !== 'unknown' ? 'session-tasks-pulse' : undefined,
-        style: {
-          fontSize: 10.5, lineHeight: '16px', padding: '0 6px', borderRadius: 999, whiteSpace: 'nowrap', marginTop: 1,
-          color, border: `1px solid color-mix(in srgb, ${color} 55%, transparent)`, background: `color-mix(in srgb, ${color} 12%, transparent)`
-        },
-        'data-on-hub': m.onHub ? '' : undefined,
-        children: m.onHub ? `[H] ${m.status}` : m.status
-      }),
-      jsxs('span', {
-        style: { minWidth: 0, display: 'flex', flexDirection: 'column', gap: 1 },
-        children: [
-          jsx('span', {
-            style: { fontSize: 12, lineHeight: '16px', display: '-webkit-box', WebkitLineClamp: 2, WebkitBoxOrient: 'vertical', overflow: 'hidden' },
-            children: m.title
-          }),
-          m.wait && jsx('span', {
-            'data-session-task-wait': chip.look || 'waiting',
-            style: { fontSize: 11, lineHeight: '15px', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis', color: chip.look === 'stalled' ? color : undefined, opacity: chip.look === 'stalled' ? 1 : 0.7 },
-            children: m.wait
-          }),
-          jsx('span', {
-            'data-session-task-evidence': '',
-            style: { fontSize: 11, lineHeight: '15px', opacity: 0.7, overflowWrap: 'anywhere' },
-            children: `evidence: ${m.evidence}`
-          }),
-          (m.meta || m.note) && jsx('span', {
-            style: { fontSize: 11, lineHeight: '15px', opacity: 0.7, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' },
-            children: [m.meta, m.note].filter(Boolean).join(' — ')
-          })
-        ]
-      }),
-      jsxs('span', { style: { display: 'flex', alignItems: 'baseline', gap: 6 }, children: [
-      deliveryLook(chip.look) && renderWaitEta(chip.waitEta, now / 1000),
-      m.prUrl
-        ? jsx('a', {
-            href: m.prUrl, target: '_blank', rel: 'noreferrer', onClick: e => e.stopPropagation(),
-            style: { fontSize: 11, lineHeight: '16px', whiteSpace: 'nowrap', color: 'var(--accent, #3b82f6)' },
-            children: m.prLabel
-          })
-        : null] })
-    ]
-  })
-}
-
-/** The collapsed strip's one line: the count plus the most urgent card, so cards are readable without opening it. */
-export function progressSummary(chips) {
-  const base = `Agent progress (${chips.length}) — no decision required`
-  const top = (chips || []).find(c => c.kind === 'kanban')
-  const stalled = (chips || []).filter(c => c.kind === 'kanban' && c.look === 'stalled').length
-  const head = stalled ? `${base} · ${stalled} stalled` : base
-  return top ? `${head} · ${top.look === 'stalled' ? 'stalled' : top.state}: ${top.label}` : head
-}
-
-export function progressChips(chips, lookup = () => null) {
-  return (chips || []).filter(chip => {
-    if (chip.kind !== 'kanban') return true
-    const request = lookup({ gatewayId: chip.gatewayId || chip.gateway, profile: chip.profile, type: 'kanban', board: chip.board, id: chip.id })
-    // Retain genuine execution after authorization, not a second blocked decision chip.
-    return !request || ['running','ready','scheduled','review'].includes(chip.state)
-  })
-}
-
-const STYLE = `@keyframes session-tasks-pulse{0%,100%{opacity:1}50%{opacity:.35}}
-.session-tasks-pulse{animation:session-tasks-pulse 1.6s ease-in-out infinite}
-@media (prefers-reduced-motion: reduce){.session-tasks-pulse{animation:none}}`
-
 export default {
   id: ID,
   name: 'Session Tasks',
   register(ctx) {
-    if (typeof document !== 'undefined' && !document.getElementById(`${ID}-style`)) {
-      const el = document.createElement('style')
-      el.id = `${ID}-style`
-      el.textContent = STYLE
-      document.head.appendChild(el)
-    }
     // Never register a composer.top panel: session-panel is the sole session status panel.
     // Hosts with the fork's archive confirmation ask before archiving a chat
     // that still holds rented machines (Kanban tasks are core's own check).
@@ -1667,7 +1373,6 @@ export default {
       rpcEventTimer = null
       document.removeEventListener('visibilitychange', onVis)
       if (Object.getOwnPropertyDescriptor(window, '__sessionTasks')?.value === surface) {
-        document.getElementById(`${ID}-style`)?.remove()
         delete window.__sessionTasks
       }
       if (timer) clearInterval(timer)

@@ -500,18 +500,13 @@ test('gateway rows: one grid line each in a shared column grid, no Investigate c
   await ui.close()
 })
 
-test('the chip opens the runners popover, whatever other panels are loaded', async () => {
+test('the chip opens the runners popover', async () => {
   const ctx = ctxWith([fleet(), fleet(), fleet()])
   const ui = await mount(React.createElement(P.Runners, { ctx }))
-  let shown = 0
-  const onLanes = () => { shown += 1 }
-  window.addEventListener('hermes-show-lanes', onLanes)
   try {
     await ui.click(document.querySelector('[data-slot="runners-chip"]'))
     assert.ok(document.querySelector('[data-machine="worker-1"]'), 'runners popover is open')
-    assert.equal(shown, 0, 'the runners chip never opens the lanes panel')
   } finally {
-    window.removeEventListener('hermes-show-lanes', onLanes)
     await ui.close()
   }
 })

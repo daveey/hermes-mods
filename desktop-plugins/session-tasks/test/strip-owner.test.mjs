@@ -20,7 +20,7 @@ globalThis.stripHost = {
 }
 globalThis.document = { hidden: false, getElementById: () => true, addEventListener() {}, removeEventListener() {} }
 globalThis.window = {}
-const { default: plugin, Chip, refresh, sessionTaskChips, subscribeDecisionChanges } = await import('../plugin.js')
+const { default: plugin, openTaskChip, refresh, sessionTaskChips, subscribeDecisionChanges } = await import('../plugin.js')
 
 test('decision ownership changes survive producer load order and hot reload', () => {
   const target = new EventTarget()
@@ -78,21 +78,18 @@ test('snapshot resets across owner, profile, and stored session switches', async
   delete window.hermesDesktop
 })
 
-test('rendered chips disable unresolved owners and click only their captured route', () => {
+test('openTaskChip rejects unresolved owners and clicks only the captured route', () => {
   const row = { id: 't_same', status: 'running', board: 'bb' }
   const [known] = sessionTaskChips([row], { connectionId: 'A', profile: 'work' })
   const [unknown] = sessionTaskChips([{ ...row, profile: null }])
-  const disabled = Chip({ chip: unknown, now: Date.now() })
-  assert.equal(disabled.type, 'span')
-  assert.equal(disabled.props.onClick, undefined)
   const calls = []
   const open = (...args) => calls.push(args)
   open.supportsQualifiedOwners = true
   window.__hermesKanbanOpenTask = open
   window.__taskMentionsOpen = () => assert.fail('bare task mention')
-  const button = Chip({ chip: known, now: Date.now() })
-  assert.equal(button.type, 'button')
+  assert.equal(openTaskChip(unknown), false)
+  assert.deepEqual(calls, [])
   stripHost.state.focusedSessionOwner.value = { connectionId: 'B', profile: 'default' }
-  button.props.onClick()
+  assert.equal(openTaskChip(known), true)
   assert.deepEqual(calls, [['t_same', 'bb', 'A', 'work']])
 })

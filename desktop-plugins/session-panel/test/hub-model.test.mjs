@@ -164,15 +164,6 @@ test('aged parked board data keeps its status and age in the panel and task chip
   assert.equal(row.evidence_state, 'unknown')
   // e44ba1cb: a delivery wait keeps its wait_kind up to HISTORICAL_DELIVERY_S (360 s); this data is 2m old
   assert.equal(row.wait_kind, 'ci')
-  const tasks = await import('../../session-tasks/plugin.js')
-  window.__sessionPanel = { clockRow: m.clockRow }
-  const [chip] = tasks.withModelDisplay([{ kind: 'kanban', id: row.id, gateway: row.gateway,
-    profile: row.profile, board: row.board, state: 'scheduled', observations: [], title: 'Card' }], model, now)
-  assert.equal(chip.display.detail, m.clockRow(row, now).detail)
-  await paint(React.createElement(tasks.Chip, { chip, now: now * 1000 }))
-  assert.match(document.querySelector('[data-session-task]').title, /panel data 2m old/)
-  assert.doesNotMatch(document.querySelector('[data-session-task]').title, /status unknown/)
-  delete window.__sessionPanel
 })
 
 const cases = { ...publicCases, ...privateCases }
@@ -267,14 +258,6 @@ for (const age of [599, 600, 601, 6 * 86400]) {
   }
   assert.equal(model.header.status.presentation.stripe, 'waiting', 'stored canonical status remains truthful; backend attention wins')
   assert.equal(document.querySelectorAll('[data-choice-id]').length, 0)
-  const tasks = await import('../../session-tasks/plugin.js')
-  window.__sessionPanel = { clockRow: m.clockRow }
-  const [chip] = tasks.withModelDisplay([{ kind: 'kanban', id: row.id, gateway: row.gateway, profile: row.profile,
-    board: row.board, state: 'triage', observations: [], title: 'Owned triage' }], model, now)
-  assert.equal(chip.look, red ? 'triage' : 'agent-wait')
-  await paint(React.createElement(tasks.Chip, { chip, now: now * 1000 }))
-  assert.doesNotMatch(document.body.textContent, /Needs you|Needs your decision/)
-  delete window.__sessionPanel
  })
 }
 for (const age of [600, 601, 6 * 86400]) {
@@ -528,10 +511,9 @@ for (const state of ['dismissed', 'answered', 'withdrawn', 'open']) {
  })
 }
 const tasksEta = await import('../../session-tasks/plugin.js')
-test('ETA formatter matches both standalone plugins', () => {
+test('ETA formatter formats wait durations', () => {
  for (const [seconds, text] of [[30, '30s'], [720, '12m'], [12240, '3.4h'], [50400, '14h'], [172800, '2d'], [129600, '1.5d']]) {
   assert.equal(m.formatWaitDuration(seconds), text)
-  assert.equal(tasksEta.formatWaitDuration(seconds), text)
  }
 })
 for (const kind of ['ci', 'deploy', 'clock']) for (const state of ['normal', 'over', 'unknown']) {
@@ -559,28 +541,15 @@ for (const kind of ['ci', 'deploy', 'clock']) for (const state of ['normal', 'ov
   assert.equal(actions[0][1].target.id, row.id)
   await paint(m.renderModel(model, { now: now + 60 }))
   if (state === 'normal') assert.equal(document.querySelector('[data-eta-left]').textContent, '12m')
-  // An unread watch (core external_unknown: missed poll, job unread) keeps the producer's colour on the chip.
+  // An unread watch (core external_unknown: missed poll, job unread) keeps the producer's look on the chip data.
   for (const wait_state of ['external_unknown', 'external_running']) {
    const wait = {...row.wait_eta, wait_kind:kind, wait_state, waiting_on: kind === 'clock' ? 'the clock until 2026-11-24 14:30 UTC' : `${kind} example`}
    const [unread] = tasksEta.sessionTaskChips([{id:row.id, status:'scheduled', wait}])
    assert.equal(unread.look, kind === 'deploy' ? 'deploy' : 'delivery', wait_state)
-   assert.equal(tasksEta.chipColor(unread.look), kind === 'deploy' ? '#a371f7' : '#38bdf8', wait_state)
   }
-  const wait = {...row.wait_eta, wait_kind:kind, wait_state:'external_running', waiting_on: kind === 'clock' ? 'the clock until 2026-11-24 14:30 UTC' : `${kind} example`}
-  const [chip] = tasksEta.sessionTaskChips([{id:row.id, status:'scheduled', wait}])
-  assert.equal(chip.look, kind === 'deploy' ? 'deploy' : 'delivery')
-  assert.equal(tasksEta.chipColor(chip.look), kind === 'deploy' ? '#a371f7' : '#38bdf8')
-  assert.deepEqual(tasksEta.waitReadout(chip.waitEta, now), m.waitReadout({...row.wait_eta,wait_kind:kind}, now))
-  await paint(React.createElement(tasksEta.Chip, { chip, now: now * 1000 }))
-  assert.ok(document.querySelector('[data-chip-pip]') === null)
-  assert.equal(document.querySelector('[data-wait-eta]').dataset.waitEta, kind)
-  assert.equal(document.querySelector('[data-eta-left]').style.color, etaColor)
-  await paint(React.createElement(tasksEta.CardRow, {chip, now: now * 1000}))
-  assert.equal(document.querySelector('[data-wait-eta]').dataset.waitEta, kind)
-  assert.equal(document.querySelector('[data-eta-left]').style.color, etaColor)
  })
 }
-test('an unread hub-deploy watch (external_unknown) paints purple on the panel row, header, chip and card row', async () => {
+test('an unread hub-deploy watch (external_unknown) paints purple on the panel row and header', async () => {
   const { model, now, wait } = cases.eta_deploy_unread
   const row = model.sections.waiting[0]
   assert.equal(row.wait_kind, 'deploy')
@@ -594,17 +563,11 @@ test('an unread hub-deploy watch (external_unknown) paints purple on the panel r
   const [chip] = tasksEta.sessionTaskChips([{ id: row.id, status: 'scheduled', board: 'default', title: 'deploy wait', wait }])
   assert.equal(chip.look, 'deploy')
   assert.equal(chip.waitingOn, wait.waiting_on, 'the chip keeps the named prerequisite')
-  await paint(React.createElement(tasksEta.CardRow, { chip, now: now * 1000 }))
-  const card = document.querySelector('[data-session-task="kanban-row"]')
-  assert.equal(card.dataset.waitLook, 'deploy')
-  assert.equal(card.firstChild.style.color, 'rgb(163, 113, 247)')
-  assert.ok(card.textContent.includes(wait.waiting_on))
   // Controls: a down watch keeps the status colour; a CI park with an unread watch stays light blue.
   const [down] = tasksEta.sessionTaskChips([{ id: 't_down', status: 'scheduled', wait: { ...wait, wait_state: 'external_down' } }])
   assert.notEqual(down.look, 'deploy')
   const [ci] = tasksEta.sessionTaskChips([{ id: 't_ci', status: 'scheduled', wait: { ...wait, wait_kind: 'ci', waiting_on: 'ci run 1' } }])
   assert.equal(ci.look, 'delivery')
-  assert.equal(tasksEta.chipColor(ci.look), '#38bdf8')
 })
 test('ordinary waits and stale/blocked chip controls keep pips', async () => {
  const model = structuredClone(cases.eta_ci_normal.model)
@@ -612,12 +575,6 @@ test('ordinary waits and stale/blocked chip controls keep pips', async () => {
  await paint(m.renderModel(model))
  assert.ok(document.querySelector('[data-row-pip]'))
  assert.ok(document.querySelector('[data-wait-eta]') === null)
- for (const status of ['blocked','running']) {
-  const [chip] = tasksEta.sessionTaskChips([{id:'t_control',status,wait:{wait_state:'external_running',waiting_on:'ci example',waited_since:1,expected_s:50}}])
-  await paint(React.createElement(tasksEta.Chip,{chip,now:100000}))
-  assert.ok(document.querySelector('[data-chip-pip]'))
-  assert.ok(document.querySelector('[data-wait-eta]') === null)
- }
  const [stale] = tasksEta.sessionTaskChips([{id:'t_stale',status:'scheduled',stale:true,wait:{wait_state:'external_running',waiting_on:'the clock until tomorrow',waited_since:1,expected_s:50}}])
  // A stale scheduled card keeps its last-known delivery colour (the panel row's `last_wait_kind`), never its ETA.
  assert.equal(stale.look,'delivery')
