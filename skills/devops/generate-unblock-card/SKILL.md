@@ -87,6 +87,7 @@ Load [session-status-panel](../session-status-panel/SKILL.md) for the PanelModel
 - **Acceptance already met:** If the card's acceptance includes an `"or document the hold/gap with evidence"` branch and no money/permission/safety limit changes, record the evidence and `kanban_complete` instead of asking.
 - **No agent-owned replans:** Do not ask David to choose between "give up unmet" and "try another approach" inside the same budget/limits — replan on the card, get an independent review, and continue. Ask only when spend, permissions, safety, or acceptance thresholds must change.
 - **Ask once:** Do not re-file a withdrawn or answered ask.
+- **`resolved_check` runs on the card's home dispatcher host (usually hermes-hub), not on your worker.** Write it as a direct local command; never wrap it in `hub-admin`/`ssh hermes-hub` (worker-only routes: on the hub they fail every time, so the card stays red after David finishes). Never key it on a tmux pane that holds the result only for a fixed time; check the durable end state (e.g. the credential row, a file) instead.
 
 ## Cold-read checklist
 - [ ] `try-to-unblock` reached rung g; CI/PR/timer/card waits used `kanban_wait` / `kanban_depend_on` instead.
