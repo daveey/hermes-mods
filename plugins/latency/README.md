@@ -384,22 +384,24 @@ so a later successful delivery repairs cumulative totals without new observation
 A crash or lock failure between Ledger admission and aggregation may lose an
 observation; export is best-effort, not an atomic delivery/outbox guarantee.
 
-**Per-store/churn budget:** at most **53 lifetime logical label sets** across
-both arrival metric names, including all host labels, and **1,325 arrival histogram
-physical series** (53 x 25). Two receiver-visible drop gauges plus an independent reserved
-273 canonical series give **1,600 physical series total per database**. Neither
-stream can consume the other's allocation. A fixture domain of 17 metric/stage
-names x 3 hosts = 51 labelsets fits with two spare. This is NOT a measured fleet
-inventory: the parent must inventory all stage, metric, component and host labels
-before enabling. New labelsets use lifetime first-come admission; duration spread
-within admitted labelsets cannot consume more capacity. A 54th labelset is a visible `cap` drop.
+**Per-store/churn budget:** **52 lifetime logical label sets**, partitioned into
+**40 latency rows and 12 stage rows** (four stages x three stable host labels).
+Latency-name churn cannot consume the stage reservation. At 25 physical series
+per row, 1,300 histogram series + four loss gauges + 273 canonical series =
+**1,577 physical series per database**, with 23 unused headroom under 1,600.
+The allocations never borrow from each other. New names/hosts beyond either
+allocation are visible cap losses; neither the full shipped latency registry
+across three hosts nor arbitrary dynamic tool names are promised lossless.
+A 13-latency/four-stage x three-host fixture fits in 51 rows, not a measured
+fleet inventory. The parent must inventory origins and host labels. Admission
+is lifetime first-come within each partition; no eviction or origin reset.
 
 **Fixed grid, no adaptive scale.** Every labelset uses one immutable OTLP
 **exponentialHistogram** grid: cumulative temporality, **scale 0** (factor-2
-buckets), positive buckets `(2^k, 2^(k+1)]` for `k = -10..11` (22 buckets,
-~0.98 ms to 4096 s) and `zero_threshold = 2^-10`. Exact zero and every value at
+buckets), positive buckets `(2^k, 2^(k+1)]` for `k = -8..13` (22 buckets,
+~3.91 ms to 16384 s) and `zero_threshold = 2^-8`. Exact zero and every value at
 or below the threshold are counted in the zero bucket, which the wire declares
-via `zeroThreshold`; their sum is still exact. Values above **4096 s** (and
+via `zeroThreshold`; their sum is still exact. Values above **16384 s** (and
 negative/non-finite values and sum overflow) are **not** histogram members: they
 increment `drops.range`, never clamp into a bucket. `hermes_latency_seconds` and
 `hermes_turn_stage_seconds` therefore always show every admitted labelset with
@@ -415,15 +417,15 @@ of store origins before making a fleet-wide budget claim.
 
 **Quantile quality is deliberately coarse:** factor-2 buckets with linear
 interpolation. Measured on 200,000 lognormal (sigma 1.2) observations over 51
-labelsets, worst p50/p90 error vs the exact population was 15.6% (test ceiling
-25%). A degenerate point mass inside one bucket can be off by up to +90% at p90
+labelsets, tests report p50/p90 error against that exact population (fixture-only
+ceiling 25%, not a universal accuracy promise). A degenerate point mass inside one bucket can be off by up to +90% at p90
 (1.9x the bucket floor). Use the canonical Ledger gauges for exact quantiles.
-Quantiles at or below 1 ms report as the zero bucket.
+Quantiles at or below 3.91 ms report as the zero bucket.
 
 **Legacy state is refused, never rewritten.** The metadata key is still named
-`otlp.histogram.v3`, but the payload now carries `version: 4`. Unversioned state
-(the sparse scale-5 generation) raises `LegacyHistogramState`; the exporter treats
-that as lossy (no export) and the store transaction rolls back, so the old origin,
+`otlp.histogram.v3`, but the payload now carries `version: 5`. Unversioned scale-5
+state and experimental version-4 state are refused before replay claims, with a
+warning. Direct aggregation raises `LegacyHistogramState` and rolls back; the old origin,
 counters, buckets and drop totals are preserved untouched. There is no automatic
 delete/reset/migration. Keep export disabled for such a store until an independently
 reviewed, receiver-budgeted compatibility procedure exists. Archiving/deleting the
@@ -433,17 +435,21 @@ Preserve metadata during backups/migrations. Deleting it creates a new resource
 UUID and counter generation.
 
 Dropped observations are visible in persisted `otlp.histogram.v3` metadata:
-`drops.range` counts invalid/non-finite/negative/over-4096s observations and
+`drops.range` counts invalid/non-finite/negative/over-16384s observations and
 sum overflow; `drops.cap` counts new-labelset admission failures.
 Drops do not change count/sum/buckets. Cumulative gauges
 `hermes_latency_histogram_range_drops` and `hermes_latency_histogram_cap_drops`
-export these losses in every independently lossy chunk and empty tick, with the same origin.
+export global losses in every independently lossy chunk and empty tick. Separate
+`hermes_turn_stage_histogram_range_drops` / `hermes_turn_stage_histogram_cap_drops`
+count only stage losses; the stage panel uses those, so unrelated latency losses
+cannot hide clean stages. `increase_pure`, not ordinary `increase`, is mandatory
+on this receiver to retain a first nonzero loss value or loss after a delivery gap.
 The gauges are lifetime-cumulative: do NOT gate the whole origin on `== 0`, which
 hides every healthy labelset forever after one stray over-domain value. Show the
 histograms only with explicit loss context, or hide only affected windows using
-`increase(...drops[15m]) == 0` (missing status remains unknown), e.g.
-`increase(hermes_latency_histogram_range_drops[1h])` and
-`increase(hermes_latency_histogram_cap_drops[1h])` over the displayed window
+`increase_pure(...drops[15m]) == 0` (missing status remains unknown), e.g.
+`increase_pure(hermes_latency_histogram_range_drops[1h])` and
+`increase_pure(hermes_latency_histogram_cap_drops[1h])` over the displayed window
 (non-zero means the window's population omitted that many observations); a
 missing gauge means unknown. Never assert Ledger parity
 from the arrival stream, even when these gauges are zero; delivery can still fail.
@@ -517,9 +523,13 @@ no retry; the next complete recomputation repairs them. Backdated windows are
 rejected without changing origin/state; delivery timestamps are monotonic.
 A forward jump over one hour is quarantined: publish complete=0 at a delivery
 timestamp capped to the previous timestamp +60s, retain the previous end, log
-`canonical clock leap quarantined`, and persist a candidate only. One isolated
-24h spike therefore cannot poison 1,439 subsequent minutes. After real long idle,
-a second end within 180s of the candidate confirms it and resumes the same origin.
+`canonical clock leap quarantined`. Consecutive wall-clock values are not
+confirmation: long idle requires elapsed monotonic time from the same host.
+One or several 24h spikes cannot poison 1,439 subsequent minutes. Short forward
+steps up to the one-hour tolerance can still suppress subsequent earlier windows
+for at most that tolerance; backwards/future refusals are logged. A long gap
+across reboot/host change without a monotonic witness fails closed; no origin
+reset or automatic trust of an unverified new wall clock is authorized.
 This is bounded anomaly detection, not clock synchronization: two sustained wrong
 ticks can confirm an incorrect clock. Receiver gates also require end <= time()+60.
 Legacy canonical state with nonempty retired bucket admissions or over 90 names is

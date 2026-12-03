@@ -118,8 +118,8 @@ class CanonicalReceiver(unittest.TestCase):
             with urllib.request.urlopen(base + '/internal/force_flush') as response:
                 response.read()
             gate = ('hermes_turn_stage_seconds_bucket'
-                    ' and on(service_instance_id) (increase(hermes_latency_histogram_cap_drops[15m]) == 0)'
-                    ' and on(service_instance_id) (increase(hermes_latency_histogram_range_drops[15m]) == 0)')
+                    ' and on(service_instance_id) (increase_pure(hermes_turn_stage_histogram_cap_drops[15m]) == 0)'
+                    ' and on(service_instance_id) (increase_pure(hermes_turn_stage_histogram_range_drops[15m]) == 0)')
             self.assertEqual(query(base, gate, now - 1100), [])
             self.assertTrue(query(base, gate, now + 1))
             self.assertEqual(json.loads(raw)['drops']['range'], 1)

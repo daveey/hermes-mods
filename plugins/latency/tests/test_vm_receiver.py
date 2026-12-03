@@ -70,7 +70,7 @@ class Receiver(unittest.TestCase):
                             with urllib.request.urlopen(request, timeout=2) as response:
                                 self.assertEqual(response.status, 200)
                     assert raw is not None
-                    self.assertEqual(json.loads(raw)['drops'], {'range': 0, 'cap': 0})
+                    self.assertEqual(json.loads(raw)['drops'], {'range': 0, 'cap': 0, 'stage_range': 0, 'stage_cap': 0})
                 # Flush receiver's in-memory insert buffer, not a fleet polling loop.
                 with urllib.request.urlopen(base + '/internal/force_flush') as response:
                     response.read()

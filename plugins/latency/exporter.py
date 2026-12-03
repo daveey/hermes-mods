@@ -6,6 +6,7 @@ Spans go to ``latency.otlp_export_url``; histogram metrics go to the sibling
 sent as ``Authorization: Bearer``; the token is never logged or cached.
 """
 import json
+import logging
 import os
 import queue
 import re
@@ -21,6 +22,7 @@ CHUNK_TARGET = 200 * 1024
 MAX_TOKEN_BYTES = 4096
 # Shared state is best effort: opening it may not wait for another writer.
 STATE_TIMEOUT = 0.25
+_LOG = logging.getLogger(__name__)
 _TOKEN = re.compile(r'[\x21-\x7e]{1,2048}\Z')
 
 _queue = queue.Queue(maxsize=32)
@@ -299,6 +301,11 @@ def export_accepted(store, samples=(), turns=()):
         if path:
             from .store import Store
             aggregation = Store(path, timeout=STATE_TIMEOUT)
+        from . import histogram
+        persisted = aggregation.meta_get(histogram.METADATA_NAME)
+        if persisted is not None and persisted.get('version') != histogram.VERSION:
+            _LOG.warning('legacy histogram export refused before replay claims; state preserved')
+            return False
         samples = aggregation.claim_export_samples(samples)
         observed = []
         if turns:

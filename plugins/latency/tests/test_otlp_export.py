@@ -271,7 +271,7 @@ class Metrics(ExporterBase):
         self.assertAlmostEqual(point['sum'], 0.623, places=6)
         self.assertEqual(sum(map(int, point['positive']['bucketCounts'])), 2)
         self.assertEqual(point['scale'], 0)
-        self.assertEqual(point['zeroThreshold'], 2.0 ** -10)
+        self.assertEqual(point['zeroThreshold'], 2.0 ** -8)
 
     def test_accepted_list_excludes_ignored_identities(self):
         store_module = importlib.import_module(api.pkg().__name__+'.store')
@@ -303,15 +303,15 @@ class Metrics(ExporterBase):
                         for i in range(1000)]
         snapshot = store.observe_export_histograms(observations)
         gauges = set(dict(histogram.DROP_GAUGES).values())
-        self.assertEqual(len([n for n, _ in snapshot[1] if n not in gauges]), histogram.MAX_SERIES)
-        self.assertEqual(histogram.PHYSICAL_SERIES, 1325)
+        self.assertEqual(len([n for n, _ in snapshot[1] if n not in gauges]), histogram.LATENCY_SERIES)
+        self.assertEqual(histogram.PHYSICAL_SERIES, 1323)
         payloads = list(self.exporter._payloads(snapshot))
         self.assertGreaterEqual(len(payloads), 1)
         self.assertTrue(all(len(p) <= self.exporter.MAX_PAYLOAD for p in payloads))
         # Reopening the same DB does not admit churn labels after saturation.
         again = store_module.Store(store.path).observe_export_histograms(observations)
         self.assertEqual(again[0], snapshot[0])
-        self.assertEqual(len([n for n, _ in again[1] if n not in gauges]), histogram.MAX_SERIES)
+        self.assertEqual(len([n for n, _ in again[1] if n not in gauges]), histogram.LATENCY_SERIES)
         self.assertEqual({p['count'] for n, p in again[1] if n not in gauges}, {'2'})
 
     def test_percentiles_within_documented_coarse_bound_of_ledger(self):
