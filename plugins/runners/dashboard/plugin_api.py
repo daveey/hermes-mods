@@ -407,7 +407,7 @@ def _aurora_cp_gateway_section(fleet, now_ms):
     me = cp['normalize_gateway'](host)
     leases = []
     try:
-        for card in cp['list_cards'](base_url, token, status='in_progress', limit=500, timeout=5.0):
+        for card in cp['list_cards'](base_url, token, status='running', limit=500, timeout=5.0):
             holder = card.get('worker_id') or card.get('lease_holder') or (card.get('metadata') or {}).get('worker_id')
             if not holder:
                 continue
