@@ -90,6 +90,59 @@ def handoffs_dir(home: Optional[Path] = None) -> Path:
     return store_dir(home) / "handoffs"
 
 
+def metrics_path(home: Optional[Path] = None) -> Path:
+    return store_dir(home) / "metrics.json"
+
+
+def _load_metrics(path: Path) -> dict[str, Any]:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _record_rotate_metrics(
+    home: Optional[Path] = None,
+    *,
+    prestage_sid: str = "",
+    rotate_sid: str = "",
+    saved_tokens: int = 0,
+) -> None:
+    """Update durable low-overhead telemetry rollup in ~/.hermes/session-rotate/metrics.json."""
+    path = metrics_path(home)
+    with _LEDGER_LOCK:
+        m = _load_metrics(path)
+        m["handoffs_prestaged_total"] = int(m.get("handoffs_prestaged_total") or 0) + (1 if prestage_sid else 0)
+        m["rotations_total"] = int(m.get("rotations_total") or 0) + (1 if rotate_sid else 0)
+        m["rotation_tokens_saved_total"] = int(m.get("rotation_tokens_saved_total") or 0) + max(0, int(saved_tokens or 0))
+        per = m.get("per_session")
+        if not isinstance(per, dict):
+            per = {}
+        sid = prestage_sid or rotate_sid
+        if sid:
+            entry = per.get(sid) if isinstance(per.get(sid), dict) else {}
+            entry["hits"] = int(entry.get("hits") or 0) + 1
+            if rotate_sid:
+                entry["rotations"] = int(entry.get("rotations") or 0) + 1
+                entry["tokens_saved"] = int(entry.get("tokens_saved") or 0) + max(0, int(saved_tokens or 0))
+            if prestage_sid:
+                entry["prestaged"] = int(entry.get("prestaged") or 0) + 1
+            entry["at"] = int(time.time())
+            per[sid] = entry
+            if len(per) > 500:
+                oldest = sorted(per.items(), key=lambda kv: int((kv[1] or {}).get("at") or 0))
+                for k, _ in oldest[: len(per) - 500]:
+                    per.pop(k, None)
+        hits_list = [int(v.get("hits") or 0) for v in per.values() if isinstance(v, dict) and int(v.get("hits") or 0) > 0]
+        m["per_session"] = per
+        m["sessions_affected"] = len(hits_list)
+        m["session_hits_max"] = max(hits_list) if hits_list else 0
+        m["session_hits_avg"] = round(sum(hits_list) / len(hits_list), 2) if hits_list else 0.0
+        m["updated_at"] = int(time.time())
+        _atomic_write_text(path, json.dumps(m, indent=2, ensure_ascii=False) + "\n")
+
+
 def ledger_path(home: Optional[Path] = None) -> Path:
     return store_dir(home) / "rotated.json"
 
@@ -1329,6 +1382,7 @@ def stage_handoff(
     meta_path, md_path = handoff_paths(session_id, home=home)
     _atomic_write_text(md_path, brief + "\n")
     _atomic_write_text(meta_path, json.dumps(record, indent=2, ensure_ascii=False) + "\n")
+    _record_rotate_metrics(home, prestage_sid=session_id)
     return record
 
 
@@ -1353,9 +1407,14 @@ def record_rotated(
     profile: str = "default",
     title: str = "",
     home: Optional[Path] = None,
+    saved_tokens: int = 0,
 ) -> str:
     prof = (profile or "default").strip() or "default"
     ref = f"@session:{prof}/{child_session_id}"
+    eff_saved = int(saved_tokens or 0)
+    if eff_saved <= 0:
+        staged = read_staged_handoff(parent_id, home=home)
+        eff_saved = int((staged or {}).get("prompt_tokens") or 0)
     path = ledger_path(home)
     with _LEDGER_LOCK:
         data = _load_ledger(path)
@@ -1371,6 +1430,7 @@ def record_rotated(
             for k, _ in oldest[: len(data) - ROTATED_KEEP]:
                 data.pop(k, None)
         _save_ledger(path, data)
+    _record_rotate_metrics(home, rotate_sid=parent_id, saved_tokens=eff_saved)
     return ref
 
 
