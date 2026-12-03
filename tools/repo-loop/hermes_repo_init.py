@@ -519,6 +519,23 @@ def _detect_subsystems(repo: Path, fast_check: str) -> list[dict[str, Any]]:
     return [{"name": name, "paths": [f"{name}/**"], "fast_check": fast_check} for name in found_names]
 
 
+def _unescape_yaml_inline_scalar(raw: str) -> str:
+    s = raw.strip()
+    if len(s) >= 2 and s[0] == "'" and s[-1] == "'":
+        return s[1:-1].replace("''", "'").strip()
+    if len(s) >= 2 and s[0] == '"' and s[-1] == '"':
+        try:
+            return str(json.loads(s)).strip()
+        except ValueError:
+            return s[1:-1].strip()
+    return s
+
+
+def _is_nonroot_workdir(val: str) -> bool:
+    cleaned = _unescape_yaml_inline_scalar(val)
+    return bool(cleaned and cleaned not in {".", "./"})
+
+
 def _scan_workflows(repo: Path) -> dict[str, Any]:
     wf_dir = repo / ".github" / "workflows"
     workflows: list[str] = []
@@ -528,12 +545,14 @@ def _scan_workflows(repo: Path) -> dict[str, Any]:
         return {"files": workflows, "commands": ci_commands, "uses_merge_queue": False}
 
     cmd_patterns = re.compile(
-        r"^(?:[\w./\"'$-]+\s+)?"
+        r"^(?:[\w./\"'$-]+=[^\s]+\s+)*"
         r"(?:pytest|python3?\s+-m\s+(?:pytest|unittest)|uv\s+run\s+pytest|"
         r"(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?(?:test|check|lint|typecheck|build)|"
         r"cargo\s+(?:test|check|clippy)|go\s+test|swift\s+test|xcodebuild|"
         r"(?:\./)?scripts/test-all)\b.*"
     )
+    stateful_shell_prefix = re.compile(r"^(?:cd|pushd|popd|source|\.|export|eval|conda|pyenv|nvm)\b")
+
     for wf in sorted(list(wf_dir.glob("*.yml")) + list(wf_dir.glob("*.yaml"))):
         workflows.append(wf.relative_to(repo).as_posix())
         try:
@@ -542,24 +561,90 @@ def _scan_workflows(repo: Path) -> dict[str, Any]:
             continue
         if re.search(r"^\s*merge_group\s*:", text, re.M):
             uses_merge_queue = True
-        for raw_line in text.splitlines():
+
+        # Track job/workflow-level defaults.run.working-directory and step-level working-directory + multiline run blocks
+        lines = text.splitlines()
+        in_steps = False
+        steps_indent = 0
+        job_has_nonroot_workdir = False
+        step_has_nonroot_workdir = False
+        step_candidates: list[str] = []
+        in_run_block = False
+        run_block_indent = 0
+        run_block_tainted = False
+
+        def flush_step() -> None:
+            nonlocal step_has_nonroot_workdir, step_candidates
+            if not job_has_nonroot_workdir and not step_has_nonroot_workdir:
+                for cand in step_candidates:
+                    if cmd_patterns.match(cand) and cand not in ci_commands:
+                        ci_commands.append(cand)
+            step_has_nonroot_workdir = False
+            step_candidates = []
+
+        for raw_line in lines:
             stripped = raw_line.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            indent = len(raw_line) - len(raw_line.lstrip(" "))
+
+            if in_run_block:
+                if indent > run_block_indent:
+                    if not run_block_tainted:
+                        if "${{" in stripped or stateful_shell_prefix.match(stripped) or "&&" in stripped or ";" in stripped:
+                            run_block_tainted = True
+                        elif cmd_patterns.match(stripped):
+                            step_candidates.append(stripped)
+                    continue
+                in_run_block = False
+                run_block_tainted = False
+
+            if in_steps and indent < steps_indent:
+                flush_step()
+                in_steps = False
+
+            # Top-level job key reset (typically indent == 2 under jobs:)
+            if indent <= 2 and stripped.endswith(":") and not stripped.startswith("-"):
+                flush_step()
+                in_steps = False
+                if stripped != "defaults:":
+                    job_has_nonroot_workdir = False
+
+            m_wd = re.match(r"^(?:-\s+)?working-directory\s*:\s*(.*)$", stripped)
+            if m_wd:
+                if _is_nonroot_workdir(m_wd.group(1)):
+                    if in_steps:
+                        step_has_nonroot_workdir = True
+                    else:
+                        job_has_nonroot_workdir = True
+                continue
+
+            if stripped == "steps:":
+                flush_step()
+                in_steps = True
+                steps_indent = indent + 1
+                continue
+
+            if in_steps and raw_line.lstrip(" ").startswith("- ") and indent >= steps_indent - 1:
+                flush_step()
+                steps_indent = indent
+
             m_run = re.match(r"^(?:-\s+)?run\s*:\s*(.*)$", stripped)
             if m_run:
-                stripped = m_run.group(1).strip()
-                if stripped in {"", "|", ">", "|-", ">-", "|+", ">+"}:
+                rhs = m_run.group(1).strip()
+                if rhs in {"|", ">", "|-", ">-", "|+", ">+"} or rhs == "":
+                    in_run_block = True
+                    run_block_indent = indent
+                    run_block_tainted = False
                     continue
-                if len(stripped) >= 2 and stripped[0] == "'" and stripped[-1] == "'":
-                    stripped = stripped[1:-1].replace("''", "'").strip()
-                elif len(stripped) >= 2 and stripped[0] == '"' and stripped[-1] == '"':
-                    try:
-                        stripped = str(json.loads(stripped)).strip()
-                    except ValueError:
-                        stripped = stripped[1:-1].strip()
-            if "${{" in stripped or stripped.startswith("#"):
-                continue
-            if cmd_patterns.match(stripped) and stripped not in ci_commands:
-                ci_commands.append(stripped)
+                unquoted = _unescape_yaml_inline_scalar(rhs)
+                if "${{" not in unquoted and not stateful_shell_prefix.match(unquoted) and "&&" not in unquoted and ";" not in unquoted:
+                    if in_steps:
+                        step_candidates.append(unquoted)
+                    elif not job_has_nonroot_workdir and cmd_patterns.match(unquoted) and unquoted not in ci_commands:
+                        ci_commands.append(unquoted)
+        flush_step()
+
     return {
         "files": workflows,
         "commands": ci_commands[:8],
@@ -1077,8 +1162,19 @@ def run_init(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
     return 0, result
 
 
-def _fetch_branch_isolated(repo_path: Path, branch_name: str, *, timeout: int = 10) -> str | None:
-    """Fetch origin's branch into a unique temporary ref so concurrent takeovers never race on FETCH_HEAD."""
+def _fetch_branch_isolated(
+    repo_path: Path,
+    branch_name: str,
+    *,
+    timeout: int = 10,
+) -> tuple[str, str | None, str | None]:
+    """Fetch origin's branch into a unique temporary ref so concurrent takeovers never race on FETCH_HEAD.
+
+    Returns ``(status, commit_sha, error_detail)`` where ``status`` is one of:
+    - ``"fetched"``: remote branch existed and resolved to ``commit_sha``
+    - ``"missing"``: origin was reachable and confirmed ``refs/heads/<branch_name>`` does not exist
+    - ``"error"``: transport, authentication, timeout, or repository error
+    """
     import uuid
 
     tmp_ref = f"refs/hermes-takeover/{uuid.uuid4().hex}"
@@ -1094,49 +1190,63 @@ def _fetch_branch_isolated(repo_path: Path, branch_name: str, *, timeout: int = 
             timeout=timeout,
         )
         if fetch_res.returncode != 0:
-            return None
+            err_txt = (fetch_res.stderr or fetch_res.stdout or "").strip()
+            low = err_txt.lower()
+            if "couldn't find remote ref" in low or "no such remote ref" in low:
+                return "missing", None, None
+            return "error", None, err_txt or f"git fetch exited {fetch_res.returncode}"
         rev = _git(repo_path, "rev-parse", "--verify", f"{tmp_ref}^{{commit}}", timeout=5)
         if rev.returncode == 0 and rev.stdout.strip():
-            return rev.stdout.strip()
-        return None
+            return "fetched", rev.stdout.strip(), None
+        return "error", None, f"fetched {branch_name!r} into {tmp_ref} but rev-parse failed"
     finally:
         _git(repo_path, "update-ref", "-d", tmp_ref, timeout=5)
 
 
-def _resolve_takeover_commit(repo_path: Path, branch: str | None, card_id: str) -> tuple[str, str | None]:
+def _resolve_takeover_commit(
+    repo_path: Path,
+    branch: str | None,
+    card_id: str,
+) -> tuple[str, str | None, dict[str, Any]]:
     has_origin = _git(repo_path, "remote", "get-url", "origin", timeout=5).returncode == 0
 
     if branch:
         clean_branch = validate_branch_name(branch, repo_path)
         if has_origin:
-            fetched_sha = _fetch_branch_isolated(repo_path, clean_branch, timeout=10)
-            if fetched_sha:
-                return fetched_sha, clean_branch
+            f_status, fetched_sha, f_err = _fetch_branch_isolated(repo_path, clean_branch, timeout=10)
+            if f_status == "fetched" and fetched_sha:
+                return fetched_sha, clean_branch, {}
+            if f_status == "error":
+                raise RuntimeError(f"Failed to fetch branch {clean_branch!r} from origin: {f_err}")
         for candidate_ref in (
-            f"refs/remotes/origin/{clean_branch}^{{commit}}",
             f"refs/heads/{clean_branch}^{{commit}}",
+            f"refs/remotes/origin/{clean_branch}^{{commit}}",
             f"{clean_branch}^{{commit}}",
         ):
             rev = _git(repo_path, "rev-parse", "--verify", candidate_ref, timeout=5)
             if rev.returncode == 0 and rev.stdout.strip():
-                return rev.stdout.strip(), clean_branch
+                meta: dict[str, Any] = {"used_local_ref": True} if has_origin else {}
+                return rev.stdout.strip(), clean_branch, meta
         raise RuntimeError(f"Branch {clean_branch!r} not found on origin or locally in {repo_path}")
 
-    # No explicit --branch provided: try wip/<card_id> first, then fall back to default branch / HEAD.
+    # No explicit --branch provided: try wip/<card_id> first; only fall back when wip/<card_id> is genuinely absent.
     inferred_wip = f"wip/{card_id}"
     if has_origin:
-        fetched_wip = _fetch_branch_isolated(repo_path, inferred_wip, timeout=10)
-        if fetched_wip:
-            return fetched_wip, inferred_wip
-    for wip_ref in (f"refs/remotes/origin/{inferred_wip}^{{commit}}", f"refs/heads/{inferred_wip}^{{commit}}"):
+        f_status, fetched_wip, f_err = _fetch_branch_isolated(repo_path, inferred_wip, timeout=10)
+        if f_status == "fetched" and fetched_wip:
+            return fetched_wip, inferred_wip, {}
+        if f_status == "error":
+            raise RuntimeError(f"Failed to fetch {inferred_wip!r} from origin: {f_err}")
+    for wip_ref in (f"refs/heads/{inferred_wip}^{{commit}}", f"refs/remotes/origin/{inferred_wip}^{{commit}}"):
         rev = _git(repo_path, "rev-parse", "--verify", wip_ref, timeout=5)
         if rev.returncode == 0 and rev.stdout.strip():
-            return rev.stdout.strip(), inferred_wip
+            meta = {"used_local_ref": True} if has_origin else {}
+            return rev.stdout.strip(), inferred_wip, meta
 
     for fallback_ref in ("refs/remotes/origin/HEAD^{commit}", "refs/remotes/origin/main^{commit}", "HEAD^{commit}"):
         rev = _git(repo_path, "rev-parse", "--verify", fallback_ref, timeout=5)
         if rev.returncode == 0 and rev.stdout.strip():
-            return rev.stdout.strip(), None
+            return rev.stdout.strip(), None, {"fallback_to_base": True}
     raise RuntimeError(f"Unable to resolve any commit in {repo_path}")
 
 
@@ -1190,7 +1300,7 @@ def run_takeover(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
         }
 
     try:
-        target_sha, resolved_branch = _resolve_takeover_commit(repo_path, args.branch, card_id)
+        target_sha, resolved_branch, resolve_meta = _resolve_takeover_commit(repo_path, args.branch, card_id)
     except (ValueError, RuntimeError) as exc:
         return 1, {
             "ok": False,
@@ -1263,6 +1373,7 @@ def run_takeover(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
                 "worktree_path": str(wt_path),
                 "branch": resolved_branch,
                 "head_sha": head_sha,
+                **resolve_meta,
             }
             if is_dirty and not args.force:
                 out["preserved_dirty_worktree"] = True
@@ -1300,6 +1411,7 @@ def run_takeover(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
         "worktree_path": str(wt_path),
         "branch": resolved_branch,
         "head_sha": head_sha,
+        **resolve_meta,
     }
 
 

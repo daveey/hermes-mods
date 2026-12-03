@@ -600,7 +600,7 @@ class HermesRepoInitTests(unittest.TestCase):
         wf_dir = cred_repo / ".github" / "workflows"
         wf_dir.mkdir(parents=True)
         (wf_dir / "ci.yml").write_text(
-            "name: ci\non: [push]\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - run: 'pytest -k ''not slow'''\n",
+            "name: ci\non: [push]\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - name: Subdir step skipped\n        working-directory: frontend\n        run: npm test\n      - name: Cd block skipped\n        run: |\n          cd frontend\n          npm run check\n      - run: 'pytest -k ''not slow'''\n",
             encoding="utf-8",
         )
         r_init_cred = self._run_cli("init", "--repo", str(cred_repo), "--json")
@@ -612,7 +612,25 @@ class HermesRepoInitTests(unittest.TestCase):
         self.assertNotIn("PLACEHOLDER_CRED", manifest_txt)
         self.assertNotIn("PLACEHOLDER_CRED", project_notes_txt)
         self.assertIn("https://example.invalid/org/cred-wf-repo.git", manifest_txt)
-        self.assertIn("pytest -k 'not slow'", json.loads(r_init_cred.stdout)["detected"]["ci_commands"])
+        detected_ci_cmds = json.loads(r_init_cred.stdout)["detected"]["ci_commands"]
+        self.assertEqual(detected_ci_cmds, ["pytest -k 'not slow'"])
+
+        # 5. Takeover fails closed when origin fetch encounters transport/repository errors instead of returning stale local refs
+        _git(repo, "remote", "set-url", "origin", str(self.tmp / "nonexistent-origin-bare.git"))
+        r_broken_origin = self._run_cli(
+            "takeover",
+            "--card-id",
+            "t_broken_origin",
+            "--repo",
+            str(repo),
+            "--worktree-root",
+            str(self.tmp / "_wt_broken"),
+            "--json",
+        )
+        self.assertNotEqual(r_broken_origin.returncode, 0)
+        broken_payload = json.loads(r_broken_origin.stdout)
+        self.assertFalse(broken_payload["ok"])
+        self.assertIn("Failed to fetch", broken_payload["error"])
 
 
 if __name__ == "__main__":
