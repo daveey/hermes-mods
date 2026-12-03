@@ -67,38 +67,6 @@ def _block(gate, hr, session="s1"):
                               args={"kind": "needs_input", "reason": "see human_request", "human_request": hr})
 
 
-def test_ci_cost_request_is_held_without_a_model_call(gate, tmp_path):
-    r = _block(gate, CI_COST_REQUEST)
-    assert r and r["action"] == "block"
-    assert gate.LLM.seen == []  # deterministic: held before the judge
-    assert "replan" in r["message"].lower()
-    assert "spend, permission, acceptance" in r["message"]
-    assert "class:deep" in r["message"]
-    assert "claude-opus" not in r["message"] and "pinned to" not in r["message"]
-    held = _events(tmp_path, "replan_hold")
-    assert held and held[0]["tool"] == "kanban_block"
-
-
-def test_ci_cost_request_is_held_in_a_kanban_worker(gate, monkeypatch):
-    monkeypatch.setenv("HERMES_KANBAN_TASK", "t_c21c170e")  # the real path: the worker files the block
-    r = _block(gate, CI_COST_REQUEST)
-    assert r and r["action"] == "block" and "replan" in r["message"].lower()
-
-
-def test_ci_cost_blocked_card_creation_is_held(gate):
-    gate.LOG.add("s1", "terminal", "ledger check", CI_COST_REQUEST["evidence"])
-    gate.LLM = llm_returning([("ok", "a choice between options")])
-    r = gate.pre_tool_call(tool_name="kanban_create", session_id="s1", args={
-        "title": "CI cost: decide end vs redesign", "initial_status": "blocked", "human_request": CI_COST_REQUEST})
-    assert r and r["action"] == "block" and "replan" in r["message"].lower()
-
-
-def test_ci_cost_legacy_prose_block_is_held(gate):
-    r = gate.pre_tool_call(tool_name="kanban_block", session_id="s1", args={
-        "kind": "needs_input", "reason": CI_COST_ACTION + ". Checked: terminal ledger — 31% reduction"})
-    assert r and r["action"] == "block" and "replan" in r["message"].lower()
-
-
 def test_ci_cost_relay_in_a_chat_reply_is_held(gate, tmp_path):
     r = gate.pre_final_gate(session_id="s1", platform="tui", final_response=CI_COST_RELAY, turn_messages=[])
     assert r and r.get("hold") is True
@@ -111,31 +79,12 @@ def test_clarify_with_the_same_choice_is_held(gate):
     assert r and r["action"] == "block" and "replan" in r["message"].lower()
 
 
-@pytest.mark.parametrize("hr", [GPU_REQUEST, EBS_REQUEST], ids=["gpu-over-cap", "ebs-resize"])
-def test_real_limit_asks_are_not_replan_held(gate, tmp_path, hr):
-    gate.LOG.add("s1", "terminal", "ledger check", hr["evidence"])
-    gate.LLM = llm_returning([("ok", "a real spend decision")])
-    r = _block(gate, hr)
-    assert r is None or "replan" not in r.get("message", "").lower()
-    assert not _events(tmp_path, "replan_hold")
-
-
-def test_naming_the_changed_limit_releases_the_hold(gate, tmp_path):
-    hr = dict(CI_COST_REQUEST, why_human="Ending now changes the approved acceptance criteria: the >=50% target "
-                                         "would be dropped, which only David can decide.")
-    gate.LOG.add("s1", "terminal", "ledger check", hr["evidence"])
-    gate.LLM = llm_returning([("ok", "acceptance change named")])
-    r = _block(gate, hr)
-    assert r is None or "replan" not in r.get("message", "").lower()
-    assert not _events(tmp_path, "replan_hold")
-
-
 def test_hold_is_bounded_then_released(gate, tmp_path):
+    args = {"questions": [{"question": CI_COST_ACTION}]}
     for _ in range(2):
-        assert "replan" in _block(gate, CI_COST_REQUEST)["message"].lower()
-    gate.LOG.add("s1", "terminal", "ci-cost ledger", CI_COST_REQUEST["evidence"])
-    gate.LLM = llm_returning([("ok", "fine")])
-    r = _block(gate, CI_COST_REQUEST)
+        r = gate.pre_tool_call(tool_name="clarify", session_id="s1", args=args)
+        assert r and "replan" in r["message"].lower()
+    r = gate.pre_tool_call(tool_name="clarify", session_id="s1", args=args)
     assert r is None or "replan" not in r.get("message", "").lower()
     assert _events(tmp_path, "replan_released")
 
@@ -148,7 +97,3 @@ def test_hold_is_bounded_then_released(gate, tmp_path):
 ])
 def test_chat_negative_controls(gate, text):
     assert gate.replan.chat_hits([text]) == []
-
-
-def test_judge_no_longer_passes_every_choice_between_options(gate):
-    assert "new approach to the same approved goal is not new scope" in gate.judge_mod.SYSTEM

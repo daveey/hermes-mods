@@ -9,7 +9,7 @@ triggers:
     - "blocked section shows cards but no session is red"
     - "the status panel asked me the same question twice"
     - "I don't see any release buttons"
-  not_for: "writing a human ask (use generate-unblock-card); deciding whether a human is needed (use try-to-unblock)"
+  not_for: "writing a human ask or deciding whether a human is needed (use auto-vetter)"
 version: 0.1.0
 author: David Bloom (daveey), Hermes Agent
 license: MIT
@@ -17,7 +17,7 @@ platforms: [linux, macos]
 metadata:
   hermes:
     tags: [desktop, kanban, status-panel, panel-model, unblock]
-    related_skills: [generate-unblock-card]
+    related_skills: [auto-vetter]
 ---
 
 # Session status panel
@@ -29,7 +29,7 @@ Panel/Strip ownership: `references/progress-ownership.md`. For clock-only feed c
 ## When to Use
 
 - Fix the surface the user showed: sidebar/dot agreement does not verify task-panel text. Lead each row with what it waits for and who acts next; for settled stopped work, say “Stopped, incomplete; evidence retained. No action needed.” Keep freshness diagnostics in Details, not in place of that answer. Verify the exact session's persisted panel model separately from native pixels.
-- For ask text, load `generate-unblock-card`.
+- For ask text and escalation criteria, load `auto-vetter`.
 
 ## Prerequisites
 

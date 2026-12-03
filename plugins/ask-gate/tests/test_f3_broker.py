@@ -116,24 +116,3 @@ def test_aliases_not_retried(core, tmp_path, monkeypatch):
     assert core.broker_scopes() == []
     assert calls == [[str(local), "scopes"]]
 
-
-def test_broker_fallback_reaches_render_gate(core, gate, tmp_path, monkeypatch):
-    monkeypatch.setattr(core.Path, "home", lambda: tmp_path)
-    broker(tmp_path / ".local/bin/token-broker", '[{"name":"user/cf-token-minter","tier":"auto"}]')
-    stale = broker(tmp_path / "old/token-broker", '{"Message":null}', 1)
-    monkeypatch.setattr(core.shutil, "which", lambda _: stale)
-    monkeypatch.setattr(core, "ssh_hosts", lambda: [])
-    monkeypatch.setattr(core, "chrome_accounts", lambda: [])
-    monkeypatch.setattr(core, "vault_entries", lambda: [])
-    monkeypatch.setattr(gate.core, "capability_sheet", core.capability_sheet)
-    prompts = []
-    def model(system, user):
-        prompts.append(user)
-        return json.dumps({"asks": [{"i": 0, "verdict": "agent_can_do", "confidence": 0.99,
-            "reason": "Use existing minter capability", "how": "token-broker exec --scope user/cf-token-minter"}]})
-    gate.LLM = model
-    ask = "Could you configure the Cloudflare DNS record?"
-    result = gate.pre_final_gate(session_id="s1", final_response=ask, attempt=100)
-    assert prompts and "user/cf-token-minter (auto)" in prompts[0]
-    assert result and result.get("replace") and ask not in result["replace"]
-

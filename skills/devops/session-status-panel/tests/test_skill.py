@@ -16,7 +16,7 @@ def test_frontmatter_and_contract_links():
         assert re.search(rf'^{name}:', front, re.M)
     for target in re.findall(r'\]\(([^)]+)\)', text):
         assert (SKILL / target).resolve().is_file(), target
-    assert (ROOT / 'skills/devops/generate-unblock-card/SKILL.md').is_file()
+    assert (ROOT / 'skills/devops/auto-vetter/SKILL.md').is_file()
 
 
 def test_documented_choice_names_and_letter_join_use_real_parser():
@@ -41,7 +41,7 @@ def test_documented_choice_names_and_letter_join_use_real_parser():
 
 
 def test_unblock_skill_cross_reference_and_no_old_layout_contract():
-    text = (ROOT / 'skills/devops/generate-unblock-card/SKILL.md').read_text()
+    text = (ROOT / 'skills/devops/auto-vetter/SKILL.md').read_text()
     assert '[session-status-panel](../session-status-panel/SKILL.md)' in text
     assert 'choices' in text and 'their labels supply tile order and names' in text
     assert 'clamped to two' not in text

@@ -88,10 +88,6 @@ def gate(tmp_path, monkeypatch, request):
         projection.__getattr__ = lambda name: getattr(real, name)
     monkeypatch.setitem(sys.modules, "hermes_cli.kanban_session_activity", projection)
     mod = _load()
-    # Each legacy rule's fixtures test its own release policy, not the independent
-    # create-time reconciliation rule. Its tests explicitly opt back into this rule.
-    if request.node.path.name != 'test_superseding_create.py':
-        monkeypatch.setattr(mod.superseding_create, 'off', lambda: True)
     monkeypatch.setattr(mod.core, "capability_sheet", lambda *a, **k: SHEET)
 
     def boom(system, user):
@@ -129,11 +125,3 @@ def llm_returning(verdicts):
                                     for i, v in enumerate(verdicts)]})
     fn.seen = seen
     return fn
-
-
-@pytest.fixture(autouse=True)
-def _unblock_brief_off(monkeypatch):
-    """Older fixtures carry human_requests without the generate-unblock-card brief; the rule has its own suite
-    (test_unblock_card_quality.py), which turns it back on."""
-    monkeypatch.setenv("ASK_GATE_UNBLOCK_BRIEF", "0")
-    monkeypatch.setenv("ASK_GATE_ASK_CONTEXT", "0")  # ask_context.py; its own suite is test_ask_context.py

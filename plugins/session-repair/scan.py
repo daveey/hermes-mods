@@ -55,7 +55,7 @@ MAX_CHATS = 1000
 
 RULES = ('BS-ready-worker-free', 'BS-overdue-wake', 'BS-unexplained-wait', 'BS-parent-done', 'BS-stuck-run',
          'BS-review-no-reviewer', 'BS-broken-chain', 'BS-notice-undelivered', 'BS-long-wait', 'BS-quiet-chat',
-         'BS-no-progress', 'BS-red-no-ask')
+         'BS-no-progress')
 REPAIR_CHAT_TITLE = 'Session repair'
 REPAIR_KEY_PREFIX = 'session-repair:'
 READY_ENTRY_EVENTS = ('promoted', 'unblocked', 'continuation_woken', 'created', 'reclaimed', 'released', 'status',
@@ -82,9 +82,6 @@ class Finding:
     def fingerprint(self) -> str:
         """rule + card (rule + chat for a chat-level finding): the dedupe key and the fix card's idempotency key."""
         target = f'{self.board}/{self.card}' if self.card else f'chat/{self.chat}'
-        if self.rule == 'BS-red-no-ask':
-            cards = sorted({str(r['card']) for r in self.evidence.get('red_cards', [])})
-            target = f'chat/{self.chat}:' + ','.join(cards)
         return f'{self.rule}:{target}'
 
     def to_dict(self) -> dict:
@@ -162,8 +159,6 @@ def kanban_cmd(board: str, verb: str, *args: str) -> str:
 # ── sources ───────────────────────────────────────────────────────────────────────────────────────────────────────
 class Sources:
     """The reads the rules need, all through the session-panel readers' query-only connections."""
-
-    red_no_ask_counts: Optional[dict] = None  # set by red_no_ask_findings for the tick summary
 
     def __init__(self, readers: Any = None, *, now: Optional[float] = None,
                  exclude_chats: Optional[Iterable[str]] = None):
@@ -1764,180 +1759,7 @@ def rule_long_wait(card: Card, src: Sources) -> Optional[Finding]:
                      'why': 'long wait or producer event already happened; guarded owner reassessment wake'})
 
 
-def _red_signature(value: Any) -> str:
-    import hashlib
-    return hashlib.sha256(json.dumps(value, sort_keys=True, default=str,
-                                     separators=(',', ':')).encode()).hexdigest()
-
-
-def _red_chat_live(src: Sources, sid: str) -> bool:
-    from hermes_state import SessionDB
-    from hermes_state_outcome import _lineage_ids, _live_turn
-    with SessionDB(src.readers.state_db(), read_only=True) as db:
-        return any(_live_turn(db, ancestor) for ancestor in _lineage_ids(db, sid))
-    raise RuntimeError('live-turn read did not complete')
-
-
-def _red_ask_coverage(src: Sources, sid: str) -> tuple[set[tuple[str, str]], str]:
-    """Legacy user-steps asks are retired; card ask coverage comes from _red_decision_coverage."""
-    return set(), _red_signature([])
-
-
-def _red_decision_coverage(src: Sources, refs: set) -> set[tuple[str, str]]:
-    """Cards named by an open, valid human-ask card linked to the same chat.
-
-    A decision card filed for a held card (the hand fix this rule automates) is
-    usually a separate blocked card whose body/ask names the held card's exact id,
-    or a parent/child of it. Only an exact card id or a dependency edge counts;
-    a vague mention or an ask on another chat never covers a card.
-    """
-    from hermes_cli.kanban_open_asks import card_is_open_human_ask
-    covered: set[tuple[str, str]] = set()
-    for board, cid in sorted(refs):
-        task, conn = src.task(board, cid)
-        if task is None or conn is None:
-            raise RuntimeError('linked card unreadable')
-        hr = getattr(task, 'human_request', None)
-        if not card_is_open_human_ask(task.status, getattr(task, 'block_kind', None), hr):
-            continue
-        text = ' '.join(str(x or '') for x in (task.title, getattr(task, 'body', ''),
-                                                 hr if isinstance(hr, str) else json.dumps(hr, default=str)))
-        named = {n for _, n in refs if re.search(rf'(?<![0-9A-Za-z_]){re.escape(n)}(?![0-9A-Za-z_])', text)}
-        named |= {r[0] for r in conn.execute('SELECT parent_id FROM task_links WHERE child_id=?', (cid,))}
-        named |= {r[0] for r in conn.execute('SELECT child_id FROM task_links WHERE parent_id=?', (cid,))}
-        covered |= {(board, n) for n in named if n != cid}
-    return covered
-
-
 DESKTOP_STOP_MARKER = '[Turn stopped by Desktop before it finished.]'
-
-
-def _red_creator_chats(src: Sources, board: str, cid: str) -> set[str]:
-    """Use core's read-only provenance resolver, never ensure/link a standing chat."""
-    from hermes_cli.kanban_creator_chats import resolve_chats
-    from hermes_cli.profiles import get_active_profile_name
-    own = src.own_gateway(board)
-    conn = src.conn(board)
-    if not own or conn is None:
-        raise RuntimeError('creator gateway or board unknown')
-    return {str(r['chat_session']) for r in resolve_chats(conn, cid)
-            if r.get('chat_gateway') == own
-            and (r.get('chat_profile') or 'default') == get_active_profile_name()
-            and not str(r.get('chat_session') or '').startswith('kanban_owner_')}
-
-
-def red_no_ask_findings(src: Sources, only: Optional[str] = None) -> list[Finding]:
-    """Red, unattended human chats whose relevant cards lack a scoped actionable ask.
-
-    This is diagnosis only: retained stops, safety refusals and lane gates remain
-    intact. All target reads are repeated for ``only`` pre-write revalidation.
-    ``src.red_no_ask_counts`` records what was examined so a zero-finding tick is
-    provably "all covered", not an empty scan.
-    """
-    out = []
-    counts = {'chats': 0, 'red_cards': 0, 'covered': 0, 'uncovered': 0}
-    src.red_no_ask_counts = counts
-    try:
-        c = src.state_conn()
-        if c is None:
-            return out
-        before = len(src.errors)
-        linked = {sid: set(refs) for sid, refs in src.linked_chats().items()}
-        for sid, refs in list(linked.items()):
-            if sid.startswith('kanban_owner_'):
-                for board, cid in refs:
-                    for human in _red_creator_chats(src, board, cid):
-                        linked.setdefault(human, set()).add((board, cid))
-                del linked[sid]
-        ours = src.ours_ids()
-        if len(src.errors) != before:
-            return out
-    except Exception as exc:
-        src.error('red-no-ask sources', exc)
-        return out
-    for sid, refs in sorted(linked.items()):
-        if (only is not None and sid != only) or sid in src.exclude_chats:
-            continue
-        try:
-            before = len(src.errors)
-            session = c.execute("SELECT title,outcome_json FROM sessions WHERE id=? AND archived=0 "
-                                "AND COALESCE(muted,0)=0 AND source IN ('desktop','tui','cli') "
-                                "AND COALESCE(end_reason,'') != 'compression' "
-                                "AND COALESCE(end_reason,'') NOT LIKE 'moved_to_gateway:%'", (sid,)).fetchone()
-            if not session or session[0] == REPAIR_CHAT_TITLE or _red_chat_live(src, sid):
-                continue
-            counts['chats'] += 1
-            # A deliberate Desktop stop is not permission to resume the chat (as BS-quiet-chat).
-            stopped = c.execute("SELECT content = ? FROM messages WHERE session_id=? AND active=1 AND role='user' "
-                                "ORDER BY id DESC LIMIT 1", (DESKTOP_STOP_MARKER, sid)).fetchone()
-            if stopped and stopped[0]:
-                continue
-            # No stored outcome yet is not an error (core's overdue predicate still applies);
-            # an unparsable outcome still fails closed.
-            outcome = json.loads(session[1]) if session[1] is not None else {}
-            outcome = outcome if isinstance(outcome, dict) else {}
-            status = outcome.get('status') or outcome
-            status = status if isinstance(status, dict) else outcome
-            if (status.get('coverage') or {}).get('state') == 'unknown':
-                continue
-            stuck = (status.get('presentation') or {}).get('stripe') == 'stuck'
-            items = [*(outcome.get('on') or []), *(status.get('work') or [])]
-            overdue = {str(item.get('id')) for item in items if item.get('kind') == 'card'
-                       and (item.get('state') == 'triage_overdue' or item.get('triage_overdue') is True)}
-            coverage, ask_sig = _red_ask_coverage(src, sid)
-            coverage = coverage | _red_decision_coverage(src, refs)
-            red, states = [], {}
-            for board, cid in sorted(refs):
-                if cid in ours or cid in src.copies(board):
-                    continue
-                task, conn = src.task(board, cid)
-                if task is None or conn is None:
-                    raise RuntimeError('linked card unreadable')
-                card = Card(cid, board, sid, task, conn, None)
-                if card.ours or task.status in TERMINAL:
-                    continue
-                # The canonical overdue predicate covers retained triage even when
-                # the stored chat outcome is still yellow because of another ask.
-                from hermes_cli.kanban_triage_attention import annotate, overdue as is_overdue
-                raw = dict(conn.execute('SELECT * FROM tasks WHERE id=?', (cid,)).fetchone())
-                annotate(conn, [raw])
-                late = cid in overdue or is_overdue(raw, now=src.now)
-                if not late and not (stuck and task.status in ('blocked', 'triage')):
-                    continue
-                from hermes_cli.kanban_open_asks import card_is_open_human_ask
-                valid = card_is_open_human_ask(task.status, getattr(task, 'block_kind', None),
-                                              getattr(task, 'human_request', None))
-                last_event = _events(conn, cid)
-                reason = (last_event[0]['payload'].get('reason') if last_event else None)
-                states[f'{board}/{cid}'] = _red_signature({'task': raw, 'last_event': last_event})
-                counts['red_cards'] += 1
-                if valid or (board, cid) in coverage:
-                    counts['covered'] += 1
-                    continue
-                counts['uncovered'] += 1
-                from hermes_cli.kanban_spend_decision import execution_refusal
-                refusal = execution_refusal(conn, cid)
-                red.append({'card': cid, 'board': board, 'status': task.status,
-                            'execution_refusal': bool(refusal),
-                            'hold_kind': raw.get('block_kind') or raw.get('hold_kind') or '',
-                            'reason': raw.get('block_reason') or raw.get('reason') or reason or
-                                      ('triage_overdue' if late else 'stuck without actionable ask')})
-            if not red or len(src.errors) != before:
-                continue
-            last = _last_message_id(src, sid)
-            if last is None:
-                continue
-            out.append(Finding('BS-red-no-ask', None, None, sid, session[0] or '',
-                       'Red cards have no actionable, card-scoped human ask',
-                       {'red_cards': red, 'last_message_id': last, 'linked_cards': sorted(refs),
-                        'card_signatures': states, 'ask_signature': ask_sig,
-                        'outcome_signature': _red_signature(outcome)},
-                       {'kind': 'nudge', 'action': 'reassess red cards and surface the missing scoped ask',
-                        'commands': [], 'why': 'preserve every hold; diagnose or ask, never release it'},
-                       variant='uncovered_red_cards', area='card'))
-        except Exception as exc:
-            src.error(f'red-no-ask {sid}', exc)
-    return out
 
 
 def quiet_chat_findings(src: Sources, only: Optional[str] = None) -> list[Finding]:
@@ -2419,17 +2241,13 @@ def scan(src: Optional[Sources] = None, *, rules: Optional[Iterable[str]] = None
     if 'BS-quiet-chat' in wanted:
         for f in quiet_chat_findings(src):
             findings.setdefault(f.fingerprint, f)
-    if 'BS-red-no-ask' in wanted:
-        for f in red_no_ask_findings(src):
-            findings.setdefault(f.fingerprint, f)
     _allot_free_workers(findings)
     progress: dict[str, Any] = {}
     snapshots: dict = {}
     if 'BS-no-progress' in wanted:
         try:
             flagged = {f'{f.board}/{f.card}' for f in findings.values() if f.card}
-            red_chats = frozenset(f.chat for f in findings.values() if f.rule == 'BS-red-no-ask')
-            found, snapshots, verdicts = no_progress_findings(src, chat_cards, flagged, red_chats)
+            found, snapshots, verdicts = no_progress_findings(src, chat_cards, flagged, frozenset())
             for f in found:
                 findings.setdefault(f.fingerprint, f)
             counts: dict[str, int] = {}
@@ -2448,8 +2266,7 @@ def scan(src: Optional[Sources] = None, *, rules: Optional[Iterable[str]] = None
     return {'scanned_at': src.now, 'duration_s': round(time.monotonic() - started, 3), 'chats': len(chats),
             'cards': len(judged), 'truncated_chats': truncated, 'excluded_chats': sorted(src.exclude_chats),
             'findings': [f.to_dict() for f in out], 'errors': src.errors[:50],
-            'error_count': len(src.errors), 'progress': progress, '_progress_snapshots': snapshots,
-            'red_no_ask': getattr(src, 'red_no_ask_counts', None)}
+            'error_count': len(src.errors), 'progress': progress, '_progress_snapshots': snapshots}
 
 
 def main(argv: Optional[list[str]] = None) -> int:
