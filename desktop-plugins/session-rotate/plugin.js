@@ -13,8 +13,9 @@
  *
  * Manual trigger: ⌥⌘R (`mod+alt+r`) or Command Palette "Rotate session into fresh continuation"
  * rotates at any context size (synthesizing the brief on demand if not pre-staged yet).
- * Unattended opt-in: Command Palette "Session rotate: toggle unattended auto-rotate" (`session-rotate.unattended`)
- * automatically rotates idle finished turns once context reaches >=88% of compaction with a ready brief.
+ * Unattended opt-in: Command Palette "Session rotate: toggle unattended auto-rotate at 88% threshold"
+ * (`session-rotate.unattended`) automatically rotates idle finished turns once context reaches >=88%
+ * of compaction with a ready brief.
  */
 import { COMPOSER_AREAS, host, KEYBINDS_AREA, PALETTE_AREA, useValue } from '@hermes/plugin-sdk'
 import { jsx, jsxs } from 'react/jsx-runtime'
@@ -29,16 +30,15 @@ const FOCUS_DELAY_MS = 350
 
 let ctxRef = null
 let apiVersion = 0
-const subsApi = new Set()
 
 async function probeApi() {
+  if (!ctxRef) return 0
   try {
     const r = await ctxRef.rest('/ping', { timeoutMs: 10000 })
     apiVersion = Number(r?.api) || 0
   } catch {
     apiVersion = 0
   }
-  subsApi.forEach(fn => fn())
   return apiVersion
 }
 
@@ -49,7 +49,9 @@ const setBanner = next => {
   banner = next
   emit()
 }
-const patchBanner = patch => banner && setBanner({ ...banner, ...patch })
+const patchBanner = (parent, patch) => {
+  if (banner && banner.parent === parent) setBanner({ ...banner, ...patch })
+}
 const useBanner = () => useSyncExternalStore(fn => (subs.add(fn), () => subs.delete(fn)), () => banner, () => banner)
 
 const dismissed = new Set()
@@ -78,10 +80,10 @@ function fmtTokens(n) {
   return String(v)
 }
 
-function busReport(event) {
-  if (!banner?.auto || banner.busReported) return
+function busReport(targetParent, event) {
+  if (!banner || banner.parent !== targetParent || !banner.auto || banner.busReported) return
   banner.busReported = true
-  window.__coach?.report(banner.parent, ID, event)
+  window.__coach?.report(targetParent, ID, event)
 }
 
 function nextContTitle(raw) {
@@ -97,7 +99,7 @@ async function checkSession(parent, profile, { fromFocus = false } = {}) {
   if (!autoOn() || !parent || !ctxRef) return
   if (dismissed.has(parent)) return
   if (apiVersion < 1 && (await probeApi()) < 1) return
-  if (banner && banner.phase === 'rotating') return
+  if (!ctxRef || banner?.phase === 'rotating') return
 
   let st
   try {
@@ -107,7 +109,8 @@ async function checkSession(parent, profile, { fromFocus = false } = {}) {
     log('status check failed', err)
     return
   }
-  if (!st?.ok || host.state.focusedStoredSessionId.get() !== parent) return
+  if (!ctxRef || !st?.ok || dismissed.has(parent) || banner?.phase === 'rotating') return
+  if (host.state.focusedStoredSessionId.get() !== parent) return
 
   if (!st.should_suggest || st.rotated_to) {
     if (banner?.parent === parent && banner.phase === 'ready') setBanner(null)
@@ -125,7 +128,7 @@ async function checkSession(parent, profile, { fromFocus = false } = {}) {
   }
 
   if (banner?.parent === parent && banner.phase === 'ready') {
-    patchBanner({ status: st })
+    patchBanner(parent, { status: st })
     return
   }
 
@@ -147,7 +150,7 @@ async function checkSession(parent, profile, { fromFocus = false } = {}) {
 }
 
 async function rotateSession({ archiveParent = true, auto = false, statusSnapshot = null } = {}) {
-  if (banner && banner.phase === 'rotating') return false
+  if (!ctxRef || (banner && banner.phase === 'rotating')) return false
   const parent = host.state.focusedStoredSessionId.get()
   if (!parent) {
     host.notify({ kind: 'info', message: 'Session rotate: open a session first' })
@@ -163,10 +166,12 @@ async function rotateSession({ archiveParent = true, auto = false, statusSnapsho
     host.notify({ kind: 'warning', message: 'Session rotate: backend plugin unavailable on this gateway' })
     return false
   }
+  if (!ctxRef) return false
 
-  const profile = host.state.focusedSessionProfile.get() || banner?.profile || 'default'
+  const profile = host.state.focusedSessionProfile.get() || (banner?.parent === parent ? banner.profile : null) || 'default'
   const prevStatus = statusSnapshot || (banner?.parent === parent ? banner.status : null)
   const wasAuto = Boolean(auto || (banner?.parent === parent && banner.auto))
+  const prevReported = Boolean(banner?.parent === parent && banner.busReported)
   setBanner({
     parent,
     profile,
@@ -175,7 +180,7 @@ async function rotateSession({ archiveParent = true, auto = false, statusSnapsho
     status: prevStatus,
     step: prevStatus?.handoff_ready ? 'Loading pre-staged handoff…' : 'Synthesizing active handoff brief…',
     error: null,
-    busReported: banner?.busReported || false
+    busReported: prevReported
   })
 
   let handoff
@@ -186,17 +191,24 @@ async function rotateSession({ archiveParent = true, auto = false, statusSnapsho
       timeoutMs: 120000
     })
   } catch (err) {
-    patchBanner({ phase: 'error', step: null, error: `handoff failed: ${err?.message || err}` })
+    patchBanner(parent, { phase: 'error', step: null, error: `handoff failed: ${err?.message || err}` })
     return false
   }
+  if (!ctxRef) return false
   if (!handoff?.ok || !handoff?.message) {
-    patchBanner({ phase: 'error', step: null, error: handoff?.error || 'empty handoff brief' })
+    patchBanner(parent, { phase: 'error', step: null, error: handoff?.error || 'empty handoff brief' })
+    return false
+  }
+
+  // Re-check busy state after /v1/handoff resolves so we never archive a parent that started streaming mid-synthesis.
+  if (runtime && (host.state.busyBySession.get() || {})[runtime]) {
+    patchBanner(parent, { phase: 'error', step: null, error: 'parent session started a new turn during handoff; rotation aborted' })
     return false
   }
 
   const effProfile = handoff.profile || profile || 'default'
   const nextTitle = handoff.next_title || nextContTitle(handoff.title)
-  patchBanner({ step: `Creating ${nextTitle}…` })
+  patchBanner(parent, { step: `Creating ${nextTitle}…` })
 
   try {
     const createParams = {
@@ -209,7 +221,7 @@ async function rotateSession({ archiveParent = true, auto = false, statusSnapsho
     if (!childRuntime) throw new Error('session.create returned no session_id')
     const childStored = created?.stored_session_id || childRuntime
 
-    patchBanner({ step: 'Submitting continuation brief…' })
+    patchBanner(parent, { step: 'Submitting continuation brief…' })
     const sub = await host.request(
       'prompt.submit',
       { session_id: childRuntime, text: handoff.message, profile: effProfile },
@@ -220,20 +232,25 @@ async function rotateSession({ archiveParent = true, auto = false, statusSnapsho
     }
 
     ctxRef
-      .rest('/v1/rotated', {
+      ?.rest('/v1/rotated', {
         method: 'POST',
         body: { session_id: parent, child_session_id: childStored, profile: effProfile, title: nextTitle },
         timeoutMs: 15000
       })
       .catch(err => log('record rotated failed', err))
 
-    if (archiveParent) {
-      await host
+    let archivedOk = false
+    if (archiveParent && !(runtime && (host.state.busyBySession.get() || {})[runtime])) {
+      archivedOk = await host
         .request('session.archive', { session_id: parent, archived: true, profile: effProfile }, 30000)
-        .catch(err => log('archive parent failed', err))
+        .then(r => Boolean(r?.archived ?? true))
+        .catch(err => {
+          log('archive parent failed', err)
+          return false
+        })
     }
 
-    busReport('accepted')
+    busReport(parent, 'accepted')
     dismissed.add(parent)
     setBanner({
       parent,
@@ -247,21 +264,23 @@ async function rotateSession({ archiveParent = true, auto = false, statusSnapsho
       error: null,
       busReported: true
     })
-    if (childStored) void host.openSession?.(childStored)
+    if (childStored && host.state.focusedStoredSessionId.get() === parent) {
+      void host.openSession?.(childStored)
+    }
     host.notify({
       kind: 'success',
-      message: `Rotated into ${nextTitle}${archiveParent ? ' (parent archived)' : ''}`
+      message: `Rotated into ${nextTitle}${archivedOk ? ' (parent archived)' : ''}`
     })
     return true
   } catch (err) {
-    patchBanner({ phase: 'error', step: null, error: String(err?.message || err) })
+    patchBanner(parent, { phase: 'error', step: null, error: String(err?.message || err) })
     return false
   }
 }
 
 function dismiss() {
   if (banner) {
-    busReport('dismissed')
+    busReport(banner.parent, 'dismissed')
     dismissed.add(banner.parent)
   }
   setBanner(null)
@@ -467,6 +486,8 @@ export default {
       dismiss
     }
     ctx.onDispose?.(() => {
+      if (ctxRef === ctx) ctxRef = null
+      setBanner(null)
       delete window.__sessionRotate
     })
   }

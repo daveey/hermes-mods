@@ -10,6 +10,7 @@ from __future__ import annotations
 import contextvars
 import importlib.util
 import logging
+import os
 import sys
 import threading
 import types
@@ -19,7 +20,7 @@ from typing import Any, Optional
 log = logging.getLogger(__name__)
 
 _LIVE_KEY = "_session_rotate_live_state"
-_SKIP_PLATFORMS = frozenset({"cron", "kanban"})
+_INTERACTIVE_PLATFORMS = frozenset({"desktop", "local", "tui", "cli", "gui", "acp"})
 _MAX_TRACKED_SESSIONS = 256
 
 
@@ -83,6 +84,24 @@ def _bg_thread(fn, *args, **kwargs) -> None:
     threading.Thread(target=ctx.run, args=(fn, *args), kwargs=kwargs, daemon=True, name="session-rotate").start()
 
 
+def _eligible_interactive_session(
+    session_id: str,
+    platform: str,
+    parent_session_id: str,
+    core: Any,
+) -> bool:
+    if not session_id:
+        return False
+    plat = str(platform or "").strip().lower()
+    if plat not in _INTERACTIVE_PLATFORMS:
+        return False
+    if parent_session_id or os.environ.get("HERMES_KANBAN_TASK"):
+        return False
+    if core._is_daemon_or_inbox_session(session_id):
+        return False
+    return True
+
+
 def build(
     *,
     home: Optional[Path] = None,
@@ -95,6 +114,7 @@ def build(
     def post_api_request(
         session_id: str = "",
         platform: str = "",
+        parent_session_id: str = "",
         model: str = "",
         provider: str = "",
         usage: Any = None,
@@ -102,10 +122,10 @@ def build(
         message_count: int = 0,
         **_: Any,
     ) -> None:
-        if not session_id or platform in _SKIP_PLATFORMS:
-            return
         try:
             core = _core()
+            if not _eligible_interactive_session(session_id, platform, parent_session_id, core):
+                return
             tokens = core.extract_prompt_tokens(usage, None)
             if tokens <= 0:
                 return
@@ -128,16 +148,16 @@ def build(
 
     def post_llm_call(
         session_id: str = "",
-        task_id: str = "",
         platform: str = "",
+        parent_session_id: str = "",
         model: str = "",
         conversation_history: Optional[list[dict[str, Any]]] = None,
         **_: Any,
     ) -> None:
-        if not session_id or platform in _SKIP_PLATFORMS or task_id:
-            return
         try:
             core = _core()
+            if not _eligible_interactive_session(session_id, platform, parent_session_id, core):
+                return
             st = _live_state(home)
             with st["lock"]:
                 if session_id in st["inflight"]:
@@ -154,8 +174,12 @@ def build(
             thr_tokens, resolved_ctx = core.resolve_threshold_tokens(
                 eff_model, eff_provider, context_length=ctx_len, home=home
             )
-            msg_count = len(history) or int(recorded.get("message_count") or 0)
-            if not core.should_prestage(session_id, prompt_tokens, thr_tokens, msg_count, home=home):
+            visible_count = (
+                core.count_visible_messages(history)
+                if history
+                else int(recorded.get("message_count") or 0)
+            )
+            if not core.should_prestage(session_id, prompt_tokens, thr_tokens, visible_count, home=home):
                 return
 
             with st["lock"]:

@@ -7,3 +7,7 @@ description: >
   composer to launch <Title> (Cont.) in the same cwd/profile with @session pointer, adopt open Kanban cards,
   and archive the bloated parent session before compaction degrades quality.
 author: daveey
+provides_hooks:
+  - post_api_request
+  - post_llm_call
+  - pre_llm_call
