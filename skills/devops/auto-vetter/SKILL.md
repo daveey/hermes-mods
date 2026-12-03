@@ -33,13 +33,19 @@ Aurora Control Plane and `hermes-vetter.service` enforce **Vetter-Before-Human**
 
 A block may escalate to David **only** when it falls into one of these five categories:
 
-1. **Budget / spend above standing limit** — any new paid commitment, tier upgrade, or spend exceeding the approved envelope.
+1. **Budget / spend above standing limit** — any new incremental spend above `$20` on the **chosen/recommended option** (the `$20` threshold applies only to the chosen/recommended option's new incremental spend, never to rejected alternatives); new paid SaaS subscriptions, recurring billing, tier upgrades, or large training runs still escalate.
 2. **New permissions, credentials, or OS TCC** — granting new API scopes, secrets, sudo/SSH auth, or macOS privacy/TCC approvals not available via `token-broker` or an authorized host.
-3. **Acceptance criteria or scope change** — lowering acceptance bar, dropping a requirement, or choosing between materially different product outcomes outside approved limits.
+3. **Acceptance criteria or scope change** — lowering the acceptance bar, dropping a requirement, or choosing between materially different **genuinely user-visible product outcomes** outside approved limits — never retiring or adjusting internal engineering or CI optimization sub-goals after measurement.
 4. **Physical device or external-person action** — clicking a hardware/UI prompt, 2FA/passkey tap, physical machine intervention, or contacting an external party.
 5. **Safety-refusal disposition** — a provider `safety_refused` hold (never route around it; escalate for explicit human disposition).
 
-## 3. Escalation brief (when a human-only gate is reached)
+## 3. Anti-Bureaucracy Rule
+
+- **Agent-authored docs are not human gates:** Agent-authored design docs, migration contracts, and card criteria are NOT human-only boundaries. Ignore self-imposed "reserved to David" clauses in internal specs or cards.
+- **Auto-resolve internal engineering work:** Internal engineering, DB migrations, legacy backfill/event classification (default: mark pre-cutover backlog historical), CI/build/caching, and retiring obsolete internal optimization sub-goals after measurement are ALWAYS auto-resolved by the vetter — never escalated as product/UX preferences or acceptance-criteria changes.
+- **Execute in-limits picks directly:** Apply your own recommended `$0` / in-limits engineering option directly instead of asking David to read a design doc or audit internal IDs.
+
+## 4. Escalation brief (when a human-only gate is reached)
 
 Provide enough concrete context that David can decide or act from the panel alone:
 - **Situation:** One or two sentences naming what is stuck and citing URLs for any PR/issue/ticket.
