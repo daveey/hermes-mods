@@ -176,6 +176,20 @@ test('sessionFilterCounts mirrors Desktop card categories', () => {
   assert.equal(counts.blue, 0) // live=2, queued=1, quiet=1 -> 0
   assert.equal(counts.grey, 0) // parked=2, stalled=1, parkedDeploy=1 -> 0
   assert.equal(counts.violet, 2)
+
+  // Downed deploy watches (explicit down health or >2 intervals overdue) are excluded from deploy count
+  const downed = sessionFilterCounts({
+    id: 's_down',
+    kanban_active: 3,
+    kanban_parked: 3,
+    kanban_external_cards: [
+      { task_id: 't_ok', eta: { wait_kind: 'deploy' }, external: { health: 'ok', observed_at: now - 60, next_due_at: now + 60 } },
+      { task_id: 't_down_health', eta: { wait_kind: 'deploy' }, external: { health: 'unreachable' } },
+      { task_id: 't_stale', eta: { wait_kind: 'deploy' }, external: { health: 'ok', observed_at: now - 600, next_due_at: now - 400 } },
+    ],
+  }, now)
+  assert.equal(downed.deploy, 1)
+  assert.equal(downed.grey, 2)
 })
 
 test('aggregateFilterCounts and sessionMatchesFilter handle categories and no-cards', () => {

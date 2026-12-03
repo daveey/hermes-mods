@@ -1695,14 +1695,26 @@ function sidebarCardWorkFromSession(session, now = Date.now() / 1000) {
   return { queued, quiet }
 }
 
-function deployCardCountFromSession(session) {
+const DOWN_EXTERNAL_HEALTH = new Set(['auth_failed', 'down', 'host_silent', 'probe_broken', 'unreachable', 'watch_missing'])
+
+function isExternalDown(external, now) {
+  if (!external) return false
+  if (DOWN_EXTERNAL_HEALTH.has(external.health)) return true
+  if (external.health === 'rate_limited') return false
+  const due = external.next_due_at
+  if (due == null) return false
+  const every = external.observed_at == null ? 300 : Math.max(120, due - external.observed_at)
+  return now > due + every
+}
+
+function deployCardCountFromSession(session, now = Date.now() / 1000) {
   const cards = Array.isArray(session?.kanban_external_cards) ? session.kanban_external_cards : []
   if (!cards.length) return 0
   const ids = new Set()
   for (const card of cards) {
     if (!card || !card.task_id) continue
     if (card.eta?.wait_kind !== 'deploy' && card.external?.adapter !== 'deploy') continue
-    if (card.external?.status === 'down' || card.external?.state === 'down') continue
+    if (isExternalDown(card.external, now)) continue
     ids.add(card.task_id)
   }
   return ids.size
@@ -1732,7 +1744,7 @@ export function sessionFilterCounts(session, now = Date.now() / 1000) {
   const work = sidebarCardWorkFromSession(session, now)
   const queued = Math.min(live, work.queued)
   const quiet = Math.min(Math.max(0, live - queued), work.quiet)
-  const deployCount = deployCardCountFromSession(session)
+  const deployCount = deployCardCountFromSession(session, now)
   const parkedDeploy = Math.min(Math.max(0, parked - stalled), deployCount)
   const liveDeploy = Math.min(live - queued - quiet, Math.max(0, deployCount - parkedDeploy))
   return {
