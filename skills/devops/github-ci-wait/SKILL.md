@@ -276,6 +276,12 @@ state/merge wake checks on `kanban_block` and `kanban_schedule`, and warns on no
 `reviewDecision` that may never become true after closure. Use:
 `hermes --run-module hermes_cli.kanban_pr_wake https://github.com/OWNER/REPO/pull/N`. Exit 1 = OPEN, 0 = merged
 or closed-unmerged (wake to reconcile; neither is acceptance), 2 = evidence/auth error, never pending.
+**Check it exists first** (`hermes --run-module hermes_cli.kanban_pr_wake --help`): current Aurora core has no
+such module, and an ImportError exits 1, which looks exactly like "still OPEN" forever. If it is missing, use
+`gh pr view N --repo OWNER/REPO --json state --jq .state | grep -Eqx 'MERGED|CLOSED'` as the `wake_check` on
+`kanban_continue` (the `hermes kanban schedule` CLI is refused on Aurora), with `resume_after_seconds` >= 86400
+so the backstop doesn't escalate after 2 short timeouts. Never fall back to clock-only hourly re-reconcile runs:
+each one is a full agent run that only re-reads queue position.
 - When the change will land through a replacement commit while the original PR stays OPEN (a squash train, a
   batch PR, a cherry-pick), pass BOTH anchors: `--superseding-commit <full 40-char sha> --verification-job
   <Actions job id that succeeded on exactly that sha>`. It wakes only once that sha is contained in the default
