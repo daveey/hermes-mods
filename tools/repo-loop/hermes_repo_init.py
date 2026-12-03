@@ -115,7 +115,11 @@ def _git(repo: Path, *args: str, timeout: int = 30) -> subprocess.CompletedProce
         **os.environ,
         "GIT_TERMINAL_PROMPT": "0",
         "GCM_INTERACTIVE": "never",
+        "GIT_ASKPASS": "/usr/bin/false",
+        "SSH_ASKPASS": "/usr/bin/false",
+        "SSH_ASKPASS_REQUIRE": "never",
     }
+    env.setdefault("GIT_SSH_COMMAND", "ssh -oBatchMode=yes")
     return subprocess.run(
         ["git", "-C", str(repo), *args],
         capture_output=True,
