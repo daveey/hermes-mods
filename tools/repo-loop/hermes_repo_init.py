@@ -111,33 +111,20 @@ AGENTS_HEADING = "## Optimizable Repo Contract (.hermes/)"
 
 
 def _enforce_batchmode_ssh_command(raw_cmd: str) -> str:
-    """Ensure GIT_SSH_COMMAND enforces OpenSSH first-match -oBatchMode=yes without honouring BatchMode=no."""
-    import shlex
-
+    """Insert first-match -oBatchMode=yes right after ssh while preserving shell quoting and env prefixes."""
     cleaned = (raw_cmd or "").strip()
     if not cleaned:
         return "ssh -oBatchMode=yes"
-    try:
-        tokens = shlex.split(cleaned)
-    except ValueError:
-        return "ssh -oBatchMode=yes"
-    if not tokens:
-        return "ssh -oBatchMode=yes"
-    exe = tokens[0]
-    filtered: list[str] = []
-    idx = 1
-    while idx < len(tokens):
-        tok = tokens[idx]
-        low = tok.lower()
-        if low.startswith("-obatchmode="):
-            idx += 1
-            continue
-        if low == "-o" and idx + 1 < len(tokens) and tokens[idx + 1].strip().lower().startswith("batchmode="):
-            idx += 2
-            continue
-        filtered.append(tok)
-        idx += 1
-    return shlex.join([exe, "-oBatchMode=yes", *filtered])
+    m = re.match(
+        r"^((?:env\s+(?:[A-Za-z_][A-Za-z0-9_]*=(?:\"[^\"]*\"|'[^']*'|\S+)\s+)*)?(?:[^\s\"'/]+/)?ssh)(?=\s|$)(.*)$",
+        cleaned,
+    )
+    if not m:
+        return cleaned
+    prefix, tail = m.group(1), m.group(2)
+    stripped_tail = re.sub(r"(?:^|\s+)-o\s*[Bb]atch[Mm]ode=(?:yes|no)\b", "", tail)
+    stripped_tail = stripped_tail.strip()
+    return f"{prefix} -oBatchMode=yes {stripped_tail}" if stripped_tail else f"{prefix} -oBatchMode=yes"
 
 
 def _git(repo: Path, *args: str, timeout: int = 30) -> subprocess.CompletedProcess[str]:
@@ -149,7 +136,7 @@ def _git(repo: Path, *args: str, timeout: int = 30) -> subprocess.CompletedProce
         "GCM_INTERACTIVE": "never",
         "GIT_ASKPASS": "/usr/bin/false",
         "SSH_ASKPASS": "/usr/bin/false",
-        "SSH_ASKPASS_REQUIRE": "never",
+        "SSH_ASKPASS_REQUIRE": "force",
         "GIT_SSH_COMMAND": _enforce_batchmode_ssh_command(str(os.environ.get("GIT_SSH_COMMAND") or "")),
     }
 
@@ -932,17 +919,41 @@ def run_init(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
     return 0, result
 
 
+def _fetch_branch_isolated(repo_path: Path, branch_name: str, *, timeout: int = 10) -> str | None:
+    """Fetch origin's branch into a unique temporary ref so concurrent takeovers never race on FETCH_HEAD."""
+    import uuid
+
+    tmp_ref = f"refs/hermes-takeover/{uuid.uuid4().hex}"
+    try:
+        fetch_res = _git(
+            repo_path,
+            "fetch",
+            "--quiet",
+            "--no-write-fetch-head",
+            "origin",
+            "--",
+            f"+refs/heads/{branch_name}:{tmp_ref}",
+            timeout=timeout,
+        )
+        if fetch_res.returncode != 0:
+            return None
+        rev = _git(repo_path, "rev-parse", "--verify", f"{tmp_ref}^{{commit}}", timeout=5)
+        if rev.returncode == 0 and rev.stdout.strip():
+            return rev.stdout.strip()
+        return None
+    finally:
+        _git(repo_path, "update-ref", "-d", tmp_ref, timeout=5)
+
+
 def _resolve_takeover_commit(repo_path: Path, branch: str | None, card_id: str) -> tuple[str, str | None]:
     has_origin = _git(repo_path, "remote", "get-url", "origin", timeout=5).returncode == 0
 
     if branch:
         clean_branch = validate_branch_name(branch, repo_path)
         if has_origin:
-            fetch_res = _git(repo_path, "fetch", "--quiet", "origin", "--", clean_branch, timeout=10)
-            if fetch_res.returncode == 0:
-                fh = _git(repo_path, "rev-parse", "--verify", "FETCH_HEAD^{commit}", timeout=5)
-                if fh.returncode == 0 and fh.stdout.strip():
-                    return fh.stdout.strip(), clean_branch
+            fetched_sha = _fetch_branch_isolated(repo_path, clean_branch, timeout=10)
+            if fetched_sha:
+                return fetched_sha, clean_branch
         for candidate_ref in (
             f"refs/remotes/origin/{clean_branch}^{{commit}}",
             f"refs/heads/{clean_branch}^{{commit}}",
@@ -956,11 +967,9 @@ def _resolve_takeover_commit(repo_path: Path, branch: str | None, card_id: str) 
     # No explicit --branch provided: try wip/<card_id> first, then fall back to default branch / HEAD.
     inferred_wip = f"wip/{card_id}"
     if has_origin:
-        fetch_wip = _git(repo_path, "fetch", "--quiet", "origin", "--", inferred_wip, timeout=10)
-        if fetch_wip.returncode == 0:
-            fh = _git(repo_path, "rev-parse", "--verify", "FETCH_HEAD^{commit}", timeout=5)
-            if fh.returncode == 0 and fh.stdout.strip():
-                return fh.stdout.strip(), inferred_wip
+        fetched_wip = _fetch_branch_isolated(repo_path, inferred_wip, timeout=10)
+        if fetched_wip:
+            return fetched_wip, inferred_wip
     for wip_ref in (f"refs/remotes/origin/{inferred_wip}^{{commit}}", f"refs/heads/{inferred_wip}^{{commit}}"):
         rev = _git(repo_path, "rev-parse", "--verify", wip_ref, timeout=5)
         if rev.returncode == 0 and rev.stdout.strip():

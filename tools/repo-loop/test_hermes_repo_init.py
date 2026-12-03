@@ -415,6 +415,14 @@ class HermesRepoInitTests(unittest.TestCase):
             cli._enforce_batchmode_ssh_command("ssh -o BatchMode=no"),
             "ssh -oBatchMode=yes",
         )
+        self.assertEqual(
+            cli._enforce_batchmode_ssh_command('ssh -i "$HOME/.ssh/id_ed25519"'),
+            'ssh -oBatchMode=yes -i "$HOME/.ssh/id_ed25519"',
+        )
+        self.assertEqual(
+            cli._enforce_batchmode_ssh_command("env SSH_AUTH_SOCK=/tmp/agent.sock ssh -p 2222"),
+            "env SSH_AUTH_SOCK=/tmp/agent.sock ssh -oBatchMode=yes -p 2222",
+        )
         with unittest.mock.patch.dict(os.environ, {"GIT_SSH_COMMAND": "ssh -oBatchMode=no -i /tmp/batchmode-key"}, clear=False):
             with unittest.mock.patch.object(cli.subprocess, "Popen") as mock_popen:
                 mock_popen.return_value.communicate.return_value = ("", "")
