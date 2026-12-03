@@ -293,7 +293,13 @@ test('submitPrompt headless RPC fallback, Send Now single-fire, keep_in_inbox ac
   assert.deepEqual(keybindReg.data.defaults, ['mod+shift+i'])
   assert.equal(keybindReg.data.category, 'navigation')
 
-  // 1. Unmounted composer on /attention: submitPrompt falls back to host.request / host.requestProfile (session.resume + prompt.submit)
+  // 1. Unmounted composer on /attention: submitPrompt falls back to host.request / host.requestProfile (with profile + retainProfile!)
+  assert.deepEqual(m.routeFor({ profile: 'social' }, 'local', [{ id: 'local', kind: 'local' }]), {
+    connectionId: 'local',
+    mode: 'local',
+    profile: 'social',
+    targetProfile: 'social'
+  })
   host.activeConnectionId = () => 'local'
   host.state.gateways = {
     get: () => [
@@ -303,14 +309,23 @@ test('submitPrompt headless RPC fallback, Send Now single-fire, keep_in_inbox ac
   }
   host.composer = { submit: () => false } // unmounted session composer!
   const rpcCalls = []
+  let retainAcquired = 0
+  let retainReleased = 0
+  let remoteRunning = false
+  host.retainProfile = async route => {
+    retainAcquired++
+    rpcCalls.push([route, 'retainProfile', {}])
+    return () => { retainReleased++ }
+  }
   host.request = async (method, params) => {
     rpcCalls.push(['local', method, params])
-    if (method === 'session.resume') return { session_id: `rt_${params.session_id}` }
+    if (method === 'session.resume') return { session_id: `rt_${params.session_id}`, running: false }
     return { ok: true }
   }
   host.requestProfile = async (route, method, params) => {
     rpcCalls.push([route, method, params])
-    if (method === 'session.resume') return { session_id: `rt_${params.session_id}` }
+    if (method === 'session.resume') return { session_id: `rt_${params.session_id}`, running: remoteRunning }
+    if (method === 'prompt.submit') remoteRunning = true
     return { ok: true }
   }
 
@@ -348,6 +363,8 @@ test('submitPrompt headless RPC fallback, Send Now single-fire, keep_in_inbox ac
   ]
 
   const ctx = {
+    retainPollMs: 15,
+    retainMaxPolls: 5,
     rest: async (path, opts = {}) => {
       restCalls.push([path, opts])
       if (path === '/items') {
@@ -375,16 +392,23 @@ test('submitPrompt headless RPC fallback, Send Now single-fire, keep_in_inbox ac
   const store = m.createStore(ctx)
   await store.refresh()
 
-  // Remote riff dispatches through host.requestProfile with connectionId='hub-remote' and profile='social'
+  // Remote riff retains profile socket, sends profile on both session.resume & prompt.submit, and releases once turn settles!
   const twEntry = store.$attention.get().find(e => e.session_id === 'tw-remote')
   await store.riffItem(twEntry, 'Sharpen opening')
-  assert.equal(rpcCalls.length, 2)
-  assert.equal(rpcCalls[0][0].connectionId, 'hub-remote')
-  assert.equal(rpcCalls[0][0].profile, 'social')
-  assert.equal(rpcCalls[0][1], 'session.resume')
-  assert.equal(rpcCalls[1][1], 'prompt.submit')
-  assert.equal(rpcCalls[1][2].session_id, 'rt_tw-remote')
-  assert.equal(rpcCalls[1][2].text, 'RIFF_REMOTE:Sharpen opening')
+  assert.equal(retainAcquired, 1)
+  assert.equal(retainReleased, 0, 'retainProfile stays held while remote turn is running')
+  assert.equal(rpcCalls[0][1], 'retainProfile')
+  assert.equal(rpcCalls[1][0].connectionId, 'hub-remote')
+  assert.equal(rpcCalls[1][0].profile, 'social')
+  assert.equal(rpcCalls[1][1], 'session.resume')
+  assert.equal(rpcCalls[1][2].profile, 'social')
+  assert.equal(rpcCalls[2][1], 'prompt.submit')
+  assert.equal(rpcCalls[2][2].session_id, 'rt_tw-remote')
+  assert.equal(rpcCalls[2][2].profile, 'social')
+  assert.equal(rpcCalls[2][2].text, 'RIFF_REMOTE:Sharpen opening')
+  remoteRunning = false
+  await sleep(30)
+  assert.equal(retainReleased, 1, 'retainProfile releases cleanly after session settles')
 
   // Secondary Tweet buttons render (`Three new options` + `Skip`), and `keep_in_inbox` action keeps card in Inbox!
   const cardTree = render(m.AttentionCardDetail({ store, entry: store.$attention.get().find(e => e.session_id === 'tw-remote') }))

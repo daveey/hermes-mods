@@ -216,9 +216,10 @@ export function mergeSocialSessions(answers) {
 /** Owner route for an item on another gateway; null = the routed gateway. */
 export function routeFor(item, routed, gateways) {
   const profile = item.profile || 'default'
+  const gateway = item.gateway || routed
   if ((!item.gateway || item.gateway === routed) && profile === 'default') return null
-  const kind = (gateways || []).find(g => g.id === item.gateway)?.kind
-  return { connectionId: item.gateway, mode: kind === 'local' ? 'local' : 'remote', profile, targetProfile: profile }
+  const kind = (gateways || []).find(g => g.id === gateway)?.kind
+  return { connectionId: gateway, mode: kind === 'local' ? 'local' : 'remote', profile, targetProfile: profile }
 }
 
 export function restOpts(item, routed, extra = {}) {
@@ -964,6 +965,7 @@ export function createStore(ctx) {
   const hiddenUndoUids = new Set()
   const undoTimers = new Map()
   const verifyTimers = new Map()
+  const retainHolders = new Map()
   const localRiffs = new Map() // session_id -> { drafting, riff_count, last_riff_prompt, baseUpdatedAt }
 
   const applyLocalRiff = item => {
@@ -1259,22 +1261,72 @@ export function createStore(ctx) {
     }
   }
 
+  const holdRetainUntilSettled = (route, sessionId, rpcProfile, release) => {
+    if (typeof release !== 'function') return
+    const key = `${route.connectionId}:${rpcProfile}:${sessionId}:${Date.now()}:${uuid()}`
+    let released = false
+    let attempts = 0
+    const finish = () => {
+      if (released) return
+      released = true
+      const entry = retainHolders.get(key)
+      if (entry) {
+        clearTimeout(entry.timer)
+        retainHolders.delete(key)
+      }
+      try { release() } catch {}
+    }
+    const pollMs = Number(ctx.retainPollMs) > 0 ? Number(ctx.retainPollMs) : 2_000
+    const maxAttempts = Number(ctx.retainMaxPolls) > 0 ? Number(ctx.retainMaxPolls) : 45
+    const check = async () => {
+      if (released) return
+      attempts++
+      let st = null
+      try {
+        st = await host.requestProfile(route, 'session.resume', { session_id: sessionId, profile: rpcProfile, lazy: true, omit_messages: true }, 10_000)
+      } catch {}
+      if ((st && !st.running) || attempts >= maxAttempts) {
+        finish()
+        return
+      }
+      const nextTimer = setTimeout(() => { void check() }, pollMs)
+      nextTimer.unref?.()
+      retainHolders.set(key, { timer: nextTimer, release: finish })
+    }
+    const timer = setTimeout(() => { void check() }, pollMs)
+    timer.unref?.()
+    retainHolders.set(key, { timer, release: finish })
+  }
+
   const submitPrompt = async (item, prompt) => {
     if (!prompt || !item || !item.session_id) return
     const sent = host.composer?.submit?.(item.session_id, prompt)
     if (sent) return
-    const route = routeFor(item, routedGateway(), host.state.gateways?.get?.() ?? [])
+    const routed = routedGateway()
+    const route = routeFor(item, routed, host.state.gateways?.get?.() ?? [])
     const profile = item.profile || 'default'
-    if (route && typeof host.requestProfile === 'function') {
-      const attached = await host.requestProfile(route, 'session.resume', { session_id: item.session_id, lazy: true, omit_messages: true }, 30000)
-      const runtimeSid = str(attached?.session_id || item.session_id).trim() || item.session_id
-      await host.requestProfile(route, 'prompt.submit', { session_id: runtimeSid, text: prompt, profile }, 30000)
-      return
-    }
-    if (!route && typeof host.request === 'function') {
+    const primaryProfile = host.state.profile?.get?.() || 'default'
+    const matchesPrimary = !route || (route.connectionId === routed && profile === primaryProfile)
+
+    if (matchesPrimary && typeof host.request === 'function') {
       const attached = await host.request('session.resume', { session_id: item.session_id, profile, lazy: true, omit_messages: true }, 30000)
       const runtimeSid = str(attached?.session_id || item.session_id).trim() || item.session_id
       await host.request('prompt.submit', { session_id: runtimeSid, text: prompt, profile }, 30000)
+      return
+    }
+    if (route && typeof host.requestProfile === 'function') {
+      const rpcProfile = route.targetProfile || route.profile || profile
+      const release = typeof host.retainProfile === 'function' ? await host.retainProfile(route) : null
+      let submitted = false
+      try {
+        const attached = await host.requestProfile(route, 'session.resume', { session_id: item.session_id, profile: rpcProfile, lazy: true, omit_messages: true }, 30000)
+        const runtimeSid = str(attached?.session_id || item.session_id).trim() || item.session_id
+        await host.requestProfile(route, 'prompt.submit', { session_id: runtimeSid, text: prompt, profile: rpcProfile }, 30000)
+        submitted = true
+        holdRetainUntilSettled(route, item.session_id, rpcProfile, release)
+      } finally {
+        if (!submitted && typeof release === 'function') release()
+      }
       return
     }
     await host.composer?.setDraft?.(item.session_id, prompt)
@@ -1528,7 +1580,8 @@ export function createStore(ctx) {
         if (r && typeof r === 'object') {
           if (r.prompt) prompt = str(r.prompt)
           const mergedCount = Number(r.riff_count) || nextCount
-          localRiffs.set(sid, { drafting: r.drafting !== false, riff_count: mergedCount, last_riff_prompt: str(r.last_riff_prompt || trimmed), baseUpdatedAt })
+          const nextUpdatedAt = toUnixSec(r.updated_at ?? r.last_riff_at ?? raw.updated_at)
+          localRiffs.set(sid, { drafting: r.drafting !== false, riff_count: mergedCount, last_riff_prompt: str(r.last_riff_prompt || trimmed), baseUpdatedAt: nextUpdatedAt })
           if (entry.kind === 'inbox') {
             $items.set($items.get().map(i => (i.session_id === sid && i.gateway === entry.gateway
               ? { ...i, ...r, gateway: entry.gateway, profile: i.profile || 'default', drafting: r.drafting !== false, riff_count: mergedCount, last_riff_prompt: str(r.last_riff_prompt || trimmed) }
@@ -1787,6 +1840,11 @@ export function createStore(ctx) {
     undoTimers.clear()
     for (const timer of verifyTimers.values()) clearInterval(timer)
     verifyTimers.clear()
+    for (const { timer, release } of [...retainHolders.values()]) {
+      clearTimeout(timer)
+      try { release() } catch {}
+    }
+    retainHolders.clear()
   }
 
   const store = {
@@ -2811,8 +2869,9 @@ export function AttentionCardDetail({ store, entry }) {
                       if (isLiveSocialPublishAction(entry, draft.action)) {
                         store.schedulePublishWithUndo(entry, draft.action, str(draft.value))
                       } else if (entry.raw) {
-                        void store.act(entry.raw, draft.action, str(draft.value))
-                        store.$nuanceDraft.set(null)
+                        void store.act(entry.raw, draft.action, str(draft.value)).then(ok => {
+                          if (ok) store.$nuanceDraft.set(null)
+                        })
                       }
                     }
                   }
@@ -2841,8 +2900,9 @@ export function AttentionCardDetail({ store, entry }) {
                         if (isLiveSocialPublishAction(entry, draft.action)) {
                           store.schedulePublishWithUndo(entry, draft.action, str(draft.value))
                         } else if (entry.raw) {
-                          void store.act(entry.raw, draft.action, str(draft.value))
-                          store.$nuanceDraft.set(null)
+                          void store.act(entry.raw, draft.action, str(draft.value)).then(ok => {
+                            if (ok) store.$nuanceDraft.set(null)
+                          })
                         }
                       },
                       children: 'Post (5s Undo)'
@@ -2968,6 +3028,7 @@ export function AttentionCardDetail({ store, entry }) {
     const previewText = str(entry.raw?.body || entry.raw?.accept_prompt || entry.situation).trim()
     const propEditMax = draft?.action?.input?.max || 4000
     const propEditOver = propEditMax && draft?.mode === 'edit' && charCount(draft.value) > propEditMax
+    const propEditEmpty = draft?.action?.input?.required !== false && !str(draft?.value).trim()
 
     interactiveBody = jsxs('div', {
       'data-slot': 'attention-actions',
@@ -2996,11 +3057,12 @@ export function AttentionCardDetail({ store, entry }) {
                     if (e.key === 'Escape') {
                       e.preventDefault()
                       store.$nuanceDraft.set(null)
-                    } else if (e.key === 'Enter' && (e.metaKey || e.ctrlKey) && !propEditOver && str(draft.value).trim()) {
+                    } else if (e.key === 'Enter' && (e.metaKey || e.ctrlKey) && !propEditOver && !propEditEmpty) {
                       e.preventDefault()
                       if (entry.raw && draft.action) {
-                        void store.act(entry.raw, draft.action, str(draft.value))
-                        store.$nuanceDraft.set(null)
+                        void store.act(entry.raw, draft.action, str(draft.value)).then(ok => {
+                          if (ok) store.$nuanceDraft.set(null)
+                        })
                       }
                     }
                   }
@@ -3024,11 +3086,12 @@ export function AttentionCardDetail({ store, entry }) {
                       className: BTN,
                       'data-action': 'submit-proposal-edit',
                       style: ACCENT,
-                      disabled: disabled || !!propEditOver || !str(draft.value).trim(),
+                      disabled: disabled || !!propEditOver || propEditEmpty,
                       onClick: () => {
                         if (entry.raw && draft.action) {
-                          void store.act(entry.raw, draft.action, str(draft.value))
-                          store.$nuanceDraft.set(null)
+                          void store.act(entry.raw, draft.action, str(draft.value)).then(ok => {
+                            if (ok) store.$nuanceDraft.set(null)
+                          })
                         }
                       },
                       children: str(draft.action?.label || 'Submit')
