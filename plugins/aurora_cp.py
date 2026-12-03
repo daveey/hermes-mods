@@ -487,8 +487,19 @@ def lanes_view(
         admitted_today = _lane_used_today(meta) or 0
         capped = _lane_is_capped(meta)
         cap_resets_at = meta.get("cap_resets_at")
+        raw_max_workers = meta.get("max_concurrent_runs")
+        max_workers = int(raw_max_workers) if raw_max_workers is not None else None
+        max_conc_set_by = meta.get("max_concurrent_runs_set_by")
+        max_conc_reason = meta.get("max_concurrent_runs_reason")
+        max_conc_expires_at = meta.get("max_concurrent_runs_expires_at")
+        concurrency_capped_meta = bool(meta.get("concurrency_capped"))
         l_status = dict.fromkeys(_LANE_STATUS_KEYS, 0)
         counts = {"running": 0, "ready": 0, "blocked": 0, "held": 0, "not_ready": 0}
+
+        running_cards_in_lane = sum(1 for c in cards if str(c.get("status") or "") == "running")
+        concurrency_capped = concurrency_capped_meta or (
+            max_workers is not None and running_cards_in_lane >= max_workers
+        )
 
         for card in cards:
             st = str(card.get("status") or "todo")
@@ -519,7 +530,7 @@ def lanes_view(
             elif st == "ready":
                 if int(card.get("unmet_dependencies") or 0) > 0:
                     bucket, kind = "dep", "not_ready"
-                elif paused or capped or (req_approval and not card.get("human_approved", True)):
+                elif paused or capped or concurrency_capped or (req_approval and not card.get("human_approved", True)):
                     bucket, kind = "gate", "held"
                 else:
                     bucket, kind = "worker", "ready"
@@ -539,9 +550,29 @@ def lanes_view(
         not_ready_n = counts["not_ready"]
         if running_n == 0 and ready_n == 0:
             idle_lanes.append(name)
+        lane_holds: list[dict[str, Any]] = []
+        if concurrency_capped and max_workers is not None:
+            by_suffix = f" ({max_conc_set_by})" if max_conc_set_by else ""
+            lane_holds.append({
+                "id": "lane_max_workers",
+                "label": f"max {max_workers}w{by_suffix}",
+                "count": held_n,
+                "cap": max_workers,
+                "set_by": max_conc_set_by,
+                "reason": max_conc_reason,
+                "expires_at": max_conc_expires_at,
+            })
         if held_n > 0:
-            gate_kind = "lane_paused" if paused else ("lane_gate" if req_approval else ("lane_cap" if capped else "lane_gate"))
-            gates_out.append({
+            gate_kind = (
+                "lane_paused"
+                if paused
+                else (
+                    "lane_gate"
+                    if req_approval
+                    else ("lane_cap" if capped else ("lane_max_workers" if concurrency_capped else "lane_gate"))
+                )
+            )
+            gate_entry: dict[str, Any] = {
                 "lane": name,
                 "kind": gate_kind,
                 "count": held_n,
@@ -550,17 +581,32 @@ def lanes_view(
                 "admitted_today": admitted_today,
                 "admit_per_day": cap_day,
                 "cap_resets_at": cap_resets_at,
-            })
+            }
+            if gate_kind == "lane_max_workers":
+                gate_entry["max_workers"] = max_workers
+                gate_entry["set_by"] = max_conc_set_by
+                gate_entry["reason"] = max_conc_reason
+                gate_entry["expires_at"] = max_conc_expires_at
+            gates_out.append(gate_entry)
         fair_cap = max(1, round(fleet_cap * (share_pct / 100.0))) if fleet_cap and share_pct else fleet_cap
+        strip_cap = max_workers if max_workers is not None else fair_cap
+        strip_cap_kind = "max" if max_workers is not None else "fair share"
         lanes_out[name] = {
             "name": name,
             "share": share_pct,
             "paused": paused,
             "capped": capped,
-            "gated": paused or capped or req_approval,
+            "concurrency_capped": concurrency_capped,
+            "gated": paused or capped or concurrency_capped or req_approval,
             "admitted_today": admitted_today,
             "admit_per_day": cap_day,
             "cap_resets_at": cap_resets_at,
+            "max_workers": max_workers,
+            "limits": {"max_workers": max_workers},
+            "holds": lane_holds,
+            "max_concurrent_runs_set_by": max_conc_set_by,
+            "max_concurrent_runs_reason": max_conc_reason,
+            "max_concurrent_runs_expires_at": max_conc_expires_at,
             "daily_token_cap": meta.get("daily_token_cap"),
             "require_human_approval": req_approval,
             "running": running_n,
@@ -574,11 +620,11 @@ def lanes_view(
             "gates": [g for g in gates_out if g["lane"] == name],
             "strip": {
                 "run": running_n,
-                "cap": fair_cap,
-                "in_share": min(running_n, fair_cap),
-                "over": max(0, running_n - fair_cap),
+                "cap": strip_cap,
+                "in_share": min(running_n, strip_cap),
+                "over": max(0, running_n - strip_cap),
                 "wait": {k: v for k, v in l_status.items() if k not in ("you", "run") and v},
-                "cap_kind": "fair share",
+                "cap_kind": strip_cap_kind,
                 "fleet_running": fleet_running,
                 "idle_lanes": [n for n in idle_lanes if n != name],
             },
@@ -730,6 +776,13 @@ def update_lane(
             payload["clear_daily_card_cap"] = True
         else:
             payload["daily_card_cap"] = int(body["admit_per_day"])
+    if "max_workers" in body:
+        if body["max_workers"] is None:
+            payload["clear_max_concurrent_runs"] = True
+        else:
+            payload["max_concurrent_runs"] = int(body["max_workers"])
+    if "reason" in body and body["reason"]:
+        payload["reason"] = str(body["reason"])
     if payload:
         payload.setdefault("actor", "lanes-plugin")
         try:

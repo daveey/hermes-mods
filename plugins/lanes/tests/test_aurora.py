@@ -146,3 +146,71 @@ def test_http_validation(aurora):
         response = client.post('/v1/held/target/admit', json={'reason': 'explicit admit'})
         assert response.status_code == 409
         assert response.json()['detail']['admitted'] is False
+
+
+@pytest.mark.parametrize('body', [
+    {'max_workers': -1}, {'max_workers': '4'}, {'max_workers': True}, {'max_workers': 1.5},
+])
+def test_max_workers_validation(aurora, body):
+    api, fake = aurora
+    writes = []
+    fake.update_lane_from_plugin = lambda *a: writes.append(a)
+    with pytest.raises(HTTPException) as exc:
+        api.change('work', body)
+    assert exc.value.status_code == 422
+    assert not writes
+
+
+def test_max_workers_set_clear_and_enrichment(aurora, monkeypatch):
+    api, fake = aurora
+    fake.view = {
+        'configured': True,
+        'source': 'aurora',
+        'lanes': {
+            'babybear': {
+                'share': 50,
+                'paused': False,
+                'admit_per_day': None,
+                'running': 4,
+                'ready': 3,
+                'held': 0,
+                'strip': {'run': 4, 'cap': 16, 'cap_kind': 'fair share', 'in_share': 4, 'over': 0},
+            }
+        },
+    }
+    cp_state = {'max_concurrent_runs': 4, 'concurrency_capped': True, 'set_by': 'repo-manager:babybear'}
+    cp_writes = []
+
+    def fake_request_json(base_url, token, method, path, **kw):
+        assert method == 'GET' and path == '/v1/lanes'
+        return {
+            'lanes': [{
+                'name': 'babybear',
+                'max_concurrent_runs': cp_state['max_concurrent_runs'],
+                'concurrency_capped': cp_state['concurrency_capped'],
+                'max_concurrent_runs_set_by': cp_state['set_by'],
+                'max_concurrent_runs_reason': 'CI red',
+                'max_concurrent_runs_expires_at': '2026-12-03T19:00:00+00:00',
+            }]
+        }
+
+    def fake_update_lane(base_url, token, lane, body):
+        cp_writes.append((lane, dict(body)))
+        mw = body.get('max_workers')
+        cp_state['max_concurrent_runs'] = mw
+        cp_state['concurrency_capped'] = mw is not None and 4 >= mw
+
+    fake_cp_mod = {'request_json': fake_request_json, 'update_lane': fake_update_lane}
+    monkeypatch.setattr(api, '_aurora_cp_config', lambda: (fake_cp_mod, ('http://cp', 'tok')))
+
+    view = api.lane_view(6, '6h', False)
+    bb = view['lanes']['babybear']
+    assert bb['limits'] == {'max_workers': 4}
+    assert bb['concurrency_capped'] is True
+    assert bb['strip']['cap'] == 4 and bb['strip']['cap_kind'] == 'max'
+    assert any(h['id'] == 'lane_max_workers' and h['set_by'] == 'repo-manager:babybear' for h in bb['holds'])
+
+    cleared = api.change('babybear', {'max_workers': None})
+    assert cp_writes == [('babybear', {'max_workers': None})]
+    assert cleared['lanes']['babybear']['limits'] == {'max_workers': None}
+    assert cleared['lanes']['babybear']['concurrency_capped'] is False

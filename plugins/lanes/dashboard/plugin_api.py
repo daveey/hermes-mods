@@ -721,6 +721,73 @@ def _aurora_invalidate():
         _aurora_cache.clear()
 
 
+def _enrich_aurora_lanes_view(value, cp_mod, cp_cfg):
+    """Attach CP max_concurrent_runs -> limits.max_workers & lane_max_workers hold chip when core omits them."""
+    from copy import deepcopy
+    if not isinstance(value, dict) or value.get('source') != 'aurora' or cp_mod is None or cp_cfg is None:
+        return value
+    lanes_map = value.get('lanes')
+    if not isinstance(lanes_map, dict) or not lanes_map:
+        return value
+    if all(isinstance(row, dict) and isinstance(row.get('limits'), dict) and 'max_workers' in row['limits'] for row in lanes_map.values()):
+        return value
+    try:
+        raw = cp_mod["request_json"](cp_cfg[0], cp_cfg[1], "GET", "/v1/lanes", timeout=5.0)
+        cp_lanes = {
+            str(ln["name"]): ln
+            for ln in (raw.get("lanes") if isinstance(raw, dict) else [])
+            if isinstance(ln, dict) and ln.get("name")
+        }
+    except Exception:
+        return value
+    value = deepcopy(value)
+    lanes_map = value['lanes']
+    for name, row in lanes_map.items():
+        if not isinstance(row, dict):
+            continue
+        meta = cp_lanes.get(name, {})
+        raw_max = meta.get("max_concurrent_runs")
+        max_workers = int(raw_max) if raw_max is not None else None
+        conc_capped = bool(meta.get("concurrency_capped")) or (
+            max_workers is not None and int(row.get("running") or 0) >= max_workers
+        )
+        set_by = meta.get("max_concurrent_runs_set_by")
+        reason = meta.get("max_concurrent_runs_reason")
+        expires_at = meta.get("max_concurrent_runs_expires_at")
+        limits = dict(row.get("limits") or {})
+        limits["max_workers"] = max_workers
+        row["limits"] = limits
+        row["max_workers"] = max_workers
+        row["concurrency_capped"] = conc_capped
+        row["max_concurrent_runs_set_by"] = set_by
+        row["max_concurrent_runs_reason"] = reason
+        row["max_concurrent_runs_expires_at"] = expires_at
+        if conc_capped:
+            row["gated"] = True
+            holds = list(row.get("holds") or [])
+            if not any(isinstance(h, dict) and h.get("id") == "lane_max_workers" for h in holds):
+                by_suffix = f" ({set_by})" if set_by else ""
+                holds.append({
+                    "id": "lane_max_workers",
+                    "label": f"max {max_workers}w{by_suffix}",
+                    "count": int(row.get("ready") or 0) or int(row.get("held") or 0),
+                    "cap": max_workers,
+                    "set_by": set_by,
+                    "reason": reason,
+                    "expires_at": expires_at,
+                })
+            row["holds"] = holds
+        if max_workers is not None and isinstance(row.get("strip"), dict):
+            strip = dict(row["strip"])
+            run_n = int(strip.get("run") if strip.get("run") is not None else (row.get("running") or 0))
+            strip["cap"] = max_workers
+            strip["cap_kind"] = "max"
+            strip["in_share"] = min(run_n, max_workers)
+            strip["over"] = max(0, run_n - max_workers)
+            row["strip"] = strip
+    return value
+
+
 def _aurora_view(hours, window, expanded):
     from copy import deepcopy
     try:
@@ -738,12 +805,25 @@ def _aurora_view(hours, window, expanded):
         if cached is None or cached[0] != bucket:
             if _ak is not None:
                 value = _ak.get_lanes_view(hours=key[0], window=key[1], expanded=key[2])
+                if isinstance(value, dict) and value.get('source') == 'aurora':
+                    ecp_mod, ecp_cfg = _aurora_cp_config()
+                    value = _enrich_aurora_lanes_view(value, ecp_mod, ecp_cfg)
             else:
                 value = cp_mod["lanes_view"](cp_cfg[0], cp_cfg[1], hours=key[0], window=key[1], expanded=key[2])
             if len(_aurora_cache) >= 32:
                 _aurora_cache.clear()
             _aurora_cache[key] = (bucket, deepcopy(value))
         return deepcopy(_aurora_cache[key][1])
+
+
+def _aurora_actual_value(actual, key):
+    if key == 'max_workers':
+        if 'max_workers' in actual:
+            return actual.get('max_workers')
+        limits = actual.get('limits')
+        if isinstance(limits, dict) and 'max_workers' in limits:
+            return limits.get('max_workers')
+    return actual.get(key)
 
 
 def _aurora_change(lane, body):
@@ -754,7 +834,7 @@ def _aurora_change(lane, body):
     cp_mod, cp_cfg = (None, None) if _ak is not None else _aurora_cp_config()
     if _ak is None and cp_cfg is None:
         raise HTTPException(status_code=409, detail='Aurora lanes API is not available in this Hermes core') from None
-    unsupported = sorted(set(body) - {'share', 'paused', 'admit_per_day'})
+    unsupported = sorted(set(body) - {'share', 'paused', 'admit_per_day', 'max_workers'})
     if unsupported:
         raise HTTPException(status_code=422, detail=f"unsupported Aurora field(s): {', '.join(unsupported)}")
     if 'paused' in body and type(body['paused']) is not bool:
@@ -764,21 +844,31 @@ def _aurora_change(lane, body):
     cap = body.get('admit_per_day')
     if cap is not None and (type(cap) is not int or cap < 0):
         raise HTTPException(status_code=422, detail='admit_per_day must be a nonnegative integer or null')
+    mw = body.get('max_workers')
+    if mw is not None and (type(mw) is not int or mw < 0):
+        raise HTTPException(status_code=422, detail='max_workers must be a nonnegative integer or null')
+    write_cp_mod, write_cp_cfg = (cp_mod, cp_cfg)
+    if _ak is not None and 'max_workers' in body:
+        # Older core aurora_kanban.update_lane_from_plugin does not forward max_workers yet;
+        # route directly through aurora_cp when configured so Desktop can set/clear max_concurrent_runs.
+        write_cp_mod, write_cp_cfg = _aurora_cp_config()
     try:
-        if _ak is not None:
-            _ak.update_lane_from_plugin(lane, body)
+        if write_cp_mod is not None and write_cp_cfg is not None and (_ak is None or 'max_workers' in body):
+            write_cp_mod["update_lane"](write_cp_cfg[0], write_cp_cfg[1], lane, body)
         else:
-            cp_mod["update_lane"](cp_cfg[0], cp_cfg[1], lane, body)
+            _ak.update_lane_from_plugin(lane, body)
     finally:
         # A failed/unknown write outcome must not leave a success cache behind.
         _aurora_invalidate()
-    after = (
-        _ak.get_lanes_view(hours=6., window='6h', expanded=False)
-        if _ak is not None
-        else cp_mod["lanes_view"](cp_cfg[0], cp_cfg[1], hours=6., window='6h', expanded=False)
-    )
+    if _ak is not None:
+        after = _ak.get_lanes_view(hours=6., window='6h', expanded=False)
+        if isinstance(after, dict) and after.get('source') == 'aurora':
+            ecp_mod, ecp_cfg = (write_cp_mod, write_cp_cfg) if write_cp_cfg is not None else _aurora_cp_config()
+            after = _enrich_aurora_lanes_view(after, ecp_mod, ecp_cfg)
+    else:
+        after = cp_mod["lanes_view"](cp_cfg[0], cp_cfg[1], hours=6., window='6h', expanded=False)
     actual = after.get('lanes', {}).get(lane)
-    if actual is None or any(actual.get(key) != value for key, value in body.items()):
+    if actual is None or any(_aurora_actual_value(actual, key) != value for key, value in body.items()):
         raise HTTPException(status_code=409, detail='Aurora lane change did not match read-back')
     return after
 
