@@ -123,3 +123,29 @@ def test_synthesize_situation_multiline_contract_and_dedup_fallbacks():
     assert brief.synthesize_situation(prefixed, title="Restart") == "Service stopped after deploy."
     # Bare DEVICE: without HUMAN_STEP or OBSERVATION remains empty.
     assert brief.synthesize_situation("DEVICE: test device", title="Test") == ""
+
+
+def test_project_structural_ask_splits_tried_prefix_without_double_prefix():
+    with_only_you = brief.project_brief(
+        {
+            "ask_kind": "physical_step",
+            "situation": "Panel needs verification.",
+            "why_human": "Tried: checked logs. Only you can: select the chat.",
+        },
+        {},
+        title="Verify panel",
+    )
+    assert with_only_you["only_you"] == "Only you can: select the chat."
+    assert with_only_you["tried"] == "checked logs."
+
+    tried_only = brief.project_brief(
+        {
+            "ask_kind": "physical_step",
+            "situation": "Panel needs verification.",
+            "why_human": "Tried: passive read succeeded; unrelated chat shown.",
+        },
+        {},
+        title="Verify panel",
+    )
+    assert tried_only["only_you"] == "Agent tried: passive read succeeded; unrelated chat shown."
+    assert tried_only["tried"] == ""

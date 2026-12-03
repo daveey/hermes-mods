@@ -191,11 +191,16 @@ def _project_v1_structural(
     tried = _pick_str("tried")
     why_raw = _pick_str("why_human")
     if why_raw:
-        low = why_raw.lower()
-        if low.startswith(("only you can:", "why you:", "agent tried:")):
-            only_you = why_raw
+        if re.match(r"tried\s*:", why_raw, re.I):
+            only_you, parsed_tried = _why_parts(why_raw)
+            if not tried and parsed_tried:
+                tried = parsed_tried
         else:
-            only_you = f"Only you can: {why_raw}"
+            low = why_raw.lower()
+            if low.startswith(("only you can:", "why you:", "agent tried:")):
+                only_you = why_raw
+            else:
+                only_you = f"Only you can: {why_raw}"
     else:
         only_you = ""
 
