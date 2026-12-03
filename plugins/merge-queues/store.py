@@ -1,6 +1,6 @@
-"""Bounded SQLite history: minute snapshots, merged PRs and completed job timings, pruned to 7 days.
+"""Bounded history: minute snapshots, merged PRs and completed job timings, pruned to 7 days.
 
-Range views (6h / 24h / 7d) read only this file: they never cost a GitHub call. The latest full collector snapshot is
+Range views (6h / 24h / 7d) read only the store: they never cost a GitHub call. The latest full collector snapshot is
 kept too, so any process on the Hermes root (not only the collecting one) can serve GET /v1/status.
 """
 from __future__ import annotations
@@ -11,6 +11,11 @@ import threading
 import time
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional
+
+try:
+    from .pg_bridge import CPConnection, aurora_config
+except ImportError:  # standalone plugin imports
+    from pg_bridge import CPConnection, aurora_config
 
 RETENTION_S = 7 * 86400
 SEEN_RETENTION_S = 14 * 86400
@@ -52,6 +57,9 @@ class Store:
             c.executescript(SCHEMA)
 
     def _conn(self):
+        cfg = aurora_config(self.path)
+        if cfg is not None:
+            return CPConnection(*cfg)
         c = sqlite3.connect(str(self.path), timeout=10)
         c.execute('PRAGMA journal_mode=WAL').fetchone()
         c.execute('PRAGMA busy_timeout=10000')
@@ -196,7 +204,7 @@ class Store:
     def peaks(self, repos: Iterable[str], range_s: int, now: Optional[float] = None) -> Dict[str, Dict]:
         now = now or self.clock()
         with self._conn() as c:
-            rows = c.execute('SELECT repo, MAX(depth), MAX(oldest_wait_s), AVG(depth), COUNT(*) FROM snapshots '
+            rows = c.execute('SELECT repo, MAX(depth), MAX(oldest_wait_s), CAST(AVG(depth) AS DOUBLE PRECISION), COUNT(*) FROM snapshots '
                              'WHERE minute >= ? GROUP BY repo', (now - range_s,)).fetchall()
         got = {r[0]: dict(peak_depth=r[1], peak_wait_s=r[2], avg_depth=round(r[3] or 0, 2), samples=r[4]) for r in rows}
         return {r: got.get(r, dict(peak_depth=0, peak_wait_s=None, avg_depth=0, samples=0)) for r in repos}

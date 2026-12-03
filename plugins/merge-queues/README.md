@@ -83,8 +83,32 @@ Runner pools: `Blacksmith Linux`, `GitHub Linux`, `GitHub macOS`, `Self-hosted m
 
 ## History
 
-`~/.hermes/merge-queues/history.sqlite`, pruned to 7 days: one light snapshot per minute, merged PRs and completed job
-timings. Range views (`6h`, `24h`, `7d`) read only this file: no extra GitHub calls.
+History is pruned to 7 days (queue entry first-seen records: 14 days): one light snapshot per minute,
+merged PRs and completed job timings. Range views (`6h`, `24h`, `7d`) read the store without extra GitHub calls.
+
+For the canonical `$HERMES_HOME/merge-queues/history.sqlite` path (default home: `~/.hermes`),
+`HERMES_AURORA_PRIMARY=1` selects the Control Plane `merge_queues` Postgres schema instead of SQLite.
+Configuration resolves from the process environment, then `.env`, then `aurora-cp.env` in that home;
+`HERMES_AURORA_CP_URL` and `HERMES_AURORA_CP_TOKEN` (or `HERMES_CP_API_TOKEN`) configure CP access.
+An explicit primary value of `0` disables selection. Custom/test history paths remain SQLite even
+when primary is set. CP errors propagate without SQLite fallback; existing Store objects re-evaluate
+selection for every connection. Record/prune/meta contexts are real server-side transactions.
+CP migration `020_merge_queues.sql` must be deployed first.
+
+Backfill before deploying the new writer (source is always opened read-only):
+
+```sh
+python3 plugins/merge-queues/migrate_history.py --sqlite "$HERMES_HOME/merge-queues/history.sqlite"
+# default is a full dry run, key/count parity, then ROLLBACK
+python3 plugins/merge-queues/migrate_history.py --sqlite "$HERMES_HOME/merge-queues/history.sqlite" --commit
+python3 plugins/merge-queues/migrate_history.py --sqlite "$HERMES_HOME/merge-queues/history.sqlite" --verify
+```
+
+Backfill uses `INSERT ... ON CONFLICT DO NOTHING`, preserves newer destination values, and reports
+missing and extra keys for all six tables. `--verify` uses a read-only CP transaction. After cutover,
+verify the actual collector writes to CP and record SQLite/database/WAL mtimes across at least 24 hours
+with no changes before quarantining the old files; retain quarantine for at least 14 days. Do not
+quarantine on fixture tests or a successful migration command alone.
 
 ## HTTP
 
