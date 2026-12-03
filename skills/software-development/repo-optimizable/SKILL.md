@@ -35,7 +35,7 @@ python3 ~/.hermes/tools/repo-loop/hermes_repo_init.py init \
 `init` inspects real build/test files (`pyproject.toml`, `package.json`, `Cargo.toml`, `Package.swift`, `.github/workflows/`) and top-level directories, creating or preserving:
 
 1. **`.hermes/repo-loop.yaml`** — Loop manifest:
-   - `lane`, `manager_session` (`project_inbox_<lane>`), `merge_mode` (`github_pr` | `merge_queue` | `direct_main`)
+   - `lane`, `manager_session` (`project_inbox_<lane>`), `merge_mode` (`github_pr` | `merge_queue` | `direct_judge`)
    - `concurrency` (`min`, `default`, `max`, `merge_queue_backpressure_limit`)
    - `subsystems` (`[{name, paths, fast_check}]` so the Repo Manager serializes overlapping cards via `card_dependencies`)
    - `verification` (`fast_check`, `ci_commands`, `blind_check_hint`)
