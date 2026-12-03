@@ -1,5 +1,28 @@
 # Account-usage quota telemetry
 
+## Aurora-primary SQLite retirement
+
+On exact live default/profile paths, `PendingStore` uses the CP `account_usage`
+schema, and forecast pacing-history reads use `llm_pacing.samples` even when the
+legacy SQLite file is absent. CP errors propagate instead of silently reading
+stale SQLite. Arbitrary fixture paths remain local. Selection CAS/consume is
+serialized across clients, including first writes to absent keys; revisions and
+tombstones retain the existing no-ABA semantics. The three-part selection key
+still includes the authoritative profile/session/provider ownership binding.
+
+Configuration resolves process environment, `aurora-cp.env`, then `.env`;
+`HERMES_AURORA_PRIMARY=1` or `HERMES_AURORA_STORES=1` selects CP.
+`HERMES_AURORA_ACCOUNT_USAGE=0` is an explicit operator opt-out. The adapter
+loads shared source from `throughput/sqlite_cp.py` and `user-steps/pg_bridge.py`;
+neither other plugin needs to be enabled. Forecast's JSONL history is unchanged.
+
+Backfill, committed key/count readback, the 24-hour no-write window and 14-day
+quarantine are described in the throughput README. Historical pacing samples
+are partitioned by default/profile source and retain duplicate readings and
+NULL reset times. This change does not resurrect the removed core pacing writer.
+Tests: `tests/test_sqlite_aurora.py` (dead-port/no-fallback boundaries), plus the
+throughput optional local-CP integration tests (CAS races and real forecast reads).
+
 `telemetry.py` is an optional standalone exporter, run through the installed Hermes
 managed runtime. It binds only `127.0.0.1:9465`; `GET /metrics` is the only route.
 No token is needed on loopback, and browser Origin / nonlocal Host requests are refused.

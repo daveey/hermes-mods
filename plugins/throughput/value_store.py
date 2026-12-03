@@ -20,6 +20,9 @@ from pathlib import Path
 from typing import Any, Iterable, Iterator, Optional
 
 from .overhead import is_overhead_card
+from .store import _load_helper_vars
+
+_PG = _load_helper_vars(Path(__file__).with_name('sqlite_cp.py'))
 
 RETENTION_S = 14 * 24 * 3600  # 14 days for time-series events (covers 7d charts + regression lookbacks)
 ITEM_RETENTION_S = 90 * 24 * 3600  # 90 days for item metadata so past session values stay visible in Desktop
@@ -117,11 +120,10 @@ def make_item_id(kind: str, raw_id: str) -> str:
 
 
 class ValueStore:
-    """Thread-safe SQLite store for Value Throughput items, events, and human calibrations."""
+    """Thread-safe CP/SQLite store for Value Throughput items, events, and calibrations."""
 
     def __init__(self, path: Path):
         self.path = Path(path)
-        self.path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.Lock()
         with self._conn() as c:
             c.execute("PRAGMA journal_mode=WAL").fetchone()
@@ -129,7 +131,11 @@ class ValueStore:
 
     @contextlib.contextmanager
     def _conn(self) -> Iterator[sqlite3.Connection]:
-        c = sqlite3.connect(str(self.path), timeout=10)
+        c = _PG['open_store'](self.path, 'cache/throughput/value.sqlite',
+                              'HERMES_AURORA_VALUE', 'throughput_value')
+        if c is None:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            c = sqlite3.connect(str(self.path), timeout=10)
         c.row_factory = sqlite3.Row
         try:
             with c:

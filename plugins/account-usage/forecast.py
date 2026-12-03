@@ -46,6 +46,23 @@ FILE_NAME = "account-usage-history.jsonl"
 PACING_DB = "llm_pacing_history.sqlite"
 WEEK_KIND = "seven_day"
 
+
+
+def _storage_bridge():
+    # Resolve symlinked plugin paths; do not depend on another plugin being enabled.
+    import importlib.util
+    from pathlib import Path
+    path = Path(__file__).resolve().parents[1] / 'throughput' / 'sqlite_cp.py'
+    spec = importlib.util.spec_from_file_location('_account_usage_sqlite_cp', path)
+    if spec is None or spec.loader is None:
+        raise ImportError('Cannot load CP store adapter: ' + str(path))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+_storage = _storage_bridge()
+
 _lock = threading.Lock()
 _last_record: dict[tuple[str, str], float] = {}
 _last_prune: dict[str, float] = {}
@@ -235,6 +252,16 @@ def read_samples(home: Path, provider: str, since: float) -> list[tuple[float, s
     except OSError:
         pass
     db = Path(home) / PACING_DB
+    pg = _storage.open_store(db, PACING_DB, 'HERMES_AURORA_ACCOUNT_USAGE',
+                             'llm_pacing', read_only=True)
+    if pg is not None:
+        # CP already transfers rows in one JSON response; SQLite's lossless batch
+        # encoding uses SQLite-only functions and must not run on PostgreSQL.
+        with closing(pg) as conn:
+            out += [(float(t), a, float(u), r) for t, a, u, r in conn.execute(
+                "SELECT ts, account_hash, used, reset_at FROM samples WHERE provider=? AND kind=? AND ts>=? AND source=?",
+                (provider, WEEK_KIND, since, _storage.namespace(db, PACING_DB))).fetchall()]
+        return out
     if db.exists():
         try:
             with closing(_ro_connect(db)) as conn:
