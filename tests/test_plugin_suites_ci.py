@@ -571,9 +571,9 @@ class SuiteSelection(unittest.TestCase):
         self.assertEqual(self.suites, [ln.split("  [skip:")[0] for ln in out.splitlines() if ln.strip()])
         self.assertIn("plugins/mac-heavy-guard", self.suites)
 
-    def test_cpu_load_guard_only_change_selects_only_its_suite(self):
-        self.assertEqual(self.pick("plugins/cpu-load-guard/guard.py", "plugins/cpu-load-guard/README.md"),
-                         ["plugins/cpu-load-guard"])
+    def test_single_plugin_only_change_selects_only_its_suite(self):
+        self.assertEqual(self.pick("plugins/cpu-budget/__init__.py", "plugins/cpu-budget/README.md"),
+                         ["plugins/cpu-budget"])
 
     def test_mac_heavy_guard_test_change_selects_its_suite(self):
         # tailnet's runner.py names plugins/mac-heavy-guard (it overrides its lexer), so it is selected too (8c59b46d).
@@ -649,8 +649,8 @@ class SuiteSelection(unittest.TestCase):
         # Single-shard identity and small/empty subset selections drop nothing
         self.assertEqual(self.mod.shard_suites(self.suites, 1, 1, "3.14"), self.suites)
         self.assertEqual([self.mod.shard_suites([], idx, 6, "3.14") for idx in range(1, 7)], [[] for _ in range(6)])
-        one = [self.mod.shard_suites(["plugins/cpu-load-guard"], idx, 6, "3.14") for idx in range(1, 7)]
-        self.assertEqual([s for sh in one for s in sh], ["plugins/cpu-load-guard"])
+        one = [self.mod.shard_suites(["plugins/cpu-budget"], idx, 6, "3.14") for idx in range(1, 7)]
+        self.assertEqual([s for sh in one for s in sh], ["plugins/cpu-budget"])
         # CLI end-to-end: test-all --exact --coach-shards 2 --list accepts every shard's output
         shard_1 = subprocess.run(
             [sys.executable, str(SELECTOR), "select", "--all", "--shard", "1/6", "--python", "3.14"],

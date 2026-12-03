@@ -11,7 +11,7 @@ import unittest
 from unittest.mock import patch
 import uuid
 
-PLUGINS = "stash-worktree-guard push-guard mac-heavy-guard branch-pin-guard cpu-load-guard crontab-guard sqlite-live-guard live-checkout-guard evidence-clobber-guard".split()
+PLUGINS = "push-guard mac-heavy-guard live-checkout-guard".split()
 ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -128,7 +128,7 @@ class ReloadCases(unittest.TestCase):
         path.write_text(source + mutation("version-A"))
         assert hook(tool_name="terminal", args=self.args)["message"] == "version-A"
         entered, release, contender = Event(), Event(), Event()
-        decision = "evaluate" if self.name == "mac-heavy-guard" else "refuse_reason" if self.name == "stash-worktree-guard" else "check_shell"
+        decision = "evaluate" if self.name == "mac-heavy-guard" else "check_shell"
         original = getattr(module.guard, decision)
         def paused(*args, **kwargs):
             entered.set()

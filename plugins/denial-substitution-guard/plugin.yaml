@@ -1,7 +1,0 @@
-name: denial-substitution-guard
-version: 0.1.0
-description: "Unpublished bounded AWS denial mistake guard. Recognized repeats remain held without TTL or identity exemptions; independent authority verification is unavailable. Account-root ledger; not a sandbox."
-author: daveey
-provides_hooks:
-  - pre_tool_call
-  - post_tool_call

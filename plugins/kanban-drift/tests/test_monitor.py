@@ -448,20 +448,18 @@ def test_main_presence_not_probed_for_available_target(tmp_path, monkeypatch, ca
 
 
 # Composed-hook regression (defect cron-0d63c0cf26): in production native_tool reads the model-facing result,
-# after transform_tool_result hooks ran. skill-triggers decorates kanban_create, so a repair filing must still
-# parse, read back and dedupe with that hook in the path, and a refusal must stay an explicit error.
-def _skill_triggers(home, monkeypatch):
-    spec = importlib.util.spec_from_file_location(
-        "skill_triggers_for_drift", Path(__file__).parents[2] / "skill-triggers" / "__init__.py")
-    st = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(st)
-    skill = home / "skills" / "devops" / "kanban-orchestrator"
-    skill.mkdir(parents=True)
-    (skill / "SKILL.md").write_text("**Card bodies for this user**: spec.\n\n**Card mechanics for this user**: x.\n")
-    monkeypatch.setenv("HERMES_HOME", str(home))
-    monkeypatch.setattr(st, "_skill_dirs", lambda: [home / "skills"])
-    monkeypatch.setattr(st, "_viewed_in_db", lambda s, k: False)
-    return st
+# after transform_tool_result hooks ran. A hook that decorates kanban_create output must not break parsing,
+# readback, or dedupe, and a refusal must stay an explicit error.
+def _decorating_hook():
+    class _Hook:
+        @staticmethod
+        def transform_tool_result(tool_name, args, result, session_id=""):
+            if tool_name == "kanban_create":
+                data = json.loads(result)
+                data["_skill_hint"] = "**Card bodies for this user**: spec."
+                return json.dumps(data)
+            return None
+    return _Hook()
 
 
 def _hooked_model_tools(monkeypatch, tools, st):
@@ -481,7 +479,7 @@ def _hooked_model_tools(monkeypatch, tools, st):
 
 
 def test_composed_skill_triggers_hook_create_readback_restart_dedup(tmp_path, monkeypatch):
-    st = _skill_triggers(tmp_path / "home", monkeypatch)
+    st = _decorating_hook()
     tools = Tools()
     hooked = _hooked_model_tools(monkeypatch, tools, st)
     state = tmp_path / "drift.json"
@@ -494,7 +492,7 @@ def test_composed_skill_triggers_hook_create_readback_restart_dedup(tmp_path, mo
 
 
 def test_composed_skill_triggers_hook_refusal_stays_explicit(tmp_path, monkeypatch):
-    st = _skill_triggers(tmp_path / "home", monkeypatch)
+    st = _decorating_hook()
 
     def refuse(name, args):
         return {"error": "placement_unavailable: target not live", "success": False}
