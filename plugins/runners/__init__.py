@@ -67,10 +67,9 @@ def register(ctx):
                 else:
                     principal = tool_principal(context.get('session_id'), backend.config['owner_profile'])
                     domain = api.repair_domain(backend)
-                    if _op == 'verify':
-                        result = domain.verify(args, principal=principal)
-                        result = tool_view.project_ack(result, backend.config, backend.inventory()['data']['runners'],
-                                                       result.get('data', {}).get('target_ids') or [])
+                    result = domain.verify(args, principal=principal)
+                    result = tool_view.project_ack(result, backend.config, backend.inventory()['data']['runners'],
+                                                   result.get('data', {}).get('target_ids') or [])
                 return json.dumps(result, separators=(',', ':'))
             except (PermissionError, NotImplementedError) as exc:
                 reason = str(exc)
