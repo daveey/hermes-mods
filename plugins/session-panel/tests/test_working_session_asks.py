@@ -227,6 +227,15 @@ def test_open_working_session_client_fallback_and_plugin_api_takeover(tmp_path: 
         mismatch_data = resp_mismatch.json()
         assert mismatch_data["takeover_worktree_path"] is None
         assert mismatch_data["cwd"] is None
+        assert mismatch_data["cwd_bound"] is False
+        assert mismatch_data["takeover_error"] and "does not match" in mismatch_data["takeover_error"]
+
+        mode["repo_url"] = "git@github.com:owner-a/missing-local-checkout.git"
+        resp_missing = tc.post("/open-working-session", json={"cardId": "t_missing_checkout"})
+        assert resp_missing.status_code == 200, resp_missing.text
+        missing_data = resp_missing.json()
+        assert missing_data["cwd_bound"] is False
+        assert missing_data["takeover_error"] and "no local checkout" in missing_data["takeover_error"]
 
         # Matching remote identity for the SAME owner/repo succeeds without hanging on prompts
         local_origin = tmp_path / "owner-a" / "shared-name.git"

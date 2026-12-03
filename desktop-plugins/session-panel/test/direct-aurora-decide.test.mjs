@@ -593,6 +593,23 @@ test('Open working session button renders on Aurora card asks, materializes take
     assert.equal(notices.length, 1)
     assert.equal(notices[0].kind, 'warning')
     assert.match(notices[0].message, /did not confirm takeover directory binding/)
+
+    // Verify skipped/missing local checkout reports transcript-only warning notice
+    globalThis.window.hermesDesktop = {
+      api: async () => ({
+        ok: true,
+        worker_session_id: 'card_sess_t_bb_ws_1',
+        cwd: null,
+        cwd_bound: false,
+        takeover_worktree_path: null,
+        takeover_error: 'no local checkout at /Users/test/code/babybear matching git@github.com:softmax-universe/babybear.git; opened transcript only',
+      }),
+    }
+    const okSkip = await panel.openWorkingSessionAction(dispatchedActions[0][1], { connectionId: 'hub-1', profile: 'default', session: 'project_inbox_babybear' })
+    assert.equal(okSkip, true)
+    assert.equal(notices.length, 2)
+    assert.equal(notices[1].kind, 'warning')
+    assert.match(notices[1].message, /Opened transcript only for card_sess_t_bb_ws_1/)
   } finally {
     globalThis.window.hermesDesktop = prevApi
     delete globalThis.__testHost.openSession

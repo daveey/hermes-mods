@@ -5015,6 +5015,94 @@ def _try_materialize_takeover_worktree(
     return None, err_detail
 
 
+def _execute_open_working_session(
+    aa: Any,
+    card_id: str,
+    *,
+    repo_hint: Optional[str] = None,
+    branch_hint: Optional[str] = None,
+    explicit_cwd: Optional[str] = None,
+) -> dict[str, Any]:
+    takeover_err: Optional[str] = None
+    if explicit_cwd:
+        eff_cwd: Optional[str] = explicit_cwd
+    else:
+        eff_cwd, takeover_err = _try_materialize_takeover_worktree(
+            card_id,
+            repo_path=repo_hint,
+            wip_branch=branch_hint,
+        )
+    try:
+        res = aa.open_working_session(
+            card_id=card_id,
+            cwd=eff_cwd,
+            actor='human:desktop',
+        )
+    except aa.AuroraAsksError as exc:
+        code = exc.status if (exc.status is not None and 400 <= exc.status < 500) else 502
+        raise HTTPException(code, str(exc)) from exc
+    takeover_path = eff_cwd
+    if eff_cwd is None and takeover_err is None and isinstance(res, dict):
+        repo_url = str(res.get('repo_url') or '').strip()
+        res_branch = str(res.get('wip_branch') or branch_hint or '').strip() or None
+        if repo_url:
+            slug = repo_url.rstrip('/').rsplit('/', 1)[-1]
+            if slug.endswith('.git'):
+                slug = slug[:-4]
+            local_checkout = Path.home() / 'code' / slug
+            if _checkout_matches_repo_url(local_checkout, repo_url):
+                wt_cwd, takeover_err = _try_materialize_takeover_worktree(
+                    card_id,
+                    repo_path=str(local_checkout),
+                    wip_branch=res_branch,
+                )
+                if wt_cwd:
+                    takeover_path = wt_cwd
+                    try:
+                        res = aa.open_working_session(
+                            card_id=card_id,
+                            cwd=wt_cwd,
+                            actor='human:desktop',
+                        )
+                        eff_cwd = wt_cwd
+                    except aa.AuroraAsksError as exc:
+                        takeover_err = str(exc)
+            elif not (local_checkout / '.git').exists():
+                takeover_err = f'no local checkout at {local_checkout} matching {repo_url}; opened transcript only'
+            else:
+                takeover_err = f'local checkout {local_checkout} origin does not match {repo_url}; opened transcript only'
+        else:
+            takeover_err = 'card has no repo_url for local worktree discovery; opened transcript only'
+    cwd_bound: bool | None = None
+    server_cwd: str | None = None
+    if isinstance(res, dict):
+        sess_obj = res.get('session')
+        if isinstance(sess_obj, dict):
+            ident_obj = sess_obj.get('identity')
+            raw_scwd = (
+                ident_obj.get('cwd')
+                if isinstance(ident_obj, dict) and ident_obj.get('cwd')
+                else sess_obj.get('cwd')
+            )
+            if raw_scwd:
+                server_cwd = str(raw_scwd).strip() or None
+        if 'cwd_bound' in res and res['cwd_bound'] is not None:
+            cwd_bound = bool(res['cwd_bound'])
+    reported_cwd = eff_cwd if (cwd_bound is True) else server_cwd
+    effective_cwd_bound = cwd_bound if (takeover_path or explicit_cwd) else False
+    return {
+        'ok': True,
+        'action': 'open_working_session',
+        'card_id': card_id,
+        'worker_session_id': res.get('worker_session_id') if isinstance(res, dict) else f'card_sess_{card_id}',
+        'cwd': reported_cwd,
+        'cwd_bound': effective_cwd_bound,
+        'takeover_worktree_path': takeover_path,
+        'takeover_error': takeover_err,
+        'result': res,
+    }
+
+
 @router.post('/open-working-session')
 async def post_open_working_session(body: OpenWorkingSessionBody):
     """Unhide and open a card's durable working session (optionally materializing its local WIP worktree)."""
@@ -5027,77 +5115,15 @@ async def post_open_working_session(body: OpenWorkingSessionBody):
     explicit_cwd = (body.cwd or '').strip() or None
 
     def _submit():
-        takeover_err: Optional[str] = None
-        if explicit_cwd:
-            eff_cwd: Optional[str] = explicit_cwd
-        else:
-            eff_cwd, takeover_err = _try_materialize_takeover_worktree(
+        return json_safe(
+            _execute_open_working_session(
+                aa,
                 card_id,
-                repo_path=repo_hint,
-                wip_branch=branch_hint,
+                repo_hint=repo_hint,
+                branch_hint=branch_hint,
+                explicit_cwd=explicit_cwd,
             )
-        try:
-            res = aa.open_working_session(
-                card_id=card_id,
-                cwd=eff_cwd,
-                actor='human:desktop',
-            )
-        except aa.AuroraAsksError as exc:
-            code = exc.status if (exc.status is not None and 400 <= exc.status < 500) else 502
-            raise HTTPException(code, str(exc)) from exc
-        takeover_path = eff_cwd
-        if eff_cwd is None and takeover_err is None and isinstance(res, dict):
-            repo_url = str(res.get('repo_url') or '').strip()
-            res_branch = str(res.get('wip_branch') or branch_hint or '').strip() or None
-            if repo_url:
-                slug = repo_url.rstrip('/').rsplit('/', 1)[-1]
-                if slug.endswith('.git'):
-                    slug = slug[:-4]
-                local_checkout = Path.home() / 'code' / slug
-                if _checkout_matches_repo_url(local_checkout, repo_url):
-                    wt_cwd, takeover_err = _try_materialize_takeover_worktree(
-                        card_id,
-                        repo_path=str(local_checkout),
-                        wip_branch=res_branch,
-                    )
-                    if wt_cwd:
-                        takeover_path = wt_cwd
-                        try:
-                            res = aa.open_working_session(
-                                card_id=card_id,
-                                cwd=wt_cwd,
-                                actor='human:desktop',
-                            )
-                            eff_cwd = wt_cwd
-                        except aa.AuroraAsksError as exc:
-                            takeover_err = str(exc)
-        cwd_bound: bool | None = None
-        server_cwd: str | None = None
-        if isinstance(res, dict):
-            sess_obj = res.get('session')
-            if isinstance(sess_obj, dict):
-                ident_obj = sess_obj.get('identity')
-                raw_scwd = (
-                    ident_obj.get('cwd')
-                    if isinstance(ident_obj, dict) and ident_obj.get('cwd')
-                    else sess_obj.get('cwd')
-                )
-                if raw_scwd:
-                    server_cwd = str(raw_scwd).strip() or None
-            if 'cwd_bound' in res and res['cwd_bound'] is not None:
-                cwd_bound = bool(res['cwd_bound'])
-        reported_cwd = eff_cwd if (cwd_bound is True) else server_cwd
-        return json_safe({
-            'ok': True,
-            'action': 'open_working_session',
-            'card_id': card_id,
-            'worker_session_id': res.get('worker_session_id') if isinstance(res, dict) else f'card_sess_{card_id}',
-            'cwd': reported_cwd,
-            'cwd_bound': cwd_bound if takeover_path else (False if takeover_err else None),
-            'takeover_worktree_path': takeover_path,
-            'takeover_error': takeover_err,
-            'result': res,
-        })
+        )
 
     return await _on_decision(_submit)
 
@@ -5114,20 +5140,18 @@ async def post_card_action(body: CardActionBody):
         raise HTTPException(400, f'Unsupported card action: {body.action}')
 
     def _submit():
+        if act == 'open_working_session':
+            payload = _execute_open_working_session(aa, card_id)
+            payload['session'] = body.session
+            return json_safe(payload)
         try:
-            if act == 'open_working_session':
-                res = aa.open_working_session(
-                    card_id=card_id,
-                    actor='human:desktop',
-                )
-            else:
-                res = aa.card_action(
-                    card_id=card_id,
-                    action=act,
-                    session_id=body.session,
-                    note=body.note,
-                    actor='human:desktop',
-                )
+            res = aa.card_action(
+                card_id=card_id,
+                action=act,
+                session_id=body.session,
+                note=body.note,
+                actor='human:desktop',
+            )
         except aa.AuroraAsksError as exc:
             code = exc.status if (exc.status is not None and 400 <= exc.status < 500) else 502
             raise HTTPException(code, str(exc)) from exc

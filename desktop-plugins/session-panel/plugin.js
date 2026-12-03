@@ -2191,7 +2191,7 @@ export async function openWorkingSessionAction(action, panel = panelRoute()) {
       if (str(res?.takeover_error)) {
         host.notify?.({
           kind: 'warning',
-          message: `Opening working session ${sessionId}; worktree takeover failed (${str(res.takeover_error)}).`,
+          message: `Opened transcript only for ${sessionId}: local worktree was not bound (${str(res.takeover_error)}).`,
         })
       } else if (res?.cwd_bound === false || (res?.takeover_worktree_path && res?.cwd_bound !== true)) {
         const wtInfo = str(res?.takeover_worktree_path) ? ` (${str(res.takeover_worktree_path)})` : ''
