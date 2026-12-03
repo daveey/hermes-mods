@@ -232,9 +232,13 @@ def panel_bundle(session, lineage, tasks, done, cards, *, computed_at, computed_
 
 
 def _reduce_with_health(bundle: dict, now, reducer=None) -> dict:
-    mod = _model() if reducer is None else None
-    reduced = (reducer or mod.reduce_panel)(bundle, now=now, wire=True)
-    health_fn = getattr(mod, 'panel_health', None) if mod is not None else None
+    if reducer is None:
+        mod = _model()
+        reducer = mod.reduce_panel
+        health_fn = getattr(mod, 'panel_health', None)
+    else:
+        health_fn = getattr(reducer, '__globals__', {}).get('panel_health')
+    reduced = reducer(bundle, now=now, wire=True)
     if callable(health_fn):
         return {**bundle, 'model': reduced, 'panel_health': health_fn(bundle, reduced)}
     return {**bundle, 'model': reduced}
@@ -1435,6 +1439,11 @@ class Feed:
                 # Evaluate ageing execution against current time, but retain computed_at:
                 # a fresh decision is never fresh board evidence or a renewed lease.
                 bundle = _reduce_with_health(bundle, self.clock(), reducer=reducer)
+        if isinstance(bundle.get('model'), dict) and 'panel_health' not in bundle:
+            health_fn = (getattr(reducer, '__globals__', {}).get('panel_health')
+                         if reducer is not None else getattr(_model(), 'panel_health', None))
+            if callable(health_fn):
+                bundle = {**bundle, 'panel_health': health_fn(bundle, bundle['model'])}
         h = _hash(bundle)
         rows = bundle['tasks'] + bundle['done']
         refs = set(bundle['cards']) | {str(t.get('id')) for t in rows if t.get('id')}
