@@ -9,6 +9,8 @@ Only explicitly configured persistent, nonoverlapping Ledger origins may publish
 import json
 import math
 import logging
+import time
+import socket
 import uuid
 from typing import Any
 from pathlib import Path
@@ -49,19 +51,29 @@ def update(raw, rows, coverage, until, now, physical_limit=MAX_SERIES):
     state.pop('admitted', None)
     state['version'] = 2
     if until > now + 60:
+        _LOG.warning('canonical future window refused')
         raise ValueError('canonical future window refused')
     previous = state.get('until', until)
     if until < previous:
+        _LOG.warning('canonical backwards window refused')
         raise ValueError('canonical window cannot move backwards')
-    candidate = state.pop('clock_candidate', None)
-    anomalous = until - previous > MAX_FORWARD_STEP and not (
-        candidate is not None and 0 <= until - candidate <= 180)
+    # Consecutive bad wall-clock samples are not independent confirmation.
+    # Only elapsed monotonic time can justify a long idle interval on the same
+    # boot. A reboot/legacy state lacking this witness is refused, not guessed.
+    monotonic = time.monotonic()
+    owner = socket.gethostname()
+    elapsed = (max(0, monotonic - state.get('clock_monotonic', monotonic))
+               if state.get('clock_owner') == owner else 0)
+    state.pop('clock_candidate', None)
+    anomalous = until - previous > MAX_FORWARD_STEP + elapsed
     if anomalous:
-        state['clock_candidate'] = until
         _LOG.warning('canonical clock leap quarantined; window incomplete')
         until = previous
         now = min(now, state['at'] / 1000 + 60)
         lower = until - WINDOW_SECONDS
+    else:
+        state['clock_monotonic'] = monotonic
+        state['clock_owner'] = owner
     covered = not anomalous and lower >= (coverage or 0) and lower >= math.floor((now - MIN_RETENTION_SECONDS) / 60) * 60
     totals, ledger_hist = {}, {}
     if covered:

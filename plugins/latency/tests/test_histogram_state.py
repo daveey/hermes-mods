@@ -84,15 +84,15 @@ class PersistentHistogram(unittest.TestCase):
             store = store_module.Store(self.path)
             snapshot = store.observe_export_histograms([observation(host=f'h{generation * 100 + i}') for i in range(100)])
             if generation == 0:
-                self.assertEqual(len(snapshot[1]), histogram.MAX_SERIES + 2)  # histograms + 2 drop gauges
+                self.assertEqual(len(snapshot[1]), histogram.LATENCY_SERIES + len(histogram.DROP_GAUGES))  # reserved rows plus all loss gauges
                 origin = snapshot[0]
             else:
                 self.assertEqual(snapshot[0], origin)
-                self.assertEqual(len(snapshot[1]), histogram.MAX_SERIES + 2)
+                self.assertEqual(len(snapshot[1]), histogram.LATENCY_SERIES + len(histogram.DROP_GAUGES))
         raw = self.store.meta_get(histogram.METADATA_NAME)
-        self.assertEqual(len(raw['rows']), histogram.MAX_SERIES)
-        self.assertEqual(raw['physical'], histogram.MAX_SERIES * histogram.ROW_COST)
-        self.assertEqual(raw['drops']['cap'], 300 - histogram.MAX_SERIES)
+        self.assertEqual(len(raw['rows']), histogram.LATENCY_SERIES)
+        self.assertEqual(raw['physical'], histogram.LATENCY_SERIES * histogram.ROW_COST)
+        self.assertEqual(raw['drops']['cap'], 300 - histogram.LATENCY_SERIES)
 
     def test_dropped_snapshot_is_repaired_not_retried_and_is_cumulative_protobuf(self):
         with patch.object(exporter, '_target', return_value=('http://collector/v1/traces', '')), \
@@ -153,26 +153,26 @@ def drop_gauges(snapshot):
 
 class ReceiverVisibleDrops(unittest.TestCase):
     def test_range_and_cap_drops_are_cumulative_gauges_with_zero_defaults(self):
-        self.assertEqual(histogram.PHYSICAL_SERIES, 1325)
+        self.assertEqual(histogram.PHYSICAL_SERIES, 1323)
         raw, empty = histogram.update(None, [])
-        self.assertEqual(drop_gauges(empty), {'range': 0.0, 'cap': 0.0})
+        self.assertEqual(drop_gauges(empty), {'range': 0.0, 'cap': 0.0, 'stage_range': 0., 'stage_cap': 0.})
         self.assertEqual([n for n, _ in empty[1]], [n for _, n in histogram.DROP_GAUGES])
         raw, snap = histogram.update(raw, [observation(-1), observation(float('nan')), observation(1e12)]
-                                     + [observation(1, f'h{i}') for i in range(histogram.MAX_SERIES + 2)])
-        self.assertEqual(drop_gauges(snap), {'range': 3.0, 'cap': 2.0})
+                                     + [observation(1, f'h{i}') for i in range(histogram.LATENCY_SERIES + 2)])
+        self.assertEqual(drop_gauges(snap), {'range': 3.0, 'cap': 2.0, 'stage_range': 0., 'stage_cap': 0.})
         self.assertEqual(snap[0], empty[0])  # same origin: one stable resource
         hist = [p for n, p in snap[1] if n == 'hermes_latency_seconds']
-        self.assertEqual(sum(int(p['count']) for p in hist), histogram.MAX_SERIES)  # drops are not observations
+        self.assertEqual(sum(int(p['count']) for p in hist), histogram.LATENCY_SERIES)  # drops are not observations
         # An empty later tick republishes the same cumulative values with a newer timestamp.
         _, again = histogram.update(raw, [])
-        self.assertEqual(drop_gauges(again), {'range': 3.0, 'cap': 2.0})
+        self.assertEqual(drop_gauges(again), {'range': 3.0, 'cap': 2.0, 'stage_range': 0., 'stage_cap': 0.})
         self.assertGreater(int(again[1][-1][1]['timeUnixNano']), int(snap[1][-1][1]['timeUnixNano']))
 
     def test_physical_cap_drop_is_visible_and_survives_reopen(self):
         raw, _ = histogram.update(None, [observation(1, str(i)) for i in range(90)])
         raw, _ = histogram.update(raw, [observation(2 ** (-i / 32 - 1), '0') for i in range(histogram.PHYSICAL_SERIES)])
         state = json.loads(raw)
-        self.assertEqual(state['physical'], histogram.PHYSICAL_SERIES)
+        self.assertEqual(state['physical'], histogram.LATENCY_SERIES * histogram.ROW_COST)
         self.assertGreater(state['drops']['cap'], 0)
         _, snap = histogram.update(raw, [])
         self.assertEqual(drop_gauges(snap)['cap'], float(state['drops']['cap']))
@@ -186,7 +186,7 @@ class ReceiverVisibleDrops(unittest.TestCase):
         self.assertEqual(len(payloads), 1)
         metrics = decode(encoder.encode(json.loads(payloads[0])))['resourceMetrics'][0]['scopeMetrics'][0]['metrics']
         got = {m['name']: m['gauge']['dataPoints'][0]['asDouble'] for m in metrics}
-        self.assertEqual(got, {'hermes_latency_histogram_range_drops': 1.0, 'hermes_latency_histogram_cap_drops': 0.0})
+        self.assertEqual(got, {'hermes_latency_histogram_range_drops': 1.0, 'hermes_latency_histogram_cap_drops': 0.0, 'hermes_turn_stage_histogram_range_drops': 0., 'hermes_turn_stage_histogram_cap_drops': 0.})
 
     def test_gauges_ride_every_chunk_next_to_histograms(self):
         _, snap = histogram.update(None, [observation(1, f'h{i}') for i in range(40)] + [observation(-1)])
@@ -204,7 +204,7 @@ class ReceiverVisibleDrops(unittest.TestCase):
             metrics = decode(encoder.encode(json.loads(payload)))['resourceMetrics'][0]['scopeMetrics'][0]['metrics']
             values = {m['name']: m['gauge']['dataPoints'][0]['asDouble'] for m in metrics if 'gauge' in m}
             self.assertEqual(values, {'hermes_latency_histogram_range_drops': 1.0,
-                                      'hermes_latency_histogram_cap_drops': 0.0})
+                                      'hermes_latency_histogram_cap_drops': 0.0, 'hermes_turn_stage_histogram_range_drops': 0., 'hermes_turn_stage_histogram_cap_drops': 0.})
         self.assertEqual(len({json.dumps(b['resourceMetrics'][0]['resource']) for b in bodies}), 1)
 
 

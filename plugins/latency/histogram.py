@@ -2,9 +2,9 @@
 
 Every labelset uses one immutable scale-0 grid: bucket ``k`` covers
 ``(2**k, 2**(k+1)]`` seconds for ``MIN_INDEX <= k <= MAX_INDEX``.  Observations
-at or below ``2**MIN_INDEX`` (~0.98 ms, including exact zero) are counted in the
+at or below ``2**MIN_INDEX`` (~3.91 ms, including exact zero) are counted in the
 zero bucket, declared on the wire by ``zeroThreshold``.  Observations above
-``MAX_SECONDS`` (4096 s) are counted in ``drops.range``.  Each admitted labelset
+``MAX_SECONDS`` (16384 s) are counted in ``drops.range``.  Each admitted labelset
 reserves its worst case (count, sum, zero and every bucket) up front, so a later
 duration spread can never censor an admitted labelset, and the grid never
 changes, so receiver identities are bounded for life.
@@ -19,27 +19,31 @@ from typing import Any
 # The metadata key keeps its v3 name so store.py/pg_store.py need no change; the
 # payload carries ``version``.  Unversioned (legacy sparse scale-5) state is refused.
 METADATA_NAME = 'otlp.histogram.v3'
-VERSION = 4
-# Shared 1600-series receiver budget: 273 canonical Ledger series (3 status +
-# 90 metrics*3 count/p50/p90), these two drop gauges, and everything else here.
-PHYSICAL_SERIES = 1325
-# Cumulative, receiver-visible loss counters. A nonzero value marks arrival
-# count/quantile series as censored; they are zero (never absent) when clean.
+VERSION = 5
+# 273 canonical + four loss gauges + at most 1323 arrival physical series.
+# 52 worst-case rows cost 1300; the remaining 23 are deliberately unused.
+PHYSICAL_SERIES = 1323
+# Global losses preserve the original diagnostic contract. Stage-only losses
+# let clean stages remain usable while unrelated latency-name churn is censored.
 DROP_GAUGES = (('range', 'hermes_latency_histogram_range_drops'),
-               ('cap', 'hermes_latency_histogram_cap_drops'))
+               ('cap', 'hermes_latency_histogram_cap_drops'),
+               ('stage_range', 'hermes_turn_stage_histogram_range_drops'),
+               ('stage_cap', 'hermes_turn_stage_histogram_cap_drops'))
 SCALE = 0
-MIN_INDEX = -10  # first positive bucket (2**-10, 2**-9]
-MAX_INDEX = 11   # last positive bucket (2**11, 2**12]
+MIN_INDEX = -8   # first positive bucket (2**-8, 2**-7]
+MAX_INDEX = 13   # last positive bucket (2**13, 2**14]; includes 2x every shipped target
 BUCKETS = MAX_INDEX - MIN_INDEX + 1
 ZERO_THRESHOLD = 2.0 ** MIN_INDEX
 MAX_SECONDS = 2.0 ** (MAX_INDEX + 1)
 # count + sum + zero, plus every bucket, reserved per labelset at admission.
 ROW_COST = 3 + BUCKETS
-MAX_SERIES = PHYSICAL_SERIES // ROW_COST  # 53 labelsets across both metric names
+MAX_SERIES = PHYSICAL_SERIES // ROW_COST  # 52 labelsets across both metric names
+STAGE_SERIES = 12  # four shipped stages x three stable host labels per store
+LATENCY_SERIES = MAX_SERIES - STAGE_SERIES
 
 
 class LegacyHistogramState(ValueError):
-    """Persisted pre-v4 state: refuse, never reinterpret, reset or delete it."""
+    """Persisted pre-v5 state: refuse, never reinterpret, reset or delete it."""
 
 
 # Compare normalized floats rather than rounding log2 near exact boundaries.
@@ -65,29 +69,38 @@ def update(raw, observations, physical_limit=PHYSICAL_SERIES):
     all host labelsets share its budget.
     """
     state: dict[str, Any] = json.loads(raw) if raw else dict(origin=uuid.uuid4().hex, start=time.time_ns(), version=VERSION,
-                                            at=0, rows={}, physical=0, drops={'range': 0, 'cap': 0})
+                                            at=0, rows={}, physical=0,
+                                            drops={reason: 0 for reason, _ in DROP_GAUGES})
     if state.get('version') != VERSION:
         raise LegacyHistogramState('unversioned/legacy histogram state is preserved untouched; export refused')
+    row_counts = {name: sum(json.loads(key)[0] == name for key in state['rows'])
+                  for name in ('hermes_latency_seconds', 'hermes_turn_stage_seconds')}
+    def drop(reason, name):
+        state['drops'][reason] += 1
+        if name == 'hermes_turn_stage_seconds':
+            state['drops']['stage_' + reason] += 1
     for name, labels, seconds in observations:
         if (name not in ('hermes_latency_seconds', 'hermes_turn_stage_seconds')
                 or not isinstance(seconds, (int, float)) or isinstance(seconds, bool)
                 or not math.isfinite(seconds) or not 0 <= seconds <= MAX_SECONDS):  # > domain: counted loss
-            state['drops']['range'] += 1
+            drop('range', name)
             continue
         key = json.dumps([name, sorted(labels.items())], separators=(',', ':'))
         row = state['rows'].get(key)
         index = str(domain_index(seconds)) if seconds > ZERO_THRESHOLD else None
         cost = ROW_COST if row is None else 0
-        if ((row is None and len(state['rows']) >= MAX_SERIES)
+        row_limit = STAGE_SERIES if name == 'hermes_turn_stage_seconds' else LATENCY_SERIES
+        if ((row is None and row_counts[name] >= row_limit)
                 or state['physical'] + cost > min(PHYSICAL_SERIES, physical_limit)):
-            state['drops']['cap'] += 1
+            drop('cap', name)
             continue
         total = (row['sum'] if row else 0.0) + seconds
         if not math.isfinite(total):
-            state['drops']['range'] += 1
+            drop('range', name)
             continue
         if row is None:
             row = state['rows'][key] = dict(buckets={}, zero=0, count=0, sum=0.0)
+            row_counts[name] += 1
         state['physical'] += cost
         if index is None:
             row['zero'] += 1

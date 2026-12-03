@@ -16,8 +16,9 @@ from test_api import api
 STAGES = ['hermes_turn_stage_seconds', 'stage']
 LATENCY = ['hermes_latency_seconds', 'metric']
 HOSTS = ['alpha', 'beta', 'gamma']
-# 17 metric/stage names x 3 hosts = 51 labelsets, as in the real fleet.
-NAMES = [(LATENCY, f'metric{i}') for i in range(9)] + [(STAGES, f'stage{i}') for i in range(8)]
+# Bounded fixture: 13 metric names + four actual stages x three hosts = 51 rows.
+# This is not a claim that the full live registry has only 17 names.
+NAMES = [(LATENCY, f'metric{i}') for i in range(13)] + [(STAGES, f'stage{i}') for i in range(4)]
 
 
 def point_quantile(point, q):
@@ -115,13 +116,13 @@ class FixedDomain(unittest.TestCase):
     def test_full_occupancy_never_exceeds_reservation_or_drops_a_bucket(self):
         """Every admitted labelset can occupy every bucket at any later time."""
         raw, snapshot = None, None
-        rows = [(LATENCY[0], {'metric': f'm{i}', 'host': 'h'}, 1.0) for i in range(histogram.MAX_SERIES)]
+        rows = [(LATENCY[0], {'metric': f'm{i}', 'host': 'h'}, 1.0) for i in range(histogram.LATENCY_SERIES)]
         raw, _ = histogram.update(raw, rows)
         wide = [(LATENCY[0], {'metric': f'm{i}', 'host': 'h'}, 2.0 ** (k + .5))
-                for i in range(histogram.MAX_SERIES) for k in range(histogram.MIN_INDEX, histogram.MAX_INDEX + 1)]
+                for i in range(histogram.LATENCY_SERIES) for k in range(histogram.MIN_INDEX, histogram.MAX_INDEX + 1)]
         raw, snapshot = histogram.update(raw, wide)
         state = json.loads(raw)
-        self.assertEqual(state['drops'], {'range': 0, 'cap': 0})
+        self.assertEqual(state['drops'], {'range': 0, 'cap': 0, 'stage_range': 0, 'stage_cap': 0})
         emitted = sum(3 + len(r['buckets']) for r in state['rows'].values())
         self.assertLessEqual(emitted, state['physical'])
         self.assertLessEqual(state['physical'], histogram.PHYSICAL_SERIES)
@@ -138,7 +139,7 @@ class FixedDomain(unittest.TestCase):
         state = json.loads(raw)
         row = next(iter(state['rows'].values()))
         self.assertEqual(row['zero'], 2)  # exact zero and <= threshold, declared by zeroThreshold
-        self.assertEqual(state['drops'], {'range': 3, 'cap': 0})
+        self.assertEqual(state['drops'], {'range': 3, 'cap': 0, 'stage_range': 0, 'stage_cap': 0})
         self.assertEqual(row['count'], 5)
         point = snapshot[1][0][1]
         self.assertEqual((point['scale'], point['zeroThreshold']), (0, low))

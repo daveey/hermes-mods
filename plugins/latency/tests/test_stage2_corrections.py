@@ -4,6 +4,13 @@ from test_canonical import Canonical, canonical, UNTIL, sample, values
 
 
 class Corrections(Canonical):
+    def test_two_forward_day_ticks_do_not_poison_normal_windows(self):
+        canonical.snapshot(self.store, UNTIL)
+        canonical.snapshot(self.store, UNTIL + 86400)
+        canonical.snapshot(self.store, UNTIL + 86460)
+        normal = canonical.snapshot(self.store, UNTIL + 120)
+        self.assertEqual(values(normal, 'complete')[0][1], 1)
+
     def test_shipped_metric_reserved_after_custom_lifetime_domain_is_full(self):
         from pathlib import Path
         registry = __import__(canonical.__package__ + '.registry', fromlist=['load_yaml'])
@@ -28,11 +35,12 @@ class Corrections(Canonical):
         self.assertEqual(values(normal, 'complete')[0][1], 1)
         self.assertEqual(normal[0], first[0])
 
-    def test_long_idle_resumes_after_one_observable_quarantine(self):
-        first = canonical.snapshot(self.store, UNTIL)
-        leap = canonical.snapshot(self.store, UNTIL + 86400)
-        self.assertEqual(values(leap, 'complete')[0][1], 0)
-        resumed = canonical.snapshot(self.store, UNTIL + 86460)
+    def test_long_idle_uses_independent_elapsed_monotonic_witness(self):
+        from unittest.mock import patch
+        with patch.object(canonical.time, 'monotonic', return_value=100):
+            first = canonical.snapshot(self.store, UNTIL)
+        with patch.object(canonical.time, 'monotonic', return_value=86500):
+            resumed = canonical.snapshot(self.store, UNTIL + 86400)
         self.assertEqual(values(resumed, 'complete')[0][1], 1)
         self.assertEqual(first[0], resumed[0])
 

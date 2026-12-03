@@ -14,7 +14,7 @@ class LifetimeBudget(Canonical):
             ('hermes_latency_seconds', {'metric': f'm{i % 17}', 'host': str(i % 3)},
              rng.lognormvariate(0, 1)) for i in range(20000)])
         arrival = self.store.meta_get('otlp.histogram.v3')
-        self.assertEqual(arrival['drops']['cap'], 0)  # the fixed grid admits the realistic 51 labelsets
+        self.assertGreater(arrival['drops']['cap'], 0)  # latency cannot consume reserved stage slots
         # Labelset churn still saturates the diagnostic reservation.
         self.store.observe_export_histograms([
             ('hermes_latency_seconds', {'metric': 'churn', 'host': f'c{i}'}, 1.0) for i in range(200)])
@@ -34,7 +34,7 @@ class LifetimeBudget(Canonical):
             self.assertEqual(snap[0], origin)
             self.assertEqual(len(snap[1]), 54)
             self.assertEqual(values(snap, 'dropped_series')[0][1], 0)
-            self.assertLessEqual(arrival['physical'] + 2 + len(snap[1]), 1600)
+            self.assertLessEqual(arrival['physical'] + 4 + len(snap[1]), 1600)
         state = self.store.meta_get(canonical.METADATA_NAME)
         self.assertNotIn('admitted', state)
         self.assertEqual(state['drops'], 0)
