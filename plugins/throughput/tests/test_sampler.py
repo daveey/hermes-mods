@@ -200,7 +200,13 @@ def test_eligible_process():
     assert not S.eligible_process(["hermes"], {})
     assert not S.eligible_process(["hermes", "gateway", "run"], {"HERMES_KANBAN_TASK": "t_1"})
     assert not S.eligible_process(["hermes", "gateway", "run"], {"HERMES_CONTROL_PLANE_RUN_ID": "run-1"})
+    assert not S.eligible_process(["hermes", "gateway", "run"], {"HERMES_WORKER_RUN_ID": "run-2"})
     assert not S.eligible_process(["hermes", "gateway", "run"], {"HERMES_VETTER_RUN": "1"})
+    assert not S.eligible_process(["hermes", "gateway", "run", "--quiet", "--idle-exit"], {})
+    assert not S.eligible_process(
+        ["hermes", "gateway", "run"],
+        {"HERMES_HOME": "/Users/daveey/Library/Caches/hermes-worker/work/01e72b01/.hermes"},
+    )
     assert S.eligible_process(["hermes", "gateway", "run"], {"HERMES_DISABLE_LAZY_INSTALLS": "1"})
 
 

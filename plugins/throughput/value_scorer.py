@@ -511,8 +511,17 @@ class ValueScorer:
     def _fetch_card_detail(
         self, tid: str, stamp: tuple[Any, ...]
     ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        import urllib.error
+
         try:
             det = self._aurora_get(f"/v1/cards/{tid}") or {}
+        except urllib.error.HTTPError as exc:
+            if exc.code == 404:
+                self._card_detail_cache[tid] = (stamp, [], [])
+                self._card_detail_cache.move_to_end(tid)
+                while len(self._card_detail_cache) > MAX_CARD_DETAIL_CACHE:
+                    self._card_detail_cache.popitem(last=False)
+            return [], []
         except Exception:
             return [], []
         runs = list(det.get("runs") or [])
