@@ -10,7 +10,8 @@ from merge_queues_under_test.service import Service
 
 
 @pytest.fixture(autouse=True)
-def offline(monkeypatch):
+def offline(monkeypatch, tmp_path):
+    monkeypatch.setenv('HERMES_MERGE_QUEUES_AURORA_HOME', str(tmp_path / 'home'))
     monkeypatch.setenv('HERMES_AURORA_CP_URL', 'http://127.0.0.1:1')
     for name in ('HERMES_AURORA_PRIMARY', 'HERMES_AURORA_STORES', 'HERMES_AURORA_CP_TOKEN', 'HERMES_CP_API_TOKEN'):
         monkeypatch.delenv(name, raising=False)

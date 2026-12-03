@@ -10,6 +10,7 @@ from __future__ import annotations
 import logging
 import os
 import socket
+import sqlite3
 import threading
 import time
 from pathlib import Path
@@ -144,7 +145,10 @@ class Service:
                     failures = 0
                 except Exception as e:  # noqa: BLE001 -- keep the loop; record why the data is stale
                     failures += 1
-                    self.store().set_meta('last_error', dict(at=self.clock(), error=_reason(e)))
+                    try:
+                        self.store().set_meta('last_error', dict(at=self.clock(), error=_reason(e)))
+                    except Exception as record_error:  # diagnostic storage may be the failed dependency
+                        log.info('merge-queues error record unavailable: %s', _reason(record_error))
                     log.info('merge-queues poll failed: %s', _reason(e))
                 rate = self.collector.gh.rate.lowest() if self.collector else None
                 interval = next_interval(cfg, active=active, remaining=rate)
@@ -158,18 +162,25 @@ class Service:
 
     def _sleep(self, interval):
         deadline = time.monotonic() + interval
-        store = self.store()
-        seen = store.get_meta('refresh_requested_at', 0) or 0
-        while not self._stop.is_set():
-            left = deadline - time.monotonic()
-            if left <= 0:
-                return
-            if self._wake.wait(min(WAKE_SLICE_S, left)):
-                self._wake.clear()
-                return
-            req = store.get_meta('refresh_requested_at', 0) or 0
-            if req > seen:
-                return
+        try:
+            store = self.store()
+            seen = store.get_meta('refresh_requested_at', 0) or 0
+            while not self._stop.is_set():
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    return
+                if self._wake.wait(min(WAKE_SLICE_S, left)):
+                    self._wake.clear()
+                    return
+                req = store.get_meta('refresh_requested_at', 0) or 0
+                if req > seen:
+                    return
+        except sqlite3.Error as e:
+            # Refresh is optional. Keep the collector lock and local backoff when
+            # CP is down; stop()/local refresh still interrupt this wait.
+            log.info('merge-queues refresh read unavailable: %s', _reason(e))
+            self._wake.wait(max(0, deadline - time.monotonic()))
+            self._wake.clear()
 
     def poll_once(self, cfg=None) -> bool:
         cfg = cfg or self.config()
