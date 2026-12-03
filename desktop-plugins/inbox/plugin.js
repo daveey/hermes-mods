@@ -148,11 +148,11 @@ export function posterShort(poster) {
 export function mergeItems(answers) {
   const seen = new Set()
   const out = []
-  for (const { gateway, profile, items } of answers) {
+  for (const { gateway, profile, items } of answers || []) {
     for (const item of Array.isArray(items) ? items : []) {
-      const sid = str(item && item.session_id)
+      const sid = str(item && item.session_id).trim()
       const itemKey = str(item && item.key).trim()
-      const key = itemKey || sid || `${gateway}:${sid}`
+      const key = itemKey || sid
       if (!sid || seen.has(key)) continue
       seen.add(key)
       out.push({ ...item, session_id: sid, gateway, profile: item.profile || profile || 'default' })
@@ -943,8 +943,9 @@ export function buildAttentionItems({ items = [], asks = [], socialSessions = []
   const seenItemKeys = new Set()
 
   for (const item of Array.isArray(items) ? items : []) {
-    if (!item || !item.session_id) continue
+    if (!item || typeof item !== 'object') continue
     const sid = str(item.session_id).trim()
+    if (!sid) continue
     const itemKey = str(item.key).trim() || sid
     if (seenItemKeys.has(itemKey)) continue
     seenItemKeys.add(itemKey)
@@ -2986,7 +2987,7 @@ export function AttentionCardDetail({ store, entry }) {
     const previewPosts = hasThread ? [] : parseTweetPreviewPosts(entry)
     const tweetBar = entry.kind === 'inbox' ? socialBarActions(entry.raw, selected) : []
     const primary = entry.kind === 'inbox' ? recommendedInboxAction(entry, selected) : null
-    const secondaryTweetActions = tweetBar.filter(a => a && a !== primary && a.kind !== 'archive' && a.id !== 'edit')
+    const secondaryTweetActions = tweetBar.filter(a => a && (!primary || a.id !== primary.id) && a.kind !== 'archive' && a.id !== 'edit')
     const editMax =
       (draft?.action?.input?.max) ||
       (entry.raw?.field_specs?.text?.max) ||
@@ -3209,7 +3210,7 @@ export function AttentionCardDetail({ store, entry }) {
     // Proposals
     const actions = entry.raw ? barActions(entry.raw) : [LEGACY_DO_IT, ARCHIVE]
     const primary = (entry.raw ? recommendedInboxAction(entry, selected) : null) || actions[0] || LEGACY_DO_IT
-    const others = actions.filter(a => a && a !== primary && a.kind !== 'archive')
+    const others = actions.filter(a => a && (!primary || a.id !== primary.id) && a.kind !== 'archive')
     const previewText = str(entry.raw?.body || entry.raw?.accept_prompt || entry.situation).trim()
     const propEditMax = draft?.action?.input?.max || 4000
     const propEditOver = propEditMax && draft?.mode === 'edit' && charCount(draft.value) > propEditMax
