@@ -129,7 +129,7 @@ def test_unsupported_rich_semantics_never_become_negative_observations(api,chang
     if change=='new_lease': ds['t_owned']['events'].append({'id':21,'kind':'lease.claimed','payload':{},'created_at':iso(now-100)})
     if change=='new_admission': ds['t_owned']['runs'].append({'id':'r','status':'done','started_at':iso(now-200),'ended_at':iso(now-100),'last_heartbeat_at':iso(now-150),'lease_expires_at':iso(now-60)})
     if change=='satisfied': w['satisfied_at']=iso(now-100)
-    if change=='missing_target': w['target']=None
+    if change=='missing_target': w['gh_run_id']=None
     if change=='bad_id': w['gh_run_id']=True
     if change=='extra_target': w['probe_name']='foreign'
     if change=='unknown_metadata': row['metadata']['unknown_authority']=True
@@ -308,3 +308,25 @@ def test_projected_human_target_is_not_unowned_predicate_authority(api):
     rows[0]['metadata']['wake_on_card']=copy.deepcopy(rows[0]['waits'][0]['predicate'])
     found,why=run(rows,ds)
     assert not found and why=='producer_block_owned_or_uninterpreted'
+
+@pytest.mark.parametrize('kind',['github_run','github_pr_checks','merge_queue','release_sha','git_ancestor','named_probe'])
+def test_typed_identity_does_not_require_optional_opaque_target_label(api,kind):
+    case,run,*_=api
+    rows,ds=case(kind)
+    rows[0]['waits'][0]['target']=None
+    rows[0]['metadata']['wait']={'kind':kind}
+    found,why=run(rows,ds)
+    assert found and why is None
+    assert found[0]['evidence']['typed_target']
+
+
+@pytest.mark.parametrize('label',[None,'opaque display label'])
+def test_card_identity_comes_from_typed_target_not_display_label(api,label):
+    _,run,*_=api
+    from test_current_card_wait import case
+    rows,ds=case()
+    rows[0]['waits'][0]['target']=label
+    rows[0]['metadata']['wait']={'kind':'card_state'}
+    if label: rows[0]['metadata']['wait']['target']=label
+    found,why=run(rows,ds)
+    assert why is None and found[0]['evidence']['target']=='t_target'

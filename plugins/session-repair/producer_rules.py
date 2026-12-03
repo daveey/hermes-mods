@@ -81,7 +81,9 @@ def _metadata(e, w, c):
         return False
     if 'schedule_reason' in meta and meta['schedule_reason'] != w['note']:
         return False
-    if 'wait' in meta and meta['wait'] != {'kind':w['kind'],'target':w['target']}:
+    expected={'kind':w['kind']}
+    if w['target']: expected['target']=w['target']
+    if 'wait' in meta and meta['wait'] != expected:
         return False
     if 'wake_on_card' in meta and meta['wake_on_card'] != w['predicate']:
         return False
@@ -107,7 +109,8 @@ def _wait(e, now, c):
         raise c.EvidenceUnavailable('incomplete current producer wait')
     if (not isinstance(w['id'],str) or not w['id'] or w['card_id']!=e.card['id']
             or w['state']!='waiting' or w['kind'] not in EXTERNAL|{'card','card_state'}
-            or not isinstance(w['target'],str) or not w['target'].strip()
+            or (w['target'] is not None and (not isinstance(w['target'],str) or not w['target'].strip()))
+            or (w['kind'] in ('ci','deploy') and not w['target'])
             or not isinstance(w['predicate'],Mapping)
             or (w['note'] is not None and not isinstance(w['note'],str))
             or any(w.get(k) is not None for k in ('satisfied_at','satisfied_by','satisfied_reason'))):
@@ -171,7 +174,7 @@ def _external_shape(w,c):
 
 def _card_predicate(w,c):
     pred=w['predicate']; target=w['target_card_id']
-    if (target!=w['target'] or target==w['card_id'] or not isinstance(target,str)
+    if (target==w['card_id'] or not isinstance(target,str)
             or not target or any(w[k] is not None for k in TARGETS if k!='target_card_id')
             or set(pred)-{'card_id','until_statuses','from_statuses'} or pred.get('card_id')!=target):
         raise c.EvidenceUnavailable('uninterpreted card predicate')

@@ -85,6 +85,11 @@ human decisions, active execution, dependencies, holds and admission remain
 refusals. No unknown authority metadata is stripped. Recheck waiter and target
 freshness after an independent read; preserve clock rollback refusal.
 
+Typed producer identity is carried by target_card_id/repo/run/SHA/probe fields.
+The generic target label is optional except CI/deploy; direct typed producers
+can omit it, and a card label need not equal target_card_id. Match the actual
+conditional metadata summary without normalizing a label into authority.
+
 Exactly one current waiting row is required: metadata.wait is merely a primary
 summary, not proof of fan-in completion. Missing/foreign/stale/changed target or
 incomplete history is unavailable, never absence or completion. Exact event ID,
