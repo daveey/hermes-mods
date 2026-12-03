@@ -147,7 +147,7 @@ class Canonical(unittest.TestCase):
                 else:
                     submit.assert_not_called()
 
-    def test_canonical_and_arrival_share_one_physical_budget(self):
+    def test_canonical_and_arrival_independent_allocations_fit_receiver_budget(self):
         rows = [(f'm{i}', 'host', store_module._bucket(1000 * math.exp2(j / 16)), 1)
                 for i in range(17) for j in range(100)]
         # Use the real store lock/read/write path, not two independent caps.
@@ -155,7 +155,7 @@ class Canonical(unittest.TestCase):
                            for i, (m, host, b, n) in enumerate(rows) for j in [0]])
         canonical.snapshot(self.store, UNTIL)
         state = self.store.meta_get(canonical.METADATA_NAME)
-        reserved = 3 + len(state['admitted']) + 3 * len(state['metrics'])
+        reserved = 3 + 3 * len(state['metrics'])
         self.store.observe_export_histograms([('hermes_latency_seconds', {'metric': 'arrival', 'host': 'host'}, 1)])
         arrival = self.store.meta_get('otlp.histogram.v3')
         self.assertLessEqual(reserved + arrival['physical'], 1600)
@@ -164,8 +164,9 @@ class Canonical(unittest.TestCase):
 
     def test_maximum_snapshot_is_one_bounded_wire_payload(self):
         raw = None
-        rows = [('m' + str(i).zfill(511), 'host', store_module._bucket(1000), 1) for i in range(90)]
+        names = list(canonical.SUPPORTED_METRICS) + ['m' + str(i).zfill(511) for i in range(90 - len(canonical.SUPPORTED_METRICS))]
+        rows = [(name, 'host', store_module._bucket(1000), 1) for name in names]
         raw, snap = canonical.update(raw, rows, 0, UNTIL, UNTIL)
         self.assertEqual(len(snap[1]), canonical.MAX_SERIES)
         self.assertLess(len(canonical.encode(canonical.payload(snap))), 256 * 1024)
-        self.assertEqual(len(json.loads(raw)['admitted']) + 3 * len(json.loads(raw)['metrics']) + 3, canonical.MAX_SERIES)
+        self.assertEqual(3 * len(json.loads(raw)['metrics']) + 3, canonical.MAX_SERIES)

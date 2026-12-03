@@ -37,7 +37,7 @@ class SharedState(unittest.TestCase):
             self.assertEqual(len({json.dumps(s['resource']) for s in snapshots}), 1)
             counts = [s['scopeMetrics'][0]['metrics'][0]['exponentialHistogram']['dataPoints'][0]['count'] for s in snapshots]
             self.assertEqual(counts, ['1', '2', '3', '4', '4'])
-            self.assertEqual(store_module.Store(shared).meta_get(histogram.METADATA_NAME)['physical'], 4)
+            self.assertEqual(store_module.Store(shared).meta_get(histogram.METADATA_NAME)['physical'], histogram.ROW_COST)
 
     def test_invalid_state_setting_is_fail_closed(self):
         with tempfile.TemporaryDirectory() as root:

@@ -8,8 +8,15 @@ Only explicitly configured persistent, nonoverlapping Ledger origins may publish
 """
 import json
 import math
+import logging
 import uuid
 from typing import Any
+from pathlib import Path
+from .registry import load_yaml
+
+# Stable shipped names always have receiver slots, even if first seen after
+# decades of idle custom names. Registry changes require capacity review.
+SUPPORTED_METRICS = frozenset(m['id'] for m in load_yaml(Path(__file__).with_name('metrics.yaml'))['metrics'])
 
 from . import otlp_metrics as wire
 
@@ -17,6 +24,8 @@ WINDOW_SECONDS = 900
 MAX_METRICS = 90
 MAX_SERIES = 3 + 3 * MAX_METRICS
 METADATA_NAME = 'ledger.canonical.v1'
+MAX_FORWARD_STEP = 3600
+_LOG = logging.getLogger(__name__)
 PREFIX = 'hermes_ledger_window_'
 
 
@@ -30,11 +39,30 @@ def update(raw, rows, coverage, until, now, physical_limit=MAX_SERIES):
     """Called with state and histogram rows under the same store transaction."""
     from .store import _edge, _stats, MIN_RETENTION_SECONDS
     limit = min(MAX_SERIES, physical_limit)
-    if limit < 3:
-        raise ValueError('no canonical status budget remains')
     lower, _, _ = window_bounds(until)
-    state: dict[str, Any] = json.loads(raw) if raw else dict(origin=uuid.uuid4().hex, admitted={}, metrics={}, drops=0, at=0)
-    covered = lower >= (coverage or 0) and lower >= math.floor((now - MIN_RETENTION_SECONDS) / 60) * 60
+    state: dict[str, Any] = json.loads(raw) if raw else dict(version=2, origin=uuid.uuid4().hex, metrics={}, drops=0, at=0)
+    # Older fixed-gauge state is compatible only with no retired bucket admissions.
+    # Keep the key and origin; refuse unsafe predecessors instead of minting series.
+    if (state.get('admitted') or len(state['metrics']) > MAX_METRICS
+            or len(set(state['metrics']) - SUPPORTED_METRICS) > MAX_METRICS - len(SUPPORTED_METRICS)) :
+        raise ValueError('legacy canonical state requires operator review')
+    state.pop('admitted', None)
+    state['version'] = 2
+    if until > now + 60:
+        raise ValueError('canonical future window refused')
+    previous = state.get('until', until)
+    if until < previous:
+        raise ValueError('canonical window cannot move backwards')
+    candidate = state.pop('clock_candidate', None)
+    anomalous = until - previous > MAX_FORWARD_STEP and not (
+        candidate is not None and 0 <= until - candidate <= 180)
+    if anomalous:
+        state['clock_candidate'] = until
+        _LOG.warning('canonical clock leap quarantined; window incomplete')
+        until = previous
+        now = min(now, state['at'] / 1000 + 60)
+        lower = until - WINDOW_SECONDS
+    covered = not anomalous and lower >= (coverage or 0) and lower >= math.floor((now - MIN_RETENTION_SECONDS) / 60) * 60
     totals, ledger_hist = {}, {}
     if covered:
         for metric, host, bucket, n in rows:
@@ -55,13 +83,15 @@ def update(raw, rows, coverage, until, now, physical_limit=MAX_SERIES):
     # independently of the lossy arrival diagnostic, regardless of latency spread.
     dropped = 0
     for metric in sorted(totals):
-        if len(metric.encode('utf-8')) > 512 or (metric not in state['metrics'] and 3 + 3 * (len(state['metrics']) + 1) > limit):
+        custom_full = (metric not in SUPPORTED_METRICS and metric not in state['metrics']
+                       and len(set(state['metrics']) - SUPPORTED_METRICS) >= MAX_METRICS - len(SUPPORTED_METRICS))
+        if (len(metric.encode('utf-8')) > 512 or custom_full
+                or (metric not in state['metrics'] and 3 + 3 * (len(state['metrics']) + 1) > limit)) :
             dropped += 1
             complete = False
             continue
         state['metrics'][metric] = 1
     state['drops'] += dropped
-    state['admitted'] = {}
     # Delivery timestamps are monotonic; reject backdated windows at the source.
     if until < state.get('until', until):
         raise ValueError('canonical window cannot move backwards')

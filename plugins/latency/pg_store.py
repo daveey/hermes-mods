@@ -682,7 +682,7 @@ class PgStore:
         from . import canonical
         with self._connection() as db:
             with db.cursor() as cur:
-                cur.execute('SELECT pg_try_advisory_xact_lock(%s)', (74910283749200,))
+                cur.execute('SELECT pg_try_advisory_xact_lock(%s)', (74910283749201,))
                 if not cur.fetchone()[0]:
                     raise StoreUnavailable(reason='canonical snapshot busy')
                 # One statement snapshot for histogram plus state/coverage prevents
@@ -690,12 +690,11 @@ class PgStore:
                 cur.execute('''SELECT
                     (SELECT value FROM latency_metadata WHERE key=%s),
                     (SELECT value FROM latency_metadata WHERE key='hist_min_since'),
-                    (SELECT value FROM latency_metadata WHERE key=%s),
                     (SELECT COALESCE(json_agg(r), '[]'::json) FROM
                       (SELECT metric,host,bucket,SUM(n) AS n FROM latency_hist_min
                        WHERE minute >= %s AND minute < %s GROUP BY metric,host,bucket) r)''',
-                    (canonical.METADATA_NAME, 'otlp.histogram.v3', until - canonical.WINDOW_SECONDS, until))
-                raw, coverage, hist, rows = cur.fetchone()
+                    (canonical.METADATA_NAME, until - canonical.WINDOW_SECONDS, until))
+                raw, coverage, rows = cur.fetchone()
                 raw, snapshot = canonical.update(raw,
                     [(r['metric'], r['host'], r['bucket'], r['n']) for r in rows],
                     json.loads(coverage) if coverage else 0, until, now, canonical.MAX_SERIES)
@@ -715,9 +714,6 @@ class PgStore:
                     raise StoreUnavailable(reason='histogram aggregation busy')
                 cur.execute('SELECT value FROM latency_metadata WHERE key=%s', (histogram.METADATA_NAME,))
                 row = cur.fetchone()
-                from .canonical import METADATA_NAME
-                cur.execute('SELECT value FROM latency_metadata WHERE key=%s', (METADATA_NAME,))
-                canonical = cur.fetchone()
                 raw, snapshot = histogram.update(row[0] if row else None, observations, histogram.PHYSICAL_SERIES)
                 cur.execute('''INSERT INTO latency_metadata (key,value) VALUES (%s,%s)
                                ON CONFLICT (key) DO UPDATE SET value=EXCLUDED.value''', (histogram.METADATA_NAME, raw))

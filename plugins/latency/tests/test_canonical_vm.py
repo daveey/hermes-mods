@@ -95,6 +95,35 @@ class CanonicalReceiver(unittest.TestCase):
                      ' and on(service_instance_id) (hermes_latency_histogram_range_drops == 0)')
             self.assertEqual(query(base, gated, at), [])
 
+    def test_old_loss_ages_out_without_origin_reset_on_real_receiver(self):
+        from test_histogram_state import histogram, exporter
+        encoder = importlib.import_module(canonical.__package__ + '.otlp_metrics')
+        with receiver() as base:
+            now = int(time.time()) - 30
+            raw, origin = None, None
+            for tick in range(21):
+                observations = [('hermes_turn_stage_seconds', {'stage': 'send_hub', 'host': 'h'}, 1.0)]
+                if tick == 1:
+                    observations.append(('hermes_turn_stage_seconds', {'stage': 'send_hub', 'host': 'h'}, -1))
+                at = now - 1200 + tick * 60
+                with patch.object(histogram.time, 'time_ns', return_value=at * 10**9):
+                    raw, snap = histogram.update(raw, observations)
+                origin = origin or snap[0]
+                self.assertEqual(origin, snap[0])
+                for body in exporter._payloads(snap):
+                    with urllib.request.urlopen(urllib.request.Request(base + '/opentelemetry/v1/metrics',
+                            data=encoder.encode(json.loads(body)),
+                            headers={'Content-Type': 'application/x-protobuf'})) as response:
+                        self.assertEqual(response.status, 200)
+            with urllib.request.urlopen(base + '/internal/force_flush') as response:
+                response.read()
+            gate = ('hermes_turn_stage_seconds_bucket'
+                    ' and on(service_instance_id) (increase(hermes_latency_histogram_cap_drops[15m]) == 0)'
+                    ' and on(service_instance_id) (increase(hermes_latency_histogram_range_drops[15m]) == 0)')
+            self.assertEqual(query(base, gate, now - 1100), [])
+            self.assertTrue(query(base, gate, now + 1))
+            self.assertEqual(json.loads(raw)['drops']['range'], 1)
+
     def test_exact_quantiles_at_zero_subnormal_and_90day_boundaries(self):
         with tempfile.TemporaryDirectory() as folder, receiver() as base:
             store = store_module.Store(Path(folder) / 'boundary.sqlite')

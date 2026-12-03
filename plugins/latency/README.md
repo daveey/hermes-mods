@@ -384,40 +384,70 @@ so a later successful delivery repairs cumulative totals without new observation
 A crash or lock failure between Ledger admission and aggregation may lose an
 observation; export is best-effort, not an atomic delivery/outbox guarantee.
 
-**Per-store/churn budget:** at most **90 lifetime logical label sets** across
+**Per-store/churn budget:** at most **53 lifetime logical label sets** across
 both arrival metric names, including all host labels, and **1,325 arrival histogram
-physical series**. Two receiver-visible drop gauges plus an independent reserved
+physical series** (53 x 25). Two receiver-visible drop gauges plus an independent reserved
 273 canonical series give **1,600 physical series total per database**. Neither
-stream can consume the other's allocation.
-Each logical labelset reserves count, sum and exact-zero bucket (three series),
-then each newly occupied positive bucket consumes one more. Admissions never
-evict or expire. The budget includes every resource/host labelset owned by this
-database; separate databases multiply it. Deployment inventory must independently
-prove the number of store origins before making a fleet-wide budget claim.
-Preserve metadata during backups/migrations. Deleting it creates a new resource
-UUID and counter generation. The v3 metadata is a new generation; old explicit
-histogram series remain until receiver retention removes them.
+stream can consume the other's allocation. A fixture domain of 17 metric/stage
+names x 3 hosts = 51 labelsets fits with two spare. This is NOT a measured fleet
+inventory: the parent must inventory all stage, metric, component and host labels
+before enabling. New labelsets use lifetime first-come admission; duration spread
+within admitted labelsets cannot consume more capacity. A 54th labelset is a visible `cap` drop.
 
-Histograms use OTLP **exponentialHistogram**, fixed **scale 5**, cumulative
-temporality and `zero_threshold=0`. Only exact zero increments zero_count.
-Every positive finite float through **90 days** is representable, including
-subnormals; there is no tiny-value floor. Buckets use
-`ceil(log2(seconds) * 32) - 1`, with boundary-safe float comparisons.
-State is sparse; protobuf positive buckets use bounded offsets with zero counts
-between occupied buckets. The receiver must emit only occupied buckets for this
-physical-series accounting to apply (deployment acceptance must verify this).
+**Fixed grid, no adaptive scale.** Every labelset uses one immutable OTLP
+**exponentialHistogram** grid: cumulative temporality, **scale 0** (factor-2
+buckets), positive buckets `(2^k, 2^(k+1)]` for `k = -10..11` (22 buckets,
+~0.98 ms to 4096 s) and `zero_threshold = 2^-10`. Exact zero and every value at
+or below the threshold are counted in the zero bucket, which the wire declares
+via `zeroThreshold`; their sum is still exact. Values above **4096 s** (and
+negative/non-finite values and sum overflow) are **not** histogram members: they
+increment `drops.range`, never clamp into a bucket. `hermes_latency_seconds` and
+`hermes_turn_stage_seconds` therefore always show every admitted labelset with
+`count == zero + sum(buckets)`.
+Each labelset reserves the worst case (count, sum, zero and all 22 buckets = 25
+series) when admitted, so a later duration spread can never censor an admitted
+labelset, nothing is evicted or expired, and since the grid never changes the
+receiver can never mint a series outside this finite set. Changing the grid would
+mint new receiver series; that is a deliberate new generation, never in place.
+The budget includes every resource/host labelset owned by this database; separate
+databases multiply it. Deployment inventory must independently prove the number
+of store origins before making a fleet-wide budget claim.
+
+**Quantile quality is deliberately coarse:** factor-2 buckets with linear
+interpolation. Measured on 200,000 lognormal (sigma 1.2) observations over 51
+labelsets, worst p50/p90 error vs the exact population was 15.6% (test ceiling
+25%). A degenerate point mass inside one bucket can be off by up to +90% at p90
+(1.9x the bucket floor). Use the canonical Ledger gauges for exact quantiles.
+Quantiles at or below 1 ms report as the zero bucket.
+
+**Legacy state is refused, never rewritten.** The metadata key is still named
+`otlp.histogram.v3`, but the payload now carries `version: 4`. Unversioned state
+(the sparse scale-5 generation) raises `LegacyHistogramState`; the exporter treats
+that as lossy (no export) and the store transaction rolls back, so the old origin,
+counters, buckets and drop totals are preserved untouched. There is no automatic
+delete/reset/migration. Keep export disabled for such a store until an independently
+reviewed, receiver-budgeted compatibility procedure exists. Archiving/deleting the
+metadata to obtain a new origin is NOT an authorized remedy.
+
+Preserve metadata during backups/migrations. Deleting it creates a new resource
+UUID and counter generation.
 
 Dropped observations are visible in persisted `otlp.histogram.v3` metadata:
-`drops.range` counts invalid/non-finite/negative/over-90-day observations and
-sum overflow; `drops.cap` counts logical or physical admission failures.
+`drops.range` counts invalid/non-finite/negative/over-4096s observations and
+sum overflow; `drops.cap` counts new-labelset admission failures.
 Drops do not change count/sum/buckets. Cumulative gauges
 `hermes_latency_histogram_range_drops` and `hermes_latency_histogram_cap_drops`
 export these losses in every independently lossy chunk and empty tick, with the same origin.
-A lost first request cannot leave surviving censored buckets gated by old zero status.
-The arrival diagnostic panel hides origins with either gauge nonzero or missing;
-it never presents censored quantiles as complete. Never assert Ledger parity
-from the arrival stream, even when these gauges are zero; delivery can still fail. Quantile tests apply to the **exported
-population**; cap losses can make it differ from the complete Ledger.
+The gauges are lifetime-cumulative: do NOT gate the whole origin on `== 0`, which
+hides every healthy labelset forever after one stray over-domain value. Show the
+histograms only with explicit loss context, or hide only affected windows using
+`increase(...drops[15m]) == 0` (missing status remains unknown), e.g.
+`increase(hermes_latency_histogram_range_drops[1h])` and
+`increase(hermes_latency_histogram_cap_drops[1h])` over the displayed window
+(non-zero means the window's population omitted that many observations); a
+missing gauge means unknown. Never assert Ledger parity
+from the arrival stream, even when these gauges are zero; delivery can still fail.
+Quantile tests apply to the **exported population** (`count`), not the Ledger.
 This is a live-admission stream, not the 90-day reconstruction API.
 
 Do **not** switch these metrics to delta temporality to remove identity.
@@ -438,7 +468,7 @@ reads the authoritative Ledger's **entire** `hist_min` population (all metrics,
 including reconciled mutable contributions and all hosts) in one database
 snapshot. No newly-admitted-event filtering is involved. SQLite serializes
 state/read/admission with `BEGIN IMMEDIATE`; PostgreSQL uses the same no-wait
-advisory lock as arrival admission plus a single statement snapshot of source
+advisory lock in a separate domain from arrival admission, plus a single statement snapshot of source
 rows and metadata. No additional central DB credentials are needed.
 
 For `end = floor(cycle.now / 60) * 60`, the canonical window is
@@ -474,11 +504,27 @@ of latency spread or elapsed lifetime. All hosts are included, not filtered.
 
 Persisted `ledger.canonical.v1` admits at most 90 lifetime metric names of at most
 512 UTF-8 bytes, costing three series each plus three status gauges (273 total).
+The 20 shipped names from metrics.yaml have permanently reserved slots; custom
+names have 70 lifetime slots. Custom churn can therefore never deny a shipped
+metric first seen later. Custom slot exhaustion remains explicit current-window
+incompleteness, not an overflow population silently relabelled as a shipped metric.
+This supported bounded domain intentionally does not promise arbitrary unbounded
+custom names. No name eviction, receiver-series churn, or origin reset is used.
 Oversized/new-over-cap metrics mark the current window incomplete explicitly.
 Zero count/quantile tombstones clear empty windows. The maximum admitted-name
 snapshot is tested below 256 KiB and sent as one queue item. Lost deliveries have
 no retry; the next complete recomputation repairs them. Backdated windows are
 rejected without changing origin/state; delivery timestamps are monotonic.
+A forward jump over one hour is quarantined: publish complete=0 at a delivery
+timestamp capped to the previous timestamp +60s, retain the previous end, log
+`canonical clock leap quarantined`, and persist a candidate only. One isolated
+24h spike therefore cannot poison 1,439 subsequent minutes. After real long idle,
+a second end within 180s of the candidate confirms it and resumes the same origin.
+This is bounded anomaly detection, not clock synchronization: two sustained wrong
+ticks can confirm an incorrect clock. Receiver gates also require end <= time()+60.
+Legacy canonical state with nonempty retired bucket admissions or over 90 names is
+refused untouched. Compatible fixed-gauge predecessors retain origin, names and
+loss totals; version=2 removes only the empty vestigial admission map.
 The canonical reserve is independent of arrival's 1325 histogram series and two
 drop gauges, so an exhausted diagnostic stream cannot starve complete Ledger
 quantiles. Never turn population admission loss into an accepted parity waiver.
