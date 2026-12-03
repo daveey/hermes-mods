@@ -973,4 +973,41 @@ def test_aurora_asks_export_env_and_panel_requests_many_no_n_plus_one(tmp_path, 
     ]
 
 
+def test_panel_requests_many_truncated_asks_falls_back(monkeypatch):
+    aa = _load('_sp_direct_aa_trunc_batch', 'aurora_asks.py')
+    client = aa.AuroraAsksClient(base_url='http://127.0.0.1:18888', api_token='tok-trunc')
+    fallback_calls = []
+
+    def fake_request(method, path, *, query=None, body=None):
+        if path == '/v1/state':
+            return {'sessions': []}
+        if path == '/v1/asks':
+            return {
+                'asks': [
+                    {
+                        'id': 'ask_hit_0' if i == 0 else f'other_{i}',
+                        'session_id': 's_trunc_parent' if i == 0 else f'other_s_{i}',
+                        'question': 'Q?',
+                        'choices': [],
+                        'state': 'open',
+                    }
+                    for i in range(500)
+                ],
+            }
+        raise AssertionError(f'unexpected call: {method} {path}')
+
+    def fake_panel_requests(sid, lineage_ids=None, **kw):
+        fallback_calls.append((sid, list(lineage_ids or ())))
+        return [
+            {'ask_id': 'ask_hit_0'},
+            {'ask_id': 'ask_missed_beyond_500'},
+        ]
+
+    monkeypatch.setattr(client, '_request', fake_request)
+    monkeypatch.setattr(client, 'panel_requests', fake_panel_requests)
+    res = client.panel_requests_many({'s_trunc': ['s_trunc', 's_trunc_parent']})
+    assert fallback_calls == [('s_trunc', ['s_trunc', 's_trunc_parent'])]
+    assert [r['ask_id'] for r in res['s_trunc']] == ['ask_hit_0', 'ask_missed_beyond_500']
+
+
 

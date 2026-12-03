@@ -1298,7 +1298,7 @@ class AuroraAsksClient:
                 result[session_id] = collected
             elif is_synthetic_owner_session(session_id):
                 result[session_id] = []
-            elif asks_by_sid is not None and (asks_exhaustive or any(mid in asks_by_sid for mid in ids)):
+            elif asks_by_sid is not None and asks_exhaustive:
                 for member_id in ids:
                     for ask in asks_by_sid.get(member_id, ()):
                         card_obj = ask.get('card') if isinstance(ask.get('card'), Mapping) else None

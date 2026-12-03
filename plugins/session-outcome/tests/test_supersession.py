@@ -105,3 +105,8 @@ def test_aurora_primary_person_waits_root_lineage_and_last_request(plugin, tmp_p
     fake_as.get_session = lambda sid: (_ for _ in ()).throw(RuntimeError("aurora down"))
     with pytest.raises(RuntimeError, match="aurora down"):
         pw.root("TIP")
+
+    # Unexpected non-ImportError errors from is_aurora_primary_enabled propagate instead of falling back to state.db.
+    fake_as.is_aurora_primary_enabled = lambda: (_ for _ in ()).throw(RuntimeError("aurora check boom"))
+    with pytest.raises(RuntimeError, match="aurora check boom"):
+        plugin._lineage("TIP")

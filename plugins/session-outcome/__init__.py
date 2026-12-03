@@ -368,7 +368,7 @@ def _lineage(session_id: str, db: Optional[Path] = None) -> list[str]:
                 except Exception:
                     pass
                 return out
-        except Exception:
+        except ImportError:
             pass
     db_path = db or (_hermes_home() / "state.db")
     if not db_path.is_file():
