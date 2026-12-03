@@ -508,16 +508,6 @@ class Store:
         finally:
             db.close()
 
-    @staticmethod
-    def _export_budget(db, canonical=False):
-        from . import canonical as ledger_window, histogram
-        key = ledger_window.METADATA_NAME if canonical else histogram.METADATA_NAME
-        row = db.execute('SELECT value FROM metadata WHERE key=?', (key,)).fetchone()
-        if not row:
-            return 0
-        state = json.loads(row[0])
-        return 3 + 3 * len(state['metrics']) if canonical else state['physical'] + 2
-
     def observe_export_histograms(self, observations):
         """Persist bounded shared counters before returning an immutable snapshot."""
         from . import histogram

@@ -14,6 +14,11 @@ class LifetimeBudget(Canonical):
             ('hermes_latency_seconds', {'metric': f'm{i % 17}', 'host': str(i % 3)},
              rng.lognormvariate(0, 1)) for i in range(20000)])
         arrival = self.store.meta_get('otlp.histogram.v3')
+        self.assertEqual(arrival['drops']['cap'], 0)  # the fixed grid admits the realistic 51 labelsets
+        # Labelset churn still saturates the diagnostic reservation.
+        self.store.observe_export_histograms([
+            ('hermes_latency_seconds', {'metric': 'churn', 'host': f'c{i}'}, 1.0) for i in range(200)])
+        arrival = self.store.meta_get('otlp.histogram.v3')
         self.assertGreater(arrival['drops']['cap'], 0)
         origin = None
         for tick in range(120):
@@ -31,7 +36,7 @@ class LifetimeBudget(Canonical):
             self.assertEqual(values(snap, 'dropped_series')[0][1], 0)
             self.assertLessEqual(arrival['physical'] + 2 + len(snap[1]), 1600)
         state = self.store.meta_get(canonical.METADATA_NAME)
-        self.assertEqual(state['admitted'], {})
+        self.assertNotIn('admitted', state)
         self.assertEqual(state['drops'], 0)
 
     def test_rejects_backdated_window_without_changing_origin_or_timestamp(self):

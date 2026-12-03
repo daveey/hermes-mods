@@ -28,7 +28,7 @@ class Exponential(unittest.TestCase):
             self.assertEqual(histogram.bucket_index(math.nextafter(v, 0)), i - 1)
 
     def test_entire_supported_range_and_wire(self):
-        values = [0, math.ulp(0.0), 1e-300, 1e-12, 1, histogram.MAX_SECONDS]
+        values = [0, math.ulp(0.0), 1e-300, 1e-12, 1, histogram.MAX_SECONDS, histogram.MAX_SECONDS * 2, 90 * 86400]
         raw, snapshot = histogram.update(None, [observation(v) for v in values])
         body = json.loads(next(exporter._payloads(snapshot)))
         metric = decode(encoder.encode(body))['resourceMetrics'][0]['scopeMetrics'][0]['metrics'][0]
@@ -36,26 +36,28 @@ class Exponential(unittest.TestCase):
         p = h['dataPoints'][0]
         self.assertEqual(h['aggregationTemporality'], 2)
         self.assertEqual(p, snapshot[1][0][1])
-        self.assertEqual(p['zeroCount'], '1')
-        self.assertEqual(p['zeroThreshold'], 0)
-        self.assertEqual(p['count'], '6')
-        self.assertEqual(p['positive']['offset'], -34369)
-        self.assertEqual(json.loads(raw)['drops'], {'range': 0, 'cap': 0})
+        self.assertEqual(p['zeroCount'], '4')  # exact zero and sub-threshold are declared by zeroThreshold
+        self.assertEqual(p['zeroThreshold'], 2.0 ** -10)
+        self.assertEqual(p['scale'], 0)
+        self.assertEqual(p['count'], '6')  # above-domain values are counted losses, not histogram members
+        self.assertEqual(p['positive']['offset'], -1)  # sparse state: lowest occupied bucket (0.5, 1]
+        self.assertEqual(len(p['positive']['bucketCounts']), histogram.MAX_INDEX + 2)  # through (2**11, 2**12]
+        self.assertEqual(json.loads(raw)['drops'], {'range': 2, 'cap': 0})
         self.assertLess(len(encoder.encode(body)), exporter.MAX_PAYLOAD)
 
-    def test_lifetime_physical_cap_counts_reserved_zero_and_all_hosts(self):
-        raw, _ = histogram.update(None, [observation(1, str(i)) for i in range(90)])
-        raw, _ = histogram.update(raw, [observation(2 ** (-i / 32 - 1), '0') for i in range(histogram.PHYSICAL_SERIES - 360)])
+    def test_lifetime_reservation_counts_whole_grid_for_every_host(self):
+        raw, _ = histogram.update(None, [observation(1, str(i)) for i in range(histogram.MAX_SERIES)])
         state = json.loads(raw)
-        self.assertEqual(state['physical'], histogram.PHYSICAL_SERIES)
+        self.assertEqual(state['physical'], histogram.MAX_SERIES * histogram.ROW_COST)
         before = state['rows']
         raw, _ = histogram.update(raw, [observation(1e-100, '0'), observation(1, 'new'), observation(-1)])
         after = json.loads(raw)
-        self.assertEqual(after['rows'], before)
-        self.assertEqual(after['drops'], {'cap': 2, 'range': 1})
+        self.assertEqual(after['rows']['["hermes_latency_seconds",[["host","0"],["metric","m"]]]']['zero'], 1)
+        self.assertEqual(after['drops'], {'cap': 1, 'range': 1})
+        self.assertEqual(set(after['rows']), set(before))
         raw, snapshot = histogram.update(raw, [observation(1, '0'), observation(0, '0')])
-        self.assertEqual(json.loads(raw)['physical'], histogram.PHYSICAL_SERIES)
-        self.assertEqual(len([n for n, _ in snapshot[1] if n not in dict(histogram.DROP_GAUGES).values()]), 90)
+        self.assertEqual(json.loads(raw)['physical'], state['physical'])
+        self.assertEqual(len([n for n, _ in snapshot[1] if n not in dict(histogram.DROP_GAUGES).values()]), histogram.MAX_SERIES)
 
     def test_sampler_idle_export_and_failure_isolation(self):
         sampler = importlib.import_module(api.pkg().__name__ + '.sampler')

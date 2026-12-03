@@ -50,13 +50,13 @@ class Receiver(unittest.TestCase):
                     self.fail('VM did not start')
                 now = int(time.time()) - 30
                 rng = random.Random(17)
-                populations = {'tiny': [], 'ordinary': [], 'long': []}
+                populations = {'fast': [], 'ordinary': [], 'long': []}  # inside the fixed 1ms..4096s domain
                 for origin in range(8):
                     raw = None
                     # Snapshots at minute cadence; intentionally omit two POSTs.
                     for step in range(21):
                         observations = []
-                        for metric, median in [('tiny', 3e-8), ('ordinary', 2), ('long', 2e6)]:
+                        for metric, median in [('fast', .01), ('ordinary', 2), ('long', 300)]:
                             values = [min(histogram.MAX_SECONDS, rng.lognormvariate(math.log(median), .4)) for _ in range(5)]
                             populations[metric].extend(values)
                             observations.extend(('hermes_latency_seconds', {'metric': metric, 'host': f'h{origin}'}, v) for v in values)
@@ -86,10 +86,11 @@ class Receiver(unittest.TestCase):
                         rows = query(expr)
                         self.assertEqual(len(rows), 1)
                         got = float(rows[0]['value'][1])
-                        # Ledger's actual 1.005 upper-edge quantization, full population.
+                        # Ledger's 1.005 upper-edge quantization, full population; the fixed
+                        # scale-0 grid interpolates linearly within factor-2 buckets.
                         edges = sorted(store_module._edge(store_module._bucket(v * 1000)) / 1000 for v in values)
                         expected = edges[math.ceil(len(edges) * q) - 1]
-                        self.assertLessEqual(abs(got / expected - 1), .05, (metric, q, got, expected))
+                        self.assertLessEqual(abs(got / expected - 1), .25, (metric, q, got, expected))
                 rows = query('sum(increase_pure(hermes_latency_seconds_count[30m]))')
                 self.assertEqual(float(rows[0]['value'][1]), sum(map(len, populations.values())))
                 count = float(query('count({__name__=~"hermes_latency_seconds.*"})')[0]['value'][1])
