@@ -9,11 +9,11 @@ import argparse
 import importlib.util
 import json
 from pathlib import Path
-import sqlite3
 
-spec = importlib.util.spec_from_file_location('_inbox_migration_bridge', Path(__file__).with_name('pg_bridge.py'))
-bridge = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(bridge)
+store_spec = importlib.util.spec_from_file_location('_inbox_migration_store', Path(__file__).with_name('store.py'))
+store = importlib.util.module_from_spec(store_spec)
+store_spec.loader.exec_module(store)
+bridge = store.Inbox._pg_bridge()
 TABLE_KEYS = {'items': ('session_id',), 'unmutes': ('poster',),
               'junk_mutes': ('family', 'key_prefix'), 'key_releases': ('key',),
               'handled_archives': ('session_id',)}
@@ -22,8 +22,9 @@ TABLE_KEYS = {'items': ('session_id',), 'unmutes': ('poster',),
 def backfill(home, *, apply=False):
     home = Path(home).expanduser().resolve()
     source = home / 'inbox' / 'inbox.db'
-    # mode=ro also refuses a missing file; no phantom empty source may cut over.
-    db = sqlite3.connect(source.as_uri() + '?mode=ro', uri=True)
+    # Existing helper handles missing WAL sidecars with mode=rw + query_only;
+    # neither mode creates a missing source or permits application data writes.
+    db = store._ro_connect(source)
     remote = bridge.open_connection(home)
     if remote is None:
         db.close()
