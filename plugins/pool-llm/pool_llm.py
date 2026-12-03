@@ -494,6 +494,7 @@ CODEX_DROP = (
     "top_p",
     "max_tokens",
     "metadata",
+    "client_metadata",
     "user",
     "service_tier",
     "hermes_routing",
@@ -564,7 +565,17 @@ def _responses_call(
     def call(entry):
         if route is not None:
             route.update(provider=provider, model=body.get("model"), account=entry_label(entry))
-        with client_fn(entry).responses.stream(**wire_body) as stream:
+        stream_fn = client_fn(entry).responses.stream
+        call_body = wire_body
+        try:
+            import inspect
+            sig = inspect.signature(stream_fn)
+            if not any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()):
+                allowed = set(sig.parameters.keys())
+                call_body = {k: v for k, v in wire_body.items() if k in allowed}
+        except (TypeError, ValueError):
+            pass
+        with stream_fn(**call_body) as stream:
             final = stream.get_final_response()
         dumped = final.model_dump(exclude_none=True)
         # Some safety blocks return a completed/incomplete envelope with incomplete_details.reason == "content_filter".
