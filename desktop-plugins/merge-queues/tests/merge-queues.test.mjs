@@ -37,6 +37,33 @@ const status = (over = {}) => ({
 })
 const hostWith = (ids = ['c1']) => ({ profileRoutes: async () => ids.map((id) => ({ connectionId: id, targetProfile: 'default' })) })
 
+test('train backlog counts original PRs and keeps testing candidates separate', async () => {
+  const rows = [
+    entry({ number: 1, position: null, train_state: 'testing', lane: 'priority', lane_position: null,
+      position_text: 'in line candidate abc (CI PR #90, validating)', enqueued_at: T - 8 * 3600, slowest: null, segments: null }),
+    entry({ number: 2, position: 2, state: 'UNMERGEABLE', train_state: 'held', lane: 'priority', lane_position: 2,
+      hold_reason: 'validate failed', slowest: null, segments: null }),
+    entry({ number: 3, position: 10, train_state: 'queued', lane: 'priority', lane_position: 10, slowest: null, segments: null })
+  ]
+  const s = status({ summary: { ...status().summary, total_queued: 3, oldest_wait_s: 8 * 3600 },
+    repos: [{ repo: 'acme/widgets', mode: 'merge_train', depth: 3, entries: rows,
+      train_candidates: [entry({ number: 90, title: 'CI candidate', candidates: [1], enqueued_at: T - 600 })] }] })
+  const chip = P.chipModel({ status: s }, NOW)
+  assert.equal(chip.count, 3)
+  assert.equal(chip.wait, 8 * 3600)
+  assert.equal(chip.pips.length, 3)
+  const ui = await mount(React.createElement(P.Panel, { v: { status: s }, range: '24h', nowMs: NOW,
+    expanded: {}, setExpanded: () => {}, setRange: () => {} }))
+  try {
+    const txt = ui.container.textContent
+    for (const want of ['3 queued', 'oldest 8h', 'testing', 'held', 'queued', 'priority #2', 'priority #10',
+      'validate failed', 'Testing now', 'CI candidate', 'in line candidate abc']) assert.ok(txt.includes(want), `missing ${want}: ${txt}`)
+    assert.equal(ui.container.querySelectorAll('.hermes-mq-entries [data-entry]').length, 3)
+    assert.equal(ui.container.querySelectorAll('.hermes-mq-testing [data-entry]').length, 1)
+    assert.equal(P.liveWait(rows[0], NOW + 60000), 8 * 3600 + 60)
+  } finally { await ui.close() }
+})
+
 test('formatting', () => {
   assert.equal(P.fmtDur(45), '45s')
   assert.equal(P.fmtDur(38 * 60), '38m')

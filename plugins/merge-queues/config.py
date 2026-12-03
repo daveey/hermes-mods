@@ -11,6 +11,8 @@ repos:
     train_branch_prefix: mq/train-
     main_health_workflow: main-health.yml   # optional workflow file name
     local_train_dir: /path/to/trains        # optional, read-only JSON files
+    train_comment_marker: queue-status     # optional: paired with train_bot_login
+    train_bot_login: queue-bot[bot]
     pr_queue_max_age_hours: 48  # pr_queue: non-auto-merge PRs older than this are not "queued"
 poll_interval_active_s: 45
 poll_interval_idle_s: 90
@@ -50,6 +52,8 @@ class RepoConfig:
     main_health_workflow: Optional[str] = None
     local_train_dir: Optional[str] = None
     pr_queue_max_age_hours: float = 48.0
+    train_comment_marker: Optional[str] = None
+    train_bot_login: Optional[str] = None
 
     @property
     def owner(self) -> str:
@@ -124,7 +128,15 @@ def _repo(entry) -> RepoConfig:
     age = entry.get('pr_queue_max_age_hours', 48)
     if isinstance(age, bool) or not isinstance(age, (int, float)) or not 0 < age <= 24 * 90:
         raise ConfigError(f'invalid pr_queue_max_age_hours for {repo}')
+    marker, bot = entry.get('train_comment_marker'), entry.get('train_bot_login')
+    if bool(marker) != bool(bot):
+        raise ConfigError('train_comment_marker and train_bot_login must be configured together')
+    if marker is not None and (not isinstance(marker, str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,80}', marker)):
+        raise ConfigError('invalid train_comment_marker')
+    if bot is not None and (not isinstance(bot, str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,100}(?:\[bot\])?', bot)):
+        raise ConfigError('invalid train_bot_login')
     return RepoConfig(repo=repo, branch=branch, mode=mode, train_branch_prefix=prefix,
+                      train_comment_marker=marker, train_bot_login=bot,
                       main_health_workflow=wf or None, local_train_dir=train_dir,
                       pr_queue_max_age_hours=float(age))
 
