@@ -1,7 +1,7 @@
 """Registration-time compatibility check, not proof of actual final delivery.
 
 The installed core must explicitly advertise PRE_FINAL_GATE_CAPABILITIES in
-agent.pre_final_gate. Version 1 requires ``replace`` (including consumption by
+agent.final_admission. Version 1 requires ``replace`` (including consumption by
 core's buffered-final path), ``accepts_hold_budget`` (including zero), and
 ``needs_buffer`` (buffer before evaluating a final candidate), and
 ``post_transform_release`` (release only after output transforms). These flags do
@@ -31,7 +31,7 @@ def _failure(reason: str) -> RuntimeContractError:
     return RuntimeContractError(
         "ask-gate registration refused: " + reason + ". "
         "Install a compatible Hermes core advertising "
-        "agent.pre_final_gate.PRE_FINAL_GATE_CAPABILITIES version 1 "
+        "agent.final_admission.PRE_FINAL_GATE_CAPABILITIES version 1 "
         "with replace, accepts_hold_budget, needs_buffer, and post_transform_release set to True. "
         "No ask-gate hooks or adapters should be installed before this check."
     )
@@ -45,9 +45,9 @@ def require_runtime_contract() -> None:
     This is compatibility negotiation only, not a runtime delivery test.
     """
     try:
-        runtime = importlib.import_module("agent.pre_final_gate")
+        runtime = importlib.import_module("agent.final_admission")
     except Exception as exc:
-        raise _failure("could not import agent.pre_final_gate") from exc
+        raise _failure("could not import agent.final_admission") from exc
     contract = getattr(runtime, CONTRACT_ATTRIBUTE, None)
     if not isinstance(contract, Mapping):
         raise _failure("missing or malformed " + CONTRACT_ATTRIBUTE)

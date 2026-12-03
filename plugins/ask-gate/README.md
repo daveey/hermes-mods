@@ -392,7 +392,7 @@ On the 83 hub asks filed in the four days before it shipped, 33 would have been 
 
 ## Requires compatible core before plugin rollout
 
-Registration requires `agent.pre_final_gate.PRE_FINAL_GATE_CAPABILITIES` with integer
+Registration requires `agent.final_admission.PRE_FINAL_GATE_CAPABILITIES` with integer
 `version: 1` and literal `True` for `replace`, `accepts_hold_budget`, `needs_buffer`,
 and `post_transform_release`. The check runs before installing adapters or hooks.
 Missing/malformed support refuses registration with a loader error instead of silently

@@ -27,7 +27,7 @@ def advertise(monkeypatch, value):
 
     def import_module(name):
         requested.append(name)
-        assert name == "agent.pre_final_gate"
+        assert name == "agent.final_admission"
         return runtime
 
     monkeypatch.setattr(contract_check.importlib, "import_module", import_module)
@@ -90,7 +90,7 @@ def test_complete_contract_accepted_without_mutation(monkeypatch, readonly):
     advertised = MappingProxyType(value) if readonly else value
     requested = advertise(monkeypatch, advertised)
     assert contract_check.require_runtime_contract() is None
-    assert requested == ["agent.pre_final_gate"]
+    assert requested == ["agent.final_admission"]
     assert value == complete_contract()
 
 
@@ -121,7 +121,9 @@ def test_contract_check_does_not_import_run_agent(monkeypatch):
     monkeypatch.setattr(builtins, "__import__", guarded_import)
     monkeypatch.delitem(sys.modules, "run_agent", raising=False)
     # Exercise the real lightweight core import, not a stand-in runtime module.
-    runtime = contract_check.importlib.import_module("agent.pre_final_gate")
-    monkeypatch.setattr(runtime, "PRE_FINAL_GATE_CAPABILITIES", complete_contract(), raising=False)
+    runtime = contract_check.importlib.import_module("agent.final_admission")
+    # Verify the installed core's actual advertisement, not a fabricated one.
+    advertised = runtime.PRE_FINAL_GATE_CAPABILITIES
     contract_check.require_runtime_contract()
+    assert runtime.PRE_FINAL_GATE_CAPABILITIES is advertised
     assert "run_agent" not in sys.modules

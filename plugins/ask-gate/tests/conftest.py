@@ -13,7 +13,7 @@ HERE = Path(__file__).resolve().parents[1]
 
 # Core is private, so the public plugin-suites CI has none. A test that needs core there (it imports
 # agent/hermes_cli/model_tools, or ask-gate's runtime contract refuses registration because
-# agent.pre_final_gate is not importable) skips instead of failing. Only when no core is on the path and
+# agent.final_admission is not importable) skips instead of failing. Only when no core is on the path and
 # none was named: scripts/test-all sets HERMES_CORE_CHECKOUT whenever it puts core on PYTHONPATH, and then
 # a missing core module still fails loudly. Only core's own top-level modules count.
 _NO_CORE = importlib.util.find_spec("hermes_cli") is None and not os.environ.get("HERMES_CORE_CHECKOUT")
