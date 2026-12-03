@@ -18,6 +18,7 @@ assert '_session_repair_current_scan' not in sys.modules
 assert 'scan' not in sys.modules
 assert 'hermes_cli.control_plane' not in sys.modules
 assert set(m.CAPABILITIES)=={{'BS-ready-worker-free','BS-broken-chain'}}
+assert all(set(v)=={{'coverage','reason'}} and v['coverage']=='partial' and v['reason'] for v in m.CAPABILITIES.values())
 """
     subprocess.run([sys.executable, '-I', '-c', code], check=True)
 

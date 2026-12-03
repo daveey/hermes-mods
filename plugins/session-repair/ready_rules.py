@@ -14,9 +14,9 @@ import sys
 from types import MappingProxyType
 
 CAPABILITIES = MappingProxyType({
-    'BS-ready-worker-free': MappingProxyType({'status': 'partial', 'reason':
+    'BS-ready-worker-free': MappingProxyType({'coverage': 'partial', 'reason':
         'aged pending_worker_claim diagnostic only; actual eligibility, queue order, next poll and spare-slot allocation unknown'}),
-    'BS-broken-chain': MappingProxyType({'status': 'partial', 'reason':
+    'BS-broken-chain': MappingProxyType({'coverage': 'partial', 'reason':
         'bounded qualified dependency cycles only; missing/foreign/unqualified targets are unknown, not absent'}),
 })
 MAX_NODES = 32
