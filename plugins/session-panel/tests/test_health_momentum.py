@@ -200,3 +200,61 @@ def test_wait_summary_ready_worker_queue_and_pr_url():
     assert 'free worker' in ws['label']
     assert ws['waiting_since'] == NOW - 360
     assert ws['eta_at'] is None
+
+
+def test_wait_summary_real_timer_deferred_last_known_leaf_and_root_collapse():
+    # 1) Real >48h TIMER (from ref_now) is excluded in favor of an active READY card (even with eta_at=None)
+    sections = {s: [] for s in model.SECTIONS}
+    sections['waiting'] = [
+        {
+            'key': 'k_far_timer',
+            'title': 'Backstop reassess Dec 5',
+            'waiting_since': None,
+            'blocker': {'kind': 'TIMER', 'target': {'label': 'timer'}, 'status': {'word': 'left', 'since': NOW + 72 * 3600}, 'last_known': False},
+        },
+        # Child whose parent is in sections['ready'] must be excluded from roots
+        {
+            'key': 'k_child',
+            'parent': 'k_ready',
+            'title': 'Downstream child',
+            'waiting_since': NOW - 60,
+            'blocker': {'kind': 'CARD', 'target': {'label': 'Deploy'}, 'status': {'word': 'todo'}, 'last_known': False},
+        },
+    ]
+    sections['ready'] = [{'key': 'k_ready', 'title': 'Deploy 3-day retention'}]
+    ws = model.session_wait_summary(sections, {'k_ready': {'ready_since': NOW - 300}}, ref_now=NOW)
+    assert ws['kind'] == 'READY'
+    assert 'Deploy 3-day retention' in ws['label']
+    assert ws['more_count'] == 1  # only k_far_timer; k_child was collapsed
+
+    # 2) A timer parked >48h ago that is now 10m from firing is NOT deferred (eta_exact=True)
+    sections2 = {s: [] for s in model.SECTIONS}
+    sections2['waiting'] = [{
+        'key': 'k_due_soon',
+        'title': 'Retention soak check',
+        'waiting_since': NOW - 72 * 3600,
+        'blocker': {'kind': 'TIMER', 'target': {'label': 'timer'}, 'status': {'word': 'left', 'since': NOW + 600}, 'last_known': False},
+    }]
+    ws2 = model.session_wait_summary(sections2, {}, ref_now=NOW)
+    assert ws2['kind'] == 'TIMER'
+    assert ws2['eta_at'] == NOW + 600
+    assert ws2['eta_exact'] is True
+
+    # 3) last_known=True never resurrects withdrawn ETA from raw src_wait, and CARD->then unwraps leaf
+    sections3 = {s: [] for s in model.SECTIONS}
+    sections3['waiting'] = [{
+        'key': 'k_stale',
+        'title': 'Stale CI wait',
+        'waiting_since': NOW - 120,
+        'blocker': {
+            'kind': 'CARD',
+            'target': {'label': 'Upstream card'},
+            'status': {'word': 'scheduled'},
+            'then': {'kind': 'PR', 'label': 'PR #755', 'status': {'word': 'running'}},
+            'last_known': True,
+        },
+    }]
+    ws3 = model.session_wait_summary(sections3, {'k_stale': {'wait': {'waited_since': NOW - 120, 'expected_s': 600}}}, ref_now=NOW)
+    assert ws3['kind'] == 'PR'
+    assert ws3['label'] == 'PR #755'
+    assert ws3['eta_at'] is None

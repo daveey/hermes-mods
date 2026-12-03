@@ -268,4 +268,19 @@ test('header wait_summary renders when collapsed with shortest ETA, clickable PR
   assert.equal(opened.length, 1)
   assert.equal(opened[0].url, 'https://github.com/org/repo/pull/755')
   unmount()
+
+  // READY prefix + waiting elapsed + javascript: URL rejected
+  const fReady = formatWaitSummary({ kind: 'READY', label: 'free worker (Deploy)', waiting_since: NOW - 360, url: 'javascript:alert(1)' }, NOW)
+  assert.equal(fReady.prefix, 'queued for')
+  assert.equal(fReady.timeText, 'waiting 6m')
+  assert.equal(fReady.url, null)
+
+  // Stale snapshot hides wait summary in header
+  const staleRes = paint(renderModel(m, {
+    now: NOW + 9999, vouched: false, collapsed: true,
+    panelHealth: { rows: {}, wait_summary: { kind: 'PR', label: 'PR #755', eta_at: NOW + 17 * 60 } }
+  }))
+  await flush()
+  assert.equal(staleRes.container.querySelector('[data-wait-summary]'), null)
+  staleRes.unmount()
 })

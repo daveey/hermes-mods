@@ -796,7 +796,7 @@ def _short_phrase(value, limit=42):
     return s if len(s) <= limit else s[:limit - 1].rstrip() + '…'
 
 
-def session_wait_summary(sections, rows_by_key):
+def session_wait_summary(sections, rows_by_key, ref_now=None):
     """Additive at-a-glance wait summary + shortest next-wake ETA across root waiting/ready tasks.
     Strictly structural (reads blocker, wait_eta, ready_since, parent); zero prose regex."""
     all_keys = {v.get('key') for s in SECTIONS for v in sections.get(s) or [] if isinstance(v, dict) and v.get('key')}
@@ -858,21 +858,24 @@ def session_wait_summary(sections, rows_by_key):
         else:
             phrase = short_title or _short_phrase(target_label, 38) or 'external wait'
         eta_at, eta_exact = None, False
-        if kind == 'TIMER':
-            deadline = seconds(status.get('since'))
-            if deadline > 0:
-                eta_at, eta_exact = deadline, True
-        else:
-            weta = obj(v.get('wait_eta'))
-            src_wait = obj(rows_by_key.get(v.get('key'), {}).get('wait'))
-            ws_eta = seconds(weta.get('waited_since')) or seconds(v.get('waiting_since')) or seconds(src_wait.get('waited_since'))
-            exp_s = number(weta.get('expected_s')) or number(src_wait.get('expected_s'))
-            if ws_eta > 0 and exp_s > 0:
-                eta_at, eta_exact = ws_eta + exp_s, False
+        # Never resurrect withdrawn/last_known ETAs when source evidence is stale or expired.
+        if not b.get('last_known'):
+            if kind == 'TIMER':
+                deadline = seconds(status.get('since'))
+                if deadline > 0:
+                    eta_at, eta_exact = deadline, True
+            else:
+                weta = obj(v.get('wait_eta'))
+                src_wait = obj(rows_by_key.get(v.get('key'), {}).get('wait'))
+                ws_eta = seconds(weta.get('waited_since')) or seconds(v.get('waiting_since')) or seconds(src_wait.get('waited_since'))
+                exp_s = number(weta.get('expected_s')) or number(src_wait.get('expected_s'))
+                if ws_eta > 0 and exp_s > 0:
+                    eta_at, eta_exact = ws_eta + exp_s, False
         ws = seconds(v.get('waiting_since'))
         waiting_since = ws if ws > 0 else None
+        base_clock = ref_now if (ref_now is not None and ref_now > 0) else waiting_since
         deferred = bool(v.get('is_deferred')) or (
-            kind == 'TIMER' and eta_at is not None and waiting_since is not None and (eta_at - waiting_since) > 48 * 3600
+            kind == 'TIMER' and eta_at is not None and base_clock is not None and (eta_at - base_clock) > 48 * 3600
         )
         raw_url = text(b.get('url'))
         url = raw_url if raw_url.startswith(('http://', 'https://')) else None
@@ -925,10 +928,11 @@ def panel_health(bundle, reduced):
             src = rows_by_key.get(view['key']) or view
             health_by_key[view['key']] = row_health(src, view, bundle, sec)
     norm_sections = {s: list(sections.get(s) or []) for s in SECTIONS}
+    ref_now = seconds(bundle.get('computed_at')) or seconds(obj(obj(reduced).get('freshness')).get('computed_at')) or None
     return {
         'rows': health_by_key,
         'momentum': session_momentum(norm_sections, rows_by_key, bundle, health_by_key),
-        'wait_summary': session_wait_summary(norm_sections, rows_by_key),
+        'wait_summary': session_wait_summary(norm_sections, rows_by_key, ref_now=ref_now),
     }
 
 
