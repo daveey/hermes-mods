@@ -7060,7 +7060,6 @@ export function HorizontalMailDrawer({ store }) {
           overflowX: 'auto'
         },
         children: [
-          jsx('span', { style: { fontWeight: 700, fontSize: '0.75rem', whiteSpace: 'nowrap' }, children: 'Needs You' }),
           jsx('span', {
             'data-slot': 'drawer-count-badge',
             style: {
@@ -7076,7 +7075,7 @@ export function HorizontalMailDrawer({ store }) {
           }),
           jsx('div', {
             'data-slot': 'drawer-filter-pills',
-            style: { display: 'inline-flex', alignItems: 'center', gap: 4, marginLeft: 4 },
+            style: { display: 'inline-flex', alignItems: 'center', gap: 4 },
             children: drawerCategories.map(catId => {
               const c = counts[catId] ?? 0
               const active = category === catId
@@ -8651,22 +8650,63 @@ export default {
       }
     }
     ctx.register({ id: 'nav-tabs', area: TITLEBAR_CENTER_AREA, order: 5, render: () => jsx(TitlebarNavTabs, { store }) })
-    ctx.register({
-      id: 'needs-you-drawer',
-      area: PANES_AREA,
-      title: 'Needs You',
-      data: {
-        id: NEEDS_YOU_DRAWER_PANE_ID,
+    let unregisterDrawerPane = null
+    let registeredDrawerHeight = null
+    const drawerHeightFor = density =>
+      density === 'expanded' ? '260px' : density === 'compact' ? '120px' : '178px'
+    const syncDrawerPane = () => {
+      const mode = store.$layoutMode.get()
+      const collapsed = Boolean(store.$drawerCollapsed.get())
+      const shouldShow = mode === 'horizontal' && !collapsed
+      if (!shouldShow) {
+        if (typeof unregisterDrawerPane === 'function') {
+          unregisterDrawerPane()
+          unregisterDrawerPane = null
+          registeredDrawerHeight = null
+        }
+        return
+      }
+      const desiredHeight = drawerHeightFor(store.$drawerDensity.get())
+      if (unregisterDrawerPane && registeredDrawerHeight === desiredHeight) return
+      if (typeof unregisterDrawerPane === 'function') {
+        unregisterDrawerPane()
+        unregisterDrawerPane = null
+      }
+      const dispose = ctx.register({
+        id: 'needs-you-drawer',
+        area: PANES_AREA,
         title: 'Needs You',
-        tabTitle: () => 'Needs You',
-        tabTitleText: () => 'Needs You',
-        placement: 'main',
-        dock: { pane: 'workspace', pos: 'top', enforce: true },
-        height: '178px',
-        collapsible: true,
-        hideOnly: true
-      },
-      render: () => jsx(HorizontalMailDrawer, { store })
+        data: {
+          id: NEEDS_YOU_DRAWER_PANE_ID,
+          title: 'Needs You',
+          tabTitle: () => 'Needs You',
+          tabTitleText: () => 'Needs You',
+          placement: 'main',
+          dock: { pane: 'workspace', pos: 'top', enforce: true },
+          height: desiredHeight,
+          collapsible: true,
+          hideOnly: true
+        },
+        render: () => jsx(HorizontalMailDrawer, { store })
+      })
+      unregisterDrawerPane = typeof dispose === 'function' ? dispose : () => {}
+      registeredDrawerHeight = desiredHeight
+      host.undismissPane?.(NEEDS_YOU_DRAWER_PANE_ID)
+      host.revealPane?.(NEEDS_YOU_DRAWER_PANE_ID)
+    }
+    syncDrawerPane()
+    const offLayoutDrawer = store.$layoutMode.listen?.(syncDrawerPane)
+    const offCollapsedDrawer = store.$drawerCollapsed.listen?.(syncDrawerPane)
+    const offDensityDrawer = store.$drawerDensity.listen?.(syncDrawerPane)
+    ctx.onDispose?.(() => {
+      offLayoutDrawer?.()
+      offCollapsedDrawer?.()
+      offDensityDrawer?.()
+      if (typeof unregisterDrawerPane === 'function') {
+        unregisterDrawerPane()
+        unregisterDrawerPane = null
+        registeredDrawerHeight = null
+      }
     })
     ctx.register({
       id: 'project-inbox-row-marker',
