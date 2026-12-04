@@ -434,24 +434,10 @@ def hub_db_path(env=None) -> Path:
 
 
 def _aurora_primary_active() -> bool:
-    explicit = os.environ.get("HERMES_AURORA_PRIMARY", "").strip().lower()
-    if explicit in ("1", "true", "yes", "on"):
-        return True
-    if explicit in ("0", "false", "no", "off"):
-        return False
     from . import sampler as _sampler_mod
     from . import store as _store_mod
-    root = _sampler_mod.hermes_root()
     guard = _store_mod._aurora_guard()
-    allow_env = (
-        guard["env_files_allowed_under_pytest"](root, filenames=("aurora-cp.env",))
-        if guard["pytest_live_aurora_blocked"]()
-        else True
-    )
-    if not allow_env:
-        return False
-    cp_env = guard["read_env_file"](Path(root) / "aurora-cp.env")
-    return cp_env.get("HERMES_AURORA_PRIMARY", "").strip().lower() in ("1", "true", "yes", "on")
+    return bool(guard["is_flag_enabled"](_sampler_mod.hermes_root(), ("HERMES_AURORA_PRIMARY",)))
 
 
 def published(hub_db: Path) -> dict[str, dict]:

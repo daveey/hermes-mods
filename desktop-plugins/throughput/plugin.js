@@ -93,6 +93,72 @@ export const valueQueryKey = (range) => ['throughput', 'value', range]
 export const sweeperQueryKey = (range) => ['throughput', 'sweeper', range]
 export const valueItemQueryKey = (id) => ['throughput', 'value-item', id]
 
+export function pickHubConnectionId(list) {
+  const items = Array.isArray(list)
+    ? list.map((g) => (typeof g === 'string' ? { id: g } : g)).filter((g) => g && typeof g.id === 'string' && g.id.trim())
+    : []
+  const exact = items.find((g) => g.id === 'hermes-hub')
+  if (exact) return exact.id
+  const named = items.find(
+    (g) => g.kind !== 'local' && g.mode !== 'local' && g.id !== 'local' && /\bhub\b/i.test(`${g.id} ${g.label || ''} ${g.name || ''} ${g.host || ''}`)
+  )
+  return named ? named.id : null
+}
+
+export async function resolveFleetConnectionId(hostRef = sdk.host, win = globalThis.window) {
+  try {
+    const fromGws = pickHubConnectionId(hostRef?.state?.gateways?.get?.())
+    if (fromGws) return fromGws
+  } catch {}
+  try {
+    const conns = win?.hermesDesktop?.connections
+    if (Array.isArray(conns)) {
+      const hit = pickHubConnectionId(conns)
+      if (hit) return hit
+    } else if (Array.isArray(conns?.list)) {
+      const hit = pickHubConnectionId(conns.list)
+      if (hit) return hit
+    } else if (typeof conns?.list === 'function') {
+      const listed = await conns.list()
+      const hit = pickHubConnectionId(Array.isArray(listed) ? listed : listed?.connections)
+      if (hit) return hit
+    }
+  } catch {}
+  try {
+    if (typeof hostRef?.profileRoutes === 'function') {
+      const routes = await hostRef.profileRoutes()
+      const hit = pickHubConnectionId(
+        Array.isArray(routes) ? routes.map((r) => ({ id: r?.connectionId, mode: r?.mode })) : []
+      )
+      if (hit) return hit
+    }
+  } catch {}
+  return null
+}
+
+function shouldFallbackFromHub(err, path, opts) {
+  const status = err?.status ?? err?.statusCode
+  const msg = String(err?.message || '')
+  if (status === 400 || status === 409 || status === 422 || /^(400|409|422)\b/.test(msg)) return false
+  const method = String(opts?.method || 'GET').toUpperCase()
+  if (method !== 'GET' && path !== '/v1/watch') {
+    return !status || status === 404 || status === 502 || status === 503 || status === 504 || /^(404|502|503|504)\b/.test(msg)
+  }
+  return true
+}
+
+export async function fleetRest(ctx, path, opts = {}) {
+  if (opts && opts.connectionId) return ctx.rest(path, opts)
+  const connId = await resolveFleetConnectionId()
+  if (!connId) return ctx.rest(path, opts)
+  try {
+    return await ctx.rest(path, { ...opts, connectionId: connId })
+  } catch (err) {
+    if (!shouldFallbackFromHub(err, path, opts)) throw err
+    return ctx.rest(path, opts)
+  }
+}
+
 // A push counts toward liveness only when it carries every view this window shows (by name: a view too big to push is
 // still named in series_keys and re-read).
 export const pushCovers = (p, keys) => Array.isArray(p?.series_keys) && keys.every((k) => p.series_keys.includes(k))
@@ -2198,7 +2264,7 @@ export function Throughput({ ctx, placement = 'bar' }) {
   const setView = (v) => { setViewState(v); saveView(v) }
   const visible = useVisible()
   const fetchRange = (range, by = 'gateway') => async () => {
-    const body = await ctx.rest(`/v1/series?range=${encodeURIComponent(range)}${by === 'model' ? '&by=model' : ''}`, { timeoutMs: REQUEST_TIMEOUT_MS })
+    const body = await fleetRest(ctx, `/v1/series?range=${encodeURIComponent(range)}${by === 'model' ? '&by=model' : ''}`, { timeoutMs: REQUEST_TIMEOUT_MS })
     if (!validSeries(body, by)) throw Error('Invalid throughput response')
     return body
   }
@@ -2239,7 +2305,7 @@ export function Throughput({ ctx, placement = 'bar' }) {
     const watch = async () => {
       const series = [{ range: view.range, by: 'gateway' }, ...(view.by === 'model' ? [{ range: view.range, by: 'model' }] : [])]
       try {
-        const body = await ctx.rest('/v1/watch', { method: 'POST', body: { series, advisory }, timeoutMs: REQUEST_TIMEOUT_MS })
+        const body = await fleetRest(ctx, '/v1/watch', { method: 'POST', body: { series, advisory }, timeoutMs: REQUEST_TIMEOUT_MS })
         if (gone || typeof body?.feed !== 'string') return
         feed.current = body.feed
         applySnapshot(client, body)
@@ -2256,12 +2322,12 @@ export function Throughput({ ctx, placement = 'bar' }) {
   }, [ctx, client, visible, view.range, view.by, advisory])
   // Hovering a range button fetches it ahead of the click, so switching is usually instant.
   const fetchValueRange = (range) => async () => {
-    const body = await ctx.rest(`/v1/value?range=${encodeURIComponent(range)}`, { timeoutMs: REQUEST_TIMEOUT_MS })
+    const body = await fleetRest(ctx, `/v1/value?range=${encodeURIComponent(range)}`, { timeoutMs: REQUEST_TIMEOUT_MS })
     if (!validValue(body)) throw Error('Invalid value response')
     return body
   }
   const fetchSweeperRange = (range) => async () => {
-    const body = await ctx.rest(`/v1/sweeper?range=${encodeURIComponent(range)}`, { timeoutMs: REQUEST_TIMEOUT_MS })
+    const body = await fleetRest(ctx, `/v1/sweeper?range=${encodeURIComponent(range)}`, { timeoutMs: REQUEST_TIMEOUT_MS })
     if (!validSweeper(body)) throw Error('Invalid sweeper response')
     return body
   }
@@ -2313,7 +2379,7 @@ export function Throughput({ ctx, placement = 'bar' }) {
     setOverrideBusy(true)
     setOverrideError(null)
     try {
-      await ctx.rest('/v1/value/override', { method: 'POST', body, timeoutMs: REQUEST_TIMEOUT_MS })
+      await fleetRest(ctx, '/v1/value/override', { method: 'POST', body, timeoutMs: REQUEST_TIMEOUT_MS })
       client.invalidateQueries({ queryKey: ['throughput', 'value'] })
       client.invalidateQueries({ queryKey: ['throughput', 'series'] })
       return true
@@ -2336,7 +2402,7 @@ export function Throughput({ ctx, placement = 'bar' }) {
   const throttleQuery = useQuery({
     queryKey: ['throughput', 'throttle'],
     queryFn: async () => {
-      const body = await ctx.rest('/v1/throttle', { timeoutMs: REQUEST_TIMEOUT_MS })
+      const body = await fleetRest(ctx, '/v1/throttle', { timeoutMs: REQUEST_TIMEOUT_MS })
       if (!body || typeof body.percent !== 'number') throw Error('Invalid throttle response')
       return body
     },
@@ -2347,7 +2413,7 @@ export function Throughput({ ctx, placement = 'bar' }) {
   // Budget / Limit / No limit onto the backend: a limit is PUT /v1/throttle {cap_per_min}; Budget clears an own cap
   // and switches budget pacing on; No limit clears it and switches pacing off (PUT /v1/throttle/pacing).
   const putThrottle = async (path, body) => {
-    const b = await ctx.rest(path, { method: 'PUT', body, timeoutMs: REQUEST_TIMEOUT_MS })
+    const b = await fleetRest(ctx, path, { method: 'PUT', body, timeoutMs: REQUEST_TIMEOUT_MS })
     if (!b || typeof b.percent !== 'number') throw Error('Invalid throttle response')
     client.setQueryData(['throughput', 'throttle'], b)
     return b
@@ -2392,7 +2458,7 @@ export function Throughput({ ctx, placement = 'bar' }) {
   const budgetQuery = useQuery({
     queryKey: ['throughput', 'budget'],
     queryFn: async () => {
-      const body = await ctx.rest('/v1/budget', { timeoutMs: REQUEST_TIMEOUT_MS })
+      const body = await fleetRest(ctx, '/v1/budget', { timeoutMs: REQUEST_TIMEOUT_MS })
       if (!body || typeof body.pools !== 'object' || !body.history) throw Error('Invalid budget response')
       return body
     },
@@ -2403,7 +2469,7 @@ export function Throughput({ ctx, placement = 'bar' }) {
     queryKey: ['throughput', 'budget', 'projection', burstPick.factor, burstPick.hours],
     queryFn: async () => {
       const q = `?factor=${encodeURIComponent(burstPick.factor)}&hours=${encodeURIComponent(burstPick.hours)}&projection_only=1`
-      const body = await ctx.rest(`/v1/budget${q}`, { timeoutMs: REQUEST_TIMEOUT_MS })
+      const body = await fleetRest(ctx, `/v1/budget${q}`, { timeoutMs: REQUEST_TIMEOUT_MS })
       if (!body || !body.projection) throw Error('Invalid projection response')
       return body
     },
@@ -2414,7 +2480,7 @@ export function Throughput({ ctx, placement = 'bar' }) {
   const budget = budgetQuery.data ? { ...budgetQuery.data, projection: projectionQuery.data?.projection ?? null } : null
   const changeBurst = async (opts) => {
     try {
-      const body = await ctx.rest('/v1/throttle/burst', { ...opts, timeoutMs: REQUEST_TIMEOUT_MS })
+      const body = await fleetRest(ctx, '/v1/throttle/burst', { ...opts, timeoutMs: REQUEST_TIMEOUT_MS })
       if (!body || typeof body.percent !== 'number') throw Error('Invalid throttle response')
       client.setQueryData(['throughput', 'throttle'], body)
       client.invalidateQueries({ queryKey: ['throughput', 'budget'] })

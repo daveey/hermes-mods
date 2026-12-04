@@ -242,7 +242,7 @@ class TestAuroraCpPytestGuard(unittest.TestCase):
             (alias_home / "aurora-cp.env").symlink_to(fake_default / "aurora-cp.env")
             try:
                 with mock.patch.object(Path, "home", classmethod(lambda cls: fake_home)):
-                    tp_store._ENV_FILE_CACHE.clear()
+                    tp_store._aurora_guard()["_ENV_FILE_CACHE"].clear()
                     # pg_client.aurora_runners_config ignores protected ~/.hermes/aurora-cp.env
                     os.environ["HERMES_HOME"] = str(fake_default)
                     self.assertIsNone(pg_client.aurora_runners_config(fake_default / "runners" / "state.sqlite"))
@@ -255,7 +255,7 @@ class TestAuroraCpPytestGuard(unittest.TestCase):
                     self.assertIsNotNone(cfg)
                     self.assertEqual(cfg[1], "")
             finally:
-                tp_store._ENV_FILE_CACHE.clear()
+                tp_store._aurora_guard()["_ENV_FILE_CACHE"].clear()
 
 
 if __name__ == "__main__":

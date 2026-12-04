@@ -33,7 +33,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Callable, Mapping, Optional
 
-from .store import RETENTION_S, Store, batch_rows, minute_of
+from .store import RETENTION_S, Store, _aurora_guard, batch_rows, minute_of
 
 log = logging.getLogger("hermes.plugins.throughput")
 
@@ -48,35 +48,21 @@ REGISTRY_COUNTERS = {
 THREAD_NAME = "throughput-sampler"
 
 
-_AURORA_TRUTHY = frozenset({"1", "true", "yes", "on"})
-_AURORA_FALSY = frozenset({"0", "false", "no", "off"})
-
-
 def _aurora_primary_enabled_for(root: Path) -> bool:
-    """True when HERMES_AURORA_PRIMARY disables local SQLite state.db reads for `root`."""
-    explicit = os.environ.get("HERMES_AURORA_PRIMARY", "").strip().lower()
-    if explicit in _AURORA_FALSY:
-        return False
+    """True when HERMES_AURORA_PRIMARY / HERMES_AURORA_SESSIONS disables local SQLite state.db reads for `root`."""
+    guard = _aurora_guard()
     resolved = Path(root).expanduser().resolve()
     live_roots = {hermes_root().expanduser().resolve(), (Path.home() / ".hermes").resolve()}
-    if explicit in _AURORA_TRUTHY:
-        # Respect explicit HERMES_AURORA_PRIMARY=1 for live roots (or when forced in tests).
-        if resolved in live_roots or os.environ.get("HERMES_AURORA_STORES_FORCE", "").strip().lower() in _AURORA_TRUTHY:
-            return True
-    if resolved not in live_roots:
+    force = bool(guard["is_flag_enabled"](None, ("HERMES_AURORA_STORES_FORCE",), allow_env_files=False))
+    if resolved not in live_roots and not force:
         return False
-    env_file = resolved / ".env"
-    try:
-        for line in env_file.read_text(encoding="utf-8").splitlines():
-            s = line.strip()
-            if not s or s.startswith("#") or "=" not in s:
-                continue
-            k, v = s.split("=", 1)
-            if k.strip() == "HERMES_AURORA_PRIMARY":
-                return v.strip().strip('"').strip("'").lower() in _AURORA_TRUTHY
-    except OSError:
-        pass
-    return False
+    return bool(
+        guard["is_flag_enabled"](
+            resolved,
+            ("HERMES_AURORA_PRIMARY", "HERMES_AURORA_SESSIONS"),
+            allow_env_files=(resolved in live_roots or force),
+        )
+    )
 
 
 def ro_connect(path: str | Path) -> sqlite3.Connection:
@@ -110,10 +96,6 @@ def token_state_dbs(root: Path) -> list[Path]:
     out = state_dbs(root)
     if root.expanduser().resolve() != (Path.home() / ".hermes").resolve():
         return out
-    if os.environ.get("HERMES_AURORA_KANBAN", "").strip().lower() in _AURORA_TRUTHY:
-        # Stateless card execution no longer updates the native host's old DB.
-        # Its readable-but-frozen zero counters must not mask missing run usage.
-        out = []
     work = Path(os.environ.get("HERMES_WORKER_WORK_ROOT") or "/tmp/hermes-work")
     try:
         if not work.is_dir() or work.is_symlink() or work.stat().st_uid != os.getuid():
@@ -121,6 +103,10 @@ def token_state_dbs(root: Path) -> list[Path]:
         runs = sorted(work.iterdir())
     except OSError:
         return out
+    if _aurora_guard()["is_flag_enabled"](root, ("HERMES_AURORA_KANBAN",)):
+        # Stateless card execution on a worker-pool host no longer updates the native host's old DB.
+        # Its readable-but-frozen zero counters must not mask missing run usage.
+        out = []
     for run in runs:
         fd = None
         try:
