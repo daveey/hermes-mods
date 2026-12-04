@@ -12,6 +12,14 @@ from pathlib import Path
 
 WITNESS = 'terminal-structural-ask.json'
 ATTEMPT = 'terminal-structural-ask-attempt.json'
+OBSERVATION = 'terminal-structural-observation.json'
+
+
+def attachment_observation(hold, ask):
+    """Exact payload fields receipted by CP, excluding mutable lifecycle stamps."""
+    return {'hold': {k: hold.get(k) for k in ('id', 'ask_id', 'kind', 'subreason', 'clear_authority', 'details')},
+        'ask': {k: ask.get(k) for k in ('id', 'session_id', 'question', 'choices', 'ask_kind',
+            'title', 'situation', 'tried', 'why_human', 'context')}}
 
 
 def _identity(job, home):
@@ -140,6 +148,12 @@ def enroll_when_settled(job, home, *, save, capture, enroll):
     request = dict(card_id=owner['task_id'], job_id=job.name, hold_id=witness['hold_id'],
         originating_run_id=owner['run_id'], expected_card_version=cut.revision,
         expected_current_run_id=None)
+    observation = attachment_observation(hold, ask)
+    observed_path = job / OBSERVATION
+    if observed_path.exists() and json.loads(observed_path.read_text()) != observation:
+        raise PermissionError('structural attachment payload changed before enrollment')
+    if not observed_path.exists():
+        save(observed_path, observation)
     prior_path = job / 'terminal-enrollment.json'
     if prior_path.exists():
         prior = json.loads(prior_path.read_text())

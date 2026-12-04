@@ -146,6 +146,30 @@ def test_promoted_runner_without_live_supervisor_refuses_before_open(live):
     assert not (job/'opened').exists() and not (job/'start.lock').exists()
 
 
+@pytest.mark.parametrize('fault', ['closed_hold', 'ask_payload'])
+def test_live_policy_refuses_changed_enrolled_attachment(live, fault):
+    home, service, job, sid, card, run, token = live
+    flow = stage(live)
+    settle(live)
+    binding = flow.module('structural_enrollment').enroll_when_settled(job, home,
+        save=ut._completion_module().save, capture=ut._card_lifecycle_module().capture,
+        enroll=ut._terminal_reconcile_module().enroll)
+    supervision = flow.module('cp_supervision')
+    expected = supervision.identity(job)
+    def check():
+        return supervision.policy_check(job, expected,
+            capture=ut._card_lifecycle_module().capture,
+            reason=ut._card_lifecycle_module().reason, read_attachment=ut.read_attachment)
+    assert check()
+    if fault == 'closed_hold':
+        service.sql(f"update card_holds set state='cleared',cleared_at=now() where id='{binding['hold_id']}'")
+    else:
+        service.sql(f"update session_asks set question='changed after enrollment' where id='{binding['ask_id']}'")
+    with pytest.raises(PermissionError, match='structural attachment'):
+        check()
+    assert not (job/'opened').exists() and not (job/'start.lock').exists()
+
+
 def test_controller_deferred_enrollment_and_direct_runner(live, monkeypatch):
     home, service, job, sid, card, run, token = live
     flow = stage(live)
@@ -176,6 +200,8 @@ def test_controller_deferred_enrollment_and_direct_runner(live, monkeypatch):
     try:
         server.join(30)
         assert not server.is_alive()
+        if controller.thread is not None:
+            controller.thread.join(10)
         assert ut.read_status(job) == {'status':'ran','exit_code':0}
         assert len(processes)==1 and processes[0].returncode==0
         assert (job/'terminal-enrollment-confirmed.json').is_file()
