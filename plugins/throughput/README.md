@@ -5,19 +5,19 @@ Per-minute tokens, sessions and cards for each gateway, shown by the Desktop thr
 
 ## Aurora auxiliary ledger
 
-On an Aurora-primary live home, `value.sqlite` is a legacy filename only:
+On every exact live default/profile home, `value.sqlite` is a legacy filename only:
 `ValueStore` uses the CP `throughput_value` schema, including events, item
 metadata and calibration examples. Multi-statement overrides are transactional;
 a transaction-scoped advisory lock preserves SQLite's cross-process write
 serialization. Unreachable CP or missing credentials fails closed, never to SQLite.
 Non-live fixture paths remain SQLite even with a feature flag set.
 Configuration is environment, then `aurora-cp.env`, then `.env`;
-`HERMES_AURORA_VALUE=0` is an explicit operator opt-out.
-The adapter reuses `user-steps/pg_bridge.py` from the same source checkout;
-that plugin need not be enabled. Series already uses CP auxiliary throughput
-stores; its primary flag and URL now also resolve from `aurora-cp.env`.
+Live paths are permanently CP-backed: legacy feature/primary flags cannot
+restore SQLite. The adapter uses the self-contained `throughput/pg_bridge.py`;
+no retired plugin is imported. Series already uses CP auxiliary throughput
+stores and likewise never selects SQLite on a live path.
 
-After CP migration `020_throughput_accounts.sql` is deployed, backfill the
+After CP migration `031_throughput_accounts.sql` is deployed, backfill the
 three auxiliary stores with the same tool (run a dry-run BEFORE `--commit`):
 
 ```sh
@@ -93,8 +93,8 @@ isolated run or custom non-native Hermes home never scans its peers.
 
 The resulting scalar/model deltas are attributed to the host's gateway name and
 use the existing Store backend. On the native host, `HERMES_AURORA_KANBAN=1`
-selects Aurora CP for throughput even when session-primary mode is off; an
-explicit `HERMES_AURORA_THROUGHPUT=0` still opts out. In that stateless mode the
+uses Aurora CP for throughput even when session-primary mode is off;
+live series paths no longer support a SQLite opt-out. In that stateless mode the
 frozen legacy host DB is excluded as a token source. Aurora-primary refusal
 of the host's obsolete `state.db` remains intact. A cold start or late discovery
 of an old run establishes a baseline, not a historical spike; a run whose lifetime

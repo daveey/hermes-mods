@@ -43,8 +43,9 @@ def config(path, relative, feature):
     """Select only exact default/profile live paths; force flags cannot enroll fixtures.
 
     Environment overrides aurora-cp.env, which overrides .env. For named
-    profiles, profile settings override root settings. A false feature flag is
-    an explicit operator opt-out, not an automatic error fallback.
+    profiles, profile settings override root settings. Live paths are permanently
+    CP-backed: legacy feature/primary flags cannot restore SQLite after cutover.
+    Only nonlive fixture paths return None.
     """
     path = Path(path).expanduser().resolve()
     roots = [Path(os.environ.get('HERMES_HOME') or Path.home() / '.hermes').expanduser().resolve(),
@@ -72,13 +73,7 @@ def config(path, relative, feature):
             settings.update(guard.read_env_file(home / '.env'))
             settings.update(guard.read_env_file(home / 'aurora-cp.env'))
     settings.update({k: v for k, v in os.environ.items() if v.strip()})
-    explicit = settings.get(feature, '').strip().lower()
-    if explicit in guard.FALSY:
-        return None
-    primary = settings.get('HERMES_AURORA_PRIMARY', '').strip().lower()
-    stores = settings.get('HERMES_AURORA_STORES', '').strip().lower()
-    if explicit not in guard.TRUTHY and primary not in guard.TRUTHY and stores not in guard.TRUTHY:
-        return None
+
     url = settings.get('HERMES_AURORA_CP_URL', guard.DEFAULT_CP_URL).rstrip('/')
     token = next((settings[k] for k in guard.TOKEN_KEYS if settings.get(k)), '')
     if not token:
@@ -88,7 +83,7 @@ def config(path, relative, feature):
 
 @lru_cache(maxsize=1)
 def connection_type():
-    bridge = _load('user-steps/pg_bridge.py')
+    bridge = _load('throughput/pg_bridge.py')
 
     class Connection(bridge.CPPostgresConnection):
         """Explicit transactions preserve SQLite's multi-statement atomicity.
