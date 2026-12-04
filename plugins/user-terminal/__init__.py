@@ -161,7 +161,7 @@ SCHEMA = {
         "(default 10): the resumed run re-attaches by calling again with the job_id (put it in the block "
         "reason); otherwise it is withdrawn. Card result publication requires explicit typed CP enrollment; "
         "a job ID in prose is not authority. SQLite/in-memory completion mutation is unsupported. "
-        "CP new-command opening/execution is currently unavailable; do not promise a window or automatic "
+        "Raw staged CP opening/execution remains unavailable; only the authorized local handler with live supervision and structural enrollment may open. Do not promise a window or automatic "
         "ask creation/enrollment. For an already running job with confirmed typed enrollment only, say: "
         "Authenticate in the window; the card resumes by itself when the command finishes. Unblock = resume without the result; "
         "archive = abandon. A declined command leaves the card blocked. The user can type into the window if the "
@@ -1429,7 +1429,19 @@ def is_legacy_job(job: Path) -> bool:
         # because it has no final-gate implementation. Markers are irrelevant.
         if runner == CP_REFUSAL_RUNNER:
             return False
+        # The CP runner execs a private body after clearing its environment.
+        # Inspect the actual delegated protocol, not a CP sidecar/marker.
+        lines = runner.splitlines()
+        if len(lines) == 2 and lines[0] == "#!/bin/bash":
+            import shlex
+            words = shlex.split(lines[1])
+            if (words[:3] == ['exec', '/usr/bin/env', '-i']
+                    and words[-3:] == ['/bin/bash', str(job / 'cp-runner-body.sh'), '$@']
+                    and all('=' in word for word in words[3:-3])):
+                runner = (job / 'cp-runner-body.sh').read_text(errors="replace")
         return "final.lock" not in runner
+    except ValueError:  # malformed shell quoting is not a recognized delegated protocol
+        return True
     except OSError:
         return False
 
@@ -2268,6 +2280,11 @@ def _watch_once(job: Path, seen: dict) -> dict | None:
     # real errors). Fence the start gate, then abandoned: nothing ran, and a late window refuses. While macOS
     # consent is pending there is no grace yet; it starts when the retried open succeeds.
     launched = float(consent.get("opened_at") or 0) if consent else created
+    if not consent and owner.get('board_backend') == 'cp':
+        # Settlement/enrollment may take longer than window launch grace. The
+        # lifetime and owner checks below still apply while opening is deferred.
+        attempt = _sweep_json_object(job / 'cp-open-attempt.json') or {}
+        launched = float(attempt.get('started_at') or 0)
     if (launched and time.time() - launched > LAUNCH_GRACE_S and st.get("status") == "waiting_for_user"
             and not (job / "opened").exists()
             and not (job / "start.lock").exists() and not (legacy and legacy_runner_live(job))):
@@ -2847,7 +2864,7 @@ def _card_note(job: Path) -> str:
                 "After the matching originating run ends, an authorized host must enroll the exact "
                 "card/job/hold/originating-run tuple with fresh card-version and explicit current-run CAS. "
                 "Do not infer provenance, release a hold manually, or create a replacement job to bypass refusal. "
-                "Raw staged jobs cannot execute. Only the authorized local handler's live supervised, structurally enrolled path can open. "
+                "For raw staged CP jobs, opening/execution remains unavailable. Only the authorized local handler's live supervised, structurally enrolled path can open. "
                 "For an already running job with confirmed typed enrollment only: Authenticate in the window; "
                 "the card resumes by itself when the command finishes. Unblock = resume without the result; archive = abandon.")
     grace = _valid_minutes(meta.get("reattach_grace_minutes")) or reattach_grace_minutes()

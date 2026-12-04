@@ -93,6 +93,42 @@ class SupervisionTests(unittest.TestCase):
             shell=True, env={'PATH': os.environ['PATH']}, capture_output=True, timeout=5)
         self.assertEqual(result.returncode, 0, result.stderr)
 
+    def test_generated_waiting_runner_identity_across_watch_steps(self):
+        from unittest.mock import patch
+        plugin = cp._load(PLUGIN / '__init__.py', '_cp_identity_main')
+        flow = plugin._cp_flow_module()
+        with patch.object(flow, 'core_root', return_value=CORE):
+            wrapper, child_check, body = flow.runner(self.job, plugin.RUNNER)
+        for name, text in (('runner.sh', wrapper), ('cp-child-check.sh', child_check),
+                           ('cp-runner-body.sh', body)):
+            path = self.job / name
+            path.write_text(text)
+            path.chmod(0o600)
+        self.expected = cp.identity(self.job)
+        self.start()
+        process = subprocess.Popen(['/bin/bash', str(self.job/'runner.sh'), str(self.job)],
+            stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            env=cp.runner_environment())
+        try:
+            deadline = time.time()+5
+            while process.pid not in plugin.runner_idents(self.job) and time.time()<deadline:
+                time.sleep(.05)
+            self.assertIn(process.pid, plugin.runner_idents(self.job))
+            self.assertFalse(plugin.is_legacy_job(self.job))
+            # Lifetime reader is outside this portable IPC/identity regression.
+            # No command is authorized or dispatched: stdin remains unanswered.
+            with patch.object(plugin, '_board_check', return_value=None):
+                seen = {}
+                for _ in range(3):
+                    self.assertIsNone(plugin.watch_once(self.job, seen))
+                    self.assertIsNone(process.poll())
+            self.assertEqual(plugin.withdraw_job(self.job, 'isolated test')['status'], 'withdrawn')
+            process.wait(timeout=5)
+        finally:
+            if process.poll() is None:
+                process.kill()
+            process.communicate(timeout=5)
+
     def test_absent_supervisor_direct_helper_refuses(self):
         result = subprocess.run(cp.runner_helper_command('check', self.job, core_root=CORE),
             shell=True, env={'PATH': os.environ['PATH']}, capture_output=True, timeout=5)
