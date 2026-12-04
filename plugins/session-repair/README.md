@@ -9,11 +9,85 @@ Three parts:
 
 | part | what |
 |---|---|
-| `scan.py` | Read-only scanner. Every chat of this gateway with an open linked card (`tasks.session_id` or an unreleased `task_chat_links` row), walked with the session-panel feed (`Feed.compute` over its `CoreReaders`, loaded by path), so cards on each chain are judged too; plus every recent chat in `state.db` for undelivered notices. One rule per pattern of the [`broken-sessions`](../../skills/devops/broken-sessions/SKILL.md) skill, same ids. Prints `{findings, errors, chats, cards, duration_s}`. |
+| `scan.py` | Default: authenticated bounded canonical CP inventory/detail, exact profile-scoped owning-session reads, no local SQLite board fallback. `current_scan.py` consumes immutable evidence for the current rule ports. Prints findings plus explicit coverage/errors. Legacy readers are retained only for unfinished rule/fixture ports, not selected by default. |
 | `run.py` | The cron tick: scan, 24 h dedupe per fingerprint, caps, then log (shadow) or start one turn in the **Session repair** chat (live). |
 | `dashboard/plugin_api.py` | `GET /api/plugins/session-repair/findings` (read-only): the tick's last scan, `?chat=<id>` to filter, `?fresh=1` to scan now without storing anything. For a future session-panel pip. |
 
-## Patterns (v1)
+## Current-core compatibility and retired paths
+
+See [COMPATIBILITY.md](COMPATIBILITY.md) for the accepted shared-store source
+limitation, whole-acquisition publication fence and partial typed CI/deploy port.
+
+The current-core port is not an all-green rollout. Missing ownership, dependency,
+spend or containment readers are unknown coverage, not evidence that a board is
+safe. Gateway custody is acquired before any linked-chat row is accepted; a
+failed read is counted in `errors` and cannot become universal local ownership
+or an empty foreign-card set. Do not use an empty finding list with errors as a
+healthy-scan receipt. Canonical CP source integration remains distinct from the
+retired SQLite helper contracts; generic GET-then-unblock is not an atomic guard
+replacement.
+
+The default `scan()` now selects the CP source. Exact candidate owner IDs are
+read through `open_persistence_reader(profile_home)` and `sessions.get` /
+`sessions.owns_session`, not a projected recent-session listing. The reader
+context survives inventory and detail; foreign, archived, hidden and repair
+sessions stay excluded, including a renamed chat recorded in `chat.json`.
+The source never opens a board file or overrides the configured provider with
+an explicit SQLite filename. A failed profile read or malformed exclusion is
+unavailable, including when CP returns no cards. A shared Aurora profile is NOT
+gateway-local custody: its `owns_session` only proves profile membership. The
+default source explicitly refuses that case before any session/board fallback;
+an independently verified local owning-session set remains required there.
+The acquisition scope permits at most 256 exact owner-verifier calls (including
+foreign checks and detail rechecks), 4 inventory pages / 1,000 cards, and 20
+history reads. A cooperative 15-second monotonic budget is checked on both
+sides of reads and before publishing inventory/detail; exhaustion discards
+partial inventory and reports unavailable coverage. It cannot cancel an
+already-running core repository/HTTP operation, so this is not a hard wall-clock
+latency guarantee. The configured core transport owns in-flight read timeouts.
+
+Current manual diagnosis ports cover one exact pure typed clock wait, terminal
+prerequisite promotion, exact current-run lease/silence and idle manual review.
+They retain canonical holds, budget, breaker, admission, dependency, ownership,
+freshness and unknown-metadata refusal. They emit no executable wake, dispatch
+or reclaim commands. Clock metadata must agree with the actual structural wait
+and its exact creation event; a probe/backstop is not a clock. Current CP treats
+cancelled prerequisites as terminal (`leases.auto_unblock_dependents`), unlike
+the historical local-board rule.
+
+This is still an INCOMPLETE port, not an accepted rollout. Ready-worker capacity,
+unexplained-wait, broken-chain, notice/A3, producer long-wait and progress rules
+have explicit `coverage=unavailable` until their current-source ports are done.
+They are not silently retired. Any unavailable canonical coverage fences the
+entire tick before saved-nudge recovery, progress publication, dedupe or a repair
+turn, and persists a visible failed/no-actions diagnostic. Canonical diagnoses
+cannot enter legacy nudge revalidation or its former atomic unblock. The new
+sources are part of the tick's build fingerprint.
+
+Executable current controls: `test_canonical_sources.py`,
+`test_canonical_profile_scope.py`, `test_current_scan.py`, and
+`test_current_coverage_tick.py`. These include actual authenticated loopback CP
+client requests, real typed profile stores and full-tick no-execution controls.
+The retained legacy tests remain acceptance work; passing these controls alone
+is not a green whole session-repair suite.
+
+The scan's `retired_paths` explicitly identifies three producerless contracts:
+
+- Outcome/live-work obligations: no `outcome-audit` subprocess or historical
+  `outcome_json` classification. `chat_obligations` conservatively refuses idle
+  authority; `quiet_chat_findings` emits nothing, including exact-target saved
+  nudge revalidation.
+- Board replica/rehome owner-reassessment receipts: no age exemption, replica
+  read/write, certificate refresh or authority minting.
+- SessionState-v2 obligation/rehome projections: the removed producer fixtures
+  and goldens are not recreated. Behavioral tests prove no finding or store IO.
+
+Current subscription lag reads use the real `last_event_id` cursor contract.
+Core atomically advances that cursor when claiming a delivery range; claimed
+rows are already outside the unseen range. The scanner neither claims nor
+rewinds delivery and does not query the removed `inflight_from` field.
+
+## Patterns (v1; legacy source contracts unless noted)
 
 | id | detects (variants) | automatic fix (live) |
 |---|---|---|
@@ -26,7 +100,7 @@ Three parts:
 | BS-broken-chain | `missing_parent`, `missing_awaited`, `cycle` | none: fix card |
 | BS-notice-undelivered | last message a `kanban_notice` whose close-out ended `error` / `busy`, deferred > 2 h past due, claimed > 2 h with no verdict, or never claimed > 2 h (not human-blocked); `subscription_lag` (a `tui` subscription with an event undelivered > 60 min). Never the repair chat | one close-out turn (`hermes chat --resume <id> --oneshot`) |
 | BS-long-wait | external-producer park: CI/deploy 45m, external 3h, card 4h (producer quiet 1h), resource 2h; GitHub event completed >=600s ago overrides age (producer `updatedAt`, never park age; missing timestamp cannot authorize a completion nudge); clock never | `nudge`: one owner comment plus a guarded reassessment wake (not release of a hold) |
-| BS-quiet-chat | unresolved/waiting desktop/tui chat quiet >60m within 3d, no linked card, live cron/run or open ask; never repair chat | `nudge`: one resumed chat turn |
+| BS-quiet-chat | retired: no current outcome/live-work obligation producer | none; no finding or autonomous continuation |
 | BS-red-no-ask | stuck human chat or overdue triage card without a valid card-scoped ask; retained/spend/safety/containment/lane holds remain intact | one owning-chat reassessment turn; same cards/asks two hours after verified settled reply escalate to one fix card, never a repeat nudge |
 | BS-no-progress | per-chat progress snapshot + deterministic predictions ([`session-progress`](../../skills/devops/session-progress/SKILL.md)); a due prediction unmet with no progress signal anywhere in the chat: `missed_once`, `missed_twice` (same card, next window), `process_only` (cardless desktop/tui/cli chat whose only waits are live background processes whose logs stopped); valid human_request / containment / spend holds never miss; a card another rule flagged this tick gets no second finding | **soaks in shadow** (`shadow_rules`, default `["BS-no-progress"]`); then `missed_once`/`process_only` `nudge`, `missed_twice` fix card (24 h fingerprint dedupe) |
 
@@ -203,23 +277,13 @@ changed. Stale, future, foreign or ended-run marks cannot defer ordinary diagnos
 Legacy stuck-run/lease checks are unchanged. Full remote runtime-activity
 publication would be stronger evidence and is not supplied by this guard.
 
-`BS-long-wait` can omit only its `too_long` result while a Board-certified owner
-reassessment remains current and `now < reassess_at`. It calls core's read-only
-`kanban_owner_reassessment_replica.verified_for_event(conn, event, task, now=...)`
-on the exact raw event, not a pending journal or a caller-supplied JSON receipt.
-The task/event/receipt/adverse-event/evidence reads share a SQLite read snapshot;
-an already-borrowed transaction is preserved. There are no writes, renewals or
-capability/coverage advertisements. Existing watcher-receipt logic is unchanged.
-
-On older cores, a missing optional reassessment module (including its submodules,
-identified by `ModuleNotFoundError.name` starting with
-`hermes_cli.kanban_owner_reassessment`) is **silent non-authority**: it cannot
-suppress `too_long` and does not add a scanner error. Missing unrelated
-dependencies, including other `hermes_cli` modules or an unknown module name,
-and runtime/evidence failures on a capable core still leave `too_long` eligible
-and report the failure in scanner errors. Exception message text is not capability
-identity. `tests/test_reassessment_optional_core.py` exercises these paths through
-the scanner, including misleading messages.
+The Board-replica owner-reassessment receipt path is retired: current core has
+no producer for this contract. `canonical_age_reassessment` always refuses its
+age exemption, without importing old adapters, reading certificates, renewing
+leases or writing a replica. Even a stale same-name installed module cannot
+reactivate it. `tests/test_reassessment.py` and
+`tests/test_reassessment_optional_core.py` now assert that non-authority behavior,
+not a fabricated legacy certifier.
 
 The scanner independently resolves **GitHub external targets**, encoded as
 `{kind: external, identity: <exact producer URL>, revision: <full lowercase head SHA>}`.
@@ -345,7 +409,7 @@ Only the configured source is consulted; unknown authority/key, missing facts,
 shares its existing 20-target per-scan producer-read budget and caches reads;
 there is no new poller. Awaiting gateway/board overrides are rejected.
 
-### Proof boundary and remaining rollout work
+### Historical proof boundary (retired Board producer; not current coverage)
 
 `tests/test_reassessment.py` uses the real certifier and durable receipt verifier
 with an **explicitly simulated** Board transport and the production SQL reader;
@@ -420,10 +484,10 @@ not establish a true positive or authorize promotion: each investigation still
 needs natural-action semantic audit. These paths remain shadow pending that proof.
 No spending, safety, dependency, no-followup or unknown-delivery boundary is released.
 
-Quiet chats whose latest active user turn is the exact Desktop-stop marker are not
-resumed by this detector, even if a late tool result follows the stop. A later user
-instruction can establish a new unresolved episode. Missing delivery receipts must
-still be reconciled before any external write; interruption is not retry permission.
+The retired quiet-chat detector never resumes a chat, regardless of outcome JSON,
+transcript age, stop markers or later messages. A saved pre-retirement finding
+fails exact-target revalidation. Missing delivery receipts must still be reconciled
+before any external write; interruption is not retry permission.
 
 ## Independent nudge lane
 

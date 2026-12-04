@@ -58,14 +58,10 @@ def parse_home_sync_config(home: Path) -> dict:
 
 
 def stale_after(sync: dict) -> float:
-    try:
-        from hermes_cli.kanban_session_activity import HUB_STALE_AFTER_S
-    except ImportError:
-        HUB_STALE_AFTER_S = 180.0
     period = sync.get('interval_seconds', 0)
     if isinstance(period, bool) or not isinstance(period, (int, float)) or not math.isfinite(period) or period < 0:
         raise ValueError('Explicit sync interval_seconds must be finite and nonnegative')
-    return max(HUB_STALE_AFTER_S, 3 * period)
+    return max(180.0, 3 * period)
 
 
 def identity(home: Path, installation=None) -> dict:
@@ -89,12 +85,3 @@ def identity(home: Path, installation=None) -> dict:
     else:
         install_id = install_id.strip().lower()
     return {'gateway': gateway, 'profile': profile, 'install_id': install_id}
-
-
-def origin_rows(home: Path, *, gateway: str, profile: str) -> list:
-    try:
-        from hermes_cli.kanban_origin_ledger import project
-    except ImportError:
-        return []
-    path = Path(home) / 'kanban' / 'origin-ledger.db'
-    return project(path, replica=None, gateway=gateway or '', profile=profile, home=Path(home))

@@ -39,15 +39,23 @@ def lineage_feed(tmp_path, rows):
     path = tmp_path / 'state.db'
     c = sqlite3.connect(path)
     c.row_factory = sqlite3.Row
-    c.execute('create table sessions(id text, parent_session_id text, outcome_json text)')
-    c.executemany('insert into sessions values (?,?,NULL)', rows)
+    c.execute('create table sessions(id text, parent_session_id text)')
+    c.executemany('insert into sessions values (?,?)', rows)
     c.commit()
     cr = object.__new__(api.CoreReaders)
     cr._local = threading.local()
     cr.state_db = lambda: path
     cr.conn = lambda p: c if p == path else None
     r = Readers()
-    r.lineage = lambda s: api.CoreReaders.lineage(cr, s)
+    def lineage(session):
+        result = []
+        while session and session not in result:
+            result.append(session)
+            row = c.execute('SELECT parent_session_id FROM sessions WHERE id=?', (session,)).fetchone()
+            session = row[0] if row else None
+        return result
+
+    r.lineage = lineage
     r.panel_stamps = cr.panel_stamps
     r.panel_files_stamp = lambda: api.CoreReaders._stat(path)
     r.board_stamps = lambda: 0
@@ -56,7 +64,7 @@ def lineage_feed(tmp_path, rows):
     f.watch(['S1'])
     f.tick()
     # Prime the held lineage's stamps with a write that changes none of them.
-    c.execute("insert into sessions values ('unrelated', NULL, NULL)")
+    c.execute("insert into sessions values ('unrelated', NULL)")
     c.commit()
     r.stamp += 1
     f.tick()
@@ -103,7 +111,7 @@ def test_unrelated_state_writes_never_rehydrate_an_unchanged_lineage(tmp_path):
     f, r, c, t = lineage_feed(tmp_path, [('S1', 'P'), ('P', None)])
     held = f.bundles['S1']['bundle']
     for i in range(10):
-        write(c, r, f"insert into sessions values ('other{i}', NULL, NULL)")
+        write(c, r, f"insert into sessions values ('other{i}', NULL)")
         f.tick()
     assert f.bundles['S1']['bundle'] is held
 

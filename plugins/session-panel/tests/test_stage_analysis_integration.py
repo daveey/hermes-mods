@@ -2,7 +2,7 @@
 import json
 import sys
 
-from test_coordinator_observation import observed, graph, api, board
+from test_coordinator_observation import observed, api, board
 from test_source_receipts import receipts, identity, read_log
 from test_source_analysis import A
 
@@ -21,7 +21,7 @@ def test_real_source_writer_emit_log_roundtrips_through_stage_analyzer(observed,
         f.install_receipts(log)
         conn.execute("UPDATE tasks SET title='Measured semantic source write' WHERE id=?", (remote,))
         conn.commit()
-        lane._capture_one(r, lane.external, ('stage-integration',))
+        lane._capture_one(r, lane.sources[0], r.board_stamps())
         drain(lane)
     finally:
         # Measurement sink closes only after all source/projection producers.

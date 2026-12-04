@@ -20,21 +20,22 @@ canonical reconciliation or cold sidebar population.
 - Push: `plugin.session-panel.changed` `{feed, profile, epoch, prev, rev, bundles}` via core's `hermes_cli.plugin_events.broadcast_plugin_event`, to every connected Desktop window. Every revision is pushed exactly once, in order (`prev` is the revision before the batch). Every push carries `fresh`: the chats it vouches for (held, watched, last computed without a failure). With nothing changed, a **heartbeat** `{..., prev: rev, rev, bundles: {}, heartbeat: true, fresh}` goes out every 20 s while any chat is watched: clients trust the feed only while pushes or heartbeats reach them, and only for the chats in `fresh`. A batch over 512 KB carries `sessions` (names only) and an empty `bundles`; clients fetch those with `/changes`.
 - `GET /status`: `{feed, profile, running, epoch, rev, watched, bundles, failures: {session: {count, error, at}}, last_tick_s}`.
 
-A bundle holds what the panel would otherwise fetch itself, in the same shapes:
+Current core supplies Aurora cards through its panel adapter and current requests
+through the owner-scoped Aurora ask reader. Local SQLite boards supply read-only
+creator and TUI membership, task details, bounded events and run metadata for
+display. A local row carries no execution, human-ask, or completion authority.
 
-| field | same as |
-|---|---|
-| `lineage` | the chat and its compression ancestors (session-tasks `lineageIds`) |
-| `tasks` | `/api/session-kanban-tasks?ids=<lineage>` rows |
-| `done` | `/api/plugins/user-steps/session-cards?ids=<lineage>` rows (finished cards and settled remote receipts) |
-| `cards` | `{id: {detail, board}}`: a slim `/api/plugins/kanban/tasks/<id>` for every card on a linked card's dependency chain (open parents and card ids named in waits, parks and asks; six hops, 80 cards, stopping at running or finished cards): the task row with `wake_check` and `ready_since`, parents with status, the newest 40 events, the last run, the queue note, and `owner` for a replica card. Left out because they move without changing anything the chain shows: heartbeat events, `last_heartbeat_at`, and the read-time-stamped `execution_observations` of the queue note (the card rows in `tasks` keep the evidence the panel judges). A full detail is ~48 KB and ~700 ms on the hub; this is a few KB and under 5 ms. |
+Panel inputs return `outcome_json: null` and empty process and sub-agent collections.
+The board source does not watch or materialize replica, remote-link, and
+origin-ledger files. An exact unresolved external reference yields unknown source
+coverage. Snapshots made before this change cannot supply current panel evidence.
 
 ## Done-row hydration cost
 
 Run-stat hydration maps canonical string card IDs back to their first original
 row once per board, rather than searching the whole chat's rows for every
 result. Duplicate IDs retain first-original/last-hydrated behavior; board scopes,
-origin-history exclusion and copy-on-hydration remain unchanged. Noncanonical
+copy-on-hydration remain unchanged. Noncanonical
 IDs retain the legacy equality-search path. The deterministic operation-count
 regression and duplicate/legacy controls live in `tests/test_core_readers.py`.
 This bounds only remapping work, not SQL/pricing cost or whole-backend CPU.
@@ -58,14 +59,9 @@ semantics.
 Native watch admission distinguishes source writes from inventory hints. An
 unrelated temporary-file or SQLite SHM lifecycle only rearms discovery; it does
 not wake either producer unless relevant source membership changed. Exact DB/WAL
-writes and lost watch coverage remain conservative source hints. With keyed
-hints available, the reader's derived `origin-work.db` publication is excluded
-from exact watches: its cache-only changes are covered by the existing 30-second
-keyed reconciliation. Older cores retain the legacy exact watch. The canonical
-hub replica and origin ledger remain immediate inputs. Regression controls in
-`tests/test_source_coverage.py` bound producer wakes over a virtual idle minute
-using real inotify, and preserve concurrent source writes, new-board discovery,
-legacy fallback and the two 30-second recovery admissions.
+writes and lost watch coverage trigger conservative source admission. The
+watcher detects newly created boards and bounds idle wakes. The inotify controls
+live in `tests/test_source_coverage.py` and `tests/test_native_inventory.py`.
 
 On Linux the inventory watcher has no periodic rescan deadline. Inotify covers
 source parents, lexical and symlink-target ancestors, and discovery directories
@@ -74,50 +70,25 @@ post-arm scan; replaced coverage and overflow force reconciliation. Shared inode
 watch descriptors retain the union of their pathname filters. Feed shutdown
 interrupts the native wait through a socketpair, not a source write or stop tick.
 `tests/test_native_inventory.py` exercises these boundaries and keyed recovery
-without inventory scans. This is not a claim that every producer is timer-free:
-keyed recovery remains separate, and kqueue retains its 20-second inventory
-fallback pending equivalent target-platform identity/discovery proof.
+without idle inventory scans. Kqueue retains its 20-second inventory fallback.
 
 The feed thread starts on the first request (only `hermes serve`, which runs plugin routers and holds the Desktop sockets, ever serves one), one per process, and ticks every second until the plugin unloads (`register` stops it). `feed.py` lives under `dashboard/`, so hermes-sync's dashboard restart picks up a change to it.
 
-1. Data stamps of every board, board replica and `state.db` (core's `session_list_flight.data_stamp`, else file mtime/size): 2 ms on the hub for 19 files. Unchanged and no full refresh due: done.
-2. Cards with new `task_events` rows since the last tick, per file (`id > cursor`), with each card's chat. Heartbeat events are not changes (the full refresh renews run evidence), and card rows leave out `last_heartbeat_at`, so a heartbeat alone never re-pushes a bundle.
-3. Recompute only watched chats whose bundle references a changed card or whose lineage owns one. As a safety net for changes with no event: a chat with open cards every 60 s (`FULL_EVERY_S`; their run evidence expires), one with none every 5 min (`QUIET_FULL_EVERY_S`). Measured on the hub (12 watched chats): core's `session_tasks` is ~0.35 s CPU per chat and dominates; card records, stamps and change detection are under 0.1 s for 24 chat passes.
-4. Hash each bundle (without `computed_at`); push only the ones that differ, in one batch, under one new revision.
+1. Stamp local board files and session membership inputs before acquisition.
+2. A changed local board stamp triggers conservative reacquisition. An unchanged
+   stamp permits scoped detail reuse.
+3. Publish changed bundles under one revision. Heartbeats keep quiet connections
+   current and carry freshness separately from the bundle.
 
-5. Nothing to push: a heartbeat when 20 s have passed since the last push.
 
 Bundles are computed outside any lock, on per-thread read-only connections (reopened when a file was replaced, another inode, dropped when it is gone; a catch-up request thread closes its own when done). Each compute takes a sequence number before it reads, and a bundle computed earlier never replaces one computed later (a slow catch-up racing the tick). Storing, taking a revision and pushing are serialized, so revisions go out in order. One chat's failure keeps its last bundle, never stops the others, is logged (first time at warning) and counted in `/status`; a failing push is dropped (clients see no heartbeat and catch up).
 
-Changes with no `task_events` row (a chat link adopted or released, a wake probe's next run, another card's queue move, origin receipt history) show at the next full refresh: within 60 s for a chat with open cards, 5 min for one with none.
+### Bounded card-event reads
 
-### Bounded card-event transport
-
-The newest-40 non-heartbeat event query retains its exact filter, tie order and
-canonical `Event` conversion. With a core providing `hermes_state_page_pack`, its
-bounded result crosses SQLite/Python as one typed transport cell instead of up to
-40 row handoffs. This reduces GIL convoy waits under concurrent Python work;
-it is not a result cache or a change to event history. Older cores retain the
-original reader. Aggregate `SQLITE_TOOBIG` falls back to individual rows, since
-40 individually valid events need not fit in one SQLite string; other helper
-failures propagate. Uncontended transport can cost more CPU, so a component
-benchmark is not a claim of whole-backend CPU acceptance.
+The local card reader returns the newest 40 non-heartbeat events ordered by
+creation time and event ID, using core's typed event conversion.
 
 ## Urgent board-read mitigation
-
-`HERMES_PANEL_EXTERNAL_VISIBLE_ONLY` defaults on. Board capture defers global
-external-ledger reads when no panel is mounted and partitions captures only for
-visible sessions. Hidden sessions retain dirty demand; attachment still hydrates
-current data. Set it to `0` to capture external inputs for all watched sessions.
-Canonical decision reconciliation is not visibility-gated. Its source producer
-has a per-session three-second floor measured after the previous writer call
-finishes. Changes within that floor retain one trailing reconciliation, due even
-without another file write; they do not spend the failed-source retry budget.
-A failed later capture does not roll back the actual writer's floor. Quiet
-watched sessions receive a safety reconciliation every 30 seconds. Existing
-per-session panel stamps, lineage checks and external-input comparisons still
-select source work; the global state.db stamp remains an admission signal so
-lineage and outcome changes are not silently discarded.
 
 `HERMES_PANEL_BOARD_BATCH` is default-on (same off values) and applies only
 to the serialized lane described below (`HERMES_PANEL_BOARD_COALESCE`). One
@@ -205,20 +176,20 @@ grants nothing. `CoreReaders(home_context=...)` (keyword-only; omitted keeps tod
 `open_provider({'home_context': ...})` bind it at construction; browser payload fields and profile labels never
 select a home and no environment variable is read or changed.
 
-Supported with explicit paths (verified to call no ambient home/identity resolver): state.db, board and shadow
-files, stamps, change detection, the live card record, watch paths, and snapshot/timing paths namespaced by
-home plus both generations. Every other scope is refused by `require_scope` BEFORE any ambient resolver runs and
-raises `UnsupportedHomeAdapter`, which the provider reports typed (never fresh-empty): `local_card_scope`,
-`external_inventory`, `origin_history`, `panel_runtime_inputs`, `snapshot_capture`, `user_steps`,
-`replica_card_owner`, `hub_db`, `mail_config`. A feed on an explicit home therefore stays unavailable until those
-adapters exist. This is not projection transport, mode/roster invalidation or activation.
-`tests/test_explicit_home_acquisition.py` arms tripwires on every ambient resolver of core;
-`tests/test_explicit_home_context.py` covers the context, aliases, generations and the legacy control.
+Explicit readers use the authorized home's session and local board files.
+Snapshot and timing paths include the home and both generations. Requests for a
+runtime probe, an outside-home store, the hub DB or mail configuration fail
+with `UnsupportedHomeAdapter`. A validated install ID is required for the
+explicit request scope. See [the explicit-home reader contract](EXPLICIT-HOME-READERS.md).
 
 ## Tests
 
-```sh
-uv run --no-project --python 3.14 --with pytest --with pyyaml --with fastapi --with httpx --with ruamel.yaml --with psutil python -m pytest -q -p no:cacheprovider plugins/session-panel/tests
-```
+Run the complete `plugins/session-panel` suite with the repository's test runner
+against the pinned core and in `--no-core` mode.
 
-`tests/test_feed.py` (bundle contents and chain walk, only changed chats pushed, unchanged recomputes not pushed, revision chain unbroken including under concurrent catch-ups and ticks, heartbeats, interest expiry and cap, failures counted and cleared, failing emit, done-history rules), `tests/test_core_readers.py` (the real readers on a board built with core's `kanban_db`: slim card record, changed cards and their chats, stamps moving on a write, a heartbeat leaving a card record unchanged, per-thread connections, a replaced board file followed, lineage, push payload JSON safety and size cap), `tests/test_routes.py` (`/changes` and `/status` through FastAPI, another profile refused). Live measurements are in the session-panel Desktop README.
+- `tests/test_current_core_compat.py` covers retired sources, outcome absence,
+  unreadable authority and qualified diagnostic freshness.
+- `tests/test_core_readers.py` covers real local board and typed lineage reads.
+- `tests/test_direct_aurora_asks.py` exercises the ask routes with a local CP fixture.
+- `tests/test_explicit_home_acquisition.py` covers authorized-home isolation.
+- `tests/test_routes.py` covers feed publication, catch-up and profile refusal.

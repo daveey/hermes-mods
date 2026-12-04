@@ -37,6 +37,15 @@ def readers_for(api, path, monkeypatch):
     return r
 
 
+def seed_sessions(home, parents):
+    from persistence_assembly import open_persistence, profile_scope
+    from persistence.conversation.sessions import NewSession
+
+    with open_persistence(profile_scope(home=home), eager=True) as store:
+        for session, parent in parents.items():
+            store.sessions.create(NewSession(session_id=session, source='desktop', parent_session_id=parent))
+
+
 def test_card_record_has_what_the_panel_chain_reads(api, board, monkeypatch):
     path, conn = board
     leaf = kanban_db.create_task(conn, title='Leaf work', initial_status='running', session_id='S9')
@@ -84,9 +93,7 @@ def test_semantic_board_changes_include_unevented_writes_and_new_subscribers(api
     conn.execute('UPDATE tasks SET title=? WHERE id=?', ('without an event', a))
     conn.commit()
     changes, cursor = r.board_changes(cursor)
-    assert not changes.full
-    assert changes.sources == {(str(path), 'default'): {a}}
-    assert changes.sessions == {'S1'}
+    assert changes.full
     # The new subscriber has no previous bundle ref to the task. A max(event.id)
     # cursor cannot discover this membership-only write.
     columns = {row[1] for row in conn.execute('PRAGMA table_info(kanban_notify_subs)')}
@@ -94,30 +101,10 @@ def test_semantic_board_changes_include_unevented_writes_and_new_subscribers(api
     conn.execute("INSERT INTO kanban_notify_subs(task_id, platform, chat_id, created_at) VALUES (?, 'tui', 'S2', 1000)", (a,))
     conn.commit()
     changes, cursor = r.board_changes(cursor)
-    assert changes.sources == {(str(path), 'default'): {a}}
-    assert {'S1', 'S2'} <= changes.sessions
+    assert changes.full and r.linked(['S2'])[0]['id'] == a
     changes, _ = r.board_changes(cursor)
     assert not changes.sources and not changes.sessions and not changes.full
     r.release()
-
-
-def test_semantic_cursor_includes_new_remote_chat_links(api, board, monkeypatch):
-    from hermes_cli import kanban_activity_revision as revision
-    path, conn = board
-    a = kanban_db.create_task(conn, title='A', initial_status='running', session_id='foreign-chat')
-    conn.execute('CREATE TABLE IF NOT EXISTS task_chat_links ('
-                 'uid TEXT PRIMARY KEY, task_id TEXT, chat_gateway TEXT, chat_profile TEXT, '
-                 'chat_session TEXT, kind TEXT, released INTEGER, created_at INTEGER)')
-    revision.ensure_revision(conn, revision.LOCAL_TABLES)
-    conn.commit()
-    r = readers_for(api, path, monkeypatch)
-    _, cursor = r.board_changes(None)
-    conn.execute("INSERT INTO task_chat_links(uid,task_id,chat_gateway,chat_profile,chat_session,kind,released,created_at) "
-                 "VALUES ('link-one',?,'gateway','default','new-origin-chat','shepherd',0,1000)", (a,))
-    conn.commit()
-    changes, _ = r.board_changes(cursor)
-    assert not changes.full
-    assert 'new-origin-chat' in changes.sessions
 
 
 def test_semantic_cursor_idle_has_no_db_opens(api, board, monkeypatch):
@@ -134,27 +121,6 @@ def test_semantic_cursor_idle_has_no_db_opens(api, board, monkeypatch):
         assert not changes.sources and not changes.full and not changes.sessions
 
 
-def test_semantic_cursor_does_not_adopt_failed_capture(api, board, monkeypatch):
-    path, conn = board
-    a = kanban_db.create_task(conn, title='A', initial_status='running', session_id='S1')
-    r = readers_for(api, path, monkeypatch)
-    _, cursor = r.board_changes(None)
-    before = dict(cursor)
-    conn.execute('UPDATE tasks SET title=? WHERE id=?', ('changed', a))
-    conn.commit()
-    from hermes_cli import kanban_task_change as ktc
-    canonical = ktc.changed_since
-    def fail(*args, **kwargs):
-        raise sqlite3.OperationalError('busy source')
-    monkeypatch.setattr(ktc, 'changed_since', fail)
-    with pytest.raises(sqlite3.OperationalError, match='busy source'):
-        r.board_changes(cursor)
-    assert cursor == before
-    monkeypatch.setattr(ktc, 'changed_since', canonical)
-    changes, _ = r.board_changes(cursor)
-    assert a in changes.sources[(str(path), 'default')]
-
-
 def test_semantic_cursor_source_removal_invalidates_old_membership(api, board, monkeypatch):
     path, conn = board
     r = readers_for(api, path, monkeypatch)
@@ -162,48 +128,6 @@ def test_semantic_cursor_source_removal_invalidates_old_membership(api, board, m
     monkeypatch.setattr(r, 'files', lambda: [])
     changes, cursor = r.board_changes(cursor)
     assert changes.full and cursor == {}
-
-
-def test_semantic_capture_owns_and_closes_one_query_only_connection(api, board, monkeypatch):
-    from hermes_cli import kanban_task_change as ktc
-    path, conn = board
-    r = readers_for(api, path, monkeypatch)
-    seen = []
-    canonical = ktc.changed_since
-    def capture(c, cursor):
-        seen.append(c)
-        assert c.execute('PRAGMA query_only').fetchone()[0] == 1
-        with pytest.raises(sqlite3.OperationalError, match='readonly'):
-            c.execute("UPDATE tasks SET title='not permitted'")
-        return canonical(c, cursor)
-    monkeypatch.setattr(ktc, 'changed_since', capture)
-    r.board_changes(None)
-    assert len(seen) == 1
-    with pytest.raises(sqlite3.ProgrammingError, match='closed'):
-        seen[0].execute('SELECT 1')
-
-
-def test_semantic_cursor_regressed_revision_invalidates_all(api, board, monkeypatch):
-    path, conn = board
-    kanban_db.create_task(conn, title='A', initial_status='running', session_id='S1')
-    r = readers_for(api, path, monkeypatch)
-    _, cursor = r.board_changes(None)
-    conn.execute('UPDATE kanban_activity_revision SET revision=0')
-    conn.execute('UPDATE kanban_task_change SET rev=0')
-    conn.commit()
-    changes, _ = r.board_changes(cursor)
-    assert changes.full
-
-
-def test_semantic_cursor_coverage_loss_is_full(api, board, monkeypatch):
-    path, conn = board
-    r = readers_for(api, path, monkeypatch)
-    _, cursor = r.board_changes(None)
-    conn.execute('DROP TRIGGER kanban_activity_rev_tasks_update')
-    conn.commit()
-    changes, cursor = r.board_changes(cursor)
-    assert changes.full
-    assert cursor[str(path)][1] is None
 
 
 def test_semantic_invalidations_keep_board_coordinates_and_old_refs(api):
@@ -219,43 +143,17 @@ def test_semantic_invalidations_keep_board_coordinates_and_old_refs(api):
 
 
 def test_lineage_walks_parent_sessions(api, tmp_path, monkeypatch):
-    db = tmp_path / 'state.db'
-    c = sqlite3.connect(db)
-    c.execute('CREATE TABLE sessions (id TEXT PRIMARY KEY, parent_session_id TEXT)')
-    c.executemany('INSERT INTO sessions VALUES (?, ?)', [('S3', 'S2'), ('S2', 'S1'), ('S1', None), ('L1', 'L2'), ('L2', 'L1')])
-    c.commit()
-    r = api.CoreReaders(state_db=db)
+    seed_sessions(tmp_path, {'S1': None, 'S2': 'S1', 'S3': 'S2'})
+    r = api.CoreReaders(state_db=tmp_path / 'state.db')
     assert r.lineage('S3') == ['S3', 'S2', 'S1']
-    assert r.lineage('L1') == ['L1', 'L2'], 'a cycle ends the walk'
     assert r.lineage('unknown') == ['unknown']
-
-
-@pytest.mark.parametrize('raw, expected', [('bad-json', {}), ('null', {}), ('[]', {}), ('{"kind":"done"}', {'kind': 'done'})])
-def test_cheap_decision_inputs_match_outcome_normalization_without_board_reads(api, tmp_path, monkeypatch, raw, expected):
-    path = tmp_path / 'state.db'
-    with sqlite3.connect(path) as c:
-        c.execute('CREATE TABLE sessions(id TEXT, outcome_json TEXT)')
-        c.execute('INSERT INTO sessions VALUES (?,?)', ('S1', raw))
-    r = api.CoreReaders(state_db=path)
-    calls = []
-    def canonical(session, lineage):
-        calls.append((session, lineage))
-        return []
-    monkeypatch.setattr(r, 'user_step_requests', canonical)
-    assert r.decision_inputs('S1', ['S1']) == {'outcome_json': expected, 'requests': []}
-    assert calls == [('S1', ['S1'])]
-    # A deleted recent chat is a known absent row, not an unavailable database.
-    # Without its own stored row no request owner can be established.
-    assert r.decision_inputs('foreign', ['foreign']) == {'outcome_json': {}, 'requests': []}
-    assert calls == [('S1', ['S1'])], 'never infer an owner for the deleted session'
-    r.release()
 
 
 def test_absent_recent_session_refreshes_without_poisoning_freshness(api, tmp_path, monkeypatch):
     from test_feed import make
     path = tmp_path / 'state.db'
     with sqlite3.connect(path) as c:
-        c.execute('CREATE TABLE sessions(id TEXT, outcome_json TEXT)')
+        c.execute('CREATE TABLE sessions(id TEXT)')
     r = api.CoreReaders(state_db=path)
     def forbidden(*a, **kw):
         raise AssertionError('absent stored row cannot establish a request owner')
@@ -284,7 +182,7 @@ def test_absent_recent_session_does_not_fail_refresh(api, tmp_path):
         assert 'deleted-recent' not in f._decision_failures
         assert 'deleted-recent' in pushed[-1]['fresh']
         assert f.bundles['deleted-recent']['bundle']['requests'] == []
-        assert f.bundles['deleted-recent']['bundle']['outcome_json'] == {}
+        assert f.bundles['deleted-recent']['bundle']['outcome_json'] is None
     finally:
         r.release()
         db.close()
@@ -353,11 +251,11 @@ def test_deleted_session_with_surviving_request_agrees_across_full_and_fast_read
 def test_unavailable_decision_sources_raise_instead_of_vouching(api, tmp_path, monkeypatch):
     path = tmp_path / 'state.db'
     r = api.CoreReaders(state_db=path)
-    with pytest.raises(RuntimeError, match='session outcome unavailable'):
+    with pytest.raises(RuntimeError, match='session membership unavailable'):
         r.decision_inputs('S1', ['S1'])
     with sqlite3.connect(path) as c:
-        c.execute('CREATE TABLE sessions(id TEXT, outcome_json TEXT)')
-        c.execute('INSERT INTO sessions VALUES (?,?)', ('S1', '{}'))
+        c.execute('CREATE TABLE sessions(id TEXT)')
+        c.execute('INSERT INTO sessions VALUES (?)', ('S1',))
     def broken(*args, **kwargs):
         raise RuntimeError('canonical request store unreadable')
     monkeypatch.setattr(r, 'user_step_requests', broken)
@@ -378,17 +276,10 @@ def test_push_payload_is_json_safe_and_bounded(api):
 
 
 def test_heartbeats_change_nothing_in_a_card_record(api, board, monkeypatch):
-    from types import SimpleNamespace
-    from hermes_cli import kanban_queue_position as kqp
-
     path, conn = board
     a = kanban_db.create_task(conn, title='A', initial_status='running', session_id='S1')
-    # Cross a second boundary deterministically, without changing unrelated core clocks.
-    clock = [2_000_000_000]
-    monkeypatch.setattr(kqp, 'time', SimpleNamespace(time=lambda: clock[0]))
     r = readers_for(api, path, monkeypatch)
     before = r.card(a, 'default')
-    clock[0] += 2
     conn.execute("INSERT INTO task_events (task_id, kind, payload, created_at) VALUES (?, 'heartbeat', '{}', 1)", (a,))
     conn.execute('UPDATE tasks SET last_heartbeat_at = 123 WHERE id = ?', (a,))
     conn.commit()
@@ -402,39 +293,6 @@ def test_heartbeats_change_nothing_in_a_card_record(api, board, monkeypatch):
     diff = {k: (fb.get(k), fa.get(k)) for k in set(fb) | set(fa) if fb.get(k) != fa.get(k)}
     assert diff == {}, f'a heartbeat alone never re-pushes a bundle: {diff}'
     assert 'ready_since' in after['detail']['task']
-
-
-def test_card_omits_queue_scoring_by_default(api, board, monkeypatch):
-    from hermes_cli import kanban_queue_position as kqp
-    monkeypatch.delenv('HERMES_PANEL_SKIP_QUEUE_POSITION', raising=False)
-    monkeypatch.setattr(kqp, 'detail_fields', lambda *_: pytest.fail('whole-board queue scoring invoked'))
-    path, conn = board
-    task = kanban_db.create_task(conn, title='No scoring', initial_status='running', session_id='S1')
-    r = readers_for(api, path, monkeypatch)
-    detail = r.card(task, 'default')['detail']
-    assert 'queue' not in detail
-    r.release()
-
-
-def test_card_keeps_queue_changes_and_recorded_evidence(api, board, monkeypatch):
-    monkeypatch.setenv('HERMES_PANEL_SKIP_QUEUE_POSITION', '0')
-    from hermes_cli import kanban_queue_position as kqp
-
-    path, conn = board
-    a = kanban_db.create_task(conn, title='A', initial_status='running', session_id='S1')
-    queue = {'lane': 'local', 'ahead': 2, 'observed_at': 100,
-             'skip': {'reason': 'capacity', 'observed_at': 90}}
-    monkeypatch.setattr(kqp, 'detail_fields', lambda *_: {'queue': queue, 'queue_note': 'waiting'})
-    r = readers_for(api, path, monkeypatch)
-    before = r.card(a, 'default')['detail']
-    assert before['queue'] == {'lane': 'local', 'ahead': 2,
-                               'skip': {'reason': 'capacity', 'observed_at': 90}}
-    assert queue['observed_at'] == 100, 'do not mutate the core snapshot'
-    queue['ahead'] = 1
-    after = r.card(a, 'default')['detail']
-    assert after['queue']['ahead'] == 1
-    assert after['queue_note'] == 'waiting'
-    assert before['queue']['ahead'] == 2
 
 
 def test_each_thread_reads_on_its_own_connection_and_a_replaced_file_is_reopened(api, board, monkeypatch, tmp_path):

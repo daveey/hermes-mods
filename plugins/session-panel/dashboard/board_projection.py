@@ -101,9 +101,19 @@ def partial_readers(module, snapshot, admission, canonical_base):
             roles = {}
             for member in part.scope_memberships.get(demand.id, ()):
                 if member.session in demand.lineage and (member.role == 'created' or member.card not in roles):
-                    roles[member.card] = member.role
-            return [{**module.thaw(part.rows[key]), 'via': role} for key, role in roles.items()
-                    if key in part.rows and (terminal or part.rows[key].get('status') not in ('done', 'archived', 'cancelled'))]
+                    roles[member.card] = member
+            values = []
+            for key, member in roles.items():
+                row = part.rows.get(key)
+                if row is None or not terminal and row.get('status') in ('done', 'archived', 'cancelled'):
+                    continue
+                value = {**module.thaw(row), 'via': member.role}
+                # One materialized task can belong to many chats. Preserve the
+                # selected membership, not whichever chat populated part.rows.
+                if row.get('source') == 'local-board':
+                    value['session'] = member.session
+                values.append(value)
+            return values
 
         def card_key(self, key):
             found = [(source, part.details[key]) for source, part, demand in self._scopes()

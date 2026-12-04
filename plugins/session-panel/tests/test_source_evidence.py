@@ -65,7 +65,7 @@ def measured(graph, monkeypatch, tmp_path):
     controls = {}
     # Independent canonical per-chat SQL path, before source composition; no
     # expectation is copied from an emitted/stored candidate model.
-    control = feedmod.Feed(r, emit=lambda _: None, clock=lambda: 1800000000.)
+    control = feedmod.Feed(r, emit=lambda _: None)
     try:
         for session in ('S0', 'S1'):
             bundle = control.compute(session)
@@ -73,7 +73,7 @@ def measured(graph, monkeypatch, tmp_path):
                                  for row in rows if row['id'] == local]
     finally:
         control.stopped.set()
-    f = feedmod.Feed(r, emit=owner_api._emit, clock=lambda: 1800000000.)
+    f = feedmod.Feed(r, emit=owner_api._emit)
     log = receipts().ReceiptLog(tmp_path / 'measured.jsonl', identity={**identity(), 'serving_gateway': 'local-test'})
     f.install_receipts(log)  # BEFORE the first watch/acquisition/admission
     f.watch(['S0', 'S1'])

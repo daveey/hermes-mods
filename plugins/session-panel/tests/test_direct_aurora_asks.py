@@ -115,6 +115,12 @@ class FakeAuroraCP:
                         return
                     self._send(200, {'asks': entry.get('asks', []), 'cards': entry.get('cards', [])})
                     return
+                if parsed.path == '/v1/cards':
+                    cards = [entry['card'] for entry in outer.cards.values()]
+                    if owner := qs.get('owning_session_id', [''])[0]:
+                        cards = [card for card in cards if card.get('owning_session_id') == owner]
+                    self._send(200, {'cards': cards})
+                    return
                 if parsed.path.startswith('/v1/cards/'):
                     cid = urllib.parse.unquote(parsed.path[len('/v1/cards/'):])
                     card_entry = outer.cards.get(cid)
@@ -136,6 +142,14 @@ class FakeAuroraCP:
                     'body': body,
                     'auth': self.headers.get('Authorization'),
                 })
+                if self.path == '/v1/sessions/batch':
+                    selected = [sid for sid in body.get('session_ids', []) if sid in outer.sessions]
+                    self._send(200, {
+                        'sessions': {sid: {'id': sid, 'profile_name': 'default'}
+                                     for sid in selected},
+                        'lineage_ids': {sid: [sid] for sid in selected},
+                    })
+                    return
                 if self.path == '/v1/state/actions':
                     action = body.get('action')
                     sid = body.get('session_id')
@@ -253,21 +267,7 @@ def _sample_session_state(sid: str = 'local-sess-1') -> dict:
 
 def _make_reader(api, home: Path):
     """Build a CoreReaders instance usable in both no-core CI and real-core runs."""
-    r = api.CoreReaders.__new__(api.CoreReaders)
-    r.ksc = None
-    r._local = threading.local()
-    r._boards = []
-    r._boards_at = 0.0
-    r._boards_lock = threading.Lock()
-    r._aurora_sessions_lock = threading.Lock()
-    r._aurora_sessions_cache = collections.OrderedDict()
-    r.home_context = None
-    r.installation = None
-    r._unavailable_lock = threading.Lock()
-    r._unavailable_hits = set()
-    r._describe_memo = api._DescribeMemo()
-    r._state_db = Path(home) / 'state.db'
-    return r
+    return api.CoreReaders(state_db=Path(home) / 'state.db')
 
 
 def test_aurora_primary_never_imports_user_steps_and_reconcile_is_noop(fake_cp, tmp_path):
@@ -730,71 +730,6 @@ def test_structural_v1_ask_projects_with_zero_regex_parsing(monkeypatch):
     assert row['options'][1]['detail'] == 'Closes card with documented gap (no cost) ($0)'
 
 
-def test_aurora_kanban_missing_is_primary_never_raises_attribute_error(fake_cp, tmp_path, monkeypatch):
-    import types
-
-    api = _load('_sp_direct_api_ak_guard', 'dashboard/plugin_api.py')
-    kh_mod = _load('_sp_direct_kh_ak_guard', 'dashboard/keyed_hints.py')
-
-    # Simulate upstream hermes_cli.aurora_kanban module WITHOUT `is_primary` or `is_enabled`.
-    stub_ak = types.ModuleType('hermes_cli.aurora_kanban')
-    parent = sys.modules.get('hermes_cli') or types.ModuleType('hermes_cli')
-    monkeypatch.setitem(sys.modules, 'hermes_cli', parent)
-    monkeypatch.setitem(sys.modules, 'hermes_cli.aurora_kanban', stub_ak)
-    monkeypatch.setattr(parent, 'aurora_kanban', stub_ak, raising=False)
-    monkeypatch.setenv('HERMES_AURORA_PRIMARY', '1')
-
-    reader = _make_reader(api, tmp_path)
-    assert reader._aurora_primary() is True
-    assert reader._aurora_kanban_active() is True
-    assert reader.boards() == []
-    monkeypatch.setattr(reader, '_aurora_cp_session_tasks', lambda ids, st: [{'id': 't_cp_1', 'status': 'ready'}])
-    assert reader._session_tasks(['sess-1'], ('ready',)) == [{'id': 't_cp_1', 'status': 'ready'}]
-
-    # Exercise unmocked _aurora_cp_card_detail against FakeAuroraCP (/v1/cards/<id>) for both 200+deps and 404.
-    fake_cp.cards['t_cp_1'] = {
-        'card': {
-            'id': 't_cp_1',
-            'title': 'Hydrated Aurora card',
-            'lane': 'babybear',
-            'status': 'blocked',
-            'dependencies': [{'id': 't_parent_1'}, 't_parent_2'],
-        },
-        'runs': [{'id': 'run_1', 'status': 'completed'}],
-        'comments': [{'id': 'c_1', 'body': 'note'}],
-        'events': [{'id': 'ev_1', 'kind': 'blocked'}],
-    }
-    res_200 = reader._card('t_cp_1', 'default')
-    assert res_200 is not None
-    assert res_200['board'] == 'babybear'
-    detail = res_200['detail']
-    assert detail['source'] == 'aurora'
-    assert detail['task']['id'] == 't_cp_1'
-    assert detail['task']['board'] == 'babybear'
-    assert detail['runs'] == [{'id': 'run_1', 'status': 'completed'}]
-    assert detail['comments'] == [{'id': 'c_1', 'body': 'note'}]
-    assert detail['events'] == [{'id': 'ev_1', 'kind': 'blocked'}]
-    assert detail['parents'] == [{'id': 't_parent_1'}, {'id': 't_parent_2'}]
-    assert detail['links'] == {'parents': ['t_parent_1', 't_parent_2'], 'children': []}
-
-    # 404 from /v1/cards/<id> must return None cleanly instead of raising HTTPError under HERMES_AURORA_PRIMARY=1.
-    assert reader._card('t_nonexistent_404', 'default') is None
-
-    # High-comment cards are bounded to the newest MAX_CARD_COMMENTS entries so feed bundles stay compact.
-    fake_cp.cards['t_cp_chatty'] = {
-        'card': {'id': 't_cp_chatty', 'title': 'Chatty card', 'lane': 'babybear', 'status': 'ready'},
-        'runs': [],
-        'comments': [{'id': f'c_{i}', 'body': f'note {i}'} for i in range(50)],
-        'events': [],
-    }
-    res_chatty = reader._card('t_cp_chatty', 'default')
-    assert res_chatty is not None
-    assert [c['id'] for c in res_chatty['detail']['comments']] == [f'c_{i}' for i in range(40, 50)]
-
-    kh = kh_mod.KeyedHints.__new__(kh_mod.KeyedHints)
-    assert kh.sessions({}, 'default') == set()
-
-
 def test_synthetic_kanban_owner_skip_and_negative_404_cache(fake_cp):
     aa = _load('_sp_direct_aa_negcache', 'aurora_asks.py')
     aa.invalidate_missing_session_cache()
@@ -1036,6 +971,3 @@ def test_panel_requests_many_truncated_asks_falls_back(monkeypatch):
     res = client.panel_requests_many({'s_trunc': ['s_trunc', 's_trunc_parent']})
     assert fallback_calls == [('s_trunc', ['s_trunc', 's_trunc_parent'])]
     assert [r['ask_id'] for r in res['s_trunc']] == ['ask_hit_0', 'ask_missed_beyond_500']
-
-
-

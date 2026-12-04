@@ -802,12 +802,14 @@ class SnapshotReaders:
             for member in part.scope_memberships.get(demand.id, ()):
                 if member.session in demand.lineage:
                     if member.role == 'created' or member.card not in roles:
-                        roles[member.card] = member.role
-            for key, role in roles.items():
+                        roles[member.card] = member
+            for key, member in roles.items():
                 row = part.scope_rows.get(demand.id, {}).get(key, part.rows.get(key))
                 if row is None or not include_terminal and row.get('status') in ('done', 'archived', 'cancelled'):
                     continue
-                value = {**thaw(row), 'via': role}
+                value = {**thaw(row), 'via': member.role}
+                if row.get('source') == 'local-board':
+                    value['session'] = member.session
                 value.pop('last_heartbeat_at', None)
                 result.append(value)
         return result

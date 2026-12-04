@@ -126,17 +126,11 @@ def test_scoped_projection_has_no_sql_network_or_live_reader_fallback(acquisitio
 
 @pytest.mark.parametrize('status', ['ready', 'running', 'blocked', 'triage', 'scheduled'])
 def test_real_reader_through_reducer_matches_snapshot_projection(acquisition, monkeypatch, status):
-    from hermes_cli import kanban_session_activity as ksa, kanban_db_sync as sync
     r, cap, m, source, store, conn = acquisition
     parent = kanban_db.create_task(conn, title='Parent producer', initial_status='running')
     tid = kanban_db.create_task(conn, title='Linked work', session_id='S', parents=[parent], initial_status='running')
     with conn:
         conn.execute('UPDATE tasks SET status=? WHERE id=?', (status, tid))
-    monkeypatch.setattr(ksa, '_board_db_paths', lambda: [r.boards()[0][1]])
-    monkeypatch.setattr(sync, 'sync_config', lambda: {})
-    monkeypatch.setattr(ksa, '_remote_links', lambda **kwargs: [])
-    monkeypatch.setattr(ksa, 'remote_links_and_origin_rows', lambda **kwargs: ([], []))
-    monkeypatch.setattr(ksa.time, 'time', lambda: 1800000000.0)
     monkeypatch.setattr(r, 'lineage', lambda session: ['S'])
     chat = m.ChatKey('fixture', 'default', 'S')
     store.register([m.Watch(chat, '', ('S',), 0)])
@@ -144,12 +138,6 @@ def test_real_reader_through_reducer_matches_snapshot_projection(acquisition, mo
     base = {'lineage': ['S'], 'requests': [], 'outcome_json': None, 'rentals': [],
             'gateway': 'fixture', 'profile': 'default'}
     old = feed.compute('S', base=base)
-    # This unactivated adapter intentionally omits unsupported optional v1
-    # enrichment. Compare every original field and the exact reducer revision
-    # at the same input contract, not an enriched-vs-unenriched wire hash.
-    assert any('actionability' in rec.get('detail', {}) for rec in old['cards'].values())
-    for rec in old['cards'].values():
-        rec.get('detail', {}).pop('actionability', None)
     old['model'] = feed.reducer(old, now=1800000000.0)
     _, snapshot = acquire(acquisition)
     sr = m.SnapshotReaders(snapshot, chat)

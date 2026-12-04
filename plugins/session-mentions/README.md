@@ -49,21 +49,17 @@ Tests: `tests/test_send_dedupe.py` exercises independent senders, distinct keys/
 refusal/take-back/interruption retry, pending and late results, unknown acknowledgements,
 unkeyed compatibility, retention, normalization, validation and concurrent processes.
 
-## Headless Board readers
+## Retired headless Board transport
 
-A managed headless host can opt into `hermes config set session_mentions.task_transport board_replica`.
-This changes **only cross_task**: read/list use the selected board's existing authorized read-only sync
-replica, without Desktop credentials or a courier. Desktop remains the default everywhere else.
-Bare task ids are board-scoped (never a global first-match search); qualified references preserve the
-board grant fence and require the exact replica `created_on` gateway id. Listings retain the core
-`kanban_list` orchestrator gate. Comments fail closed as `read_only_transport`; there is no silent
-local write or owner request. A missing replica is an error, not a fallback to the live table.
-Reads return `source=replica`, owner, `live=false`, file mtime (not owner liveness), and explicit
-history truncation indicators. They do not manufacture a worker capsule or live queue authority.
-Cross-gateway transcripts and message sending still require Desktop. Same-gateway
-reads/sends can use the local owner as described below. Tests: `test_board_tasks.py`
-(entry routing regression, real SQLite read projections, target validation, owner mismatch, missing
-replica and comment refusal). This mode does not install or enable the plugin by itself.
+`session_mentions.task_transport=board_replica` is retired: current core no longer
+produces the authorized replica/rehome contract. A stale opt-in returns
+`ok=false`, `rejection=replica_transport_retired` for read, list and comment,
+without opening SQLite, querying Board, submitting a write or falling through
+to Desktop/hub. Select a supported transport explicitly instead. Normal Desktop
+and same-gateway owner transport remain independent and unchanged.
+Tests: `test_board_tasks.py` covers every retired action, no-I/O refusal and
+real entry-point dispatch without fallback. Historical replica receipt/pacing
+projections are retired with the read path, not fabricated from a live table.
 
 ## Same-gateway owner transport
 
@@ -98,21 +94,13 @@ must be recorded separately from these tests.
 
 ## Unreachable explicit task gateways
 
-In the default Desktop/courier transport, an explicit task reference whose gateway
-no live courier can claim and the hub replica cannot route gets one bounded,
-authenticated exact-row Board lookup. The lookup uses the existing selected-board
-grant gate; there is no global task-id search or gateway alias. A live canonical
-row with matching board/table/uid/id and a different unambiguous `created_on`
-returns `ok=false`, `rejection=canonical_reference`, and the precise
-`@task:<board>@<canonical-owner>/<task-id>` to retry explicitly. This establishes
-current canonical identity only, not the historical gateway binding. It neither
-silently reroutes a read nor submits a comment, and exports no task body/history.
-Unknown/deleted/ambiguous rows, conflicting selectors, denied boards, missing
-core support and unavailable authority retain the original transport refusal.
-Bare IDs, reachable couriers and opt-in `board_replica` behavior are unchanged.
-Tests: `test_cross_task_hub_route.py` (retired route, isolation, ambiguous/unknown
-identity, no comment submission), `test_board_tasks.py` (grant-before-network,
-exact-row authority call, selected-board mismatch and connection closure).
+An explicit task reference that neither a live Desktop courier nor the configured
+hub courier can reach retains its original transport refusal. The retired Board
+exact-row rehome lookup is no longer attempted; no canonical owner is guessed
+from old replica data and no read/comment is silently rerouted. Reachable couriers
+and same-gateway owner transport retain their existing behavior.
+Tests: `test_cross_task_hub_route.py` covers read/comment refusal without a new
+reference, no submission/outbox write, and reachable-courier controls.
 
 ## Failure analysis
 
@@ -295,6 +283,14 @@ write when the target source is `desktop` or `cli`, or when the source cannot be
 send to a `kanban` session, and a non-worker send to a desktop chat, are still queued. The refusal
 names the card to place on the target gateway and `kanban_block` with `blocker_id` when that
 gateway's executor is down.
+
+Automatic subscription after a refused send is retired: current core does not
+provide the atomic preserve-existing-reason contract. Refusal never opens a
+board or creates/rewrites a subscription, and never promises that the chat is
+subscribed. Existing canonical subscriptions and normal non-worker delivery are
+unchanged. `test_worker_send_subscribe.py` covers local/remote repeated refusal,
+exact unchanged real-board rows (including existing origin/shepherd reasons),
+no-storage-open refusal, tool and enqueue boundaries, and normal-send controls.
 
 ## Deployment
 

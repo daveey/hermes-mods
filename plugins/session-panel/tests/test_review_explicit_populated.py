@@ -24,35 +24,11 @@ def test_producer_lane_cannot_certify_skipped_reconciliation(api, worlds):
         readers.release()
 
 
-def test_persisted_subagent_is_not_silently_empty(api, worlds, tripwires):
-    home = worlds['explicit']
-    now = time.time()
-    from hermes_state import SessionDB
-    with tripwires.disarmed():
-        db = SessionDB(db_path=home / 'state.db')
-        try:
-            db.create_session('explicit-child', source='subagent', parent_session_id='chat')
-        finally:
-            db.close()
-    with sqlite3.connect(home / 'state.db') as db:
-        db.execute('UPDATE sessions SET last_activity_at=?, started_at=?, title=? WHERE id=?',
-                   (now, now, 'Real child', 'explicit-child'))
-    from hermes_cli import subagent_session_activity as sub
-    assert sub._children(home / 'state.db', now, {'chat'})[0][0] == 'explicit-child'
-    readers = api.CoreReaders(home_context=ctx_for(home))
-    try:
-        result = readers.panel_inputs('chat', ['chat'])
-        assert tripwires == []
-        assert result['subagents'] or result['input_errors'], result
-    finally:
-        readers.release()
-
-
 def test_bad_config_is_unavailable_not_disabled(api, worlds, tripwires):
     (worlds['explicit'] / 'config.yaml').write_text('kanban: [unterminated')
     readers = api.CoreReaders(home_context=ctx_for(worlds['explicit']))
     try:
         with pytest.raises(Exception):
-            readers.external_capture({'chat': {'lineage':['chat'], 'bundle':{}, 'refs':[]}}, include_inventory=True)
+            readers.decision_inputs('chat', ['chat'])
     finally:
         readers.release()

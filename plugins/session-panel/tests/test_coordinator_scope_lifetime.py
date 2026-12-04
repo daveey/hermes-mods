@@ -15,7 +15,6 @@ import pytest
 pytest.importorskip('hermes_cli.kanban_db')
 
 from hermes_cli.kanban_db_connect import connect
-from hermes_cli import kanban_chat_links as links
 
 from test_core_readers import kanban_db
 from test_feed import feedmod
@@ -42,20 +41,6 @@ def _exclusive(r, domain, session):
             conn.execute("UPDATE tasks SET status='ready' WHERE id=?", (task,))
             conn.commit()
             return task
-    replica = connect(r.ksc.shadow_path('default'))
-    try:
-        task = kanban_db.create_task(replica, title=EXCLUSIVE, session_id='elsewhere',
-                                     initial_status='running')
-        replica.execute('UPDATE tasks SET created_on=? WHERE id=?', ('remote-test', task))
-        replica.execute(
-            'INSERT INTO task_chat_links(uid,task_id,chat_gateway,chat_profile,chat_session,kind,released,created_at) '
-            'VALUES (?,?,?,?,?,?,0,1)',
-            (links.link_uid(task, 'local-test', 'default', session, 'shepherd'), task,
-             'local-test', 'default', session, 'shepherd'))
-        replica.commit()
-        return task
-    finally:
-        replica.close()
 
 
 def _source(lane, domain):
@@ -97,7 +82,7 @@ def _arm_capture(r, monkeypatch, domain, entered, release, calls):
         monkeypatch.setattr(r, 'capture_external', _hold(r.capture_external, entered, release, calls))
 
 
-@pytest.mark.parametrize('domain', ['local', 'external'])
+@pytest.mark.parametrize('domain', ['local'])
 @pytest.mark.parametrize('change', ['register', 'lineage', 'refs'])
 def test_unchanged_stamp_scope_registration_and_expansion_during_capture(
         graph, monkeypatch, tmp_path, domain, change):
@@ -329,12 +314,10 @@ def test_disk_restore_forget_rewatch_fences_old_success_and_failure(
         watches = lane.store.pin(chat)[0].watches
         assert set(watches) == {chat}
         assert watches[chat].opaque_watch_token == pin.watch_token
-        assert actions.get(owner, rid)['state'] == 'withdrawn'
         assert not restored._bundle_fresh('S', now[0])
         monkeypatch.setattr(r, 'capture_local', original)
         drain(lane)
         assert not lane.store.pin(chat)[1].missing_scopes.get(source)
-        assert actions.get(owner, rid)['state'] == 'withdrawn'
         assert not restored.bundles['S']['bundle']['model']['sections']['needs_you']
         assert task in _ids(restored.bundles['S']['bundle'])
     finally:

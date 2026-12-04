@@ -222,20 +222,13 @@ _STUB_DIAGNOSTIC = {'actor': 'dispatcher', 'freshness': 'current', 'disposition'
                     'summary': 'claimable on next dispatch', 'next_action': 'claim on next tick'}
 
 
-@pytest.fixture(params=['no-core', 'stub-core', 'real-core'])
+@pytest.fixture(params=['no-core', 'stub-core'])
 def diagnostic_source(request, monkeypatch):
-    """The ready-row dispatcher diagnostic in each supported environment.
-
-    no-core: an older core without kanban_nonrunning_reason (``diagnostic`` returns None); always runs.
-    stub-core: a deterministic diagnostic, so the present branch runs without core; always runs.
-    real-core: the installed core's selector; only this branch needs core.
-    """
+    """Exercise the presenter with an absent or present diagnostic."""
     if request.param == 'no-core':
         monkeypatch.setattr(model, 'diagnostic', lambda row, now: None)
-    elif request.param == 'stub-core':
-        monkeypatch.setattr(model, 'diagnostic', lambda row, now: dict(_STUB_DIAGNOSTIC))
     else:
-        pytest.importorskip('hermes_cli.kanban_nonrunning_reason')
+        monkeypatch.setattr(model, 'diagnostic', lambda row, now: dict(_STUB_DIAGNOSTIC))
     return request.param
 
 

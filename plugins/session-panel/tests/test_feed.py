@@ -374,20 +374,6 @@ def test_one_failing_chat_does_not_stop_the_rest():
     assert 'S1' in f.bundles, 'S1 keeps its last bundle'
 
 
-def test_with_terminal_history_matches_receipt_rules():
-    tasks = [{'id': 't_1', 'gateway': 'g', 'profile': 'p', 'board': 'b', 'status': 'running'}]
-    history = [
-        {'id': 't_2', 'gateway': 'g', 'profile': 'p', 'board': 'b', 'status': 'done', 'unfinished': False, 'session': 'S1',
-         'origin_gateway': 'o', 'origin_profile': 'p'},
-        {'id': 't_3', 'gateway': 'g', 'profile': 'p', 'board': 'b', 'status': 'done', 'unfinished': None, 'session': 'S1',
-         'origin_gateway': 'o', 'origin_profile': 'p'},  # not settled: never history
-        {'id': 't_1', 'gateway': 'g', 'profile': 'p', 'board': 'b', 'status': 'done', 'unfinished': False, 'session': 'S1',
-         'origin_gateway': 'o', 'origin_profile': 'p'},  # already listed live
-    ]
-    out = feedmod.with_terminal_history(tasks, history, ['S1'])
-    assert [r['id'] for r in out] == ['t_1', 't_2'] and out[1]['source'] == 'origin-history'
-
-
 def test_every_revision_is_pushed_in_order_so_a_client_following_the_stream_never_has_a_gap():
     f, r, pushed, t = make()
     f.changes(['S1'])               # computed on demand: pushed too
@@ -1020,5 +1006,3 @@ def test_refresh_targets_survive_resume_make_due_immediate_and_source_coordinato
     new.changes_packet([], subscriber='panel-2', visible_session='S1')
     assert not new._wake.is_set()
     assert new._drain_panel_updates(t['now']) == set()
-
-

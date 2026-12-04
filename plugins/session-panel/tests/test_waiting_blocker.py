@@ -3,7 +3,7 @@ import copy
 
 import pytest
 
-from test_core_readers import api, board, kanban_db, readers_for  # noqa: F401
+from test_core_readers import api
 from test_model import NOW, bundle, human, model, request, task
 
 URL = 'https://github.com/example/project/actions/runs/1234'
@@ -11,28 +11,47 @@ PR = 'https://github.com/example/project/pull/751'
 
 
 @pytest.fixture
-def hydrated(api, board, monkeypatch):
-    path, conn = board
+def hydrated(api, monkeypatch, tmp_path):
+    from functools import partial
+    from hermes_cli import aurora_kanban
+    from hermes_cli.aurora_kanban_panel import session_card_detail_for_panel
+
     monkeypatch.setattr('time.time', lambda: NOW)
-    readers = readers_for(api, path, monkeypatch)
-    ids = []
+    monkeypatch.setenv('HERMES_GATEWAY_NAME', 'local')
+    monkeypatch.setenv('HERMES_PROFILE', 'default')
+    rows = {}
+
+    class CP:
+        def get_card(self, card_id):
+            if card_id not in rows:
+                raise aurora_kanban.AuroraKanbanError(404, 'Fixture card absent')
+            return rows[card_id]
+
+    monkeypatch.setattr(aurora_kanban, 'is_primary', lambda: True)
+    monkeypatch.setattr(aurora_kanban, 'session_card_detail_for_panel',
+                        partial(session_card_detail_for_panel, client=CP()))
+    readers = api.CoreReaders(state_db=tmp_path / 'state.db')
 
     def make(status='scheduled', on_kind='ci', ref=PR, *, parents=(), due=600, title='Portable work'):
-        cid = kanban_db.create_task(conn, title=title, initial_status='running', session_id='chat', parents=list(parents))
-        conn.execute('UPDATE tasks SET status=? WHERE id=?', (status, cid))
+        cid = f't_{len(rows) + 1:012x}'
+        card = {'id': cid, 'title': title, 'status': status, 'lane': 'default',
+                'owning_session_id': 'chat'}
         if status == 'scheduled':
-            payload = {'wake_at': NOW + due, 'awaiting': {'kind': on_kind, 'ref': ref, 'why': 'release soak'}}
-            kanban_db._append_event(conn, cid, 'scheduled', payload)
+            meta = {'parked_at': NOW, 'awaiting': {'kind': on_kind, 'ref': ref, 'why': 'release soak'}}
+            if on_kind == 'clock':
+                card['scheduled_until'] = NOW + due
+                meta.update(clock_only=True, schedule_reason='Release soak')
+            if on_kind in ('external', 'chat'):
+                meta['schedule_reason'] = 'Review handoff' if on_kind == 'chat' else f'External check {ref}'
+            card['metadata'] = meta
         elif status == 'triage':
-            kanban_db._append_event(conn, cid, 'decision_retained', {'disposition': {'reason': 'decision_pending', 'next_step': 'Review scope'}})
-        conn.commit()
-        ids.append(cid)
+            card['metadata'] = {'parked_at': NOW, 'schedule_reason': 'Agent decision pending'}
+        rows[cid] = {'card': card, 'dependencies': list(parents)}
         return cid
 
     def capture(cid, *, overlay=None):
-        cards = {i: readers.card(i, 'default') for i in ids}
+        cards = {i: readers.card(i, 'default') for i in rows}
         row = copy.deepcopy(cards[cid]['detail']['task'])
-        row.update(gateway='local', profile='default', board='default')
         if overlay:
             row.update(overlay)
         return bundle(row, gateway='local', profile='default', cards=cards)
@@ -119,7 +138,7 @@ def test_two_hop_card_keeps_immediate_target_and_resolves_leaf(hydrated, leaf_ki
     assert blocker['kind'] == 'CARD'
     assert blocker['target']['card'] == {'id': middle, 'title': 'Middle producer', 'gateway': 'local', 'profile': 'default', 'board': 'default'}
     assert blocker['then']['kind'] == leaf_kind
-    assert blocker['then']['status']['word'] == ('deciding' if leaf_kind == 'AGENT' else 'unknown')
+    assert blocker['then']['status']['word'] == ('pending' if leaf_kind == 'AGENT' else 'unknown')
 
 
 def test_agent_hold_and_unknown_entry_age(hydrated):
@@ -127,9 +146,10 @@ def test_agent_hold_and_unknown_entry_age(hydrated):
     cid = make(status='triage')
     _, row = painted(capture(cid))
     assert row['blocker']['kind'] == 'AGENT'
-    assert row['blocker']['status'] == {'word': 'deciding', 'since': NOW}
+    assert row['blocker']['status'] == {'word': 'pending', 'since': NOW}
     b = capture(cid)
     b['tasks'][0].pop('triage_entered_at', None)
+    b['tasks'][0]['wait'].pop('waiting_since', None)
     b['tasks'][0]['events'] = []
     b['cards'] = {}
     _, row = painted(b)
@@ -242,7 +262,7 @@ def test_published_wait_names_target_not_unpublished(hydrated, on_kind, ref):
     blocker = row['blocker']
     assert blocker['target']['label'] != 'unpublished blocker'
     if on_kind == 'chat':
-        assert blocker['kind'] == 'AGENT'
+        assert blocker['kind'] == 'UNKNOWN'
 
 
 def test_running_card_with_unfinished_parent_is_not_card_chain(hydrated):

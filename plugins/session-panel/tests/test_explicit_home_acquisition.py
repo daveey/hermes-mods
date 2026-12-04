@@ -18,7 +18,7 @@ from pathlib import Path
 
 import pytest
 
-from test_explicit_home_context import ROOT, api, ctx_for, load_module, outcome_marker, seed_home  # noqa: F401
+from test_explicit_home_context import ROOT, api, ctx_for, load_module, session_title, seed_home  # noqa: F401
 
 core_only = pytest.importorskip('hermes_cli.kanban_db')
 
@@ -32,23 +32,8 @@ AMBIENT_RESOLVERS = (
     ('hermes_constants', 'get_default_hermes_root'),
     ('hermes_cli.kanban_db', 'kanban_home'),
     ('hermes_cli.kanban_db', 'boards_root'),
-    ('hermes_cli.kanban_db_sync', 'sync_config'),
     ('hermes_cli.profiles', 'get_active_profile_name'),
-    ('hermes_cli.kanban_sync_client', 'load_identity'),
-    ('hermes_cli.kanban_sync_client', 'board_paths'),
-    ('hermes_cli.kanban_sync_client', 'shadow_path'),
-    ('hermes_cli.kanban_session_activity', '_board_db_paths'),
-    ('hermes_cli.kanban_session_activity', 'remote_links_and_origin_rows'),
-    ('hermes_cli.kanban_session_activity', '_remote_links'),
-    ('hermes_cli.kanban_session_activity', '_remote_cards'),
-    ('hermes_cli.kanban_session_activity', 'session_tasks'),
-    ('hermes_cli.kanban_capability_registry', 'hub_db_path'),
-    ('hermes_cli.kanban_origin', 'gateway_name'),
     ('hermes_cli.install_identity', 'get_install_id'),
-    ('hermes_cli.kanban_execution_observations', 'local_scope'),
-    ('hermes_cli.kanban_execution_observations', 'card_scope'),
-    ('hermes_cli.subagent_session_activity', 'annotate_subagent_activity'),
-    ('hermes_cli.process_session_activity', 'annotate_background_activity'),
 )
 
 
@@ -183,7 +168,6 @@ SUPPORTED = {
     'external_stamps': lambda r, w: r.external_stamps(),
     'publication_paths': lambda r, w: sorted(r.publication_paths()),
     'reconciliation_stamp': lambda r, w: r.reconciliation_stamp(),
-    'diagnostic_stale': lambda r, w: r.diagnostic_stale({}),
 }
 
 
@@ -206,8 +190,7 @@ def test_supported_card_and_state_data_are_complete(api, worlds, tripwires):
     readers = api.CoreReaders(home_context=ctx_for(worlds['explicit']))
     try:
         card = readers.card(worlds['task_id'], 'default')
-        outcome = json.loads(readers.conn(readers.state_db()).execute(
-            'SELECT outcome_json FROM sessions WHERE id=?', ('chat',)).fetchone()['outcome_json'])
+        title = session_title(readers, 'chat')
         stamps = readers.stamps()
         changed, cursor = readers.changed_cards({})
     finally:
@@ -216,7 +199,7 @@ def test_supported_card_and_state_data_are_complete(api, worlds, tripwires):
     assert card['detail']['task']['title'] == 'EXPLICIT-DATA'
     assert card['detail']['task']['id'] == worlds['task_id']
     assert card['board'] == 'default'
-    assert outcome['marker'] == 'EXPLICIT-DATA'
+    assert title == 'EXPLICIT-DATA'
     assert changed == {} and cursor
     assert any(str(Path(p).parent) == str(readers.home_context.home) or str(readers.home_context.home) in str(p)
                for p, _ in stamps)
@@ -232,10 +215,8 @@ ACQUIRED = {
         {'chat': {'lineage': ['chat'], 'bundle': {}, 'refs': []}}),
     'external_capture_inventory': lambda r: r.external_capture(
         {'chat': {'lineage': ['chat'], 'bundle': {}, 'refs': []}}, include_inventory=True),
-    'remote_inventory': lambda r: r._remote_inventory(
-        {'remote': {}, 'ids': ['chat']}, ['chat'], ('running',)),
     'snapshot_select_external': lambda r: r.snapshot_select_external(
-        {'replica': None, 'origin': [], 'history': [], 'gateway': 'gw-explicit', 'profile': 'researcher'},
+        {},
         ['chat'], observed_at=0),
     'panel_inputs': lambda r: r.panel_inputs('chat', ['chat']),
 }
@@ -254,10 +235,10 @@ def test_supported_acquisition_returns_home_data_without_ambient(name, api, worl
     if name in {'linked', 'session_tasks', 'done'}:
         assert worlds['task_id'] in text or 'EXPLICIT-DATA' in text
     if name == 'panel_inputs':
-        assert result['outcome_json']['marker'] == 'EXPLICIT-DATA'
+        assert result['outcome_json'] is None
         assert result['gateway'] == 'gw-explicit'
     if name == 'decision_inputs':
-        assert result['outcome_json']['marker'] == 'EXPLICIT-DATA'
+        assert result['outcome_json'] is None
 
 
 def test_hub_and_mail_remain_typed_unavailable(api, worlds, tripwires):
@@ -289,33 +270,6 @@ def test_missing_install_id_refuses_user_steps_not_empty(api, worlds, tripwires,
     assert raised.value.scope == 'user_steps'
 
 
-def test_replica_links_without_gateway_refuses_inventory(api, worlds, tripwires, tmp_path):
-    home = tmp_path / 'tenants' / 'replica-only'
-    with tripwires.disarmed():
-        seed_home(home, session='chat', marker='REPLICA-CFG')
-        (home / 'config.yaml').write_text(json.dumps({'kanban': {'sync': {'links_reader': 'replica'}}}))
-    readers = api.CoreReaders(home_context=ctx_for(home))
-    try:
-        with pytest.raises(Exception) as raised:
-            readers.external_capture({'chat': {'lineage': ['chat'], 'bundle': {}, 'refs': []}})
-    finally:
-        readers.release()
-    assert tripwires == []
-    assert type(raised.value).__name__ == 'UnsupportedHomeAdapter'
-    assert raised.value.scope == 'external_inventory'
-
-
-def test_done_history_reader_uses_home_ledger_not_ambient(api, worlds, tripwires, monkeypatch):
-    readers = api.CoreReaders(home_context=ctx_for(worlds['explicit']))
-    monkeypatch.setattr(readers, '_session_tasks', lambda ids, statuses: [])
-    try:
-        result = readers.done(['chat'])
-    finally:
-        readers.release()
-    assert tripwires == []
-    assert 'AMBIENT-MARKER' not in blob(result)
-
-
 def test_unavailable_hits_are_recorded_for_the_producer(api, worlds):
     readers = api.CoreReaders(home_context=ctx_for(worlds['explicit']))
     try:
@@ -325,39 +279,6 @@ def test_unavailable_hits_are_recorded_for_the_producer(api, worlds):
         assert readers.unavailable_seen() == frozenset({'hub_db'})
     finally:
         readers.release()
-
-
-def test_omitted_context_control_keeps_ambient_external_acquisition(api, worlds, monkeypatch):
-    """Legacy behavior is unchanged: the same reader calls the ambient inventory (so the gate is explicit-only)."""
-    from hermes_cli import kanban_db_sync as sync
-    from hermes_cli import kanban_session_activity as ksa
-    calls = []
-
-    def ambient(**kwargs):
-        calls.append('remote_links_and_origin_rows')
-        return ([{'id': 'ambient-card', 'session': 'chat', 'title': 'AMBIENT-MARKER'}], [])
-    monkeypatch.setattr(ksa, 'remote_links_and_origin_rows', ambient)
-    monkeypatch.setattr(sync, 'sync_config', lambda: {})
-    readers = api.CoreReaders()
-    try:
-        result = readers.external_capture({'chat': {'lineage': ['chat'], 'bundle': {}, 'refs': []}})
-    finally:
-        readers.release()
-    assert calls == ['remote_links_and_origin_rows']
-    assert 'AMBIENT-MARKER' in blob(result)
-
-
-def test_omitted_context_control_keeps_ambient_panel_inputs_resolution(api, worlds, monkeypatch):
-    seen = []
-    readers = api.CoreReaders()
-    monkeypatch.setattr(readers.ksc, 'load_identity', lambda: seen.append('load_identity') or (_ for _ in ()).throw(
-        RuntimeError('standalone')))
-    try:
-        out = readers.panel_inputs('chat', ['chat'])
-    finally:
-        readers.release()
-    assert seen == ['load_identity']
-    assert out['outcome_json']['marker'] == 'AMBIENT-MARKER'
 
 
 def payload_for(sessions, **extra):
@@ -498,52 +419,13 @@ def test_explicit_state_is_not_shared_between_concurrent_homes_with_tripwires(ap
     a = api.CoreReaders(home_context=ctx_for(worlds['explicit']))
     b = api.CoreReaders(home_context=ctx_for(other))
     try:
-        assert outcome_marker(a, 'chat') == 'EXPLICIT-DATA'
-        assert outcome_marker(b, 'chat') == 'OTHER-DATA'
+        assert session_title(a, 'chat') == 'EXPLICIT-DATA'
+        assert session_title(b, 'chat') == 'OTHER-DATA'
         assert a.stamps() != b.stamps()
     finally:
         a.release()
         b.release()
     assert tripwires == []
-
-
-def seed_replica_only_card(home: Path) -> str:
-    from hermes_cli import kanban_db
-    from hermes_cli.kanban_db_connect import connect
-    shadow = home / 'kanban' / 'sync-shadow' / 'default.db'
-    shadow.parent.mkdir(parents=True, exist_ok=True)
-    conn = connect(shadow)
-    try:
-        return kanban_db.create_task(conn, title='REPLICA-ONLY', session_id='chat', initial_status='running')
-    finally:
-        conn.close()
-
-
-def test_replica_card_owner_is_home_local_not_ambient(api, worlds, tripwires):
-    with tripwires.disarmed():
-        replica_id = seed_replica_only_card(worlds['explicit'])
-    readers = api.CoreReaders(home_context=ctx_for(worlds['explicit']))
-    try:
-        rec = readers.card(replica_id, 'default')
-    finally:
-        readers.release()
-    assert tripwires == []
-    assert rec['detail']['source'] == 'replica'
-    assert rec['detail']['task']['title'] == 'REPLICA-ONLY'
-    assert 'owner' in rec['detail']
-
-
-def test_live_card_is_served_even_when_a_replica_exists_for_other_cards(api, worlds, tripwires):
-    with tripwires.disarmed():
-        seed_replica_only_card(worlds['explicit'])
-    readers = api.CoreReaders(home_context=ctx_for(worlds['explicit']))
-    try:
-        rec = readers.card(worlds['task_id'], 'default')
-    finally:
-        readers.release()
-    assert tripwires == []
-    assert rec['detail']['source'] == 'live'
-    assert rec['detail']['task']['title'] == 'EXPLICIT-DATA'
 
 
 def test_every_gate_scope_is_declared_and_legacy_never_gates(api, worlds):
@@ -604,9 +486,9 @@ def test_two_homes_equal_labels_contradictory_rows(api, worlds, tripwires, tmp_p
     try:
         left = a.linked(['chat'])
         right = b.linked(['chat'])
-        from test_explicit_home_context import outcome_marker
-        assert outcome_marker(a, 'chat') == 'EXPLICIT-DATA'
-        assert outcome_marker(b, 'chat') == 'OTHER-DATA'
+        from test_explicit_home_context import session_title
+        assert session_title(a, 'chat') == 'EXPLICIT-DATA'
+        assert session_title(b, 'chat') == 'OTHER-DATA'
         assert worlds['task_id'] in blob(left)
         assert other_id in blob(right)
         assert worlds['task_id'] not in blob(right)
@@ -635,18 +517,3 @@ def test_capture_local_returns_home_card(api, worlds, tripwires):
     assert tripwires == []
     assert 'kanban.db' in part.receipt.source.canonical_path
     assert part.receipt.source.gateway == 'gw-explicit'
-
-
-def test_stale_missing_ledger_is_not_fresh_empty_success(api, worlds, tripwires, tmp_path):
-    home = tmp_path / 'tenants' / 'broken-ledger'
-    with tripwires.disarmed():
-        seed_home(home, session='chat', marker='BROKEN')
-        ledger = home / 'kanban' / 'origin-ledger.db'
-        ledger.write_bytes(b'not-a-sqlite-database')
-    readers = api.CoreReaders(home_context=ctx_for(home))
-    try:
-        with pytest.raises(Exception):
-            readers.done(['chat'])
-    finally:
-        readers.release()
-    assert tripwires == []

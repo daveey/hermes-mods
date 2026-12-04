@@ -6,11 +6,10 @@ import pytest
 from test_model import NOW, bundle, human, model, task
 
 
-def test_lane_and_panel_card_attention_sets_match():
+def test_shared_predicate_and_panel_card_attention_sets_match():
     asks = pytest.importorskip('hermes_cli.kanban_open_asks')
     if not hasattr(asks, 'needs_you'):
         pytest.skip('requires companion shared attention core')
-    from hermes_cli.kanban_lanes_flow import classify_reason, classify_step
 
     cards = [
         task(id='valid', status='blocked', block_kind='needs_input', human_request=human()),
@@ -23,8 +22,8 @@ def test_lane_and_panel_card_attention_sets_match():
         task(id='external', status='scheduled', wait={'wait_state': 'waiting'}),
         task(id='stale', status='blocked', stale=True, human_request=human()),
     ]
-    lanes = {c['id'] for c in cards if classify_reason(c, classify_step(c)) == 'you'}
+    shared = {c['id'] for c in cards if asks.needs_you(c)}
     pane = model.reduce_panel(bundle(*cards), now=NOW)
     red = {c['id'] for c in pane['sections']['needs_you']}
-    assert red == lanes == {'valid', 'triage', 'owner-step'}
-    assert pane['header']['counts']['needs_you'] == len(lanes)
+    assert red == shared == {'valid', 'triage', 'owner-step'}
+    assert pane['header']['counts']['needs_you'] == len(shared)

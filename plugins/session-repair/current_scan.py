@@ -1,0 +1,562 @@
+"""Read-only diagnoses over immutable current CP evidence, never wake authority.
+
+Wire contract: CP aef6f070 routes/cards.py:get_card; structural_state.py
+serializers/create_card_wait; leases.py:auto_unblock_dependents. Unsupported
+rules remain explicit unavailable coverage, NOT retired and NOT healthy.
+"""
+from __future__ import annotations
+from collections.abc import Mapping
+from datetime import datetime
+import math
+import time
+
+SUPPORTED = frozenset({'BS-overdue-wake', 'BS-parent-done', 'BS-stuck-run', 'BS-review-no-reviewer', 'BS-long-wait', 'BS-unexplained-wait', 'BS-no-progress'})
+PARTIAL = frozenset({'BS-long-wait', 'BS-unexplained-wait', 'BS-no-progress'})
+TERMINAL = frozenset({'done', 'archived', 'cancelled'})
+
+
+class EvidenceUnavailable(ValueError):
+    pass
+
+
+def stamp(value):
+    if not isinstance(value, str):
+        raise EvidenceUnavailable('missing canonical timestamp')
+    try:
+        dt = datetime.fromisoformat(value.replace('Z', '+00:00'))
+        if dt.tzinfo is None:
+            raise ValueError('timezone required')
+        result = dt.timestamp()
+        if not math.isfinite(result):
+            raise ValueError('finite timestamp required')
+        return result
+    except (ValueError, OverflowError) as exc:
+        raise EvidenceUnavailable('malformed canonical timestamp') from exc
+
+
+def chronology(e, now):
+    """Validate history identities/times before deriving an absence diagnosis."""
+    times = [stamp(e.card['updated_at'])]
+    # Current CP comments do not necessarily emit a card_event. Count every
+    # comment conservatively as board activity, not as semantic progress.
+    times.extend(stamp(c['created_at']) for c in e.comments)
+    ids = set()
+    for event in e.events:
+        if (type(event.get('id')) is not int or event['id'] in ids or
+                not isinstance(event.get('kind'), str) or not isinstance(event.get('payload'), Mapping)):
+            raise EvidenceUnavailable('unknown event identity or payload')
+        ids.add(event['id'])
+        times.append(stamp(event.get('created_at')))
+    runs = set()
+    for run in e.runs:
+        rid = run.get('id')
+        if not isinstance(rid, str) or not rid or rid in runs:
+            raise EvidenceUnavailable('unknown or duplicate run identity')
+        runs.add(rid)
+        times.append(stamp(run.get('started_at')))
+        if run.get('ended_at') is not None:
+            end = stamp(run['ended_at'])
+            if end < times[-1]:
+                raise EvidenceUnavailable('run end before start')
+            times.append(end)
+        if run.get('last_heartbeat_at') is not None:
+            beat = stamp(run['last_heartbeat_at'])
+            if beat < stamp(run['started_at']):
+                raise EvidenceUnavailable('heartbeat before admission')
+            times.append(beat)
+        if run.get('status') != 'running' and run.get('ended_at') is None:
+            raise EvidenceUnavailable('unterminated non-running run')
+    if any(t > now for t in times):
+        raise EvidenceUnavailable('future history')
+    return max(times)
+
+
+def clock_wait(e, now):
+    """Only the current typed clock episode, not a shell/probe backstop."""
+    if len(e.waits) != 1:
+        raise EvidenceUnavailable('clock wait requires one exact current wait')
+    w = e.waits[0]
+    if (not isinstance(w.get('id'), str) or not w['id'] or w.get('card_id') != e.card['id']
+            or w.get('state') != 'waiting' or w.get('kind') not in ('clock', 'timer')
+            or not isinstance(w.get('predicate'), Mapping) or w['predicate']):
+        raise EvidenceUnavailable('not a pure typed clock wait')
+    if any(w.get(k) is not None for k in ('target', 'target_card_id', 'repo', 'pr_number', 'git_sha', 'gh_run_id', 'probe_name')):
+        raise EvidenceUnavailable('clock carries producer targeting')
+    created, due = stamp(w.get('created_at')), stamp(w.get('wake_deadline_at'))
+    if created > now or due < created:
+        raise EvidenceUnavailable('clock chronology unavailable')
+    matching = [event for event in e.events if event['kind'] == 'card.wait_created'
+                and event['payload'].get('wait_id') == w['id']]
+    if len(matching) != 1:
+        raise EvidenceUnavailable('exact wait episode event unavailable')
+    # PostgreSQL event DEFAULT now() is transaction-start time, while the wait
+    # timestamp is sampled by Python inside that transaction. Order by exact
+    # episode ID/payload and admission fences, not unsupported cross-clock <=.
+    event = matching[0]
+    if (event['payload'].get('kind') != w['kind']
+            or stamp(event['payload'].get('wake_deadline_at')) != due
+            or stamp(event['created_at']) > now):
+        raise EvidenceUnavailable('wait event disagrees with current wait')
+    if any(stamp(r['started_at']) > stamp(event['created_at']) for r in e.runs):
+        raise EvidenceUnavailable('new admission after wait')
+    if any(x['kind'] == 'lease.claimed' and x['id'] > event['id'] for x in e.events):
+        raise EvidenceUnavailable('new lease after wait')
+    return w, due
+
+
+def producer_wait(e, now):
+    """Narrow CI/deploy backstop observation; producer state stays UNOBSERVED.
+
+    CP aef6f070 structural_state.py CiWaitSpec/DeployWaitSpec,
+    serialize_wait_row and create_card_wait. No execution of an opaque predicate,
+    no target lookup or assumption that its deadline means it completed.
+    """
+    if len(e.waits) != 1:
+        raise EvidenceUnavailable('producer wait requires one exact current wait')
+    w = e.waits[0]
+    required = {'id', 'card_id', 'state', 'kind', 'target', 'wake_deadline_at',
+                'created_at', 'predicate', 'note', 'target_card_id', 'repo', 'pr_number',
+                'git_sha', 'gh_run_id', 'probe_name'}
+    if not required <= set(w):
+        raise EvidenceUnavailable('incomplete typed producer wait')
+    if (not isinstance(w['id'], str) or not w['id'] or w['card_id'] != e.card['id']
+            or w['state'] != 'waiting' or w['kind'] not in ('ci', 'deploy')
+            or not isinstance(w['target'], str) or not w['target'].strip()
+            or not isinstance(w['predicate'], Mapping) or w['predicate']
+            or (w['note'] is not None and not isinstance(w['note'], str))):
+        raise EvidenceUnavailable('uninterpreted producer wait')
+    # Rich GitHub/card/probe contracts and polled predicates need independent
+    # ports. Refuse them, rather than use CI/deploy as a lossy generic wrapper.
+    targets = ('target_card_id', 'repo', 'pr_number', 'git_sha', 'gh_run_id', 'probe_name')
+    # GET card.waits is state_projection's WHERE state='waiting' projection,
+    # not serialize_wait_row's full result. It omits satisfaction columns.
+    # The canonical waiting state is mandatory; contradictory optional fields
+    # from a full row remain refused rather than being ignored.
+    if any(w.get(k) is not None for k in (*targets, 'satisfied_at', 'satisfied_by', 'satisfied_reason')):
+        raise EvidenceUnavailable('rich or satisfied producer wait not supported')
+    created, due = stamp(w['created_at']), stamp(w['wake_deadline_at'])
+    if created > now or due < created:
+        raise EvidenceUnavailable('producer wait chronology unavailable')
+    matching = [ev for ev in e.events if ev['kind'] == 'card.wait_created'
+                and ev['payload'].get('wait_id') == w['id']]
+    if len(matching) != 1:
+        raise EvidenceUnavailable('exact producer wait episode unavailable')
+    ev = matching[0]
+    p = ev['payload']
+    if (p.get('kind') != w['kind'] or p.get('card_status') != 'scheduled'
+            or stamp(p.get('wake_deadline_at')) != due
+            or stamp(ev['created_at']) > now
+            or any(k not in p or p[k] != w[k] for k in targets)):
+        raise EvidenceUnavailable('producer event disagrees with current wait')
+    if any(stamp(r['started_at']) > stamp(ev['created_at']) for r in e.runs):
+        raise EvidenceUnavailable('new admission after producer wait')
+    if any(x['kind'] == 'lease.claimed' and x['id'] > ev['id'] for x in e.events):
+        raise EvidenceUnavailable('new lease after producer wait')
+    return w, due
+
+
+def card_state_wait(e, now):
+    """Exact terminal card-state predicate, not prose or a guessed done target.
+
+    CP structural_state.py: CardWaitAliasSpec/CardStateWaitSpec,
+    create_card_wait and evaluate_card_state_predicate. Nonterminal/from-state
+    predicates remain uninterpreted rather than silently replaced by completion.
+    """
+    if len(e.waits) != 1:
+        raise EvidenceUnavailable('card wait requires one exact current wait')
+    w = e.waits[0]
+    required = {'id', 'card_id', 'state', 'kind', 'target', 'target_card_id',
+                'wake_deadline_at', 'created_at', 'predicate', 'note',
+                'repo', 'pr_number', 'git_sha', 'gh_run_id', 'probe_name'}
+    if not required <= set(w):
+        raise EvidenceUnavailable('incomplete typed card wait')
+    target = w['target_card_id']
+    if (not isinstance(w['id'], str) or not w['id'] or w['card_id'] != e.card['id']
+            or w['state'] != 'waiting' or w['kind'] not in ('card', 'card_state')
+            or not isinstance(target, str) or not target or target == e.card['id']
+            or w['target'] != target or not isinstance(w['predicate'], Mapping)
+            or (w['note'] is not None and not isinstance(w['note'], str))):
+        raise EvidenceUnavailable('uninterpreted card wait')
+    other_fields = ('repo', 'pr_number', 'git_sha', 'gh_run_id', 'probe_name')
+    if any(w.get(k) is not None for k in (*other_fields, 'satisfied_at', 'satisfied_by', 'satisfied_reason')):
+        raise EvidenceUnavailable('rich or satisfied card wait not supported')
+    pred = w['predicate']
+    if (set(pred) - {'card_id', 'until_statuses', 'from_statuses'}
+            or pred.get('card_id') != target or pred.get('from_statuses') not in (None, ())):
+        raise EvidenceUnavailable('card predicate not ported')
+    until = pred.get('until_statuses', ())
+    if (not isinstance(until, tuple) or any(not isinstance(s, str) or s not in TERMINAL for s in until)
+            or len(set(until)) != len(until)):
+        raise EvidenceUnavailable('nonterminal or malformed card predicate')
+    created = stamp(w['created_at'])
+    due = stamp(w['wake_deadline_at']) if w['wake_deadline_at'] is not None else None
+    if created > now or (due is not None and due < created):
+        raise EvidenceUnavailable('card wait chronology unavailable')
+    matching = [ev for ev in e.events if ev['kind'] == 'card.wait_created'
+                and ev['payload'].get('wait_id') == w['id']]
+    if len(matching) != 1:
+        raise EvidenceUnavailable('exact card wait episode unavailable')
+    ev = matching[0]
+    p = ev['payload']
+    if (p.get('kind') != w['kind'] or p.get('card_status') != 'scheduled'
+            or 'wake_deadline_at' not in p or p['wake_deadline_at'] != w['wake_deadline_at']
+            or p.get('target_card_id') != target
+            or any(k not in p or p[k] != w[k] for k in other_fields)
+            or stamp(ev['created_at']) > now):
+        raise EvidenceUnavailable('card event disagrees with current wait')
+    if any(stamp(r['started_at']) > stamp(ev['created_at']) for r in e.runs):
+        raise EvidenceUnavailable('new admission after card wait')
+    if any(x['kind'] == 'lease.claimed' and x['id'] > ev['id'] for x in e.events):
+        raise EvidenceUnavailable('new lease after card wait')
+    return w, due, frozenset(until) if until else TERMINAL
+
+
+def projection_only_metadata(e, now):
+    """Check typed clock or narrow CI/deploy metadata, never prose.
+
+    Do not allowlist arbitrary fields or ignore legacy spend/containment markers.
+    Rich targets and predicates need separate rule-specific current ports.
+    """
+    meta = e.card['metadata']
+    if meta.get('aurora_native', True) is not True:
+        return False
+    extra = set(meta) - {'aurora_native'}
+    if not extra:
+        return True
+    card_wait = len(e.waits) == 1 and e.waits[0].get('kind') in ('card', 'card_state')
+    allowed = {'scheduled_until', 'schedule_reason', 'wait'} | ({'wake_on_card'} if card_wait else set())
+    if not extra <= allowed:
+        return False
+    if card_wait:
+        w, due, _ = card_state_wait(e, now)
+        if meta.get('wake_on_card') != w['predicate']:
+            return False
+    else:
+        w, due = (producer_wait(e, now) if len(e.waits) == 1 and
+                  e.waits[0].get('kind') in ('ci', 'deploy') else clock_wait(e, now))
+    if 'scheduled_until' in meta and (due is None or stamp(meta['scheduled_until']) != due):
+        return False
+    if 'schedule_reason' in meta and meta['schedule_reason'] != w.get('note'):
+        return False
+    expected = {'kind': 'clock' if w['kind'] in ('clock', 'timer') else w['kind']}
+    if w.get('target'):
+        expected['target'] = w['target']
+    return 'wait' not in meta or meta['wait'] == expected
+
+
+def refusal(e, now, *, running=False):
+    why = e.refusal(now)
+    if why in (None, 'execution_owned') and not projection_only_metadata(e, now):
+        return 'metadata_uninterpreted'
+    if why == 'metadata_uninterpreted' and projection_only_metadata(e, now):
+        # e.refusal checks metadata before decision and execution; retain those
+        # later checks explicitly, not just the first reported refusal.
+        if e.card.get('blocking_question') or e.card.get('blocking_choices'):
+            return 'decision'
+        if e.card.get('current_run_id') or e.card.get('lease_owner'):
+            return None if running else 'execution_owned'
+        return None
+    if why == 'execution_owned' and running:
+        return None
+    return why
+
+
+def finding(e, rule, variant, summary, details):
+    return {'id': rule, 'card': e.card['id'], 'board': 'default', 'chat': e.owning_session_id,
+            'title': str(e.card.get('title') or e.card['id']), 'summary': summary,
+            'variant': variant, 'area': 'hermes', 'fingerprint': rule + ':default/' + e.card['id'],
+            'evidence': {'source': 'canonical_cp', 'version': e.card['version'],
+                         'observed_at': e.observed_at, 'owning_session_id': e.owning_session_id,
+                         **details},
+            'fix': {'kind': 'card', 'action': 'investigate the canonical source and its dispatcher; do not release or reclaim from this observation',
+                    'commands': [], 'why': 'read evidence is not atomic execution, wake or hold-release authority'}}
+
+
+def unexplained_block(e, now, last):
+    """Observe an unheld dependency block with no canonical prerequisites.
+
+    CP normalizes a null blocked-card kind to human/dependency. It does NOT
+    expose whether projected human custody originally had a null kind. Never
+    reinterpret that projected human block as unowned or repair its ask here.
+    Only an explicit dependency block with a complete, empty dependency history
+    can produce this manual orphan diagnosis; it is not promotion authority.
+    """
+    if e.card['block_kind'] != 'dependency':
+        return [], 'block_kind_owned_or_uninterpreted'
+    if e.card.get('lease_expires_at') is not None:
+        return [], 'lease_snapshot_unowned'
+    if e.dependencies:
+        return [], 'dependency_workflow'
+    if 'last_error' not in e.card or 'blocked_at' not in e.card:
+        raise EvidenceUnavailable('incomplete canonical block reason projection')
+    reason = e.card['last_error']
+    if reason is not None and not isinstance(reason, str):
+        raise EvidenceUnavailable('malformed canonical block error')
+    blocked_at = stamp(e.card['blocked_at'])
+    if blocked_at > now:
+        raise EvidenceUnavailable('future canonical block')
+    if reason is not None and reason.strip():
+        return [], None
+    # Every subsequent event/run/heartbeat/end and card update resets the
+    # observation grace. A long live run is not time spent waiting after it.
+    waiting = now - max(blocked_at, last)
+    if waiting < 1800:
+        return [], None
+    return [finding(e, 'BS-unexplained-wait', 'orphan_dependency',
+                    'canonical dependency block has no prerequisites or reason; investigate without releasing it',
+                    {'blocked_at': e.card['blocked_at'], 'waiting_s': waiting})], None
+
+
+def runtime_visibility(e, run, now):
+    """Manual board-report visibility gap on an exact currently live run.
+
+    CP heartbeat_run advances card.updated_at even for automatic heartbeats.
+    It does not append an ordinary heartbeat card_event. Do not anchor to that
+    mutable timestamp, a previous snapshot, or another run's liveness. Treat
+    ALL events/comments as reports (not verified semantic progress); richer
+    session predictions and noise classification remain explicitly unavailable.
+    """
+    beat = stamp(run.get('last_heartbeat_at'))
+    if beat != stamp(e.card.get('last_heartbeat_at')):
+        return [], 'heartbeat_snapshot_changed'
+    if not 0 <= now - beat <= 300 or stamp(run['lease_expires_at']) <= now:
+        return [], 'runtime_liveness_unavailable'
+    anchor = max([stamp(run['started_at']),
+                  *(stamp(ev['created_at']) for ev in e.events),
+                  *(stamp(c['created_at']) for c in e.comments)])
+    updated = stamp(e.card['updated_at'])
+    if updated != beat:
+        # A card mutation not explained by this exact heartbeat is visible
+        # activity too; ignoring it could manufacture silence.
+        anchor = max(anchor, updated)
+    silent = now - anchor
+    if silent < 4 * 3600:
+        return [], None
+    return [finding(e, 'BS-no-progress', 'runtime_unverified',
+                    'no canonical board report for four hours; runtime progress unknown',
+                    {'run_id': run['id'], 'worker_id': run['worker_id'],
+                     'runtime_live': True, 'runtime_progress': 'unknown',
+                     'board_silent_s': silent, 'last_board_report_at': anchor,
+                     'last_heartbeat_at': run['last_heartbeat_at'],
+                     'lease_expires_at': run['lease_expires_at']})], None
+
+
+def diagnose(e, source, wanted, now, *, clock=None):
+    status = e.card['status']
+    relevant = ({'scheduled': {'BS-overdue-wake', 'BS-long-wait', 'BS-parent-done'}, 'todo': {'BS-parent-done'},
+                 'blocked': {'BS-parent-done', 'BS-unexplained-wait'}, 'running': {'BS-stuck-run', 'BS-no-progress'},
+                 'review': {'BS-review-no-reviewer'}}.get(status, set()) & wanted)
+    if not relevant:
+        return [], None
+    why = refusal(e, now, running=status == 'running')
+    if why:
+        return [], why
+    last = chronology(e, now)
+    live = [r for r in e.runs if r.get('status') == 'running']
+    if status != 'running' and live:
+        return [], 'history_execution_owned'
+    if status == 'scheduled':
+        if len(e.waits) == 1 and e.waits[0].get('kind') in ('card', 'card_state'):
+            if 'BS-parent-done' not in relevant:
+                return [], None
+            w, _, until = card_state_wait(e, now)
+            if e.card.get('lease_expires_at') is not None:
+                return [], 'lease_snapshot_unowned'
+            target = source.detail(w['target_card_id'])
+            if target is None:
+                return [], 'target_source_unavailable'
+            # The target was observed after the caller sampled `now`. A real
+            # moving clock must not classify that fresh read as future evidence.
+            now = clock() if clock is not None else now
+            if refusal(e, now):
+                return [], 'waiter_stale_after_target_read'
+            if target.refusal(now) is not None:
+                return [], 'target_guarded'
+            target_last = chronology(target, now)
+            if any(r.get('status') == 'running' for r in target.runs) or target.waits:
+                return [], 'target_execution_or_wait_owned'
+            if target.card['status'] not in until:
+                return [], None
+            completed = stamp(target.card.get('completed_at'))
+            if completed > now:
+                raise EvidenceUnavailable('future target completion')
+            # A just-created wait on an old terminal target gets its own grace;
+            # age from another park or pre-admission display is never inherited.
+            since = now - max(completed, stamp(w['created_at']), last, target_last)
+            if since < 600:
+                return [], None
+            return [finding(e, 'BS-parent-done', 'awaited_done',
+                            'typed card condition is terminal but its exact wait remains unsatisfied',
+                            {'wait_id': w['id'], 'awaited': w['target_card_id'],
+                             'target_status': target.card['status'], 'target_version': target.card['version'],
+                             'since_satisfied_s': since})], None
+        if len(e.waits) == 1 and e.waits[0].get('kind') in ('ci', 'deploy'):
+            if 'BS-long-wait' not in relevant:
+                return [], None
+            w, due = producer_wait(e, now)
+            if e.card.get('lease_expires_at') is not None:
+                return [], 'lease_snapshot_unowned'
+            if now - due < 1800 or now - last < 2700:
+                return [], None
+            return [finding(e, 'BS-long-wait', 'producer_backstop_overdue',
+                            'typed producer backstop passed; inspect the producer without satisfying its wait',
+                            {'wait_id': w['id'], 'wait_kind': w['kind'], 'target': w['target'],
+                             'deadline_at': w['wake_deadline_at'], 'overdue_s': now - due,
+                             'quiet_s': now - last, 'producer_state': 'unobserved'})], None
+        if 'BS-overdue-wake' not in relevant:
+            if len(e.waits) == 1 and e.waits[0].get('kind') in ('clock', 'timer'):
+                return [], None
+            raise EvidenceUnavailable('current producer wait kind not ported')
+        w, due = clock_wait(e, now)
+        if now - due < 1800:
+            return [], None
+        return [finding(e, 'BS-overdue-wake', 'clock_overdue', 'typed clock deadline passed without a wake',
+                        {'wait_id': w['id'], 'deadline_at': w['wake_deadline_at'], 'overdue_s': now - due})], None
+    if e.waits:
+        return [], 'wait_present'
+    if status == 'blocked' and 'BS-unexplained-wait' in relevant:
+        # A real dependency history belongs to parent promotion, not to the
+        # orphan diagnostic; selecting one rule must not emit another rule.
+        if not e.dependencies or e.card['block_kind'] != 'dependency':
+            return unexplained_block(e, now, last)
+        if 'BS-parent-done' not in relevant:
+            return [], 'dependency_workflow'
+    if status == 'review':
+        if now - last < 3600:
+            return [], None
+        return [finding(e, 'BS-review-no-reviewer', 'idle_manual_review', 'review has no current or unterminated run',
+                        {'idle_s': now - last})], None
+    if status == 'running':
+        rid = e.card.get('current_run_id')
+        if not isinstance(rid, str) or len(live) != 1 or live[0]['id'] != rid:
+            return [], 'current_run_unavailable'
+        run = live[0]
+        if (run.get('ended_at') is not None or not isinstance(run.get('worker_id'), str)
+                or not run['worker_id'] or run['worker_id'] != e.card.get('lease_owner')):
+            return [], 'run_custody_mismatch'
+        expiry = stamp(e.card.get('lease_expires_at'))
+        if expiry != stamp(run.get('lease_expires_at')):
+            return [], 'lease_snapshot_changed'
+        if 'BS-stuck-run' not in relevant:
+            return runtime_visibility(e, run, now)
+        if now - expiry <= 300 and now - last <= 3600:
+            return runtime_visibility(e, run, now) if 'BS-no-progress' in relevant else ([], None)
+        return [finding(e, 'BS-stuck-run', 'lease_expired' if now - expiry > 300 else 'quiet',
+                        'current run needs worker investigation, not automatic reclamation',
+                        {'run_id': rid, 'worker_id': run['worker_id'], 'quiet_s': now - last,
+                         'lease_expires_at': run['lease_expires_at']})], None
+    if 'BS-parent-done' not in relevant:
+        return [], 'dependency_workflow' if status == 'blocked' else None
+    if status == 'blocked' and e.card.get('block_kind') != 'dependency':
+        return [], 'non_dependency_block'
+    if not e.dependencies:
+        return [], None
+    completed, parents = [], []
+    for dep in e.dependencies:
+        other = source.detail(dep)
+        if other is None:
+            return [], 'dependency_source_unavailable'
+        now = clock() if clock is not None else now
+        if refusal(e, now):
+            return [], 'dependent_stale_after_parent_read'
+        parents.append(other)
+        if any(parent.refusal(now) is not None for parent in parents):
+            return [], 'dependency_guarded'
+        activity = chronology(other, now)
+        if other.card['status'] not in TERMINAL:
+            return [], None
+        completion = stamp(other.card.get('completed_at'))
+        if completion > now:
+            raise EvidenceUnavailable('future prerequisite completion')
+        completed.append(max(completion, activity))
+    since = now - max(*completed, last)
+    if since < 600:
+        return [], None
+    return [finding(e, 'BS-parent-done', 'all_terminal', 'all canonical prerequisites finished but promotion did not occur',
+                    {'dependencies': list(e.dependencies), 'since_last_parent_s': since})], None
+
+
+def scan(source_module, rules, retired_paths, *, source=None, target=None, client=None, now=None, clock=None):
+    clock = (time.time if clock is None else clock) if now is None else lambda: now
+    scanned_at = clock()
+    start = time.monotonic()
+    wanted = set(rules)
+    errors, findings, refusals = [], [], {}
+    unsupported = wanted - SUPPORTED - {'BS-quiet-chat'}
+    coverage = {r: ('retired' if r == 'BS-quiet-chat' else 'partial' if r in PARTIAL
+                    else 'supported' if r in SUPPORTED else 'unavailable') for r in wanted}
+    if 'BS-long-wait' in wanted:
+        errors.append({'where': 'BS-long-wait', 'error':
+                       'only unpolled CI/deploy backstop diagnostics ported; rich targets, predicates and producer liveness unavailable'})
+    if 'BS-unexplained-wait' in wanted:
+        errors.append({'where': 'BS-unexplained-wait', 'error':
+                       'partial: only reasonless unheld orphan dependency blocks ported; projected-human, triage, ask repair and agent-owned hold diagnoses unavailable'})
+    if 'BS-no-progress' in wanted:
+        errors.append({'where': 'BS-no-progress', 'error':
+                       'partial: only exact live-run board-report visibility ported; semantic chat progress, snapshot predictions, noise classification and non-running observations unavailable'})
+    for r in sorted(unsupported):
+        errors.append({'where': r, 'error': 'current-source rule port incomplete; no legacy source or authority fallback'})
+    cards, chats = 0, set()
+    acquisition_complete = False
+
+    def acquire(src):
+        nonlocal cards, acquisition_complete
+        rows = src.load()
+        if not src.complete:
+            errors.extend(src.errors)
+            if not src.errors:
+                errors.append({'where': 'canonical inventory', 'error': 'incomplete acquisition'})
+            return
+        for initial in rows:
+            if initial.card['status'] in TERMINAL:
+                continue
+            cards += 1
+            chats.add(initial.owning_session_id)
+            if str(initial.card.get('idempotency_key') or '').startswith('session-repair:'):
+                continue
+            if initial.card['status'] not in ('scheduled', 'todo', 'blocked', 'running', 'review'):
+                continue
+            e = src.detail(initial.card['id'])
+            if e is None:
+                continue
+            try:
+                found, why = diagnose(e, src, wanted, clock(), clock=clock)
+                findings.extend(found)
+                if why:
+                    refusals[e.card['id']] = why
+            except EvidenceUnavailable as exc:
+                errors.append({'where': 'canonical rule ' + initial.card['id'], 'error': str(exc)})
+        errors.extend(src.errors)
+        acquisition_complete = src.complete and not src.errors
+
+    try:
+        if source is not None:
+            acquire(source)
+        else:
+            with source_module.open_canonical_sources(target, client=client, clock=clock) as src:
+                acquire(src)
+    except Exception as exc:
+        acquisition_complete = False
+        # Visible failure, never an empty healthy scan or a SQLite board fallback.
+        errors.append({'where': 'canonical source', 'error': type(exc).__name__ + ': source unavailable'})
+    if not acquisition_complete:
+        # A qualified first card cannot survive loss of custody/completeness on
+        # a later read. Report observed source coverage, not code capability.
+        # Retired paths stay retired; source absence never un-retires them.
+        findings.clear()
+        for r in wanted & SUPPORTED:
+            coverage[r] = 'unavailable'
+    finished_at = clock()
+    fresh = []
+    for f in findings:
+        age = finished_at - f['evidence']['observed_at']
+        if not math.isfinite(age) or not 0 <= age <= 30:
+            errors.append({'where': 'canonical finding ' + f['card'], 'error': 'source stale before scan completion'})
+        else:
+            fresh.append(f)
+    return {'source': 'canonical_cp', 'scanned_at': scanned_at, 'finished_at': finished_at,
+            'duration_s': round(time.monotonic() - start, 3),
+            'chats': len(chats), 'cards': cards, 'findings': fresh,
+            'errors': errors[:50], 'error_count': len(errors), 'coverage': coverage,
+            'refusals': refusals, 'retired_paths': dict(retired_paths), 'truncated_chats': 0,
+            'excluded_chats': [], 'progress': {}, '_progress_snapshots': {}}
