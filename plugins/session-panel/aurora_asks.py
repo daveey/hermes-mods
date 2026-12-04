@@ -535,6 +535,7 @@ _HANDSON_HOLD_KINDS = frozenset({'human_physical_step', 'capability_tcc', 'auth_
 _ATTENTION_PASSTHROUGH_KEYS = (
     'category',
     'archetype_label',
+    'ask_source',
     'origin',
     'impact',
     'is_extension_recommended',
@@ -543,6 +544,42 @@ _ATTENTION_PASSTHROUGH_KEYS = (
     'step_list',
     'action_question',
 )
+
+
+def _derive_ask_source(ask: Mapping[str, Any], ctx_obj: Mapping[str, Any]) -> str:
+    """Classify who produced an Attention Inbox ask: ``vetter``, ``system``, or ``worker``."""
+    explicit = _str(ask.get('ask_source') or ctx_obj.get('ask_source') or '').strip().lower()
+    if explicit in ('vetter', 'system', 'worker'):
+        return explicit
+
+    ask_id = _str(ask.get('ask_id') or ask.get('id') or '').strip()
+    ask_kind = _str(ask.get('ask_kind') or '').strip().lower()
+    esc_cat = _str(ctx_obj.get('escalation_category') or '').strip().lower()
+    if (
+        _str(ctx_obj.get('vetter_rationale') or '').strip()
+        or esc_cat in ('vetter_fallback', 'vetter_recalled', 'loop_escalation', 'spend_over_threshold')
+    ):
+        return 'vetter'
+
+    card_obj = ask.get('card') if isinstance(ask.get('card'), Mapping) else {}
+    holds = card_obj.get('active_holds') or card_obj.get('holds') or ask.get('active_holds') or []
+    hold_creators = [
+        _str(h.get('created_by') or '').strip().lower()
+        for h in holds
+        if isinstance(h, Mapping) and h.get('created_by')
+    ]
+    if any(c.startswith(('vetter', 'system:vetter')) for c in hold_creators):
+        return 'vetter'
+
+    if (
+        bool(ctx_obj.get('materialized'))
+        or ask_kind == 'turn_failed'
+        or ask_id.startswith(('turn_failed:', 'stuck:'))
+        or any(c.startswith(('system:', 'control-plane:')) for c in hold_creators)
+    ):
+        return 'system'
+
+    return 'worker'
 
 
 def _str(val: Any) -> str:
@@ -971,6 +1008,8 @@ def normalize_attention_ask(ask: Mapping[str, Any]) -> dict[str, Any]:
     step_list = explicit_steps if explicit_steps else parsed_steps
     if_skipped = _clean_ask_text(ask.get('if_skipped') or ask.get('archive_effect') or 'Card remains parked waiting on your input.')
 
+    ask_source = _derive_ask_source(ask, ctx_obj)
+
     out = dict(ask)
     out.update({
         'attention_normalized': True,
@@ -978,6 +1017,7 @@ def normalize_attention_ask(ask: Mapping[str, Any]) -> dict[str, Any]:
         'card_id': card_id,
         'category': category,
         'archetype_label': archetype_label,
+        'ask_source': ask_source,
         'origin': origin,
         'impact': impact,
         'unblocks_count': unblocks_count,
