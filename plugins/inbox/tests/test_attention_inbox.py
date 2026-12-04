@@ -749,3 +749,79 @@ def test_normalize_attention_ask_and_get_items_canonical_fields(inbox_env, monke
     assert asks_out[0]["recommendation"]["action"] == "open_nuance"
     assert asks_out[1]["category"] == "handson"
 
+
+def test_aurora_discuss_and_peek_fetch_latest_window_past_tool_rows(inbox_env, monkeypatch):
+    """Tool-heavy Aurora discussion turns (>40 tool/tool_call rows) must still return user + final assistant reply."""
+    home, *_ = inbox_env
+    inbox = store_mod.Inbox(home)
+    sid = "20261204_175958_toolheavy"
+    raw_rows = [
+        {"id": 1, "role": "assistant", "content": f"{store_mod.DISCUSS_SEED_PREFIX}\nSeed brief", "created_at": 100},
+        {"id": 2, "role": "user", "content": "EchoEar had no return audio", "created_at": 101},
+    ]
+    next_id = 3
+    for i in range(40):
+        raw_rows.append({"id": next_id, "role": "assistant", "content": "", "tool_calls": [{"name": "terminal"}], "created_at": 102 + i})
+        next_id += 1
+        raw_rows.append({"id": next_id, "role": "tool", "content": f"tool output {i}", "created_at": 102 + i})
+        next_id += 1
+    raw_rows.append({"id": next_id, "role": "assistant", "content": "All three steps are done.", "created_at": 200})
+
+    calls = []
+
+    class FakeAuroraClient:
+        def get_session_state(self, req_sid, include_lineage=False):
+            assert req_sid == sid
+            return {"session": {"id": sid, "cwd": "/home/ubuntu/code/babybear", "active_turn_state": "idle", "archived": False}}
+
+        def _request(self, method, path, query=None, **kwargs):
+            calls.append((method, path, dict(query or {})))
+            order = (query or {}).get("order", "oldest")
+            lim = int((query or {}).get("limit") or 200)
+            sliced = raw_rows[-lim:] if order == "latest" else raw_rows[:lim]
+            return {"session_id": sid, "messages": sliced}
+
+    class StubAsks:
+        @staticmethod
+        def is_configured(home=None):
+            return True
+
+        @staticmethod
+        def default_client(home=None):
+            return FakeAuroraClient()
+
+    monkeypatch.setenv("HERMES_INBOX_ENABLE_AURORA_IN_TESTS", "1")
+    monkeypatch.setattr(api_mod, "_store", lambda: store_mod)
+    monkeypatch.setattr(api_mod, "_aurora_asks", lambda: StubAsks)
+
+    # 1. _aurora_remote_session_reader with limit=40 uses order=latest and large raw budget
+    remote = api_mod._aurora_remote_session_reader(home, sid, limit=40)
+    assert remote is not None and remote["exists"] is True
+    assert calls[-1][2]["order"] == "latest"
+    assert calls[-1][2]["limit"] >= 200
+    formatted, stats = inbox._format_discussion_messages_with_stats(remote["messages"], limit=40)
+    assert [m["role"] for m in formatted] == ["user", "assistant"]
+    assert formatted[0]["content"] == "EchoEar had no return audio"
+    assert formatted[1]["content"] == "All three steps are done."
+    assert stats["assistant_count"] == 1
+
+    # 2. _aurora_remote_session_reader with limit=0 skips /messages while returning cwd
+    before = len(calls)
+    cwd_only = api_mod._aurora_remote_session_reader(home, sid, limit=0)
+    assert cwd_only["cwd"] == "/home/ubuntu/code/babybear"
+    assert cwd_only["messages"] == []
+    assert len(calls) == before
+
+    # 3. GET /peek fetches latest window and filters out empty tool-call assistant rows
+    app = FastAPI()
+    app.include_router(api_mod.router)
+    client = TestClient(app)
+    peek_resp = client.get("/peek", params={"session": sid})
+    assert peek_resp.status_code == 200
+    peek_msgs = peek_resp.json()["messages"]
+    assert calls[-1][2]["order"] == "latest"
+    assert calls[-1][2]["limit"] >= 100
+    assert [m["role"] for m in peek_msgs] == ["assistant", "user", "assistant"]
+    assert peek_msgs[-1]["content"] == "All three steps are done."
+
+
