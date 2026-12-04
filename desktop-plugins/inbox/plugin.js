@@ -6772,11 +6772,12 @@ export function ProjectInboxRowMarker(props) {
   return jsx('span', { 'data-project-inbox-row': sid, style: { display: 'none' } })
 }
 
-export function syncProjectHeaderPills(store) {
+export function syncProjectHeaderPills(store, opts = {}) {
   if (typeof document === 'undefined' || typeof MutationObserver === 'undefined' || !document.body) {
     return () => {}
   }
 
+  const debounceMs = Number.isFinite(Number(opts.debounceMs)) ? Math.max(0, Number(opts.debounceMs)) : 120
   const normalizeName = v => str(v).trim().replace(/^.*\//, '').toLowerCase()
   const setAttrIfChanged = (el, name, val) => {
     if (el.getAttribute?.(name) !== val) el.setAttribute?.(name, val)
@@ -6785,8 +6786,45 @@ export function syncProjectHeaderPills(store) {
     if (el.hasAttribute?.(name)) el.removeAttribute?.(name)
   }
 
+  const findObserveRoot = () => {
+    const firstHeader = document.querySelector?.('[data-sessions-project]')
+    if (firstHeader && typeof firstHeader.closest === 'function') {
+      const container = firstHeader.closest('aside, nav, [data-sidebar], [data-slot="sidebar"], [data-pane="sidebar"]')
+      if (container) return container
+    }
+    return document.body
+  }
+
+  const isIrrelevantMutation = rec => {
+    if (!rec) return false
+    if (rec.type === 'childList' && (!rec.addedNodes?.length && !rec.removedNodes?.length)) return true
+    const t = rec.target
+    if (t && typeof t.closest === 'function') {
+      if (t.closest('[data-slot="horizontal-mail-drawer"], [data-slot="loops-page"], [data-slot="chat-panel"], [data-chat-messages], pre, code')) {
+        return true
+      }
+    }
+    return false
+  }
+
   let observer = null
+  let observedRoot = null
   let disposed = false
+  let debounceTimer = null
+
+  const attachPillHandler = btn => {
+    btn.onclick = e => {
+      e?.preventDefault?.()
+      e?.stopPropagation?.()
+      const lane = btn.getAttribute?.('data-lane')
+      if (lane) {
+        store.openLoopDetail?.(lane, 'progress')
+        return
+      }
+      const rp = btn.getAttribute?.('data-repo-path')
+      if (rp) store.openLoopSetup?.(rp)
+    }
+  }
 
   const applyPills = () => {
     if (disposed) return
@@ -6833,7 +6871,10 @@ export function syncProjectHeaderPills(store) {
         }
 
         const btn = existing || document.createElement('button')
-        if (!existing) btn.type = 'button'
+        if (!existing) {
+          btn.type = 'button'
+          attachPillHandler(btn)
+        }
         setAttrIfChanged(btn, 'data-slot', 'project-loop-pill')
         setAttrIfChanged(btn, 'data-row-actions', '')
         if (matchedLoop) {
@@ -6848,11 +6889,6 @@ export function syncProjectHeaderPills(store) {
           removeAttrIfPresent(btn, 'data-repo-path')
           if (btn.title !== nextTitle) btn.title = nextTitle
           if (btn.textContent !== nextText) btn.textContent = nextText
-          btn.onclick = e => {
-            e?.preventDefault?.()
-            e?.stopPropagation?.()
-            store.openLoopDetail?.(matchedLoop.lane, 'progress')
-          }
         } else {
           const rp = str(matchedUnconf.repo_path || matchedUnconf.path || labelText)
           const nextTitle = `Set up Repo Loop for ${labelText}`
@@ -6861,23 +6897,19 @@ export function syncProjectHeaderPills(store) {
           removeAttrIfPresent(btn, 'data-lane')
           if (btn.title !== nextTitle) btn.title = nextTitle
           if (btn.textContent !== nextText) btn.textContent = nextText
-          btn.onclick = e => {
-            e?.preventDefault?.()
-            e?.stopPropagation?.()
-            store.openLoopSetup?.(rp)
-          }
         }
         if (!existing) hdr.appendChild(btn)
       }
     } finally {
       if (!disposed && observer && document.body) {
-        try { observer.observe(document.body, { childList: true, subtree: true }) } catch {}
+        observedRoot = findObserveRoot()
+        try { observer.observe(observedRoot, { childList: true, subtree: true }) } catch {}
       }
     }
   }
 
   let scheduled = false
-  const scheduleApply = () => {
+  const scheduleImmediate = () => {
     if (scheduled || disposed) return
     scheduled = true
     const run = () => {
@@ -6888,13 +6920,32 @@ export function syncProjectHeaderPills(store) {
     else setTimeout(run, 0)
   }
 
-  observer = new MutationObserver(scheduleApply)
-  const unsubLoops = store.$loopsData?.listen?.(scheduleApply)
-  const unsubLayout = store.$layoutMode?.listen?.(scheduleApply)
+  const onMutations = records => {
+    if (disposed) return
+    if (Array.isArray(records) && records.length > 0 && records.every(isIrrelevantMutation)) return
+    if (debounceMs <= 0) {
+      scheduleImmediate()
+      return
+    }
+    if (debounceTimer) return
+    debounceTimer = setTimeout(() => {
+      debounceTimer = null
+      if (!disposed) try { applyPills() } catch {}
+    }, debounceMs)
+    debounceTimer.unref?.()
+  }
+
+  observer = new MutationObserver(onMutations)
+  const unsubLoops = store.$loopsData?.listen?.(scheduleImmediate)
+  const unsubLayout = store.$layoutMode?.listen?.(scheduleImmediate)
   applyPills()
 
   return () => {
     disposed = true
+    if (debounceTimer) {
+      clearTimeout(debounceTimer)
+      debounceTimer = null
+    }
     try { observer?.disconnect?.() } catch {}
     try { unsubLoops?.() } catch {}
     try { unsubLayout?.() } catch {}

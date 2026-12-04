@@ -88,9 +88,10 @@ const WARN_PCT = 80
 const ACTIVE_MS = 10 * 60_000
 
 const CSS = `
-@keyframes hermes-au-pulse { 0%,100% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--au-c) 70%, transparent) } 50% { box-shadow: 0 0 0 3px color-mix(in srgb, var(--au-c) 0%, transparent) } }
+@keyframes hermes-au-pulse { 0% { transform: scale(1); opacity: .7 } 50% { transform: scale(1.65); opacity: 0 } 100% { transform: scale(1); opacity: 0 } }
 .hermes-au-dot { position: relative }
-.hermes-au-dot[data-mark='active'] { animation: hermes-au-pulse 1.8s ease-in-out infinite; outline: 1.5px solid var(--au-c); outline-offset: 1px }
+.hermes-au-dot[data-mark='active'] { outline: 1.5px solid var(--au-c); outline-offset: 1px }
+.hermes-au-dot[data-mark='active']::after { content: ''; position: absolute; inset: 0; border-radius: inherit; border: 1.5px solid var(--au-c); pointer-events: none; will-change: transform, opacity; animation: hermes-au-pulse 1.8s ease-in-out infinite }
 .hermes-au-dot[data-mark='last'] { outline: 1.5px solid currentColor; outline-offset: 1px; opacity: .95 }
 .hermes-au-row { width: 100%; text-align: left; border: 1px solid transparent; border-radius: 4px; padding: 5px 3px; background: transparent; color: inherit; cursor: pointer }
 .hermes-au-row:hover { background: var(--chrome-action-hover) }
@@ -130,7 +131,7 @@ const CSS = `
 .hermes-au-fc tbody tr { cursor: pointer }
 .hermes-au-fc button { all: unset; cursor: pointer; font-weight: 600 }
 .hermes-au-fc button:focus-visible { outline: 2px solid var(--ui-accent); outline-offset: 1px }
-@media (prefers-reduced-motion: reduce) { .hermes-au-dot[data-mark='active'] { animation: none } }
+@media (prefers-reduced-motion: reduce) { .hermes-au-dot[data-mark='active']::after { animation: none; opacity: 0 } }
 `
 
 const PROVIDERS = [
