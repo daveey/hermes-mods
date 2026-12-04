@@ -412,6 +412,29 @@ class PendingStore:
                 (*key, model)).rowcount
             return bool(changed)
 
+    def reject_runtime(self, profile, runtime_id):
+        """Reject pending routes for one runtime, on either storage backend.
+
+        The session key is JSON text, not a PostgreSQL JSON column. Decode it
+        here rather than sending SQLite JSON1 syntax through the CP bridge.
+        Hold the same write transaction as CAS/consume while reading and rejecting
+        exact keys, so a concurrent replacement cannot escape invalidation.
+        """
+        import json
+        from contextlib import closing
+        with closing(self._connection()) as db, db:
+            db.execute('BEGIN IMMEDIATE')
+            rows = db.execute("SELECT session, provider FROM selection "
+                              "WHERE profile=? AND state='pending'", (profile,)).fetchall()
+            changed = 0
+            for session, provider in rows:
+                identity = json.loads(session)
+                if isinstance(identity, list) and identity and identity[0] == runtime_id:
+                    changed += db.execute("UPDATE selection SET state='rejected', revision=revision+1 "
+                        "WHERE profile=? AND session=? AND provider=? AND state='pending'",
+                        (profile, session, provider)).rowcount
+            return bool(changed)
+
     def reject_pending(self, key):
         """Terminally reject this key's queued choice (visible on the next read)."""
         from contextlib import closing
@@ -1329,15 +1352,11 @@ class ExecutionIntegration:
             finally:
                 after = tuple(getattr(agent, k, '') for k in ('provider', 'model', 'base_url'))
                 path = Path(home) / 'account_usage_selection.sqlite3'
-                if runtime_id is not None and before != after and path.exists():
+                if runtime_id is not None and before != after:
                     # Rejection only, never infer a new dispatch owner. This also
                     # works while pending_model_switch makes dispatch ineligible.
-                    from contextlib import closing
-                    store = PendingStore(path)
-                    with closing(store._connection()) as db, db:
-                        db.execute("UPDATE selection SET state='rejected', revision=revision+1 "
-                            "WHERE profile=? AND json_extract(session, '$[0]')=? AND state='pending'",
-                            (home, runtime_id))
+                    # A retired SQLite pathname says nothing about CP intent.
+                    PendingStore(path).reject_runtime(home, runtime_id)
         return switch
 
     def terminal_wrapper(self, original):
@@ -1472,7 +1491,7 @@ class ExecutionIntegration:
             # would fail-closed every turn of every chat with nothing queued.
             path = Path(self.home) / 'account_usage_selection.sqlite3'
             try:
-                queued = path.exists() and PendingStore(path).has_pending(self.home)
+                queued = PendingStore(path).has_pending(self.home)
             except Exception:
                 queued = True
             if not queued:
@@ -1590,7 +1609,7 @@ class SelectionService:
         except LeaseMissing as exc:  # ownership refusals from owner resolution only, never from _consume
             from pathlib import Path
             path = Path(self.home) / 'account_usage_selection.sqlite3'
-            if path.exists() and PendingStore(path).has_pending(self.home):
+            if PendingStore(path).has_pending(self.home):
                 raise  # a chosen account must never be silently ignored
             import logging
             logging.getLogger(__name__).warning(
