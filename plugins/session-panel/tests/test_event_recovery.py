@@ -37,15 +37,11 @@ def lineage_feed(tmp_path, rows):
     """Real SQLite lineage and the production stamp/lineage readers; everything else controlled."""
     api = api_module()
     path = tmp_path / 'state.db'
+    from test_core_readers import seed_sessions
+    seed_sessions(tmp_path, dict(rows))
     c = sqlite3.connect(path)
     c.row_factory = sqlite3.Row
-    c.execute('create table sessions(id text, parent_session_id text, outcome_json text)')
-    c.executemany('insert into sessions values (?,?,NULL)', rows)
-    c.commit()
-    cr = object.__new__(api.CoreReaders)
-    cr._local = threading.local()
-    cr.state_db = lambda: path
-    cr.conn = lambda p: c if p == path else None
+    cr = api.CoreReaders(state_db=path)
     r = Readers()
     r.lineage = lambda s: api.CoreReaders.lineage(cr, s)
     r.panel_stamps = cr.panel_stamps
@@ -56,7 +52,7 @@ def lineage_feed(tmp_path, rows):
     f.watch(['S1'])
     f.tick()
     # Prime the held lineage's stamps with a write that changes none of them.
-    c.execute("insert into sessions values ('unrelated', NULL, NULL)")
+    c.execute("insert into sessions(id,source,started_at) values ('unrelated', 'desktop', 1)")
     c.commit()
     r.stamp += 1
     f.tick()
@@ -103,7 +99,7 @@ def test_unrelated_state_writes_never_rehydrate_an_unchanged_lineage(tmp_path):
     f, r, c, t = lineage_feed(tmp_path, [('S1', 'P'), ('P', None)])
     held = f.bundles['S1']['bundle']
     for i in range(10):
-        write(c, r, f"insert into sessions values ('other{i}', NULL, NULL)")
+        write(c, r, f"insert into sessions(id,source,started_at) values ('other{i}', 'desktop', 1)")
         f.tick()
     assert f.bundles['S1']['bundle'] is held
 

@@ -358,60 +358,49 @@ def test_run_loop_writes_the_timing_file_after_every_pass_and_a_write_is_publish
 # ── real readers ─────────────────────────────────────────────────────────────────────────────────────────
 
 @pytest.mark.parametrize('settle_capture', [False, True])
-def test_core_readers_board_write_reconciles_only_the_chat_whose_card_it_touched(tmp_path, monkeypatch, settle_capture):
-    """CoreReaders' own `reconcile_scoped`, `reconciliation_stamp`, `board_changes` and `external_capture`
-    over a board built by core: writes to one chat's card run the producer for that chat only."""
+def test_current_reader_board_write_publishes_changed_chat_only(tmp_path, monkeypatch, settle_capture):
+    """The removed local reconciliation producer stays a no-op; real input changes still publish."""
     kanban_db = pytest.importorskip('hermes_cli.kanban_db')
     from hermes_cli.kanban_db_connect import connect
-    from hermes_state import SessionDB
+    from test_core_readers import seed_sessions
     api = load_api()
     chats = [f'S{i}' for i in range(6)]
-    db = SessionDB(db_path=tmp_path / 'state.db')
-    for s in chats:
-        db.create_session(s, 'desktop')
+    seed_sessions(tmp_path, {s: None for s in chats})
     path = tmp_path / 'kanban.db'
     conn = connect(path)
     cards = {s: kanban_db.create_task(conn, title=f'Work of {s}', initial_status='running', session_id=s) for s in chats}
     r = api.CoreReaders(state_db=tmp_path / 'state.db')
-    assert type(r).reconcile_scoped is True
     monkeypatch.setattr(r, 'boards', lambda: [('default', path)])
-    from hermes_cli import kanban_session_activity as ksa
-    monkeypatch.setattr(ksa, '_board_db_paths', lambda: [path])  # session_tasks reads this board, not the host's
-    calls = []
-    monkeypatch.setattr(r, 'reconcile_sources', lambda sessions: calls.append(sorted(sessions)) or set())
+    assert r.reconcile_sources(chats) == set()
+    pushed = []
     now = {'value': time.time()}
-    f = feedmod.Feed(r, emit=lambda payload: None, clock=lambda: now['value'])
+    f = feedmod.Feed(r, emit=pushed.append, clock=lambda: now['value'])
     try:
         f.watch(chats)
         f.tick()
-        assert calls == [sorted(chats)], 'first sight reconciles every chat'
         assert all(cards[s] in [t['id'] for t in f.bundles[s]['bundle']['tasks']] for s in chats)
         if settle_capture:
             f.tick()
-        calls.clear()
+        before = {s: f.bundles[s]['rev'] for s in chats}
         for n in range(3):
-            now['value'] += 3  # independent writes outside the production reconcile floor
-            kanban_db.add_comment(conn, cards['S3'], 'tester', f'comment {n}')
+            now['value'] += 3
+            conn.execute('UPDATE tasks SET title=? WHERE id=?', (f'new {n}', cards['S3']))
+            conn.commit()
             f.tick()
-            r.release()
-        assert calls == [['S3']] * 3, calls
-        # a board write to a card no watched chat holds reconciles nobody
-        kanban_db.create_task(conn, title='Unwatched', initial_status='running', session_id='elsewhere')
+            assert f.bundles['S3']['bundle']['tasks'][0]['title'] == f'new {n}'
+            assert all(f.bundles[s]['rev'] == before[s] for s in chats if s != 'S3')
+        assert f.bundles['S3']['rev'] > before['S3']
+        # Heartbeats move native stamps but not the panel's published meaning.
+        revision = f.rev
+        conn.execute('UPDATE tasks SET last_heartbeat_at=123 WHERE id=?', (cards['S3'],))
+        conn.commit()
         f.tick()
-        assert calls == [['S3']] * 3, calls
-        # a state.db write that changes no watched lineage reconciles nobody
-        db.create_session('unrelated', 'desktop')
-        f.tick()
-        assert calls == [['S3']] * 3, calls
-        # a lineage change of one chat (real state.db) reconciles that chat
-        db._conn.execute("UPDATE sessions SET parent_session_id='unrelated' WHERE id='S4'")
-        db._conn.commit()
-        f.tick()
-        assert calls == [['S3']] * 3 + [['S4']], calls
+        assert f.rev == revision
     finally:
+        f.stopped.set()
         r.release()
         conn.close()
-        db.close()
+
 
 
 def test_source_event_ceiling_preserves_time_dependent_producer_work():

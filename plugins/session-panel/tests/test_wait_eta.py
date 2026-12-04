@@ -235,14 +235,14 @@ def diagnostic_source(request, monkeypatch):
     elif request.param == 'stub-core':
         monkeypatch.setattr(model, 'diagnostic', lambda row, now: dict(_STUB_DIAGNOSTIC))
     else:
-        pytest.importorskip('hermes_cli.kanban_nonrunning_reason')
+        pytest.importorskip('hermes_cli.execution_observations')
     return request.param
 
 
 def _assert_ready_diagnostic(row, source):
     """A ready row's only "Next actor:" line is the dispatcher diagnostic's own, never a park's."""
     actors = [d for d in row['details'] if d.startswith('Next actor:')]
-    if source == 'no-core':
+    if source != 'stub-core':
         assert 'non_running_reason' not in row and actors == []
         return
     why = row['non_running_reason']

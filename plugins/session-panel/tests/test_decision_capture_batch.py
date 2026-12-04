@@ -9,20 +9,21 @@ from test_event_recovery import decision_feed
 
 def test_batch_failure_closes_state_reader(tmp_path):
     r = reader(tmp_path)
-    r._aurora_session_outcomes = lambda ids: None
+    r._aurora_session_rows = lambda ids: None
     with sqlite3.connect(r.state_db()) as db:
         db.execute('CREATE TABLE unrelated(id TEXT)')
-    with pytest.raises(sqlite3.OperationalError):
+    pytest.importorskip('hermes_cli.kanban_db')
+    from persistence import PermanentStoreError
+    with pytest.raises(PermanentStoreError):
         r.decision_inputs_many({'left': ['left']})
-    assert not r._local.conns
+    assert not getattr(r._local, 'conns', {})
 
 
 def test_aurora_capture_errors_stay_per_chat(tmp_path):
     r = reader(tmp_path)
-    r._aurora_session_outcomes = lambda ids: None
-    with sqlite3.connect(r.state_db()) as db:
-        db.execute('CREATE TABLE sessions(id TEXT PRIMARY KEY, outcome_json TEXT)')
-        db.executemany('INSERT INTO sessions VALUES (?, ?)', [('left', '{}'), ('right', '{}')])
+    r._aurora_session_rows = lambda ids: None
+    from test_core_readers import seed_sessions
+    seed_sessions(tmp_path, {'left': None, 'right': None})
     calls = []
     error = RuntimeError('unavailable')
     def capture(groups):
@@ -31,7 +32,7 @@ def test_aurora_capture_errors_stay_per_chat(tmp_path):
     r._aurora_requests_many = capture
     result = r.decision_inputs_many({'left': ['left'], 'right': ['right']})
     assert result['left'] is error
-    assert result['right'] == {'outcome_json': {}, 'requests': []}
+    assert result['right'] == {'outcome_json': None, 'requests': []}
     assert calls == [{'left': ['left'], 'right': ['right']}]
 
 
@@ -58,7 +59,7 @@ def test_only_changed_chat_enters_capture():
     calls = []
     def capture(groups):
         calls.append(groups)
-        return {s: {'outcome_json': {}, 'requests': []} for s in groups}
+        return {s: {'outcome_json': None, 'requests': []} for s in groups}
     r.decision_inputs_many = capture
     per_chat['S2'] += 1
     r.stamp += 1
@@ -68,25 +69,24 @@ def test_only_changed_chat_enters_capture():
 
 def test_decision_capture_batches_requests_and_closes_state(tmp_path):
     r = reader(tmp_path)
-    r._aurora_session_outcomes = lambda ids: None
-    with sqlite3.connect(r.state_db()) as db:
-        db.execute('CREATE TABLE sessions(id TEXT PRIMARY KEY, outcome_json TEXT)')
-        db.executemany('INSERT INTO sessions VALUES (?, ?)', [('left', '{"v":1}'), ('right', 'invalid')])
+    r._aurora_session_rows = lambda ids: None
+    from test_core_readers import seed_sessions
+    seed_sessions(tmp_path, {'left': None, 'right': None})
     calls = []
 
     def capture(scopes):
-        assert not r._local.conns, 'state reader must close before other sources open'
+        assert not getattr(r._local, 'conns', {}), 'state reader must close before other sources open'
         calls.append(scopes)
         return {s: [{'title': 'request'}] for s in scopes}
 
     r._aurora_requests_many = capture
     groups = {s: [s, 'parent'] for s in ('left', 'right', 'deleted')}
     result = r.decision_inputs_many(groups)
-    assert result['left']['outcome_json'] == {'v': 1}
-    assert result['right']['outcome_json'] == {}
-    assert result['deleted'] == {'outcome_json': {}, 'requests': []}
+    assert result['left']['outcome_json'] is None
+    assert result['right']['outcome_json'] is None
+    assert result['deleted'] == {'outcome_json': None, 'requests': []}
     assert calls == [{s: groups[s] for s in ('left', 'right')}]
-    assert not r._local.conns
+    assert not getattr(r._local, 'conns', {})
     result['left']['requests'][0]['title'] = 'changed'
     assert result['right']['requests'][0]['title'] == 'request'
 

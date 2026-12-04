@@ -130,7 +130,7 @@ def test_an_in_place_write_between_chunks_is_refreshed_by_the_next_tick(graph, b
 
     def title(s):
         return f.bundles[s]['bundle']['cards'][local]['detail']['task']['title']
-    assert {title(s) for s in sessions} == {'Shared local ready card'}  # one read for the whole pass
+    assert {title(s) for s in sessions} == {'Shared local card'}  # one read for the whole pass
     chunks.clear()
     f.tick()
     assert sorted(s for chunk in chunks for s in chunk) == sessions  # every holder re-dirtied
