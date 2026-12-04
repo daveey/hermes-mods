@@ -59,14 +59,12 @@ server's exact card-version CAS. Server readback precedes the fsynced local
 sidecar; lost local publication retries the same binding. Lease tokens are never
 saved in job metadata or attachment files. The server checks both actual card/run
 leases and runtime deadline without extending them. A saved sidecar does not
-authorize a window. CP prompt execution remains explicitly disabled: the existing
-runner's watchdog-lock wait is not a successful lifecycle/admission handshake,
-and the signed opener intentionally receives no worker lease secret. No new CP
-job emits a command-executing runner; its script refuses even if its marker is
-removed. Local new-prompt handlers refuse before staging/spawn/open, and direct
-openers refuse too. This is containment, NOT an implemented supervised runner or
-a claim that card-owned command execution works. The real bash refusal test in
-`test_cp_card_lifecycle.py` proves no command/start/window/watchdog side effects.
+authorize a window. Raw `create_job` remains refusal-only, even after marker
+removal. The authorized local command handler additionally captures a structural
+ask and starts a live supervisor; see CP-FLOW.md for the new path and its
+qualification limits. A watchdog lock alone still cannot admit a runner. Both
+opener routes require a live positive IPC response; no worker lease is given to
+the signed opener or command descendants.
 
 Pending jobs require `current_run_transfer_v1`. First admission remains mandatory
 and preserves immutable origin. Reattachment reads the authoritative current lease
@@ -81,12 +79,14 @@ Foreign tokens/scopes, expired leases and stale/ABA witnesses still refuse.
 
 Remote card courier creation still refuses: local scope preparation is not a
 transportable remote opening credential. Signed helper/consent retry processes
-likewise refuse until an authenticated opener handoff and runner admission
-handshake exist; persisting lease secrets in launchd plists is not a repair. Old CP jobs missing exact scope
+must reach the same live supervisor; persisting lease secrets in launchd plists
+is not a repair. Old CP jobs missing exact scope
 cannot be retroactively authorized. `create_job` by itself is only file staging.
 The real structural ask -> ended originating run -> explicit host enrollment ->
-result flow is tested, but automatic ask creation/enrollment is NOT implemented;
-no hold is inferred from historical prose or a newly discovered matching job name.
+result flow is tested. The new local handler creates an actual structural
+user_terminal ask, records its exact response before the blocked exit envelope,
+and defers opening until the origin settles and typed enrollment succeeds.
+No hold is inferred from prose or a newly discovered matching job name.
 
 ## Result publication
 

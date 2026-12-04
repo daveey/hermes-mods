@@ -323,6 +323,7 @@ def worker_identity_keys() -> tuple[str, ...]:
 def launch_env() -> dict[str, str]:
     """os.environ without the Kanban worker identity: the environment for every app this plugin launches."""
     drop = set(worker_identity_keys())
+    drop.update(k for k in os.environ if k.startswith(('HERMES_CONTROL_PLANE_', 'HERMES_CP_', 'HERMES_AURORA_')))
     env = {k: v for k, v in os.environ.items() if k not in drop}
     import sys
     core = getattr(sys.modules.get("hermes_cli"), "__file__", None)
@@ -768,7 +769,7 @@ def open_window(job: Path) -> str:
     if refusal:
         raise RuntimeError(refusal)
     if owner.get("board_backend") == "cp":
-        raise RuntimeError("CP terminal execution unavailable: authenticated opener handoff and live runner supervision required")
+        _cp_open_guard(job)
     python = _signed_opener_python()
     if python is None:
         return _open_window_direct(job)
@@ -808,7 +809,7 @@ def _open_window_direct(job: Path) -> str:
     if refusal:
         raise RuntimeError(refusal)
     if owner.get("board_backend") == "cp":
-        raise RuntimeError("CP terminal execution unavailable: authenticated opener handoff and live runner supervision required")
+        _cp_open_guard(job)
     run_cmd = f"/bin/bash {shlex.quote(str(job / 'runner.sh'))} {shlex.quote(str(job))}"
     shell_cmd = _unset_prefix() + run_cmd + "; exit"  # typed into an interactive shell (Terminal.app, cmux)
     errors, diagnosis, timed_out = [], None, False
@@ -2033,6 +2034,27 @@ def _terminal_reconcile_module():
     return module
 
 
+def _cp_flow_module():
+    _ensure_core()
+    import importlib.util
+    import sys
+    name = __name__ + '._cp_flow'
+    if name not in sys.modules:
+        spec = importlib.util.spec_from_file_location(name, Path(__file__).with_name('cp_flow.py'))
+        assert spec is not None and spec.loader is not None
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[name] = module
+        spec.loader.exec_module(module)
+    return sys.modules[name]
+
+
+def _cp_open_guard(job: Path) -> None:
+    try:
+        _cp_flow_module().module('cp_supervision').check_supervision(job)
+    except Exception:
+        raise RuntimeError('CP terminal execution unavailable: live enrolled supervision required') from None
+
+
 def enroll_terminal_job(job: Path, enrollment: dict) -> dict:
     """Explicit host attachment to an existing CP hold, never old-job inference.
 
@@ -2808,7 +2830,7 @@ def _card_note(job: Path) -> str:
                 "After the matching originating run ends, an authorized host must enroll the exact "
                 "card/job/hold/originating-run tuple with fresh card-version and explicit current-run CAS. "
                 "Do not infer provenance, release a hold manually, or create a replacement job to bypass refusal. "
-                "CP command opening/execution remains unavailable until the supervised opener handoff is implemented. "
+                "Raw staged jobs cannot execute. Only the authorized local handler's live supervised, structurally enrolled path can open. "
                 "For an already running job with confirmed typed enrollment only: Authenticate in the window; "
                 "the card resumes by itself when the command finishes. Unblock = resume without the result; archive = abandon.")
     grace = _valid_minutes(meta.get("reattach_grace_minutes")) or reattach_grace_minutes()
@@ -2960,9 +2982,25 @@ def handle(args: dict, session_id: str | None = None, **_kw: Any) -> str:
         refusal = _card_lifecycle_refusal(owner)
         if refusal:
             return _err(refusal)
-        if owner.get("board_backend") == "cp":
-            return _err("CP terminal execution unavailable: authenticated opener handoff and live runner supervision required")
         job = create_job(command, str(args.get("reason") or ""), cwd, owner=owner)
+        if owner.get("board_backend") == "cp":
+            attached = attach_job(job, session_id)
+            if not attached.get('attached'):
+                return json.dumps(fail_job(job, 'authenticated current-run attachment refused'))
+            from hermes_cli.control_plane import ControlPlaneClient
+            from types import SimpleNamespace
+            flow = _cp_flow_module()
+            try:
+                flow.stage(SimpleNamespace(**globals()), job, cli=ControlPlaneClient(), env=dict(os.environ))
+                supervision = flow.module('cp_supervision')
+                supervision.start_supervision(job, core_root=flow.core_root(),
+                    observation_env={k: v for k, v in os.environ.items() if k in supervision.OBSERVATION_KEYS})
+            except Exception:
+                fail_job(job, 'CP supervised terminal setup failed; no command started')
+                raise
+            return json.dumps({**wait_for(job, 0), 'structural_ask': json.loads(
+                (job / 'terminal-structural-ask.json').read_text()),
+                'note': 'Exact terminal ask recorded. The supervised opener waits for origin settlement and typed enrollment; do not create another hold or job.'})
         spawn_watchdog(job)
         where, failed = _open_or_fail(job, "could not open a terminal window")
         if failed:

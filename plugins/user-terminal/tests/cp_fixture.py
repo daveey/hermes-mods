@@ -82,7 +82,7 @@ def cp_service(tmp_path_factory):
     env['PGPASSWORD'] = password
     subprocess.run([str(bindir / 'initdb'), '-D', str(data), '-U', user,
                     '--auth-local=trust', '--auth-host=scram-sha-256',
-                    '--pwfile', str(pwfile), '--no-locale'], env=env,
+                    '--pwfile', str(pwfile), '--no-locale', '--encoding=UTF8'], env=env,
                    check=True, capture_output=True, text=True, timeout=60)
     pgport, cpport = _port(), _port()
     started = False
