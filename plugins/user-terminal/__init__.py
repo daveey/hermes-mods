@@ -2019,7 +2019,7 @@ def _ensure_core():
             raise ImportError("user-terminal watchdog cannot locate Hermes core")
         # Do not call private dependency activation. The launching runtime must
         # already provide its dependencies; missing ones retain a visible refusal.
-    import hermes_cli.plugin_session  # Public module pins the graph without replacement.
+    from hermes_cli.plugin_session import in_delegated_child  # Published named import pins the graph.
 
 
 def _kanban_api():
