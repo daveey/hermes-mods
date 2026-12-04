@@ -1928,7 +1928,7 @@ test('server-normalized extension rationale & circuit-breaker cards: embeds Why 
       is_extension_recommended: false,
       choices: [
         { id: 'retry', choice_id: 'retry', label: 'Approve & extend caps (retry)', consequence: 'Raises card caps and immediately queues a new worker run.', action: 'retry', recommended: false },
-        { id: 'release', choice_id: 'release', label: 'Release with guidance', consequence: 'Unblocks the card so you can steer scope or add guidance first.', action: 'release', recommended: true },
+        { id: 'release', choice_id: 'release', label: 'Release with guidance', consequence: 'Unblocks the card so you can steer scope or add guidance first.', reason: 'Safest default while reviewing PR51.', action: 'release', recommended: true },
         { id: 'archive', choice_id: 'archive', label: 'Archive', consequence: 'Stops work and archives this card without running again.', action: 'archive', recommended: false }
       ]
     },
@@ -1993,6 +1993,10 @@ test('server-normalized extension rationale & circuit-breaker cards: embeds Why 
   assert.equal(e1.recommended.choice_id, 'release')
   const t1 = render(m.AttentionCardDetail({ store: s, entry: e1 }))
   assert.equal(slot(t1, 'attention-user-steps').length, 0)
+  const recChoice1 = all(t1, n => n.props?.['data-slot'] === 'attention-ask-choice' && n.props?.['data-recommended'] === 'true')[0]
+  assert.ok(recChoice1)
+  assert.match(text(recChoice1), /Why: Safest default while reviewing PR51\./, 'preserves distinct choice.reason')
+  assert.match(text(recChoice1), /Why: No change since the last run was recorded/, 'also preserves distinct overall recommended.why')
 
   // Verify #2 (justified extension ask embeds rationale & what_changes inside the recommended option card)
   const e2 = entries.find(e => e.ask_id === 'ask_justified_ext')
@@ -2350,12 +2354,33 @@ test('streamlined Attention Inbox: single-row header hides 0-count filters, side
   assert.equal(slot(compactDiscuss, 'attention-discuss-header').length, 0, 'compact mode omits heavy Discuss header until thread has activity')
   assert.equal(all(homogPage, n => n.type === 'button' && n.props?.['data-action'] === 'send-discuss').length, 1)
 
-  // Single-action card (ask-homog-2) keeps top attention-recommended and custom If skipped
-  const eSingle = store.$attention.get().find(e => e.ask_id === 'ask-homog-2')
-  const singleTree = render(m.AttentionCardDetail({ store, entry: eSingle }))
-  assert.equal(slot(singleTree, 'attention-recommended').length, 1, 'non-choice ask retains top attention-recommended box')
-  assert.equal(slot(singleTree, 'attention-if-skipped').length, 1, 'custom If skipped consequence is preserved')
-  assert.match(text(slot(singleTree, 'attention-if-skipped')[0]), /Deploy freeze starts at 5pm PT/)
+  // 0-choice ask (ask-homog-2) omits legacy singleDecisionBar & attention-recommended, preserves custom If skipped, and uses Discuss directly;
+  // even a 2-char single choice renders as a unified option card (no !useChoiceCards legacy button split).
+  const eZeroChoice = store.$attention.get().find(e => e.ask_id === 'ask-homog-2')
+  const zeroTree = render(m.AttentionCardDetail({ store, entry: eZeroChoice }))
+  assert.equal(slot(zeroTree, 'attention-recommended').length, 0, '0-choice ask omits legacy attention-recommended box')
+  assert.equal(slot(zeroTree, 'attention-actions').length, 0, '0-choice decision ask omits legacy singleDecisionBar')
+  assert.equal(slot(zeroTree, 'attention-if-skipped').length, 1, 'custom If skipped consequence is preserved')
+  assert.match(text(slot(zeroTree, 'attention-if-skipped')[0]), /Deploy freeze starts at 5pm PT/)
+
+  store.$asks.set([
+    ...store.$asks.get(),
+    { ask_id: 'ask-short-single', card_id: 'c_short_1', session_id: 'sess-short-1', ask_kind: 'decision', title: 'Short 1-choice ask', choices: [{ id: 'ok', label: 'OK' }] }
+  ])
+  const eShortSingle = store.$attention.get().find(e => e.ask_id === 'ask-short-single')
+  const shortSingleTree = render(m.AttentionCardDetail({ store, entry: eShortSingle }))
+  assert.equal(slot(shortSingleTree, 'attention-ask-choice').length, 1, 'even a 2-char single choice renders as unified option card')
+  assert.equal(slot(shortSingleTree, 'attention-recommended').length, 0)
+
+  // Stable Discuss composer tree across compact -> expanded transition (preserves textarea focus on first send)
+  const sk = m.discussScopeKey(eZeroChoice)
+  assert.equal(slot(zeroTree, 'attention-discuss-body').length, 1, 'compact Discuss mounts composer inside attention-discuss-body')
+  store.$discussThreads.set({ [sk]: { sessionId: 'disc_1', loaded: true, loading: false, running: false, messages: [{ role: 'user', content: 'Hi' }] } })
+  const expandedTree = render(m.AttentionCardDetail({ store, entry: eZeroChoice }))
+  const expDiscuss = slot(expandedTree, 'attention-discuss')[0]
+  assert.equal(expDiscuss.props['data-compact'], undefined)
+  assert.equal(slot(expDiscuss, 'attention-discuss-header').length, 1)
+  assert.equal(slot(expDiscuss, 'attention-discuss-body').length, 1, 'expanded Discuss keeps composer inside same attention-discuss-body parent')
 
   // 2. Mixed categories: inline filter bar inside attention-header shows only All + non-zero categories (hides 0-count pills)
   store.$items.set([
