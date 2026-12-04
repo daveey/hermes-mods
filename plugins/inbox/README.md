@@ -268,12 +268,13 @@ With `HERMES_AURORA_PRIMARY` on, core's `SessionDB` keeps sessions and messages 
 control plane and `state.db` has no `sessions`/`messages` tables (the store detects this by the
 SessionDB's `_aurora_primary` flag). Every session read and write then goes through the SessionDB
 API (`get_session`, `get_messages`, `create_session`, `append_message`, `set_session_*`,
-`update_session_cwd`); no raw SQL touches `state.db`. Homes without the flag keep the SQLite path above.
+`update_session_cwd`); no raw SQL touches `state.db`. SQLite sessions/sidecars remain only in isolated tests.
 
 What replaces the cross-file `BEGIN IMMEDIATE` for conditional post, settle and outcome:
-- `_atomic` opens an in-memory `main`, attaches only `inbox.db` and takes `BEGIN IMMEDIATE` on it.
-  That still serializes every Inbox read-check-write on the home across processes, so two Inbox
-  writers cannot both pass the same `expected`/`if_absent` check or settle twice.
+- Canonical root/profile homes route metadata through `/v1/stores/pg-schema/inbox`, never
+  opening `inbox.db`. `_atomic` opens a CP transaction and obtains a per-home PostgreSQL
+  transaction advisory lock before its first read. Ordinary metadata writes use that same lock.
+  Two Inbox writers cannot both pass the same `expected`/`if_absent` check or settle twice.
 - Control-plane writes run inside that block; the sidecar commits last. A failed call rolls the
   sidecar back: a created session may be left hidden with no item (never listed), and a retried
   refresh/settle may repeat an Update message. There is no cross-store atomicity.
@@ -288,7 +289,48 @@ On SQLite homes the transaction-bound writer (`_txn_writer`) is a subclass insta
 SessionDB's own class, not a plain proxy: core's mixins call `super().append_message(...)`, which
 raises `TypeError` on a proxy.
 
-Tests: `tests/test_aurora_primary.py` (fake Aurora SessionDB; asserts `state.db` is never created).
+Configuration is resolved per key from the process environment, the home's `aurora-cp.env`,
+then `.env`, then the root home's files for named profiles. Production requires PRIMARY;
+authentication, network and missing-primary failures never fall back to SQLite. Only isolated
+test fixtures retain SQLite. Metadata uses a host + resolved home namespace with forced
+row-level security. `HERMES_INBOX_HOST` can pin the host label; otherwise Linux uses
+`/etc/machine-id` and macOS uses its stable LocalHostName. Preserve that identity during
+backfill and deployment. Do not rename/move a home without migrating its namespace.
+
+Deploy CP migrations `032_inbox_store.sql` AND `035_inbox_discussions.sql` before the plugin.
+The latter covers current inline discussions (including pending actions) and UI metadata.
+
+    python plugins/inbox/migrate_to_pg.py --home <canonical-home> --online
+    python plugins/inbox/migrate_to_pg.py --home <canonical-home> --online --apply
+
+First review the real rolled-back dry run, then explicitly apply. Online mode preflights all
+seven tables before DML, collects missing keys using `INSERT ... ON CONFLICT DO NOTHING`, and
+verifies complete rows, keys/counts and relative item ordering. A partially imported items table
+must be an ordered source prefix so tie-break ordering cannot invert. Changed overlapping rows
+or target-only keys fail closed before writes. Main/WAL/journal inode, size and nanosecond mtime
+must stay unchanged throughout the copy plus the quiet window (two seconds by default); a write
+rolls the transaction back for an online retry. Strict snapshot mode remains without `--online`.
+
+This importer does NOT activate writers or prove exclusion after it returns. Atomically activate
+the reviewed caller, run an immediate post-activation catch-up, verify parity and old writer
+handles, then observe SQLite main/WAL/journal for 24 hours without writes before a 14-day
+quarantine. Never stop a gateway or require a Desktop reconnect. Mutable conflicts require
+reconciliation; never blindly overwrite CP or claim a zero-gap cutover after a failed catch-up.
+
+Social/project routing reads the already-migrated CP `projects` schema with a read-only,
+profile-scoped request even when projects.db is absent or quarantined. A selected CP error never
+falls back to that legacy file. Primary routing queries the owning profile, not another home's
+project inventory. No project schema or core project-store writer changes are included here.
+
+The existing dashboard watcher reads one durable CP change watermark per endpoint instead of
+SQLite mtimes, including cross-process writes and rollback-safe updates, without per-profile queries.
+Session changes and metadata changes remain separate CP transactions; this does not make session
+updates globally atomic with the sidecar.
+
+Tests: `tests/test_aurora_primary.py` covers the older injectable SessionDB fixture path;
+`tests/test_pg_sidecar.py` covers canonical-path routing, env-file selection, dead-port fail-closed,
+profile discovery and the remote `_atomic` writer. CP's integration tests exercise real PostgreSQL
+RLS, upserts, namespace locking and rollback. Tests never contact production Aurora.
 
 ## Posting
 

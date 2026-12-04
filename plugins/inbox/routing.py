@@ -12,6 +12,8 @@ touched here.
 from __future__ import annotations
 
 import os
+import importlib.util
+import sys
 import re
 import sqlite3
 from pathlib import Path
@@ -74,6 +76,25 @@ def _ro(path: Path) -> sqlite3.Connection:
 def project_path(home: Path, slug: str = PROJECT_SLUG) -> Optional[str]:
     """Primary folder of project *slug* in *home*'s own projects.db (None when absent/archived)."""
     home = Path(home)
+    path = Path(__file__).with_name('pg_bridge.py')
+    name = f'_inbox_routing_bridge_{path.stat().st_mtime_ns}'
+    if name not in sys.modules:
+        spec = importlib.util.spec_from_file_location(name, path)
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[name] = module
+        spec.loader.exec_module(module)
+    remote = sys.modules[name].project_connection(home)
+    if remote is not None:
+        try:
+            row = remote.execute('SELECT id, primary_path FROM projects WHERE slug=? AND archived=0', (slug,)).fetchone()
+            if not row:
+                return None
+            folder = remote.execute('SELECT path FROM project_folders WHERE project_id=? ORDER BY is_primary DESC, added_at LIMIT 1', (row[0],)).fetchone()
+            return (folder[0] if folder else None) or row[1] or None
+        finally:
+            remote.close()
+    # Explicit isolated tests only. Production config() fails closed, including
+    # missing PRIMARY; project-store quarantine must never change live routing.
     db = home / "projects.db"
     if not db.exists() and home.parent.name == "profiles":  # a named profile with no projects of its own
         db = home.parent.parent / "projects.db"
