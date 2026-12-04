@@ -207,6 +207,51 @@ def _build_fake_repoptimizer():
     )
 
 
+class RepoptimizerDiscoveryTests(unittest.TestCase):
+    def setUp(self):
+        self.bridge = _load_module("_test_repopt_discovery", BRIDGE_PATH)
+        self.addCleanup(sys.modules.pop, "_test_repopt_discovery", None)
+
+    def test_inaccessible_optional_candidates_return_unavailable(self):
+        # Python <=3.13 propagates EACCES from is_file(); do not depend on
+        # the runner having a particular user's checkout or permissions.
+        with (
+            mock.patch.dict(sys.modules, {"repoptimizer": None}),
+            mock.patch.object(Path, "is_file", side_effect=PermissionError("denied")),
+        ):
+            self.assertIsNone(self.bridge._load_repoptimizer())
+
+    def test_inaccessible_candidate_does_not_hide_later_usable_checkout(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "code" / "repoptimizer" / "src"
+            pkg = src / "repoptimizer"
+            pkg.mkdir(parents=True)
+            init = pkg / "__init__.py"
+            init.write_text(
+                "from types import SimpleNamespace\n"
+                "loop_view = SimpleNamespace(build_unified_view=lambda: None)\n"
+                "telemetry = SimpleNamespace(collect_snapshot=lambda: None)\n",
+                encoding="utf-8",
+            )
+
+            def candidate_exists(path):
+                if path == init:
+                    return True
+                raise PermissionError("denied")
+
+            with (
+                mock.patch.dict(sys.modules, {"repoptimizer": None}),
+                mock.patch.dict("os.environ", {"REPOPT_SRC": "/unreadable/repopt/src"}),
+                mock.patch.object(Path, "home", return_value=Path(tmp)),
+                mock.patch.object(Path, "is_file", autospec=True, side_effect=candidate_exists),
+            ):
+                # Skip the inaccessible explicit candidate and import the
+                # next actual source package under the fixture home.
+                result = self.bridge._load_repoptimizer()
+                self.assertIsNotNone(result)
+                self.assertEqual(Path(result.__file__), init)
+
+
 class RepoptBridgeTests(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()

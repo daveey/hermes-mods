@@ -121,7 +121,13 @@ def _load_repoptimizer():
             seen.add(src_str)
             pkg_dir = Path(src_str) / "repoptimizer"
             init_py = pkg_dir / "__init__.py"
-            if not init_py.is_file():
+            try:
+                if not init_py.is_file():
+                    continue
+            except OSError:
+                # These are optional discovery candidates, not owned state.
+                # Older pathlib versions propagate EACCES instead of False.
+                log.debug("repopt_bridge: cannot inspect candidate %s", init_py, exc_info=True)
                 continue
             spec = importlib.util.spec_from_file_location(
                 "repoptimizer",
