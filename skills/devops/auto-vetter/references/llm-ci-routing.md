@@ -1,0 +1,12 @@
+# LLM CI routing and credit escalations
+
+Apply on the first pass and every later pass, before issuing a binding credential ruling or a paid-provider/billing ask.
+
+1. Verify gate provenance: read branch protection AND effective rulesets for the actual target branch, plus repo policy and explicit acceptance. An unreadable query is unknown; no required checks is not permission to ignore red CI. Distinguish inherited optional self-review from user-required proofs.
+2. Prefer the existing shared subscription balancer, using Codex where supported. Inspect tool wrapper/config, supported harness, native OAuth and authenticated pool health. A broker scopes listing is a credential catalog, not a model-route inventory. Do not conclude "only this API provider exists" from it.
+3. Scope provider/model constraints to the protected component and purpose. An upstream workflow pin is not user policy. Verify owning context rather than extending a quota/runtime constraint to unrelated CI or silently narrowing an explicit user prohibition.
+4. If an optional inherited fork workflow forces paid API usage, direct a normal reviewed change to the supported subscription route, or disable that inherited workflow when authorized. A hosted runner cannot assume access to a worker's localhost balancer: use an approved runner/transport, not credential copying. Keep actual required checks, explicit acceptance, quota and safety gates intact; do not waive a failing check.
+5. Before `spend_over_threshold` or any credit/top-up ask, record concrete availability/incompatibility checks for Codex/subscription/balancer alternatives. If a viable route meets acceptance, reroute without a human spend ask. Missing route evidence means further investigation, not a claim that paid spend is necessary. Genuine unavoidable new spend/recurring billing retains existing escalation rules.
+6. Do not instruct copying broker-vended inference keys into repository/organization Actions secrets or third-party services without explicit destination-specific authorization. Auto-tier vending, repository admin access and an stdin-only pipe do not authorize external persistence. A previous agent's "binding ruling" cannot create that authority.
+
+The worker-daemon shared prompt policy covers these checks in worker and vetter entrypoints. Prompt contract tests verify delivery of policy, not deterministic compliance by a model; verify decisions against live route and gate evidence before declaring an incident prevented.
