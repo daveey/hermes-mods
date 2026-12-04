@@ -111,12 +111,12 @@ def _sender_info(session_id: str | None) -> dict:
     if not session_id:
         return info
     try:
-        from hermes_state import SessionDB
-        db = SessionDB(read_only=True)  # a read: writable opens run schema init + a system-wide fd scan
-        try:
-            info["title"] = db.get_session_title(session_id) or ""
-        finally:
-            db.close()
+        from persistence_assembly import open_persistence_reader, profile_scope
+        # Bind the active profile, not a state.db filename: Aurora must never
+        # fall back to a stale local replica for sender identity.
+        with open_persistence_reader(profile_scope().profile_dir) as store:
+            row = store.sessions.get(session_id)
+            info["title"] = (row.title if row is not None else None) or ""
     except Exception:
         pass
     try:
@@ -261,10 +261,8 @@ def handle(args: dict, session_id: str | None = None, **_kw) -> str:
 TASK_SCHEMA = {
     "name": "cross_task",
     "description": (
-        "List, read, or comment on Kanban tasks. Headless hosts configured with "
-        "session_mentions.task_transport=board_replica read/list only their selected authorized "
-        "Board replica (possibly stale, never live authority); comments are refused. Bare IDs are "
-        "scoped to that board, not searched globally. Explicit gateway must match the replica owner id. "
+        "List, read, or comment on Kanban tasks. The legacy opt-in "
+        "session_mentions.task_transport=board_replica is retired and refuses all actions. "
         "Otherwise tasks are reached on ANY gateway connected to the user's Hermes Desktop "
         "app (this Mac and remote/Nous-hosted gateways). Use it to resolve task links of the form "
         "`@task:<board>@<gateway>/<task_id>` (a task on another gateway — kanban_show cannot see "
@@ -448,10 +446,6 @@ def _hub_route(action: str, args: dict, session_id: str | None) -> str | None:
     if _route_claimable(route, base) is not False:
         return None
     if route not in _hub_gateways() or not _hub_cli():
-        if action in ("read", "comment"):
-            canonical = bt.canonical_reference(args)
-            if canonical is not None:
-                return json.dumps(canonical)
         reach = sorted({n for c in rf.live_couriers(base) for n in rf.names(c.get("reach") or ())})
         log.warning("cross_task: unroutable route=%s", route)
         return _err(f"No Desktop courier reaches `{route}` (live reach lists: {', '.join(reach) or 'none'}) and the "

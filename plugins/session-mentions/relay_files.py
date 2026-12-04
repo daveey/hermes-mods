@@ -631,19 +631,6 @@ def worker_send_refusal(target: Any, *, kanban_task: str | None = None, source_l
         else f"{target} (source could not be confirmed as a worker session)"
     )
     head = f"Refused: a Kanban worker (HERMES_KANBAN_TASK={task}) cannot send into a human chat {where}. "
-    sub = subscribe_refused_chat(target, task) if source_l else None
-    if sub:
-        return (
-            head
-            + f"That injects a turn into the owner's conversation. This chat is now subscribed ({sub}) to YOUR card "
-            f"{task} in notify mode, so it receives the standard done notice when you complete. Put the message in "
-            f"your kanban_complete summary instead of sending it; to deliver exact text, add a line "
-            f"`FINAL SEND for {_ref_of(target)}: <text>` and that text replaces the summary in the notice. "
-            f"Do NOT create a relay card for this: a worker on it would be refused the same way. "
-            f"If the work itself must run on {gw}, place a card there (hermes-hub create-task {gw} or kanban_create "
-            f"with placement on that gateway); if that gateway's executor is down, kanban_block with blocker_id "
-            f"for the outage (MacBook: hermes-desktop-gateway-unavailable)."
-        )
     return (
         head
         + f"That injects a turn into the owner's conversation. Place a card on {gw} instead "
@@ -687,88 +674,6 @@ def _this_gateway() -> str:
         return norm_name(kanban_origin.gateway_names()[0])
     except Exception:
         return ""
-
-
-def _default_add_sub(**kw: Any) -> None:
-    from hermes_cli import kanban_db_connect as kbc
-    from hermes_cli import kanban_db_notify as kbn
-
-    with kbc.connect_closing() as conn:
-        # A forwarded request (enqueue) names a card owned by another gateway; never write an
-        # orphan row for a task this board does not have.
-        if conn.execute("SELECT 1 FROM tasks WHERE id = ?", (kw["task_id"],)).fetchone() is None:
-            raise LookupError(f"task {kw['task_id']} is not on this board")
-        kbn.add_notify_sub(conn, **kw)
-
-
-def _subscription_owner(profile: str, gw: str, sid: str, me: str) -> tuple[str, str] | None:
-    """``(profile, gateway)`` a refused chat's subscription must route to, or None when unknown.
-
-    An explicit other-gateway ref keeps its route. A chat in this gateway's ``profile`` state.db is local.
-    A bare ref absent here resolves through the hermes-hub replica only when exactly one OTHER gateway holds
-    ``profile/sid`` (not moved). Missing, unreadable, ambiguous or self-only replica rows return None, so no
-    local ``tui`` row is ever written for a chat this gateway does not have. [daveey]
-    """
-    if gw and gw != me:
-        return profile, gw
-    home = _hermes_home()
-    root = home.parent.parent if home.parent.name == "profiles" else home
-    local = root if profile == "default" else root / "profiles" / profile
-    if _query_source(local / "state.db", "SELECT id FROM sessions WHERE id = ?", (sid,)):
-        return (profile, me) if me else None
-    if gw:  # explicitly this gateway, but no such chat here
-        return None
-    path = replica_db()
-    if not path.is_file():
-        return None
-    try:
-        conn = _ro_connect(path)
-        try:
-            rows = conn.execute(
-                "SELECT gw, key, data FROM replica WHERE coll = 'sessions' AND key GLOB ?", (f"*/{sid}",)
-            ).fetchall()
-        finally:
-            conn.close()
-        owners = set()
-        for row_gw, key, raw in rows:
-            data = json.loads(raw)
-            if (data.get("profile") or str(key).split("/", 1)[0]) == profile and not data.get("moved_to"):
-                owners.add(norm_name(row_gw))
-    except Exception:
-        return None
-    if len(owners) != 1:
-        return None
-    owner = next(iter(owners))
-    return (profile, owner) if owner and owner != me else None
-
-
-def subscribe_refused_chat(target: Any, task: str, *, add_sub=None, this_gateway: str | None = None) -> str | None:
-    """Subscribe the chat a worker was refused into to the worker's OWN card, notify mode. Idempotent
-    (add_notify_sub keys on task+platform+chat). Same-gateway chat -> ``tui:<sid>``; chat on another gateway
-    -> the cross-gateway row hub cards use, ``hub:<gw>/<profile>/<sid>``. Returns a short description, or
-    None when the target is not a session ref or the card DB could not be written (never raises)."""
-    parsed = parse_session_ref(target)
-    if not parsed or not task:
-        return None
-    profile, gw, sid = parsed
-    me = norm_name(this_gateway if this_gateway is not None else _this_gateway())
-    # Source discovery (session_source) also finds a bare id on ANOTHER gateway; never turn that into a
-    # source-local tui row nothing here can drain. Unknown/ambiguous ownership subscribes nothing.
-    resolved = _subscription_owner(profile, gw, sid, me)
-    if resolved is None:
-        return None
-    profile, gw = resolved
-    add = add_sub or _default_add_sub
-    try:
-        if gw and gw != me:
-            add(task_id=task, platform="hub", chat_id=f"{gw}/{profile}/{sid}", notifier_profile=profile,
-                delivery_metadata={"reason": "send_refused"})
-            return f"hub:{gw}/{profile}/{sid}"
-        add(task_id=task, platform="tui", chat_id=sid, notifier_profile=profile,
-            delivery_metadata={"reason": "send_refused"})
-        return f"tui:{sid}"
-    except Exception:
-        return None
 
 
 def enqueue(req: Any, base: Path | None = None) -> bool:

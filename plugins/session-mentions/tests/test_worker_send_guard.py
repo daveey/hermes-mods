@@ -27,8 +27,7 @@ WORKER = "@session:default@hub/20261028_035724_f6cfc3"
 
 @pytest.fixture(autouse=True)
 def _no_live_subscriptions(monkeypatch):
-    """A refusal subscribes the chat to the worker's card; never let a test write the real board."""
-    monkeypatch.setattr(sm.rf, "_default_add_sub", lambda **_kw: None)
+    """Keep route identity independent of the executing host; refusal is read-only."""
     monkeypatch.setattr(sm.rf, "_this_gateway", lambda: "")
 
 
