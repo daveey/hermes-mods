@@ -425,9 +425,12 @@ async function bridge(path, opts = {}) {
   try { activeId = host.activeConnectionId?.() || host.state?.connectionId?.get?.() || undefined } catch { activeId = undefined }
   const hubId = await resolveFleetConnectionId()
   if (hubId && hubId !== activeId) {
+    const method = String(opts?.method || 'GET').toUpperCase()
     try {
       return await api({ path, timeoutMs: REQUEST_TIMEOUT_MS, ...opts, connectionId: hubId })
     } catch (err) {
+      // Never retry a state-mutating write on another gateway: a timeout/5xx may have already landed on the hub.
+      if (method !== 'GET') throw err
       const status = err?.status ?? err?.statusCode
       const msg = String(err?.message || '')
       if (status === 400 || status === 409 || status === 422 || /^(400|409|422)\b/.test(msg)) throw err
