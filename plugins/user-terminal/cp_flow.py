@@ -65,6 +65,10 @@ def runner(job, original):
     return wrapper, '#!/bin/bash\n' + check + '\n', result
 
 
+class StructuralRequestPending(RuntimeError):
+    """Durable request exists; a cold public read must decide its outcome."""
+
+
 def stage(plugin, job, *, env, cli=None):
     """Capture real originating authority while present, before detaching."""
     structural = module('structural_enrollment')
@@ -72,18 +76,46 @@ def stage(plugin, job, *, env, cli=None):
         raise PermissionError('terminal attachment is busy')
     try:
         save = plugin._completion_module().save
-        witness = structural.request_ask(job, plugin._home().resolve(), cli=cli,
-            env=env, save=save, capture=plugin._card_lifecycle_module().capture)
+        # Resolve every local launch prerequisite before creating a human hold.
         script, child, body = runner(job, plugin.RUNNER)
-        for name, text in (('runner.sh', script), ('cp-child-check.sh', child), ('cp-runner-body.sh', body)):
-            path = job / name
-            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-            with os.fdopen(fd, 'w') as stream:
-                stream.write(text)
-        (job / 'cp-execution-unavailable').unlink(missing_ok=True)
+        try:
+            witness = structural.request_ask(job, plugin._home().resolve(), cli=cli,
+                env=env, save=save, capture=plugin._card_lifecycle_module().capture)
+        except Exception as exc:
+            if (job / structural.REQUEST).exists():
+                raise StructuralRequestPending('structural request requires exact public recovery') from exc
+            raise
+        try:
+            for name, text in (('runner.sh', script), ('cp-child-check.sh', child), ('cp-runner-body.sh', body)):
+                path = job / name
+                fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                with os.fdopen(fd, 'w') as stream:
+                    stream.write(text)
+            (job / 'cp-execution-unavailable').unlink(missing_ok=True)
+        except Exception:
+            structural.compensate_setup(job, plugin._home().resolve(), save=save)
+            raise
         return witness
     finally:
         plugin._attach_unlock(job)
+
+
+def setup(plugin, job, *, env):
+    """Handler setup and cold resume share one recoverable authority path."""
+    try:
+        stage(plugin, job, env=env)
+        supervision = module('cp_supervision')
+        return supervision.start_supervision(job, core_root=core_root(),
+            observation_env={k: v for k, v in env.items() if k in supervision.OBSERVATION_KEYS})
+    except StructuralRequestPending:
+        raise  # No final gate: a public request-key read can recover after restart.
+    except Exception:
+        try:
+            module('structural_enrollment').compensate_setup(job, plugin._home().resolve(),
+                save=plugin._completion_module().save)
+        finally:
+            plugin.fail_job(job, 'CP supervised terminal setup failed; no command started')
+        raise
 
 
 class Controller:

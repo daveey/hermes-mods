@@ -56,23 +56,24 @@ def _witness(job, identity):
     return record
 
 
-# Public completion capabilities do not attest structural creation, request-key
-# lookup or witness-scoped compensation. Registry dispatch alone cannot recover
-# a hold committed before a failed exit-envelope stamp. Never create then guess.
-MISSING_STRUCTURAL_CONTRACT = (
-    'public idempotent structural ask creation with immutable payload CAS; '
-    'authoritative request-key to exact hold/ask lookup after lost response; '
-    'exact-witness nonexecuting compensation with successor protection'
-)
+# Structural writes have one authority: the public profile-bound repository.
 REQUEST = 'terminal-structural-request.json'
+COMPENSATION = 'terminal-structural-compensation.json'
+CANCEL = 'terminal-structural-cancel.json'
+
+
+def _json(value):
+    return json.dumps(value, sort_keys=True, separators=(',', ':'), ensure_ascii=False,
+                      allow_nan=False)
+
+
+def _digest(value):
+    import hashlib
+    return hashlib.sha256(_json(value).encode('utf-8')).hexdigest()
 
 
 def preflight(owner, home):
-    """Check every advertised downstream capability before any structural write.
-
-    This is observation only, not execution authority. Even a fully capable
-    completion repository does not supply the missing structural contract.
-    """
+    """Observe all downstream capabilities before publishing a structural intent."""
     from persistence_assembly import open_persistence_reader, profile_scope, store_location
     scope = profile_scope(home=Path(home).resolve())
     if (store_location(scope) is not None or owner['profile_home'] != str(scope.profile_dir)
@@ -83,56 +84,143 @@ def preflight(owner, home):
         if not caps.store_id or caps.store_id != owner['store_id']:
             raise PermissionError('terminal structural preflight store mismatch')
         for name in ('coherent_card_snapshot_v1', 'current_run_attachment_v1',
-                     'current_run_transfer_v1', 'terminal_reconciliations_v1'):
-            if getattr(caps, name) is not True:
+                     'current_run_transfer_v1', 'terminal_reconciliations_v1',
+                     'structural_ask_requests_v1'):
+            if getattr(caps, name, False) is not True:
                 raise PermissionError('terminal structural preflight unsupported: ' + name)
 
 
-def request_ask(job, home, *, env, save, capture, cli=None):
-    """Refuse new creates until a public exact-witness contract is available.
+def _request_fields(identity, request):
+    return dict(store_id=identity['store_id'], session_id=identity['session_id'],
+        card_id=identity['task_id'], run_id=identity['run_id'], job_id=identity['job_id'],
+        request_key=request['request_key'])
 
-    ``cli`` is accepted only to retain old caller/test compatibility; it is never
-    invoked. A public registry dispatch is not a durability/idempotency boundary.
-    Existing exact returned witnesses remain readable for typed enrollment. Old
-    ambiguous attempts remain unknown; neither prose scans nor a second create
-    may replace authoritative recovery. No hold/ask IDs are fabricated here.
-    """
-    import hashlib
-    meta, owner, identity = _identity(job, home)
-    _pending(job)
-    if (job / WITNESS).exists():
-        return _witness(job, identity)
-    if (job / ATTEMPT).exists():
-        raise PermissionError('structural ask outcome unknown; exact public witness lookup unavailable')
-    if (env.get('HERMES_CONTROL_PLANE_CARD_ID') != owner['task_id']
-            or env.get('HERMES_CONTROL_PLANE_RUN_ID') != owner['run_id']
-            or env.get('HERMES_SESSION_ID') != owner['session_id']
-            or not env.get('HERMES_CONTROL_PLANE_LEASE_TOKEN')):
-        raise PermissionError('structural ask requires actual originating invocation lease')
-    preflight(owner, home)
-    cut = capture(owner, home)
-    origin = next(r for r in cut.runs if r['id'] == owner['run_id'])
-    if (cut.card.get('current_run_id') != owner['run_id']
-            or origin.get('status') != 'running' or origin.get('ended_at') is not None):
-        raise PermissionError('originating run is no longer current/running')
-    payload = {'ask_kind': 'user_terminal', 'title': 'Complete terminal job ' + job.name,
+
+def _check_public(witness, identity, request):
+    from dataclasses import asdict
+    value = asdict(witness)
+    expected = {**_request_fields(identity, request), 'profile_name': identity['profile_name'],
+                'payload_digest': _digest(request['payload_json'])}
+    if any(value.get(k) != v for k, v in expected.items()):
+        raise PermissionError('terminal structural witness identity/payload changed')
+    return value
+
+
+def _intent(meta, identity):
+    payload = {'ask': {'ask_kind': 'user_terminal', 'title': 'Complete terminal job ' + identity['job_id'],
+        'question': 'Complete terminal job ' + identity['job_id'],
         'situation': str(meta.get('reason') or 'An interactive terminal command is staged.'),
         'tried': 'Command staged only; execution deferred until exact enrollment.',
         'why_human': 'The command needs the user’s interactive terminal.',
-        'context': {'job_id': job.name}}
-    frozen = {'identity': identity, 'payload': payload}
-    key = hashlib.sha256(json.dumps(frozen, sort_keys=True, separators=(',', ':'),
-                                   ensure_ascii=False).encode('utf-8')).hexdigest()
-    request = {**frozen, 'request_key': key, 'state': 'refused_before_create',
-               'missing_contract': MISSING_STRUCTURAL_CONTRACT}
-    path = job / REQUEST
-    if path.exists():
-        if json.loads(path.read_text()) != request:
-            raise PermissionError('terminal structural request identity/payload changed')
-    else:
-        save(path, request)
-    raise PermissionError('CP terminal structural creation unavailable: ' + MISSING_STRUCTURAL_CONTRACT)
+        'context': {'job_id': identity['job_id']}}}
+    payload_json = _json(payload)
+    return {'identity': identity, 'payload_json': payload_json,
+            'request_key': _digest({'identity': identity, 'payload_json': payload_json})}
 
+
+def request_ask(job, home, *, env, save, capture, cli=None):
+    """Freeze before POST; recover exact committed identity without a live lease.
+
+    The legacy cli collaborator is not an authority and is never invoked. Unknown
+    legacy attempts cannot be repaired by a new create. No credential goes on disk.
+    """
+    from persistence_assembly import open_persistence, profile_scope
+    from persistence.authority.completions import CurrentRunCredential
+    meta, owner, identity = _identity(job, home)
+    _pending(job)
+    if (job / ATTEMPT).exists():
+        raise PermissionError('structural ask outcome unknown; legacy attempt has no public request witness')
+    preflight(owner, home)
+    wanted = _intent(meta, identity)
+    path = job / REQUEST
+    request = json.loads(path.read_text()) if path.exists() else None
+    if request is not None:
+        if (any(request.get(k) != v for k, v in wanted.items())
+                or request.get('version') != 1
+                or set(request) != {*wanted, 'version', 'worker_id', 'expected_card_version'}):
+            raise PermissionError('terminal structural request identity/payload changed or unknown legacy request')
+    elif (job / WITNESS).exists():
+        raise PermissionError('terminal structural witness has no frozen public request')
+    scope = profile_scope(home=Path(home).resolve())
+    with open_persistence(scope) as store:
+        if request is not None:
+            observed = store.completions.structural_ask(**_request_fields(identity, request))
+            if observed.compensated:
+                raise PermissionError('terminal structural request already compensated')
+            if observed.witness is not None:
+                public = _check_public(observed.witness, identity, request)
+                record = {'identity': identity, 'hold_id': public['hold_id'],
+                          'ask_id': public['ask_id'], 'public_witness': public}
+                if (job / WITNESS).exists() and _witness(job, identity) != record:
+                    raise PermissionError('terminal structural witness changed')
+                save(job / WITNESS, record)
+                if (job / CANCEL).exists():
+                    raise PermissionError('terminal structural setup cancellation pending')
+                return record
+        if (job / CANCEL).exists():
+            raise PermissionError('terminal structural setup cancellation pending')
+        if (env.get('HERMES_CONTROL_PLANE_CARD_ID') != owner['task_id']
+                or env.get('HERMES_CONTROL_PLANE_RUN_ID') != owner['run_id']
+                or env.get('HERMES_SESSION_ID') != owner['session_id']
+                or not env.get('HERMES_CONTROL_PLANE_LEASE_TOKEN')):
+            raise PermissionError('structural ask requires actual originating invocation lease')
+        cut = capture(owner, home)
+        origin = next(r for r in cut.runs if r['id'] == owner['run_id'])
+        if (cut.card.get('current_run_id') != owner['run_id']
+                or origin.get('status') != 'running' or origin.get('ended_at') is not None):
+            raise PermissionError('originating run is no longer current/running')
+        if request is None:
+            request = {**wanted, 'version': 1, 'worker_id': origin['worker_id'],
+                       'expected_card_version': cut.revision}
+            save(path, request)
+        elif request['worker_id'] != origin['worker_id']:
+            raise PermissionError('terminal structural request worker changed')
+        witness = store.completions.create_structural_ask(
+            **{k: v for k, v in _request_fields(identity, request).items() if k != 'run_id'},
+            payload_json=request['payload_json'], expected_card_version=request['expected_card_version'],
+            credential=CurrentRunCredential(run_id=identity['run_id'], worker_id=request['worker_id'],
+                lease_token=env['HERMES_CONTROL_PLANE_LEASE_TOKEN']))
+        public = _check_public(witness, identity, request)
+        record = {'identity': identity, 'hold_id': public['hold_id'],
+                  'ask_id': public['ask_id'], 'public_witness': public}
+        save(job / WITNESS, record)
+        return record
+
+
+def compensate_setup(job, home, *, save):
+    """Cancel only a public exact witness. Persist cancellation intent before I/O.
+
+    Server successor, payload and enrollment fences are never retried with a new
+    revision or a different witness. Unknown network outcomes stay recoverable.
+    """
+    from dataclasses import asdict
+    from persistence_assembly import open_persistence, profile_scope
+    _, owner, identity = _identity(job, home)
+    path = job / REQUEST
+    if not path.exists():
+        return None
+    request = json.loads(path.read_text())
+    if (request.get('version') != 1 or request.get('identity') != identity
+            or request['request_key'] != _intent(json.loads((job / 'meta.json').read_text()), identity)['request_key']):
+        raise PermissionError('unknown or changed structural cancellation request')
+    save(job / CANCEL, {'identity': identity, 'request_key': request['request_key']})
+    preflight(owner, home)
+    with open_persistence(profile_scope(home=Path(home).resolve())) as store:
+        observed = store.completions.structural_ask(**_request_fields(identity, request))
+        if observed.witness is None:
+            return None  # qualified absence, not permission to issue another create
+        public = _check_public(observed.witness, identity, request)
+        if (job / WITNESS).exists() and _witness(job, identity).get('public_witness') != public:
+            raise PermissionError('terminal compensation witness changed')
+        result = store.completions.compensate_structural_ask(witness=observed.witness)
+        if (result.witness != observed.witness or result.execution_authorized is not False
+                or result.state != 'compensated'):
+            raise PermissionError('invalid nonexecuting compensation result')
+        confirmed = store.completions.structural_ask(**_request_fields(identity, request))
+        if not confirmed.compensated or confirmed.witness != observed.witness:
+            raise PermissionError('terminal compensation readback missing')
+        save(job / COMPENSATION, asdict(result))
+        return asdict(result)
 
 def enroll_when_settled(job, home, *, save, capture, enroll):
     """One bounded watchdog step: None until settled, otherwise exact binding.
@@ -149,6 +237,8 @@ def enroll_when_settled(job, home, *, save, capture, enroll):
         return binding
     if (job / 'final.lock').exists() and not (job / 'terminal-enrollment.json').exists():
         raise PermissionError('cannot enroll an unbound already-final terminal job')
+    if (job / CANCEL).exists():
+        raise PermissionError('terminal structural setup cancellation pending')
     cut = capture(owner, home)
     origin = next(r for r in cut.runs if r['id'] == owner['run_id'])
     if (origin.get('status') == 'running' or origin.get('ended_at') is None
@@ -165,6 +255,32 @@ def enroll_when_settled(job, home, *, save, capture, enroll):
             or ask.get('ask_kind') != 'user_terminal' or ask.get('state') != 'open'
             or (ask.get('context') or {}).get('job_id') != job.name):
         raise PermissionError('exact terminal hold/ask is no longer active')
+    public = witness.get('public_witness')
+    request_record = json.loads((job / REQUEST).read_text())
+    from persistence.authority.completions import StructuralAskWitness
+    from persistence_assembly import open_persistence_reader
+    meta = json.loads((job / 'meta.json').read_text())
+    if any(request_record.get(k) != v for k, v in _intent(meta, identity).items()):
+        raise PermissionError('terminal structural request identity/payload changed')
+    with open_persistence_reader(Path(home).resolve()) as store:
+        historical = store.completions.structural_ask(**_request_fields(identity, request_record))
+        if (historical.compensated or historical.witness is None
+                or _check_public(historical.witness, identity, request_record) != public):
+            raise PermissionError('terminal enrollment lacks authoritative public witness')
+    if (public is None or _check_public(StructuralAskWitness(**public), identity, request_record) != public
+            or public['hold_id'] != witness['hold_id'] or public['ask_id'] != witness['ask_id']):
+        raise PermissionError('terminal enrollment lacks exact public witness')
+    for row, digest_key, ignored in (
+            (hold, 'hold_digest', {'state', 'cleared_at', 'cleared_by', 'clear_note'}),
+            (ask, 'ask_digest', {'state', 'answered_at', 'answer', 'answered_by', 'updated_at'})):
+        immutable = {k: v for k, v in row.items() if k not in ignored}
+        # Public snapshot HTTP encodes UTC as Z; the published witness digest
+        # uses ISO-8601 +00:00. Normalize only the typed row timestamp, never
+        # user payload strings (which remain byte-for-byte digest inputs).
+        if isinstance(immutable.get('created_at'), str) and immutable['created_at'].endswith('Z'):
+            immutable['created_at'] = immutable['created_at'][:-1] + '+00:00'
+        if _digest(immutable) != public[digest_key]:
+            raise PermissionError('structural attachment payload changed before enrollment')
     request = dict(card_id=owner['task_id'], job_id=job.name, hold_id=witness['hold_id'],
         originating_run_id=owner['run_id'], expected_card_version=cut.revision,
         expected_current_run_id=None)

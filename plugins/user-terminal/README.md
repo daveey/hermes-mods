@@ -25,26 +25,36 @@ Outbox take-back uses this plugin's own atomic rename-and-unlink implementation.
 It does not import or execute `session-mentions/relay_files.py`; the wire protocol
 and courier claim-versus-cancel behavior are unchanged.
 
-## Current-core CP qualification limitation
+## Public CP structural setup
 
-New CP-owned structural terminal asks currently refuse before hold creation. The
-public registry can dispatch `kanban_ask_human`, but it does not provide a stable
-request key, recoverable exact hold/ask witness across post-create failures, or
-witness-scoped nonexecuting compensation. Public completion capabilities cover
-snapshot, attachment/transfer and terminal reconciliation, not that missing
-structural transaction. The plugin checks all downstream capabilities before
-recording a deterministic, scoped, immutable refused request; it never sends that
-request or fabricates hold/ask IDs. Legacy unknown attempts remain refused rather
-than scanned by prose or recreated. Existing exact witnesses can still enter the
-typed enrollment path; that does not establish general cold setup recovery.
+CP-owned setup uses only the public profile-bound completion repository. It
+requires `structural_ask_requests_v1`, the persistent store UUID and all snapshot,
+attachment/transfer and terminal reconciliation capabilities before create.
+The private job directory freezes a deterministic request key, original payload
+JSON bytes, scope, worker and expected card revision before the first POST. It
+never persists the originating lease token. Server-generated hold/ask IDs are
+accepted only as the exact public witness, not inferred from prose or inventory.
 
-This is safe containment, not functional parity: the retained positive structural
-flow tests must still pass before this path can be qualified. No ordinary user
-terminal window or product command is opened by the refused path. Bare-Python
-watchdogs no longer call private core dependency activation: their launching
-runtime must already supply dependencies. CP helper checkout selection requires
-an explicit installation pin, not inspection of a nonpublic root module. Native
-Mac opener/UI qualification is separate and remains unobserved on Linux.
+A lost create response leaves setup pending, not an execution authorization.
+Resume that exact job ID: a fresh public request-key read recovers the committed
+witness even after origin settlement or a process restart. A qualified absence
+requires the actual current origin lease before create; unknown legacy attempts,
+contradictory payloads/scopes and already-final unbound jobs refuse. Historical
+readback alone cannot open a window: live supervision and typed enrollment remain
+mandatory. The original JSON bytes and expected revision are never regenerated
+for replay.
+
+A failure after create but before enrollment records cancellation intent and calls
+exact-witness nonexecuting compensation. The server fences changed payloads,
+revisions, successor runs and existing enrollment. Conflicts/outages remain
+pending for exact readback/retry, never broad hold clearing. Successful cancellation
+is read back, leaves the card blocked and creates no execution/completion receipt.
+Confirmed typed enrollment retains the existing terminal result flow.
+
+Bare-Python helpers require already-provided dependencies and an explicit core
+installation pin. Linux authenticated disposable CP/PostgreSQL tests do not prove
+native Mac opener/UI behavior. Retained original tests and the public-boundary
+audit remain qualification gates, not waived by this implementation.
 
 ## Tests
 
