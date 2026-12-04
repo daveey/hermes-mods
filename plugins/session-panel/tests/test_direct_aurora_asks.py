@@ -261,11 +261,9 @@ def _make_reader(api, home: Path):
     r._boards_lock = threading.Lock()
     r._aurora_sessions_lock = threading.Lock()
     r._aurora_sessions_cache = collections.OrderedDict()
-    r.home_context = None
     r.installation = None
     r._unavailable_lock = threading.Lock()
     r._unavailable_hits = set()
-    r._describe_memo = api._DescribeMemo()
     r._state_db = Path(home) / 'state.db'
     return r
 
@@ -619,7 +617,6 @@ def test_decision_refresh_uses_local_on_decision_without_user_steps(fake_cp, tmp
     class FakeFeed:
         full_every_s = 60.0
         stopped = threading.Event()
-        _facts_mode = False
 
         @staticmethod
         def clock():

@@ -103,17 +103,29 @@ def _call_text(tool_calls_json: str) -> str:
     return '\n'.join(parts)
 
 
-def _ro_connect(path, timeout=10):
-    """Read-only open. mode=ro fails on a WAL db while its -wal/-shm is absent (writers delete them on last close),
-    so fall back to mode=rw + query_only, which reads the same data and never writes rows."""
+def _load_sqlite_ro():
+    import importlib.util
+    import sys
+    import uuid
+    path = Path(__file__).resolve().parents[1] / "sqlite_ro.py"
+    name = f"_hermes_helper_sqlite_ro_{uuid.uuid4().hex}"
+    spec = importlib.util.spec_from_file_location(name, path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod
     try:
-        c = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=timeout)
-        c.execute("select 1 from sqlite_master limit 1")
-        return c
-    except sqlite3.OperationalError:
-        c = sqlite3.connect(f"file:{path}?mode=rw", uri=True, timeout=timeout)
-        c.execute("PRAGMA query_only=ON")
-        return c
+        spec.loader.exec_module(mod)
+    finally:
+        sys.modules.pop(name, None)
+    return mod.ro_connect
+
+
+_sqlite_ro_connect = _load_sqlite_ro()
+
+
+def _ro_connect(path, timeout=10):
+    """Read-only open via shared ``plugins/sqlite_ro.py``."""
+    return _sqlite_ro_connect(path, timeout=timeout, connect_fn=sqlite3.connect)
 
 
 def session_evidence_text(db_path: Path, session_id: str) -> str:

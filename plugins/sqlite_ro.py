@@ -25,6 +25,7 @@ def ro_connect(
     path: str | os.PathLike[str],
     timeout: float = 10.0,
     check_same_thread: bool = True,
+    connect_fn=None,
 ) -> sqlite3.Connection:
     """Open an existing SQLite database read-only, escaping URI metacharacters.
 
@@ -33,10 +34,11 @@ def ro_connect(
     closes the failed handle and falls back to ``?mode=rw`` (never ``rwc``, so
     a missing database is never created) with ``PRAGMA query_only=ON``.
     """
+    connect = sqlite3.connect if connect_fn is None else connect_fn
     uri = Path(path).resolve().as_uri()
     conn: sqlite3.Connection | None = None
     try:
-        conn = sqlite3.connect(
+        conn = connect(
             f"{uri}?mode=ro",
             uri=True,
             timeout=timeout,
@@ -48,7 +50,7 @@ def ro_connect(
     except sqlite3.OperationalError:
         if conn is not None:
             conn.close()
-        conn = sqlite3.connect(
+        conn = connect(
             f"{uri}?mode=rw",
             uri=True,
             timeout=timeout,

@@ -656,14 +656,9 @@ _PROVIDER_PREFIXES = (("claude", "anthropic"), ("gpt-", "openai-codex"), ("codex
 
 
 def provider_of_model(model) -> str:
-    """The subscription pool a model name belongs to: core's ``machine_throughput_metrics.provider_for_model``
-    (the rule core's capacity model attributes registry ``tokens_by_model`` with), else the same prefix table."""
-    try:
-        from hermes_cli.machine_throughput_metrics import provider_for_model
-        return str(provider_for_model(model))
-    except Exception:  # outside a Hermes runtime, or an older core
-        name = str(model or "").strip().lower().rsplit("/", 1)[-1]
-        return next((provider for prefix, provider in _PROVIDER_PREFIXES if name.startswith(prefix)), "unknown")
+    """The subscription pool a model name belongs to (prefix table)."""
+    name = str(model or "").strip().lower().rsplit("/", 1)[-1]
+    return next((provider for prefix, provider in _PROVIDER_PREFIXES if name.startswith(prefix)), "unknown")
 
 
 def provider_rates(series_db: Path, now: float) -> Optional[dict[str, float]]:

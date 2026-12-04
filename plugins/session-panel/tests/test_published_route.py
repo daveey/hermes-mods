@@ -40,7 +40,6 @@ def test_negotiated_gzip_preserves_exact_published_json_and_legacy_identity(monk
     core = api._load_feed()
     wire = b'{"epoch":"E","rev":9,"bundles":{"S":{"model":{"history":"' + b'unchanged-row;' * 8000 + b'"}}}}'
     monkeypatch.setattr(core, 'PROCESS_FEED', types.SimpleNamespace(changes_bytes=lambda *a, **kw: wire))
-    monkeypatch.setattr(api, '_external_projection', lambda: None)
     # New clients explicitly negotiate in their body; old clients retain identity.
     app = FastAPI()
     app.include_router(api.router)
@@ -83,33 +82,9 @@ def test_gzip_bounds_busy_lane_and_incompressible_body_keep_identity(monkeypatch
     assert api._gzip_changes(os.urandom(50000)) is None
 
 
-def test_external_projection_encoding_is_not_a_producer_identity(monkeypatch):
-    import sys
-    import types
-    from starlette.responses import Response
-    api = load('_spf_gzip_external', Path(__file__).resolve().parents[1] / 'dashboard/plugin_api.py')
-    seen = []
-    wire = b'{"published":"' + b'x' * 50000 + b'"}'
-    def projection(relay, body):
-        seen.append(body)
-        return Response(wire, media_type='application/json')
-    monkeypatch.setitem(sys.modules, 'hermes_cli.serve_producer_runtime', types.SimpleNamespace(projection_response=projection))
-    monkeypatch.setattr(api, '_external_projection', lambda: object())
-    app = FastAPI()
-    app.include_router(api.router)
-    with TestClient(app) as client:
-        response = client.post('/changes', json={'sessions': ['S'], 'response_encoding': 'gzip'})
-    assert response.headers.get('content-encoding') == 'gzip'
-    assert response.content == wire
-    assert 'response_encoding' not in seen[0]
-
-
 def test_gzip_exact_boundary_unknown_encoding_and_errors(monkeypatch):
     import asyncio
     import gzip
-    import sys
-    import types
-    from starlette.responses import Response
     api = load('_spf_gzip_errors', Path(__file__).resolve().parents[1] / 'dashboard/plugin_api.py')
     maximum = b'x' * (16 * 1024 * 1024)
     assert gzip.decompress(api._gzip_changes(maximum)) == maximum
@@ -121,12 +96,3 @@ def test_gzip_exact_boundary_unknown_encoding_and_errors(monkeypatch):
             response = await api._changes_response(b'x' * 50000, encoding, None)
             assert response.body == b'x' * 50000 and 'content-encoding' not in response.headers
     asyncio.run(check())
-    original = Response(b'{"detail":"unavailable"}', status_code=503, headers={'Retry-After': '1'})
-    monkeypatch.setitem(sys.modules, 'hermes_cli.serve_producer_runtime', types.SimpleNamespace(projection_response=lambda *a: original))
-    monkeypatch.setattr(api, '_external_projection', lambda: object())
-    app = FastAPI()
-    app.include_router(api.router)
-    with TestClient(app) as client:
-        response = client.post('/changes', json={'sessions': ['S'], 'response_encoding': 'gzip'})
-    assert response.status_code == 503 and response.content == original.body
-    assert response.headers['retry-after'] == '1' and 'content-encoding' not in response.headers

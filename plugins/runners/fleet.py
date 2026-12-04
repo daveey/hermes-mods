@@ -32,21 +32,29 @@ _EPHEMERAL = re.compile(r'^(.+?)[-_]i-[0-9a-f]{8,}(?:-.*)?$')
 _NUMBERED = re.compile(r'^(.+?)-(\d{1,3})$')
 
 
-def _ro_connect(path, timeout=5):
-    """Read-only open of a live WAL db. mode=ro fails (Apple SQLite) once writers deleted -wal/-shm, so fall back
-    to mode=rw + PRAGMA query_only: same data, never writes, and mode=rw never creates a missing db."""
-    uri = Path(path).resolve().as_posix()
-    con = None
+def _load_sqlite_ro():
+    import importlib.util
+    import sys
+    import uuid
+    path = Path(__file__).resolve().parents[1] / "sqlite_ro.py"
+    name = f"_hermes_helper_sqlite_ro_{uuid.uuid4().hex}"
+    spec = importlib.util.spec_from_file_location(name, path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod
     try:
-        con = sqlite3.connect(f"file:{uri}?mode=ro", uri=True, timeout=timeout)
-        con.execute("select 1 from sqlite_master limit 1")
-        return con
-    except sqlite3.OperationalError:
-        if con is not None:
-            con.close()
-        con = sqlite3.connect(f"file:{uri}?mode=rw", uri=True, timeout=timeout)
-        con.execute("PRAGMA query_only=ON")
-        return con
+        spec.loader.exec_module(mod)
+    finally:
+        sys.modules.pop(name, None)
+    return mod.ro_connect
+
+
+_sqlite_ro_connect = _load_sqlite_ro()
+
+
+def _ro_connect(path, timeout=5):
+    """Read-only open via shared ``plugins/sqlite_ro.py``."""
+    return _sqlite_ro_connect(path, timeout=timeout, connect_fn=sqlite3.connect)
 
 
 # Worker lifecycle events (the autoscaler's ledger): what the panel's timeline draws.

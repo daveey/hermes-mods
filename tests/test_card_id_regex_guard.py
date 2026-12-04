@@ -73,10 +73,10 @@ class CardIdRegexGuard(unittest.TestCase):
             self.assertFalse(EIGHT_ONLY.search(good), good)
 
     def test_test_paths_are_excluded(self):
-        self.assertTrue(is_test_path("plugins/kanban-honest-done/tests/test_origin_gone.py"))
+        self.assertTrue(is_test_path("plugins/session-panel/tests/test_api_handoff.py"))
         self.assertTrue(is_test_path("desktop-plugins/task-mentions/tests/refs.test.mjs"))
         self.assertTrue(is_test_path("tests/test_card_id_regex_guard.py"))
-        self.assertFalse(is_test_path("plugins/kanban-honest-done/core.py"))
+        self.assertFalse(is_test_path("plugins/session-panel/model.py"))
         self.assertFalse(is_test_path("desktop-plugins/task-mentions/plugin.js"))
 
     def test_no_8_hex_only_card_id_regex_in_source(self):

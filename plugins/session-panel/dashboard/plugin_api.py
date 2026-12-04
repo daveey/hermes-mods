@@ -81,13 +81,7 @@ from starlette.concurrency import run_in_threadpool
 from starlette.responses import Response
 
 
-# Thread lanes (core ``hermes_cli.web_thread_lanes``): this plugin's Desktop-polled reads get their own thread
-# budget and a queue deadline (503 + Retry-After, never started) instead of the shared AnyIO pool, which slow
-# reads filled for ~2 h on 2026-11-21. A core without lanes keeps the shared pool, as before. [daveey]
-try:
-    from hermes_cli.web_thread_lanes import run_in_lane as _run_in_lane
-except ImportError:  # core before thread lanes
-    _run_in_lane = None
+_run_in_lane = None
 
 
 async def _on_lane(lane, fn, *args, request=None, deadline=None, **kwargs):
@@ -186,86 +180,13 @@ def _producer_entry(fn):
     return guarded
 
 
-def _home_context_mod():
-    path = Path(__file__).with_name('home_context.py')
-    key = '_session_panel_home_context_' + hashlib.sha256(path.read_bytes()).hexdigest()
-    mod = sys.modules.get(key)
-    if mod is None or getattr(mod, '_hermes_loading', False) or not hasattr(mod, 'UnsupportedHomeAdapter'):
-        with sys.__dict__.setdefault('_hermes_mods_load_lock', threading.RLock()):
-            mod = sys.modules.get(key)
-            if mod is None or getattr(mod, '_hermes_loading', False) or not hasattr(mod, 'UnsupportedHomeAdapter'):
-                spec = importlib.util.spec_from_file_location(key, path)
-                assert spec is not None and spec.loader is not None
-                mod = importlib.util.module_from_spec(spec)
-                mod._hermes_loading = True
-                prev = sys.modules.get(key)
-                sys.modules[key] = mod
-                try:
-                    exec(compile(path.read_bytes(), str(path), 'exec'), mod.__dict__)
-                except BaseException:
-                    if prev is None:
-                        sys.modules.pop(key, None)
-                    else:
-                        sys.modules[key] = prev
-                    raise
-                finally:
-                    mod.__dict__.pop('_hermes_loading', None)
-    return mod
-
-
-def _explicit_home_mod():
-    path = Path(__file__).with_name('explicit_home.py')
-    key = '_session_panel_explicit_home_' + hashlib.sha256(path.read_bytes()).hexdigest()
-    mod = sys.modules.get(key)
-    if mod is None or getattr(mod, '_hermes_loading', False) or not hasattr(mod, 'identity'):
-        with sys.__dict__.setdefault('_hermes_mods_load_lock', threading.RLock()):
-            mod = sys.modules.get(key)
-            if mod is None or getattr(mod, '_hermes_loading', False) or not hasattr(mod, 'identity'):
-                spec = importlib.util.spec_from_file_location(key, path)
-                assert spec is not None and spec.loader is not None
-                mod = importlib.util.module_from_spec(spec)
-                mod._hermes_loading = True
-                prev = sys.modules.get(key)
-                sys.modules[key] = mod
-                try:
-                    exec(compile(path.read_bytes(), str(path), 'exec'), mod.__dict__)
-                except BaseException:
-                    if prev is None:
-                        sys.modules.pop(key, None)
-                    else:
-                        sys.modules[key] = prev
-                    raise
-                finally:
-                    mod.__dict__.pop('_hermes_loading', None)
-    return mod
-
-
-def _external_projection():
-    """Dormant pre-import selection; never hand over an existing legacy owner."""
-    external = getattr(_LOADER, 'external_projection', None)
-    if external is not None:
-        starting = getattr(_LOADER, 'starting', None)
-        legacy = getattr(sys.modules.get(_FEED_KEY), 'PROCESS_FEED', None)
-        if legacy is not None or (starting is not None and starting.is_alive()):
-            raise RuntimeError('external projection conflicts with legacy panel custody')
-        if getattr(_LOADER, 'facts_registration', None) is not None:
-            raise RuntimeError('external projection conflicts with legacy facts custody')
-    return external
-
-
 def _feed_stamp() -> tuple:
     try:
         st = os.stat(_FEED_PATH)
         lane = _FEED_PATH.with_name('board_lane.py')
         extra = lane.stat() if lane.exists() else None
-        facts = _FEED_PATH.with_name('fact_subscription.py')
-        facts_stat = facts.stat() if facts.exists() else None
-        coordinator = _FEED_PATH.with_name('source_coordinator.py')
-        coordinator_stat = coordinator.stat() if coordinator.exists() else None
         return (st.st_ino, st.st_mtime_ns, st.st_size,
-                (extra.st_ino, extra.st_mtime_ns, extra.st_size) if extra else None,
-                (facts_stat.st_ino, facts_stat.st_mtime_ns, facts_stat.st_size) if facts_stat else None,
-                (coordinator_stat.st_ino, coordinator_stat.st_mtime_ns, coordinator_stat.st_size) if coordinator_stat else None)
+                (extra.st_ino, extra.st_mtime_ns, extra.st_size) if extra else None)
     except OSError:
         return ()
 
@@ -276,8 +197,6 @@ def _load_feed():
     loaded and the running feed handed over: it is stopped and resumed under the new code at once (same epoch and
     revisions). [daveey 2026-11-21] a hot mods-reload re-imported plugin_api.py but kept the old feed.py, so a feed
     fix did not take effect until the backend process restarted."""
-    if _external_projection() is not None:
-        raise RuntimeError('external projection excludes legacy feed loading')
     if _HANDOFF_PREPARING:
         return _PREPARED_CORE
     if getattr(_LOADER, 'active_api', None) is not None or getattr(_LOADER, 'handoff_pending', False):
@@ -299,11 +218,7 @@ def _load_feed():
                 return old
             raise
         lane = _FEED_PATH.with_name('board_lane.py')
-        facts = _FEED_PATH.with_name('fact_subscription.py')
-        coordinator = _FEED_PATH.with_name('source_coordinator.py')
-        digest = hashlib.sha256(source + (lane.read_bytes() if lane.exists() else b'')
-                                + (facts.read_bytes() if facts.exists() else b'')
-                                + (coordinator.read_bytes() if coordinator.exists() else b'')).hexdigest()
+        digest = hashlib.sha256(source + (lane.read_bytes() if lane.exists() else b'')).hexdigest()
         if old is not None and digest in (getattr(old, 'SOURCE_SHA', None), getattr(old, 'SOURCE_FAILED_SHA', None)):
             old.SOURCE_STAMP = stamp  # touched or rewritten with the same bytes: nothing to load
             return old
@@ -326,10 +241,6 @@ def _load_feed():
             old.SOURCE_FAILED_SHA = digest
             return old
         mod.SOURCE_STAMP, mod.SOURCE_SHA, mod.RESTART = stamp, digest, feed
-        mod.SNAPSHOT_READER_FACTORY = getattr(_LOADER, 'snapshot_reader_factory', None)
-        for hook in ('INSTALL_FACTS', 'STOP_FACTS'):
-            if old is not None and hasattr(old, hook):
-                setattr(mod, hook, getattr(old, hook))
         if old is None:
             sys.modules[_FEED_KEY] = mod
             return mod
@@ -344,13 +255,10 @@ def _load_feed():
             # one with no successor was stopped by this plugin's unload during the same reload (loading plugin_api.py
             # means the plugin is being loaded, not disabled), so it is resumed too instead of waiting for a request.
             if running is not None and getattr(running, '_successor', None) is None:
-                if getattr(_LOADER, 'facts_registration', None) is not None:
-                    _LOADER.facts_transition_pending = True
                 running.stopped.set()
                 restart = True
     if restart:  # resume it now, not at the next request: pushes and heartbeats continue
-        target = _resume_facts_reload if getattr(_LOADER, 'facts_registration', None) is not None else feed
-        threading.Thread(target=target, name='session-panel-feed-resume', daemon=True).start()
+        threading.Thread(target=feed, name='session-panel-feed-resume', daemon=True).start()
     return mod
 
 
@@ -378,462 +286,7 @@ class BoardChanges:
                    for row in rows for (_path, board), ids in self.sources.items())
 
 
-# Scopes with no profile-home adapter. Explicit mode refuses these before any ambient resolver.
-# Working acquisition (H) implements the former blanket refusals via home-local canonical readers.
-EXPLICIT_UNAVAILABLE_SCOPES = frozenset({
-    'hub_db',       # hub replica DB: not a profile-home API
-    'mail_config',  # mail config path: not a profile-home API
-})
-
-
-# Core describe() statements reviewed as id-keyed (2026-11-26 census of every statement it ran for 306 held hub
-# cards): each reads only rows of the task ids it binds, on tables whose writes mark those ids in core's per-task
-# change cursor (kanban_task_change). A memo entry depends on exactly the ids its describe bound.
-_DESCRIBE_KEYED = frozenset({
-    'SELECT * FROM tasks WHERE id=?',
-    'SELECT status FROM tasks WHERE id=?',
-    'SELECT containment_episode FROM tasks WHERE id=?',
-    'SELECT ? FROM tasks WHERE id=? AND tasks.status = ? AND COALESCE(tasks.block_kind, ?) = ? AND NOT EXISTS '
-    '(SELECT ? FROM task_runs hr WHERE hr.task_id = tasks.id) AND NOT EXISTS (SELECT ? FROM task_events he WHERE '
-    'he.task_id = tasks.id AND he.kind IN (?, ?, ?, ?, ?, ?))',
-    'SELECT parent_id FROM task_links WHERE child_id=? ORDER BY parent_id',
-    'SELECT * FROM task_events WHERE task_id=? AND kind=?',
-    'SELECT * FROM task_events WHERE task_id=? AND kind IN (?,?,?,?,?)',
-    'SELECT * FROM task_events WHERE task_id=? AND kind IN (?,?,?,?,?,?) ORDER BY id',
-    'SELECT * FROM task_events WHERE task_id=? AND kind IN (' + ','.join('?' * 28) + ') ORDER BY created_at DESC,id DESC',
-    'SELECT * FROM task_events WHERE task_id=? AND kind IN (?,?) AND json_valid(payload) AND CASE WHEN '
-    'json_valid(payload) THEN json_extract(payload,?) END IN (?,?)',
-    'SELECT ? FROM task_events WHERE task_id=? AND kind IN (?,?) AND json_valid(payload) AND CASE WHEN '
-    'json_valid(payload) THEN json_extract(payload,?) END=? LIMIT ?',
-    'SELECT MIN(COALESCE(created_at,?)) FROM task_events WHERE task_id=? AND kind=?',
-    'SELECT MIN(COALESCE(created_at,?)) FROM task_events WHERE task_id=? AND kind IN (?,?) AND json_valid(payload) '
-    'AND CASE WHEN json_valid(payload) THEN json_extract(payload,?) END IN (?,?)',
-    'SELECT created_at FROM task_events WHERE task_id=? AND kind=? ORDER BY id DESC LIMIT ?',
-    'SELECT payload FROM task_events WHERE task_id=? AND kind=? ORDER BY id DESC LIMIT ?',
-    'SELECT uid,task_id,kind,payload FROM task_events WHERE task_id=? AND kind IN (?,?,?)',
-    'SELECT * FROM task_events WHERE uid=? AND task_id=? AND kind=?',
-    # The joined run is the event's own run (task_runs writes mark the run's task, the same id).
-    'SELECT e.*,r.uid AS bound_run_uid FROM task_events e LEFT JOIN task_runs r ON r.id=e.run_id WHERE e.task_id=? '
-    'AND e.kind=?',
-    'SELECT * FROM task_runs WHERE id=? AND task_id=?',
-    'SELECT uid FROM task_runs WHERE id=? AND task_id=?',
-    'SELECT * FROM task_comments WHERE task_id=? AND uid=?',
-})
-# Schema reads: covered by the entry's schema_version.
-_SCHEMA_TABLES = frozenset({'sqlite_master', 'sqlite_schema', 'pragma_table_info', 'pragma_schema_version'})
-# kanban_sync_state is read with `SELECT *` (sync_state()), but describe's readers use only these columns; the rest
-# (cursor, pulled_at, hlc_last, ...) moves every few seconds. Verified by shadow parity, not proven.
-_SYNC_STATE_READ = 'SELECT mode, gateway_id, board_id FROM kanban_sync_state LIMIT 1'
-_SQL_LITERAL = re.compile(r"'(?:[^']|'')*'|\b\d+(?:\.\d+)?\b")
-_SQL_KEY = re.compile(r"\b(?:id|task_id|child_id|parent_id)\s*=\s*'((?:[^']|'')*)'", re.I)
-_SQL_SOURCE = re.compile(r'\b(?:FROM|JOIN)\s+("(?:[^"]|"")+"|`[^`]+`|\[[^\]]+\]|[A-Za-z_][A-Za-z0-9_$]*|\()', re.I)
-_SQL_QUALIFIED = re.compile(r'\b(?:FROM|JOIN)\s+(?:"(?:[^"]|"")+"|`[^`]+`|\[[^\]]+\]|[A-Za-z_][A-Za-z0-9_$]*)\s*\.', re.I)
-_SQL_COMMA_JOIN = re.compile(
-    r'\bFROM\s+(?:"(?:[^"]|"")+"|`[^`]+`|\[[^\]]+\]|[A-Za-z_][A-Za-z0-9_$]*(?:\s*\([^()]*\))?)'
-    r'(?:\s+(?:AS\s+)?[A-Za-z_][A-Za-z0-9_]*)?\s*,', re.I)
-_SQL_COUNT_STAR = re.compile(r'\bcount\s*\(\s*\*\s*\)', re.I)
 _PASS_IDS = itertools.count(1)
-
-
-def _sql_table(token: str) -> str:
-    if token[:1] in '"`[':
-        token = token[1:-1].replace('""', '"')
-    return token.lower()
-
-
-def _describe_statement(sql: str, watched=frozenset({'tasks', 'task_links', 'task_runs', 'task_events',
-                                                     'task_comments'})):
-    """(kind, dependency ids) for one statement core describe ran on the board connection:
-    - 'schema': transaction control, PRAGMA, or schema tables only (the entry's schema_version covers them);
-    - 'keyed' + the ids it binds to an id/task_id/child_id/parent_id column (any id format): a reviewed template
-      reading only rows of those ids, on tables whose writes mark the ids in kanban_task_change (`watched`: core's
-      rev.tables_for(board)); a keyed template that binds no id literal is 'unsafe';
-    - 'rerun': reads any table outside `watched` (no trigger marks its writes): re-run at every hit, whatever its
-      predicate, and its rows must match;
-    - 'predicate': any other read of watched tables only: the entry needs the board's revision itself unchanged;
-    - 'unsafe': anything the parser cannot vouch for (comma join, schema-qualified name, a write, no table found):
-      the entry is not stored."""
-    text = sql.strip()
-    if not text or text.startswith('--'):
-        return 'schema', ()
-    head = text.split(None, 1)[0].upper()
-    if head in ('PRAGMA', 'BEGIN', 'COMMIT', 'ROLLBACK', 'END'):
-        return 'schema', ()
-    if head not in ('SELECT', 'WITH'):
-        return 'unsafe', ()
-    template = ' '.join(_SQL_LITERAL.sub('?', text).split())
-    if _SQL_COMMA_JOIN.search(template) or _SQL_QUALIFIED.search(template):
-        return 'unsafe', ()
-    tables = {_sql_table(t) for t in _SQL_SOURCE.findall(template) if t != '('}
-    if not tables:
-        return ('schema', ()) if 'FROM' not in template.upper() else ('unsafe', ())
-    if tables <= _SCHEMA_TABLES:
-        return 'schema', ()
-    if tables - _SCHEMA_TABLES - set(watched):
-        return 'rerun', ()
-    if template in _DESCRIBE_KEYED:
-        ids = tuple(v.replace("''", "'") for v in _SQL_KEY.findall(text))
-        return ('keyed', ids) if ids else ('unsafe', ())
-    if '*' in _SQL_COUNT_STAR.sub('', template) or 'task_events' in tables or _bookkeeping().search(text):
-        # The triggers skip bookkeeping columns and heartbeat inserts: a star anywhere (`t.*` too), any read of
-        # task_events not keyed by its card (count(*), MAX(id), EXISTS: heartbeats move them) or a named
-        # bookkeeping column moves without the revision.
-        return 'rerun', ()
-    return 'predicate', ()
-
-
-@functools.lru_cache(maxsize=1)
-def _bookkeeping():
-    """Columns and event kinds core's revision triggers deliberately do not mark (claims, leases, heartbeats)."""
-    try:
-        from hermes_cli import kanban_activity_revision as rev
-        names = set().union(*rev.BOOKKEEPING_COLUMNS.values()) | set(rev.UNREAD_EVENT_KINDS)
-    except Exception:
-        names = {'claim_lock', 'claim_expires', 'last_heartbeat_at', 'worker_pid', 'worker_started_at',
-                 'lease_holder', 'lease_expires', 'lease_version', 'sync_version', 'field_hlc', 'heartbeat'}
-    return re.compile(r'\b(?:' + '|'.join(sorted(map(re.escape, names))) + r')\b', re.I)
-
-
-def _result_digest(c, sql: str) -> str:
-    rows = c.execute(sql).fetchall()
-    return hashlib.sha256(repr([tuple(r) for r in rows]).encode()).hexdigest()
-
-
-# One recorder per PROCESS, shared by every module generation (plugin reloads overlap: an old pass can still run
-# while the new generation starts): its thread-local hits, lock, installed tool id, user count and the single
-# callback live in this sys.modules namespace, never in a module generation.
-_SWALLOW = sys.modules.setdefault('_session_panel_describe_swallow', types.ModuleType('_session_panel_describe_swallow'))
-_SWALLOW.__dict__.setdefault('lock', threading.Lock())
-_SWALLOW.__dict__.setdefault('local', threading.local())
-_SWALLOW.__dict__.setdefault('tool', None)
-_SWALLOW.__dict__.setdefault('users', 0)
-_SWALLOW.__dict__.setdefault('epoch', 0)
-_SWALLOW_NAME = 'session-panel-describe-memo'
-_SWALLOW_IDS = (3, 4)  # sys.monitoring reserves 0 (debugger), 1 (coverage), 2 (profiler) and 5 (optimizer)
-
-
-def _swallow_acquire() -> bool:
-    """Count one more user of the process's swallow recorder, installing it on first use: a sys.monitoring
-    EXCEPTION_HANDLED hook that notes, for a thread that asked (`_swallow_begin`), every exception handled inside
-    core's hermes_cli package. describe() swallows evidence errors (an unreadable replica, a failed read) into a
-    degraded row, which must not be memoized. False (and nothing counted) when it cannot be installed: no
-    sys.monitoring, neither unreserved tool id free, or any error installing it. The memo is then off."""
-    monitoring = getattr(sys, 'monitoring', None)
-    if monitoring is None:
-        return False
-    ns = _SWALLOW
-    with ns.lock:
-        try:
-            if ns.tool is None or monitoring.get_tool(ns.tool) != _SWALLOW_NAME:
-                tool = next((i for i in _SWALLOW_IDS if monitoring.get_tool(i) in (None, _SWALLOW_NAME)), None)
-                if tool is None:
-                    return False
-                if monitoring.get_tool(tool) is None:
-                    monitoring.use_tool_id(tool, _SWALLOW_NAME)
-                import hermes_cli
-                core = os.path.dirname(os.path.abspath(hermes_cli.__file__)) + os.sep
-                local = ns.local
-
-                def handled(code, offset, exc, _core=core, _local=local):
-                    hits = getattr(_local, 'hits', None)
-                    if hits is not None and code.co_filename.startswith(_core):
-                        hits.append(f'{type(exc).__name__} in {code.co_name}')
-                monitoring.register_callback(tool, monitoring.events.EXCEPTION_HANDLED, handled)
-                monitoring.set_events(tool, monitoring.get_events(tool) | monitoring.events.EXCEPTION_HANDLED)
-                ns.tool = tool
-                ns.epoch += 1
-            ns.users += 1
-            return True
-        except Exception:
-            log.debug('session-panel describe memo: swallow recorder unavailable', exc_info=True)
-            return False
-
-
-def _swallow_release() -> None:
-    """One user fewer; the last one removes the hook and frees the tool id (no cost or module reference after the
-    feed stops)."""
-    monitoring = getattr(sys, 'monitoring', None)
-    ns = _SWALLOW
-    with ns.lock:
-        ns.users = max(0, ns.users - 1)
-        if ns.users or ns.tool is None or monitoring is None:
-            return
-        tool, ns.tool = ns.tool, None
-        ns.epoch += 1
-        try:
-            if monitoring.get_tool(tool) == _SWALLOW_NAME:
-                monitoring.set_events(tool, 0)
-                monitoring.register_callback(tool, monitoring.events.EXCEPTION_HANDLED, None)
-                monitoring.free_tool_id(tool)
-        except Exception:
-            log.debug('session-panel describe memo: swallow recorder not freed', exc_info=True)
-
-
-def _swallow_begin():
-    """Start recording for this thread; returns the recorder epoch (None when no recorder is installed)."""
-    ns = _SWALLOW
-    ns.local.hits = []
-    return ns.epoch if ns.tool is not None else None
-
-
-def _swallow_end(epoch):
-    """This thread's recorded swallows, or None when the recorder was not installed for the whole window."""
-    ns = _SWALLOW
-    hits, ns.local.hits = getattr(ns.local, 'hits', None), None
-    if epoch is None or ns.tool is None or ns.epoch != epoch:
-        return None
-    return hits
-
-
-class _DescribeMemo:
-    """Core describe() results kept across feed passes, reused only while their inputs provably have not changed.
-    [daveey]
-
-    Hub 2026-11-26: describe was ~54% of the session-panel feed thread's context switches, mostly for cards whose
-    inputs had not moved since the last pass. An entry is (board file, card) -> the describe output and what it
-    read, statement by statement (_describe_statement). A hit needs, in its own read transaction:
-    - the same board inode and schema_version, a consistent revision counter (counter == newest change row) and no
-      kanban_task_change row newer than the entry for any id a keyed statement bound (nor the FULL mark);
-    - every 'rerun' statement (any table outside core's watched set: untriggered tables, quarantine, ...) returns
-      the same rows again (kanban_sync_state: mode, gateway_id, board_id only);
-    - with a 'predicate' statement, the board's revision itself unchanged;
-    - for ids absent from the board (a parent describe looked up in the replica): the same replica answer
-      (`kanban_foreign_card.replica_path`: None, or the same file by dev/ino, openable, same schema_version) and no
-      replica change row for those ids since the replica revision read BEFORE describe ran;
-    - for a review card, kanban.review_dispatch as read before describe ran.
-    Not stored: an entry whose describe swallowed an exception inside core (a degraded row: _swallow_acquire), read
-    with an 'unsafe' statement, or whose board or replica counter could not vouch. A failed check is a miss and
-    describes afresh. describe runs with now=0 and reads no clock (2026-11-26 census), so nothing expires with
-    time. Once per pass per board the change cursor drops moved entries (FULL drops the board); that keeps the memo
-    small, the per-hit check keeps it correct. Bounded (LRU), locked, per readers object (a plugin reload starts
-    empty), used only inside a feed pass on the feed thread. No timer, no TTL, no connection of its own."""
-
-    CAP = 4096
-
-    def __init__(self, cap: int = CAP):
-        self.cap = cap
-        self.lock = threading.Lock()
-        self.entries: collections.OrderedDict = collections.OrderedDict()
-        self.boards: dict[str, dict] = {}
-        self.stats = collections.Counter()
-        self.verify = None  # parity harness hook: called (conn, card_id, cached) on every hit; None in production
-        self.recorder = False  # holds one user of the process's swallow recorder
-        self.closed = False
-
-    def close(self) -> None:
-        """The feed stopped: release the swallow recorder and turn the memo off."""
-        with self.lock:
-            self.closed = True
-            self.entries.clear()
-            held, self.recorder = self.recorder, False
-        if held:
-            _swallow_release()
-
-    def _drop(self, path=None, keep=None):
-        for key in [k for k, e in self.entries.items()
-                    if (path is None or k[0] == path) and (keep is None or not keep(e))]:
-            del self.entries[key]
-            self.stats['dropped'] += 1
-
-    def refresh(self, path: str, c, pass_id) -> bool:
-        """Once per pass per board: drop what core's change cursor says moved. True when the board can be memoized
-        (its triggers vouch for a cursor and the swallow watch is installed)."""
-        state = self.boards.get(path)
-        if state is not None and state['pass'] == pass_id:
-            return state['ok']
-        try:
-            from hermes_cli import kanban_task_change as changes
-        except ImportError:
-            return False
-        try:
-            ids, cursor = changes.changed_since(c, state['cursor'] if state else None)
-        except Exception:
-            log.debug('session-panel describe memo: cursor unavailable for %s', path, exc_info=True)
-            ids, cursor = changes.FULL, None
-        with self.lock:
-            ok, held = cursor is not None and not self.closed, self.recorder
-        if ok and not held:
-            try:
-                got = _swallow_acquire()
-            except Exception:
-                got = False
-            with self.lock:
-                late = got and self.closed  # close() ran while acquiring: it could not release this user
-                if not late:
-                    self.recorder = got
-            if late:
-                _swallow_release()
-            ok = got and not late
-        with self.lock:
-            if ids is changes.FULL:
-                self._drop(path)
-            elif ids:
-                self._drop(path, keep=lambda e: not (e['deps'] & ids))
-            self.boards[path] = {'pass': pass_id, 'cursor': cursor, 'ok': ok}
-        return ok
-
-    @staticmethod
-    def _revision(c, ids=None, since=None):
-        try:
-            from hermes_cli import kanban_activity_revision as rev
-        except ImportError:
-            return None
-        probe = ''
-        params: list = []
-        if ids is not None:
-            marks = ','.join('?' * (len(ids) + 1))
-            probe = f', EXISTS(SELECT 1 FROM {rev.CHANGE_TABLE} WHERE rev > ? AND task_id IN ({marks}))'
-            params = [since, rev.FULL_MARK, *sorted(ids)]
-        row = c.execute(f'SELECT (SELECT schema_version FROM pragma_schema_version()), '
-                        f'(SELECT revision FROM {rev.REVISION_TABLE} WHERE id = 1), '
-                        f'(SELECT MAX(rev) FROM {rev.CHANGE_TABLE}){probe}', params).fetchone()
-        return tuple(row)
-
-    @staticmethod
-    def _review_dispatch():
-        try:
-            from hermes_cli.kanban_actionability_sources import _review_dispatch
-        except ImportError:
-            return None
-        return _review_dispatch()
-
-    @staticmethod
-    def _replica_state(readers, path: str, ids=None, since=None):
-        """The replica as describe would find it now, read on ONE connection inside one read transaction:
-        (('none',) | ('file', path, dev, ino, schema, revision), moved) where moved says whether any of `ids` has a
-        change row newer than `since`; (None, None) when it exists but cannot vouch (unopenable, counter
-        inconsistent, or the connection's file is not the one at the path before and after the read)."""
-        try:
-            from hermes_cli import kanban_foreign_card as foreign
-        except ImportError:
-            return ('none',), False
-        rpath = foreign.replica_path(path)
-        if rpath is None:
-            return ('none',), False
-        rc = readers.conn(Path(rpath))
-        opened = (getattr(readers._local, 'conns', None) or {}).get(str(Path(rpath)))
-        if rc is None or opened is None or opened[0] is not rc:
-            return None, None
-        own = not rc.in_transaction
-        try:
-            if own:
-                rc.execute('BEGIN')
-            first = os.stat(rpath)
-            row = _DescribeMemo._revision(rc, ids if ids is not None else (), since if since is not None else 0)
-            second = os.stat(rpath)
-        finally:
-            if own and rc.in_transaction:
-                rc.rollback()
-        schema, revision, top, moved = row
-        same = (first.st_dev, first.st_ino) == (second.st_dev, second.st_ino) and first.st_ino == opened[1]
-        if not same or revision is None or revision != top:
-            return None, None
-        return ('file', str(rpath), first.st_dev, first.st_ino, schema, revision), bool(moved)
-
-    def before(self, readers, path: str):
-        """Read before describe runs: what an entry is stored against (replica, review config), and arm the
-        swallow watch for this thread. Returns a token for `put`, or None when nothing can be stored."""
-        try:
-            token = {'replica': self._replica_state(readers, path)[0], 'review': self._review_dispatch()}
-        except Exception:
-            log.debug('session-panel describe memo: pre-read failed for %s', path, exc_info=True)
-            return None
-        token['epoch'] = _swallow_begin()
-        return token
-
-    @staticmethod
-    def after(token):
-        """Swallows recorded during describe, or None when they could not all be recorded (no store)."""
-        return _swallow_end(token['epoch'] if token is not None else None)
-
-    def get(self, readers, path: str, ino, card_id: str, c):
-        """The cached describe for `card_id`, validated in `c`'s current read transaction, else None."""
-        with self.lock:
-            entry = self.entries.get((path, card_id))
-        if entry is None:
-            self.stats['miss'] += 1
-            return None
-        try:
-            ok = entry['ino'] == ino
-            if ok:
-                schema, revision, top, moved = self._revision(c, entry['deps'], entry['revision'])
-                ok = (schema == entry['schema'] and revision is not None and revision == top
-                      and revision >= entry['revision'] and not moved
-                      and (not entry['predicate'] or revision == entry['revision']))
-            if ok:
-                ok = all(_result_digest(c, sql) == digest for sql, digest in entry['rerun'])
-            if ok and entry['missing']:
-                replica = entry['replica']
-                if replica[0] == 'none':
-                    ok = self._replica_state(readers, path)[0] == ('none',)
-                else:
-                    now, moved = self._replica_state(readers, path, entry['missing'], replica[5])
-                    ok = (now is not None and now[0] == 'file' and now[1:5] == replica[1:5]
-                          and now[5] >= replica[5] and not moved)
-            if ok and entry['review'] is not None:
-                ok = self._review_dispatch() == entry['review']
-        except Exception:
-            log.debug('session-panel describe memo: validation failed for %s', card_id, exc_info=True)
-            ok = False
-        if not ok:
-            self.stats['stale'] += 1
-            return None
-        with self.lock:
-            if (path, card_id) in self.entries:
-                self.entries.move_to_end((path, card_id))
-        self.stats['hit'] += 1
-        return copy.deepcopy(entry['value'])
-
-    def put(self, readers, path: str, ino, card_id: str, c, value, statements, token, swallowed) -> None:
-        """Store `value` against `token` (read before describe) and what describe read, in describe's transaction."""
-        if token is None or swallowed is None:
-            self.stats['not_stored_unrecorded'] += 1
-            return
-        if swallowed:
-            self.stats['not_stored_swallowed'] += 1
-            return
-        try:
-            from hermes_cli import kanban_activity_revision as rev
-            watched = frozenset(rev.tables_for(path))
-            deps, predicate, rerun = {card_id}, False, {}
-            for sql in statements:
-                kind, ids = _describe_statement(sql, watched)
-                if kind == 'unsafe':
-                    self.stats['not_stored_unsafe'] += 1
-                    return
-                if kind == 'predicate':
-                    predicate = True
-                elif kind == 'rerun':
-                    text = sql.strip()
-                    if {_sql_table(t) for t in _SQL_SOURCE.findall(text) if t != '('} == {'kanban_sync_state'}:
-                        text = _SYNC_STATE_READ
-                    rerun.setdefault(text, None)
-                deps.update(ids)
-            schema, revision, top, _ = self._revision(c, deps, 0)
-            if revision is None or revision != top:
-                return  # the counter cannot vouch for this file now
-            for text in rerun:
-                rerun[text] = _result_digest(c, text)
-            present = {r[0] for r in c.execute(
-                f"SELECT id FROM tasks WHERE id IN ({','.join('?' * len(deps))})", sorted(deps))}
-            missing = frozenset(deps - present)
-            if missing and token['replica'] is None:
-                return  # describe may have read a replica that cannot vouch
-            review = token['review'] if value.get('status') == 'review' else None
-        except Exception:
-            log.debug('session-panel describe memo: not stored for %s', card_id, exc_info=True)
-            return
-        with self.lock:
-            if predicate:
-                self.stats['predicate'] += 1
-            self.entries[(path, card_id)] = {
-                'value': copy.deepcopy(value), 'ino': ino, 'deps': frozenset(deps), 'predicate': predicate,
-                'schema': schema, 'revision': revision, 'rerun': tuple(rerun.items()),
-                'missing': missing, 'replica': token['replica'] if missing else None, 'review': review}
-            self.entries.move_to_end((path, card_id))
-            while len(self.entries) > self.cap:
-                self.entries.popitem(last=False)
-                self.stats['evicted'] += 1
 
 
 class CoreReaders:
@@ -841,9 +294,7 @@ class CoreReaders:
     connections (the feed thread and catch-up request threads read concurrently); a connection is reopened when its
     file was replaced (another inode) and dropped when the file is gone."""
 
-    def __init__(self, state_db: Optional[Path] = None, *, home_context=None, installation=None):
-        if home_context is not None and state_db is not None:
-            raise TypeError('state_db is not combined with home_context')
+    def __init__(self, state_db: Optional[Path] = None):
         try:
             from hermes_cli import kanban_sync_client as ksc
         except ImportError:
@@ -855,121 +306,29 @@ class CoreReaders:
         self._boards_lock = threading.Lock()
         self._aurora_sessions_lock = threading.Lock()
         self._aurora_sessions_cache = collections.OrderedDict()
-        self.home_context = home_context
-        self.installation = installation
         self._unavailable_lock = threading.Lock()
         self._unavailable_hits: set[str] = set()
-        self._describe_memo = _DescribeMemo()
-        if home_context is not None:
-            state_db = Path(home_context.home) / 'state.db'
-            self.unavailable_scopes = EXPLICIT_UNAVAILABLE_SCOPES
-        else:
-            self.unavailable_scopes = frozenset()
-            if state_db is None:
-                from hermes_constants import get_hermes_home
-                state_db = Path(get_hermes_home()) / 'state.db'
+        self.unavailable_scopes = frozenset()
+        if state_db is None:
+            from hermes_constants import get_hermes_home
+            state_db = Path(get_hermes_home()) / 'state.db'
         self._state_db = Path(state_db)
 
-    def _explicit_home(self):
-        return getattr(self, 'home_context', None)
-
-    def _home_sync_config(self) -> dict:
-        return _explicit_home_mod().parse_home_sync_config(self.home_context.home)
-
-    def _home_identity(self) -> dict:
-        return _explicit_home_mod().identity(self.home_context.home, self.installation)
-
-    def card_scope_for(self, path) -> tuple:
-        """(gateway, profile) for a board path under the authorized home. Never card_scope()."""
-        ident = self._home_identity()
-        return ident.get('gateway'), ident.get('profile')
-
-    def _refuse(self, scope: str):
-        with self._unavailable_lock:
-            self._unavailable_hits.add(scope)
-        raise _home_context_mod().UnsupportedHomeAdapter(scope)
-
-    def _origin_rows(self) -> list:
-        ident = self._home_identity()
-        return _explicit_home_mod().origin_rows(
-            self.home_context.home, gateway=ident.get('gateway') or '', profile=ident.get('profile') or 'default')
-
     def cache_identity(self):
-        ctx = self._explicit_home()
-        if ctx is None:
-            return ('legacy', str(self._state_db))
-        return ctx.identity
+        return ('legacy', str(self._state_db))
 
     def require_scope(self, scope: str):
-        """Fail closed in explicit mode: call this BEFORE any acquisition that resolves an ambient home or identity.
-
-        Legacy (omitted-context) readers never raise here. The refused scope is recorded so a producer can report
-        typed unavailability instead of a generic or empty failure."""
-        if scope in getattr(self, 'unavailable_scopes', frozenset()):
-            with self._unavailable_lock:
-                self._unavailable_hits.add(scope)
-            raise _home_context_mod().UnsupportedHomeAdapter(scope)
+        """Legacy readers never fail explicit-home scope checks."""
+        return None
 
     def unavailable_seen(self) -> frozenset:
         with self._unavailable_lock:
             return frozenset(self._unavailable_hits)
 
-    def snapshot_path(self) -> Path:
-        ctx = self._explicit_home()
-        if ctx is None:
-            return _snapshot_path()
-        safe = re.sub(r'[^A-Za-z0-9_.-]', '_', f'{FEED_ROLE}-{self._home_identity()["profile"]}-{ctx.namespace()}')
-        return ctx.home / 'session-panel' / f'feed-{safe}.json'
-
-    def timing_path(self) -> Path:
-        if self._explicit_home() is None:
-            return timing_path()
-        path = self.snapshot_path()
-        return path.with_name('timing-' + path.name)
-
     def _shadow_path(self, slug: str) -> Path:
-        ctx = self._explicit_home()
-        if ctx is None:
-            if self.ksc is not None:
-                return Path(self.ksc.shadow_path(slug))
-            return self._state_db.parent / 'kanban' / 'sync-shadow' / f'{slug}.db'
-        try:
-            from hermes_cli import kanban_db_sync
-            shadow_dir = kanban_db_sync.SHADOW_DIR
-        except ImportError:
-            shadow_dir = 'sync-shadow'
-        return ctx.home / 'kanban' / shadow_dir / f'{slug}.db'
-
-    def _explicit_boards(self) -> list[tuple[str, Path]]:
-        home = self._explicit_home().home
-        try:
-            from hermes_cli.kanban_sync_client import BOARD_ID_RE
-        except ImportError:
-            BOARD_ID_RE = re.compile(r'^[a-z0-9][a-z0-9_-]{0,63}$')
-        try:
-            from hermes_cli import kanban_db_sync
-        except ImportError:
-            kanban_db_sync = None
-        found: list[tuple[str, Path]] = []
-        default = home / 'kanban.db'
-        if default.exists():
-            found.append(('default', default))
-        boards_root = home / 'kanban' / 'boards'
-        found.extend((db.parent.name, db) for db in _board_db_files(boards_root))
-        local = {slug for slug, _ in found}
-        links_dir = getattr(kanban_db_sync, 'LINKS_DIR', 'sync-links')
-        links = home / 'kanban' / links_dir
-        if links.is_dir():
-            found += [(p.stem, p) for p in sorted(links.glob('*.db'))
-                      if BOARD_ID_RE.match(p.stem) and p.stem not in local]
-        config = _explicit_home_mod().parse_home_sync_config(home)
-        if kanban_db_sync is not None:
-            selected = [(slug, path) for slug, path in found if kanban_db_sync.board_selected(str(path), config)]
-        else:
-            selected = list(found)
-        if any(not path.resolve().is_relative_to(home.resolve()) for _, path in selected):
-            self._refuse('outside_home_store')
-        return selected
+        if self.ksc is not None:
+            return Path(self.ksc.shadow_path(slug))
+        return self._state_db.parent / 'kanban' / 'sync-shadow' / f'{slug}.db'
 
     @staticmethod
     def _env_aurora_primary() -> bool:
@@ -1020,23 +379,17 @@ class CoreReaders:
 
     # files
     def boards(self) -> list[tuple[str, Path]]:
-        if self._explicit_home() is None:
-            primary = self._aurora_primary()
-            try:
-                if self._aurora_kanban_active():
-                    return []
-            except Exception:
-                if primary:
-                    log.error('session-panel aurora_kanban boards check failed under HERMES_AURORA_PRIMARY=1', exc_info=True)
-                    raise
+        primary = self._aurora_primary()
+        try:
+            if self._aurora_kanban_active():
+                return []
+        except Exception:
+            if primary:
+                log.error('session-panel aurora_kanban boards check failed under HERMES_AURORA_PRIMARY=1', exc_info=True)
+                raise
         with self._boards_lock:
             if not self._boards_at:
-                if self._explicit_home() is not None:
-                    self._boards = self._explicit_boards()
-                elif self.ksc is not None:
-                    self._boards = list(self.ksc.board_paths())
-                else:
-                    self._boards = []
+                self._boards = list(self.ksc.board_paths()) if self.ksc is not None else []
                 self._boards_at = time.monotonic()
             return list(self._boards)
 
@@ -1065,21 +418,16 @@ class CoreReaders:
         self._local.conns = {}
 
     def retire(self) -> None:
-        """This readers object is replaced and never used again: close this thread's connections and its describe
-        memo (its share of the process's swallow recorder). release() alone runs after every pass and keeps both."""
+        """This readers object is replaced and never used again: close this thread's connections."""
         self.release()
-        self._describe_memo.close()
 
     def conn(self, path: Path) -> Optional[sqlite3.Connection]:
-        ctx = self._explicit_home()
-        if ctx is not None and not Path(path).resolve().is_relative_to(ctx.home.resolve()):
-            self._refuse('outside_home_store')
-        if ctx is None and self._is_legacy_kanban_sqlite_path(path):
+        if self._is_legacy_kanban_sqlite_path(path):
             if self._aurora_kanban_active():
                 return None
         try:
             from hermes_cli.aurora_sessions import is_aurora_primary_enabled, is_sqlite_session_db_path
-            if ctx is None and is_aurora_primary_enabled() and is_sqlite_session_db_path(path):
+            if is_aurora_primary_enabled() and is_sqlite_session_db_path(path):
                 return None
         except Exception:
             pass
@@ -1113,12 +461,7 @@ class CoreReaders:
 
     # feed readers
     def stamps(self):
-        """One fingerprint per file that moves with every committed write: core's WAL stamp, else (not WAL, no -shm
-        yet) the file's and its -wal's mtime and size, so a feed is never deaf to a board in another journal mode."""
-        try:
-            from hermes_cli.session_list_flight import data_stamp
-        except ImportError:
-            data_stamp = lambda _p: None
+        """One fingerprint per file that moves with every committed write (mtime and size of file + -wal)."""
 
         def stat(p):
             out = []
@@ -1136,47 +479,7 @@ class CoreReaders:
                 targets.append(self.state_db())
         except Exception:
             targets.append(self.state_db())
-        return tuple((str(p), data_stamp(p) or stat(p)) for p in targets) + self.external_stamps()
-
-    @staticmethod
-    def snapshot_modules():
-        """Explicit B1 acquisition capability; no production consumer calls it."""
-        import importlib
-        directory = Path(__file__).resolve().parent
-        digest = hashlib.sha256(str(directory).encode() +
-                                (directory / 'board_snapshot.py').read_bytes() +
-                                (directory / 'board_capture.py').read_bytes() +
-                                (directory / 'source_coordinator.py').read_bytes()).hexdigest()
-        name = f'_panel_acquisition_{digest}'
-        with _LOADER.lock:
-            if name not in sys.modules:
-                package = types.ModuleType(name)
-                package.__path__ = [str(directory)]
-                sys.modules[name] = package
-                try:
-                    for leaf in ('board_snapshot', 'board_capture', 'source_coordinator'):
-                        module = _GENERATIONS.compile_module(f'{name}.{leaf}', directory / f'{leaf}.py')
-                        setattr(package, leaf, module)
-                except BaseException:
-                    for key in tuple(sys.modules):
-                        if key == name or key.startswith(name + '.'):
-                            sys.modules.pop(key, None)
-                    raise
-            return sys.modules[f'{name}.board_capture']
-
-    @staticmethod
-    def snapshot_feed_helpers():
-        return _load_feed()
-
-    def capture_local(self, source, prior_part, demands, hints):
-        if self._explicit_home() is None:
-            self.require_scope('snapshot_capture')
-        return self.snapshot_modules().capture_local(self, source, prior_part, demands, hints)
-
-    def capture_external(self, demands, refs, prior_parts, *, hints, raw=None):
-        if self._explicit_home() is None:
-            self.require_scope('snapshot_capture')
-        return self.snapshot_modules().capture_external(self, demands, refs, prior_parts, hints, raw=raw)
+        return tuple((str(p), stat(p)) for p in targets) + self.external_stamps()
 
     def _links_inventory(self, ksa):
         """Reuse strict origin rows only while their pre-read source certificate holds.
@@ -1220,14 +523,11 @@ class CoreReaders:
         Strict reads are essential here: stale-while-revalidate may return the old
         value and consume the only notification for a committed receipt.
         """
-        if self._explicit_home() is not None:
-            return self._explicit_external_capture(held, include_inventory=include_inventory)
         if self._aurora_kanban_active():
             empty = {s: () for s in held}
             if include_inventory:
                 return empty, {'origin': [], 'history': [], 'replica': None, 'gateway': None, 'profile': None}
             return empty
-        self.require_scope('external_inventory')
         if not held:
             return {}  # hidden panels do not admit a global ledger projection
         try:
@@ -1262,55 +562,6 @@ class CoreReaders:
                        for scope in refs[session].get(row.get('id'), ()))
         # Retain every field, including evidence timestamps: they affect lease
         # validity. No presentation classifier or guessed volatile-field filter.
-        captured = {s: tuple(sorted(json.dumps(row, sort_keys=True, separators=(',', ':'))
-                                for row in rows
-                                if set(value['lineage']).intersection(
-                                    (row.get('session'), row.get('origin_session'), row.get('resolved_session')))
-                                or refers(s, row)))
-                for s, value in held.items()}
-        if include_inventory:
-            return captured, {'origin': cards, 'history': history, 'replica': replica,
-                              'gateway': gateway, 'profile': profile}
-        return captured
-
-    def _explicit_external_capture(self, held, *, include_inventory=False):
-        if not held:
-            return {}
-        ident = self._home_identity()
-        gateway, profile = ident.get('gateway'), ident.get('profile')
-        cfg = self._home_sync_config()
-        history = self._origin_rows()
-        cards = [row for row in history if not row.get('released')]
-        replica = None
-        rows = list(cards) + list(history)
-        if cfg.get('links_reader') == 'replica':
-            if not gateway:
-                self._refuse('external_inventory')
-            try:
-                from hermes_cli import kanban_chat_links as links
-                from hermes_cli import kanban_session_activity as ksa
-            except ImportError:
-                links = None
-                ksa = None
-            if links is not None and ksa is not None:
-                ids = list(dict.fromkeys(i for value in held.values() for i in value['lineage']))
-                unreadable = []
-                shadows = [(slug, self._shadow_path(slug)) for slug, _ in self.boards()]
-                replica = links.replica_cards(
-                    ids, gateway,
-                    tuple(ksa.LISTED_STATUSES) + ('done', 'archived'),
-                    replicas=shadows, stale_ok=False, origin_cards=cards,
-                    unreadable_out=unreadable, profile=profile, stale_after_s=_explicit_home_mod().stale_after(cfg))
-                rows.extend(replica)
-                if unreadable:
-                    raise RuntimeError('session-panel external replica capture unavailable')
-        refs = {s: self._external_refs(value) for s, value in held.items()}
-
-        def refers(session, row):
-            return any(all(not coordinate or not row.get(key) or row[key] == coordinate
-                           for key, coordinate in scope.items())
-                       for scope in refs[session].get(row.get('id'), ()))
-
         captured = {s: tuple(sorted(json.dumps(row, sort_keys=True, separators=(',', ':'))
                                 for row in rows
                                 if set(value['lineage']).intersection(
@@ -1374,33 +625,6 @@ class CoreReaders:
         facts.append(mode)
         return json.dumps({'diagnostic_inputs': facts, 'board': board, 'id': tid},
                           sort_keys=True, separators=(',', ':'))
-
-    def snapshot_select_external(self, inventory, ids, *, observed_at):
-        """Select from the one strict inventory using the existing canonical helpers."""
-        if self._explicit_home() is None:
-            self.require_scope('external_inventory')
-        try:
-            from hermes_cli import kanban_session_activity as ksa
-            from hermes_cli.kanban_origin_obligations import preserve_origin_obligations
-            from hermes_cli.kanban_execution_observations import add_cards
-        except ImportError:
-            return {'linked': [], 'done': []}
-        outputs = {}
-        for terminal in (False, True):
-            statuses = tuple(ksa.LISTED_STATUSES) + (('done', 'archived') if terminal else ())
-            if inventory['replica'] is None:
-                selected = inventory['origin']
-            else:
-                selected = preserve_origin_obligations(
-                    [c for c in inventory['replica'] if c['session'] in ids], inventory['origin'],
-                    gateway=inventory['gateway'], profile=inventory['profile'], ids=list(ids), statuses=statuses)
-            values = add_cards(_project_remote_listed(selected, ids, statuses), now=observed_at,
-                               **({'gateway': inventory.get('gateway'), 'profile': inventory.get('profile')}
-                                  if self._explicit_home() is not None else {}))
-            if terminal:
-                values = _load_feed().with_terminal_history(values, inventory['history'], ids)
-            outputs['done' if terminal else 'linked'] = _calm(values)
-        return outputs
 
     @staticmethod
     def _external_refs(held):
@@ -1469,11 +693,7 @@ class CoreReaders:
         return tuple((str(p), self._stat(p)) for p in self.external_paths())
 
     def _stamps_of(self, paths):
-        try:
-            from hermes_cli.session_list_flight import data_stamp
-        except ImportError:
-            data_stamp = lambda _p: None
-        return tuple(data_stamp(p) or self._stat(p) for p in paths)
+        return tuple(self._stat(p) for p in paths)
 
     def board_changes(self, cursor):
         """Per-source semantic changes, not an event-id high-water mark.
@@ -1583,8 +803,6 @@ class CoreReaders:
         return changed, cursor
 
     def _aurora_lineage_for(self, session: str) -> Optional[list[str]]:
-        if self._explicit_home() is not None:
-            return None
         try:
             from hermes_cli import aurora_sessions as _as
         except ImportError:
@@ -1766,8 +984,6 @@ class CoreReaders:
         return out
 
     def _session_tasks(self, ids, statuses):
-        if self._explicit_home() is not None:
-            return self._explicit_session_tasks(ids, statuses)
         primary = self._aurora_primary()
         try:
             from hermes_cli import aurora_kanban as _ak
@@ -1890,51 +1106,8 @@ class CoreReaders:
             log.debug('session-panel primary-mirror check failed', exc_info=True)
             return False
 
-    def _explicit_session_tasks(self, ids, statuses):
-        try:
-            from hermes_cli import kanban_session_activity as ksa
-            from hermes_cli.kanban_execution_observations import add_cards
-        except ImportError:
-            return []
-        ident = self._home_identity()
-        scope = (ident.get('gateway'), ident.get('profile'))
-        out = []
-        for slug, path in self.boards():
-            path = Path(path)
-            if not path.is_file():
-                continue
-            rows = ksa._read_session_tasks(path, list(ids), statuses, scope=scope)
-            for row in rows:
-                row.setdefault('key', f"{slug}/{row['id']}")
-                out.append(row)
-        remote = self._explicit_remote_inventory(ids, statuses)
-        return add_cards(out + remote, gateway=scope[0], profile=scope[1])
-
-    def _explicit_remote_inventory(self, ids, statuses):
-        cfg = self._home_sync_config()
-        ident = self._home_identity()
-        if cfg.get('links_reader') == 'replica':
-            if not ident.get('gateway'):
-                self._refuse('external_inventory')
-            try:
-                from hermes_cli import kanban_chat_links as links
-            except ImportError:
-                return []
-            shadows = [(slug, self._shadow_path(slug)) for slug, _ in self.boards()]
-            origin = [row for row in self._origin_rows() if not row.get('released')]
-            return links.replica_cards(
-                list(ids), ident['gateway'], statuses, replicas=shadows,
-                stale_ok=True, origin_cards=origin, profile=ident.get('profile'),
-                stale_after_s=_explicit_home_mod().stale_after(cfg))
-        rows = self._origin_rows()
-        wanted = set(ids)
-        return [row for row in rows if not row.get('released')
-                and wanted.intersection((row.get('session'), row.get('origin_session'), row.get('resolved_session')))]
-
     def _remote_inventory(self, scope, ids, statuses):
         """Share replica hydration, not ids-dependent origin-obligation dedup or failure decisions."""
-        if self._explicit_home() is not None:
-            return self._explicit_remote_inventory(ids, statuses)
         self.require_scope('external_inventory')
         try:
             from hermes_cli import kanban_session_activity as ksa, kanban_db_sync as sync
@@ -1962,7 +1135,7 @@ class CoreReaders:
                                            ids=ids, statuses=statuses)
 
     def _use_direct_aurora_asks(self) -> bool:
-        return self._explicit_home() is None
+        return True
 
     def _aurora_profile_gateway(self) -> tuple[str, str]:
         home = self.state_db().parent
@@ -2081,34 +1254,23 @@ class CoreReaders:
 
     def external_paths(self) -> list[Path]:
         """Origin receipts and hub replicas are inputs, not task-event boards."""
-        if self._explicit_home() is not None:
-            home = self._explicit_home().home
-            return [home / 'kanban' / 'origin-ledger.db', home / 'origin-work.db']
         if self._aurora_kanban_active():
             return []
         from hermes_constants import get_hermes_home
         from hermes_cli.kanban_db import kanban_home
-        paths = [Path(get_hermes_home()) / 'kanban' / 'origin-ledger.db', kanban_home() / 'origin-work.db']
-        try:
-            from hermes_cli.kanban_capability_registry import hub_db_path
-            paths.insert(0, hub_db_path())
-        except ImportError:
-            pass
-        return paths
+        return [Path(get_hermes_home()) / 'kanban' / 'origin-ledger.db', kanban_home() / 'origin-work.db']
 
     def publication_paths(self):
         # remote_snapshot is a derived output of the canonical reader itself,
         # not a new input. Keep it on older-core watches, but with keyed recovery
         # its cache-only arrivals are covered by the existing 30s reconciliation.
-        if self._explicit_home() is not None:
-            return {self._explicit_home().home / 'origin-work.db'}
         if self._aurora_kanban_active():
             return set()
         from hermes_cli.kanban_db import kanban_home
         return {kanban_home() / 'origin-work.db'}
 
     def watch_directories(self):
-        if self._explicit_home() is None and self._aurora_kanban_active():
+        if self._aurora_kanban_active():
             profiles = self.state_db().parent / 'profiles'
             roots = [self.state_db().parent, profiles]
             if profiles.is_dir():
@@ -2122,12 +1284,8 @@ class CoreReaders:
         except ImportError:
             links_dir = 'sync-links'
             shadow_dir = 'sync-shadow'
-        if self._explicit_home() is not None:
-            root = self._explicit_home().home
-            boards = root / 'kanban' / 'boards'
-        else:
-            root = kanban_db.kanban_home()
-            boards = kanban_db.boards_root()
+        root = kanban_db.kanban_home()
+        boards = kanban_db.boards_root()
         # Directory-entry events discover new named/link-only boards. Their
         # writes are then watched by exact file name; unrelated logs don't wake us.
         roots = [root, boards, root / 'kanban' / links_dir,
@@ -2144,18 +1302,13 @@ class CoreReaders:
         """Moves with every committed write to either file `panel_stamps` reads (stat only, nothing opened)."""
         if self._use_direct_aurora_asks():
             return None
-        if self._explicit_home() is None:
-            try:
-                from hermes_cli.aurora_sessions import is_aurora_primary_enabled
-                if is_aurora_primary_enabled():
-                    return None
-            except Exception:
-                pass
         try:
-            from hermes_cli.session_list_flight import data_stamp
-        except ImportError:
-            data_stamp = lambda _p: None
-        return (data_stamp(self.state_db()) or self._stat(self.state_db()), self.decision_store_stamp())
+            from hermes_cli.aurora_sessions import is_aurora_primary_enabled
+            if is_aurora_primary_enabled():
+                return None
+        except Exception:
+            pass
+        return (self._stat(self.state_db()), self.decision_store_stamp())
 
     @staticmethod
     def _stat(base):
@@ -2174,11 +1327,6 @@ class CoreReaders:
 
     def user_step_requests(self, session, lineage):
         """Read canonical ask/decision requests for one session without reconciling."""
-        if self._explicit_home() is not None:
-            ident = self._home_identity()
-            if not ident.get('install_id'):
-                self._refuse('user_steps')
-            return []
         scope = getattr(self._local, 'batch', None)
         if scope is not None and scope['lineages'].get(session) == lineage:
             if 'request_capture' not in scope:
@@ -2208,15 +1356,8 @@ class CoreReaders:
     reconcile_budgeted = True  # reconcile_sources honours a deadline and names the chats it did not reach
 
     def reconcile_sources(self, sessions, deadline=None):
-        """Zero-LLM no-op under Aurora asks; explicit-home mode preserves typed scope refusal."""
-        del deadline
-        if self._explicit_home() is not None:
-            ident = self._home_identity()
-            if not ident.get('install_id'):
-                self._refuse('user_steps')
-            self.reconcile_unreached = list(sessions)
-            self.reconcile_timings = []
-            return set(self.reconcile_unreached)
+        """Zero-LLM no-op under Aurora asks."""
+        del sessions, deadline
         self.reconcile_unreached = []
         self.reconcile_timings = []
         return set()
@@ -2237,10 +1378,7 @@ class CoreReaders:
         """Read only watched sessions; a bounded 3s cache coalesces stamps and decisions.
 
         Failure propagates to the feed's retry fence rather than becoming deletion.
-        Explicit-home readers never consult global Aurora configuration or caches.
         """
-        if self._explicit_home() is not None:
-            return None
         try:
             from hermes_cli import aurora_sessions as _as
         except ImportError:
@@ -2311,18 +1449,6 @@ class CoreReaders:
 
     def decision_inputs(self, session, lineage):
         """Read authoritative owner-scoped decisions, with no unrelated board reconciliation."""
-        if self._explicit_home() is not None:
-            ident = self._home_identity()
-            if not ident.get('install_id'):
-                self._refuse('user_steps')
-            c = self.conn(self.state_db())
-            if c is None:
-                raise RuntimeError('session outcome unavailable')
-            row = c.execute('SELECT outcome_json FROM sessions WHERE id=?', (session,)).fetchone()
-            if row is None:
-                return {'outcome_json': {}, 'requests': []}
-            return {'outcome_json': self._parse_outcome_dict(row['outcome_json']),
-                    'requests': self.user_step_requests(session, lineage)}
         aurora_outcomes = self._aurora_session_outcomes([session])
         if aurora_outcomes is not None:
             outcome = aurora_outcomes.get(session, {})
@@ -2348,26 +1474,6 @@ class CoreReaders:
         """
         if not lineages:
             return {}
-        explicit = self._explicit_home() is not None
-        if explicit:
-            ident = self._home_identity()
-            if not ident.get('install_id'):
-                self._refuse('user_steps')
-            try:
-                c = self.conn(self.state_db())
-                if c is None:
-                    raise RuntimeError('session outcome unavailable')
-                rows = c.execute('SELECT id, outcome_json FROM sessions '
-                                 'WHERE id IN (SELECT value FROM json_each(?))',
-                                 (json.dumps(list(lineages)),)).fetchall()
-            finally:
-                self.release()
-            outcomes = {row['id']: self._parse_outcome_dict(row['outcome_json']) for row in rows}
-            return {
-                session: ({'outcome_json': outcomes[session], 'requests': []}
-                          if session in outcomes else {'outcome_json': {}, 'requests': []})
-                for session in lineages
-            }
         outcomes = self._aurora_session_outcomes(lineages.keys())
         sqlite_outcomes = False
         if outcomes is None:
@@ -2426,8 +1532,6 @@ class CoreReaders:
         The decision lane re-captures a chat when its own fingerprint moves, never because another
         chat's process (or an unchanged rewrite of the file) did. Same scope as `runtime_inputs`."""
         self.require_scope('panel_runtime_inputs')
-        if self._explicit_home() is not None:
-            self._refuse('panel_runtime_inputs')
         mod = self._panel_input_module()
         key = (tuple((str(p), self._stat(p)) for p in mod.checkpoint_paths()),
                tuple(sorted((s, tuple(ids)) for s, ids in lineages.items())))
@@ -2441,23 +1545,22 @@ class CoreReaders:
     def _core_lineages(self, lineages):
         """session -> the ids refresh_outcome reads processes for: core's compression lineage of the chat's tip
         (ancestors and descendants), which the panel lineage (parent ancestors) does not always cover."""
-        if self._explicit_home() is None:
-            try:
-                from hermes_cli import aurora_sessions as _as
-                aurora_enabled = bool(_as.is_aurora_primary_enabled())
-            except ImportError:
-                aurora_enabled = False
-            if aurora_enabled:
-                rows = self._aurora_session_rows(list(lineages), include_lineage=True) or {}
-                out = {}
-                for session, ids in lineages.items():
-                    row = rows.get(session)
-                    lids = row.get('_lineage_ids') if isinstance(row, dict) else None
-                    if isinstance(lids, list) and lids:
-                        out[session] = list(dict.fromkeys([session, *(str(x) for x in lids if x)]))
-                    else:
-                        out[session] = list(dict.fromkeys([session, *(str(x) for x in (ids or ()) if x)]))
-                return out
+        try:
+            from hermes_cli import aurora_sessions as _as
+            aurora_enabled = bool(_as.is_aurora_primary_enabled())
+        except ImportError:
+            aurora_enabled = False
+        if aurora_enabled:
+            rows = self._aurora_session_rows(list(lineages), include_lineage=True) or {}
+            out = {}
+            for session, ids in lineages.items():
+                row = rows.get(session)
+                lids = row.get('_lineage_ids') if isinstance(row, dict) else None
+                if isinstance(lids, list) and lids:
+                    out[session] = list(dict.fromkeys([session, *(str(x) for x in lids if x)]))
+                else:
+                    out[session] = list(dict.fromkeys([session, *(str(x) for x in (ids or ()) if x)]))
+            return out
         try:
             import hermes_state_outcome as so
         except ImportError:
@@ -2476,8 +1579,6 @@ class CoreReaders:
         the single reducer output consumed by both sidebar and panel header.
         """
         self.require_scope('panel_runtime_inputs')
-        if self._explicit_home() is not None:
-            self._refuse('panel_runtime_inputs')
         home = self.state_db().parent
         profile = home.name if home.parent.name == 'profiles' else 'default'
         try:
@@ -2530,15 +1631,11 @@ class CoreReaders:
                 'processes': self._panel_input_module().process_inputs(session, lineage, profile)}
 
     def panel_inputs(self, session, lineage):
-        if self._explicit_home() is None:
-            self.require_scope('panel_runtime_inputs')
         return self._panel_input_module().read(self, session, lineage)
 
     _DEFAULT_LISTED_STATUSES = ('todo', 'ready', 'running', 'scheduled', 'review', 'blocked', 'triage')
 
     def linked(self, ids):
-        if self._explicit_home() is None:
-            self.require_scope('local_card_scope')
         try:
             from hermes_cli import kanban_session_activity as ksa
             statuses = tuple(ksa.LISTED_STATUSES)
@@ -2551,13 +1648,10 @@ class CoreReaders:
             from hermes_cli import kanban_session_activity as ksa
             statuses = tuple(ksa.LISTED_STATUSES) + ('done', 'archived')
         except ImportError:
+            ksa = None
             statuses = self._DEFAULT_LISTED_STATUSES + ('done', 'archived')
         ids = list(ids)[:50]
         tasks = _calm(self._session_tasks(ids, statuses))
-        if self._explicit_home() is not None:
-            tasks = self._with_run_stats(tasks)
-            history = self._origin_rows()
-            return _load_feed().with_terminal_history(tasks, history, ids)
         if self._aurora_kanban_active():
             return tasks
         tasks = self._with_run_stats(tasks)
@@ -2707,37 +1801,36 @@ class CoreReaders:
 
     def _card(self, card_id: str, board: str):
         """A slim `/api/plugins/kanban/tasks/<id>` answer: `{detail, board}`, or None when no board has it."""
-        if self._explicit_home() is None:
-            primary = self._aurora_primary()
-            try:
-                from hermes_cli import aurora_kanban as _ak
-                is_prim = getattr(_ak, 'is_primary', None)
-                is_enab = getattr(_ak, 'is_enabled', None)
-                active = (
-                    bool((callable(is_prim) and is_prim()) or (callable(is_enab) and is_enab()))
-                    if (callable(is_prim) or callable(is_enab))
-                    else (primary or self._env_aurora_kanban())
-                )
-                if active:
-                    detail_fn = getattr(_ak, 'session_card_detail_for_panel', None)
-                    if callable(detail_fn):
-                        return self._trim_card_detail(detail_fn(card_id, board=board or 'default'))
+        primary = self._aurora_primary()
+        try:
+            from hermes_cli import aurora_kanban as _ak
+            is_prim = getattr(_ak, 'is_primary', None)
+            is_enab = getattr(_ak, 'is_enabled', None)
+            active = (
+                bool((callable(is_prim) and is_prim()) or (callable(is_enab) and is_enab()))
+                if (callable(is_prim) or callable(is_enab))
+                else (primary or self._env_aurora_kanban())
+            )
+            if active:
+                detail_fn = getattr(_ak, 'session_card_detail_for_panel', None)
+                if callable(detail_fn):
+                    return self._trim_card_detail(detail_fn(card_id, board=board or 'default'))
+                return self._aurora_cp_card_detail(card_id, board or 'default')
+        except ImportError:
+            if primary or self._env_aurora_kanban():
+                try:
                     return self._aurora_cp_card_detail(card_id, board or 'default')
-            except ImportError:
-                if primary or self._env_aurora_kanban():
-                    try:
-                        return self._aurora_cp_card_detail(card_id, board or 'default')
-                    except Exception:
-                        if primary:
-                            log.error('session-panel aurora_cp _card failed under HERMES_AURORA_PRIMARY=1 for %s (no SQLite fallback)', card_id, exc_info=True)
-                            raise
-                        log.debug('session-panel aurora_cp _card failed for %s', card_id, exc_info=True)
-                        return None
-            except Exception:
-                if primary:
-                    log.error('session-panel aurora_kanban _card failed under HERMES_AURORA_PRIMARY=1 for %s (no SQLite fallback)', card_id, exc_info=True)
-                    raise
-                log.debug('session-panel aurora_kanban _card fallback to SQLite for %s', card_id, exc_info=True)
+                except Exception:
+                    if primary:
+                        log.error('session-panel aurora_cp _card failed under HERMES_AURORA_PRIMARY=1 for %s (no SQLite fallback)', card_id, exc_info=True)
+                        raise
+                    log.debug('session-panel aurora_cp _card failed for %s', card_id, exc_info=True)
+                    return None
+        except Exception:
+            if primary:
+                log.error('session-panel aurora_kanban _card failed under HERMES_AURORA_PRIMARY=1 for %s (no SQLite fallback)', card_id, exc_info=True)
+                raise
+            log.debug('session-panel aurora_kanban _card fallback to SQLite for %s', card_id, exc_info=True)
         paths = dict(self.boards())
         for slug in dict.fromkeys([board or 'default', 'default']):
             for path, replica in ((paths.get(slug), False), (self._shadow_path(slug), True)):
@@ -2754,24 +1847,6 @@ class CoreReaders:
                     return {'detail': detail, 'board': slug}
         return None
 
-    def _describe_memo_for(self, c):
-        """(memo, board file, its inode) inside a legacy feed pass on this thread when the board's change cursor is
-        available, else Nones: request threads and explicit-home readers always describe afresh."""
-        held = getattr(self._local, 'pass_reads', None)
-        if held is None or self._explicit_home() is not None:
-            return None, None, None
-        found = next(((key, ino) for key, (conn, ino) in (getattr(self._local, 'conns', None) or {}).items()
-                      if conn is c), None)
-        if found is None or c.in_transaction:
-            return None, None, None
-        memo = self._describe_memo
-        try:
-            usable = memo.refresh(found[0], c, held['id'])
-        except Exception:
-            log.debug('session-panel describe memo: off for this read', exc_info=True)
-            usable = False
-        return (memo, *found) if usable else (None, None, None)
-
     def _detail(self, c: sqlite3.Connection, card_id: str, board: str, replica: bool,
                 *, snapshot_at=None, parent_connection=...):
         from hermes_cli import kanban_db
@@ -2785,12 +1860,9 @@ class CoreReaders:
             pass  # mixed-version core: age remains explicitly unknown
         else:
             annotate(c, [d])  # before the bounded display event tail is clipped
-        explicit = self._explicit_home() is not None
-        if explicit and parent_connection is ...:
-            parent_connection = None  # never discover a process-home replica for contained parents
         try:
             from hermes_cli.kanban_session_wait_rows import _local_wait_info
-            d['wait'] = (_local_wait_info(c, [card_id]) if snapshot_at is None and not explicit else
+            d['wait'] = (_local_wait_info(c, [card_id]) if snapshot_at is None else
                          _local_wait_info(c, [card_id], now=snapshot_at,
                                           replica=parent_connection)).get(card_id, {})
         except (ImportError, sqlite3.Error):
@@ -2827,17 +1899,12 @@ class CoreReaders:
         out = {'task': d, 'events': events, 'runs': runs, 'links': {'parents': parents, 'children': []},
                'link_tasks': link_tasks, 'source': 'replica' if replica else 'live', 'slim': True}
         if replica:
-            if self._explicit_home() is None:
-                self.require_scope('replica_card_owner')
             try:
                 from hermes_cli import kanban_foreign_card as kfc
                 owner = kfc.created_on(c, card_id)
                 out['owner'] = None if owner is kfc._UNSET else owner
             except Exception:
                 out['owner'] = None
-        elif explicit:
-            # Queue diagnostics are not a captured-home reader yet. Report that gap, never call its ambient resolver.
-            out['queue_unavailable'] = {'state': 'unavailable', 'reason': 'explicit_home_adapter_unavailable'}
         elif not _mitigation('HERMES_PANEL_SKIP_QUEUE_POSITION'):
             try:
                 from hermes_cli import kanban_queue_position as kqp
@@ -2851,29 +1918,12 @@ class CoreReaders:
                 out.update(extra)
             except Exception:
                 pass
-        memo, memo_path, memo_ino = self._describe_memo_for(c)
         owned_snapshot = not c.in_transaction
         try:
             if owned_snapshot:
                 c.execute('BEGIN')
             from hermes_cli.kanban_actionability_sources import describe
-            diagnostic = memo.get(self, memo_path, memo_ino, card_id, c) if memo is not None else None
-            if diagnostic is not None:
-                if memo.verify is not None:
-                    memo.verify(c, card_id, diagnostic)
-            elif memo is not None:
-                statements: list = []
-                token = memo.before(self, memo_path)
-                c.set_trace_callback(statements.append)
-                try:
-                    diagnostic = describe(c, card_id, now=0)
-                finally:
-                    c.set_trace_callback(None)
-                    swallowed = memo.after(token)
-                if isinstance(diagnostic, dict):
-                    memo.put(self, memo_path, memo_ino, card_id, c, diagnostic, statements, token, swallowed)
-            else:
-                diagnostic = describe(c, card_id, now=0)
+            diagnostic = describe(c, card_id, now=0)
             if isinstance(diagnostic, dict):
                 out['actionability'] = {**diagnostic, 'evidence_state': 'unknown'} if replica else diagnostic
         except Exception:
@@ -2948,20 +1998,8 @@ _TABLE_COLUMNS = None  # core's one-row column reader, or False once this proces
 
 
 def _task_columns(c: sqlite3.Connection) -> frozenset:
-    """`tasks` column names in one result row (core `kanban_table_columns`), not `PRAGMA table_info`'s one row per
-    column: 59 on the hub board, and CPython hands the GIL back on each, once per card per feed pass (~36k
-    handoffs a pass on 2026-11-26). Same names, same connection and snapshot; an older core without the helper
-    keeps the PRAGMA, and its failed import is looked up once per process, not once per card. [daveey]"""
-    global _TABLE_COLUMNS
-    if _TABLE_COLUMNS is None:
-        try:
-            from hermes_cli.kanban_table_columns import table_columns
-        except ImportError:
-            table_columns = False
-        _TABLE_COLUMNS = table_columns
-    if _TABLE_COLUMNS is False:
-        return frozenset(r[1] for r in c.execute('PRAGMA table_info(tasks)'))
-    return _TABLE_COLUMNS(c, 'tasks')
+    """`tasks` column names."""
+    return frozenset(r[1] for r in c.execute('PRAGMA table_info(tasks)'))
 
 
 def _newest_events(c: sqlite3.Connection, card_id: str) -> list:
@@ -3048,24 +2086,6 @@ def _emit(payload: dict) -> None:
     broadcast_plugin_event(PLUGIN_ID, 'changed', push_payload(payload))
 
 
-def _emit_with_receipt(payload: dict) -> tuple[bytes, int, int]:
-    """Exact post-transform callback custody, labelled server emission only.
-
-    This is not an authenticated client receipt or proof of Desktop presentation.
-    The generic callback return, without these exact bytes/clocks, cannot settle
-    an acquisition. Invalidation-only emission still requires scoped catch-up.
-    """
-    from hermes_cli.plugin_events import broadcast_plugin_event
-    body = push_payload(payload)
-    encoded = json.dumps(body, ensure_ascii=False, allow_nan=False, separators=(',', ':')).encode()
-    started = time.monotonic_ns()
-    broadcast_plugin_event(PLUGIN_ID, 'changed', body)
-    return encoded, started, time.monotonic_ns()
-
-
-setattr(_emit, 'with_receipt', _emit_with_receipt)
-
-
 def _launch_profile() -> str:
     """The profile this process serves when no request scopes it: read on a fresh thread (no request context)."""
     out = ['default']
@@ -3142,12 +2162,6 @@ def timing_path() -> Path:
     return _snapshot_path().with_name('timing-' + _snapshot_path().name)
 
 
-def _explicit_readers(f):
-    """The feed's readers when they carry an explicit home context, else None (legacy ambient paths unchanged)."""
-    readers = getattr(f, 'readers', None)
-    return readers if getattr(readers, 'home_context', None) is not None else None
-
-
 def _mkdir_live(path: Path) -> None:
     """mkdir that never resurrects a deleted/tombstoned named profile; only a missing core falls back."""
     try:
@@ -3161,8 +2175,7 @@ def _mkdir_live(path: Path) -> None:
 def write_timing(f, path: Optional[Path] = None) -> bool:
     """Atomically write the feed's wall-clock timing (`Feed.timing`) as JSON. Best effort: never raises."""
     try:
-        explicit = _explicit_readers(f)
-        path = path or (explicit.timing_path() if explicit is not None else timing_path())
+        path = path or timing_path()
         with f.lock:
             body = {'feed': FEED_ID, 'profile': LAUNCH_PROFILE, 'pid': os.getpid(), 'written_at': time.time(),
                     'rev': f.rev, 'watched': len(f.interest), **dict(getattr(f, 'timing', {}))}
@@ -3242,8 +2255,7 @@ def save_snapshot(f, path: Optional[Path] = None, *, claim: bool = False, timeou
     False when the file has a newer claim, the feed was busy past `timeout`, or the write failed (logged)."""
     tmp = None
     try:
-        explicit = _explicit_readers(f)
-        path = path or (explicit.snapshot_path() if explicit is not None else _snapshot_path())
+        path = path or _snapshot_path()
         snap = f.snapshot(timeout=timeout)
         if snap is None:
             return False
@@ -3291,11 +2303,10 @@ def save_snapshot(f, path: Optional[Path] = None, *, claim: bool = False, timeou
 
 def load_snapshot(path: Optional[Path] = None, *, now: Optional[float] = None, readers=None) -> Optional[dict]:
     """This backend's last snapshot when it can be carried on: same feed id, profile and epoch in header and body,
-    at most RESTORE_MAX_AGE_S old. None otherwise (missing, stale, unreadable, another backend's).
-    Explicit-home `readers` select their own home+generation namespace; omitted keeps the ambient path."""
+    at most RESTORE_MAX_AGE_S old. None otherwise (missing, stale, unreadable, another backend's)."""
+    del readers
     try:
-        explicit = readers if getattr(readers, 'home_context', None) is not None else None
-        path = path or (explicit.snapshot_path() if explicit is not None else _snapshot_path())
+        path = path or _snapshot_path()
         head_line, _, body = path.read_text(encoding='utf-8').partition('\n')
         head, snap = json.loads(head_line), json.loads(body)
     except FileNotFoundError:
@@ -3317,24 +2328,15 @@ def load_snapshot(path: Optional[Path] = None, *, now: Optional[float] = None, r
 @_producer_entry
 def feed():
     """The process's one feed, started on first use (its thread ticks every TICK_S until stopped)."""
-    if _external_projection() is not None:
-        raise RuntimeError('external projection excludes legacy feed startup')
     while True:
         core = _load_feed()
         with core.PROCESS_LOCK:
             if sys.modules.get(_FEED_KEY) is not core:
                 continue  # a reload swapped the module (under this same lock) after we loaded it: use the new one
-            # Startup/reload callers cannot replace a predecessor still owned by
-            # a cutover. Failed joins retain this fence until a later join succeeds.
-            if (getattr(_LOADER, 'facts_transition_pending', False)
-                    or getattr(_LOADER, 'facts_unloading', False)):
-                return core.PROCESS_FEED
             if core.PROCESS_FEED is None or core.PROCESS_FEED.stopped.is_set():
-                readers = None if getattr(_LOADER, 'facts_mode', 'legacy') == 'facts' else CoreReaders()
+                readers = CoreReaders()
                 prev, new = core.PROCESS_FEED, core.Feed(readers, emit=_emit)
                 if prev is not None:  # a plugin reload stopped it: carry its revisions on, so clients see no reset
-                    if getattr(prev, 'readers', None) is not readers:
-                        _close_describe_memo(prev)
                     try:
                         new.resume(prev)
                     except Exception:
@@ -3355,21 +2357,9 @@ def feed():
                             new = core.Feed(readers, emit=_emit)
                     save_snapshot(new, claim=True)  # claim it now: the process this one replaces no longer saves
                     _save_at_exit()
-                if getattr(_LOADER, 'facts_mode', 'legacy') == 'facts':
-                    adapter = core.PanelSubscription(new, _LOADER.facts_v1, _LOADER.facts_scope,
-                                                     _LOADER.facts_v1.key, demand=_LOADER.facts_handle.demand)
-                    new._fact_subscription = adapter
-                    new._feed_thread = threading.Thread(target=_run_facts, args=(new, adapter), name='session-panel-facts', daemon=True)
-                else:
-                    new._feed_thread = threading.Thread(target=_run, args=(new,), name='session-panel-feed', daemon=True)
-                readiness = getattr(_LOADER, 'facts_registration', None)
-                if readiness is not None:
-                    new._facts_readiness = readiness.wake
-                    readiness.wake.set()
+                new._feed_thread = threading.Thread(target=_run, args=(new,), name='session-panel-feed', daemon=True)
                 core.PROCESS_FEED = new
                 new._feed_thread.start()
-            if getattr(core.PROCESS_FEED, '_facts_mode', False):
-                return core.PROCESS_FEED
             # An older API's saved RESTART may already have resumed a current Feed
             # with only its board thread. Ensure this lane for existing feeds too.
             lane = getattr(core.PROCESS_FEED, '_decision_thread', None)
@@ -3384,11 +2374,7 @@ def feed():
                                         name='session-panel-board', daemon=True)
                 core.PROCESS_FEED._board_thread = lane
                 lane.start()
-            # A saved older entry may already own a live capture thread. Do not
-            # duplicate it or reset its cursor; repair that lane's capacity service.
             with core.PROCESS_FEED.lock:
-                # Registration can still be pending in an older capture thread.
-                # Publish the requirement under the same lock used by registration.
                 core.PROCESS_FEED._board_service_required = True
                 board = getattr(core.PROCESS_FEED, '_board_lane', None)
                 if board is not None:
@@ -3396,229 +2382,37 @@ def feed():
             return core.PROCESS_FEED
 
 
-class _FactsMount:
-    """Exact installation custody for the authorized dashboard mount registry."""
-    def __init__(self, installation):
-        self.installation = installation
-
-    def close(self):
-        lock = _LOADER.__dict__.setdefault('facts_binding_lock', threading.Lock())
-        with lock:
-            if getattr(_LOADER, 'facts_mount', None) is not self:
-                return  # replacement already drained this installation
-            _stop_facts()  # failure retains this handle for a retry
-            _LOADER.facts_mount = None
-
-
-@_producer_entry
-def bind_facts(ctx):
-    """Published dashboard lifecycle hook; ctx is authorized by the core mount."""
-    lock = _LOADER.__dict__.setdefault('facts_binding_lock', threading.Lock())
-    with lock:
-        installation = _install_facts(ctx.facts.v1, ctx.facts.scope, ctx.facts.handle)
-        mounted = _FactsMount(installation)
-        _LOADER.facts_mount = mounted
-        return mounted
-
-
-@_producer_entry
-def install_facts(v1, scope, handle):
-    # Binding custody spans close, publication and start. Do not share the mode
-    # transition lock: close/report_ready may synchronously invoke that callback.
-    lock = _LOADER.__dict__.setdefault('facts_binding_lock', threading.Lock())
-    with lock:
-        return _install_facts(v1, scope, handle)
-
-
-def _install_facts(v1, scope, handle):
-    """Bind the authorized, host-injected API; only its global latch may switch.
-
-    Called at plugin registration/startup, never from a request. Old cores do not
-    call this entry point and continue to use the installed legacy lanes.
-    """
-    core = _load_feed()
-    with core.PROCESS_LOCK:
-        if getattr(_LOADER, 'facts_unloading', False):
-            raise RuntimeError('panel unload in progress; registration refused')
-        _LOADER.facts_binding_token = None
-    previous = getattr(_LOADER, 'facts_registration', None)
-    if previous is not None:
-        previous.close()
-        _LOADER.facts_registration = None
-    _LOADER.facts_mount = None
-    token = object()
-    with core.PROCESS_LOCK:
-        if getattr(_LOADER, 'facts_unloading', False):
-            raise RuntimeError('panel unload in progress; registration refused')
-        _LOADER.facts_binding_token = token
-        _LOADER.facts_v1, _LOADER.facts_scope = v1, scope
-        _LOADER.facts_handle = handle
-        _LOADER.facts_ready = None
-    registration = None
-    try:
-        registration = v1.bind_consumer('panel', scope,
-                                       lambda mode, generation: _facts_mode_changed(mode, generation, token=token))
-        readiness = core.PanelReadiness(v1, scope,
-                                       lambda: _warm_facts(v1, scope, handle), start=False)
-    except Exception:
-        with core.PROCESS_LOCK:
-            _LOADER.facts_binding_token = None
-        if registration is not None:
-            registration.close()
-        raise
-    readiness.registration = registration
-    with core.PROCESS_LOCK:
-        accepted = (getattr(_LOADER, 'facts_binding_token', None) is token
-                    and not getattr(_LOADER, 'facts_unloading', False))
-        if accepted:
-            _LOADER.facts_registration = readiness
-    if not accepted:
-        readiness.close()
-        raise RuntimeError('panel registration superseded by unload or replacement')
-    if core.PROCESS_FEED is not None:
-        core.PROCESS_FEED._facts_readiness = readiness.wake
-    try:
-        readiness.start()
-    except Exception:
-        with core.PROCESS_LOCK:
-            _LOADER.facts_binding_token = None
-            _LOADER.facts_registration = None
-        readiness.close()
-        raise
-    return readiness
-
-
-@_producer_entry
-def stop_facts():
-    lock = _LOADER.__dict__.setdefault('facts_binding_lock', threading.Lock())
-    with lock:
-        return _stop_facts()
-
-
-def _stop_facts():
-    """Unload without releasing predecessor custody before every lane exits."""
-    core = _load_feed()
-    with core.PROCESS_LOCK:
-        _LOADER.facts_unloading = True
-        _LOADER.facts_binding_token = None
-        _LOADER.facts_transition_pending = True
-    # Closing a binding can call back into the lifecycle, so never hold its
-    # transition lock while closing. The pending fence already blocks startup.
-    previous = getattr(_LOADER, 'facts_registration', None)
-    if previous is not None:
-        previous.close()
-        _LOADER.facts_registration = None
-    _LOADER.__dict__.setdefault('facts_transition_lock', threading.Lock())
-    with _LOADER.facts_transition_lock:
-        f = core.PROCESS_FEED
-        if f is not None and not _quiesce(f):
-            raise RuntimeError('panel reader did not quiesce; unload refused')
-        adapter = getattr(f, '_fact_subscription', None)
-        if adapter is not None:
-            adapter.close()
-        with core.PROCESS_LOCK:
-            _LOADER.facts_mode = 'legacy'
-            _LOADER.facts_generation = -1
-            for name in ('facts_v1', 'facts_scope', 'facts_handle'):
-                _LOADER.__dict__.pop(name, None)
-            _LOADER.facts_transition_pending = False
-
-
-def _warm_facts(v1=None, scope=None, handle=None):
-    """Background readiness only: no consumer claims readiness for cold panels."""
-    if getattr(_LOADER, 'facts_transition_pending', False):
-        return False, None
-    if v1 is None:
-        v1 = getattr(_LOADER, 'facts_v1', None)
-        scope = getattr(_LOADER, 'facts_scope', None)
-        handle = getattr(_LOADER, 'facts_handle', None)
-    if v1 is None:
-        return False, None
-    f = getattr(sys.modules.get(_FEED_KEY), 'PROCESS_FEED', None)
-    if f is None:
-        return False, None  # readiness awaits the real publisher
-    with f.lock:
-        f._drain()
-        sessions = tuple(f.interest)
-    snapshot = v1.snapshot(scope)
-    ready = True
-    now, deadlines = f.clock(), []
-    for session in sessions:
-        view = snapshot.view('panel_bundle', {'session': session})
-        fact = snapshot.get(v1.key(scope, 'ChatWaitingFact', session))
-        if fact is not None and fact.valid_until is not None and fact.valid_until > now:
-            deadlines.append(fact.valid_until)
-        if (not isinstance(view, v1.Ready) or fact is None or fact.health != 'fresh'
-                or (fact.valid_until is not None and fact.valid_until <= now)):
-            ready = False
-            handle.demand('panel_bundle', {'session': session})
-    return ready, (max(0.0, min(deadlines) - now) if deadlines else None)
-
-
 def _quiesce(f, timeout=25.0):
-    """Fence and drain all reader custody, including older source generations.
-
-    One deadline includes lock acquisition and every join. Pending constructors
-    from older code expose only `installing`, not a joinable thread/event: refuse
-    while that flag is held rather than poll or infer release from lane exit.
-    Never release another thread's reader, clear its registry, or publish a
-    successor here. The caller keeps the transition fence on any refusal.
-    """
+    """Fence and drain all worker threads on reload/unload."""
     end = time.monotonic() + timeout
     f.stopped.set()
-    threads, installers, full_calls, unknown_sources = set(), [], set(), []
+    threads = set()
 
     def remaining():
         return max(0.0, end - time.monotonic())
 
     def capture():
-        # Feed lanes can finish installing an owner during shutdown. Capture
-        # before joining AND after their exit; only then is the owner set final.
         if not f.lock.acquire(timeout=remaining()):
             return False
         try:
             if getattr(f, '_resume_unused_readers', ()):
-                # A failed successor preparation retained a reader whose owning
-                # thread did not confirm release. Thread exit is not that proof.
                 return False
             threads.update(getattr(f, name, None) for name in
                            ('_feed_thread', '_decision_thread', '_board_thread', '_watch_thread'))
-            todo = [getattr(f, '_board_lane', None), getattr(f, '_source_coordinator', None)]
+            owner = getattr(f, '_board_lane', None)
         finally:
             f.lock.release()
-        seen = set()
-        while todo:
-            owner = todo.pop()
-            if owner is None or id(owner) in seen:
-                continue
-            seen.add(id(owner))
-            lock = getattr(owner, 'lock', getattr(getattr(owner, 'feed', None), 'lock', f.lock))
+        if owner is not None:
+            lock = getattr(owner, 'lock', f.lock)
             if not lock.acquire(timeout=remaining()):
                 return False
             try:
-                # SourceCoordinator admission uses its own lock, not feed.lock.
-                # PendingSourceOwner admission uses its feed's lock. Retirement
-                # wrappers keep immutable worker handles after registry removal.
-                if hasattr(owner, 'store') and not getattr(owner, 'FULL_CALL_CUSTODY', False):
-                    # Old full() callers cannot be discovered retroactively.
-                    # Their owner must leave by a natural process replacement;
-                    # an empty worker registry is not a safe upgrade boundary.
-                    unknown_sources.append(owner)
                 if hasattr(owner, 'closed'):
-                    if not owner.closed and hasattr(owner, 'store'):
-                        # Later retire() clears pending, but resume still owes
-                        # this queued work and its original admission age.
-                        owner._retired_pending = dict(owner.pending)
                     owner.closed = True
                 threads.update(getattr(owner, 'active', {}).values())
                 threads.update(getattr(owner, 'acquiring', {}).values())
                 threads.update(getattr(owner, 'workers', ()))
-                full_calls.update(getattr(owner, 'full_calls', ()))
                 threads.add(getattr(owner, 'service_worker', None))
-                if getattr(owner, 'pending_install', False):
-                    installers.append(owner)
-                todo.extend(getattr(owner, 'installers', ()))
-                todo.extend(getattr(owner, name, None) for name in ('predecessor', 'parent', 'owner'))
                 for name in ('service_stop', 'service_wake'):
                     event = getattr(owner, name, None)
                     if event is not None:
@@ -3631,93 +2425,9 @@ def _quiesce(f, timeout=25.0):
         for thread in threads:
             if thread is not None and thread is not threading.current_thread():
                 thread.join(remaining())
-        for released in full_calls:
-            if not released.wait(remaining()):
-                return False
         return not any(t is not None and t.is_alive() for t in threads)
 
-    if not capture() or not join() or not capture() or not join():
-        return False
-    return not unknown_sources and not any(getattr(owner, 'installing', False) for owner in installers)
-
-
-@_producer_entry
-def _facts_mode_changed(mode, generation, *, token=None):
-    """Off-request latch callback; repeated generations never duplicate lanes."""
-    if mode not in ('legacy', 'facts'):
-        raise ValueError('unsupported facts mode')
-    core = _load_feed()
-    _LOADER.__dict__.setdefault('facts_transition_lock', threading.Lock())
-    with _LOADER.facts_transition_lock:
-        with core.PROCESS_LOCK:
-            if token is not None and token is not getattr(_LOADER, 'facts_binding_token', None):
-                return  # delayed callback from a closed binding
-            if getattr(_LOADER, 'facts_unloading', False):
-                return  # stop_facts owns the final drain; close must not restart
-            if generation < getattr(_LOADER, 'facts_generation', -1):
-                return
-            current_mode = getattr(_LOADER, 'facts_mode', 'legacy')
-            previous = core.PROCESS_FEED
-            if mode == current_mode and (previous is None or not previous.stopped.is_set()):
-                _LOADER.facts_generation = generation
-                return
-            _LOADER.facts_transition_pending = True
-        # Do not hold the feed's process lock while joining its workers. Never
-        # clear custody or restart on timeout: a reader may still hold a DB pass.
-        if previous is not None and not _quiesce(previous):
-            raise RuntimeError('panel reader did not quiesce; mode transition refused')
-        if previous is not None:
-            adapter = getattr(previous, '_fact_subscription', None)
-            if adapter is not None:
-                adapter.close()
-        with core.PROCESS_LOCK:
-            _LOADER.facts_mode = mode
-            _LOADER.facts_generation = generation
-            _LOADER.facts_transition_pending = False
-        feed()
-
-
-def _resume_facts_reload():
-    """Reload uses the same quiescence/custody gate as a mode transition."""
-    try:
-        _facts_mode_changed(getattr(_LOADER, 'facts_mode', 'legacy'),
-                            getattr(_LOADER, 'facts_generation', 0))
-    except Exception:
-        log.warning('session-panel reload held until predecessor quiesces', exc_info=True)
-        _LOADER.facts_registration.wake.set()
-
-
-def _run_facts(f, adapter):
-    saved = None
-    saved_at = 0.0
-    try:
-        while not f.stopped.is_set():
-            try:
-                adapter.step()
-                with f.lock:
-                    state = (f.rev, frozenset(f.interest))
-                if state != saved and time.monotonic() - saved_at >= SNAPSHOT_EVERY_S:
-                    saved_at = time.monotonic()
-                    if save_snapshot(f):
-                        saved = state
-            except Exception:
-                log.warning('session-panel facts publication failed', exc_info=True)
-                with f.lock:
-                    sessions = tuple(f.interest)
-                adapter._unavailable(sessions, 'fact_subscription_failed')
-                adapter._status()
-                with adapter.lock:
-                    adapter.reset_needed = True
-                f.stopped.wait(0.2)
-            # Only transport heartbeat / interest expiry; no source retry or
-            # reducer scan. Failed source recovery belongs to the shared owner.
-            deadlines = [at for at in adapter.deadlines.values() if at is not None]
-            delay = min(f.heartbeat_s, max(0.0, min(deadlines) - f.clock())) if deadlines else f.heartbeat_s
-            f._wake.wait(delay)
-    finally:
-        adapter.close()
-        if getattr(f, '_successor', None) is None:
-            save_snapshot(f)
+    return capture() and join() and capture() and join()
 
 
 def stop() -> None:
@@ -3725,17 +2435,6 @@ def stop() -> None:
     f = _load_feed().PROCESS_FEED
     if f is not None:
         f.stopped.set()
-        _close_describe_memo(f)
-
-
-def _close_describe_memo(f) -> None:
-    """Release a stopped feed's describe memo (its share of the process's swallow recorder)."""
-    memo = getattr(getattr(f, 'readers', None), '_describe_memo', None)
-    if memo is not None:
-        try:
-            memo.close()
-        except Exception:
-            log.debug('session-panel describe memo: close failed', exc_info=True)
 
 
 MIN_PAUSE_S = 0.2
@@ -4421,9 +3120,6 @@ def _run(f) -> None:
                 if f.__dict__.get('_keyed_pending'):
                     f._wake.set()  # bounded batch yields; the remainder owns a trailing pass
             f.readers.release()  # no connection outlives one pass
-            readiness = getattr(f, '_facts_readiness', None)
-            if readiness is not None:
-                readiness.set()
             write_timing(f)  # after every loop iteration, a deferred pass included (at most one per MIN_GAP_S): the 1 s freshness target is read from it
             with f.lock:
                 state = (f.rev, frozenset(f.interest))
@@ -4454,51 +3150,12 @@ def _save_running() -> bool:
     return f is not None and not f.stopped.is_set() and save_snapshot(f, timeout=EXIT_SAVE_TIMEOUT_S)
 
 
-def ensure_snapshot_service(feed, api_generation, reader_factory):
-    """Register current readers for an already explicitly opted-in owner only."""
-    ensure = getattr(feed, 'ensure_snapshot_service', None)
-    # Registration can precede feed.py's natural reload. The published factory
-    # is consumed by its successor's resume; an older class cannot install it.
-    return ensure(api_generation, reader_factory) if callable(ensure) else None
-
-
-@_producer_entry
-def register_snapshot_readers(reader_factory):
-    """Publish capability before/after a genuine saved RESTART, without traffic.
-
-    Publish under the loader lock, then acquire the process lock in the same
-    order as the loader. Never run reader construction under either lock. A
-    resumed feed also consumes this registry itself, closing the other ordering.
-    """
-    with _LOADER.lock:
-        setattr(_LOADER, 'snapshot_reader_factory', reader_factory)
-        core = sys.modules.get(_FEED_KEY)
-        if core is not None:
-            setattr(core, 'SNAPSHOT_READER_FACTORY', reader_factory)
-        generation = _LOADER.generation
-    if core is None:
-        return None
-    with core.PROCESS_LOCK:
-        current = core.PROCESS_FEED
-    if current is not None:
-        return ensure_snapshot_service(current, generation, reader_factory)
-    return None
-
-
 # Legacy reload callbacks are excluded from the producer-only import.
 _PRODUCER_ONLY = __name__ == '_session_panel_producer_api_v1'
-if (not _HANDOFF_PREPARING and not _PRODUCER_ONLY and _external_projection() is None
+if (not _HANDOFF_PREPARING and not _PRODUCER_ONLY
         and getattr(_LOADER, 'active_api', None) is None):
-    # Publish current readers before a saved predecessor entry can resume a
-    # current Feed. Its legacy factory is not the registration authority.
-    register_snapshot_readers(CoreReaders)
     _load_feed().RESTART = feed
-    _load_feed().INSTALL_FACTS = install_facts
-    _load_feed().STOP_FACTS = stop_facts
     _load_feed().API_SHA = _GENERATIONS.digest(__file__)
-    _binding = sys.modules.get('_session_panel_facts_binding')
-    if _binding is not None:
-        install_facts(_binding.v1, _binding.scope, _binding.handle)
 
 
 class ChangesBody(BaseModel):
@@ -4521,8 +3178,6 @@ _WIRE_PREFIX = json.dumps({'feed': FEED_ID, 'profile': LAUNCH_PROFILE},
 def start_publication() -> bool:
     """Start (or resume) the process's feed on its own thread; True when a start was launched. Disk restore and the
     feed lifecycle locks never run on an interactive request. One start in flight per process."""
-    if _external_projection() is not None:
-        return False
     running = _LOADER.__dict__.get('starting')
     if running is not None and running.is_alive():
         return False
@@ -4578,19 +3233,6 @@ async def changes(body: ChangesBody, request: Request):
     profile = _request_profile()
     if profile != LAUNCH_PROFILE:
         return {'feed': FEED_ID, 'profile': profile, 'profile_unsupported': True}
-    external = _external_projection()
-    if external is not None:
-        try:
-            from hermes_cli.serve_producer_runtime import projection_response
-        except ImportError:
-            projection_response = None
-        if projection_response is not None:
-            command = body.model_dump(exclude={'response_encoding'})
-            command['_wire_identity'] = {'feed': FEED_ID, 'profile': LAUNCH_PROFILE}
-            response = projection_response(external, command)
-            if response.status_code == 200:
-                return await _changes_response(response.body, body.response_encoding, request)
-            return response
     f = getattr(sys.modules.get(_FEED_KEY), 'PROCESS_FEED', None)
     if f is None or not hasattr(f, 'changes_bytes'):
         # Not running in this process yet (a host process that did not start it at import): start it off this
@@ -4599,27 +3241,6 @@ async def changes(body: ChangesBody, request: Request):
         start_publication()
         return Response(b'{"detail":"Session panel starting"}', status_code=503,
                         media_type='application/json', headers={'Retry-After': '1'})
-    current = f._current() if getattr(f, '_successor', None) is not None else f
-    if getattr(current, 'receipt_log', None) is not None:
-        # This audit attests the exact emitted JSON bytes; keep it identity
-        # encoded until its custody format explicitly supports compression.
-        # Private inclusion telemetry uses core's actual route-local admission,
-        # not a client body flag/header assertion. No token/principal is logged.
-        from hermes_cli.plugin_host_http_auth import admitted_for_sensitive_route
-        from fastapi import HTTPException
-        from uuid import uuid4
-        request_id = uuid4().hex
-        if not admitted_for_sensitive_route(request):
-            current.receipt_log.record('catchup_error', request_id=request_id, authenticated=False,
-                                       error='core_http_admission_refused')
-            raise HTTPException(401, 'Unauthorized')
-        wire, custody = current.changes_packet(body.sessions, since=body.since, epoch=body.epoch,
-                            subscriber=body.subscriber, visible_session=body.visible_session)
-        delivered = tuple((value.publication, value.bundle,
-                           current._watch_tokens.get(value.publication['session'])) for value in custody)
-        return current.receipt_module.completed_response(_WIRE_PREFIX + wire[1:], log=current.receipt_log,
-            stored=custody, authenticated=True, request_id=request_id,
-            on_success=lambda completed_ns: current._receipt_delivered(delivered, completed_ns))
     wire = f.changes_bytes(body.sessions, since=body.since, epoch=body.epoch,
                            subscriber=body.subscriber, visible_session=body.visible_session)
     return await _changes_response(_WIRE_PREFIX + wire[1:], body.response_encoding, request)
@@ -4630,12 +3251,6 @@ def status():
     f = getattr(sys.modules.get(_FEED_KEY), 'PROCESS_FEED', None)
     if f is None:
         return {'feed': FEED_ID, 'profile': LAUNCH_PROFILE, 'running': False}
-    if getattr(f, '_facts_mode', False):
-        stopped = b'true' if f.stopped.is_set() else b'false'
-        running = b'false' if f.stopped.is_set() else b'true'
-        wire = f._fact_subscription.status_wire
-        return Response(_WIRE_PREFIX + b'"running":' + running + b',' + wire[1:-1]
-                        + b',"stopped":' + stopped + b'}', media_type='application/json')
     return json_safe({'feed': FEED_ID, 'profile': LAUNCH_PROFILE, 'running': not f.stopped.is_set(), **f.status()})
 
 
@@ -4653,11 +3268,6 @@ async def decision_refresh(body: DecisionRefreshBody):
     f = getattr(sys.modules.get(_FEED_KEY), 'PROCESS_FEED', None)
     if f is None or f.stopped.is_set():
         raise HTTPException(503, 'Session panel starting')
-    if getattr(f, '_facts_mode', False):
-        held = f._fact_subscription.decision_wires.get(body.session)
-        if held is None or (held[1] is not None and held[1] <= f.clock()):
-            raise HTTPException(503, 'Session panel decision pending', headers={'Retry-After': '1'})
-        return Response(_WIRE_PREFIX + held[0][1:], media_type='application/json')
     def read():
         readers = CoreReaders()
         try:
@@ -4752,7 +3362,7 @@ async def post_decide(body: DecideBody):
 
     def _submit():
         try:
-            res = aa.decide(
+            res = aa.submit_decide(
                 session_id=body.session,
                 ask_id=ask_id,
                 card_id=card_id,
@@ -4765,16 +3375,7 @@ async def post_decide(body: DecideBody):
         except aa.AuroraAsksError as exc:
             code = exc.status if (exc.status is not None and 400 <= exc.status < 500) else 502
             raise HTTPException(code, str(exc)) from exc
-        norm_ask_id, norm_card_id = aa.normalize_decide_ids(ask_id, card_id)
-        return json_safe({
-            'ok': True,
-            'state': 'delivered',
-            'ask_id': norm_ask_id,
-            'card_id': norm_card_id,
-            'session': body.session,
-            'idempotency_key': idempotency_key,
-            'result': res,
-        })
+        return json_safe(res)
 
     return await _on_decision(_submit)
 
@@ -5149,7 +3750,7 @@ async def post_card_action(body: CardActionBody):
             payload['session'] = body.session
             return json_safe(payload)
         try:
-            res = aa.card_action(
+            res = aa.submit_card_action(
                 card_id=card_id,
                 action=act,
                 session_id=body.session,
@@ -5159,12 +3760,6 @@ async def post_card_action(body: CardActionBody):
         except aa.AuroraAsksError as exc:
             code = exc.status if (exc.status is not None and 400 <= exc.status < 500) else 502
             raise HTTPException(code, str(exc)) from exc
-        return json_safe({
-            'ok': True,
-            'action': act,
-            'card_id': card_id,
-            'session': body.session,
-            'result': res,
-        })
+        return json_safe(res)
 
     return await _on_decision(_submit)

@@ -320,11 +320,10 @@ def test_existing_profile_without_checkpoint_is_in_inventory(tmp_path):
 
 def test_profile_discovery_roots_include_empty_new_profiles(tmp_path):
     pytest.importorskip('hermes_cli.kanban_db')
-    from types import SimpleNamespace
     api = api_module()
     r = object.__new__(api.CoreReaders)
     r._state_db = tmp_path / 'state.db'
-    r._explicit_home = lambda: SimpleNamespace(home=tmp_path)
+    r._aurora_kanban_active = lambda: True
     profiles = tmp_path / 'profiles'
     profile = profiles / 'new'
     profile.mkdir(parents=True)

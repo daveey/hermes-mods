@@ -998,7 +998,7 @@ def test_board_lane_proactively_refreshes_visible_session_at_half_ttl(monkeypatc
         lane.close()
 
 
-def test_refresh_targets_survive_resume_make_due_immediate_and_source_coordinator_stays_guarded():
+def test_refresh_targets_survive_resume_make_due_immediate():
     old, r, pushed, t = make()
     old.changes(['S1'])
     old.tick()
@@ -1012,13 +1012,5 @@ def test_refresh_targets_survive_resume_make_due_immediate_and_source_coordinato
     new = feedmod.Feed(r, emit=pushed.append, clock=lambda: t['now']).resume(old)
     assert 'S1' in new._refresh_targets
     assert new._due(t['now'])[0] == 0.0
-    # SourceCoordinator guard: _visible_deadlines returns {}, _drain_panel_updates is a no-op, changes_packet does not wake _wake.
-    new._panel_subscribers['panel-1'] = ('S1', t['now'] + 75.0)
-    new._source_coordinator = object()
-    assert new._visible_deadlines(t['now']) == {}
-    new._wake.clear()
-    new.changes_packet([], subscriber='panel-2', visible_session='S1')
-    assert not new._wake.is_set()
-    assert new._drain_panel_updates(t['now']) == set()
 
 

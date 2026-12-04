@@ -9,7 +9,6 @@ import json
 import os
 import re
 from pathlib import Path
-import shlex
 import socket
 import sqlite3
 import subprocess
@@ -36,28 +35,6 @@ _base = _load(Path(__file__).with_name('dbapi.py'), '_inbox_cp_dbapi')
 _guard = _load(Path(__file__).resolve().parents[1] / 'aurora_cp.py', '_inbox_cp_guard')
 
 
-def _env(path):
-    try:
-        lines = path.read_text().splitlines()
-    except OSError:
-        return {}
-    out = {}
-    for line in lines:
-        line = line.strip()
-        if line.startswith('export '):
-            line = line[7:].lstrip()
-        if '=' not in line or line.startswith('#'):
-            continue
-        key, value = line.split('=', 1)
-        try:
-            values = shlex.split(value, comments=True)
-        except ValueError:
-            continue
-        if len(values) == 1:
-            out[key.strip()] = values[0]
-    return out
-
-
 def _root(home):
     return home.parent.parent if home.parent.name == 'profiles' else home
 
@@ -71,9 +48,9 @@ def config(home):
             return None
         raise sqlite3.OperationalError('Aurora canonical home is required for the live Inbox store')
     root = _root(home)
-    sources = [os.environ, _env(home / 'aurora-cp.env'), _env(home / '.env')]
+    sources = [os.environ, _guard.read_root_env(home)]
     if root != home:
-        sources += [_env(root / 'aurora-cp.env'), _env(root / '.env')]
+        sources.append(_guard.read_root_env(root))
 
     def value(*keys):
         return next((s[k].strip() for s in sources for k in keys if s.get(k, '').strip()), '')
@@ -82,8 +59,8 @@ def config(home):
         if test_sqlite_allowed():
             return None
         raise sqlite3.OperationalError('Aurora primary is required for the live Inbox store')
-    url = (value('HERMES_AURORA_CP_URL') or 'http://127.0.0.1:8780').rstrip('/')
-    token = value('HERMES_AURORA_CP_TOKEN', 'HERMES_CP_API_TOKEN', 'HERMES_CONTROL_PLANE_TOKEN')
+    url = (value(*_guard.URL_KEYS) or _guard.DEFAULT_CP_URL).rstrip('/')
+    token = value(*_guard.TOKEN_KEYS)
     return url, token
 
 

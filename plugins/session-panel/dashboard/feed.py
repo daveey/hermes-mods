@@ -126,7 +126,6 @@ def wire_bundle(bundle):
 PROCESS_FEED = None          # the one feed of this process (plugin_api.feed())
 PROCESS_LOCK = threading.Lock()
 RESTART = None               # plugin_api.feed: a plugin reload restarts (resumes) the feed at once
-SNAPSHOT_READER_FACTORY = None  # current API registration, never a saved predecessor's factory
 log = logging.getLogger('session-panel')
 _MODEL_PATH = Path(__file__).resolve().parents[1] / 'model.py'
 # Cache immutable compilation only, keyed by exact bytes and filename. Each
@@ -167,33 +166,6 @@ _board_module = importlib.util.module_from_spec(_board_spec)
 sys.modules[_board_spec.name] = _board_module
 exec(compile(Path(_board_spec.origin).read_bytes(), _board_spec.origin, 'exec'), _board_module.__dict__)
 BoardLane = _board_module.BoardLane
-
-_PROJECTION_LOCK = threading.Lock()
-
-
-def _projection():
-    # Lazy/content-qualified: importing Feed does not activate snapshot consumers.
-    path = Path(__file__).with_name('board_projection.py')
-    name = '_panel_projection_' + hashlib.sha256(path.read_bytes()).hexdigest()
-    with _PROJECTION_LOCK:
-        if name not in sys.modules:
-            spec = importlib.util.spec_from_file_location(name, path)
-            assert spec is not None and spec.loader is not None
-            mod = importlib.util.module_from_spec(spec)
-            sys.modules[name] = mod
-            try:
-                exec(compile(Path(spec.origin).read_bytes(), spec.origin, 'exec'), mod.__dict__)
-            except BaseException:
-                sys.modules.pop(name, None)
-                raise
-        return sys.modules[name]
-
-_facts_spec = importlib.util.spec_from_file_location('_session_panel_fact_subscription', Path(__file__).with_name('fact_subscription.py'))
-_facts_module = importlib.util.module_from_spec(_facts_spec)
-sys.modules[_facts_spec.name] = _facts_module
-exec(compile(Path(_facts_spec.origin).read_bytes(), _facts_spec.origin, 'exec'), _facts_module.__dict__)
-PanelSubscription = _facts_module.PanelSubscription
-PanelReadiness = _facts_module.PanelReadiness
 
 
 def decision_projection(bundle):
@@ -284,15 +256,6 @@ class _Stop(threading.Event):
                 e.set()
 
 
-def _close_replaced_memo(readers) -> None:
-    """Close the describe memo of a readers object that is replaced and never used again (its share of the process's
-    swallow recorder). Read from the instance dict, not by attribute lookup: a retired reader must see no access
-    but release()."""
-    memo = getattr(readers, '__dict__', {}).get('_describe_memo')
-    if memo is not None:
-        memo.close()
-
-
 class Feed:
     """One feed per gateway process (one profile: the process's own)."""
     decision_projection = staticmethod(decision_projection)
@@ -311,7 +274,6 @@ class Feed:
         self.bundles: dict[str, dict] = {}   # session -> {rev, hash, bundle, refs, lineage}
         self.interest: dict[str, float] = {} # session -> expires at
         self._watch_tokens = {}             # rejects reads from forgotten/re-watched membership
-        self._projection_owner = object()   # not transferred by resume or disk restore
         self._panel_updates = queue.SimpleQueue()
         self._board_demands = queue.SimpleQueue()  # HTTP only enqueues; service owns expiry
         self._board_requested = {}
@@ -379,10 +341,6 @@ class Feed:
         self._focus: list[str] = []          # ...and of those, the ones that led their request (a focused chat)
         self._decision_seen: dict[str, tuple] = {}  # decision lane only: session -> (inputs stamp, read at)
         self._wire_sources = {}
-        self.receipt_log = self.receipt_module = None  # explicit private measurement only; never default activation
-        self._receipt_emitted = {}  # at most one exact successful model per current watched session
-        self._receipt_delivery_times = {}
-        self._receipt_delivery_lock = threading.Lock()
         self._wire = (self.epoch, self.rev, MappingProxyType({}), b'')
         self._publish_wire()
 
@@ -409,49 +367,14 @@ class Feed:
 
     @contextmanager
     def _writer(self, producer_kind, *, timeout=None):
-        """The existing fence, with explicit-only queue/acquire/release custody.
-
-        Synchronous receipt enqueue is measured work. Sink flush/close never runs
-        here. A timed-out snapshot retains a request and refusal, not a fictitious
-        acquisition. No admission scheduling or fairness behavior is changed.
-        """
-        recorder = self.receipt_log
-        trace = None
-        if recorder is not None:
-            trace = dict(writer_id=uuid.uuid4().hex, feed_epoch=self.epoch,
-                         producer_kind=producer_kind, requested_ns=time.monotonic_ns(), acquired_ns=None)
-            cpu = time.thread_time_ns()
-            recorder.record('writer_request', **trace)
+        """Acquire compute_lock with optional timeout."""
+        del producer_kind
         acquired = self.compute_lock.acquire(timeout=-1 if timeout is None else timeout)
-        prior = getattr(self._writer_context, 'current', None)
         try:
-            if acquired and trace is not None:
-                trace = {**trace, 'acquired_ns': time.monotonic_ns()}
-                self._writer_context.current = trace
-                recorder.record('writer_acquire', **trace)
             yield acquired
         finally:
             if acquired:
-                self._writer_context.current = prior
                 self.compute_lock.release()
-            if trace is not None:
-                recorder.record('writer_release', **trace, acquired=acquired,
-                    end_feed_epoch=self.epoch, released_ns=time.monotonic_ns(),
-                    thread_cpu_ns=time.thread_time_ns() - cpu)
-
-    def install_receipts(self, log):
-        """Explicit in-process measurement seam; no source/reader activation.
-
-        The caller owns log flush/close after producer retirement. A running
-        measurement cannot silently swap sinks and lose predecessor custody.
-        """
-        module = sys.modules[type(log).__module__]
-        with self.compute_lock, self.lock:
-            if self.receipt_log is not None and self.receipt_log is not log:
-                raise ValueError('receipt log already installed')
-            self.receipt_log, self.receipt_module = log, module
-            self._wire_sources = {}  # stamp the exact current immutable bytes
-            self._publish_wire()
 
     def _publish_wire(self):
         """Writer-only: freeze JSON bytes before swapping the complete revision view.
@@ -472,13 +395,7 @@ class Feed:
                 entries[s] = old
             else:
                 encoded = self._encode(self._client_bundle(s, held['bundle'], fresh))
-                entry = (held['rev'], self._encode(s), encoded)
-                if self.receipt_log is not None:
-                    custody = self.receipt_module.stored_model(self, s, held, encoded)
-                    entry += (custody,)
-                    self.receipt_log.record('model_stored', publication=custody.publication,
-                                            **self.receipt_module.payload_fields(encoded))
-                entries[s] = entry
+                entries[s] = (held['rev'], self._encode(s), encoded)
         self._wire_sources = sources
         header = b'{"epoch":' + self._encode(self.epoch) + b',"rev":' + str(self.rev).encode()
         self._wire = (self.epoch, self.rev, MappingProxyType(entries), header)
@@ -503,16 +420,14 @@ class Feed:
                                    visible_session=visible_session)[0]
 
     def changes_packet(self, sessions, *, since=0, epoch=None, subscriber=None, visible_session=None):
-        """One immutable wire snapshot plus its exact private custody sidecars.
+        """One immutable wire snapshot.
 
         No locks, readers, computation or JSON conversion on the HTTP read path.
-        Cold sessions return no bundle until background publication. Sidecars are
-        private bytes, never source certificates added to the client protocol.
+        Cold sessions return no bundle until background publication.
         """
         if self._successor is not None:
             return self._current().changes_packet(sessions, since=since, epoch=epoch,
                                                   subscriber=subscriber, visible_session=visible_session)
-        coordinator = getattr(self, '_source_coordinator', None)
         lane = getattr(self, '_board_lane', None)
         now = self.clock()
         refresh = []
@@ -521,7 +436,7 @@ class Feed:
             self._board.set()
             if lane is not None:
                 lane.service_wake.set()
-            if visible_session and coordinator is None and lane is None:
+            if visible_session and lane is None:
                 held = self.bundles.get(visible_session)
                 if (held is None or visible_session in self._carried
                         or not self._bundle_fresh(visible_session, now)
@@ -532,14 +447,9 @@ class Feed:
         if lane is not None:
             lane.service_wake.set()
         self._registrations.put(wanted)
-        readiness = getattr(self, '_facts_readiness', None)
-        if readiness is not None:
-            readiness.set()
-        if getattr(self, '_facts_mode', False):
-            self._wake.set()  # interest renewal/demand is background-only
         current, rev, entries, header = self._wire
         reset = epoch != current
-        if coordinator is None and lane is None and 0 < len(wanted) <= 4:
+        if lane is None and 0 < len(wanted) <= 4:
             for s in wanted:
                 if s in self.bundles and not self._bundle_fresh(s, now):
                     refresh.append(s)
@@ -553,7 +463,7 @@ class Feed:
         parts = [entry[1] + b':' + entry[2] for entry in selected]
         payload = (header + b',"reset":' + (b'true' if reset else b'false')
                    + b',"bundles":{' + b','.join(parts) + b'}}')
-        return payload, tuple(entry[3] for entry in selected if len(entry) == 4)
+        return payload, ()
 
     def resume(self, prev: 'Feed', *, publish=True) -> 'Feed':
         """Carry a stopped feed of this process into this one, so clients see no reset.
@@ -562,29 +472,6 @@ class Feed:
         request started a new epoch with no bundles (4 resets in 15 min on the hub), and every Desktop dropped its
         trust and re-read. The revision space, held bundles and interest carry over; every held chat is recomputed
         before a push vouches for it again. `prev` emits nothing after this (its in-flight push finishes first)."""
-        with prev.lock:
-            predecessor = getattr(prev, '_source_coordinator', None)
-            installers = ()
-            if predecessor is not None and getattr(predecessor, 'pending_install', False):
-                # Stop admission before taking the installation snapshot. A
-                # constructing/releasing candidate still owns its reader slot.
-                predecessor.closed = True
-                installers = tuple(p for p in (*getattr(predecessor, 'installers', ()), predecessor)
-                                   if getattr(p, 'installing', False))
-        retirement = None
-        if predecessor is not None:
-            module = self._source_module()
-            # RetiringOwner is not a pure snapshot: it closes store authority,
-            # clears pending work and cancels tickets. Keep its captured custody
-            # on the old feed, not on a candidate that preparation may discard.
-            # A retry must never reconstruct it from the now-mutated owner.
-            saved = getattr(prev, '_resume_retirement', None)
-            if saved is not None and saved[0] is predecessor:
-                retirement = saved[1]
-            else:
-                retirement = (predecessor.predecessor if getattr(predecessor, 'pending_install', False)
-                              else module.RetiringOwner(predecessor))
-                prev._resume_retirement = (predecessor, retirement)
         with prev.compute_lock, prev.lock:
             # A previous failed candidate can still own a reader whose release
             # raised. Keep that custody on the predecessor and finish it before
@@ -595,7 +482,6 @@ class Feed:
                 if owner_thread is not threading.current_thread():
                     raise RuntimeError('failed resume reader still belongs to another thread')
                 reader.release()
-                _close_replaced_memo(reader)
                 pending_readers.pop(0)
             # First: whatever follows, the old object pushes nothing more under the revision space handed over here.
             prev.emit = lambda payload: None
@@ -606,9 +492,7 @@ class Feed:
             bundles = getattr(prev, 'bundles', {})
             self.bundles = {s: dict(b) for s, b in bundles.items()}
             self.interest = dict(getattr(prev, 'interest', {}))
-            old_tokens = getattr(prev, '_watch_tokens', {})
-            self._watch_tokens = {s: old_tokens.get(s, object()) if predecessor is not None else object()
-                                  for s in self.interest}
+            self._watch_tokens = {s: object() for s in self.interest}
             self._registrations = getattr(prev, '_registrations', self._registrations)
             self._refresh_requests = getattr(prev, '_refresh_requests', self._refresh_requests)
             self._refresh_targets = set(getattr(prev, '_refresh_targets', ())) & set(self.interest)
@@ -632,32 +516,9 @@ class Feed:
             top = max((max(int(b['bundle'].get(k) or 0) for k in ('computed_seq', 'canonical_seq')) for b in bundles.values()), default=0)
             self._seq = itertools.count(top + 1)
             self._publish_wire()
-            if predecessor is not None:
-                pending = module.PendingSourceOwner(self,
-                    gateway=predecessor.gateway, profile=predecessor.profile,
-                    predecessor=retirement, installers=installers)
-                awaiting = module.AwaitingReaders()
-                loader = sys.modules.get('_session_panel_feed_loader')
-                pending.api_generation = getattr(loader, 'generation', None)
-                pending.reader_factory = (SNAPSHOT_READER_FACTORY
-                    or getattr(loader, 'snapshot_reader_factory', None))
-                # Saved APIs may hold PROCESS_LOCK: only record registration,
-                # never discover current capabilities (which takes loader lock).
-                # Release the candidate's unused reader on its creating thread.
-                # Keep its handle if release fails; no old connection transfers.
-                unused = self.readers
-                custody = (unused, threading.current_thread())
-                pending_readers.append(custody)
-                unused.release()
-                _close_replaced_memo(unused)
-                pending_readers.remove(custody)
-                self.readers = awaiting
-                self._source_coordinator = self._board_lane = pending
-                self._snapshot_install_pending = True
-                self._board.set()
             # Commit only after all fallible preparation. Until here the stopped
             # predecessor remains the sole HTTP/retry authority, with its old
-            # wire image and retirement custody intact. No fresh epoch escapes.
+            # wire image intact. No fresh epoch escapes.
             if publish:
                 self.commit_resume(prev)
         return self
@@ -698,9 +559,6 @@ class Feed:
 
     def _forget(self, s: str) -> None:
         self._watch_tokens.pop(s, None)
-        with self._receipt_delivery_lock:
-            self._receipt_emitted.pop(s, None)
-            self._receipt_delivery_times.pop(s, None)
         self._board_failures.discard(s)
         self._board_capture_failures.discard(s)
         self._decision_failures.discard(s)
@@ -735,164 +593,7 @@ class Feed:
     def reducer(bundle, *, now):
         return _model().reduce_panel(bundle, now=now, wire=True)
 
-    @staticmethod
-    def _source_module():
-        # Lifetime fences must work before current readers are registered. Never
-        # ask a saved predecessor reader to discover its successor implementation.
-        path = Path(__file__).with_name('source_coordinator.py')
-        name = '_panel_source_' + hashlib.sha256(path.read_bytes()).hexdigest()
-        with _PROJECTION_LOCK:
-            if name not in sys.modules:
-                spec = importlib.util.spec_from_file_location(name, path)
-                assert spec is not None and spec.loader is not None
-                mod = importlib.util.module_from_spec(spec)
-                # Dataclasses resolves the defining module during execution;
-                # the lock prevents a second caller observing a partial module.
-                sys.modules[name] = mod
-                try:
-                    exec(compile(Path(spec.origin).read_bytes(), spec.origin, 'exec'), mod.__dict__)
-                except BaseException:
-                    sys.modules.pop(name, None)
-                    raise
-            return sys.modules[name]
-
-    def ensure_snapshot_service(self, api_generation, reader_factory):
-        """Complete only an existing opt-in, idempotently; manual owners stay inert.
-
-        Reader construction/capability discovery is outside the publication lock.
-        Revalidate the pending identity after construction, including stop/reload.
-        A missing registration never borrows predecessor readers or hydrators.
-        """
-        with self.lock:
-            pending = getattr(self, '_source_coordinator', None)
-            if pending is None or self.stopped.is_set():
-                return None
-            if not getattr(pending, 'pending_install', False):
-                return pending
-            if pending.closed or reader_factory is None:
-                return pending
-            pending.reader_factory = reader_factory
-            pending.api_generation = api_generation
-            registration = (api_generation, reader_factory)
-            if (getattr(pending, 'installing', False)
-                    or any(getattr(p, 'installing', False) for p in getattr(pending, 'installers', ()))
-                    or getattr(pending, 'failed_registration', None) == registration):
-                return pending
-            if not self._source_module().predecessor_ready(pending.predecessor):
-                # Even current metadata discovery can open SQLite. Hold it behind
-                # the same four-role retirement fence as capture/projection.
-                pending.predecessor.bind(pending)
-                return pending
-            pending.installing = True
-        candidate = None
-        release_attempted = False
-        owner = None
-        try:
-            candidate = reader_factory()
-            for name in ('snapshot_modules', 'capture_local', 'capture_external', 'panel_inputs', 'release'):
-                if not callable(getattr(candidate, name, None)):
-                    raise RuntimeError('current snapshot reader capability unavailable: ' + name)
-            # The constructor reads source coordinates through the current reader,
-            # never through the Feed's not-yet-installed canonical component.
-            owner = self._source_module().SourceCoordinator(self, reader_factory,
-                gateway=pending.gateway, profile=pending.profile, readers=candidate)
-            release_attempted = True
-            candidate.release()
-            with self.lock:
-                if (self.stopped.is_set() or self._source_coordinator is not pending
-                        or pending.closed
-                        or (pending.api_generation, pending.reader_factory) != registration):
-                    owner.retire()
-                    return getattr(self, '_source_coordinator', None)
-                if pending.predecessor is not None:
-                    owner.inherit(pending.predecessor)
-                self.readers = candidate
-                owner.predecessor = pending.predecessor
-                if owner.predecessor is not None:
-                    owner.predecessor.bind(owner)
-                self._source_coordinator = self._board_lane = owner
-                self._snapshot_install_pending = False
-                self._snapshot_api_generation = api_generation
-                if getattr(self, '_board_service_required', False):
-                    owner.start_service()
-                self._wake.set(); self._decide.set(); self._board.set()
-                return owner
-        except Exception:
-            if owner is not None:
-                owner.retire()
-            with self.lock:
-                pending.failed_registration = registration
-            log.warning('session-panel current reader installation unavailable', exc_info=True)
-            return pending
-        finally:
-            try:
-                if candidate is not None and not release_attempted:
-                    # Construction/capability failures release on the caller thread.
-                    release = getattr(candidate, 'release', None)
-                    if callable(release):
-                        release()
-            except Exception:
-                log.warning('session-panel candidate reader release failed', exc_info=True)
-            finally:
-                with self.lock:
-                    pending.installing = False
-                    if pending.closed or (pending.api_generation, pending.reader_factory) != registration:
-                        self._board.set()
-
-    def compose_board_sources(self, reader_factory, *, gateway, profile, _predecessor=None):
-        """Explicit disposable composition only; normal startup remains UNACTIVATED.
-
-        All board/full/catch-up routes share this owner once composed. No thread
-        starts until step/full/start_service. Rollback must close it first.
-        """
-        with self.lock:
-            if getattr(self, '_source_coordinator', None) is not None:
-                return self._source_coordinator
-            module = self._source_module()
-            owner = module.SourceCoordinator(self, reader_factory, gateway=gateway, profile=profile)
-            owner.predecessor = _predecessor
-            if _predecessor is not None:
-                _predecessor.bind(owner)
-            self._source_coordinator = self._board_lane = owner
-        return owner
-
-    def project_board(self, store, chat, *, canonical_base, pin=None, seq=None, external_capture=()):
-        """Explicit unactivated board/full/catch-up injection seam; no live reads.
-
-        Callers acquire canonical inputs separately for this exact lineage. B2b
-        owns scheduling and production route cutover; this method starts no work.
-        """
-        return _projection().project(self, store, chat, canonical_base=canonical_base, pin=pin, seq=seq,
-                                     external_capture=external_capture)
-
-    def carry_board_observations(self, store, previous, captured):
-        """Pure, exact-parent-fenced canonical pull-clock carriage; no hydration."""
-        return _projection().observe(self, store, previous, captured)
-
-    def project_boards(self, store, canonical_bases, *, pins=None):
-        """Shared-store full/catch-up composition, with one immutable pin per chat."""
-        seq = next(self._seq)
-        return {chat.session_id: self.project_board(store, chat, canonical_base=base,
-                pin=(pins or {}).get(chat), seq=seq) for chat, base in canonical_bases.items()}
-
-    def publish_projections(self, store, projections):
-        """CAS and store under writer+scope fences; emit outside the store lock.
-
-        Results separate storage/no-change from transport success. This is not
-        the B3 authenticated model-inclusion receipt and never acknowledges work.
-        """
-        results = {}
-        self._publish({}, _projections=projections, _snapshot_store=store, _results=results)
-        return results
-
-    def _compute_board_inputs(self, session, **kwargs):
-        """Pure projection assembly; the caller reduces after its overlays."""
-        return self.compute(session, _defer_model=True, **kwargs)
-
     def compute(self, session: str, *, seq: Optional[int] = None, readers=None, base=None, stages=None, _defer_model=False) -> dict:
-        owner = getattr(self, '_source_coordinator', None)
-        if owner is not None and readers is None:
-            return owner.full([session])[session]
         seq = next(self._seq) if seq is None else seq  # assigned before the pass's first shared read
         read_at = self.clock()
         r = self.readers if readers is None else readers
@@ -1001,16 +702,6 @@ class Feed:
             return {'bundle': held['bundle'], 'epoch': self.epoch, 'rev': self.rev}
 
     def refresh_decisions(self, *, readers=None) -> int:
-        if getattr(self, '_source_coordinator', None) is not None:
-            # Genuine saved decision loops pass their own old CoreReaders. The
-            # opted-in successor owns current canonical readers as well as board
-            # readers; thread-local connections are released by this caller.
-            if getattr(self, '_snapshot_install_pending', False):
-                return 0
-            try:
-                return self._refresh_decisions(readers=self.readers)
-            finally:
-                self.readers.release()
         return self._refresh_decisions(readers=readers)
 
     def _refresh_decisions(self, *, readers=None) -> int:
@@ -1282,9 +973,6 @@ class Feed:
         Reserve each session immediately before its reads, never queued behind unrelated sessions.
         Join after owned work so overlapping passes cannot form a cycle. Results stay joinable until publication.
         """
-        owner = getattr(self, '_source_coordinator', None)
-        if owner is not None:
-            return owner.full(list(dict.fromkeys(sessions)))
         owned, joined, out = {}, {}, {}
         ident = threading.get_ident()
         finished = False
@@ -1394,7 +1082,7 @@ class Feed:
         return self
 
     def _store(self, session: str, bundle: dict, *, canonical_only: bool = False, board_current: bool = False,
-               observation_only: bool = False, projection_module=None, reducer=None, authoritative: bool = False) -> bool:
+               reducer=None, authoritative: bool = False) -> bool:
         """Keep `bundle`; True when it differs from what clients last got (it took a new revision)."""
         observation = (getattr(self, '_external_observations', None) or {}).get(session)
         if not authoritative and observation and not board_current and bundle.get('computed_seq', 0) <= observation[0]:
@@ -1408,26 +1096,17 @@ class Feed:
             # not at read start, so they cannot restore a pre-birth/exit snapshot.
             # Preserve absence too: no runtime producer is not a known empty read.
             bundle = {**bundle, 'processes': prev['bundle']['processes']}
-        board_refresh = not observation_only and (authoritative or board_current or not prev or bundle.get('computed_seq', 0) > prev['bundle'].get('computed_seq', 0))
+        board_refresh = authoritative or board_current or not prev or bundle.get('computed_seq', 0) > prev['bundle'].get('computed_seq', 0)
         merged = canonical_only
         if prev and not authoritative:
             old = prev['bundle']
-            if prev.get('board_admission') and (canonical_only or not board_current):
-                # Once opted in, an unversioned full/legacy result has NO board
-                # authority, even with a later computed_seq. Canonical data is
-                # independently merged, including current source-read errors.
-                if old['lineage'] != bundle['lineage'] or old.get('canonical_seq', 0) >= bundle.get('canonical_seq', 0):
-                    return False
-                bundle = (projection_module or _projection()).canonical_overlay(old, bundle)
-                board_refresh, merged = False, True
-            elif not board_current and old.get('computed_seq', 0) > bundle.get('computed_seq', 0):
+            if not board_current and old.get('computed_seq', 0) > bundle.get('computed_seq', 0):
                 if old.get('canonical_seq', 0) >= bundle.get('canonical_seq', 0) or old['lineage'] != bundle['lineage']:
                     return False
                 bundle = {**old, **{k: bundle[k] for k in ('canonical_seq', 'outcome_json', 'requests', 'processes') if k in bundle}}
                 merged = True
             elif old.get('canonical_seq', 0) > bundle.get('canonical_seq', 0) and old['lineage'] == bundle['lineage']:
-                bundle = ((projection_module or _projection()).canonical_overlay(bundle, old) if board_current else
-                          {**bundle, **{k: old[k] for k in ('canonical_seq', 'outcome_json', 'requests', 'processes') if k in old}})
+                bundle = {**bundle, **{k: old[k] for k in ('canonical_seq', 'outcome_json', 'requests', 'processes') if k in old}}
                 merged = True
             if not board_current and not board_refresh and bundle.get('canonical_seq') and all(bundle.get(k) == old.get(k) for k in ('outcome_json', 'requests', 'processes', 'input_errors')):
                 prev['bundle'] = {**old, 'canonical_seq': max(old.get('canonical_seq', 0), bundle.get('canonical_seq', 0))}
@@ -1468,31 +1147,16 @@ class Feed:
         self.rev += 1
         self.bundles[session] = {'rev': self.rev, 'hash': h, 'bundle': bundle, 'refs': refs,
                                  'lineage': set(bundle['lineage']), 'source_stale': source_stale,
-                                 **({'panel_health': ph} if ph is not None else {}),
-                                 **({k: prev[k] for k in ('board_admission', 'board_projection') if k in prev} if prev else {})}
+                                 **({'panel_health': ph} if ph is not None else {})}
         return True
 
     def _publish(self, computed: dict[str, dict], *, heartbeat: bool = False, canonical_only: bool = False,
                  age_only: bool = False, observations: Optional[dict] = None, watch_tokens=None,
-                 board_lane=None, _projections=None, _snapshot_store=None, _results=None,
-                 authoritative: bool = False) -> dict[str, dict]:
+                 board_lane=None, authoritative: bool = False) -> dict[str, dict]:
         """Store what was computed and push one batch (or a heartbeat when nothing changed and one is due)."""
-        owner = getattr(self, '_source_coordinator', None)
-        if owner is not None and not canonical_only and not age_only and _projections is None:
-            selected = {s: getattr(b, 'projection') for s, b in computed.items() if hasattr(b, 'projection')}
-            if selected:
-                _projections, _snapshot_store, _results = selected, owner.store, {}
-                computed = {s: b for s, b in computed.items() if s not in selected}
-        # Resolve source-backed modules before borrowing the store publication
-        # lock. Only immutable inputs and loaded pure helpers enter that borrow.
-        projection_module = _projection() if _projections is not None else None
-        projection_reducer = _model().reduce_panel if _projections is not None else None
-        kind = ('decisions' if canonical_only else 'age' if age_only else 'heartbeat' if heartbeat
-                else 'board_projection' if _projections is not None else 'full')
+        kind = 'decisions' if canonical_only else 'age' if age_only else 'heartbeat' if heartbeat else 'full'
         with self._writer(kind):
             if self.stopped.is_set():
-                if _results is not None:
-                    _results.update({s: projection_module.PublishResult('stopped') for s in _projections})
                 return {}  # stopped (and possibly resumed by a successor): its revision space is no longer ours
             prev = self.rev
             with self.lock:
@@ -1511,10 +1175,7 @@ class Feed:
                         if s not in self.interest or 'model' not in held['bundle']:
                             continue
                         base = held['bundle']
-                        if observations is not None and not held.get('board_admission'):
-                            # Opted-in clocks have their own vector/parent CAS.
-                            # Legacy observations may only re-age that bundle;
-                            # they cannot mutate its source materialization.
+                        if observations is not None:
                             observation = observations.get(s)
                             latest = (getattr(self, '_external_observations', None) or {}).get(s)
                             if (observation is None or base.get('computed_seq', 0) > observation[0]
@@ -1541,44 +1202,7 @@ class Feed:
                             if (held_s is not None and not held_s.get('source_stale')
                                     and s not in board_lane.pending and s not in self._board_dirty):
                                 self._board_failures.discard(s)
-                    for s, projection in (_projections or {}).items():
-                        with _snapshot_store.publication(projection.admission) as current:
-                            held_projection = (self.bundles.get(s) or {}).get('board_projection')
-                            if (not current or s != projection.admission.chat.session_id
-                                    or projection.feed_epoch != self.epoch or projection.feed_owner is not self._projection_owner
-                                    or s not in self.interest or projection.watch_token is None
-                                    or self._watch_tokens.get(s) is not projection.watch_token
-                                    or (projection.observation_parent is not None and (held_projection is None
-                                        or held_projection.publication_token is not projection.observation_parent))
-                                    or (projection.observation_parent is None and held_projection is not None
-                                        and held_projection.feed_epoch == self.epoch
-                                        and held_projection.feed_owner is self._projection_owner
-                                        and held_projection.watch_token is projection.watch_token
-                                        and held_projection.observation_parent is not None
-                                        and held_projection.admission == projection.admission)):
-                                _results[s] = projection_module.PublishResult('superseded')
-                                continue
-                            module = sys.modules[type(_snapshot_store).__module__]
-                            b = module.thaw(projection.bundle)
-                            did_change = self._store(s, b, board_current=True,
-                                                     observation_only=projection.observation_parent is not None,
-                                                     projection_module=projection_module, reducer=projection_reducer)
-                            self.bundles[s]['board_admission'] = projection.admission
-                            self.bundles[s]['board_projection'] = projection
-                            model_bytes = prior_publication = None
-                            if not did_change and self.receipt_log is not None:
-                                model_bytes = self.receipt_module.semantic_model(self.bundles[s]['bundle'])
-                                with self._receipt_delivery_lock:
-                                    prior_publication = self.receipt_module.unchanged_predecessor(
-                                        self._receipt_emitted.get(s), epoch=self.epoch,
-                                        token=self._watch_tokens.get(s), model=model_bytes)
-                            _results[s] = projection_module.PublishResult('stored' if did_change else 'no_change', did_change,
-                                revision=self.bundles[s]['rev'], prior_successful_publication=prior_publication,
-                                identical_model=model_bytes)
-                            if did_change:
-                                changed[s] = self.bundles[s]['bundle']
                 self._publish_wire()
-                receipt_entries = self._wire[2] if self.receipt_log is not None else None
             now = self.clock()
             if changed or (heartbeat and now - self.last_emit >= self.heartbeat_s):
                 with self.lock:
@@ -1589,68 +1213,15 @@ class Feed:
                     payload = {'epoch': self.epoch, 'prev': prev, 'rev': self.rev,
                                'bundles': {s: self._client_bundle(s, b, s in fresh) for s, b in changed.items()}, 'fresh': fresh,
                                **({} if changed else {'heartbeat': True})}
-                    if self.receipt_log is None:
-                        self.emit(payload)
-                    else:
-                        assert receipt_entries is not None
-                        custody = [receipt_entries[s][3].publication for s in changed
-                                   if s in receipt_entries and len(receipt_entries[s]) == 4
-                                   and json.loads(receipt_entries[s][2]) == payload['bundles'].get(s)]
-                        emitter = getattr(self.emit, 'with_receipt', None)
-                        if emitter is None:
-                            self.emit(payload)
-                            self.receipt_log.record('emit_error', error='no_exact_transformed_payload_adapter',
-                                                    sessions=list(changed))
-                        else:
-                            actual, callback_started, callback_completed = emitter(payload)
-                            transformed = json.loads(actual)
-                            included = [p for p in custody if p['session'] in (transformed.get('bundles') or {})]
-                            self.receipt_log.record('emit_success', publications=included,
-                                callback_started_ns=callback_started, callback_completed_ns=callback_completed,
-                                observation='server_emission',
-                                kind='model' if transformed.get('bundles') else 'invalidation_only' if transformed.get('sessions') else 'heartbeat',
-                                **self.receipt_module.payload_fields(actual))
-                            # A transform may keep a session but change its bytes.
-                            # Remember only exact inclusion after the real adapter returned.
-                            self._receipt_delivered(
-                                [(p, receipt_entries[p['session']][2], self._watch_tokens.get(p['session']))
-                                 for p in included if transformed.get('epoch') == self.epoch
-                                 and self.receipt_module.encode(transformed['bundles'][p['session']])
-                                     == self.receipt_module.encode(json.loads(receipt_entries[p['session']][2]))],
-                                callback_completed)
+                    self.emit(payload)
                     self.last_emit = now
                     with self.lock:
                         self._vouched_sessions = set(fresh)
-                    if _results is not None:
-                        for s in changed:
-                            if s in _results:
-                                prior_result = _results[s]
-                                _results[s] = projection_module.PublishResult(prior_result.disposition, prior_result.changed,
-                                    True, prior_result.revision)
                     if changed:
                         self._note_publish(changed)
-                except Exception as exc:  # no client / transport down: catch-up remains possible
-                    if self.receipt_log is not None:
-                        self.receipt_log.record('emit_error', error=type(exc).__name__, sessions=list(changed))
+                except Exception:  # no client / transport down: catch-up remains possible
                     log.debug('session-panel feed: push failed', exc_info=True)
             return changed
-
-    def _receipt_delivered(self, entries, completed_ns):
-        """Both transports share latest exact-delivery custody, not latest storage.
-
-        ASGI completion races the writer. Freeze tokens/bytes before sending and
-        order by actual completion, not callback arrival; no Feed/SQL lock or I/O.
-        """
-        with self._receipt_delivery_lock:
-            for publication, bundle, token in entries:
-                session = publication['session']
-                if (publication['feed_epoch'] != self.epoch or token is None
-                        or self._watch_tokens.get(session) is not token
-                        or completed_ns <= self._receipt_delivery_times.get(session, -1)):
-                    continue
-                self._receipt_delivery_times[session] = completed_ns
-                self._receipt_emitted[session] = (self.epoch, token,
-                    self.receipt_module.semantic_model(json.loads(bundle)), self.receipt_module.encode(publication))
 
     def _note_publish(self, changed: dict) -> None:
         """Wall-clock record of a push that carried bundles: the latest, and the last RECENT_PUBLISHES with the
@@ -1693,8 +1264,8 @@ class Feed:
                         self._refresh_targets.add(s)
 
     def _drain_panel_updates(self, now: float) -> set[str]:
-        """Take in mounted-panel leases when no BoardLane or SourceCoordinator owns them."""
-        if getattr(self, '_source_coordinator', None) is not None or getattr(self, '_board_lane', None) is not None:
+        """Take in mounted-panel leases when no BoardLane owns them."""
+        if getattr(self, '_board_lane', None) is not None:
             return set()
         requested: set[str] = set()
         with self.lock:
@@ -1789,8 +1360,6 @@ class Feed:
 
     def _visible_deadlines(self, now: float) -> dict[str, float]:
         """Keep mounted visible panels with open work fresh before the 60s client TTL expires."""
-        if getattr(self, '_source_coordinator', None) is not None:
-            return {}
         with self.lock:
             visible = {s for s, expires in self._panel_subscribers.values() if expires > now}
             if not visible:
@@ -1819,8 +1388,7 @@ class Feed:
         # Time-derived presentation is reduced from held inputs by beat().
         with self.lock:
             missing = any(s not in self.bundles and s not in self.failures for s in self.interest)
-            refresh_pending = (getattr(self, '_source_coordinator', None) is None
-                               and any(s in self.interest for s in self._refresh_targets))
+            refresh_pending = any(s in self.interest for s in self._refresh_targets)
         ats = [at for at in (getattr(self, n, None) for n in
                              ('_admission_retry_at', '_hydrate_retry_at', '_reconcile_retry_at')) if at is not None]
         retry_wait = max(0.0, min(ats) - now) if ats else None
@@ -2152,12 +1720,6 @@ class Feed:
         Stored and pushed in chunks, the chats a reader is waiting for first: a click on a chat with no bundle is
         answered after its own compute, not after a whole sweep (requests arriving mid-pass are taken in between
         chunks)."""
-        owner = getattr(self, '_source_coordinator', None)
-        if owner is not None:
-            # The source-coordinator path (PendingSourceOwner / compose_board_sources) returns here, before the
-            # sweep's readers.pass_scope(): it does not share card reads across chunks or stamp board files once per
-            # chunk. Unchanged on purpose; it is not the live path (hub 2026-11-26).
-            return owner.tick()
         now = self._last_pass = self.clock()
         self._wake.clear()  # before the drain: a request or write after this point wakes the next pass
         self._cold.clear()
@@ -2348,12 +1910,10 @@ class Feed:
         if self._successor is not None:
             return self._current().changes(sessions, since=since, epoch=epoch)
         wanted = self.watch(sessions)
-        if getattr(self, '_facts_mode', False):
-            self._wake.set()
         reset = epoch != self.epoch
         with self.lock:
             missing = [s for s in wanted if s not in self.bundles]
-        if missing and not getattr(self, '_facts_mode', False):
+        if missing:
             try:
                 self._publish(self._compute_all(missing))
             finally:

@@ -70,7 +70,7 @@ def test_key_prefix_never_exempts_a_self_attested_agent_ask(env, door, key, post
 def test_ask_derived_from_card_human_request_is_accepted(env, door):
     plugin, st, _, mp = env
     mp.setenv("HERMES_KANBAN_TASK", "t_card")
-    mp.setattr(st, "card_human_request", lambda tid: HR)
+    mp.setattr(st, "_aurora_card_human_request", lambda tid: HR)
     assert post(door, plugin, "Needs David", "anything:1", "kanban · a", ASK)
 
 
@@ -78,7 +78,7 @@ def test_ask_derived_from_card_human_request_is_accepted(env, door):
 def test_ask_differing_from_human_request_is_still_refused(env, door):
     plugin, st, _, mp = env
     mp.setenv("HERMES_KANBAN_TASK", "t_card")
-    mp.setattr(st, "card_human_request", lambda tid: HR)
+    mp.setattr(st, "_aurora_card_human_request", lambda tid: HR)
     assert not post(door, plugin, "Needs David", "anything:1", "kanban · a", {**ASK, "action": "Something else"})
 
 

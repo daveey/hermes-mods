@@ -21,15 +21,6 @@ def load(name, path):
     return mod
 
 
-def receipts():
-    return load('_panel_source_receipts_profile_delete', DASH / 'source_receipts.py')
-
-
-def identity():
-    return dict(boot_id='fixture-boot', pid=123, process_birth_ticks=321, runtime_sha='1' * 40,
-        mods_sha='2' * 40, core_sha='3' * 40, api_generation='fixture-api', serving_gateway='fixture-gateway', profile='default')
-
-
 def _deleted_profile(tmp_path, name='gone'):
     constants = pytest.importorskip('hermes_constants')
     if not hasattr(constants, 'mkdir_under_hermes_home'):
@@ -74,23 +65,13 @@ def test_live_profile_still_writes(tmp_path):
     assert target.is_file()
 
 
-def test_receipt_log_does_not_recreate_deleted_profile(tmp_path):
-    mod = receipts()
-    home = _deleted_profile(tmp_path)
-    log = mod.ReceiptLog(home / 'logs' / 'deep' / 'receipts.jsonl', identity=identity())
-    log.close()
-    assert not home.exists()
-    assert log.valid is False  # the refused open is a write error, never a silent recreate
-
-
-@pytest.mark.parametrize('mode', ['legacy', 'facts'])
-def test_running_producer_and_quarantine_poll_preserve_deleted_home(tmp_path, monkeypatch, mode):
+def test_running_producer_and_quarantine_poll_preserve_deleted_home(tmp_path, monkeypatch):
     """Delete between real producer passes, including its finally snapshot write."""
     constants = pytest.importorskip('hermes_constants')
     dbfile = pytest.importorskip('hermes_state_dbfile')
     if not hasattr(constants, 'mkdir_under_hermes_home'):
         pytest.skip('core predates the named-profile mkdir fence')
-    api = load('_spf_running_delete_' + mode, DASH / 'plugin_api.py')
+    api = load('_spf_running_delete_legacy', DASH / 'plugin_api.py')
     home = tmp_path / '.hermes' / 'profiles' / 'running'
     home.mkdir(parents=True)
     (home / 'config.yaml').write_text('{}')
@@ -102,7 +83,7 @@ def test_running_producer_and_quarantine_poll_preserve_deleted_home(tmp_path, mo
     # work. Do not turn scheduler delay into unrelated duty-rest deferrals/saves.
     monkeypatch.setattr(api, 'DUTY_REST_RATIO', 0)
     writes, passes, permits, errors = (queue.Queue() for _ in range(4))
-    released, adapter_closed = threading.Event(), threading.Event()
+    released = threading.Event()
     f = _feed()
     f.stopped, f._wake, f._cold = (threading.Event() for _ in range(3))
     f.heartbeat_s, f.clock, f._retry = 60.0, time.monotonic, False
@@ -118,7 +99,6 @@ def test_running_producer_and_quarantine_poll_preserve_deleted_home(tmp_path, mo
         f.rev += 1
 
     f.tick = step
-    adapter = SimpleNamespace(step=step, deadlines={}, close=adapter_closed.set)
     save = api.save_snapshot
 
     def observed_save(*args, **kwargs):
@@ -130,7 +110,7 @@ def test_running_producer_and_quarantine_poll_preserve_deleted_home(tmp_path, mo
 
     def produce():
         try:
-            api._run(f) if mode == 'legacy' else api._run_facts(f, adapter)
+            api._run(f)
         except BaseException as exc:
             errors.put(exc)
 
@@ -183,7 +163,7 @@ def test_running_producer_and_quarantine_poll_preserve_deleted_home(tmp_path, mo
         assert not producer.is_alive()
         assert writes.get(timeout=10) is False  # real finally save
         assert not home.exists()
-        assert released.is_set() if mode == 'legacy' else adapter_closed.is_set()
+        assert released.is_set()
         assert errors.empty(), list(errors.queue)
     finally:
         f.stopped.set()

@@ -130,18 +130,29 @@ def _prune(path: Path, now: float) -> None:
         os.replace(tmp, path)
 
 
+def _load_sqlite_ro():
+    import importlib.util
+    import sys
+    import uuid
+    path = Path(__file__).resolve().parents[1] / "sqlite_ro.py"
+    name = f"_hermes_helper_sqlite_ro_{uuid.uuid4().hex}"
+    spec = importlib.util.spec_from_file_location(name, path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod
+    try:
+        spec.loader.exec_module(mod)
+    finally:
+        sys.modules.pop(name, None)
+    return mod.ro_connect
+
+
+_sqlite_ro_connect = _load_sqlite_ro()
+
+
 def _ro_connect(db: Path) -> sqlite3.Connection:
-    """Read existing history even when a WAL database's sidecars are absent."""
-    try:
-        conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=0.5)  # noqa: kanban-lockguard (read-only history)
-    except sqlite3.OperationalError:
-        conn = sqlite3.connect(f"file:{db}?mode=rw", uri=True, timeout=0.5)  # noqa: kanban-lockguard (query-only history)
-    try:
-        conn.execute("PRAGMA query_only=ON")
-    except sqlite3.Error:
-        conn.close()
-        raise
-    return conn
+    """Read existing history via shared ``plugins/sqlite_ro.py``."""
+    return _sqlite_ro_connect(db, timeout=0.5, connect_fn=sqlite3.connect)
 
 
 # Power-of-two scales tried for a REAL (see _batch_rows). A double with 2**e <= |x| < 2**(e+1) times 2**K is an

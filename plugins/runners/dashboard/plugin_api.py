@@ -438,31 +438,15 @@ def _gateway_section(*, queue_classifier=None):
     now_ms = int(time.time() * 1000)
     aurora_primary = os.environ.get('HERMES_AURORA_PRIMARY', '').strip().lower() in ('1', 'true', 'yes', 'on')
     use_aurora = aurora_primary or os.environ.get('HERMES_AURORA_KANBAN') == '1'
-    if not use_aurora:
-        try:
-            from hermes_cli import aurora_kanban as _ak_check
-            use_aurora = bool(_ak_check.is_primary() or _ak_check.is_enabled())
-        except Exception:
-            use_aurora = False
     if use_aurora:
         try:
-            from hermes_cli import aurora_kanban
-            section = aurora_kanban.build_fleet_gateway_section()
-            return fleet.with_worker_events(section, fleet.scaler_ledger_path(), time.time())
-        except ImportError:
-            try:
-                section = _aurora_cp_gateway_section(fleet, now_ms)
-                if section is not None:
-                    return fleet.with_worker_events(section, fleet.scaler_ledger_path(), time.time())
-            except Exception as exc:
-                logging.getLogger(__name__).warning('runners fleet: aurora_cp fallback failed: %s', exc)
-                if aurora_primary:
-                    raise
+            section = _aurora_cp_gateway_section(fleet, now_ms)
+            if section is not None:
+                return fleet.with_worker_events(section, fleet.scaler_ledger_path(), time.time())
         except Exception as exc:
+            logging.getLogger(__name__).warning('runners fleet: aurora_cp fallback failed: %s', exc)
             if aurora_primary:
-                logging.getLogger(__name__).error('runners fleet: aurora_kanban failed under HERMES_AURORA_PRIMARY=1 (no SQLite fallback): %s', exc)
                 raise
-            logging.getLogger(__name__).warning('runners fleet: aurora_kanban failed, falling back: %s', exc)
     try:
         from hermes_cli import kanban_sync_client as ksc, kanban_worker_node as node
     except ImportError:

@@ -299,8 +299,7 @@ The Session repair chat is always excluded, by id and title. Unreadable guard in
 
 ## BS-no-progress: a session that stopped moving forward
 
-Predictive, chat-level, owned by the [`session-progress`](../session-progress/SKILL.md) skill (its verdicts,
-predictions and snapshot format live there). **Seen as:** no card finished or changed, no progress event, no chat
+Predictive, chat-level check (`BS-no-progress`). **Seen as:** no card finished or changed, no progress event, no chat
 turn and no process log growth for a whole prediction window, while no other pattern names the stall.
 **Detection** (`progress.py`, per tick): compare the chat's open cards (and, for cardless chats, live background
 processes) with the previous snapshot; a due prediction with no progress signal is a miss. **Evidence:** the

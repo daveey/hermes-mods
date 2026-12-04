@@ -150,7 +150,7 @@ class ForecastTests(unittest.TestCase):
                 with self.assertRaises(sqlite3.OperationalError):
                     conn.execute('DELETE FROM samples')
             conn.close()
-        self.assertEqual(attempts, [f'file:{path}?mode=ro', f'file:{path}?mode=rw'] * 2)
+        self.assertEqual(attempts, [f'{path.resolve().as_uri()}?mode=ro', f'{path.resolve().as_uri()}?mode=rw'] * 2)
 
     def test_pacing_fallback_does_not_create_a_missing_database(self):
         path = self.home / fc.PACING_DB

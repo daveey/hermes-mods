@@ -338,24 +338,3 @@ def test_source_mutations_refresh_demanded_inputs(state, monkeypatch, input_name
     f.stopped.set()
     assert captured['cards'][tid]['detail']['actionability'] == fresh
     assert rows(captured['model'])[0]['actionability'] == fresh
-
-
-def test_inactive_reused_snapshot_never_certifies_cached_enrichment(state):
-    r=state[2]; cap=r.snapshot_modules();m=cap.snapshot
-    source=m.SourceKey('local','default','default','local',str(state[4]));store=m.SnapshotStore();store.add_source(source)
-    chat=m.ChatKey('local','default','chat');store.register([m.Watch(chat,'',('chat',),0)])
-    def capture(previous=None):
-        h=cap.CaptureHints(store.version(source),store.owner_token(source),NOW)
-        part=r.capture_local(source,previous,store.demands(source),h)
-        store.accept_local(part,h.prior_version)
-        return part
-    first=capture(); assert first.details
-    # Simulate an older captured detail carrying trusted enrichment. A reused
-    # cache must discard it even when no tracked task input was dirtied.
-    import dataclasses
-    first=dataclasses.replace(first,details={key:{**m.thaw(detail),'actionability':diagnostic(state)}
-                                          for key,detail in first.details.items()})
-    second=capture(first)
-    for detail in second.details.values():
-        assert not detail.get('actionability') or detail['actionability'].get('evidence_state')=='unknown'
-        assert detail.get('actionability') != next(iter(first.details.values())).get('actionability')

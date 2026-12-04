@@ -34,27 +34,27 @@ the step, so the live owner chat that got the notice runs it itself and comments
 deferring to it. A card's action never needs a chat id: the canonical owner-terminal action ("From your own Hermes
 chat open the owner-terminal flow for task <id>") puts chat refs in scope (ask-gate refuses one in the action). Duplicates
 split the user's answer, and the copy not consumed sits stale in For-you. Withdraw yours as soon as the card shows
-the ask was answered elsewhere or the card left `blocked`. If an open ask in this chat's name looks unfamiliar, find its
-step in `~/.hermes/user-steps/<session>.json` by the ask's text and note when it was filed, then grep agent.log at
-that minute for `origin=background_review`: a background-review fork's closing text, which the user never saw, can
-be extracted as an ask. Check these two before grepping plugin code or transcripts; withdraw the ask unless this
-chat really needs it. A `session_outcome` wait (or done) never retires an open request: `hermes sessions outcome <session> --refresh
---json` keeps deriving `decision` from it. Withdraw it with `action_request {"withdraw": ...}`, then rerun that
-command to confirm. Say an ask is withdrawn only once the withdraw result
-reads `withdrawn`; `withdraw.requestId` needs the full UUID (an 8-char prefix returns 404 "Unknown request").
-Every `::user-step` marker opens a For-you request, so wrap only a current ask, and only once. Never wrap a status
-headline or summary that asks nothing: it opens a request with nothing to answer, which reads as a duplicate of the
-real ask until withdrawn. Never wrap an ask you already published with `action_request`: that opens a second,
-plan-less request. When revising a request (reuse `requestId` + `expectedRevision`), resend its existing `aliases` unchanged: the
-`kanban` ref of a `decisionCard` request (else 422 "must retain exact producer card aliases") or the `user_step` ref
-of one minted by `session_outcome` (else 422 "Replacement must preserve aliases"); `aliases: []` is refused. Keep
+the ask was answered elsewhere or the card left `blocked`. If an open ask in this chat's name looks unfamiliar, query
+Aurora Control Plane (`GET $HERMES_AURORA_CP_URL/v1/asks?session_id=<session>`) or `hermes sessions outcome <session> --refresh --json`
+for the request metadata and note when it was filed, then grep `agent.log` at that minute for `origin=background_review`:
+a background-review fork's closing text, which the user never saw, can leave an unintended ask. Check these before
+grepping plugin code or transcripts; withdraw the ask unless this chat really needs it. A `session_outcome` wait (or done)
+never retires an open request: `hermes sessions outcome <session> --refresh --json` keeps deriving `decision` from it.
+Withdraw it with `action_request {"withdraw": ...}`, then rerun that command to confirm. Say an ask is withdrawn only
+once the withdraw result reads `withdrawn`; `withdraw.requestId` needs the full UUID (an 8-char prefix returns 404 "Unknown request").
+Every `action_request` / `session_outcome(kind=decide)` call opens a For-you request, so publish only a current ask, and only once.
+Never wrap a status headline or summary that asks nothing: it opens a request with nothing to answer, which reads as a
+duplicate of the real ask until withdrawn. Never publish a duplicate `action_request` for an ask already open in Aurora CP.
+When revising a request (reuse `requestId` + `expectedRevision`), resend its existing `aliases` unchanged: the
+`kanban` ref of a `decisionCard` request (else 422 "must retain exact producer card aliases") or the origin ref
+of a session decision (else 422 "Replacement must preserve aliases"); `aliases: []` is refused. Keep
 `scope.sourceRefs` too (dropping it gives 422 "Invalid object fields"). To upgrade a `session_outcome` decide tile into
 a plan approval, revise it this way rather than publishing a second request. Before saying nothing waits on the user, read the canonical list in full: when the injected
 note says it was truncated, parse the saved file it names, because the head/tail preview can hide an open request.
 Also list the blocked cards linked to this chat: ask-gate refuses the claim while any is blocked on the user. Answer
 each one the user's standing approvals cover yourself (comment the decision, unblock, read back) instead of
 reporting it as theirs.
-Never tell the user a choice tile "is in your panel" because a user-steps row or `/requests` 200 exists: a blocked card's ask projects only when its owner chat reads its queue, and Desktop renders it later still. Say it will appear there; claim visible only after a read-only renderer check, or after the user's click is recorded. Publish acceptance fixtures (test tiles) from a disposable scratch chat, never a persistent one (user-steps README, live-fixture rule).
+Never tell the user a choice tile "is in your panel" simply because `action_request` or `/v1/asks` returned 200: a blocked card's ask projects only after the session-panel/Aurora feed refreshes and Desktop renders it. Say it will appear there; claim visible only after a read-only renderer check, or after the user's click is recorded. Publish acceptance fixtures (test tiles) from a disposable scratch chat, never a persistent one.
 When told “do it yourself,” remove discretionary blockers, not identity or explicit-deny boundaries. For an
 ambiguous acceptance tolerance, test a stricter sufficient bound without redefining the requirement to fit results.
 
@@ -66,11 +66,9 @@ the **full exact plan** in `scope.markdown`, `scope.complete: true`, and choices
 `{id: "change-plan", label: "Change plan", effect: "revise"}`.
 Include all limits, exclusions and expected outcomes. Go approves only that frozen
 revision; Change plan grants no execution permission. One go covers the whole plan;
-never ask for it again. Never ask the user to type “say go”: user-steps files a free-text
-`::user-step` as a plan-less `needs_context` approval with no approve button, and a
-`session_outcome(kind=decide)` choice is no approval substitute. Do not wrap the published
-ask in another user-step: that creates a duplicate. If a plan is missing, supply it
-yourself before asking. The runtime same-message recovery is a backstop, not the
+never ask for it again. Never ask the user to type “say go”: if you omit `action_request` with a frozen plan, a
+`session_outcome(kind=decide)` choice is no approval substitute. Do not open a duplicate ask after publishing
+`action_request`. If a plan is missing, supply it yourself before asking. The runtime same-message recovery is a backstop, not the
 publication contract. A runtime notice asking you to publish a draft's plan does not
 check standing approvals. When one covers the plan, do the work instead: a request you
 publish and then withdraw has already reached the user's For-you queue.
@@ -87,10 +85,10 @@ drive the auth flow in an agent-held pane or tab: they have to authenticate in p
 prefers one link list to a series of half-automated retries.
 A report relaying another surface's ask is status, not a new request: name its owning card/surface and do not
 republish it as an imperative, action_request or For-you choice in the reporting chat.
-A future or conditional step ("when the build is ready you'll get one ask: ...") is a plain sentence, never a
-user-step or action_request. user-steps turns it into an open For-you item now: the user answers "Done" and does it
-early, which can break the live path (a closed app that stops a webhook), or asks what there is to test. File the
-ask only once its prerequisite is verifiably in place. If an early one is already open, withdraw it.
+A future or conditional step ("when the build is ready you'll get one ask: ...") is a plain sentence, never an
+`action_request` or `session_outcome(kind=decide)` ask: opening an ask early lands it in For-you before the prerequisite
+is ready, so the user answers "Done" early or asks what there is to test. File the ask only once its prerequisite is
+verifiably in place. If an early one is already open, withdraw it.
 
 ## Commands that need the user
 
@@ -208,7 +206,7 @@ ask only once its prerequisite is verifiably in place. If an early one is alread
 - Never background a job inside the window (`nohup ... &`, `disown`): it dies when the window's command returns and
   leaves no log, while the tool reports exit 0. Run it in the foreground with a long `wait_s`; when the call times
   out the job keeps running, so keep waiting with its `job_id`. Say a retry is running only after reading its log.
-- ask-gate refuses a final reply that hands such a step back, and user-steps drops it from the reply.
+- ask-gate refuses a final reply that hands such a step back.
 
 ## Chrome steps
 
@@ -308,11 +306,11 @@ ask only once its prerequisite is verifiably in place. If an early one is alread
 ## Done means
 
 - [ ] An optional offer is worded "Optional: I'll keep X; say if you want Y." in a plain sentence, never under a
-  "Decision for you:" header, and is not restated next turn. user-steps drops it, so no For-you request opens and the
-  chat is not painted red. A choice that really blocks you gets a direct question instead ("Should I add it? yes/no").
-- [ ] No `::user-step` or `action_request` wraps a future step ("once the build is on your phone…"): its prerequisite is verifiably done now, else it's a plain sentence. Re-check every reply, not just the first: a repeated status line re-files it.
+  "Decision for you:" header or as an `action_request`, and is not restated next turn so no spurious For-you request
+  opens and the chat is not painted red. A choice that really blocks you gets a direct question instead ("Should I add it? yes/no").
+- [ ] No `action_request` wraps a future step ("once the build is on your phone…"): its prerequisite is verifiably done now, else it's a plain sentence. Re-check every reply, not just the first.
 - [ ] No reply asks the user to paste or run a command; `run_in_user_terminal` was used instead.
-- [ ] No reply restates an open ask outside the ask itself, as a bare reminder ('… still need you') or as a line in a status or batch reply's 'waiting on you' list: the open tile already shows it. ask-gate refuses such a reply and user-steps holds it once; delete the line (or re-send unchanged only if it is a different decision), and mention the ask again only with a new fact: a status change, deadline or cost.
+- [ ] No reply restates an open ask outside the ask itself, as a bare reminder ('… still need you') or as a line in a status or batch reply's 'waiting on you' list: the open tile already shows it. ask-gate refuses such a reply; delete the line (or re-send unchanged only if it is a different decision), and mention the ask again only with a new fact: a status change, deadline or cost.
 - [ ] Every Chrome ask came after a `browser_focus` that returned that tab shown on the user's display (else the noVNC view was opened).
 - [ ] Every other-Mac GUI ask tried `remote_approve_dialog` first (for prompts) and carries a verified `::screenshare` button.
 - [ ] Every Inbox post is a user-only decision with `ask` set; agent-fixable work went to a Kanban card.

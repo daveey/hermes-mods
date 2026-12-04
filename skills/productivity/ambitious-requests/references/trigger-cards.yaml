@@ -3,8 +3,7 @@ should_load:
 - ask: my request is 'fix the flaky login test'. can you make it more ambitious, like what a real expert would actually aim
     for?
   source: generated
-- ask: can you explain my weekly prompt-coach digest? it keeps saying I should work at a higher altitude and I don't get what
-    that means
+- ask: can you explain how I should rethink my prompt? it keeps feeling too small and I want to work at a higher altitude
   source: generated
 - ask: i want to become a power user of my AI agent and have it adapt to how i work. help me think big about a long-term plan,
     analyzing my sessions, learning from other setups, live nudges

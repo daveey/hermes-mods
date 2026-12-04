@@ -48,17 +48,12 @@ def load(root, relative):
 
 def consumers(root=ROOT):
     """Entry points also usable against historical trees for RED/replay proof."""
-    kh = load(root, 'kanban-honest-done/acceptance.py')
-    return {
-        'kanban-honest-done': lambda t, k=None: kh.typed_text(t, k) is None,
-    }
+    return {}
 
 
 # Legacy unbracket receipts are intentionally retained only in corpus-covered
 # predicates. No other function/module may grow a private closed glyph class.
-APPROVED = {
-    ('plugins/kanban-honest-done/acceptance.py', 'runtime_notice'),
-}
+APPROVED = set()
 WATCHED = frozenset('✔⏸⏳✖⚠')
 
 
