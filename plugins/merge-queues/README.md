@@ -91,14 +91,14 @@ For the canonical `$HERMES_HOME/merge-queues/history.sqlite` path (default home:
 only when `HERMES_MERGE_QUEUES_AURORA_HOME` is explicitly set to that home's absolute path.
 This schema has one configured owner root per CP endpoint, not per-profile namespaces. Configure
 the same owner value for all processes sharing that endpoint; never assign another profile its own
-owner value against the same schema. Non-owner homes and absent/relative owner settings retain
-SQLite, even if Aurora is primary. Backfill uses this same admission check.
+owner value against the same schema. Non-owner homes and absent/relative owner settings fail
+closed. There is no production SQLite backend. Backfill uses this same admission check.
 Configuration resolves from the process environment, then `.env`, then `aurora-cp.env` in that home;
 `HERMES_AURORA_CP_URL` and `HERMES_AURORA_CP_TOKEN` (or `HERMES_CP_API_TOKEN`) configure CP access.
-An explicit primary value of `0` disables selection. Custom/test history paths remain SQLite even
-when primary is set. CP errors propagate without SQLite fallback; existing Store objects re-evaluate
+An explicit primary value of `0` disables selection and fails closed. Custom paths are rejected;
+isolated tests explicitly inject their own connection factory. CP errors propagate without SQLite fallback; existing Store objects re-evaluate
 selection for every connection. Record/prune/meta contexts are real server-side transactions.
-CP migration `020_merge_queues.sql` must be deployed first. The collector retains its lock and
+CP migration `029_merge_queues.sql` must be deployed first. The collector retains its lock and
 retries with local interruptible backoff during CP outages, even when error recording or refresh
 meta reads fail; it never writes a fallback SQLite file for the admitted primary owner.
 

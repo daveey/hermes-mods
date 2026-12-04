@@ -34,7 +34,7 @@ def _stub_core_auth(monkeypatch):
 
 
 @pytest.fixture
-def api(monkeypatch, tmp_path):
+def api(monkeypatch, tmp_path, _sqlite_test_backend):
     _stub_core_auth(monkeypatch)
     spec = importlib.util.spec_from_file_location('mq_plugin_api_under_test', ROOT / 'dashboard/plugin_api.py')
     mod = importlib.util.module_from_spec(spec)
@@ -43,6 +43,7 @@ def api(monkeypatch, tmp_path):
     monkeypatch.setenv('HERMES_HOME', str(home))
     mod.pkg()
     svc_mod = importlib.import_module(mod.PKG + '.service')
+    _sqlite_test_backend(svc_mod.Store)
 
     class NoGitHub:
         def __init__(self):

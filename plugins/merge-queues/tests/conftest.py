@@ -1,6 +1,7 @@
 """Load the plugin package under a fixed name (its hyphenated directory is not importable as a package)."""
 import importlib.util
 import sys
+import sqlite3
 from pathlib import Path
 
 import pytest
@@ -26,3 +27,25 @@ def _isolated_home(tmp_path, monkeypatch):
               'HERMES_MERGE_QUEUES_AURORA_HOME'):
         monkeypatch.delenv(k, raising=False)
     (tmp_path / 'home').mkdir()
+
+
+@pytest.fixture(autouse=True)
+def _sqlite_test_backend(request, monkeypatch):
+    """Only tests inject SQLite. Runtime contract tests exercise the real constructor."""
+    if request.module.__name__.endswith('test_runtime_store'):
+        return
+    from merge_queues_under_test.store import Store
+
+    def connect(path):
+        c = sqlite3.connect(str(path), timeout=10)
+        c.execute('PRAGMA journal_mode=WAL').fetchone()
+        c.execute('PRAGMA busy_timeout=10000')
+        return c
+    def inject(cls):
+        original = cls.__init__
+        def init(self, *args, **kwargs):
+            kwargs.setdefault('connection_factory', connect)
+            original(self, *args, **kwargs)
+        monkeypatch.setattr(cls, '__init__', init)
+    inject(Store)
+    return inject
