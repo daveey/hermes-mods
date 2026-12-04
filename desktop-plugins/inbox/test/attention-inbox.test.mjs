@@ -1561,7 +1561,7 @@ test('Per-card Vetting Badge in AttentionCardDetail renders inline context and e
   }
   const [entry2] = m.buildAttentionItems({ asks: [askNoContext] })
   await store.fetchCardVetting('c_102')
-  assert.ok(calls.some(([p]) => p === '/vetting/history?card_id=c_102&limit=10'))
+  assert.ok(calls.some(([p]) => p === '/vetting/history?card_id=c_102&limit=10&include_failed=false'))
   tree = render(m.AttentionCardDetail({ store, entry: entry2 }))
   assert.equal(slot(tree, 'card-vetting-badge').length, 1)
   assert.equal(text(slot(tree, 'card-vetting-passes')[0]), 'Auto-vetted 1×')
