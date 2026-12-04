@@ -3154,7 +3154,6 @@ export function createStore(ctx) {
   const openDiscussSession = entry => {
     const sid = knownDiscussSessionId(entry)
     if (!sid) return
-    ensureSessionSidebarForOpen()
     const route = routeFor(entry, routedGateway(), host.state.gateways?.get?.() ?? [])
     void host.openSession?.(sid, route ? { route } : {})?.catch?.(e => host.notifyError?.(e, 'Could not open discussion chat'))
   }
