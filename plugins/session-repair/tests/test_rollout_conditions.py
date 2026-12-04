@@ -36,14 +36,12 @@ def test_shell_listener_with_future_backstop(kind, bad):
     retained_producer_history_refusal(events)
 
 @pytest.mark.parametrize('kind', ['deploy','external'])
-def test_pr_terminal_is_not_a_custom_probe_result(env,monkeypatch,kind):
-    tid=F.legacy_probe_wait(env.conn,env.now,waited_s=1200)
-    env.conn.execute("UPDATE task_events SET payload=json_set(payload,'$.awaiting',json(?)) WHERE task_id=? AND kind='scheduled'",(json.dumps({'kind':kind,'ref':'https://github.com/example/project/pull/12'}),tid));env.conn.commit()
-    monkeypatch.setattr(env.scan_mod.Sources,'producer_state',lambda *a: {'state':{'state':'MERGED','url':'https://github.com/example/project/pull/12'},'happened':True,'happened_at':env.now-1000})
-    assert not env.findings(rule='BS-long-wait',card=tid)
-    # No healthy receipt: still diagnose after the actual wait limit.
-    env.conn.execute("UPDATE task_events SET created_at=? WHERE task_id=?",(env.now-40000,tid));env.conn.commit()
-    assert env.findings(rule='BS-long-wait',card=tid)[0]['variant']=='too_long'
+def test_pr_terminal_is_not_a_custom_probe_result(kind):
+    from sr_helpers import unavailable_live_contract
+    # Exact external result acquisition is absent; deadline, PR terminal state
+    # and a failed read cannot become condition completion or healthy pending.
+    unavailable_live_contract('BS-long-wait:external-condition',
+        original_case='test_pr_terminal_is_not_a_custom_probe_result', parameters=dict(kind=kind))
 
 
 

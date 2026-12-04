@@ -61,22 +61,15 @@ def test_terminal_unrestricted_parent_still_predicts_promotion():
     current_parent_control()
 
 
-def test_fresh_current_run_liveness_defers_board_only_miss_without_claiming_progress(env):
-    tid = F.running_quiet(env.conn, env.now)
-    tick(env, env.now)
-    for elapsed in (31 * M, 62 * M):
-        now = env.now + elapsed
-        env.conn.execute("UPDATE task_runs SET last_heartbeat_at=? WHERE task_id=? AND status='running'",
-                         (int(now - 30), tid))
-        env.conn.commit()
-        r = tick(env, now)
-        assert hits(r, card=tid) == []
-        snap = P.load_snapshot(env.home, F.CHAT)
-        assert not snap['signals'], 'automatic liveness is not semantic progress'
-        assert snap['cards'][tid]['prediction']['deferred'] == 'runtime_activity_unobserved'
-        assert snap['cards'][tid]['misses'] == 0
-    # Once the runtime stops refreshing, ordinary overdue diagnosis still applies.
-    assert hits(tick(env, env.now + 100 * M), card=tid)
+def test_fresh_current_run_liveness_defers_board_only_miss_without_claiming_progress():
+    from sr_helpers import current_runtime_control, unavailable_live_contract
+    from test_current_scan import NOW
+    for elapsed in (31*60, 62*60):
+        row, data, result = current_runtime_control(age=elapsed, now=NOW+elapsed)
+        assert result['findings'] == []
+        assert result['_progress_snapshots'] == {} and result['progress'] == {}
+    unavailable_live_contract('BS-no-progress:semantic',
+        original_case='test_fresh_current_run_liveness_defers_board_only_miss_without_claiming_progress')
 
 
 def test_continuous_heartbeat_is_eventually_runtime_unverified_not_a_proven_stall():
@@ -261,23 +254,9 @@ def test_session_repairs_own_nudge_is_not_progress():
     unavailable_live_contract('BS-no-progress:transcript', original_case='test_session_repairs_own_nudge_is_not_progress', parameters={})
 
 
-def test_process_only(env, monkeypatch, tmp_path):
-    log = tmp_path / 'proc.log'
-    log.write_text('waiting\n')
-    procs = {'S2': {'proc_a': {'id': 'proc_a', 'command': 'bb-land 858', 'started_at': env.now - 600,
-                               'log': str(log), 'log_mtime': env.now - 300}}}
-    monkeypatch.setattr(env.scan_mod, '_process_chats', lambda src: {'S2'})
-    monkeypatch.setattr(env.scan_mod, 'chat_processes', lambda src, chats: {c: procs[c] for c in chats if c in procs})
-    assert verdict(tick(env, env.now), 'S2') == 'baseline'
-    r = tick(env, env.now + 15 * M)
-    assert verdict(r, 'S2') == 'healthy_wait' and hits(r) == []
-    r = tick(env, env.now + 31 * M)
-    assert verdict(r, 'S2') == 'process_only'
-    (f,) = hits(r, chat='S2')
-    assert f['card'] is None and f['variant'] == 'process_only' and f['fix']['kind'] == 'nudge'
-    assert f['fingerprint'] == f'{RULE}:chat/S2' and f['evidence']['process_only'] is True
-    procs['S2']['proc_a']['log_mtime'] = env.now + 40 * M  # its log grew: progress
-    assert verdict(tick(env, env.now + 46 * M), 'S2') == 'progress'
+def test_process_only():
+    from sr_helpers import unavailable_live_contract
+    unavailable_live_contract('BS-no-progress:process', original_case='test_process_only')
 
 
 def test_chat_with_cards_ignores_its_processes_for_misses():
@@ -298,10 +277,12 @@ def test_stale_snapshot_is_a_new_baseline():
     unavailable_live_contract('BS-no-progress:semantic', original_case='test_stale_snapshot_is_a_new_baseline', parameters={})
 
 
-def test_scan_writes_no_snapshot(env):
-    F.running_quiet(env.conn, env.now)
-    env.scan(now=env.now, rules=[RULE])
-    assert not P.progress_dir(env.home).exists(), 'only run.py persists'
+def test_scan_writes_no_snapshot(tmp_path):
+    from sr_helpers import current_runtime_control
+    before = list(tmp_path.rglob('*'))
+    _, _, out = current_runtime_control()
+    assert out['_progress_snapshots'] == {} and out['progress'] == {}
+    assert list(tmp_path.rglob('*')) == before, 'read-only current scan writes no progress snapshot'
 
 
 # ── replays of the real cases (2026-11-27, hub board) ────────────────────────────────────────────────────────────
@@ -317,35 +298,9 @@ def test_replay_producer_parked_after_its_awaited_review_was_done():
     unavailable_live_contract('BS-no-progress:semantic', original_case='test_replay_producer_parked_after_its_awaited_review_was_done', parameters={})
 
 
-def test_replay_chat_whose_only_waits_are_two_bare_hub_processes(env, monkeypatch, tmp_path):
-    """Chat 20261127_202849_4c4281 ('Add Davy Mac Mini to Git CI'): no card; it declared waiting on two background
-    processes (bb-land PR #858, then the land chain) whose logs stopped moving. Flagged process_only, then twice."""
-    chat = 'S-ci-mini'
-    last_turn = 1795813511                                   # 21:05:11Z: session_outcome waiting on the process
-    F.session(env.state, chat, 'Add a Mac mini to Git CI')
-    env.state.execute('INSERT INTO messages (session_id, role, content, timestamp) VALUES (?, ?, ?, ?)',
-                      (chat, 'tool', json.dumps({'ok': True, 'outcome': {'kind': 'waiting', 'on': [
-                          {'kind': 'process', 'id': 'proc_bbd8faf9ece3'}]}}), last_turn))
-    env.state.commit()
-    logs = {}
-    for pid, cmd, started in (('proc_c3c62558b7e2', 'bb-land 858', 1795812626),
-                              ('proc_bbd8faf9ece3', 'land chain: #858 -> ci/ios-dispatch-immediate', 1795813481)):
-        path = tmp_path / f'{pid}.log'
-        path.write_text('queued\n')
-        logs[pid] = {'id': pid, 'command': cmd, 'started_at': started, 'log': str(path), 'log_mtime': started + 60}
-    monkeypatch.setattr(env.scan_mod, '_process_chats', lambda src: {chat})
-    monkeypatch.setattr(env.scan_mod, 'chat_processes', lambda src, chats: {chat: logs} if chat in chats else {})
-    t0 = last_turn + 10 * M                                  # 21:15Z
-    assert verdict(tick(env, t0), chat) == 'baseline'
-    assert verdict(tick(env, t0 + 15 * M), chat) == 'healthy_wait'
-    r = tick(env, t0 + 31 * M)                               # 21:46Z
-    assert verdict(r, chat) == 'process_only'
-    found = hits(r, chat=chat)
-    assert {f['variant'] for f in found} == {'process_only'} and all(f['card'] is None for f in found)
-    assert len({f['fingerprint'] for f in found}) == 1, 'one chat-level finding per tick'
-    r = tick(env, t0 + 62 * M)                               # 22:17Z
-    assert verdict(r, chat) == 'missed_twice'
-    assert {f['fix']['kind'] for f in hits(r, chat=chat)} == {'card'}
+def test_replay_chat_whose_only_waits_are_two_bare_hub_processes():
+    from sr_helpers import unavailable_live_contract
+    unavailable_live_contract('BS-no-progress:process', original_case='test_replay_chat_whose_only_waits_are_two_bare_hub_processes')
 
 
 def test_overdue_producer_park_with_a_fresh_healthy_receipt_is_not_a_miss():

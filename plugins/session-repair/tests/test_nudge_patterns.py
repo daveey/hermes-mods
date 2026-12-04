@@ -40,9 +40,12 @@ def test_ci_age(age, expected):
         assert result[0]['evidence']['quiet_s'] == age and age >= 2700
         assert result[0]['evidence']['producer_state'] == 'unobserved'
 
-def test_completed_green_immediate(env, monkeypatch):
-    monkeypatch.setattr(env.scan_mod.Sources, 'producer_state', lambda *a: {'state':'completed green','happened':True,'happened_at':env.now-601})
-    assert hits(env, wait(env, 300))[0]['variant'] == 'event_happened'
+def test_completed_green_immediate():
+    from sr_helpers import unavailable_live_contract
+    # Exact external result acquisition is absent; deadline, PR terminal state
+    # and a failed read cannot become condition completion or healthy pending.
+    unavailable_live_contract('BS-long-wait:external-condition',
+        original_case='test_completed_green_immediate', parameters=dict())
 
 def test_human_and_running_excluded():
     from test_current_producer_wait import producer
@@ -97,9 +100,12 @@ def test_card_requires_quiet_producer(env):
     F.age_all_events(env.conn, producer, env.now-3601)
     assert hits(env, tid)
 
-def test_failed_readback_still_ages(env, monkeypatch):
-    monkeypatch.setattr(env.scan_mod.Sources, 'producer_state', lambda *a: {'state':'readback_failed','happened':False})
-    assert hits(env, wait(env))[0]['evidence']['live_producer']['state'] == 'readback_failed'
+def test_failed_readback_still_ages():
+    from sr_helpers import unavailable_live_contract
+    # Exact external result acquisition is absent; deadline, PR terminal state
+    # and a failed read cannot become condition completion or healthy pending.
+    unavailable_live_contract('BS-long-wait:external-condition',
+        original_case='test_failed_readback_still_ages', parameters=dict())
 
 
 

@@ -20,6 +20,17 @@ TERMINAL = frozenset({'done', 'archived', 'cancelled'})
 # A path-qualified key retires only the deleted owner-wake suppression path,
 # not the surviving BS-unexplained-wait diagnosis or current Inbox producers.
 CAPABILITIES = {
+    'BS-fix-tracking:legacy-receipt': {
+        'coverage': 'unavailable', 'reason':
+        'scan.Sources.tracked/open_fix_card local ledger-live.jsonl and self_work_intake '
+        'receipt premises have no qualified current CP cross-owner link in CanonicalSources; '
+        'live same-owner idempotency-key cards are observed separately, never inferred from saved receipts'},
+    'BS-long-wait:external-condition': {
+        'coverage': 'unavailable', 'reason':
+        'producer_rules.diagnose/_external_shape and canonical_sources.CanonicalSources.detail '
+        'have no independent exact CI/deploy/named opaque-condition result acquisition; '
+        'live aurora_sessions.get_session_outcome is not exact external completion; '
+        'saved shell receipts and typed deadlines prove neither completion nor healthy pending'},
     'BS-no-progress:semantic': {
         'coverage': 'unavailable', 'reason':
         'gateway/session_stored_reads.py:transcript/_readable_target and '
@@ -552,6 +563,60 @@ def rule_module(name):
     return module
 
 
+def dependency_condition_investigation(e, source, now, producer):
+    """Observe an overdue typed backstop while retaining its dependency hold.
+
+    This is not eligibility and must not rerun the producer with a fabricated
+    dependency-free view. Check every guard, including guards after dependency
+    in CanonicalCardEvidence.refusal. Opaque condition results stay unobserved.
+    """
+    if not source.complete or source.errors:
+        return [], 'source_unavailable'
+    if e.card['status'] != 'scheduled' or e.unmet_dependencies <= 0:
+        return [], 'dependency_condition_not_applicable'
+    if not e.dependencies or e.unmet_dependencies > len(e.dependencies):
+        raise EvidenceUnavailable('dependency count lacks qualified prerequisite identities')
+    if not math.isfinite(now) or not 0 <= now-e.observed_at <= 30:
+        return [], 'source_stale'
+    if not e.histories_complete:
+        return [], 'history_unavailable'
+    if e.holds:
+        return [], 'held'
+    if e.budget['exceeded']:
+        return [], 'budget'
+    if e.circuit_breaker['tripped']:
+        return [], 'circuit_breaker'
+    if e.card.get('admission_hold'):
+        return [], 'admission_hold'
+    if e.card.get('blocking_question') or e.card.get('blocking_choices'):
+        return [], 'decision'
+    if (e.card.get('current_run_id') or e.card.get('lease_owner')
+            or e.card.get('lease_expires_at') is not None
+            or any(r.get('status') == 'running' for r in e.runs)):
+        return [], 'execution_owned'
+    last = chronology(e, now)
+    w, due = producer._wait(e, now, sys.modules[__name__])
+    if not producer._metadata(e, w, sys.modules[__name__]):
+        return [], 'metadata_uninterpreted'
+    if w['kind'] not in producer.EXTERNAL:
+        return [], 'dependency'  # card-predicate target custody is not waived
+    producer._external_shape(w, sys.modules[__name__])
+    if due is None:
+        return [], 'producer_deadline_unavailable'
+    if now-due < 1800 or now-last < 2700:
+        return [], 'dependency'
+    f = finding(e, 'BS-long-wait', 'dependency_condition_unverified',
+                'typed producer backstop passed while prerequisite execution remains held',
+                {'wait_id': w['id'], 'wait_kind': w['kind'], 'target': w['target'],
+                 'deadline_at': w['wake_deadline_at'], 'overdue_s': now-due,
+                 'quiet_s': now-last, 'producer_state': 'unobserved',
+                 'dependency_held': True, 'unmet_dependencies': e.unmet_dependencies,
+                 'dependencies': list(e.dependencies), 'predicate': dict(w['predicate']),
+                 'typed_target': {k: w[k] for k in producer.TARGETS}})
+    f['fix']['action'] = 'investigate the typed condition without resuming owner; retain every prerequisite hold'
+    return [f], 'dependency'
+
+
 def integrated_diagnose(e, source, wanted, now, *, clock=None):
     """Dispatch finite rule ports; never fall back to retired fixture readers."""
     _, retired_reason = capability_diagnose(None, None, wanted, now)
@@ -585,6 +650,8 @@ def integrated_diagnose(e, source, wanted, now, *, clock=None):
             clock_wait(e, current)
             continue
         rows, refusal_reason = module.diagnose(e, source, wanted & selected, current, clock=clock)
+        if name == 'producer_rules' and refusal_reason == 'dependency':
+            rows, refusal_reason = dependency_condition_investigation(e, source, current, module)
         if (not isinstance(rows, list) or refusal_reason is not None and not isinstance(refusal_reason, str)
                 or any(not isinstance(row, dict) or row.get('id') not in selected
                        or row.get('fix', {}).get('commands') != [] for row in rows)):
@@ -667,6 +734,36 @@ def scan(source_module, rules, retired_paths, *, source=None, target=None, clien
                 # findings and observed coverage never do (see below).
                 refusals[e.card['id']] = str(exc)
                 errors.append({'where': 'canonical rule ' + initial.card['id'], 'error': str(exc)})
+        # Only exact keyed fixes inside this qualified owner scope are visible.
+        # A local JSON ledger/intake receipt cannot establish a current CP card
+        # identity, and absence here is never global absence or filing authority.
+        for f in findings:
+            prefix = 'session-repair:' + f['fingerprint'] + ':'
+            candidates = sorted((initial for initial in rows
+                if initial.owning_session_id == f['chat']
+                and initial.card['status'] not in TERMINAL
+                and str(initial.card.get('idempotency_key') or '').startswith(prefix)),
+                key=lambda initial: initial.card['id'])
+            for initial in candidates:
+                fix = src.detail(initial.card['id'])
+                if fix is None:
+                    break
+                try:
+                    chronology(fix, clock())
+                    if not 0 <= clock()-fix.observed_at <= 30:
+                        raise EvidenceUnavailable('open fix source stale')
+                    # Annotation only: holds/admission remain on the real fix;
+                    # none is cleared or interpreted as permission to execute.
+                    f['fix']['open_fix_card'] = fix.card['id']
+                    f['evidence']['open_fix_card'] = {
+                        'id': fix.card['id'], 'status': fix.card['status'],
+                        'version': fix.card['version'], 'source': 'canonical_cp',
+                        'owning_session_id': fix.owning_session_id,
+                        'scope': 'same-owner keyed observation only'}
+                    break
+                except EvidenceUnavailable as exc:
+                    rule_failed = True
+                    errors.append({'where': 'canonical open fix ' + initial.card['id'], 'error': str(exc)})
         errors.extend(src.errors)
         acquisition_complete = src.complete and not src.errors and not rule_failed
 

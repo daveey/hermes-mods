@@ -28,34 +28,44 @@ def link(e, parent, child):
 
 @pytest.mark.parametrize('status', ['ready', 'scheduled'])
 @pytest.mark.parametrize('parent_status', ['running', 'archived'])
-def test_projected_executable_state_respects_real_parent_gate(env, status, parent_status):
-    parent = F.card(env.conn, 'Prerequisite owner', status=parent_status, session=None)
-    if parent_status == 'archived':
-        F.event(env.conn, parent, 'decision_hold_restricted', {'cause': 'scope_stopped'}, at=env.now-3600)
-    tid = F.card(env.conn, 'Wait for real prerequisite', status=status)
-    F.age_all_events(env.conn, tid, env.now-7200)
-    link(env, parent, tid)
-    tick(env, env.now)
-    for minutes in (31, 62, 121):
-        assert not hits(tick(env, env.now+minutes*60), tid)
-        assert P.load_snapshot(env.home,F.CHAT)['cards'][tid]['prediction']['due_at'] is None
+def test_projected_executable_state_respects_real_parent_gate(status, parent_status):
+    from sr_helpers import current_wire_scan, unavailable_live_contract
+    from test_dependency_condition_integration import held_case
+    from test_current_scan import NOW
+    from test_current_ready_chain import admission
+    rows, ds = held_case(parent_status=parent_status)
+    row = rows[0]
+    row['status'] = status
+    row['waits'] = []
+    row['metadata'] = {'aurora_native':True}
+    ds['t_owned']['events'] = []
+    if status == 'ready': row['admission_hold'] = admission(row['id'], NOW)
+    for minutes in (0,31,62,121):
+        out = current_wire_scan(rows, ds, ['BS-ready-worker-free','BS-no-progress'], now=NOW+minutes*60)
+        assert out['findings'] == []
+        assert out['refusals']['t_owned']
+        assert out['_progress_snapshots'] == {}
+    unavailable_live_contract('BS-no-progress:semantic',
+        original_case='test_projected_executable_state_respects_real_parent_gate',
+        parameters=dict(status=status, parent_status=parent_status))
 
 
-def test_completed_unrestricted_parent_keeps_ready_claim_diagnosis(env):
-    parent = F.card(env.conn, 'Ordinary completed prerequisite', status='done', session=None)
-    tid = F.card(env.conn, 'Eligible but unclaimed', status='ready')
-    link(env,parent,tid)
-    tick(env,env.now)
-    assert hits(tick(env,env.now+31*60),tid)
+def test_completed_unrestricted_parent_keeps_ready_claim_diagnosis():
+    from sr_helpers import current_parent_control, unavailable_live_contract
+    # Genuine terminal-prerequisite observation, independent of unavailable
+    # semantic claim-window prediction/cancellation/rearm and worker eligibility.
+    current_parent_control()
+    current_parent_control(restricted=True)
+    unavailable_live_contract('BS-no-progress:semantic', original_case='test_completed_unrestricted_parent_keeps_ready_claim_diagnosis')
 
 
-def test_new_parent_gate_cancels_carried_ready_deadline(env):
-    tid = F.card(env.conn,'Originally ready',status='ready')
-    tick(env,env.now)
-    parent = F.card(env.conn,'New implementation prerequisite',status='running',session=None)
-    link(env,parent,tid)
-    assert not hits(tick(env,env.now+31*60),tid)
-    assert not hits(tick(env,env.now+62*60),tid)
+def test_new_parent_gate_cancels_carried_ready_deadline():
+    from sr_helpers import current_parent_control, unavailable_live_contract
+    # Genuine terminal-prerequisite observation, independent of unavailable
+    # semantic claim-window prediction/cancellation/rearm and worker eligibility.
+    current_parent_control()
+    current_parent_control(restricted=True)
+    unavailable_live_contract('BS-no-progress:semantic', original_case='test_new_parent_gate_cancels_carried_ready_deadline')
 
 
 def native_wait(e, monkeypatch, *, duration=3600, probe=False, kind='ci', reason=True, state='not_resolvable'):
@@ -90,44 +100,49 @@ def test_local_ci_checkpoint_never_masks_other_evidence(env,monkeypatch,bad):
     assert env.findings(rule='BS-long-wait',card=tid)
 
 
-def test_long_wait_obeys_own_linked_prerequisite_even_when_scheduled(env,monkeypatch):
-    tid,_=native_wait(env,monkeypatch,duration=7201)
-    parent=F.card(env.conn,'Independent held prerequisite',status='running',session=None)
-    link(env,parent,tid)
-    assert not env.findings(rule='BS-long-wait',card=tid)
+def test_long_wait_obeys_own_linked_prerequisite_even_when_scheduled():
+    from sr_helpers import current_wire_scan
+    from test_dependency_condition_integration import held_case
+    from test_current_scan import NOW, iso
+    rows, ds = held_case()
+    row = rows[0]
+    due = iso(NOW+3600)
+    row['waits'][0]['wake_deadline_at'] = row['metadata']['scheduled_until'] = due
+    ds['t_owned']['events'][0]['payload']['wake_deadline_at'] = due
+    out = current_wire_scan(rows, ds, ['BS-long-wait'], now=NOW)
+    assert out['findings'] == [] and out['refusals']['t_owned'] == 'dependency'
 
 
-def test_known_pending_producer_gate_is_not_a_parent_owner_stall(env):
-    upstream=F.card(env.conn,'Structural implementation',status='running',session=None)
-    producer=F.card(env.conn,'Performance evidence producer',status='todo',session=None)
-    F.age_all_events(env.conn,producer,env.now-20000)
-    link(env,upstream,producer)
-    tid=F.card(env.conn,'Integration awaits new real passing receipt',status='scheduled')
-    F.age_all_events(env.conn,tid,env.now-18000)
-    F.event(env.conn,tid,'scheduled',{'awaiting':{'kind':'card','ref':producer,'why':'Only the producer can publish its passing receipt'},
-        'wake_check':'python3 exact_receipt.py','wake_at':env.now+86400},at=env.now-18000)
-    assert not env.findings(rule='BS-long-wait',card=tid)
-    # Once the gate clears, existing stale-producer diagnosis remains available.
-    env.conn.execute("update tasks set status='done' where id=?",(upstream,));env.conn.commit()
-    assert env.findings(rule='BS-long-wait',card=tid)
+def test_known_pending_producer_gate_is_not_a_parent_owner_stall():
+    from sr_helpers import unavailable_live_contract, current_wire_scan
+    from test_current_card_wait import case
+    from test_current_scan import NOW, detail, iso
+    from test_canonical_sources import card
+    rows, ds = case(status='ready')
+    rows[1]['unmet_dependencies'] = 1
+    ds['t_target']['dependencies'] = ['t_upstream']
+    upstream = card(id='t_upstream',status='running',updated_at=iso(NOW-7200))
+    rows.append(upstream)
+    ds['t_upstream'] = detail(upstream)
+    out = current_wire_scan(rows,ds,['BS-long-wait'],now=NOW)
+    assert out['findings'] == [] and 'producer_dependency' in out['refusals']['t_owned']
+    unavailable_live_contract('BS-long-wait:external-condition',
+        original_case='test_known_pending_producer_gate_is_not_a_parent_owner_stall')
 
 
 @pytest.mark.parametrize('condition', ['overdue','wake_check_broken','wake_check_lost','no_probe','no_reason'])
-def test_pending_producer_gate_does_not_hide_condition_diagnostics(env, condition):
-    upstream=F.card(env.conn,'Structural implementation',status='running',session=None)
-    producer=F.card(env.conn,'Performance evidence producer',status='todo',session=None)
-    F.age_all_events(env.conn,producer,env.now-20000)
-    link(env,upstream,producer)
-    tid=F.card(env.conn,'Integration condition',status='scheduled')
-    F.age_all_events(env.conn,tid,env.now-18000)
-    payload={'awaiting':{'kind':'card','ref':producer,'why':'Actual receipt condition'},
-             'wake_check':'python3 exact_receipt.py','wake_at':env.now+86400}
-    if condition=='overdue':payload['wake_at']=env.now-1801
-    if condition=='no_probe':payload.pop('wake_check')
-    if condition=='no_reason':payload['awaiting'].pop('why')
-    F.event(env.conn,tid,'scheduled',payload,at=env.now-18000)
-    if condition.startswith('wake_check_'):F.event(env.conn,tid,condition,{},at=env.now-10)
-    assert env.findings(rule='BS-long-wait',card=tid)
+def test_pending_producer_gate_does_not_hide_condition_diagnostics(condition):
+    from sr_helpers import unavailable_live_contract, retained_producer_history_refusal
+    from test_current_scan import NOW, iso
+    if condition.startswith('wake_check_'):
+        retained_producer_history_refusal([{'id':21,'kind':condition,'payload':{},'created_at':iso(NOW-3000)}])
+    else:
+        unavailable_live_contract('BS-long-wait:external-condition',
+            original_case='test_pending_producer_gate_does_not_hide_condition_diagnostics',
+            parameters=dict(condition=condition))
+    # Actual typed backstop investigation remains tested independently by
+    # test_dependency_condition_integration; missing shell/reason is not a
+    # malformed current typed wait, and target dependency cannot be cleared.
 
 
 def test_dependency_reader_error_is_visible_and_not_claim_authority():
@@ -157,15 +172,13 @@ def test_dependency_reader_error_is_visible_and_not_claim_authority():
         assert result['_progress_snapshots'] == {}, 'no miss-rearm or promotion authority'
 
 
-def test_parent_completion_rearms_claim_window_instead_of_carrying_old_deadline(env):
-    parent=F.card(env.conn,'Prerequisite',status='running',session=None)
-    tid=F.card(env.conn,'Wait then claim',status='ready')
-    link(env,parent,tid)
-    tick(env,env.now)
-    tick(env,env.now+3600)
-    env.conn.execute("update tasks set status='done' where id=?",(parent,));env.conn.commit()
-    assert not hits(tick(env,env.now+7200),tid)
-    assert hits(tick(env,env.now+7200+1860),tid)
+def test_parent_completion_rearms_claim_window_instead_of_carrying_old_deadline():
+    from sr_helpers import current_parent_control, unavailable_live_contract
+    # Genuine terminal-prerequisite observation, independent of unavailable
+    # semantic claim-window prediction/cancellation/rearm and worker eligibility.
+    current_parent_control()
+    current_parent_control(restricted=True)
+    unavailable_live_contract('BS-no-progress:semantic', original_case='test_parent_completion_rearms_claim_window_instead_of_carrying_old_deadline')
 
 
 
@@ -173,55 +186,49 @@ def test_parent_completion_rearms_claim_window_instead_of_carrying_old_deadline(
 @pytest.mark.parametrize('parent_status', ['running', 'archived'])
 @pytest.mark.parametrize('condition', ['completed', 'overdue', 'wake_check_broken', 'wake_check_lost', 'pending'])
 @pytest.mark.parametrize('delta', [0, 30*86400])
-def test_parent_gate_preserves_condition_investigation(env, monkeypatch, reserved, parent_status, condition, delta):
-    from test_evidence_boundaries import wait
-    from hermes_cli import kanban_continuation as kc
-    tid, pid = wait(env, monkeypatch)
-    parent = F.card(env.conn, 'Execution prerequisite', status=parent_status, session=None)
-    if parent_status == 'archived':
-        F.event(env.conn, parent, 'decision_hold_restricted', {'cause':'scope_stopped'}, at=env.now-3600)
-    link(env, parent, tid)
+def test_parent_gate_preserves_condition_investigation(reserved, parent_status, condition, delta):
+    from sr_helpers import current_wire_scan, retained_producer_history_refusal, unavailable_live_contract, assert_manual_nudge_refused, load, PLUGIN
+    from test_dependency_condition_integration import held_case
+    from test_current_scan import NOW, iso
+    # Original arbitrary exact_receipt.py results and reservation age protection
+    # remain separate obligations, never inferred from this typed backstop.
+    if condition in ('completed', 'pending'):
+        unavailable_live_contract('BS-long-wait:external-condition',
+            original_case='test_parent_gate_preserves_condition_investigation',
+            parameters=dict(reserved=reserved, parent_status=parent_status, condition=condition, delta=delta))
+        return
+    if condition.startswith('wake_check_'):
+        retained_producer_history_refusal([{'id':21, 'kind':condition,
+            'created_at':iso(NOW-3000), 'payload':{}}])
+        return
+    rows, ds = held_case(parent_status=parent_status)
     if reserved:
-        F.event(env.conn, tid, 'terminal_run_reserved', {'park_event_id':pid}, at=env.now-100)
-        assert kc._reserved_for(env.conn, tid, kc.park_state(env.conn, tid))
-    if condition == 'completed':
-        monkeypatch.setattr(env.scan_mod.Sources, 'producer_state', lambda *a: {
-            'state':'done', 'happened':True, 'happened_at':env.now-601})
-    elif condition == 'pending':
-        monkeypatch.setattr(env.scan_mod.Sources, 'producer_state', lambda *a: {'state':'pending','happened':False})
-    elif condition == 'overdue':
-        payload = json.loads(env.conn.execute('SELECT payload FROM task_events WHERE id=?',(pid,)).fetchone()[0])
-        payload['wake_at'] = env.now-1801
-        env.conn.execute('UPDATE task_events SET payload=? WHERE id=?',(json.dumps(payload),pid));env.conn.commit()
-    else:
-        F.event(env.conn, tid, condition, {}, at=env.now-10)
-    before = list(env.conn.execute('SELECT * FROM task_events WHERE task_id IN (?,?) ORDER BY id',(tid,parent)))
-    r = env.scan(now=env.now+delta, rules=['BS-long-wait'])
-    assert not r['errors'], r['errors']
-    fs = hits(r,tid)
-    # Reservation without condition evidence keeps its age-only protection.
-    if reserved and condition == 'pending' and not delta:
-        assert not fs
-    else:
-        assert fs
-        assert fs[0]['variant'] == ('reserved_condition_unverified' if reserved else 'dependency_condition_unverified')
-        assert fs[0]['fix']['kind'] == 'card'
-        assert fs[0]['fix']['commands'] == []
-        assert fs[0]['evidence']['terminal_run_reserved'] is reserved
-        assert fs[0]['evidence']['dependency_held'] is True
-        assert 'without resuming owner' in fs[0]['fix']['action']
-    assert before == list(env.conn.execute('SELECT * FROM task_events WHERE task_id IN (?,?) ORDER BY id',(tid,parent)))
-    assert env.conn.execute('SELECT status FROM tasks WHERE id=?',(parent,)).fetchone()[0] == parent_status
+        ds['t_owned']['events'].append({'id':21, 'kind':'terminal_run_reserved',
+            'created_at':iso(NOW-3000), 'payload':{'park_event_id':20}})
+    out = current_wire_scan(rows, ds, ['BS-long-wait'], now=NOW+delta)
+    f, = out['findings']
+    assert f['variant'] == 'dependency_condition_unverified'
+    assert f['fix']['kind'] == 'card' and f['fix']['commands'] == []
+    assert f['evidence']['dependency_held'] is True
+    assert f['evidence']['unmet_dependencies'] == 1
+    assert f['evidence']['producer_state'] == 'unobserved'
+    assert out['refusals']['t_owned'] == 'dependency'
+    assert 'without resuming owner' in f['fix']['action']
+    assert 'terminal_run_reserved' not in f['evidence'], 'saved reservation confers no custody'
+    assert_manual_nudge_refused(load('_sr_dep_original_nudge', PLUGIN/'nudge.py'), f)
 
 
 @pytest.mark.parametrize('parent_status', ['running', 'archived'])
 @pytest.mark.parametrize('reserved', [False, True])
-def test_parent_gate_never_turns_unknown_age_into_owner_nudge(env, monkeypatch, parent_status, reserved):
-    from test_evidence_boundaries import wait
-    tid,pid = wait(env,monkeypatch)
-    parent = F.card(env.conn,'Execution prerequisite',status=parent_status,session=None)
-    if parent_status == 'archived':
-        F.event(env.conn,parent,'decision_hold_restricted',{'cause':'scope_stopped'},at=env.now-3600)
-    link(env,parent,tid)
-    if reserved:F.event(env.conn,tid,'terminal_run_reserved',{'park_event_id':pid},at=env.now-100)
-    assert not env.findings(rule='BS-long-wait',card=tid)
+def test_parent_gate_never_turns_unknown_age_into_owner_nudge(parent_status, reserved):
+    from sr_helpers import current_wire_scan
+    from test_dependency_condition_integration import held_case
+    from test_current_scan import NOW, iso
+    rows, ds = held_case(parent_status=parent_status)
+    rows[0]['waits'][0]['created_at'] = None
+    if reserved:
+        ds['t_owned']['events'].append({'id':21,'kind':'terminal_run_reserved',
+            'payload':{'park_event_id':20},'created_at':iso(NOW-3000)})
+    out = current_wire_scan(rows, ds, ['BS-long-wait'], now=NOW)
+    assert out['findings'] == [] and out['coverage']['BS-long-wait'] == 'unavailable'
+    assert out['error_count'] and out['_progress_snapshots'] == {}

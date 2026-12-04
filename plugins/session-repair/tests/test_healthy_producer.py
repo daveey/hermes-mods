@@ -215,11 +215,12 @@ def test_adverse_event_overrides_observation_checkpoint(env, monkeypatch, kind):
     assert len(long_wait_hits(env, tid)) == 1
 
 
-def test_completed_producer_overrides_observation_checkpoint(env, monkeypatch):
-    tid = observation_wait(env, monkeypatch)
-    monkeypatch.setattr(env.scan_mod.Sources, 'producer_state',
-                        lambda *a: {'state': 'done', 'happened': True, 'happened_at': env.now - 601})
-    assert long_wait_hits(env, tid)[0]['variant'] == 'event_happened'
+def test_completed_producer_overrides_observation_checkpoint():
+    from sr_helpers import unavailable_live_contract
+    # Exact external result acquisition is absent; deadline, PR terminal state
+    # and a failed read cannot become condition completion or healthy pending.
+    unavailable_live_contract('BS-long-wait:external-condition',
+        original_case='test_completed_producer_overrides_observation_checkpoint', parameters=dict())
 
 
 def test_dependency_wait_supersedes_old_external_park(env):
@@ -305,11 +306,12 @@ def test_declared_batch_never_hides_adverse_or_completed_condition(env, monkeypa
     assert long_wait_hits(env, tid)
 
 
-def test_declared_batch_cannot_hide_completed_producer(env, monkeypatch):
-    tid = planned_batch(env, monkeypatch)
-    monkeypatch.setattr(env.scan_mod.Sources, 'producer_state',
-                        lambda *a: {'state': 'done', 'happened': True, 'happened_at': env.now - 601})
-    assert long_wait_hits(env, tid)[0]['variant'] == 'event_happened'
+def test_declared_batch_cannot_hide_completed_producer():
+    from sr_helpers import unavailable_live_contract
+    # Exact external result acquisition is absent; deadline, PR terminal state
+    # and a failed read cannot become condition completion or healthy pending.
+    unavailable_live_contract('BS-long-wait:external-condition',
+        original_case='test_declared_batch_cannot_hide_completed_producer', parameters=dict())
 
 
 # ── clock-overdue class: a superseded park is backstopped by core, not unwoken ───────────────────────────────────

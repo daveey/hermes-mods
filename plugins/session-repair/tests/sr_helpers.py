@@ -210,6 +210,20 @@ def current_runtime_control(age=14400, *, now=None):
     return row, data, result
 
 
+def keyed_fix_case(*, key=None, owner='owned', status='ready'):
+    """Explicit current same-owner keyed repair inventory, no local ledger."""
+    from test_canonical_sources import card
+    from test_current_scan import NOW, iso, detail
+    row = card(status='blocked', block_kind='dependency', blocked_at=iso(NOW-7200),
+               last_error=None, updated_at=iso(NOW-7200))
+    prefix = 'session-repair:BS-unexplained-wait:default/' + row['id'] + ':'
+    fix = card(id='t_fix',status=status,owning_session_id=owner,
+               idempotency_key=key if key is not None else prefix+'20261120',
+               updated_at=iso(NOW-7200),
+               completed_at=iso(NOW-7200) if status in ('done','archived','cancelled') else None)
+    return [row, fix], {row['id']:detail(row), fix['id']:detail(fix)}
+
+
 class Env:
     """One test's world: board (writable, the test's own), state.db, and `scan()` with the real readers."""
 

@@ -5,26 +5,54 @@ pytest.importorskip('hermes_cli.kanban_db')
 from test_patterns import env, F
 
 @pytest.mark.parametrize('age', [0, 211, 438, 599, -1])
-def test_completed_producer_gets_two_watcher_intervals(env, monkeypatch, age):
-    monkeypatch.setattr(env.scan_mod.Sources, 'producer_state', lambda *a: {
-        'state': 'completed', 'happened': True, 'happened_at': env.now-age})
-    tid = F.long_wait(env.conn, env.now, kind='ci', waited_s=10000)
-    from test_patterns import one
-    assert env.findings(rule='BS-long-wait', card=tid) == []
+def test_completed_producer_gets_two_watcher_intervals(age):
+    from sr_helpers import unavailable_live_contract, current_wire_scan
+    from test_current_card_wait import case
+    from test_current_scan import NOW
+    unavailable_live_contract('BS-long-wait:external-condition',
+        original_case='test_completed_producer_gets_two_watcher_intervals', parameters=dict(age=age))
+    # Independent current typed-card grace, NOT a CI completion substitute.
+    rows, ds = case(done_s=age)
+    out = current_wire_scan(rows, ds, ['BS-long-wait'], now=NOW)
+    if age < 0:
+        assert out['findings'] == [] and out['coverage']['BS-long-wait'] == 'unavailable'
+    else:
+        assert bool(out['findings']) is (age >= 600)
+        if out['findings']:
+            f, = out['findings']
+            assert f['variant'] == 'card_condition_observed'
+            assert f['fix']['commands'] == []
 
 @pytest.mark.parametrize('age', [600, 601, 3600])
-def test_unwoken_completion_after_grace_is_still_detected(env, monkeypatch, age):
-    monkeypatch.setattr(env.scan_mod.Sources, 'producer_state', lambda *a: {
-        'state': 'completed', 'happened': True, 'happened_at': env.now-age})
-    from test_patterns import one
-    hit = one(env, 'BS-long-wait', F.long_wait(env.conn, env.now, kind='ci', waited_s=10000))
-    assert hit['variant'] == 'event_happened'
+def test_unwoken_completion_after_grace_is_still_detected(age):
+    from sr_helpers import unavailable_live_contract, current_wire_scan
+    from test_current_card_wait import case
+    from test_current_scan import NOW
+    unavailable_live_contract('BS-long-wait:external-condition',
+        original_case='test_unwoken_completion_after_grace_is_still_detected', parameters=dict(age=age))
+    # Independent current typed-card grace, NOT a CI completion substitute.
+    rows, ds = case(done_s=age)
+    out = current_wire_scan(rows, ds, ['BS-long-wait'], now=NOW)
+    if age < 0:
+        assert out['findings'] == [] and out['coverage']['BS-long-wait'] == 'unavailable'
+    else:
+        assert bool(out['findings']) is (age >= 600)
+        if out['findings']:
+            f, = out['findings']
+            assert f['variant'] == 'card_condition_observed'
+            assert f['fix']['commands'] == []
 
-def test_completion_without_timestamp_is_not_invented(env, monkeypatch):
-    monkeypatch.setattr(env.scan_mod.Sources, 'producer_state', lambda *a: {'happened':True})
-    from test_patterns import one
-    tid = F.long_wait(env.conn, env.now, kind='ci', waited_s=10000)
-    assert env.findings(rule='BS-long-wait', card=tid) == []
+def test_completion_without_timestamp_is_not_invented():
+    from sr_helpers import current_wire_scan, unavailable_live_contract
+    from test_current_card_wait import case
+    from test_current_scan import NOW
+    rows, ds = case()
+    rows[1]['completed_at'] = None
+    out = current_wire_scan(rows, ds, ['BS-long-wait'], now=NOW)
+    assert out['findings'] == [] and out['error_count']
+    assert out['coverage']['BS-long-wait'] == 'unavailable'
+    unavailable_live_contract('BS-long-wait:external-condition',
+        original_case='test_completion_without_timestamp_is_not_invented')
 
 def test_producer_requests_timestamp_and_exposes_epoch():
     import json, subprocess

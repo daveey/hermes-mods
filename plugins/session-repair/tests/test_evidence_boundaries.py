@@ -23,24 +23,32 @@ def hits(r,tid):
     return [f for f in r['findings'] if f['card']==tid]
 
 @pytest.mark.parametrize('minutes',[31,62])
-def test_null_run_heartbeat_uses_exact_current_run_event(env,minutes):
-    tid=F.running_quiet(env.conn,env.now,quiet_s=0)
-    rid=env.conn.execute('select current_run_id from tasks where id=?',(tid,)).fetchone()[0]
-    tick(env,env.now)
-    now=env.now+minutes*60
-    F.event(env.conn,tid,'heartbeat',None,at=now-12,run_id=rid)
-    assert env.conn.execute('select last_heartbeat_at from task_runs where id=?',(rid,)).fetchone()[0] is None
-    r=tick(env,now)
-    assert not hits(r,tid)
-    assert P.load_snapshot(env.home,F.CHAT)['cards'][tid]['prediction']['deferred']=='runtime_activity_unobserved'
+def test_null_run_heartbeat_uses_exact_current_run_event(minutes):
+    from sr_helpers import current_wire_scan, current_runtime_control
+    from test_current_scan import NOW, iso
+    row, data, positive = current_runtime_control(age=5*3600, now=NOW+minutes*60)
+    assert positive['findings'], 'independent current matching-run visibility positive'
+    data['runs'][0]['last_heartbeat_at'] = None
+    data['events'].append({'id':99, 'kind':'heartbeat', 'run_id':row['current_run_id'],
+        'created_at':iso(NOW+minutes*60-12), 'payload':{}})
+    out = current_wire_scan([row], {row['id']:data}, ['BS-no-progress'], now=NOW+minutes*60)
+    assert out['findings'] == [] and out['error_count']
+    assert out['coverage']['BS-no-progress'] == 'unavailable'
+    assert out['_progress_snapshots'] == {}, 'saved event cannot fabricate current run custody'
 
 @pytest.mark.parametrize('offset,other_run',[(-301,False),(1,False),(-12,True)])
-def test_invalid_event_heartbeat_does_not_lend_runtime_liveness(env,offset,other_run):
-    tid=F.running_quiet(env.conn,env.now,quiet_s=0)
-    rid=env.conn.execute('select current_run_id from tasks where id=?',(tid,)).fetchone()[0]
-    tick(env,env.now);now=env.now+31*60
-    F.event(env.conn,tid,'heartbeat',None,at=now+offset,run_id=None if other_run else rid)
-    assert hits(tick(env,now),tid)
+def test_invalid_event_heartbeat_does_not_lend_runtime_liveness(offset, other_run):
+    from sr_helpers import current_wire_scan, current_runtime_control
+    from test_current_scan import NOW, iso
+    row, data, _ = current_runtime_control(age=5*3600)
+    data['runs'][0]['last_heartbeat_at'] = None
+    data['events'].append({'id':99, 'kind':'heartbeat',
+        'run_id':None if other_run else row['current_run_id'],
+        'created_at':iso(NOW+offset), 'payload':{}})
+    out = current_wire_scan([row], {row['id']:data}, ['BS-no-progress'], now=NOW)
+    assert out['findings'] == [] and out['error_count']
+    assert out['coverage']['BS-no-progress'] == 'unavailable'
+    assert out['_progress_snapshots'] == {}
 
 def test_event_heartbeats_do_not_extend_four_hour_ceiling():
     from sr_helpers import current_runtime_control
@@ -125,18 +133,20 @@ def test_cpu_skip_is_not_an_admission_deadline(env):
     assert env.scan_mod.ready_admission_until(card, env.now) is None
 
 
-def test_recorded_admission_until_not_generic_two_hour_prediction(env):
-    tid=F.card(env.conn,'Ready behind declared admission pacing',status='ready')
-    F.age_all_events(env.conn,tid,env.now-3600)
-    until=env.now+8*3600
-    F.event(env.conn,tid,'chat_wait_unclaimed',{'admission':{'reason':'llm_pacing','status':'held','providers':[{'provider':'p','state':'held','until':until}]}},at=env.now-30)
-    tick(env,env.now)
-    for m in [31,62,121,240,479]:
-        r=tick(env,env.now+m*60)
-        assert not hits(r,tid)
-    snap=P.load_snapshot(env.home,F.CHAT)
-    assert snap['cards'][tid]['prediction']['due_at']>=until
-    assert hits(tick(env,until+31*60),tid)
+def test_recorded_admission_until_not_generic_two_hour_prediction():
+    from sr_helpers import current_wire_scan, unavailable_live_contract
+    from test_canonical_sources import card
+    from test_current_scan import NOW, iso, detail
+    until = NOW+8*3600
+    row = card(status='ready', updated_at=iso(NOW-3600),
+               admission_hold={'code':'llm_pacing','until':iso(until)})
+    for minutes in (31,62,121,240,479):
+        out = current_wire_scan([row], {row['id']:detail(row)},
+            ['BS-ready-worker-free','BS-no-progress'], now=NOW+minutes*60)
+        assert out['findings'] == [] and out['refusals'][row['id']]
+        assert out['_progress_snapshots'] == {}
+    unavailable_live_contract('BS-no-progress:semantic', original_case='test_recorded_admission_until_not_generic_two_hour_prediction',
+                              parameters=dict())
 
 def wait(e,monkeypatch,*,kind='external',probe=True,window=False):
     monkeypatch.setattr(e.scan_mod.Sources,'producer_state',lambda *a:{'state':'not_resolvable','happened':False})
@@ -184,10 +194,12 @@ def test_blocked_unprobed_deployment_checkpoint_is_not_early_nudge(env,monkeypat
     tid,_=wait(env,monkeypatch,kind='deploy',probe=False,window=True)
     assert not env.findings(rule='BS-long-wait',card=tid)
 
-def test_deliberate_condition_does_not_hide_completion(env,monkeypatch):
-    tid,_=wait(env,monkeypatch)
-    monkeypatch.setattr(env.scan_mod.Sources,'producer_state',lambda *a:{'state':'done','happened':True,'happened_at':env.now-601})
-    assert env.findings(rule='BS-long-wait',card=tid)[0]['variant']=='event_happened'
+def test_deliberate_condition_does_not_hide_completion():
+    from sr_helpers import unavailable_live_contract
+    # Exact external result acquisition is absent; deadline, PR terminal state
+    # and a failed read cannot become condition completion or healthy pending.
+    unavailable_live_contract('BS-long-wait:external-condition',
+        original_case='test_deliberate_condition_does_not_hide_completion', parameters=dict())
 
 
 @pytest.mark.parametrize('change', ['released','other_route','expired','future','prior_episode','newer_skip','missing_reason','unknown_reason'])
@@ -210,14 +222,20 @@ def test_admission_observation_requires_current_all_route_hold(env,change):
     assert env.scan_mod.ready_admission_until(card,env.now) is None
 
 
-def test_direct_dispatch_until_preserves_real_claim_deadline(env):
-    tid=F.card(env.conn,'Direct paced ready card',status='ready')
-    F.age_all_events(env.conn,tid,env.now-3600)
-    until=int(env.now)+8*3600
-    F.event(env.conn,tid,'dispatch_skipped',{'reason':'llm_pacing','until':until*1000},at=env.now-30)
-    tick(env,env.now)
-    assert not hits(tick(env,env.now+121*60),tid)
-    assert P.load_snapshot(env.home,F.CHAT)['cards'][tid]['prediction']['due_at']==until
+def test_direct_dispatch_until_preserves_real_claim_deadline():
+    from sr_helpers import current_wire_scan, unavailable_live_contract
+    from test_canonical_sources import card
+    from test_current_scan import NOW, iso, detail
+    until = NOW+8*3600
+    row = card(status='ready', updated_at=iso(NOW-3600),
+               admission_hold={'code':'llm_pacing','until':iso(until)})
+    for minutes in (31,62,121,240,479):
+        out = current_wire_scan([row], {row['id']:detail(row)},
+            ['BS-ready-worker-free','BS-no-progress'], now=NOW+minutes*60)
+        assert out['findings'] == [] and out['refusals'][row['id']]
+        assert out['_progress_snapshots'] == {}
+    unavailable_live_contract('BS-no-progress:semantic', original_case='test_direct_dispatch_until_preserves_real_claim_deadline',
+                              parameters=dict())
 
 
 @pytest.mark.parametrize('source', ['chat_wait_unclaimed', 'dispatch_skipped'])
