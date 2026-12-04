@@ -88,6 +88,25 @@ def test_local_ci_wait_is_not_stuck_before_its_explicit_short_checkpoint(env,mon
 
 @pytest.mark.parametrize('bad', ['too_long','no_reason','probe','completed','adverse','pollable','known_pending'])
 def test_local_ci_checkpoint_never_masks_other_evidence(env,monkeypatch,bad):
+    if bad == 'adverse':
+        from sr_helpers import retained_producer_history_refusal
+        from test_current_scan import NOW, iso
+        retained_producer_history_refusal([{'id':21,'kind':'wake_check_broken',
+            'payload':{},'created_at':iso(NOW-10)}])
+        return
+    if bad == 'probe':
+        from sr_helpers import current_invalid_producer_contract
+        current_invalid_producer_contract(kind='ci',
+            original_case='test_local_ci_checkpoint_never_masks_other_evidence',
+            predicate={'wake_check':'python3 exact_condition.py'})
+        return
+    if bad in ('completed','known_pending'):
+        from sr_helpers import unavailable_live_contract
+        unavailable_live_contract('BS-long-wait:external-condition',
+            original_case='test_local_ci_checkpoint_never_masks_other_evidence',
+            parameters={'state':bad})
+        return
+    # Remaining branches retain the unresolved original local policy contract.
     tid,pid=native_wait(env,monkeypatch,duration=7201 if bad=='too_long' else 3600,
                         probe=bad=='probe',reason=bad!='no_reason',state='pending' if bad=='known_pending' else 'not_resolvable')
     if bad=='completed':

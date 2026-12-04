@@ -259,3 +259,37 @@ class Env:
     def findings(self, rule=None, card=None, **kw):
         out = self.scan(**kw)['findings']
         return [f for f in out if (rule is None or f['id'] == rule) and (card is None or f['card'] == card)]
+
+def current_invalid_producer_contract(*, kind='deploy', target=None, deadline=None,
+                                      predicate=None, original_case):
+    """Explicit typed validation control, not legacy payload translation.
+
+    None means unchanged only for this test helper; the supplied invalid value
+    is installed in every corresponding current projection independently.
+    """
+    from test_current_producer_wait import producer
+    from test_current_scan import NOW, clock
+    row, data = producer(kind)
+    first, first_data = clock()
+    first['id'] = 't_first'
+    first['waits'][0]['card_id'] = 't_first'
+    rows, details = [first,row], {'t_first':first_data, row['id']:data}
+    rules = ['BS-overdue-wake','BS-long-wait']
+    baseline = current_wire_scan(rows,details,rules,now=NOW)
+    assert {f['id'] for f in baseline['findings']} == set(rules)
+    f, = [f for f in baseline['findings'] if f['id']=='BS-long-wait']
+    assert f['evidence']['producer_state'] == 'unobserved'
+    if target is not None:
+        row['waits'][0]['target'] = row['metadata']['wait']['target'] = target
+    if deadline is not None:
+        row['waits'][0]['wake_deadline_at'] = row['metadata']['scheduled_until'] = deadline
+        data['events'][0]['payload']['wake_deadline_at'] = deadline
+    if predicate is not None:
+        row['waits'][0]['predicate'] = predicate
+    out = current_wire_scan(rows,details,rules,now=NOW)
+    assert out['findings'] == [] and out['error_count'], original_case
+    assert all(out['coverage'][rule]=='unavailable' for rule in rules)
+    assert out['refusals'][row['id']].startswith('producer_evidence_unavailable: ')
+    assert out['_progress_snapshots'] == {}
+    assert_manual_nudge_refused(load('_sr_invalid_producer_nudge',PLUGIN/'nudge.py'),f)
+    return out

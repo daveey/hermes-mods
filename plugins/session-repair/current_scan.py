@@ -628,6 +628,23 @@ def integrated_diagnose(e, source, wanted, now, *, clock=None):
     wanted = set(wanted) - CAPABILITIES.keys()
     if not wanted:
         return [], retired_reason
+    if ('BS-long-wait' in wanted and e.card['status'] == 'scheduled'
+            and len(e.waits) == 1):
+        # Arrival IDs and episode times are independent for imported history.
+        # A lower-ID receipt at/after this wait cannot be treated as historical
+        # absence merely because the older wait was imported later. This is a
+        # qualification refusal, not an external completion observation.
+        wait_events = [event for event in e.events
+            if event['kind'] == 'card.wait_created'
+            and event['payload'].get('wait_id') == e.waits[0].get('id')]
+        if len(wait_events) == 1:
+            anchor = wait_events[0]
+            retired = rule_module('producer_rules').RETIRED_EVENTS
+            if any(event['kind'] in retired and event['id'] < anchor['id']
+                   and stamp(event['created_at']) >= stamp(anchor['created_at'])
+                   for event in e.events):
+                raise EvidenceUnavailable(
+                    'retired receipt episode time conflicts with imported wait order')
     delegated = set().union(*RULE_MODULES.values())
     generic = wanted - delegated
     if ('BS-long-wait' in wanted and e.card['status'] == 'scheduled'

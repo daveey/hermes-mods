@@ -200,6 +200,25 @@ def test_card_waiting_on_a_producer_with_a_live_run_is_not_stalled():
     ('blocked', {}),
 ])
 def test_card_waiting_on_a_producer_that_is_not_live_is_still_nudged(env, status, kw):
+    if status in ('running','blocked'):
+        from sr_helpers import current_wire_scan, assert_manual_nudge_refused, load, PLUGIN
+        from test_current_card_wait import case
+        from test_current_scan import NOW
+        rows, details = case(status='done')
+        baseline = current_wire_scan(rows,details,['BS-long-wait'],now=NOW)
+        finding, = baseline['findings']
+        target = rows[1]
+        target['status'] = status
+        if status == 'blocked':
+            target['block_kind'] = 'dependency'
+            target['unmet_dependencies'] = 1
+            details[target['id']]['dependencies'] = ['t_missing']
+        out = current_wire_scan(rows,details,['BS-long-wait'],now=NOW)
+        assert out['findings'] == [] and out['refusals'][rows[0]['id']]
+        assert out['_progress_snapshots'] == {}
+        assert_manual_nudge_refused(load('_sr_nonlive_target_nudge',PLUGIN/'nudge.py'),finding)
+        return
+    # Remaining branches retain the unresolved original local policy contract.
     assert len(long_wait_hits(env, producer_card_wait(env, status, **kw))) == 1
 
 
@@ -241,6 +260,13 @@ def test_observation_boundary_or_overlong_window_keeps_nudge(env, monkeypatch, w
     {'wake_at': 'not-a-time'},
 ])
 def test_observation_guard_never_masks_pollable_or_invalid_waits(env, monkeypatch, changes):
+    if 'wake_check' in changes or changes.get('awaiting',{}).get('ref') == '' or 'wake_at' in changes:
+        from sr_helpers import current_invalid_producer_contract
+        kwargs = ({'predicate':{'wake_check':changes['wake_check']}} if 'wake_check' in changes
+                  else {'target':''} if 'awaiting' in changes else {'deadline':changes['wake_at']})
+        current_invalid_producer_contract(original_case='test_observation_guard_never_masks_pollable_or_invalid_waits', **kwargs)
+        return
+    # Remaining branches retain the unresolved original local policy contract.
     assert len(long_wait_hits(env, observation_wait(env, monkeypatch, **changes))) == 1
 
 
@@ -347,6 +373,13 @@ def test_dependency_lookup_failure_is_not_a_stalled_child():
     {'awaiting': {'kind': 'deploy', 'ref': 'batch'}},
 ])
 def test_declared_batch_requires_all_evidence(env, monkeypatch, change):
+    if 'wake_check' in change or 'wake_at' in change:
+        from sr_helpers import current_invalid_producer_contract
+        kwargs = ({'predicate':{'wake_check':change['wake_check']}} if 'wake_check' in change
+                  else {'deadline':change['wake_at']})
+        current_invalid_producer_contract(original_case='test_declared_batch_requires_all_evidence', **kwargs)
+        return
+    # Remaining branches retain the unresolved original local policy contract.
     tid = planned_batch(env, monkeypatch)
     row = env.conn.execute("SELECT id,payload FROM task_events WHERE task_id=? AND kind='scheduled' ORDER BY id DESC LIMIT 1", (tid,)).fetchone()
     payload = json.loads(row[1])

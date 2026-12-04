@@ -276,6 +276,19 @@ def test_admission_cap_anchors_to_observation(env, source, offset):
 
 @pytest.mark.parametrize('change',['overdue','too_long','missing_stamp','stale_stamp','future_stamp','adverse','completed'])
 def test_blocked_deployment_guard_is_bounded_and_not_health(env,monkeypatch,change):
+    if change == 'adverse':
+        from sr_helpers import retained_producer_history_refusal
+        from test_current_scan import NOW, iso
+        retained_producer_history_refusal([{'id':21,'kind':'condition_met',
+            'payload':{},'created_at':iso(NOW-10)}])
+        return
+    if change == 'completed':
+        from sr_helpers import unavailable_live_contract
+        unavailable_live_contract('BS-long-wait:external-condition',
+            original_case='test_blocked_deployment_guard_is_bounded_and_not_health',
+            parameters={'state':'done'})
+        return
+    # Remaining branches retain the unresolved original local policy contract.
     tid,pid=wait(env,monkeypatch,kind='deploy',probe=False,window=True)
     row=env.conn.execute('select payload from task_events where id=?',(pid,)).fetchone()
     payload=json.loads(row[0])
@@ -305,18 +318,50 @@ def test_stale_reserved_episode_cannot_protect_a_successor_park():
     assert f['fix']['kind'] == 'card' and f['fix']['commands'] == []
 
 
-def test_adverse_evidence_imported_before_older_origin_park_still_counts(env,monkeypatch):
-    tid,pid=wait(env,monkeypatch,kind='deploy',probe=False,window=True)
-    payload=env.conn.execute('select payload from task_events where id=?',(pid,)).fetchone()[0]
-    env.conn.execute('delete from task_events where id=?',(pid,));env.conn.commit()
-    adverse=F.event(env.conn,tid,'condition_met',{},at=env.now-10)
-    imported=F.event(env.conn,tid,'scheduled',json.loads(payload),at=env.now-4*3600)
-    assert adverse<imported
-    assert env.findings(rule='BS-long-wait',card=tid)
+def test_adverse_evidence_imported_before_older_origin_park_still_counts():
+    from sr_helpers import current_wire_scan, assert_manual_nudge_refused, load, PLUGIN
+    from test_current_producer_wait import producer
+    from test_current_scan import clock, NOW, iso
+    first, first_data = clock()
+    first['id'] = 't_first'
+    first['waits'][0]['card_id'] = 't_first'
+    row, data = producer('deploy')
+    # IDs encode arrival, timestamps encode the episode. A later-time adverse
+    # receipt imported before the older park may not become healthy absence.
+    data['events'][0]['id'] = 30
+    data['events'][0]['created_at'] = iso(NOW-4*3600)
+    row['waits'][0]['created_at'] = row['updated_at'] = iso(NOW-4*3600)
+    rows = [first,row]
+    details = {'t_first':first_data, row['id']:data}
+    rules = ['BS-overdue-wake','BS-long-wait']
+    positive = current_wire_scan(rows,details,rules,now=NOW)
+    assert {f['id'] for f in positive['findings']} == set(rules)
+    finding, = [f for f in positive['findings'] if f['id']=='BS-long-wait']
+    data['events'].insert(0, {'id':29,'kind':'condition_met','payload':{},
+                              'created_at':iso(NOW-10)})
+    assert data['events'][0]['id'] < data['events'][1]['id']
+    assert data['events'][0]['created_at'] > data['events'][1]['created_at']
+    out = current_wire_scan(rows,details,rules,now=NOW)
+    assert out['findings'] == [] and out['error_count']
+    assert all(out['coverage'][rule]=='unavailable' for rule in rules)
+    assert 'retired receipt' in out['refusals'][row['id']]
+    assert out['_progress_snapshots'] == {}
+    assert_manual_nudge_refused(load('_sr_imported_receipt_nudge',PLUGIN/'nudge.py'),finding)
+    # A genuinely pre-episode lower-ID receipt is not a current completion.
+    data['events'][0]['created_at'] = iso(NOW-4*3600-1)
+    older = current_wire_scan(rows,details,rules,now=NOW)
+    assert {f['id'] for f in older['findings']} == set(rules)
+    assert all(f['fix']['commands']==[] for f in older['findings'])
 
 
 @pytest.mark.parametrize('change',['valid','url','probe','too_long','no_reason'])
 def test_declared_batch_checkpoint_boundary(env,monkeypatch,change):
+    if change == 'probe':
+        from sr_helpers import current_invalid_producer_contract
+        current_invalid_producer_contract(original_case='test_declared_batch_checkpoint_boundary',
+            predicate={'wake_check':'python3 exact_condition.py'})
+        return
+    # Remaining branches retain the unresolved original local policy contract.
     tid,pid=wait(env,monkeypatch,kind='deploy',probe=False)
     payload=json.loads(env.conn.execute('select payload from task_events where id=?',(pid,)).fetchone()[0])
     payload['clock_only']=True
