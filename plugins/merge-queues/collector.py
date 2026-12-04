@@ -42,9 +42,12 @@ RATE_SLOW, RATE_SLOWER = 1000, 300
 INTERVAL_SLOW_S, INTERVAL_SLOWER_S = 180, 300
 
 FAILED = {'FAILURE', 'TIMED_OUT', 'STARTUP_FAILURE', 'ACTION_REQUIRED', 'ERROR'}
-STATES = ('MERGEABLE', 'AWAITING_CHECKS', 'QUEUED', 'UNMERGEABLE', 'LOCKED')
+STATES = ('MERGEABLE', 'AWAITING_CHECKS', 'AWAITING_REVIEW', 'QUEUED', 'UNMERGEABLE', 'LOCKED')
 JOB_URL = re.compile(r'/actions/runs/(\d+)/job/(\d+)')
 PR_REF = re.compile(r'#(\d{1,7})\b')
+_HOLD_BODY_RE = re.compile(r'\bDO NOT MERGE\b', re.IGNORECASE)
+_REVISE_RE = re.compile(r'(?:\bVERDICT\s*:\s*REVISE\b|\bREQUEST[_ ]CHANGES\b)', re.IGNORECASE)
+_APPROVE_RE = re.compile(r'(?:\bVERDICT\s*:\s*APPROVE\b|\bAPPROVED\b)', re.IGNORECASE)
 
 CTX = '''fragment Ctx on StatusCheckRollupContext { __typename
   ... on CheckRun { name status conclusion startedAt completedAt detailsUrl
@@ -81,13 +84,18 @@ def build_query(repos, merged_since: Dict[str, float]) -> str:
                 f'pullRequest {{ number title url headRefName }} }} }} }}')
         rollup = ('statusCheckRollup { state }' if r.mode == 'native_mq' else
                   f'statusCheckRollup {{ state contexts(first: {MAX_CONTEXTS}) {{ nodes {{ ...Ctx }} }} }}')
-        body = ' body' if r.mode in ('auto', 'merge_train') else ''
+        extra_pr = (
+            ' body mergeable mergeStateStatus reviewDecision'
+            ' reviews(last: 10) { nodes { state body submittedAt commit { oid } } }'
+            ' comments(last: 10) { nodes { body createdAt } }'
+            if r.mode != 'native_mq' else ''
+        )
         # Train PRs are the newest open PRs: oldest-first would hide them once a repo has more than MAX_OPEN open.
         order = 'DESC' if r.mode in ('auto', 'merge_train') else 'ASC'
         fields.append(
             f'open: pullRequests(states: OPEN, baseRefName: {_q(r.branch)}, first: {MAX_OPEN}, '
             f'orderBy: {{field: CREATED_AT, direction: {order}}}) {{ totalCount nodes {{ number title url isDraft headRefName '
-            f'createdAt{body} autoMergeRequest {{ enabledAt }} commits(last: 1) {{ nodes {{ commit {{ oid {rollup} }} }} }} }} }}')
+            f'createdAt{extra_pr} autoMergeRequest {{ enabledAt }} commits(last: 1) {{ nodes {{ commit {{ oid committedDate {rollup} }} }} }} }} }}')
         parts.append(f'r{i}: repository(owner: {_q(r.owner)}, name: {_q(r.name)}) {{ {" ".join(fields)} }}')
         since = iso(merged_since.get(r.repo, 0) or 0)
         q = f'repo:{r.repo} is:pr is:merged base:{r.branch} merged:>={since}'
@@ -172,6 +180,107 @@ def _pr_checks(pr):
     return commit.get('oid'), parse_checks(commit.get('statusCheckRollup'))
 
 
+def _pr_head_committed_at(pr) -> Optional[float]:
+    commits = ((pr.get('commits') or {}).get('nodes')) or []
+    commit = (commits[-1] or {}).get('commit') if commits else None
+    return parse_ts((commit or {}).get('committedDate'))
+
+
+def _latest_review_signal(pr, head_sha: Optional[str], committed_at: Optional[float]):
+    """Return ('revise'|'approve'|'stale_revise'|None, reason) from reviews and PR comments."""
+    short = (head_sha or '')[:7]
+    current_events = []
+    stale_revise = False
+    for rev in ((pr.get('reviews') or {}).get('nodes') or []):
+        if not isinstance(rev, dict):
+            continue
+        rstate = (rev.get('state') or '').upper()
+        rbody = rev.get('body') or ''
+        ts = parse_ts(rev.get('submittedAt')) or 0.0
+        rev_oid = (rev.get('commit') or {}).get('oid')
+        is_current = (
+            (head_sha and rev_oid == head_sha)
+            or (not rev_oid and committed_at is not None and ts >= committed_at)
+        )
+        if rstate == 'CHANGES_REQUESTED' or _REVISE_RE.search(rbody):
+            if is_current:
+                current_events.append((ts, 'revise'))
+            elif head_sha:
+                stale_revise = True
+        elif rstate == 'APPROVED' or _APPROVE_RE.search(rbody):
+            if is_current:
+                current_events.append((ts, 'approve'))
+    for c in ((pr.get('comments') or {}).get('nodes') or []):
+        if not isinstance(c, dict):
+            continue
+        cbody = c.get('body') or ''
+        ts = parse_ts(c.get('createdAt')) or 0.0
+        mentions_head = bool(short and short in cbody)
+        is_current = mentions_head or (committed_at is not None and ts >= committed_at)
+        if _REVISE_RE.search(cbody):
+            if is_current:
+                current_events.append((ts, 'revise'))
+            elif head_sha:
+                stale_revise = True
+        elif _APPROVE_RE.search(cbody) and is_current:
+            current_events.append((ts, 'approve'))
+    if current_events:
+        current_events.sort(key=lambda x: x[0])
+        kind = current_events[-1][1]
+        if kind == 'revise':
+            return 'revise', f'changes requested on {short}' if short else 'changes requested'
+        return 'approve', None
+    if stale_revise:
+        return 'stale_revise', f'awaiting re-review on {short}' if short else 'awaiting re-review'
+    return None, None
+
+
+def _pr_queue_gate(pr, head_sha: Optional[str], checks: Dict, required_contexts: tuple) -> tuple[str, Optional[str]]:
+    """Combine CI rollup with mergeability, explicit holds, review verdicts, and required contexts."""
+    base = rollup_state(checks)
+    if base == 'UNMERGEABLE':
+        return 'UNMERGEABLE', None
+    mergeable = (pr.get('mergeable') or '').upper()
+    merge_state = (pr.get('mergeStateStatus') or '').upper()
+    if mergeable == 'CONFLICTING' or merge_state == 'DIRTY':
+        return 'UNMERGEABLE', 'merge conflict'
+    if (pr.get('reviewDecision') or '').upper() == 'CHANGES_REQUESTED':
+        return 'UNMERGEABLE', 'changes requested'
+    if _HOLD_BODY_RE.search(pr.get('body') or ''):
+        return 'UNMERGEABLE', 'PR marked DO NOT MERGE'
+    sig, sig_reason = _latest_review_signal(pr, head_sha, _pr_head_committed_at(pr))
+    if sig == 'revise':
+        return 'UNMERGEABLE', sig_reason
+    if base == 'AWAITING_CHECKS':
+        return 'AWAITING_CHECKS', None
+    ctx_map = {c.get('name'): c for c in (checks.get('all') or []) if c.get('name')}
+    missing_or_pending = None
+    for req in required_contexts:
+        c = ctx_map.get(req)
+        if not c:
+            missing_or_pending = missing_or_pending or f'needs {req}'
+            continue
+        concl = (c.get('conclusion') or '').upper()
+        if c.get('status') != 'completed' or concl in ('PENDING', 'EXPECTED', ''):
+            missing_or_pending = missing_or_pending or f'pending {req}'
+            continue
+        if concl in FAILED:
+            return 'UNMERGEABLE', f'{req} failed'
+    if sig == 'stale_revise':
+        return 'AWAITING_REVIEW', sig_reason
+    if missing_or_pending:
+        return 'AWAITING_REVIEW', missing_or_pending
+    if (pr.get('reviewDecision') or '').upper() == 'REVIEW_REQUIRED':
+        return 'AWAITING_REVIEW', 'review required'
+    if base != 'MERGEABLE':
+        return base, None
+    if merge_state == 'BEHIND':
+        return 'QUEUED', 'branch behind base'
+    if merge_state == 'BLOCKED':
+        return 'UNMERGEABLE', 'blocked by branch protection'
+    return 'MERGEABLE', None
+
+
 def entries_for(r, mode, node, now) -> List[Dict]:
     node = node or {}
     out = []
@@ -205,8 +314,12 @@ def entries_for(r, mode, node, now) -> List[Dict]:
         if not auto and (created is None or now - created > max_age):
             continue
         sha, checks = _pr_checks(p)
-        out.append(_entry(p.get('number'), p.get('title'), p.get('url'), p.get('headRefName'), sha, rollup_state(checks),
-                          parse_ts(auto) or created, checks, now, position=0, alarm=bool(auto)))
+        state, hold_reason = _pr_queue_gate(p, sha, checks, r.required_contexts)
+        e = _entry(p.get('number'), p.get('title'), p.get('url'), p.get('headRefName'), sha, state,
+                   parse_ts(auto) or created, checks, now, position=0, alarm=bool(auto))
+        if hold_reason:
+            e['hold_reason'] = hold_reason
+        out.append(e)
     out.sort(key=lambda e: e['enqueued_at'] or now)
     for i, e in enumerate(out):
         e['position'] = i + 1

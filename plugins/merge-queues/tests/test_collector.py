@@ -220,3 +220,51 @@ def test_token_source_env_and_gh(monkeypatch):
     monkeypatch.setattr(github.shutil, 'which', lambda _: None)
     with pytest.raises(github.GitHubError):
         github.TokenSource(env={})()
+
+
+def test_pr_queue_surfaces_review_and_hold_gates():
+    def status_ctx(name, state='SUCCESS'):
+        return {'__typename': 'StatusContext', 'context': name, 'state': state, 'createdAt': collector.iso(NOW - 30)}
+
+    def full_pr(num, *, body='', mergeable='MERGEABLE', merge_state='CLEAN', review_decision='APPROVED',
+                reviews=(), comments=(), committed_at=NOW - 100, contexts=()):
+        p = pr(num, NOW - 600, auto=NOW - 300, roll=rollup('SUCCESS', *contexts), body=body)
+        p['mergeable'] = mergeable
+        p['mergeStateStatus'] = merge_state
+        p['reviewDecision'] = review_decision
+        p['reviews'] = {'nodes': list(reviews)}
+        p['comments'] = {'nodes': list(comments)}
+        p['commits']['nodes'][0]['commit']['committedDate'] = collector.iso(committed_at)
+        return p
+
+    prs = [
+        # 1. Explicit DO NOT MERGE in PR body -> blocked
+        full_pr(1, body='DO NOT MERGE yet: companion daemon failed'),
+        # 2. Current-head agent VERDICT: REVISE comment -> blocked
+        full_pr(2, comments=[{'body': 'VERDICT: REVISE on sha2', 'createdAt': collector.iso(NOW - 50)}]),
+        # 3. Stale REQUEST CHANGES on older commit -> awaiting re-review
+        full_pr(3, reviews=[{'state': 'COMMENTED', 'body': 'REQUEST CHANGES', 'submittedAt': collector.iso(NOW - 200),
+                             'commit': {'oid': 'oldsha'}}]),
+        # 4. Green CI but missing required StatusContext -> awaiting review
+        full_pr(4, review_decision=None),
+        # 5. Green CI + required StatusContext SUCCESS -> mergeable
+        full_pr(5, contexts=[status_ctx('antigravity/reviewed-merge', 'SUCCESS')]),
+        # 6. Merge conflict -> blocked
+        full_pr(6, mergeable='CONFLICTING', merge_state='DIRTY',
+                contexts=[status_ctx('antigravity/reviewed-merge', 'SUCCESS')]),
+    ]
+    t = FakeTransport(graphql={'r0': repo_node(mq=False, open_prs=prs)},
+                      rest={'/repos/acme/widgets/actions/runs': {'workflow_runs': []}})
+    col, _ = make(t)
+    c = cfg({'repo': 'acme/widgets', 'mode': 'pr_queue', 'required_contexts': ['antigravity/reviewed-merge']})
+    r = col.collect(c)['repos'][0]
+    by_num = {e['number']: e for e in r['entries']}
+    assert by_num[1]['state'] == 'UNMERGEABLE' and by_num[1]['hold_reason'] == 'PR marked DO NOT MERGE'
+    assert by_num[2]['state'] == 'UNMERGEABLE' and 'changes requested' in by_num[2]['hold_reason']
+    assert by_num[3]['state'] == 'AWAITING_REVIEW' and 'awaiting re-review' in by_num[3]['hold_reason']
+    assert by_num[4]['state'] == 'AWAITING_REVIEW' and by_num[4]['hold_reason'] == 'needs antigravity/reviewed-merge'
+    assert by_num[5]['state'] == 'MERGEABLE' and by_num[5].get('hold_reason') is None
+    assert by_num[6]['state'] == 'UNMERGEABLE' and by_num[6]['hold_reason'] == 'merge conflict'
+
+    with pytest.raises(config.ConfigError):
+        cfg({'repo': 'acme/widgets', 'required_contexts': 'not-a-list'})

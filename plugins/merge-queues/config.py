@@ -30,7 +30,7 @@ import os
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import List, Optional
+from typing import List, Optional, Tuple
 
 MODES = ('auto', 'native_mq', 'merge_train', 'pr_queue')
 REPO_RE = re.compile(r'^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})/[A-Za-z0-9._-]{1,100}$')
@@ -54,6 +54,7 @@ class RepoConfig:
     pr_queue_max_age_hours: float = 48.0
     train_comment_marker: Optional[str] = None
     train_bot_login: Optional[str] = None
+    required_contexts: Tuple[str, ...] = ()
 
     @property
     def owner(self) -> str:
@@ -135,10 +136,15 @@ def _repo(entry) -> RepoConfig:
         raise ConfigError('invalid train_comment_marker')
     if bot is not None and (not isinstance(bot, str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,100}(?:\[bot\])?', bot)):
         raise ConfigError('invalid train_bot_login')
+    raw_req = entry.get('required_contexts') or []
+    if not isinstance(raw_req, list) or len(raw_req) > 20 or any(
+            not isinstance(x, str) or not x.strip() or len(x.strip()) > 200 for x in raw_req):
+        raise ConfigError(f'invalid required_contexts for {repo}')
+    req_ctx = tuple(dict.fromkeys(x.strip() for x in raw_req))
     return RepoConfig(repo=repo, branch=branch, mode=mode, train_branch_prefix=prefix,
                       train_comment_marker=marker, train_bot_login=bot,
                       main_health_workflow=wf or None, local_train_dir=train_dir,
-                      pr_queue_max_age_hours=float(age))
+                      pr_queue_max_age_hours=float(age), required_contexts=req_ctx)
 
 
 def _load_yaml(text: str):

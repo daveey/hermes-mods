@@ -146,6 +146,7 @@ test('compactPips merges large state buckets into bounded count pips and renders
 
 test('pip states', () => {
   assert.equal(P.pipState({ state: 'MERGEABLE' }), 'mergeable')
+  assert.equal(P.pipState({ state: 'AWAITING_REVIEW' }), 'review')
   assert.equal(P.pipState({ state: 'QUEUED' }), 'queued')
   assert.equal(P.pipState({ state: 'UNMERGEABLE' }), 'blocked')
   assert.equal(P.pipState({ state: 'AWAITING_CHECKS', stalled: true }), 'stalled')
@@ -325,4 +326,29 @@ test('open panel stays open when focus moves elsewhere or the status bar remount
   assert.ok(!isOpen(), 'Escape closes the panel')
   await ui.close()
   outside.remove()
+})
+
+test('panel renders needs review state and hold_reason distinctly from mergeable', async () => {
+  const s = status({
+    repos: [{
+      repo: 'acme/widgets', branch: 'main', mode: 'pr_queue', depth: 2, severity: 'blocked',
+      entries: [
+        entry({ number: 153, state: 'UNMERGEABLE', hold_reason: 'changes requested on 049da11', slowest: null, segments: null }),
+        entry({ number: 157, state: 'AWAITING_REVIEW', hold_reason: 'needs antigravity/reviewed-merge', slowest: null, segments: null })
+      ]
+    }]
+  })
+  const ui = await mount(React.createElement(P.Panel, {
+    v: { status: s }, range: '24h', setRange: () => {}, nowMs: NOW, expanded: {}, setExpanded: () => {}
+  }))
+  try {
+    const txt = ui.container.textContent
+    assert.ok(txt.includes('1 blocked'))
+    assert.ok(txt.includes('1 needs review'))
+    assert.ok(txt.includes('changes requested on 049da11'))
+    assert.ok(txt.includes('needs antigravity/reviewed-merge'))
+    assert.ok(ui.container.querySelector('.hermes-mq-state.is-review'))
+    assert.ok(ui.container.querySelector('.hermes-mq-check.is-review'))
+    assert.ok(ui.container.querySelector('.hermes-mq-check.is-failed'))
+  } finally { await ui.close() }
 })

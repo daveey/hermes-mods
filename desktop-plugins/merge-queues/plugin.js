@@ -29,7 +29,7 @@ export const REQUEST_TIMEOUT_MS = 8000
 export const STALE_MS = 120000
 export const RANGES = ['6h', '24h', '7d']
 export const MAX_PIPS = 6
-export const PIP_ORDER = ['blocked', 'stalled', 'checks', 'mergeable', 'queued']
+export const PIP_ORDER = ['blocked', 'stalled', 'checks', 'review', 'mergeable', 'queued']
 const QUERY_KEY = ['merge-queues', 'status']
 const text = (v, n = 300) => String(v ?? '').slice(0, n)
 
@@ -197,6 +197,7 @@ export function liveWait(entry, nowMs) {
 export function pipState(e) {
   if (e.stalled) return 'stalled'
   if (e.state === 'UNMERGEABLE' || e.state === 'LOCKED' || e.slowest?.phase === 'failed') return 'blocked'
+  if (e.state === 'AWAITING_REVIEW') return 'review'
   if (e.state === 'MERGEABLE') return 'mergeable'
   if (e.state === 'AWAITING_CHECKS') return 'checks'
   return 'queued'
@@ -208,6 +209,7 @@ export function stateLabel(state, hasTrain = false) {
   if (state === 'blocked') return hasTrain ? 'held' : 'blocked'
   if (state === 'stalled') return 'stalled'
   if (state === 'checks') return hasTrain ? 'testing' : 'checks'
+  if (state === 'review') return 'needs review'
   if (state === 'mergeable') return 'ready'
   return 'waiting'
 }
@@ -420,7 +422,7 @@ function Segments({ e, maxS }) {
     h('span', { className: seg.failed ? 'is-fail' : 'is-run', style: { width: pct(seg.run_s) } }))
 }
 
-const STATE_WORD = { MERGEABLE: 'mergeable', AWAITING_CHECKS: 'checks', QUEUED: 'queued', UNMERGEABLE: 'blocked', LOCKED: 'locked' }
+const STATE_WORD = { MERGEABLE: 'mergeable', AWAITING_CHECKS: 'checks', AWAITING_REVIEW: 'needs review', QUEUED: 'queued', UNMERGEABLE: 'blocked', LOCKED: 'locked' }
 
 function EntryRow({ e, nowMs, maxS, muted = false }) {
   const wait = liveWait(e, nowMs)
@@ -436,7 +438,7 @@ function EntryRow({ e, nowMs, maxS, muted = false }) {
     h('span', { className: `hermes-mq-state is-${st}` }, e.train_state || (e.stalled ? 'stalled' : STATE_WORD[e.state] || text(e.state, 20).toLowerCase())),
     h('span', { className: `hermes-mq-wait ${e.alarm === false ? '' : waitTone(wait)}` }, fmtDur(wait)),
     e.train_state ? h('span', { className: 'hermes-mq-position-text', ...tip(e.position_text) }, text(e.position_text, 100)) : h(Segments, { e, maxS }),
-    e.hold_reason ? h('div', { className: 'hermes-mq-check is-failed' }, text(e.hold_reason, 300)) : null,
+    e.hold_reason ? h('div', { className: `hermes-mq-check ${st === 'review' ? 'is-review' : 'is-failed'}` }, text(e.hold_reason, 300)) : null,
     line ? h('div', { className: `hermes-mq-check is-${e.slowest.phase}` },
       h(Ext, { url: e.slowest.url, label: `Open check ${e.slowest.name}` }, `${line} ↗`)) : null)
 }
@@ -466,7 +468,7 @@ function WaitingRow({ e, nowMs }) {
       e.number ? h(Ext, { url: e.url, className: 'hermes-mq-link hermes-mq-prnum', label: `Open PR ${e.number}` }, `#${e.number}`) : null,
       h('span', { className: 'hermes-mq-prtitle', ...tip(e.title) }, text(e.title, 110))),
     h('span', { className: `hermes-mq-wait ${e.alarm === false ? '' : waitTone(wait)}` }, fmtDur(wait)),
-    e.hold_reason ? h('div', { className: 'hermes-mq-check is-failed' }, text(e.hold_reason, 300)) : null,
+    e.hold_reason ? h('div', { className: `hermes-mq-check ${st === 'review' ? 'is-review' : 'is-failed'}` }, text(e.hold_reason, 300)) : null,
     line ? h('div', { className: `hermes-mq-check is-${e.slowest.phase}` },
       h(Ext, { url: e.slowest.url, label: `Open check ${e.slowest.name}` }, `${line} ↗`)) : null)
 }
@@ -737,12 +739,13 @@ export const CSS = `
 .hermes-mq-chip-wait{font-variant-numeric:tabular-nums}
 .hermes-mq-pips{display:inline-flex;gap:2.5px;align-items:center;max-width:110px}
 .hermes-mq-pip{display:inline-block;width:4.5px;height:4.5px;border-radius:1.5px;background:#6b6b74;flex-shrink:0}
-.hermes-mq-pip.is-mergeable{background:#3fb950}.hermes-mq-pip.is-checks{background:#58a6ff}.hermes-mq-pip.is-queued{background:#8b8b94}
+.hermes-mq-pip.is-mergeable{background:#3fb950}.hermes-mq-pip.is-checks{background:#58a6ff}.hermes-mq-pip.is-review{background:#d29922}.hermes-mq-pip.is-queued{background:#8b8b94}
 .hermes-mq-pip.is-blocked{background:#f85149}.hermes-mq-pip.is-stalled{background:#d29922}
 .hermes-mq-pip-count{display:inline-flex;align-items:center;justify-content:center;min-width:15px;height:13px;padding:0 4px;border-radius:3px;font-size:9px;font-weight:700;line-height:1;font-variant-numeric:tabular-nums;border:1px solid transparent;flex-shrink:0}
 .hermes-mq-pip-count.is-blocked{background:rgba(248,81,73,.22);border-color:rgba(248,81,73,.45);color:#ff7b72}
 .hermes-mq-pip-count.is-stalled{background:rgba(210,153,34,.22);border-color:rgba(210,153,34,.45);color:#e3b341}
 .hermes-mq-pip-count.is-checks{background:rgba(88,166,255,.22);border-color:rgba(88,166,255,.45);color:#79c0ff}
+.hermes-mq-pip-count.is-review{background:rgba(210,153,34,.22);border-color:rgba(210,153,34,.45);color:#e3b341}
 .hermes-mq-pip-count.is-mergeable{background:rgba(63,185,80,.22);border-color:rgba(63,185,80,.45);color:#56d364}
 .hermes-mq-pip-count.is-queued{background:rgba(139,139,148,.22);border-color:rgba(139,139,148,.38);color:#c9c9d1}
 .hermes-mq-popover{font-size:12px;padding:12px 14px;color:var(--ui-text-primary,inherit)}
@@ -799,6 +802,7 @@ export const CSS = `
 .hermes-mq-badge.is-blocked{background:rgba(248,81,73,.16);color:#ff7b72}
 .hermes-mq-badge.is-stalled{background:rgba(210,153,34,.16);color:#e3b341}
 .hermes-mq-badge.is-checks{background:rgba(88,166,255,.16);color:#79c0ff}
+.hermes-mq-badge.is-review{background:rgba(210,153,34,.16);color:#e3b341}
 .hermes-mq-badge.is-mergeable{background:rgba(63,185,80,.16);color:#56d364}
 .hermes-mq-badge.is-queued{background:rgba(139,139,148,.16);color:#b4b4be}
 .hermes-mq-oldest{font-size:11px;color:var(--ui-text-secondary);white-space:nowrap;font-variant-numeric:tabular-nums}
@@ -806,7 +810,7 @@ export const CSS = `
 .hermes-mq-error{font-size:11px;color:#f85149;padding:2px 0 2px 18px}
 .hermes-mq-clear{font-size:11px;color:var(--ui-text-tertiary);padding:2px 0 2px 18px}
 .hermes-mq-entries{display:flex;flex-direction:column;gap:2px}
-.hermes-mq-entry{display:grid;grid-template-columns:72px minmax(0,1fr) 66px 58px 136px;align-items:center;gap:7px;padding:3.5px 6px;border-radius:5px}
+.hermes-mq-entry{display:grid;grid-template-columns:72px minmax(0,1fr) 78px 58px 136px;align-items:center;gap:7px;padding:3.5px 6px;border-radius:5px}
 .hermes-mq-entry-compact{grid-template-columns:76px minmax(0,1fr) 58px}
 .hermes-mq-entry:hover{background:rgba(255,255,255,.035)}
 .hermes-mq-entry.is-muted{opacity:.88}
@@ -819,6 +823,7 @@ export const CSS = `
 .hermes-mq-state{font-size:10px;font-weight:600;padding:1.5px 6px;border-radius:9px;text-align:center;white-space:nowrap}
 .hermes-mq-state.is-mergeable{background:rgba(63,185,80,.16);color:#56d364}
 .hermes-mq-state.is-checks{background:rgba(88,166,255,.16);color:#79c0ff}
+.hermes-mq-state.is-review{background:rgba(210,153,34,.16);color:#e3b341}
 .hermes-mq-state.is-queued{background:rgba(139,139,148,.15);color:#a9a9b2}
 .hermes-mq-state.is-blocked{background:rgba(248,81,73,.16);color:#ff7b72}
 .hermes-mq-state.is-stalled{background:rgba(210,153,34,.16);color:#e3b341}
@@ -832,8 +837,10 @@ export const CSS = `
 .hermes-mq-bar.is-queued>span{background:#6b6b74;opacity:.4}
 .hermes-mq-bar.is-blocked>span{background:#f85149;opacity:.5}
 .hermes-mq-bar.is-checks>span,.hermes-mq-bar.is-mergeable>span,.hermes-mq-bar.is-stalled>span{background:#58a6ff;opacity:.35}
+.hermes-mq-bar.is-review>span{background:#d29922;opacity:.4}
 .hermes-mq-check{grid-column:2 / -1;font-size:11px;color:var(--ui-text-tertiary);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .hermes-mq-check.is-failed{color:#ff7b72}
+.hermes-mq-check.is-review{color:#e3b341}
 .hermes-mq-testing{padding-top:4px;border-top:1px solid rgba(255,255,255,.06);display:flex;flex-direction:column;gap:2px}
 .hermes-mq-subsection{font-size:10px;font-weight:600;text-transform:uppercase;letter-spacing:.06em;color:var(--ui-text-tertiary);padding:0 6px 2px}
 .hermes-mq-waiting{border:1px solid rgba(255,255,255,.08);border-radius:6px;background:rgba(255,255,255,.02);overflow:hidden}
