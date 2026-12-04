@@ -315,3 +315,59 @@ def test_cross_session_dependency_progress_updates_momentum_last_progress_at():
     m2 = model.reduce_panel(b, now=NOW, wire=True)
     ph2 = model.panel_health(b, m2)
     assert ph2['momentum']['last_progress_at'] == NOW - 15
+
+
+def test_cross_session_dependency_iso_timestamps_and_coordinate_isolation():
+    from datetime import datetime, timezone
+    iso_run = datetime.fromtimestamp(NOW - 20, tz=timezone.utc).isoformat()
+    iso_old_done = datetime.fromtimestamp(NOW - 500, tz=timezone.utc).isoformat()
+    b = _bundle(
+        [{
+            'id': 't_child_iso',
+            'title': 'Waiting on ISO dep',
+            'status': 'blocked',
+            'block_kind': 'dependency',
+            'blocked_at': NOW - 7200,
+        }],
+        done=[{'id': 't_done_old', 'title': 'Old', 'status': 'done', 'completed_at': NOW - 3600}],
+        cards={
+            't_child_iso': {
+                'board': 'default',
+                'detail': {
+                    'source': 'aurora',
+                    'task': {'id': 't_child_iso', 'status': 'blocked', 'block_kind': 'dependency'},
+                    'links': {'parents': ['t_dep_iso'], 'children': []},
+                    'events': [],
+                },
+            },
+            't_dep_iso': {
+                'board': 'default',
+                'detail': {
+                    'source': 'aurora',
+                    'task': {
+                        'id': 't_dep_iso',
+                        'title': 'Upstream ISO task',
+                        'status': 'running',
+                        'activity_at': 'not-a-timestamp',
+                        'current_run_started_at': iso_run,
+                    },
+                    'links': {'parents': [], 'children': ['t_child_iso']},
+                    'runs': [{'id': 'r_iso', 'ended_at': iso_old_done}],
+                    'events': [],
+                },
+            },
+        },
+    )
+    m = model.reduce_panel(b, now=NOW, wire=True)
+    ph = model.panel_health(b, m)
+    assert ph['momentum']['last_progress_at'] == NOW - 20
+
+    # Foreign board record on same gateway must not leak timestamps into momentum
+    b['cards']['t_dep_iso']['board'] = 'other-board'
+    b['cards']['t_dep_iso']['detail']['task']['board'] = 'other-board'
+    b['cards']['t_child_iso']['detail']['link_tasks'] = [
+        {'id': 't_dep_iso', 'title': 'Listed dep', 'status': 'running', 'board': 'default', 'profile': 'default'},
+    ]
+    m_foreign = model.reduce_panel(b, now=NOW, wire=True)
+    ph_foreign = model.panel_health(b, m_foreign)
+    assert ph_foreign['momentum']['last_progress_at'] == NOW - 3600

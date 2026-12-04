@@ -756,6 +756,15 @@ def row_health(row, view, bundle, section):
     }
 
 
+def _first_epoch(*values):
+    """Return the first valid finite positive epoch (normalizing ms) from numeric or ISO 8601 values."""
+    for value in values:
+        ts = _epoch(value)
+        if ts is not None:
+            return ts / 1000 if ts > 1e11 else ts
+    return 0
+
+
 def _dependency_progress_timestamps(v, rows_by_key, bundle):
     """Collect real execution/escalation timestamps from a waiting card's upstream CARD dependency."""
     b = obj(v.get('blocker'))
@@ -765,28 +774,36 @@ def _dependency_progress_timestamps(v, rows_by_key, bundle):
     dep_id = card_ref.get('id')
     if not dep_id:
         return []
-    rec = owned_card({'id': dep_id, 'gateway': card_ref.get('gateway')}, bundle)
+    rec = owned_card(
+        {
+            'id': dep_id,
+            'gateway': card_ref.get('gateway'),
+            'board': card_ref.get('board'),
+            'profile': card_ref.get('profile'),
+        },
+        bundle,
+    )
     detail = obj(rec.get('detail'))
     task = obj(detail.get('task'))
     if not task:
         return []
     out = []
     if task.get('status') == 'running':
-        ts = seconds(task.get('activity_at') or task.get('current_run_started_at') or task.get('updated_at'))
+        ts = _first_epoch(task.get('activity_at'), task.get('current_run_started_at'), task.get('updated_at'))
         if ts > 0:
             out.append(ts)
     elif task.get('status') == 'blocked' and (
         task.get('red') is True or task.get('block_kind') in ('human', 'needs_input')
     ):
-        ts = seconds(task.get('blocked_at') or task.get('updated_at'))
+        ts = _first_epoch(task.get('blocked_at'), task.get('updated_at'))
         if ts > 0:
             out.append(ts)
-    ts_done = seconds(task.get('completed_at'))
+    ts_done = _first_epoch(task.get('completed_at'))
     if ts_done > 0:
         out.append(ts_done)
     for run in detail.get('runs') or []:
         if isinstance(run, dict):
-            ts_run = seconds(run.get('ended_at') or run.get('started_at'))
+            ts_run = _first_epoch(run.get('ended_at'), run.get('started_at'))
             if ts_run > 0:
                 out.append(ts_run)
     return out
