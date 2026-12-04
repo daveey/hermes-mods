@@ -433,12 +433,24 @@ function Segments({ e, maxS }) {
 
 const STATE_WORD = { MERGEABLE: 'mergeable', AWAITING_CHECKS: 'checks', AWAITING_REVIEW: 'needs review', QUEUED: 'queued', UNMERGEABLE: 'blocked', LOCKED: 'locked' }
 
+function entryPos(e) {
+  return e.lane_position != null ? `${e.lane || ''} #${e.lane_position}`.trim() : e.train_state ? (e.lane || '—') : `#${e.position}`
+}
+
+function EntrySublines({ e, st }) {
+  const line = checkLine(e)
+  return [
+    e.hold_reason ? h('div', { key: 'hold', className: `hermes-mq-check ${st === 'review' ? 'is-review' : 'is-failed'}` }, text(e.hold_reason, 300)) : null,
+    line ? h('div', { key: 'chk', className: `hermes-mq-check is-${e.slowest.phase}` },
+      h(Ext, { url: e.slowest.url, label: `Open check ${e.slowest.name}` }, `${line} ↗`)) : null
+  ]
+}
+
 function EntryRow({ e, nowMs, maxS, muted = false }) {
   const wait = liveWait(e, nowMs)
-  const line = checkLine(e)
   const st = pipState(e)
   return h('div', { className: `hermes-mq-entry${muted ? ' is-muted' : ''}`, 'data-entry': e.number ?? '', 'data-state': st },
-    h('span', { className: 'hermes-mq-pos' }, e.lane_position != null ? `${e.lane || ''} #${e.lane_position}`.trim() : e.train_state ? (e.lane || '—') : `#${e.position}`),
+    h('span', { className: 'hermes-mq-pos' }, entryPos(e)),
     h('span', { className: 'hermes-mq-pr' },
       e.number ? h(Ext, { url: e.url, className: 'hermes-mq-link hermes-mq-prnum', label: `Open PR ${e.number}` }, `#${e.number}`) : null,
       h('span', { className: 'hermes-mq-prtitle', ...tip(e.title) }, text(e.title, 70)),
@@ -447,9 +459,7 @@ function EntryRow({ e, nowMs, maxS, muted = false }) {
     h('span', { className: `hermes-mq-state is-${st}` }, e.train_state || (e.stalled ? 'stalled' : STATE_WORD[e.state] || text(e.state, 20).toLowerCase())),
     h('span', { className: `hermes-mq-wait ${e.alarm === false ? '' : waitTone(wait)}` }, fmtDur(wait)),
     e.train_state ? h('span', { className: 'hermes-mq-position-text', ...tip(e.position_text) }, text(e.position_text, 100)) : h(Segments, { e, maxS }),
-    e.hold_reason ? h('div', { className: `hermes-mq-check ${st === 'review' ? 'is-review' : 'is-failed'}` }, text(e.hold_reason, 300)) : null,
-    line ? h('div', { className: `hermes-mq-check is-${e.slowest.phase}` },
-      h(Ext, { url: e.slowest.url, label: `Open check ${e.slowest.name}` }, `${line} ↗`)) : null)
+    ...EntrySublines({ e, st }))
 }
 
 function waitingMetaText(sum) {
@@ -469,18 +479,14 @@ function waitingMetaText(sum) {
 
 function WaitingRow({ e, nowMs }) {
   const wait = liveWait(e, nowMs)
-  const line = checkLine(e)
   const st = pipState(e)
-  const pos = e.lane_position != null ? `${e.lane || ''} #${e.lane_position}`.trim() : e.train_state ? (e.lane || '—') : `#${e.position}`
   return h('div', { className: 'hermes-mq-entry hermes-mq-entry-compact is-muted', 'data-entry': e.number ?? '', 'data-state': 'queued' },
-    h('span', { className: 'hermes-mq-pos', ...tip(e.position_text) }, pos),
+    h('span', { className: 'hermes-mq-pos', ...tip(e.position_text) }, entryPos(e)),
     h('span', { className: 'hermes-mq-pr' },
       e.number ? h(Ext, { url: e.url, className: 'hermes-mq-link hermes-mq-prnum', label: `Open PR ${e.number}` }, `#${e.number}`) : null,
       h('span', { className: 'hermes-mq-prtitle', ...tip(e.title) }, text(e.title, 110))),
     h('span', { className: `hermes-mq-wait ${e.alarm === false ? '' : waitTone(wait)}` }, fmtDur(wait)),
-    e.hold_reason ? h('div', { className: `hermes-mq-check ${st === 'review' ? 'is-review' : 'is-failed'}` }, text(e.hold_reason, 300)) : null,
-    line ? h('div', { className: `hermes-mq-check is-${e.slowest.phase}` },
-      h(Ext, { url: e.slowest.url, label: `Open check ${e.slowest.name}` }, `${line} ↗`)) : null)
+    ...EntrySublines({ e, st }))
 }
 
 function WaitingGroup({ repo, sum, nowMs, open, onToggle }) {

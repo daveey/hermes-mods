@@ -14,6 +14,8 @@ repos:
     train_comment_marker: queue-status     # optional: paired with train_bot_login
     train_bot_login: queue-bot[bot]
     pr_queue_max_age_hours: 48  # pr_queue: non-auto-merge PRs older than this are not "queued"
+    required_contexts:          # optional (pr_queue/auto): status/check names required before MERGEABLE
+      - antigravity/reviewed-merge
 poll_interval_active_s: 45
 poll_interval_idle_s: 90
 warn_wait_minutes: 30
@@ -141,6 +143,8 @@ def _repo(entry) -> RepoConfig:
             not isinstance(x, str) or not x.strip() or len(x.strip()) > 200 for x in raw_req):
         raise ConfigError(f'invalid required_contexts for {repo}')
     req_ctx = tuple(dict.fromkeys(x.strip() for x in raw_req))
+    if req_ctx and mode == 'native_mq':
+        raise ConfigError(f'required_contexts is not supported with mode=native_mq for {repo}')
     return RepoConfig(repo=repo, branch=branch, mode=mode, train_branch_prefix=prefix,
                       train_comment_marker=marker, train_bot_login=bot,
                       main_health_workflow=wf or None, local_train_dir=train_dir,
