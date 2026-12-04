@@ -2808,13 +2808,21 @@ export function createStore(ctx) {
           if (wasIdle && r.running && !discussPollTimers.has(sk)) {
             shouldAttachRunning = true
           }
+          // Guard against a stale post-message.complete refresh clobbering a freshly-streamed reply
+          // when the server hasn't persisted the new assistant turn yet.
+          const prevAsstCount = Number(prev.totalAssistantCount) || 0
+          const isStaleBehindStream =
+            !prev.running &&
+            Array.isArray(prev.messages) &&
+            prev.messages.length > 0 &&
+            wm.count < prevAsstCount
           return {
             sessionId: sid,
             loaded: true,
             loading: false,
-            totalAssistantCount: wm.count,
-            lastAssistantId: wm.lastId,
-            messages: prev.running ? prev.messages : serverMsgs,
+            totalAssistantCount: isStaleBehindStream ? prevAsstCount : wm.count,
+            lastAssistantId: isStaleBehindStream ? prev.lastAssistantId : wm.lastId,
+            messages: (prev.running || isStaleBehindStream) ? prev.messages : serverMsgs,
             running: prev.running ? true : Boolean(r.running)
           }
         })

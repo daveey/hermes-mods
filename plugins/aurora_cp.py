@@ -638,14 +638,19 @@ def session_messages(
     session_id: str,
     *,
     limit: int = 40,
+    order: str = "latest",
+    visible_only: bool = False,
     timeout: float = 5.0,
 ) -> list[dict[str, Any]]:
     """Fetch session messages from ``GET /v1/sessions/<id>/messages``."""
+    params: dict[str, Any] = {"limit": int(limit), "order": order}
+    if visible_only:
+        params["visible_only"] = "true"
     resp = get(
         base_url,
         token,
         f"/v1/sessions/{session_id}/messages",
-        params={"limit": int(limit)},
+        params=params,
         timeout=timeout,
     )
     return [m for m in (resp.get("messages") or []) if isinstance(m, dict)]
