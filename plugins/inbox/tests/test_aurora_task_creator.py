@@ -251,3 +251,24 @@ def test_client_constructor_failure_fails_closed_without_sqlite(monkeypatch):
     with pytest.raises(store.TaskError, match="Aurora Kanban client setup failed"):
         make(idempotency_key="k1")
     assert local == []
+
+
+def test_missing_aurora_cp_file_falls_back_cleanly_without_file_not_found(tmp_path, monkeypatch):
+    """P1 regression: absent sibling aurora_cp.py must return None from _aurora_guard without raising FileNotFoundError."""
+    monkeypatch.delenv("HERMES_AURORA_KANBAN", raising=False)
+    monkeypatch.delenv("HERMES_AURORA_PRIMARY", raising=False)
+    monkeypatch.setattr(store, "_AURORA_CP_CACHE", None)
+
+    def _raise_fnf(_path):
+        raise FileNotFoundError("no such file")
+
+    monkeypatch.setattr(store, "_load_helper_vars", _raise_fnf)
+    assert store._aurora_guard() is None
+    assert store._aurora_kanban_selected() is False
+
+    fake_file = tmp_path / "inbox" / "store.py"
+    fake_file.parent.mkdir(parents=True)
+    fake_file.write_text("", encoding="utf-8")
+    monkeypatch.setattr(store, "__file__", str(fake_file))
+    assert store._aurora_guard() is None
+    assert store._aurora_kanban_selected() is False

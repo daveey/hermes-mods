@@ -355,10 +355,20 @@ def _load_helper_vars(path):
     return vars(module)
 
 
+_AURORA_CP_CACHE = None
+
+
+def _aurora_cp():
+    global _AURORA_CP_CACHE
+    if _AURORA_CP_CACHE is None:
+        _AURORA_CP_CACHE = _load_helper_vars(str(Path(__file__).resolve().parents[2] / 'aurora_cp.py'))
+    return _AURORA_CP_CACHE
+
+
 def _aurora_cp_gateway_section(fleet, now_ms):
     """Build the fleet gateway section directly from Aurora Control Plane HTTP API."""
     import socket
-    cp = _load_helper_vars(str(Path(__file__).resolve().parents[2] / 'aurora_cp.py'))
+    cp = _aurora_cp()
     hermes_root = Path(os.environ.get('HERMES_HOME') or (Path.home() / '.hermes')).expanduser()
     cfg = cp['config'](hermes_root, enable_keys=('HERMES_AURORA_PRIMARY', *cp['DEFAULT_ENABLE_KEYS']))
     if cfg is None:

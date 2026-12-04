@@ -1,6 +1,7 @@
-// Fleet HUD hub-connection pinning + fallback tests for throughput titlebar chip/panel.
+// Fleet HUD hub-connection pinning + fallback + cross-plugin parity tests.
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { readFile } from 'node:fs/promises'
 import { loadPlugin, mount, React } from './sdk-mock.mjs'
 
 const P = await loadPlugin()
@@ -127,4 +128,64 @@ test('Throughput HUD pins fleet requests to hermes-hub and falls back unscoped i
   } finally {
     globalThis.window.hermesDesktop = prevDesc
   }
+})
+
+test('Fleet desktop plugins remain self-contained (SDK/React imports only) and share aligned hub resolution', async () => {
+  const fleetNames = ['throughput', 'runners', 'merge-queues', 'hub-status', 'session-panel']
+  const allowedImports = new Set(['@hermes/plugin-sdk', 'react', 'react/jsx-runtime'])
+  const modules = {}
+
+  for (const name of fleetNames) {
+    const fileUrl = new URL(`../../${name}/plugin.js`, import.meta.url)
+    const src = await readFile(fileUrl, 'utf8')
+    for (const m of src.matchAll(/(?:from|import)\s+['"]([^'"]+)['"]/g)) {
+      assert.ok(
+        allowedImports.has(m[1]),
+        `${name}/plugin.js imports ${m[1]!='' ? m[1] : '(empty)'} which Desktop runtime-loader / Webapp desktop_plugins.py reject`
+      )
+    }
+    modules[name] = await loadPlugin(fileUrl)
+  }
+
+  const matrix = [
+    [null, null],
+    [[], null],
+    [[{ id: 'local', kind: 'local', label: 'hub' }, { id: 'mac-mini', kind: 'ssh' }], null],
+    [[{ id: 'local', mode: 'local', label: 'hub' }, { id: 'mac-mini', kind: 'ssh' }], null],
+    [[{ id: 'local', kind: 'local' }, { id: 'mac-mini', kind: 'ssh' }, { id: 'hermes-hub', kind: 'ssh' }], 'hermes-hub'],
+    [[{ id: 'x1', kind: 'ssh', label: 'Hermes Hub' }], 'x1'],
+    [[{ id: 'x2', kind: 'remote', host: 'ec2-hub.internal' }], 'x2'],
+    [['local', 'hermes-hub'], 'hermes-hub'],
+  ]
+
+  for (const name of ['throughput', 'runners', 'merge-queues', 'hub-status']) {
+    const mod = modules[name]
+    assert.equal(typeof mod.pickHubConnectionId, 'function', `${name} must export pickHubConnectionId`)
+    assert.equal(typeof mod.resolveFleetConnectionId, 'function', `${name} must export resolveFleetConnectionId`)
+    for (const [input, expected] of matrix) {
+      assert.equal(mod.pickHubConnectionId(input), expected, `${name}.pickHubConnectionId mismatch`)
+    }
+    // Check resolveFleetConnectionId parity across all 3 discovery sources
+    assert.equal(
+      await mod.resolveFleetConnectionId({ state: { gateways: { get: () => [{ id: 'hermes-hub', kind: 'ssh' }] } } }, {}),
+      'hermes-hub'
+    )
+    assert.equal(
+      await mod.resolveFleetConnectionId({ state: {} }, { hermesDesktop: { connections: { list: async () => [{ id: 'hermes-hub', kind: 'ssh' }] } } }),
+      'hermes-hub'
+    )
+    assert.equal(
+      await mod.resolveFleetConnectionId({ state: {}, profileRoutes: async () => [{ connectionId: 'hermes-hub', mode: 'remote' }] }, {}),
+      'hermes-hub'
+    )
+  }
+
+  assert.equal(modules['hub-status'].hubConnection([{ id: 'hermes-hub', kind: 'ssh' }]), 'hermes-hub')
+  assert.equal(modules['hub-status'].hubConnection([{ id: 'local', kind: 'local', label: 'hub' }]), null)
+
+  // session-panel keeps uniqueGatewayId ambiguity safety while matching the same non-local hub predicate
+  const sp = modules['session-panel']
+  assert.equal(sp.connectionForHubGateway('hermes-hub', [{ id: 'local', kind: 'local' }, { id: 'hermes-hub', kind: 'ssh' }]), 'hermes-hub')
+  assert.equal(sp.connectionForHubGateway('hub', [{ id: 'x2', kind: 'remote', host: 'ec2-hub.internal' }]), 'x2')
+  assert.equal(sp.connectionForHubGateway('hub', [{ id: 'local', kind: 'local', label: 'local hub' }]), null)
 })

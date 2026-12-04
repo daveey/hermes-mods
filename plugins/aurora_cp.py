@@ -279,13 +279,15 @@ def read_root_env(
     env: Optional[Mapping[str, str]] = None,
     allow_env_files: Optional[bool] = None,
     include_dot_env: bool = True,
+    cp_overrides_dotenv: bool = True,
 ) -> dict[str, str]:
-    """Read ``<root>/aurora-cp.env`` and ``<root>/.env`` (``aurora-cp.env`` overrides ``.env``)."""
+    """Read ``<root>/aurora-cp.env`` and ``<root>/.env`` (``aurora-cp.env`` overrides ``.env`` by default)."""
     cp_env, dot_env = _read_root_env_layers(
         root, env=env, allow_env_files=allow_env_files, include_dot_env=include_dot_env
     )
     merged: dict[str, str] = {}
-    for src in (dot_env, cp_env):
+    order = (dot_env, cp_env) if cp_overrides_dotenv else (cp_env, dot_env)
+    for src in order:
         for k, v in src.items():
             sv = str(v or "").strip()
             if sv:

@@ -130,16 +130,25 @@ def test_each_load_is_an_isolated_copy(helper):
 
 
 def test_every_plugin_helper_loader_is_the_canonical_loader():
-    """One behaviour test covers all copies only if every copy stays byte-identical."""
+    """One behaviour test covers all copies only if every copy stays byte-identical and defined at most once per file."""
     canon = None
     copies: list[tuple[Path, str]] = []
+    duplicates: list[str] = []
     for path, src in _plugin_sources():
         if CANON_NAME not in src:
             continue
         tree = ast.parse(src)
+        file_defs = [
+            node
+            for node in ast.walk(tree)
+            if isinstance(node, ast.FunctionDef) and node.name == CANON_NAME
+        ]
+        if len(file_defs) > 1:
+            duplicates.append(f"{path.relative_to(PLUGINS)} defines {CANON_NAME} {len(file_defs)} times")
         for node in tree.body:
             if isinstance(node, ast.FunctionDef) and node.name == CANON_NAME:
                 copies.append((path, ast.get_source_segment(src, node)))
+    assert not duplicates, duplicates
     assert len(copies) >= 20, [str(p.relative_to(PLUGINS)) for p, _ in copies]
     canon = copies[0][1]
     drifted = [str(p.relative_to(PLUGINS)) for p, seg in copies if seg != canon]

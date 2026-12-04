@@ -68,7 +68,7 @@ def _brief_helper() -> dict[str, Any]:
         _BRIEF_HELPER = _load_helper_vars(str(Path(__file__).resolve().with_name('brief.py')))
     return _BRIEF_HELPER
 
-DEFAULT_CP_URL = 'http://127.0.0.1:8780'
+DEFAULT_CP_URL = _aurora_guard()['DEFAULT_CP_URL']
 DEFAULT_TIMEOUT_S = 5.0
 MISSING_SESSION_TTL_S = 45.0
 MISSING_SESSION_MAX = 512
@@ -167,19 +167,16 @@ def _hermes_home(home: Optional[Path] = None, env: Optional[Mapping[str, str]] =
 
 
 def _load_aurora_env_file(home: Optional[Path] = None, env: Optional[Mapping[str, str]] = None) -> dict[str, str]:
-    """Read ``<HERMES_HOME>/aurora-cp.env`` if present (cached by mtime), including parent home for named profiles."""
+    """Read Aurora CP env file if present (cached by mtime), including parent home for named profiles."""
     h = _hermes_home(home, env)
-    candidates = [h / 'aurora-cp.env']
+    candidates = [h]
     if h.parent.name == 'profiles':
-        candidates.append(h.parent.parent / 'aurora-cp.env')
+        candidates.append(h.parent.parent)
     merged: dict[str, str] = {}
     guard = _aurora_guard()
-    pytest_blocked = guard['pytest_live_aurora_blocked']()
     # Parent home defaults first, profile-local overrides second.
-    for env_path in reversed(candidates):
-        if pytest_blocked and not guard['env_files_allowed_under_pytest'](env_path.parent, filenames=('aurora-cp.env',)):
-            continue
-        merged.update(guard['read_env_file_cached'](env_path))
+    for root_dir in reversed(candidates):
+        merged.update(guard['read_root_env'](root_dir, env=env, include_dot_env=False))
     return merged
 
 
@@ -229,10 +226,11 @@ def is_aurora_cp_configured(
     """Return True when Aurora CP is explicitly configured via env or aurora-cp.env."""
     if is_aurora_primary(env=env, home=home):
         return True
-    url = _env_lookup(('HERMES_AURORA_CP_URL', 'HERMES_CONTROL_PLANE_URL'), env=env, home=home)
+    guard = _aurora_guard()
+    url = _env_lookup(guard['URL_KEYS'], env=env, home=home)
     if url:
         return True
-    tok = _env_lookup(_aurora_guard()['TOKEN_KEYS'], env=env, home=home)
+    tok = _env_lookup(guard['TOKEN_KEYS'], env=env, home=home)
     return bool(tok)
 
 
@@ -251,7 +249,8 @@ def control_plane_url(
     home: Optional[Path] = None,
 ) -> str:
     """Resolve Aurora Control Plane base URL."""
-    url = _env_lookup(('HERMES_AURORA_CP_URL', 'HERMES_CONTROL_PLANE_URL'), env=env, home=home) or _aurora_guard()['DEFAULT_CP_URL']
+    guard = _aurora_guard()
+    url = _env_lookup(guard['URL_KEYS'], env=env, home=home) or guard['DEFAULT_CP_URL']
     return url.rstrip('/')
 
 

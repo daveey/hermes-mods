@@ -71,7 +71,7 @@ export function connectionForHubGateway(gateway, gateways) {
   }
   if (low === 'hub' || low === 'hermes-hub') {
     return list.find(x => x.id === 'hermes-hub')?.id ||
-      uniqueGatewayId(list, x => x.kind !== 'local' && /\bhub\b/i.test(`${x.id} ${x.label || ''}`))
+      uniqueGatewayId(list, x => x.kind !== 'local' && x.mode !== 'local' && x.id !== 'local' && /\bhub\b/i.test(`${x.id} ${x.label || ''} ${x.name || ''} ${x.host || ''}`))
   }
   if (low === 'local' || slug === 'this-device') {
     const loc = list.find(x => x.kind === 'local')

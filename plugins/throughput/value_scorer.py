@@ -170,7 +170,6 @@ HARD_FAILURE_RUN_STATUSES = frozenset({
     "failed",
 })
 REWORK_RUN_STATUSES = frozenset({"review_requested"})
-_read_env_file = _AURORA_CP["read_env_file"]
 aurora_get = _AURORA_CP["get"]
 parse_ts = _AURORA_CP["parse_ts"]
 
