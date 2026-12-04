@@ -58,7 +58,7 @@ Classification details live in MODEL.md and `model.py`, not a second implementat
 
 ## How a brief becomes tiles
 
-The shared parser is [brief.py](../../../plugins/session-panel/brief.py). Ask-gate's `unblock_card_quality.py` uses its raw `sections()` and `options()` grammar; `parse_brief()` adds presentation. Acceptance and display share parsing, but display does not replace quality validation.
+The shared parser is [brief.py](../../../plugins/session-panel/brief.py). Aurora asks project directly from structured fields via `project_brief()`, while `parse_brief()` preserves legacy `human_request.scope` presentation.
 
 1. Write `Situation:`, `Options:` and `Recommend:` on separate lines in `human_request.scope`. Use `A) Short name: consequence; cost; reversibility` per option. Prefer this canonical form even though the parser tolerates headings, bullets and some inline labels. Machine-contract lines (`DEVICE:`, `HUMAN_STEP:`, `OBSERVATION:`, `EVIDENCE:`) terminate a parsed part; preserve contract scopes exactly.
 2. `choices[].label` controls tile order **and the displayed name** when choices exist. Use `C: Test live (recommended)`, not an opaque label. Unique own letters are preserved, including C/A ordering; missing/duplicate letters or insufficient room for Skip/Other use positional badges. Scope details join by letter, never list index. Without choices, the scope option's short name supplies the tile name.

@@ -42,13 +42,15 @@ def offenders(source: str, siblings: set) -> list:
         if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
             continue
         body = ast.get_source_segment(source, fn) or ""
-        if "spec_from_file_location" in body and not re.search(r"\bst_mtime(_ns)?\b", body):
+        if fn.name == "_load_helper_vars" and "sys.modules.pop(" in body:
+            continue
+        if ("spec_from_file_location" in body or "_load_helper_vars(" in body) and not re.search(r"\bst_mtime(_ns)?\b", body):
             out.append(f"line {fn.lineno}: {fn.name}() path-loads a module without an mtime check")
     # Module-level path loads run once per process; only the stateless loader bootstrap (a helper that itself
     # reloads by mtime, e.g. coach's module_cache) is allowed there.
     for node in tree.body:
         seg = ast.get_source_segment(source, node) or ""
-        if "spec_from_file_location" in seg and not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef,
+        if ("spec_from_file_location" in seg or "_load_helper_vars(" in seg) and not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef,
                                                                       ast.ClassDef)):
             if "module_cache" not in seg:
                 out.append(f"line {node.lineno}: module-level path load of a sibling (loaded once)")

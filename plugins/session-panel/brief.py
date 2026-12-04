@@ -221,6 +221,34 @@ def render_structured_brief_markdown(
     return "\n\n".join(sections)
 
 
+def _build_legacy_free_text_option(
+    projected_options: list[dict],
+    free_text_choice: dict | None,
+    free_text_label: str,
+) -> dict | None:
+    """Keep a real free-text choice ID available as a trailing option for legacy Desktop drawers."""
+    legacy_cid = str((free_text_choice or {}).get("id") or "").strip()
+    if not legacy_cid:
+        return None
+    taken = {str(o.get("letter") or "").upper() for o in projected_options}
+    code = 65 + len(projected_options)
+    while chr(code) in taken and code < 90:
+        code += 1
+    legacy_label = free_text_label or "Answer in your own words"
+    legacy_explain = _flat(
+        str((free_text_choice or {}).get("consequence") or (free_text_choice or {}).get("explain") or "")
+    )
+    return {
+        "letter": chr(code),
+        "name": legacy_label[:1].upper() + legacy_label[1:],
+        "detail": legacy_explain,
+        "consequence": legacy_explain,
+        "recommended": False,
+        "reason": "",
+        "choice_id": legacy_cid,
+    }
+
+
 def _project_v1_structural(
     request: dict,
     hr: dict,
@@ -318,24 +346,9 @@ def _project_v1_structural(
     if not reason and rec_reason:
         reason = rec_reason
 
-    legacy_free_text_option = None
-    legacy_cid = str((free_text_choice or {}).get("id") or "").strip()
-    if legacy_cid:
-        taken = {str(o.get("letter") or "").upper() for o in projected_options}
-        code = 65 + len(projected_options)
-        while chr(code) in taken and code < 90:
-            code += 1
-        legacy_label = free_text_label or "Answer in your own words"
-        legacy_explain = _flat(str((free_text_choice or {}).get("consequence") or (free_text_choice or {}).get("explain") or ""))
-        legacy_free_text_option = {
-            "letter": chr(code),
-            "name": legacy_label[:1].upper() + legacy_label[1:],
-            "detail": legacy_explain,
-            "consequence": legacy_explain,
-            "recommended": False,
-            "reason": "",
-            "choice_id": legacy_cid,
-        }
+    legacy_free_text_option = _build_legacy_free_text_option(
+        projected_options, free_text_choice, free_text_label
+    )
 
     ctx_questions = context_obj.get("questions")
     questions = (
@@ -381,12 +394,7 @@ def _project_v1_structural(
 
 
 def project_brief(request: dict | None, hr: dict | None, title: str = "") -> dict:
-    """Project a canonical request (preferring structured contract fields or `request.brief`) with legacy `parse_brief` fallback.
-
-    Strips synthetic free-text choices (`answer-text` / "Answer in your own words") out of `options`
-    into `allow_free_text` / `free_text_choice_id` / `free_text_label` so input-only asks never
-    render fake `[A] Answer in your own words | Choose A` decision rows.
-    """
+    """Project a canonical request (preferring structured contract fields) with legacy `parse_brief` fallback."""
     request = request if isinstance(request, dict) else {}
     hr = hr if isinstance(hr, dict) else {}
     raw_choices = request.get("choices") or hr.get("choices") or []
@@ -424,110 +432,35 @@ def project_brief(request: dict | None, hr: dict | None, title: str = "") -> dic
             free_text_label=free_text_label,
         )
 
-    brief_obj = request.get("brief") if isinstance(request.get("brief"), dict) else None
-    has_structured = bool(
-        brief_obj
-        and (
-            brief_obj.get("version") == 1
-            or any(brief_obj.get(k) for k in ("context", "options", "questions", "ask_kind", "why_you", "tried", "if_skipped"))
-        )
-    )
-
-    # Parse legacy hr with real (non-free-text) choices so letter badges stay contiguous.
     hr_for_parse = {**hr, "choices": real_choices} if all_choices else hr
     parsed = parse_brief(hr_for_parse)
     scope = request.get("scope")
     scope_markdown = str((scope.get("markdown") if isinstance(scope, dict) else None) or hr.get("scope") or "")
 
-    # Resolve options: structured brief.options first, else legacy parse_brief(hr_for_parse).
+    recommend_letter = parsed["recommend_letter"]
+    reason = parsed["reason"]
     projected_options: list[dict] = []
-    recommend_letter = ""
-    reason = ""
-    if has_structured and isinstance(brief_obj.get("options"), list) and brief_obj["options"]:
-        rec_obj = brief_obj.get("recommendation") if isinstance(brief_obj.get("recommendation"), dict) else {}
-        rec_cid = str(rec_obj.get("choice_id") or "").strip()
-        rec_let = str(rec_obj.get("letter") or "").strip().upper()
-        rec_reason = _flat(str(rec_obj.get("reason") or ""))
-        choices_by_id = {str(c.get("id") or ""): c for c in real_choices if c.get("id")}
-        raw_brief_opts = [o for o in brief_obj["options"] if isinstance(o, dict) and not is_free_text_choice({"id": o.get("choice_id"), "label": o.get("label")})]
-        for idx, opt in enumerate(raw_brief_opts):
-            cid = str(opt.get("choice_id") or "").strip() or (
-                str(real_choices[idx].get("id") or "") if idx < len(real_choices) else ""
-            )
-            letter = str(opt.get("letter") or "").strip().upper() or chr(65 + idx)
-            label = str(opt.get("label") or "").strip() or str(choices_by_id.get(cid, {}).get("label") or "").strip()
-            if not label:
-                continue
-            consequence = _flat(str(opt.get("consequence") or opt.get("detail") or choices_by_id.get(cid, {}).get("explain") or ""))
-            is_rec = bool(opt.get("recommended") is True or (rec_cid and cid == rec_cid) or (rec_let and letter == rec_let))
-            if is_rec and not recommend_letter:
-                recommend_letter = letter
-                reason = rec_reason or _flat(str(opt.get("reason") or ""))
-            projected_options.append({
-                "letter": letter,
-                "name": label[:1].upper() + label[1:],
-                "detail": consequence,
-                "consequence": consequence,
-                "recommended": is_rec,
-                "reason": (rec_reason or _flat(str(opt.get("reason") or ""))) if is_rec else "",
-                "choice_id": cid if request and cid else (cid or None),
-            })
-        if not reason and rec_reason:
-            reason = rec_reason
-    else:
-        recommend_letter = parsed["recommend_letter"]
-        reason = parsed["reason"]
-        for i, option in enumerate(parsed["options"]):
-            choice = real_choices[i] if i < len(real_choices) else {}
-            recommended = option["letter"] == recommend_letter and bool(recommend_letter)
-            detail = option.get("detail", "")
-            projected_options.append({
-                **option,
-                "consequence": detail,
-                "recommended": recommended,
-                "reason": reason if recommended else "",
-                "choice_id": choice.get("id") if request else None,
-            })
+    for i, option in enumerate(parsed["options"]):
+        choice = real_choices[i] if i < len(real_choices) else {}
+        recommended = option["letter"] == recommend_letter and bool(recommend_letter)
+        detail = option.get("detail", "")
+        projected_options.append({
+            **option,
+            "consequence": detail,
+            "recommended": recommended,
+            "reason": reason if recommended else "",
+            "choice_id": choice.get("id") if request else None,
+        })
 
-    # Desktop compatibility: the shipped desktop plugin reads only `options` and ignores
-    # `allow_free_text`/`free_text_choice_id`, and the pre-cutover projection kept the free-text
-    # choice as a trailing option. Expose it separately (not in `options`, so ask_kind and the
-    # recommendation stay decision-only) for the model to append until the desktop ships the
-    # free-text affordance. A real choice id is required: there is nothing to submit otherwise.
-    legacy_free_text_option = None
-    legacy_cid = str((free_text_choice or {}).get("id") or "").strip()
-    if legacy_cid:
-        taken = {str(o.get("letter") or "").upper() for o in projected_options}
-        code = 65 + len(projected_options)
-        while chr(code) in taken and code < 90:
-            code += 1
-        legacy_label = free_text_label or "Answer in your own words"
-        legacy_free_text_option = {
-            "letter": chr(code),
-            "name": legacy_label[:1].upper() + legacy_label[1:],
-            "detail": _flat(str(free_text_choice.get("explain") or "")),
-            "consequence": _flat(str(free_text_choice.get("explain") or "")),
-            "recommended": False,
-            "reason": "",
-            "choice_id": legacy_cid,
-        }
-
-    # Questions: explicit brief.questions first, else deterministic extraction from scope markdown.
-    brief_questions = (
-        [_flat(q) for q in brief_obj.get("questions") or [] if isinstance(q, str) and _flat(q)]
-        if has_structured and isinstance(brief_obj.get("questions"), list)
-        else []
+    legacy_free_text_option = _build_legacy_free_text_option(
+        projected_options, free_text_choice, free_text_label
     )
-    extracted_questions = extract_questions(scope_markdown) if not brief_questions else []
+    extracted_questions = extract_questions(scope_markdown)
 
-    # Determine truthful ask_kind.
     req_kind = str(request.get("kind") or "").strip().lower()
-    brief_kind = str(brief_obj.get("ask_kind") or "").strip().lower() if has_structured else ""
-    if brief_kind in ("decision", "question", "action"):
-        ask_kind = brief_kind
-    elif req_kind in ("do", "external_step") or str(hr.get("interaction") or "").strip().lower() == "do":
+    if req_kind in ("do", "external_step") or str(hr.get("interaction") or "").strip().lower() == "do":
         ask_kind = "action"
-    elif req_kind == "input" or ((brief_questions or extracted_questions) and len(projected_options) < 2):
+    elif req_kind == "input" or (extracted_questions and len(projected_options) < 2):
         ask_kind = "question"
     elif len(projected_options) >= 2 or (req_kind in ("choice", "approval") and len(projected_options) >= 1):
         ask_kind = "decision"
@@ -536,32 +469,20 @@ def project_brief(request: dict | None, hr: dict | None, title: str = "") -> dic
     else:
         ask_kind = "decision" if projected_options else "action"
 
-    questions = brief_questions if brief_questions else (extracted_questions if ask_kind == "question" else [])
-
-    # Context / Situation: brief.context -> parsed['situation'] -> synthesized inline context from scope.markdown.
-    brief_context = _flat(str(brief_obj.get("context") or "")) if has_structured else ""
-    situation = brief_context or parsed["situation"]
+    questions = extracted_questions if ask_kind == "question" else []
+    situation = parsed["situation"]
     if not situation and scope_markdown:
         situation = synthesize_situation(scope_markdown, title=title, strip_questions=bool(questions))
         if not situation and questions:
-            # All non-title lines were the questions themselves; keep situation empty rather than duplicating them.
             situation = ""
-
-    brief_why = _flat(str(brief_obj.get("why_you") or "")) if has_structured else ""
-    brief_tried = _flat(str(brief_obj.get("tried") or "")) if has_structured else ""
-    brief_if_skipped = _flat(str(brief_obj.get("if_skipped") or "")) if has_structured else ""
-
-    only_you = brief_why or parsed["only_you"]
-    tried = brief_tried or parsed["tried"]
-    ws_info = _extract_working_session_info(request, hr)
 
     return {
         "ask_kind": ask_kind,
         "situation": situation,
-        "why_you": only_you,
-        "only_you": only_you,
-        "tried": tried,
-        "if_skipped": brief_if_skipped,
+        "why_you": parsed["only_you"],
+        "only_you": parsed["only_you"],
+        "tried": parsed["tried"],
+        "if_skipped": "",
         "questions": questions,
         "options": projected_options,
         "recommend_letter": recommend_letter,
@@ -571,8 +492,8 @@ def project_brief(request: dict | None, hr: dict | None, title: str = "") -> dic
         "free_text_label": free_text_label,
         "legacy_free_text_option": legacy_free_text_option,
         "details": parsed["details"],
-        "structured": has_structured,
-        **ws_info,
+        "structured": False,
+        **_extract_working_session_info(request, hr),
     }
 
 
