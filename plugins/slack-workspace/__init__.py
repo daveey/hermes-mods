@@ -83,14 +83,32 @@ def _session(name: str) -> str:
 
 class State:
     def __init__(self, root: Path):
-        self.store = core.Store(root)
-        self.engs = engage.Engagements(self.store)
+        self.root = Path(root)
+        self._store = self._engs = None
+        self._store_lock = threading.RLock()
         self.runner: Any = None
         self.ownerops: Any = None
         self.adapter: Any = None
         self.native: Any = None
         self._chan_list: tuple[float, list] = (0.0, [])
         self._lock = threading.Lock()
+
+    @property
+    def store(self):
+        # Registration and availability checks must not select a database. A
+        # disabled/unreachable Aurora store fails closed on the first use, and
+        # failed construction stays retryable rather than caching a fallback.
+        with self._store_lock:
+            if self._store is None:
+                self._store = core.Store(self.root)
+            return self._store
+
+    @property
+    def engs(self):
+        with self._store_lock:
+            if self._engs is None:
+                self._engs = engage.Engagements(self.store)
+            return self._engs
 
     # ---- identity / auth ---------------------------------------------------------------------
     def token(self, team: str = "") -> str:
@@ -117,7 +135,7 @@ class State:
         import os
         tok = (os.environ.get("SLACK_BOT_TOKEN") or "").strip()
         if not tok:
-            tok = follow.read_env_value(self.store.root.parent / ".env", "SLACK_BOT_TOKEN")
+            tok = follow.read_env_value(self.root.parent / ".env", "SLACK_BOT_TOKEN")
         return tok if tok.startswith("xoxb-") else ""
 
     def available(self) -> bool:
@@ -1047,7 +1065,7 @@ def _register_handoff(ctx, state: State) -> None:
         "type": "object", "properties": {"request": {"type": "string", "description": "the owner's request, in their words"}},
         "required": ["request"]}}
     ctx.register_tool(name="mac_ops_handoff", toolset=TOOLSET, schema=schema, handler=handler, description=HANDOFF_DESC,
-                      check_fn=lambda: bool(ownerops.owner_ids(ownerops.home_cfg(state.store.root.parent))))
+                      check_fn=lambda: bool(ownerops.owner_ids(ownerops.home_cfg(state.root.parent))))
 
 
 def register(ctx):
@@ -1058,7 +1076,7 @@ def register(ctx):
         root = Path.home() / ".hermes" / "slack-workspace"
     state = STATE.setdefault(str(root), State(root))
 
-    if state.store.policy().get("context_only") is True:
+    if core.read_policy(root / "policy.json").get("context_only") is True:
         # Isolated shared bots need channel awareness, not host-side Slack/admin tools.
         # Bind auth to THIS profile, never the multiplexed gateway's process environment.
         def read_api(method, params):
