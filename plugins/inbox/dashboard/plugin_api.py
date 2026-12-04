@@ -518,13 +518,7 @@ async def riff(session_id: str, payload: Dict[str, Any] = Body(...), profile: Op
             if res is None:
                 raise _Conflict("inbox message is no longer open")
             return res, True
-        can_open_local = (
-            inbox._read_factory is not None
-            or inbox._db_factory is not None
-            or os.environ.get("HERMES_AURORA_PRIMARY", "").strip().lower() in ("1", "true", "yes", "on")
-            or (inbox.home / "state.db").is_file()
-        )
-        if not can_open_local:
+        if not inbox._can_open_local_sessions():
             return None, False
         db = inbox._reader()
         try:
@@ -771,13 +765,7 @@ async def peek(session: str, profile: Optional[str] = None) -> Dict[str, Any]:
     def _read_peek():
         found_local = False
         messages: list[Dict[str, Any]] = []
-        can_open_local = (
-            inbox._read_factory is not None
-            or inbox._db_factory is not None
-            or os.environ.get("HERMES_AURORA_PRIMARY", "").strip().lower() in ("1", "true", "yes", "on")
-            or (inbox.home / "state.db").is_file()
-        )
-        if can_open_local:
+        if inbox._can_open_local_sessions():
             try:
                 db = inbox._reader()
                 try:

@@ -34,7 +34,7 @@ from typing import Any, Callable, Iterable, Optional
 
 from .overhead import classify_overhead_card, normalize_lane
 from .sampler import ro_connect
-from .store import RETENTION_S, _aurora_guard, _aurora_throughput_config, _cp_request, _read_env_file, batch_rows, minute_of
+from .store import RETENTION_S, _aurora_guard, _aurora_throughput_config, _cp_request, batch_rows, minute_of
 
 
 class CardEvent(tuple):
@@ -142,32 +142,10 @@ EPHEMERAL = "ephemeral"
 UNATTRIBUTED = "unattributed"
 CACHE_S = 30
 BOOT_AGREEMENT = 0.8
-_TRUTHY = frozenset({"1", "true", "yes", "on"})
-_FALSY = frozenset({"0", "false", "no", "off"})
-
-
-def _read_aurora_cp_env(root: Optional[Path]) -> dict[str, str]:
-    if root is None:
-        return {}
-    guard = _aurora_guard()
-    allow_env = (
-        guard["env_files_allowed_under_pytest"](root, filenames=("aurora-cp.env",))
-        if guard["pytest_live_aurora_blocked"]()
-        else True
-    )
-    if not allow_env:
-        return {}
-    return guard["read_env_file"](Path(root) / "aurora-cp.env")
 
 
 def _is_aurora_primary(root: Optional[Path] = None) -> bool:
-    explicit = os.environ.get("HERMES_AURORA_PRIMARY", "").strip().lower()
-    if explicit in _FALSY:
-        return False
-    if explicit in _TRUTHY:
-        return True
-    cp_env = _read_aurora_cp_env(root)
-    return cp_env.get("HERMES_AURORA_PRIMARY", "").strip().lower() in _TRUTHY
+    return bool(_aurora_guard()["is_flag_enabled"](root, ("HERMES_AURORA_PRIMARY",)))
 
 
 def _aurora_cards_config(root: Path) -> Optional[tuple[str, str]]:
@@ -175,32 +153,13 @@ def _aurora_cards_config(root: Path) -> Optional[tuple[str, str]]:
     cfg = _aurora_throughput_config(root / "cache" / "throughput" / "series.sqlite")
     if cfg is not None:
         return cfg[0], cfg[1]
-    explicit_tp = os.environ.get("HERMES_AURORA_THROUGHPUT", "").strip().lower()
-    if explicit_tp in _FALSY:
-        return None
-    cp_env = _read_aurora_cp_env(root)
-    kanban_env = (
-        os.environ.get("HERMES_AURORA_KANBAN", "").strip().lower()
-        or cp_env.get("HERMES_AURORA_KANBAN", "").strip().lower()
+    guard = _aurora_guard()
+    return guard["config"](
+        root,
+        enable_keys=guard["THROUGHPUT_ENABLE_KEYS"],
+        opt_out_env="HERMES_AURORA_THROUGHPUT",
+        require_token=False,
     )
-    if not _is_aurora_primary(root) and kanban_env not in _TRUTHY:
-        return None
-    cp_url = (
-        os.environ.get("HERMES_AURORA_CP_URL", "").strip()
-        or os.environ.get("HERMES_CONTROL_PLANE_URL", "").strip()
-        or cp_env.get("HERMES_AURORA_CP_URL", "").strip()
-        or cp_env.get("HERMES_CONTROL_PLANE_URL", "").strip()
-        or "http://127.0.0.1:8780"
-    ).rstrip("/")
-    token = (
-        os.environ.get("HERMES_AURORA_CP_TOKEN", "").strip()
-        or os.environ.get("HERMES_CP_API_TOKEN", "").strip()
-        or os.environ.get("HERMES_CONTROL_PLANE_TOKEN", "").strip()
-        or cp_env.get("HERMES_AURORA_CP_TOKEN", "").strip()
-        or cp_env.get("HERMES_CP_API_TOKEN", "").strip()
-        or cp_env.get("HERMES_CONTROL_PLANE_TOKEN", "").strip()
-    )
-    return cp_url, token
 
 
 def _classify_aurora_gw(name: Optional[str], known: Optional[set[str]] = None) -> str:

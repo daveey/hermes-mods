@@ -202,7 +202,7 @@ def test_aurora_throughput_config_reads_aurora_cp_env_and_kanban(tmp_path: Path,
         "HERMES_CONTROL_PLANE_TOKEN",
     ):
         monkeypatch.delenv(k, raising=False)
-    store_mod._ENV_FILE_CACHE.clear()
+    store_mod._aurora_guard()["_ENV_FILE_CACHE"].clear()
 
     series_db = sampler_mod.series_path(hermes_root)
     cfg = store_mod._aurora_throughput_config(series_db)
@@ -240,7 +240,7 @@ def test_plugin_api_upgrades_sqlite_store_and_serves_sweeper_route(tmp_path: Pat
     )
     p = api.pkg()
     pkg_store = importlib.import_module(p.__name__ + ".store")
-    pkg_store._ENV_FILE_CACHE.clear()
+    pkg_store._aurora_guard()["_ENV_FILE_CACHE"].clear()
     api._services()
     assert getattr(api._state["store"], "_aurora", None) == ("http://127.0.0.1:18780", "tok-up", "default")
 

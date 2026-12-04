@@ -207,11 +207,26 @@ test('transport: backoff on errors, keeps last data, 404 names the missing plugi
   assert.equal(n, 3)
 })
 
-test('transport: prefers a configured connection', async () => {
+test('transport: prefers a configured connection and prioritizes label-discovered hub', async () => {
   const ctx = { rest: async (_, o) => (o.connectionId === 'a' ? status({ configured: false, repos: [], generated_at: null }) : status()) }
   const tr = P.createTransport(ctx, hostWith(['a', 'b']), () => NOW)
   const v = await tr.poll('24h')
   assert.equal(v.connectionId, 'b')
+
+  // Custom connection ID discovered via label ('Hermes Hub') wins even if local snapshot has newer generated_at
+  const hubHost = {
+    state: { gateways: { get: () => [{ id: 'local', kind: 'local' }, { id: 'remote-123', kind: 'remote', label: 'Hermes Hub' }] } },
+    profileRoutes: async () => [
+      { connectionId: 'local', targetProfile: 'default' },
+      { connectionId: 'remote-123', targetProfile: 'default' }
+    ]
+  }
+  const ctxHub = {
+    rest: async (_, o) => status({ generated_at: o.connectionId === 'local' ? T : T - 5 })
+  }
+  const trHub = P.createTransport(ctxHub, hubHost, () => NOW)
+  const vHub = await trHub.poll('24h')
+  assert.equal(vHub.connectionId, 'remote-123')
 })
 
 test('refresh posts to configured connections and reports errors', async () => {

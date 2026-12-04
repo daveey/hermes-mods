@@ -15,10 +15,12 @@ Configuration resolution order (first non-empty wins per key):
 1. Process environment (``os.environ``).
 2. ``<hermes_root>/aurora-cp.env`` (supports ``KEY=value``, ``export KEY=value``,
    and single/double-quoted values).
+3. ``<hermes_root>/.env``.
 
 Aurora is considered enabled when at least one feature flag in ``enable_keys`` is
-truthy, ``opt_out_env`` (if provided) is not falsy, and a bearer token is present
-(``HERMES_AURORA_CP_TOKEN``, ``HERMES_CP_API_TOKEN``, or ``HERMES_CONTROL_PLANE_TOKEN``).
+truthy, ``opt_out_env`` (if provided) is not falsy, and (when ``require_token=True``,
+the default) a bearer token is present (``HERMES_AURORA_CP_TOKEN``,
+``HERMES_CP_API_TOKEN``, or ``HERMES_CONTROL_PLANE_TOKEN``).
 """
 from __future__ import annotations
 
@@ -28,6 +30,7 @@ import json
 import os
 import sys
 import threading
+import urllib.request
 from collections import OrderedDict
 from collections.abc import Mapping
 from datetime import datetime, timezone
@@ -61,10 +64,20 @@ DEFAULT_ENABLE_KEYS = (
     "HERMES_AURORA_THROUGHPUT",
     "HERMES_AURORA_SESSIONS",
 )
+THROUGHPUT_ENABLE_KEYS = (
+    "HERMES_AURORA_PRIMARY",
+    "HERMES_AURORA_KANBAN",
+    "HERMES_AURORA_THROUGHPUT",
+    "HERMES_AURORA_STORES",
+)
 TOKEN_KEYS = (
     "HERMES_AURORA_CP_TOKEN",
     "HERMES_CP_API_TOKEN",
     "HERMES_CONTROL_PLANE_TOKEN",
+)
+URL_KEYS = (
+    "HERMES_AURORA_CP_URL",
+    "HERMES_CONTROL_PLANE_URL",
 )
 
 
@@ -209,31 +222,251 @@ def read_env_file(path: Path) -> dict[str, str]:
     return out
 
 
+_ENV_FILE_LOCK = threading.Lock()
+_ENV_FILE_CACHE: dict[str, tuple[tuple[int, int], dict[str, str]]] = {}
+
+
+def read_env_file_cached(path: Path) -> dict[str, str]:
+    """Return a cached (mtime, size)-keyed parse of *path* via ``read_env_file``."""
+    p = Path(path)
+    if os.environ.get("PYTEST_CURRENT_TEST"):
+        return read_env_file(p)
+    key = str(p)
+    try:
+        st = p.stat()
+    except OSError:
+        with _ENV_FILE_LOCK:
+            _ENV_FILE_CACHE.pop(key, None)
+        return {}
+    stamp = (st.st_mtime_ns, st.st_size)
+    with _ENV_FILE_LOCK:
+        hit = _ENV_FILE_CACHE.get(key)
+        if hit is not None and hit[0] == stamp:
+            return dict(hit[1])
+    parsed = read_env_file(p)
+    with _ENV_FILE_LOCK:
+        _ENV_FILE_CACHE[key] = (stamp, parsed)
+    return dict(parsed)
+
+
+def _read_root_env_layers(
+    root: Optional[Path | str] = None,
+    *,
+    env: Optional[Mapping[str, str]] = None,
+    allow_env_files: Optional[bool] = None,
+    include_dot_env: bool = True,
+) -> tuple[dict[str, str], dict[str, str]]:
+    """Return ``(cp_env, dot_env)`` for *root* after enforcing pytest isolation guards."""
+    if root is None:
+        return {}, {}
+    root_path = Path(root).expanduser()
+    fnames = (".env", "aurora-cp.env") if include_dot_env else ("aurora-cp.env",)
+    if allow_env_files is None:
+        allow_env_files = (
+            not pytest_live_aurora_blocked(env)
+            or env_files_allowed_under_pytest(root_path, filenames=fnames)
+        )
+    if not allow_env_files:
+        return {}, {}
+    cp_env = read_env_file_cached(root_path / "aurora-cp.env")
+    dot_env = read_env_file_cached(root_path / ".env") if include_dot_env else {}
+    return cp_env, dot_env
+
+
+def read_root_env(
+    root: Optional[Path | str] = None,
+    *,
+    env: Optional[Mapping[str, str]] = None,
+    allow_env_files: Optional[bool] = None,
+    include_dot_env: bool = True,
+) -> dict[str, str]:
+    """Read ``<root>/aurora-cp.env`` and ``<root>/.env`` (``aurora-cp.env`` overrides ``.env``)."""
+    cp_env, dot_env = _read_root_env_layers(
+        root, env=env, allow_env_files=allow_env_files, include_dot_env=include_dot_env
+    )
+    merged: dict[str, str] = {}
+    for src in (dot_env, cp_env):
+        for k, v in src.items():
+            sv = str(v or "").strip()
+            if sv:
+                merged[k] = sv
+    return merged
+
+
+def env_value(
+    key: str,
+    root: Optional[Path | str] = None,
+    *,
+    env: Optional[Mapping[str, str]] = None,
+    allow_env_files: Optional[bool] = None,
+    include_dot_env: bool = True,
+) -> str:
+    """Resolve one env key with precedence ``os.environ`` > ``aurora-cp.env`` > ``.env``."""
+    src = os.environ if env is None else env
+    raw = str(src.get(key) or "").strip()
+    if raw:
+        return raw
+    file_env = read_root_env(root, env=env, allow_env_files=allow_env_files, include_dot_env=include_dot_env)
+    return str(file_env.get(key) or "").strip()
+
+
+def is_flag_enabled(
+    root: Optional[Path | str] = None,
+    flag_keys: tuple[str, ...] = ("HERMES_AURORA_PRIMARY",),
+    *,
+    opt_out_env: Optional[str] = None,
+    env: Optional[Mapping[str, str]] = None,
+    allow_env_files: Optional[bool] = None,
+    include_dot_env: bool = True,
+) -> bool:
+    """Return True when any flag in *flag_keys* resolves truthy (``os.environ`` > ``aurora-cp.env`` > ``.env``)."""
+    src = os.environ if env is None else env
+    file_env: Optional[dict[str, str]] = None
+
+    def _get(k: str) -> str:
+        nonlocal file_env
+        v = str(src.get(k) or "").strip()
+        if v:
+            return v
+        if file_env is None:
+            file_env = read_root_env(root, env=env, allow_env_files=allow_env_files, include_dot_env=include_dot_env)
+        return str(file_env.get(k) or "").strip()
+
+    if opt_out_env and _get(opt_out_env).lower() in FALSY:
+        return False
+    return any(_get(k).lower() in TRUTHY for k in flag_keys)
+
+
 def config(
-    root: Optional[Path] = None,
+    root: Optional[Path | str] = None,
     *,
     enable_keys: tuple[str, ...] = DEFAULT_ENABLE_KEYS,
     opt_out_env: Optional[str] = None,
     default_url: str = DEFAULT_CP_URL,
+    require_token: bool = True,
+    env: Optional[Mapping[str, str]] = None,
+    allow_env_files: Optional[bool] = None,
+    include_dot_env: bool = True,
 ) -> Optional[tuple[str, str]]:
     """Return ``(base_url, token)`` when Aurora Control Plane reads are enabled, else ``None``."""
-    if opt_out_env and os.environ.get(opt_out_env, "").strip().lower() in FALSY:
-        return None
-    allow_env = True
-    if root is not None and pytest_live_aurora_blocked():
-        allow_env = env_files_allowed_under_pytest(root, filenames=("aurora-cp.env",))
-    env_file = read_env_file(Path(root) / "aurora-cp.env") if (root is not None and allow_env) else {}
+    src = os.environ if env is None else env
+    cp_env, dot_env = _read_root_env_layers(
+        root, env=env, allow_env_files=allow_env_files, include_dot_env=include_dot_env
+    )
+    layers: tuple[Mapping[str, str], ...] = (src, cp_env, dot_env)
 
-    def _get(key: str) -> str:
-        return (os.environ.get(key) or env_file.get(key) or "").strip()
+    def _resolve_group(keys: tuple[str, ...]) -> str:
+        for layer in layers:
+            for k in keys:
+                v = str(layer.get(k) or "").strip()
+                if v:
+                    return v
+        return ""
 
-    if not any(_get(k).lower() in TRUTHY for k in enable_keys):
+    if opt_out_env and _resolve_group((opt_out_env,)).lower() in FALSY:
         return None
-    token = next((_get(k) for k in TOKEN_KEYS if _get(k)), "")
-    if not token:
+    if not any(_resolve_group((k,)).lower() in TRUTHY for k in enable_keys):
         return None
-    base_url = (_get("HERMES_AURORA_CP_URL") or _get("HERMES_CONTROL_PLANE_URL") or default_url).rstrip("/")
+    token = _resolve_group(TOKEN_KEYS)
+    if require_token and not token:
+        return None
+    base_url = (_resolve_group(URL_KEYS) or default_url).rstrip("/")
     return base_url, token
+
+
+def is_ephemeral_worker_home(raw_home: Optional[Path | str]) -> bool:
+    """Return True when *raw_home* points inside a stateless ephemeral worker run directory."""
+    if not raw_home:
+        return False
+    norm = str(raw_home).replace("\\", "/")
+    if not norm.endswith("/"):
+        norm += "/"
+    return "/hermes-work/" in norm or "/hermes-worker/work/" in norm
+
+
+def is_live_throughput_path(
+    path: Path | str,
+    *,
+    env: Optional[Mapping[str, str]] = None,
+    default_home: Optional[Path] = None,
+) -> tuple[bool, str]:
+    """Return ``(is_live, namespace)`` for ``<hermes_root>/[profiles/<p>/]cache/throughput/series.sqlite``."""
+    src = os.environ if env is None else env
+    resolved = Path(path).expanduser().resolve()
+    roots: list[Path] = []
+    env_home = str(src.get("HERMES_HOME") or "").strip()
+    if env_home and not is_ephemeral_worker_home(env_home):
+        roots.append(Path(env_home).expanduser().resolve())
+    base_default = (default_home if default_home is not None else (Path.home() / ".hermes")).expanduser().resolve()
+    if base_default not in roots:
+        roots.append(base_default)
+    for root in roots:
+        if resolved == root / "cache" / "throughput" / "series.sqlite":
+            return True, "default"
+        try:
+            rel = resolved.relative_to(root / "profiles")
+        except ValueError:
+            continue
+        if len(rel.parts) == 4 and rel.parts[1:] == ("cache", "throughput", "series.sqlite"):
+            return True, f"profile:{rel.parts[0]}"
+    return False, "default"
+
+
+def throughput_store_config(
+    path: Path | str,
+    *,
+    env: Optional[Mapping[str, str]] = None,
+    default_home: Optional[Path] = None,
+) -> Optional[tuple[str, str, str]]:
+    """Return ``(cp_url, token, namespace)`` when throughput ``Store(path)`` should use Aurora CP."""
+    src = os.environ if env is None else env
+    explicit = str(src.get("HERMES_AURORA_THROUGHPUT") or "").strip().lower()
+    if explicit in FALSY:
+        return None
+    force = (
+        explicit in TRUTHY
+        or str(src.get("HERMES_AURORA_STORES_FORCE") or "").strip().lower() in TRUTHY
+    )
+    is_live, namespace = is_live_throughput_path(path, env=src, default_home=default_home)
+    if not force and not is_live:
+        return None
+    custom_ns = str(src.get("HERMES_AURORA_STORE_NAMESPACE") or "").strip()
+    if custom_ns:
+        namespace = custom_ns
+
+    raw_home = str(src.get("HERMES_HOME") or "").strip()
+    base_default = (default_home if default_home is not None else (Path.home() / ".hermes")).expanduser()
+    resolved = Path(path).expanduser().resolve()
+    base_resolved = base_default.resolve()
+    hermes_root: Optional[Path]
+    if is_live and (
+        resolved == base_resolved / "cache" / "throughput" / "series.sqlite"
+        or (base_resolved / "profiles") in resolved.parents
+    ):
+        hermes_root = base_default
+    elif raw_home:
+        hermes_root = Path(raw_home).expanduser()
+    elif is_live:
+        hermes_root = base_default
+    else:
+        hermes_root = None
+
+    allow_env_files: Optional[bool] = None
+    if hermes_root is not None and pytest_live_aurora_blocked(src):
+        allow_env_files = env_files_allowed_under_pytest(hermes_root, default_home=default_home)
+
+    enable_keys = (*THROUGHPUT_ENABLE_KEYS, "HERMES_AURORA_STORES_FORCE") if force else THROUGHPUT_ENABLE_KEYS
+    cfg = config(
+        hermes_root,
+        enable_keys=enable_keys,
+        opt_out_env="HERMES_AURORA_THROUGHPUT",
+        require_token=False,
+        env=src,
+        allow_env_files=allow_env_files,
+    )
+    if cfg is None:
+        return None
+    return cfg[0], cfg[1], namespace
 
 
 def request_json(
@@ -243,11 +476,12 @@ def request_json(
     path: str,
     *,
     params: Optional[dict[str, Any]] = None,
-    body: Optional[Mapping[str, Any]] = None,
+    body: Any = None,
     timeout: float = 5.0,
 ) -> dict[str, Any]:
     """Perform an authenticated JSON HTTP request against the Aurora Control Plane."""
-    if is_real_urlopen(urlopen):
+    opener = urlopen if not is_real_urlopen(urlopen) else urllib.request.urlopen
+    if is_real_urlopen(opener):
         refusal = live_cp_refusal_message(base_url)
         if refusal:
             raise RuntimeError(refusal)
@@ -257,7 +491,9 @@ def request_json(
         if qs:
             url = f"{url}?{qs}"
     method_up = method.upper()
-    headers = {"Authorization": f"Bearer {token}", "Accept": "application/json"}
+    headers: dict[str, str] = {"Accept": "application/json"}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
     use_etag = method_up == "GET" and path in _ETAG_PATHS
     etag_key: Optional[tuple[str, str]] = None
     cached_data: Optional[dict[str, Any]] = None
@@ -272,11 +508,11 @@ def request_json(
                 cached_data = entry[1]
     payload_bytes = None
     if body is not None:
-        payload_bytes = json.dumps(dict(body)).encode("utf-8")
+        payload_bytes = json.dumps(dict(body) if isinstance(body, Mapping) else body).encode("utf-8")
         headers["Content-Type"] = "application/json"
     req = Request(url, data=payload_bytes, headers=headers, method=method_up)
     try:
-        with urlopen(req, timeout=timeout) as resp:
+        with opener(req, timeout=timeout) as resp:
             raw = resp.read().decode("utf-8")
             if not raw.strip():
                 return {}
@@ -754,30 +990,6 @@ def lanes_held(
                 "created_at": int(created_ts) if created_ts is not None else None,
             })
     return {"cards": held_rows, "source": "aurora"}
-
-
-_ENV_FILE_LOCK = threading.Lock()
-_ENV_FILE_CACHE: dict[str, tuple[int, dict[str, str]]] = {}
-
-
-def read_env_file_cached(path: Path) -> dict[str, str]:
-    """Return a cached mtime-keyed parse of *path* via ``read_env_file``."""
-    p = Path(path)
-    key = str(p)
-    try:
-        st = p.stat()
-    except OSError:
-        with _ENV_FILE_LOCK:
-            _ENV_FILE_CACHE.pop(key, None)
-        return {}
-    with _ENV_FILE_LOCK:
-        hit = _ENV_FILE_CACHE.get(key)
-        if hit is not None and hit[0] == st.st_mtime_ns:
-            return dict(hit[1])
-    parsed = read_env_file(p)
-    with _ENV_FILE_LOCK:
-        _ENV_FILE_CACHE[key] = (st.st_mtime_ns, parsed)
-    return dict(parsed)
 
 
 def update_lane(

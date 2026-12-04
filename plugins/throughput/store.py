@@ -13,19 +13,12 @@ from __future__ import annotations
 import contextlib
 import json
 import math
-import os
 import sqlite3
 import threading
-import urllib.error
 import urllib.parse
-import urllib.request
 from pathlib import Path
 from typing import Any, Iterable, Iterator, Optional
 
-_TRUTHY = frozenset({"1", "true", "yes", "on"})
-_FALSY = frozenset({"0", "false", "no", "off"})
-_DEFAULT_CP_URL = "http://127.0.0.1:8780"
-_ENV_FILE_CACHE: dict[str, tuple[int, dict[str, str]]] = {}
 _AURORA_GUARD: Optional[dict[str, Any]] = None
 
 
@@ -63,150 +56,24 @@ def _aurora_guard() -> dict[str, Any]:
     return _AURORA_GUARD
 
 
-def _read_env_file(path: Path) -> dict[str, str]:
-    key = str(path)
-    try:
-        st = path.stat()
-    except OSError:
-        return {}
-    cached = _ENV_FILE_CACHE.get(key)
-    if cached is not None and cached[0] == st.st_mtime_ns:
-        return cached[1]
-    parsed: dict[str, str] = {}
-    try:
-        with path.open("r", encoding="utf-8") as fh:
-            for line in fh:
-                s = line.strip()
-                if not s or s.startswith("#") or "=" not in s:
-                    continue
-                k, v = s.split("=", 1)
-                k = k.strip()
-                if k.startswith("export "):
-                    k = k[len("export "):].strip()
-                v = v.strip().strip('"').strip("'")
-                if k and v:
-                    parsed[k] = v
-    except OSError:
-        return {}
-    _ENV_FILE_CACHE[key] = (st.st_mtime_ns, parsed)
-    return parsed
-
-
 def _is_live_throughput_path(path: Path) -> tuple[bool, str]:
-    resolved = path.expanduser().resolve()
-    roots: list[Path] = []
-    env_home = os.environ.get("HERMES_HOME", "").strip()
-    if env_home:
-        roots.append(Path(env_home).expanduser().resolve())
-    default_home = (Path.home() / ".hermes").resolve()
-    if default_home not in roots:
-        roots.append(default_home)
-    for root in roots:
-        if resolved == root / "cache" / "throughput" / "series.sqlite":
-            return True, "default"
-        try:
-            rel = resolved.relative_to(root / "profiles")
-        except ValueError:
-            continue
-        if len(rel.parts) == 4 and rel.parts[1:] == ("cache", "throughput", "series.sqlite"):
-            return True, f"profile:{rel.parts[0]}"
-    return False, "default"
+    return _aurora_guard()["is_live_throughput_path"](path)
 
 
 def _aurora_throughput_config(path: Path) -> Optional[tuple[str, str, str]]:
-    explicit = os.environ.get("HERMES_AURORA_THROUGHPUT", "").strip().lower()
-    if explicit in _FALSY:
-        return None
-    force = (
-        explicit in _TRUTHY
-        or os.environ.get("HERMES_AURORA_STORES_FORCE", "").strip().lower() in _TRUTHY
-    )
-    is_live, namespace = _is_live_throughput_path(path)
-    if not force and not is_live:
-        return None
-    custom_ns = os.environ.get("HERMES_AURORA_STORE_NAMESPACE", "").strip()
-    if custom_ns:
-        namespace = custom_ns
-    raw_home = os.environ.get("HERMES_HOME", "").strip()
-    hermes_root = Path(raw_home or (Path.home() / ".hermes")).expanduser()
-    guard = _aurora_guard()
-    allow_env_files = True
-    if guard["pytest_live_aurora_blocked"]():
-        allow_env_files = guard["env_files_allowed_under_pytest"](raw_home)
-    dot_env = _read_env_file(hermes_root / ".env") if (is_live and allow_env_files) else {}
-    cp_env = _read_env_file(hermes_root / "aurora-cp.env") if (is_live and allow_env_files) else {}
-    opt_out_file = (
-        dot_env.get("HERMES_AURORA_THROUGHPUT", "").strip().lower()
-        or cp_env.get("HERMES_AURORA_THROUGHPUT", "").strip().lower()
-    )
-    if not explicit and opt_out_file in _FALSY:
-        return None
-    primary_raw = (
-        os.environ.get("HERMES_AURORA_PRIMARY", "").strip().lower()
-        or os.environ.get("HERMES_AURORA_STORES", "").strip().lower()
-        or dot_env.get("HERMES_AURORA_PRIMARY", "").strip().lower()
-        or dot_env.get("HERMES_AURORA_STORES", "").strip().lower()
-        or cp_env.get("HERMES_AURORA_PRIMARY", "").strip().lower()
-        or cp_env.get("HERMES_AURORA_STORES", "").strip().lower()
-    )
-    kanban_raw = (
-        os.environ.get("HERMES_AURORA_KANBAN", "").strip().lower()
-        or dot_env.get("HERMES_AURORA_KANBAN", "").strip().lower()
-        or cp_env.get("HERMES_AURORA_KANBAN", "").strip().lower()
-    )
-    # Native stateless-worker and card-cutover gateways (e.g. MacBook/mini/pool workers)
-    # advertise HERMES_AURORA_KANBAN in env/.env/aurora-cp.env even when session-primary is 0.
-    default_series_paths = {
-        (Path.home() / ".hermes/cache/throughput/series.sqlite").resolve(),
-        (hermes_root / "cache/throughput/series.sqlite").resolve(),
-    }
-    native_worker = (
-        path.expanduser().resolve() in default_series_paths
-        and kanban_raw in _TRUTHY
-    )
-    if not force and opt_out_file not in _TRUTHY and primary_raw not in _TRUTHY and not native_worker:
-        return None
-    cp_url = (
-        os.environ.get("HERMES_AURORA_CP_URL", "").strip()
-        or dot_env.get("HERMES_AURORA_CP_URL", "").strip()
-        or cp_env.get("HERMES_AURORA_CP_URL", "").strip()
-        or _DEFAULT_CP_URL
-    ).rstrip("/")
-    token = (
-        os.environ.get("HERMES_AURORA_CP_TOKEN", "").strip()
-        or os.environ.get("HERMES_CP_API_TOKEN", "").strip()
-        or os.environ.get("HERMES_CONTROL_PLANE_TOKEN", "").strip()
-    )
-    if not token and allow_env_files:
-        token = (
-            cp_env.get("HERMES_AURORA_CP_TOKEN", "")
-            or cp_env.get("HERMES_CP_API_TOKEN", "")
-            or cp_env.get("HERMES_CONTROL_PLANE_TOKEN", "")
-            or dot_env.get("HERMES_AURORA_CP_TOKEN", "")
-            or dot_env.get("HERMES_CP_API_TOKEN", "")
-        )
-    return cp_url, token, namespace
+    return _aurora_guard()["throughput_store_config"](path)
 
 
 def _cp_request(base_url: str, token: str, method: str, endpoint: str, payload=None, params=None, timeout: float = 15.0):
-    guard = _aurora_guard()
-    if guard["is_real_urlopen"](urllib.request.urlopen):
-        refusal = guard["live_cp_refusal_message"](base_url)
-        if refusal:
-            raise RuntimeError(refusal)
-    url = f"{base_url}{endpoint}"
-    if params:
-        url = f"{url}?{urllib.parse.urlencode(params)}"
-    headers = {"Accept": "application/json"}
-    if token:
-        headers["Authorization"] = f"Bearer {token}"
-    data = None
-    if payload is not None:
-        data = json.dumps(payload).encode("utf-8")
-        headers["Content-Type"] = "application/json"
-    req = urllib.request.Request(url, data=data, headers=headers, method=method)
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return json.loads(resp.read().decode("utf-8"))
+    return _aurora_guard()["request_json"](
+        base_url,
+        token,
+        method,
+        endpoint,
+        params=params,
+        body=payload,
+        timeout=timeout,
+    )
 
 RETENTION_S = 8 * 24 * 3600
 SPREAD_MAX_MIN = 5  # a gap of up to this many minutes is spread evenly; longer gaps are stored as missing
