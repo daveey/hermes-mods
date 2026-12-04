@@ -2201,7 +2201,7 @@ export function createStore(ctx) {
     const cur = $cardVettingCache.get() || {}
     $cardVettingCache.set({ ...cur, [cid]: { ...(cur[cid] || {}), loading: true, error: null } })
     try {
-      const res = await ctx.rest(`/vetting/history?card_id=${encodeURIComponent(cid)}&limit=10`, { timeoutMs: 8000 })
+      const res = await ctx.rest(`/vetting/history?card_id=${encodeURIComponent(cid)}&limit=10&include_failed=false`, { timeoutMs: 8000 })
       const runs = Array.isArray(res) ? res : (Array.isArray(res?.runs) ? res.runs : (Array.isArray(res?.items) ? res.items : []))
       $cardVettingCache.set({ ...($cardVettingCache.get() || {}), [cid]: { loading: false, runs, error: null } })
       return runs

@@ -14,6 +14,8 @@ def plugin(monkeypatch):
     if not source:
         pytest.skip('requires core receipt validator')
     monkeypatch.syspath_prepend(source)
+    if importlib.util.find_spec('hermes_completion_receipt') is None:
+        pytest.skip('requires core hermes_completion_receipt validator')
     spec = importlib.util.spec_from_file_location('honest_receipt_test', Path(__file__).parents[1] / '__init__.py')
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)

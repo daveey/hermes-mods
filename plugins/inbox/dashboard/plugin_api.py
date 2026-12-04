@@ -679,6 +679,7 @@ async def vetting_history(
     range: Optional[str] = None,
     limit: int = 50,
     offset: Optional[int] = None,
+    include_failed: Optional[bool] = None,
     profile: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Proxy GET /v1/vetting/history to Aurora Control Plane."""
@@ -692,6 +693,8 @@ async def vetting_history(
         query["range"] = str(range).strip()
     if offset is not None and int(offset) >= 0:
         query["offset"] = int(offset)
+    if include_failed is not None:
+        query["include_failed"] = "true" if include_failed else "false"
 
     def _fetch():
         aa, client = _aurora_vetting_client(inbox.home)

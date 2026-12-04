@@ -67,11 +67,17 @@ def test_vetting_summary_passthrough(vetting_api):
 
 def test_vetting_history_passthrough_with_filters(vetting_api):
     client, calls, _, state = vetting_api
-    state["response"] = {"items": [{"run_id": "r1", "card_id": "c_1"}]}
-    r = client.get("/vetting/history?filter=reapproved&card_id=c_1&limit=25")
+    state["response"] = {"items": [{"run_id": "r1", "card_id": "c_1"}], "completed_passes": 1}
+    r = client.get("/vetting/history?filter=reapproved&card_id=c_1&limit=25&include_failed=false")
     assert r.status_code == 200
     assert r.json()["items"][0]["run_id"] == "r1"
-    assert calls == [("GET", "/v1/vetting/history", {"limit": 25, "filter": "reapproved", "card_id": "c_1"}, None)]
+    assert r.json()["completed_passes"] == 1
+    assert calls == [(
+        "GET",
+        "/v1/vetting/history",
+        {"limit": 25, "filter": "reapproved", "card_id": "c_1", "include_failed": "false"},
+        None,
+    )]
 
 
 def test_vetting_feedback_agree_and_disagree_with_recall(vetting_api):
