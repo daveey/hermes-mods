@@ -5134,13 +5134,13 @@ async def post_open_working_session(body: OpenWorkingSessionBody):
 
 @router.post('/card-action')
 async def post_card_action(body: CardActionBody):
-    """Unified direct human card action (release/retry/archive/undefer/open_working_session) via Aurora CP."""
+    """Unified direct human card action (release/retry/archive/undefer/dismiss_outcome/open_working_session) via Aurora CP."""
     aa = _aurora_asks_module()
     card_id = (body.cardId or body.card_id or '').strip()
     act = (body.action or '').strip().lower().replace('-', '_')
     if not card_id:
         raise HTTPException(400, 'card-action requires cardId')
-    if act not in ('release', 'retry', 'archive', 'undefer', 'open_working_session'):
+    if act not in ('release', 'retry', 'archive', 'undefer', 'dismiss_outcome', 'open_working_session'):
         raise HTTPException(400, f'Unsupported card action: {body.action}')
 
     def _submit():
