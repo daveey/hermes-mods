@@ -811,23 +811,37 @@ function normalizeAskEntry(ask) {
   const updatedAt = toUnixSec(ask.updated_at ?? ask.created_at)
   const createdAt = toUnixSec(ask.created_at ?? ask.updated_at)
   const dedupe = askDedupeKey(ask) || `${gw}:${sessionId}`
+  const baseEntry = {
+    uid: `ask:${dedupe}`,
+    kind: 'ask',
+    gateway: gw,
+    profile,
+    session_id: sessionId,
+    ask_id: askId,
+    card_id: cardId,
+    requestId,
+    ask_kind: askKind,
+    hold_kind: holdKind,
+    evidence: Array.isArray(ask.evidence) ? ask.evidence : [],
+    workerSessionId,
+    peekSessionId,
+    peekMessages,
+    latestAssistantText: str(ask.latest_assistant_text || ''),
+    drafting: false,
+    unread: ask.unread !== false,
+    urgent: true,
+    updated_at: updatedAt,
+    created_at: createdAt,
+    raw: ask
+  }
 
-  // Prefer canonical server normalization from `plugins/inbox/dashboard/plugin_api.py`, with compact fallback for raw asks in tests.
+  // Prefer canonical server normalization from Aurora CP / `session-panel/aurora_asks.py`, with compact fallback for raw asks in tests.
   if (ask.attention_normalized) {
     const rec = ask.recommendation && typeof ask.recommendation === 'object' ? ask.recommendation : {}
     return {
-      uid: `ask:${dedupe}`,
-      kind: 'ask',
+      ...baseEntry,
       category: ask.category === 'handson' ? 'handson' : 'decisions',
       archetypeLabel: str(ask.archetype_label || 'Decision'),
-      gateway: gw,
-      profile,
-      session_id: sessionId,
-      ask_id: askId,
-      card_id: cardId,
-      requestId,
-      ask_kind: askKind,
-      hold_kind: holdKind,
       title: str(ask.title || (cardId ? `Card ${cardId}` : 'Needs your decision')),
       question: str(ask.question || ''),
       origin: str(ask.origin || cardId || sessionId || 'default'),
@@ -850,18 +864,7 @@ function normalizeAskEntry(ask) {
       actionQuestion: str(ask.action_question || ''),
       situation: str(ask.situation || ''),
       tried: str(ask.tried || ''),
-      ifSkipped: str(ask.if_skipped || 'Card remains parked waiting on your input.'),
-      evidence: Array.isArray(ask.evidence) ? ask.evidence : [],
-      workerSessionId,
-      peekSessionId,
-      peekMessages,
-      latestAssistantText: str(ask.latest_assistant_text || ''),
-      drafting: false,
-      unread: ask.unread !== false,
-      urgent: true,
-      updated_at: updatedAt,
-      created_at: createdAt,
-      raw: ask
+      ifSkipped: str(ask.if_skipped || 'Card remains parked waiting on your input.')
     }
   }
 
@@ -1016,18 +1019,9 @@ function normalizeAskEntry(ask) {
   const stepList = expSteps.length ? expSteps : (numLines.length >= 2 && numLines.every(l => /^(?:\d+[.)]\s+|[-*•]\s+)/.test(l)) ? numLines.map(l => l.replace(/^(?:\d+[.)]\s+|[-*•]\s+)/, '').trim()).filter(Boolean) : [])
 
   return {
-    uid: `ask:${dedupe}`,
-    kind: 'ask',
+    ...baseEntry,
     category,
     archetypeLabel,
-    gateway: gw,
-    profile,
-    session_id: sessionId,
-    ask_id: askId,
-    card_id: cardId,
-    requestId,
-    ask_kind: askKind,
-    hold_kind: holdKind,
     title,
     question,
     origin,
@@ -1044,18 +1038,7 @@ function normalizeAskEntry(ask) {
     actionQuestion,
     situation,
     tried,
-    ifSkipped: cleanAskText(ask.if_skipped || ask.archive_effect || 'Card remains parked waiting on your input.'),
-    evidence: Array.isArray(ask.evidence) ? ask.evidence : [],
-    workerSessionId,
-    peekSessionId,
-    peekMessages,
-    latestAssistantText: str(ask.latest_assistant_text || ''),
-    drafting: false,
-    unread: ask.unread !== false,
-    urgent: true,
-    updated_at: updatedAt,
-    created_at: createdAt,
-    raw: ask
+    ifSkipped: cleanAskText(ask.if_skipped || ask.archive_effect || 'Card remains parked waiting on your input.')
   }
 }
 

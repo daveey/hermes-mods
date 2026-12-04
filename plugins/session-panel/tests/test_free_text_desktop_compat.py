@@ -69,10 +69,7 @@ def test_own_words_label_with_other_id_is_retained_with_its_own_choice_id():
 
 
 def test_structured_brief_options_still_retain_free_text_after_last_letter():
-    structured = {'version': 1, 'options': [
-        {'choice_id': 'fast', 'label': 'Fast', 'letter': 'A', 'recommended': True},
-        {'choice_id': 'slow', 'label': 'Slow', 'letter': 'B'}]}
-    row = _ask(_request([FAST, SLOW, FREE], brief=structured))
+    row = _ask(_request([FAST, SLOW, FREE], ask_kind='decision', recommended_choice_id='fast'))
     assert [(o['letter'], o['choice_id']) for o in row['options']] == [
         ('A', 'fast'), ('B', 'slow'), ('C', 'answer-text')]
     assert row['recommend_letter'] == 'A'
