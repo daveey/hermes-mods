@@ -102,6 +102,8 @@ except ImportError:  # not POSIX: no run locks, so the sweep below removes nothi
     fcntl = None
 
 ROOT = Path(__file__).resolve().parent.parent
+TEST_CONSTRAINTS = ROOT / "scripts" / "test-constraints.txt"
+TEST_CONSTRAINTS_STAMP = ".test-constraints"
 
 # name -> {"skip": reason} | {"cmd": [argv...] (relative to the suite dir; {py} = interpreter)}
 # Repo-wide guards (a pattern banned in every plugin): their own suite, added to every -k run, so a
@@ -119,7 +121,8 @@ SUITE_OVERRIDES: dict[str, dict] = {
     # CI runs it standalone (.github/workflows/runners.yml): core's own `plugins` package would
     # shadow plugins/ on the path, and it needs jsonschema + yaml, which core's venv lacks.
     "plugins/runners": {
-        "cmd": ["uv", "run", "--no-project", "--python", "3.14", "--with", "pytest",
+        "cmd": ["uv", "run", "--no-project", "--python", "3.14",
+                "--with-requirements", str(TEST_CONSTRAINTS), "--with", "pytest",
                 "--with", "jsonschema[format-nongpl]", "--with", "pyyaml", "--with", "fastapi",
                 "--with", "httpx", "--with", "msgspec>=0.19,<1", "python", "-m", "pytest", "-q", "-rs", "-p", "no:cacheprovider",
                 "plugins/runners/tests"],
@@ -272,6 +275,12 @@ def _inherit_markers(override: str, deps: list[str]) -> str:
 def ensure_test_site(py: str, core: Path | None = None, uv: str | None = '') -> Path:
     version = anthropic_version(core)
     site = test_site(py)
+    constraint_text = TEST_CONSTRAINTS.read_text()
+    constraint_stamp = site / TEST_CONSTRAINTS_STAMP
+    try:
+        installed_constraints = constraint_stamp.read_text()
+    except OSError:
+        installed_constraints = None
     sdk_versions = {d.version for d in distributions(path=[str(site)])
                     if d.metadata['Name'].lower() == 'anthropic'}
     # ruamel: core's hermes_yaml imports it. xdist: coach tests run a nested `pytest -n 2`. cryptography, pillow:
@@ -285,7 +294,8 @@ def ensure_test_site(py: str, core: Path | None = None, uv: str | None = '') -> 
         stamped = stamp.read_text()
     except OSError:
         stamped = None
-    if (sdk_versions != {version} or (wanted is not None and stamped != wanted)
+    if (installed_constraints != constraint_text
+            or sdk_versions != {version} or (wanted is not None and stamped != wanted)
             or not (site / 'pytest_timeout.py').is_file() or not all(
             (site / name).is_dir() for name in (
                 "pytest", "pytest_asyncio", "xdist", "yaml", "ruamel", "fastapi", "httpx", "psutil", "cryptography",
@@ -295,6 +305,7 @@ def ensure_test_site(py: str, core: Path | None = None, uv: str | None = '') -> 
         if not uv:
             raise RuntimeError("test-all: uv is required to build the selected Python's test dependencies")
         cmd = [uv, "pip", "install", "-q", "--python", py, "--target", str(site),
+               "--constraint", str(TEST_CONSTRAINTS),
                "pytest", "pytest-asyncio", "pytest-xdist", "pytest-timeout>=2.4,<3", "pyyaml", "ruamel.yaml", "fastapi", "httpx", "psutil",
                "cryptography", "pillow", "jsonschema", f"anthropic=={version}", *core_deps]
         if core_overrides:
@@ -302,6 +313,8 @@ def ensure_test_site(py: str, core: Path | None = None, uv: str | None = '') -> 
             (site / CORE_OVERRIDES).write_text("".join(f"{line}\n" for line in core_overrides))
             cmd += ["--override", str(site / CORE_OVERRIDES)]
         subprocess.run(cmd, check=True)
+        site.mkdir(parents=True, exist_ok=True)
+        constraint_stamp.write_text(constraint_text)
         if wanted is not None:
             site.mkdir(parents=True, exist_ok=True)
             stamp.write_text(wanted)

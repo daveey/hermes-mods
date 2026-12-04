@@ -45,6 +45,65 @@ def run(root: Path, *args: str):
                           capture_output=True, text=True, env=env, timeout=120)
 
 
+class TestDependencyConstraints(unittest.TestCase):
+    def test_all_dependency_entry_points_share_the_contract(self):
+        ns = runpy.run_path(str(RUNNER))
+        contract = ns['TEST_CONSTRAINTS']
+        self.assertIn('opentelemetry-api>=1.44.0,<1.46.0', contract.read_text())
+        override = ns['SUITE_OVERRIDES']['plugins/runners']
+        cmd = override['cmd']
+        self.assertEqual(cmd[cmd.index('--with-requirements') + 1], str(contract))
+        self.assertEqual(cmd[cmd.index('--python') + 1], '3.14')
+        self.assertTrue(override['no_core_path'])
+        workflow = (RUNNER.parents[1] / '.github/workflows/runners.yml').read_text()
+        self.assertIn('pip install -c scripts/test-constraints.txt', workflow)
+        self.assertEqual(workflow.count("- 'scripts/test-constraints.txt'"), 2)
+
+    def test_cached_site_repair_receipt_is_transactional_and_content_sensitive(self):
+        from types import SimpleNamespace
+        ns = runpy.run_path(str(RUNNER))
+        ensure = ns['ensure_test_site']
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            site = root / 'site'
+            site.mkdir()
+            for name in ('pytest', 'pytest_asyncio', 'xdist', 'yaml', 'ruamel', 'fastapi',
+                         'httpx', 'psutil', 'cryptography', 'PIL', 'jsonschema', 'anthropic'):
+                (site / name).mkdir()
+            (site / 'pytest_timeout.py').touch()
+            contract = root / 'constraints.txt'
+            contract.write_text('opentelemetry-api>=1.44.0,<1.46.0\n')
+            dist = SimpleNamespace(version='test-version', metadata={'Name': 'anthropic'})
+            with patch.dict(ensure.__globals__, {
+                'test_site': lambda py: site,
+                'anthropic_version': lambda core: 'test-version',
+                'core_runtime_deps': lambda py, core: ([], []),
+                'distributions': lambda **kwargs: [dist],
+                'TEST_CONSTRAINTS': contract,
+            }), patch('subprocess.run') as install:
+                receipt = site / ns['TEST_CONSTRAINTS_STAMP']
+                ensure(sys.executable, uv='uv')
+                args = install.call_args.args[0]
+                self.assertEqual(args[args.index('--constraint') + 1], str(contract))
+                self.assertTrue(install.call_args.kwargs['check'])
+                self.assertEqual(receipt.read_text(), contract.read_text())
+                install.reset_mock()
+                ensure(sys.executable, uv='uv')
+                install.assert_not_called()
+                previous = receipt.read_text()
+                contract.write_text(previous + '# changed contract\n')
+                install.side_effect = subprocess.CalledProcessError(1, 'uv')
+                with self.assertRaises(subprocess.CalledProcessError):
+                    ensure(sys.executable, uv='uv')
+                self.assertEqual(receipt.read_text(), previous)
+                install.side_effect = None
+                ensure(sys.executable, uv='uv')
+                self.assertEqual(receipt.read_text(), contract.read_text())
+                install.reset_mock()
+                ensure(sys.executable, uv='uv')
+                install.assert_not_called()
+
+
 class TestAll(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
@@ -831,7 +890,8 @@ class TestAll(unittest.TestCase):
             self.assertEqual(site, self.root / 'python-3.14' / 'site-packages')
             install.assert_called_once_with(
                 ['/bin/uv', 'pip', 'install', '-q', '--python', '/fake/python with spaces',
-                 '--target', str(site), 'pytest', 'pytest-asyncio', 'pytest-xdist', 'pytest-timeout>=2.4,<3', 'pyyaml', 'ruamel.yaml',
+                 '--target', str(site), '--constraint', str(runner['TEST_CONSTRAINTS']),
+                 'pytest', 'pytest-asyncio', 'pytest-xdist', 'pytest-timeout>=2.4,<3', 'pyyaml', 'ruamel.yaml',
                  'fastapi', 'httpx', 'psutil', 'cryptography', 'pillow', 'jsonschema', 'anthropic==0.125.0'], check=True)
             for name in ('pytest', 'pytest_asyncio', 'xdist', 'yaml', 'ruamel', 'fastapi', 'httpx', 'psutil', 'cryptography', 'PIL', 'jsonschema', 'anthropic'):
                 (site / name).mkdir(parents=True)
@@ -878,6 +938,7 @@ class TestAll(unittest.TestCase):
             metadata = site / 'anthropic-0.125.0.dist-info' / 'METADATA'
             metadata.parent.mkdir()
             metadata.write_text('Name: anthropic\nVersion: 0.125.0\n')
+            (site / runner['TEST_CONSTRAINTS_STAMP']).write_text(runner['TEST_CONSTRAINTS'].read_text())
             ensure('/fake/python')
             self.assertEqual(install.call_count, 0)  # complete site: reused
             for count, (module_dir, requirement) in enumerate(required.items(), start=1):

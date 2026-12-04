@@ -1,0 +1,4 @@
+# FastAPI 0.165.1 calls the pre-1.46 positional logging API.
+# Its declared minimum is 1.44; 1.46 makes optional arguments keyword-only.
+# Test composition only: do not change telemetry defaults to hide ABI failures.
+opentelemetry-api>=1.44.0,<1.46.0
