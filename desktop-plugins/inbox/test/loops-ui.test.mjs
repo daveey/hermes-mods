@@ -616,3 +616,37 @@ test('ProjectWorkMixPanel sorts by metric (time/tokens/cost with runs tie-break)
   costBtn.props.onClick()
   assert.equal(switchedMetric, 'cost')
 })
+
+test('fetchLoops does not short-circuit on non-repopt gateway that only has project_role_mixes when hub gateway has loops', async () => {
+  const prevState = host.state
+  const prevActive = host.activeConnectionId
+  host.activeConnectionId = () => 'local-mac'
+  host.state = {
+    gateways: { get: () => [{ id: 'local-mac' }, { id: 'hermes-hub' }] }
+  }
+  const store = m.createStore({
+    rest: async (_path, opts = {}) => {
+      const gw = opts.connectionId || 'local-mac'
+      if (gw === 'local-mac') {
+        return {
+          available: false,
+          cp_available: true,
+          loops: [],
+          project_role_mixes: [{ lane: 'babybear', has_loop: false, totals: { runs: 10, active_minutes: 30, tokens: 1000, cost_usd: 1 }, by_role: [{ role: 'builder', runs: 10 }] }]
+        }
+      }
+      return SAMPLE_LOOPS
+    }
+  })
+  try {
+    const data = await store.fetchLoops()
+    assert.equal(data.available, true)
+    assert.equal(data.loops.length, SAMPLE_LOOPS.loops.length)
+    assert.equal(data.project_role_mixes[0].has_loop, true)
+    assert.equal(store.$loopsGateway.get(), 'hermes-hub')
+  } finally {
+    store.dispose()
+    host.state = prevState
+    host.activeConnectionId = prevActive
+  }
+})

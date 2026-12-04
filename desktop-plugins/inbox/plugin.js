@@ -1727,8 +1727,13 @@ export function createStore(ctx) {
         const opts = gw && gw !== routed ? { connectionId: gw, timeoutMs: 10_000 } : { timeoutMs: 10_000 }
         const res = await ctx.rest('/loops', opts)
         if (res && typeof res === 'object') {
-          if (!chosen) { chosen = res; chosenGw = gw }
-          const hasLoops = (Array.isArray(res.loops) && res.loops.length > 0) || (Array.isArray(res.project_role_mixes) && res.project_role_mixes.length > 0)
+          const hasLoops = Array.isArray(res.loops) && res.loops.length > 0
+          const hasProjMix = Array.isArray(res.project_role_mixes) && res.project_role_mixes.length > 0
+          const chosenHasProjMix = Array.isArray(chosen?.project_role_mixes) && chosen.project_role_mixes.length > 0
+          if (!chosen || (!chosen.available && !chosenHasProjMix && hasProjMix)) {
+            chosen = res
+            chosenGw = gw
+          }
           if (res.available || hasLoops) {
             chosen = res
             chosenGw = gw
