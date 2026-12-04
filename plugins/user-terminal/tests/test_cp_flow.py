@@ -206,6 +206,12 @@ def test_controller_deferred_enrollment_and_direct_runner(live, monkeypatch):
         assert len(processes)==1 and processes[0].returncode==0
         assert (job/'terminal-enrollment-confirmed.json').is_file()
         controller.finish()
+        assert not (job/'terminal-result-receipt.json').exists()  # worker cannot publish
+        # Controller runs in a non-worker supervisor in production; retain that
+        # boundary here rather than permitting worker-owned result publication.
+        for key in ('HERMES_KANBAN_TASK', 'HERMES_KANBAN_WORKER_TASK', 'HERMES_CONTROL_PLANE_CARD_ID'):
+            monkeypatch.delenv(key, raising=False)
+        controller.finish()
         assert (job/'terminal-result-receipt.json').is_file()
         assert service.sql(f"select count(*) from terminal_reconciliation_receipts where job_id='{job.name}'") == '1'
         controller.finish()
@@ -295,6 +301,8 @@ def test_supervisor_expiry_posts_expired_closed(live, monkeypatch, tmp_path):
     import tempfile
     with tempfile.TemporaryDirectory(prefix='ut-',dir=os.environ['TMPDIR']) as endpoint:
         cp.serve(job,Path(endpoint)/'s',cp.identity(job),check=check,revoke=ut.withdraw_job)
+    for key in ('HERMES_KANBAN_TASK', 'HERMES_KANBAN_WORKER_TASK', 'HERMES_CONTROL_PLANE_CARD_ID'):
+        monkeypatch.delenv(key, raising=False)
     flow.Controller(ut,job).finish()
     receipt=json.loads((job/'terminal-result-receipt.json').read_text())['receipt']
     assert receipt['outcome']=='expired-closed'
