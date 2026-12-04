@@ -31,6 +31,7 @@ def run(env, monkeypatch, body, **kw):
 
 
 async def _harness(tmp_path, monkeypatch, body, compressed=False):
+    from persistence_assembly import store_location
     from gateway.config import GatewayConfig, Platform, PlatformConfig
     from gateway.platforms.base import SendResult
     from gateway.platforms.event import MessageEvent
@@ -50,7 +51,7 @@ async def _harness(tmp_path, monkeypatch, body, compressed=False):
     runner.adapters = {Platform.DISCORD: adapter}
     authority = await initialize_session_authority(runner, profile_id='default', instance_id='owner')
     # Every store this test writes is the isolated home's.
-    assert str(authority.db.db_path).startswith(str(tmp_path))
+    assert str(store_location(authority.persistence.scope)).startswith(str(tmp_path))
     runner._wire_adapter_handlers(adapter)
     turns = []
 
@@ -73,7 +74,7 @@ async def _harness(tmp_path, monkeypatch, body, compressed=False):
     owner_sid = runner.session_store.peek_session_id(key)
     if compressed:
         from tests.gateway.test_local_resume_compression_child import _compress
-        _compress(authority.db, owner_sid, 'native-child', authority.db.get_session(owner_sid)['source'])
+        _compress(authority.persistence, owner_sid, 'native-child', authority.persistence.sessions.get(owner_sid).source)
         runner.session_store._record_gateway_session_peer('native-child', key, source)
         runner.session_store.lookup_by_session_key(key).session_id = 'native-child'
         owner_sid = 'native-child'
@@ -93,8 +94,8 @@ async def _harness(tmp_path, monkeypatch, body, compressed=False):
 
 
 def _rows(authority, sid):
-    from hermes_state_runtime import list_session_admissions
-    return list_session_admissions(authority.db, session_id=authority.logical_owner(sid), pending_only=False)
+    from typed_storage import list_session_admissions
+    return list_session_admissions(authority.persistence, session_id=authority.logical_owner(sid), pending_only=False)
 
 
 def _producer_rows(authority, sid, job):
@@ -207,25 +208,25 @@ def test_unauthorized_sender_is_held_then_admitted_once_policy_allows(env, monke
     run(env, monkeypatch, body)
 
 
-def test_session_without_gateway_route_uses_trusted_producer_ingress(env, monkeypatch):
+def test_sqlite_session_without_gateway_route_refuses_cp_only_ingress(env, monkeypatch):
     async def body(c):
-        from pathlib import Path
-        from hermes_state_producer_admission import read_producer_admission
-        # A legacy inline TUI conversation: no local receipt or gateway route.
-        c.authority.db.create_session('inline-tui-session', source='tui')
+        from persistence.conversation.sessions import NewSession
+        c.authority.persistence.sessions.create(NewSession(session_id='inline-tui-session', source='tui'))
         job = _job(env, 'inline-tui-session')
         await _sweep(2)
-        receipt = json.loads((job / 'completion-receipt.json').read_text())
-        assert receipt['status'] == 'admitted'
-        assert receipt['ingress'] == 'producer_completion'
-        row = read_producer_admission(producer=receipt['producer'], profile_home=Path(c.authority.db.db_path).parent)
-        assert row['outcome'] == 'admitted' and row['status'] == 'queued'
+        assert _pending(job)['reason'] == 'producer_ingress_unavailable'
         assert _producer_rows(c.authority, 'inline-tui-session', job) == []
+        # CP positive delivery/cold recovery is exercised with a real registered
+        # InlineCompletionConsumer in test_legacy_completion. SQLite explicitly
+        # does not support that authority; a CLI viewer cannot manufacture it.
+        assert not (job / 'completion-receipt.json').exists()
+        assert not (job / 'opened').exists()
+        assert not c.authority.persistence.messages.read_transcript('inline-tui-session')
     run(env, monkeypatch, body)
 
 
 def test_transient_refusal_retries_quietly_and_admits_once(env, monkeypatch, caplog):
-    from hermes_state_runtime import RuntimeStoreError
+    from persistence import AuthorityRefusal as RuntimeStoreError
 
     async def body(c):
         real = c.authority.admit_automation

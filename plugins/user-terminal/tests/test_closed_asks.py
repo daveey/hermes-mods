@@ -13,6 +13,10 @@ from zoneinfo import ZoneInfo
 
 import pytest
 from board_sqlite import transaction
+from cp_fixture import cp_home, cp_service
+import uuid
+import threading
+import time
 
 pytestmark = pytest.mark.requires_core  # tests/conftest.py: skipped when no Hermes core is importable
 
@@ -25,69 +29,11 @@ REQUEST = {"action": "Type the password in the open window", "why_human": "Only 
            "choices": [{"label": "Retry", "value": "retry"}, {"label": "Drop", "value": "drop"}]}
 
 
-@pytest.fixture
-def board(monkeypatch):
-    # TMPDIR can be under a fenced workspace. Keep inherited descendant markers;
-    # only this fixture's board pin/home and worker identity are isolated.
-    with tempfile.TemporaryDirectory(prefix="user-terminal-test-", dir=Path.home()) as tmp:
-        root = Path(tmp)
-        monkeypatch.setenv("HERMES_KANBAN_HOME", str(root))
-        monkeypatch.delenv("HERMES_KANBAN_DB", raising=False)
-        monkeypatch.delenv("HERMES_KANBAN_TASK", raising=False)
-        monkeypatch.delenv("HERMES_KANBAN_WORKER_TASK", raising=False)
-        monkeypatch.setenv("HERMES_USER_TERMINAL_DIR", str(root / "jobs"))
-        monkeypatch.setenv("HERMES_DISABLE_LAZY_INSTALLS", "1")
-        monkeypatch.setattr(ut, "confirm_mode", lambda: "off")
-        monkeypatch.setattr(ut, "max_wait_minutes", lambda: 120)
-        monkeypatch.setattr(ut, "reattach_grace_minutes", lambda: 10)
-        monkeypatch.setattr(ut, "_kill_command", lambda *a: None)
-        db, classify = ut._kanban_api()
-        from agent.delegation_context import kanban_path_is_fenced
-        path = root / "kanban.db"
-        assert db.kanban_db_path("default").resolve() == path.resolve()
-        assert not kanban_path_is_fenced(path)
-        # Use the core's initialization contract, not only its base SQL: event
-        # writers also depend on migrations and auxiliary schemas (wake episodes).
-        from hermes_cli.kanban_db_connect import connect
-        connect(path).close()
-        with transaction(path) as con:
-            # Preserve the fixture's rollback-journal baseline. WAL-specific tests
-            # enable WAL explicitly before installing their observer/loss scenario.
-            assert con.execute("PRAGMA journal_mode=DELETE").fetchone()[0] == "delete"
-            con.execute("INSERT INTO tasks (id,title,status,created_at,current_run_id,block_kind,human_request) "
-                        "VALUES ('t_card','fixture','blocked',1,NULL,'human',?)", (json.dumps(REQUEST),))
-        owner = {"kind": "card", "board": "default", "task_id": "t_card", "run_id": 7}
-        monkeypatch.setattr(ut, "board_db_path", lambda b: str(path))
-        job = ut.create_job("true", "fixture", str(root), owner=owner)
-        # The window opened at 14:00 and run 7 blocked on it at 14:05 (both PDT).
-        meta = json.loads((job / "meta.json").read_text())
-        meta["created"] = at(14, 0)
-        (job / "meta.json").write_text(json.dumps(meta))
-        add_block(path, at(14, 5), 7, {"human_request": REQUEST, "kind": "human"})
-        yield path, job, db
-
 
 def at(hour, minute, winter=False):
     return datetime(2026, 1 if winter else 10, 15, hour, minute,
                     tzinfo=ZoneInfo("America/Los_Angeles")).timestamp()
 
-
-def add_block(path, when, run_id, payload):
-    db, _ = ut._kanban_api()
-    with transaction(path) as con:
-        # Match core connect(): lifecycle stamping reads task rows by column name.
-        con.row_factory = sqlite3.Row
-        # Seed a real lifecycle event, including the core's wake-episode state;
-        # a raw event INSERT omits the exit/reset evidence of a blocked card.
-        last = con.execute("SELECT COALESCE(MAX(id), 0) FROM task_events").fetchone()[0]
-        db._append_event(con, "t_card", "blocked", payload, run_id=run_id)
-        con.execute("UPDATE task_events SET created_at=? WHERE id>?", (int(when), last))
-
-
-def snapshot(path):
-    with transaction(path) as con:
-        return {table: con.execute(f"SELECT * FROM {table}").fetchall()
-                for table in ("tasks", "task_comments", "task_events", "task_runs")}
 
 
 def final(job, status="withdrawn", reason="expired after 120 min; ask again if still needed", winter=False):
@@ -98,128 +44,178 @@ def final(job, status="withdrawn", reason="expired after 120 min; ask again if s
     return st
 
 
+@pytest.fixture
+def cp_board(cp_home, cp_service, monkeypatch):
+    # Import locally: completed_jobs still imports the legacy helpers above.
+    from test_completed_jobs import board as completed_board
+    b = completed_board.__wrapped__(cp_home, cp_service, monkeypatch)
+    monkeypatch.setattr(ut, "max_wait_minutes", lambda: 120)
+    monkeypatch.setattr(ut, "reattach_grace_minutes", lambda: 10)
+    monkeypatch.setattr(ut, "_kill_command", lambda *a: None)
+    return b
+
+
+def enroll(b):
+    from test_completed_jobs import enroll as explicit_enroll
+    return explicit_enroll(b)
+
+
+def closed_rows(b, status="withdrawn"):
+    from test_completed_jobs import assert_receipt
+    return assert_receipt(b, "expired-closed" if status == "withdrawn" else status)
+
+
+def fail_comments(b, *, once=False):
+    """Real CP transaction failure, not a classifier/authority replacement."""
+    name = 'ut_closed_' + uuid.uuid4().hex
+    # nextval survives rollback, so precisely one transaction can fail.
+    sequence = f"CREATE SEQUENCE {name}_seq;" if once else ""
+    condition = f" AND nextval('{name}_seq')=1" if once else ""
+    b.sql(f"""{sequence}
+        CREATE FUNCTION {name}() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN IF NEW.card_id='{b.card}'{condition} THEN
+        RAISE EXCEPTION 'injected comment failure'; END IF; RETURN NEW; END $$;
+        CREATE TRIGGER {name} BEFORE INSERT ON card_comments
+        FOR EACH ROW EXECUTE FUNCTION {name}();""")
+    def remove():
+        b.sql(f"DROP TRIGGER {name} ON card_comments; DROP FUNCTION {name}();" +
+              (f"DROP SEQUENCE {name}_seq;" if once else ""))
+    return remove
+
+
 @pytest.mark.parametrize("status,reason", [("withdrawn", "expired after 120 min; ask again if still needed"),
                                            ("abandoned", "the terminal window closed before the command finished"),
                                            ("failed", "could not open a terminal window")])
 @pytest.mark.parametrize("entry", ["watch_once", "sweep"])
-def test_closed_ask_reconciles_once_preserving_every_other_field(board, status, reason, entry):
-    path, job, db = board
-    st = final(job, status, reason)
-    before = snapshot(path)
+def test_closed_ask_reconciles_once_preserving_every_other_field(cp_board, status, reason, entry):
+    b = cp_board
+    enroll(b)
+    st = final(b.job, status, reason)
+    before = b.snapshot()
     for _ in range(2):
         if entry == "sweep":
             ut.sweep_jobs()
         else:
-            assert ut.watch_once(job, {}) == st
-    with transaction(path) as con:
-        con.row_factory = sqlite3.Row
-        row = con.execute("SELECT * FROM tasks").fetchone()
-        request = json.loads(row["human_request"])
-        assert request == {**REQUEST, "action": "window closed 14:37 PDT (it was for: fixture). Unblock = agent reopens window; archive = drop request."}
-        comments = con.execute("SELECT body FROM task_comments").fetchall()
-        assert len(comments) == 1
-        assert all(x in comments[0][0] for x in (job.name, status, reason, "2026-10-15T14:37:00-07:00"))
-    after = snapshot(path)
-    # Exact lifecycle preservation, not merely the status column.
-    assert before["task_runs"] == after["task_runs"]
-    assert len(after["task_events"]) == len(before["task_events"]) + 2
-    old = list(before["tasks"][0]); new = list(after["tasks"][0])
-    with transaction(path) as con:
-        columns = [r[1] for r in con.execute("PRAGMA table_info(tasks)")]
-    old[columns.index("human_request")] = new[columns.index("human_request")]
-    assert old == new
-    assert ut.read_status(job) == st
+            assert ut.watch_once(b.job, {}) == st
+    after = closed_rows(b, status)
+    for table in ('cards', 'card_runs', 'card_holds', 'terminal_job_bindings'):
+        assert before[table] == after[table]
+    old, new = dict(before['session_asks'][0]), dict(after['session_asks'][0])
+    question = new.pop('question')
+    original = old.pop('question')
+    assert new == old
+    assert question.startswith(original)
+    assert all(x in question for x in (b.job.name, reason, '14:37 PDT'))
+    comment = after['card_comments'][0]['body']
+    assert all(x in comment for x in (b.job.name, reason, '2026-10-15T14:37:00-07:00'))
+    assert len(after['card_events']) == len(before['card_events']) + 1
+    assert len(after['state_events']) == len(before['state_events']) + 1
+    stable = b.snapshot()
+    ut.watch_once(b.job, {})
+    ut.sweep_jobs()
+    assert b.snapshot() == stable
+    assert ut.read_status(b.job) == st
 
 
-def test_winter_uses_pst(board):
-    path, job, _ = board
-    meta = json.loads((job / "meta.json").read_text())
-    meta["created"] = at(14, 0, winter=True)
-    (job / "meta.json").write_text(json.dumps(meta))
-    add_block(path, at(14, 5, winter=True), 7, {"human_request": REQUEST})
-    final(job, winter=True)
-    ut.watch_once(job, {})
-    with transaction(path) as con:
-        request = json.loads(con.execute("SELECT human_request FROM tasks").fetchone()[0])
-    assert "14:37 PST" in request["action"]
+def test_winter_uses_pst(cp_board):
+    b = cp_board
+    enroll(b)
+    final(b.job, winter=True)
+    ut.watch_once(b.job, {})
+    rows = closed_rows(b)
+    assert '14:37 PST' in rows['session_asks'][0]['question']
+    assert '2026-01-15T14:37:00-08:00' in rows['card_comments'][0]['body']
 
 
 @pytest.mark.parametrize("state,current", [("ready", None), ("done", None), ("archived", None),
                                            ("triage", None), ("blocked", 8)])
-def test_nonparked_owner_has_zero_writes(board, monkeypatch, state, current):
-    path, job, db = board
-    with transaction(path) as con:
-        con.execute("UPDATE tasks SET status=?,current_run_id=?", (state, current))
-    final(job)
-    before = snapshot(path)
-    calls = []
-    monkeypatch.setattr(db, "add_comment", lambda *a, **k: calls.append(a))
+def test_nonparked_owner_has_zero_writes(cp_board, state, current):
+    b = cp_board
+    enroll(b)
+    run = "NULL" if current is None else "'" + b.request['originating_run_id'] + "'"
+    b.sql(f"UPDATE cards SET status='{state}',current_run_id={run},version=version+1 WHERE id='{b.card}'")
+    final(b.job)
+    before = b.snapshot()
     ut.sweep_jobs()
-    assert snapshot(path) == before
-    assert not calls
+    assert b.snapshot() == before
+    assert not (b.job / 'terminal-result-receipt.json').exists()
 
 
 @pytest.mark.parametrize("kind", ["later_attachment", "worker", "fenced", "no_request", "ran", "declined", "manual_withdraw"])
-def test_ineligible_jobs_have_zero_writes(board, monkeypatch, kind):
-    path, job, db = board
-    st = final(job, "ran" if kind == "ran" else "declined" if kind == "declined" else "withdrawn",
+def test_ineligible_jobs_have_zero_writes(cp_board, monkeypatch, kind):
+    b = cp_board
+    # Completed results have their own explicit enrollment contract. Unbound
+    # results cannot acquire closed-window authority merely from prose.
+    if kind not in ('ran', 'declined'):
+        enroll(b)
+    st = final(b.job, "ran" if kind == "ran" else "declined" if kind == "declined" else "withdrawn",
                "no longer needed" if kind == "manual_withdraw" else "expired after 120 min; ask again if still needed")
     if kind == "later_attachment":
-        (job / "attachment.json").write_text(json.dumps({"task_id": "t_card", "board_db": str(path), "run_id": 8}))
+        b.sql(f"""INSERT INTO card_runs(id,card_id,worker_id,lease_token,status,session_id,lease_expires_at,max_runtime_at,started_at,ended_at)
+          VALUES ('{uuid.uuid4()}','{b.card}','worker','{uuid.uuid4()}','done','{b.session}',now(),now(),now(),now())""")
     elif kind == "worker":
-        monkeypatch.setenv("HERMES_KANBAN_TASK", "t_card")
+        monkeypatch.setenv("HERMES_KANBAN_TASK", b.card)
     elif kind == "fenced":
-        def refuse(*a):
-            raise PermissionError("descendant fence")
-        monkeypatch.setattr(db, "_assert_not_delegated_child_mutation", refuse)
+        monkeypatch.setenv("HERMES_DELEGATED_CHILD_CONTEXT", "1")
+        from agent.delegation_context import is_delegated_child_process_context
+        assert is_delegated_child_process_context()
     elif kind == "no_request":
-        with transaction(path) as con:
-            con.execute("UPDATE tasks SET human_request=NULL")
-    before = snapshot(path)
-    ut.watch_once(job, {})
-    assert snapshot(path) == before
-    assert ut.read_status(job) == st
+        b.sql(f"UPDATE session_asks SET state='released' WHERE id='{b.ask}'")
+    before = b.snapshot()
+    ut.watch_once(b.job, {})
+    assert b.snapshot() == before
+    assert ut.read_status(b.job) == st
 
 
-def test_failed_comment_rolls_back_then_final_path_retries(board, monkeypatch, caplog):
-    path, job, db = board
-    st = final(job)
-    before = snapshot(path)
-    original = db.add_comment
-    def fail(*a, **k):
-        raise RuntimeError("injected comment failure")
-    monkeypatch.setattr(db, "add_comment", fail)
-    assert ut.watch_once(job, {}) == st
-    assert snapshot(path) == before
-    assert "injected comment failure" in caplog.text
-    monkeypatch.setattr(db, "add_comment", original)
-    ut.watch_once(job, {})
-    assert len(snapshot(path)["task_comments"]) == 1
+def test_failed_comment_rolls_back_then_final_path_retries(cp_board, caplog):
+    b = cp_board
+    enroll(b)
+    st = final(b.job)
+    before = b.snapshot()
+    remove = fail_comments(b)
+    try:
+        assert ut.watch_once(b.job, {}) == st
+        assert b.snapshot() == before
+        assert not (b.job / 'terminal-result-receipt.json').exists()
+        assert 'reconciliation failed' in caplog.text
+    finally:
+        remove()
+    ut.watch_once(b.job, {})
+    closed_rows(b)
 
 
 @pytest.mark.parametrize("cause", ["expiry", "dead_window", "no_window", "failed_open"])
-def test_new_terminal_outcome_propagates(board, monkeypatch, cause):
-    path, job, _ = board
-    meta = json.loads((job / "meta.json").read_text())
-    meta["created"] = 1
-    (job / "meta.json").write_text(json.dumps(meta))
-    if cause in ("expiry", "dead_window"):
-        (job / "opened").write_text("12345\n")
-        monkeypatch.setattr(ut, "_runner_gone", lambda *a: cause == "dead_window")
-    if cause == "failed_open":
-        ut.fail_job(job, "could not open a terminal window")
-    result = ut.watch_once(job, {})
-    assert result["status"] == {"expiry": "withdrawn", "dead_window": "abandoned", "no_window": "abandoned", "failed_open": "failed"}[cause]
-    assert len(snapshot(path)["task_comments"]) == 1
+def test_new_terminal_outcome_propagates(cp_board, monkeypatch, cause):
+    b = cp_board
+    enroll(b)
+    meta = json.loads((b.job / 'meta.json').read_text())
+    meta['created'] = 1
+    (b.job / 'meta.json').write_text(json.dumps(meta))
+    if cause in ('expiry', 'dead_window'):
+        (b.job / 'opened').write_text('12345\n')
+        monkeypatch.setattr(ut, '_runner_gone', lambda *a: cause == 'dead_window')
+    if cause == 'failed_open':
+        ut.fail_job(b.job, 'could not open a terminal window')
+    result = ut.watch_once(b.job, {})
+    status = {'expiry': 'withdrawn', 'dead_window': 'abandoned', 'no_window': 'abandoned', 'failed_open': 'failed'}[cause]
+    assert result['status'] == status
+    from test_completed_jobs import assert_receipt
+    assert_receipt(b, 'expired-closed' if status == 'withdrawn' else status,
+                   seeded_opened=cause in ('expiry', 'dead_window'))
+    if cause in ('expiry', 'dead_window'):
+        assert (b.job / 'opened').read_text() == '12345\n'
 
 
-def test_loaded_core_modules_are_never_replaced(board, monkeypatch):
-    _, _, db = board
+def test_loaded_core_modules_are_never_replaced(cp_board, monkeypatch):
     import hermes_cli
-    original = hermes_cli
-    monkeypatch.setenv("HERMES_USER_TERMINAL_CORE_ROOT", "/does/not/exist")
-    loaded, _ = ut._kanban_api()
-    assert loaded is db and sys.modules["hermes_cli"] is original
+    import persistence_assembly
+    originals = {name: sys.modules[name] for name in ('hermes_cli', 'persistence_assembly')}
+    monkeypatch.setenv('HERMES_USER_TERMINAL_CORE_ROOT', '/does/not/exist')
+    enroll(cp_board)
+    final(cp_board.job)
+    ut.watch_once(cp_board.job, {})
+    closed_rows(cp_board)
+    assert all(sys.modules[name] is module for name, module in originals.items())
 
 
 def production_python(core: Path) -> str | None:
@@ -262,194 +258,165 @@ def watchdog_env(core: Path, python: str) -> dict:
     return env
 
 
-def test_standalone_watchdog_bootstraps_real_core(board):
-    path, job, db = board
-    final(job)
-    core = Path(db.__file__).resolve().parent.parent
-    python = production_python(core)
-    if python is None:
-        pytest.skip(f"no production watchdog interpreter: no runtime launcher under {core}/.hermes/bin "
-                    "and HERMES_USER_TERMINAL_WATCHDOG_PYTHON unset")
-    # Run the exact standalone entry point on the interpreter watchdog.sh execs, with no inherited
-    # sys.path/modules (the runner's own Python differed from production: 3.11 vs 3.14).
-    env = watchdog_env(core, python)
-    result = subprocess.run([python, str(SOURCE), "--watchdog", str(job)], env=env,
-                            text=True, capture_output=True, timeout=60)
-    assert result.returncode == 0, result.stderr
-    assert len(snapshot(path)["task_comments"]) == 1, result.stderr
+def test_standalone_watchdog_bootstraps_real_core(cp_board):
+    import hermes_cli
+    b = cp_board
+    enroll(b)
+    final(b.job)
+    core = Path(hermes_cli.__file__).resolve().parent.parent
+    env = watchdog_env(core, sys.executable)
+    for _ in range(2):
+        result = subprocess.run([sys.executable, str(SOURCE), '--watchdog', str(b.job)],
+                                env=env, text=True, capture_output=True, timeout=60)
+        assert result.returncode == 0, result.stderr
+        closed_rows(b)
 
 
 UNRELATED = {**REQUEST, "action": "Pick A or B for the schema. Unblock = A; archive = B."}
 
 
 @pytest.mark.parametrize("later_run", [7, 8, None])
-def test_old_job_never_rewrites_a_later_unrelated_ask(board, later_run):
-    """The job failed while the card ran; the card later blocked on something else (same run, a later run,
-    or another actor's metadata-only edit). The old job's window is not what the card waits on."""
-    path, job, _ = board
-    with transaction(path) as con:
-        con.execute("DELETE FROM task_events")
-        con.execute("UPDATE tasks SET status='running', current_run_id=7, human_request=NULL")
-    final(job, "failed", "could not open a terminal window")
+def test_old_job_never_rewrites_a_later_unrelated_ask(cp_board, later_run):
+    b = cp_board
+    enroll(b)
+    b.sql(f"UPDATE cards SET status='running',current_run_id='{b.request['originating_run_id']}' WHERE id='{b.card}'")
+    final(b.job, 'failed', 'could not open a terminal window')
     ut.sweep_jobs()
-    assert not snapshot(path)["task_comments"]
-    with transaction(path) as con:
-        con.execute("UPDATE tasks SET status='blocked', current_run_id=NULL, human_request=?",
-                    (json.dumps(UNRELATED),))
-    payload = {"human_request": UNRELATED, "kind": "human"}
-    if later_run is None:
-        payload.update(actor="agent", metadata_only=True)
-    add_block(path, at(14, 50), later_run, payload)
-    before = snapshot(path)
+    assert not b.snapshot()['card_comments']
+    b.sql(f"UPDATE cards SET status='blocked',current_run_id=NULL WHERE id='{b.card}'; "
+          f"UPDATE session_asks SET question='{UNRELATED['action']}' WHERE id='{b.ask}'")
+    if later_run == 8:
+        b.sql(f"""INSERT INTO card_runs(id,card_id,worker_id,lease_token,status,session_id,lease_expires_at,max_runtime_at,started_at,ended_at)
+          VALUES ('{uuid.uuid4()}','{b.card}','worker','{uuid.uuid4()}','blocked','{b.session}',now(),now(),now(),now())""")
+    before = b.snapshot()
     ut.sweep_jobs()
     ut.sweep_jobs()
-    assert snapshot(path) == before
+    assert b.snapshot() == before
 
 
 @pytest.mark.parametrize("case", ["no_block_event", "block_before_window", "other_run_in_window"])
-def test_ask_not_set_during_this_window_has_zero_writes(board, case):
-    path, job, _ = board
-    with transaction(path) as con:
-        con.execute("DELETE FROM task_events")
-    if case == "block_before_window":
-        add_block(path, at(13, 0), 7, {"human_request": REQUEST})
-    elif case == "other_run_in_window":
-        add_block(path, at(14, 5), 9, {"human_request": REQUEST})
-    final(job)
-    before = snapshot(path)
+def test_ask_not_set_during_this_window_has_zero_writes(cp_board, case):
+    b = cp_board
+    # Historical event timing is no longer authority: an exact typed binding
+    # must exist, regardless of how plausible an old window/event looks.
+    if case == 'block_before_window':
+        b.sql(f"UPDATE card_runs SET started_at=now()-interval '1 day', ended_at=now()-interval '23 hours' WHERE id='{b.request['originating_run_id']}'")
+    elif case == 'other_run_in_window':
+        b.sql(f"UPDATE session_asks SET question='Another run requires authentication' WHERE id='{b.ask}'")
+    final(b.job)
+    before = b.snapshot()
     ut.sweep_jobs()
-    assert snapshot(path) == before
+    assert b.snapshot() == before
+    assert not (b.job / 'terminal-enrollment.json').exists()
 
 
-def test_own_amendment_does_not_hide_the_binding_block(board):
-    """A later sweep reads past this plugin's own metadata-only event and still dedups by marker."""
-    path, job, _ = board
-    final(job)
+def test_own_amendment_does_not_hide_the_binding_block(cp_board):
+    b = cp_board
+    enroll(b)
+    final(b.job)
     ut.sweep_jobs()
-    with transaction(path) as con:
-        kinds = [json.loads(p).get("actor") for (p,) in con.execute(
-            "SELECT payload FROM task_events WHERE kind='blocked' ORDER BY id")]
-    assert kinds[-1] == "user-terminal"
-    before = snapshot(path)
+    rows = closed_rows(b)
+    assert rows['card_events'][-1]['actor'] == 'producer-terminal'
+    before = b.snapshot()
     ut.sweep_jobs()
-    assert snapshot(path) == before
+    assert b.snapshot() == before
+    # A changed final result cannot replace an already receipted payload.
+    path = b.job / 'final.lock/result.json'
+    changed = {**ut.read_status(b.job), 'reason': 'a changed final result'}
+    path.write_text(json.dumps(changed))
+    assert not ut._reconcile_terminal(b.job, changed)
+    assert b.snapshot() == before
 
 
-def strict_classifier(db, classify, before=None, failures=0):
-    """A core whose classifier opens a plain write_txn (no nested opt-in), as cores before the
-    composable classifier did and as a stale editable core snapshot still does."""
-    state = {"calls": 0}
-
-    def strict(conn, task, **kw):
-        state["calls"] += 1
-        if getattr(conn, "in_transaction", False):
-            raise RuntimeError("write_txn: already inside a transaction. Nested composition must opt in "
-                               "explicitly with write_txn(conn, allow_nested=True)")
-        if state["calls"] <= failures:
-            raise sqlite3.OperationalError(f"injected classify failure {state['calls']}")
-        if before:
-            before(conn, task)
-        return classify(conn, task, **kw)
-    return strict, state
+def test_classifier_without_nested_opt_in_still_reconciles(cp_board, caplog):
+    # There is no retired classifier on this path: exercise the real server's
+    # atomic comment/event/ask transaction and exact receipt readback instead.
+    b = cp_board
+    enroll(b)
+    st = final(b.job)
+    assert ut.watch_once(b.job, {}) == st
+    assert 'reconciliation failed' not in caplog.text
+    rows = closed_rows(b)
+    assert '14:37 PDT' in rows['session_asks'][0]['question']
 
 
-def amendments(path):
-    with transaction(path) as con:
-        return [p for (p,) in con.execute("SELECT payload FROM task_events WHERE kind='blocked'")
-                if json.loads(p).get("actor") == "user-terminal"]
+def test_watchdog_retries_a_failed_reconcile_within_its_window(cp_board, monkeypatch, caplog):
+    b = cp_board
+    enroll(b)
+    final(b.job)
+    caplog.set_level('INFO', logger='user_terminal')
+    remove = fail_comments(b, once=True)
+    monkeypatch.setattr(ut, 'RECONCILE_RETRY_INTERVAL_S', 0.05)
+    monkeypatch.setattr(ut, 'RECONCILE_RETRY_WINDOW_S', 5.0)
+    try:
+        ut.watchdog(b.job, interval=0.05, max_s=2)
+        closed_rows(b)
+        assert caplog.text.count('reconciliation failed') == 1
+        assert 'succeeded on retry' in caplog.text
+    finally:
+        remove()
 
 
-def test_classifier_without_nested_opt_in_still_reconciles(board, monkeypatch, caplog):
-    """The closed-ask write never calls core's classifier inside a plugin transaction."""
-    path, job, db = board
-    st = final(job)
-    real_db, classify = ut._kanban_api()
-    strict, _ = strict_classifier(real_db, classify)
-    monkeypatch.setattr(ut, "_kanban_api", lambda: (real_db, strict))
-    assert ut.watch_once(job, {}) == st
-    assert "reconciliation failed" not in caplog.text, caplog.text
-    with transaction(path) as con:
-        request = json.loads(con.execute("SELECT human_request FROM tasks").fetchone()[0])
-    assert request == {**REQUEST, "action": "window closed 14:37 PDT (it was for: fixture). "
-                       "Unblock = agent reopens window; archive = drop request."}
-    assert len(snapshot(path)["task_comments"]) == 1 and len(amendments(path)) == 1
+def test_watchdog_retry_gives_up_after_its_window(cp_board, monkeypatch, caplog):
+    b = cp_board
+    enroll(b)
+    final(b.job)
+    before = b.snapshot()
+    remove = fail_comments(b)
+    monkeypatch.setattr(ut, 'RECONCILE_RETRY_INTERVAL_S', 0.05)
+    monkeypatch.setattr(ut, 'RECONCILE_RETRY_WINDOW_S', 0.3)
+    try:
+        ut.watchdog(b.job, interval=0.05, max_s=2)
+        assert caplog.text.count('reconciliation failed') >= 3
+        assert 'leaving it to the next sweep' in caplog.text
+        assert b.snapshot() == before
+    finally:
+        remove()
 
 
-def test_watchdog_retries_a_failed_reconcile_within_its_window(board, monkeypatch, caplog):
-    """classify fails once, then succeeds on the watchdog's own retry: one comment, one amendment."""
-    path, job, db = board
-    caplog.set_level("INFO", logger="user_terminal")
-    final(job)
-    real_db, classify = ut._kanban_api()
-    strict, state = strict_classifier(real_db, classify, failures=1)
-    monkeypatch.setattr(ut, "_kanban_api", lambda: (real_db, strict))
-    monkeypatch.setattr(ut, "RECONCILE_RETRY_INTERVAL_S", 0.05)
-    monkeypatch.setattr(ut, "RECONCILE_RETRY_WINDOW_S", 5.0)
-    ut.watchdog(job, interval=0.05, max_s=2)
-    assert state["calls"] == 2
-    assert len(snapshot(path)["task_comments"]) == 1
-    assert len(amendments(path)) == 1
-    assert caplog.text.count("reconciliation failed") == 1
-    assert "injected classify failure 1" in caplog.text
-    assert "succeeded on retry" in caplog.text
-
-
-def test_watchdog_retry_gives_up_after_its_window(board, monkeypatch, caplog):
-    path, job, db = board
-    final(job)
-    real_db, classify = ut._kanban_api()
-    strict, state = strict_classifier(real_db, classify, failures=10 ** 6)
-    monkeypatch.setattr(ut, "_kanban_api", lambda: (real_db, strict))
-    monkeypatch.setattr(ut, "RECONCILE_RETRY_INTERVAL_S", 0.05)
-    monkeypatch.setattr(ut, "RECONCILE_RETRY_WINDOW_S", 0.3)
-    ut.watchdog(job, interval=0.05, max_s=2)
-    assert caplog.text.count("reconciliation failed") == state["calls"] >= 3
-    assert "leaving it to the next sweep" in caplog.text
-    assert not amendments(path)
-
-
-def test_block_landing_between_check_and_classify_keeps_the_newer_ask(board, monkeypatch):
-    """Eligibility is re-checked just before core's own classify transaction; a block that lands in
-    between is detected afterwards and its newer ask is put back."""
-    path, job, db = board
-    final(job)
-    real_db, classify = ut._kanban_api()
-
-    def interleave(conn, task):
-        assert classify(conn, task, human_request=UNRELATED, actor="agent", reason="a newer ask")
-    strict, _ = strict_classifier(real_db, classify, before=interleave)
-    monkeypatch.setattr(ut, "_kanban_api", lambda: (real_db, strict))
-    ut.watch_once(job, {})
-    with transaction(path) as con:
-        request = json.loads(con.execute("SELECT human_request FROM tasks").fetchone()[0])
-    assert request == UNRELATED
-    before = snapshot(path)
+def test_block_landing_between_check_and_classify_keeps_the_newer_ask(cp_board, monkeypatch):
+    from persistence.aurora._completions import AuroraCompletions
+    b = cp_board
+    enroll(b)
+    final(b.job)
+    real = AuroraCompletions.reconcile_terminal
+    def interleave(self, **kwargs):
+        # Commit a real newer ask immediately before the authenticated CAS.
+        b.sql(f"UPDATE session_asks SET question='{UNRELATED['action']}' WHERE id='{b.ask}'")
+        return real(self, **kwargs)
+    monkeypatch.setattr(AuroraCompletions, 'reconcile_terminal', interleave)
+    ut.watch_once(b.job, {})
+    assert b.snapshot()['session_asks'][0]['question'] == UNRELATED['action']
+    before = b.snapshot()
     ut.sweep_jobs()
-    assert snapshot(path) == before
+    assert b.snapshot() == before
 
 
-def test_watchdog_waits_out_a_busy_board_the_sweep_does_not(board, monkeypatch):
-    """The detached watchdog waits up to WATCHDOG_BUSY_TIMEOUT_S for the board's write lock;
-    the tool handler's sweep keeps its 2 s wait."""
-    path, job, db = board
-    final(job)
-    from hermes_cli import kanban_lockguard
-    seen = []
-    real = kanban_lockguard.connect
-
-    def spy(*a, **k):
-        # The sweep's retained read-only observer opens through core's kanban_generation.open_ro (its own
-        # fixed timeout, never a write-lock wait); only the plugin's own board opens count here.
-        if not any(f.function == "open_ro" and f.filename.endswith("kanban_generation.py")
-                   for f in inspect.stack()[1:4]):
-            seen.append(k.get("timeout"))
-        return real(*a, **k)
-    monkeypatch.setattr(kanban_lockguard, "connect", spy)
-    ut.sweep_jobs()
-    with transaction(path) as con:
-        con.execute("DELETE FROM task_comments")
-        con.execute("UPDATE tasks SET human_request=?", (json.dumps(REQUEST),))
-    ut.watchdog(job, interval=0.05, max_s=1)
-    # (core helpers may open their own short-timeout connections; only the plugin's board opens count)
-    assert seen[0] == 2.0 and ut.WATCHDOG_BUSY_TIMEOUT_S == 30.0 and 30.0 in seen
-    assert len(snapshot(path)["task_comments"]) == 1
+def test_watchdog_waits_out_a_busy_board_the_sweep_does_not(cp_board, monkeypatch):
+    """Real PostgreSQL lock contention: bounded sweep, watchdog retry to success."""
+    b = cp_board
+    enroll(b)
+    final(b.job)
+    # A separate connection owns the lock; CP NOWAIT must not fake success.
+    marker = b.home / 'locked'
+    script = f"BEGIN; SELECT id FROM cards WHERE id='{b.card}' FOR UPDATE;\n\\! touch {marker}\nSELECT pg_sleep(1.0); COMMIT;"
+    proc = subprocess.Popen([b.service.psql, b.service.database_url, '-v', 'ON_ERROR_STOP=1'],
+                            env=b.service.env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    proc.stdin.write(script)
+    proc.stdin.close()
+    deadline = time.monotonic() + 5
+    while not marker.exists() and time.monotonic() < deadline:
+        time.sleep(0.01)
+    try:
+        assert marker.exists()
+        before = b.snapshot()
+        ut.sweep_jobs()
+        assert b.snapshot() == before
+        monkeypatch.setattr(ut, 'RECONCILE_RETRY_INTERVAL_S', 0.05)
+        monkeypatch.setattr(ut, 'RECONCILE_RETRY_WINDOW_S', 3.0)
+        ut.watchdog(b.job, interval=0.05, max_s=3)
+        closed_rows(b)
+        assert ut.WATCHDOG_BUSY_TIMEOUT_S == 30.0
+    finally:
+        proc.wait(timeout=10)
+        assert proc.returncode == 0, proc.stderr.read()

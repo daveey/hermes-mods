@@ -1,178 +1,152 @@
-# Closed-window blocked asks
+# Typed terminal-job attachment and closed asks
 
-## Behavior
+## Authority
 
-A card-owned job that expires (`withdrawn`, reason `expired after …`), is abandoned
-(dead runner or no window after launch grace), or fails to open must not leave a
-blocked ask pointing at a window that is gone.
+Core's public `persistence.authority.completions` owns the contract. The CP is
+sole write authority; capability `terminal_reconciliations_v1` must be available.
+SQLite/in-memory do not implement it. No retired `tasks.human_request`, private
+classifier, generic SQL writer, broad unblock or dual authority is restored.
 
-`watch_once` reconciles both new terminal outcomes and previously final jobs.
-`sweep_jobs` also visits `final.lock` jobs, so an old watchdog or a failed board
-write can be repaired on a later call. The job's final outcome is never changed
-by board-reconciliation success or failure.
+An explicit host attachment uses `enroll_terminal_job(job, enrollment)` or the
+owner-authorized local tool action `enroll` with `job_id` and `enrollment`. This
+operation neither opens a window nor executes a command nor creates a hold.
+The exact required enrollment fields are:
 
-For a still-blocked card with no current run and no later-run attachment, and
-only when the card's current ask was set while this job's window was live:
+    card_id, job_id, hold_id, originating_run_id,
+    expected_card_version, expected_current_run_id
 
-- The binding: the latest `blocked` task event not written by this plugin (a
-  block, or another actor's metadata-only edit) must fall between the job's
-  `created` time and its end time, and carry the job's run id when both are
-  known. A job that failed while the card was running, an ask set before the
-  window opened or after it closed, an ask from another run, or a card with no
-  block event at all gets no write: the window is not what the card waits on.
-- Set only `human_request.action` to `window closed HH:MM PDT (it was for:
-  <the job's reason, up to 80 chars>). Unblock = agent reopens window; archive =
-  drop request.` The timezone is `America/Los_Angeles`,
-  so winter uses PST. The final result file's mtime supplies a stable end time
-  for old jobs as well as new ones.
-- Preserve all other request fields, including decision choices. Validate the
-  amended request with core's validator before any write and write nothing if
-  core normalization would change anything beyond the action.
-- Add one audit comment per job with its ID, status, cause and ISO end time.
-  The durable `[user-terminal:closed:<job-id>]` marker deduplicates later passes.
-- Do nothing to ready/unblocked, done, archived, triage or currently running
-  owners, jobs attached to a later run, or requests that ran, were declined or
-  were explicitly withdrawn. Do not invent a missing human request.
+`expected_current_run_id` is required even when null. Real UUID run identity is
+preserved, not coerced into a local integer. The job must name that exact card
+and originating run and recorded profile home. The CP verifies actual matching
+hold/ask/profile, nonrunning latest run, card version and explicit current run.
+It does not derive provenance from text, job timestamps or a historical event.
 
-Expiration, withdrawal, reattachment and process-kill policies are unchanged.
-This is local-board reconciliation only; remote relayed jobs still do not carry
-local board ownership (see [REMOTE.md](REMOTE.md)).
+The enrollment intent is saved/fsynced before the uncertain remote write.
+Confirmed binding is separate. An exact retry of this original intent can recover
+a lost response even after the job finishes; a new unbound final job cannot be
+retroactively enrolled. An attempt journal records uncertainty before each send.
+Only a first, definitively rolled-back `card_version_conflict` or
+`current_run_conflict` from the enrollment endpoint permits refreshing those two
+CAS fences while the same job remains pending. The concrete CP transaction checks
+these before its INSERT; no generic authority exception proves noncommit. Hold,
+origin, card, job, store, session and profile never change. An old intent without
+this journal, timeout, parse/readback loss, or any previous ambiguous attempt
+remains immutable even after a later CAS refusal. This is conservative crash
+custody, not an enrollment-discovery or readback shim. Holding the attachment
+lock serializes cooperating plugin callers.
 
-## Implementation
+Worker identity includes canonical `HERMES_CONTROL_PLANE_CARD_ID`, not only old
+Kanban aliases. Conflicting card or run aliases refuse; a CP-only worker never
+downgrades into a session-owned prompt that skips card authority checks.
 
-`reconcile_closed_ask` holds the attachment lock (which serializes it with a
-resumed run's publication and with every other pass over the same job) and
-never calls a core writer inside a transaction it opened. Core's
-`classify_parked_request` opens its own `write_txn`; cores before the
-composable classifier (and stale editable core snapshots, see below) refuse to
-nest it, so the plugin composes with core's API in three steps:
+## Coherent CP observations and authenticated first attachment
 
-1. One plugin `write_txn` that calls no classifier: re-check eligibility
-   (blocked, no current run, a `human_request` with an action, the same bound
-   block event id), pre-validate that core normalization changes nothing but
-   the action, and add the `[user-terminal:closed:<job-id>]` audit comment once
-   (`add_comment` is a nesting composition primitive in every core).
-2. `classify_parked_request` in core's own transaction, which itself re-checks
-   blocked/no-run atomically with its write.
-3. A check that no non-plugin `blocked` event landed between the bound event and
-   the plugin's amendment. If one did (another agent re-blocked in the
-   microseconds between 1 and 2), the newer ask is classified back
-   (actor `user-terminal-restore`), so a closed window only ever leaves the ask
-   it served rewritten.
+Core `5827701ab1771d2338e8c1541aebd7fd927c6be8` and CP
+`9c482093cc25c089e4aeb49efb7c4505bc479f71` expose public
+`store.completions.card_snapshot`, `attach_current_run`,
+`current_run_attachment` and `transfer_current_run`. The plugin checks the
+deployed capabilities and immutable CP store UUID, session, profile name/home,
+card and originating run. It never uses `get_card_detail` or leftover local SQL
+as CP authority. Complete snapshots are read through a read-only handle. Missing
+scope, incomplete history, overflow, transport failure or backend changes refuse;
+none means healthy empty history. UUID run ordering uses `(started_at, id)`.
 
-Choice (decided spec option): the re-check runs immediately before core's write
-in a plugin-owned transaction, not inside core's write, because core offers no
-compare-and-swap hook into the classifier without `allow_nested`; step 3 closes
-the gap that leaves. Dedup: the comment is written once per job (marker); the
-amendment is skipped once the current action already equals the closed-window
-action. A comment failure rolls step 1 back with nothing written; a classify
-failure after the comment leaves the comment and a later pass amends the ask.
-It never issues a raw board UPDATE. Core descendant fences remain enforced;
-worker callers keep their environment/protections and leave reconciliation to
-the detached watchdog or a later eligible sweep. Failures are logged and leave
-the final job result unchanged.
+New scoped jobs freeze the card-specific event cursor before file publication.
+Lifetime decisions preserve terminal-card withdrawal, explicit later-run stop
+outcomes, and earliest-event grace that polls never reset. Actual attachment uses
+an authenticated current-run credential under the local decision lock and the
+server's exact card-version CAS. Server readback precedes the fsynced local
+sidecar; lost local publication retries the same binding. Lease tokens are never
+saved in job metadata or attachment files. The server checks both actual card/run
+leases and runtime deadline without extending them. A saved sidecar does not
+authorize a window. CP prompt execution remains explicitly disabled: the existing
+runner's watchdog-lock wait is not a successful lifecycle/admission handshake,
+and the signed opener intentionally receives no worker lease secret. No new CP
+job emits a command-executing runner; its script refuses even if its marker is
+removed. Local new-prompt handlers refuse before staging/spawn/open, and direct
+openers refuse too. This is containment, NOT an implemented supervised runner or
+a claim that card-owned command execution works. The real bash refusal test in
+`test_cp_card_lifecycle.py` proves no command/start/window/watchdog side effects.
 
-**Bounded retry.** `reconcile_closed_ask` returns False only when an attempt
-raised. The watchdog then retries every `RECONCILE_RETRY_INTERVAL_S` (60 s) for
-up to `RECONCILE_RETRY_WINDOW_S` (10 min), logging each failure once with its
-exception text, then logs `leaving it to the next sweep` and exits; after that
-only `sweep_jobs` (run by the tool handler) retries. The watchdog waits up to
-`WATCHDOG_BUSY_TIMEOUT_S` (30 s) for the board's write lock (the first live run
-hit `database is locked` with a 2 s wait and recovered on the 60 s retry); the
-tool handler's sweep keeps 2 s so a busy board never stalls a prompt.
+Pending jobs require `current_run_transfer_v1`. First admission remains mandatory
+and preserves immutable origin. Reattachment reads the authoritative current lease
+and supplies its full opaque witness plus the fresh actual card revision to
+`transfer_current_run`; no job ID or version is fabricated. Same-lease replay keeps
+its original acknowledgement revision. Missing routes and observation failures
+refuse, distinct from an explicit qualified null initial attachment. Exact server
+readback precedes local publication. A public-only fsynced observation intent
+preserves the event cut across uncertain transfer responses; it is not a lease
+credential and is useful only after matching authoritative origin/current readback.
+Foreign tokens/scopes, expired leases and stale/ABA witnesses still refuse.
 
-**Interpreter.** `watchdog.sh` and `spawn_watchdog` both exec `watchdog_python()`,
-the gateway's own `sys.executable` (on macOS the signed `Hermes Python.app`
-twin of the launcher's runtime Python). The standalone-watchdog test resolves
-that interpreter the same way (`--print-runtime-command`, then
-`signed_python_app`), or `HERMES_USER_TERMINAL_WATCHDOG_PYTHON`, and skips with
-the reason only when none exists.
+Remote card courier creation still refuses: local scope preparation is not a
+transportable remote opening credential. Signed helper/consent retry processes
+likewise refuse until an authenticated opener handoff and runner admission
+handshake exist; persisting lease secrets in launchd plists is not a repair. Old CP jobs missing exact scope
+cannot be retroactively authorized. `create_job` by itself is only file staging.
+The real structural ask -> ended originating run -> explicit host enrollment ->
+result flow is tested, but automatic ask creation/enrollment is NOT implemented;
+no hold is inferred from historical prose or a newly discovered matching job name.
 
-Why the nested write failed on one 3.14 interpreter but not 3.11: it was the
-import, not the Python version. Run as the install's managed env venv Python
-(`installs/<id>/environments/<id>/venv/bin/python`), that venv's uv editable
-finder (`__editable___hermes_agent_*_finder`) resolves `hermes_cli` to the
-environment's build-time `workspace/` snapshot before the watchdog's core-root
-fallback runs, and that snapshot predates the composable classifier (its
-`classify_parked_request` uses a plain `write_txn`). The 3.11 core venv and the
-production `Hermes Python.app` have no such finder, so they import the live
-checkout, whose classifier opts into nesting. The three-step path works with
-either core.
+## Result publication
 
-The standalone watchdog lazily locates the parent's core checkout (carried in
-`HERMES_USER_TERMINAL_CORE_ROOT` by both launch paths), or the installed checkout
-for older jobs, and activates its committed dependencies before a fresh import.
-It never deletes/replaces an active process's core modules, runs a package
-installer, or relaunches the process to import core.
+Both `watch_once` and the host sweep use the same typed reconciliation path.
+The committed `final.lock/result.json` must exactly match the supplied status.
+The plugin freezes a structured payload and stable receipt identity, then calls
+`reconcile_terminal(enrollment=..., receipt_id=..., payload=...)` and reads back
+`get_receipt(card_id=..., receipt_id=...)`. All identities and digest must match
+before a local success marker is saved.
 
-## Tests and evidence
+The CP transaction conserves the current binding and atomically commits result,
+audit comment, event and immutable receipt:
 
-`tests/test_closed_asks.py` uses real core APIs on a disposable database directly
-under the user's home, outside fenced workspaces. It isolates `HERMES_KANBAN_HOME`,
-checks the resolved path and fence before initialization, and preserves inherited
-descendant markers. No live board, credential or GUI window is touched.
+- `ran` clears only the enrolled hold and releases its matching ask, recomputing
+  parking without resetting approval, failure/cap counters, budgets or unrelated
+  holds/waits.
+- `declined` audits only; it is not permission to rerun and does not release the hold.
+- `failed`, `abandoned` and expiry (`expired-closed`) amend only the matched ask's
+  presentation. Choices, state, unrelated asks and card controls remain unchanged.
+- A newer/replaced ask, new run, changed card version, foreign profile or replaced
+  hold refuses without a partial audit. Old unbound jobs explicitly refuse.
 
-Coverage:
+A lost result response/readback retries the identical frozen request. The server
+returns original receipt/event/comment IDs before live-version checks. A valid
+local receipt marker includes the original enrollment and payload; subsequent
+passes validate these identities and perform no network requests. Changed or
+malformed markers refuse rather than being treated as completion authority.
 
-- Existing final expiry/abandonment/open-failure through both watch and sweep;
-  repeated passes produce one comment, with all other task/request fields intact.
-- Newly detected expiry, dead runner, missing window and failed opener.
-- PDT and PST formatting, and stable end time across retries.
-- Exact no-write snapshots for ineligible owner/job states and write-fence refusal.
-- Atomic rollback on comment failure, followed by successful final-path retry.
-- Fresh standalone `__init__.py --watchdog` import and loaded-module identity.
-- Composition with a classifier that refuses nesting (simulated pre-composable
-  core), the watchdog's own retry (classify fails once, then succeeds: one
-  comment, one amendment, one logged failure), the retry giving up after its
-  window, and a block landing between the re-check and core's classify (the
-  newer ask is restored and later sweeps write nothing). On `3e8290a5` all four
-  fail; the standalone watchdog test fails there when run as the managed env
-  venv Python (nested `write_txn` RuntimeError) and passes on `Hermes Python.app`.
-- Ask binding (review round 1): a job that failed while the card ran, then a
-  later block on an unrelated ask by the same run, a later run, or another
-  actor's metadata-only edit, gets no write on any later sweep; so does a card
-  with no block event, a block before the window opened, or a block in the window
-  by another run. A sweep after this plugin's own amendment reads past its event
-  and still dedups. On `99ab1291` the six unrelated-ask/binding cases fail (they
-  rewrite the ask); all 42 closed-ask + opener tests pass with the binding.
+Worker identities do not publish card results; detached eligible host/watchdog
+reconciliation owns that step. Core's in-process delegated ContextVar and
+inherited delegated-child marker also prohibit both enrollment and publication.
+No descendant fencing context is stripped by the mutation path.
 
-Baseline `0ef1c614`: the six watch/sweep positive cases and four new-outcome cases
-fail (10 failures); all 12 no-write cases pass. The baseline fixture borrows only
-the new lazy core loader to initialize its isolated test board; its original
-watch/sweep implementation remains unchanged.
+## Retry and verification
 
-The pre-existing targeted suite (`tests_user_terminal.py`,
-`tests/test_reattach_grace.py`, `tests/test_run_outcomes.py`, and
-`tests/test_state_reads_read_only.py`) passes **204 tests** under the Hermes
-Python 3.14 runtime. Its real PTY cases take about six minutes on macOS.
-The new real-core suite passes **26 tests** against core commit `44e466c111`
-(the composable classifier prerequisite). Its two new core transaction tests fail
-before that fix, and all 44 metadata-entry core tests pass afterward. The plugin
-suite was exercised on Linux, including the standalone watchdog subprocess;
-existing PTY behavior was exercised on macOS. Deployment/live proof is separate.
+Both closed and completed outcomes propagate failure to the watchdog's bounded
+retry window (60-second interval, ten-minute window), then remain available to a
+later host sweep. Reconciliation failure never changes the persisted job result.
+A standalone watchdog lazily locates the selected core and preserves any already
+loaded core module graph.
 
-## Five whys
-
-Problem: a blocked card can retain an instruction to authenticate in an expired
-or dead terminal window.
-
-1. Why does the ask still point at the window? The baseline `watch_once` returns
-   final expiry/abandonment/failure outcomes without any board propagation
-   (`__init__.py` at `0ef1c614`, `watch_once`, `fail_job`).
-2. Why does polling not repair it? The final-status branch immediately returns;
-   `sweep_jobs` skips directories with `final.lock` entirely.
-3. Why was no shared lifetime enforced? Board checks implement only card → job
-   withdrawal. There was no job → blocked-ask metadata reconciliation step.
-   This is the controllable design gap, not an expiry-policy problem.
-4. Why was it not caught? Existing watchdog tests assert job status and process
-   teardown; their minimal board fixtures do not carry `human_request` or audit
-   comments (`tests_user_terminal.py`, `tests/test_reattach_grace.py`).
-5. Why did those assertions suffice? Their contract covered prompt survival and
-   reattachment, not the lifetime of the user-facing ask. A complete job-state
-   test could therefore pass with a stale ask.
-
-Countermeasures: reconcile new and old final outcomes; make classification plus
-comment atomic/idempotent through core; prove no writes on ineligible states;
-add real-core ask-lifetime and standalone-import regressions. Existing withdrawal
-and reattachment tests remain unchanged. Live rollout/proof belongs to the
-parent task; this document does not claim it has happened.
+`tests/test_cp_proof.py` now runs the existing 28 real CP/PG cases inside the
+canonical core suite, using `tests/cp_fixture.py`. It starts a fresh disposable
+PostgreSQL cluster and authenticated loopback CP with reaper/vetter disabled.
+Install PostgreSQL server tools and the CP package, or set `UT_TEST_CP_SOURCE`
+to an immutable CP checkout with its own `.venv`. Missing infrastructure fails;
+there is no opt-in skip or production URL override. The selected source pins are
+CP `9c482093cc25c089e4aeb49efb7c4505bc479f71`, core `5827701ab1771d2338e8c1541aebd7fd927c6be8` and Python 3.14.9.
+The fixture explicitly prepares its identity-checked disposable schema before
+application startup, including the named incompatible receipt-codec migration;
+this is not permission for a production rolling cutover.
+`tests/test_cp_card_lifecycle.py` exercises real scoped reads, authenticated
+attachment/transfer/replay, expiry and foreign-scope refusal, stale/ABA witness
+conservation, response-loss recovery, UUID ordering and explicit ask-to-result flow.
+The original positive resumed-run requirement remains a real CP acceptance test.
+The legacy-inline matrix separates registered CP delivery/cold recovery from
+unsupported SQLite controls; neither creates messages or epochs. Closed/completed
+ask cases use explicit CP enrollment, actual transaction rollback triggers, exact
+receipt readback and detached watchdogs. All four idle families now separate
+current-schema read-only SQLite observations and unsupported mutation controls
+from genuine typed CP enrollment/result positives; retired board/classifier
+fixtures are removed. See IDLE-SWEEP.md for the exact observer/recovery boundary.
+No source-only test authorizes production hold release, deployment or activation.

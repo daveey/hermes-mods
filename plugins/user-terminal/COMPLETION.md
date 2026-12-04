@@ -1,107 +1,74 @@
-# Terminal completion delivery
+# Terminal completion delivery on typed core
 
-## Behavior
+## Qualification
 
-A terminal job's persisted final result is an outbox, independent of the tool
-caller's lifetime. A host-local reconciliation loop revisits old watchdog jobs
-and jobs that finished before their worker recorded its block.
+This migration is not an all-green compatibility result. The supported production
+paths use public typed repositories on core 44f050bea1d2984853d445e5c8e3259e9246185b.
+The retained canonical legacy local-card fixture suites still need porting;
+no tests are skipped or schemas restored to hide that gap. Source-only evidence
+is not deployment, activation, a model turn, or permission to release a live hold.
 
-- A still-blocked card explicitly naming its job is resumed by core on `ran`.
-  The transition and result comment share one transaction. `declined` comments
-  once without unblocking. Newer attachments and unrelated blocks are untouched.
-- Gateway-owned local chats receive final results through the existing trusted
-  automation FIFO. The notice contains job ID, state, exit code, and at most
-  6,000 characters of cleaned output tail. It is not viewer-authored input.
-- The producer freezes its payload before admission. Core's unique admission
-  identity, `["user-terminal", job_id, "final"]`, survives missing acknowledgments
-  and repeated sweeps. A local receipt records accepted admission, **not** model
-  completion. Missing sessions receive a terminal `missing` receipt.
-- The plugin lifecycle owns the host-local sweep; unload stops future passes.
-  Detached watchdogs and managed workers do not execute session turns.
+## Session delivery
 
-The worker ask is one step: “Authenticate in the window; the card resumes by
-itself when the command finishes. Unblock = resume without the result; archive
-= abandon.” A resumed worker still reattaches with the same `job_id`.
+- Gateway-owned sessions retain the existing gateway authority and automation
+  FIFO, source authorization, epoch, drain and frozen-text CAS checks. Cold
+  adopted history restores its existing local receipt, not a new authority.
+- Exact scoped reads use `authority.persistence` or
+  `open_persistence_reader(Path(job_home))`. Missing is terminal only after a
+  successful session read. Unavailable stores remain pending.
+- Unrouted inline sessions use `store.completions.capabilities()` and, only when
+  supported, a writable handle on the same public profile scope. The producer
+  calls `completions.admit(session_id=..., producer_id=..., payload=...)`, then
+  `get(producer_id=...)`. It checks the exact receipt, profile, physical session,
+  conversation, producer identity and canonical payload digest before saving a
+  local admission marker. This means queued, not executed or answered.
+- The CP must already have a registered real inline runtime. The plugin never
+  registers a viewer, steals a lease, creates an epoch, adopts unbound history,
+  injects synthetic human input or executes an inline callback. Missing/expired
+  ownership refuses. SQLite/in-memory refuse the CP-only capability explicitly.
+- A real embedding runtime can use core's public `InlineCompletionConsumer` with
+  a structured receipt-keyed callback. It owns registration/renewal, durable
+  claim/ACK custody and queue polling. This plugin does not activate that runtime.
+- Frozen outbox identity is `["user-terminal", job_id, "final"]`; retry returns
+  the same immutable receipt. Payload changes conflict. Pending errors retain
+  bounded per-job backoff. Files are mode0600, fsynced, renamed and directory-fsynced.
 
-## Scope and verification status
+## Card delivery
 
-Tests exercise the gateway's local CLI and GUI admission paths, including cold
-owner restoration, compression-tip ownership, all five final states, missing
-sessions, immutable payload retry, and wrong-profile isolation. Model execution
-is suppressed in these isolated tests; they do not prove live chat delivery.
-Native messaging tests now exercise borrowed committed-route provenance,
-current authorization/profile checks, deduplication, and transient/blocked retry
-backoff. Previously adopted legacy CLI/TUI history uses the local receipt even
-without a viewer. Unadopted CLI/TUI history enters core's trusted
-`hermes_state_producer_admission` ingress, including with an active inline owner
-or no published gateway. This requires core's trusted producer ingress (landed
-in `c4565ec4d728`); a missing API leaves the job pending, not falsely delivered.
-The plugin freezes the text and reads back the producer receipt before recording
-local success. Core's `admitted` means durable queueing, not a completed model
-turn; `routed` uses the existing gateway FIFO with the same identity, `missing`
-is terminal, and `retry` backs off. The plugin does not adopt legacy sessions or
-fabricate authenticated owner transport. Remote-courier completion remains
-unverified and is not claimed by this change.
-
-Live acceptance on November 1, 2026 (PST) used real iTerm windows, the existing
-Desktop SSH backend, and two real dispatcher worker runs:
-- The Desktop chat ended its first turn at 11:16:05 before the command was
-  released. One trusted `process_complete` row arrived at 11:16:43, followed by
-  the model's result acknowledgment at 11:16:47 (`ran`, exit code 0).
-- The worker blocked on its exact job. The command finished at 11:16:02;
-  the plugin atomically commented and unblocked it at 11:16:06. A fresh worker
-  reattached that same job and confirmed `ran/0` with the expected output.
-- Both fixture windows were identified in iTerm and closed; the throwaway chat
-  was deleted and the completed fixture card archived.
-- The gateway acknowledged normal plugin rediscovery, and the Desktop backend
-  acknowledged its supported activation endpoint. Neither was force-restarted.
-
-The final installed-core targeted suite passed 116 tests after rebase. The full
-plugin/root suite previously passed 331 tests with one archived-core launcher
-skip; rerunning that closed-ask suite with an explicit watchdog interpreter
-passed all 38 tests without skips. Private task evidence retains the exact
-job/session IDs, admission metadata, event order, and cleanup readbacks.
+See [CLOSED-ASKS.md](CLOSED-ASKS.md). Card mutation is the CP's atomic
+`completions.reconcile_terminal`, never a local SQL update, broad hold clear,
+substring classifier, or separate comment plus unblock. Explicit enrollment is
+required while the job/hold attachment is pending; old unbound final jobs refuse.
 
 ## Tests
 
-Use the installed core test interpreter with `PYTHONPATH` set to the core
-checkout and `HERMES_DISABLE_LAZY_INSTALLS=1`:
+Whole canonical commands (no diagnostic exclusions):
 
-```
-python -m pytest -q -p no:cacheprovider --confcutdir=plugins/user-terminal \
-  plugins/user-terminal/tests/test_completed_jobs.py \
-  plugins/user-terminal/tests/test_session_completion.py \
-  plugins/user-terminal/tests/test_native_completion.py \
-  plugins/user-terminal/tests/test_legacy_completion.py \
-  plugins/user-terminal/tests/test_completion_lifecycle.py \
-  plugins/user-terminal/tests/test_closed_asks.py
-```
+    scripts/test-all --hermes-core /absolute/core --exact -k plugins/user-terminal
+    scripts/test-all --no-core --exact -k plugins/user-terminal
 
-`test_completed_jobs.py` covers worker watchdog and sweep entry paths, transactional
-rollback/retry, late block, repeated-pass dedup, and unrelated-card exclusion.
-`test_session_completion.py` uses real core authority and SQLite admission, not a
-mocked notification helper. `test_completion_lifecycle.py` covers host publication,
-plugin unload, managed-worker exclusion, and foreign profile isolation.
-`test_legacy_completion.py` uses real core SQLite ingress to verify both sweep
-and final-watch entry points for CLI/TUI, active/cold owners, with/without gateway
-publication, missing sessions, lost admission replies, retry backoff, and frozen
-text deduplication. Adopted history still uses the gateway automation FIFO;
-unauthenticated adoption and active-inline-owner adoption remain refused.
-These tests verify queued admission, not core's subsequent inline turn execution.
+`tests/test_session_completion.py`, `tests/test_native_completion.py`,
+`tests/test_legacy_completion.py`, `tests/test_admission_reads.py`,
+`tests/test_typed_custody.py` and `tests/test_typed_refusals.py` retain the real
+SQLite/gateway controls. They do not prove that CP-only inline authority exists on
+SQLite. Inline positives use an explicitly registered real CP consumer and
+retain separate unsupported SQLite controls, not a fabricated runtime.
 
-## Why the result was lost
+`tests/test_cp_proof.py` and `tests/test_cp_card_lifecycle.py` are collected in the
+canonical suite. Their fixture starts a private authenticated loopback CP and
+fresh disposable PostgreSQL cluster, with reaper/vetter disabled. It accepts no
+production endpoint or existing database. Install PostgreSQL server tools and the
+CP package, or set `UT_TEST_CP_SOURCE` to an immutable CP checkout with its own
+`.venv`. Missing infrastructure fails; it is not an opt-in skip. The tested CP pin
+is `9c482093cc25c089e4aeb49efb7c4505bc479f71`.
 
-1. A command could finish after its originating tool turn ended. The old
-   `wait_for` returned only to its active caller; final `watch_once` had no
-   completed-result dispatch.
-2. Terminal status persistence and owner continuation were separate lifecycles,
-   with no durable final-result consumption identity.
-3. Card guidance required manual unblock, transferring a result the job store
-   already knew into a second human action.
-4. Existing tests covered synchronous PTY results and closed-window cleanup,
-   not ended-turn completion admission or final-before-block races.
-
-The countermeasures are durable owner admission, transactional card transition,
-periodic old-job reconciliation, and explicit entry-path regression tests. Against
-baseline `176d175d`, the new session/card tests report 29 failures and 8 passing
-safety cases; the fixture-only core import shim supplies no completion behavior.
+These tests cover public typed producer-to-route-to-PG-to-runtime consumption,
+concurrent exact admission, payload conflict, no messages or epochs, cold consumer
+journal recovery, five terminal outcomes, explicit nullable CAS, new-run/new-ask
+refusal, readback retries, descendant fences, scoped coherent observations,
+authenticated current-run attachment/transfer, expiry and stale-witness conservation.
+The real structural ask/result flow uses explicit host enrollment. No window or
+product command executes. Test-only fault injection patches concrete backend
+methods; production has no alternate/fake authority. See CLOSED-ASKS.md for the
+still-red positive multi-run acceptance and unported legacy-card errors; focused
+passing controls do not qualify the full plugin.

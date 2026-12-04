@@ -1,119 +1,88 @@
 # Final-job idle sweep
 
-`sweep_jobs` keeps bounded, process-local hints for **proven final, no-work** jobs.
-It does not cache whole sweeps or the result of calling `watch_once`.
+`sweep_jobs` keeps bounded, process-local hints for proven final, no-work jobs.
+It never caches an attempted reconciliation as success.
 
-## Decision boundary
+## Authority and observation
 
-- A final card is eligible only when `_completed_card_needs_sweep` successfully
-  reports no work. A later block or comment change invalidates the hint.
-- A final session is eligible only with a readable completion receipt whose status
-  is `admitted` or `missing`. `completion.deliver` already treats that receipt as
-  terminal before looking up a session authority. No session DB lookup is needed
-  for this decision. Pending/backoff records and a delivery attempt are not receipts.
-- Nonfinal jobs still run clock/process checks. Unavailable/stat/parse/DB checks
-  never publish a hint. Reconciliation attempts are inspected again on the next pass.
-- A final job whose decoded owner has nothing to reconcile (no owner, `relayed`, an
-  unknown kind, or a card lacking a task id or board path) is proven no-work from its
-  job files alone: `watch_once` would return without effect, so no board is opened
-  and the hint's key is the job-file signatures. Keep `_sweep_nondeliverable` in step
-  with the early returns of `reconcile_closed_ask`, `reconcile_completed_card` and
-  `reconcile_session`. A malformed state file still runs the unchanged legacy pass.
+CP card completion is authorized only by the typed enrollment/result contract in
+[CLOSED-ASKS.md](CLOSED-ASKS.md). A CP owner without a local board path is NOT a
+no-action proof. A historical SQLite path cannot settle remote work either: CP
+owners bypass local board observers and retry the typed authority path. Saved
+terminal enrollment is never memoized using SQLite stat/data_version. Unsupported
+or unbound completion refuses; it does not become a healthy empty result.
 
-The key is captured **before** successful inspection: status, meta, legacy owner,
-final result, attachment and completion sidecars, plus the owner board DB/WAL
-signatures. File identity, size, nanosecond mtime and ctime participate. Removed
-sidecars and atomic replacements invalidate the key.
+Historical local-board jobs retain a read-only no-work filter. This filter can
+observe a terminal/unblocked/missing card or an existing audit comment; it cannot
+write a card, release a hold or infer enrollment from prose. A later block causes
+reinspection and explicit refusal of unbound completion, not legacy SQL mutation.
+Positive result publication is separately proved against real CP/PostgreSQL,
+including owner metadata arriving after a file-only no-action proof.
 
-Board observers additionally read `PRAGMA data_version`: WAL bytes may precede
-commit publication, so unchanged DB/WAL stat values alone are insufficient.
-Observers are query-only, hold no transaction, are serialized across sweep threads,
-and have a generation so reopening cannot accidentally reuse a version number.
-Each board is observed once per sweep. Changes during inspection are detected on
-its next sweep, rather than tagging an old decision with a new signature.
+A final session is eligible only with a readable completion receipt whose status
+is `admitted` or `missing`. Pending/backoff records and delivery attempts are not
+receipts. Other decoded final owners (absent, relayed, unknown, card without task
+identity) can be proven no-action from their job files. A card without a database
+but with task identity is not in this category. Malformed inputs retain the quiet
+retry pass, never a memoized fallback. Nonfinal clocks/process checks always run.
 
-WAL generations: observers open through core's guarded, registered reader
-(`kanban_generation.open_ro`) and `_sweep_evict` is a registered core reader cache,
-so core `recover()` closes them before reopening a board whose `-wal`/`-shm` were
-unlinked; a busy observer raises `DeletedWalGenerationError` (never waits) and the
-caller retries. Each observer also records its `-shm` identity and is dropped when
-the live one differs, which is the only fence on cores without the registry.
-Malformed or unreadable state files and receipts keep the legacy quiet fallback
-decision but are never memoized, so they are re-read every pass without new logs.
-`skip` is compared as an absolute path, like the enumerated jobs.
+## Cache and observer fences
 
-Bounds: 4,096 final-job hints and 32 board observers; observer eviction closes its
-connection. Eviction can cause extra inspection, not suppress work. Job enumeration
-and stat calls remain; steady cache hits do not read text, create directories or
-open SQLite connections. Concurrent sweeps coalesce while one sweep is running.
-There is no persistent cache and no change to the delivery/reconciliation protocol.
+The key is captured BEFORE successful inspection: status, meta, legacy owner,
+final result, attachment and completion sidecar file signatures, plus applicable
+local-board DB/WAL signatures and `PRAGMA data_version`. File identity, size,
+nanosecond mtime and ctime participate. Unchanged file signatures alone do not
+prove that a WAL commit was unpublished or that a prior decision is current.
+Each board is observed once per pass; interleaved writes invalidate the next pass.
 
-Enumeration cost: a host keeps every settled job directory (hundreds after a few weeks), and each
-pass used to build a `Path` per state file and run `Path.is_dir` plus eight `Path.stat` calls per job.
-`_sweep_enumerate` lists the jobs root once with `os.scandir` (directories only, symlinks followed, an
-unreadable entry is not a job) and keeps each job's `Path` and its eight state-file path strings in
-`_SWEEP_PATHS`, keyed by job name, dropped when the name leaves the root and rebuilt when the root differs. Every
-state file is still stat'ed on every pass and the signature tuples are unchanged; only path building and
-pathlib overhead went away. `tests/test_idle_sweep_paths.py` pins the steady pass (no pathlib calls under
-the root, one stat per state file), equality with the pathlib enumeration (files, symlinks, dangling
-links), every kind of change being seen on the next pass, and two roots sharing a job name.
+Observers are query-only, have no open transaction, are serialized across sweep
+threads and carry a process-local generation number. Current core opens retained
+readers through public `hermes_cli.plugin_session.connect_tracked_readonly`.
+Its real SQLite connection is thread-affine: a bounded per-observer owner thread
+opens, queries, fetches and closes it. Only materialized rows cross threads;
+retirement synchronously waits for the actual close and owner-thread exit, which
+releases byte-probe tracking. No private opener or import exemption is needed.
+The plugin
+compares SHM identity before reuse, retiring readers stranded on deleted sidecars.
+Current core has no public board reader-cache recovery registry: tests explicitly
+retire the plugin reader before a core reconnect and separately prove polled SHM
+recovery. They do not claim a core connect automatically evicts it. A borrowed
+observer's eviction refuses immediately with typed `DeletedWalGeneration`.
+Older cores exposing the former registry keep that optional integration; cores
+without it use SHM checks. Neither branch imports a persistence backend directly.
 
-## Why this change
+Limits are 4,096 final-job hints and 32 board observers. Eviction closes its
+connection and may add inspection, never suppress work. There is no persistent
+cache. Removed jobs are pruned; missing roots are not created; `skip` is absolute.
+Steady eligible hits do not read text, mkdir or open a SQLite connection. Concurrent
+sweeps coalesce while one sweep runs. Enumeration uses one `os.scandir` and cached
+path strings, but every relevant state-file signature is observed each pass.
 
-Repeated historical work came from `sweep_jobs` unconditionally reading every job's
-status, then `_completed_card_needs_sweep` decoding its owner and opening SQLite on
-every interval. The read-only filter prevented writes but retained no stable-input
-no-work decision. Existing `test_repeated_sweep_never_takes_attachment_lock_after_resume`
-checked write-lock avoidance, not repeated reads. The new idle regressions count
-inspection and I/O, closing that detection gap.
+## Tests
 
-## Delivery retries: one core store open per attempt
+`test_idle_sweep.py` preserves all original cases: inspection counts, each input
+file, real WAL late-block visibility, frozen-stat/data_version control, interleaved
+mutation, failure retry, process/clock checks, missing/replaced stores, cross-thread
+query-only observers, session delivery/receipts, deleted jobs and skip. SQLite
+mutation assertions are now explicit unsupported/no-write controls, paired with
+real typed CP positives in `test_idle_sweep_owners.py` and `test_completed_jobs.py`.
 
-A session completion without a receipt is retried after every backoff (transient cap
-120 s, blocked 600 s) and that is required: failures are never cached. Each attempt
-used to open the profile `state.db` writable twice: `read_producer_admission`, then
-`admit_producer_completion`, which repeats the same producer lookup inside its own
-write transaction and returns an existing row instead of inserting. A gateway-routed
-session with no live owner therefore paid two full `SessionDB` opens per retry.
-`completion.admit_producer` now calls admission first. Its only divergence from the
-read-first sequence is `ValueError` (an existing row with another payload, or invalid
-text/producer); that falls back to the read and reproduces its outcome exactly. A
-fresh admission is still read back before it counts.
-`tests/test_admission_reads.py` counts one open per failed attempt (sweep and
-`watch_once`) and compares outcome plus core rows against the verbatim previous
-sequence for twelve cases (unrouted, routed, missing, no store, prior same/mismatch,
-prior then routed, invalid text/producer, storage retry).
+`test_idle_sweep_generation.py` retains actual WAL/SHM unlink and Linux `/proc`
+evidence, retirement before core reconnect, polled new-generation observation,
+borrowed-reader refusal without waiting, registry-absent fallback, relative skip
+and quiet malformed files. No retired-module import skip hides these assertions.
+`test_idle_sweep_busy.py` retains typed/native contention retry and real-error
+logging. `test_idle_sweep_owners.py` retains all owner/status parameterizations,
+no-I/O/no-action controls, late owner metadata, corrupt files and mixed corpora;
+late typed enrollment/receipt positives use an authenticated disposable CP.
+`test_idle_sweep_paths.py` pins enumeration and state-file signature coverage.
 
-Cost that remains is core's: each writable open runs
-`refuse_deleted_wal_generation`, a process-wide fd scan whose clean verdict is cached
-30 s keyed by the DB directory mtime and sidecar identity. A store with no other open
-handle deletes its WAL on close, changing that key, so every open rescans. The owning
-gateway keeps its own handle open, so in production the scan is cached; a replay
-that holds no handle measures an uncached scan per open.
+Run the whole canonical suite with an explicit immutable core checkout:
 
-## Verification
+    HERMES_MODS_PYTHON=python3.14 UT_TEST_CP_SOURCE=<immutable-cp> scripts/test-all --hermes-core <immutable-core> --exact -k plugins/user-terminal
 
-`tests/test_idle_sweep.py` covers unchanged card/session inspection counts, every
-key file changing, real WAL late blocks, commit visibility with frozen stat values,
-mutation during inspection, failure retry, nonfinal clocks/process checks, absent
-DBs and replacement, cross-thread observers, pending/contended delivery, receipt
-removal, deleted jobs, absent roots and `skip`. `tests/test_idle_sweep_generation.py`
-covers sidecar loss then a core board connect, a polled sweep reconciling after
-sidecar loss, recovery refusing a borrowed observer, the older-core `-shm` fallback,
-relative `skip`, and malformed settled files re-checked quietly.
-`tests/test_idle_sweep_owners.py` covers the no-owner proof: each non-deliverable
-shape and final status inspected once with no board open, steady hits reading no
-text, every key-file change, an owner gaining a card/board or becoming a session,
-malformed and non-object files, injected owner-read failure, nonfinal ownerless
-clocks, and a mixed corpus where only deliverable jobs are re-inspected.
-
-Use an isolated HOME/HERMES_HOME/TMPDIR and `env -i`; pass the core checkout
-explicitly to `scripts/test-all -k user-terminal --hermes-core <core>` and through
-`HERMES_USER_TERMINAL_CORE_ROOT`/`PYTHONPATH`. The two standalone watchdog
-subprocess tests (`watchdog_env` in `test_closed_asks.py`) never inherit
-PYTHONPATH; when the resolved watchdog interpreter is the runner's own (an isolated
-HOME has no committed core dependency environment), they forward only the runner's
-`site-packages` dependency entries, never core. They also accept
-`HERMES_USER_TERMINAL_WATCHDOG_PYTHON=<core>/.venv/bin/python`. This verifies the
-standalone path with that interpreter, not the installed production launcher's
-dependency setup. No live board, session, terminal or service is needed for these tests.
+Also run `--no-core --exact`. CP cases require PostgreSQL server tools and a CP
+package/runtime as described in CLOSED-ASKS.md; missing infrastructure is an error,
+not an optional success. No live board, session, terminal or service is used.
+Standalone watchdog fixtures verify their selected interpreter and explicit core
+lookup separately from an installed production launcher's dependency setup.
