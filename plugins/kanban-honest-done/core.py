@@ -407,9 +407,10 @@ def _replica_followup(task_id: str, n: str, paths: list[Path], statuses: tuple[s
 
 # --- gate messages ------------------------------------------------------------------------------------------------
 
-EDIT_REFUSAL = ("[kanban-honest-done] Don't narrow your own card. Fix the blocker, or kanban_block with the exact "
-                "physical step, or create the follow-up with kanban_create and keep going. (Comments are fine: "
-                "kanban_comment. Only the parent session or the human may change this card's title/body.)")
+EDIT_REFUSAL = ("[kanban-honest-done] Don't narrow your own card. Fix the blocker, or call kanban_ask_human with "
+                "the exact physical step (or kanban_block for non-human operational blockers), or create the "
+                "follow-up with kanban_create and keep going. (Comments are fine: kanban_comment. Only the parent "
+                "session or the human may change this card's title/body.)")
 
 
 def complete_refusal(task_id: str, hits: list[tuple[str, str]], named: list[str]) -> str:
@@ -422,8 +423,8 @@ def complete_refusal(task_id: str, hits: list[tuple[str, str]], named: list[str]
         "1) Finish the missing part now, and rewrite the summary to report it done.\n"
         f"2) Create the follow-up card for the missing part (kanban_create with parents=[\"{task_id}\"] — it then "
         "carries creator_task_id), and name its t_xxxxxxxx id in the summary. For a step only a human can do, "
-        "create the card and kanban_block it kind=needs_input with the exact physical step.\n"
-        "3) If it can't continue without a human, kanban_block THIS card with the exact step instead of completing.\n"
+        "create the card and ask via kanban_ask_human with the exact physical step.\n"
+        "3) If it can't continue without a human, call kanban_ask_human on THIS card with the exact step instead of completing.\n"
         "Don't edit this card's title/body to remove the requirement."
     )
 
@@ -853,8 +854,8 @@ def origin_refusal(task_id: str, sessions: list[str]) -> str:
         "2) Use kanban_supervisor_request operator action=comment on the live owning "
         "gateway's card to request an origin-link repair; do not invent SENT evidence. A terminated gateway may "
         "use the independently checked origin-chat-gone audit note offered below. Missing/stale evidence is "
-        "unknown: refresh the normal replicas and retry, or route a repair to the owning agent. Use kanban_block "
-        "only for an actual human step with human_request, not an agent-owned relay failure.\n"
+        "unknown: refresh the normal replicas and retry, or route a repair to the owning agent. Use kanban_ask_human "
+        "only for an actual human step, not an agent-owned relay failure.\n"
         "(Whoever creates such a card should bind the chat up front: kanban_create origin_session='@session:…'.)"
         + (f" Other unlinked origin chats: {', '.join(sessions[1:])}." if len(sessions) > 1 else "")
     )

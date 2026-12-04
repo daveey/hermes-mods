@@ -112,7 +112,7 @@ def test_title_is_context_not_completion_evidence():
 def test_complete_refused_without_followup_card(board):
     paths = board(tasks=[(OWN, INCIDENT_TITLE, "running")])
     why = plugin.classify("kanban_complete", {"summary": INCIDENT_SUMMARY}, OWN, paths)
-    assert why and "Refused" in why and "kanban_create" in why and "kanban_block" in why
+    assert why and "Refused" in why and "kanban_create" in why and "kanban_ask_human" in why
 
 
 def test_complete_allowed_when_only_request_title_mentions_split(board):

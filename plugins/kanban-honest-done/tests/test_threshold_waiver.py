@@ -208,7 +208,7 @@ def test_pass_consistent_with_threshold_is_allowed(tmp_path):
 def test_fail_without_preregistered_branch_is_refused(tmp_path):
     md = result("check 4", "fail", threshold="80%", comparator="<=", observed="82%")
     why = complete(board_with(tmp_path, BODY_PLAIN), "Reported check 4 as FAIL.", md)
-    assert why and "IF FAIL" in why and "kanban_block" in why
+    assert why and "IF FAIL" in why and "kanban_ask_human" in why
 
 
 def test_fail_with_preregistered_branch_is_allowed(tmp_path):
