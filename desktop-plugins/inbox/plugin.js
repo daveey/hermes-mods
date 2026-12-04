@@ -46,9 +46,29 @@ export const LOOPS_PATH = '/loops'
 export const NEEDS_YOU_DRAWER_PANE_ID = 'inbox:needs-you-drawer'
 export const SESSIONS_PANE_ID = 'sessions'
 export const BOTS_PANE_ID = 'hermes-bots:pane'
+export const LAYOUT_MODE_KEY = 'hermes.inbox.layoutMode'
 const OVERLAY_PATH_RE = /^\/(?:settings|command-center|agents|profiles|cron|webhooks|starmap|session-import)(?:\/|$)/
 const FALLBACK_BOOL_ATOM = atom(false)
+const FALLBACK_LAYOUT_ATOM = atom('horizontal')
 const EMPTY_LOOPS_ATOM = atom({ loops: [] })
+
+function readInitialLayoutMode() {
+  try {
+    if (typeof localStorage !== 'undefined' && typeof localStorage.getItem === 'function') {
+      const saved = localStorage.getItem(LAYOUT_MODE_KEY)
+      if (saved === 'legacy' || saved === 'horizontal') return saved
+    }
+  } catch {}
+  return 'horizontal'
+}
+
+function writeLayoutMode(mode) {
+  try {
+    if (typeof localStorage !== 'undefined' && typeof localStorage.setItem === 'function') {
+      localStorage.setItem(LAYOUT_MODE_KEY, mode)
+    }
+  } catch {}
+}
 
 export function normalizeLoopSpecs(view) {
   const kaizen = view?.telemetry?.kaizen || {}
@@ -1204,7 +1224,8 @@ export function createStore(ctx) {
   const $autoCollapsedSidebar = atom(false)
   const $lastSidebarPane = atom(SESSIONS_PANE_ID)
 
-  // Horizontal Mail Top-Drawer state
+  // Layout mode ('legacy' via ⌘1 | 'horizontal' via ⌘2) + Horizontal Mail Top-Drawer state
+  const $layoutMode = atom(readInitialLayoutMode())
   const $drawerCollapsed = atom(ctx.storage?.get?.('drawerCollapsed', false) ?? false)
   const $drawerDensity = atom(ctx.storage?.get?.('drawerDensity', 'default') ?? 'default') // 'compact' | 'default' | 'expanded'
 
@@ -1566,9 +1587,40 @@ export function createStore(ctx) {
     }
   }
 
-  // Horizontal Mail Top-Drawer keeps the left Sessions sidebar open — never auto-collapse on boot or /attention.
+  // In 'legacy' mode (⌘1), auto-collapse left sidebar on /attention; in 'horizontal' mode (⌘2), keep left Sessions sidebar open.
   const collapseSidebarForAttention = () => {
     clearCollapseRetry()
+    if ($layoutMode.get() !== 'legacy') return
+    if (isAuxiliaryDesktopWindow() || isNarrowViewport() || isPortalShellActive()) return
+    const attemptCollapse = attempt => {
+      if ($layoutMode.get() !== 'legacy') return
+      if (!$onAttentionRoute.get() && currentHashPath() !== ATTENTION_PATH) return
+      if (isNarrowViewport() || isPortalShellActive()) return
+      if (!isSidebarShown()) return
+      $lastSidebarPane.set(paneVis(BOTS_PANE_ID)?.get?.() ? BOTS_PANE_ID : SESSIONS_PANE_ID)
+      const res = ctx.runAction?.('view.toggleSidebar')
+      if (res && res.ok !== false) {
+        $autoCollapsedSidebar.set(true)
+        return
+      }
+      if (res && res.reason === 'unavailable' && attempt < 6) {
+        const token = collapseRetryToken
+        const delays = [50, 120, 250, 500, 800, 1200]
+        const delay = delays[attempt] || 800
+        const fire = () => {
+          cancelCollapseRetry = null
+          if (token === collapseRetryToken) attemptCollapse(attempt + 1)
+        }
+        if (typeof ctx.setTimeout === 'function') {
+          const disposer = ctx.setTimeout(fire, delay)
+          cancelCollapseRetry = typeof disposer === 'function' ? disposer : () => clearTimeout(disposer)
+        } else {
+          const id = setTimeout(fire, delay)
+          cancelCollapseRetry = () => clearTimeout(id)
+        }
+      }
+    }
+    attemptCollapse(0)
   }
 
   const restoreSidebarFromAttention = preferredPane => {
@@ -1599,6 +1651,7 @@ export function createStore(ctx) {
     if (path === ATTENTION_PATH) {
       setOnAttentionRoute(true)
       setOnLoopsRoute(false)
+      if ($layoutMode.get() === 'legacy') collapseSidebarForAttention()
       return
     }
     if (path === LOOPS_PATH) {
@@ -1611,6 +1664,7 @@ export function createStore(ctx) {
       setOnLoopsRoute(false)
       if (!OVERLAY_PATH_RE.test(path)) {
         recordNonAttentionRoute(path)
+        if ($autoCollapsedSidebar.get()) restoreSidebarFromAttention(SESSIONS_PANE_ID)
       }
     }
   }
@@ -1626,6 +1680,32 @@ export function createStore(ctx) {
     $drawerDensity.set(valid)
     ctx.storage?.set?.('drawerDensity', valid)
     if ($drawerCollapsed.get()) setDrawerCollapsed(false)
+  }
+
+  const setLayoutMode = mode => {
+    const next = mode === 'legacy' ? 'legacy' : 'horizontal'
+    const prev = $layoutMode.get()
+    $layoutMode.set(next)
+    writeLayoutMode(next)
+    ctx.storage?.set?.('layoutMode', next)
+    if (next === 'legacy') {
+      setDrawerCollapsed(true)
+      host.dismissPane?.(NEEDS_YOU_DRAWER_PANE_ID)
+      const path = currentHashPath()
+      if (path === LOOPS_PATH) {
+        host.navigate?.(ATTENTION_PATH)
+      } else if (path === ATTENTION_PATH || $onAttentionRoute.get()) {
+        collapseSidebarForAttention()
+      }
+      if (prev !== next) host.notify?.({ kind: 'info', message: 'Switched to Legacy View (⌘1)' })
+    } else {
+      setDrawerCollapsed(false)
+      host.undismissPane?.(NEEDS_YOU_DRAWER_PANE_ID)
+      host.revealPane?.(NEEDS_YOU_DRAWER_PANE_ID)
+      restoreSidebarFromAttention(SESSIONS_PANE_ID)
+      if (prev !== next) host.notify?.({ kind: 'info', message: 'Switched to Horizontal Drawer View (⌘2)' })
+    }
+    return next
   }
 
   const toggleNeedsYouDrawer = () => {
@@ -1653,6 +1733,16 @@ export function createStore(ctx) {
   }
 
   const openInboxTab = () => {
+    if ($layoutMode.get() === 'legacy') {
+      if (currentHashPath() === ATTENTION_PATH) {
+        setOnAttentionRoute(true)
+        setOnLoopsRoute(false)
+        collapseSidebarForAttention()
+        return
+      }
+      host.navigate?.(ATTENTION_PATH)
+      return
+    }
     setDrawerCollapsed(false)
     host.undismissPane?.(NEEDS_YOU_DRAWER_PANE_ID)
     host.revealPane?.(NEEDS_YOU_DRAWER_PANE_ID)
@@ -3359,6 +3449,7 @@ export function createStore(ctx) {
     $lastSessionRoute,
     $lastBotRoute,
     $autoCollapsedSidebar,
+    $layoutMode,
     $drawerCollapsed,
     $drawerDensity,
     $loopsData,
@@ -3396,6 +3487,7 @@ export function createStore(ctx) {
     openSessionTab,
     openBotsTab,
     openNewSession,
+    setLayoutMode,
     setDrawerCollapsed,
     setDrawerDensity,
     toggleNeedsYouDrawer,
@@ -5903,13 +5995,15 @@ export function AttentionInboxPage({ store }) {
   const selected = useValue(store.$selected)
   const discussionsByGw = useValue(store.$discussionsByGw)
   const discussThreadsMap = useValue(store.$discussThreads)
+  const layoutMode = useValue(store.$layoutMode || FALLBACK_LAYOUT_ATOM)
   const drawerVisAtom = (typeof host.paneVisibility === 'function' ? host.paneVisibility(NEEDS_YOU_DRAWER_PANE_ID) : null) || FALLBACK_BOOL_ATOM
   const drawerVisible = Boolean(useValue(drawerVisAtom))
   const drawerCollapsed = Boolean(useValue(store.$drawerCollapsed || FALLBACK_BOOL_ATOM))
-  const singleStage = drawerVisible && !drawerCollapsed
+  const singleStage = layoutMode !== 'legacy' && drawerVisible && !drawerCollapsed
 
   useEffect(() => {
     store.setOnAttentionRoute?.(true)
+    if (store.$layoutMode?.get?.() === 'legacy') store.collapseSidebarForAttention?.()
     return () => store.setOnAttentionRoute?.(false)
   }, [store])
 
@@ -6245,20 +6339,217 @@ export function CardVettingBadge({ store, entry }) {
 
 export function TitlebarNavTabs({ store }) {
   const attention = useValue(store.$attention)
+  const onAttentionRoute = useValue(store.$onAttentionRoute || FALLBACK_BOOL_ATOM)
   const onLoopsRoute = useValue(store.$onLoopsRoute || FALLBACK_BOOL_ATOM)
   const currentRoutePath = useValue(store.$currentRoutePath || FALLBACK_BOOL_ATOM)
+  const layoutMode = useValue(store.$layoutMode || FALLBACK_LAYOUT_ATOM)
   const drawerCollapsed = Boolean(useValue(store.$drawerCollapsed || FALLBACK_BOOL_ATOM))
   const hostDrawerAtom = typeof host.paneVisibility === 'function' ? host.paneVisibility(NEEDS_YOU_DRAWER_PANE_ID) : null
   const drawerVisAtom = hostDrawerAtom || FALLBACK_BOOL_ATOM
   const drawerVisVal = useValue(drawerVisAtom)
   const drawerVisible = hostDrawerAtom ? Boolean(drawerVisVal) : true
+  const botsAtom = (typeof host.paneVisibility === 'function' ? host.paneVisibility(BOTS_PANE_ID) : null) || FALLBACK_BOOL_ATOM
+  const botsVisible = Boolean(useValue(botsAtom))
   const loopsData = useValue(store.$loopsData || EMPTY_LOOPS_ATOM)
 
   if (isPortalShellActive()) return null
 
+  const count = Array.isArray(attention) ? attention.length : 0
+  const isLegacy = layoutMode === 'legacy'
+
+  const modeBtnStyle = active => ({
+    display: 'inline-flex',
+    alignItems: 'center',
+    justifyContent: 'center',
+    width: 18,
+    height: 18,
+    padding: 0,
+    borderRadius: 4,
+    fontSize: '0.6875rem',
+    fontWeight: active ? 700 : 500,
+    fontVariantNumeric: 'tabular-nums',
+    lineHeight: 1,
+    cursor: 'pointer',
+    border: active ? `1px solid color-mix(in srgb, var(--foreground) 18%, ${C.border})` : '1px solid transparent',
+    background: active ? 'color-mix(in srgb, var(--foreground) 12%, transparent)' : 'transparent',
+    color: active ? 'var(--foreground)' : C.muted
+  })
+
+  const modeSwitcher = jsxs('div', {
+    'data-slot': 'layout-mode-switcher',
+    role: 'group',
+    'aria-label': 'Layout mode',
+    style: {
+      display: 'inline-flex',
+      alignItems: 'center',
+      gap: 2,
+      height: 22,
+      padding: 1,
+      borderRadius: 6,
+      border: `1px solid ${C.border}`,
+      background: 'color-mix(in srgb, var(--foreground) 3%, transparent)'
+    },
+    children: [
+      jsx('button', {
+        type: 'button',
+        'data-layout-mode': 'legacy',
+        'aria-pressed': isLegacy ? 'true' : 'false',
+        title: 'Legacy Inbox View (⌘1)',
+        style: modeBtnStyle(isLegacy),
+        onPointerDown: e => e?.stopPropagation?.(),
+        onClick: () => store.setLayoutMode?.('legacy'),
+        children: '1'
+      }),
+      jsx('button', {
+        type: 'button',
+        'data-layout-mode': 'horizontal',
+        'aria-pressed': !isLegacy ? 'true' : 'false',
+        title: 'Horizontal Mail Drawer View (⌘2)',
+        style: modeBtnStyle(!isLegacy),
+        onPointerDown: e => e?.stopPropagation?.(),
+        onClick: () => store.setLayoutMode?.('horizontal'),
+        children: '2'
+      })
+    ]
+  })
+
+  if (isLegacy) {
+    const onInbox = Boolean(onAttentionRoute || currentRoutePath === ATTENTION_PATH)
+    const activeTab = onInbox ? 'inbox' : botsVisible ? 'bots' : 'session'
+    const tabStyle = active => ({
+      display: 'inline-flex',
+      alignItems: 'center',
+      gap: 5,
+      height: 20,
+      padding: '0 8px',
+      borderRadius: 5,
+      fontSize: '0.75rem',
+      fontWeight: active ? 600 : 500,
+      lineHeight: 1,
+      cursor: 'pointer',
+      whiteSpace: 'nowrap',
+      border: active
+        ? `1px solid color-mix(in srgb, var(--foreground) 16%, ${C.border})`
+        : '1px solid transparent',
+      background: active ? 'color-mix(in srgb, var(--foreground) 11%, transparent)' : 'transparent',
+      color: active ? 'var(--foreground)' : C.muted
+    })
+
+    return jsxs('div', {
+      'data-slot': 'inbox-titlebar-nav',
+      'data-layout-mode': 'legacy',
+      style: {
+        display: 'inline-flex',
+        alignItems: 'center',
+        gap: 6,
+        marginLeft: 6,
+        WebkitAppRegion: 'no-drag'
+      },
+      children: [
+        jsxs('div', {
+          'data-slot': 'inbox-titlebar-tabs',
+          role: 'tablist',
+          'aria-label': 'Workspace views',
+          style: {
+            display: 'inline-flex',
+            alignItems: 'center',
+            gap: 2,
+            height: 24,
+            padding: 2,
+            borderRadius: 7,
+            border: `1px solid ${C.border}`,
+            background: 'color-mix(in srgb, var(--foreground) 4%, transparent)'
+          },
+          children: [
+            jsxs('button', {
+              type: 'button',
+              'data-slot': 'inbox-nav-tab',
+              'data-tab': 'inbox',
+              'aria-pressed': activeTab === 'inbox' ? 'true' : 'false',
+              title: 'Attention Inbox (⌘⇧I)',
+              style: tabStyle(activeTab === 'inbox'),
+              onPointerDown: e => e?.stopPropagation?.(),
+              onClick: () => store.openInboxTab?.(),
+              children: [
+                jsx('span', { children: 'Inbox' }),
+                count > 0
+                  ? jsx('span', {
+                      'data-slot': 'inbox-nav-badge',
+                      style: {
+                        display: 'inline-flex',
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                        minWidth: 15,
+                        height: 15,
+                        padding: '0 4px',
+                        borderRadius: 999,
+                        fontSize: '0.625rem',
+                        fontWeight: 700,
+                        fontVariantNumeric: 'tabular-nums',
+                        background: C.accent,
+                        color: 'var(--accent-foreground, white)'
+                      },
+                      children: String(count)
+                    })
+                  : null
+              ]
+            }),
+            jsx('button', {
+              type: 'button',
+              'data-slot': 'inbox-nav-tab',
+              'data-tab': 'session',
+              'aria-pressed': activeTab === 'session' ? 'true' : 'false',
+              title: 'Session',
+              style: tabStyle(activeTab === 'session'),
+              onPointerDown: e => e?.stopPropagation?.(),
+              onClick: () => store.openSessionTab?.(),
+              children: 'Session'
+            }),
+            jsx('button', {
+              type: 'button',
+              'data-slot': 'inbox-nav-tab',
+              'data-tab': 'bots',
+              'aria-pressed': activeTab === 'bots' ? 'true' : 'false',
+              title: 'Bots',
+              style: tabStyle(activeTab === 'bots'),
+              onPointerDown: e => e?.stopPropagation?.(),
+              onClick: () => store.openBotsTab?.(),
+              children: 'Bots'
+            })
+          ]
+        }),
+        jsx('button', {
+          type: 'button',
+          'data-slot': 'inbox-nav-new',
+          'data-action': 'new-session-tab',
+          'aria-label': 'New Session',
+          title: 'New Session (⌘N)',
+          style: {
+            display: 'inline-flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            width: 24,
+            height: 24,
+            borderRadius: 6,
+            border: `1px solid ${C.border}`,
+            background: 'transparent',
+            color: C.muted,
+            fontSize: '0.875rem',
+            fontWeight: 500,
+            lineHeight: 1,
+            cursor: 'pointer'
+          },
+          onPointerDown: e => e?.stopPropagation?.(),
+          onClick: () => store.openNewSession?.(),
+          children: '+'
+        }),
+        modeSwitcher
+      ]
+    })
+  }
+
   const drawerOpen = drawerVisible && !drawerCollapsed
   const onLoops = Boolean(onLoopsRoute || currentRoutePath === LOOPS_PATH)
-  const count = Array.isArray(attention) ? attention.length : 0
   const loopsList = Array.isArray(loopsData?.loops) ? loopsData.loops : []
   const runningLoops = loopsList.reduce((acc, l) => acc + (Number(l?.running ?? l?.active_runs ?? 0) || 0), 0)
   const loopsBadge = runningLoops > 0 ? `${runningLoops}↻` : loopsList.length > 0 ? `${loopsList.length}↻` : ''
@@ -6284,6 +6575,7 @@ export function TitlebarNavTabs({ store }) {
 
   return jsxs('div', {
     'data-slot': 'inbox-titlebar-nav',
+    'data-layout-mode': 'horizontal',
     style: {
       display: 'inline-flex',
       alignItems: 'center',
@@ -6357,7 +6649,8 @@ export function TitlebarNavTabs({ store }) {
               })
             : null
         ]
-      })
+      }),
+      modeSwitcher
     ]
   })
 }
@@ -6468,6 +6761,8 @@ export function AttentionLoopProvenance({ store, entry }) {
 // ── Sidebar Project Pills & Synthetic project_inbox_<lane> Row Marker ───────
 
 export function ProjectInboxRowMarker(props) {
+  const layoutMode = useValue(props?.store?.$layoutMode || FALLBACK_LAYOUT_ATOM)
+  if (layoutMode === 'legacy') return null
   const sid = str(props?.sessionId || props?.session?.id || props?.session?.session_id || props?.id || '').trim()
   if (!sid.startsWith('project_inbox_')) return null
   return jsx('span', { 'data-project-inbox-row': sid, style: { display: 'none' } })
@@ -6493,6 +6788,11 @@ export function syncProjectHeaderPills(store) {
     if (disposed) return
     try { observer?.disconnect?.() } catch {}
     try {
+      if (store.$layoutMode?.get?.() === 'legacy') {
+        const pills = document.querySelectorAll?.('[data-slot="project-loop-pill"]') || []
+        for (const p of pills) p.remove()
+        return
+      }
       const data = store.$loopsData?.get?.() || {}
       const loops = Array.isArray(data.loops) ? data.loops : []
       const unconfigured = Array.isArray(data.unconfigured_repos) ? data.unconfigured_repos : []
@@ -6586,12 +6886,14 @@ export function syncProjectHeaderPills(store) {
 
   observer = new MutationObserver(scheduleApply)
   const unsubLoops = store.$loopsData?.listen?.(scheduleApply)
+  const unsubLayout = store.$layoutMode?.listen?.(scheduleApply)
   applyPills()
 
   return () => {
     disposed = true
     try { observer?.disconnect?.() } catch {}
     try { unsubLoops?.() } catch {}
+    try { unsubLayout?.() } catch {}
     try {
       const pills = document.querySelectorAll?.('[data-slot="project-loop-pill"]') || []
       for (const p of pills) p.remove()
@@ -6609,14 +6911,19 @@ const DRAWER_CAT_LABELS = {
   tweets: 'Tweets'
 }
 
+const DEFAULT_DENSITY_ATOM = atom('default')
+
 export function HorizontalMailDrawer({ store }) {
+  const layoutMode = useValue(store.$layoutMode || FALLBACK_LAYOUT_ATOM)
   const attention = useValue(store.$attention)
   const selectedUid = useValue(store.$selectedUid)
   const category = useValue(store.$category)
   const selected = useValue(store.$selected)
   const collapsed = Boolean(useValue(store.$drawerCollapsed || FALLBACK_BOOL_ATOM))
-  const density = useValue(store.$drawerDensity || atom('default'))
-  useValue(store.$loopsData || FALLBACK_BOOL_ATOM)
+  const density = useValue(store.$drawerDensity || DEFAULT_DENSITY_ATOM)
+  useValue(store.$loopsData || EMPTY_LOOPS_ATOM)
+
+  if (layoutMode === 'legacy') return null
 
   const counts = categoryCounts(attention)
   const filtered = category === 'all' ? attention : attention.filter(e => e.category === category)
@@ -8316,6 +8623,27 @@ export default {
         if (window.__inboxRefresh === onInboxRefresh) window.__inboxRefresh = null
       })
     }
+    // Layout mode hotkeys (⌘1 → Legacy Inbox View, ⌘2 → Horizontal Mail Drawer View)
+    if (typeof window !== 'undefined' && window.location && typeof window.addEventListener === 'function') {
+      const onLayoutKeyDown = e => {
+        if (!e || e.defaultPrevented) return
+        if (!(e.metaKey || e.ctrlKey) || e.altKey || e.shiftKey) return
+        if (e.key !== '1' && e.key !== '2') return
+        e.preventDefault()
+        store.setLayoutMode(e.key === '1' ? 'legacy' : 'horizontal')
+      }
+      if (typeof ctx.addEventListener === 'function') {
+        ctx.addEventListener(window, 'keydown', onLayoutKeyDown)
+      } else {
+        if (window.__inboxLayoutKeyDown) window.removeEventListener('keydown', window.__inboxLayoutKeyDown)
+        window.__inboxLayoutKeyDown = onLayoutKeyDown
+        window.addEventListener('keydown', onLayoutKeyDown)
+        ctx.onDispose?.(() => {
+          window.removeEventListener('keydown', onLayoutKeyDown)
+          if (window.__inboxLayoutKeyDown === onLayoutKeyDown) window.__inboxLayoutKeyDown = null
+        })
+      }
+    }
     ctx.register({ id: 'nav-tabs', area: TITLEBAR_CENTER_AREA, order: 5, render: () => jsx(TitlebarNavTabs, { store }) })
     ctx.register({
       id: 'needs-you-drawer',
@@ -8335,7 +8663,7 @@ export default {
       id: 'project-inbox-row-marker',
       area: SESSION_ROW_TRAILING_AREA,
       order: 90,
-      render: props => jsx(ProjectInboxRowMarker, props)
+      render: props => jsx(ProjectInboxRowMarker, { ...props, store })
     })
     ctx.register({ id: 'section', area: SIDEBAR_SECTIONS_AREA, order: 5, render: () => jsx(Section, { store }) })
     ctx.register({ id: 'attention-page', area: ROUTES_AREA, data: { path: ATTENTION_PATH }, render: () => jsx(AttentionInboxPage, { store }) })
@@ -8346,6 +8674,8 @@ export default {
     const openLoops = () => store.openLoopsPortfolio()
     const openSession = () => store.openSessionTab()
     const openBots = () => store.openBotsTab()
+    const switchToLegacy = () => store.setLayoutMode('legacy')
+    const switchToHorizontal = () => store.setLayoutMode('horizontal')
     ctx.register({
       id: 'open-attention',
       area: PALETTE_AREA,
@@ -8355,6 +8685,16 @@ export default {
       id: 'open-loops',
       area: PALETTE_AREA,
       data: { id: 'inbox.openLoops', action: 'inbox.openLoops', title: 'Open Repo & Campaign Loops', label: 'Open Repo & Campaign Loops', handler: openLoops, onSelect: openLoops, run: openLoops }
+    })
+    ctx.register({
+      id: 'open-layout-legacy',
+      area: PALETTE_AREA,
+      data: { id: 'inbox.layoutLegacy', action: 'inbox.layoutLegacy', title: 'Switch to Legacy Inbox View (⌘1)', label: 'Switch to Legacy Inbox View (⌘1)', handler: switchToLegacy, onSelect: switchToLegacy, run: switchToLegacy }
+    })
+    ctx.register({
+      id: 'open-layout-horizontal',
+      area: PALETTE_AREA,
+      data: { id: 'inbox.layoutHorizontal', action: 'inbox.layoutHorizontal', title: 'Switch to Horizontal Mail View (⌘2)', label: 'Switch to Horizontal Mail View (⌘2)', handler: switchToHorizontal, onSelect: switchToHorizontal, run: switchToHorizontal }
     })
     ctx.register({
       id: 'open-session-tab',
@@ -8375,6 +8715,16 @@ export default {
       id: 'keybind-loops',
       area: KEYBINDS_AREA,
       data: { id: 'inbox.openLoops', label: 'Open Repo & Campaign Loops', defaultBinding: 'Mod+Shift+L', defaults: ['mod+shift+l'], category: 'navigation', handler: openLoops, run: openLoops }
+    })
+    ctx.register({
+      id: 'keybind-layout-legacy',
+      area: KEYBINDS_AREA,
+      data: { id: 'inbox.layoutLegacy', label: 'Switch to Legacy Inbox View (⌘1)', defaultBinding: 'Mod+1', defaults: ['mod+1'], category: 'navigation', handler: switchToLegacy, run: switchToLegacy }
+    })
+    ctx.register({
+      id: 'keybind-layout-horizontal',
+      area: KEYBINDS_AREA,
+      data: { id: 'inbox.layoutHorizontal', label: 'Switch to Horizontal Mail View (⌘2)', defaultBinding: 'Mod+2', defaults: ['mod+2'], category: 'navigation', handler: switchToHorizontal, run: switchToHorizontal }
     })
     ctx.register({
       id: 'keybind-session-tab',

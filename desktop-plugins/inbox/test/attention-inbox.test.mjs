@@ -2806,3 +2806,145 @@ test('decideAsk restores ask only when targeted ask/hold stays active, and unblo
     store.dispose()
   }
 })
+
+test('Layout mode switching (⌘1 legacy ↔ ⌘2 horizontal): keybinds, window keydown, Titlebar tabs, drawer hide/reveal, and ProjectInboxRowMarker', async () => {
+  const prevWin = globalThis.window
+  const prevDoc = globalThis.document
+  const prevLS = globalThis.localStorage
+  const prevPaneVis = host.paneVisibility
+  const prevRevealPane = host.revealPane
+  const prevUndismissPane = host.undismissPane
+  const prevDismissPane = host.dismissPane
+  const prevNavigate = host.navigate
+  const prevFocus = host.state.focusedStoredSessionId
+
+  const storageMap = new Map()
+  const listeners = new Map()
+  const registrations = []
+  const disposers = []
+  const revealCalls = []
+  const undismissCalls = []
+  const dismissCalls = []
+  const navCalls = []
+
+  const sessionsVisAtom = { _v: true, get() { return this._v }, set(v) { this._v = v } }
+  const drawerVisAtom = { _v: true, get() { return this._v }, set(v) { this._v = v } }
+  const fakeWin = {
+    location: { hash: '#/attention', search: '' },
+    addEventListener(type, fn) {
+      if (!listeners.has(type)) listeners.set(type, [])
+      listeners.get(type).push(fn)
+    },
+    removeEventListener(type, fn) {
+      const arr = listeners.get(type)
+      if (!arr) return
+      const i = arr.indexOf(fn)
+      if (i >= 0) arr.splice(i, 1)
+    }
+  }
+
+  try {
+    globalThis.window = fakeWin
+    globalThis.document = { hidden: false, documentElement: { dataset: {} } }
+    globalThis.localStorage = {
+      getItem: k => (storageMap.has(k) ? storageMap.get(k) : null),
+      setItem: (k, v) => storageMap.set(k, String(v))
+    }
+    host.state.focusedStoredSessionId = { get: () => null, listen: () => () => {} }
+    host.paneVisibility = id => (id === 'sessions' ? sessionsVisAtom : id === m.NEEDS_YOU_DRAWER_PANE_ID ? drawerVisAtom : null)
+    host.revealPane = id => {
+      revealCalls.push(id)
+      if (id === 'sessions') sessionsVisAtom.set(true)
+      if (id === m.NEEDS_YOU_DRAWER_PANE_ID) drawerVisAtom.set(true)
+    }
+    host.undismissPane = id => { undismissCalls.push(id); if (id === m.NEEDS_YOU_DRAWER_PANE_ID) drawerVisAtom.set(true) }
+    host.dismissPane = id => { dismissCalls.push(id); if (id === m.NEEDS_YOU_DRAWER_PANE_ID) drawerVisAtom.set(false) }
+    host.navigate = p => { navCalls.push(p); fakeWin.location.hash = `#${p}` }
+
+    const ctx = {
+      storage: { get: (_k, f) => f, set() {} },
+      rest: async () => ({
+        items: [],
+        asks: [{ ask_id: 'ask-l1', card_id: 'c_l1', session_id: 'project_inbox_babybear', ask_kind: 'decision', title: 'Ship PR?', choices: [{ id: 'yes', label: 'Ship', recommended: true }] }],
+        asks_ok: true,
+        social_sessions: []
+      }),
+      setInterval() {},
+      register: r => registrations.push(r),
+      onDispose: fn => disposers.push(fn),
+      addEventListener: (target, type, fn) => {
+        target.addEventListener(type, fn)
+        disposers.push(() => target.removeEventListener(type, fn))
+      },
+      runAction: id => {
+        if (id === 'view.toggleSidebar') { sessionsVisAtom.set(!sessionsVisAtom.get()); return { ok: true } }
+        return { ok: true }
+      }
+    }
+
+    m.default.register(ctx)
+    const store = fakeWin.__inbox.store
+    await store.refresh()
+
+    // 1. KEYBINDS_AREA registers Mod+1 and Mod+2 cleanly
+    const kbLegacy = registrations.find(r => r.area === 'keybinds' && r.data?.defaultBinding === 'Mod+1')
+    const kbHoriz = registrations.find(r => r.area === 'keybinds' && r.data?.defaultBinding === 'Mod+2')
+    assert.ok(kbLegacy && kbLegacy.data.id === 'inbox.layoutLegacy', 'registers Mod+1 keybind')
+    assert.ok(kbHoriz && kbHoriz.data.id === 'inbox.layoutHorizontal', 'registers Mod+2 keybind')
+
+    const navTabReg = registrations.find(r => r.id === 'nav-tabs')
+    const drawerReg = registrations.find(r => r.id === 'needs-you-drawer')
+    const markerReg = registrations.find(r => r.id === 'project-inbox-row-marker')
+
+    // 2. ⌘1 (Meta+1) switches to 'legacy' mode, persists, renders classic Inbox/Session/Bots tabs, hides drawer & marker
+    let prevented1 = false
+    for (const fn of [...(listeners.get('keydown') || [])]) {
+      fn({ key: '1', metaKey: true, ctrlKey: false, altKey: false, shiftKey: false, preventDefault() { prevented1 = true } })
+    }
+    assert.equal(prevented1, true)
+    assert.equal(store.$layoutMode.get(), 'legacy')
+    assert.equal(storageMap.get(m.LAYOUT_MODE_KEY), 'legacy')
+    assert.ok(dismissCalls.includes(m.NEEDS_YOU_DRAWER_PANE_ID))
+
+    const legacyBar = render(navTabReg.render())
+    assert.deepEqual(slot(legacyBar, 'inbox-nav-tab').map(b => b.props['data-tab']), ['inbox', 'session', 'bots'])
+    assert.equal(slot(legacyBar, 'inbox-nav-new').length, 1)
+    assert.equal(slot(legacyBar, 'layout-mode-switcher').length, 1)
+    assert.equal(render(drawerReg.render()), null, 'HorizontalMailDrawer returns null in legacy mode')
+    assert.equal(render(markerReg.render({ sessionId: 'project_inbox_babybear' })), null, 'ProjectInboxRowMarker disabled in legacy mode')
+    const legacyPage = render(m.AttentionInboxPage({ store }))
+    assert.equal(slot(legacyPage, 'attention-split-view').length, 1, 'legacy mode uses classic split view')
+
+    // 3. ⌘2 (Meta+2) switches back to 'horizontal' mode, reveals drawer, restores sessions sidebar, enables marker & calm pills
+    let prevented2 = false
+    for (const fn of [...(listeners.get('keydown') || [])]) {
+      fn({ key: '2', metaKey: true, ctrlKey: false, altKey: false, shiftKey: false, preventDefault() { prevented2 = true } })
+    }
+    assert.equal(prevented2, true)
+    assert.equal(store.$layoutMode.get(), 'horizontal')
+    assert.equal(storageMap.get(m.LAYOUT_MODE_KEY), 'horizontal')
+    assert.ok(undismissCalls.includes(m.NEEDS_YOU_DRAWER_PANE_ID))
+    assert.ok(revealCalls.includes(m.NEEDS_YOU_DRAWER_PANE_ID))
+    assert.ok(revealCalls.includes('sessions'))
+    assert.equal(sessionsVisAtom.get(), true)
+
+    const horizBar = render(navTabReg.render())
+    assert.equal(slot(horizBar, 'needs-you-toggle-pill').length, 1)
+    assert.equal(slot(horizBar, 'loops-nav-pill').length, 1)
+    assert.equal(slot(horizBar, 'inbox-nav-tab').length, 0)
+    assert.ok(render(drawerReg.render()), 'HorizontalMailDrawer renders in horizontal mode')
+    const markerNode = render(markerReg.render({ sessionId: 'project_inbox_babybear' }))
+    assert.equal(markerNode.props['data-project-inbox-row'], 'project_inbox_babybear')
+  } finally {
+    disposers.forEach(fn => fn())
+    globalThis.window = prevWin
+    globalThis.document = prevDoc
+    globalThis.localStorage = prevLS
+    host.paneVisibility = prevPaneVis
+    host.revealPane = prevRevealPane
+    host.undismissPane = prevUndismissPane
+    host.dismissPane = prevDismissPane
+    host.navigate = prevNavigate
+    host.state.focusedStoredSessionId = prevFocus
+  }
+})
