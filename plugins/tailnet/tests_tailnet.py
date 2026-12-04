@@ -783,6 +783,118 @@ def test_protected_bounded_cp_passes(workload, command):
     assert len(workload.ssh_log()) == 1
 
 
+EXTRACT = "tar -xzf /Users/me/.hermes/evidence/source.tar.gz -C /Users/me/.hermes/evidence/source"
+
+
+@pytest.mark.parametrize("binary", ["tar", "bsdtar", "/usr/bin/tar", "/usr/bin/bsdtar"])
+@pytest.mark.parametrize("flags", ["-xf", "-xzf", "-xvf", "-xzvf", "-xvzf"])
+@pytest.mark.parametrize("strip", ["", " --strip-components=1"])
+def test_protected_bounded_extract_passes(workload, binary, flags, strip):
+    command = EXTRACT.replace("tar -xzf", binary + " " + flags) + strip
+    result = direct_runner(workload, runner_job(workload, command=command))
+    assert result["rc"] == 0, result
+    sent = workload.ssh_log()[0]["argv"][-1]
+    assert "pwd -P" in sent and "unset TAR_OPTIONS" in sent
+    assert "exec /usr/bin/" + os.path.basename(binary) in sent
+    assert ("--strip-components=1" in sent) == bool(strip)
+
+
+@pytest.mark.parametrize("command", [
+    EXTRACT + " extra", EXTRACT + " --strip-components=-1", EXTRACT + " --strip-components=1000",
+    EXTRACT + " --strip-components=1 --strip-components=2",
+    *[EXTRACT + " " + option for option in [
+        "-P", "--absolute-names", "-O", "--to-stdout", "--to-command=sh", "-I sh",
+        "--use-compress-program=sh", "--checkpoint-action=exec=sh", "--overwrite-dir",
+        "--recursive-unlink", "--unlink-first", "-r", "-u", "-c", "-T files", "-X files",
+        "--files-from=files", "--exclude-from=files", "--transform=s,a,b,", "--directory=/tmp",
+    ]],
+    *[EXTRACT.replace("-xzf", flags) for flags in ["-cf", "-tf", "-rf", "-uf", "-xPzf", "xzf",
+                                                   "--extract --file", "-xzf-", "-xzOf"]],
+    *[EXTRACT.replace("/Users/me/.hermes/evidence/source.tar.gz", path) for path in [
+        "-", "source.tar.gz", "~/.hermes/source.tar.gz", "/tmp/source.tar.gz",
+        "/Users/other/.hermes/source.tar.gz", "/Users/me/.hermes-other/source.tar.gz",
+        "/Users/me/.hermes/../source.tar.gz", "/Users/me/.hermes/./source.tar.gz",
+        "/Users/me/.hermes//source.tar.gz", "/Users/me/.hermes/*.tgz",
+        "/Users/me/.hermes/{a,b}.tgz", "/Users/me/.hermes/{archive}.tgz",
+        "/Users/me/.hermes/$ARCHIVE", "/Users/me/.hermes/$(echo source.tar.gz)",
+        "/Users/me/.hermes/`echo source.tar.gz`",
+    ]],
+    *[EXTRACT.replace("-C /Users/me/.hermes/evidence/source", "-C " + path) for path in [
+        "/tmp/existing-nonempty", "/Users/me/.hermes/../outside", "relative", "~/.hermes/out",
+        "/Users/other/.hermes/out", "/Users/me/.hermes/*", "/Users/me/.hermes/{a,b}",
+    ]],
+    EXTRACT + " | cat", EXTRACT + " && hostname", "hostname; " + EXTRACT,
+    EXTRACT + "; hostname", EXTRACT + "\nhostname", EXTRACT + " &", "(" + EXTRACT + ")",
+    EXTRACT + " >/tmp/output", EXTRACT + " 2>/tmp/error", EXTRACT + " < /tmp/input",
+    "env TAR_OPTIONS=--absolute-names " + EXTRACT, "TAR_OPTIONS=--absolute-names " + EXTRACT,
+    "nice " + EXTRACT, "bash -lc '" + EXTRACT + "'", "xcrun " + EXTRACT,
+    EXTRACT.replace("tar ", "/tmp/tar "),
+])
+def test_protected_extract_rejects_every_other_form(workload, command):
+    assert_refused(workload, direct_runner(workload, runner_job(workload, command=command)), "workload policy")
+
+
+def test_extract_malformed_shell_still_refused(workload):
+    assert_refused(workload, direct_runner(workload, runner_job(workload, command=EXTRACT + " '")),
+                   "malformed shell command")
+
+
+def test_extract_decision_cannot_be_forged(workload):
+    result = direct_runner(workload, runner_job(workload, command="hostname", _bounded_extract=["evil"]))
+    assert result["rc"] == 0
+    assert workload.ssh_log()[0]["argv"][-1] == "hostname"
+
+
+@pytest.mark.parametrize("escape", [None, "dest", "parent", "archive", "prefix"])
+def test_extract_remote_physical_containment_and_real_tar(tmp_path, escape):
+    import importlib.util
+    import io
+    import subprocess
+    import tarfile
+    spec = importlib.util.spec_from_file_location("extract_runner_test", HERE / "runner.py")
+    assert spec is not None and spec.loader is not None
+    runner = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(runner)
+    home = tmp_path / "home"
+    root = home / ".hermes"
+    root.mkdir(parents=True)
+    outside = home / ".hermes-other"
+    outside.mkdir()
+    (outside / "keep").write_text("not empty")
+    source = root / "source.tar.gz"
+    with tarfile.open(source, "w:gz") as tf:
+        info = tarfile.TarInfo("source/proof.txt")
+        info.size = len(b"verified")
+        tf.addfile(info, io.BytesIO(b"verified"))
+    dest = root / "dest"
+    if escape == "dest":
+        dest.symlink_to(outside, target_is_directory=True)
+    else:
+        dest.mkdir()
+    if escape == "archive":
+        moved = outside / "source.tar.gz"
+        source.rename(moved)
+        source.symlink_to(moved)
+    elif escape in ("parent", "prefix"):
+        source.rename(outside / "source.tar.gz")
+        link = root / "link"
+        link.symlink_to(outside, target_is_directory=True)
+        source = (link if escape == "parent" else outside) / "source.tar.gz"
+    argv = ["tar", "-xzf", str(source), "-C", str(dest), "--strip-components=1"]
+    # An inherited tar option must not turn this into arbitrary command execution.
+    env = dict(os.environ, HOME=str(home), TAR_OPTIONS="--this-option-must-not-reach-tar")
+    p = subprocess.run(["/bin/sh", "-c", runner.extract_command(argv)], env=env,
+                       capture_output=True, text=True, timeout=10)
+    if escape:
+        assert p.returncode == 126, p.stderr
+        assert not (outside / "proof.txt").exists()
+        assert not (dest / "proof.txt").exists()
+        assert (outside / "keep").read_text() == "not empty"
+    else:
+        assert p.returncode == 0, p.stderr
+        assert (dest / "proof.txt").read_text() == "verified"
+
+
 @pytest.mark.parametrize("size,limit,allowed", [(2, 2, True), (3, 2, False),
                                               (1024**3 - 1, 2 * 1024**3, True),
                                               (1024**3, 2 * 1024**3, False),

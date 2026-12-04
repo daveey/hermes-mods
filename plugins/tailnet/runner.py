@@ -11,6 +11,7 @@ import json
 import os
 import re
 import resource
+import shlex
 import shutil
 import socket
 import stat
@@ -78,7 +79,8 @@ def build(job, keyfile, isolated=False, marker=True):
     if mode == "exec":
         if marker:
             opts += ["-o", f"SetEnv={AGENT_MARKER}={agent_marker_value(job)}"]
-        return ["ssh"] + opts + ["--", dest, job["command"]]
+        command = extract_command(job["_bounded_extract"]) if job.get("_bounded_extract") else job["command"]
+        return ["ssh"] + opts + ["--", dest, command]
     if mode == "put":
         return ["scp", "-q", "-p"] + opts + ["--", job["local"], f"{dest}:{job['remote']}"]
     if mode == "get":
@@ -166,7 +168,61 @@ def bounded_cp(args):
     return True
 
 
-def workload_reason(command):
+def bounded_extract(command, user):
+    """Only a standalone, literal single-archive extraction; never wrappers or shell composition.
+
+    These are remote paths: local resolve()/exists() cannot establish their containment.
+    The generated remote prelude below checks physical containment immediately before exec.
+    """
+    if not isinstance(user, str) or not USER_RE.fullmatch(user):
+        return None
+    try:
+        argv = shlex.split(command)
+    except ValueError:
+        return None  # workload_reason still performs the strict malformed-shell check.
+    if len(argv) not in (5, 6):
+        return None
+    if argv[0] not in {"tar", "bsdtar", "/usr/bin/tar", "/bin/tar",
+                       "/usr/bin/bsdtar", "/bin/bsdtar"}:
+        return None
+    if argv[1] not in {"-xf", "-xzf", "-xvf", "-xzvf", "-xvzf"} or argv[3] != "-C":
+        return None
+    if len(argv) == 6 and not re.fullmatch(r"--strip-components=[0-9]{1,3}", argv[5]):
+        return None
+    roots = [f"/Users/{user}/.hermes/", f"/home/{user}/.hermes/"]
+    if user == "root":
+        roots.append("/root/.hermes/")
+    for value in (argv[2], argv[4]):
+        if (not re.fullmatch(r"/[A-Za-z0-9_./-]+", value)
+                or any(part in (".", "..", "") for part in value.rstrip("/").split("/")[1:])
+                or not any(value.startswith(root) for root in roots)):
+            return None
+    return argv
+
+
+def extract_command(argv):
+    """Runner-owned prelude, not permission to run caller-supplied remote scripts.
+
+    Keep the directory checks and extraction in one SSH invocation. Reject symlinked
+    archives and any physical parent/destination outside the actual remote Hermes home.
+    Tar retains its default traversal/symlink protections; use only verified source archives.
+    """
+    archive, dest = argv[2], argv[4]
+    parent = archive.rsplit("/", 1)[0]
+    return (
+        "(unset TAR_OPTIONS TAPE GZIP BZIP BZIP2 XZ_OPT XZ_DEFAULTS; "
+        'root=$(cd "$HOME/.hermes" && pwd -P) || exit 126; '
+        f"test -f {shlex.quote(archive)} && test ! -L {shlex.quote(archive)} || exit 126; "
+        f"parent=$(cd {shlex.quote(parent)} && pwd -P) || exit 126; "
+        f"dest=$(cd {shlex.quote(dest)} && pwd -P) || exit 126; "
+        'case "$parent/" in "$root/"*) ;; *) exit 126;; esac; '
+        'case "$dest/" in "$root/"*) ;; *) exit 126;; esac; '
+        # No PATH-selected executable can replace tar after validation.
+        + "exec " + shlex.join(["/usr/bin/" + os.path.basename(argv[0]), *argv[1:]]) + ")"
+    )
+
+
+def workload_reason(command, user=None):
     try:
         path = Path(__file__).resolve().parent / "heavy_classifier.py"
         spec = importlib.util.spec_from_file_location("tailnet_heavy_classifier", path)
@@ -216,6 +272,8 @@ def workload_reason(command):
             name, args = os.path.basename(argv[0]), argv[1:]
             if name == "cp" and bounded_cp(args):
                 continue
+            if name in {"tar", "bsdtar"} and bounded_extract(command, user) == argv:
+                continue
             if name in {"rsync", "scp", "cp", "ditto", "tar", "bsdtar", "unzip", "dd",
                         "curl", "wget", "rclone", "sftp", "install"}:
                 return "unbounded transfer/archive operation; use bounded tailnet_copy instead"
@@ -225,6 +283,9 @@ def workload_reason(command):
                 if not args:
                     continue
                 name, args = os.path.basename(args[0]), args[1:]
+                if name in {"rsync", "scp", "cp", "ditto", "tar", "bsdtar", "unzip", "dd",
+                            "curl", "wget", "rclone", "sftp", "install"}:
+                    return "unbounded transfer/archive operation; use bounded tailnet_copy instead"
             if name == "xcodebuild":
                 actions = {"build", "test", "build-for-testing", "test-without-building", "archive"}
                 readonly = any(a in ("-version", "-list") or a.startswith("-show") for a in args)
@@ -244,6 +305,7 @@ def workload_reason(command):
 
 def enforce_workload(job):
     job.pop("_bounded_get", None)  # Internal decision, never supplied by the caller.
+    job.pop("_bounded_extract", None)
     policy = load_policy()
     if policy is None:
         return False
@@ -254,9 +316,12 @@ def enforce_workload(job):
         _, addresses = resolved_target(job["target"])
         protected = bool(set(addresses) & policy["protected_addresses"])
     if protected and job["mode"] == "exec":
-        reason = workload_reason(job["command"])
+        reason = workload_reason(job["command"], job["target"]["user"])
         if reason:
             raise ValueError("tailnet workload policy: " + reason + "; " + policy["routing_message"])
+        extract = bounded_extract(job["command"], job["target"]["user"])
+        if extract:
+            job["_bounded_extract"] = extract
     if protected and job["mode"] == "put":
         info = os.stat(job["local"])
         limit = int(job.get("max_bytes") or 0)
