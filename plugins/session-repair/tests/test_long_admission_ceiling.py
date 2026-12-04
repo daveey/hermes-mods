@@ -27,11 +27,20 @@ def test_long_recorded_hold_is_clamped_not_discarded(env, source):
 
 
 @pytest.mark.parametrize('source', ['chat_wait_unclaimed', 'dispatch_skipped'])
-def test_long_hold_prevents_repeated_missed_claims_before_ceiling(env, source):
-    card, observed = paced(env, source)
-    tick(env, env.now)
-    for minutes in [31, 62, 121]:
-        assert not hits(tick(env, env.now+minutes*60), card.id)
+def test_long_hold_prevents_repeated_missed_claims_before_ceiling(source):
+    from sr_helpers import current_wire_scan, unavailable_live_contract
+    from test_canonical_sources import card
+    from test_current_scan import NOW, iso, detail
+    until = NOW+8*3600
+    row = card(status='ready', updated_at=iso(NOW-3600),
+               admission_hold={'code':'llm_pacing','until':iso(until)})
+    for minutes in (31,62,121,240,479):
+        out = current_wire_scan([row], {row['id']:detail(row)},
+            ['BS-ready-worker-free','BS-no-progress'], now=NOW+minutes*60)
+        assert out['findings'] == [] and out['refusals'][row['id']]
+        assert out['_progress_snapshots'] == {}
+    unavailable_live_contract('BS-no-progress:semantic', original_case='test_long_hold_prevents_repeated_missed_claims_before_ceiling',
+                              parameters=dict(source=source))
 
 
 @pytest.mark.parametrize('status', ['eligible', 'unknown'])

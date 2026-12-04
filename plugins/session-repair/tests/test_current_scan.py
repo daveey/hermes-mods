@@ -111,7 +111,7 @@ def test_review_is_current_idle_manual_diagnosis_without_dispatch_command(age, e
 
 def running():
     row = card(status='running', current_run_id='r1', lease_owner='worker',
-               lease_expires_at=iso(NOW-400), updated_at=iso(NOW-7200))
+               lease_expires_at=iso(NOW-400), last_heartbeat_at=iso(NOW-500), updated_at=iso(NOW-7200))
     run = {'id': 'r1', 'worker_id': 'worker', 'status': 'running', 'started_at': iso(NOW-7200),
            'last_heartbeat_at': iso(NOW-500), 'lease_expires_at': row['lease_expires_at'], 'ended_at': None}
     return row, detail(row, runs=[run])

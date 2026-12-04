@@ -336,6 +336,14 @@ def process(findings, *, home, now, scan, runner, argv, read_json, write_json, a
         history = state['fps'].setdefault(fp, {'times':[]})
         # Pending write identity is frozen across a crash/timeout. Read it back before deciding anything else.
         pending = history.get('pending')
+        if pending and (original.get('evidence') or {}).get('source') == 'canonical_cp':
+            # A frozen manual observation is not a legacy atomic receipt.
+            # Retain uncertain delivery and cooldown custody without opening a
+            # source, reading SQL, retrying a send or fabricating acknowledgement.
+            actions.append({'fingerprint':fp, 'outcome':'delivery_unknown',
+                            'pending_at':pending['at'],
+                            'reason':'canonical diagnostic has no atomic wake permit'})
+            continue
         if pending:
             src = scan.Sources()
             rec = receipt(src, original, pending['text'])

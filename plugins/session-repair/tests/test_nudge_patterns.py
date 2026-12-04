@@ -22,64 +22,100 @@ def hits(env, tid):
     return env.findings(rule='BS-long-wait', card=tid)
 
 @pytest.mark.parametrize('age,expected', [(3000,1),(1800,0)])
-def test_ci_age(env, age, expected):
-    result = hits(env, wait(env, age))
+def test_ci_age(age, expected):
+    from test_current_producer_wait import producer
+    from test_current_scan import iso, NOW
+    from sr_helpers import current_wire_scan
+    row, data = producer('ci')
+    row['updated_at'] = iso(NOW-age)
+    out = current_wire_scan([row], {'t_owned':data}, ['BS-long-wait'], now=NOW)
+    result = out['findings']
     assert len(result) == expected
+    assert out['coverage']['BS-long-wait'] == 'partial'
     if result:
-        assert result[0]['fix']['kind'] == 'nudge'
-        assert result[0]['evidence']['threshold_s'] == 2700
+        # Same silence threshold, but current evidence grants manual
+        # investigation only, not the removed atomic nudge command.
+        assert result[0]['fix']['kind'] == 'card'
+        assert result[0]['fix']['commands'] == []
+        assert result[0]['evidence']['quiet_s'] == age and age >= 2700
+        assert result[0]['evidence']['producer_state'] == 'unobserved'
 
-def test_completed_green_immediate(env, monkeypatch):
-    monkeypatch.setattr(env.scan_mod.Sources, 'producer_state', lambda *a: {'state':'completed green','happened':True,'happened_at':env.now-601})
-    assert hits(env, wait(env, 300))[0]['variant'] == 'event_happened'
+def test_completed_green_immediate():
+    from sr_helpers import unavailable_live_contract
+    # Exact external result acquisition is absent; deadline, PR terminal state
+    # and a failed read cannot become condition completion or healthy pending.
+    unavailable_live_contract('BS-long-wait:external-condition',
+        original_case='test_completed_green_immediate', parameters=dict())
 
-def test_human_and_running_excluded(env):
-    tid = wait(env, status='blocked')
-    env.conn.execute('UPDATE tasks SET human_request=?, block_kind=? WHERE id=?', (json.dumps(F.VALID_ASK),'needs_input',tid))
-    env.conn.commit()
-    assert not hits(env, tid)
-    assert not hits(env, wait(env, status='running'))
+def test_human_and_running_excluded():
+    from test_current_producer_wait import producer
+    from test_current_scan import running, NOW
+    from sr_helpers import current_wire_scan
+    row, data = producer()
+    row.update(status='blocked', block_kind='human',
+               holds=[{'kind':'human_decision','clear_authority':'human'}])
+    out = current_wire_scan([row], {'t_owned':data}, ['BS-long-wait'], now=NOW)
+    assert not out['findings']
+    row, data = running()
+    assert not current_wire_scan([row], {'t_owned':data}, ['BS-long-wait'], now=NOW)['findings']
 
-def test_live_run_even_on_scheduled_card_excluded(env):
-    tid = wait(env)
-    F._run(env.conn, tid, env.now, started_s=100)
-    assert not hits(env, tid)
+def test_live_run_even_on_scheduled_card_excluded():
+    from test_current_producer_wait import producer
+    from test_current_scan import running, NOW
+    from sr_helpers import current_wire_scan
+    row, data = producer()
+    _, active = running()
+    data['runs'] = active['runs']
+    out = current_wire_scan([row], {'t_owned':data}, ['BS-long-wait'], now=NOW)
+    assert not out['findings']
+    assert out['refusals']['t_owned'] == 'history_execution_owned'
 
-def test_latest_park_and_run_boundary(env):
-    tid = wait(env, age=10000)
-    F.event(env.conn, tid, 'scheduled', {'awaiting':{'kind':'ci','ref':'job'}}, at=env.now-60)
-    assert not hits(env, tid)
-    tid = wait(env, age=10000)
-    F._run(env.conn, tid, env.now, started_s=100, status='completed')
-    assert not hits(env, tid)
+def test_latest_park_and_run_boundary():
+    from test_current_producer_wait import producer
+    from test_current_scan import iso, NOW
+    from sr_helpers import current_wire_scan
+    row, data = producer()
+    wait, event = row['waits'][0], data['events'][0]
+    wait.update(id='latest-wait', created_at=iso(NOW-60), wake_deadline_at=iso(NOW+300))
+    event.update(created_at=wait['created_at'])
+    event['payload'].update(wait_id=wait['id'], wake_deadline_at=wait['wake_deadline_at'])
+    row['metadata']['scheduled_until'] = wait['wake_deadline_at']
+    assert not current_wire_scan([row], {'t_owned':data}, ['BS-long-wait'], now=NOW)['findings']
+    row, data = producer()
+    data['runs'] = [{'id':'later-completed','status':'released','worker_id':'worker',
+        'started_at':iso(NOW-100),'ended_at':iso(NOW-50),
+        'last_heartbeat_at':iso(NOW-60),'lease_expires_at':iso(NOW-40)}]
+    out = current_wire_scan([row], {'t_owned':data}, ['BS-long-wait'], now=NOW)
+    assert not out['findings'] and out['refusals']
 
 def test_clock_never_and_resource_threshold(env):
-    assert not hits(env, wait(env, 99999, 'clock'))
-    assert hits(env, wait(env, 7201, 'resource'))
-    assert not hits(env, wait(env, 7199, 'resource'))
-
+    from sr_helpers import current_wire_scan, unavailable_live_contract
+    from test_current_scan import NOW, clock
+    row, data = clock()
+    assert not current_wire_scan([row], {row['id']:data}, ['BS-long-wait'], now=NOW)['findings']
+    for age, expected in ((7201,True),(7199,False)):
+        unavailable_live_contract('BS-long-wait:resource-target',
+            original_case='test_clock_never_and_resource_threshold', parameters=dict(age=age, expected=expected))
 def test_card_requires_quiet_producer(env):
-    producer = F.card(env.conn, 'Producer', status='ready', session=None)
-    tid = wait(env, 14401, 'card', producer)
-    assert not hits(env, tid)
-    F.age_all_events(env.conn, producer, env.now-3601)
-    assert hits(env, tid)
+    from sr_helpers import current_wire_scan, unmatched_target_case
+    from test_current_scan import NOW, iso
+    rows, details = unmatched_target_case(waited_s=14401, quiet_s=0)
+    assert not current_wire_scan(rows, details, ['BS-long-wait'], now=NOW)['findings']
+    rows[1]['updated_at'] = iso(NOW-3601)
+    out = current_wire_scan(rows, details, ['BS-long-wait'], now=NOW)
+    finding, = out['findings']
+    assert finding['variant'] == 'unmatched_target_quiet'
+    assert finding['evidence']['producer_quiet_s'] == 3601
+    assert finding['evidence']['waited_s'] == 14401
+    assert finding['evidence']['condition_satisfied'] is False
+    assert finding['fix']['commands'] == []
 
-def test_failed_readback_still_ages(env, monkeypatch):
-    monkeypatch.setattr(env.scan_mod.Sources, 'producer_state', lambda *a: {'state':'readback_failed','happened':False})
-    assert hits(env, wait(env))[0]['evidence']['live_producer']['state'] == 'readback_failed'
-
-
-
-
-
-
-
-
-
-
-
-
+def test_failed_readback_still_ages():
+    from sr_helpers import unavailable_live_contract
+    # Exact external result acquisition is absent; deadline, PR terminal state
+    # and a failed read cannot become condition completion or healthy pending.
+    unavailable_live_contract('BS-long-wait:external-condition',
+        original_case='test_failed_readback_still_ages', parameters=dict())
 
 
 
@@ -89,15 +125,25 @@ def test_failed_readback_still_ages(env, monkeypatch):
 
 
 
-def test_real_revalidation_rejects_moved_card(env, monkeypatch):
-    from sr_helpers import PLUGIN, load
-    n = load('_sr_revalidation', PLUGIN/'nudge.py')
-    tid = wait(env)
-    f = hits(env, tid)[0]
-    source = env.sources()
-    monkeypatch.setattr(env.scan_mod, 'Sources', lambda: source)
-    current, _ = n.fresh(env.scan_mod, f)
-    assert current is not None
-    F.event(env.conn, tid, 'commented', {'author':'owner'}, at=env.now)
-    current, _ = n.fresh(env.scan_mod, f)
-    assert current is None
+
+
+
+
+
+
+
+
+
+
+
+
+def test_real_revalidation_rejects_moved_card():
+    from sr_helpers import manual_nudge_target, assert_manual_nudge_refused
+    import copy
+    mod, finding = manual_nudge_target()
+    assert_manual_nudge_refused(mod, finding)
+    moved = copy.deepcopy(finding)
+    moved['evidence']['last_event'] = {'id':21,'kind':'card.comment_created'}
+    # Even an unchanged read never receives legacy revalidation authority;
+    # a moved observation certainly cannot regain it.
+    assert_manual_nudge_refused(mod, moved)

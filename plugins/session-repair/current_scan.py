@@ -9,10 +9,92 @@ from collections.abc import Mapping
 from datetime import datetime
 import math
 import time
+import importlib.util
+from pathlib import Path
+import sys
 
 SUPPORTED = frozenset({'BS-overdue-wake', 'BS-parent-done', 'BS-stuck-run', 'BS-review-no-reviewer', 'BS-long-wait', 'BS-unexplained-wait', 'BS-no-progress'})
 PARTIAL = frozenset({'BS-long-wait', 'BS-unexplained-wait', 'BS-no-progress'})
 TERMINAL = frozenset({'done', 'archived', 'cancelled'})
+
+# A path-qualified key retires only the deleted owner-wake suppression path,
+# not the surviving BS-unexplained-wait diagnosis or current Inbox producers.
+CAPABILITIES = {
+    'BS-long-wait:batch-declaration': {
+        'coverage':'unavailable', 'reason':
+        'CanonicalSources current CP state_projection wait row and structural_state wait specs '
+        'have no qualified legacy scheduled.payload.clock_only plus awaiting.why declaration; '
+        'live typed wait.note is not that independent rationale or batch flag; '
+        '8h policy is retained in checkpoint_pacing, not acquired from a timer'},
+    'BS-long-wait:deploy-window-observation': {
+        'coverage':'unavailable', 'reason':
+        'CanonicalSources current CP state_projection wait row and structural_state wait specs '
+        'have no qualified scheduled.payload.awaiting.deploy_window state/observed_at plus awaiting.why; '
+        'live typed wait.created_at is not an observation stamp; 24h policy remains in checkpoint_pacing'},
+    'BS-long-wait:local-ci-rationale': {
+        'coverage':'unavailable', 'reason':
+        'CanonicalSources current CP wait.note/schedule_reason does not acquire the independent '
+        'legacy scheduled.payload.awaiting.why local-CI rationale or exact external not_resolvable state; '
+        'live CI producers are not retired; 2h policy remains in checkpoint_pacing'},
+    'BS-long-wait:legacy-prose-target': {
+        'coverage':'unavailable', 'reason':
+        'CanonicalSources has no qualified scan.wait_producer/_core_wait wait_state/waiting_on/'
+        'waiting_since acquisition; live typed target IDs and opaque scripts cannot establish '
+        'a target or producer kind inferred from legacy prose'},
+    'BS-long-wait:resource-target': {
+        'coverage':'unavailable', 'reason':
+        'CanonicalSources current CP wait specs have no resource kind/target/probe custody acquisition '
+        'for live hermes_cli.kanban_wait_info.LIVE_PRODUCER_KINDS/next_actor; '
+        'resource is not retired and a timer is not a resource availability observation'},
+    'BS-fix-tracking:legacy-receipt': {
+        'coverage': 'unavailable', 'reason':
+        'scan.Sources.tracked/open_fix_card local ledger-live.jsonl and self_work_intake '
+        'receipt premises have no qualified current CP cross-owner link in CanonicalSources; '
+        'live same-owner idempotency-key cards are observed separately, never inferred from saved receipts'},
+    'BS-long-wait:external-condition': {
+        'coverage': 'unavailable', 'reason':
+        'producer_rules.diagnose/_external_shape and canonical_sources.CanonicalSources.detail '
+        'have no independent exact CI/deploy/named opaque-condition result acquisition; '
+        'live aurora_sessions.get_session_outcome is not exact external completion; '
+        'saved shell receipts and typed deadlines prove neither completion nor healthy pending'},
+    'BS-no-progress:semantic': {
+        'coverage': 'unavailable', 'reason':
+        'gateway/session_stored_reads.py:transcript/_readable_target and '
+        'gateway/session_ancillary.py:read/process_snapshot are live; '
+        'CanonicalSources has no session:read/current-route/lineage/cursor or resident-registry acquisition; '
+        'prediction/snapshot/miss-rearm evidence unavailable, not healthy'},
+    'BS-no-progress:transcript': {
+        'coverage': 'unavailable', 'reason':
+        'gateway/session_stored_reads.py:transcript/_readable_target live; '
+        'CanonicalSources lacks authorized Connection/SessionRef, session:read, '
+        'current-route/lineage and bounded cursor acquisition'},
+    'BS-no-progress:process': {
+        'coverage': 'unavailable', 'reason':
+        'gateway/session_ancillary.py:read(kind=processes)/process_snapshot live; '
+        'CanonicalSources lacks resident-session/session:read/current-route/lineage/registry custody'},
+    'BS-ready-worker-free:eligibility': {
+        'coverage': 'unavailable', 'reason':
+        'CP3711 routes/scheduler.py:eligibility and routes/leases.py:eligibility are live; '
+        'CanonicalSources lacks authorized independent worker/capability envelopes and '
+        'timed-admission/maintenance/lane qualification; advertised slots/pending claim are not eligibility'},
+    'BS-notice-undelivered': {
+        'coverage': 'unavailable', 'reason':
+        'live hermes_cli.kanban_db_notify subscription/cursor delivery producers survive; '
+        'CanonicalSources has no authorized subscription inventory, cursor/event or recipient-session '
+        'acquisition; chat-closeout deletion does not retire subscription_lag or Inbox'},
+    'BS-notice-undelivered:chat-closeout': {
+        'coverage': 'retired', 'reason': 'chat-closeout deleted in #814'},
+    'BS-unexplained-wait:chat-closeout-wake': {
+        'coverage': 'retired', 'reason': 'chat-closeout deleted in #814'},
+}
+
+
+def capability_diagnose(e, source, wanted, now, *, clock=None):
+    """Retired or unacquired paths are inert, never healthy observations."""
+    selected = set(wanted) & CAPABILITIES.keys()
+    if not selected:
+        return [], None
+    return [], '; '.join(f'{key}: {CAPABILITIES[key]["reason"]}' for key in sorted(selected))
 
 
 class EvidenceUnavailable(ValueError):
@@ -82,6 +164,8 @@ def clock_wait(e, now):
         raise EvidenceUnavailable('not a pure typed clock wait')
     if any(w.get(k) is not None for k in ('target', 'target_card_id', 'repo', 'pr_number', 'git_sha', 'gh_run_id', 'probe_name')):
         raise EvidenceUnavailable('clock carries producer targeting')
+    if any(w.get(k) is not None for k in ('satisfied_at', 'satisfied_by', 'satisfied_reason')):
+        raise EvidenceUnavailable('clock waiting projection contradicts satisfaction evidence')
     created, due = stamp(w.get('created_at')), stamp(w.get('wake_deadline_at'))
     if created > now or due < created:
         raise EvidenceUnavailable('clock chronology unavailable')
@@ -199,7 +283,9 @@ def card_state_wait(e, now):
     ev = matching[0]
     p = ev['payload']
     if (p.get('kind') != w['kind'] or p.get('card_status') != 'scheduled'
-            or 'wake_deadline_at' not in p or p['wake_deadline_at'] != w['wake_deadline_at']
+            or 'wake_deadline_at' not in p
+            or (p['wake_deadline_at'] is None) != (due is None)
+            or (due is not None and stamp(p['wake_deadline_at']) != due)
             or p.get('target_card_id') != target
             or any(k not in p or p[k] != w[k] for k in other_fields)
             or stamp(ev['created_at']) > now):
@@ -342,6 +428,8 @@ def runtime_visibility(e, run, now):
 
 
 def diagnose(e, source, wanted, now, *, clock=None):
+    if wanted and set(wanted) <= CAPABILITIES.keys():
+        return capability_diagnose(e, source, wanted, now, clock=clock)
     status = e.card['status']
     relevant = ({'scheduled': {'BS-overdue-wake', 'BS-long-wait', 'BS-parent-done'}, 'todo': {'BS-parent-done'},
                  'blocked': {'BS-parent-done', 'BS-unexplained-wait'}, 'running': {'BS-stuck-run', 'BS-no-progress'},
@@ -356,6 +444,8 @@ def diagnose(e, source, wanted, now, *, clock=None):
     if status != 'running' and live:
         return [], 'history_execution_owned'
     if status == 'scheduled':
+        if not e.waits:
+            return [], 'scheduled_without_typed_wait'
         if len(e.waits) == 1 and e.waits[0].get('kind') in ('card', 'card_state'):
             if 'BS-parent-done' not in relevant:
                 return [], None
@@ -391,18 +481,9 @@ def diagnose(e, source, wanted, now, *, clock=None):
                              'target_status': target.card['status'], 'target_version': target.card['version'],
                              'since_satisfied_s': since})], None
         if len(e.waits) == 1 and e.waits[0].get('kind') in ('ci', 'deploy'):
-            if 'BS-long-wait' not in relevant:
-                return [], None
-            w, due = producer_wait(e, now)
-            if e.card.get('lease_expires_at') is not None:
-                return [], 'lease_snapshot_unowned'
-            if now - due < 1800 or now - last < 2700:
-                return [], None
-            return [finding(e, 'BS-long-wait', 'producer_backstop_overdue',
-                            'typed producer backstop passed; inspect the producer without satisfying its wait',
-                            {'wait_id': w['id'], 'wait_kind': w['kind'], 'target': w['target'],
-                             'deadline_at': w['wake_deadline_at'], 'overdue_s': now - due,
-                             'quiet_s': now - last, 'producer_state': 'unobserved'})], None
+            # This narrow generic path has already checked metadata/guards;
+            # external diagnoses themselves belong to the delegated rule.
+            return [], None
         if 'BS-overdue-wake' not in relevant:
             if len(e.waits) == 1 and e.waits[0].get('kind') in ('clock', 'timer'):
                 return [], None
@@ -429,14 +510,16 @@ def diagnose(e, source, wanted, now, *, clock=None):
     if status == 'running':
         rid = e.card.get('current_run_id')
         if not isinstance(rid, str) or len(live) != 1 or live[0]['id'] != rid:
-            return [], 'current_run_unavailable'
+            raise EvidenceUnavailable('current_run_unavailable')
         run = live[0]
         if (run.get('ended_at') is not None or not isinstance(run.get('worker_id'), str)
                 or not run['worker_id'] or run['worker_id'] != e.card.get('lease_owner')):
-            return [], 'run_custody_mismatch'
+            raise EvidenceUnavailable('run_custody_mismatch')
         expiry = stamp(e.card.get('lease_expires_at'))
         if expiry != stamp(run.get('lease_expires_at')):
-            return [], 'lease_snapshot_changed'
+            raise EvidenceUnavailable('lease_snapshot_changed')
+        if stamp(e.card.get('last_heartbeat_at')) != stamp(run.get('last_heartbeat_at')):
+            raise EvidenceUnavailable('heartbeat_snapshot_changed')
         if 'BS-stuck-run' not in relevant:
             return runtime_visibility(e, run, now)
         if now - expiry <= 300 and now - last <= 3600:
@@ -476,24 +559,356 @@ def diagnose(e, source, wanted, now, *, clock=None):
                     {'dependencies': list(e.dependencies), 'since_last_parent_s': since})], None
 
 
+RULE_MODULES = {
+    'ready_rules': frozenset({'BS-ready-worker-free', 'BS-broken-chain'}),
+    'producer_rules': frozenset({'BS-long-wait'}),
+    'progress_rules': frozenset({'BS-no-progress'}),
+    'unexplained_rules': frozenset({'BS-unexplained-wait'}),
+}
+
+
+def rule_module(name):
+    """Load only the committed local rule, with one canonical helper identity."""
+    key = '_session_repair_' + name
+    path = Path(__file__).with_name(name + '.py')
+    module = sys.modules.get(key)
+    if module is None or getattr(module, '__file__', None) != str(path):
+        spec = importlib.util.spec_from_file_location(key, path)
+        if spec is None or spec.loader is None:
+            raise EvidenceUnavailable('rule loader unavailable: ' + name)
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[key] = module
+        try:
+            spec.loader.exec_module(module)
+        except BaseException:
+            sys.modules.pop(key, None)
+            raise
+    capabilities = getattr(module, 'CAPABILITIES', None)
+    if not isinstance(capabilities, Mapping) or set(capabilities) != RULE_MODULES[name]:
+        raise EvidenceUnavailable('missing exact rule capability map: ' + name)
+    for value in capabilities.values():
+        if (not isinstance(value, Mapping) or value.get('coverage') not in
+                {'supported', 'partial', 'retired', 'unavailable'} or
+                not isinstance(value.get('reason'), str) or not value['reason'].strip()):
+            raise EvidenceUnavailable('malformed rule capability: ' + name)
+    if not callable(getattr(module, 'diagnose', None)):
+        raise EvidenceUnavailable('missing rule diagnosis: ' + name)
+    return module
+
+
+def dependency_condition_investigation(e, source, now, producer):
+    """Observe an overdue typed backstop while retaining its dependency hold.
+
+    This is not eligibility and must not rerun the producer with a fabricated
+    dependency-free view. Check every guard, including guards after dependency
+    in CanonicalCardEvidence.refusal. Opaque condition results stay unobserved.
+    """
+    if not source.complete or source.errors:
+        return [], 'source_unavailable'
+    if e.card['status'] != 'scheduled' or e.unmet_dependencies <= 0:
+        return [], 'dependency_condition_not_applicable'
+    if not e.dependencies or e.unmet_dependencies > len(e.dependencies):
+        raise EvidenceUnavailable('dependency count lacks qualified prerequisite identities')
+    if not math.isfinite(now) or not 0 <= now-e.observed_at <= 30:
+        return [], 'source_stale'
+    if not e.histories_complete:
+        return [], 'history_unavailable'
+    if e.holds:
+        return [], 'held'
+    if e.budget['exceeded']:
+        return [], 'budget'
+    if e.circuit_breaker['tripped']:
+        return [], 'circuit_breaker'
+    if e.card.get('admission_hold'):
+        return [], 'admission_hold'
+    if e.card.get('blocking_question') or e.card.get('blocking_choices'):
+        return [], 'decision'
+    if (e.card.get('current_run_id') or e.card.get('lease_owner')
+            or e.card.get('lease_expires_at') is not None
+            or any(r.get('status') == 'running' for r in e.runs)):
+        return [], 'execution_owned'
+    last = chronology(e, now)
+    w, due = producer._wait(e, now, sys.modules[__name__])
+    if not producer._metadata(e, w, sys.modules[__name__]):
+        return [], 'metadata_uninterpreted'
+    if w['kind'] not in producer.EXTERNAL:
+        return [], 'dependency'  # card-predicate target custody is not waived
+    producer._external_shape(w, sys.modules[__name__])
+    if due is None:
+        return [], 'producer_deadline_unavailable'
+    if now-due < 1800 or now-last < 2700:
+        return [], 'dependency'
+    f = finding(e, 'BS-long-wait', 'dependency_condition_unverified',
+                'typed producer backstop passed while prerequisite execution remains held',
+                {'wait_id': w['id'], 'wait_kind': w['kind'], 'target': w['target'],
+                 'deadline_at': w['wake_deadline_at'], 'overdue_s': now-due,
+                 'quiet_s': now-last, 'producer_state': 'unobserved',
+                 'dependency_held': True, 'unmet_dependencies': e.unmet_dependencies,
+                 'dependencies': list(e.dependencies), 'predicate': dict(w['predicate']),
+                 'typed_target': {k: w[k] for k in producer.TARGETS}})
+    f['fix']['action'] = 'investigate the typed condition without resuming owner; retain every prerequisite hold'
+    return [f], 'dependency'
+
+
+def checkpoint_pacing(spec, now):
+    """Pure bounded-policy reducer, not a producer or an acquisition adapter.
+
+    The complete shape keeps note, rationale, batch declaration and window
+    observation distinct. Current wait.note/created_at cannot manufacture the
+    latter three facts. Missing acquisition must use a closed capability path.
+    """
+    import re
+    fields = {'mode', 'kind', 'target', 'episode_at', 'deadline_at', 'note',
+              'rationale', 'clock_only', 'observed_at', 'window_state'}
+    if not isinstance(spec, Mapping) or set(spec) != fields:
+        raise EvidenceUnavailable('incomplete local checkpoint policy shape')
+    if spec['mode'] not in ('short', 'batch', 'window') or spec['kind'] not in ('ci', 'deploy'):
+        raise EvidenceUnavailable('unknown local checkpoint policy')
+    if (not isinstance(spec['target'], str) or not isinstance(spec['note'], (str, type(None)))
+            or not isinstance(spec['rationale'], (str, type(None)))
+            or type(spec['clock_only']) is not bool
+            or spec['window_state'] not in (None, 'blocked')):
+        raise EvidenceUnavailable('malformed local checkpoint policy facts')
+    if spec['observed_at'] is not None:
+        stamp(spec['observed_at'])  # validate even a non-selected observation field
+    if (spec['mode'] != 'window' and (spec['observed_at'] is not None or spec['window_state'] is not None)):
+        raise EvidenceUnavailable('foreign local checkpoint observation facts')
+    at, due = stamp(spec['episode_at']), stamp(spec['deadline_at'])
+    if not math.isfinite(now) or at > now or due < at:
+        raise EvidenceUnavailable('local checkpoint chronology unavailable')
+    if not at <= now < due:
+        return False
+    target = spec['target']
+    opaque = bool(re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_-]{0,127}', target))
+    pollable = bool(re.search(r'://|www\.', target, re.I))
+    rationale = bool(spec['rationale'] and spec['rationale'].strip())
+    if spec['mode'] == 'short':
+        return due-at <= 7200 and ((spec['kind'] == 'deploy' and opaque)
+            or (spec['kind'] == 'ci' and bool(target.strip()) and not pollable and rationale))
+    if spec['kind'] != 'deploy' or not target.strip() or not rationale:
+        return False
+    if spec['mode'] == 'batch':
+        return spec['clock_only'] and not pollable and due-at <= 8*3600
+    observed = spec['observed_at']
+    return (spec['window_state'] == 'blocked' and observed is not None
+            and 0 <= at-stamp(observed) <= 900 and due-at <= 24*3600)
+
+
+def local_checkpoint_investigation(e, source, now, producer):
+    """Apply acquired short rollout pacing and due-now checkpoint boundaries.
+
+    No current CP field carries legacy clock_only/deploy_window/awaiting.why.
+    Those independently named acquisitions stay unavailable; never derive them
+    from note, prose or wait creation. This adapter observes no external result.
+    """
+    if not source.complete or source.errors:
+        return [], 'source_unavailable'
+    last = chronology(e, now)
+    w, due = producer._wait(e, now, sys.modules[__name__])
+    why = producer._guard(e, now, sys.modules[__name__], w)
+    if why:
+        return [], why
+    if e.card.get('lease_expires_at') is not None or any(r.get('status') == 'running' for r in e.runs):
+        return [], 'history_execution_owned'
+    producer._external_shape(w, sys.modules[__name__])
+    if due is None:
+        return [], 'producer_deadline_unavailable'
+    # Rich refinements retain producer_rules semantics; this preserves only the
+    # generic rollout observation, not a lossy Git/CI predicate wrapper.
+    if w['kind'] not in ('ci', 'deploy') or any(w[k] is not None for k in producer.TARGETS):
+        return [], None
+    # Current due-now/600s-overdue CI investigation needs no invented rationale.
+    # Its future local-rationale exception remains a separate unavailable path.
+    if w['kind'] == 'ci' and due > now:
+        return [], None
+    spec = {'mode':'short', 'kind':w['kind'], 'target':w['target'],
+            'episode_at':w['created_at'], 'deadline_at':w['wake_deadline_at'],
+            'note':w['note'], 'rationale':None, 'clock_only':False,
+            'observed_at':None, 'window_state':None}
+    if checkpoint_pacing(spec, now) or now-last < 2700:
+        return [], None
+    return [finding(e, 'BS-long-wait', 'local_checkpoint_unverified',
+                    'typed checkpoint is due or outside the bounded local observation policy; investigate manually',
+                    {'wait_id':w['id'], 'wait_kind':w['kind'], 'target':w['target'],
+                     'deadline_at':w['wake_deadline_at'], 'waited_s':now-stamp(w['created_at']),
+                     'quiet_s':now-last, 'producer_state':'unobserved',
+                     'policy':'short_rollout_2h' if w['kind'] == 'deploy' else 'checkpoint_due_now', 'condition_satisfied':False})], None
+
+
+def unmatched_target_investigation(e, source, now, producer, *, clock=None):
+    """Investigate a quiet unmatched target, never satisfy its CP predicate.
+
+    Preserve the original four-hour waiter / one-hour producer policy without
+    changing producer_rules' default terminal predicate. Only exact independent
+    current reads count; a future target clock or any custody guard still wins.
+    """
+    if not source.complete or source.errors:
+        return [], 'source_unavailable'
+    if e.card['status'] != 'scheduled':
+        return [], None
+    last = chronology(e, now)
+    w, _ = producer._wait(e, now, sys.modules[__name__])
+    if w['kind'] not in ('card', 'card_state'):
+        return [], None
+    matches = producer._card_predicate(w, sys.modules[__name__])
+    # This is the historical unmatched-default investigation, not a substitute
+    # for explicitly chosen until/from statuses or a claim of condition_met.
+    if w['predicate'].get('until_statuses') or w['predicate'].get('from_statuses'):
+        return [], None
+    why = producer._guard(e, now, sys.modules[__name__], w)
+    if why:
+        return [], why
+    if e.card.get('lease_expires_at') is not None or any(r.get('status') == 'running' for r in e.runs):
+        return [], 'history_execution_owned'
+    target = source.detail(w['target_card_id'])
+    if target is None:
+        return [], 'target_source_unavailable'
+    now = clock() if clock is not None else now
+    if not source.complete or source.errors:
+        return [], 'source_unavailable'
+    why = producer._guard(e, now, sys.modules[__name__], w)
+    if why:
+        return [], 'waiter_' + why
+    target_last = chronology(target, now)
+    if matches(target.card['status']) or target.card['status'] not in ('ready', 'triage', 'scheduled'):
+        return [], None
+    why = producer._guard(target, now, sys.modules[__name__])
+    if why:
+        return [], 'producer_' + why
+    if target.card.get('lease_expires_at') is not None or any(r.get('status') == 'running' for r in target.runs):
+        return [], 'producer_execution_owned'
+    if target.waits:
+        tw, due = clock_wait(target, now)
+        if target.card['status'] != 'scheduled':
+            return [], 'producer_wait_unobserved'
+        if due > now:
+            return [], None
+    waited = now - max(last, stamp(w['created_at']))
+    quiet = now - target_last
+    if waited < 4 * 3600 or quiet < 3600:
+        return [], None
+    return [finding(e, 'BS-long-wait', 'unmatched_target_quiet',
+                    'the exact awaited card is quiet but its condition is not satisfied; investigate manually',
+                    {'wait_id': w['id'], 'wait_kind': w['kind'], 'target': w['target_card_id'],
+                     'target_status': target.card['status'], 'target_version': target.card['version'],
+                     'waited_s': waited, 'producer_quiet_s': quiet,
+                     'producer_state': 'unmatched', 'condition_satisfied': False})], None
+
+
+def integrated_diagnose(e, source, wanted, now, *, clock=None):
+    """Dispatch finite rule ports; never fall back to retired fixture readers."""
+    _, retired_reason = capability_diagnose(None, None, wanted, now)
+    wanted = set(wanted) - CAPABILITIES.keys()
+    if not wanted:
+        return [], retired_reason
+    if ('BS-long-wait' in wanted and e.card['status'] == 'scheduled'
+            and len(e.waits) == 1):
+        # Arrival IDs and episode times are independent for imported history.
+        # A lower-ID receipt at/after this wait cannot be treated as historical
+        # absence merely because the older wait was imported later. This is a
+        # qualification refusal, not an external completion observation.
+        wait_events = [event for event in e.events
+            if event['kind'] == 'card.wait_created'
+            and event['payload'].get('wait_id') == e.waits[0].get('id')]
+        if len(wait_events) == 1:
+            anchor = wait_events[0]
+            retired = rule_module('producer_rules').RETIRED_EVENTS
+            if any(event['kind'] in retired and event['id'] < anchor['id']
+                   and stamp(event['created_at']) >= stamp(anchor['created_at'])
+                   for event in e.events):
+                raise EvidenceUnavailable(
+                    'retired receipt episode time conflicts with imported wait order')
+    delegated = set().union(*RULE_MODULES.values())
+    generic = wanted - delegated
+    if ('BS-long-wait' in wanted and e.card['status'] == 'scheduled'
+            and len(e.waits) == 1 and e.waits[0].get('kind') in (
+                'ci', 'deploy', 'github_run', 'github_pr_checks', 'merge_queue',
+                'release_sha', 'git_ancestor', 'named_probe')):
+        # Only a SELECTED producer rule replaces clock/dependency parsing for
+        # this external episode. It performs the full qualification below.
+        # An overdue-wake-only scan retains the generic refusal diagnostics;
+        # it cannot silently treat a malformed/unsupported producer as fine.
+        generic -= {'BS-overdue-wake', 'BS-parent-done'}
+    found, why = diagnose(e, source, generic, now, clock=clock)
+    reasons = [reason for reason in (why, retired_reason) if reason]
+    for name, selected in RULE_MODULES.items():
+        if not wanted & selected:
+            continue
+        module = rule_module(name)
+        current = clock() if clock is not None else now
+        if (name == 'producer_rules' and e.card['status'] == 'scheduled'
+                and len(e.waits) == 1 and e.waits[0].get('kind') in ('clock', 'timer')):
+            # Pure clocks belong exclusively to BS-overdue-wake, not the
+            # external producer module. Validate that exclusion, rather than
+            # laundering a malformed producer as an irrelevant clock.
+            chronology(e, current)
+            clock_wait(e, current)
+            continue
+        if (name == 'producer_rules' and e.card['status'] == 'scheduled' and not e.waits):
+            # Current scheduled status may lack a structural wait. Its complete
+            # empty wait projection is observable, not a fabricated episode or
+            # a failed GET. Preserve a refusal for this card; it cannot destroy
+            # a separate qualified manual investigation of its idle target.
+            chronology(e, current)
+            reasons.append(refusal(e, current) or 'scheduled_without_typed_wait')
+            continue
+        rows, refusal_reason = module.diagnose(e, source, wanted & selected, current, clock=clock)
+        if name == 'producer_rules' and refusal_reason == 'dependency':
+            rows, refusal_reason = dependency_condition_investigation(e, source, current, module)
+        elif (name == 'producer_rules' and not rows
+              and refusal_reason in (None, 'producer_wait_unobserved')
+              and e.card['status'] == 'scheduled' and len(e.waits) == 1
+              and e.waits[0].get('kind') in ('card', 'card_state')):
+            rows, refusal_reason = unmatched_target_investigation(e, source, current, module, clock=clock)
+        elif (name == 'producer_rules' and not rows and refusal_reason is None
+              and e.card['status'] == 'scheduled' and len(e.waits) == 1
+              and e.waits[0].get('kind') in ('ci', 'deploy')):
+            rows, refusal_reason = local_checkpoint_investigation(e, source, current, module)
+        if (not isinstance(rows, list) or refusal_reason is not None and not isinstance(refusal_reason, str)
+                or any(not isinstance(row, dict) or row.get('id') not in selected
+                       or row.get('fix', {}).get('commands') != [] for row in rows)):
+            raise EvidenceUnavailable('malformed or authoritative rule result: ' + name)
+        if (name == 'progress_rules' and e.card['status'] == 'running'
+                and refusal_reason in {'current_run_unavailable', 'run_custody_mismatch',
+                                       'lease_snapshot_changed', 'heartbeat_snapshot_changed'}):
+            # A missing/mismatched current run is failed source qualification,
+            # not a healthy empty observation. Preserve the module's refusal
+            # API while discarding any earlier card's findings scan-wide.
+            raise EvidenceUnavailable(refusal_reason)
+        if refusal_reason and refusal_reason.startswith('producer_evidence_unavailable: '):
+            # The producer module uses its declared refusal channel for a
+            # malformed/uninterpretable episode. This is failed qualification,
+            # not a healthy negative that lets an earlier finding survive.
+            raise EvidenceUnavailable(refusal_reason)
+        found.extend(rows)
+        if refusal_reason:
+            reasons.append(refusal_reason)
+    return found, '; '.join(dict.fromkeys(reasons)) or None
+
+
 def scan(source_module, rules, retired_paths, *, source=None, target=None, client=None, now=None, clock=None):
     clock = (time.time if clock is None else clock) if now is None else lambda: now
     scanned_at = clock()
     start = time.monotonic()
     wanted = set(rules)
     errors, findings, refusals = [], [], {}
-    unsupported = wanted - SUPPORTED - {'BS-quiet-chat'}
-    coverage = {r: ('retired' if r == 'BS-quiet-chat' else 'partial' if r in PARTIAL
-                    else 'supported' if r in SUPPORTED else 'unavailable') for r in wanted}
-    if 'BS-long-wait' in wanted:
-        errors.append({'where': 'BS-long-wait', 'error':
-                       'only unpolled CI/deploy backstop diagnostics ported; rich targets, predicates and producer liveness unavailable'})
-    if 'BS-unexplained-wait' in wanted:
-        errors.append({'where': 'BS-unexplained-wait', 'error':
-                       'partial: only reasonless unheld orphan dependency blocks ported; projected-human, triage, ask repair and agent-owned hold diagnoses unavailable'})
-    if 'BS-no-progress' in wanted:
-        errors.append({'where': 'BS-no-progress', 'error':
-                       'partial: only exact live-run board-report visibility ported; semantic chat progress, snapshot predictions, noise classification and non-running observations unavailable'})
+    capabilities = {r: {'coverage': 'partial' if r in PARTIAL else 'supported',
+                        'reason': 'qualified canonical CP read observation only'} for r in SUPPORTED}
+    for name, selected in RULE_MODULES.items():
+        try:
+            capabilities.update(rule_module(name).CAPABILITIES)
+        except Exception as exc:
+            for rule in selected:
+                capabilities[rule] = {'coverage': 'unavailable',
+                    'reason': type(exc).__name__ + ': current rule module unavailable'}
+    capabilities.update(CAPABILITIES)
+    active = set(capabilities)
+    unsupported = wanted - active - {'BS-quiet-chat'}
+    coverage = {r: ('retired' if r == 'BS-quiet-chat' else
+                   capabilities[r]['coverage'] if r in active else 'unavailable') for r in wanted}
+    for r in sorted(wanted & active):
+        if coverage[r] != 'supported':
+            errors.append({'where': r, 'error': capabilities[r]['reason']})
     for r in sorted(unsupported):
         errors.append({'where': r, 'error': 'current-source rule port incomplete; no legacy source or authority fallback'})
     cards, chats = 0, set()
@@ -501,6 +916,7 @@ def scan(source_module, rules, retired_paths, *, source=None, target=None, clien
 
     def acquire(src):
         nonlocal cards, acquisition_complete
+        rule_failed = False
         rows = src.load()
         if not src.complete:
             errors.extend(src.errors)
@@ -514,23 +930,60 @@ def scan(source_module, rules, retired_paths, *, source=None, target=None, clien
             chats.add(initial.owning_session_id)
             if str(initial.card.get('idempotency_key') or '').startswith('session-repair:'):
                 continue
-            if initial.card['status'] not in ('scheduled', 'todo', 'blocked', 'running', 'review'):
+            if initial.card['status'] not in ('scheduled', 'todo', 'ready', 'blocked', 'running', 'review'):
                 continue
             e = src.detail(initial.card['id'])
             if e is None:
                 continue
             try:
-                found, why = diagnose(e, src, wanted, clock(), clock=clock)
+                found, why = integrated_diagnose(e, src, wanted, clock(), clock=clock)
                 findings.extend(found)
                 if why:
                     refusals[e.card['id']] = why
             except EvidenceUnavailable as exc:
+                rule_failed = True
+                # Read refusal diagnostics survive qualification failure, but
+                # findings and observed coverage never do (see below).
+                refusals[e.card['id']] = str(exc)
                 errors.append({'where': 'canonical rule ' + initial.card['id'], 'error': str(exc)})
+        # Only exact keyed fixes inside this qualified owner scope are visible.
+        # A local JSON ledger/intake receipt cannot establish a current CP card
+        # identity, and absence here is never global absence or filing authority.
+        for f in findings:
+            prefix = 'session-repair:' + f['fingerprint'] + ':'
+            candidates = sorted((initial for initial in rows
+                if initial.owning_session_id == f['chat']
+                and initial.card['status'] not in TERMINAL
+                and str(initial.card.get('idempotency_key') or '').startswith(prefix)),
+                key=lambda initial: initial.card['id'])
+            for initial in candidates:
+                fix = src.detail(initial.card['id'])
+                if fix is None:
+                    break
+                try:
+                    chronology(fix, clock())
+                    if not 0 <= clock()-fix.observed_at <= 30:
+                        raise EvidenceUnavailable('open fix source stale')
+                    # Annotation only: holds/admission remain on the real fix;
+                    # none is cleared or interpreted as permission to execute.
+                    f['fix']['open_fix_card'] = fix.card['id']
+                    f['evidence']['open_fix_card'] = {
+                        'id': fix.card['id'], 'status': fix.card['status'],
+                        'version': fix.card['version'], 'source': 'canonical_cp',
+                        'owning_session_id': fix.owning_session_id,
+                        'scope': 'same-owner keyed observation only'}
+                    break
+                except EvidenceUnavailable as exc:
+                    rule_failed = True
+                    errors.append({'where': 'canonical open fix ' + initial.card['id'], 'error': str(exc)})
         errors.extend(src.errors)
-        acquisition_complete = src.complete and not src.errors
+        acquisition_complete = src.complete and not src.errors and not rule_failed
 
     try:
-        if source is not None:
+        if wanted and wanted <= CAPABILITIES.keys():
+            # Closed capability queries must not open even the current source.
+            acquisition_complete = True
+        elif source is not None:
             acquire(source)
         else:
             with source_module.open_canonical_sources(target, client=client, clock=clock) as src:
@@ -544,8 +997,9 @@ def scan(source_module, rules, retired_paths, *, source=None, target=None, clien
         # a later read. Report observed source coverage, not code capability.
         # Retired paths stay retired; source absence never un-retires them.
         findings.clear()
-        for r in wanted & SUPPORTED:
-            coverage[r] = 'unavailable'
+        for r in wanted & active:
+            if capabilities[r]['coverage'] != 'retired':
+                coverage[r] = 'unavailable'
     finished_at = clock()
     fresh = []
     for f in findings:
@@ -554,6 +1008,11 @@ def scan(source_module, rules, retired_paths, *, source=None, target=None, clien
             errors.append({'where': 'canonical finding ' + f['card'], 'error': 'source stale before scan completion'})
         else:
             fresh.append(f)
+    if len(fresh) != len(findings):
+        fresh.clear()
+        for r in wanted & active:
+            if capabilities[r]['coverage'] != 'retired':
+                coverage[r] = 'unavailable'
     return {'source': 'canonical_cp', 'scanned_at': scanned_at, 'finished_at': finished_at,
             'duration_s': round(time.monotonic() - start, 3),
             'chats': len(chats), 'cards': cards, 'findings': fresh,
