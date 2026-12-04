@@ -53,12 +53,19 @@ def _fake_aurora_readers(tmp_path, monkeypatch):
     parent = sys.modules.get('hermes_cli') or types.ModuleType('hermes_cli')
     monkeypatch.setitem(sys.modules, 'hermes_cli', parent)
     api = _load("_sp_test_aurora_readers", "dashboard/plugin_api.py")
-    rows = {"s1": {"id": "s1", "parent_session_id": "parent-a"},
-            "s2": {"id": "s2", "parent_session_id": None}}
+    rows = {"s1": {"id": "s1", "profile_name": "default", "parent_session_id": "parent-a"},
+            "s2": {"id": "s2", "profile_name": "default", "parent_session_id": None}}
     calls = []
     fake = types.ModuleType("hermes_cli.aurora_sessions")
     fake.is_aurora_primary_enabled = lambda: True
-    fake.get_session = lambda sid: calls.append(sid) or rows.get(sid)
+    fake.aurora_cp_url = lambda: 'http://127.0.0.1:9'
+    fake._aurora_cp_token = lambda: 'test-token'
+    def batch(ids, *, profile_name, include_lineage=False):
+        assert profile_name == 'default'
+        calls.extend(ids)
+        return {sid: rows[sid] for sid in ids if sid in rows}
+    fake.get_sessions_batch = batch
+    fake.get_session = lambda sid: pytest.fail('panel must use the scoped batch capability')
     fake.list_sessions = lambda **kw: pytest.fail("must not scan all 5000 sessions")
     monkeypatch.setitem(sys.modules, "hermes_cli.aurora_sessions", fake)
     monkeypatch.setattr(parent, "aurora_sessions", fake, raising=False)
@@ -67,6 +74,7 @@ def _fake_aurora_readers(tmp_path, monkeypatch):
     r._aurora_sessions_lock = threading.Lock()
     r._aurora_sessions_cache = collections.OrderedDict()
     r.conn = lambda path: None
+    r._aurora_profile_gateway = lambda: ('default', '')
     return api, r, rows, calls
 
 
@@ -114,13 +122,13 @@ def test_explicit_home_refuses_outside_store(tmp_path):
 def test_aurora_read_failure_is_not_cached_as_session_deletion(tmp_path, monkeypatch):
     api, r, rows, calls = _fake_aurora_readers(tmp_path, monkeypatch)
     fake = sys.modules['hermes_cli.aurora_sessions']
-    def unavailable(sid):
+    def unavailable(ids, **kwargs):
         raise RuntimeError('Aurora unavailable')
-    monkeypatch.setattr(fake, 'get_session', unavailable)
+    monkeypatch.setattr(fake, 'get_sessions_batch', unavailable)
     with pytest.raises(RuntimeError, match='Aurora unavailable'):
         r._aurora_session_rows(['s1', 's2'])
     assert not r._aurora_sessions_cache
-    monkeypatch.setattr(fake, 'get_session', lambda sid: rows.get(sid))
+    monkeypatch.setattr(fake, 'get_sessions_batch', lambda ids, **kw: {sid: rows[sid] for sid in ids if sid in rows})
     assert 's1' in r._aurora_session_rows(['s1'])
 
 
@@ -136,10 +144,10 @@ def test_aurora_cache_is_bounded_and_results_do_not_mutate_cached_rows(tmp_path,
 def test_aurora_session_rows_uses_batch_fetch_and_propagates_failure(tmp_path, monkeypatch):
     api, r, rows, calls = _fake_aurora_readers(tmp_path, monkeypatch)
     fake = sys.modules['hermes_cli.aurora_sessions']
-    rows['s3'] = {'id': 's3', 'parent_session_id': None}
+    rows['s3'] = {'id': 's3', 'profile_name': 'default', 'parent_session_id': None}
     batch_calls = []
 
-    def fake_batch(ids):
+    def fake_batch(ids, **kwargs):
         batch_calls.append(list(ids))
         return {sid: rows[sid] for sid in ids if sid in rows}
 
@@ -159,7 +167,7 @@ def test_aurora_session_rows_uses_batch_fetch_and_propagates_failure(tmp_path, m
 
     # Batch read failure propagates and is never cached as deletion.
     clock[0] += 4.0
-    def fail_batch(ids):
+    def fail_batch(ids, **kwargs):
         raise RuntimeError('batch unavailable')
     monkeypatch.setattr(fake, 'get_sessions_batch', fail_batch)
     with pytest.raises(RuntimeError, match='batch unavailable'):
@@ -167,7 +175,7 @@ def test_aurora_session_rows_uses_batch_fetch_and_propagates_failure(tmp_path, m
     assert 's4' not in r._aurora_sessions_cache
 
     # Malformed non-dict batch return also fails closed rather than caching deletion.
-    monkeypatch.setattr(fake, 'get_sessions_batch', lambda ids: None)
+    monkeypatch.setattr(fake, 'get_sessions_batch', lambda ids, **kwargs: None)
     with pytest.raises(TypeError, match='expected dict'):
         r._aurora_session_rows(['s5'])
     assert 's5' not in r._aurora_sessions_cache
@@ -176,8 +184,8 @@ def test_aurora_session_rows_uses_batch_fetch_and_propagates_failure(tmp_path, m
 def test_aurora_primary_lineage_and_retired_runtime_inputs(tmp_path, monkeypatch):
     api, r, rows, calls = _fake_aurora_readers(tmp_path, monkeypatch)
     fake = sys.modules['hermes_cli.aurora_sessions']
-    rows['root'] = {'id': 'root', 'parent_session_id': None, '_lineage_ids': ['root', 's1']}
-    rows['s1'] = {'id': 's1', 'parent_session_id': 'root', '_lineage_ids': ['root', 's1']}
+    rows['root'] = {'id': 'root', 'profile_name': 'default', 'parent_session_id': None, '_lineage_ids': ['root', 's1']}
+    rows['s1'] = {'id': 's1', 'profile_name': 'default', 'parent_session_id': 'root', '_lineage_ids': ['root', 's1']}
     r._local = threading.local()
     r.home_context = None
     r.require_scope = lambda _name: None

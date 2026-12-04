@@ -1160,12 +1160,22 @@ class CoreReaders:
         return self.panel_stamps([session])[session]
 
     def panel_stamps(self, sessions):
-        """Capture session membership and current ask revisions without outcome reads."""
+        """Capture membership, outcome content (not just its clock), and asks."""
         ids = list(dict.fromkeys(str(s) for s in sessions))
-        state = self.conn(self.state_db())
+        remote = self._aurora_session_rows(ids)
+        state = None if remote is not None else self.conn(self.state_db())
+        outcomes = {}
         if state is None:
-            rows = self._aurora_session_rows(ids) or {}
+            rows = remote or {}
             members = {s: row.get('parent_session_id') or '' for s, row in rows.items()}
+            for s, row in rows.items():
+                try:
+                    outcomes[s] = json.dumps(self._remote_outcome(row), sort_keys=True,
+                                             separators=(',', ':'), allow_nan=False)
+                except (TypeError, ValueError):
+                    # A failed stamp must enter the decision retry fence. Do
+                    # not collapse corrupt input to the valid null stamp.
+                    outcomes[s] = None
         else:
             rows = state.execute('SELECT id,parent_session_id FROM sessions '
                                  'WHERE id IN (SELECT value FROM json_each(?))',
@@ -1173,7 +1183,7 @@ class CoreReaders:
             members = {row['id']: row['parent_session_id'] or '' for row in rows}
         direct = self._use_direct_aurora_asks()
         stamps = self._aurora_asks_stamps(ids) if direct else {}
-        return {s: (None, stamps.get(s) if direct else (), members.get(s)) for s in ids}
+        return {s: (outcomes.get(s), stamps.get(s) if direct else (), members.get(s)) for s in ids}
 
     def board_stamps(self):
         """Bounded wake hints for board files, including WAL commit visibility."""
@@ -1261,10 +1271,9 @@ class CoreReaders:
     def user_step_requests(self, session, lineage):
         """Read canonical ask/decision requests for one session without reconciling."""
         if self._explicit_home() is not None:
-            ident = self._home_identity()
-            if not ident.get('install_id'):
-                self._refuse('user_steps')
-            return []
+            # Identity alone is not a scoped ask adapter. Never claim healthy
+            # emptiness (or consult ambient CP settings) for an explicit home.
+            self._refuse('user_steps')
         scope = getattr(self._local, 'batch', None)
         if scope is not None and scope['lineages'].get(session) == lineage:
             if 'request_capture' not in scope:
@@ -1321,10 +1330,19 @@ class CoreReaders:
             return None
         if not _as.is_aurora_primary_enabled():
             return None
+        # Use exactly the identity used by core's HTTP pool, not the asks
+        # adapter's different token precedence. Hash credentials, never retain
+        # them as cache keys or expose them in a panel stamp.
+        profile = self._aurora_profile_gateway()[0]
+        identity = (profile, _as.aurora_cp_url(),
+                    hashlib.sha256(_as._aurora_cp_token().encode()).digest())
         unique_ids = list(dict.fromkeys(session_ids))
         rows = {}
         missing_ids = []
         with self._aurora_sessions_lock:
+            if getattr(self, '_aurora_sessions_identity', None) != identity:
+                self._aurora_sessions_cache.clear()
+                self._aurora_sessions_identity = identity
             now = time.monotonic()
             for sid in unique_ids:
                 cached = self._aurora_sessions_cache.get(sid)
@@ -1339,39 +1357,27 @@ class CoreReaders:
                 else:
                     missing_ids.append(sid)
             if missing_ids:
-                batch_fn = getattr(_as, 'get_sessions_batch', None)
-                if callable(batch_fn):
-                    kwargs = {}
-                    try:
-                        params = inspect.signature(batch_fn).parameters
-                        accepts_keywords = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
-                        if include_lineage and ('include_lineage' in params or accepts_keywords):
-                            kwargs['include_lineage'] = True
-                        if 'profile_name' in params or accepts_keywords:
-                            kwargs['profile_name'] = self._aurora_profile_gateway()[0]
-                    except (TypeError, ValueError):
-                        pass
-                    fetched = batch_fn(missing_ids, **kwargs)
-                    if not isinstance(fetched, dict):
-                        raise TypeError(f'get_sessions_batch returned {type(fetched).__name__}, expected dict')
-                    fetched_at = time.monotonic()
-                    for sid in missing_ids:
-                        row = fetched.get(sid)
-                        self._aurora_sessions_cache[sid] = (fetched_at, copy.deepcopy(row))
-                        self._aurora_sessions_cache.move_to_end(sid)
-                        while len(self._aurora_sessions_cache) > 512:
-                            self._aurora_sessions_cache.popitem(last=False)
-                        if row is not None:
-                            rows[sid] = copy.deepcopy(row)
-                else:
-                    for sid in missing_ids:
-                        row = _as.get_session(sid)
-                        self._aurora_sessions_cache[sid] = (time.monotonic(), copy.deepcopy(row))
-                        self._aurora_sessions_cache.move_to_end(sid)
-                        while len(self._aurora_sessions_cache) > 512:
-                            self._aurora_sessions_cache.popitem(last=False)
-                        if row is not None:
-                            rows[sid] = copy.deepcopy(row)
+                # Current core owns protocol compatibility (including old-server
+                # fallback); the panel must never invent a per-session fallback.
+                fetched = _as.get_sessions_batch(
+                    missing_ids, profile_name=profile, include_lineage=include_lineage)
+                if not isinstance(fetched, dict):
+                    raise TypeError(f'get_sessions_batch returned {type(fetched).__name__}, expected dict')
+                fetched_at = time.monotonic()
+                for sid in missing_ids:
+                    row = fetched.get(sid)
+                    # Defense in depth: a batch response is not authority to
+                    # expose a foreign session/profile, even from a stale CP.
+                    if row is not None and (not isinstance(row, dict)
+                            or row.get('id') != sid
+                            or row.get('profile_name') != profile):
+                        row = None
+                    self._aurora_sessions_cache[sid] = (fetched_at, copy.deepcopy(row))
+                    self._aurora_sessions_cache.move_to_end(sid)
+                    while len(self._aurora_sessions_cache) > 512:
+                        self._aurora_sessions_cache.popitem(last=False)
+                    if row is not None:
+                        rows[sid] = copy.deepcopy(row)
         return rows
 
     def _present_sessions(self, sessions):
@@ -1386,28 +1392,41 @@ class CoreReaders:
             'SELECT id FROM sessions WHERE id IN (SELECT value FROM json_each(?))',
             (json.dumps(list(sessions)),))}
 
+    @staticmethod
+    def _remote_outcome(row):
+        """A missing outcome is supported; a malformed non-null one is not."""
+        value = row.get('outcome') if row is not None else None
+        if isinstance(value, str):
+            value = json.loads(value)
+        if value is not None and not isinstance(value, dict):
+            raise TypeError('Aurora session outcome must be an object or null')
+        return copy.deepcopy(value)
+
     def decision_inputs(self, session, lineage):
-        """Read owner-scoped asks for an existing chat."""
-        if self._explicit_home() is not None and not self._home_identity().get('install_id'):
+        """Read current remote outcome and owner-scoped asks for an existing chat."""
+        if self._explicit_home() is not None:
             self._refuse('user_steps')
-        present = self._present_sessions([session])
+        remote = self._aurora_session_rows([session])
+        present = set(remote) if remote is not None else self._present_sessions([session])
         if present is None:
             if self._explicit_home() is not None:
                 self._refuse('user_steps')
             if not _aurora_asks_module().is_aurora_cp_configured(home=self.state_db().parent):
                 raise RuntimeError('session membership unavailable')
+        outcome = self._remote_outcome(remote.get(session)) if remote is not None else None
         requests = self.user_step_requests(session, lineage) if present is None or session in present else []
-        return {'outcome_json': None, 'requests': requests}
+        return {'outcome_json': outcome, 'requests': requests}
 
     def decision_inputs_many(self, lineages):
         """Materialize current owner-scoped requests and preserve per-chat errors."""
         if not lineages:
             return {}
         explicit = self._explicit_home() is not None
-        if explicit and not self._home_identity().get('install_id'):
+        if explicit:
             self._refuse('user_steps')
         try:
-            present = self._present_sessions(list(lineages))
+            remote = self._aurora_session_rows(list(lineages))
+            present = set(remote) if remote is not None else self._present_sessions(list(lineages))
         finally:
             self.release()
         if present is None:
@@ -1419,9 +1438,14 @@ class CoreReaders:
         requests = self._aurora_requests_many(scopes) if scopes and not explicit else {}
         result = {}
         for session in lineages:
-            value = requests.get(session, [])
-            result[session] = value if isinstance(value, Exception) else {
-                'outcome_json': None, 'requests': copy.deepcopy(value)}
+            try:
+                outcome = self._remote_outcome(remote.get(session)) if remote is not None else None
+                value = requests.get(session, [])
+                if isinstance(value, Exception):
+                    raise value
+                result[session] = {'outcome_json': outcome, 'requests': copy.deepcopy(value)}
+            except Exception as exc:
+                result[session] = exc
         return result
 
     @staticmethod
@@ -1456,7 +1480,9 @@ class CoreReaders:
         self.require_scope('panel_runtime_inputs')
         if self._explicit_home() is not None:
             self._refuse('panel_runtime_inputs')
-        return {'outcome_json': None, 'processes': []}
+        remote = self._aurora_session_rows([session])
+        outcome = self._remote_outcome(remote.get(session)) if remote is not None else None
+        return {'outcome_json': outcome, 'processes': []}
 
     def panel_inputs(self, session, lineage):
         if self._explicit_home() is None:

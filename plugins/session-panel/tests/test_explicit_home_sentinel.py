@@ -20,16 +20,17 @@ def test_paired_readers_ignore_unreadable_process_home(api, worlds, tripwires, m
     monkeypatch.setenv('HERMES_KANBAN_HOME', str(sentinel))
     monkeypatch.setenv('HERMES_HUB_STATE', str(sentinel))
     try:
-        assert reader.user_step_requests('chat', ['chat']) == []
+        refusal = api._home_context_mod().UnsupportedHomeAdapter
+        with pytest.raises(refusal, match='user_steps'):
+            reader.user_step_requests('chat', ['chat'])
         assert reader.linked(['chat'])
         detail = reader.card(worlds['task_id'], 'default')['detail']
         assert detail['queue_unavailable']['state'] == 'unavailable'
         assert detail['task']['title'] == 'EXPLICIT-DATA'
-        assert reader.decision_inputs('chat', ['chat'])['requests'] == []
-        result = reader.panel_inputs('chat', ['chat'])
-        assert result['input_errors']  # unsupported runtime inventory is never certified empty
-        assert result['subagents'] == result['processes'] == []
-        assert result['outcome_json'] is None
+        with pytest.raises(refusal, match='user_steps'):
+            reader.decision_inputs('chat', ['chat'])
+        with pytest.raises(refusal, match='user_steps'):
+            reader.panel_inputs('chat', ['chat'])
         assert 'chat' in reader.reconcile_sources(['chat'])
         assert tripwires == []
     finally:

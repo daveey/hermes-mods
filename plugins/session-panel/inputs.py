@@ -18,14 +18,15 @@ def read(reader, session, lineage):
     profile = home.name if home.parent.name == 'profiles' else 'default'
     explicit = getattr(reader, 'home_context', None) is not None
     try:
-        requests = reader.decision_inputs(session, lineage)['requests']
+        canonical = reader.decision_inputs(session, lineage)
     except Exception:
         if explicit:
             raise
         out['input_errors'].append('aurora asks unavailable')
         log.debug('panel canonical requests unavailable', exc_info=True)
     else:
-        out['requests'] = requests
+        out['requests'] = canonical['requests']
+        out['outcome_json'] = canonical.get('outcome_json')
     out['profile'] = profile
     if explicit:
         ident = reader._home_identity()
@@ -58,7 +59,6 @@ def read(reader, session, lineage):
                         sys.modules.pop(name, None)
                         raise
             service = api._plugin().get_service()
-            service.start_refresh()
             for sid in lineage:
                 inventory = service.inventory(session_id=sid, profile=profile, refresh=False)
                 for machine in inventory.get('machines') or []:
