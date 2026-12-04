@@ -1232,7 +1232,7 @@ test('Open card resolves the supplied owner target rather than the focused conne
  // The ask row's own card (a dependency opens from the right-click menu instead).
  row.actions = [{ kind: 'open_card', label: 'Open original', target: { gateway: 'owner-gateway', profile: 'work', board: 'board-a', id: row.id } }]
  const opened = []
- window.localStorage.setItem('hermes.desktop.hubGatewayNames.v1', JSON.stringify({ 'owner-connection': 'owner-gateway' }))
+ host.state.gateways = atom(() => [{ id: 'owner-connection', kind: 'remote', gateway: 'owner-gateway' }])
  window.__hermesKanbanOpenTask = Object.assign(
   (id, board, connectionId, profile) => { opened.push({ id, board, connectionId, profile }); return true },
   { supportsQualifiedOwners: true }
@@ -1252,7 +1252,7 @@ test('Open card resolves the supplied owner target rather than the focused conne
   assert.deepEqual(opened, [{ id: row.id, board: 'board-a', connectionId: 'owner-connection', profile: 'work' }])
  } finally {
   await paint(null)
-  window.localStorage.removeItem('hermes.desktop.hubGatewayNames.v1')
+  delete host.state.gateways
   delete window.__hermesKanbanOpenTask
  }
 })
@@ -1635,8 +1635,7 @@ test('mounted Panel opens the process owner and cancels its dialog on session na
  const calls = []
  const before = {...current}
  globalThis.hubHarness.menus = true
- host.state.gateways = atom(() => [{id: 'owner-connection', kind: 'remote'}])
- window.localStorage.setItem('hermes.desktop.hubGatewayNames.v1', JSON.stringify({ 'owner-connection': 'owner' }))
+ host.state.gateways = atom(() => [{id: 'owner-connection', kind: 'remote', gateway: 'owner'}])
  host.requestProfile = async (...args) => {
   calls.push(args)
   return args[1] === 'session.resume' ? {stored_session_id: 'owner-chat', session_id: 'owner-runtime'} :
@@ -1661,7 +1660,6 @@ test('mounted Panel opens the process owner and cancels its dialog on session na
  } finally {
   await paint(null); current = before; m.resetFeedForTests()
   delete host.state.gateways; delete host.requestProfile
-  window.localStorage.removeItem('hermes.desktop.hubGatewayNames.v1')
   globalThis.hubHarness.menus = false
  }
 })
@@ -1669,13 +1667,13 @@ test('mounted Panel opens the process owner and cancels its dialog on session na
 test('Open session routes to the card owner gateway via host.openSession', async () => {
  const calls = []
  host.openSession = async (id, opts) => { calls.push([id, opts]) }
- window.localStorage.setItem('hermes.desktop.hubGatewayNames.v1', JSON.stringify({ 'conn-hub': 'hub' }))
+ host.state.gateways = atom(() => [{ id: 'conn-hub', kind: 'remote', gateway: 'hub' }])
  try {
   assert.equal(await m.openSessionAction({ kind: 'open_session', target: { session: 's1', gateway: 'hub', profile: 'default' } }, current), true)
   assert.deepEqual(calls, [['s1', { route: { connectionId: 'conn-hub', mode: 'remote', profile: 'default', targetProfile: 'default' } }]])
   assert.equal(await m.openSessionAction({ kind: 'open_session', target: { session: 's2', gateway: 'gone' } }, current), false)
   assert.equal(calls.length, 1, 'an unconnected gateway opens nothing')
- } finally { delete host.openSession; window.localStorage.removeItem('hermes.desktop.hubGatewayNames.v1') }
+ } finally { delete host.openSession; delete host.state.gateways }
 })
 test('a running card whose snapshot goes stale keeps a blue box and square, not amber, then recovers', async () => {
  const base = Object.values(cases).find(c => c.model?.sections?.running?.some(r => r.kind === 'card' && !r.non_running_reason))
