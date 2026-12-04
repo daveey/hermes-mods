@@ -246,6 +246,7 @@ test('repo cards: auto-expand rules and labels', () => {
   assert.equal(P.expandedByDefault({ depth: 0 }), false)
   assert.equal(P.modePill({ mode: 'native_mq', strategy: 'HEADGREEN' }), 'Native MQ · HEADGREEN')
   assert.equal(P.modePill({ mode: 'merge_train' }), 'Merge Train')
+  assert.equal(P.modePill({ mode: 'pr_queue' }), 'Open PRs (manual)')
   assert.equal(P.checkLine(entry()), 'CI / macos · running 29m · macos-latest · Test')
   assert.equal(P.runnerWaitLine([{ short: 'Linux', queued: 0, in_progress: 2, median_wait_s: 4 }, { short: 'GH macOS', queued: 1, max_wait_s: 660 }]),
     'Linux 4s · GH macOS 11m')
@@ -367,4 +368,71 @@ test('WaitingRow renders hold_reason without crashing', async () => {
     await ui.click(ui.container.querySelector('[data-waiting-toggle="acme/widgets"]'))
     assert.ok(ui.container.textContent.includes('branch behind base'))
   } finally { await ui.close() }
+})
+
+test('pr_queue manual open PRs are labeled clearly and excluded from Backed up and chip count', async () => {
+  const manualOnly = status({
+    summary: { ...status().summary, total_queued: 2, oldest_wait_s: null, severity: 'ok' },
+    bottlenecks: [],
+    repos: [{
+      repo: 'acme/manual-repo', branch: 'main', mode: 'pr_queue', depth: 2, severity: 'active',
+      entries: [
+        entry({ number: 11, state: 'UNMERGEABLE', alarm: false, hold_reason: 'merge conflict', slowest: null, segments: null }),
+        entry({ number: 12, state: 'AWAITING_REVIEW', alarm: false, hold_reason: 'review required', slowest: null, segments: null })
+      ]
+    }]
+  })
+  const chip = P.chipModel({ status: manualOnly }, NOW)
+  assert.equal(chip.count, 0)
+  assert.equal(chip.wait, null)
+  assert.deepEqual(chip.pips, [])
+  assert.equal(chip.dim, true)
+  assert.match(chip.title, /0 queued · 2 manual open PRs/)
+
+  const ui = await mount(React.createElement(P.Panel, {
+    v: { status: manualOnly }, range: '24h', setRange: () => {}, nowMs: NOW, expanded: {}, setExpanded: () => {}
+  }))
+  try {
+    const kpi = ui.container.querySelector('[data-kpi="backed-up"]')
+    assert.equal(kpi.querySelector('.hermes-mq-kpi-value').textContent, '0')
+    assert.equal(kpi.querySelector('.hermes-mq-kpi-sub').textContent, '2 manual open PRs')
+    assert.ok(!kpi.classList.contains('is-warn') && !kpi.classList.contains('is-crit'))
+    const pill = ui.container.querySelector('.hermes-mq-pill.is-manual')
+    assert.equal(pill.textContent, 'Open PRs (manual)')
+    assert.ok(!ui.container.textContent.includes('PR Queue'))
+  } finally { await ui.close() }
+
+  // Mixed: 1 native_mq + 1 auto-merge pr_queue entry + 2 manual pr_queue entries => Backed up = 2, sub-note "+2 manual PRs"
+  const mixed = status({
+    summary: { ...status().summary, total_queued: 4, oldest_wait_s: 2400, severity: 'ok' },
+    bottlenecks: [],
+    repos: [
+      {
+        repo: 'acme/widgets', branch: 'main', mode: 'native_mq', depth: 1, severity: 'active',
+        entries: [entry({ number: 1, state: 'AWAITING_CHECKS', alarm: true })]
+      },
+      {
+        repo: 'acme/manual-repo', branch: 'main', mode: 'pr_queue', depth: 3, severity: 'active',
+        entries: [
+          entry({ number: 2, state: 'MERGEABLE', alarm: true, enqueued_at: T - 600, wait_s: 600, slowest: null, segments: null }),
+          entry({ number: 3, state: 'AWAITING_REVIEW', alarm: false, enqueued_at: T - 9000, wait_s: 9000, slowest: null, segments: null }),
+          entry({ number: 4, state: 'UNMERGEABLE', alarm: false, enqueued_at: T - 9000, wait_s: 9000, slowest: null, segments: null })
+        ]
+      }
+    ]
+  })
+  const mixedChip = P.chipModel({ status: mixed }, NOW)
+  assert.equal(mixedChip.count, 2)
+  assert.equal(mixedChip.wait, 2400)
+  assert.equal(mixedChip.pips.length, 2)
+  assert.match(mixedChip.title, /2 queued \(1 checks, 1 ready\), oldest 40m · 2 manual open PRs/)
+
+  const mixedUi = await mount(React.createElement(P.Panel, {
+    v: { status: mixed }, range: '24h', setRange: () => {}, nowMs: NOW, expanded: {}, setExpanded: () => {}
+  }))
+  try {
+    const kpi = mixedUi.container.querySelector('[data-kpi="backed-up"]')
+    assert.equal(kpi.querySelector('.hermes-mq-kpi-value').textContent, '2oldest 40m')
+    assert.equal(kpi.querySelector('.hermes-mq-kpi-sub').textContent, '1 checks · 1 ready · +2 manual PRs')
+  } finally { await mixedUi.close() }
 })

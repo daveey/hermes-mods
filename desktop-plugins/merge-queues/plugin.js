@@ -296,28 +296,43 @@ export function summarizeEntries(entries, nowMs) {
 export function staleMs(status, nowMs) {
   return status?.generated_at ? nowMs - status.generated_at * 1000 : null
 }
+export function isManualEntry(repo, entry) {
+  return repo?.mode === 'pr_queue' && entry?.alarm === false
+}
+export function partitionEntries(repos) {
+  const queued = []
+  const manual = []
+  for (const r of repos || []) {
+    for (const e of r?.entries || []) {
+      if (isManualEntry(r, e)) manual.push(e)
+      else queued.push(e)
+    }
+  }
+  return { queued, manual }
+}
 export function chipModel(v, nowMs = Date.now()) {
   const s = v?.status
   if (!s) return { label: 'MQ', count: 0, wait: null, pips: [], tone: v?.error ? 'warn' : null, dim: true,
     title: v?.error ? `Merge queues: ${v.error}` : 'Merge queues: loading' }
   if (!s.configured) return { label: 'MQ', count: 0, wait: null, pips: [], tone: s.config_error ? 'warn' : null, dim: true,
     title: s.config_error ? `Merge queues: ${s.config_error}` : 'Merge queues: not configured on this gateway' }
-  const entries = s.repos.flatMap((r) => r.entries || [])
-  const sum = summarizeEntries(entries, nowMs)
-  const alarmed = entries.filter((e) => e.alarm !== false).map((e) => liveWait(e, nowMs)).filter((x) => x != null)
+  const { queued, manual } = partitionEntries(s.repos)
+  const sum = summarizeEntries(queued, nowMs)
+  const alarmed = queued.filter((e) => e.alarm !== false).map((e) => liveWait(e, nowMs)).filter((x) => x != null)
   const wait = alarmed.length ? Math.max(...alarmed) : null
   const age = staleMs(s, nowMs)
   let tone = s.summary?.severity === 'bad' ? 'bad' : s.summary?.severity === 'warn' ? 'warn' : null
   if (!tone && age != null && age > STALE_MS) tone = 'warn'
-  const count = s.summary?.total_queued ?? entries.length
+  const count = manual.length > 0 ? queued.length : (s.summary?.total_queued ?? queued.length)
   const top = (s.bottlenecks || [])[0]
   const breakdown = sum.badges.length ? ` (${sum.badges.map((b) => b.label).join(', ')})` : ''
+  const manualNote = manual.length ? `${manual.length} manual open PR${manual.length === 1 ? '' : 's'}` : null
   const title = [`Merge queues: ${count} queued${breakdown}${wait != null ? `, oldest ${fmtDur(wait)}` : ''}`,
-    top ? top.title : null, age != null && age > STALE_MS ? `data ${fmtAgo(age)}` : null].filter(Boolean).join(' · ')
+    manualNote, top ? top.title : null, age != null && age > STALE_MS ? `data ${fmtAgo(age)}` : null].filter(Boolean).join(' · ')
   return { label: 'MQ', count, wait: count && wait != null && wait >= 60 ? wait : null,
-    pips: compactPips(entries), tone, dim: count === 0, title }
+    pips: compactPips(queued), tone, dim: count === 0, title }
 }
-const MODE = { native_mq: 'Native MQ', merge_train: 'Merge Train', pr_queue: 'PR Queue', auto: 'Auto' }
+const MODE = { native_mq: 'Native MQ', merge_train: 'Merge Train', pr_queue: 'Open PRs (manual)', auto: 'Auto' }
 export function modePill(r) {
   const base = MODE[r.mode] || r.mode
   return r.mode === 'native_mq' && r.strategy ? `${base} · ${r.strategy}` : base
@@ -381,8 +396,8 @@ function Header({ v, range, setRange, onRefresh, refreshing, refreshError, nowMs
       'aria-label': 'Refresh now', onClick: onRefresh, ...tip(refreshError || 'Poll GitHub now') }, refreshing ? '…' : '↻'))
 }
 
-function Kpi({ label, value, sub, tone }) {
-  return h('div', { className: `hermes-mq-kpi${tone ? ` is-${tone}` : ''}` },
+function Kpi({ label, value, sub, tone, dataKpi }) {
+  return h('div', { className: `hermes-mq-kpi${tone ? ` is-${tone}` : ''}`, ...(dataKpi ? { 'data-kpi': dataKpi } : {}) },
     h('div', { className: 'hermes-mq-kpi-label' }, label),
     h('div', { className: 'hermes-mq-kpi-value' }, value),
     sub ? h('div', { className: 'hermes-mq-kpi-sub' }, sub) : null)
@@ -393,17 +408,25 @@ export function runnerWaitLine(pools) {
     .map((p) => `${p.short || p.pool} ${fmtDur(p.queued ? p.max_wait_s : (p.median_wait_s ?? 0))}`).join(' · ')
 }
 
-function Kpis({ s, range, wait, globalSum }) {
+function Kpis({ s, range, wait, queuedSum, backedUpCount, manualCount }) {
   const sum = s.summary
   const rw = runnerWaitLine(sum.runner_wait)
   const hasQueuedJobs = (sum.runner_wait || []).some((p) => p.queued > 0)
-  const aggText = globalSum.badges.length ? globalSum.badges.map((b) => b.label).join(' · ') : 'nothing waiting'
-  const backedVal = wait != null
-    ? h('span', { className: 'hermes-mq-kpi-valrow' }, String(sum.total_queued), h('span', { className: 'hermes-mq-kpi-inline' }, `oldest ${fmtDur(wait)}`))
-    : String(sum.total_queued)
+  let aggText
+  if (queuedSum.badges.length) {
+    aggText = queuedSum.badges.map((b) => b.label).join(' · ')
+    if (manualCount > 0) aggText += ` · +${manualCount} manual PR${manualCount === 1 ? '' : 's'}`
+  } else if (manualCount > 0) {
+    aggText = `${manualCount} manual open PR${manualCount === 1 ? '' : 's'}`
+  } else {
+    aggText = 'nothing waiting'
+  }
+  const backedVal = backedUpCount > 0 && wait != null
+    ? h('span', { className: 'hermes-mq-kpi-valrow' }, String(backedUpCount), h('span', { className: 'hermes-mq-kpi-inline' }, `oldest ${fmtDur(wait)}`))
+    : String(backedUpCount)
   return h('div', { className: 'hermes-mq-kpis' },
-    h(Kpi, { label: 'Backed up', value: backedVal, sub: aggText,
-      tone: wait != null && wait >= 3600 ? 'crit' : wait != null && wait >= 1800 ? 'warn' : null }),
+    h(Kpi, { label: 'Backed up', value: backedVal, sub: aggText, dataKpi: 'backed-up',
+      tone: backedUpCount > 0 && wait != null && wait >= 3600 ? 'crit' : backedUpCount > 0 && wait != null && wait >= 1800 ? 'warn' : null }),
     h(Kpi, { label: `Throughput · ${range}`, value: `${sum.merged} merged`, sub: `${sum.merges_per_hour} PRs/hr` }),
     h(Kpi, { label: 'Cycle time', value: sum.cycle_median_s != null ? `${fmtDur(sum.cycle_median_s)} median` : '—',
       sub: sum.cycle_p90_s != null ? `p90 ${fmtDur(sum.cycle_p90_s)}` : 'no merges yet' }),
@@ -511,6 +534,7 @@ function RepoCard({ r, nowMs, open, onToggle, waitingOpen, onToggleWaiting }) {
   const mh = r.main_health
   const tp = r.throughput || {}
   const entries = r.entries || []
+  const isManualRepo = r.mode === 'pr_queue'
   const sum = summarizeEntries(entries, nowMs)
   const wait = entries.filter((e) => e.alarm !== false).map((e) => liveWait(e, nowMs)).filter((x) => x != null)
   const oldest = wait.length ? Math.max(...wait) : null
@@ -522,16 +546,17 @@ function RepoCard({ r, nowMs, open, onToggle, waitingOpen, onToggleWaiting }) {
     h('div', { className: 'hermes-mq-repo-head' },
       h('button', { type: 'button', className: 'hermes-mq-toggle', 'aria-expanded': open, 'aria-label': `${open ? 'Collapse' : 'Expand'} ${r.repo}`, onClick: onToggle }, open ? '▾' : '▸'),
       h(Ext, { url: r.queue_url || r.url, className: 'hermes-mq-repo-name', label: `Open ${r.repo}` }, shortRepo(r.repo)),
-      h('span', { className: 'hermes-mq-pill' }, modePill(r)),
+      h('span', { className: `hermes-mq-pill${isManualRepo ? ' is-manual' : ''}`,
+        ...(isManualRepo ? tip('Monitor-only open PRs (no automated merge queue); manual PRs do not count toward Backed up') : {}) }, modePill(r)),
       mh ? h('span', { className: `hermes-mq-main is-${mh.state}`, ...tip(`${mh.workflow || 'main health'}: ${mh.conclusion || mh.state}${mh.running ? ' (a run is in progress)' : ''}`) },
         h(Ext, { url: mh.url, label: `Open ${r.branch} health` }, `${r.branch} ${mh.state === 'success' ? '✓' : '✗'}`)) : null,
       r.depth
-        ? h('span', { className: 'hermes-mq-agg', 'data-agg': r.repo, ...tip(`${r.depth} total in queue`) },
+        ? h('span', { className: 'hermes-mq-agg', 'data-agg': r.repo, ...tip(isManualRepo ? `${r.depth} open PR${r.depth === 1 ? '' : 's'}` : `${r.depth} total in queue`) },
           ...(sum.badges.length
             ? sum.badges.map((b) => h('span', { key: b.state, className: `hermes-mq-badge is-${b.state}` }, b.label))
-            : [h('span', { key: 'depth', className: 'hermes-mq-depth' }, `${r.depth} queued`)]),
+            : [h('span', { key: 'depth', className: 'hermes-mq-depth' }, isManualRepo ? `${r.depth} open` : `${r.depth} queued`)]),
           oldest != null ? h('span', { className: `hermes-mq-oldest ${waitTone(oldest)}` }, fmtDur(oldest)) : null)
-        : h('span', { className: 'hermes-mq-depth is-clear' }, 'clear'),
+        : h('span', { className: 'hermes-mq-depth is-clear' }, isManualRepo ? 'no open PRs' : 'clear'),
       h('span', { className: 'hermes-mq-spacer' }),
       tp.merged != null ? h('span', { className: 'hermes-mq-tp', ...tip(`Merged in range: ${tp.merged} · 24h: ${tp.merged_24h}${tp.cycle_median_s != null ? ` · median cycle ${fmtDur(tp.cycle_median_s)}` : ''}`) },
         `${tp.merged} merged${tp.cycle_median_s != null ? ` · ${fmtDur(tp.cycle_median_s)}` : ''}`) : null,
@@ -545,7 +570,7 @@ function RepoCard({ r, nowMs, open, onToggle, waitingOpen, onToggleWaiting }) {
         h('div', { className: 'hermes-mq-subsection' }, 'Testing now'),
         ...r.train_candidates.map((e, i) => h(EntryRow, { key: `train-${e.number}-${i}`, e, nowMs, maxS }))) : null,
       h(WaitingGroup, { repo: r.repo, sum, nowMs, open: waitingOpen, onToggle: onToggleWaiting }),
-      !entries.length && !r.error ? h('div', { className: 'hermes-mq-clear' }, 'Queue is clear.') : null) : null)
+      !entries.length && !r.error ? h('div', { className: 'hermes-mq-clear' }, isManualRepo ? 'No open PRs.' : 'Queue is clear.') : null) : null)
 }
 
 function ClearRepos({ repos }) {
@@ -613,11 +638,13 @@ export function Panel({ v, range, setRange, nowMs, onRefresh, refreshing, refres
       : 'Not configured on this gateway. List repos in ~/.hermes/merge-queues.yaml (see the merge-queues plugin README).'))
   }
   const chip = chipModel(v, nowMs)
-  const globalSum = summarizeEntries(s.repos.flatMap((r) => r.entries || []), nowMs)
+  const { queued, manual } = partitionEntries(s.repos)
+  const queuedSum = summarizeEntries(queued, nowMs)
+  const backedUpCount = manual.length > 0 ? queued.length : (s.summary?.total_queued ?? queued.length)
   const activeRepos = s.repos.filter((r) => !isIdleClearRepo(r))
   const clearRepos = s.repos.filter(isIdleClearRepo)
   return h('div', { className: 'hermes-mq-panel', 'data-selectable-text': 'true', style: { userSelect: 'text', WebkitUserSelect: 'text' } }, head,
-    h(Kpis, { s, range, wait: chip.wait, globalSum }),
+    h(Kpis, { s, range, wait: chip.wait, queuedSum, backedUpCount, manualCount: manual.length }),
     h(Banner, { bottlenecks: s.bottlenecks }),
     s.stale && s.stale_reason ? h('div', { className: 'hermes-mq-stale' }, `Data may be stale: ${text(s.stale_reason, 160)}`) : null,
     h('div', { className: 'hermes-mq-repos' },
@@ -802,6 +829,7 @@ export const CSS = `
 .hermes-mq-toggle{width:14px;padding:0;border:none;background:transparent;color:var(--ui-text-tertiary);cursor:pointer;flex-shrink:0}
 .hermes-mq-repo-name{font-weight:600;cursor:pointer;color:inherit;text-decoration:none}
 .hermes-mq-pill,.hermes-mq-poolpill{font-size:10px;padding:1px 6px;border-radius:9px;background:var(--chrome-action-hover,#2c2c33);color:var(--ui-text-secondary);white-space:nowrap}
+.hermes-mq-pill.is-manual{background:transparent;border:1px solid var(--ui-border,#3a3a42);color:var(--ui-text-tertiary)}
 .hermes-mq-poolpill.is-warn{color:#d29922;background:rgba(210,153,34,.14)}
 .hermes-mq-main{font-size:11px;font-weight:600;white-space:nowrap}
 .hermes-mq-main.is-success{color:#3fb950}.hermes-mq-main.is-failure{color:#f85149}

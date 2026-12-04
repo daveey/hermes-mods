@@ -262,7 +262,7 @@ def _reason(e) -> str:
 
 
 def _empty_summary():
-    return dict(total_queued=0, oldest_wait_s=None, merged=0, merged_6h=0, merged_24h=0, merges_per_hour=0.0,
+    return dict(total_queued=0, manual_open=0, oldest_wait_s=None, merged=0, merged_6h=0, merged_24h=0, merges_per_hour=0.0,
                 cycle_median_s=None, cycle_p90_s=None, runner_wait=[], severity='ok', repos=0, blocked_repos=0)
 
 
@@ -288,15 +288,20 @@ def _summary(repos, tp, bottlenecks, stale_reason, generated, now):
             p['max_wait_s'] = max(p['max_wait_s'], int(w.get('max_wait_s') or 0))
             if w.get('median_wait_s') is not None:
                 p['median_wait_s'] = max(p['median_wait_s'] or 0, int(w['median_wait_s']))
-    # Ready-but-not-auto-merge PRs of a PR queue are listed but do not count as "backed up" waiting time.
+    # Ready-but-not-auto-merge PRs of a PR queue are listed as manual_open and do not count as "backed up" queued items or waiting time.
     waits = [e['wait_s'] for r in repos for e in r.get('entries') or []
              if e.get('alarm', True) and e.get('wait_s') is not None]
+    manual_open = sum(
+        1 for r in repos if r.get('mode') == 'pr_queue'
+        for e in (r.get('entries') or []) if e.get('alarm') is False
+    )
+    total_queued = max(0, sum(int(r.get('depth') or 0) for r in repos) - manual_open)
     severity = 'ok'
     if any(b['severity'] == 'red' for b in bottlenecks):
         severity = 'bad'
     elif bottlenecks or (stale_reason and generated and now - generated > STALE_AFTER_S):
         severity = 'warn'
-    return dict(total_queued=sum(int(r.get('depth') or 0) for r in repos), oldest_wait_s=max(waits) if waits else None,
+    return dict(total_queued=total_queued, manual_open=manual_open, oldest_wait_s=max(waits) if waits else None,
                 merged=tp.get('merged', 0), merged_6h=tp.get('merged_6h', 0), merged_24h=tp.get('merged_24h', 0),
                 merges_per_hour=tp.get('merges_per_hour', 0.0), cycle_median_s=tp.get('cycle_median_s'),
                 cycle_p90_s=tp.get('cycle_p90_s'),
