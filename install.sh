@@ -57,7 +57,7 @@ place() { # src dst
 }
 
 echo "agent plugins -> $H/plugins"
-for legacy in blocked-panel user-steps open-asks spin-out owner-recommendation-guard lanes orchestrator __pycache__; do
+for legacy in blocked-panel user-steps open-asks spin-out owner-recommendation-guard lanes orchestrator kanban-honest-done session-repair __pycache__; do
   if [ -L "$H/plugins/$legacy" ]; then
     rm "$H/plugins/$legacy"
     echo "  $legacy: retired, removed symlink"
@@ -66,8 +66,10 @@ for legacy in blocked-panel user-steps open-asks spin-out owner-recommendation-g
 done
 for link in "$H"/plugins/*; do
   if [ -L "$link" ] && [ ! -e "$link" ]; then
+    name="$(basename "$link")"
     rm "$link"
-    echo "  $(basename "$link"): pruned dangling symlink"
+    hermes plugins disable "$name" >/dev/null 2>&1 || true
+    echo "  $name: pruned dangling symlink"
   fi
 done
 for d in "$M"/plugins/*/; do
