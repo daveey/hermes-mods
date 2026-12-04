@@ -104,3 +104,30 @@ def test_cp_transport_checks_shared_pytest_guard_before_io(monkeypatch):
         client.execute('SELECT 1')
     assert not calls
 
+
+@pytest.mark.parametrize('schema,relative', [
+    ('compute_rentals', 'compute-rentals/registry.db'),
+    ('worker_scaler', 'state/worker-scaler.db'),
+])
+def test_shared_url_alias_for_both_ledger_schemas(tmp_path, monkeypatch, schema, relative):
+    monkeypatch.setenv('HERMES_HOME', str(tmp_path))
+    monkeypatch.setenv('HERMES_AURORA_PRIMARY', '1')
+    monkeypatch.delenv('HERMES_AURORA_CP_URL')
+    monkeypatch.setenv('HERMES_CONTROL_PLANE_URL', 'http://127.0.0.1:1/')
+    assert load('pg_bridge').ledger_config(tmp_path / relative, schema) == (
+        'http://127.0.0.1:1', 'offline-fixture')
+
+
+def test_shared_config_never_reads_protected_default_home_files_under_pytest(tmp_path, monkeypatch):
+    home = tmp_path / '.hermes'
+    home.mkdir()
+    monkeypatch.setattr(Path, 'home', classmethod(lambda cls: tmp_path))
+    monkeypatch.setenv('HERMES_HOME', str(home))
+    monkeypatch.setenv('HERMES_TEST_ISOLATION', '1')
+    monkeypatch.delenv('HERMES_AURORA_ALLOW_IN_PYTEST', raising=False)
+    monkeypatch.delenv('HERMES_AURORA_PRIMARY', raising=False)
+    monkeypatch.delenv('HERMES_AURORA_STORES', raising=False)
+    (home / 'aurora-cp.env').write_text('HERMES_AURORA_PRIMARY=1\n')
+    with pytest.raises(sqlite3.OperationalError, match='SQLite fallback refused'):
+        load('pg_bridge').ledger_config(home / 'compute-rentals/registry.db', 'compute_rentals')
+
