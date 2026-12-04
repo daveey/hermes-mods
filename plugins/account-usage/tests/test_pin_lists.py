@@ -128,6 +128,15 @@ class ShippedPins(unittest.TestCase):
             for digest in digests:
                 self.assertRegex(digest, r'^[0-9a-f]{64}$', rel)
 
+    def test_shared_pool_lease_cursor_audit_is_shipped(self):
+        # Core 7d059a4737 preserves an existing cursor when another lease is
+        # acquired. Selection remains request-local; see audit-7d059a4737.md.
+        accepted = self.pins['agent/credential_pool.py']
+        self.assertIn('49ff3a644040ec98f0b621b4cbecf4604baf7e37d29be4a9a23275f7057f7923',
+                      accepted)
+        self.assertIn('0a67c9306390f7b8dbf9858007cacbc67202b7ca2feba1f686115b2d8f33b0b9',
+                      accepted)
+
     def test_previously_audited_hashes_stay_accepted(self):
         # f3603a4 = the audit against fork core b8a7f53 (hosts on d722024949 still run it).
         try:
