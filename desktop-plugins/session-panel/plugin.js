@@ -92,10 +92,11 @@ export function openTaskChip(chip) {
 // Desktop's runtime loader accepts only @hermes/plugin-sdk and react imports: a sibling module
 // (`./x.js`) fails the whole plugin load, so the process viewer lives here, not in its own file.
 /** Resolve once per explicit open. Never fall back to the active backend for a named owner. */
-export function processRoute(target, gateways = host.state?.gateways?.get?.(), resolveConnection = connectionForHubGateway) {
+export function processRoute(target, gateways, resolveConnection = connectionForHubGateway) {
   if (!target?.id || !target.session || !target.gateway || !target.profile) throw Error('Process owner is unavailable.')
   const connectionId = typeof resolveConnection === 'function' ? resolveConnection(target.gateway, gateways) : connectionForHubGateway(target.gateway, gateways)
-  const gateway = gateways?.find(g => g?.id === connectionId)
+  const list = gateways === undefined ? host.state?.gateways?.get?.() : gateways
+  const gateway = list?.find(g => g?.id === connectionId)
   if (!connectionId || !gateway) throw Error('The gateway that holds this process is not connected.')
   return Object.freeze({ connectionId, mode: gateway.kind === 'local' ? 'local' : 'remote',
     profile: target.profile, targetProfile: target.profile })
@@ -2280,7 +2281,7 @@ export function Panel() {
         try {
           if (typeof host.requestProfile !== 'function' || !sdk.Dialog) throw Error('Opening processes requires a newer Desktop build.')
           const target = Object.freeze({...action.target, title: row.title, detail: row.detail})
-          const ownerRoute = processRoute(target, host.state?.gateways?.get?.())
+          const ownerRoute = processRoute(target)
           setProcess({target, route: ownerRoute, scope})
         } catch (e) { host.notify?.({kind: 'error', message: String(e?.message || e)}) }
         return
