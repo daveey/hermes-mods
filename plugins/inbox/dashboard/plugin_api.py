@@ -866,7 +866,7 @@ async def peek(session: str, profile: Optional[str] = None) -> Dict[str, Any]:
                             mresp = client._request(
                                 "GET",
                                 f"/v1/sessions/{urllib.parse.quote(sid, safe='')}/messages",
-                                query={"limit": 16},
+                                query={"limit": 200, "order": "latest"},
                             )
                             if isinstance(mresp, dict) and isinstance(mresp.get("messages"), list):
                                 raw_remote = mresp["messages"]
@@ -875,23 +875,29 @@ async def peek(session: str, profile: Optional[str] = None) -> Dict[str, Any]:
                         except Exception:
                             raw_remote = []
                     if isinstance(raw_remote, list):
-                        ua = [
-                            m for m in raw_remote
-                            if isinstance(m, dict)
-                            and m.get("active", 1) not in (0, False)
-                            and m.get("role") in ("user", "assistant")
-                        ]
+                        ua = []
+                        for m in raw_remote:
+                            if not isinstance(m, dict):
+                                continue
+                            if m.get("active", 1) in (0, False):
+                                continue
+                            if m.get("role") not in ("user", "assistant"):
+                                continue
+                            clean = st.plain_message_text(m.get("content") or "")
+                            if not clean.strip():
+                                continue
+                            ua.append((m, clean))
                         messages = [
                             {
                                 "role": str(m["role"]),
-                                "content": st.plain_message_text(m.get("content") or "")[:8000],
+                                "content": clean[:8000],
                                 "created_at": (
                                     m.get("created_at")
                                     if m.get("created_at") is not None
                                     else m.get("timestamp")
                                 ),
                             }
-                            for m in ua[-8:]
+                            for m, clean in ua[-8:]
                         ]
             except Exception:
                 log.debug("inbox: aurora peek failed for %s", sid, exc_info=True)
@@ -919,12 +925,16 @@ def _aurora_remote_session_reader(home: Path, sid: str, *, limit: int = 40) -> O
             if isinstance(state.get(k), list):
                 raw_remote = state[k]
                 break
-    if raw_remote is None:
+    if raw_remote is None and int(limit or 0) > 0:
+        # Aurora CP stores every tool result and tool-call-only assistant step as a separate row
+        # and defaults to order=oldest. Fetch the latest window with a generous raw-row budget so
+        # tool-heavy turns do not truncate either the user prompt or the final assistant reply.
+        raw_limit = max(200, min(int(limit) * 15, 1000))
         try:
             mresp = client._request(
                 "GET",
                 f"/v1/sessions/{urllib.parse.quote(sid, safe='')}/messages",
-                query={"limit": max(8, min(int(limit or 40), 100))},
+                query={"limit": raw_limit, "order": "latest"},
             )
             if isinstance(mresp, dict) and isinstance(mresp.get("messages"), list):
                 raw_remote = mresp["messages"]
@@ -995,7 +1005,7 @@ async def ensure_discuss(payload: Dict[str, Any] = Body(...), profile: Optional[
                     continue
 
         def _remote_cwd(ref_sid: str) -> Optional[str]:
-            remote = _aurora_remote_session_reader(inbox.home, ref_sid, limit=1)
+            remote = _aurora_remote_session_reader(inbox.home, ref_sid, limit=0)
             return str(remote.get("cwd") or "").strip() if isinstance(remote, dict) else None
 
         return inbox.ensure_discussion(
