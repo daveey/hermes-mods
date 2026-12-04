@@ -21,6 +21,8 @@ metadata:
 
 Aurora Control Plane and `hermes-vetter.service` enforce **Vetter-Before-Human** server-side on all worker blocks and asks. Workers do not need to self-police prose or hand-sweep red cards; they settle honestly, and the vetter intercepts non-human blockers before anything reaches David.
 
+For PR lifecycle waits, keep one end-to-end owner through checks, high-risk-only independent review, merge, postmerge CI and deploy. Do not route routine receipt/postmerge phases into successor cards; see `references/pr-owner-waits.md`.
+
 ## 1. Worker settlement (`kanban_ask_human` / `kanban_block` vs. waits)
 
 - **Async waits & dependencies:** Never block on a human for another card, GitHub PR checks, workflow runs, merge queue, release SHA, or timers. Use **`kanban_depend_on`** or **`kanban_wait`** (`github_pr_checks`, `github_run`, `merge_queue`, `release_sha`, `git_ancestor`, `timer`, `named_probe`).
