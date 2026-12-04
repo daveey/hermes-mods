@@ -7424,37 +7424,22 @@ export function LoopsPage({ store }) {
     const roiFunnel = rolesRoi.funnel || {}
     const fProposed = Number(roiFunnel.proposed ?? 0) || 0
     const fPassed = Number(roiFunnel.passed ?? 0) || 0
-    const fKilled = Number(roiFunnel.killed ?? roiFunnel.rejected ?? 0) || 0
-    const fAuto = Number(roiFunnel.auto_approved ?? roiFunnel.autoApproved ?? 0) || 0
-    const fInbox = Number(roiFunnel.inbox_escalated ?? roiFunnel.inbox ?? 0) || 0
+    const fKilled = Number(roiFunnel.rejected ?? 0) || 0
+    const fAuto = Number(roiFunnel.auto_approved ?? 0) || 0
+    const fInbox = Number(roiFunnel.inbox_escalated ?? 0) || 0
     const fShipped = Number(roiFunnel.shipped ?? 0) || 0
     const discoveryOverheadPct = Number(rolesRoi.discoveryOverheadPct ?? 0) || 0
-    const maxDiscoveryOverheadPct = Number(rolesRoi.maxDiscoveryOverheadPct ?? rolesRoi.discoveryTargetPct ?? 20) || 20
-    const discoveryWithinBudget = discoveryOverheadPct <= maxDiscoveryOverheadPct
+    const discoveryTargetPct = Number(rolesRoi.discoveryTargetPct ?? 20) || 20
+    const discoveryWithinBudget = discoveryOverheadPct <= discoveryTargetPct
     const popQuizCount = Number(rolesRoi.popQuizCount ?? 0) || 0
-    const rawCal = rolesRoi.calibration
-    const calItems = Array.isArray(rawCal)
-      ? rawCal
-      : (Array.isArray(rawCal?.items) ? rawCal.items : [])
-    const calMedianRaw = (rawCal && !Array.isArray(rawCal) ? (rawCal.medianCostRatio ?? rawCal.median_cost_ratio) : null)
-      ?? rolesRoi.calibrationMedianRatio
-      ?? null
-    let calWithinP90Raw = (rawCal && !Array.isArray(rawCal))
-      ? (rawCal.withinP90Pct ?? rawCal.within_p90_pct ?? null)
-      : (rolesRoi.withinP90Pct ?? null)
-    if (calWithinP90Raw == null && calItems.length > 0) {
-      const settledWithP90 = calItems.filter(it => (it.actual_cost_usd ?? it.actualCostUsd) != null && (it.cost_p90 ?? it.costP90) != null)
-      if (settledWithP90.length > 0) {
-        const withinCount = settledWithP90.filter(it => Number(it.actual_cost_usd ?? it.actualCostUsd) <= Number(it.cost_p90 ?? it.costP90)).length
-        calWithinP90Raw = Math.round((withinCount / settledWithP90.length) * 100)
-      }
-    }
-    const rawRoles = rolesRoi.roles ?? rolesRoi.byRole ?? []
-    const roleRows = Array.isArray(rawRoles)
-      ? rawRoles
-      : Object.entries(rawRoles).map(([role, vals]) => ({ role, ...(vals && typeof vals === 'object' ? vals : {}) }))
-    const rawScanners = rolesRoi.scanners ?? rolesRoi.byLens ?? []
-    const scannerRows = Array.isArray(rawScanners) ? rawScanners : []
+    const calItems = Array.isArray(rolesRoi.calibration) ? rolesRoi.calibration : []
+    const calMedianRaw = rolesRoi.calibrationMedianRatio ?? null
+    const settledWithP90 = calItems.filter(it => it.actual_cost_usd != null && it.cost_p90 != null)
+    const calWithinP90Raw = settledWithP90.length > 0
+      ? Math.round((settledWithP90.filter(it => Number(it.actual_cost_usd) <= Number(it.cost_p90)).length / settledWithP90.length) * 100)
+      : null
+    const roleRows = Array.isArray(rolesRoi.byRole) ? rolesRoi.byRole : []
+    const scannerRows = Array.isArray(rolesRoi.byLens) ? rolesRoi.byLens : []
 
     const soakDays = Number(metrics.soakDays ?? metrics.soak_days ?? 2) || 2
     const baseEta = etaMode === 'burst'
@@ -8267,7 +8252,7 @@ export function LoopsPage({ store }) {
                                 fontSize: '0.625rem',
                                 fontWeight: 700
                               },
-                              children: `<= ${maxDiscoveryOverheadPct}%`
+                              children: `<= ${discoveryTargetPct}%`
                             })
                           ]
                         }),
@@ -8356,12 +8341,12 @@ export function LoopsPage({ store }) {
                                 }),
                                 jsx('tbody', {
                                   children: roleRows.map((row, idx) => {
-                                    const rName = str(row.role || row.id || `role-${idx}`)
+                                    const rName = str(row.role || `role-${idx}`)
                                     const rRuns = Number(row.runs ?? 0) || 0
-                                    const rCompleted = row.completed ?? row.completed_runs ?? null
-                                    const rMins = row.active_minutes ?? row.activeMinutes ?? null
+                                    const rCompleted = row.completed ?? null
+                                    const rMins = row.active_minutes ?? null
                                     const rTok = row.tokens ?? null
-                                    const rCost = Number(row.cost_usd ?? row.costUsd ?? 0) || 0
+                                    const rCost = Number(row.cost_usd ?? 0) || 0
                                     const rSeries = Array.isArray(row.series) ? row.series : []
                                     return jsxs('tr', {
                                       'data-slot': 'role-activity-row',
@@ -8419,7 +8404,7 @@ export function LoopsPage({ store }) {
                                   children: scannerRows.map((sc, idx) => {
                                     const sId = str(sc.id || `lens-${idx}`)
                                     const sSrc = str(sc.source || 'repo')
-                                    const sCad = Number(sc.cadence_minutes ?? sc.cadenceMinutes ?? 0) || 0
+                                    const sCad = Number(sc.cadence_minutes ?? 0) || 0
                                     const sLens = str(sc.lens || '')
                                     return jsxs('tr', {
                                       'data-slot': 'scanner-lens-row',
@@ -8449,12 +8434,12 @@ export function LoopsPage({ store }) {
                     !calItems.length
                       ? jsx('div', { style: { fontSize: '0.75rem', color: C.muted }, children: 'No proposal calibration items recorded yet.' })
                       : calItems.map((it, idx) => {
-                          const cId = str(it.id ?? it.proposal_id ?? it.proposalId ?? `cal-${idx}`)
+                          const cId = str(it.id ?? `cal-${idx}`)
                           const cTitle = str(it.title || cId)
-                          const cP50 = it.cost_p50 ?? it.costP50 ?? it.estimated_cost_usd ?? it.estimatedCostUsd ?? null
-                          const cP90 = it.cost_p90 ?? it.costP90 ?? null
-                          const aCost = it.actual_cost_usd ?? it.actualCostUsd ?? null
-                          const cRatio = it.cost_ratio_vs_p50 ?? it.costRatioVsP50 ?? it.costRatio ?? (aCost != null && cP50 != null && Number(cP50) > 0 ? Number(aCost) / Number(cP50) : null)
+                          const cP50 = it.cost_p50 ?? null
+                          const cP90 = it.cost_p90 ?? null
+                          const aCost = it.actual_cost_usd ?? null
+                          const cRatio = it.cost_ratio_vs_p50 ?? (aCost != null && cP50 != null && Number(cP50) > 0 ? Number(aCost) / Number(cP50) : null)
                           const ratioColor = cRatio == null
                             ? C.muted
                             : (Number(cRatio) <= 1.25 ? '#22c55e' : (Number(cRatio) <= 2.0 ? '#f59e0b' : '#ef4444'))

@@ -140,11 +140,13 @@ def _build_fake_repoptimizer():
         first_check = next(iter(subs.values()))["fast_check"]
         return subs, first_check
 
-    def _init_repo(repo_dir, *, repo_slug=None, lane=None, merge_mode=None, merge_command=None, force=False):
+    def _init_repo(repo_dir, *, repo_slug=None, lane=None, merge_mode=None, merge_command=None, force=False, v2=False):
         rd = Path(repo_dir).resolve()
         eff_slug = repo_slug or f"softmax-universe/{rd.name}"
         eff_lane = lane or re.sub(r"[^a-z0-9_-]", "-", rd.name.lower()).strip("-_") or "default"
         _write_minimal_repopt(rd, lane=eff_lane, slug=eff_slug)
+        if v2:
+            (rd / ".repopt" / "pop-quiz.jsonl").write_text('{"id":"q1","question":"Q","answer":"A"}\n', encoding="utf-8")
         return {"ok": True, "repo": eff_slug, "lane": eff_lane, "created": [".repopt/repo-loop.yaml"], "updated": [], "skipped": []}
 
     def _migrate_repo(repo_dir):
@@ -156,7 +158,7 @@ def _build_fake_repoptimizer():
             shutil.move(str(src), str(dst))
         return {"ok": True, "moved": [".hermes/repo-loop.yaml -> .repopt/repo-loop.yaml"], "rewritten": []}
 
-    def _run_doctor(repo_dir, *, run_probes=False):
+    def _run_doctor(repo_dir, *, run_probes=False, quiz=False):
         rd = Path(repo_dir).resolve()
         manifest, ok = _read_manifest(str(rd))
         return {
@@ -802,13 +804,13 @@ class RepoptBridgeTests(unittest.TestCase):
             self.assertTrue(doc_res["ok"])
             self.assertEqual(doc_res["lane"], "alpha")
 
-    def test_v2_bootstrap_and_quiz_doctor_signature_compatibility(self) -> None:
+    def test_v2_bootstrap_and_quiz_doctor_signature(self) -> None:
         repos = self._setup_sample_repos()
         gamma = repos["gamma"]
         alpha = repos["alpha"]
+        (gamma / ".git" / "config").write_text('[remote "origin"]\n\turl = git@github.com:softmax-universe/gamma-repo.git\n', encoding="utf-8")
 
         init_calls: list[dict] = []
-        run_quiz_calls: list[dict] = []
         quiz_calls: list[dict] = []
 
         fake_v2 = _build_fake_repoptimizer()
@@ -817,23 +819,14 @@ class RepoptBridgeTests(unittest.TestCase):
 
         def _init_with_v2(repo_dir, *, repo_slug=None, lane=None, merge_mode=None, merge_command=None, force=False, v2=False):
             init_calls.append({"repo_dir": Path(repo_dir), "v2": v2})
-            res = orig_init(repo_dir, repo_slug=repo_slug, lane=lane, merge_mode=merge_mode, merge_command=merge_command, force=force)
-            if v2:
-                pq = Path(repo_dir) / ".repopt" / "pop-quiz.jsonl"
-                pq.parent.mkdir(parents=True, exist_ok=True)
-                pq.write_text('{"id":"q1","question":"Q","answer":"A"}\n', encoding="utf-8")
-            return res
-
-        def _doc_with_run_quiz(repo_dir, *, run_probes=False, run_quiz=False):
-            run_quiz_calls.append({"run_probes": run_probes, "run_quiz": run_quiz})
-            return orig_doc(repo_dir, run_probes=run_probes)
+            return orig_init(repo_dir, repo_slug=repo_slug, lane=lane, merge_mode=merge_mode, merge_command=merge_command, force=force, v2=v2)
 
         def _doc_with_quiz(repo_dir, *, run_probes=False, quiz=False):
             quiz_calls.append({"run_probes": run_probes, "quiz": quiz})
-            return orig_doc(repo_dir, run_probes=run_probes)
+            return orig_doc(repo_dir, run_probes=run_probes, quiz=quiz)
 
         fake_v2.init_cmd.init_repo = _init_with_v2
-        fake_v2.doctor.run_doctor = _doc_with_run_quiz
+        fake_v2.doctor.run_doctor = _doc_with_quiz
 
         fake_cp = SimpleNamespace(
             config=lambda home: None,
@@ -846,20 +839,17 @@ class RepoptBridgeTests(unittest.TestCase):
         ):
             applied = self.bridge.apply_bootstrap(self.hermes_home, {"repo_path": str(gamma), "lane": "gamma"})
             self.assertTrue(applied["ok"])
+            self.assertEqual(self.bridge._read_git_origin_slug(gamma), "softmax-universe/gamma-repo")
             self.assertEqual(len(init_calls), 1)
             self.assertTrue(init_calls[0]["v2"])
-            self.assertTrue(run_quiz_calls[-1]["run_quiz"])
+            self.assertEqual(quiz_calls[-1], {"run_probes": False, "quiz": True})
 
-            # alpha has no .repopt/pop-quiz.jsonl yet -> run_quiz=False
+            # alpha has no .repopt/pop-quiz.jsonl yet -> quiz=False
             self.bridge.run_repo_doctor(self.hermes_home, {"lane": "alpha", "run_probes": True})
-            self.assertEqual(run_quiz_calls[-1], {"run_probes": True, "run_quiz": False})
+            self.assertEqual(quiz_calls[-1], {"run_probes": True, "quiz": False})
 
-            # Create .repopt/pop-quiz.jsonl in alpha -> run_quiz=True (and quiz=True for `quiz` kwarg signature)
+            # Create .repopt/pop-quiz.jsonl in alpha -> quiz=True
             (alpha / ".repopt" / "pop-quiz.jsonl").write_text('{"id":"q1"}\n', encoding="utf-8")
-            self.bridge.run_repo_doctor(self.hermes_home, {"lane": "alpha", "run_probes": False})
-            self.assertEqual(run_quiz_calls[-1], {"run_probes": False, "run_quiz": True})
-
-            fake_v2.doctor.run_doctor = _doc_with_quiz
             self.bridge.run_repo_doctor(self.hermes_home, {"lane": "alpha", "run_probes": False})
             self.assertEqual(quiz_calls[-1], {"run_probes": False, "quiz": True})
 

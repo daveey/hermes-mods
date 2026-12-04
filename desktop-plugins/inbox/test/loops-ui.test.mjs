@@ -218,30 +218,27 @@ const SAMPLE_VIEW = {
       funnel: {
         proposed: 12,
         passed: 7,
-        killed: 5,
+        rejected: 5,
         auto_approved: 4,
         inbox_escalated: 2,
         shipped: 3
       },
       discoveryOverheadPct: 14.5,
-      maxDiscoveryOverheadPct: 20,
+      discoveryTargetPct: 20,
       popQuizCount: 6,
-      roles: [
-        { role: 'scout', runs: 5, completed: 5, cost_usd: 1.75 },
-        { role: 'critic', runs: 4, completed: 4, cost_usd: 1.15 },
-        { role: 'builder', runs: 14, completed: 12, cost_usd: 17.10 }
+      byRole: [
+        { role: 'scout', category: 'discovery', runs: 5, completed: 5, active_minutes: 18.0, cost_usd: 1.75, share_pct: 8.8 },
+        { role: 'critic', category: 'discovery', runs: 4, completed: 4, active_minutes: 11.5, cost_usd: 1.15, share_pct: 5.8 },
+        { role: 'builder', category: 'execution', runs: 14, completed: 12, active_minutes: 142.0, cost_usd: 17.10, share_pct: 85.5 }
       ],
-      scanners: [
-        { id: 'perf-hotpath', source: 'repo', cadence_minutes: 180, lens: '.repopt/lenses/perf-hotpath.md' },
-        { id: 'reliability', source: 'builtin', cadence_minutes: 360, lens: '.repopt/lenses/reliability.md' }
+      byLens: [
+        { id: 'perf-hotpath', source: 'repo', cadence_minutes: 180, lens: '.repopt/lenses/perf-hotpath.md', proposals: 4, cost_usd: 1.10 },
+        { id: 'reliability', source: 'builtin', cadence_minutes: 360, lens: '.repopt/lenses/reliability.md', proposals: 2, cost_usd: 0.65 }
       ],
-      calibration: {
-        medianCostRatio: 0.94,
-        withinP90Pct: 88,
-        items: [
-          { id: 'P-101', title: 'SIMD Chunk Batching', cost_p50: 4.0, cost_p90: 7.5, actual_cost_usd: 3.76, cost_ratio_vs_p50: 0.94 }
-        ]
-      }
+      calibrationMedianRatio: 0.94,
+      calibration: [
+        { id: 'P-101', title: 'SIMD Chunk Batching', cost_p50: 4.0, cost_p90: 7.5, actual_cost_usd: 3.76, cost_ratio_vs_p50: 0.94 }
+      ]
     }
   }
 }
@@ -428,12 +425,12 @@ test('LoopsPage covers exact v2 build_unified_view schema across portfolio, deta
     assert.match(text(slot(rolesTree, 'kpi-discovery-overhead')[0]), /<= 20%.*14\.5%/)
     assert.equal(slot(rolesTree, 'discovery-budget-badge')[0].props.style.color, '#22c55e')
     assert.match(text(slot(rolesTree, 'kpi-pop-quiz')[0]), /6 invariants/)
-    assert.match(text(slot(rolesTree, 'kpi-calibration-ratio')[0]), /0\.94x.*88% within P90/)
+    assert.match(text(slot(rolesTree, 'kpi-calibration-ratio')[0]), /0\.94x.*100% within P90/)
 
     const roleRows = slot(rolesTree, 'role-activity-row')
     assert.equal(roleRows.length, 3)
-    assert.match(text(roleRows[0]), /scout.*5.*5.*\$1\.75/)
-    assert.match(text(roleRows[2]), /builder.*14.*12.*\$17\.10/)
+    assert.match(text(roleRows[0]), /scout.*5.*5.*18m.*\$1\.75/)
+    assert.match(text(roleRows[2]), /builder.*14.*12.*2\.4h.*\$17\.10/)
 
     const scannerRows = slot(rolesTree, 'scanner-lens-row')
     assert.equal(scannerRows.length, 2)
@@ -443,7 +440,7 @@ test('LoopsPage covers exact v2 build_unified_view schema across portfolio, deta
     assert.equal(calRows.length, 1)
     assert.match(text(calRows[0]), /SIMD Chunk Batching.*Est \$4\.00–\$7\.50.*Actual \$3\.76.*0\.94x/)
 
-    // Verify native `telemetry.py` (`byRole`, `byLens`, `discoveryTargetPct`, `calibration` array) + empty `rootBlockers`
+    // Over-budget discovery badge + cold-start calibration + empty `rootBlockers`
     store.$loopViewByLane.set({
       babybear: {
         ...SAMPLE_VIEW,
@@ -451,26 +448,18 @@ test('LoopsPage covers exact v2 build_unified_view schema across portfolio, deta
           ...SAMPLE_VIEW.telemetry,
           rootBlockers: [],
           rolesAndRoi: {
-            funnel: { proposed: 4, passed: 2, rejected: 2, auto_approved: 1, inbox_escalated: 1, shipped: 1 },
+            ...SAMPLE_VIEW.telemetry.rolesAndRoi,
             discoveryOverheadPct: 26.4,
-            discoveryTargetPct: 20,
-            popQuizCount: 2,
-            byRole: [{ role: 'scout', runs: 3, cost_usd: 2.64 }],
-            byLens: [{ id: 'dead-code', source: 'repo', cadence_minutes: 240, lens: '.repopt/lenses/dead-code.md' }],
-            calibrationMedianRatio: 1.35,
-            calibration: [
-              { id: 'P-202', title: 'Prune Legacy Bridge', cost_p50: 2.0, cost_p90: 3.0, actual_cost_usd: 2.7, cost_ratio_vs_p50: 1.35 }
-            ]
+            calibrationMedianRatio: null,
+            calibration: []
           }
         }
       }
     })
     const rolesOverBudgetTree = render(m.LoopsPage({ store }))
     assert.equal(slot(rolesOverBudgetTree, 'discovery-budget-badge')[0].props.style.color, '#f59e0b')
-    assert.match(text(slot(rolesOverBudgetTree, 'kpi-calibration-ratio')[0]), /1\.35x.*100% within P90/)
-    assert.equal(slot(rolesOverBudgetTree, 'role-activity-row').length, 1)
-    assert.equal(slot(rolesOverBudgetTree, 'scanner-lens-row').length, 1)
-    assert.equal(slot(rolesOverBudgetTree, 'calibration-row').length, 1)
+    assert.match(text(slot(rolesOverBudgetTree, 'kpi-calibration-ratio')[0]), /—.*Cold-start/)
+    assert.equal(slot(rolesOverBudgetTree, 'calibration-row').length, 0)
 
     store.$selectedLoopTab.set('progress')
     const progNoBlockers = render(m.LoopsPage({ store }))
