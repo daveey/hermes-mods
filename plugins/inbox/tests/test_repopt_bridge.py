@@ -564,6 +564,81 @@ class RepoptBridgeTests(unittest.TestCase):
         self.assertTrue(gamma_entry["has_non_loop_hermes_dir"])
         self.assertEqual(gamma_entry["detected_subsystems"], ["python", "rust"])
 
+    def test_list_loops_enriches_portfolio_telemetry_from_loop_view(self) -> None:
+        self._setup_sample_repos()
+        fake_cp = SimpleNamespace(
+            config=lambda home: ("http://127.0.0.1:9999", "tok"),
+            get=lambda base, tok, path, params=None, timeout=6.0: {
+                "lanes": [
+                    {
+                        "name": "alpha",
+                        "title": "Alpha Loop",
+                        "paused": False,
+                        "max_concurrent_runs": 1,
+                        "concurrency_capped": True,
+                        "max_concurrent_runs_reason": "Throttle red_main_cap=1",
+                        "running": 2,
+                        "ready": 0,
+                        "blocked": 5,
+                    }
+                ]
+            },
+        )
+        rich_view = {
+            "version": 2,
+            "lane": "alpha",
+            "lane_status": "active",
+            "header": {
+                "outcomes": {"r4_fail_timeout_ratio": 0.05},
+                "concurrency": {"limiter": {"kind": "concurrency", "text": "at max (2/1)"}},
+                "probes": [{"id": "p1", "points": [{"passed": True}]}],
+            },
+            "queue": {"proposed_specs": [{"file": "docs/specs/proposed/s1.md"}], "active_specs": []},
+            "active": [{"id": "c1"}, {"id": "c2"}],
+            "telemetry": {
+                "metrics": {
+                    "done": 75,
+                    "total": 100,
+                    "settledPct": 75.0,
+                    "running": 2,
+                    "scheduled": 4,
+                    "blocked": 19,
+                    "remaining": 25,
+                    "closedToday": 12,
+                    "closed72h": 30,
+                    "rollingRatePerDay": 10.0,
+                    "rollingEtaDays": 2.5,
+                    "cbTrippedCount": 3,
+                },
+                "nextFanoutGate": {"nodeKey": "c_gate", "title": "Core Gate", "downstreamCount": 9},
+                "rootBlockers": [{"nodeKey": "c_gate", "title": "Core Gate", "transitiveUnblocks": 9}],
+                "burnSeries": [{"label": "D1", "scope": 100, "done": 60, "rem": 40}, {"label": "D2", "scope": 100, "done": 75, "rem": 25}],
+                "workers": [{"name": "worker-a1", "active": 6, "max": 16}],
+            },
+        }
+        with (
+            mock.patch.object(self.bridge, "_code_root", return_value=self.code_root),
+            mock.patch.object(self.bridge, "_aurora_cp", return_value=fake_cp),
+            mock.patch.object(self.bridge, "get_loop_view", side_effect=lambda home, lane: rich_view if lane == "alpha" else {}),
+        ):
+            res = self.bridge.list_loops_and_repos(self.hermes_home)
+
+        alpha = next(lp for lp in res["loops"] if lp["lane"] == "alpha")
+        self.assertEqual(alpha["settled"], 75)
+        self.assertEqual(alpha["total"], 100)
+        self.assertEqual(alpha["settled_pct"], 75.0)
+        self.assertEqual(alpha["closed_today"], 12)
+        self.assertEqual(alpha["rolling_rate_per_day"], 10.0)
+        self.assertEqual(alpha["rolling_eta_days"], 2.5)
+        self.assertEqual(alpha["cb_tripped"], 3)
+        self.assertEqual(alpha["pending_specs"], 1)
+        self.assertEqual(alpha["r4_health"], "R4 OK")
+        self.assertEqual(alpha["max_concurrent_runs_reason"], "Throttle red_main_cap=1")
+        self.assertEqual(alpha["next_gate"]["title"], "Core Gate")
+        self.assertEqual(alpha["root_blockers_count"], 1)
+        self.assertEqual(len(alpha["burn_series"]), 2)
+        self.assertEqual(res["workers"][0]["name"], "worker-a1")
+
     def test_get_loop_view_active_missing_lane_and_unknown(self) -> None:
         self._setup_sample_repos()
 
