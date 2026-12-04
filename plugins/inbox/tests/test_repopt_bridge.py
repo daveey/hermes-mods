@@ -639,6 +639,44 @@ class RepoptBridgeTests(unittest.TestCase):
         self.assertEqual(len(alpha["burn_series"]), 2)
         self.assertEqual(res["workers"][0]["name"], "worker-a1")
 
+    def test_role_mix_normalization_and_portfolio_aggregation(self) -> None:
+        raw_a = {
+            "window_days": 7,
+            "by_role": [
+                {"role": "builder", "lens": None, "runs": 10, "completed_runs": 8, "active_work_seconds": 3600.0, "input_tokens": 800_000, "output_tokens": 200_000, "cost_usd": 4.0},
+                {"role": "vetter", "lens": None, "runs": 4, "completed_runs": 4, "active_work_seconds": 600.0, "input_tokens": 200_000, "output_tokens": 50_000, "cost_usd": 1.0},
+            ],
+            "role_series": {
+                "builder": [{"bucket": 0, "runs": 4, "tokens": 400_000, "cost_usd": 1.5, "active_work_seconds": 1200.0}, {"bucket": 1, "runs": 6, "tokens": 600_000, "cost_usd": 2.5, "active_work_seconds": 2400.0}],
+                "vetter": [{"bucket": 0, "runs": 2, "tokens": 100_000, "cost_usd": 0.4, "active_work_seconds": 300.0}, {"bucket": 1, "runs": 2, "tokens": 150_000, "cost_usd": 0.6, "active_work_seconds": 300.0}],
+            },
+        }
+        raw_b = {
+            "window_days": 7,
+            "by_role": [
+                {"role": "builder", "lens": None, "runs": 5, "completed_runs": 5, "active_work_seconds": 1800.0, "input_tokens": 500_000, "output_tokens": 250_000, "cost_usd": 3.0},
+            ],
+            "role_series": {
+                "builder": [{"bucket": 0, "runs": 2, "tokens": 250_000, "cost_usd": 1.0, "active_work_seconds": 600.0}, {"bucket": 1, "runs": 3, "tokens": 500_000, "cost_usd": 2.0, "active_work_seconds": 1200.0}],
+            },
+        }
+        mix_a = self.bridge._normalize_role_mix(raw_a)
+        mix_b = self.bridge._normalize_role_mix(raw_b)
+        self.assertIsNotNone(mix_a)
+        self.assertIsNotNone(mix_b)
+        agg = self.bridge._aggregate_role_mix([mix_a, mix_b])
+        self.assertIsNotNone(agg)
+        self.assertEqual(agg["totals"]["runs"], 19)
+        self.assertEqual(agg["totals"]["active_minutes"], 100.0)
+        self.assertEqual(agg["totals"]["tokens"], 2_000_000)
+        self.assertEqual(agg["totals"]["cost_usd"], 8.0)
+        builder = next(r for r in agg["by_role"] if r["role"] == "builder")
+        self.assertEqual(builder["time_pct"], 90.0)
+        self.assertEqual(builder["tokens_pct"], 87.5)
+        self.assertEqual(builder["cost_pct"], 87.5)
+        self.assertEqual(len(builder["series"]), 2)
+        self.assertEqual(builder["series"][1]["tokens"], 1_100_000)
+
     def test_get_loop_view_active_missing_lane_and_unknown(self) -> None:
         self._setup_sample_repos()
 

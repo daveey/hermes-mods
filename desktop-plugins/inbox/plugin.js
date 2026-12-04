@@ -1746,6 +1746,7 @@ export function createStore(ctx) {
         cp_available: Boolean(chosen.cp_available),
         loops: Array.isArray(chosen.loops) ? chosen.loops : [],
         workers: Array.isArray(chosen.workers) ? chosen.workers : [],
+        role_mix: chosen.role_mix && typeof chosen.role_mix === 'object' ? chosen.role_mix : null,
         lanes_without_loop: Array.isArray(chosen.lanes_without_loop) ? chosen.lanes_without_loop : [],
         aurora_lanes: Array.isArray(chosen.aurora_lanes) ? chosen.aurora_lanes : [],
         unconfigured_repos: Array.isArray(chosen.unconfigured_repos) ? chosen.unconfigured_repos : []
@@ -6672,6 +6673,195 @@ function loopToneColor(status) {
   return LOOP_STATUS_COLOR[str(status).toLowerCase()] || C.muted
 }
 
+const ROLE_COLOR_MAP = {
+  builder: '#3b82f6',
+  vetter: '#a855f7',
+  shepherd: '#06b6d4',
+  judge: '#f59e0b',
+  scout: '#22c55e',
+  critic: '#ec4899',
+  promoter: '#14b8a6',
+  intake: '#6366f1'
+}
+
+function roleColor(role) {
+  return ROLE_COLOR_MAP[str(role).toLowerCase()] || '#71717a'
+}
+
+function fmtRoleMinutes(mins) {
+  const m = Number(mins) || 0
+  if (m >= 600) return `${Math.round(m / 60)}h`
+  if (m >= 60) return `${(m / 60).toFixed(1)}h`
+  if (m > 0) return `${Math.round(m)}m`
+  return '0m'
+}
+
+function fmtRoleTokens(tok) {
+  const t = Number(tok) || 0
+  if (t >= 1_000_000) return `${(t / 1_000_000).toFixed(1)}M`
+  if (t >= 1_000) return `${Math.round(t / 1_000)}K`
+  return String(Math.round(t))
+}
+
+function roleMetricVal(row, metric) {
+  if (!row || typeof row !== 'object') return 0
+  if (metric === 'tokens') return Number(row.tokens ?? ((Number(row.input_tokens) || 0) + (Number(row.output_tokens) || 0))) || 0
+  if (metric === 'cost') return Number(row.cost_usd ?? row.costUsd ?? 0) || 0
+  return Number(row.active_minutes ?? row.activeMinutes ?? 0) || 0
+}
+
+function roleMetricPct(row, metric, totalVal = 0) {
+  if (!row || typeof row !== 'object') return 0
+  if (metric === 'tokens' && Number.isFinite(Number(row.tokens_pct))) return Number(row.tokens_pct)
+  if (metric === 'cost' && Number.isFinite(Number(row.cost_pct))) return Number(row.cost_pct)
+  if (metric === 'time' && Number.isFinite(Number(row.time_pct))) return Number(row.time_pct)
+  if (totalVal > 0) return Math.round((roleMetricVal(row, metric) / totalVal) * 1000) / 10
+  return 0
+}
+
+function RoleMixSparkline({ series = [], metric = 'time', color = '#3b82f6', width = 92, height = 22 }) {
+  const pts = Array.isArray(series) ? series : []
+  if (pts.length < 2) return null
+  const padX = 2
+  const padY = 2
+  const innerW = width - padX * 2
+  const innerH = height - padY * 2
+  const vals = pts.map(p => Math.max(0, roleMetricVal(p, metric)))
+  const maxV = Math.max(...vals, 0)
+  const toX = i => padX + (i / (pts.length - 1)) * innerW
+  const toY = v => (maxV > 0 ? padY + innerH - (v / maxV) * innerH : height - padY)
+  const linePts = vals.map((v, i) => `${toX(i).toFixed(1)},${toY(v).toFixed(1)}`).join(' ')
+  const areaPts = `${padX},${height - padY} ${linePts} ${toX(pts.length - 1).toFixed(1)},${height - padY}`
+  return jsxs('svg', {
+    'data-slot': 'role-mix-sparkline',
+    'data-metric': metric,
+    viewBox: `0 0 ${width} ${height}`,
+    style: { width, height, display: 'block', flexShrink: 0 },
+    children: [
+      maxV > 0 ? jsx('polygon', { fill: color, fillOpacity: 0.16, points: areaPts }) : null,
+      jsx('polyline', { fill: 'none', stroke: color, strokeWidth: 1.6, strokeOpacity: maxV > 0 ? 0.95 : 0.35, points: linePts })
+    ]
+  })
+}
+
+function RoleMixPanel({ roleMix, metric = 'time', onMetricChange, title = 'Work Mix by Role (7d)' }) {
+  const rows = Array.isArray(roleMix?.by_role) ? roleMix.by_role : []
+  if (!rows.length) return null
+  const totalMetric = rows.reduce((s, r) => s + roleMetricVal(r, metric), 0)
+  const totals = roleMix?.totals || {}
+  const sorted = [...rows].sort((a, b) => roleMetricVal(b, metric) - roleMetricVal(a, metric))
+  const activeRows = sorted.filter(r => (Number(r.runs) || 0) > 0 || roleMetricVal(r, metric) > 0)
+  const displayRows = activeRows.length ? activeRows : sorted
+
+  return jsxs('div', {
+    'data-slot': 'loops-role-mix-panel',
+    style: {
+      display: 'flex',
+      flexDirection: 'column',
+      gap: 10,
+      padding: 12,
+      borderRadius: 10,
+      border: `1px solid ${C.border}`,
+      background: 'color-mix(in srgb, var(--foreground) 2%, transparent)'
+    },
+    children: [
+      jsxs('div', {
+        style: { display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: 8 },
+        children: [
+          jsx('strong', { style: { fontSize: '0.82rem' }, children: title }),
+          jsx('span', {
+            style: { fontSize: '0.7rem', color: C.muted, fontVariantNumeric: 'tabular-nums' },
+            children: `${fmtRoleMinutes(totals.active_minutes)} · ${fmtRoleTokens(totals.tokens)} tok · $${(Number(totals.cost_usd) || 0).toFixed(2)} · ${Number(totals.runs) || 0} runs`
+          }),
+          jsxs('div', {
+            style: { marginLeft: 'auto', display: 'inline-flex', gap: 4 },
+            children: [
+              { id: 'time', label: 'Time' },
+              { id: 'tokens', label: 'Tokens' },
+              { id: 'cost', label: 'Cost' }
+            ].map(opt =>
+              jsx('button', {
+                type: 'button',
+                className: BTN,
+                'data-role-metric': opt.id,
+                'aria-pressed': metric === opt.id ? 'true' : 'false',
+                style: {
+                  height: 22,
+                  padding: '0 8px',
+                  fontSize: '0.7rem',
+                  ...(metric === opt.id ? ACCENT : {})
+                },
+                onClick: () => onMetricChange?.(opt.id),
+                children: opt.label
+              }, opt.id)
+            )
+          })
+        ]
+      }),
+
+      // Stacked proportional bar
+      jsxs('div', {
+        'data-slot': 'role-mix-stacked-bar',
+        style: { display: 'flex', height: 8, borderRadius: 999, overflow: 'hidden', background: 'color-mix(in srgb, var(--foreground) 10%, transparent)', gap: 1 },
+        children: displayRows.map(r => {
+          const pct = roleMetricPct(r, metric, totalMetric)
+          if (pct <= 0) return null
+          return jsx('div', {
+            title: `${str(r.role)}: ${pct.toFixed(1)}%`,
+            style: { width: `${pct}%`, minWidth: 3, height: '100%', background: roleColor(r.role) }
+          }, str(r.role))
+        })
+      }),
+
+      // Per-role rows with share %, sparkline, and time/tokens/cost readout
+      jsx('div', {
+        style: { display: 'flex', flexDirection: 'column', gap: 6 },
+        children: displayRows.map(r => {
+          const rName = str(r.role)
+          const col = roleColor(rName)
+          const pct = roleMetricPct(r, metric, totalMetric)
+          const hasSpark = Array.isArray(r.series) && r.series.length >= 2
+          return jsxs('div', {
+            'data-slot': 'role-mix-row',
+            'data-role': rName,
+            style: { display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: 10, fontSize: '0.75rem', fontVariantNumeric: 'tabular-nums' },
+            children: [
+              jsxs('div', {
+                style: { display: 'inline-flex', alignItems: 'center', gap: 6, minWidth: 96 },
+                children: [
+                  jsx('span', { style: { width: 8, height: 8, borderRadius: '50%', background: col, flexShrink: 0 } }),
+                  jsx('span', { style: { fontWeight: 650 }, children: rName })
+                ]
+              }),
+              jsx('span', {
+                'data-slot': 'role-mix-pct',
+                style: { minWidth: 44, textAlign: 'right', fontWeight: 700, color: pct > 0 ? 'var(--foreground)' : C.muted },
+                children: `${pct.toFixed(1)}%`
+              }),
+              jsx('div', {
+                style: { width: 72, height: 5, borderRadius: 999, overflow: 'hidden', background: 'color-mix(in srgb, var(--foreground) 10%, transparent)', flexShrink: 0 },
+                children: jsx('div', { style: { width: `${Math.min(100, pct)}%`, height: '100%', background: col } })
+              }),
+              hasSpark
+                ? jsx(RoleMixSparkline, { series: r.series, metric, color: col, width: 92, height: 22 })
+                : jsx('span', { style: { width: 92, fontSize: '0.65rem', color: C.muted, textAlign: 'center', flexShrink: 0 }, children: '—' }),
+              jsxs('div', {
+                style: { marginLeft: 'auto', display: 'inline-flex', alignItems: 'center', gap: 10, fontSize: '0.72rem', color: C.muted },
+                children: [
+                  jsx('span', { style: { color: metric === 'time' ? 'var(--foreground)' : C.muted, fontWeight: metric === 'time' ? 650 : 400 }, children: fmtRoleMinutes(r.active_minutes) }),
+                  jsx('span', { style: { color: metric === 'tokens' ? 'var(--foreground)' : C.muted, fontWeight: metric === 'tokens' ? 650 : 400 }, children: `${fmtRoleTokens(r.tokens)} tok` }),
+                  jsx('span', { style: { color: metric === 'cost' ? 'var(--foreground)' : C.muted, fontWeight: metric === 'cost' ? 650 : 400 }, children: `$${(Number(r.cost_usd) || 0).toFixed(2)}` }),
+                  jsx('span', { children: `${Number(r.runs) || 0} runs` })
+                ]
+              })
+            ]
+          }, rName)
+        })
+      })
+    ]
+  })
+}
+
 function LoopsBurnChart({ series = [], mode = 'burn' }) {
   const pts = Array.isArray(series) ? series : []
   const W = 600
@@ -7023,6 +7213,7 @@ export function LoopsPage({ store }) {
   const [setupLaneInput, setSetupLaneInput] = useState('')
   const [setupMergeMode, setSetupMergeMode] = useState('pr')
   const [setupRepoFilter, setSetupRepoFilter] = useState('')
+  const [roleMetric, setRoleMetric] = useState('time') // 'time' | 'tokens' | 'cost'
 
   useEffect(() => {
     store.setOnLoopsRoute?.(true)
@@ -7032,6 +7223,7 @@ export function LoopsPage({ store }) {
 
   const loops = Array.isArray(loopsData?.loops) ? loopsData.loops : []
   const portfolioWorkers = Array.isArray(loopsData?.workers) ? loopsData.workers : []
+  const portfolioRoleMix = loopsData?.role_mix && typeof loopsData.role_mix === 'object' ? loopsData.role_mix : null
   const unconfigured = Array.isArray(loopsData?.unconfigured_repos) ? loopsData.unconfigured_repos : []
 
   // ── 1-Click Repo Loop Setup Wizard (`mode === 'setup'`) ──────────────────
@@ -8120,7 +8312,29 @@ export function LoopsPage({ store }) {
                       'data-slot': 'roles-activity-table',
                       style: { padding: 12, borderRadius: 10, border: `1px solid ${C.border}`, display: 'flex', flexDirection: 'column', gap: 8 },
                       children: [
-                        jsx('strong', { style: { fontSize: '0.82rem' }, children: `Roles Activity & Spend (${roleRows.length})` }),
+                        jsxs('div', {
+                          style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 },
+                          children: [
+                            jsx('strong', { style: { fontSize: '0.82rem' }, children: `Roles Activity & Spend (${roleRows.length})` }),
+                            jsxs('div', {
+                              style: { display: 'inline-flex', gap: 4 },
+                              children: [
+                                { id: 'time', label: 'Time' },
+                                { id: 'tokens', label: 'Tokens' },
+                                { id: 'cost', label: 'Cost' }
+                              ].map(opt =>
+                                jsx('button', {
+                                  type: 'button',
+                                  className: BTN,
+                                  'data-role-metric': opt.id,
+                                  style: { height: 20, padding: '0 6px', fontSize: '0.66rem', ...(roleMetric === opt.id ? ACCENT : {}) },
+                                  onClick: () => setRoleMetric(opt.id),
+                                  children: opt.label
+                                }, opt.id)
+                              )
+                            })
+                          ]
+                        }),
                         !roleRows.length
                           ? jsx('div', { style: { fontSize: '0.75rem', color: C.muted }, children: 'No role activity recorded yet.' })
                           : jsxs('table', {
@@ -8133,7 +8347,10 @@ export function LoopsPage({ store }) {
                                       jsx('th', { style: { padding: '4px 6px' }, children: 'Role' }),
                                       jsx('th', { style: { padding: '4px 6px', textAlign: 'right' }, children: 'Runs' }),
                                       jsx('th', { style: { padding: '4px 6px', textAlign: 'right' }, children: 'Completed' }),
-                                      jsx('th', { style: { padding: '4px 6px', textAlign: 'right' }, children: 'Cost' })
+                                      jsx('th', { style: { padding: '4px 6px', textAlign: 'right' }, children: 'Time' }),
+                                      jsx('th', { style: { padding: '4px 6px', textAlign: 'right' }, children: 'Tokens' }),
+                                      jsx('th', { style: { padding: '4px 6px', textAlign: 'right' }, children: 'Cost' }),
+                                      jsx('th', { style: { padding: '4px 6px', textAlign: 'right' }, children: '7d Trend' })
                                     ]
                                   })
                                 }),
@@ -8142,15 +8359,32 @@ export function LoopsPage({ store }) {
                                     const rName = str(row.role || row.id || `role-${idx}`)
                                     const rRuns = Number(row.runs ?? 0) || 0
                                     const rCompleted = row.completed ?? row.completed_runs ?? null
+                                    const rMins = row.active_minutes ?? row.activeMinutes ?? null
+                                    const rTok = row.tokens ?? null
                                     const rCost = Number(row.cost_usd ?? row.costUsd ?? 0) || 0
+                                    const rSeries = Array.isArray(row.series) ? row.series : []
                                     return jsxs('tr', {
                                       'data-slot': 'role-activity-row',
                                       style: { borderBottom: `1px solid color-mix(in srgb, ${C.border} 55%, transparent)` },
                                       children: [
-                                        jsx('td', { style: { padding: '6px', fontWeight: 600 }, children: rName }),
+                                        jsxs('td', {
+                                          style: { padding: '6px', fontWeight: 600, display: 'flex', alignItems: 'center', gap: 6 },
+                                          children: [
+                                            jsx('span', { style: { width: 7, height: 7, borderRadius: '50%', background: roleColor(rName), flexShrink: 0 } }),
+                                            jsx('span', { children: rName })
+                                          ]
+                                        }),
                                         jsx('td', { style: { padding: '6px', textAlign: 'right', fontVariantNumeric: 'tabular-nums' }, children: String(rRuns) }),
                                         jsx('td', { style: { padding: '6px', textAlign: 'right', fontVariantNumeric: 'tabular-nums', color: C.muted }, children: rCompleted != null ? String(Number(rCompleted) || 0) : '—' }),
-                                        jsx('td', { style: { padding: '6px', textAlign: 'right', fontVariantNumeric: 'tabular-nums' }, children: `$${rCost.toFixed(2)}` })
+                                        jsx('td', { style: { padding: '6px', textAlign: 'right', fontVariantNumeric: 'tabular-nums', color: roleMetric === 'time' ? 'var(--foreground)' : C.muted }, children: rMins != null ? fmtRoleMinutes(rMins) : '—' }),
+                                        jsx('td', { style: { padding: '6px', textAlign: 'right', fontVariantNumeric: 'tabular-nums', color: roleMetric === 'tokens' ? 'var(--foreground)' : C.muted }, children: rTok != null ? fmtRoleTokens(rTok) : '—' }),
+                                        jsx('td', { style: { padding: '6px', textAlign: 'right', fontVariantNumeric: 'tabular-nums', color: roleMetric === 'cost' ? 'var(--foreground)' : C.muted }, children: `$${rCost.toFixed(2)}` }),
+                                        jsx('td', {
+                                          style: { padding: '4px 6px', textAlign: 'right' },
+                                          children: rSeries.length >= 2
+                                            ? jsx('div', { style: { display: 'inline-block' }, children: jsx(RoleMixSparkline, { series: rSeries, metric: roleMetric, color: roleColor(rName), width: 68, height: 18 }) })
+                                            : jsx('span', { style: { color: C.muted, fontSize: '0.68rem' }, children: '—' })
+                                        })
                                       ]
                                     }, `${rName}-${idx}`)
                                   })
@@ -8414,6 +8648,16 @@ export function LoopsPage({ store }) {
           })
         : null,
 
+      // Portfolio-Wide Work Mix by Role (Time / Tokens / Cost + per-role sparklines)
+      portfolioRoleMix
+        ? jsx(RoleMixPanel, {
+            roleMix: portfolioRoleMix,
+            metric: roleMetric,
+            onMetricChange: setRoleMetric,
+            title: `Work Mix by Role (${Number(portfolioRoleMix.window_days) || 7}d)`
+          })
+        : null,
+
       // Rich Loop Cards Grid
       jsxs('div', {
         'data-slot': 'loops-portfolio',
@@ -8567,6 +8811,47 @@ export function LoopsPage({ store }) {
                         : null
                     ]
                   }),
+
+                  // Row 4b: Compact per-loop Role Mix bar (respects Time / Tokens / Cost toggle)
+                  Array.isArray(loop.role_mix?.by_role) && loop.role_mix.by_role.length > 0
+                    ? (() => {
+                        const rRows = loop.role_mix.by_role
+                        const rTot = rRows.reduce((s, r) => s + roleMetricVal(r, roleMetric), 0)
+                        const rSorted = [...rRows].sort((a, b) => roleMetricVal(b, roleMetric) - roleMetricVal(a, roleMetric))
+                        const rActive = rSorted.filter(r => roleMetricPct(r, roleMetric, rTot) > 0)
+                        const rShown = (rActive.length ? rActive : rSorted).slice(0, 3)
+                        return jsxs('div', {
+                          'data-slot': 'loop-card-role-mix',
+                          style: { display: 'flex', flexDirection: 'column', gap: 4 },
+                          children: [
+                            jsxs('div', {
+                              style: { display: 'flex', height: 4, borderRadius: 999, overflow: 'hidden', background: 'color-mix(in srgb, var(--foreground) 10%, transparent)', gap: 1 },
+                              children: rSorted.map(r => {
+                                const p = roleMetricPct(r, roleMetric, rTot)
+                                if (p <= 0) return null
+                                return jsx('div', {
+                                  title: `${str(r.role)}: ${p.toFixed(1)}%`,
+                                  style: { width: `${p}%`, minWidth: 2, height: '100%', background: roleColor(r.role) }
+                                }, str(r.role))
+                              })
+                            }),
+                            jsxs('div', {
+                              style: { display: 'flex', flexWrap: 'wrap', gap: 8, fontSize: '0.67rem', color: C.muted, fontVariantNumeric: 'tabular-nums' },
+                              children: rShown.map(r => {
+                                const p = roleMetricPct(r, roleMetric, rTot)
+                                return jsxs('span', {
+                                  style: { display: 'inline-flex', alignItems: 'center', gap: 4 },
+                                  children: [
+                                    jsx('span', { style: { width: 6, height: 6, borderRadius: '50%', background: roleColor(r.role) } }),
+                                    jsx('span', { children: `${str(r.role)} ${Math.round(p)}%` })
+                                  ]
+                                }, str(r.role))
+                              })
+                            })
+                          ]
+                        })
+                      })()
+                    : null,
 
                   // Row 5: Throttle reason callout only when structurally throttled
                   isThrottled && throttleReason
