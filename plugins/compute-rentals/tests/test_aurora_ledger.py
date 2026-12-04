@@ -131,3 +131,44 @@ def test_shared_config_never_reads_protected_default_home_files_under_pytest(tmp
     with pytest.raises(sqlite3.OperationalError, match='SQLite fallback refused'):
         load('pg_bridge').ledger_config(home / 'compute-rentals/registry.db', 'compute_rentals')
 
+
+@pytest.mark.parametrize('schema,relative', [
+    ('compute_rentals', 'compute-rentals/registry.db'),
+    ('worker_scaler', 'state/worker-scaler.db'),
+])
+@pytest.mark.parametrize('active_profile', [False, True])
+def test_named_profile_uses_root_config_without_sqlite(tmp_path, monkeypatch, schema, relative, active_profile):
+    root = tmp_path / 'isolated-root'
+    root.mkdir()
+    profile = root / 'profiles/example'
+    monkeypatch.setenv('HERMES_HOME', str(profile if active_profile else root))
+    for key in ('HERMES_AURORA_PRIMARY', 'HERMES_AURORA_STORES', 'HERMES_AURORA_CP_TOKEN',
+                'HERMES_CP_API_TOKEN', 'HERMES_CONTROL_PLANE_TOKEN'):
+        monkeypatch.delenv(key, raising=False)
+    (root / 'aurora-cp.env').write_text('HERMES_AURORA_PRIMARY=1\nHERMES_AURORA_CP_TOKEN=root-token\n')
+    path = profile / relative
+    bridge = load('pg_bridge')
+    assert bridge.ledger_config(path, schema) == ('http://127.0.0.1:1', 'root-token')
+    def forbidden_sqlite(*args, **kwargs):
+        pytest.fail('named live profile must never open SQLite')
+    monkeypatch.setattr(sqlite3, 'connect', forbidden_sqlite)
+    connection = bridge.open_ledger_pg(path, schema)
+    assert connection is not None
+    with pytest.raises(sqlite3.OperationalError):
+        connection.execute('SELECT 1')
+    assert not path.exists()
+    assert not profile.exists()
+
+
+@pytest.mark.parametrize('primary', [None, '0'])
+def test_named_profile_missing_primary_refuses_instead_of_sqlite(tmp_path, monkeypatch, primary):
+    monkeypatch.setenv('HERMES_HOME', str(tmp_path))
+    monkeypatch.delenv('HERMES_AURORA_STORES', raising=False)
+    if primary is None:
+        monkeypatch.delenv('HERMES_AURORA_PRIMARY', raising=False)
+    else:
+        monkeypatch.setenv('HERMES_AURORA_PRIMARY', primary)
+    path = tmp_path / 'profiles/example/compute-rentals/registry.db'
+    with pytest.raises(sqlite3.OperationalError, match='SQLite fallback refused'):
+        load('ownership').OwnershipStore(path)
+    assert not path.exists()

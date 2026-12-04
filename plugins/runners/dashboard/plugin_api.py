@@ -198,7 +198,10 @@ def enrollment(request: Request = None):
     if not profile or backend.config['owner_profile'] != profile:
         raise HTTPException(403, 'owner_profile_mismatch')
     enabled = backend.config['features']['repair_sessions'] and optional_principal(request) is not None
-    refresh = getattr(backend, 'supports_refresh', lambda: True)()
+    try:
+        refresh = getattr(backend, 'supports_refresh', lambda: True)()
+    except (ValueError, RuntimeError, OSError, sqlite3.Error, ImportError):
+        raise HTTPException(503, 'configuration_unavailable') from None
     capabilities = ['inventory', 'inspect'] + (['refresh'] if refresh else [])
     if enabled:
         capabilities += (['verify'] if refresh else []) + ['maintenance']
