@@ -156,10 +156,12 @@ def test_real_cp_backfill_dry_run_commit_retry(local_cp, store_name, monkeypatch
     path = local_cp / relative
     identity = uuid.uuid4().hex
     if store_name == 'value':
-        monkeypatch.setenv('HERMES_AURORA_VALUE', '0')
-        legacy = ValueStore(path)
+        # Seed via an explicitly nonlive fixture, not a removed live opt-out.
+        seed = local_cp / 'seed.sqlite'
+        legacy = ValueStore(seed)
         legacy.set_meta(identity, 'original')
-        monkeypatch.setenv('HERMES_AURORA_VALUE', '1')
+        path.parent.mkdir(parents=True, exist_ok=True)
+        seed.replace(path)
         table, key_sql, key = 'value_meta', 'key=?', (identity,)
     elif store_name == 'selection':
         with sqlite3.connect(path) as db:

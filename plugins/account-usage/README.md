@@ -11,10 +11,10 @@ tombstones retain the existing no-ABA semantics. The three-part selection key
 still includes the authoritative profile/session/provider ownership binding.
 
 Configuration resolves process environment, `aurora-cp.env`, then `.env`;
-`HERMES_AURORA_PRIMARY=1` or `HERMES_AURORA_STORES=1` selects CP.
-`HERMES_AURORA_ACCOUNT_USAGE=0` is an explicit operator opt-out. The adapter
-loads shared source from `throughput/sqlite_cp.py` and `user-steps/pg_bridge.py`;
-neither other plugin needs to be enabled. Forecast's JSONL history is unchanged.
+live paths always select CP, irrespective of legacy primary/feature flags.
+There is no live SQLite runtime fallback or opt-out. The adapter loads shared
+source from `throughput/sqlite_cp.py` and `throughput/pg_bridge.py`; throughput
+need not be enabled. Forecast's JSONL history is unchanged.
 
 Backfill, committed key/count readback, the 24-hour no-write window and 14-day
 quarantine are described in the throughput README. Historical pacing samples
