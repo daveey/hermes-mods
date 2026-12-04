@@ -36,8 +36,12 @@ SQLite and its sidecars into a dated quarantine directory; retain it 14 days.
 The tool does not move or delete files. It reads source bytes into a private
 DB + WAL snapshot and opens SQLite only on that copy, leaving the original
 DB/WAL/SHM footprint unchanged. Source identity, timestamps, and hashes must
-stay stable while copying; concurrent writes fail closed before destination
-inserts. Quiesce a busy writer and retry rather than ignoring its WAL.
+stay stable through copying AND the destination transaction; a changed source
+rolls back before commit. Retry a busy source during an online quiet window;
+never stop gateway services or ignore a WAL. A new legacy event targeting an
+already-divergent CP item is a causal conflict, not successful parity: the whole
+backfill fails closed before inserting it. Preserve the original archive for
+reconciliation; never append stale deltas to a newer CP override.
 `series.sqlite` retirement additionally
 requires checking retained-window coverage against CP `aux_throughput_minutes`;
 its older expired samples need not be present in an actively pruned series.

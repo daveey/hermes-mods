@@ -75,6 +75,35 @@ def frozen_source(path):
             yield db
 
 
+def _value_catchup_guard(db, pg):
+    """Never append legacy deltas to a divergent, already-authoritative CP item.
+
+    INSERT DO NOTHING preserves individual keys, not causal item/event lineage.
+    A legacy override between prefill and activation can otherwise add its delta
+    to a newer CP override. Refuse that catch-up atomically; keep the original
+    SQLite archive for reconciliation instead of reporting false parity.
+    """
+    events = db.execute('SELECT event_id,item_id FROM value_events').fetchall()
+    existing_events = set()
+    for i in range(0, len(events), 500):
+        ids = [r[0] for r in events[i:i + 500]]
+        existing_events.update(r[0] for r in pg.execute(
+            'SELECT event_id FROM value_events WHERE event_id IN (' + ','.join('?' for _ in ids) + ')', ids))
+    affected = sorted({item for event, item in events if event not in existing_events})
+    columns = [r[1] for r in db.execute('PRAGMA table_info(value_items)')]
+    if not columns or any(not re.fullmatch('[A-Za-z_][A-Za-z_0-9]*', c) for c in columns):
+        raise ValueError('Invalid source value_items columns')
+    fields = ','.join('"' + c + '"' for c in columns)
+    for i in range(0, len(affected), 500):
+        ids = affected[i:i + 500]
+        query = 'SELECT ' + fields + ' FROM value_items WHERE item_id IN (' + ','.join('?' for _ in ids) + ')'
+        pos = columns.index('item_id')
+        local = {r[pos]: tuple(r) for r in db.execute(query, ids)}
+        for row in pg.execute(query, ids):
+            if local.get(row[pos]) != tuple(row):
+                raise RuntimeError('Value catch-up conflict: new legacy events target a divergent CP item')
+
+
 def migrate(path, store, pg, *, commit=False, source='default'):
     """Insert missing keys from one stable SQLite snapshot; return parity proof.
 
@@ -84,10 +113,15 @@ def migrate(path, store, pg, *, commit=False, source='default'):
     """
     tables = STORES[store][3]
     reports = {}
+    path = Path(path).resolve(strict=True)
+    files = [path.with_name(path.name + suffix) for suffix in ('', '-wal', '-journal')]
+    source_fence = [_fingerprint(p) for p in files]
     with frozen_source(path) as db:
         db.execute('BEGIN')
         pg.begin()
         try:
+            if store == 'value':
+                _value_catchup_guard(db, pg)
             for table, keys in tables.items():
                 columns = [r[1] for r in db.execute(f'PRAGMA table_info({table})')]
                 if not columns:
@@ -119,6 +153,8 @@ def migrate(path, store, pg, *, commit=False, source='default'):
                 reports[table] = dict(source_count=len(rows), destination_before=before,
                                       destination_after=after, matching_source_keys=len(local_keys & remote_keys),
                                       missing_keys=len(missing), extra_destination_keys=len(remote_keys - local_keys))
+            if [_fingerprint(p) for p in files] != source_fence:
+                raise RuntimeError('Source changed during destination transaction; retry during a quiet window')
             if commit:
                 pg.commit()
             else:
