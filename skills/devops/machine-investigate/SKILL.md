@@ -154,8 +154,8 @@ Put an owned-service ask on its owner card with the measured cost and exact acti
 
 Everything else: worktrees, repos, app data, logs, model/browser downloads, APFS snapshots, other users'
 files, launchd/systemd/cron changes (including a polling interval), untagged or still-owned processes, app
-restarts. Never delete the only copy of anything. Group the asks into ONE blocked card on this card's board
-(`kanban_block` on yourself with the list) rather than many.
+restarts. Never delete the only copy of anything. Group the asks into ONE human ask on this card's board
+(`kanban_ask_human` on yourself with the list) rather than many.
 
 ## Finish
 
@@ -164,4 +164,4 @@ restarts. Never delete the only copy of anything. Group the asks into ONE blocke
   numbers (load, RAM, free disk), what you fixed, what needs the user.
 - metadata: `{"machine": "...", "before": {...}, "after": {...}, "fixed": [...], "asks": [...], "five_whys": [...]}`.
 
-If something needs the user, block instead of completing, with the asks; the panel shows "Needs you".
+If something needs the user, ask via `kanban_ask_human` instead of completing, with the asks; the panel shows "Needs you".
