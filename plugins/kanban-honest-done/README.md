@@ -37,11 +37,20 @@ later completion gates. Restore its evidence without discarding live vetoes;
 missing consent storage alone remains the normal empty initial state.
 
 Known evidence limits are fail-closed, not waivers: a creator-only follow-up with
-no dependency edge, supervisor-only delivery evidence, or a scoped origin requiring
-an authenticated notification binding cannot be established by this endpoint.
-Use verifiable dependency/comment evidence where appropriate; scoped-origin cards
-remain held until an authoritative scoped-binding reader is available. Never
-remove an acceptance obligation or truthful origin to make a refusal disappear.
+no dependency edge and supervisor-only delivery evidence remain unsupported.
+Profile-qualified exact-owner origins (`origin @session:work/session-example`)
+are verified through fresh CP session detail and the read-only notice-scope GET.
+The returned exact SID and profile must match; session-prefix matches do not count.
+This establishes eligibility for the CP owner-addressed completion route, not
+receipt of a future notice. Reads never enroll, materialize, or acknowledge notices.
+The existing bare-owner route is unchanged.
+
+Gateway-qualified origins and additional non-owner origins remain refused because
+CP currently provides no authoritative gateway/subscription binding for them.
+Session status metadata (including a default `hub` identity), publication markers,
+card metadata and worker SENT assertions are not notification authority. An
+unavailable or malformed CP scope remains a refusal; no SQLite fallback is used.
+Never remove an acceptance obligation or truthful origin to make a refusal disappear.
 
 The sidebar requires a complete reverse/creator graph to prove no follow-up exists.
 CP does not expose that graph, so Aurora returns `False` (unknown, no amber flag),

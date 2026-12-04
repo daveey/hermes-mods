@@ -35,7 +35,20 @@ def remote(monkeypatch, tmp_path):
                    dependencies=[OWN], comments=[], events=[]),
     }
     calls = []
+    sessions = {}
+    scopes = {}
+    data['_sessions'] = sessions
+    data['_scopes'] = scopes
     class Client:
+        def _request(self, method, path, *, query=None):
+            assert method == 'GET'
+            calls.append((path, query))
+            sid = path.split('/')[3]
+            result = scopes[sid] if path.endswith('/notices') else sessions[sid]
+            if isinstance(result, Exception):
+                raise result
+            return copy.deepcopy(result)
+
         def get_card(self, tid):
             calls.append(tid)
             result = data[tid]
@@ -351,3 +364,126 @@ def test_exhausted_timeout_includes_cause_hint(remote, monkeypatch):
     msg = str(exc_info.value)
     assert msg.startswith(reader.REFUSAL)
     assert 'timed out' in msg
+
+
+def profile_origin(remote):
+    data, _ = remote
+    data[OWN]['card']['body'] = 'Origin @session:work/origin-chat'
+    data['_sessions']['origin-chat'] = dict(session=dict(id='origin-chat', profile_name='work'))
+    data['_scopes']['origin-chat'] = dict(session_id='origin-chat', profile_name='work',
+                                         notices=[], has_more=False, next_delivery_id=0)
+    return data
+
+
+def test_profile_scoped_owner_verified_by_cp_notice_scope(remote):
+    profile_origin(remote)
+    assert plugin.classify('kanban_complete', dict(summary='All verified.'), OWN) is None
+    _, calls = remote
+    assert calls[-1] == ('/v1/sessions/origin-chat/notices',
+                         dict(profile_name='work', include_lineage='false', limit=1))
+
+
+@pytest.mark.parametrize('defect', ['prefix', 'profile', 'notice_profile', 'notice_session',
+                                   'missing_notices', 'unavailable', 'nonowner', 'gateway',
+                                   'metadata_only'])
+def test_scoped_origin_missing_or_wrong_authority_remains_refused(remote, defect):
+    data = profile_origin(remote)
+    session = data['_sessions']['origin-chat']['session']
+    scope = data['_scopes']['origin-chat']
+    if defect == 'prefix':
+        session['id'] += '-other'
+    elif defect == 'profile':
+        session['profile_name'] = 'other'
+    elif defect == 'notice_profile':
+        scope['profile_name'] = 'other'
+    elif defect == 'notice_session':
+        scope['session_id'] = 'other-session'
+    elif defect == 'missing_notices':
+        del scope['notices']
+    elif defect == 'unavailable':
+        data['_scopes']['origin-chat'] = RuntimeError('offline')
+    elif defect == 'nonowner':
+        data[OWN]['card']['owning_session_id'] = 'another-owner'
+    elif defect == 'gateway':
+        data[OWN]['card']['body'] = 'Origin @session:work@hub/origin-chat'
+        session['metadata'] = {'outcome': {'status': {'identity':
+                               dict(gateway='hub', profile='work', session_id='origin-chat')}}}
+    elif defect == 'metadata_only':
+        data['_sessions'].clear()
+        data[OWN]['card']['metadata'] = dict(notification_targets=[dict(
+            gateway='', profile='work', session='origin-chat')])
+    assert plugin.classify('kanban_complete', dict(summary='All verified.'), OWN)
+
+
+def test_scoped_origin_checks_stay_fresh_and_do_not_bypass_acceptance(remote):
+    data = profile_origin(remote)
+    assert plugin.classify('kanban_complete', dict(summary='All verified.'), OWN) is None
+    assert plugin.classify('kanban_complete', dict(summary='The live check was not run.'), OWN)
+    data['_scopes']['origin-chat'] = RuntimeError('scope lost')
+    assert plugin.classify('kanban_complete', dict(summary='All verified.'), OWN)
+
+
+def test_profile_scope_and_actual_target_comment_delivery_compose(remote):
+    data = profile_origin(remote)
+    data[NEXT]['dependencies'] = []
+    summary = f'All verified. Posted on {NEXT}.'
+    assert plugin.classify('kanban_complete', dict(summary=summary), OWN)
+    data[NEXT]['comments'] = [dict(body='Actual CP comment', created_at='2026-06-01T00:00:00+00:00')]
+    assert plugin.classify('kanban_complete', dict(summary=summary), OWN) is None
+
+
+def test_scoped_origin_does_not_remove_consent_veto(remote):
+    profile_origin(remote)
+    args = dict(task_id=NEXT, body='relay')
+    plugin.consent_mod.record('kanban_comment', args,
+        'BLOCKED: The user has NOT consented. Silence is not consent.', 'origin-chat')
+    assert plugin.classify_consent('kanban_comment', args, 'worker', OWN)
+    plugin.consent_mod.clear('origin-chat')
+
+
+@pytest.mark.parametrize('adapter', ['stdlib', 'core'])
+def test_profile_scope_adapters_use_authenticated_read_only_http(remote, monkeypatch, adapter):
+    import threading
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    from urllib.parse import urlparse, parse_qs
+    data = profile_origin(remote)
+    reader = core._sibling('aurora')
+    requests = []
+    core_client = (pytest.importorskip('hermes_cli.aurora_kanban').AuroraKanbanClient
+                   if adapter == 'core' else None)
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            path = urlparse(self.path)
+            assert self.headers['Authorization'] == 'Bearer test-notice-token'
+            requests.append((self.command, path.path, parse_qs(path.query)))
+            payload = (data[OWN] if path.path.startswith('/v1/cards/') else
+                       data['_scopes']['origin-chat'] if path.path.endswith('/notices') else
+                       data['_sessions']['origin-chat'])
+            self.send_response(200)
+            self.send_header('Content-Type', 'application/json')
+            self.end_headers()
+            self.wfile.write(json.dumps(payload).encode())
+
+        def log_message(self, format, *args):
+            pass
+
+    server = HTTPServer(('127.0.0.1', 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        helper = reader._load_helper_vars(HERE.parent / 'aurora_cp.py')
+        cli = reader._CpCardClient(helper, f'http://127.0.0.1:{server.server_port}',
+                                   'test-notice-token', timeout=1)
+        if core_client is not None:
+            cli = core_client(f'http://127.0.0.1:{server.server_port}',
+                              api_token='test-notice-token', timeout_s=1)
+        monkeypatch.setattr(reader, 'client', lambda: cli)
+        assert plugin.classify('kanban_complete', dict(summary='All verified.'), OWN) is None
+        assert [r[1] for r in requests] == [f'/v1/cards/{OWN}',
+            '/v1/sessions/origin-chat', '/v1/sessions/origin-chat/notices']
+        assert requests[-1][2] == dict(profile_name=['work'], include_lineage=['false'], limit=['1'])
+    finally:
+        server.shutdown()
+        thread.join(timeout=2)
+        server.server_close()

@@ -1,8 +1,9 @@
 """Fresh Aurora reads for enforcement; unknown is a refusal, not missing SQLite.
 
 The CP detail endpoint returns all comments, events and outgoing dependencies.
-It does not expose the complete reverse/creator graph or scoped notification
-receipts. Do not manufacture that evidence from owning_session_id or local DBs.
+The session/notice endpoints can verify an exact owner's profile-scoped route,
+not gateway ownership or arbitrary additional subscribers. Never infer those
+from metadata, publication markers, owning_session_id alone, or local DBs.
 """
 from datetime import datetime
 import math
@@ -10,6 +11,7 @@ import os
 import socket
 import time
 import urllib.error
+from urllib.parse import quote
 
 TRUTH = {'1', 'true', 'yes', 'on'}
 DEFAULT_TIMEOUT_S = 10.0
@@ -94,6 +96,10 @@ class _CpCardClient:
 
     def get_card(self, task_id: str):
         return self._cp["get_card"](self._base_url, self._token, task_id, timeout=self._timeout)
+
+    def _request(self, method, path, *, query=None):
+        return self._cp['request_json'](self._base_url, self._token, method, path,
+                                        params=query, timeout=self._timeout)
 
 
 def _load_helper_vars(path):
@@ -236,6 +242,44 @@ def related(left_id, left, right_id, right):
     return right_id in left['dependencies'] or left_id in right['dependencies']
 
 
+def profile_owner_reached(owner, profile, sid):
+    """Verify routing eligibility, not delivery of a future completion.
+
+    CP emits completion events to the current owner. Its read-only notice GET
+    verifies the exact session/profile before returning an inbox, even when
+    empty. It does NOT enroll a receiver or materialize/acknowledge anything.
+    Do not treat session metadata's status.identity gateway as route authority.
+    Non-owner subscriptions and cross-gateway routes need other evidence.
+    """
+    if not profile or sid != owner:
+        return False
+    cli = client()
+    path = '/v1/sessions/' + quote(sid, safe='')
+
+    def get(path, params=None):
+        for attempt in range(len(DETAIL_RETRY_BACKOFFS_S) + 1):
+            try:
+                return cli._request('GET', path, query=params)
+            except Exception as exc:
+                if attempt < len(DETAIL_RETRY_BACKOFFS_S) and _is_transient_error(exc):
+                    time.sleep(DETAIL_RETRY_BACKOFFS_S[attempt])
+                    continue
+                raise Unavailable(REFUSAL + _cause_hint(exc)) from exc
+
+    raw = get(path)
+    session = raw.get('session') if isinstance(raw, dict) else None
+    # The session detail API supports unique prefixes: success is not exact ID proof.
+    if not isinstance(session, dict) or (session.get('id'), session.get('profile_name')) != (sid, profile):
+        return False
+    scope = get(path + '/notices', dict(profile_name=profile, include_lineage='false', limit=1))
+    return (isinstance(scope, dict)
+            and (scope.get('session_id'), scope.get('profile_name')) == (sid, profile)
+            and isinstance(scope.get('notices'), list)
+            and type(scope.get('has_more')) is bool
+            and type(scope.get('next_delivery_id')) is int
+            and scope['next_delivery_id'] >= 0)
+
+
 def check_handoff(core, task_id, summary, metadata, title=None, receipt_hits=()):
     try:
         raw = detail(task_id)
@@ -280,10 +324,18 @@ def check_handoff(core, task_id, summary, metadata, title=None, receipt_hits=())
             return why
         text = '\n'.join([card['body'] or ''] + [c['body'] for c in raw['comments']])
         wanted = core.origin_refs(text)
-        # A bare owning SID is supported. Scoped refs need authenticated scoped
-        # binding evidence not supplied by this API; hold rather than infer scope.
-        if any(gw or profile or sid != card['owning_session_id'] for gw, profile, sid in wanted):
-            return REFUSAL + ' Scoped origin notification binding cannot be verified by this endpoint.'
+        checked = set()
+        for gw, profile, sid in wanted:
+            if not gw and not profile and sid == card['owning_session_id']:
+                continue  # Existing unqualified owner routing.
+            if gw or sid != card['owning_session_id']:
+                return REFUSAL + ' Scoped origin notification binding has no authoritative CP route evidence.'
+            if profile not in checked:
+                if len(checked) >= 8:
+                    raise Unavailable(REFUSAL + ' Origin scope evidence read budget reached.')
+                if not profile_owner_reached(card['owning_session_id'], profile, sid):
+                    return REFUSAL + ' Scoped origin notification binding is not verified by CP session/notice scope.'
+                checked.add(profile)
         return None
     except Unavailable as exc:
         return str(exc) or REFUSAL
