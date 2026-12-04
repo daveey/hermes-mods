@@ -305,7 +305,7 @@ def test_value_series_rolling_rate_cum_and_efficiency(tmp_path):
     assert len(chip["spark"]) == 15
 
 
-def test_value_api_and_cli(tmp_path, monkeypatch):
+def test_value_api_and_cli(tmp_path, monkeypatch, local_api_stores):
     fastapi = pytest.importorskip("fastapi")
     from fastapi import FastAPI
     from fastapi.testclient import TestClient
@@ -316,6 +316,7 @@ def test_value_api_and_cli(tmp_path, monkeypatch):
     spec = importlib.util.spec_from_file_location("throughput_value_api_test", api_path)
     api = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(api)
+    local_api_stores(api.pkg())
 
     app = FastAPI()
     app.include_router(api.router, prefix="/api/plugins/throughput")
@@ -347,7 +348,7 @@ def test_value_api_and_cli(tmp_path, monkeypatch):
     assert cli.handler_value(types.SimpleNamespace(value_cmd="override", item_id="t_abc", score=5.0, reason=["calibrated"])) == 0
 
 
-def test_value_item_detail_with_linked_cards_and_route(tmp_path, monkeypatch):
+def test_value_item_detail_with_linked_cards_and_route(tmp_path, monkeypatch, local_api_stores):
     fastapi = pytest.importorskip("fastapi")
     from fastapi import FastAPI
     from fastapi.testclient import TestClient
@@ -382,6 +383,7 @@ def test_value_item_detail_with_linked_cards_and_route(tmp_path, monkeypatch):
     spec = importlib.util.spec_from_file_location("throughput_value_item_api_test", api_path)
     api = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(api)
+    local_api_stores(api.pkg())
 
     app = FastAPI()
     app.include_router(api.router, prefix="/api/plugins/throughput")

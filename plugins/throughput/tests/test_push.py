@@ -11,10 +11,11 @@ MINUTE = 1_800_000_000
 
 
 @pytest.fixture
-def api():
+def api(local_api_stores):
     spec = importlib.util.spec_from_file_location("throughput_push_api_under_test", API)
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
+    local_api_stores(mod.pkg())
     return mod
 
 

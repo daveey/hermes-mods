@@ -56,11 +56,12 @@ def test_nothing_busy_is_no_payload(tmp_path):
 
 
 @pytest.fixture
-def api():
+def api(local_api_stores):
     pytest.importorskip("fastapi")
     spec = importlib.util.spec_from_file_location("throughput_api_cp_under_test", API)
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
+    local_api_stores(mod.pkg())
     return mod
 
 

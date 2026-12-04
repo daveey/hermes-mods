@@ -551,7 +551,7 @@ def test_fleet_limit_preserves_v1_keys_and_adds_concurrency_guidance(tmp_path):
     assert CG.guidance_path(tmp_path).is_file()
 
 
-def test_api_endpoints_and_cli_expose_product_split_and_concurrency_guidance(tmp_path, monkeypatch):
+def test_api_endpoints_and_cli_expose_product_split_and_concurrency_guidance(tmp_path, monkeypatch, local_api_stores):
     pytest.importorskip("fastapi")
     from fastapi import FastAPI
     from fastapi.testclient import TestClient
@@ -582,6 +582,7 @@ def test_api_endpoints_and_cli_expose_product_split_and_concurrency_guidance(tmp
     spec = importlib.util.spec_from_file_location("throughput_net_val_api_test", api_path)
     api = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(api)
+    local_api_stores(api.pkg())
     # Prevent background sampler thread from racing with the read-only API assertion.
     sampler_mod, _ = api._services()
     monkeypatch.setattr(sampler_mod, "start", lambda *a, **k: None)

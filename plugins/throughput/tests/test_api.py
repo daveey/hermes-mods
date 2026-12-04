@@ -11,10 +11,11 @@ API = Path(__file__).resolve().parents[1] / "dashboard" / "plugin_api.py"
 
 
 @pytest.fixture
-def api(monkeypatch):
+def api(local_api_stores):
     spec = importlib.util.spec_from_file_location("throughput_api_under_test", API)
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
+    local_api_stores(mod.pkg())
     return mod
 
 

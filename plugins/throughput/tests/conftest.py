@@ -31,3 +31,21 @@ def _no_real_hub_link(tmp_path, monkeypatch):
     # Core's active_card_runs() is this machine's live count. Without this, Gate.start_gate takes the slot-gate
     # path (token_slots) instead of the rate-rule tests' token_throttle / None.
     monkeypatch.setattr(slotgate, "active_runs", lambda: None)
+
+
+@pytest.fixture
+def local_api_stores(monkeypatch):
+    """UI/business tests use explicit nonlive paths, never a live backend opt-out.
+
+    Storage admission and CP failure tests deliberately do not request this fixture.
+    Patch path constructors (not routing or connection functions), preserving the
+    actual Store/ValueStore implementations and all API business behavior.
+    """
+    import importlib
+    def install(package):
+        sampler = importlib.import_module(package.__name__ + '.sampler')
+        values = importlib.import_module(package.__name__ + '.value_store')
+        monkeypatch.setattr(sampler, 'series_path', lambda root: Path(root) / 'cache/throughput/fixture-series.sqlite')
+        monkeypatch.setattr(values, 'value_path', lambda root: Path(root) / 'cache/throughput/fixture-value.sqlite')
+    install(sys.modules[NAME])
+    return install
