@@ -315,3 +315,39 @@ def test_missing_kind_and_unknown_body_kind_are_unavailable(remote):
         data[OWN]['events'] = [event]
         with pytest.raises(reader.Unavailable):
             reader.task_with_body_time(OWN)
+
+
+def test_transient_timeout_retries_and_succeeds(remote, monkeypatch):
+    data, _ = remote
+    reader = core._sibling('aurora')
+    real_client = reader.client()
+    calls = {'n': 0}
+
+    class _FlakyClient:
+        def get_card(self, tid):
+            calls['n'] += 1
+            if calls['n'] == 1:
+                raise TimeoutError('The read operation timed out')
+            return real_client.get_card(tid)
+
+    monkeypatch.setattr(reader, 'client', lambda: _FlakyClient())
+    monkeypatch.setattr(reader.time, 'sleep', lambda _s: None)
+    raw = reader.detail(OWN)
+    assert raw['card']['id'] == OWN
+    assert calls['n'] == 2
+
+
+def test_exhausted_timeout_includes_cause_hint(remote, monkeypatch):
+    reader = core._sibling('aurora')
+
+    class _AlwaysTimeoutClient:
+        def get_card(self, tid):
+            raise TimeoutError('The read operation timed out')
+
+    monkeypatch.setattr(reader, 'client', lambda: _AlwaysTimeoutClient())
+    monkeypatch.setattr(reader.time, 'sleep', lambda _s: None)
+    with pytest.raises(reader.Unavailable) as exc_info:
+        reader.detail(OWN)
+    msg = str(exc_info.value)
+    assert msg.startswith(reader.REFUSAL)
+    assert 'timed out' in msg

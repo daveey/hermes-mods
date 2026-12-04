@@ -5,11 +5,16 @@ It does not expose the complete reverse/creator graph or scoped notification
 receipts. Do not manufacture that evidence from owning_session_id or local DBs.
 """
 from datetime import datetime
-import os
 import math
+import os
+import socket
 import time
+import urllib.error
 
 TRUTH = {'1', 'true', 'yes', 'on'}
+DEFAULT_TIMEOUT_S = 10.0
+DETAIL_RETRY_BACKOFFS_S = (0.5, 1.5)
+TRANSIENT_HTTP_STATUSES = frozenset({429, 502, 503, 504})
 REFUSAL = ('[kanban-honest-done] Refused: authoritative Aurora evidence is unavailable or '
            'unsupported for this check. No stale SQLite fallback was used. Restore the '
            'control-plane reader/evidence and retry; do not weaken consent or acceptance.')
@@ -17,6 +22,47 @@ REFUSAL = ('[kanban-honest-done] Refused: authoritative Aurora evidence is unava
 
 class Unavailable(RuntimeError):
     pass
+
+
+def _configured_timeout_s() -> float:
+    raw = str(os.environ.get('HERMES_HONEST_DONE_AURORA_TIMEOUT_S', '')).strip()
+    if raw:
+        try:
+            val = float(raw)
+            if math.isfinite(val) and 1.0 <= val <= 30.0:
+                return val
+        except ValueError:
+            pass
+    return DEFAULT_TIMEOUT_S
+
+
+def _is_transient_error(exc: BaseException) -> bool:
+    if isinstance(exc, (TimeoutError, socket.timeout, ConnectionError)):
+        return True
+    if isinstance(exc, urllib.error.HTTPError):
+        return int(getattr(exc, 'code', 0) or 0) in TRANSIENT_HTTP_STATUSES
+    if isinstance(exc, urllib.error.URLError):
+        return True
+    status = getattr(exc, 'status', None)
+    if isinstance(status, int) and status in TRANSIENT_HTTP_STATUSES:
+        return True
+    msg = str(exc).lower()
+    if 'timed out' in msg or 'timeout' in msg or 'temporarily unavailable' in msg:
+        return True
+    return False
+
+
+def _cause_hint(exc: BaseException) -> str:
+    if isinstance(exc, (TimeoutError, socket.timeout)) or 'timed out' in str(exc).lower():
+        return ' (cause: control-plane read timed out)'
+    if isinstance(exc, urllib.error.HTTPError):
+        return f' (cause: HTTP {exc.code})'
+    status = getattr(exc, 'status', None)
+    if isinstance(status, int):
+        return f' (cause: HTTP {status})'
+    if isinstance(exc, (urllib.error.URLError, ConnectionError)):
+        return ' (cause: control-plane transport error)'
+    return ''
 
 
 def enabled(env=None):
@@ -78,10 +124,11 @@ def _load_helper_vars(path):
 
 
 def client():
+    timeout_s = _configured_timeout_s()
     try:
         from hermes_cli.aurora_kanban import AuroraKanbanClient
         # get_card is uncached outside core's explicitly scoped poller reads.
-        return AuroraKanbanClient(timeout_s=3)
+        return AuroraKanbanClient(timeout_s=timeout_s)
     except ImportError:
         from pathlib import Path
         cp_path = Path(__file__).resolve().parents[1] / "aurora_cp.py"
@@ -90,12 +137,27 @@ def client():
         cfg = cp_mod["config"](home, enable_keys=("HERMES_AURORA_KANBAN", "HERMES_AURORA_PRIMARY"))
         if cfg is None:
             raise Unavailable("Aurora control plane is not configured")
-        return _CpCardClient(cp_mod, cfg[0], cfg[1], timeout=3.0)
+        return _CpCardClient(cp_mod, cfg[0], cfg[1], timeout=timeout_s)
 
 
 def detail(task_id):
     try:
-        raw = client().get_card(task_id)
+        cli = client()
+        last_exc = None
+        raw = None
+        for attempt in range(len(DETAIL_RETRY_BACKOFFS_S) + 1):
+            try:
+                raw = cli.get_card(task_id)
+                last_exc = None
+                break
+            except Exception as exc:
+                last_exc = exc
+                if attempt < len(DETAIL_RETRY_BACKOFFS_S) and _is_transient_error(exc):
+                    time.sleep(DETAIL_RETRY_BACKOFFS_S[attempt])
+                    continue
+                raise
+        if last_exc is not None:
+            raise last_exc
         card = raw['card']
         if not isinstance(card, dict) or card.get('id') != task_id:
             raise ValueError('wrong card')
@@ -120,7 +182,7 @@ def detail(task_id):
                 raise ValueError('unknown body event')
         return raw
     except Exception as exc:
-        raise Unavailable(REFUSAL) from exc
+        raise Unavailable(REFUSAL + _cause_hint(exc)) from exc
 
 
 def timestamp(value):
@@ -223,8 +285,8 @@ def check_handoff(core, task_id, summary, metadata, title=None, receipt_hits=())
         if any(gw or profile or sid != card['owning_session_id'] for gw, profile, sid in wanted):
             return REFUSAL + ' Scoped origin notification binding cannot be verified by this endpoint.'
         return None
-    except Unavailable:
-        return REFUSAL
+    except Unavailable as exc:
+        return str(exc) or REFUSAL
     except Exception:
         return REFUSAL
 
@@ -233,6 +295,8 @@ def check_review(core, task_id, summary, metadata):
     try:
         raw = detail(task_id)
         return core._thresholds_mod().check_thresholds(task_id, summary, metadata, raw['card']['body'] or '')
+    except Unavailable as exc:
+        return str(exc) or REFUSAL
     except Exception:
         return REFUSAL
 

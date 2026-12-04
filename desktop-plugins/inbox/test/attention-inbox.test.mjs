@@ -1566,6 +1566,49 @@ test('Per-card Vetting Badge in AttentionCardDetail renders inline context and e
   assert.equal(slot(tree, 'card-vetting-badge').length, 1)
   assert.equal(text(slot(tree, 'card-vetting-passes')[0]), 'Auto-vetted 1×')
   assert.equal(text(slot(tree, 'card-vetting-category')[0]), 'spend approval')
+
+  // Case C: failed / interrupted vetter run (e.g. worker shutdown) must NOT render Auto-vetted 1×
+  const askFailedRun = {
+    ask_id: 'ask-vet-failed',
+    card_id: 'c_failed_vet',
+    session_id: 'project_inbox_babybear',
+    title: 'BB-212 card with interrupted vetter pass'
+  }
+  const [entryFailed] = m.buildAttentionItems({ asks: [askFailedRun] })
+  const failedInfo = m.extractCardVettingInfo(entryFailed, [
+    {
+      run_id: 'vr-shutdown',
+      pass_number: 1,
+      status: 'failed',
+      outcome: 'failed',
+      action_taken: 'none',
+      rationale: 'Vetter batch interrupted by worker shutdown'
+    }
+  ])
+  assert.equal(failedInfo, null)
+
+  // Case D: mixed failed + completed runs only count completed passes
+  const mixedInfo = m.extractCardVettingInfo(entryFailed, [
+    {
+      run_id: 'vr-shutdown-2',
+      pass_number: 2,
+      status: 'failed',
+      outcome: 'failed',
+      action_taken: 'none',
+      rationale: 'Vetter batch interrupted by worker shutdown'
+    },
+    {
+      run_id: 'vr-ok-1',
+      pass_number: 1,
+      status: 'done',
+      outcome: 'escalated',
+      action_taken: 'escalated',
+      escalation_category: 'human_decision',
+      rationale: 'Genuine decision needed'
+    }
+  ])
+  assert.equal(mixedInfo.passes, 1)
+  assert.equal(mixedInfo.whyNotDecided, 'Genuine decision needed')
   store.dispose()
 })
 
