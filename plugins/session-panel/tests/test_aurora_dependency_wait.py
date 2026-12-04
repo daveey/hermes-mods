@@ -86,3 +86,16 @@ def test_foreign_owner_aurora_parent_is_not_equated():
 def test_revision_deterministic():
     assert reduce(aurora_bundle())['revision'] == reduce(aurora_bundle())['revision']
     assert reduce(aurora_bundle())['revision'] != reduce(aurora_bundle('scheduled'))['revision']
+
+
+def test_cross_session_aurora_red_dependency_surfaces_your_check():
+    b = aurora_bundle('blocked')
+    b['cards']['t_parent01']['detail']['task'].update({
+        'block_kind': 'human',
+        'red': True,
+        'owning_session_id': 'project_inbox_hermes',
+    })
+    m = reduce(b)
+    section, r = row(m, 't_child01')
+    assert section == 'waiting'
+    assert r['detail'].startswith('waiting on: Live measurement (your check)'), r['detail']

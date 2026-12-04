@@ -258,3 +258,60 @@ def test_wait_summary_real_timer_deferred_last_known_leaf_and_root_collapse():
     assert ws3['kind'] == 'PR'
     assert ws3['label'] == 'PR #755'
     assert ws3['eta_at'] is None
+
+
+def test_cross_session_dependency_progress_updates_momentum_last_progress_at():
+    b = _bundle(
+        [{
+            'id': 't_child_wait',
+            'title': 'Roll pinned daemon',
+            'status': 'blocked',
+            'block_kind': 'dependency',
+            'unmet_dependencies': 1,
+            'blocked_at': NOW - 12600,
+        }],
+        done=[{'id': 't_done_old', 'title': 'Older step', 'status': 'done', 'completed_at': NOW - 10800}],
+        cards={
+            't_child_wait': {
+                'board': 'default',
+                'detail': {
+                    'source': 'aurora',
+                    'task': {'id': 't_child_wait', 'status': 'blocked', 'block_kind': 'dependency'},
+                    'links': {'parents': ['t_dep_run'], 'children': []},
+                    'events': [],
+                },
+            },
+            't_dep_run': {
+                'board': 'default',
+                'detail': {
+                    'source': 'aurora',
+                    'task': {
+                        'id': 't_dep_run',
+                        'title': 'worker-scaler: breaker open',
+                        'status': 'running',
+                        'current_run_started_at': NOW - 90,
+                        'activity_at': NOW - 30,
+                    },
+                    'links': {'parents': [], 'children': ['t_child_wait']},
+                    'runs': [{'id': 'r1', 'started_at': NOW - 600, 'ended_at': NOW - 400}],
+                    'events': [],
+                },
+            },
+        },
+    )
+    m = model.reduce_panel(b, now=NOW, wire=True)
+    ph = model.panel_health(b, m)
+    assert ph['momentum']['last_progress_at'] == NOW - 30
+
+    # When upstream dependency escalates to human (red=True), blocked_at becomes the latest progress
+    b['cards']['t_dep_run']['detail']['task'] = {
+        'id': 't_dep_run',
+        'title': 'worker-scaler: breaker open',
+        'status': 'blocked',
+        'block_kind': 'human',
+        'red': True,
+        'blocked_at': NOW - 15,
+    }
+    m2 = model.reduce_panel(b, now=NOW, wire=True)
+    ph2 = model.panel_health(b, m2)
+    assert ph2['momentum']['last_progress_at'] == NOW - 15
