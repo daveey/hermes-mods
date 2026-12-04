@@ -55,6 +55,42 @@ export function fmtAgo(ms) {
 }
 const fmtK = (n) => (n == null ? '—' : n >= 1000 ? `${(n / 1000).toFixed(1)}k` : String(n))
 
+const isHubId = (id) => id === 'hermes-hub' || (id !== 'local' && /\bhub\b/i.test(String(id || '')))
+
+function pickHubConnectionId(list) {
+  const items = Array.isArray(list)
+    ? list.map((g) => (typeof g === 'string' ? { id: g } : g)).filter((g) => g && typeof g.id === 'string' && g.id.trim())
+    : []
+  const exact = items.find((g) => g.id === 'hermes-hub')
+  if (exact) return exact.id
+  const named = items.find(
+    (g) => g.kind !== 'local' && g.mode !== 'local' && g.id !== 'local' && /\bhub\b/i.test(`${g.id} ${g.label || ''} ${g.name || ''} ${g.host || ''}`)
+  )
+  return named ? named.id : null
+}
+
+export async function resolveFleetConnectionId(hostRef = host, win = globalThis.window) {
+  try {
+    const fromGws = pickHubConnectionId(hostRef?.state?.gateways?.get?.())
+    if (fromGws) return fromGws
+  } catch {}
+  try {
+    const conns = win?.hermesDesktop?.connections
+    if (Array.isArray(conns)) {
+      const hit = pickHubConnectionId(conns)
+      if (hit) return hit
+    } else if (Array.isArray(conns?.list)) {
+      const hit = pickHubConnectionId(conns.list)
+      if (hit) return hit
+    } else if (typeof conns?.list === 'function') {
+      const listed = await conns.list()
+      const hit = pickHubConnectionId(Array.isArray(listed) ? listed : listed?.connections)
+      if (hit) return hit
+    }
+  } catch {}
+  return null
+}
+
 // -- transport ------------------------------------------------------------------------------------------------------
 // One request per connection (the status is gateway-wide, not per profile). A failing connection backs off
 // (30 s, 60 s ... 5 min) and keeps its last answer, shown as stale.
@@ -84,6 +120,8 @@ export function createTransport(ctx, hostRef = host, clock = () => Date.now()) {
   async function connectionIds() {
     const routes = (await hostRef.profileRoutes?.()) || []
     const ids = [...new Set(routes.map((r) => r?.connectionId).filter((x) => typeof x === 'string' && x.trim()))]
+    const hubId = await resolveFleetConnectionId(hostRef)
+    if (hubId && !ids.includes(hubId)) ids.unshift(hubId)
     for (const k of conns.keys()) if (!ids.includes(k)) conns.delete(k)
     return ids
   }
@@ -127,12 +165,13 @@ export function createTransport(ctx, hostRef = host, clock = () => Date.now()) {
   return { poll, applyPush, refresh, view, conns }
 }
 
-// The connection to show: a configured one (freshest snapshot first), else whatever answered, else the error.
+// The connection to show: hermes-hub first when configured, else the freshest configured one, else whatever answered.
 export function pick(states, range, now = Date.now()) {
   const answered = states.filter((s) => s.body)
   const configured = answered.filter((s) => s.body.configured)
-    .sort((a, b) => (b.body.generated_at || 0) - (a.body.generated_at || 0))
-  const s = configured[0] || answered[0]
+    .sort((a, b) => Number(isHubId(b.id)) - Number(isHubId(a.id)) || (b.body.generated_at || 0) - (a.body.generated_at || 0))
+  const fallback = [...answered].sort((a, b) => Number(isHubId(b.id)) - Number(isHubId(a.id)))
+  const s = configured[0] || fallback[0]
   if (!s) {
     const err = states.find((x) => x.error)
     return { status: null, error: err ? err.error : null, range, connectionId: null }
