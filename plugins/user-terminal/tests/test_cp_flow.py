@@ -205,6 +205,11 @@ def test_controller_deferred_enrollment_and_direct_runner(live, monkeypatch):
         assert ut.read_status(job) == {'status':'ran','exit_code':0}
         assert len(processes)==1 and processes[0].returncode==0
         assert (job/'terminal-enrollment-confirmed.json').is_file()
+        controller.finish()
+        assert (job/'terminal-result-receipt.json').is_file()
+        assert service.sql(f"select count(*) from terminal_reconciliation_receipts where job_id='{job.name}'") == '1'
+        controller.finish()
+        assert service.sql(f"select count(*) from terminal_reconciliation_receipts where job_id='{job.name}'") == '1'
     finally:
         ut.withdraw_job(job,'test cleanup')
         server.join(10)
@@ -212,3 +217,85 @@ def test_controller_deferred_enrollment_and_direct_runner(live, monkeypatch):
             if p.poll() is None: p.kill(); p.wait()
         shutil.rmtree(endpoint)
 
+
+def test_generated_runner_identity_survives_watch_steps(live, monkeypatch):
+    home, service, job, sid, card, run, token = live
+    flow = stage(live)
+    settle(live)
+    flow.module('structural_enrollment').enroll_when_settled(job, home,
+        save=ut._completion_module().save, capture=ut._card_lifecycle_module().capture,
+        enroll=ut._terminal_reconcile_module().enroll)
+    cp = flow.module('cp_supervision')
+    import tempfile
+    import shutil
+    endpoint = Path(tempfile.mkdtemp(prefix='ut-', dir=os.environ['TMPDIR']))
+    expected = cp.identity(job)
+    ut._completion_module().save(job/'supervision.json', {'identity':expected,'endpoint':str(endpoint/'s')})
+    ready = threading.Event()
+    server = threading.Thread(target=cp.serve,args=(job,endpoint/'s',expected),kwargs={
+        'check':lambda:cp.policy_check(job,expected,capture=ut._card_lifecycle_module().capture,
+            reason=ut._card_lifecycle_module().reason,read_attachment=ut.read_attachment),
+        'ready':ready.set,'revoke':ut.withdraw_job,'interval':.05})
+    server.start()
+    process = None
+    try:
+        assert ready.wait(5)
+        process = subprocess.Popen(['/bin/bash',str(job/'runner.sh'),str(job)],
+            stdin=subprocess.PIPE,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,
+            env=cp.runner_environment())
+        deadline = time.time()+10
+        while not ut.runner_idents(job) and time.time()<deadline:
+            time.sleep(.05)
+        assert process.pid in ut.runner_idents(job)
+        assert not ut.is_legacy_job(job)
+        # A marker alone cannot turn a genuinely old body into the new protocol.
+        seen = {}
+        for _ in range(3):
+            assert ut.watch_once(job,seen) is None
+            assert process.poll() is None
+        result = ut.withdraw_job(job,'isolated identity test')
+        assert result['status']=='withdrawn'
+        process.wait(timeout=10)
+        assert ut.watch_once(job,seen)['status']=='withdrawn'
+    finally:
+        ut.withdraw_job(job,'test cleanup')
+        if process is not None:
+            if process.poll() is None: process.kill()
+            process.communicate(timeout=10)
+        server.join(10)
+        shutil.rmtree(endpoint)
+
+
+def test_deferred_launch_grace_keeps_lifetime_policy(live, monkeypatch):
+    home, service, job, sid, card, run, token = live
+    flow = stage(live)
+    meta = json.loads((job/'meta.json').read_text())
+    created = meta['created']
+    monkeypatch.setattr(ut.time,'time',lambda:created+ut.LAUNCH_GRACE_S+1)
+    assert ut.watch_once(job,{}) is None
+    ut._completion_module().save(job/'cp-open-attempt.json',{'started_at':ut.time.time()})
+    assert ut.watch_once(job,{}) is None
+    monkeypatch.setattr(ut.time,'time',lambda:created+2*ut.LAUNCH_GRACE_S+2)
+    assert ut.watch_once(job,{})['status']=='abandoned'
+
+
+def test_supervisor_expiry_posts_expired_closed(live, monkeypatch, tmp_path):
+    home, service, job, sid, card, run, token = live
+    flow = stage(live)
+    settle(live)
+    binding=flow.module('structural_enrollment').enroll_when_settled(job, home,
+        save=ut._completion_module().save, capture=ut._card_lifecycle_module().capture,
+        enroll=ut._terminal_reconcile_module().enroll)
+    cp=flow.module('cp_supervision')
+    meta=json.loads((job/'meta.json').read_text())
+    def check():
+        cp.policy_check(job,cp.identity(job),capture=ut._card_lifecycle_module().capture,
+            reason=ut._card_lifecycle_module().reason,read_attachment=ut.read_attachment,
+            now=meta['created']+meta['max_wait_minutes']*60+1)
+    import tempfile
+    with tempfile.TemporaryDirectory(prefix='ut-',dir=os.environ['TMPDIR']) as endpoint:
+        cp.serve(job,Path(endpoint)/'s',cp.identity(job),check=check,revoke=ut.withdraw_job)
+    flow.Controller(ut,job).finish()
+    receipt=json.loads((job/'terminal-result-receipt.json').read_text())['receipt']
+    assert receipt['outcome']=='expired-closed'
+    assert service.sql(f"select count(*) from terminal_reconciliation_receipts where job_id='{job.name}'")=='1'

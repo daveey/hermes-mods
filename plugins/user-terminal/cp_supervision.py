@@ -74,6 +74,17 @@ def _load(path, name):
     return module
 
 
+class RequestExpired(PermissionError):
+    """Typed local policy result; never forward arbitrary observer exception text."""
+    def __init__(self, minutes):
+        self.minutes = float(minutes)
+        super().__init__('terminal request expired')
+
+    @property
+    def withdrawal_reason(self):
+        return f"expired after {self.minutes:g} min; ask again if still needed"
+
+
 def policy_check(job, expected, *, capture, reason, read_attachment, now=None):
     """Use the real public typed snapshot and existing plugin lifetime policy."""
     from persistence.authority.completions import CardSnapshot
@@ -86,7 +97,7 @@ def policy_check(job, expected, *, capture, reason, read_attachment, now=None):
     owner = meta['owner']
     clock = time.time() if now is None else now
     if clock - meta['created'] >= float(meta['max_wait_minutes']) * 60:
-        raise PermissionError('terminal request expired')
+        raise RequestExpired(meta['max_wait_minutes'])
     snap = capture(owner, Path(meta['home']))
     if (not isinstance(snap, CardSnapshot) or snap.store_id != owner['store_id']
             or snap.profile_name != owner['profile_name'] or snap.session_id != owner['session_id']
@@ -156,11 +167,12 @@ def serve(job, endpoint, expected, *, check, revoke, ready=None, admit=lambda: T
                     if not admit():
                         continue
                     connection.sendall(b'live\n')
-        except Exception:
+        except Exception as exc:
             # Never stringify CP exceptions: they may contain credentials/URLs.
             # A normal final gate racing accept/check is not supervision loss.
             if not (job / 'final.lock').exists():
-                revoke(job, 'CP live supervision lost')
+                revoke(job, exc.withdrawal_reason if isinstance(exc, RequestExpired)
+                       else 'CP live supervision lost')
         finally:
             endpoint.unlink(missing_ok=True)
 

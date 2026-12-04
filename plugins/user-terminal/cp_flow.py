@@ -120,14 +120,21 @@ class Controller:
     def _open(self):
         # Both opener routes independently recheck the live supervisor. The
         # recorded start/final gates still decide whether any command runs.
+        self.plugin._completion_module().save(self.job / 'cp-open-attempt.json',
+                                             {'started_at': time.time()})
         self.plugin._open_or_fail(self.job, 'could not open supervised terminal')
-        while not (self.job / 'final.lock').exists():
+        while True:
             self.plugin.watch_once(self.job, self.seen)
-            if not (self.job / 'final.lock').exists():
-                self.plugin.retry_consent_open(self.job)
-                time.sleep(self.plugin.WATCH_INTERVAL_S)
+            if (self.job / 'final.lock').exists():
+                break
+            self.plugin.retry_consent_open(self.job)
+            time.sleep(self.plugin.WATCH_INTERVAL_S)
 
     def finish(self):
         if self.thread is not None:
             self.thread.join(timeout=2)
-        self.plugin._retry_reconcile(self.job, self.plugin.read_status(self.job), {})
+        # Observe finals even if the opener failed/finalized before its first
+        # watch, or the server exited before enrollment could launch a thread.
+        if self.thread is None or not self.thread.is_alive():
+            result = self.plugin.watch_once(self.job, self.seen) or self.plugin.read_status(self.job)
+            self.plugin._retry_reconcile(self.job, result, self.seen)
