@@ -812,7 +812,7 @@ export function CiPanel({ view, now = Date.now(), repairClient }) {
   const slotKey = (s) => s.id || s.runner
   const open = openSlot && model.sections.flatMap((s) => s.fixed).find((s) => slotKey(s) === openSlot)
   const onOpen = (slot) => setOpenSlot(slotKey(slot))
-  return h('div', { className: 'hermes-ci-panel' },
+  return h('div', { className: 'hermes-ci-panel', 'data-selectable-text': 'true', style: { userSelect: 'text', WebkitUserSelect: 'text' } },
     h('div', { className: 'hermes-ci-head' }, h('span', null, 'CI (GitHub Actions)'), h('span', null, `${model.total} running`)),
     h(SectionNote, { section: view.ci }),
     model.stale ? h('div', { className: 'hermes-ci-note', role: 'status' },
@@ -1088,7 +1088,7 @@ export function ScalerControls({ client }) {
 export function Panel({ view, now, repairClient, throttle = null, onThrottle, throttleError, scalerClient }) {
   const s = summarize(view, throttle)
   const stopped = view.gateways.machines.filter((m) => m.state === 'stopped')
-  return h('div', { className: 'hermes-fleet' },
+  return h('div', { className: 'hermes-fleet', 'data-selectable-text': 'true', style: { userSelect: 'text', WebkitUserSelect: 'text' } },
     h('div', { className: 'hermes-fleet-head' },
       h('span', null, 'Gateway workers'),
       h('span', null, `${s.gBusy} / ${s.gSlots} slots busy`,
@@ -1255,7 +1255,8 @@ export function Runners({ ctx }) {
     h(PopoverContent, {
       side: 'top', align: 'end', sticky: 'always', 'aria-label': 'Runners',
       className: 'hermes-fleet-popover',
-      style: { width: 'max-content', minWidth: 'min(680px, calc(100vw - 24px))', maxWidth: 'calc(100vw - 24px)', maxHeight: '70vh', overflowY: 'auto', overflowX: 'auto', scrollbarGutter: 'stable' }
+      'data-selectable-text': 'true',
+      style: { width: 'max-content', minWidth: 'min(680px, calc(100vw - 24px))', maxWidth: 'calc(100vw - 24px)', maxHeight: '70vh', overflowY: 'auto', overflowX: 'auto', scrollbarGutter: 'stable', userSelect: 'text', WebkitUserSelect: 'text' }
     }, h(GrafanaLink), view ? h(Panel, { view, now, repairClient, scalerClient }) : h('div', { className: 'hermes-fleet-note' }, query.error ? `Unavailable: ${text(query.error.message)}` : 'Loading…'))
   )
 }
@@ -1283,7 +1284,8 @@ export function CI({ ctx }) {
     h(PopoverTrigger, { asChild: true }, h('button', { type: 'button', className: BAR,
       'data-slot': 'ci-chip', 'aria-label': `Show CI: ${model.title}`, title: model.title }, h(CiChip, { model }))),
     h(PopoverContent, { side: 'top', align: 'end', sticky: 'always', 'aria-label': 'CI (GitHub Actions)',
-      className: 'hermes-ci-popover', style: { width: '620px', maxWidth: 'calc(100vw - 24px)', maxHeight: '70vh', overflowY: 'auto' } },
+      'data-selectable-text': 'true',
+      className: 'hermes-ci-popover', style: { width: '620px', maxWidth: 'calc(100vw - 24px)', maxHeight: '70vh', overflowY: 'auto', userSelect: 'text', WebkitUserSelect: 'text' } },
     view ? h(CiPanel, { view, now, repairClient }) : h('div', { className: 'hermes-fleet-note' }, query.error ? `Unavailable: ${text(query.error.message)}` : 'Loading…')))
 }
 

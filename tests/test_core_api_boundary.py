@@ -27,11 +27,9 @@ MANIFEST_PATH = ROOT / "docs" / "lean-plugins.yaml"
 LOAD_BEARING_PLUGINS = (
     "account-usage",
     "session-panel",
-    "session-outcome",
     "runners",
     "throughput",
     "hub-status",
-    "latency",
     "pool-llm",
     "llm-split",
 )
@@ -42,10 +40,8 @@ ALL_ENABLED_MODS_PLUGINS = (
     "compute-rentals",
     "core-update",
     "hub-status",
-    "hub-sync",
     "inbox",
     "kanban-honest-done",
-    "latency",
     "live-checkout-guard",
     "llm-split",
     "mac-ops",
@@ -55,7 +51,6 @@ ALL_ENABLED_MODS_PLUGINS = (
     "remote-screen",
     "runners",
     "session-mentions",
-    "session-outcome",
     "session-panel",
     "ship-only-guard",
     "slack-workspace",
@@ -443,7 +438,7 @@ class CoreApiBoundaryTests(unittest.TestCase):
         load_bearing = set(sections.get("load_bearing", []))
         disabled = set(sections.get("disabled_for_burnin", []))
         self.assertEqual(load_bearing, set(LOAD_BEARING_PLUGINS))
-        self.assertGreaterEqual(len(disabled), 8, "expected >=8 remaining guard/retired plugins in disabled_for_burnin")
+        self.assertGreaterEqual(len(disabled), 5, "expected >=5 remaining guard/retired plugins in disabled_for_burnin")
         self.assertEqual(load_bearing & disabled, set(), "plugin cannot be both load_bearing and disabled")
         for pname in sorted(load_bearing | disabled):
             self.assertTrue((PLUGINS_DIR / pname).is_dir(), f"manifest lists nonexistent plugin {pname!r}")

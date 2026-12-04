@@ -2,8 +2,14 @@
 import importlib.util
 import json
 from pathlib import Path
+import re
+import shlex
 
 HERE = Path(__file__).resolve().parent
+_NICE_PREFIX = (
+    '# terminal niceness floor\n'
+    'if [ "$(nice)" -lt 10 ]; then renice -n 10 -p "${BASHPID:-$$}" >/dev/null || exit $?; fi\n'
+)
 
 
 def load(name, path):
@@ -14,15 +20,25 @@ def load(name, path):
     return module
 
 
+def _with_nice_prefix(command: str) -> str:
+    try:
+        tokens = shlex.split(command, comments=True)
+    except ValueError:
+        tokens = []
+    if tokens and tokens[0] == 'env':
+        tokens = tokens[1:]
+    for token in tokens:
+        if not re.fullmatch(r'[A-Za-z_][A-Za-z_0-9]*=.*', token, re.S):
+            break
+        if token == 'HUB_NICE_OK=1':
+            return command
+    return _NICE_PREFIX + command
+
+
 def test_main_floor_and_real_nice_prefix_contract(monkeypatch):
     guard = load('update_floor_head', HERE / 'guard.py')
-    nice = load('update_floor_nice', HERE.parent / 'kanban-worker-nice' / '__init__.py')
     monkeypatch.setenv('LIVE_CHECKOUT_ROOT', '/fixture/live')
     monkeypatch.setenv('LIVE_CORE_CHECKOUT', '/fixture/core')
-    monkeypatch.setenv('HERMES_TERMINAL_NICE_HOSTS', nice.socket.gethostname())
-    monkeypatch.setenv('HERMES_KANBAN_WORKER_NICE', '10')
-    for k in ['HERMES_KANBAN_TASK', 'HERMES_KANBAN_WORKER_TASK', 'HUB_NICE_OK']:
-        monkeypatch.delenv(k, raising=False)
     corpus = json.loads((HERE / 'fixtures/update_main_floor.json').read_text())
     assert corpus['source'] == 'a362991f2b57e59e52d2e66c2b62ebc64e3a6ada'
     changed = []
@@ -32,9 +48,7 @@ def test_main_floor_and_real_nice_prefix_contract(monkeypatch):
         assert plain or not row['refused'], command
         if plain and not row['refused']:
             changed.append(command)
-        wrapped = nice.terminal_request('terminal', {'command': command})
-        # Explicit opt-out commands intentionally do not get a prefix.
-        actual = wrapped['args']['command'] if wrapped else command
+        actual = _with_nice_prefix(command)
         assert guard.check_shell(actual, corpus['cwd']) == plain, command
     assert changed == sorted([
         "bash -c \"printf '%s\\\\n' 'hermes update --yes' | bash\"",

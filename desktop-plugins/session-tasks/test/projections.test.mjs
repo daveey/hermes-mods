@@ -66,12 +66,12 @@ test('local read captures A/work route and board through later focus changes', a
   } finally { delete globalThis.window }
 })
 
-test('authoritative release wins over replica and omitted profile is never default', async () => {
-  const unknown = m.hubLinkChips([{ id: 't_old', gateway: 'remote', status: 'running' }])[0]
+test('omitted profile is never default and non-qualified chips stay nonclickable', async () => {
+  const unknown = m.sessionTaskChips([{ id: 't_old', gateway: 'remote', profile: null, status: 'running' }])[0]
   assert.equal(unknown.profile, null)
   globalThis.window = { __taskMentionsOpen: () => assert.fail('bare route'), hermesDesktop: { api: async ({ path }) => {
     if (path.startsWith('/api/session-kanban-tasks')) return { tasks: [] }
-    return { tasks: [{ id: 't_old', gateway: 'remote', status: 'running' }] }
+    throw new Error('unexpected fallback route')
   } } }
   try {
     assert.equal(m.openTaskChip(unknown), false)
@@ -79,39 +79,30 @@ test('authoritative release wins over replica and omitted profile is never defau
   } finally { delete globalThis.window }
 })
 
-test('fallback qualifies the origin profile; old replica rows stay nonclickable; outages retain uncertainty', async () => {
-  let qualified = true
-  let available = true
+test('legacy board fallback scans lineage tasks and retains unknown status chip on authoritative failure', async () => {
   const route = { connectionId: 'fallback-A', profile: 'work' }
-  globalThis.localStorage = { getItem: () => JSON.stringify({ R: 'remote', S: 'second' }) }
   globalThis.window = { hermesDesktop: { api: async ({ path, connectionId, profile }) => {
     assert.equal(connectionId, route.connectionId); assert.equal(profile, route.profile)
-    if (!path.includes('session-links')) throw new Error('unavailable authoritative/board')
-    assert.match(path, /origin_profile=work/)
-    if (!available) return { available: false }
-    return { qualified_origins: qualified, origin_profile: 'work', tasks: [
-      { id: 'same', gateway: 'remote', profile: 'work', board: 'bb', status: 'running' },
-      { id: 'same', gateway: 'remote', profile: 'default', board: 'bb', status: 'running' },
-      { id: 'same', gateway: 'second', profile: 'work', board: 'bb', status: 'running' },
-      { id: 'legacy', gateway: 'remote', board: 'bb', status: 'unknown' }
-    ] }
+    if (path.startsWith('/api/session-kanban-tasks')) throw new Error('unavailable authoritative')
+    if (path === '/api/plugins/kanban/board') return {
+      board: 'bb',
+      columns: [{ name: 'running', tasks: [
+        { id: 't_lineage', title: 'Mine', status: 'running', session_id: 'fallback-alias' },
+        { id: 't_other', title: 'Other', status: 'running', session_id: 'unrelated' }
+      ] }]
+    }
+    throw new Error(`unexpected ${path}`)
   } } }
   try {
     const ids = new Set(['fallback-alias', 'fallback-tip'])
-    const chips = (await m.loadKanban(ids, route)).filter(c => c.kind === 'kanban')
-    assert.equal(chips.length, 4)
-    assert.equal(new Set(chips.map(c => c.key)).size, 4)
-    assert.deepEqual(chips.slice(0, 3).map(c => c.connectionId), ['R', 'R', 'S'])
-    assert.equal(m.openTaskChip(chips[3]), false)
-    available = false
-    const stale = (await m.loadKanban(ids, route)).filter(c => c.kind === 'kanban')
-    assert.equal(stale.length, 4); assert.ok(stale.every(c => c.stale))
-    route.connectionId = 'fallback-B'
-    assert.equal((await m.loadKanban(ids, route)).filter(c => c.kind === 'kanban').length, 0)
-    available = true; qualified = false
-    const legacy = (await m.loadKanban(new Set(['legacy-api']), route)).filter(c => c.kind === 'kanban')
-    assert.ok(legacy.every(c => c.profile === null && c.state === 'unknown'))
-  } finally { delete globalThis.window; delete globalThis.localStorage }
+    const all = await m.loadKanban(ids, route)
+    const chips = all.filter(c => c.kind === 'kanban')
+    assert.equal(chips.length, 1)
+    assert.equal(chips[0].id, 't_lineage')
+    assert.equal(chips[0].connectionId, 'fallback-A')
+    assert.equal(chips[0].profile, 'work')
+    assert.equal(all.some(c => c.kind === 'kanban-status' && c.state === 'unknown'), true)
+  } finally { delete globalThis.window }
 })
 
 test('released authoritative set survives outage and intervening owner switch', async () => {
@@ -119,7 +110,6 @@ test('released authoritative set survives outage and intervening owner switch', 
   const row = { id: 'released-task', gateway: 'remote', profile: 'work', board: 'bb', status: 'running' }
   globalThis.window = { hermesDesktop: { api: async ({ path }) => {
     if (path.startsWith('/api/session-kanban-tasks') && online) return { tasks: [] }
-    if (path.includes('session-links')) return { tasks: [row] }
     if (path.includes('/board')) return { columns: [{ tasks: [{ ...row, session_id: 'release-outage' }] }] }
     throw new Error('offline')
   } } }
@@ -187,7 +177,7 @@ test('triage remains visible locally, through lineage fallback, and on remote ga
     assert.match(local[0].title, /triage/)
     assert.doesNotMatch(local[0].title, /needs input|waiting on you/i)
     assert.equal(m.kanbanChips({ columns: [{ name: 'triage', tasks: [task] }] }, new Set(['s_leaf', 's_root'])).length, 1)
-    assert.equal(m.hubLinkChips([{ ...task, gateway: 'remote', local: false }]).length, 1)
+    assert.equal(m.sessionTaskChips([{ ...task, gateway: 'remote', profile: 'default' }]).length, 1)
   }
 })
 
@@ -254,35 +244,12 @@ test('machineChips + machineArchiveLines match ownership across the lineage only
   assert.deepEqual(m.machineArchiveLines(chips), [{ label: 'Rented machine', value: 'box-1 (running, $0.40/h)' }])
 })
 
-test('hubLinkChips: other gateways only, deduped by gateway+board+id, gateway + sync age in the title', () => {
-  const now = Date.now() / 1000
-  const chips = m.hubLinkChips(
-    [
-      { id: 't_here', title: 'Mine', status: 'running', gateway: 'laptop', local: true, synced_at: now },
-      { id: 't_live', title: 'Dup', status: 'running', gateway: 'mini', board: 'bb', local: false, synced_at: now },
-      { id: 't_live', title: 'Same id, other gateway', status: 'running', gateway: 'nas', local: false, synced_at: now },
-      { id: 't_mini', title: 'Remote', status: 'blocked', gateway: 'mini', local: false, synced_at: now - 300, via: 'subscribed' },
-      { id: 't_mini', title: 'Remote dup', status: 'blocked', gateway: 'mini', board: 'default', local: false, synced_at: now },
-      { id: 't_done', title: 'Old', status: 'done', gateway: 'mini', local: false, synced_at: now }
-    ],
-    new Set([m.taskKey('mini', 'bb', 't_live')])
-  )
-  assert.deepEqual(chips.map(c => c.key), ['kb:nas:?:default:t_live', 'kb:mini:?:default:t_mini'])
-  const mini = chips[1]
-  assert.equal(mini.id, 't_mini')
-  assert.equal(mini.gateway, 'mini')
-  assert.equal(mini.state, 'blocked')
-  assert.match(mini.title, /on mini/)
-  assert.match(mini.title, /synced 5m ago/)
-  assert.match(mini.title, /shepherding/)
-})
-
-test('hubLinkChips: a hub row newest event is the chip progress time, never its first start (kanban-f241d1f60b)', () => {
+test('sessionTaskChips: newest event is the chip progress time, never its first start (kanban-f241d1f60b)', () => {
   const now = Date.now() / 1000, week = 7 * 86400
-  const [withEvent, runOnly, bare] = m.hubLinkChips([
-    { id: 't_ev', status: 'running', gateway: 'hub', local: false, started_at: now - week, activity_at: now - 53, activity_kind: 'claimed' },
-    { id: 't_run', status: 'running', gateway: 'hub', local: false, started_at: now - week, current_run_started_at: now - 600 },
-    { id: 't_bare', status: 'running', gateway: 'hub', local: false, started_at: now - week, created_at: now - week - 60 }
+  const [withEvent, runOnly, bare] = m.sessionTaskChips([
+    { id: 't_ev', status: 'running', gateway: 'hub', profile: 'default', started_at: now - week, activity_at: now - 53, activity_kind: 'claimed' },
+    { id: 't_run', status: 'running', gateway: 'hub', profile: 'default', started_at: now - week, current_run_started_at: now - 600 },
+    { id: 't_bare', status: 'running', gateway: 'hub', profile: 'default', started_at: now - week, created_at: now - week - 60 }
   ])
   assert.equal(withEvent.activityAt, now - 53)
   assert.equal(withEvent.activity, 'claimed')
@@ -292,17 +259,12 @@ test('hubLinkChips: a hub row newest event is the chip progress time, never its 
   assert.equal(bare.since, now - week, 'since stays for display')
 })
 
-test('staleChips keeps last-known remote rows, marked stale (hub down never means no tasks)', () => {
+test('staleChips keeps last-known rows, marked stale', () => {
   const out = m.staleChips([{ key: 'kb:mini:default:t1', title: 'x' }])
   assert.equal(out.length, 1)
   assert.equal(out[0].stale, true)
   assert.match(out[0].title, /last known/)
   assert.equal(m.staleChips(out)[0].title, out[0].title)
-})
-
-test('hubLinkChips tolerates a missing/unavailable hub answer', () => {
-  assert.deepEqual(m.hubLinkChips(null, new Set()), [])
-  assert.deepEqual(m.hubLinkChips(undefined), [])
 })
 
 test('sessionTaskChips preserves qualified owners and stale state without collapsing ids', () => {
@@ -320,8 +282,8 @@ test('sessionTaskChips preserves qualified owners and stale state without collap
   assert.match(chips[0].title, /stale/)
 })
 
-test('hub-only unknown obligations remain visible with unknown owner profile', () => {
-  const chips = m.hubLinkChips([{ id: 't_legacy', gateway: 'remote', profile: null, status: 'unknown', stale: true }])
+test('unknown obligations remain visible with unknown owner profile', () => {
+  const chips = m.sessionTaskChips([{ id: 't_legacy', gateway: 'remote', profile: null, status: 'unknown', stale: true }])
   assert.equal(chips.length, 1)
   assert.equal(chips[0].state, 'unknown')
   assert.equal(chips[0].profile, null)
@@ -344,11 +306,10 @@ test('unknown profile is not silently assigned to default ownership', () => {
   assert.equal(chips[0].profile, null)
 })
 
-test('loadKanban preserves authoritative owners without adding replica rows', async () => {
+test('loadKanban dedupes authoritative owners by gateway/profile/board/id', async () => {
   const row = { id: 't_same', status: 'running', gateway: 'remote', profile: 'work', board: 'default' }
   globalThis.window = { hermesDesktop: { api: async ({ path }) => {
     if (path.startsWith('/api/session-kanban-tasks')) return { tasks: [row, row, { ...row, profile: 'default' }] }
-    if (path.includes('session-links')) return { gateway: 'origin', tasks: [row, { ...row, profile: 'other' }] }
     throw new Error('unexpected route')
   } } }
   try {
@@ -358,37 +319,15 @@ test('loadKanban preserves authoritative owners without adding replica rows', as
   } finally { delete globalThis.window }
 })
 
-test('failed authoritative reads dedupe retained remote rows against hub rows', async () => {
-  const row = { id: 't_retained_remote', status: 'running', gateway: 'remote', profile: 'work', board: 'default' }
-  let online = true
-  globalThis.window = { hermesDesktop: { api: async ({ path }) => {
-    if (path.startsWith('/api/session-kanban-tasks')) {
-      if (online) return { tasks: [row] }
-      throw new Error('offline ledger')
-    }
-    if (path.includes('session-links')) return { gateway: 'origin', tasks: [row, { ...row, profile: 'other' }] }
-    return { columns: [] }
-  } } }
-  try {
-    const ids = new Set(['s_retained_remote'])
-    await m.loadKanban(ids)
-    online = false
-    const chips = await m.loadKanban(ids)
-    assert.equal(chips.filter(c => c.id === row.id).length, 1)
-    assert.equal(chips.some(c => c.kind === 'kanban-status'), true)
-  } finally { delete globalThis.window }
-})
-
-test('hub fallback cache cannot leak between profiles with the same session id', async () => {
+test('authoritative cache stays isolated between profiles with the same session id', async () => {
   const { host } = await import('@hermes/plugin-sdk')
   let profile = 'work'
   let online = true
   host.state = { ...host.state, profile: { get: () => profile } }
   globalThis.window = { hermesDesktop: { api: async ({ path }) => {
-    if (path.startsWith('/api/session-kanban-tasks')) throw new Error('legacy backend')
-    if (online && path.includes('session-links')) return { gateway: 'origin', qualified_origins: true, origin_profile: profile, tasks: [
-      { id: 't_work', status: 'running', gateway: 'remote', profile: 'work' }
-    ] }
+    if (online && path.startsWith('/api/session-kanban-tasks')) return {
+      tasks: [{ id: 't_work', status: 'running', gateway: 'remote', profile: 'work' }]
+    }
     throw new Error('offline')
   } } }
   try {
@@ -408,7 +347,6 @@ test('failed authoritative task read stays unknown even when legacy board succee
       if (online) return { tasks: [{ id: 't_retained', status: 'running', gateway: 'owner', profile: 'work' }] }
       throw new Error('unreadable ledger')
     }
-    if (path.includes('session-links')) return { gateway: 'origin', tasks: [] }
     return { columns: [] }
   } } }
   try {
@@ -526,7 +464,6 @@ test('poller reloads the same stored id when its owner profile changes', async (
     calls.push(args)
     if (args.path.startsWith('/api/sessions/')) return { id: 'stored-same' }
     if (args.path.startsWith('/api/session-kanban-tasks')) return { tasks: [] }
-    if (args.path.includes('session-links')) return { gateway: 'origin', tasks: [] }
     return { gateway_id: 'owner', machines: [] }
   } } }
   try {
@@ -733,7 +670,6 @@ test('task reads pin the focused owner throughout a mid-fetch focus switch', asy
     calls.push(args)
     owner = { connectionId: 'new-connection', profile: 'other' }
     if (args.path.startsWith('/api/session-kanban-tasks')) return { tasks: [] }
-    if (args.path.includes('session-links')) return { gateway: 'origin', tasks: [] }
     throw new Error('unexpected route')
   } } }
   try {
@@ -763,11 +699,13 @@ test('explicit owner without a profile uses its default, not the ambient profile
   } finally { delete globalThis.window; delete host.state }
 })
 
-test('remote task clicks never fall back to the active gateway', () => {
+test('remote task clicks never fall back to the active gateway', async () => {
+  const { host } = await import('@hermes/plugin-sdk')
   const calls = []
   const open = (...args) => { calls.push(args); return true }
   globalThis.window = { __hermesKanbanOpenTask: open, __taskMentionsOpen: () => calls.push('fallback') }
-  globalThis.localStorage = { getItem: () => JSON.stringify({ conn: 'remote' }) }
+  let gateways = [{ id: 'conn', label: 'remote', kind: 'remote' }]
+  host.state = { gateways: { get: () => gateways } }
   try {
     assert.equal(m.openTaskChip({ id: 't1', gateway: 'missing', profile: 'default', board: 'default' }), false)
     assert.equal(m.openTaskChip({ id: 't1', gateway: 'remote', profile: null, board: 'default' }), false)
@@ -775,17 +713,93 @@ test('remote task clicks never fall back to the active gateway', () => {
     assert.deepEqual(calls, [])
     open.supportsQualifiedOwners = true
     const [chip] = m.sessionTaskChips([{ id: 't1', gateway: 'remote', profile: 'work', board: 'default', status: 'running' }])
-    globalThis.localStorage = { getItem: () => JSON.stringify({ wrong: 'remote' }) }
+    gateways = [{ id: 'wrong', label: 'remote', kind: 'remote' }]
     assert.equal(m.openTaskChip(chip), true)
     assert.deepEqual(calls, [['t1', 'default', 'conn', 'work']])
-  } finally { delete globalThis.window; delete globalThis.localStorage }
+  } finally { delete globalThis.window; delete host.state }
 })
 
-test('connectionForHubGateway reads the core-learned connection -> hub name map', () => {
-  const storage = { getItem: () => JSON.stringify({ local: 'laptop', 'conn-mini': 'mini' }) }
-  assert.equal(m.connectionForHubGateway('mini', storage), 'conn-mini')
-  assert.equal(m.connectionForHubGateway('nas', storage), null)
-  assert.equal(m.connectionForHubGateway('mini', { getItem: () => '{bad' }), null)
+test('connectionForHubGateway resolves Desktop configured gateways by id, label, and hub alias', () => {
+  m.resetGatewayAliasesForTests()
+  const gateways = [
+    { id: 'local', label: 'This device', kind: 'local' },
+    { id: 'conn-mini', label: 'mini', kind: 'remote' },
+    { id: 'hub-ec2', label: 'Hermes Hub', kind: 'remote' }
+  ]
+  assert.equal(m.connectionForHubGateway('mini', gateways), 'conn-mini')
+  assert.equal(m.connectionForHubGateway('hub', gateways), 'hub-ec2')
+  assert.equal(m.connectionForHubGateway('local', gateways), 'local')
+  assert.equal(m.connectionForHubGateway('this-device', gateways), 'local')
+  assert.equal(m.connectionForHubGateway('nas', gateways), null)
+  assert.equal(m.connectionForHubGateway('mini', null), null)
+})
+
+test('discoverGatewayAliases learns backend device, registry, and hostname aliases for local and remote gateways', async () => {
+  const { host } = await import('@hermes/plugin-sdk')
+  m.resetGatewayAliasesForTests()
+  const store = new Map()
+  globalThis.localStorage = {
+    getItem: k => store.get(k) ?? null,
+    setItem: (k, v) => store.set(k, v)
+  }
+  const gateways = [
+    { id: 'local', label: 'This device', kind: 'local' },
+    { id: 'conn-west', label: 'West Box', kind: 'remote' },
+    { id: 'conn-legacy', label: 'Legacy Box', kind: 'remote' }
+  ]
+  host.state = { gateways: { get: () => gateways } }
+  globalThis.window = {
+    hermesDesktop: {
+      api: async ({ path, connectionId }) => {
+        if (path === '/api/plugins/session-mentions/ping') {
+          if (connectionId === 'local') return { ok: true, gateway: 'macbook', device: 'macbook', aliases: ['macbook', 'laptop-1'] }
+          if (connectionId === 'conn-west') return { ok: true, gateway: 'worker-west', device: 'ip-10-0-1-9', aliases: ['ip-10-0-1-9'] }
+          throw new Error('404 not found')
+        }
+        if (path === '/api/system/stats' && connectionId === 'conn-legacy') {
+          return { hostname: 'box-legacy.internal' }
+        }
+        if (path.startsWith('/api/session-kanban-tasks') && connectionId === 'conn-west') {
+          return { tasks: [{ id: 't_mac', gateway: 'macbook', profile: 'default', board: 'default', status: 'running', title: 'Local task' }] }
+        }
+        throw new Error(`unexpected ${connectionId}:${path}`)
+      }
+    }
+  }
+  try {
+    // Before discovery runs, loadKanban sees unresolved gateway 'macbook' and discovers aliases on demand.
+    const chips = await m.loadKanban(new Set(['s_west']), { connectionId: 'conn-west', profile: 'default' })
+    assert.equal(chips[0].connectionId, 'local')
+    assert.equal(m.connectionForHubGateway('macbook'), 'local')
+    assert.equal(m.connectionForHubGateway('laptop-1'), 'local')
+    assert.equal(m.connectionForHubGateway('worker-west'), 'conn-west')
+    assert.equal(m.connectionForHubGateway('box-legacy'), 'conn-legacy')
+    assert.equal(m.connectionForHubGateway('box-legacy.internal'), 'conn-legacy')
+
+    // Persisted localStorage aliases resolve synchronously on cold reload before any network ping.
+    m.resetGatewayAliasesForTests()
+    assert.equal(m.connectionForHubGateway('macbook', gateways), 'local')
+    assert.equal(m.connectionForHubGateway('worker-west', gateways), 'conn-west')
+    assert.equal(m.connectionForHubGateway('box-legacy', gateways), 'conn-legacy')
+
+    // Ambiguous aliases across two gateways fail closed instead of guessing an owner.
+    const colliding = [
+      ...gateways,
+      { id: 'conn-dup', label: 'Duplicate', kind: 'remote', aliases: ['worker-west'] }
+    ]
+    // Authoritative registry `gateway` still wins uniquely; shared plain alias `ip-10-0-1-9` fails closed.
+    const collidingPlain = [
+      ...gateways,
+      { id: 'conn-dup', label: 'Duplicate', kind: 'remote', aliases: ['ip-10-0-1-9'] }
+    ]
+    assert.equal(m.connectionForHubGateway('worker-west', colliding), 'conn-west')
+    assert.equal(m.connectionForHubGateway('ip-10-0-1-9', collidingPlain), null)
+  } finally {
+    m.resetGatewayAliasesForTests()
+    delete globalThis.localStorage
+    delete globalThis.window
+    delete host.state
+  }
 })
 
 test('subagentChips carry tool count and last tool for the session panel stuck check', () => {
@@ -803,12 +817,12 @@ test('humanRequestOf: dict or replica JSON text → plain strings; anything with
   assert.deepEqual(m.humanRequestOf({ action: 'Do it', why_human: 5 }), { action: 'Do it', why: '', interaction: '' })
 })
 
-test('chips carry the card human_request on local and hub-replica paths', () => {
+test('chips carry the card human_request on local and remote owner rows', () => {
   const hr = { action: 'Plug in the hub.', why_human: 'Physical step.' }
   const [local] = m.sessionTaskChips([{ id: 't_l', title: 'Hub: power gate settled', status: 'blocked', human_request: JSON.stringify(hr), wait: { wait_state: 'human' } }], { connectionId: 'C1', profile: 'default' })
   assert.deepEqual(local.humanRequest, { action: 'Plug in the hub.', why: 'Physical step.', interaction: '' })
   assert.equal(local.look, 'needs-you')
-  const [remote] = m.hubLinkChips([{ id: 't_r', gateway: 'hub', profile: 'default', status: 'blocked', human_request: hr, wait: { wait_state: 'human' } }])
+  const [remote] = m.sessionTaskChips([{ id: 't_r', gateway: 'hub', profile: 'default', status: 'blocked', human_request: hr, wait: { wait_state: 'human' } }])
   assert.equal(remote.humanRequest.action, 'Plug in the hub.')
   const [none] = m.sessionTaskChips([{ id: 't_n', status: 'blocked' }], { connectionId: 'C1', profile: 'default' })
   assert.equal(none.humanRequest, null)

@@ -406,11 +406,12 @@ function Inventory({ ctx, identity }) {
         align: 'start',
         className: 'w-[480px]',
         'aria-label': 'Compute rentals inventory',
-        style: { width: 'min(480px, calc(100vw - 24px))', padding: 0, overflow: 'hidden' },
+        'data-selectable-text': 'true',
+        style: { width: 'min(480px, calc(100vw - 24px))', padding: 0, overflow: 'hidden', userSelect: 'text', WebkitUserSelect: 'text' },
       },
       h(
         'div',
-        { className: 'hermes-cr' },
+        { className: 'hermes-cr', 'data-selectable-text': 'true', style: { userSelect: 'text', WebkitUserSelect: 'text' } },
         h(
           'div',
           { className: 'hermes-cr-head' },

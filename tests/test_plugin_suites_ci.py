@@ -548,16 +548,15 @@ class SuiteSelection(unittest.TestCase):
         out = subprocess.run([sys.executable, str(ROOT / "scripts" / "test-all"), "--list"],
                              capture_output=True, text=True, check=True).stdout
         self.assertEqual(self.suites, [ln.split("  [skip:")[0] for ln in out.splitlines() if ln.strip()])
-        self.assertIn("plugins/mac-heavy-guard", self.suites)
+        self.assertIn("plugins/live-checkout-guard", self.suites)
 
     def test_single_plugin_only_change_selects_only_its_suite(self):
         self.assertEqual(self.pick("plugins/cpu-budget/__init__.py", "plugins/cpu-budget/README.md"),
                          ["plugins/cpu-budget"])
 
-    def test_mac_heavy_guard_test_change_selects_its_suite(self):
-        # tailnet's runner.py names plugins/mac-heavy-guard (it overrides its lexer), so it is selected too (8c59b46d).
-        self.assertEqual(self.pick("plugins/mac-heavy-guard/tests_guard.py"),
-                         ["plugins/mac-heavy-guard", "plugins/tailnet"])
+    def test_tailnet_test_change_selects_its_suite(self):
+        self.assertEqual(self.pick("plugins/tailnet/tests_tailnet.py"),
+                         ["plugins/tailnet"])
 
     def test_shared_runner_helpers_and_workflow_select_every_suite(self):
         for path in ("scripts/test-all", "scripts/ci-plugin-suites", "tests/test_test_all.py",

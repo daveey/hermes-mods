@@ -46,8 +46,8 @@ class RepoGuardsWorkflow(unittest.TestCase):
             str(ROOT / "tests"), pattern="test_guard_decision_reload.py",
             top_level_dir=str(ROOT / "tests"),
         )
-        self.assertEqual(suite.countTestCases(), 15,
-                         "all five reload scenarios for all three remaining guards must run under unittest")
+        self.assertEqual(suite.countTestCases(), 10,
+                         "all five reload scenarios for both remaining guards must run under unittest")
 
     def test_plugin_only_diff_selects_guard(self):
         """Dry run of GitHub's push filter for a plugin-only diff: no paths filter => the job runs,

@@ -79,8 +79,8 @@ def runner():
 
 
 def shell_parser():
-    # The shared shell lexer (heredocs, substitutions, comments, wrappers) lives in mac-heavy-guard.
-    return _load("tailnet_terminal_shell", HERE.parent / "mac-heavy-guard" / "guard.py")
+    # Shared shell lexer (heredocs, substitutions, comments, wrappers).
+    return _load("tailnet_terminal_shell", HERE / "heavy_classifier.py")
 
 
 # ---------------------------------------------------------------- finding remote commands

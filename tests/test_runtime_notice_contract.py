@@ -48,13 +48,9 @@ def load(root, relative):
 
 def consumers(root=ROOT):
     """Entry points also usable against historical trees for RED/replay proof."""
-    cc = load(root, 'chat-closeout/core.py')
     kh = load(root, 'kanban-honest-done/acceptance.py')
-    ft = load(root, 'follow-through/core.py')
     return {
-        'chat-closeout': lambda t, k=None: bool(cc.runtime_notice(t) if hasattr(cc, 'runtime_notice') else cc.NOTICE_RE.match(t)),
         'kanban-honest-done': lambda t, k=None: kh.typed_text(t, k) is None,
-        'follow-through': lambda t, k=None: bool(ft.runtime_notice(t) if hasattr(ft, 'runtime_notice') else False),
     }
 
 
