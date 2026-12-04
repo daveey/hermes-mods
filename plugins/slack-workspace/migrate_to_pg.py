@@ -59,6 +59,8 @@ def online_backfill(home, *, apply=False, quiet_seconds=2.0):
         raise ValueError('quiet_seconds must be finite and nonnegative')
     home = Path(home).expanduser().resolve()
     source = home / 'slack-workspace' / 'observed.sqlite'
+    # Capture pathname identity before retaining any SQLite inode or waiting for CP.
+    before_fence = data_fence(source)
     db = source_connection(source)
     remote = None
     try:
@@ -66,9 +68,10 @@ def online_backfill(home, *, apply=False, quiet_seconds=2.0):
         if remote is None:
             raise RuntimeError('Aurora primary is not selected for this canonical home')
         remote.begin()  # same namespace advisory lock as live read/check/write calls
-        before_fence = data_fence(source)
         db.execute('BEGIN')
         tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if data_fence(source) != before_fence:
+            raise RuntimeError('source changed during connection/snapshot setup; retry online')
         if set(TABLE_KEYS) - tables:
             raise RuntimeError('missing source tables: ' + ', '.join(sorted(set(TABLE_KEYS) - tables)))
         plans = {}
