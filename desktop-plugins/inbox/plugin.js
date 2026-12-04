@@ -1,6 +1,6 @@
 /**
  * Hermes Inbox & Unified Attention Inbox:
- * - Left-pane Inbox section + composer action bar for open Inbox proposals & social cards
+ * - Left-pane Inbox section surfacing open items & jumping straight to `/attention`
  * - Full-page Unified Attention Inbox (`/attention`) combining Inbox proposals, social cards,
  *   Aurora human asks / card holds, and active `pr` social drafting sessions into one calm surface.
  *
@@ -18,7 +18,6 @@
  */
 import {
   atom,
-  COMPOSER_AREAS,
   host,
   SIDEBAR_SECTIONS_AREA,
   SidebarSection,
@@ -67,12 +66,13 @@ export const INBOX_REFRESH_EVENT = 'hermes-inbox-refresh'
 export const INBOX_SELECTION_CSS = [
   // Hermes Desktop sets `body { -webkit-user-select: none; user-select: none }` app-wide.
   // Opt readable Inbox surfaces back into text selection while keeping action buttons/kbd chrome non-selectable.
-  '[data-slot="attention-card-detail"],[data-slot="attention-card-detail"] *,[data-slot="attention-discuss"],[data-slot="attention-discuss"] *,[data-slot="social-card"],[data-slot="social-card"] *,[data-slot="inbox-bar"],[data-slot="inbox-bar"] *,[data-slot="inbox-editor"],[data-slot="inbox-editor"] *{-webkit-user-select:text;user-select:text}',
-  '[data-slot="attention-card-detail"] button:not([data-slot="social-option"]),[data-slot="attention-card-detail"] button:not([data-slot="social-option"]) *,[data-slot="attention-card-detail"] [role="button"],[data-slot="attention-card-detail"] [role="button"] *,[data-slot="attention-card-detail"] kbd,[data-slot="attention-card-detail"] [data-ui-chrome="true"],[data-slot="attention-card-detail"] [data-ui-chrome="true"] *,[data-slot="attention-discuss"] button,[data-slot="attention-discuss"] button *,[data-slot="social-card"] button:not([data-slot="social-option"]),[data-slot="social-card"] button:not([data-slot="social-option"]) *,[data-slot="inbox-bar"] button,[data-slot="inbox-bar"] button *,[data-slot="inbox-editor"] button,[data-slot="inbox-editor"] button *{-webkit-user-select:none;user-select:none}',
+  '[data-slot="attention-card-detail"],[data-slot="attention-card-detail"] *,[data-slot="attention-discuss"],[data-slot="attention-discuss"] *,[data-slot="social-card"],[data-slot="social-card"] *{-webkit-user-select:text;user-select:text}',
+  '[data-slot="attention-card-detail"] button:not([data-slot="social-option"]),[data-slot="attention-card-detail"] button:not([data-slot="social-option"]) *,[data-slot="attention-card-detail"] [role="button"],[data-slot="attention-card-detail"] [role="button"] *,[data-slot="attention-card-detail"] kbd,[data-slot="attention-card-detail"] [data-ui-chrome="true"],[data-slot="attention-card-detail"] [data-ui-chrome="true"] *,[data-slot="attention-discuss"] button,[data-slot="attention-discuss"] button *,[data-slot="social-card"] button:not([data-slot="social-option"]),[data-slot="social-card"] button:not([data-slot="social-option"]) *{-webkit-user-select:none;user-select:none}',
   '[data-slot="attention-ask-choice"]{transition:border-color 120ms ease,background-color 120ms ease}',
   '[data-slot="attention-ask-choice"]:hover{border-color:color-mix(in srgb,var(--foreground) 24%,var(--border))}',
   '[data-slot="attention-ask-choice"][data-recommended="true"]:hover{border-color:var(--accent)}',
   '[data-slot="attention-origin"][data-action="open-working-session"]:hover{color:var(--foreground);text-decoration:underline;text-underline-offset:2px}',
+  '[data-slot="attention-discuss-input"]:focus{border-color:var(--accent)!important}',
   '@media (max-width: 860px){[data-slot="attention-split-view"] [data-slot="attention-ask-choice"]{grid-template-columns:22px minmax(0,1fr)!important}[data-slot="attention-split-view"] [data-slot="attention-ask-choice"]>[data-slot="attention-choice-cta"]{grid-column:2;justify-self:start;margin-top:6px}}'
 ].join('')
 
@@ -344,18 +344,6 @@ export function rowActions(item) {
     : []
 }
 
-/** The buttons ⌥1…⌥9 run, in bar order: every bar action but Archive (⌘⇧A). */
-export function keyActions(item, selected) {
-  return socialBarActions(item, selected).filter(a => a.kind !== 'archive').slice(0, 9)
-}
-
-/** Key hint shown on a bar button; '' for buttons without one. */
-export function keyHint(item, action, mac = IS_MAC, selected) {
-  if (action.kind === 'archive') return mac ? '⌘⇧A' : 'Ctrl+Shift+A'
-  const n = keyActions(item, selected).findIndex(a => a.id === action.id) + 1
-  return n ? (mac ? `⌥${n}` : `Alt+${n}`) : ''
-}
-
 /** Digit 1–9 of a bare ⌥/Alt+digit chord (by physical key), else 0. */
 export function actionKeyDigit(e) {
   if (!e || !e.altKey || e.metaKey || e.ctrlKey || e.shiftKey || e.repeat) return 0
@@ -366,10 +354,6 @@ export function actionKeyDigit(e) {
 
 const isEditable = el =>
   !!el && (!!el.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(str(el.tagName)))
-
-// ComposerPrimitive.Root cancels left mousedown on non-interactive children (`preventDefault` + focus editor).
-// Stop propagation at composer-mounted frames so text inside them stays drag-selectable.
-export const keepTextSelectable = e => { e?.stopPropagation?.() }
 
 /** True when the user dragged a non-empty text selection inside `e.currentTarget` (suppress accidental click-toggle). */
 function hasSelectionWithin(e) {
@@ -394,10 +378,10 @@ export function selectElementText(scope) {
   return true
 }
 
-/** Select all readable card text inside the active Attention Inbox stage or stream container. */
+/** Select all readable card text inside the active Attention Inbox stage container. */
 export function selectAttentionStageText(pageEl) {
   if (!pageEl || typeof pageEl.querySelector !== 'function') return false
-  const scope = pageEl.querySelector('[data-slot="attention-stage"] [data-slot="attention-card-detail"], [data-slot="attention-stream-view"]')
+  const scope = pageEl.querySelector('[data-slot="attention-stage"] [data-slot="attention-card-detail"]')
     || pageEl.querySelector('[data-slot="attention-stage"]')
   return selectElementText(scope)
 }
@@ -430,33 +414,16 @@ const recommendedInboxAction = (entry, selectedMap) => {
   return (recId && actions.find(a => a && a.id === recId)) || actions[0] || null
 }
 
-/** Whether a keydown may run a card action: not already claimed, not typed
- *  into an editable outside the chat surface (the composer is inside it), not
- *  in a dialog or terminal. */
-export function keyTargetAllowed(e) {
-  if (!e || e.defaultPrevented) return false
-  const t = e.target
-  const closest = sel => (t && typeof t.closest === 'function' ? t.closest(sel) : null)
-  if (closest('[role="dialog"], [role="alertdialog"], [data-terminal], [data-interactive-terminal], [data-slot="inbox-editor"], [data-slot="attention-inbox-page"]')) return false
-  return !isEditable(t) || !!closest('[data-chat-surface]')
-}
-
 // What ⌥1…⌥9 type on a US Mac layout; Alt+digit elsewhere reports the digit.
 const US_OPTION_DIGITS = '¡™£¢∞§¶•ª'
 
-/** In an editable (the composer), claim ⌥n only when it would type the US
- *  Option character or the digit itself: on German/French/Nordic layouts ⌥5…⌥9
- *  type [ ] | { } @ ~, which must keep reaching the composer. */
+/** In an editable, claim ⌥n only when it would type the US Option character or
+ *  the digit itself: on German/French/Nordic layouts ⌥5…⌥9 type [ ] | { } @ ~. */
 export function keyCharAllowed(e, n) {
   if (!isEditable(e && e.target)) return true
   const k = str(e.key)
   return k === String(n) || k === US_OPTION_DIGITS[n - 1]
 }
-
-// The card bar is on screen (not on Settings or another non-chat route).
-// Without a DOM (tests) there is nothing to check.
-const barShown = () =>
-  typeof document === 'undefined' || typeof document.querySelector !== 'function' || !!document.querySelector('[data-slot="inbox-bar"]')
 
 /** Initial editor text for an input action: the field it edits, else empty. */
 export function inputDefault(item, action, selected) {
@@ -745,54 +712,11 @@ function normalizeInboxEntry(item) {
   }
 }
 
-const WORKING_SESSION_FOOTER_RE = /\n{1,3}\*\*Working session\*\*\s*\n\s*`?[a-zA-Z0-9_:-]+`?\s*$/i
-const BOILERPLATE_ASK_RE = /^(?:hold \([^)]+\) requires human action|required human step to unblock waiting work|recommended (?:default )?(?:option|action) to unblock waiting work|recommended action proposed by hermes|worker validated preconditions before escalating to you|circuit\s+breaker\s+tripped\b[\s\S]*?(?:only\s+you\s+can|review\s+(?:prior\s+runs|thread|card\s+state)|approve\s+a\s+(?:budget|token))\b[\s\S]*|only\s+(?:you|a\s+human(?:\s+actor)?|david|the\s+owner)\s+can\s+(?:(?:extend|raise|bump)\s+(?:caps|max_runs|max_comments|budget|tokens)|clear\s+(?:a\s+)?[^\n]*?(?:circuit[- ]breaker|hold)|override\s+caps)[^\n]*|card\s+(?:exhausted\s+automatic\s+retries|reached\s+max\s+(?:runs|comments|budget|tokens))[^\n]*|deadline\s+elapsed\s+\d+\/\d+\s+consecutive\s+times[^\n]*)\.?$/i
-const STANDALONE_MIXED_SHA_RE = /(?<![0-9A-Za-z_-])(?=[0-9a-fA-F]{16,40}(?![0-9A-Za-z_-]))(?=[0-9a-fA-F]*[0-9])(?=[0-9a-fA-F]*[a-fA-F])([0-9a-fA-F]{16,40})(?![0-9A-Za-z_-])/g
-const NOISY_RUN_PREFIX_RE = /(?:^|(?<=:\s))NOT\s+COMPLETE;\s*NO\s+HOST\s+RECOVERY\s+EXECUTED\.?\s*/gi
-const GENERIC_CB_PROMPT_RE = /^circuit\s+breaker\s+tripped:\s*card\s+reached\s+max\b[^\n]*\boverride\b[^\n]*$/i
+const BOILERPLATE_IF_SKIPPED_RE = /^(?:card remains parked waiting on your input|remains in inbox;\s*no changes are applied|nothing is published unless you approve|draft remains unpublished in your pr session|draft stays unpublished until you approve(?:\s+or\s+archive)?|drafts stay unapproved \[ \];\s*approved items still get per-slot review ~24h before posting)\.?$/i
 
-function shortenMixedHexShas(value) {
-  const s = str(value)
-  if (!s) return ''
-  return s
-    .split(/(https?:\/\/\S+)/gi)
-    .map((part, idx) => (idx % 2 === 1 ? part : part.replace(STANDALONE_MIXED_SHA_RE, m => m.slice(0, 8))))
-    .join('')
-}
-
-const cleanAskText = v =>
-  shortenMixedHexShas(
-    str(v).replace(/\r\n/g, '\n').replace(WORKING_SESSION_FOOTER_RE, '').replace(/\*\*([^*\n]+)\*\*/g, '$1').replace(/^\s*Situation:\s*/i, '').replace(NOISY_RUN_PREFIX_RE, '')
-  ).trim()
-
-const isExtensionChoiceItem = c => {
-  if (!c || typeof c !== 'object') return false
-  const act = str(c.action || c.choice_action).trim().toLowerCase()
-  if (act === 'retry' || act === 'raise_caps') return true
-  const cid = str(c.id || c.choice_id).trim().toLowerCase()
-  return ['retry', 'extend', 'extend_caps', 'raise_caps', 'bump_caps'].includes(cid) || /\b(?:extend\s+caps|raise\s+(?:caps|max_runs|max_comments|budget))\b/i.test(str(c.label || ''))
-}
-
-const defaultChoiceConsequence = (id, label, action) => {
-  const act = str(action).trim().toLowerCase(), cid = str(id).trim().toLowerCase(), lbl = str(label).trim().toLowerCase()
-  if (act === 'raise_caps' || (act === 'retry' && /extend\s+caps/.test(lbl)) || cid === 'extend' || cid === 'extend_caps') return 'Raises card caps and immediately queues a new worker run.'
-  if (act === 'retry' || cid === 'retry') return /extend\s+caps/.test(lbl) ? 'Raises card caps and immediately queues a new worker run.' : 'Clears the hold and immediately queues a fresh retry run.'
-  if (act === 'release' || cid === 'release' || cid === 'release_guidance') return 'Unblocks the card so you can steer scope or add guidance first.'
-  if (act === 'archive' || cid === 'archive') return 'Stops work and archives this card without running again.'
-  return ''
-}
-
-const normalizeCompareLine = line => cleanAskText(line).replace(/^\s*(?:[-*•]|\d+[.)])\s*/, '').replace(/\s+/g, ' ').trim().toLowerCase()
-
-const isBoilerplateAsk = (v, title = '') => {
-  const s = cleanAskText(v)
-  return !s || BOILERPLATE_ASK_RE.test(s) || Boolean(title && s.toLowerCase() === cleanAskText(title).toLowerCase())
-}
-
-const splitTried = text => {
-  const raw = cleanAskText(text)
-  const m = raw && raw.match(/^(?:What\s+Hermes\s+(?:already\s+)?tried|Tried):\s*([^\n]+)(?:\n+([\s\S]*))?$/i)
-  return m ? { tried: str(m[1]).trim(), rest: str(m[2] || '').trim() } : { tried: '', rest: raw }
+export function isBoilerplateIfSkipped(value) {
+  const s = str(value).trim()
+  return !s || BOILERPLATE_IF_SKIPPED_RE.test(s)
 }
 
 function normalizeAskEntry(ask) {
@@ -835,7 +759,7 @@ function normalizeAskEntry(ask) {
     raw: ask
   }
 
-  // Prefer canonical server normalization from Aurora CP / `session-panel/aurora_asks.py`, with compact fallback for raw asks in tests.
+  // Prefer canonical server normalization (`attention_normalized: true` from Aurora CP / `session-panel/aurora_asks.py`); structural fallback below covers minimal test mocks.
   if (ask.attention_normalized) {
     const rec = ask.recommendation && typeof ask.recommendation === 'object' ? ask.recommendation : {}
     return {
@@ -870,175 +794,70 @@ function normalizeAskEntry(ask) {
 
   const interaction = str(ask.interaction || '').trim().toLowerCase()
   const isHandsOn = HANDSON_ASK_KINDS.has(askKind) || HANDSON_HOLD_KINDS.has(holdKind) || HANDSON_HOLD_KINDS.has(askKind) || interaction === 'physical' || interaction === 'credential'
-  const category = isHandsOn ? 'handson' : 'decisions'
-  const archetypeLabel = isHandsOn
-    ? (holdKind === 'auth_revoked' || askKind === 'auth_revoked' ? 'Auth / Credential' : holdKind === 'capability_tcc' || askKind === 'capability_tcc' ? 'System Permission' : 'Hands-On Step')
-    : askKind === 'pr_approval' ? 'PR Approval' : cardId && !askId ? 'Card Hold' : str(ask.type_label).trim() || 'Decision'
-  const lane = str(ask.lane || ask.repo || ask.board || ask.aliases?.[0]?.board || 'default').trim() || 'default'
-  const origin = cardId ? `${lane} · ${cardId}` : str(ask.session_title).trim() || sessionId || lane
+  const lane = str(ask.lane || ask.repo || ask.board || 'default').trim() || 'default'
   const unblocksCount = Number(ask.unblocks_count ?? ask.unblocksCount ?? 0) || 0
-  const impact = unblocksCount > 0 ? `Unblocks ${unblocksCount} card${unblocksCount === 1 ? '' : 's'}` : askKind === 'pr_approval' ? 'Ready to merge' : 'Waiting on you'
-  const title = cleanAskText(ask.title || firstLine(ask.question) || (cardId ? `Card ${cardId}` : 'Needs your decision'))
-  const question = cleanAskText(ask.question || '')
-  const rawChoices = Array.isArray(ask.choices) ? ask.choices : []
-  const explicitRecChoiceId = str(ask.recommended_choice_id || '').trim()
-  const upRecChoiceId = str(ask.recommendation?.choice_id || ask.recommendation?.id || '').trim()
-  const hasExplicitChoiceFlag = rawChoices.some(c => c && typeof c === 'object' && c.recommended === true)
-  const rawWhatChanges = cleanAskText(ask.what_changes || ask.context?.what_changes || ask.recommendation?.what_changes || '')
-  const whatChanges = !isBoilerplateAsk(rawWhatChanges, title) ? rawWhatChanges : ''
-  const rawWhyExtend = cleanAskText(ask.why_extend_over_alternatives || ask.context?.why_extend_over_alternatives || ask.recommendation?.why_extend_over_alternatives || '')
-  const whyExtendOverAlternatives = !isBoilerplateAsk(rawWhyExtend, title) ? rawWhyExtend : ''
-  const whyS = splitTried(ask.why_human), recS = splitTried(ask.recommendation_why || ask.recommendation_reason || ask.recommendation?.why || ask.recommendation?.reason)
-  const recOnlyReason = !isBoilerplateAsk(recS.rest, title) ? recS.rest : ''
-  const hasJustificationForExtend = Boolean(whatChanges || whyExtendOverAlternatives || recOnlyReason || explicitRecChoiceId || hasExplicitChoiceFlag)
-  const effectiveRecChoiceId = (() => {
-    if (explicitRecChoiceId) return explicitRecChoiceId
-    if (hasExplicitChoiceFlag || !upRecChoiceId) return ''
-    const upMatch = rawChoices.find(c => c && str(c.id || c.choice_id).trim() === upRecChoiceId)
-    if (upMatch && isExtensionChoiceItem(upMatch) && !hasJustificationForExtend) {
-      const rel = rawChoices.find(c => ['release', 'release_guidance'].includes(str(c?.id || c?.choice_id).trim().toLowerCase()) || str(c?.action || c?.choice_action).trim().toLowerCase() === 'release')
-      if (rel) return str(rel.id || rel.choice_id).trim()
-    }
-    return upRecChoiceId
-  })()
-
-  const choices = rawChoices
+  const title = str(ask.title || firstLine(ask.question) || (cardId ? `Card ${cardId}` : 'Needs your decision')).trim()
+  const question = str(ask.question || '').trim()
+  const recChoiceId = str(ask.recommended_choice_id || ask.recommendation?.choice_id || ask.recommendation?.id || '').trim()
+  const choices = (Array.isArray(ask.choices) ? ask.choices : [])
     .filter(c => c && typeof c === 'object' && str(c.id || c.choice_id).trim())
     .map(c => {
       const id = str(c.id || c.choice_id).trim()
-      const label = str(c.label || c.name || c.title || id).trim() || id
-      const action = str(c.action || c.choice_action || '').trim()
-      const expCons = cleanAskText(c.consequence || c.description || c.explain || c.detail || '')
-      const consequence = expCons || defaultChoiceConsequence(id, label, action)
-      const rawReason = cleanAskText(c.reason || '')
+      const consequence = str(c.consequence || c.description || c.explain || c.detail || '').trim()
       return {
         id,
         choice_id: id,
-        label,
+        label: str(c.label || c.name || c.title || id).trim() || id,
         consequence,
-        hasExplicitConsequence: Boolean(expCons),
+        hasExplicitConsequence: Boolean(consequence),
         cost_estimate: str(c.cost_estimate || '').trim(),
-        reason: rawReason && rawReason.toLowerCase() !== consequence.toLowerCase() ? rawReason : '',
-        action,
+        reason: str(c.reason || '').trim(),
+        action: str(c.action || c.choice_action || '').trim(),
         effect: str(c.effect || '').trim(),
-        recommended: Boolean(c.recommended || (effectiveRecChoiceId && id === effectiveRecChoiceId))
+        recommended: Boolean(c.recommended || (recChoiceId && id === recChoiceId))
       }
     })
-
-  const sitRaw = cleanAskText(ask.situation || ask.scope?.markdown || question || title || 'Worker needs your input to continue.')
-  const sitS = splitTried(sitRaw)
-  let situation = sitS.rest || sitRaw, extractedRunsTried = ''
-  const expTried = cleanAskText(ask.tried || '')
-  if (!expTried && situation.includes('\n')) {
-    const sitLines = situation.split('\n').map(l => l.trim()).filter(Boolean)
-    const runLines = sitLines.filter(l => /^(?:[-*•]\s*)?Runs\s+\d+\/\d+\b/i.test(l))
-    const otherLines = sitLines.filter(l => !/^(?:[-*•]\s*)?Runs\s+\d+\/\d+\b/i.test(l))
-    if (runLines.length > 0 && otherLines.length > 0) {
-      extractedRunsTried = runLines.map(l => l.replace(/^(?:[-*•]\s*)/, '')).join('\n')
-      situation = otherLines.map(l => l.replace(/^(?:[-*•]\s*)/, '')).join('\n')
-    }
-  }
-  const peekTried = (() => {
-    for (let i = peekMessages.length - 1; i >= 0; i--) {
-      const m = peekMessages[i]
-      if (!m || str(m.role).toLowerCase() !== 'assistant') continue
-      const txt = cleanAskText(m.content ?? m.text ?? '')
-      if (!txt || txt.startsWith('[tool_calls]')) continue
-      const p = txt.split(/\n{2,}/).map(s => s.trim()).find(Boolean) || txt
-      return p.length > 260 ? `${p.slice(0, 257).trimEnd()}…` : p
-    }
-    return ''
-  })()
-  const triedCand = (!isBoilerplateAsk(expTried, title) ? expTried : '') || extractedRunsTried || recS.tried || whyS.tried || sitS.tried || peekTried
-  const tried = !isBoilerplateAsk(triedCand, title) ? triedCand : ''
-  const knownBriefLines = new Set([...situation.split('\n'), ...tried.split('\n')].map(normalizeCompareLine).filter(Boolean))
-  const dedupedQuestion = question
-    .split('\n')
-    .map(l => l.trim())
-    .filter(l => {
-      const norm = l ? normalizeCompareLine(l) : ''
-      if (!norm || knownBriefLines.has(norm)) return false
-      for (const known of knownBriefLines) if (known.length >= 24 && (known.includes(norm) || norm.includes(known))) return false
-      return true
-    })
-    .join('\n')
-    .trim()
-
-  const whyCand =
-    whyExtendOverAlternatives ||
-    recOnlyReason ||
-    (!isBoilerplateAsk(ask.unblock_effect, title) ? cleanAskText(ask.unblock_effect) : '') ||
-    (!isBoilerplateAsk(whyS.rest, title) ? whyS.rest : '') ||
-    (!isBoilerplateAsk(dedupedQuestion, title) && !GENERIC_CB_PROMPT_RE.test(dedupedQuestion) ? firstLine(dedupedQuestion) : '') ||
-    (!isBoilerplateAsk(situation, title) ? firstLine(situation) : '') ||
-    (tried ? firstLine(tried) : '')
-
-  let pickedChoice = choices.find(c => c.recommended) || null
-  if (!pickedChoice && choices.length > 0) {
-    pickedChoice = (isExtensionChoiceItem(choices[0]) && !hasJustificationForExtend)
-      ? (choices.find(c => ['release', 'release_guidance'].includes(c.id.toLowerCase()) || c.action.toLowerCase() === 'release') || choices[0])
-      : choices[0]
-  }
-  let recommended
-  if (pickedChoice) {
-    const pickedIsExt = isExtensionChoiceItem(pickedChoice)
-    const fbWhy = pickedIsExt
-      ? (whyExtendOverAlternatives || recOnlyReason || (!hasJustificationForExtend ? 'No explanation was provided for why extending beats releasing with guidance or archiving — check What Hermes Already Tried before restarting.' : str(pickedChoice.consequence).trim() || whyCand))
-      : ((!hasJustificationForExtend && choices.some(isExtensionChoiceItem) && !recOnlyReason) ? 'No change since the last run was recorded — steer with guidance rather than restarting against the same state.' : (recOnlyReason || str(pickedChoice.consequence).trim() || whyCand || 'Recommended option to unblock waiting work.'))
-    const fb = { id: pickedChoice.id, choice_id: pickedChoice.id, action: pickedChoice.action, label: pickedChoice.label, why: fbWhy }
-    const useUp = ask.recommendation && typeof ask.recommendation === 'object' && (!effectiveRecChoiceId || str(ask.recommendation.choice_id || ask.recommendation.id || '').trim() === pickedChoice.id)
-    recommended = ensureRecommended(useUp ? ask.recommendation : null, fb)
-    if (isBoilerplateAsk(recommended.why, title)) recommended = { ...recommended, why: fb.why }
-    if (pickedIsExt && whyExtendOverAlternatives) recommended = { ...recommended, why: whyExtendOverAlternatives }
-  } else if (isHandsOn) {
-    const rl = cleanAskText(ask.recommendation?.label || ask.unblock_effect || ask.action_label || '')
-    recommended = {
-      id: str(ask.recommendation?.choice_id || ask.recommendation?.id || 'release').trim() || 'release',
-      choice_id: str(ask.recommendation?.choice_id || '').trim() || null,
-      action: 'release',
-      label: rl && rl.toLowerCase() !== title.toLowerCase() && rl.length <= 64 ? rl : 'Mark step done & unblock',
-      why: whyCand || 'Complete this hands-on step so the worker can resume.'
-    }
-  } else {
-    const up = ask.recommendation && typeof ask.recommendation === 'object' ? ask.recommendation : {}
-    const upCid = str(up.choice_id || '').trim() || null, upLbl = cleanAskText(up.label || '')
-    recommended = (upCid || (upLbl && upLbl.toLowerCase() !== title.toLowerCase() && upLbl.length <= 64))
-      ? { id: str(upCid || up.id || 'approve').trim() || 'approve', choice_id: upCid, action: str(up.action || 'answer').trim() || 'answer', label: upLbl || 'Approve & unblock', why: whyCand || 'Unblocks the waiting worker so execution can resume.' }
-      : { id: 'open_nuance', choice_id: null, action: 'open_nuance', label: 'Reply with guidance', why: whyCand || 'Needs your short direction or override to unblock waiting work.' }
-  }
-
-  const rawSteps = [ask.steps, ask.context?.steps, ask.user_steps, ask.context?.user_steps].find(a => Array.isArray(a) && a.length > 0) || []
-  const expSteps = rawSteps.map(s => cleanAskText(typeof s === 'string' ? s : s?.text || s?.step || s?.label || '').replace(/^\s*(?:\d+[.)]\s+|[-*•]\s+)/, '').trim()).filter(Boolean)
-  const expInstr = cleanAskText(ask.instructions || ask.context?.instructions || ask.action || '')
-  const isGenericCbPrompt = choices.length >= 2 && GENERIC_CB_PROMPT_RE.test(dedupedQuestion)
-  const qDistinct = Boolean(dedupedQuestion && !isGenericCbPrompt && !isBoilerplateAsk(dedupedQuestion, title) && dedupedQuestion.toLowerCase() !== title.toLowerCase() && dedupedQuestion.toLowerCase() !== situation.toLowerCase() && !situation.toLowerCase().includes(dedupedQuestion.toLowerCase()))
-  const stepInstructions = expInstr || (expSteps.length ? expSteps.map((s, i) => `${i + 1}. ${s}`).join('\n') : '') || (isHandsOn && dedupedQuestion ? dedupedQuestion : '')
-  const actionQuestion = !stepInstructions && qDistinct ? dedupedQuestion : ''
-  const isExtensionRecommended = Boolean(pickedChoice && isExtensionChoiceItem(pickedChoice) && str(recommended?.choice_id || recommended?.id || '').trim() === pickedChoice.id)
-  const numLines = !expSteps.length && (stepInstructions || actionQuestion) ? (stepInstructions || actionQuestion).split(/\r?\n/).map(l => l.trim()).filter(Boolean) : []
-  const stepList = expSteps.length ? expSteps : (numLines.length >= 2 && numLines.every(l => /^(?:\d+[.)]\s+|[-*•]\s+)/.test(l)) ? numLines.map(l => l.replace(/^(?:\d+[.)]\s+|[-*•]\s+)/, '').trim()).filter(Boolean) : [])
+  const picked = choices.find(c => c.recommended) || choices[0] || null
+  const upRec = ask.recommendation && typeof ask.recommendation === 'object' ? ask.recommendation : null
+  const fallbackWhy = str(upRec?.why || upRec?.reason || picked?.consequence || ask.why_human || ask.unblock_effect || firstLine(question) || 'Recommended action proposed by Hermes.').trim()
+  const recommended = picked
+    ? ensureRecommended(upRec, { id: picked.id, choice_id: picked.id, action: picked.action, label: picked.label, why: fallbackWhy })
+    : isHandsOn
+      ? {
+          id: str(upRec?.choice_id || upRec?.id || 'release').trim() || 'release',
+          choice_id: str(upRec?.choice_id || '').trim() || null,
+          action: str(upRec?.action || 'release').trim() || 'release',
+          label: str(upRec?.label || ask.unblock_effect || 'Mark step done & unblock').trim() || 'Mark step done & unblock',
+          why: fallbackWhy
+        }
+      : ensureRecommended(upRec, { id: 'approve', choice_id: null, action: 'answer', label: 'Approve & unblock', why: fallbackWhy })
+  const rawSteps = [ask.step_list, ask.steps, ask.context?.steps, ask.user_steps, ask.context?.user_steps].find(a => Array.isArray(a) && a.length > 0) || []
+  const stepList = rawSteps.map(s => str(typeof s === 'string' ? s : s?.text || s?.step || s?.label || '').replace(/^\s*(?:\d+[.)]\s+|[-*•]\s+)/, '').trim()).filter(Boolean)
+  const stepInstructions = str(ask.step_instructions || ask.instructions || ask.context?.instructions || '').trim()
+  const situation = str(ask.situation || ask.scope?.markdown || question || title || 'Worker needs your input to continue.').trim()
+  const actionQuestion = str(ask.action_question || (!stepList.length && !stepInstructions && question && question !== title && question !== situation ? question : '')).trim()
 
   return {
     ...baseEntry,
-    category,
-    archetypeLabel,
+    category: isHandsOn ? 'handson' : 'decisions',
+    archetypeLabel: str(ask.archetype_label || ask.type_label || (isHandsOn ? 'Hands-On Step' : cardId && !askId ? 'Card Hold' : 'Decision')).trim(),
     title,
     question,
-    origin,
-    impact,
+    origin: str(ask.origin || (cardId ? `${lane} · ${cardId}` : sessionId || lane)),
+    impact: str(ask.impact || (unblocksCount > 0 ? `Unblocks ${unblocksCount} card${unblocksCount === 1 ? '' : 's'}` : 'Waiting on you')),
     unblocksCount,
     choices,
     recommended,
-    isExtensionRecommended,
-    whatChanges,
-    whyExtendOverAlternatives,
+    isExtensionRecommended: Boolean(ask.is_extension_recommended),
+    whatChanges: str(ask.what_changes || ask.context?.what_changes || '').trim(),
+    whyExtendOverAlternatives: str(ask.why_extend_over_alternatives || ask.context?.why_extend_over_alternatives || '').trim(),
     command: str(ask.command || ask.step_command || ask.context?.command || '').trim(),
     stepInstructions,
     stepList,
     actionQuestion,
     situation,
-    tried,
-    ifSkipped: cleanAskText(ask.if_skipped || ask.archive_effect || 'Card remains parked waiting on your input.')
+    tried: str(ask.tried || '').trim(),
+    ifSkipped: str(ask.if_skipped || ask.archive_effect || 'Card remains parked waiting on your input.').trim()
   }
 }
 
@@ -1244,8 +1063,6 @@ export function createStore(ctx) {
   const $attention = atom([])
   const $selectedUid = atom(null)
   const $category = atom('all')
-  const $layout = atom(ctx.storage?.get?.('attention.layout', 'split') || 'split')
-  const $calmSidebar = atom(ctx.storage?.get?.('attention.calmSidebar', true) ?? true)
   const $peekCache = atom({})
   const $peekLoading = atom({})
   const $nuanceDraft = atom(null)
@@ -1259,12 +1076,11 @@ export function createStore(ctx) {
   const $discussThreads = atom({}) // { [scopeKey]: { sessionId, runtimeId, loaded, loading, running, streamingText, activeTool, error, messages } }
   const $discussDrafts = atom({}) // { [uid]: string }
   const $resolvedInDiscuss = atom({}) // { [uid]: entry }
+  const $onAttentionRoute = atom(false)
 
   const $open = atom(ctx.storage?.get?.('open', true) ?? true)
   const $busy = atom('')
-  const $editing = atom(null)
   const $selected = atom({})
-  const $cards = atom({})
 
   // Per-card vetting badge cache
   const $cardVettingCache = atom({})
@@ -1369,7 +1185,6 @@ export function createStore(ctx) {
     $selectedUid.set(next ? next.uid : null)
   }
 
-  const fetching = new Set()
   let inflight = null
   let again = false
   let readGen = 0
@@ -2127,21 +1942,8 @@ export function createStore(ctx) {
     }
   }
 
-  const setLayout = mode => {
-    const v = mode === 'stream' ? 'stream' : 'split'
-    $layout.set(v)
-    ctx.storage?.set?.('attention.layout', v)
-  }
-
   const setCategory = cat => {
     $category.set(cat || 'all')
-  }
-
-  const setCalmSidebar = enabled => {
-    const v = !!enabled
-    $calmSidebar.set(v)
-    ctx.storage?.set?.('attention.calmSidebar', v)
-    syncCalmSidebarStyle(v)
   }
 
   const archiveHotkey = ({ sessionId, isFocused, openNextSession }) => {
@@ -2162,70 +1964,14 @@ export function createStore(ctx) {
     ctx.storage?.set?.('open', v)
   }
 
-  const run = (item, action) => {
-    if (action.input) $editing.set({ sid: item.session_id, action, value: inputDefault(item, action, $selected.get()) })
-    else void store.act(item, action)
+  const setOnAttentionRoute = active => {
+    const next = Boolean(active)
+    if ($onAttentionRoute.get() !== next) $onAttentionRoute.set(next)
   }
 
   const select = (sid, n) => {
     if (!sid || !n) return
     $selected.set({ ...$selected.get(), [sid]: n })
-  }
-
-  const cardItem = sid => itemFor($items.get(), sid) || $cards.get()[sid] || null
-
-  const fetchCard = async sid => {
-    if (!sid || fetching.has(sid) || cardItem(sid)) return cardItem(sid)
-    fetching.add(sid)
-    try {
-      const routed = routedGateway()
-      for (const gateway of gatewayIds()) {
-        try {
-          const r = await ctx.rest(`/items/${encodeURIComponent(sid)}`, gateway === routed ? { timeoutMs: 8000 } : { connectionId: gateway, timeoutMs: 8000 })
-          if (r && r.session_id) {
-            const item = { ...r, gateway, profile: r.profile || 'default' }
-            $cards.set({ ...$cards.get(), [sid]: item })
-            return item
-          }
-        } catch {}
-      }
-      $cards.set({ ...$cards.get(), [sid]: { session_id: sid, missing: true } })
-      return null
-    } finally {
-      fetching.delete(sid)
-    }
-  }
-
-  // ⌥1…⌥9 on the open card. Returns true when it ran something.
-  const onKeyDown = e => {
-    if (e?.target && typeof e.target.closest === 'function' && e.target.closest('[data-slot="attention-inbox-page"]')) {
-      return false
-    }
-    const d = optionKeyDigit(e)
-    if (d && !e.defaultPrevented) {
-      const it = itemFor($items.get(), host.state.focusedStoredSessionId?.get?.())
-      if (it && socialOptions(it).some(o => o.n === d) && !($editing.get() && $editing.get().sid === it.session_id)) {
-        e.preventDefault()
-        select(it.session_id, d)
-        return true
-      }
-      return false
-    }
-    const n = actionKeyDigit(e)
-    if (!n || !keyTargetAllowed(e) || !keyCharAllowed(e, n)) return false
-    const item = itemFor($items.get(), host.state.focusedStoredSessionId?.get?.())
-    if (!item || !barShown()) return false
-    const edit = $editing.get()
-    if ((edit && edit.sid === item.session_id) || $busy.get() === item.session_id) {
-      e.preventDefault()
-      return false
-    }
-    const action = keyActions(item, $selected.get())[n - 1]
-    if (!action) return false
-    e.preventDefault()
-    e.stopImmediatePropagation?.()
-    run(item, action)
-    return true
   }
 
   // ── Per-card vetting badge actions ────────────────────────────────────────
@@ -2919,8 +2665,6 @@ export function createStore(ctx) {
     $attention,
     $selectedUid,
     $category,
-    $layout,
-    $calmSidebar,
     $peekCache,
     $peekLoading,
     $nuanceDraft,
@@ -2931,11 +2675,10 @@ export function createStore(ctx) {
     $discussThreads,
     $discussDrafts,
     $resolvedInDiscuss,
+    $onAttentionRoute,
     $open,
     $busy,
-    $editing,
     $selected,
-    $cards,
     refresh,
     refreshGateway,
     onChanged,
@@ -2971,15 +2714,10 @@ export function createStore(ctx) {
     dismissResolvedEntry,
     openInlineInput,
     runAttentionAction,
-    setLayout,
     setCategory,
-    setCalmSidebar,
-    run,
-    onKeyDown,
+    setOnAttentionRoute,
     setOpen,
     select,
-    cardItem,
-    fetchCard,
     $cardVettingCache,
     $cardVettingExpanded,
     fetchCardVetting,
@@ -2989,7 +2727,7 @@ export function createStore(ctx) {
   return store
 }
 
-// ── UI (Sidebar Section & Composer Bar) ─────────────────────────────────────
+// ── UI (Sidebar Section) ────────────────────────────────────────────────────
 
 function ArchiveButton({ onClick }) {
   return jsx('button', {
@@ -3038,12 +2776,15 @@ export function RowActions({ store, item }) {
 export function Section({ store }) {
   const attention = useValue(store.$attention)
   const open = useValue(store.$open)
+  const onAttentionRoute = useValue(store.$onAttentionRoute)
   const focused = useValue(host.state.focusedStoredSessionId)
   const [visible, setVisible] = useState(FIRST)
 
   const urgentCount = attention.filter(e => e.unread || e.kind === 'ask').length || attention.length
-  const rows = attention.length
-    ? attention.slice(0, visible).map(entry => {
+  const rows = onAttentionRoute
+    ? []
+    : attention.length
+      ? attention.slice(0, visible).map(entry => {
         if (entry.kind === 'inbox' && entry.category !== 'tweets') {
           const item = entry.raw
           const who = posterShort(item.poster)
@@ -3095,7 +2836,7 @@ export function Section({ store }) {
     ...(urgentCount > 0 ? { count: urgentCount } : {}),
     open,
     onToggle: () => store.setOpen(!open),
-    hiddenCount: Math.max(0, attention.length - visible),
+    hiddenCount: onAttentionRoute ? 0 : Math.max(0, attention.length - visible),
     loadMoreStep: STEP,
     onLoadMore: () => setVisible(n => n + STEP),
     children: [
@@ -3104,6 +2845,7 @@ export function Section({ store }) {
         {
           label: 'Open Attention Inbox',
           icon: 'inbox',
+          active: Boolean(onAttentionRoute),
           meta: `${attention.length} total`,
           tip: 'Open full-page Unified Attention Inbox (/attention)',
           onSelect: () => host.navigate?.(ATTENTION_PATH)
@@ -3132,154 +2874,9 @@ const WRAP_BTN_STYLE = {
   overflowWrap: 'anywhere'
 }
 
-function ActionButton({ action, disabled, title, hint, onClick }) {
-  return jsxs('button', {
-    type: 'button',
-    className: BTN,
-    'data-inbox-action': action.id,
-    style: action.style === 'primary' ? ACCENT : action.style === 'danger' ? DANGER : undefined,
-    disabled,
-    title: title || action.label,
-    'aria-keyshortcuts': hint ? hintAria(hint) : undefined,
-    onClick,
-    children: [
-      action.icon ? jsx('span', { className: `codicon codicon-${action.icon}`, 'aria-hidden': true }) : null,
-      action.label,
-      hint ? jsx('kbd', { 'data-slot': 'inbox-key-hint', className: 'ml-0.5 font-sans text-[0.6875rem] opacity-60', children: hint }) : null
-    ]
-  })
-}
-
 export const hintAria = h => h.replace('⌥', 'Alt+').replace('⌘⇧', 'Meta+Shift+').replace('Ctrl+', 'Control+').replace('⏎', 'Enter')
 
-/** Inline editor for an action with `input` (controlled; Bar owns the text). */
-export function Editor({ item, action, value, disabled, onChange, onSave, onCancel }) {
-  const spec = action.input || {}
-  const max = spec.max || 0
-  const over = max && charCount(value) > max
-  const empty = spec.required !== false && !str(value).trim()
-  const save = () => {
-    if (!over && !empty && !disabled) onSave(str(value))
-  }
-  const onKeyDown = e => {
-    if (e.key === 'Escape') {
-      e.preventDefault()
-      onCancel()
-    } else if (e.key === 'Enter' && !e.isComposing && (e.metaKey || e.ctrlKey || !spec.multiline)) {
-      e.preventDefault()
-      save()
-    }
-  }
-  const field = spec.multiline
-    ? jsx('textarea', {
-        autoFocus: true,
-        rows: 4,
-        value: str(value),
-        placeholder: spec.placeholder || '',
-        'data-slot': 'inbox-editor-input',
-        className: 'w-full resize-y rounded-md border border-(--border) bg-transparent px-2 py-1 text-[0.8125rem] leading-snug outline-none focus:border-(--accent)',
-        onChange: e => onChange(e.target.value),
-        onKeyDown
-      })
-    : jsx('input', {
-        autoFocus: true,
-        type: 'text',
-        value: str(value),
-        placeholder: spec.placeholder || '',
-        'data-slot': 'inbox-editor-input',
-        className: 'h-6 min-w-0 flex-1 rounded-md border border-(--border) bg-transparent px-2 text-[0.8125rem] outline-none focus:border-(--accent)',
-        onChange: e => onChange(e.target.value),
-        onKeyDown
-      })
-  return jsxs('div', {
-    'data-slot': 'inbox-editor',
-    'data-selectable-text': 'true',
-    tabIndex: -1,
-    onMouseDown: keepTextSelectable,
-    onKeyDown: onScopedSelectAllKeyDown,
-    style: { userSelect: 'text', WebkitUserSelect: 'text', outline: 'none' },
-    className: 'flex w-full flex-col gap-1 px-2 pb-1.5 pt-1 text-[0.75rem]',
-    children: [
-      jsx('span', { className: 'text-(--ui-text-tertiary)', children: `${action.label}${item.type_label ? ` · ${item.type_label}` : ''}` }),
-      field,
-      jsxs('div', {
-        className: 'flex items-center gap-2',
-        children: [
-          jsx('span', {
-            'data-slot': 'inbox-editor-count',
-            className: 'flex-1 tabular-nums',
-            style: { color: over ? 'var(--destructive, #e5484d)' : 'var(--ui-text-tertiary)' },
-            children: counterText(value, max)
-          }),
-          jsx('span', { className: 'text-(--ui-text-tertiary)', children: spec.multiline ? '⌘↵ save · esc cancel' : '↵ save · esc cancel' }),
-          jsx(ActionButton, { action: { id: 'cancel', label: 'Cancel' }, onClick: onCancel }),
-          jsx(ActionButton, {
-            action: { id: 'save', label: 'Save', style: 'primary', icon: 'check' },
-            disabled: disabled || over || empty,
-            onClick: save
-          })
-        ]
-      })
-    ]
-  })
-}
-
-export function Bar({ store }) {
-  const items = useValue(store.$items)
-  const busy = useValue(store.$busy)
-  const focused = useValue(host.state.focusedStoredSessionId)
-  const editing = useValue(store.$editing)
-  const selected = useValue(store.$selected)
-  const setEditing = v => store.$editing.set(v)
-  const item = itemFor(items, focused)
-  if (!item) return null
-  const disabled = busy === item.session_id
-  const edit = editing && editing.sid === item.session_id ? editing : null
-  if (edit) {
-    return jsx(Editor, {
-      item,
-      action: edit.action,
-      value: edit.value,
-      disabled,
-      onChange: value => setEditing({ ...edit, value }),
-      onCancel: () => setEditing(null),
-      onSave: value =>
-        void store.act(item, edit.action, value).then(ok => {
-          if (ok) setEditing(null)
-        })
-    })
-  }
-  const run = action => store.run(item, action)
-  const label = item.type_label && item.type !== 'default' ? item.type_label : 'Inbox proposal'
-  return jsxs('div', {
-    'data-slot': 'inbox-bar',
-    'data-selectable-text': 'true',
-    tabIndex: -1,
-    onMouseDown: keepTextSelectable,
-    onKeyDown: onScopedSelectAllKeyDown,
-    style: { userSelect: 'text', WebkitUserSelect: 'text', outline: 'none' },
-    className: 'flex w-full flex-wrap items-center gap-2 px-2 pb-1.5 pt-1 text-[0.75rem]',
-    children: [
-      jsx('span', { className: 'codicon codicon-inbox', style: { color: 'var(--accent)' }, 'aria-hidden': true }),
-      jsx('span', {
-        className: 'min-w-0 flex-1 truncate text-(--ui-text-tertiary)',
-        title: item.accept_prompt,
-        children: `${label}${item.poster ? ` from ${item.poster}` : ''}`
-      }),
-      ...socialBarActions(item, selected).map(action =>
-        jsx(ActionButton, {
-          action,
-          disabled,
-          title: action.id === 'do_it' ? item.accept_prompt : action.kind === 'prompt' || action.kind === 'task' ? str(action.prompt) || action.label : action.label,
-          hint: keyHint(item, action, IS_MAC, selected),
-          onClick: () => run(action)
-        }, action.id)
-      )
-    ]
-  })
-}
-
-// ── ::social-card ───────────────────────────────────────────────────────────
+// ── Social Card Thread View ─────────────────────────────────────────────────
 
 const C = {
   muted: 'var(--ui-text-tertiary, var(--muted-foreground))',
@@ -3437,19 +3034,36 @@ export function SocialCardView({ item, selected, onSelect, maxChars }) {
   })
 }
 
-export function SocialCard({ store, attrs, sessionId }) {
-  const sid = str(sessionId) || str(attrs && attrs.session)
-  const items = useValue(store.$items)
-  const cards = useValue(store.$cards)
-  const selected = useValue(store.$selected)
-  const item = itemFor(items, sid) || cards[sid] || null
+/** Read-only fallback for historical transcripts stored with `::social-card{session="..."}`. */
+export function LegacySocialCard({ ctx, attrs, sessionId }) {
+  const sid = str(sessionId || attrs?.session).trim()
+  const [item, setItem] = useState(null)
   useEffect(() => {
-    if (sid && !item) void store.fetchCard(sid)
-  }, [sid, !!item])
+    if (!sid) return
+    let cancelled = false
+    ;(async () => {
+      const routed = routedGateway()
+      for (const gw of gatewayIds()) {
+        try {
+          const r = await ctx.rest(`/items/${encodeURIComponent(sid)}`, gw === routed ? { timeoutMs: 8000 } : { connectionId: gw, timeoutMs: 8000 })
+          if (r && r.session_id) {
+            if (!cancelled) setItem(r)
+            return
+          }
+        } catch {}
+      }
+      if (!cancelled) setItem({ missing: true })
+    })()
+    return () => { cancelled = true }
+  }, [sid])
   if (!item || item.missing || !parseThread(item)) {
-    return jsx('div', { 'data-slot': 'social-card-missing', style: { fontSize: '0.75rem', color: C.muted }, children: item && item.missing ? 'Card details unavailable.' : item ? '' : 'Loading card…' })
+    return jsx('div', {
+      'data-slot': 'social-card-missing',
+      style: { fontSize: '0.75rem', color: C.muted },
+      children: item?.missing ? 'Card details unavailable.' : sid ? 'Loading card…' : 'Card details unavailable.'
+    })
   }
-  return jsx(SocialCardView, { item, selected, onSelect: n => store.select(sid, n) })
+  return jsx(SocialCardView, { item, selected: {} })
 }
 
 // ── Full-Page Unified Attention Inbox (`/attention`) ────────────────────────
@@ -3478,24 +3092,22 @@ const AI_STYLES = {
     display: 'flex',
     flexWrap: 'wrap',
     alignItems: 'center',
-    gap: 10,
-    padding: '12px 18px',
+    gap: 8,
+    padding: '8px 16px',
     borderBottom: `1px solid ${C.border}`
   },
   filterBar: {
-    display: 'flex',
+    display: 'inline-flex',
     flexWrap: 'wrap',
     alignItems: 'center',
-    gap: 6,
-    padding: '8px 18px',
-    borderBottom: `1px solid ${C.border}`
+    gap: 5
   },
   pillBtn: active => ({
     display: 'inline-flex',
     alignItems: 'center',
-    gap: 6,
-    height: 26,
-    padding: '0 10px',
+    gap: 5,
+    height: 24,
+    padding: '0 9px',
     borderRadius: 999,
     fontSize: '0.75rem',
     fontWeight: active ? 600 : 500,
@@ -3523,16 +3135,6 @@ const AI_STYLES = {
     minHeight: 0,
     padding: '20px 24px'
   },
-  streamWrap: {
-    flex: 1,
-    overflowY: 'auto',
-    minHeight: 0,
-    padding: '20px 24px',
-    display: 'flex',
-    flexDirection: 'column',
-    gap: 16,
-    alignItems: 'center'
-  },
   card: {
     width: '100%',
     maxWidth: 780,
@@ -3559,11 +3161,8 @@ const AI_STYLES = {
   brief: {
     display: 'grid',
     gridTemplateColumns: 'repeat(auto-fit, minmax(190px, 1fr))',
-    gap: 10,
-    padding: '10px 12px',
-    borderRadius: 10,
-    border: `1px solid ${C.border}`,
-    background: 'color-mix(in srgb, var(--foreground) 3%, transparent)'
+    gap: 12,
+    padding: 0
   },
   briefCol: {
     minWidth: 0,
@@ -4226,6 +3825,97 @@ export function AttentionDiscussSection({ store, entry }) {
   }, [entry.uid, knownSid, isOpen])
 
   const draftLines = draftValue.includes('\n') ? Math.min(5, draftValue.split('\n').length) : 1
+  const hasThreadActivity =
+    messages.length > 0 || running || Boolean(knownSid) || Boolean(thread?.loading) || Boolean(errorText)
+
+  const composerRow = jsxs('div', {
+    'data-slot': 'attention-discuss-composer',
+    style: { display: 'flex', flexWrap: 'wrap', alignItems: 'flex-end', gap: 8 },
+    children: [
+      jsx('textarea', {
+        rows: draftLines,
+        'data-slot': 'attention-discuss-input',
+        'data-uid': entry.uid,
+        value: draftValue,
+        placeholder:
+          entry.category === 'tweets'
+            ? 'Ask Hermes to revise this draft, check context, or post… (d / r)'
+            : entry.category === 'proposals'
+              ? 'Discuss this proposal, ask for changes, or tell Hermes what to run… (d / r)'
+              : 'Ask about this decision, inspect PRs/logs, or tell Hermes what to decide… (d / r)',
+        style: {
+          flex: '1 1 200px',
+          minWidth: 0,
+          minHeight: 28,
+          resize: 'vertical',
+          borderRadius: 6,
+          border: `1px solid ${C.border}`,
+          background: 'transparent',
+          padding: '4px 9px',
+          fontSize: '0.8125rem',
+          lineHeight: 1.38,
+          color: 'var(--foreground)',
+          fontFamily: 'inherit',
+          outline: 'none'
+        },
+        onChange: e => store.setDiscussDraft(entry.uid, e.target.value),
+        onKeyDown: e => {
+          if (e.key === 'Escape') {
+            e.preventDefault()
+            e.currentTarget?.blur?.()
+            const page = e.currentTarget?.closest?.('[data-slot="attention-inbox-page"]')
+            page?.focus?.()
+          } else if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && e.keyCode !== 229) {
+            e.preventDefault()
+            if (str(draftValue).trim() && !running) {
+              void store.sendDiscussMessage(entry)
+            }
+          }
+        }
+      }),
+      jsxs('div', {
+        style: { marginLeft: 'auto', display: 'flex', alignItems: 'center', gap: 6 },
+        children: [
+          running
+            ? jsx('button', {
+                type: 'button',
+                className: BTN,
+                'data-action': 'stop-discuss',
+                disabled: Boolean(thread?.interrupting),
+                onClick: () => void store.stopDiscussTurn(entry),
+                children: thread?.interrupting ? 'Stopping…' : 'Stop'
+              })
+            : null,
+          jsx('button', {
+            type: 'button',
+            className: BTN,
+            'data-action': 'send-discuss',
+            style: ACCENT,
+            disabled: running || !str(draftValue).trim(),
+            onClick: () => void store.sendDiscussMessage(entry),
+            children: 'Send'
+          })
+        ]
+      })
+    ]
+  })
+
+  if (!hasThreadActivity && isOpen) {
+    return jsx('section', {
+      'data-slot': 'attention-discuss',
+      'data-uid': entry.uid,
+      'data-compact': 'true',
+      'data-running': 'false',
+      style: {
+        paddingTop: 8,
+        borderTop: `1px solid ${C.border}`,
+        display: 'flex',
+        flexDirection: 'column',
+        gap: 6
+      },
+      children: composerRow
+    })
+  }
 
   return jsxs('section', {
     'data-slot': 'attention-discuss',
@@ -4415,58 +4105,7 @@ export function AttentionDiscussSection({ store, entry }) {
                   })
                 : null,
 
-              jsxs('div', {
-                'data-slot': 'attention-discuss-composer',
-                style: { display: 'flex', alignItems: 'flex-end', gap: 8 },
-                children: [
-                  jsx('textarea', {
-                    rows: draftLines,
-                    'data-slot': 'attention-discuss-input',
-                    'data-uid': entry.uid,
-                    value: draftValue,
-                    placeholder:
-                      entry.category === 'tweets'
-                        ? 'Ask Hermes to revise this draft, check context, or post… (d / r)'
-                        : entry.category === 'proposals'
-                          ? 'Discuss this proposal, ask for changes, or tell Hermes what to run… (d / r)'
-                          : 'Ask about this decision, inspect PRs/logs, or tell Hermes what to decide… (d / r)',
-                    className: 'min-h-8 min-w-0 flex-1 resize-y rounded-md border border-(--border) bg-transparent px-2.5 py-1.5 text-[0.8125rem] leading-snug outline-none focus:border-(--accent)',
-                    onChange: e => store.setDiscussDraft(entry.uid, e.target.value),
-                    onKeyDown: e => {
-                      if (e.key === 'Escape') {
-                        e.preventDefault()
-                        e.currentTarget?.blur?.()
-                        const page = e.currentTarget?.closest?.('[data-slot="attention-inbox-page"]')
-                        page?.focus?.()
-                      } else if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && e.keyCode !== 229) {
-                        e.preventDefault()
-                        if (str(draftValue).trim() && !running) {
-                          void store.sendDiscussMessage(entry)
-                        }
-                      }
-                    }
-                  }),
-                  running
-                    ? jsx('button', {
-                        type: 'button',
-                        className: BTN,
-                        'data-action': 'stop-discuss',
-                        disabled: Boolean(thread?.interrupting),
-                        onClick: () => void store.stopDiscussTurn(entry),
-                        children: thread?.interrupting ? 'Stopping…' : 'Stop'
-                      })
-                    : null,
-                  jsx('button', {
-                    type: 'button',
-                    className: BTN,
-                    'data-action': 'send-discuss',
-                    style: ACCENT,
-                    disabled: running || !str(draftValue).trim(),
-                    onClick: () => void store.sendDiscussMessage(entry),
-                    children: 'Send'
-                  })
-                ]
-              })
+              composerRow
             ]
           })
         : null
@@ -4491,16 +4130,17 @@ export function AttentionCardDetail({ store, entry, isActive = true }) {
   const draft = nuanceDraft && nuanceDraft.uid === entry.uid ? nuanceDraft : null
   const verifyState = verifyingMap[entry.uid] || null
   const badgeColor = CAT_ACCENT[entry.category] || C.accent
+  const useChoiceCards =
+    entry.kind === 'ask' &&
+    Array.isArray(entry.choices) &&
+    (entry.choices.length >= 2 ||
+      (entry.choices.length === 1 &&
+        (charCount(entry.choices[0].label) > 48 || Boolean(entry.choices[0].hasExplicitConsequence))))
+  const showIfSkipped = Boolean(entry.ifSkipped && !isBoilerplateIfSkipped(entry.ifSkipped))
 
   // Build category-specific interactive body
   let interactiveBody = null
   if (entry.kind === 'ask') {
-    const useChoiceCards =
-      Array.isArray(entry.choices) &&
-      (entry.choices.length >= 2 ||
-        (entry.choices.length === 1 &&
-          (charCount(entry.choices[0].label) > 48 || Boolean(entry.choices[0].hasExplicitConsequence))))
-
     const shortcutsActive = Boolean(isActive && !entry.resolvedByAgent)
     const choiceButtons = useChoiceCards
       ? jsxs('div', {
@@ -4538,21 +4178,45 @@ export function AttentionCardDetail({ store, entry, isActive = true }) {
                   : null
               ]
             }),
-            ...entry.choices.map((choice, idx) => {
-              const isRec = Boolean(choice.recommended || choice.id === entry.recommended?.choice_id)
-              const recUsesEnter = isRec && entry.category !== 'handson'
-              const shortcutHint = !shortcutsActive
-                ? ''
-                : recUsesEnter
-                  ? '⏎'
-                  : idx < 9
-                    ? (IS_MAC ? `⌥${idx + 1}` : `Alt+${idx + 1}`)
-                    : ''
-              const showChoiceReason =
-                Boolean(choice.reason) &&
-                choice.reason.toLowerCase() !== str(entry.recommended?.why).toLowerCase()
+            ...(() => {
+              const recChoiceId = str(entry.recommended?.choice_id || '').trim()
+              let recChoiceIdx = recChoiceId ? entry.choices.findIndex(c => c.id === recChoiceId) : -1
+              if (recChoiceIdx < 0) recChoiceIdx = entry.choices.findIndex(c => Boolean(c.recommended))
+              if (recChoiceIdx < 0 && entry.recommended?.id) recChoiceIdx = entry.choices.findIndex(c => c.id === entry.recommended.id)
+              return entry.choices.map((choice, idx) => {
+                const isRec = idx === recChoiceIdx
+                const recUsesEnter = isRec && entry.category !== 'handson'
+                const shortcutHint = !shortcutsActive
+                  ? ''
+                  : recUsesEnter
+                    ? '⏎'
+                    : idx < 9
+                      ? (IS_MAC ? `⌥${idx + 1}` : `Alt+${idx + 1}`)
+                      : ''
+                const rawRecWhy = str(entry.recommended?.why || '').trim()
+                const recWhyNorm = rawRecWhy.toLowerCase()
+                const isDupOrGenericRecWhy =
+                  !rawRecWhy ||
+                  recWhyNorm === str(choice.consequence).trim().toLowerCase() ||
+                  recWhyNorm === str(entry.title).trim().toLowerCase() ||
+                  /^(?:recommended (?:default )?(?:action|option)|required human step|hold \([^)]+\) requires human action)\b/i.test(rawRecWhy) ||
+                  (rawRecWhy.length >= 16 &&
+                    (str(entry.situation).toLowerCase().includes(recWhyNorm) ||
+                      str(entry.tried).toLowerCase().includes(recWhyNorm)))
+                const recWhyCandidate = isRec
+                  ? (entry.isExtensionRecommended || entry.whyExtendOverAlternatives
+                      ? `Why extend vs alternatives: ${entry.whyExtendOverAlternatives || rawRecWhy}`
+                      : choice.reason && choice.reason.toLowerCase() !== str(choice.consequence).toLowerCase()
+                        ? `Why: ${choice.reason}`
+                        : !isDupOrGenericRecWhy
+                          ? `Why: ${rawRecWhy}`
+                          : '')
+                  : (choice.reason && choice.reason.toLowerCase() !== str(choice.consequence).toLowerCase()
+                      ? `Why: ${choice.reason}`
+                      : '')
+                const showWhatChangesInChoice = isRec && Boolean(entry.whatChanges || entry.isExtensionRecommended)
 
-              return jsxs('div', {
+                return jsxs('div', {
                 'data-slot': 'attention-ask-choice',
                 'data-choice-id': choice.id,
                 'data-recommended': isRec ? 'true' : undefined,
@@ -4662,7 +4326,7 @@ export function AttentionCardDetail({ store, entry, isActive = true }) {
                             children: choice.consequence
                           })
                         : null,
-                      showChoiceReason
+                      recWhyCandidate
                         ? jsx('div', {
                             'data-slot': 'attention-choice-reason',
                             style: {
@@ -4673,7 +4337,29 @@ export function AttentionCardDetail({ store, entry, isActive = true }) {
                               whiteSpace: 'pre-wrap',
                               overflowWrap: 'anywhere'
                             },
-                            children: `Why: ${choice.reason}`
+                            children: recWhyCandidate
+                          })
+                        : null,
+                      showWhatChangesInChoice
+                        ? jsxs('div', {
+                            'data-slot': 'attention-what-changes',
+                            style: {
+                              marginTop: 5,
+                              paddingTop: 5,
+                              borderTop: `1px dashed color-mix(in srgb, ${entry.whatChanges ? 'var(--accent)' : '#f59e0b'} 35%, ${C.border})`,
+                              fontSize: '0.75rem',
+                              lineHeight: 1.45,
+                              overflowWrap: 'anywhere',
+                              color: entry.whatChanges ? 'var(--foreground)' : '#f59e0b'
+                            },
+                            children: [
+                              jsx('strong', { style: { fontWeight: 650 }, children: 'What’s different this time: ' }),
+                              jsx('span', {
+                                children:
+                                  entry.whatChanges ||
+                                  'Not specified — restarting without new guidance may repeat the previous run.'
+                              })
+                            ]
                           })
                         : null
                     ]
@@ -4708,7 +4394,8 @@ export function AttentionCardDetail({ store, entry, isActive = true }) {
                   })
                 ]
               }, choice.id)
-            })
+              })
+            })()
           ]
         })
       : null
@@ -5132,12 +4819,6 @@ export function AttentionCardDetail({ store, entry, isActive = true }) {
     'data-selectable-text': 'true',
     'data-uid': entry.uid,
     'data-category': entry.category,
-    onClick: e => {
-      if (hasSelectionWithin(e) || isInteractiveTarget(e?.target)) return
-      if (store.$layout?.get?.() === 'stream' && store.$selectedUid?.get?.() !== entry.uid) {
-        store.$selectedUid.set(entry.uid)
-      }
-    },
     style: AI_STYLES.card,
     children: [
       // 1. Header
@@ -5231,59 +4912,61 @@ export function AttentionCardDetail({ store, entry, isActive = true }) {
           })
         : null,
 
-      // 2. ★ Recommended Callout
-      jsxs('div', {
-        'data-slot': 'attention-recommended',
-        style: AI_STYLES.recommended,
-        children: [
-          jsxs('div', {
-            style: { display: 'flex', alignItems: 'flex-start', gap: 8, fontWeight: 650, fontSize: '0.8125rem' },
+      // 2. ★ Recommended Callout (omitted when multi-choice option cards already highlight the recommended choice inline)
+      !useChoiceCards
+        ? jsxs('div', {
+            'data-slot': 'attention-recommended',
+            style: AI_STYLES.recommended,
             children: [
-              jsx('span', {
-                style: { flex: 1, minWidth: 0, lineHeight: 1.4, overflowWrap: 'anywhere', color: C.accent },
-                children: `★ Recommended: ${entry.recommended.label}`
-              }),
-              jsx('kbd', {
-                style: { flexShrink: 0, marginLeft: 'auto', padding: '1px 6px', borderRadius: 4, border: `1px solid ${C.border}`, fontSize: '0.6875rem', color: C.muted },
-                children: '⏎'
-              })
-            ]
-          }),
-          jsx('div', {
-            'data-slot': 'attention-recommended-why',
-            style: { fontSize: '0.78125rem', lineHeight: 1.45, color: C.muted, overflowWrap: 'anywhere' },
-            children:
-              entry.isExtensionRecommended || entry.whyExtendOverAlternatives
-                ? `Why extend vs alternatives: ${entry.whyExtendOverAlternatives || entry.recommended.why}`
-                : `Why: ${entry.recommended.why}`
-          }),
-          entry.whatChanges || entry.isExtensionRecommended
-            ? jsxs('div', {
-                'data-slot': 'attention-what-changes',
-                style: {
-                  marginTop: 4,
-                  paddingTop: 6,
-                  borderTop: `1px dashed color-mix(in srgb, ${entry.whatChanges ? 'var(--accent)' : '#f59e0b'} 35%, ${C.border})`,
-                  fontSize: '0.78125rem',
-                  lineHeight: 1.45,
-                  overflowWrap: 'anywhere',
-                  color: entry.whatChanges ? 'var(--foreground)' : '#f59e0b'
-                },
+              jsxs('div', {
+                style: { display: 'flex', alignItems: 'flex-start', gap: 8, fontWeight: 650, fontSize: '0.8125rem' },
                 children: [
-                  jsx('strong', {
-                    style: { fontWeight: 650 },
-                    children: 'What’s different this time: '
-                  }),
                   jsx('span', {
-                    children:
-                      entry.whatChanges ||
-                      'Not specified — restarting without new guidance may repeat the previous run.'
+                    style: { flex: 1, minWidth: 0, lineHeight: 1.4, overflowWrap: 'anywhere', color: C.accent },
+                    children: `★ Recommended: ${entry.recommended.label}`
+                  }),
+                  jsx('kbd', {
+                    style: { flexShrink: 0, marginLeft: 'auto', padding: '1px 6px', borderRadius: 4, border: `1px solid ${C.border}`, fontSize: '0.6875rem', color: C.muted },
+                    children: '⏎'
                   })
                 ]
-              })
-            : null
-        ]
-      }),
+              }),
+              jsx('div', {
+                'data-slot': 'attention-recommended-why',
+                style: { fontSize: '0.78125rem', lineHeight: 1.45, color: C.muted, overflowWrap: 'anywhere' },
+                children:
+                  entry.isExtensionRecommended || entry.whyExtendOverAlternatives
+                    ? `Why extend vs alternatives: ${entry.whyExtendOverAlternatives || entry.recommended.why}`
+                    : `Why: ${entry.recommended.why}`
+              }),
+              entry.whatChanges || entry.isExtensionRecommended
+                ? jsxs('div', {
+                    'data-slot': 'attention-what-changes',
+                    style: {
+                      marginTop: 4,
+                      paddingTop: 6,
+                      borderTop: `1px dashed color-mix(in srgb, ${entry.whatChanges ? 'var(--accent)' : '#f59e0b'} 35%, ${C.border})`,
+                      fontSize: '0.78125rem',
+                      lineHeight: 1.45,
+                      overflowWrap: 'anywhere',
+                      color: entry.whatChanges ? 'var(--foreground)' : '#f59e0b'
+                    },
+                    children: [
+                      jsx('strong', {
+                        style: { fontWeight: 650 },
+                        children: 'What’s different this time: '
+                      }),
+                      jsx('span', {
+                        children:
+                          entry.whatChanges ||
+                          'Not specified — restarting without new guidance may repeat the previous run.'
+                      })
+                    ]
+                  })
+                : null
+            ]
+          })
+        : null,
 
       // 2b. What You Need To Do (explicit steps, hands-on instructions, or actionable question)
       (Array.isArray(entry.stepList) && entry.stepList.length > 0) || entry.stepInstructions || entry.actionQuestion
@@ -5379,24 +5062,26 @@ export function AttentionCardDetail({ store, entry, isActive = true }) {
                 ]
               })
             : null,
-          jsxs('div', {
-            style: {
-              ...AI_STYLES.briefCol,
-              gridColumn: '1 / -1',
-              paddingTop: 8,
-              borderTop: `1px solid ${C.border}`,
-              display: 'flex',
-              flexWrap: 'wrap',
-              alignItems: 'baseline',
-              gap: 6,
-              fontSize: '0.75rem',
-              color: C.muted
-            },
-            children: [
-              jsx('span', { style: { ...AI_STYLES.briefLabel, marginBottom: 0 }, children: 'If skipped:' }),
-              jsx('span', { style: { whiteSpace: 'pre-wrap' }, children: entry.ifSkipped })
-            ]
-          })
+          showIfSkipped
+            ? jsxs('div', {
+                'data-slot': 'attention-if-skipped',
+                style: {
+                  ...AI_STYLES.briefCol,
+                  gridColumn: '1 / -1',
+                  paddingTop: 6,
+                  display: 'flex',
+                  flexWrap: 'wrap',
+                  alignItems: 'baseline',
+                  gap: 6,
+                  fontSize: '0.75rem',
+                  color: C.muted
+                },
+                children: [
+                  jsx('span', { style: { ...AI_STYLES.briefLabel, marginBottom: 0 }, children: 'If skipped:' }),
+                  jsx('span', { style: { whiteSpace: 'pre-wrap' }, children: entry.ifSkipped })
+                ]
+              })
+            : null
         ]
       }),
 
@@ -5465,13 +5150,21 @@ export function AttentionInboxPage({ store }) {
   const attention = useValue(store.$attention)
   const selectedUid = useValue(store.$selectedUid)
   const category = useValue(store.$category)
-  const layout = useValue(store.$layout)
-  const calmSidebar = useValue(store.$calmSidebar)
   const selected = useValue(store.$selected)
   const discussionsByGw = useValue(store.$discussionsByGw)
   const discussThreadsMap = useValue(store.$discussThreads)
 
+  useEffect(() => {
+    store.setOnAttentionRoute?.(true)
+    return () => store.setOnAttentionRoute?.(false)
+  }, [store])
+
   const counts = categoryCounts(attention)
+  const nonEmptyCats = CATEGORIES.filter(
+    cat => cat.id !== 'all' && ((counts[cat.id] || 0) > 0 || category === cat.id)
+  )
+  const showFilterBar = nonEmptyCats.length >= 2 || category !== 'all'
+  const visibleCats = [CATEGORIES[0], ...nonEmptyCats]
   const filtered = category === 'all' ? attention : attention.filter(e => e.category === category)
   const activeEntry = filtered.find(e => e.uid === selectedUid) || filtered[0] || null
 
@@ -5508,6 +5201,14 @@ export function AttentionInboxPage({ store }) {
     if (e.metaKey || e.ctrlKey || e.altKey) return
     if (isInteractiveTarget(e.target)) return
     if (!filtered.length) return
+    const optDigit = optionKeyDigit(e)
+    if (optDigit && activeEntry && !activeEntry.resolvedByAgent && activeEntry.category === 'tweets' && activeEntry.kind === 'inbox' && activeEntry.raw) {
+      if (socialOptions(activeEntry.raw).some(o => o.n === optDigit)) {
+        e.preventDefault()
+        store.select(activeEntry.session_id, optDigit)
+        return
+      }
+    }
     const idx = activeEntry ? filtered.findIndex(x => x.uid === activeEntry.uid) : 0
     if (e.key === 'j' || e.key === 'ArrowDown') {
       e.preventDefault()
@@ -5550,104 +5251,56 @@ export function AttentionInboxPage({ store }) {
     style: AI_STYLES.page,
     onKeyDown: onPageKeyDown,
     children: [
-      // Top Header
+      // Single-row Top Header + inline non-zero Category Filter Pills
       jsxs('div', {
         'data-slot': 'attention-header',
         style: AI_STYLES.topBar,
         children: [
-          jsx('span', { className: 'codicon codicon-inbox', style: { color: C.accent, fontSize: '1rem' }, 'aria-hidden': true }),
-          jsx('h1', { style: { margin: 0, fontSize: '1rem', fontWeight: 700 }, children: 'Attention Inbox' }),
+          jsx('span', { className: 'codicon codicon-inbox', style: { color: C.accent, fontSize: '0.95rem' }, 'aria-hidden': true }),
+          jsx('h1', { style: { margin: 0, fontSize: '0.9375rem', fontWeight: 700, whiteSpace: 'nowrap' }, children: 'Attention Inbox' }),
           jsx('span', {
             'data-slot': 'attention-total-count',
-            style: { fontSize: '0.75rem', color: C.muted },
+            style: { fontSize: '0.75rem', color: C.muted, whiteSpace: 'nowrap' },
             children: counts.all ? `${counts.all} needing you` : 'All clear'
           }),
-          jsxs('div', {
-            style: { marginLeft: 'auto', display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8 },
-            children: [
-              jsxs('div', {
-                'data-slot': 'attention-layout-toggle',
-                style: { display: 'inline-flex', borderRadius: 8, border: `1px solid ${C.border}`, overflow: 'hidden' },
-                children: [
-                  jsx('button', {
+          showFilterBar
+            ? jsx('div', {
+                'data-slot': 'attention-filter-bar',
+                style: { ...AI_STYLES.filterBar, marginLeft: 6 },
+                children: visibleCats.map(cat => {
+                  const active = category === cat.id
+                  return jsxs('button', {
                     type: 'button',
-                    'data-layout': 'split',
-                    'aria-pressed': layout === 'split' ? 'true' : 'false',
-                    onClick: () => store.setLayout('split'),
-                    style: {
-                      padding: '4px 10px',
-                      border: 0,
-                      fontSize: '0.75rem',
-                      cursor: 'pointer',
-                      background: layout === 'split' ? 'color-mix(in srgb, var(--accent) 16%, transparent)' : 'transparent',
-                      color: layout === 'split' ? 'var(--foreground)' : C.muted
-                    },
-                    children: 'Split Triage'
-                  }),
-                  jsx('button', {
-                    type: 'button',
-                    'data-layout': 'stream',
-                    'aria-pressed': layout === 'stream' ? 'true' : 'false',
-                    onClick: () => store.setLayout('stream'),
-                    style: {
-                      padding: '4px 10px',
-                      border: 0,
-                      borderLeft: `1px solid ${C.border}`,
-                      fontSize: '0.75rem',
-                      cursor: 'pointer',
-                      background: layout === 'stream' ? 'color-mix(in srgb, var(--accent) 16%, transparent)' : 'transparent',
-                      color: layout === 'stream' ? 'var(--foreground)' : C.muted
-                    },
-                    children: 'Focused Stream'
-                  })
-                ]
-              }),
-              jsx('button', {
-                type: 'button',
-                className: BTN,
-                'data-slot': 'calm-sidebar-toggle',
-                'aria-pressed': calmSidebar ? 'true' : 'false',
-                title: 'Quiet red/amber session status stripes in the sidebar so attention lives in one calm place',
-                onClick: () => store.setCalmSidebar(!calmSidebar),
-                children: calmSidebar ? 'Calm Sidebar: On' : 'Calm Sidebar: Off'
-              }),
-              jsx('button', {
-                type: 'button',
-                className: BTN,
-                'data-action': 'refresh-attention',
-                onClick: () => void store.refresh(),
-                children: 'Refresh'
+                    'data-category': cat.id,
+                    'aria-pressed': active ? 'true' : 'false',
+                    style: AI_STYLES.pillBtn(active),
+                    onClick: () => store.setCategory(cat.id),
+                    children: [
+                      jsx('span', { children: cat.id === 'all' ? 'All' : cat.label }),
+                      jsx('span', {
+                        'data-slot': `attention-count-${cat.id}`,
+                        style: { fontVariantNumeric: 'tabular-nums', opacity: 0.8 },
+                        children: String(counts[cat.id] ?? 0)
+                      })
+                    ]
+                  }, cat.id)
+                })
               })
-            ]
+            : null,
+          jsx('button', {
+            type: 'button',
+            className: BTN,
+            'data-action': 'refresh-attention',
+            'aria-label': 'Refresh',
+            title: 'Refresh',
+            style: { marginLeft: 'auto', padding: '0 7px' },
+            onClick: () => void store.refresh(),
+            children: '↻'
           })
         ]
       }),
 
-      // Category Filter Bar
-      jsx('div', {
-        'data-slot': 'attention-filter-bar',
-        style: AI_STYLES.filterBar,
-        children: CATEGORIES.map(cat => {
-          const active = category === cat.id
-          return jsxs('button', {
-            type: 'button',
-            'data-category': cat.id,
-            'aria-pressed': active ? 'true' : 'false',
-            style: AI_STYLES.pillBtn(active),
-            onClick: () => store.setCategory(cat.id),
-            children: [
-              jsx('span', { children: cat.label }),
-              jsx('span', {
-                'data-slot': `attention-count-${cat.id}`,
-                style: { fontVariantNumeric: 'tabular-nums', opacity: 0.8 },
-                children: String(counts[cat.id] ?? 0)
-              })
-            ]
-          }, cat.id)
-        })
-      }),
-
-      // Main Body: Empty / Split Triage / Focused Stream
+      // Main Body: Empty / Split Triage
       !filtered.length
         ? jsxs('div', {
             'data-slot': 'attention-empty',
@@ -5670,45 +5323,33 @@ export function AttentionInboxPage({ store }) {
               })
             ]
           })
-        : layout === 'stream'
-          ? jsx('div', {
-              'data-slot': 'attention-stream-view',
-              style: AI_STYLES.streamWrap,
-              children: filtered.map(entry =>
-                jsx(
-                  AttentionCardDetail,
-                  { store, entry, isActive: Boolean(activeEntry && activeEntry.uid === entry.uid) },
-                  entry.uid
-                )
-              )
-            })
-          : jsxs('div', {
-              'data-slot': 'attention-split-view',
-              style: AI_STYLES.splitWrap,
-              children: [
-                jsx('div', {
-                  'data-slot': 'attention-queue',
-                  style: AI_STYLES.queueCol,
-                  children: filtered.map(entry =>
-                    jsx(
-                      AttentionQueueRow,
-                      {
-                        entry,
-                        active: Boolean(activeEntry && activeEntry.uid === entry.uid),
-                        discussStatus: queueDiscussStatus(entry),
-                        onSelect: () => store.$selectedUid.set(entry.uid)
-                      },
-                      entry.uid
-                    )
+        : jsxs('div', {
+            'data-slot': 'attention-split-view',
+            style: AI_STYLES.splitWrap,
+            children: [
+              jsx('div', {
+                'data-slot': 'attention-queue',
+                style: AI_STYLES.queueCol,
+                children: filtered.map(entry =>
+                  jsx(
+                    AttentionQueueRow,
+                    {
+                      entry,
+                      active: Boolean(activeEntry && activeEntry.uid === entry.uid),
+                      discussStatus: queueDiscussStatus(entry),
+                      onSelect: () => store.$selectedUid.set(entry.uid)
+                    },
+                    entry.uid
                   )
-                }),
-                jsx('div', {
-                  'data-slot': 'attention-stage',
-                  style: AI_STYLES.stageCol,
-                  children: activeEntry ? jsx(AttentionCardDetail, { store, entry: activeEntry, isActive: true }) : null
-                })
-              ]
-            }),
+                )
+              }),
+              jsx('div', {
+                'data-slot': 'attention-stage',
+                style: AI_STYLES.stageCol,
+                children: activeEntry ? jsx(AttentionCardDetail, { store, entry: activeEntry, isActive: true }) : null
+              })
+            ]
+          }),
 
       // Bottom-Right Undo Toast
       jsx(AttentionUndoToast, { store })
@@ -5771,10 +5412,10 @@ export function CardVettingBadge({ store, entry }) {
       display: 'flex',
       flexDirection: 'column',
       gap: 6,
-      padding: '8px 10px',
+      padding: expanded ? '8px 10px' : 0,
       borderRadius: 8,
-      border: `1px solid ${C.border}`,
-      background: 'color-mix(in srgb, var(--foreground) 3%, transparent)',
+      border: expanded ? `1px solid ${C.border}` : 0,
+      background: expanded ? 'color-mix(in srgb, var(--foreground) 3%, transparent)' : 'transparent',
       fontSize: '0.75rem'
     },
     children: [
@@ -5836,7 +5477,7 @@ export default {
   register(ctx) {
     const store = createStore(ctx)
     if (typeof window !== 'undefined') window.__inbox = { store, refresh: store.refresh }
-    syncCalmSidebarStyle(store.$calmSidebar.get())
+    syncCalmSidebarStyle(true)
     ctx.onDispose?.(() => syncCalmSidebarStyle(false))
     syncInboxSelectionStyle(true)
     ctx.onDispose?.(() => syncInboxSelectionStyle(false))
@@ -5855,11 +5496,8 @@ export default {
     if (unsub) ctx.onDispose?.(unsub)
     // ⌘⇧A: archive + next inbox message (fork core; older cores archive via core).
     ctx.registerArchiveHotkeyHandler?.(store.archiveHotkey)
-    // ⌥1…⌥9: card actions (capture phase) + cross-plugin recall refresh (`hermes-inbox-refresh` from `vetter`).
+    // Cross-plugin recall refresh (`hermes-inbox-refresh` from `vetter`).
     if (typeof window !== 'undefined' && window.addEventListener) {
-      if (window.__inboxKeyDown) window.removeEventListener('keydown', window.__inboxKeyDown, true)
-      window.__inboxKeyDown = store.onKeyDown
-      window.addEventListener('keydown', store.onKeyDown, true)
       if (window.__inboxRefresh) window.removeEventListener(INBOX_REFRESH_EVENT, window.__inboxRefresh)
       const onInboxRefresh = ev => {
         if (ev && ev.__alreadyRefreshed) return
@@ -5868,14 +5506,11 @@ export default {
       window.__inboxRefresh = onInboxRefresh
       window.addEventListener(INBOX_REFRESH_EVENT, onInboxRefresh)
       ctx.onDispose?.(() => {
-        window.removeEventListener('keydown', store.onKeyDown, true)
-        if (window.__inboxKeyDown === store.onKeyDown) window.__inboxKeyDown = null
         window.removeEventListener(INBOX_REFRESH_EVENT, onInboxRefresh)
         if (window.__inboxRefresh === onInboxRefresh) window.__inboxRefresh = null
       })
     }
     ctx.register({ id: 'section', area: SIDEBAR_SECTIONS_AREA, order: 5, render: () => jsx(Section, { store }) })
-    ctx.register({ id: 'bar', area: COMPOSER_AREAS.top, order: -30, render: () => jsx(Bar, { store }) })
     ctx.register({ id: 'attention-page', area: ROUTES_AREA, data: { path: ATTENTION_PATH }, render: () => jsx(AttentionInboxPage, { store }) })
     ctx.register({ id: 'nav', area: SIDEBAR_NAV_AREA, data: { path: ATTENTION_PATH, label: 'Attention', codicon: 'inbox' } })
     const openAttention = () => host.navigate?.(ATTENTION_PATH)
@@ -5890,7 +5525,7 @@ export default {
       data: { id: 'inbox.openAttention', label: 'Open Attention Inbox', defaultBinding: 'Mod+Shift+I', defaults: ['mod+shift+i'], category: 'navigation', handler: openAttention, run: openAttention }
     })
     if (TRANSCRIPT_DIRECTIVE_AREA) {
-      ctx.register({ id: 'social-card', area: TRANSCRIPT_DIRECTIVE_AREA, data: { name: 'social-card', render: props => jsx(SocialCard, { store, ...props }) } })
+      ctx.register({ id: 'social-card', area: TRANSCRIPT_DIRECTIVE_AREA, data: { name: 'social-card', render: props => jsx(LegacySocialCard, { ctx, ...props }) } })
     }
     log('registered')
   }

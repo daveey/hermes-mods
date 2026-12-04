@@ -317,82 +317,11 @@ const XPOST = {
   ]
 }
 
-/** Depth-first search of a jsx tree for nodes matching `pred`. */
-function find(node, pred, out = []) {
-  if (!node || typeof node !== 'object') return out
-  if (Array.isArray(node)) {
-    for (const n of node) find(n, pred, out)
-    return out
-  }
-  if (pred(node)) out.push(node)
-  if (node.props) find(node.props.children, pred, out)
-  return out
-}
-
 test('barActions: type actions with primary first and Archive last; missing actions safely fall back to Archive', () => {
   const ids = m.barActions({ actions: [{ id: 'skip', kind: 'resolve' }, { id: 'ok', kind: 'resolve', style: 'primary' }] }).map(a => a.id)
   assert.deepEqual(ids, ['ok', 'skip', 'archive'])
   assert.deepEqual(m.barActions({ session_id: 'old' }).map(a => [a.id, a.kind]), [['archive', 'archive']])
   assert.deepEqual(m.barActions({ actions: [{ id: 'archive', kind: 'resolve' }] }).map(a => a.id), ['archive'])
-})
-
-test('Bar renders the focused card type actions in order', () => {
-  host.state.focusedStoredSessionId = { get: () => 'x1', listen: () => () => {} }
-  const store = m.createStore(fakeCtx(() => ({ items: [] })))
-  store.$items.set([XPOST])
-  const tree = m.Bar({ store })
-  const buttons = find(tree, n => n.props && n.props.action).map(n => n.props.action.id)
-  assert.deepEqual(buttons, ['approve', 'edit', 'skip', 'rewrite', 'archive'])
-  assert.match(JSON.stringify(find(tree, n => n.type === 'span' && typeof n.props.children === 'string')), /X post from cron · x/)
-})
-
-test('Bar on an item with missing actions safely renders only Archive', () => {
-  host.state.focusedStoredSessionId = { get: () => 'old1', listen: () => () => {} }
-  const store = m.createStore(fakeCtx(() => ({ items: [] })))
-  store.$items.set([{ session_id: 'old1', gateway: 'local', accept_prompt: 'go' }])
-  const tree = m.Bar({ store })
-  const btns = find(tree, n => n.props && n.props.action)
-  assert.deepEqual(btns.map(n => n.props.action.label), ['Archive'])
-})
-
-test('Bar: an input action opens the editor prefilled from its field; Save runs act with the text', async () => {
-  host.state.focusedStoredSessionId = { get: () => 'x1', listen: () => () => {} }
-  const ctx = fakeCtx(() => ({ ok: true, items: [] }))
-  const store = m.createStore(ctx)
-  store.$items.set([XPOST])
-  const edit = find(m.Bar({ store }), n => n.props && n.props.action && n.props.action.id === 'edit')[0]
-  edit.props.onClick()
-  assert.equal(store.$editing.get().value, 'Cells are agents.')
-  const editor = m.Bar({ store })
-  assert.equal(editor.type, m.Editor)
-  editor.props.onChange('Cells are agents. So are you.')
-  const tree = m.Editor(m.Bar({ store }).props)
-  const input = find(tree, n => n.type === 'textarea')[0]
-  assert.equal(input.props.value, 'Cells are agents. So are you.')
-  assert.equal(find(tree, n => n.props && n.props['data-slot'] === 'inbox-editor-count')[0].props.children, '29/280')
-  find(tree, n => n.props && n.props.action && n.props.action.id === 'save')[0].props.onClick()
-  await new Promise(r => setTimeout(r, 0))
-  assert.deepEqual(ctx.calls[0], ['/items/x1/act', { method: 'POST', body: { action: 'edit', input: 'Cells are agents. So are you.' } }])
-  assert.equal(store.$editing.get(), null)  // a successful save closes the editor
-})
-
-test('Editor: Esc cancels, ⌘Enter saves, over-max disables Save', () => {
-  const calls = []
-  const props = {
-    item: XPOST, action: XPOST.actions[1], value: 'x'.repeat(281), disabled: false,
-    onChange() {}, onSave: v => calls.push(['save', v]), onCancel: () => calls.push(['cancel'])
-  }
-  let tree = m.Editor(props)
-  const save = () => find(tree, n => n.props && n.props.action && n.props.action.id === 'save')[0]
-  assert.equal(save().props.disabled, true)
-  const ta = () => find(tree, n => n.type === 'textarea')[0]
-  ta().props.onKeyDown({ key: 'Enter', metaKey: true, preventDefault() {} })
-  assert.deepEqual(calls, [])
-  tree = m.Editor({ ...props, value: 'short' })
-  ta().props.onKeyDown({ key: 'Enter', metaKey: false, preventDefault() {} })  // plain Enter = newline
-  ta().props.onKeyDown({ key: 'Enter', metaKey: true, preventDefault() {} })
-  ta().props.onKeyDown({ key: 'Escape', preventDefault() {} })
-  assert.deepEqual(calls, [['save', 'short'], ['cancel']])
 })
 
 test('act(resolve) posts {action} to the owning gateway/profile, drops the card and opens the next one', async () => {
@@ -471,24 +400,9 @@ test('Junk row button POSTs /items/<id>/junk', async () => {
   assert.equal(ctx.calls[0][1].method, 'POST')
 })
 
-test('review fixes: prompt actions never become row buttons; counter counts code points; tooltip shows the template', () => {
+test('review fixes: prompt actions never become row buttons; counter counts code points', () => {
   assert.deepEqual(m.rowActions({ actions: [{ id: 'p', kind: 'prompt', row: true, prompt: 'x' }] }), [])
   assert.equal(m.counterText('ab😀', 280), '3/280')
-  host.state.focusedStoredSessionId = { get: () => 'x1', listen: () => () => {} }
-  const store = m.createStore(fakeCtx(() => ({ items: [] })))
-  store.$items.set([{ ...XPOST, actions: [{ id: 'rewrite', label: 'Rewrite', kind: 'prompt', prompt: 'Rewrite {{id}}' }] }])
-  const btn = find(m.Bar({ store }), n => n.props && n.props.action && n.props.action.id === 'rewrite')[0]
-  assert.equal(btn.props.title, 'Rewrite {{id}}')
-})
-
-test('Editor: Enter while an IME composition is open does not save', () => {
-  const calls = []
-  const tree = m.Editor({ item: XPOST, action: { id: 'e', label: 'E', kind: 'resolve', input: {} }, value: 'x',
-    onChange() {}, onSave: v => calls.push(v), onCancel() {} })
-  const input = find(tree, n => n.type === 'input')[0]
-  input.props.onKeyDown({ key: 'Enter', isComposing: true, preventDefault() {} })
-  input.props.onKeyDown({ key: 'Enter', preventDefault() {} })
-  assert.deepEqual(calls, ['x'])
 })
 
 // ── task actions ────────────────────────────────────────────────────────────
@@ -584,50 +498,24 @@ const el = (tagName, ancestors = [], editable = false) => ({
 })
 const COMPOSER = el('DIV', ['[data-chat-surface]'], true)
 
-test('actionKeyDigit: bare ⌥/Alt + digit by physical key; anything else is 0', () => {
+test('actionKeyDigit and keyCharAllowed: bare ⌥/Alt + digit by physical key; non-US Option characters left alone in editables', () => {
   assert.equal(m.actionKeyDigit(key('Digit1')), 1)
   assert.equal(m.actionKeyDigit(key('Digit9')), 9)
   assert.equal(m.actionKeyDigit(key('Numpad3')), 0)  // Windows Alt+numpad codes type characters
   assert.equal(m.actionKeyDigit(key('Digit0')), 0)
   assert.equal(m.actionKeyDigit(key('KeyA')), 0)
-  assert.equal(m.actionKeyDigit(key('Digit1', { altKey: false, key: '1' })), 0)  // bare digit types
-  assert.equal(m.actionKeyDigit(key('Digit1', { metaKey: true })), 0)  // ⌘⌥1 = tab slot 10
-  assert.equal(m.actionKeyDigit(key('Digit1', { ctrlKey: true })), 0)  // ^1 / AltGr
+  assert.equal(m.actionKeyDigit(key('Digit1', { altKey: false, key: '1' })), 0)
+  assert.equal(m.actionKeyDigit(key('Digit1', { metaKey: true })), 0)
+  assert.equal(m.actionKeyDigit(key('Digit1', { ctrlKey: true })), 0)
   assert.equal(m.actionKeyDigit(key('Digit1', { shiftKey: true })), 0)
   assert.equal(m.actionKeyDigit(key('Digit1', { repeat: true })), 0)
   assert.equal(m.actionKeyDigit(key('Digit1', { isComposing: true })), 0)
   assert.equal(m.actionKeyDigit(key('Digit1', { key: 'Process' })), 0)
   assert.equal(m.actionKeyDigit(key('Digit1', { keyCode: 229 })), 0)
-})
-
-test('keyTargetAllowed: composer and non-editables yes; other editables, dialogs, terminals, editor, claimed keys no', () => {
-  assert.equal(m.keyTargetAllowed(key('Digit1', { target: COMPOSER })), true)
-  assert.equal(m.keyTargetAllowed(key('Digit1', { target: el('BUTTON') })), true)
-  assert.equal(m.keyTargetAllowed(key('Digit1', { target: null })), true)
-  assert.equal(m.keyTargetAllowed(key('Digit1', { target: el('INPUT') })), false)  // e.g. sidebar search
-  assert.equal(m.keyTargetAllowed(key('Digit1', { target: el('TEXTAREA', ['[data-chat-surface]', '[data-slot="inbox-editor"]']) })), false)
-  assert.equal(m.keyTargetAllowed(key('Digit1', { target: el('INPUT', ['[data-chat-surface]', '[role="dialog"]']) })), false)
-  assert.equal(m.keyTargetAllowed(key('Digit1', { target: el('TEXTAREA', ['[data-chat-surface]', '[data-terminal]']) })), false)
-  assert.equal(m.keyTargetAllowed(key('Digit1', { target: COMPOSER, defaultPrevented: true })), false)
-})
-
-test('keyActions / keyHint: bar order minus Archive; Archive keeps ⌘⇧A', () => {
-  assert.deepEqual(m.keyActions(XPOST).map(a => a.id), ['approve', 'edit', 'skip', 'rewrite'])
-  assert.deepEqual(m.keyActions({ session_id: 'old' }).map(a => a.id), [])
-  const acts = m.barActions(XPOST)
-  assert.deepEqual(acts.map(a => m.keyHint(XPOST, a, true)), ['⌥1', '⌥2', '⌥3', '⌥4', '⌘⇧A'])
-  assert.deepEqual(acts.map(a => m.keyHint(XPOST, a, false)), ['Alt+1', 'Alt+2', 'Alt+3', 'Alt+4', 'Ctrl+Shift+A'])
-  const many = { actions: Array.from({ length: 11 }, (_, i) => ({ id: `a${i}`, kind: 'resolve' })) }
-  assert.equal(m.keyActions(many).length, 9)
-  assert.equal(m.keyHint(many, m.barActions(many)[9], true), '')
-})
-
-test('Bar buttons carry their key hint', () => {
-  host.state.focusedStoredSessionId = { get: () => 'x1', listen: () => () => {} }
-  const store = m.createStore(fakeCtx(() => ({ items: [] })))
-  store.$items.set([XPOST])
-  const btns = find(m.Bar({ store }), n => n.props && n.props.action)
-  assert.deepEqual(btns.map(n => n.props.hint.replace('Alt+', '⌥').replace('Ctrl+Shift+A', '⌘⇧A')), ['⌥1', '⌥2', '⌥3', '⌥4', '⌘⇧A'])
+  assert.equal(m.keyCharAllowed(key('Digit1', { target: COMPOSER, key: '1' }), 1), true)
+  assert.equal(m.keyCharAllowed(key('Digit5', { target: COMPOSER }), 5), true)
+  assert.equal(m.keyCharAllowed(key('Digit5', { target: COMPOSER, key: '[' }), 5), false)
+  assert.equal(m.keyCharAllowed(key('Digit5', { target: el('BUTTON'), key: '[' }), 5), true)
 })
 
 function keyStore(focused = 'x1', answers = () => ({ ok: true, items: [] })) {
@@ -640,91 +528,7 @@ function keyStore(focused = 'x1', answers = () => ({ ok: true, items: [] })) {
   return { ctx, store }
 }
 
-test('⌥1 in the composer on an open card runs the first button and swallows the key (no ¡ typed)', async () => {
-  host.openSession = async () => {}
-  const { ctx, store } = keyStore()
-  const ev = key('Digit1', { target: COMPOSER })
-  assert.equal(store.onKeyDown(ev), true)
-  assert.equal(ev.prevented, 1)
-  await new Promise(r => setTimeout(r, 0))
-  assert.deepEqual(ctx.calls[0], ['/items/x1/act', { method: 'POST', body: { action: 'approve' } }])
-})
-
-test('⌥3 runs the third button; ⌥2 on an input action opens the editor instead of posting', () => {
-  const { ctx, store } = keyStore()
-  assert.equal(store.onKeyDown(key('Digit2', { target: COMPOSER })), true)
-  assert.equal(ctx.calls.length, 0)
-  assert.equal(store.$editing.get().action.id, 'edit')
-  assert.equal(store.$editing.get().value, 'Cells are agents.')
-})
-
-test('action keys are off while the editor is open (swallowed, nothing runs) and off a non-inbox chat', () => {
-  const { ctx, store } = keyStore()
-  store.$editing.set({ sid: 'x1', action: XPOST.actions[1], value: 'x' })
-  const ev = key('Digit1', { target: COMPOSER })
-  assert.equal(store.onKeyDown(ev), false)
-  assert.equal(ev.prevented, 1)  // swallowed, so no ¡ lands in the composer either
-  assert.equal(ctx.calls.length, 0)
-  const other = keyStore('not-inbox')
-  const ev2 = key('Digit1', { target: COMPOSER })
-  assert.equal(other.store.onKeyDown(ev2), false)
-  assert.equal(ev2.prevented, 0)  // ⌥1 still types its character elsewhere
-  assert.equal(other.ctx.calls.length, 0)
-})
-
-test('action keys ignore IME composition, other editables and digits with no button', () => {
-  const { ctx, store } = keyStore()
-  for (const ev of [
-    key('Digit1', { target: COMPOSER, isComposing: true }),
-    key('Digit1', { target: el('INPUT') }),
-    key('Digit5', { target: COMPOSER }),  // XPOST has 4 keyed buttons
-    key('Digit1', { target: COMPOSER, altKey: false, key: '1' })
-  ]) {
-    assert.equal(store.onKeyDown(ev), false)
-    assert.equal(ev.prevented, 0)
-  }
-  assert.equal(ctx.calls.length, 0)
-  assert.equal(store.$editing.get(), null)
-})
-
-test('action keys are swallowed and run nothing while the card is busy', () => {
-  const { ctx, store } = keyStore()
-  store.$busy.set('x1')
-  const ev = key('Digit1', { target: COMPOSER })
-  assert.equal(store.onKeyDown(ev), false)
-  assert.equal(ev.prevented, 1)
-  assert.equal(ctx.calls.length, 0)
-})
-
-test('non-US layouts: ⌥digit that types another character ([ @ ~ …) in the composer is left alone', () => {
-  const { ctx, store } = keyStore()
-  for (const k of ['[', '@', '~', '{']) {
-    const ev = key('Digit1', { target: COMPOSER, key: k })
-    assert.equal(store.onKeyDown(ev), false)
-    assert.equal(ev.prevented, 0)
-  }
-  assert.equal(m.keyCharAllowed(key('Digit1', { target: COMPOSER, key: '1' }), 1), true)  // Alt+1 off macOS
-  assert.equal(m.keyCharAllowed(key('Digit5', { target: COMPOSER }), 5), true)  // US ⌥5 = ∞
-  assert.equal(m.keyCharAllowed(key('Digit5', { target: el('BUTTON'), key: '[' }), 5), true)  // not typing anywhere
-  assert.equal(ctx.calls.length, 0)
-})
-
-test('action keys need the card bar on screen (not on Settings with the card still focused)', () => {
-  const { ctx, store } = keyStore()
-  globalThis.document = { querySelector: () => null }
-  try {
-    const ev = key('Digit1', { target: null })
-    assert.equal(store.onKeyDown(ev), false)
-    assert.equal(ev.prevented, 0)
-    globalThis.document = { querySelector: sel => (sel === '[data-slot="inbox-bar"]' ? {} : null) }
-    assert.equal(store.onKeyDown(key('Digit1', { target: null })), true)
-  } finally {
-    delete globalThis.document
-  }
-  assert.equal(ctx.calls.length, 1)  // only the key with the bar on screen ran
-})
-
-test('a reload without onDispose (older core) replaces window listeners instead of stacking them', () => {
+test('a reload without onDispose (older core) replaces window refresh listener instead of stacking it', () => {
   const live = new Set()
   globalThis.window = { addEventListener: (_t, fn) => live.add(fn), removeEventListener: (_t, fn) => live.delete(fn) }
   try {
@@ -732,7 +536,7 @@ test('a reload without onDispose (older core) replaces window listeners instead 
     const ctx = { storage: { get: (k, f) => f, set() {} }, rest: async () => ({ items: [] }), setInterval() {}, register() {} }
     m.default.register(ctx)
     m.default.register(ctx)
-    assert.equal(live.size, 2)
+    assert.equal(live.size, 1)
   } finally {
     delete globalThis.window
   }
@@ -760,19 +564,25 @@ test('a card closed after the user moved to another chat does not navigate', asy
   assert.deepEqual(opened, [])
 })
 
-test('register installs keydown (capture) and hermes-inbox-refresh listeners and removes both on dispose', () => {
+test('register installs hermes-inbox-refresh listener (no composer Bar or social-card directive) and cleans up on dispose', () => {
   const added = []
   const removed = []
   const disposers = []
+  const regs = []
   globalThis.window = { addEventListener: (...a) => added.push(a), removeEventListener: (...a) => removed.push(a) }
   try {
     host.state.focusedStoredSessionId = { get: () => null, listen: () => () => {} }
-    m.default.register({ storage: { get: (k, f) => f, set() {} }, rest: async () => ({ items: [] }), setInterval() {},
-      register() {}, onDispose: fn => disposers.push(fn) })
-    assert.equal(added.length, 2)
-    assert.equal(added[0][0], 'keydown')
-    assert.equal(added[0][2], true)
-    assert.equal(added[1][0], m.INBOX_REFRESH_EVENT)
+    m.default.register({
+      storage: { get: (k, f) => f, set() {} },
+      rest: async () => ({ items: [] }),
+      setInterval() {},
+      register: r => regs.push(r),
+      onDispose: fn => disposers.push(fn)
+    })
+    assert.equal(added.length, 1)
+    assert.equal(added[0][0], m.INBOX_REFRESH_EVENT)
+    assert.equal(regs.some(r => r.id === 'bar' || r.area === 'composer.top'), false, 'retired composer Bar is not registered')
+    assert.equal(regs.some(r => r.id === 'social-card' && r.area === 'transcript.directives'), true, 'read-only fallback for historical ::social-card transcripts remains registered')
     disposers.forEach(fn => fn())
     assert.deepEqual(removed, added)
   } finally {

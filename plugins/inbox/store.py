@@ -3219,7 +3219,7 @@ def _actions_line(snap: dict[str, Any], poster: Optional[str]) -> str:
 
 def social_thread(fields: dict[str, str]) -> Optional[list]:
     """The card's structured conversation (``thread`` field: JSON list of turns), or None.
-    A card with one is drawn by the Desktop ``::social-card`` directive."""
+    Rendered inline from ``item.fields`` in the Desktop Attention Inbox (``SocialCardView``)."""
     raw = (fields or {}).get("thread")
     if not raw:
         return None
@@ -3238,22 +3238,14 @@ _SOCIAL_CARD_RE = re.compile(
     r"<!-- social-card:text\n(?P<plain>.*)\n-->\Z", re.S)
 
 
-def _escape_comment_text(text: str) -> str:
-    # One extra space after "--" before ">" and after "<" before "!--": the result never holds "-->" or "<!--"
-    # (so it cannot close the hidden comment), and it is injective, so plain_message_text can undo it exactly.
-    return re.sub(r"<( *)!--", r"< \1!--", re.sub(r"--( *)>", r"-- \1>", text))
-
-
 def _unescape_comment_text(text: str) -> str:
     return re.sub(r"< ( *)!--", r"<\1!--", re.sub(r"-- ( *)>", r"--\1>", text))
 
 
 def plain_message_text(content: Optional[str]) -> str:
     """The plain text of a stored Inbox message: what raw readers (scripts reading ``state.db`` messages, e.g. the
-    x-reply watcher's readback) should parse. A ``::social-card`` message (see ``_social_card``) is unwrapped and
-    its hidden comment unescaped, giving exactly the text the card would have had without a ``thread`` field; any
-    other message is returned unchanged. Contract pinned by tests/test_social_card.py (round trip of every render
-    path), so a rendering change that breaks raw readers fails Inbox CI."""
+    x-reply watcher's readback) should parse. New social cards emit visible plain markdown directly; historical
+    ``::social-card`` messages are unwrapped and their hidden comment unescaped, giving the exact plain text."""
     content = content or ""
     m = _SOCIAL_CARD_RE.match(content)
     if not m:
@@ -3261,34 +3253,23 @@ def plain_message_text(content: Optional[str]) -> str:
     return f"{m['head']}\n\n{_unescape_comment_text(m['plain'])}"
 
 
-def _social_card(head: str, rest: list[str], sid: Optional[str]) -> str:
-    """Desktop draws the card from the item's fields; the full plain text stays in the message
-    (inside an HTML comment, hidden by the Desktop renderer) for the card's agent, CLI and raw readers.
-    Raw readers get it back with ``plain_message_text``."""
-    attr = f'{{session="{sid}"}}' if sid and re.fullmatch(r"[A-Za-z0-9_.:-]+", sid) else ""
-    plain = _escape_comment_text("\n\n".join(rest))
-    return f"{head}\n\n::social-card{attr}\n\n<!-- social-card:text\n{plain}\n-->"
-
-
 def _typed_post_text(title: str, body: str, poster: Optional[str], snap: dict[str, Any],
                      fields: dict[str, str], sid: Optional[str] = None) -> str:
+    del sid
     parts = [f"**{title}**"]
     if body:
         parts.append(body)
     parts += _previews(snap, fields)
     parts.append(_actions_line(snap, poster))
-    if social_thread(fields) is not None:
-        return _social_card(parts[0], parts[1:], sid)
     return "\n\n".join(parts)
 
 
 def _typed_update_text(body: str, snap: dict[str, Any], fields: dict[str, str], now: float,
                        sid: Optional[str] = None) -> str:
+    del sid
     stamp = time.strftime("%Y-%m-%d %H:%M", time.localtime(now))
     parts = [f"**Update {stamp}**"]
     if body:
         parts.append(body)
     parts += _previews(snap, fields)
-    if social_thread(fields) is not None:
-        return _social_card(parts[0], parts[1:], sid)
     return "\n\n".join(parts)

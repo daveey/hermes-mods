@@ -15,7 +15,7 @@ export async function resolve(spec, ctx, next) {
     'export const SidebarSection = props => ({ type: "SidebarSection", props });' +
     'export const SidebarSectionRow = props => ({ type: "SidebarSectionRow", props });' +
     'export const useValue = a => a.get();'), shortCircuit: true }
-  if (spec === 'react' || spec === 'react/jsx-runtime') return { url: 'data:text/javascript,export const useState=v=>[v,()=>{}];export const useEffect=()=>{};export const jsx=(type,props,key)=>({type,props,key});export const jsxs=(type,props,key)=>({type,props,key})', shortCircuit: true }
+  if (spec === 'react' || spec === 'react/jsx-runtime') return { url: 'data:text/javascript,export const useState=v=>[v,()=>{}];export const useEffect=fn=>{globalThis.__onUseEffect?.(fn)};export const jsx=(type,props,key)=>({type,props,key});export const jsxs=(type,props,key)=>({type,props,key})', shortCircuit: true }
   return next(spec, ctx)
 }`))
 
@@ -227,21 +227,30 @@ test('AttentionInboxPage renders Split Triage & Focused Stream, decideAsk, in-pl
   await store.refresh()
   assert.equal(store.$attention.get().length, 2)
 
-  // 1. Default Split Triage renders queue + stage + mandatory ★ Recommended callout
+  // 1. Always-on Split Triage renders queue + stage with no layout or calm-sidebar header toggles; multi-choice ask embeds Recommended directly inside option card
+  assert.equal(store.$layout, undefined, 'dual-layout atom retired')
+  assert.equal(store.setLayout, undefined, 'setLayout retired')
+  assert.equal(store.$calmSidebar, undefined, 'calmSidebar toggle atom retired (always on)')
+  assert.equal(store.setCalmSidebar, undefined, 'setCalmSidebar retired')
   const splitTree = render(m.AttentionInboxPage({ store }))
   assert.equal(slot(splitTree, 'attention-split-view').length, 1)
-  assert.equal(slot(splitTree, 'attention-recommended').length, 1)
-  assert.match(text(slot(splitTree, 'attention-recommended')[0]), /Recommended/)
+  assert.equal(slot(splitTree, 'attention-stream-view').length, 0)
+  assert.equal(slot(splitTree, 'attention-layout-toggle').length, 0, 'Split/Stream toggle removed')
+  assert.equal(slot(splitTree, 'calm-sidebar-toggle').length, 0, 'Calm Sidebar toggle button removed')
+  assert.equal(slot(splitTree, 'attention-recommended').length, 0, 'multi-choice ask omits duplicate top attention-recommended box')
+  const recChoiceCard = all(splitTree, n => n.props?.['data-slot'] === 'attention-ask-choice' && n.props?.['data-recommended'] === 'true')
+  assert.equal(recChoiceCard.length, 1)
+  assert.match(text(recChoiceCard[0]), /Recommended/)
 
-  // 2. Switch to Focused Stream renders all cards inline
-  store.setLayout('stream')
-  assert.equal(stored.get('attention.layout'), 'stream')
-  const streamTree = render(m.AttentionInboxPage({ store }))
-  assert.equal(slot(streamTree, 'attention-stream-view').length, 1)
-  assert.equal(slot(streamTree, 'attention-recommended').length, 2)
+  // 2. Selecting non-choice tweet card shows top attention-recommended callout in the stage
+  const twSelectEntry = store.$attention.get().find(e => e.session_id === 'tw-1')
+  store.$selectedUid.set(twSelectEntry.uid)
+  const twStageTree = render(m.AttentionInboxPage({ store }))
+  assert.equal(slot(twStageTree, 'attention-recommended').length, 1)
+  const askEntry = store.$attention.get().find(e => e.ask_id === 'ask-1')
+  store.$selectedUid.set(askEntry.uid)
 
   // 3. Header origin renders as a clickable working-session link (opening worker_session_id card_sess_c_1, NOT project_inbox_acme), with no Peek drawer/button!
-  const askEntry = store.$attention.get().find(e => e.ask_id === 'ask-1')
   assert.equal(store.$peekOpen, undefined, 'legacy $peekOpen atom removed')
   assert.equal(store.togglePeek, undefined, 'legacy togglePeek method removed')
   const askCardTree = render(m.AttentionCardDetail({ store, entry: askEntry }))
@@ -256,7 +265,7 @@ test('AttentionInboxPage renders Split Triage & Focused Stream, decideAsk, in-pl
 
   // Pressing 'p' on AttentionInboxPage is now a no-op (does not preventDefault or open any drawer)
   let preventedP = false
-  streamTree.props.onKeyDown({
+  splitTree.props.onKeyDown({
     key: 'p',
     target: { tagName: 'DIV' },
     currentTarget: {},
@@ -453,10 +462,10 @@ test('submitPrompt headless RPC fallback, Send Now single-fire, keep_in_inbox ac
   assert.equal(stillInAttention.drafting, true)
   assert.equal(stillInAttention.riffCount, 2)
 
-  // Proposal action with `input` opens inline editor on /attention instead of unmounted composer $editing!
+  // Proposal action with `input` opens inline editor on /attention!
   const propEntry = store.$attention.get().find(e => e.session_id === 'prop-input')
   store.runAttentionAction(propEntry, propEntry.raw.actions[0])
-  assert.equal(store.$editing.get(), null)
+  assert.equal(store.$editing, undefined)
   assert.equal(store.$nuanceDraft.get()?.uid, propEntry.uid)
   assert.equal(store.$nuanceDraft.get()?.mode, 'edit')
   assert.equal(store.$nuanceDraft.get()?.value, 'Initial note')
@@ -716,36 +725,32 @@ test('signal hygiene: cross-gateway global dedup and clean non-repetitive open a
   const merged = m.buildAttentionItems({
     asks: [
       {
+        attention_normalized: true,
         card_id: 't_clean_1',
         gateway: 'hermes-hub',
-        ask_kind: 'decision',
+        category: 'decisions',
+        archetype_label: 'Card Hold',
+        origin: 'default · t_clean_1',
         title: 'Restore safe hub dashboard promotion blocked by lanes_fleet_sanity 404',
         question: 'Owning-session repo coordination required, decide PR5101 supersession.',
-        why_human: 'Hold (human_decision) requires human action.',
+        situation: 'Owning-session repo coordination required, decide PR5101 supersession.',
+        tried: 'Verified PR #5107 restored lanes; PR #5101 still needs coordination.',
         choices: [],
         recommendation: {
+          id: 'open_nuance',
           choice_id: null,
-          label: 'Restore safe hub dashboard promotion blocked by lanes_fleet_sanity 404',
-          why: 'Required human step to unblock waiting work.',
-          action: 'answer'
-        },
-        scope: {
-          markdown: 'Owning-session repo coordination required, decide **PR5101** supersession.\n\n**Working session**\n`card_sess_t_clean_1`'
-        },
-        peek_messages: [
-          { role: 'assistant', content: 'Verified PR #5107 restored lanes; PR #5101 still needs coordination.' }
-        ]
+          label: 'Reply with guidance',
+          why: 'Owning-session repo coordination required, decide PR5101 supersession.',
+          action: 'open_nuance'
+        }
       }
     ]
   })
   assert.equal(merged.length, 1)
   const entry = merged[0]
   assert.equal(entry.recommended.action, 'open_nuance')
-  assert.equal(entry.recommended.label, 'Reply with guidance', 'must not repeat card title as recommendation label')
-  assert.doesNotMatch(entry.recommended.why, /Required human step|requires human action/i)
-  assert.doesNotMatch(entry.situation, /\*\*Working session\*\*/i)
-  assert.doesNotMatch(entry.situation, /\*\*PR5101\*\*/)
-  assert.match(entry.tried, /Verified PR #5107 restored lanes/, 'extracts concise peek assistant summary instead of boilerplate')
+  assert.equal(entry.recommended.label, 'Reply with guidance')
+  assert.match(entry.tried, /Verified PR #5107 restored lanes/)
 
   // Clicking Reply with guidance (or pressing Enter) opens inline Discuss instead of submitting card title!
   host.activeConnectionId = () => 'hermes-hub'
@@ -1002,13 +1007,20 @@ test('user-step instructions render prominently as numbered steps or actionable 
       }
     },
     {
+      attention_normalized: true,
       ask_id: 'ask-steps-question-fallback',
       card_id: 'c_steps_q',
       session_id: 'sess-steps-2',
-      ask_kind: 'physical_step',
+      category: 'handson',
+      archetype_label: 'Hands-On Step',
       title: 'Record Ring probe phrases',
       situation: 'PR #1418 landed; 0/3 holds verified.',
-      question: '1. Hold the Ring button and say "Probe blue notebook".\n2. Repeat for the other two phrases.\n3. Click Done and reply with approximate times.'
+      step_instructions: '1. Hold the Ring button and say "Probe blue notebook".\\n2. Repeat for the other two phrases.\\n3. Click Done and reply with approximate times.',
+      step_list: [
+        'Hold the Ring button and say "Probe blue notebook".',
+        'Repeat for the other two phrases.',
+        'Click Done and reply with approximate times.'
+      ]
     },
     {
       ask_id: 'ask-decision-action-question',
@@ -1039,16 +1051,22 @@ test('user-step instructions render prominently as numbered steps or actionable 
       }
     },
     {
+      attention_normalized: true,
       ask_id: 'ask-decision-numbered-question',
       card_id: 'c_dec_num',
       session_id: 'sess-steps-5',
-      ask_kind: 'decision',
+      category: 'decisions',
       title: 'Confirm staging smoke test',
       situation: 'Build #402 is live on staging.example.local.',
-      question: '1. Open staging.example.local in Safari.\n2. Trigger one checkout flow.\n3. Click Verified to promote to production.',
+      action_question: '1. Open staging.example.local in Safari.\\n2. Trigger one checkout flow.\\n3. Click Verified to promote to production.',
+      step_list: [
+        'Open staging.example.local in Safari.',
+        'Trigger one checkout flow.',
+        'Click Verified to promote to production.'
+      ],
       choices: [
-        { id: 'verified', label: 'Verified', choice_action: 'release', recommended: true },
-        { id: 'hold', label: 'Hold', choice_action: 'keep_parked' }
+        { id: 'verified', label: 'Verified', action: 'release', recommended: true },
+        { id: 'hold', label: 'Hold', action: 'keep_parked' }
       ]
     },
     {
@@ -1324,7 +1342,7 @@ test('weekly drafts batch UI: parses numbered drafts & threads, supports Yes/No/
   wStore.dispose()
 })
 
-test('AttentionCardDetail, SocialCardView, Bar, and Editor opt into text selection and scope Mod+A to each surface', async () => {
+test('AttentionCardDetail and SocialCardView opt into text selection and scope Mod+A to each surface', async () => {
   host.activeConnectionId = () => 'local'
   host.state.gateways = { get: () => [{ id: 'local', kind: 'local' }] }
   host.state.focusedStoredSessionId = { get: () => 'prop-sel-1' }
@@ -1379,7 +1397,7 @@ test('AttentionCardDetail, SocialCardView, Bar, and Editor opt into text selecti
     assert.equal(col.props.style.overflowWrap, 'anywhere')
   }
 
-  // 2. SocialCardView, Bar, and Editor also opt into selectable text
+  // 2. SocialCardView also opts into selectable text
   const socialTree = render(m.SocialCardView({
     item: {
       type: 'x-reply-draft',
@@ -1396,25 +1414,6 @@ test('AttentionCardDetail, SocialCardView, Bar, and Editor opt into text selecti
   }))
   assert.equal(socialTree.props['data-selectable-text'], 'true')
   assert.equal(socialTree.props.style.userSelect, 'text')
-
-  const barTree = render(m.Bar({ store }))
-  assert.equal(barTree.props['data-selectable-text'], 'true')
-  assert.equal(barTree.props.style.userSelect, 'text')
-  let stopped = 0
-  barTree.props.onMouseDown({ stopPropagation: () => { stopped++ } })
-  assert.equal(stopped, 1, 'Bar stops mousedown propagation so ComposerPrimitive.Root does not cancel text selection')
-
-  const editorTree = render(m.Editor({
-    item: { session_id: 'prop-sel-1', type_label: 'Draft' },
-    action: { id: 'edit', label: 'Edit', input: { max: 280 } },
-    value: 'hello',
-    disabled: false,
-    onChange: () => {},
-    onSave: () => {},
-    onCancel: () => {}
-  }))
-  assert.equal(editorTree.props['data-selectable-text'], 'true')
-  assert.equal(editorTree.props.style.userSelect, 'text')
 
   // 3. Injected style sheet covers selectable slots (including attention-discuss) while keeping buttons/kbd non-selectable
   const fakeHead = { children: [], querySelector: () => null, appendChild(el) { this.children.push(el) } }
@@ -1440,6 +1439,7 @@ test('AttentionCardDetail, SocialCardView, Bar, and Editor opt into text selecti
     const styleEl = m.syncInboxSelectionStyle(true)
     assert.match(styleEl.textContent, /\[data-slot="attention-card-detail"\].*\[data-slot="attention-discuss"\].*user-select:text/)
     assert.match(styleEl.textContent, /\[data-slot="attention-card-detail"\] button:not\(\[data-slot="social-option"\]\).*user-select:none/)
+    assert.doesNotMatch(styleEl.textContent, /inbox-bar|inbox-editor/)
     assert.equal(m.syncInboxSelectionStyle(false), null)
 
     // 4. Mod+A on non-editable page target selects only the Attention Inbox stage card
@@ -1460,46 +1460,38 @@ test('AttentionCardDetail, SocialCardView, Bar, and Editor opt into text selecti
     assert.equal(prevented, true, 'Mod+A prevents global window select-all when Attention Inbox handles it')
     assert.deepEqual(selectedNodes, [stageCardNode])
 
-    // 5. Independently mounted surfaces (Bar, SocialCardView, Editor) also scope Mod+A to themselves
-    for (const [label, surfaceNode] of [
-      ['bar', barTree],
-      ['social', socialTree],
-      ['editor', editorTree]
-    ]) {
-      const mountEl = { id: `mount-${label}` }
-      let surfPrevented = false
-      surfaceNode.props.onKeyDown({
-        key: 'a',
-        metaKey: true,
-        ctrlKey: false,
-        altKey: false,
-        shiftKey: false,
-        defaultPrevented: false,
-        target: { tagName: 'SPAN' },
-        currentTarget: mountEl,
-        preventDefault: () => { surfPrevented = true }
-      })
-      assert.equal(surfPrevented, true, `${label} scopes Mod+A on non-editable text`)
-      assert.equal(selectedNodes.at(-1), mountEl)
-    }
+    // 5. SocialCardView scopes Mod+A to itself
+    const mountEl = { id: 'mount-social' }
+    let surfPrevented = false
+    socialTree.props.onKeyDown({
+      key: 'a',
+      metaKey: true,
+      ctrlKey: false,
+      altKey: false,
+      shiftKey: false,
+      defaultPrevented: false,
+      target: { tagName: 'SPAN' },
+      currentTarget: mountEl,
+      preventDefault: () => { surfPrevented = true }
+    })
+    assert.equal(surfPrevented, true, 'social card scopes Mod+A on non-editable text')
+    assert.equal(selectedNodes.at(-1), mountEl)
 
-    // Mod+A inside an <input> must NOT be hijacked by page or surface handlers
+    // Mod+A inside an <input> must NOT be hijacked by page handler
     const countBefore = selectedNodes.length
-    for (const tree of [pageTree, barTree, editorTree]) {
-      let inputPrevented = false
-      tree.props.onKeyDown({
-        key: 'a',
-        metaKey: true,
-        ctrlKey: false,
-        altKey: false,
-        shiftKey: false,
-        defaultPrevented: false,
-        target: { tagName: 'INPUT' },
-        currentTarget: { id: 'any', querySelector: () => stageCardNode },
-        preventDefault: () => { inputPrevented = true }
-      })
-      assert.equal(inputPrevented, false, 'Mod+A inside <input> leaves native input select-all intact')
-    }
+    let inputPrevented = false
+    pageTree.props.onKeyDown({
+      key: 'a',
+      metaKey: true,
+      ctrlKey: false,
+      altKey: false,
+      shiftKey: false,
+      defaultPrevented: false,
+      target: { tagName: 'INPUT' },
+      currentTarget: { id: 'any', querySelector: () => stageCardNode },
+      preventDefault: () => { inputPrevented = true }
+    })
+    assert.equal(inputPrevented, false, 'Mod+A inside <input> leaves native input select-all intact')
     assert.equal(selectedNodes.length, countBefore)
   } finally {
     globalThis.document = prevDoc
@@ -1908,98 +1900,113 @@ test('Inline Discussion vet guards: pre-submit Stop cancellation, failed interru
   }
 })
 
-test('extension rationale & circuit-breaker readability: deduplicates digest, shortens mixed hex SHAs, prevents blind retry, and surfaces What’s different + Why extend vs alternatives', () => {
+test('server-normalized extension rationale & circuit-breaker cards: embeds Why extend vs alternatives + What’s different inside the recommended option card and warns when unspecified', () => {
   const s = m.createStore({ rest: () => Promise.resolve({ ok: true, items: [], asks: [], asks_ok: true, social_sessions: [] }) })
   s.$asks.set([
-    // 1. Exact reproduction of t_2dfefe2b45614180 unvetted circuit-breaker ask from screenshot
+    // 1. Server-normalized circuit-breaker ask recommending Release with guidance
     {
+      attention_normalized: true,
       ask_id: 'ask_286ea824e4fd4533',
       card_id: 't_2dfefe2b45614180',
       session_id: '20261203_085040_edec6c',
-      ask_kind: 'decision',
+      category: 'decisions',
+      archetype_label: 'Decision',
+      origin: 'default · t_2dfefe2b45614180',
       title: 'CP-1 recovery implementation: reviewed explicit old-generation adapter and pre-mutation startup gate',
-      question:
-        'Circuit breaker tripped: card reached max comments (25/25). Review thread for agent spiral and override (retry/raise_caps to extend comments), release, or archive.\n' +
-        '• Runs 6/10 — recent: worker-a2 blocked (11m), worker-a4 blocked (27m), vetter-hub auto_resolved (39s)\n' +
-        '• Latest note: FINAL independent REQUEST_CHANGES for EXACT PR51 f440f65f2b548639c100f47fba99857844f8804f/base b60b49ebab7f3a43a43d0df07ebd26d30cc04fed.\n' +
-        '• Last run: NOT COMPLETE; NO HOST RECOVERY EXECUTED. Resume after independent exact-head review t_2196dfd22f264b73',
+      action_question: '',
       situation:
-        'Runs 6/10 — recent: worker-a2 blocked (11m), worker-a4 blocked (27m), vetter-hub auto_resolved (39s)\n' +
-        'Latest note: FINAL independent REQUEST_CHANGES for EXACT PR51 f440f65f2b548639c100f47fba99857844f8804f/base b60b49ebab7f3a43a43d0df07ebd26d30cc04fed.\n' +
-        'Last run: NOT COMPLETE; NO HOST RECOVERY EXECUTED. Resume after independent exact-head review t_2196dfd22f264b73',
-      tried: null,
-      why_human: 'Circuit breaker tripped (max_comments_exceeded). Only you can extend caps/retry, release with guidance, or archive.',
+        'Latest note: FINAL independent REQUEST_CHANGES for EXACT PR51 f440f65f/base b60b49eb.\n' +
+        'Last run: Resume after independent exact-head review t_2196dfd22f264b73',
+      tried: 'Runs 6/10 — recent: worker-a2 blocked (11m), worker-a4 blocked (27m), vetter-hub auto_resolved (39s)',
+      recommendation: {
+        id: 'release',
+        choice_id: 'release',
+        action: 'release',
+        label: 'Release with guidance',
+        why: 'No change since the last run was recorded — steer with guidance rather than restarting against the same state.'
+      },
+      is_extension_recommended: false,
       choices: [
-        { id: 'retry', label: 'Approve & extend caps (retry)', choice_action: 'retry' },
-        { id: 'release', label: 'Release with guidance', choice_action: 'release' },
-        { id: 'archive', label: 'Archive', choice_action: 'archive' }
+        { id: 'retry', choice_id: 'retry', label: 'Approve & extend caps (retry)', consequence: 'Raises card caps and immediately queues a new worker run.', action: 'retry', recommended: false },
+        { id: 'release', choice_id: 'release', label: 'Release with guidance', consequence: 'Unblocks the card so you can steer scope or add guidance first.', action: 'release', recommended: true },
+        { id: 'archive', choice_id: 'archive', label: 'Archive', consequence: 'Stops work and archives this card without running again.', action: 'archive', recommended: false }
       ]
     },
     // 2. Properly justified extension ask with what_changes + why_extend_over_alternatives
     {
+      attention_normalized: true,
       ask_id: 'ask_justified_ext',
       card_id: 't_ext_ok',
       session_id: 'sess-ext-ok',
-      ask_kind: 'decision',
+      category: 'decisions',
+      archetype_label: 'Decision',
+      origin: 'default · t_ext_ok',
       title: 'SQLite→Aurora B1: cron/executions.db',
-      question: 'Extend max_runs 10 → 20 on t_ext_ok ($2.10 spent) to finish PR #5134?',
-      situation: 'PR #5134 has green CI and 1 remaining P2 review note on f440f65f2b548639c100f47fba99857844f8804f.',
+      situation: 'PR #5134 has green CI and 1 remaining P2 review note on f440f65f.',
       tried: '10/10 runs ($2.10) landed CP PR #86 and resolved all P1 findings.',
-      why_human: 'Only a human actor can extend caps or clear a max_runs circuit-breaker hold.',
-      recommended_choice_id: 'retry',
+      recommendation: {
+        id: 'retry',
+        choice_id: 'retry',
+        action: 'retry',
+        label: 'Approve & extend caps (retry)',
+        why: 'Extending max_runs 10 → 20 finishes PR #5134 in one pass on its verified worktree rather than re-cloning on a new card or stranding CP PR #86.'
+      },
+      is_extension_recommended: true,
       what_changes: 'Next run addresses the single remaining P2 alias-precedence note from review t_9670d380.',
       why_extend_over_alternatives: 'Extending max_runs 10 → 20 finishes PR #5134 in one pass on its verified worktree rather than re-cloning on a new card or stranding CP PR #86.',
       choices: [
-        { id: 'retry', label: 'Approve & extend caps (retry)', choice_action: 'retry', recommended: true },
-        { id: 'release', label: 'Release with guidance', choice_action: 'release' },
-        { id: 'archive', label: 'Archive', choice_action: 'archive' }
+        { id: 'retry', choice_id: 'retry', label: 'Approve & extend caps (retry)', consequence: 'Raises card caps and immediately queues a new worker run.', action: 'retry', recommended: true },
+        { id: 'release', choice_id: 'release', label: 'Release with guidance', consequence: 'Unblocks the card so you can steer scope or add guidance first.', action: 'release', recommended: false },
+        { id: 'archive', choice_id: 'archive', label: 'Archive', consequence: 'Stops work and archives this card without running again.', action: 'archive', recommended: false }
       ]
     },
-    // 3. Legacy ask explicitly forcing recommended_choice_id='retry' WITHOUT what_changes -> warns user
+    // 3. Forced retry WITHOUT what_changes -> warns user inside recommended choice card
     {
+      attention_normalized: true,
       ask_id: 'ask_legacy_forced_ext',
       card_id: 't_ext_legacy',
       session_id: 'sess-ext-legacy',
-      ask_kind: 'decision',
+      category: 'decisions',
+      archetype_label: 'Decision',
+      origin: 'default · t_ext_legacy',
       title: 'Legacy forced retry card',
       situation: 'Worker hit max_runs 6/6.',
       tried: '6 runs failed.',
-      why_human: 'Circuit breaker tripped (max_runs_exceeded). Only you can extend caps/retry, release with guidance, or archive.',
-      recommended_choice_id: 'retry',
+      recommendation: {
+        id: 'retry',
+        choice_id: 'retry',
+        action: 'retry',
+        label: 'Approve & extend caps (retry)',
+        why: 'No explanation was provided for why extending beats releasing with guidance or archiving.'
+      },
+      is_extension_recommended: true,
+      what_changes: '',
       choices: [
-        { id: 'retry', label: 'Approve & extend caps (retry)', choice_action: 'retry', recommended: true },
-        { id: 'archive', label: 'Archive', choice_action: 'archive' }
+        { id: 'retry', choice_id: 'retry', label: 'Approve & extend caps (retry)', consequence: 'Raises card caps and immediately queues a new worker run.', action: 'retry', recommended: true },
+        { id: 'archive', choice_id: 'archive', label: 'Archive', consequence: 'Stops work and archives this card without running again.', action: 'archive', recommended: false }
       ]
     }
   ])
 
   const entries = s.$attention.get()
-
-  // Verify #1 (unvetted screenshot reproduction)
   const e1 = entries.find(e => e.ask_id === 'ask_286ea824e4fd4533')
-  assert.equal(e1.recommended.choice_id, 'release', 'unvetted cap trip without extension rationale recommends Release with guidance, never blind retry')
-  assert.doesNotMatch(e1.recommended.why, /Circuit breaker tripped/i)
-  assert.equal(e1.actionQuestion, '', 'duplicate digest + generic CB prompt suppressed from What’s Needed')
-  assert.match(e1.tried, /^Runs 6\/10/, 'Runs history moved cleanly into What Hermes Already Tried')
-  assert.doesNotMatch(e1.situation, /^Runs 6\/10/, 'Situation no longer repeats Runs 6/10')
-  assert.doesNotMatch(e1.situation, /f440f65f2b548639c100f47fba99857844f8804f/, '40-char mixed SHA shortened')
-  assert.match(e1.situation, /f440f65f\/base b60b49eb/, '8-char readable SHAs preserved')
-  assert.doesNotMatch(e1.situation, /NOT COMPLETE; NO HOST RECOVERY EXECUTED/i, 'scream-caps status boilerplate stripped')
-  assert.ok(e1.choices.every(c => c.consequence.length > 10), 'every choice has a helpful consequence subtitle')
-
+  assert.equal(e1.recommended.choice_id, 'release')
   const t1 = render(m.AttentionCardDetail({ store: s, entry: e1 }))
-  assert.equal(slot(t1, 'attention-user-steps').length, 0, 'duplicate What’s Needed section omitted')
+  assert.equal(slot(t1, 'attention-user-steps').length, 0)
 
-  // Verify #2 (justified extension ask)
+  // Verify #2 (justified extension ask embeds rationale & what_changes inside the recommended option card)
   const e2 = entries.find(e => e.ask_id === 'ask_justified_ext')
   assert.equal(e2.recommended.choice_id, 'retry')
   assert.equal(e2.isExtensionRecommended, true)
   const t2 = render(m.AttentionCardDetail({ store: s, entry: e2 }))
-  const recText2 = text(slot(t2, 'attention-recommended')[0])
+  assert.equal(slot(t2, 'attention-recommended').length, 0, 'multi-choice extension ask omits duplicate top attention-recommended box')
+  const recChoice2 = all(t2, n => n.props?.['data-slot'] === 'attention-ask-choice' && n.props?.['data-recommended'] === 'true')[0]
+  assert.ok(recChoice2)
+  const recText2 = text(recChoice2)
   assert.match(recText2, /Why extend vs alternatives: Extending max_runs 10 → 20/)
   assert.match(recText2, /What’s different this time: Next run addresses the single remaining P2/)
 
-  // Verify #3 (legacy forced retry without what_changes surfaces explicit warning)
+  // Verify #3 (forced retry without what_changes surfaces explicit warning)
   const e3 = entries.find(e => e.ask_id === 'ask_legacy_forced_ext')
   const t3 = render(m.AttentionCardDetail({ store: s, entry: e3 }))
   const whatNode3 = slot(t3, 'attention-what-changes')[0]
@@ -2180,7 +2187,7 @@ test('long decision choices render full-width numbered option cards with compact
   assert.equal(decideBodies.length, 1)
   assert.equal(decideBodies[0].choice_id, 'preimage_batched')
 
-  // 5. Hands-on asks with choices advertise Alt+1 (not Enter, which runs startVerifyAsk) and stream Choose clicks do not clobber selectedUid
+  // 5. Hands-on asks with choices advertise Alt+1 (not Enter, which runs startVerifyAsk)
   store.$asks.set([
     {
       ask_id: 'ask-handson-choices',
@@ -2193,17 +2200,6 @@ test('long decision choices render full-width numbered option cards with compact
         { id: 'ho_2', label: 'Device unavailable — park until tomorrow' }
       ],
       created_at: 700
-    },
-    {
-      ask_id: 'ask-stream-2',
-      session_id: 'sess-s2',
-      ask_kind: 'decision',
-      title: 'Second stream decision',
-      choices: [
-        { id: 's2_a', label: 'Option A', recommended: true },
-        { id: 's2_b', label: 'Option B' }
-      ],
-      created_at: 690
     }
   ])
   const hoEntry = store.$attention.get().find(e => e.ask_id === 'ask-handson-choices')
@@ -2211,38 +2207,6 @@ test('long decision choices render full-width numbered option cards with compact
   const hoCta1 = all(hoCard, n => n.type === 'button' && n.props?.['data-action'] === 'decide-ho_1')[0]
   assert.equal(hoCta1.props['aria-keyshortcuts'], 'Alt+1', 'handson choice uses Alt+1 rather than Enter')
   assert.doesNotMatch(text(hoCta1), /⏎/)
-
-  store.setLayout('stream')
-  const s2Entry = store.$attention.get().find(e => e.ask_id === 'ask-stream-2')
-  store.$selectedUid.set(s2Entry.uid)
-  hoCard.props.onClick({
-    target: { tagName: 'BUTTON', closest: sel => (sel.includes('button') ? {} : null) }
-  })
-  assert.equal(store.$selectedUid.get(), s2Entry.uid, 'interactive button click bubbling to stream card must not overwrite selectedUid')
-
-  // 6. Window capture-phase store.onKeyDown ignores targets inside AttentionInboxPage even when focusedStoredSessionId points to a background composer item
-  host.state.focusedStoredSessionId = { get: () => 'prop-long-btn' }
-  let capturePrevented = false
-  const insideAttentionTarget = {
-    tagName: 'DIV',
-    closest: sel => (sel.includes('attention-inbox-page') ? {} : null)
-  }
-  assert.equal(m.keyTargetAllowed({ defaultPrevented: false, target: insideAttentionTarget }), false)
-  const claimedByCapture = store.onKeyDown({
-    code: 'Digit1',
-    key: '¡',
-    altKey: true,
-    metaKey: false,
-    ctrlKey: false,
-    shiftKey: false,
-    repeat: false,
-    isComposing: false,
-    defaultPrevented: false,
-    target: insideAttentionTarget,
-    preventDefault: () => { capturePrevented = true }
-  })
-  assert.equal(claimedByCapture, false, 'capture-phase store.onKeyDown must not hijack Alt+1 inside AttentionInboxPage')
-  assert.equal(capturePrevented, false)
 
   // Resolved-in-place cards hide Choose shortcut badges while Enter means Next item
   const resolvedCard = render(m.AttentionCardDetail({ store, entry: { ...multiEntry, resolvedByAgent: true }, isActive: true }))
@@ -2333,4 +2297,110 @@ test('server-normalized asks (attention_normalized: true) and hermes-inbox-refre
     disposers.forEach(fn => fn())
     globalThis.window = prevWin
   }
+})
+
+test('streamlined Attention Inbox: single-row header hides 0-count filters, sidebar dedupes on /attention, compact Discuss composer, and boilerplate If skipped suppression', async () => {
+  host.activeConnectionId = () => 'local'
+  host.state.gateways = { get: () => [{ id: 'local', kind: 'local' }] }
+  host.state.focusedStoredSessionId = { get: () => null }
+
+  const store = m.createStore({
+    rest: async () => ({ items: [], asks: [], asks_ok: true, social_sessions: [] })
+  })
+
+  // 1. Homogeneous queue (all items in Decisions & PRs): filter bar is hidden completely when category === 'all'
+  store.$asks.set([
+    {
+      ask_id: 'ask-homog-1',
+      card_id: 'c_homog_1',
+      session_id: 'sess-homog-1',
+      ask_kind: 'decision',
+      title: 'Homogeneous decision 1',
+      if_skipped: 'Card remains parked waiting on your input.',
+      context: { vetting_passes: 2, vetted_by: 'vetter:1', why_agent_could_not_decide: 'Needs architecture call.' },
+      choices: [
+        { id: 'opt_a', label: 'Option A', recommended: true },
+        { id: 'opt_b', label: 'Option B' }
+      ]
+    },
+    {
+      ask_id: 'ask-homog-2',
+      card_id: 'c_homog_2',
+      session_id: 'sess-homog-2',
+      ask_kind: 'decision',
+      title: 'Single-action decision with custom consequence',
+      if_skipped: 'Deploy freeze starts at 5pm PT and blocks release until Monday.'
+    }
+  ])
+
+  const homogPage = render(m.AttentionInboxPage({ store }))
+  assert.equal(slot(homogPage, 'attention-filter-bar').length, 0, 'filter bar hidden when all items belong to a single category')
+
+  // Active card (ask-homog-1) has 2 choices -> omits top attention-recommended & boilerplate If skipped, renders compact borderless composer & vetting strip
+  assert.equal(slot(homogPage, 'attention-recommended').length, 0)
+  assert.equal(slot(homogPage, 'attention-if-skipped').length, 0, 'boilerplate If skipped suppressed')
+  const vetBadge = slot(homogPage, 'card-vetting-badge')[0]
+  assert.ok(vetBadge)
+  assert.equal(vetBadge.props.style.border, 0, 'collapsed CardVettingBadge renders as borderless inline strip')
+  assert.equal(vetBadge.props.style.padding, 0)
+
+  const compactDiscuss = slot(homogPage, 'attention-discuss')[0]
+  assert.ok(compactDiscuss)
+  assert.equal(compactDiscuss.props['data-compact'], 'true', 'untouched composer renders in compact single-row mode')
+  assert.equal(slot(compactDiscuss, 'attention-discuss-header').length, 0, 'compact mode omits heavy Discuss header until thread has activity')
+  assert.equal(all(homogPage, n => n.type === 'button' && n.props?.['data-action'] === 'send-discuss').length, 1)
+
+  // Single-action card (ask-homog-2) keeps top attention-recommended and custom If skipped
+  const eSingle = store.$attention.get().find(e => e.ask_id === 'ask-homog-2')
+  const singleTree = render(m.AttentionCardDetail({ store, entry: eSingle }))
+  assert.equal(slot(singleTree, 'attention-recommended').length, 1, 'non-choice ask retains top attention-recommended box')
+  assert.equal(slot(singleTree, 'attention-if-skipped').length, 1, 'custom If skipped consequence is preserved')
+  assert.match(text(slot(singleTree, 'attention-if-skipped')[0]), /Deploy freeze starts at 5pm PT/)
+
+  // 2. Mixed categories: inline filter bar inside attention-header shows only All + non-zero categories (hides 0-count pills)
+  store.$items.set([
+    { session_id: 'tw-mix-1', type: 'x-post-draft', title: 'Draft post', fields: { text: 'Ship it' }, updated_at: 400 }
+  ])
+  const mixedPage = render(m.AttentionInboxPage({ store }))
+  const headerNode = slot(mixedPage, 'attention-header')[0]
+  const filterBarsInHeader = slot(headerNode, 'attention-filter-bar')
+  assert.equal(filterBarsInHeader.length, 1, 'filter bar renders inline inside single top header')
+  const catButtons = all(filterBarsInHeader[0], n => n.type === 'button' && n.props?.['data-category'])
+  assert.deepEqual(
+    catButtons.map(b => b.props['data-category']),
+    ['all', 'tweets', 'decisions'],
+    '0-count categories (handson, proposals) are hidden'
+  )
+
+  // 3. Left sidebar Section hides duplicate per-item rows when AttentionInboxPage mounts (via useEffect) and restores them on unmount
+  const secOffRoute = render(m.Section({ store }))
+  assert.ok(all(secOffRoute, n => n.type === 'SidebarSectionRow').length >= 3, 'off-route Section shows Open Attention Inbox + preview rows')
+
+  const effectCleanups = []
+  globalThis.__onUseEffect = fn => {
+    const cleanup = fn?.()
+    if (typeof cleanup === 'function') effectCleanups.push(cleanup)
+  }
+  try {
+    render(m.AttentionInboxPage({ store }))
+    assert.equal(store.$onAttentionRoute.get(), true, 'mounting AttentionInboxPage sets $onAttentionRoute via useEffect')
+    const secOnRoute = render(m.Section({ store }))
+    const onRouteRows = all(secOnRoute, n => n.type === 'SidebarSectionRow')
+    assert.equal(onRouteRows.length, 1, 'while AttentionInboxPage is mounted, Section collapses duplicate item rows to just Open Attention Inbox')
+    assert.equal(onRouteRows[0].props.label, 'Open Attention Inbox')
+    assert.equal(onRouteRows[0].props.active, true)
+  } finally {
+    globalThis.__onUseEffect = null
+  }
+
+  for (const cleanup of effectCleanups) cleanup()
+  assert.equal(store.$onAttentionRoute.get(), false, 'unmounting AttentionInboxPage resets $onAttentionRoute via useEffect cleanup')
+  const secAfterUnmount = render(m.Section({ store }))
+  assert.ok(all(secAfterUnmount, n => n.type === 'SidebarSectionRow').length >= 3, 'unmounting AttentionInboxPage restores sidebar preview rows')
+
+  assert.equal(m.isBoilerplateIfSkipped('Card remains parked waiting on your input.'), true)
+  assert.equal(m.isBoilerplateIfSkipped('Draft stays unpublished until you approve or archive.'), true)
+  assert.equal(m.isBoilerplateIfSkipped('Canary auto-rolls back in 15m.'), false)
+
+  store.dispose()
 })

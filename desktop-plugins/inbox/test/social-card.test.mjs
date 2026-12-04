@@ -151,8 +151,6 @@ test('bar: option buttons collapse into the selected one, which runs that option
   assert.deepEqual(m.socialBarActions(it, {}).map(a => a.id), ['choose_1', 'edit', 'draft', 'done', 'archive'])
   const bar = m.socialBarActions(it, { s1: 2 })
   assert.deepEqual(bar.map(a => [a.id, a.label, a.style]).slice(0, 1), [['choose_2', 'Reply with option 2', 'primary']])
-  assert.deepEqual(m.keyActions(it, { s1: 3 }).map(a => a.id), ['choose_3', 'edit', 'draft', 'done'])
-  assert.equal(m.keyHint(it, bar[0], true, { s1: 2 }), '⌥1')
   // single-option / non-social cards keep their bar
   const plain = { actions: [act('post', 'Post', 'primary'), { id: 'skip', label: 'Skip', kind: 'resolve' }] }
   assert.deepEqual(m.socialBarActions(plain, {}).map(a => a.id), ['post', 'skip', 'archive'])
@@ -178,18 +176,22 @@ function storeWith(items, posts) {
   return m.createStore({ rest, storage: null })
 }
 
-test('store: digit 2 selects, then the primary bar button runs option 2 exactly', async () => {
+test('AttentionInboxPage: digit 2 selects option 2 on active social card, and primary button runs option 2', async () => {
   const posts = []
   const it = incoming()
   const store = storeWith([it], posts)
   store.$items.set([it])
-  const ev = (o) => ({ code: 'Digit2', key: '2', target: { tagName: 'DIV' }, preventDefault() { this.prevented = true }, ...o })
+  const pageTree = render(m.AttentionInboxPage({ store }))
+  const pageEl = slot(pageTree, 'attention-inbox-page')[0]
+  const ev = o => ({ code: 'Digit2', key: '2', target: { tagName: 'DIV' }, preventDefault() { this.prevented = true }, ...o })
   const e = ev()
-  assert.equal(store.onKeyDown(e), true)
+  pageEl.props.onKeyDown(e)
   assert.equal(e.prevented, true)
   assert.deepEqual(store.$selected.get(), { s1: 2 })
-  // typing a digit into the composer never selects
-  assert.equal(store.onKeyDown(ev({ code: 'Digit3', key: '3', target: { tagName: 'TEXTAREA', closest: () => ({}) } })), false)
+  // typing a digit into a textarea never selects
+  const eTextarea = ev({ code: 'Digit3', key: '3', target: { tagName: 'TEXTAREA' } })
+  pageEl.props.onKeyDown(eTextarea)
+  assert.equal(eTextarea.prevented, undefined)
   assert.deepEqual(store.$selected.get(), { s1: 2 })
   const primary = m.socialBarActions(it, store.$selected.get())[0]
   await store.act(it, primary)
@@ -198,14 +200,15 @@ test('store: digit 2 selects, then the primary bar button runs option 2 exactly'
   assert.ok(posts.some(p => p.submitted === 'PROMPT:choose_2'))
 })
 
-test('store: click selection is per card and Edit opens prefilled', () => {
+test('store: click selection is per card and inline Edit & Post opens prefilled', () => {
   const posts = []
   const it = incoming()
   const store = storeWith([it], posts)
   store.$items.set([it])
   store.select('s1', 3)
-  store.run(it, it.actions.find(a => a.id === 'edit'))
-  assert.equal(store.$editing.get().value, 'Would you call it leverage?')
+  const entry = store.$attention.get().find(e => e.session_id === 's1')
+  store.openInlineInput(entry, 'edit', it.actions.find(a => a.id === 'edit'))
+  assert.equal(store.$nuanceDraft.get().value, 'Would you call it leverage?')
 })
 
 test('untrusted text renders as plain text, never markup or directives', () => {
@@ -220,36 +223,43 @@ test('untrusted text renders as plain text, never markup or directives', () => {
   assert.equal(all(tree, n => n.type === 'img' || n.props.dangerouslySetInnerHTML).length, 0)
 })
 
-test('SocialCard: falls back to fetched copy for a non-open card', async () => {
-  const it = incoming()
-  const calls = []
-  host.state = { focusedStoredSessionId: { get: () => null }, gateways: { get: () => [] } }
-  host.activeConnectionId = () => 'local'
-  const store = m.createStore({ rest: async (path) => { calls.push(path); if (path === '/items/s1') return { ...it, state: 'accepted' }; return { items: [] } } })
-  globalThis.__effects = []
-  let tree = render(m.SocialCard({ store, attrs: {}, sessionId: 's1' }))
-  assert.equal(slot(tree, 'social-card-missing').length, 1)
-  for (const f of globalThis.__effects) f()
-  await new Promise(r => setTimeout(r, 0))
-  await new Promise(r => setTimeout(r, 0))
-  assert.ok(calls.includes('/items/s1'))
-  tree = render(m.SocialCard({ store, attrs: { session: 's1' }, sessionId: null }))
-  assert.equal(slot(tree, 'social-card').length, 1)
-  globalThis.__effects = undefined
-})
-
-test('plugin registers the social-card directive', () => {
+test('plugin retires composer.top Bar while keeping read-only LegacySocialCard fallback for historical transcripts', async () => {
   const regs = []
   host.state = { focusedStoredSessionId: { get: () => null, listen: () => () => {} }, gateways: { get: () => [] } }
-  m.default.register({ register: r => regs.push(r), rest: async () => ({ items: [] }), setInterval: () => {}, onDispose: () => {} })
-  const d = regs.find(r => r.area === 'transcript.directives')
-  assert.equal(d.data.name, 'social-card')
+  host.activeConnectionId = () => 'local'
+  const it = incoming()
+  const ctx = {
+    register: r => regs.push(r),
+    rest: async path => (path === '/items/s1' ? it : { items: [] }),
+    setInterval: () => {},
+    onDispose: () => {}
+  }
+  m.default.register(ctx)
+  assert.equal(regs.some(r => r.area === 'composer.top'), false)
+  assert.ok(regs.some(r => r.id === 'attention-page'))
+  const dir = regs.find(r => r.area === 'transcript.directives' && r.data?.name === 'social-card')
+  assert.ok(dir, 'legacy ::social-card fallback registered for historical transcripts')
+
+  let stateVal = null
+  globalThis.__useState = init => [stateVal ?? init, next => { stateVal = next }]
+  globalThis.__effects = []
+  try {
+    let tree = render(m.LegacySocialCard({ ctx, attrs: { session: 's1' }, sessionId: null }))
+    assert.equal(slot(tree, 'social-card-missing').length, 1)
+    for (const f of globalThis.__effects) f()
+    await new Promise(r => setTimeout(r, 0))
+    await new Promise(r => setTimeout(r, 0))
+    tree = render(m.LegacySocialCard({ ctx, attrs: { session: 's1' }, sessionId: null }))
+    assert.equal(slot(tree, 'social-card').length, 1)
+  } finally {
+    globalThis.__useState = undefined
+    globalThis.__effects = undefined
+  }
 })
 
-test('bar buttons never wrap their label; the bar wraps instead', async () => {
+test('BTN style keeps button labels nowrap by default', async () => {
   const src = (await import('node:fs')).readFileSync(new URL('../plugin.js', import.meta.url), 'utf8')
   const btn = /const BTN =\s*'([^']*)'/.exec(src)[1]
   assert.match(btn, /\bwhitespace-nowrap\b/)
   assert.match(btn, /\bshrink-0\b/)
-  assert.match(src, /'flex w-full flex-wrap items-center gap-2 px-2 pb-1\.5 pt-1/)
 })
