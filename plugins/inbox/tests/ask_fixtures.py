@@ -13,7 +13,7 @@ def decision_inbox(box):
     return box
 
 
-TEST_POSTERS = ("p", "q", "x", "t", "agent", "someone", "p-fenced", "cron", "kanban", "coach", "self-heal",
+TEST_POSTERS = ("p", "q", "x", "t", "agent", "someone", "p-fenced", "cron", "kanban",
                 "nightly-audit", "twitter-post-monitor", "kanban-dispatcher", "rest-poster")
 
 

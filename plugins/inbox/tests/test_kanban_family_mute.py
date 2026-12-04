@@ -1,7 +1,7 @@
 """The `kanban` family mute (inbox-muted:kanban): what got it muted is refused today, and an accepted owner ask
 resets the streak so a real decision from one worker is not muted by unrelated old noise.
 
-The two cards David archived untouched were posted before the ask contract (2026-10-28): a self-heal result
+The two cards David archived untouched were posted before the ask contract (2026-10-28): a "Fixed: ..." result
 notice and a status-plus-ask "results" card. Both shapes are refused now; after them David accepted
 human_request-derived asks, which must count as decisions.
 
@@ -52,22 +52,22 @@ def _post(inbox, clock, i, poster="kanban · some card"):
                       poster=poster)["session_id"]
 
 
-def test_archived_selfheal_result_notice_is_refused_now(env):
+def test_archived_result_notice_is_refused_now(env):
     st, inbox, _, _, _, hr = env
     hr["value"] = None
-    with pytest.raises(st.AgentOwnedPost):
+    with pytest.raises(st.AgentOwnedPost, match="content_status"):
         inbox.post("Fixed: Desktop backend no longer logs a dropped connection as a crash (ws receive failed)",
-                   "result", "nothing", key="selfheal:desktop-2d2f8e30ac", type="selfheal-result",
-                   poster="kanban · self-heal fix: RuntimeError in receive_text (websockets.py): ws receive")
+                   "result", "nothing", key="fix:desktop-2d2f8e30ac",
+                   poster="kanban · fix: RuntimeError in receive_text (websockets.py): ws receive")
 
 
 def test_archived_status_with_self_written_ask_is_refused_now(env):
     st, inbox, _, _, _, hr = env
     hr["value"] = None  # the card had no human_request: the ask was the worker's own
     with pytest.raises(st.AgentOwnedPost, match="ask_self_attested"):
-        inbox.post("Self-heal is live (proposal-only): results, cost, off switch. $200 cap needs your OK",
-                   "48 h shadow results", "Approve the cap", key="selfheal-golive-result",
-                   poster="kanban · self-heal 5/5: review 48 h shadow, go live #8", ask=SELF_ASK)
+        inbox.post("Shadow rollout results, cost, off switch. $200 cap needs your OK",
+                   "48 h shadow results", "Approve the cap", key="rollout-golive-result",
+                   poster="kanban · rollout 5/5: review 48 h shadow, go live #8", ask=SELF_ASK)
 
 
 def test_accepted_owner_ask_resets_kanban_streak(env):

@@ -1,4 +1,4 @@
-"""Agent-owned posters (registry owner kanban/coach) cannot self-attest an ask: it must come from the card's
+"""Agent-owned posters (registry owner kanban/cron) cannot self-attest an ask: it must come from the card's
 human_request (no key-prefix exemption). Tool and CLI doors."""
 import argparse
 import importlib.util
@@ -43,7 +43,7 @@ def post(door, plugin, title, key, poster, ask):
 
 
 @pytest.mark.parametrize("door", ["tool", "cli"])
-@pytest.mark.parametrize("poster", ["kanban · x", "coach · y"])
+@pytest.mark.parametrize("poster", ["kanban · x", "cron · y"])
 def test_self_attested_ask_on_unlisted_key_is_refused(env, door, poster):
     plugin, st, cards, _ = env
     assert not post(door, plugin, "Failure report", "worker-failed:1", poster, ASK)
@@ -53,9 +53,8 @@ def test_self_attested_ask_on_unlisted_key_is_refused(env, door, poster):
 
 @pytest.mark.parametrize("door", ["tool", "cli"])
 @pytest.mark.parametrize("key,poster,title", [
-    ("selfheal:anything", "kanban · fix things", "Detector misses replies"),
     ("askeve:deploy-done", "kanban · x", "Ask Eve deploy is done, please look"),
-    ("engine-budget:2026-10", "coach · engine budget", "Raise today's cap"),
+    ("spend-cap:2026-10", "cron · nightly", "Raise today's cap"),
     ("hub-claude-login:1", "kanban · a", "Sign in"), ("bsky-signin:daveey", "kanban · a", "Sign in"),
     ("phone-calls-p2-board", "kanban · a", "Sign in")])
 def test_key_prefix_never_exempts_a_self_attested_agent_ask(env, door, key, poster, title):
@@ -64,22 +63,6 @@ def test_key_prefix_never_exempts_a_self_attested_agent_ask(env, door, key, post
     assert not post(door, plugin, title, key, poster, ASK)
     assert not st.Inbox().list()
     assert "ask_self_attested" in cards[0]["body"]
-
-
-@pytest.mark.needs_core
-def test_typed_engine_budget_card_from_coach_is_still_accepted(env):
-    """The live spend-raise producer posts a resolve-typed card; the type, not the key, carries the decision."""
-    plugin, st, _, _ = env
-    types = st.Inbox().home / "inbox" / "types"
-    types.mkdir(parents=True, exist_ok=True)
-    (types / "engine-budget.yaml").write_text(
-        "name: engine-budget\nlabel: Engine budget\nfields:\n  day: {required: true}\n"
-        "actions:\n  - {id: raise, label: Raise, style: primary, kind: task, prompt: 'Raise cap'}\n"
-        "  - {id: leave, label: Leave, kind: resolve}\n"
-    )
-    r = st.Inbox().post("Engine budget hit", "b", "Raise it", key="engine-budget:2026-10-30",
-                        poster="coach · engine budget", type="engine-budget", fields={"day": "2026-10-30"}, ask=ASK)
-    assert r
 
 
 @pytest.mark.needs_core
