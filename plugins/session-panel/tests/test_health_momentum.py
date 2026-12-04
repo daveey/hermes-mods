@@ -371,3 +371,33 @@ def test_cross_session_dependency_iso_timestamps_and_coordinate_isolation():
     m_foreign = model.reduce_panel(b, now=NOW, wire=True)
     ph_foreign = model.panel_health(b, m_foreign)
     assert ph_foreign['momentum']['last_progress_at'] == NOW - 3600
+
+
+def test_unified_epoch_and_numeric_parsing_rejects_bool_nan_inf_and_parses_iso():
+    from datetime import datetime, timezone
+
+    assert model.number(True) == 0
+    assert model.number(False) == 0
+    assert model.number(float('inf')) == 0
+    assert model.number(float('nan')) == 0
+    assert model.number('nan') == 0
+    assert model.number('inf') == 0
+    assert model.number('42.5') == 42.5
+
+    for bad in (True, False, None, '', '   ', -5, 0, float('nan'), float('inf'), 'nan', 'inf', 'not-a-ts'):
+        assert model.parse_epoch(bad) is None
+        assert model._epoch(bad) is None
+        assert model.seconds(bad) == 0
+        assert model._first_epoch(bad) == 0
+
+    ms = int(NOW * 1000)
+    assert model.parse_epoch(ms) == NOW
+    assert model.seconds(ms) == NOW
+    assert model._epoch(ms) == NOW
+    assert model._first_epoch(None, ms) == NOW
+
+    iso = datetime.fromtimestamp(NOW, timezone.utc).isoformat().replace('+00:00', 'Z')
+    assert model.parse_epoch(iso) == NOW
+    assert model.seconds(iso) == NOW
+    assert model._epoch(iso) == NOW
+    assert model.seconds(str(int(NOW))) == NOW
