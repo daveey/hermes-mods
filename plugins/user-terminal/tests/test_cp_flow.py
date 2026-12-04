@@ -226,6 +226,12 @@ def test_controller_deferred_enrollment_and_direct_runner(live, monkeypatch):
 
 def test_generated_runner_identity_survives_watch_steps(live, monkeypatch):
     home, service, job, sid, card, run, token = live
+    # The default true command can finish between liveness checks. Bind a real
+    # bounded sleeper before stage hashes the command, then revoke its group.
+    meta = json.loads((job/'meta.json').read_text())
+    meta['command'] = '/bin/sleep 60'
+    (job/'meta.json').write_text(json.dumps(meta))
+    (job/'cmd.sh').write_text(meta['command']+'\n')
     flow = stage(live)
     settle(live)
     flow.module('structural_enrollment').enroll_when_settled(job, home,
@@ -250,9 +256,11 @@ def test_generated_runner_identity_survives_watch_steps(live, monkeypatch):
             stdin=subprocess.PIPE,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,
             env=cp.runner_environment())
         deadline = time.time()+10
-        while not ut.runner_idents(job) and time.time()<deadline:
+        while (not ut.runner_idents(job) or not (job/'cmd.pgid').exists()) and time.time()<deadline:
             time.sleep(.05)
         assert process.pid in ut.runner_idents(job)
+        assert (job/'cmd.pgid').is_file()
+        assert not (job/'final.lock').exists()
         assert not ut.is_legacy_job(job)
         # A marker alone cannot turn a genuinely old body into the new protocol.
         seen = {}
@@ -261,7 +269,14 @@ def test_generated_runner_identity_survives_watch_steps(live, monkeypatch):
             assert process.poll() is None
         result = ut.withdraw_job(job,'isolated identity test')
         assert result['status']=='withdrawn'
-        process.wait(timeout=10)
+        # Withdrawal kills the recorded command group, not the terminal's
+        # close prompt; the runner intentionally keeps that window open.
+        ident = ut._cmd_ident(job)
+        assert ident is not None
+        deadline = time.time()+10
+        while ut._group_members(ident[0]) != [] and time.time()<deadline:
+            time.sleep(.05)
+        assert ut._group_members(ident[0]) == []
         assert ut.watch_once(job,seen)['status']=='withdrawn'
     finally:
         ut.withdraw_job(job,'test cleanup')
