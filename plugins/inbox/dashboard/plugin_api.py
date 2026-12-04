@@ -52,6 +52,7 @@ from fastapi import APIRouter, Body, HTTPException
 
 router = APIRouter()
 _STORE = Path(__file__).resolve().parents[1] / "store.py"
+_REPOPT = Path(__file__).resolve().parents[1] / "repopt_bridge.py"
 _AURORA_ASKS = Path(__file__).resolve().parents[2] / "session-panel" / "aurora_asks.py"
 PLUGIN_ID = "inbox"
 FEED_ID = f"{socket.gethostname()}:{os.getpid()}"
@@ -113,6 +114,31 @@ def _store():
             mod = sys.modules.get(key)
             if mod is None or getattr(mod, "_hermes_loading", False):
                 spec = importlib.util.spec_from_file_location(key, _STORE)
+                mod = importlib.util.module_from_spec(spec)
+                mod._hermes_loading = True
+                _prev_mod = sys.modules.get(spec.name)
+                sys.modules[spec.name] = mod
+                try:
+                    spec.loader.exec_module(mod)
+                except BaseException:
+                    if _prev_mod is None:
+                        sys.modules.pop(spec.name, None)
+                    else:
+                        sys.modules[spec.name] = _prev_mod
+                    raise
+                finally:
+                    mod.__dict__.pop('_hermes_loading', None)
+    return mod
+
+
+def _repopt():
+    key = f"_hermes_inbox_repopt_{int(_REPOPT.stat().st_mtime_ns)}"
+    mod = sys.modules.get(key)
+    if mod is None or getattr(mod, "_hermes_loading", False):
+        with sys.__dict__.setdefault('_hermes_mods_load_lock', threading.RLock()):
+            mod = sys.modules.get(key)
+            if mod is None or getattr(mod, "_hermes_loading", False):
+                spec = importlib.util.spec_from_file_location(key, _REPOPT)
                 mod = importlib.util.module_from_spec(spec)
                 mod._hermes_loading = True
                 _prev_mod = sys.modules.get(spec.name)
@@ -962,6 +988,30 @@ async def ensure_discuss(payload: Dict[str, Any] = Body(...), profile: Optional[
     res = await _run(_ensure)
     if res.get("created"):
         await _changed()
+
+    if key.startswith("card:"):
+        card_id = key[len("card:"):].strip()
+        raw_msg = payload.get("message")
+        mirror_text = ""
+        if isinstance(raw_msg, str) and raw_msg.strip():
+            mirror_text = raw_msg.strip()
+        elif context:
+            for ctx_key in ("message", "note", "question", "summary", "body", "title"):
+                v = context.get(ctx_key)
+                if isinstance(v, str) and v.strip():
+                    mirror_text = v.strip()
+                    break
+            if not mirror_text and title:
+                mirror_text = f"Started Inbox discussion: {title}"
+        if card_id and mirror_text:
+            home_copy = inbox.home
+            def _bg_mirror() -> None:
+                try:
+                    _repopt().mirror_discuss_comment(home_copy, card_id, mirror_text)
+                except Exception:
+                    log.debug("inbox: background mirror_discuss_comment failed for %s", card_id, exc_info=True)
+            threading.Thread(target=_bg_mirror, name="inbox-discuss-mirror", daemon=True).start()
+
     return res
 
 
@@ -1009,3 +1059,110 @@ async def put_type(name: str, payload: Any = Body(...), profile: Optional[str] =
     inbox = _inbox(profile)
     spec = payload.get("spec", payload) if isinstance(payload, dict) and "spec" in payload else payload
     return await _run(lambda: inbox.types.define(name, spec))
+
+
+# ── Unified Repo & Campaign Loops (repoptimizer bridge) ──────────────────────
+
+def _run_loop_op(fn):
+    import urllib.error
+    try:
+        return fn()
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc.args[0] if exc.args else exc)) from exc
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except FileExistsError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except urllib.error.HTTPError as exc:
+        code = exc.code if 400 <= exc.code < 500 else 502
+        raise HTTPException(status_code=code, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+
+@router.get("/loops")
+async def list_loops(profile: Optional[str] = None) -> Dict[str, Any]:
+    inbox = _inbox(profile)
+    return await asyncio.to_thread(_run_loop_op, lambda: _repopt().list_loops_and_repos(inbox.home))
+
+
+@router.get("/loops/view")
+async def loop_view(
+    lane: str,
+    campaign: Optional[str] = None,
+    profile: Optional[str] = None,
+) -> Dict[str, Any]:
+    inbox = _inbox(profile)
+    return await asyncio.to_thread(
+        _run_loop_op,
+        lambda: _repopt().get_loop_view(inbox.home, lane, campaign_id=campaign),
+    )
+
+
+@router.put("/loops/{lane}/governor")
+async def loop_governor(
+    lane: str,
+    payload: Dict[str, Any] = Body(...),
+    profile: Optional[str] = None,
+) -> Dict[str, Any]:
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="payload must be an object")
+    inbox = _inbox(profile)
+    return await asyncio.to_thread(
+        _run_loop_op,
+        lambda: _repopt().update_lane_governor(inbox.home, lane, payload),
+    )
+
+
+@router.post("/loops/bootstrap/preview")
+async def loop_bootstrap_preview(payload: Dict[str, Any] = Body(...)) -> Dict[str, Any]:
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="payload must be an object")
+    repo_path = str(payload.get("repo_path") or "").strip()
+    return await asyncio.to_thread(_run_loop_op, lambda: _repopt().preview_bootstrap(repo_path))
+
+
+@router.post("/loops/bootstrap")
+async def loop_bootstrap_apply(
+    payload: Dict[str, Any] = Body(...),
+    profile: Optional[str] = None,
+) -> Dict[str, Any]:
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="payload must be an object")
+    inbox = _inbox(profile)
+    return await asyncio.to_thread(_run_loop_op, lambda: _repopt().apply_bootstrap(inbox.home, payload))
+
+
+@router.post("/loops/idea")
+async def loop_create_idea(
+    payload: Dict[str, Any] = Body(...),
+    profile: Optional[str] = None,
+) -> Dict[str, Any]:
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="payload must be an object")
+    inbox = _inbox(profile)
+    return await asyncio.to_thread(_run_loop_op, lambda: _repopt().create_repo_idea(inbox.home, payload))
+
+
+@router.post("/loops/doctor")
+async def loop_run_doctor(
+    payload: Dict[str, Any] = Body(...),
+    profile: Optional[str] = None,
+) -> Dict[str, Any]:
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="payload must be an object")
+    inbox = _inbox(profile)
+    return await asyncio.to_thread(_run_loop_op, lambda: _repopt().run_repo_doctor(inbox.home, payload))
+
+
+@router.post("/loops/spec-decision")
+async def loop_spec_decision(
+    payload: Dict[str, Any] = Body(...),
+    profile: Optional[str] = None,
+) -> Dict[str, Any]:
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="payload must be an object")
+    inbox = _inbox(profile)
+    return await asyncio.to_thread(_run_loop_op, lambda: _repopt().decide_proposed_spec(inbox.home, payload))
