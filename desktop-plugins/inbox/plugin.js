@@ -37,9 +37,13 @@ export const SESSION_PANEL_CHANGED_EVENT = 'plugin.session-panel.changed'
 export const ROUTES_AREA = sdk.ROUTES_AREA || 'routes'
 export const SIDEBAR_NAV_AREA = sdk.SIDEBAR_NAV_AREA || 'sidebar.nav'
 export const TITLEBAR_CENTER_AREA = sdk.TITLEBAR_AREAS?.center || 'titleBar.center'
+export const PANES_AREA = sdk.PANES_AREA || 'panes'
+export const SESSION_ROW_TRAILING_AREA = sdk.SESSION_ROW_AREAS?.trailing || 'sessionRow.trailing'
 export const PALETTE_AREA = sdk.PALETTE_AREA || 'palette'
 export const KEYBINDS_AREA = sdk.KEYBINDS_AREA || 'keybinds'
 export const ATTENTION_PATH = '/attention'
+export const LOOPS_PATH = '/loops'
+export const NEEDS_YOU_DRAWER_PANE_ID = 'inbox:needs-you-drawer'
 export const SESSIONS_PANE_ID = 'sessions'
 export const BOTS_PANE_ID = 'hermes-bots:pane'
 const OVERLAY_PATH_RE = /^\/(?:settings|command-center|agents|profiles|cron|webhooks|starmap|session-import)(?:\/|$)/
@@ -63,24 +67,31 @@ export const CATEGORIES = [
 ]
 
 export const CALM_SIDEBAR_ATTR = 'data-hermes-calm-sidebar'
-export const CALM_SIDEBAR_CSS =
-  '[data-slot="session-status-stripe"][data-status-stripe="stuck"], [data-slot="session-status-stripe"][data-status-stripe="attention"] { --session-status-color: var(--color-zinc-400, #a1a1aa) !important; opacity: 0.45; }'
+export const CALM_SIDEBAR_CSS = [
+  '[data-slot="session-status-stripe"][data-status-stripe="stuck"], [data-slot="session-status-stripe"][data-status-stripe="attention"] { --session-status-color: var(--color-zinc-400, #a1a1aa) !important; opacity: 0.45; }',
+  'div:has(> [data-slot="session-status-stripe"]):has([data-project-inbox-row]) { display: none !important; }',
+  '[data-slot="project-loop-pill"] { margin-left: auto; display: inline-flex; align-items: center; gap: 4px; height: 18px; padding: 0 6px; border-radius: 999px; border: 1px solid color-mix(in srgb, var(--foreground) 14%, var(--border, #27272a)); background: color-mix(in srgb, var(--foreground) 5%, transparent); color: var(--muted-foreground, #a1a1aa); font-size: 0.65rem; font-weight: 600; font-variant-numeric: tabular-nums; line-height: 1; cursor: pointer; white-space: nowrap; transition: background-color 120ms ease, color 120ms ease, border-color 120ms ease; }',
+  '[data-slot="project-loop-pill"]:hover { color: var(--foreground, #fafafa); border-color: var(--accent, #3b82f6); background: color-mix(in srgb, var(--accent, #3b82f6) 14%, transparent); }'
+].join('\n')
 
 export const INBOX_STYLE_ATTR = 'data-hermes-inbox-style'
 export const INBOX_REFRESH_EVENT = 'hermes-inbox-refresh'
 export const INBOX_SELECTION_CSS = [
   // Hermes Desktop sets `body { -webkit-user-select: none; user-select: none }` app-wide.
   // Opt readable Inbox surfaces back into text selection while keeping action buttons/kbd chrome non-selectable.
-  '[data-slot="attention-card-detail"],[data-slot="attention-card-detail"] *,[data-slot="attention-discuss"],[data-slot="attention-discuss"] *,[data-slot="social-card"],[data-slot="social-card"] *{-webkit-user-select:text;user-select:text}',
-  '[data-slot="attention-card-detail"] button:not([data-slot="social-option"]),[data-slot="attention-card-detail"] button:not([data-slot="social-option"]) *,[data-slot="attention-card-detail"] [role="button"],[data-slot="attention-card-detail"] [role="button"] *,[data-slot="attention-card-detail"] kbd,[data-slot="attention-card-detail"] [data-ui-chrome="true"],[data-slot="attention-card-detail"] [data-ui-chrome="true"] *,[data-slot="attention-discuss"] button,[data-slot="attention-discuss"] button *,[data-slot="social-card"] button:not([data-slot="social-option"]),[data-slot="social-card"] button:not([data-slot="social-option"]) *{-webkit-user-select:none;user-select:none}',
+  '[data-slot="attention-card-detail"],[data-slot="attention-card-detail"] *,[data-slot="attention-discuss"],[data-slot="attention-discuss"] *,[data-slot="social-card"],[data-slot="social-card"] *,[data-slot="loops-page"],[data-slot="loops-page"] *{-webkit-user-select:text;user-select:text}',
+  '[data-slot="attention-card-detail"] button:not([data-slot="social-option"]),[data-slot="attention-card-detail"] button:not([data-slot="social-option"]) *,[data-slot="attention-card-detail"] [role="button"],[data-slot="attention-card-detail"] [role="button"] *,[data-slot="attention-card-detail"] kbd,[data-slot="attention-card-detail"] [data-ui-chrome="true"],[data-slot="attention-card-detail"] [data-ui-chrome="true"] *,[data-slot="attention-discuss"] button,[data-slot="attention-discuss"] button *,[data-slot="social-card"] button:not([data-slot="social-option"]),[data-slot="social-card"] button:not([data-slot="social-option"]) *,[data-slot="loops-page"] button,[data-slot="loops-page"] button *{-webkit-user-select:none;user-select:none}',
   '[data-slot="attention-ask-choice"]{transition:border-color 120ms ease,background-color 120ms ease}',
   '[data-slot="attention-ask-choice"]:hover{border-color:color-mix(in srgb,var(--foreground) 24%,var(--border))}',
   '[data-slot="attention-ask-choice"][data-recommended="true"]:hover{border-color:var(--accent)}',
   '[data-slot="attention-origin"][data-action="open-working-session"]:hover{color:var(--foreground);text-decoration:underline;text-underline-offset:2px}',
   '[data-slot="attention-discuss-input"]:focus{border-color:var(--accent)!important}',
-  '[data-slot="inbox-nav-tab"]{transition:background-color 120ms ease,color 120ms ease,border-color 120ms ease}',
-  '[data-slot="inbox-nav-tab"]:hover{color:var(--foreground)!important;background:color-mix(in srgb,var(--foreground) 6%,transparent)}',
-  '[data-slot="inbox-nav-tab"][aria-pressed="true"]:hover{background:color-mix(in srgb,var(--foreground) 12%,transparent)}',
+  '[data-slot="inbox-nav-tab"],[data-slot="needs-you-toggle-pill"],[data-slot="loops-nav-pill"]{transition:background-color 120ms ease,color 120ms ease,border-color 120ms ease}',
+  '[data-slot="inbox-nav-tab"]:hover,[data-slot="needs-you-toggle-pill"]:hover,[data-slot="loops-nav-pill"]:hover{color:var(--foreground)!important;background:color-mix(in srgb,var(--foreground) 7%,transparent)}',
+  '[data-slot="inbox-nav-tab"][aria-pressed="true"]:hover,[data-slot="needs-you-toggle-pill"][aria-pressed="true"]:hover,[data-slot="loops-nav-pill"][aria-pressed="true"]:hover{background:color-mix(in srgb,var(--foreground) 12%,transparent)}',
+  '[data-slot="horizontal-mail-row"]{transition:background-color 100ms ease,border-color 100ms ease}',
+  '[data-slot="horizontal-mail-row"]:hover{background:color-mix(in srgb,var(--foreground) 5%,transparent)!important}',
+  '[data-slot="horizontal-mail-row"][aria-selected="true"]{background:color-mix(in srgb,var(--accent) 11%,transparent)!important}',
   '[data-slot="inbox-nav-new"]:hover{color:var(--foreground)!important;background:var(--ui-control-hover-background,color-mix(in srgb,var(--foreground) 8%,transparent))}',
   '@media (max-width: 860px){[data-slot="attention-split-view"] [data-slot="attention-ask-choice"]{grid-template-columns:22px minmax(0,1fr)!important}[data-slot="attention-split-view"] [data-slot="attention-ask-choice"]>[data-slot="attention-choice-cta"]{grid-column:2;justify-self:start;margin-top:6px}}'
 ].join('')
@@ -1140,11 +1151,36 @@ export function createStore(ctx) {
   const $discussDrafts = atom({}) // { [uid]: string }
   const $resolvedInDiscuss = atom({}) // { [uid]: entry }
   const $onAttentionRoute = atom(false)
+  const $onLoopsRoute = atom(false)
   const $currentRoutePath = atom(currentHashPath())
   const $lastSessionRoute = atom('/')
   const $lastBotRoute = atom('/')
   const $autoCollapsedSidebar = atom(false)
   const $lastSidebarPane = atom(SESSIONS_PANE_ID)
+
+  // Horizontal Mail Top-Drawer state
+  const $drawerCollapsed = atom(ctx.storage?.get?.('drawerCollapsed', false) ?? false)
+  const $drawerDensity = atom(ctx.storage?.get?.('drawerDensity', 'default') ?? 'default') // 'compact' | 'default' | 'expanded'
+
+  // Unified Repo & Campaign Loops state (single-segment /loops route)
+  const $loopsData = atom({ available: false, cp_available: false, loops: [], lanes_without_loop: [], aurora_lanes: [], unconfigured_repos: [] })
+  const $loopsGateway = atom('')
+  const $loopsLoading = atom(false)
+  const $loopsError = atom('')
+  const $loopsMode = atom('portfolio') // 'portfolio' | 'detail' | 'setup'
+  const $selectedLoopLane = atom(null)
+  const $selectedLoopCampaign = atom(null)
+  const $selectedLoopTab = atom('progress') // 'progress' | 'dag' | 'kaizen' | 'explorer'
+  const $selectedDagKey = atom(null)
+  const $explorerGroupFilter = atom('all')
+  const $setupRepoPath = atom('')
+  const $loopViewByLane = atom({})
+  const $loopViewLoading = atom(false)
+  const $loopViewError = atom('')
+  const $loopActionBusy = atom('')
+  const $setupPreview = atom(null)
+  const $setupPreviewLoading = atom(false)
+  const $setupPreviewError = atom('')
 
   const $open = atom(ctx.storage?.get?.('open', true) ?? true)
   const $busy = atom('')
@@ -1484,37 +1520,9 @@ export function createStore(ctx) {
     }
   }
 
+  // Horizontal Mail Top-Drawer keeps the left Sessions sidebar open — never auto-collapse on boot or /attention.
   const collapseSidebarForAttention = () => {
     clearCollapseRetry()
-    if (isAuxiliaryDesktopWindow() || isNarrowViewport() || isPortalShellActive()) return
-    const attemptCollapse = attempt => {
-      if (!$onAttentionRoute.get() && currentHashPath() !== ATTENTION_PATH) return
-      if (isNarrowViewport() || isPortalShellActive()) return
-      if (!isSidebarShown()) return
-      $lastSidebarPane.set(paneVis(BOTS_PANE_ID)?.get?.() ? BOTS_PANE_ID : SESSIONS_PANE_ID)
-      const res = ctx.runAction?.('view.toggleSidebar')
-      if (res && res.ok !== false) {
-        $autoCollapsedSidebar.set(true)
-        return
-      }
-      if (res && res.reason === 'unavailable' && attempt < 6) {
-        const token = collapseRetryToken
-        const delays = [50, 120, 250, 500, 800, 1200]
-        const delay = delays[attempt] || 800
-        const fire = () => {
-          cancelCollapseRetry = null
-          if (token === collapseRetryToken) attemptCollapse(attempt + 1)
-        }
-        if (typeof ctx.setTimeout === 'function') {
-          const disposer = ctx.setTimeout(fire, delay)
-          cancelCollapseRetry = typeof disposer === 'function' ? disposer : () => clearTimeout(disposer)
-        } else {
-          const id = setTimeout(fire, delay)
-          cancelCollapseRetry = () => clearTimeout(id)
-        }
-      }
-    }
-    attemptCollapse(0)
   }
 
   const restoreSidebarFromAttention = preferredPane => {
@@ -1524,15 +1532,19 @@ export function createStore(ctx) {
   }
 
   const ensureSessionSidebarForOpen = () => {
-    if ($onAttentionRoute.get() || $autoCollapsedSidebar.get() || !isSidebarShown()) {
+    if ($autoCollapsedSidebar.get() || !isSidebarShown()) {
       restoreSidebarFromAttention(SESSIONS_PANE_ID)
     }
   }
 
   const recordNonAttentionRoute = path => {
-    if (!path || path === ATTENTION_PATH || OVERLAY_PATH_RE.test(path)) return
+    if (!path || path === ATTENTION_PATH || path === LOOPS_PATH || OVERLAY_PATH_RE.test(path)) return
     if (paneVis(BOTS_PANE_ID)?.get?.()) $lastBotRoute.set(path)
     else $lastSessionRoute.set(path)
+  }
+
+  const setOnLoopsRoute = v => {
+    $onLoopsRoute.set(Boolean(v))
   }
 
   const syncRouteState = () => {
@@ -1540,22 +1552,67 @@ export function createStore(ctx) {
     if (path) $currentRoutePath.set(path)
     if (path === ATTENTION_PATH) {
       setOnAttentionRoute(true)
-      collapseSidebarForAttention()
+      setOnLoopsRoute(false)
+      return
+    }
+    if (path === LOOPS_PATH) {
+      setOnAttentionRoute(false)
+      setOnLoopsRoute(true)
       return
     }
     if (path) {
       setOnAttentionRoute(false)
+      setOnLoopsRoute(false)
       if (!OVERLAY_PATH_RE.test(path)) {
         recordNonAttentionRoute(path)
-        if ($autoCollapsedSidebar.get()) restoreSidebarFromAttention(SESSIONS_PANE_ID)
       }
     }
   }
 
+  const setDrawerCollapsed = val => {
+    const next = Boolean(val)
+    $drawerCollapsed.set(next)
+    ctx.storage?.set?.('drawerCollapsed', next)
+  }
+
+  const setDrawerDensity = mode => {
+    const valid = mode === 'compact' || mode === 'expanded' ? mode : 'default'
+    $drawerDensity.set(valid)
+    ctx.storage?.set?.('drawerDensity', valid)
+    if ($drawerCollapsed.get()) setDrawerCollapsed(false)
+  }
+
+  const toggleNeedsYouDrawer = () => {
+    const visAtom = paneVis(NEEDS_YOU_DRAWER_PANE_ID)
+    const paneVisible = visAtom ? Boolean(visAtom.get?.()) : true
+    const collapsed = Boolean($drawerCollapsed.get())
+    if (paneVisible && !collapsed) {
+      setDrawerCollapsed(true)
+      return false
+    }
+    setDrawerCollapsed(false)
+    host.undismissPane?.(NEEDS_YOU_DRAWER_PANE_ID)
+    host.revealPane?.(NEEDS_YOU_DRAWER_PANE_ID)
+    return true
+  }
+
+  const selectFromDrawer = uid => {
+    if (uid) {
+      const cat = $category.get()
+      const found = $attention.get().find(e => e.uid === uid)
+      if (found && cat !== 'all' && found.category !== cat) $category.set('all')
+      $selectedUid.set(uid)
+    }
+    host.navigate?.(ATTENTION_PATH)
+  }
+
   const openInboxTab = () => {
+    setDrawerCollapsed(false)
+    host.undismissPane?.(NEEDS_YOU_DRAWER_PANE_ID)
+    host.revealPane?.(NEEDS_YOU_DRAWER_PANE_ID)
     if (currentHashPath() === ATTENTION_PATH) {
       setOnAttentionRoute(true)
-      collapseSidebarForAttention()
+      setOnLoopsRoute(false)
       return
     }
     host.navigate?.(ATTENTION_PATH)
@@ -1564,23 +1621,23 @@ export function createStore(ctx) {
   const openSessionTab = () => {
     const fromBots = Boolean(paneVis(BOTS_PANE_ID)?.get?.())
     const path = currentHashPath()
-    if (fromBots && path && path !== ATTENTION_PATH && !OVERLAY_PATH_RE.test(path)) {
+    if (fromBots && path && path !== ATTENTION_PATH && path !== LOOPS_PATH && !OVERLAY_PATH_RE.test(path)) {
       $lastBotRoute.set(path)
     }
     restoreSidebarFromAttention(SESSIONS_PANE_ID)
-    if (fromBots || !path || path === ATTENTION_PATH || OVERLAY_PATH_RE.test(path)) {
+    if (fromBots || !path || path === ATTENTION_PATH || path === LOOPS_PATH || OVERLAY_PATH_RE.test(path)) {
       host.navigate?.($lastSessionRoute.get() || '/')
     }
   }
 
   const openBotsTab = () => {
-    const fromSessions = !paneVis(BOTS_PANE_ID)?.get?.() && currentHashPath() !== ATTENTION_PATH
+    const fromSessions = !paneVis(BOTS_PANE_ID)?.get?.() && currentHashPath() !== ATTENTION_PATH && currentHashPath() !== LOOPS_PATH
     const path = currentHashPath()
-    if (fromSessions && path && path !== ATTENTION_PATH && !OVERLAY_PATH_RE.test(path)) {
+    if (fromSessions && path && path !== ATTENTION_PATH && path !== LOOPS_PATH && !OVERLAY_PATH_RE.test(path)) {
       $lastSessionRoute.set(path)
     }
     restoreSidebarFromAttention(BOTS_PANE_ID)
-    if (fromSessions || !path || path === ATTENTION_PATH || OVERLAY_PATH_RE.test(path)) {
+    if (fromSessions || !path || path === ATTENTION_PATH || path === LOOPS_PATH || OVERLAY_PATH_RE.test(path)) {
       host.navigate?.($lastBotRoute.get() || '/')
     }
   }
@@ -1598,14 +1655,368 @@ export function createStore(ctx) {
     void host.openSession(item.session_id, route ? { route } : {}).catch(e => host.notifyError?.(e, 'Could not open inbox message'))
   }
 
-  const openWorkingSession = entry => {
-    if (!entry) return
-    const targetSid = str(entry.workerSessionId || entry.session_id).trim()
-    if (!targetSid) return
+  // Seam #2 Fix: materialize card working session + local worktree via session-panel before opening chat
+  const openCardWorkingSession = async ({ cardId, sessionId = '', workerSessionId = '', wipBranch = '', gateway = '', profile = 'default' } = {}) => {
+    const cid = str(cardId).trim()
+    const gw = str(gateway || $loopsGateway.get() || routedGateway()).trim() || LOCAL
+    const prof = str(profile || 'default').trim() || 'default'
+    let targetSid = str(workerSessionId || sessionId).trim() || (cid ? `card_sess_${cid}` : '')
+    if (cid) {
+      const body = {
+        session: str(sessionId).trim() || undefined,
+        card_id: cid,
+        cardId: cid,
+        worker_session_id: str(workerSessionId).trim() || undefined,
+        wip_branch: str(wipBranch).trim() || undefined
+      }
+      const api = typeof window !== 'undefined' ? window.hermesDesktop?.api : null
+      try {
+        let res = null
+        if (typeof api === 'function') {
+          res = await api({
+            path: '/api/plugins/session-panel/open-working-session',
+            connectionId: gw,
+            profile: prof,
+            method: 'POST',
+            timeoutMs: 40_000,
+            body
+          })
+        } else if (typeof ctx.api === 'function') {
+          res = await ctx.api({
+            path: '/api/plugins/session-panel/open-working-session',
+            connectionId: gw,
+            profile: prof,
+            method: 'POST',
+            timeoutMs: 40_000,
+            body
+          })
+        }
+        if (str(res?.worker_session_id || res?.session_id).trim()) {
+          targetSid = str(res.worker_session_id || res.session_id).trim()
+        }
+      } catch (e) {
+        log('open-working-session materialize fallback', cid, str(e?.message || e))
+      }
+    }
+    if (!targetSid) return false
+    ensureSessionSidebarForOpen()
+    const route = routeFor({ gateway: gw, profile: prof }, routedGateway(), host.state.gateways?.get?.() ?? [])
+    try {
+      await host.openSession?.(targetSid, route ? { route } : {})
+      return true
+    } catch (e) {
+      host.notifyError?.(e, 'Could not open working session')
+      return false
+    }
+  }
+
+  const openWorkingSession = async entry => {
+    if (!entry) return false
     if (entry.kind === 'inbox' && entry.raw) markRead(entry.raw)
+    if (str(entry.card_id).trim()) {
+      return openCardWorkingSession({
+        cardId: entry.card_id,
+        sessionId: entry.session_id,
+        workerSessionId: entry.workerSessionId || entry.raw?.worker_session_id || '',
+        wipBranch: entry.wipBranch || entry.raw?.wip_branch || entry.raw?.context?.wip_branch || '',
+        gateway: entry.gateway,
+        profile: entry.profile
+      })
+    }
+    const targetSid = str(entry.workerSessionId || entry.session_id).trim()
+    if (!targetSid) return false
     ensureSessionSidebarForOpen()
     const route = routeFor({ gateway: entry.gateway, profile: entry.profile }, routedGateway(), host.state.gateways?.get?.() ?? [])
-    void host.openSession?.(targetSid, route ? { route } : {})?.catch?.(e => host.notifyError?.(e, 'Could not open working session'))
+    try {
+      await host.openSession?.(targetSid, route ? { route } : {})
+      return true
+    } catch (e) {
+      host.notifyError?.(e, 'Could not open working session')
+      return false
+    }
+  }
+
+  // ── Unified Repo & Campaign Loops store actions ──────────────────────────
+
+  const loopsRestOpts = (extra = {}) => {
+    const gw = str($loopsGateway.get()).trim()
+    const routed = routedGateway()
+    const base = gw && gw !== routed ? { connectionId: gw } : {}
+    return { ...base, ...extra }
+  }
+
+  const fetchLoops = async ({ silent = false } = {}) => {
+    if (!silent) $loopsLoading.set(true)
+    $loopsError.set('')
+    const routed = routedGateway()
+    const gws = [routed, ...gatewayIds().filter(g => g !== routed)]
+    let chosen = null
+    let chosenGw = routed
+    let lastErr = null
+    for (const gw of gws) {
+      try {
+        const opts = gw && gw !== routed ? { connectionId: gw, timeoutMs: 10_000 } : { timeoutMs: 10_000 }
+        const res = await ctx.rest('/loops', opts)
+        if (res && typeof res === 'object') {
+          if (!chosen) { chosen = res; chosenGw = gw }
+          const hasLoops = Array.isArray(res.loops) && res.loops.length > 0
+          if (res.available || hasLoops) {
+            chosen = res
+            chosenGw = gw
+            break
+          }
+        }
+      } catch (e) {
+        lastErr = e
+      }
+    }
+    if (chosen) {
+      $loopsGateway.set(chosenGw)
+      $loopsData.set({
+        available: Boolean(chosen.available),
+        cp_available: Boolean(chosen.cp_available),
+        loops: Array.isArray(chosen.loops) ? chosen.loops : [],
+        lanes_without_loop: Array.isArray(chosen.lanes_without_loop) ? chosen.lanes_without_loop : [],
+        aurora_lanes: Array.isArray(chosen.aurora_lanes) ? chosen.aurora_lanes : [],
+        unconfigured_repos: Array.isArray(chosen.unconfigured_repos) ? chosen.unconfigured_repos : []
+      })
+    } else if (lastErr) {
+      $loopsError.set(str(lastErr?.message || lastErr))
+    }
+    if (!silent) $loopsLoading.set(false)
+    return $loopsData.get()
+  }
+
+  const fetchLoopView = async (lane, { campaign = null, silent = false } = {}) => {
+    const laneKey = str(lane).trim()
+    if (!laneKey) return null
+    if (!silent) $loopViewLoading.set(true)
+    $loopViewError.set('')
+    try {
+      const qs = new URLSearchParams({ lane: laneKey })
+      if (str(campaign).trim()) qs.set('campaign', str(campaign).trim())
+      const res = await ctx.rest(`/loops/view?${qs.toString()}`, loopsRestOpts({ timeoutMs: 12_000 }))
+      if (res && typeof res === 'object') {
+        $loopViewByLane.set({ ...($loopViewByLane.get() || {}), [laneKey]: res })
+      }
+      return res
+    } catch (e) {
+      $loopViewError.set(str(e?.message || e))
+      return null
+    } finally {
+      if (!silent) $loopViewLoading.set(false)
+    }
+  }
+
+  const updateLoopGovernor = async (lane, payload = {}) => {
+    const laneKey = str(lane).trim()
+    if (!laneKey) return null
+    $loopActionBusy.set(`governor:${laneKey}`)
+    try {
+      const res = await ctx.rest(`/loops/${encodeURIComponent(laneKey)}/governor`, loopsRestOpts({
+        method: 'PUT',
+        timeoutMs: 12_000,
+        body: payload
+      }))
+      await Promise.allSettled([
+        fetchLoopView(laneKey, { campaign: $selectedLoopCampaign.get(), silent: true }),
+        fetchLoops({ silent: true })
+      ])
+      return res
+    } catch (e) {
+      host.notifyError?.(e, 'Could not update loop governor')
+      return null
+    } finally {
+      $loopActionBusy.set('')
+    }
+  }
+
+  const previewLoopBootstrap = async repoPath => {
+    const rp = str(repoPath).trim()
+    if (!rp) return null
+    $setupPreviewLoading.set(true)
+    $setupPreviewError.set('')
+    try {
+      const res = await ctx.rest('/loops/bootstrap/preview', loopsRestOpts({
+        method: 'POST',
+        timeoutMs: 15_000,
+        body: { repo_path: rp }
+      }))
+      $setupPreview.set(res || null)
+      return res
+    } catch (e) {
+      $setupPreviewError.set(str(e?.message || e))
+      return null
+    } finally {
+      $setupPreviewLoading.set(false)
+    }
+  }
+
+  const runLoopBootstrap = async ({ repo_path, lane = '', merge_mode = '' } = {}) => {
+    const rp = str(repo_path).trim()
+    if (!rp) return null
+    $loopActionBusy.set('bootstrap')
+    $setupPreviewError.set('')
+    try {
+      const body = { repo_path: rp }
+      if (str(lane).trim()) body.lane = str(lane).trim()
+      if (str(merge_mode).trim()) body.merge_mode = str(merge_mode).trim()
+      const res = await ctx.rest('/loops/bootstrap', loopsRestOpts({
+        method: 'POST',
+        timeoutMs: 25_000,
+        body
+      }))
+      await fetchLoops({ silent: true })
+      const createdLane = str(res?.lane || lane || '').trim()
+      if (createdLane) openLoopDetail(createdLane, 'progress')
+      else openLoopsPortfolio()
+      return res
+    } catch (e) {
+      $setupPreviewError.set(str(e?.message || e))
+      host.notifyError?.(e, 'Could not bootstrap repo loop')
+      return null
+    } finally {
+      $loopActionBusy.set('')
+    }
+  }
+
+  const submitLoopIdea = async ({ lane = '', repo_path = '', title = '', priority = 'P2', create_github_issue = false } = {}) => {
+    const cleanTitle = str(title).trim()
+    if (!cleanTitle) return null
+    $loopActionBusy.set('idea')
+    try {
+      const body = { title: cleanTitle, priority: str(priority || 'P2'), create_github_issue: Boolean(create_github_issue) }
+      if (str(lane).trim()) body.lane = str(lane).trim()
+      if (str(repo_path).trim()) body.repo_path = str(repo_path).trim()
+      const res = await ctx.rest('/loops/idea', loopsRestOpts({
+        method: 'POST',
+        timeoutMs: 15_000,
+        body
+      }))
+      if (str(lane).trim()) void fetchLoopView(lane, { campaign: $selectedLoopCampaign.get(), silent: true })
+      return res
+    } catch (e) {
+      host.notifyError?.(e, 'Could not record idea')
+      return null
+    } finally {
+      $loopActionBusy.set('')
+    }
+  }
+
+  const runLoopDoctor = async ({ lane = '', repo_path = '', run_probes = true } = {}) => {
+    $loopActionBusy.set('doctor')
+    try {
+      const body = { run_probes: Boolean(run_probes) }
+      if (str(lane).trim()) body.lane = str(lane).trim()
+      if (str(repo_path).trim()) body.repo_path = str(repo_path).trim()
+      const res = await ctx.rest('/loops/doctor', loopsRestOpts({
+        method: 'POST',
+        timeoutMs: 30_000,
+        body
+      }))
+      if (str(lane).trim()) void fetchLoopView(lane, { campaign: $selectedLoopCampaign.get(), silent: true })
+      return res
+    } catch (e) {
+      host.notifyError?.(e, 'Could not run probes')
+      return null
+    } finally {
+      $loopActionBusy.set('')
+    }
+  }
+
+  const submitSpecDecision = async ({ lane = '', repo_path = '', spec_file = '', decision = 'approve', reason = '' } = {}) => {
+    const sf = str(spec_file).trim()
+    if (!sf) return null
+    $loopActionBusy.set(`spec:${sf}`)
+    try {
+      const body = { spec_file: sf, decision }
+      if (str(lane).trim()) body.lane = str(lane).trim()
+      if (str(repo_path).trim()) body.repo_path = str(repo_path).trim()
+      if (str(reason).trim()) body.reason = str(reason).trim()
+      const res = await ctx.rest('/loops/spec-decision', loopsRestOpts({
+        method: 'POST',
+        timeoutMs: 15_000,
+        body
+      }))
+      if (str(lane).trim()) void fetchLoopView(lane, { campaign: $selectedLoopCampaign.get(), silent: true })
+      return res
+    } catch (e) {
+      host.notifyError?.(e, `Could not ${decision} spec`)
+      return null
+    } finally {
+      $loopActionBusy.set('')
+    }
+  }
+
+  const openLoopsPortfolio = () => {
+    $loopsMode.set('portfolio')
+    $selectedDagKey.set(null)
+    host.navigate?.(LOOPS_PATH)
+    void fetchLoops()
+  }
+
+  const openLoopDetail = (lane, tab = 'progress', { campaign = null, dagKey = null, group = null } = {}) => {
+    const laneKey = str(lane).trim()
+    if (!laneKey) { openLoopsPortfolio(); return }
+    $selectedLoopLane.set(laneKey)
+    $selectedLoopCampaign.set(campaign || null)
+    $selectedLoopTab.set(tab || 'progress')
+    $selectedDagKey.set(dagKey || null)
+    if (group != null) $explorerGroupFilter.set(group)
+    $loopsMode.set('detail')
+    host.navigate?.(LOOPS_PATH)
+    void fetchLoopView(laneKey, { campaign })
+  }
+
+  const openLoopSetup = repoPath => {
+    const rp = str(repoPath).trim()
+    $setupRepoPath.set(rp)
+    $setupPreview.set(null)
+    $setupPreviewError.set('')
+    $loopsMode.set('setup')
+    host.navigate?.(LOOPS_PATH)
+    if (rp) void previewLoopBootstrap(rp)
+  }
+
+  const matchLoopForEntry = entry => {
+    if (!entry) return null
+    const raw = entry.raw && typeof entry.raw === 'object' ? entry.raw : {}
+    const ctxObj = raw.context && typeof raw.context === 'object' ? raw.context : {}
+    const meta = raw.metadata && typeof raw.metadata === 'object' ? raw.metadata : {}
+    const sid = str(entry.session_id || '')
+    const inboxLane = sid.startsWith('project_inbox_') ? sid.slice('project_inbox_'.length) : ''
+    const explicitLane = str(raw.lane || ctxObj.lane || meta.lane || inboxLane).trim()
+    const loops = $loopsData.get()?.loops || []
+    let loop = explicitLane
+      ? loops.find(l => str(l.lane).toLowerCase() === explicitLane.toLowerCase()) || null
+      : null
+    if (!loop && entry.origin) {
+      const origLower = str(entry.origin).toLowerCase()
+      loop = loops.find(l => {
+        const ln = str(l.lane).toLowerCase()
+        const rn = str(l.repo_name || l.name).toLowerCase()
+        return (ln && origLower.includes(ln)) || (rn && origLower.includes(rn))
+      }) || null
+    }
+    const lane = explicitLane || str(loop?.lane).trim()
+    if (!lane) return null
+    const view = $loopViewByLane.get()?.[lane] || null
+    const cid = str(entry.card_id).trim()
+    const cards = view?.telemetry?.cards || []
+    const dagNodes = view?.telemetry?.dagNodes || []
+    const cardMatch = cid ? (cards.find(c => str(c.id || c.card_id) === cid) || dagNodes.find(n => str(n.card_id || n.id || n.key) === cid) || null) : null
+    const nextGate = view?.telemetry?.nextFanoutGate || loop?.next_gate || null
+    const gateMatch = nextGate && cid && (str(nextGate.card_id) === cid || str(nextGate.key) === cid) ? nextGate : null
+    const specs = view?.telemetry?.kaizen?.specs || []
+    const specMatch = specs.find(s =>
+      (cid && str(s.card_id) === cid) ||
+      (str(raw.spec_file) && str(s.file || s.path) === str(raw.spec_file)) ||
+      (entry.title && str(s.title) && str(entry.title).toLowerCase().includes(str(s.title).toLowerCase()))
+    ) || null
+    const specSections = raw.spec_sections || ctxObj.spec_guide || specMatch?.sections || null
+    const tier = raw.waterfall_tier || ctxObj.waterfall_tier || meta.waterfall_tier || cardMatch?.tier || null
+    const fanout = gateMatch?.unblocks ?? cardMatch?.unblocks ?? cardMatch?.fanout ?? raw.fanout ?? ctxObj.fanout ?? null
+    return { lane, loop, view, cardMatch, gateMatch, specMatch, specSections, tier, fanout }
   }
 
   const openInAttention = uid => {
@@ -2895,10 +3306,31 @@ export function createStore(ctx) {
     $discussDrafts,
     $resolvedInDiscuss,
     $onAttentionRoute,
+    $onLoopsRoute,
     $currentRoutePath,
     $lastSessionRoute,
     $lastBotRoute,
     $autoCollapsedSidebar,
+    $drawerCollapsed,
+    $drawerDensity,
+    $loopsData,
+    $loopsGateway,
+    $loopsLoading,
+    $loopsError,
+    $loopsMode,
+    $selectedLoopLane,
+    $selectedLoopCampaign,
+    $selectedLoopTab,
+    $selectedDagKey,
+    $explorerGroupFilter,
+    $setupRepoPath,
+    $loopViewByLane,
+    $loopViewLoading,
+    $loopViewError,
+    $loopActionBusy,
+    $setupPreview,
+    $setupPreviewLoading,
+    $setupPreviewError,
     $open,
     $busy,
     $selected,
@@ -2910,11 +3342,29 @@ export function createStore(ctx) {
     onShow,
     open,
     openWorkingSession,
+    openCardWorkingSession,
     openInAttention,
     openInboxTab,
     openSessionTab,
     openBotsTab,
     openNewSession,
+    setDrawerCollapsed,
+    setDrawerDensity,
+    toggleNeedsYouDrawer,
+    selectFromDrawer,
+    setOnLoopsRoute,
+    fetchLoops,
+    fetchLoopView,
+    updateLoopGovernor,
+    previewLoopBootstrap,
+    runLoopBootstrap,
+    submitLoopIdea,
+    runLoopDoctor,
+    submitSpecDecision,
+    openLoopsPortfolio,
+    openLoopDetail,
+    openLoopSetup,
+    matchLoopForEntry,
     syncRouteState,
     collapseSidebarForAttention,
     restoreSidebarFromAttention,
@@ -5130,6 +5580,9 @@ export function AttentionCardDetail({ store, entry, isActive = true }) {
       // Per-card Auto-Vetter badge (if card was previously auto-vetted or escalated by Vetter)
       jsx(CardVettingBadge, { store, entry }),
 
+      // Campaign & Loop Provenance Banner (when card/item belongs to a Repo or Campaign Loop)
+      jsx(AttentionLoopProvenance, { store, entry }),
+
       // Resolved-in-discussion banner (keeps thread readable until stepping to next item)
       entry.resolvedByAgent
         ? jsxs('div', {
@@ -5402,10 +5855,13 @@ export function AttentionInboxPage({ store }) {
   const selected = useValue(store.$selected)
   const discussionsByGw = useValue(store.$discussionsByGw)
   const discussThreadsMap = useValue(store.$discussThreads)
+  const drawerVisAtom = (typeof host.paneVisibility === 'function' ? host.paneVisibility(NEEDS_YOU_DRAWER_PANE_ID) : null) || FALLBACK_BOOL_ATOM
+  const drawerVisible = Boolean(useValue(drawerVisAtom))
+  const drawerCollapsed = Boolean(useValue(store.$drawerCollapsed || FALLBACK_BOOL_ATOM))
+  const singleStage = drawerVisible && !drawerCollapsed
 
   useEffect(() => {
     store.setOnAttentionRoute?.(true)
-    store.collapseSidebarForAttention?.()
     return () => store.setOnAttentionRoute?.(false)
   }, [store])
 
@@ -5586,33 +6042,39 @@ export function AttentionInboxPage({ store }) {
               })
             ]
           })
-        : jsxs('div', {
-            'data-slot': 'attention-split-view',
-            style: AI_STYLES.splitWrap,
-            children: [
-              jsx('div', {
-                'data-slot': 'attention-queue',
-                style: AI_STYLES.queueCol,
-                children: filtered.map(entry =>
-                  jsx(
-                    AttentionQueueRow,
-                    {
-                      entry,
-                      active: Boolean(activeEntry && activeEntry.uid === entry.uid),
-                      discussStatus: queueDiscussStatus(entry),
-                      onSelect: () => store.$selectedUid.set(entry.uid)
-                    },
-                    entry.uid
+        : singleStage
+          ? jsx('div', {
+              'data-slot': 'attention-single-stage',
+              style: { flex: 1, minHeight: 0, overflow: 'auto', padding: '16px 22px 32px', maxWidth: 960, width: '100%', margin: '0 auto' },
+              children: activeEntry ? jsx(AttentionCardDetail, { store, entry: activeEntry, isActive: true }) : null
+            })
+          : jsxs('div', {
+              'data-slot': 'attention-split-view',
+              style: AI_STYLES.splitWrap,
+              children: [
+                jsx('div', {
+                  'data-slot': 'attention-queue',
+                  style: AI_STYLES.queueCol,
+                  children: filtered.map(entry =>
+                    jsx(
+                      AttentionQueueRow,
+                      {
+                        entry,
+                        active: Boolean(activeEntry && activeEntry.uid === entry.uid),
+                        discussStatus: queueDiscussStatus(entry),
+                        onSelect: () => store.$selectedUid.set(entry.uid)
+                      },
+                      entry.uid
+                    )
                   )
-                )
-              }),
-              jsx('div', {
-                'data-slot': 'attention-stage',
-                style: AI_STYLES.stageCol,
-                children: activeEntry ? jsx(AttentionCardDetail, { store, entry: activeEntry, isActive: true }) : null
-              })
-            ]
-          }),
+                }),
+                jsx('div', {
+                  'data-slot': 'attention-stage',
+                  style: AI_STYLES.stageCol,
+                  children: activeEntry ? jsx(AttentionCardDetail, { store, entry: activeEntry, isActive: true }) : null
+                })
+              ]
+            }),
 
       // Bottom-Right Undo Toast
       jsx(AttentionUndoToast, { store })
@@ -5735,33 +6197,39 @@ export function CardVettingBadge({ store, entry }) {
 
 export function TitlebarNavTabs({ store }) {
   const attention = useValue(store.$attention)
-  const onAttentionRoute = useValue(store.$onAttentionRoute)
+  const onLoopsRoute = useValue(store.$onLoopsRoute || FALLBACK_BOOL_ATOM)
   const currentRoutePath = useValue(store.$currentRoutePath || FALLBACK_BOOL_ATOM)
-  const botsAtom = (typeof host.paneVisibility === 'function' ? host.paneVisibility(BOTS_PANE_ID) : null) || FALLBACK_BOOL_ATOM
-  const botsVisible = useValue(botsAtom)
+  const drawerCollapsed = Boolean(useValue(store.$drawerCollapsed || FALLBACK_BOOL_ATOM))
+  const drawerVisAtom = (typeof host.paneVisibility === 'function' ? host.paneVisibility(NEEDS_YOU_DRAWER_PANE_ID) : null) || FALLBACK_BOOL_ATOM
+  const hasDrawerVis = typeof host.paneVisibility === 'function' && Boolean(host.paneVisibility(NEEDS_YOU_DRAWER_PANE_ID))
+  const drawerVisible = hasDrawerVis ? Boolean(useValue(drawerVisAtom)) : true
+  const loopsData = useValue(store.$loopsData || atom({ loops: [] }))
 
   if (isPortalShellActive()) return null
 
-  const onInbox = Boolean(onAttentionRoute || currentRoutePath === ATTENTION_PATH)
-  const activeTab = onInbox ? 'inbox' : botsVisible ? 'bots' : 'session'
+  const drawerOpen = drawerVisible && !drawerCollapsed
+  const onLoops = Boolean(onLoopsRoute || currentRoutePath === LOOPS_PATH)
   const count = Array.isArray(attention) ? attention.length : 0
+  const loopsList = Array.isArray(loopsData?.loops) ? loopsData.loops : []
+  const runningLoops = loopsList.reduce((acc, l) => acc + (Number(l?.running ?? l?.active_runs ?? 0) || 0), 0)
+  const loopsBadge = runningLoops > 0 ? `${runningLoops}↻` : loopsList.length > 0 ? `${loopsList.length}↻` : ''
 
-  const tabStyle = active => ({
+  const pillStyle = active => ({
     display: 'inline-flex',
     alignItems: 'center',
     gap: 5,
-    height: 20,
-    padding: '0 8px',
-    borderRadius: 5,
+    height: 22,
+    padding: '0 9px',
+    borderRadius: 6,
     fontSize: '0.75rem',
     fontWeight: active ? 600 : 500,
     lineHeight: 1,
     cursor: 'pointer',
     whiteSpace: 'nowrap',
     border: active
-      ? `1px solid color-mix(in srgb, var(--foreground) 16%, ${C.border})`
-      : '1px solid transparent',
-    background: active ? 'color-mix(in srgb, var(--foreground) 11%, transparent)' : 'transparent',
+      ? `1px solid color-mix(in srgb, var(--foreground) 18%, ${C.border})`
+      : `1px solid ${C.border}`,
+    background: active ? 'color-mix(in srgb, var(--foreground) 10%, transparent)' : 'color-mix(in srgb, var(--foreground) 3%, transparent)',
     color: active ? 'var(--foreground)' : C.muted
   })
 
@@ -5770,108 +6238,1898 @@ export function TitlebarNavTabs({ store }) {
     style: {
       display: 'inline-flex',
       alignItems: 'center',
-      gap: 4,
+      gap: 6,
       marginLeft: 6,
       WebkitAppRegion: 'no-drag'
     },
     children: [
-      jsxs('div', {
-        'data-slot': 'inbox-titlebar-tabs',
-        role: 'tablist',
-        'aria-label': 'Workspace views',
-        style: {
-          display: 'inline-flex',
-          alignItems: 'center',
-          gap: 2,
-          height: 24,
-          padding: 2,
-          borderRadius: 7,
-          border: `1px solid ${C.border}`,
-          background: 'color-mix(in srgb, var(--foreground) 4%, transparent)'
-        },
+      jsxs('button', {
+        type: 'button',
+        'data-slot': 'needs-you-toggle-pill',
+        'data-action': 'toggle-needs-you-drawer',
+        'aria-pressed': drawerOpen ? 'true' : 'false',
+        title: drawerOpen ? 'Collapse Needs You top drawer (⌘⇧I)' : 'Show Needs You top drawer (⌘⇧I)',
+        style: pillStyle(drawerOpen),
+        onPointerDown: e => e?.stopPropagation?.(),
+        onClick: () => store.toggleNeedsYouDrawer?.(),
         children: [
-          jsxs('button', {
-            type: 'button',
-            'data-slot': 'inbox-nav-tab',
-            'data-tab': 'inbox',
-            'aria-pressed': activeTab === 'inbox' ? 'true' : 'false',
-            title: 'Attention Inbox (⌘⇧I)',
-            style: tabStyle(activeTab === 'inbox'),
-            onPointerDown: e => e?.stopPropagation?.(),
-            onClick: () => store.openInboxTab?.(),
-            children: [
-              jsx('span', { children: 'Inbox' }),
-              count > 0
-                ? jsx('span', {
-                    'data-slot': 'inbox-nav-badge',
-                    style: {
-                      display: 'inline-flex',
-                      alignItems: 'center',
-                      justifyContent: 'center',
-                      minWidth: 15,
-                      height: 15,
-                      padding: '0 4px',
-                      borderRadius: 999,
-                      fontSize: '0.625rem',
-                      fontWeight: 700,
-                      fontVariantNumeric: 'tabular-nums',
-                      background: C.accent,
-                      color: 'var(--accent-foreground, white)'
-                    },
-                    children: String(count)
-                  })
-                : null
-            ]
+          jsx('span', { 'aria-hidden': true, style: { fontSize: '0.6875rem', opacity: 0.8 }, children: drawerOpen ? '▾' : '▸' }),
+          jsx('span', { children: 'Needs You' }),
+          count > 0
+            ? jsx('span', {
+                'data-slot': 'inbox-nav-badge',
+                style: {
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  minWidth: 15,
+                  height: 15,
+                  padding: '0 4px',
+                  borderRadius: 999,
+                  fontSize: '0.625rem',
+                  fontWeight: 700,
+                  fontVariantNumeric: 'tabular-nums',
+                  background: C.accent,
+                  color: 'var(--accent-foreground, white)'
+                },
+                children: String(count)
+              })
+            : null
+        ]
+      }),
+      jsxs('button', {
+        type: 'button',
+        'data-slot': 'loops-nav-pill',
+        'data-action': 'open-loops',
+        'aria-pressed': onLoops ? 'true' : 'false',
+        title: 'Repo & Campaign Loops (⌘⇧L)',
+        style: pillStyle(onLoops),
+        onPointerDown: e => e?.stopPropagation?.(),
+        onClick: () => store.openLoopsPortfolio?.(),
+        children: [
+          jsx('span', { children: 'Loops' }),
+          loopsBadge
+            ? jsx('span', {
+                'data-slot': 'loops-nav-badge',
+                style: {
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  height: 15,
+                  padding: '0 4px',
+                  borderRadius: 999,
+                  fontSize: '0.625rem',
+                  fontWeight: 650,
+                  fontVariantNumeric: 'tabular-nums',
+                  background: runningLoops > 0 ? 'color-mix(in srgb, #22c55e 18%, transparent)' : 'color-mix(in srgb, var(--foreground) 8%, transparent)',
+                  color: runningLoops > 0 ? '#22c55e' : C.muted
+                },
+                children: loopsBadge
+              })
+            : null
+        ]
+      })
+    ]
+  })
+}
+
+// ── Campaign & Loop Provenance Banner (inside AttentionCardDetail) ──────────
+
+export function AttentionLoopProvenance({ store, entry }) {
+  useValue(store.$loopsData || FALLBACK_BOOL_ATOM)
+  useValue(store.$loopViewByLane || FALLBACK_BOOL_ATOM)
+  const match = store.matchLoopForEntry?.(entry)
+  if (!match || !match.lane) return null
+
+  const specSections = Array.isArray(match.specSections)
+    ? match.specSections
+    : (match.specSections && typeof match.specSections === 'object'
+        ? Object.entries(match.specSections).map(([k, v]) => ({ heading: k, text: str(v) }))
+        : [])
+
+  return jsxs('div', {
+    'data-slot': 'attention-loop-provenance',
+    'data-lane': match.lane,
+    style: {
+      display: 'flex',
+      flexDirection: 'column',
+      gap: 6,
+      padding: '8px 10px',
+      borderRadius: 9,
+      border: `1px solid color-mix(in srgb, var(--accent) 32%, ${C.border})`,
+      background: 'color-mix(in srgb, var(--accent) 6%, transparent)',
+      fontSize: '0.75rem'
+    },
+    children: [
+      jsxs('div', {
+        style: { display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 6 },
+        children: [
+          jsx('span', {
+            'data-slot': 'provenance-lane-pill',
+            style: {
+              display: 'inline-flex',
+              alignItems: 'center',
+              gap: 4,
+              padding: '1px 7px',
+              borderRadius: 999,
+              border: `1px solid color-mix(in srgb, var(--accent) 45%, transparent)`,
+              color: C.accent,
+              fontWeight: 650,
+              fontSize: '0.6875rem'
+            },
+            children: `↻ ${match.lane} loop`
           }),
+          match.tier
+            ? jsx('span', {
+                'data-slot': 'provenance-tier',
+                style: { padding: '1px 6px', borderRadius: 999, border: `1px solid ${C.border}`, color: C.muted, fontSize: '0.6875rem' },
+                children: `Waterfall ${str(match.tier)}`
+              })
+            : null,
+          match.fanout != null && Number(match.fanout) > 0
+            ? jsx('span', {
+                'data-slot': 'provenance-fanout',
+                style: {
+                  padding: '1px 7px',
+                  borderRadius: 999,
+                  border: '1px solid color-mix(in srgb, #f59e0b 45%, transparent)',
+                  background: 'color-mix(in srgb, #f59e0b 12%, transparent)',
+                  color: '#f59e0b',
+                  fontWeight: 650,
+                  fontSize: '0.6875rem'
+                },
+                children: `Fan-Out Gate · unblocks ${match.fanout}`
+              })
+            : null,
           jsx('button', {
             type: 'button',
-            'data-slot': 'inbox-nav-tab',
-            'data-tab': 'session',
-            'aria-pressed': activeTab === 'session' ? 'true' : 'false',
-            title: 'Session',
-            style: tabStyle(activeTab === 'session'),
-            onPointerDown: e => e?.stopPropagation?.(),
-            onClick: () => store.openSessionTab?.(),
-            children: 'Session'
-          }),
-          jsx('button', {
-            type: 'button',
-            'data-slot': 'inbox-nav-tab',
-            'data-tab': 'bots',
-            'aria-pressed': activeTab === 'bots' ? 'true' : 'false',
-            title: 'Bots',
-            style: tabStyle(activeTab === 'bots'),
-            onPointerDown: e => e?.stopPropagation?.(),
-            onClick: () => store.openBotsTab?.(),
-            children: 'Bots'
+            className: BTN,
+            'data-action': 'inspect-in-loop',
+            style: { marginLeft: 'auto', height: 22, padding: '0 8px', fontSize: '0.6875rem' },
+            onClick: () => store.openLoopDetail?.(match.lane, match.cardMatch ? 'dag' : 'progress', { dagKey: match.cardMatch?.key || entry.card_id || null }),
+            children: 'Inspect in Loop / DAG ↻'
           })
         ]
       }),
-      jsx('button', {
-        type: 'button',
-        'data-slot': 'inbox-nav-new',
-        'data-action': 'new-session-tab',
-        'aria-label': 'New Session',
-        title: 'New Session (⌘N)',
-        style: {
-          display: 'inline-flex',
-          alignItems: 'center',
-          justifyContent: 'center',
-          width: 24,
-          height: 24,
-          borderRadius: 6,
-          border: `1px solid ${C.border}`,
-          background: 'transparent',
-          color: C.muted,
-          fontSize: '0.875rem',
-          fontWeight: 500,
-          lineHeight: 1,
-          cursor: 'pointer'
-        },
-        onPointerDown: e => e?.stopPropagation?.(),
-        onClick: () => store.openNewSession?.(),
-        children: '+'
+      specSections.length > 0
+        ? jsxs('div', {
+            'data-slot': 'provenance-spec-guide',
+            style: {
+              display: 'grid',
+              gridTemplateColumns: 'repeat(auto-fit, minmax(150px, 1fr))',
+              gap: 6,
+              paddingTop: 6,
+              borderTop: `1px dashed ${C.border}`
+            },
+            children: specSections.slice(0, 5).map((sec, idx) =>
+              jsxs('div', {
+                style: { display: 'flex', flexDirection: 'column', gap: 2, minWidth: 0 },
+                children: [
+                  jsx('span', { style: { fontSize: '0.65rem', fontWeight: 700, textTransform: 'uppercase', color: C.muted }, children: str(sec.heading || sec.title || `Section ${idx + 1}`) }),
+                  jsx('span', { style: { fontSize: '0.72rem', color: 'var(--foreground)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }, children: str(sec.text || sec.summary || '') })
+                ]
+              }, idx)
+            )
+          })
+        : null
+    ]
+  })
+}
+
+// ── Sidebar Project Pills & Synthetic project_inbox_<lane> Row Marker ───────
+
+export function ProjectInboxRowMarker(props) {
+  const sid = str(props?.sessionId || props?.session?.id || props?.session?.session_id || props?.id || '').trim()
+  if (!sid.startsWith('project_inbox_')) return null
+  return jsx('span', { 'data-project-inbox-row': sid, style: { display: 'none' } })
+}
+
+export function syncProjectHeaderPills(store) {
+  if (typeof document === 'undefined' || typeof MutationObserver === 'undefined' || !document.body) {
+    return () => {}
+  }
+
+  const normalizeName = v => str(v).trim().replace(/^.*\//, '').toLowerCase()
+
+  const applyPills = () => {
+    const data = store.$loopsData?.get?.() || {}
+    const loops = Array.isArray(data.loops) ? data.loops : []
+    const unconfigured = Array.isArray(data.unconfigured_repos) ? data.unconfigured_repos : []
+    const headers = document.querySelectorAll?.('[data-sessions-project]') || []
+
+    for (const hdr of headers) {
+      if (!hdr || typeof hdr.querySelector !== 'function') continue
+      const existing = hdr.querySelector('[data-slot="project-loop-pill"]')
+      const rawAttr = str(hdr.getAttribute?.('data-sessions-project') || hdr.dataset?.sessionsProject || hdr.dataset?.repoPath || '')
+      let labelText = rawAttr
+      if (!labelText) {
+        const cloneText = str(hdr.textContent || '')
+        const existingText = existing ? str(existing.textContent || '') : ''
+        labelText = existingText ? cloneText.replace(existingText, '').trim() : cloneText.trim()
+      }
+      const key = normalizeName(labelText)
+      if (!key) continue
+
+      const matchedLoop = loops.find(l => {
+        const lane = normalizeName(l.lane)
+        const rn = normalizeName(l.repo_name || l.name || l.repo_path)
+        return lane === key || rn === key
       })
+      const matchedUnconf = !matchedLoop
+        ? unconfigured.find(r => {
+            const rn = normalizeName(r.repo_name || r.name || r.repo_path || r.path)
+            return rn === key
+          })
+        : null
+
+      if (!matchedLoop && !matchedUnconf) {
+        if (existing) existing.remove()
+        continue
+      }
+
+      const btn = existing || document.createElement('button')
+      btn.type = 'button'
+      btn.setAttribute('data-slot', 'project-loop-pill')
+      btn.setAttribute('data-row-actions', '')
+      if (matchedLoop) {
+        const settled = Number(matchedLoop.settled ?? matchedLoop.done ?? 0) || 0
+        const total = Number(matchedLoop.total ?? matchedLoop.total_cards ?? 0) || 0
+        const pct = Number.isFinite(Number(matchedLoop.pct)) ? Math.round(Number(matchedLoop.pct)) : (total > 0 ? Math.round((settled / total) * 100) : 0)
+        const running = Number(matchedLoop.running ?? matchedLoop.active_runs ?? 0) || 0
+        btn.setAttribute('data-lane', str(matchedLoop.lane))
+        btn.removeAttribute('data-repo-path')
+        btn.title = `Open ${matchedLoop.lane} Repo Loop (${settled}/${total} settled, ${running} running)`
+        btn.textContent = `${pct}% · ${running}↻`
+        btn.onclick = e => {
+          e?.preventDefault?.()
+          e?.stopPropagation?.()
+          store.openLoopDetail?.(matchedLoop.lane, 'progress')
+        }
+      } else {
+        const rp = str(matchedUnconf.repo_path || matchedUnconf.path || labelText)
+        btn.setAttribute('data-repo-path', rp)
+        btn.removeAttribute('data-lane')
+        btn.title = `Set up Repo Loop for ${labelText}`
+        btn.textContent = '+ Loop'
+        btn.onclick = e => {
+          e?.preventDefault?.()
+          e?.stopPropagation?.()
+          store.openLoopSetup?.(rp)
+        }
+      }
+      if (!existing) hdr.appendChild(btn)
+    }
+  }
+
+  let scheduled = false
+  const scheduleApply = () => {
+    if (scheduled) return
+    scheduled = true
+    const run = () => {
+      scheduled = false
+      try { applyPills() } catch {}
+    }
+    if (typeof queueMicrotask === 'function') queueMicrotask(run)
+    else setTimeout(run, 0)
+  }
+
+  const observer = new MutationObserver(scheduleApply)
+  try {
+    observer.observe(document.body, { childList: true, subtree: true })
+  } catch {}
+  const unsubLoops = store.$loopsData?.listen?.(scheduleApply)
+  applyPills()
+
+  return () => {
+    try { observer.disconnect() } catch {}
+    try { unsubLoops?.() } catch {}
+    try {
+      const pills = document.querySelectorAll?.('[data-slot="project-loop-pill"]') || []
+      for (const p of pills) p.remove()
+    } catch {}
+  }
+}
+
+// ── Horizontal Mail Top-Drawer (`inbox:needs-you-drawer`) ───────────────────
+
+const DRAWER_CAT_LABELS = {
+  all: 'All',
+  decisions: 'Decisions & PRs',
+  proposals: 'Proposals',
+  handson: 'Hands-On',
+  tweets: 'Tweets'
+}
+
+export function HorizontalMailDrawer({ store }) {
+  const attention = useValue(store.$attention)
+  const selectedUid = useValue(store.$selectedUid)
+  const category = useValue(store.$category)
+  const selected = useValue(store.$selected)
+  const collapsed = Boolean(useValue(store.$drawerCollapsed || FALLBACK_BOOL_ATOM))
+  const density = useValue(store.$drawerDensity || atom('default'))
+  useValue(store.$loopsData || FALLBACK_BOOL_ATOM)
+
+  const counts = categoryCounts(attention)
+  const filtered = category === 'all' ? attention : attention.filter(e => e.category === category)
+  const activeEntry = filtered.find(e => e.uid === selectedUid) || filtered[0] || null
+
+  const quickAct = (e, entry) => {
+    e?.stopPropagation?.()
+    if (!entry) return
+    if (entry.resolvedByAgent) {
+      store.dismissResolvedEntry?.(entry)
+      return
+    }
+    if (entry.kind === 'ask') {
+      if (entry.category === 'handson') void store.startVerifyAsk?.(entry)
+      else if (Array.isArray(entry.choices) && entry.choices.length > 0 && entry.recommended) void store.decideAsk?.(entry, entry.recommended)
+      else store.selectFromDrawer?.(entry.uid)
+      return
+    }
+    if (entry.raw) {
+      const primary = recommendedInboxAction(entry, selected)
+      if (primary) {
+        store.runAttentionAction?.(entry, primary)
+        return
+      }
+    }
+    store.selectFromDrawer?.(entry.uid)
+  }
+
+  const onDrawerKeyDown = e => {
+    if (!e || e.defaultPrevented) return
+    if (e.metaKey || e.ctrlKey || e.altKey || isInteractiveTarget(e.target)) return
+    if (!filtered.length) return
+    const idx = activeEntry ? filtered.findIndex(x => x.uid === activeEntry.uid) : 0
+    if (e.key === 'j' || e.key === 'ArrowDown') {
+      e.preventDefault()
+      const next = filtered[Math.min(filtered.length - 1, idx + 1)]
+      if (next) store.$selectedUid.set(next.uid)
+    } else if (e.key === 'k' || e.key === 'ArrowUp') {
+      e.preventDefault()
+      const prev = filtered[Math.max(0, idx - 1)]
+      if (prev) store.$selectedUid.set(prev.uid)
+    } else if (e.key === 'Enter' && activeEntry) {
+      e.preventDefault()
+      store.selectFromDrawer?.(activeEntry.uid)
+    }
+  }
+
+  if (collapsed) {
+    return jsxs('div', {
+      'data-slot': 'horizontal-mail-drawer',
+      'data-collapsed': 'true',
+      style: {
+        display: 'flex',
+        alignItems: 'center',
+        gap: 8,
+        height: 30,
+        padding: '0 12px',
+        borderBottom: `1px solid ${C.border}`,
+        background: 'var(--background, transparent)',
+        fontSize: '0.75rem'
+      },
+      children: [
+        jsxs('button', {
+          type: 'button',
+          'data-action': 'drawer-expand',
+          onClick: () => store.setDrawerCollapsed?.(false),
+          style: {
+            display: 'inline-flex',
+            alignItems: 'center',
+            gap: 6,
+            border: 0,
+            background: 'transparent',
+            color: 'var(--foreground)',
+            fontWeight: 600,
+            fontSize: '0.75rem',
+            cursor: 'pointer',
+            padding: 0
+          },
+          children: [
+            jsx('span', { children: '▸ Needs You' }),
+            jsx('span', {
+              'data-slot': 'drawer-count-badge',
+              style: {
+                padding: '0 6px',
+                borderRadius: 999,
+                background: counts.all > 0 ? C.accent : 'color-mix(in srgb, var(--foreground) 10%, transparent)',
+                color: counts.all > 0 ? 'var(--accent-foreground, white)' : C.muted,
+                fontSize: '0.65rem',
+                fontWeight: 700,
+                fontVariantNumeric: 'tabular-nums'
+              },
+              children: String(counts.all || 0)
+            })
+          ]
+        }),
+        jsx('span', { style: { color: C.muted, fontSize: '0.7rem' }, children: counts.all ? 'Click to expand mail queue' : 'All clear' })
+      ]
+    })
+  }
+
+  const drawerCategories = ['all', 'decisions', 'proposals', 'handson', 'tweets']
+  const rowPad = density === 'compact' ? '4px 10px' : density === 'expanded' ? '8px 12px' : '6px 12px'
+
+  return jsxs('div', {
+    'data-slot': 'horizontal-mail-drawer',
+    'data-collapsed': 'false',
+    'data-density': density,
+    tabIndex: -1,
+    onKeyDown: onDrawerKeyDown,
+    style: {
+      display: 'flex',
+      flexDirection: 'column',
+      height: '100%',
+      minHeight: 0,
+      background: 'var(--background, transparent)',
+      borderBottom: `1px solid ${C.border}`,
+      overflow: 'hidden'
+    },
+    children: [
+      // Drawer Header + Inline Category Filter Pills + Density/Collapse Controls
+      jsxs('div', {
+        'data-slot': 'horizontal-mail-header',
+        style: {
+          display: 'flex',
+          alignItems: 'center',
+          gap: 6,
+          padding: '5px 10px',
+          borderBottom: `1px solid ${C.border}`,
+          flexShrink: 0,
+          overflowX: 'auto'
+        },
+        children: [
+          jsx('span', { style: { fontWeight: 700, fontSize: '0.75rem', whiteSpace: 'nowrap' }, children: 'Needs You' }),
+          jsx('span', {
+            'data-slot': 'drawer-count-badge',
+            style: {
+              padding: '0 6px',
+              borderRadius: 999,
+              background: counts.all > 0 ? C.accent : 'color-mix(in srgb, var(--foreground) 10%, transparent)',
+              color: counts.all > 0 ? 'var(--accent-foreground, white)' : C.muted,
+              fontSize: '0.65rem',
+              fontWeight: 700,
+              fontVariantNumeric: 'tabular-nums'
+            },
+            children: String(counts.all || 0)
+          }),
+          jsx('div', {
+            'data-slot': 'drawer-filter-pills',
+            style: { display: 'inline-flex', alignItems: 'center', gap: 4, marginLeft: 4 },
+            children: drawerCategories.map(catId => {
+              const c = counts[catId] ?? 0
+              const active = category === catId
+              return jsxs('button', {
+                type: 'button',
+                'data-drawer-category': catId,
+                'aria-pressed': active ? 'true' : 'false',
+                onClick: () => store.setCategory?.(catId),
+                style: {
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  gap: 4,
+                  height: 20,
+                  padding: '0 7px',
+                  borderRadius: 999,
+                  border: `1px solid ${active ? C.accent : C.border}`,
+                  background: active ? 'color-mix(in srgb, var(--accent) 14%, transparent)' : 'transparent',
+                  color: active ? 'var(--foreground)' : C.muted,
+                  fontSize: '0.6875rem',
+                  fontWeight: active ? 650 : 500,
+                  cursor: 'pointer',
+                  whiteSpace: 'nowrap'
+                },
+                children: [
+                  jsx('span', { children: DRAWER_CAT_LABELS[catId] || catId }),
+                  c > 0 ? jsx('span', { style: { opacity: 0.78, fontVariantNumeric: 'tabular-nums' }, children: String(c) }) : null
+                ]
+              }, catId)
+            })
+          }),
+          jsxs('div', {
+            style: { marginLeft: 'auto', display: 'inline-flex', alignItems: 'center', gap: 4, flexShrink: 0 },
+            children: [
+              jsx('button', {
+                type: 'button',
+                className: BTN,
+                'data-action': 'drawer-density-compact',
+                'aria-pressed': density === 'compact' ? 'true' : 'false',
+                style: { height: 20, padding: '0 6px', fontSize: '0.65rem', color: density === 'compact' ? 'var(--foreground)' : C.muted },
+                onClick: () => store.setDrawerDensity?.(density === 'compact' ? 'default' : 'compact'),
+                children: 'Compact'
+              }),
+              jsx('button', {
+                type: 'button',
+                className: BTN,
+                'data-action': 'drawer-density-expanded',
+                'aria-pressed': density === 'expanded' ? 'true' : 'false',
+                style: { height: 20, padding: '0 6px', fontSize: '0.65rem', color: density === 'expanded' ? 'var(--foreground)' : C.muted },
+                onClick: () => store.setDrawerDensity?.(density === 'expanded' ? 'default' : 'expanded'),
+                children: 'Expand'
+              }),
+              jsx('button', {
+                type: 'button',
+                className: BTN,
+                'data-action': 'drawer-collapse',
+                title: 'Collapse drawer',
+                style: { height: 20, padding: '0 6px', fontSize: '0.65rem', color: C.muted },
+                onClick: () => store.setDrawerCollapsed?.(true),
+                children: 'Collapse'
+              })
+            ]
+          })
+        ]
+      }),
+
+      // Horizontal Mail Rows
+      !filtered.length
+        ? jsxs('div', {
+            'data-slot': 'horizontal-mail-empty',
+            style: {
+              flex: 1,
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'center',
+              gap: 10,
+              padding: 12,
+              fontSize: '0.78rem',
+              color: C.muted
+            },
+            children: [
+              jsx('span', { children: 'All clear — nothing waiting on you right now.' }),
+              jsx('button', {
+                type: 'button',
+                className: BTN,
+                'data-action': 'drawer-open-loops',
+                style: { height: 22, padding: '0 8px', fontSize: '0.7rem' },
+                onClick: () => store.openLoopsPortfolio?.(),
+                children: 'View Loops ↻'
+              })
+            ]
+          })
+        : jsx('div', {
+            'data-slot': 'horizontal-mail-list',
+            role: 'listbox',
+            'aria-label': 'Needs You mail list',
+            style: { flex: 1, minHeight: 0, overflowY: 'auto' },
+            children: filtered.map(entry => {
+              const active = Boolean(activeEntry && activeEntry.uid === entry.uid)
+              const color = CAT_ACCENT[entry.category] || C.accent
+              const loopMatch = store.matchLoopForEntry?.(entry)
+              const fanoutTag = loopMatch?.fanout ? `Unblocks ${loopMatch.fanout}` : entry.impact
+              const unread = Boolean(entry.unread || entry.kind === 'ask')
+              return jsxs('div', {
+                role: 'option',
+                'data-slot': 'horizontal-mail-row',
+                'data-uid': entry.uid,
+                'aria-selected': active ? 'true' : 'false',
+                onClick: () => store.selectFromDrawer?.(entry.uid),
+                style: {
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: 8,
+                  padding: rowPad,
+                  borderBottom: `1px solid color-mix(in srgb, ${C.border} 65%, transparent)`,
+                  borderLeft: `3px solid ${active ? color : 'transparent'}`,
+                  cursor: 'pointer',
+                  fontSize: '0.78125rem'
+                },
+                children: [
+                  jsx('span', {
+                    'data-slot': 'mail-unread-dot',
+                    style: {
+                      width: 7,
+                      height: 7,
+                      borderRadius: '50%',
+                      flexShrink: 0,
+                      background: entry.resolvedByAgent ? '#22c55e' : unread ? color : 'transparent',
+                      border: unread ? 'none' : `1px solid ${C.border}`
+                    }
+                  }),
+                  jsx('span', {
+                    'data-slot': 'mail-origin',
+                    style: {
+                      flexShrink: 0,
+                      maxWidth: 185,
+                      overflow: 'hidden',
+                      textOverflow: 'ellipsis',
+                      whiteSpace: 'nowrap',
+                      fontSize: '0.6875rem',
+                      color: C.muted
+                    },
+                    children: `${entry.origin || 'Hermes'} · ${entry.archetypeLabel}`
+                  }),
+                  jsx('span', {
+                    'data-slot': 'mail-title',
+                    style: {
+                      flex: 1,
+                      minWidth: 0,
+                      overflow: 'hidden',
+                      textOverflow: 'ellipsis',
+                      whiteSpace: 'nowrap',
+                      fontWeight: unread ? 600 : 450,
+                      color: 'var(--foreground)'
+                    },
+                    children: entry.title
+                  }),
+                  fanoutTag
+                    ? jsx('span', {
+                        'data-slot': 'mail-impact',
+                        style: {
+                          flexShrink: 0,
+                          padding: '1px 6px',
+                          borderRadius: 999,
+                          border: `1px solid ${loopMatch?.fanout ? 'color-mix(in srgb, #f59e0b 45%, transparent)' : C.border}`,
+                          color: loopMatch?.fanout ? '#f59e0b' : C.muted,
+                          fontSize: '0.65rem',
+                          whiteSpace: 'nowrap'
+                        },
+                        children: fanoutTag
+                      })
+                    : null,
+                  jsx('span', {
+                    'data-slot': 'mail-age',
+                    style: { flexShrink: 0, fontSize: '0.6875rem', color: C.muted, fontVariantNumeric: 'tabular-nums', minWidth: 28, textAlign: 'right' },
+                    children: ago(entry.updated_at || entry.created_at)
+                  }),
+                  jsx('button', {
+                    type: 'button',
+                    className: BTN,
+                    'data-action': 'mail-quick-action',
+                    title: 'Quick action (⏎)',
+                    style: { flexShrink: 0, height: 20, padding: '0 6px', fontSize: '0.6875rem' },
+                    onClick: e => quickAct(e, entry),
+                    children: '⏎'
+                  })
+                ]
+              }, entry.uid)
+            })
+          })
+    ]
+  })
+}
+
+// ── Unified Repo & Campaign Progress / Loops Page (`/loops`) ────────────────
+
+const LOOP_STATUS_COLOR = {
+  done: '#22c55e',
+  settled: '#22c55e',
+  running: '#3b82f6',
+  in_progress: '#3b82f6',
+  ci: '#a855f7',
+  merge_queue: '#a855f7',
+  blocked: '#f59e0b',
+  dep_gated: '#71717a',
+  failed: '#ef4444',
+  pass: '#22c55e',
+  warn: '#f59e0b',
+  fail: '#ef4444'
+}
+
+function loopToneColor(status) {
+  return LOOP_STATUS_COLOR[str(status).toLowerCase()] || C.muted
+}
+
+function LoopsBurnChart({ series = [], mode = 'burn' }) {
+  const pts = Array.isArray(series) ? series : []
+  const W = 600
+  const H = 160
+  const padL = 32
+  const padR = 14
+  const padT = 14
+  const padB = 24
+  const innerW = W - padL - padR
+  const innerH = H - padT - padB
+
+  if (!pts.length) {
+    return jsx('div', {
+      'data-slot': 'loops-burn-chart-empty',
+      style: { padding: 20, textAlign: 'center', fontSize: '0.78rem', color: C.muted, border: `1px dashed ${C.border}`, borderRadius: 8 },
+      children: 'No burnup / velocity series yet for this loop.'
+    })
+  }
+
+  if (mode === 'velocity') {
+    const maxV = Math.max(1, ...pts.map(p => Number(p.velocity ?? p.delta ?? p.settled_12h ?? 0) || 0))
+    const barW = Math.max(6, Math.floor(innerW / pts.length) - 4)
+    return jsxs('svg', {
+      'data-slot': 'loops-burn-svg',
+      'data-mode': 'velocity',
+      viewBox: `0 0 ${W} ${H}`,
+      style: { width: '100%', height: 160, display: 'block' },
+      children: [
+        jsx('line', { x1: padL, y1: H - padB, x2: W - padR, y2: H - padB, stroke: 'currentColor', strokeOpacity: 0.2 }),
+        ...pts.map((p, i) => {
+          const val = Number(p.velocity ?? p.delta ?? p.settled_12h ?? 0) || 0
+          const bh = Math.round((val / maxV) * innerH)
+          const x = padL + Math.round((i / pts.length) * innerW) + 2
+          const y = H - padB - bh
+          return jsxs('g', {
+            children: [
+              jsx('rect', { x, y, width: barW, height: Math.max(2, bh), rx: 3, fill: '#3b82f6', fillOpacity: 0.85 }),
+              jsx('title', { children: `${str(p.label || p.ts || i)}: ${val} cards / 12h` })
+            ]
+          }, i)
+        })
+      ]
+    })
+  }
+
+  const maxY = Math.max(1, ...pts.map(p => Math.max(Number(p.total ?? 0), Number(p.settled ?? 0), Number(p.remaining ?? 0))))
+  const toX = i => padL + (pts.length <= 1 ? innerW / 2 : (i / (pts.length - 1)) * innerW)
+  const toY = v => padT + innerH - (Math.max(0, Number(v) || 0) / maxY) * innerH
+  const settledLine = pts.map((p, i) => `${toX(i).toFixed(1)},${toY(p.settled ?? 0).toFixed(1)}`).join(' ')
+  const remainingLine = pts.map((p, i) => `${toX(i).toFixed(1)},${toY(p.remaining ?? Math.max(0, (p.total ?? 0) - (p.settled ?? 0))).toFixed(1)}`).join(' ')
+
+  return jsxs('svg', {
+    'data-slot': 'loops-burn-svg',
+    'data-mode': 'burn',
+    viewBox: `0 0 ${W} ${H}`,
+    style: { width: '100%', height: 160, display: 'block' },
+    children: [
+      jsx('line', { x1: padL, y1: H - padB, x2: W - padR, y2: H - padB, stroke: 'currentColor', strokeOpacity: 0.2 }),
+      jsx('polyline', { fill: 'none', stroke: '#22c55e', strokeWidth: 2.2, points: settledLine }),
+      jsx('polyline', { fill: 'none', stroke: '#f59e0b', strokeWidth: 2, strokeDasharray: '4 3', points: remainingLine }),
+      ...pts.map((p, i) =>
+        jsx('circle', { cx: toX(i), cy: toY(p.settled ?? 0), r: 3, fill: '#22c55e' }, `s-${i}`)
+      )
+    ]
+  })
+}
+
+function LoopsDagView({ store, view, lane }) {
+  const selectedKey = useValue(store.$selectedDagKey)
+  const attention = useValue(store.$attention)
+  const nodes = Array.isArray(view?.telemetry?.dagNodes) ? view.telemetry.dagNodes : []
+
+  if (!nodes.length) {
+    return jsx('div', {
+      'data-slot': 'loops-tab-dag',
+      style: { padding: 24, textAlign: 'center', color: C.muted, fontSize: '0.8125rem', border: `1px dashed ${C.border}`, borderRadius: 10 },
+      children: 'No DAG dependency nodes reported for this loop yet.'
+    })
+  }
+
+  const byKey = new Map(nodes.map(n => [str(n.key || n.id || n.card_id), n]))
+  const colMap = new Map()
+  for (const n of nodes) {
+    const col = Number.isFinite(Number(n.depth ?? n.col)) ? Number(n.depth ?? n.col) : 0
+    if (!colMap.has(col)) colMap.set(col, [])
+    colMap.get(col).push(n)
+  }
+  const cols = [...colMap.keys()].sort((a, b) => a - b)
+  const nodeW = 164
+  const nodeH = 44
+  const colGap = 216
+  const rowGap = 62
+  const pos = new Map()
+  let maxRows = 1
+  cols.forEach((col, ci) => {
+    const list = colMap.get(col) || []
+    maxRows = Math.max(maxRows, list.length)
+    list.forEach((n, ri) => {
+      const k = str(n.key || n.id || n.card_id)
+      pos.set(k, { x: 20 + ci * colGap, y: 20 + ri * rowGap })
+    })
+  })
+  const svgW = Math.max(540, cols.length * colGap + 40)
+  const svgH = Math.max(200, maxRows * rowGap + 40)
+
+  const edges = []
+  const parentsOf = new Map()
+  const childrenOf = new Map()
+  for (const n of nodes) {
+    const k = str(n.key || n.id || n.card_id)
+    const deps = Array.isArray(n.deps) ? n.deps : (Array.isArray(n.depends_on) ? n.depends_on : [])
+    for (const d of deps) {
+      const dk = str(d)
+      if (!byKey.has(dk)) continue
+      edges.push({ from: dk, to: k })
+      if (!parentsOf.has(k)) parentsOf.set(k, new Set())
+      parentsOf.get(k).add(dk)
+      if (!childrenOf.has(dk)) childrenOf.set(dk, new Set())
+      childrenOf.get(dk).add(k)
+    }
+  }
+
+  const upstream = new Set()
+  const downstream = new Set()
+  if (selectedKey && byKey.has(selectedKey)) {
+    const walk = (start, map, out) => {
+      const q = [start]
+      while (q.length) {
+        const cur = q.shift()
+        for (const nxt of (map.get(cur) || [])) {
+          if (!out.has(nxt)) { out.add(nxt); q.push(nxt) }
+        }
+      }
+    }
+    walk(selectedKey, parentsOf, upstream)
+    walk(selectedKey, childrenOf, downstream)
+  }
+
+  const selectedNode = selectedKey ? byKey.get(selectedKey) || null : null
+  const matchingAsk = selectedNode
+    ? attention.find(e => e.card_id && str(e.card_id) === str(selectedNode.card_id || selectedNode.id || selectedNode.key))
+    : null
+
+  return jsxs('div', {
+    'data-slot': 'loops-tab-dag',
+    style: { display: 'flex', flexDirection: 'column', gap: 12 },
+    children: [
+      jsxs('div', {
+        style: { display: 'flex', alignItems: 'center', gap: 8, fontSize: '0.75rem', color: C.muted },
+        children: [
+          jsx('span', { children: `${nodes.length} nodes · ${edges.length} edges — click a node to highlight upstream & downstream blast radius` }),
+          selectedNode
+            ? jsx('button', {
+                type: 'button',
+                className: BTN,
+                'data-action': 'dag-reset',
+                style: { marginLeft: 'auto', height: 22, padding: '0 8px', fontSize: '0.7rem' },
+                onClick: () => store.$selectedDagKey.set(null),
+                children: 'Reset Selection'
+              })
+            : null
+        ]
+      }),
+      jsx('div', {
+        style: { overflow: 'auto', border: `1px solid ${C.border}`, borderRadius: 10, background: 'color-mix(in srgb, var(--foreground) 2%, transparent)' },
+        children: jsxs('svg', {
+          'data-slot': 'loops-dag-svg',
+          viewBox: `0 0 ${svgW} ${svgH}`,
+          style: { width: svgW, height: svgH, display: 'block' },
+          children: [
+            ...edges.map((e, idx) => {
+              const p1 = pos.get(e.from)
+              const p2 = pos.get(e.to)
+              if (!p1 || !p2) return null
+              const x1 = p1.x + nodeW
+              const y1 = p1.y + nodeH / 2
+              const x2 = p2.x
+              const y2 = p2.y + nodeH / 2
+              const cx = (x1 + x2) / 2
+              const lit = !selectedNode || ((e.from === selectedKey || upstream.has(e.from) || downstream.has(e.from)) && (e.to === selectedKey || upstream.has(e.to) || downstream.has(e.to)))
+              return jsx('path', {
+                d: `M ${x1} ${y1} C ${cx} ${y1}, ${cx} ${y2}, ${x2} ${y2}`,
+                fill: 'none',
+                stroke: lit ? (selectedNode ? '#3b82f6' : 'currentColor') : 'currentColor',
+                strokeOpacity: lit ? 0.65 : 0.14,
+                strokeWidth: lit && selectedNode ? 2.2 : 1.4
+              }, `edge-${idx}`)
+            }),
+            ...nodes.map(n => {
+              const k = str(n.key || n.id || n.card_id)
+              const p = pos.get(k)
+              if (!p) return null
+              const isSel = k === selectedKey
+              const isUp = upstream.has(k)
+              const isDown = downstream.has(k)
+              const dimmed = Boolean(selectedNode && !isSel && !isUp && !isDown)
+              const tone = loopToneColor(n.status)
+              return jsxs('g', {
+                'data-slot': 'dag-node',
+                'data-node-key': k,
+                'data-blast': isSel ? 'selected' : isUp ? 'upstream' : isDown ? 'downstream' : 'none',
+                transform: `translate(${p.x}, ${p.y})`,
+                style: { cursor: 'pointer', opacity: dimmed ? 0.28 : 1 },
+                onClick: () => store.$selectedDagKey.set(isSel ? null : k),
+                children: [
+                  jsx('rect', {
+                    width: nodeW,
+                    height: nodeH,
+                    rx: 7,
+                    fill: isSel ? 'color-mix(in srgb, var(--accent) 18%, var(--background, #18181b))' : 'var(--background, #18181b)',
+                    stroke: isSel ? '#3b82f6' : isDown ? '#f59e0b' : tone,
+                    strokeWidth: isSel ? 2.2 : 1.2
+                  }),
+                  jsx('text', {
+                    x: 10,
+                    y: 18,
+                    fill: 'currentColor',
+                    fontSize: 11,
+                    fontWeight: 600,
+                    children: str(n.title || k).slice(0, 22)
+                  }),
+                  jsx('text', {
+                    x: 10,
+                    y: 34,
+                    fill: tone,
+                    fontSize: 9.5,
+                    children: `${str(n.status || 'queued')}${n.unblocks ? ` · unblocks ${n.unblocks}` : ''}`
+                  })
+                ]
+              }, k)
+            })
+          ]
+        })
+      }),
+      selectedNode
+        ? jsxs('div', {
+            'data-slot': 'loops-dag-inspector',
+            style: {
+              display: 'flex',
+              flexWrap: 'wrap',
+              alignItems: 'center',
+              gap: 10,
+              padding: '10px 12px',
+              borderRadius: 10,
+              border: `1px solid ${C.border}`,
+              background: 'color-mix(in srgb, var(--foreground) 3%, transparent)',
+              fontSize: '0.8rem'
+            },
+            children: [
+              jsxs('div', {
+                style: { flex: 1, minWidth: 200 },
+                children: [
+                  jsx('div', { style: { fontWeight: 650 }, children: str(selectedNode.title || selectedKey) }),
+                  jsx('div', {
+                    style: { fontSize: '0.72rem', color: C.muted, marginTop: 2 },
+                    children: `Status: ${str(selectedNode.status || 'unknown')} · Upstream: ${upstream.size} · Downstream blast radius: ${downstream.size}`
+                  })
+                ]
+              }),
+              jsx('button', {
+                type: 'button',
+                className: BTN,
+                'data-action': 'dag-open-worker',
+                onClick: () => void store.openCardWorkingSession?.({
+                  cardId: selectedNode.card_id || selectedNode.id || selectedKey,
+                  workerSessionId: selectedNode.worker_session_id || ''
+                }),
+                children: 'Worker Session ↗'
+              }),
+              matchingAsk
+                ? jsx('button', {
+                    type: 'button',
+                    className: BTN,
+                    'data-action': 'dag-open-inbox',
+                    style: ACCENT,
+                    onClick: () => store.openInAttention?.(matchingAsk.uid),
+                    children: 'Inbox →'
+                  })
+                : null
+            ]
+          })
+        : null
+    ]
+  })
+}
+
+export function LoopsPage({ store }) {
+  const loopsData = useValue(store.$loopsData)
+  const loopsLoading = useValue(store.$loopsLoading)
+  const loopsError = useValue(store.$loopsError)
+  const mode = useValue(store.$loopsMode)
+  const selectedLane = useValue(store.$selectedLoopLane)
+  const selectedTab = useValue(store.$selectedLoopTab)
+  const groupFilter = useValue(store.$explorerGroupFilter)
+  const loopViewByLane = useValue(store.$loopViewByLane)
+  const loopViewLoading = useValue(store.$loopViewLoading)
+  const loopViewError = useValue(store.$loopViewError)
+  const actionBusy = useValue(store.$loopActionBusy)
+  const setupRepoPath = useValue(store.$setupRepoPath)
+  const setupPreview = useValue(store.$setupPreview)
+  const setupPreviewLoading = useValue(store.$setupPreviewLoading)
+  const setupPreviewError = useValue(store.$setupPreviewError)
+  const attention = useValue(store.$attention)
+
+  const [etaMode, setEtaMode] = useState('rolling') // 'burst' | 'rolling'
+  const [addSoak, setAddSoak] = useState(false)
+  const [chartMode, setChartMode] = useState('burn') // 'burn' | 'velocity'
+  const [showManagerLog, setShowManagerLog] = useState(false)
+  const [showIdeaModal, setShowIdeaModal] = useState(false)
+  const [ideaTitle, setIdeaTitle] = useState('')
+  const [ideaPriority, setIdeaPriority] = useState('P2')
+  const [ideaCreateIssue, setIdeaCreateIssue] = useState(false)
+  const [explorerStatus, setExplorerStatus] = useState('all')
+  const [explorerQuery, setExplorerQuery] = useState('')
+  const [setupLaneInput, setSetupLaneInput] = useState('')
+  const [setupMergeMode, setSetupMergeMode] = useState('pr')
+
+  useEffect(() => {
+    store.setOnLoopsRoute?.(true)
+    if (!loopsData?.loops?.length && !loopsLoading) void store.fetchLoops?.({ silent: true })
+    return () => store.setOnLoopsRoute?.(false)
+  }, [store])
+
+  const loops = Array.isArray(loopsData?.loops) ? loopsData.loops : []
+  const unconfigured = Array.isArray(loopsData?.unconfigured_repos) ? loopsData.unconfigured_repos : []
+
+  // ── 1-Click Repo Loop Setup Wizard (`mode === 'setup'`) ──────────────────
+  if (mode === 'setup') {
+    const suggestedLane = setupLaneInput || str(setupPreview?.suggested_lane || setupPreview?.lane || str(setupRepoPath).replace(/^.*\//, ''))
+    const filesToCreate = Array.isArray(setupPreview?.files) ? setupPreview.files : []
+    return jsxs('div', {
+      'data-slot': 'loops-page',
+      'data-mode': 'setup',
+      style: { display: 'flex', flexDirection: 'column', gap: 14, padding: '18px 22px', maxWidth: 820, margin: '0 auto', width: '100%', overflow: 'auto', height: '100%' },
+      children: [
+        jsxs('div', {
+          style: { display: 'flex', alignItems: 'center', gap: 10 },
+          children: [
+            jsx('button', { type: 'button', className: BTN, 'data-action': 'loops-back-portfolio', onClick: () => store.openLoopsPortfolio?.(), children: '← Portfolio' }),
+            jsx('h1', { style: { margin: 0, fontSize: '1.05rem', fontWeight: 700 }, children: '1-Click Repo Loop Setup' })
+          ]
+        }),
+        jsxs('div', {
+          'data-slot': 'loops-setup',
+          style: { display: 'flex', flexDirection: 'column', gap: 12, padding: 14, borderRadius: 10, border: `1px solid ${C.border}` },
+          children: [
+            jsxs('div', {
+              style: { display: 'flex', gap: 8, alignItems: 'center' },
+              children: [
+                jsx('input', {
+                  type: 'text',
+                  'data-slot': 'setup-repo-input',
+                  value: setupRepoPath,
+                  placeholder: '/path/to/repo',
+                  onChange: e => store.$setupRepoPath.set(e.target.value),
+                  style: { flex: 1, height: 30, padding: '0 10px', borderRadius: 6, border: `1px solid ${C.border}`, background: 'transparent', color: 'var(--foreground)', fontSize: '0.8125rem' }
+                }),
+                jsx('button', {
+                  type: 'button',
+                  className: BTN,
+                  'data-action': 'preview-loop-bootstrap',
+                  disabled: setupPreviewLoading || !str(setupRepoPath).trim(),
+                  onClick: () => void store.previewLoopBootstrap?.(setupRepoPath),
+                  children: setupPreviewLoading ? 'Inspecting…' : 'Preview'
+                })
+              ]
+            }),
+            setupPreviewError ? jsx('div', { style: { color: '#ef4444', fontSize: '0.78rem' }, children: setupPreviewError }) : null,
+            setupPreview
+              ? jsxs('div', {
+                  'data-slot': 'setup-preview-card',
+                  style: { display: 'flex', flexDirection: 'column', gap: 8, padding: 10, borderRadius: 8, background: 'color-mix(in srgb, var(--foreground) 3%, transparent)', fontSize: '0.8rem' },
+                  children: [
+                    jsx('div', { style: { fontWeight: 650 }, children: `Detected: ${str(setupPreview.repo_name || suggestedLane)} (${str(setupPreview.stack || setupPreview.language || 'git repo')})` }),
+                    filesToCreate.length > 0
+                      ? jsx('div', { style: { fontSize: '0.75rem', color: C.muted }, children: `Files to create: ${filesToCreate.join(', ')}` })
+                      : null
+                  ]
+                })
+              : null,
+            jsxs('div', {
+              style: { display: 'flex', flexWrap: 'wrap', gap: 10, alignItems: 'center' },
+              children: [
+                jsxs('label', {
+                  style: { display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: '0.78rem' },
+                  children: [
+                    jsx('span', { style: { color: C.muted }, children: 'Lane:' }),
+                    jsx('input', {
+                      type: 'text',
+                      'data-slot': 'setup-lane-input',
+                      value: suggestedLane,
+                      onChange: e => setSetupLaneInput(e.target.value),
+                      style: { width: 160, height: 26, padding: '0 8px', borderRadius: 6, border: `1px solid ${C.border}`, background: 'transparent', color: 'var(--foreground)', fontSize: '0.78rem' }
+                    })
+                  ]
+                }),
+                jsxs('label', {
+                  style: { display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: '0.78rem' },
+                  children: [
+                    jsx('span', { style: { color: C.muted }, children: 'Merge mode:' }),
+                    jsxs('select', {
+                      'data-slot': 'setup-merge-mode',
+                      value: setupMergeMode,
+                      onChange: e => setSetupMergeMode(e.target.value),
+                      style: { height: 26, padding: '0 6px', borderRadius: 6, border: `1px solid ${C.border}`, background: 'var(--background, #18181b)', color: 'var(--foreground)', fontSize: '0.78rem' },
+                      children: [
+                        jsx('option', { value: 'pr', children: 'PR' }),
+                        jsx('option', { value: 'merge-queue', children: 'Merge Queue' }),
+                        jsx('option', { value: 'direct', children: 'Direct' })
+                      ]
+                    })
+                  ]
+                }),
+                jsx('button', {
+                  type: 'button',
+                  className: BTN,
+                  'data-action': 'confirm-loop-bootstrap',
+                  style: { ...ACCENT, marginLeft: 'auto' },
+                  disabled: actionBusy === 'bootstrap' || !str(setupRepoPath).trim(),
+                  onClick: () => void store.runLoopBootstrap?.({ repo_path: setupRepoPath, lane: suggestedLane, merge_mode: setupMergeMode }),
+                  children: actionBusy === 'bootstrap' ? 'Bootstrapping…' : 'Create & Start Repo Loop'
+                })
+              ]
+            })
+          ]
+        })
+      ]
+    })
+  }
+
+  // ── Per-Repo / Campaign Flight Deck (`mode === 'detail'`) ────────────────
+  if (mode === 'detail' && selectedLane) {
+    const view = loopViewByLane?.[selectedLane] || null
+    const header = view?.header || {}
+    const telemetry = view?.telemetry || {}
+    const metrics = telemetry.metrics || {}
+    const settled = Number(metrics.settled ?? header.settled ?? 0) || 0
+    const running = Number(metrics.running ?? header.running ?? 0) || 0
+    const maxConc = Number(header.max_concurrent_runs ?? metrics.max_concurrent_runs ?? 4) || 4
+    const total = Math.max(settled + running, Number(metrics.total ?? header.total ?? 0) || 0)
+    const pct = total > 0 ? Math.round((settled / total) * 100) : 0
+    const cbTripped = Number(metrics.cb_tripped ?? 0) || 0
+    const paused = Boolean(header.paused)
+    const nextGate = telemetry.nextFanoutGate || null
+    const spineServices = Array.isArray(telemetry.spineServices) ? telemetry.spineServices : []
+    const workers = Array.isArray(telemetry.workers) ? telemetry.workers : []
+    const groups = Array.isArray(telemetry.groups) ? telemetry.groups : []
+    const allCards = Array.isArray(telemetry.cards) ? telemetry.cards : []
+    const inFlight = Array.isArray(view?.active) && view.active.length ? view.active : allCards.filter(c => ['running', 'in_progress', 'blocked', 'ci', 'merge_queue'].includes(str(c.status).toLowerCase()))
+    const kaizen = telemetry.kaizen || {}
+    const waterfall = Array.isArray(kaizen.waterfall) ? kaizen.waterfall : []
+    const probes = Array.isArray(kaizen.probes) ? kaizen.probes : []
+    const specs = Array.isArray(kaizen.specs) ? kaizen.specs : []
+    const ideas = Array.isArray(kaizen.ideas) ? kaizen.ideas : []
+
+    const soakDays = Number(metrics.soak_days ?? 2) || 2
+    const baseEta = etaMode === 'burst' ? str(metrics.eta_burst || '—') : str(metrics.eta_rolling || metrics.eta || '—')
+    const etaDisplay = addSoak && baseEta !== '—' ? `${baseEta} + ${soakDays}d soak` : baseEta
+
+    const filteredExplorerCards = allCards.filter(c => {
+      const st = str(c.status).toLowerCase()
+      if (explorerStatus === 'running' && !['running', 'in_progress'].includes(st)) return false
+      if (explorerStatus === 'ci' && !['ci', 'merge_queue', 'ci_waiting'].includes(st)) return false
+      if (explorerStatus === 'dep_gated' && !['dep_gated', 'blocked', 'waiting'].includes(st)) return false
+      if (explorerStatus === 'done' && !['done', 'settled', 'completed'].includes(st)) return false
+      if (groupFilter && groupFilter !== 'all' && str(c.group || c.milestone || '') !== groupFilter) return false
+      if (explorerQuery.trim()) {
+        const q = explorerQuery.trim().toLowerCase()
+        if (!`${str(c.title)} ${str(c.id || c.card_id)} ${str(c.group)}`.toLowerCase().includes(q)) return false
+      }
+      return true
+    })
+
+    const subtabs = [
+      { id: 'progress', label: 'Burndown & Tracks' },
+      { id: 'dag', label: 'Critical-Path DAG' },
+      { id: 'kaizen', label: 'Supply, Specs & Probes' },
+      { id: 'explorer', label: 'Card Explorer' }
+    ]
+
+    return jsxs('div', {
+      'data-slot': 'loops-page',
+      'data-mode': 'detail',
+      'data-lane': selectedLane,
+      style: { display: 'flex', flexDirection: 'column', gap: 12, padding: '14px 20px 28px', height: '100%', overflow: 'auto' },
+      children: [
+        // Top Switcher Bar
+        jsxs('div', {
+          'data-slot': 'loops-detail-topbar',
+          style: { display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8 },
+          children: [
+            jsx('button', { type: 'button', className: BTN, 'data-action': 'loops-back-portfolio', onClick: () => store.openLoopsPortfolio?.(), children: '← Portfolio' }),
+            jsxs('select', {
+              'data-slot': 'loops-lane-select',
+              value: selectedLane,
+              onChange: e => store.openLoopDetail?.(e.target.value, selectedTab),
+              style: { height: 26, padding: '0 8px', borderRadius: 6, border: `1px solid ${C.border}`, background: 'var(--background, #18181b)', color: 'var(--foreground)', fontSize: '0.8rem', fontWeight: 600 },
+              children: (loops.length ? loops : [{ lane: selectedLane }]).map(l =>
+                jsx('option', { value: l.lane, children: str(l.title || l.repo_name || l.lane) }, l.lane)
+              )
+            }),
+            jsx('button', { type: 'button', className: BTN, 'data-action': 'open-manager-log', onClick: () => setShowManagerLog(v => !v), children: 'Manager Log' }),
+            jsx('button', { type: 'button', className: BTN, 'data-action': 'open-new-idea', style: ACCENT, onClick: () => setShowIdeaModal(v => !v), children: '+ New Idea' }),
+            jsx('button', { type: 'button', className: BTN, 'data-action': 'refresh-loop-view', style: { marginLeft: 'auto' }, onClick: () => void store.fetchLoopView?.(selectedLane), children: loopViewLoading ? '…' : '↻' })
+          ]
+        }),
+
+        // Missing Lane Banner
+        view?.lane_status === 'missing_lane'
+          ? jsxs('div', {
+              'data-slot': 'loops-missing-lane-banner',
+              style: { display: 'flex', alignItems: 'center', gap: 10, padding: '9px 12px', borderRadius: 9, border: '1px solid #f59e0b', background: 'color-mix(in srgb, #f59e0b 10%, transparent)', fontSize: '0.8rem' },
+              children: [
+                jsx('span', { style: { flex: 1, fontWeight: 600, color: '#f59e0b' }, children: `Lane "${selectedLane}" is configured locally but not yet registered in Aurora Control Plane.` }),
+                jsx('button', {
+                  type: 'button',
+                  className: BTN,
+                  'data-action': 'register-aurora-lane',
+                  style: ACCENT,
+                  disabled: Boolean(actionBusy),
+                  onClick: () => void store.updateLoopGovernor?.(selectedLane, { max_concurrent_runs: maxConc, paused: false, reason: 'Register Aurora lane' }),
+                  children: 'Register Aurora Lane'
+                })
+              ]
+            })
+          : null,
+
+        loopViewError ? jsx('div', { style: { color: '#ef4444', fontSize: '0.78rem' }, children: loopViewError }) : null,
+
+        // Inline Manager Log Modal
+        showManagerLog
+          ? jsxs('div', {
+              'data-slot': 'loops-manager-log-modal',
+              style: { padding: 12, borderRadius: 10, border: `1px solid ${C.accent}`, background: 'color-mix(in srgb, var(--foreground) 4%, var(--background, #18181b))', display: 'flex', flexDirection: 'column', gap: 8 },
+              children: [
+                jsxs('div', {
+                  style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between' },
+                  children: [
+                    jsx('strong', { style: { fontSize: '0.82rem' }, children: `Manager Log · ${selectedLane}` }),
+                    jsx('button', { type: 'button', className: BTN, onClick: () => setShowManagerLog(false), children: 'Close' })
+                  ]
+                }),
+                jsx('pre', {
+                  style: { margin: 0, maxHeight: 180, overflow: 'auto', fontSize: '0.72rem', whiteSpace: 'pre-wrap', color: C.muted },
+                  children: Array.isArray(header.manager_log) ? header.manager_log.join('\n') : str(header.manager_log || 'No recent manager log entries.')
+                })
+              ]
+            })
+          : null,
+
+        // Inline + New Idea Modal
+        showIdeaModal
+          ? jsxs('div', {
+              'data-slot': 'loops-new-idea-modal',
+              style: { padding: 12, borderRadius: 10, border: `1px solid ${C.accent}`, background: 'color-mix(in srgb, var(--foreground) 4%, var(--background, #18181b))', display: 'flex', flexDirection: 'column', gap: 8 },
+              children: [
+                jsxs('div', {
+                  style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between' },
+                  children: [
+                    jsx('strong', { style: { fontSize: '0.82rem' }, children: `Record New Idea for ${selectedLane}` }),
+                    jsx('button', { type: 'button', className: BTN, onClick: () => setShowIdeaModal(false), children: 'Cancel' })
+                  ]
+                }),
+                jsxs('div', {
+                  style: { display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center' },
+                  children: [
+                    jsx('input', {
+                      type: 'text',
+                      'data-slot': 'new-idea-title',
+                      value: ideaTitle,
+                      placeholder: 'Idea title…',
+                      onChange: e => setIdeaTitle(e.target.value),
+                      style: { flex: '1 1 220px', height: 28, padding: '0 8px', borderRadius: 6, border: `1px solid ${C.border}`, background: 'transparent', color: 'var(--foreground)', fontSize: '0.8rem' }
+                    }),
+                    jsxs('select', {
+                      'data-slot': 'new-idea-priority',
+                      value: ideaPriority,
+                      onChange: e => setIdeaPriority(e.target.value),
+                      style: { height: 28, borderRadius: 6, border: `1px solid ${C.border}`, background: 'var(--background, #18181b)', color: 'var(--foreground)', fontSize: '0.78rem' },
+                      children: ['P0', 'P1', 'P2', 'P3'].map(p => jsx('option', { value: p, children: p }, p))
+                    }),
+                    jsxs('label', {
+                      style: { display: 'inline-flex', alignItems: 'center', gap: 4, fontSize: '0.75rem', color: C.muted },
+                      children: [
+                        jsx('input', { type: 'checkbox', checked: ideaCreateIssue, onChange: e => setIdeaCreateIssue(e.target.checked) }),
+                        jsx('span', { children: 'Create GitHub issue' })
+                      ]
+                    }),
+                    jsx('button', {
+                      type: 'button',
+                      className: BTN,
+                      'data-action': 'submit-new-idea',
+                      style: ACCENT,
+                      disabled: actionBusy === 'idea' || !ideaTitle.trim(),
+                      onClick: async () => {
+                        const res = await store.submitLoopIdea?.({ lane: selectedLane, repo_path: header.repo_path || '', title: ideaTitle, priority: ideaPriority, create_github_issue: ideaCreateIssue })
+                        if (res) { setIdeaTitle(''); setShowIdeaModal(false) }
+                      },
+                      children: actionBusy === 'idea' ? 'Saving…' : 'Submit Idea'
+                    })
+                  ]
+                })
+              ]
+            })
+          : null,
+
+        // Header Card: Spine/Probes + Worker Fleet + Concurrency Slider + Pause/Resume + R4 Pill
+        jsxs('div', {
+          'data-slot': 'loops-header-card',
+          style: { display: 'flex', flexDirection: 'column', gap: 10, padding: 14, borderRadius: 10, border: `1px solid ${C.border}`, background: 'color-mix(in srgb, var(--foreground) 2%, transparent)' },
+          children: [
+            jsxs('div', {
+              style: { display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8 },
+              children: [
+                jsx('h2', { style: { margin: 0, fontSize: '1rem', fontWeight: 700 }, children: str(header.title || header.repo_name || selectedLane) }),
+                jsx('span', {
+                  'data-slot': 'loops-r4-pill',
+                  style: { padding: '2px 8px', borderRadius: 999, border: '1px solid color-mix(in srgb, #22c55e 45%, transparent)', background: 'color-mix(in srgb, #22c55e 12%, transparent)', color: '#22c55e', fontSize: '0.6875rem', fontWeight: 650 },
+                  children: str(header.r4_health || metrics.r4_health || 'R4 OK')
+                }),
+                jsxs('div', {
+                  style: { marginLeft: 'auto', display: 'inline-flex', alignItems: 'center', gap: 8 },
+                  children: [
+                    jsxs('label', {
+                      style: { display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: '0.75rem', color: C.muted },
+                      children: [
+                        jsx('span', { children: `Concurrency: ${maxConc}` }),
+                        jsx('input', {
+                          type: 'range',
+                          min: 1,
+                          max: 24,
+                          'data-slot': 'loops-concurrency-slider',
+                          value: maxConc,
+                          onChange: e => void store.updateLoopGovernor?.(selectedLane, { max_concurrent_runs: Number(e.target.value) }),
+                          style: { width: 92 }
+                        })
+                      ]
+                    }),
+                    jsx('button', {
+                      type: 'button',
+                      className: BTN,
+                      'data-action': 'toggle-loop-pause',
+                      disabled: Boolean(actionBusy),
+                      onClick: () => void store.updateLoopGovernor?.(selectedLane, { paused: !paused }),
+                      children: paused ? '▶ Resume' : '⏸ Pause'
+                    })
+                  ]
+                })
+              ]
+            }),
+            spineServices.length > 0
+              ? jsxs('div', {
+                  'data-slot': 'loops-spine-pills',
+                  style: { display: 'flex', flexWrap: 'wrap', gap: 6 },
+                  children: spineServices.map((svc, idx) =>
+                    jsxs('span', {
+                      style: { display: 'inline-flex', alignItems: 'center', gap: 5, padding: '2px 8px', borderRadius: 999, border: `1px solid ${C.border}`, fontSize: '0.6875rem' },
+                      children: [
+                        jsx('span', { style: { width: 6, height: 6, borderRadius: '50%', background: loopToneColor(svc.status) } }),
+                        jsx('span', { children: str(svc.name || svc.id) })
+                      ]
+                    }, idx)
+                  )
+                })
+              : null,
+            workers.length > 0
+              ? jsxs('div', {
+                  'data-slot': 'loops-worker-fleet',
+                  style: { display: 'flex', flexWrap: 'wrap', gap: 6, fontSize: '0.7rem', color: C.muted },
+                  children: workers.map((w, idx) =>
+                    jsx('span', {
+                      style: { padding: '2px 7px', borderRadius: 6, border: `1px solid ${C.border}`, fontVariantNumeric: 'tabular-nums' },
+                      children: `${str(w.name || w.id)} ${Number(w.active ?? w.busy ?? 0)}/${Number(w.capacity ?? w.slots ?? 0)}`
+                    }, idx)
+                  )
+                })
+              : null
+          ]
+        }),
+
+        // 4 Sub-Tabs
+        jsx('div', {
+          'data-slot': 'loops-subtabs',
+          role: 'tablist',
+          style: { display: 'flex', gap: 6, borderBottom: `1px solid ${C.border}`, paddingBottom: 6 },
+          children: subtabs.map(t => {
+            const active = selectedTab === t.id
+            return jsx('button', {
+              type: 'button',
+              role: 'tab',
+              'data-loop-tab': t.id,
+              'aria-selected': active ? 'true' : 'false',
+              onClick: () => store.$selectedLoopTab.set(t.id),
+              style: {
+                height: 26,
+                padding: '0 10px',
+                borderRadius: 6,
+                border: active ? `1px solid ${C.accent}` : `1px solid transparent`,
+                background: active ? 'color-mix(in srgb, var(--accent) 12%, transparent)' : 'transparent',
+                color: active ? 'var(--foreground)' : C.muted,
+                fontSize: '0.78rem',
+                fontWeight: active ? 650 : 500,
+                cursor: 'pointer'
+              },
+              children: t.label
+            }, t.id)
+          })
+        }),
+
+        // Tab 1: Burndown & Tracks (`progress`)
+        selectedTab === 'progress'
+          ? jsxs('div', {
+              'data-slot': 'loops-tab-progress',
+              style: { display: 'flex', flexDirection: 'column', gap: 14 },
+              children: [
+                // 4 KPI Cards
+                jsxs('div', {
+                  'data-slot': 'loops-kpi-grid',
+                  style: { display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(190px, 1fr))', gap: 10 },
+                  children: [
+                    // KPI 1: Cards Settled (3-segment bar)
+                    jsxs('div', {
+                      'data-slot': 'kpi-cards-settled',
+                      style: { padding: 12, borderRadius: 10, border: `1px solid ${C.border}`, display: 'flex', flexDirection: 'column', gap: 6 },
+                      children: [
+                        jsx('div', { style: { fontSize: '0.7rem', color: C.muted, textTransform: 'uppercase', fontWeight: 650 }, children: 'Cards Settled' }),
+                        jsx('div', { style: { fontSize: '1.15rem', fontWeight: 700, fontVariantNumeric: 'tabular-nums' }, children: `${settled}/${total} (${pct}%)` }),
+                        jsxs('div', {
+                          'data-slot': 'settled-3seg-bar',
+                          style: { display: 'flex', height: 6, borderRadius: 999, overflow: 'hidden', background: 'color-mix(in srgb, var(--foreground) 10%, transparent)' },
+                          children: [
+                            jsx('div', { style: { width: `${total ? (settled / total) * 100 : 0}%`, background: '#22c55e' } }),
+                            jsx('div', { style: { width: `${total ? (running / total) * 100 : 0}%`, background: '#3b82f6' } })
+                          ]
+                        })
+                      ]
+                    }),
+                    // KPI 2: Live Execution + CB tripped
+                    jsxs('div', {
+                      'data-slot': 'kpi-live-exec',
+                      style: { padding: 12, borderRadius: 10, border: `1px solid ${C.border}`, display: 'flex', flexDirection: 'column', gap: 6 },
+                      children: [
+                        jsx('div', { style: { fontSize: '0.7rem', color: C.muted, textTransform: 'uppercase', fontWeight: 650 }, children: 'Live Execution' }),
+                        jsx('div', { style: { fontSize: '1.15rem', fontWeight: 700, fontVariantNumeric: 'tabular-nums' }, children: `${running}/${maxConc} active` }),
+                        jsx('div', { style: { fontSize: '0.72rem', color: cbTripped > 0 ? '#f59e0b' : C.muted }, children: cbTripped > 0 ? `${cbTripped} CB tripped` : '0 CB tripped' })
+                      ]
+                    }),
+                    // KPI 3: Clickable Next Fan-Out Gate
+                    jsxs('button', {
+                      type: 'button',
+                      'data-slot': 'kpi-next-gate',
+                      'data-action': 'jump-next-gate',
+                      onClick: () => {
+                        if (nextGate) {
+                          store.$selectedDagKey.set(str(nextGate.key || nextGate.card_id || nextGate.id))
+                          store.$selectedLoopTab.set('dag')
+                        }
+                      },
+                      style: { textAlign: 'left', padding: 12, borderRadius: 10, border: `1px solid ${nextGate ? 'color-mix(in srgb, #f59e0b 45%, var(--border))' : C.border}`, background: 'transparent', color: 'inherit', cursor: nextGate ? 'pointer' : 'default', display: 'flex', flexDirection: 'column', gap: 6 },
+                      children: [
+                        jsx('div', { style: { fontSize: '0.7rem', color: '#f59e0b', textTransform: 'uppercase', fontWeight: 650 }, children: 'Next Fan-Out Gate' }),
+                        jsx('div', { style: { fontSize: '0.85rem', fontWeight: 650, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }, children: nextGate ? str(nextGate.title || nextGate.key) : 'None' }),
+                        jsx('div', { style: { fontSize: '0.72rem', color: C.muted }, children: nextGate ? `Unblocks ${Number(nextGate.unblocks ?? 0)} cards → DAG` : 'No gated fan-out' })
+                      ]
+                    }),
+                    // KPI 4: Est. Code-Complete
+                    jsxs('div', {
+                      'data-slot': 'kpi-eta',
+                      style: { padding: 12, borderRadius: 10, border: `1px solid ${C.border}`, display: 'flex', flexDirection: 'column', gap: 6 },
+                      children: [
+                        jsxs('div', {
+                          style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', fontSize: '0.7rem', color: C.muted, textTransform: 'uppercase', fontWeight: 650 },
+                          children: [
+                            jsx('span', { children: 'Est. Code-Complete' }),
+                            jsx('button', {
+                              type: 'button',
+                              className: BTN,
+                              'data-action': 'eta-mode-toggle',
+                              style: { height: 18, padding: '0 6px', fontSize: '0.625rem' },
+                              onClick: () => setEtaMode(m => (m === 'burst' ? 'rolling' : 'burst')),
+                              children: etaMode === 'burst' ? 'Burst' : '72h Rolling'
+                            })
+                          ]
+                        }),
+                        jsx('div', { 'data-slot': 'kpi-eta-value', style: { fontSize: '1.05rem', fontWeight: 700, fontVariantNumeric: 'tabular-nums' }, children: etaDisplay }),
+                        jsxs('label', {
+                          style: { display: 'inline-flex', alignItems: 'center', gap: 5, fontSize: '0.7rem', color: C.muted, cursor: 'pointer' },
+                          children: [
+                            jsx('input', { type: 'checkbox', 'data-action': 'eta-soak-toggle', checked: addSoak, onChange: e => setAddSoak(e.target.checked) }),
+                            jsx('span', { children: `Add ${soakDays}d soak` })
+                          ]
+                        })
+                      ]
+                    })
+                  ]
+                }),
+
+                // Dual-Mode SVG Chart
+                jsxs('div', {
+                  'data-slot': 'loops-burn-chart',
+                  style: { padding: 12, borderRadius: 10, border: `1px solid ${C.border}`, display: 'flex', flexDirection: 'column', gap: 8 },
+                  children: [
+                    jsxs('div', {
+                      style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between' },
+                      children: [
+                        jsx('strong', { style: { fontSize: '0.82rem' }, children: chartMode === 'burn' ? 'Burnup + Burndown' : '12h Velocity Bars' }),
+                        jsx('button', {
+                          type: 'button',
+                          className: BTN,
+                          'data-action': 'chart-mode-toggle',
+                          onClick: () => setChartMode(m => (m === 'burn' ? 'velocity' : 'burn')),
+                          children: chartMode === 'burn' ? 'Switch to 12h Velocity' : 'Switch to Burnup + Burndown'
+                        })
+                      ]
+                    }),
+                    jsx(LoopsBurnChart, { series: telemetry.burnSeries, mode: chartMode })
+                  ]
+                }),
+
+                // Clickable Milestone / Subsystem Swimlanes
+                groups.length > 0
+                  ? jsxs('div', {
+                      'data-slot': 'loops-swimlanes',
+                      style: { display: 'flex', flexDirection: 'column', gap: 6 },
+                      children: [
+                        jsx('strong', { style: { fontSize: '0.82rem' }, children: 'Milestone & Subsystem Swimlanes' }),
+                        ...groups.map((g, idx) => {
+                          const gs = Number(g.settled ?? g.done ?? 0) || 0
+                          const gt = Math.max(gs, Number(g.total ?? 0) || 0)
+                          const gpct = gt > 0 ? Math.round((gs / gt) * 100) : 0
+                          return jsxs('button', {
+                            type: 'button',
+                            'data-slot': 'loops-swimlane-row',
+                            onClick: () => {
+                              store.$explorerGroupFilter.set(str(g.name || g.id))
+                              store.$selectedLoopTab.set('explorer')
+                            },
+                            style: { display: 'flex', alignItems: 'center', gap: 10, padding: '7px 10px', borderRadius: 8, border: `1px solid ${C.border}`, background: 'transparent', color: 'inherit', cursor: 'pointer', fontSize: '0.78rem' },
+                            children: [
+                              jsx('span', { style: { minWidth: 140, textAlign: 'left', fontWeight: 600 }, children: str(g.name || g.id) }),
+                              jsx('div', {
+                                style: { flex: 1, height: 6, borderRadius: 999, background: 'color-mix(in srgb, var(--foreground) 10%, transparent)', overflow: 'hidden' },
+                                children: jsx('div', { style: { width: `${gpct}%`, height: '100%', background: '#22c55e' } })
+                              }),
+                              jsx('span', { style: { fontVariantNumeric: 'tabular-nums', color: C.muted, minWidth: 72, textAlign: 'right' }, children: `${gs}/${gt} (${gpct}%)` })
+                            ]
+                          }, idx)
+                        })
+                      ]
+                    })
+                  : null,
+
+                // In Flight Right Now Feed
+                jsxs('div', {
+                  'data-slot': 'loops-inflight-feed',
+                  style: { display: 'flex', flexDirection: 'column', gap: 6 },
+                  children: [
+                    jsx('strong', { style: { fontSize: '0.82rem' }, children: `In Flight Right Now (${inFlight.length})` }),
+                    !inFlight.length
+                      ? jsx('div', { style: { fontSize: '0.78rem', color: C.muted }, children: 'No cards actively running right now.' })
+                      : inFlight.map((c, idx) => {
+                          const cid = str(c.id || c.card_id || idx)
+                          const runs = Number(c.run_count ?? c.runs ?? 0) || 0
+                          const maxR = Math.max(1, Number(c.max_runs ?? 5) || 5)
+                          const askMatch = attention.find(e => e.card_id && str(e.card_id) === cid)
+                          return jsxs('div', {
+                            'data-slot': 'inflight-card-row',
+                            style: { display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8, padding: '8px 10px', borderRadius: 8, border: `1px solid ${C.border}`, fontSize: '0.78rem' },
+                            children: [
+                              jsx('span', { style: { width: 7, height: 7, borderRadius: '50%', background: loopToneColor(c.status) } }),
+                              jsx('span', { style: { fontWeight: 600, flex: '1 1 200px', minWidth: 0 }, children: str(c.title || cid) }),
+                              jsx('span', {
+                                'data-slot': 'run-heat-squares',
+                                title: `Runs ${runs}/${maxR}`,
+                                style: { display: 'inline-flex', gap: 2 },
+                                children: Array.from({ length: Math.min(maxR, 8) }, (_, i) =>
+                                  jsx('span', { style: { width: 7, height: 7, borderRadius: 2, background: i < runs ? (runs >= maxR - 1 ? '#f59e0b' : '#3b82f6') : 'color-mix(in srgb, var(--foreground) 12%, transparent)' } }, i)
+                                )
+                              }),
+                              c.pr_number ? jsx('span', { style: { fontSize: '0.7rem', color: C.accent }, children: `#${c.pr_number}` }) : null,
+                              c.wait_note ? jsx('span', { style: { fontSize: '0.7rem', color: C.muted }, children: str(c.wait_note) }) : null,
+                              askMatch
+                                ? jsx('button', { type: 'button', className: BTN, 'data-action': 'inflight-decide', style: ACCENT, onClick: () => store.openInAttention?.(askMatch.uid), children: 'Decide ↑' })
+                                : null,
+                              jsx('button', {
+                                type: 'button',
+                                className: BTN,
+                                'data-action': 'inflight-worker',
+                                onClick: () => void store.openCardWorkingSession?.({ cardId: cid, workerSessionId: c.worker_session_id || '' }),
+                                children: 'Worker Session ↗'
+                              })
+                            ]
+                          }, cid)
+                        })
+                  ]
+                })
+              ]
+            })
+          : null,
+
+        // Tab 2: Critical-Path DAG (`dag`)
+        selectedTab === 'dag' ? jsx(LoopsDagView, { store, view, lane: selectedLane }) : null,
+
+        // Tab 3: Supply, Specs & Probes (`kaizen`)
+        selectedTab === 'kaizen'
+          ? jsxs('div', {
+              'data-slot': 'loops-tab-kaizen',
+              style: { display: 'flex', flexDirection: 'column', gap: 14 },
+              children: [
+                // 4-Tier Waterfall Summary
+                jsxs('div', {
+                  'data-slot': 'loops-waterfall',
+                  style: { display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(150px, 1fr))', gap: 8 },
+                  children: (waterfall.length ? waterfall : [{ tier: 'T1', label: 'Active Bugs', count: 0 }, { tier: 'T2', label: 'Specs', count: specs.length }, { tier: 'T3', label: 'Probes', count: probes.length }, { tier: 'T4', label: 'Ideas', count: ideas.length }]).map((w, idx) =>
+                    jsxs('div', {
+                      style: { padding: 10, borderRadius: 8, border: `1px solid ${C.border}` },
+                      children: [
+                        jsx('div', { style: { fontSize: '0.68rem', color: C.muted, fontWeight: 700 }, children: `${str(w.tier || `T${idx + 1}`)} · ${str(w.label || '')}` }),
+                        jsx('div', { style: { fontSize: '1.1rem', fontWeight: 700, fontVariantNumeric: 'tabular-nums' }, children: String(w.count ?? 0) })
+                      ]
+                    }, idx)
+                  )
+                }),
+                // Probes + Run Probes
+                jsxs('div', {
+                  'data-slot': 'loops-probes',
+                  style: { display: 'flex', flexDirection: 'column', gap: 8, padding: 12, borderRadius: 10, border: `1px solid ${C.border}` },
+                  children: [
+                    jsxs('div', {
+                      style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between' },
+                      children: [
+                        jsx('strong', { style: { fontSize: '0.82rem' }, children: `Probes (${probes.length})` }),
+                        jsx('button', {
+                          type: 'button',
+                          className: BTN,
+                          'data-action': 'run-probes',
+                          disabled: actionBusy === 'doctor',
+                          onClick: () => void store.runLoopDoctor?.({ lane: selectedLane, repo_path: header.repo_path || '', run_probes: true }),
+                          children: actionBusy === 'doctor' ? 'Running…' : '▶ Run Probes'
+                        })
+                      ]
+                    }),
+                    !probes.length
+                      ? jsx('div', { style: { fontSize: '0.75rem', color: C.muted }, children: 'No probes configured yet.' })
+                      : probes.map((pr, idx) =>
+                          jsxs('div', {
+                            style: { display: 'flex', alignItems: 'center', gap: 8, fontSize: '0.78rem' },
+                            children: [
+                              jsx('span', { style: { width: 7, height: 7, borderRadius: '50%', background: loopToneColor(pr.status) } }),
+                              jsx('span', { style: { fontWeight: 600 }, children: str(pr.name || pr.id) }),
+                              jsx('span', { style: { color: C.muted, flex: 1 }, children: str(pr.message || pr.summary || '') })
+                            ]
+                          }, idx)
+                        )
+                  ]
+                }),
+                // 3-Stage docs/specs/ Pipeline
+                jsxs('div', {
+                  'data-slot': 'loops-specs-pipeline',
+                  style: { display: 'flex', flexDirection: 'column', gap: 8, padding: 12, borderRadius: 10, border: `1px solid ${C.border}` },
+                  children: [
+                    jsx('strong', { style: { fontSize: '0.82rem' }, children: `docs/specs/ Pipeline (${specs.length})` }),
+                    !specs.length
+                      ? jsx('div', { style: { fontSize: '0.75rem', color: C.muted }, children: 'No specs in pipeline.' })
+                      : specs.map((sp, idx) => {
+                          const sf = str(sp.file || sp.path || sp.id)
+                          const stage = str(sp.stage || sp.status || 'proposed')
+                          return jsxs('div', {
+                            'data-slot': 'spec-row',
+                            style: { display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8, padding: '6px 8px', borderRadius: 7, border: `1px solid ${C.border}`, fontSize: '0.78rem' },
+                            children: [
+                              jsx('span', { style: { padding: '1px 6px', borderRadius: 999, border: `1px solid ${C.border}`, fontSize: '0.65rem', textTransform: 'uppercase' }, children: stage }),
+                              jsx('span', { style: { fontWeight: 600, flex: 1 }, children: str(sp.title || sf) }),
+                              stage.toLowerCase() === 'proposed'
+                                ? jsxs('div', {
+                                    style: { display: 'inline-flex', gap: 6 },
+                                    children: [
+                                      jsx('button', { type: 'button', className: BTN, 'data-action': 'spec-approve', style: ACCENT, onClick: () => void store.submitSpecDecision?.({ lane: selectedLane, repo_path: header.repo_path || '', spec_file: sf, decision: 'approve' }), children: 'Approve' }),
+                                      jsx('button', { type: 'button', className: BTN, 'data-action': 'spec-reject', onClick: () => void store.submitSpecDecision?.({ lane: selectedLane, repo_path: header.repo_path || '', spec_file: sf, decision: 'reject' }), children: 'Reject' })
+                                    ]
+                                  })
+                                : null
+                            ]
+                          }, idx)
+                        })
+                  ]
+                }),
+                // docs/ideas/ Funnel (highlighting preserved rejected / weak-evidence dead ends)
+                jsxs('div', {
+                  'data-slot': 'loops-ideas-funnel',
+                  style: { display: 'flex', flexDirection: 'column', gap: 6, padding: 12, borderRadius: 10, border: `1px solid ${C.border}` },
+                  children: [
+                    jsx('strong', { style: { fontSize: '0.82rem' }, children: `docs/ideas/ Funnel (${ideas.length})` }),
+                    !ideas.length
+                      ? jsx('div', { style: { fontSize: '0.75rem', color: C.muted }, children: 'No ideas recorded yet.' })
+                      : ideas.map((idItem, idx) => {
+                          const st = str(idItem.status || 'open').toLowerCase()
+                          const isDeadEnd = st === 'rejected' || st === 'weak-evidence'
+                          return jsxs('div', {
+                            'data-slot': 'idea-row',
+                            'data-dead-end': isDeadEnd ? 'true' : 'false',
+                            style: { display: 'flex', alignItems: 'center', gap: 8, fontSize: '0.78rem', opacity: isDeadEnd ? 0.85 : 1 },
+                            children: [
+                              jsx('span', {
+                                style: {
+                                  padding: '1px 6px',
+                                  borderRadius: 999,
+                                  border: `1px solid ${isDeadEnd ? '#f59e0b' : C.border}`,
+                                  color: isDeadEnd ? '#f59e0b' : C.muted,
+                                  fontSize: '0.65rem',
+                                  fontWeight: isDeadEnd ? 650 : 500
+                                },
+                                children: isDeadEnd ? `Preserved · ${st}` : st
+                              }),
+                              jsx('span', { style: { fontWeight: 550, flex: 1 }, children: str(idItem.title || idItem.file) }),
+                              idItem.priority ? jsx('span', { style: { fontSize: '0.68rem', color: C.muted }, children: str(idItem.priority) }) : null
+                            ]
+                          }, idx)
+                        })
+                  ]
+                })
+              ]
+            })
+          : null,
+
+        // Tab 4: Card Explorer (`explorer`)
+        selectedTab === 'explorer'
+          ? jsxs('div', {
+              'data-slot': 'loops-tab-explorer',
+              style: { display: 'flex', flexDirection: 'column', gap: 10 },
+              children: [
+                jsxs('div', {
+                  style: { display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 6 },
+                  children: [
+                    ...[
+                      { id: 'all', label: 'All' },
+                      { id: 'running', label: 'Running' },
+                      { id: 'ci', label: 'CI / Merge Queue' },
+                      { id: 'dep_gated', label: 'Dep-Gated' },
+                      { id: 'done', label: 'Done' }
+                    ].map(f =>
+                      jsx('button', {
+                        type: 'button',
+                        className: BTN,
+                        'data-explorer-status': f.id,
+                        'aria-pressed': explorerStatus === f.id ? 'true' : 'false',
+                        style: explorerStatus === f.id ? ACCENT : undefined,
+                        onClick: () => setExplorerStatus(f.id),
+                        children: f.label
+                      }, f.id)
+                    ),
+                    jsxs('select', {
+                      'data-slot': 'explorer-group-select',
+                      value: groupFilter || 'all',
+                      onChange: e => store.$explorerGroupFilter.set(e.target.value),
+                      style: { height: 26, borderRadius: 6, border: `1px solid ${C.border}`, background: 'var(--background, #18181b)', color: 'var(--foreground)', fontSize: '0.75rem' },
+                      children: [
+                        jsx('option', { value: 'all', children: 'All Milestones' }),
+                        ...groups.map(g => jsx('option', { value: str(g.name || g.id), children: str(g.name || g.id) }, str(g.name || g.id)))
+                      ]
+                    }),
+                    jsx('input', {
+                      type: 'search',
+                      'data-slot': 'explorer-search',
+                      value: explorerQuery,
+                      placeholder: 'Filter cards…',
+                      onChange: e => setExplorerQuery(e.target.value),
+                      style: { marginLeft: 'auto', width: 190, height: 26, padding: '0 8px', borderRadius: 6, border: `1px solid ${C.border}`, background: 'transparent', color: 'var(--foreground)', fontSize: '0.75rem' }
+                    })
+                  ]
+                }),
+                jsx('div', {
+                  'data-slot': 'explorer-card-list',
+                  style: { display: 'flex', flexDirection: 'column', gap: 6 },
+                  children: !filteredExplorerCards.length
+                    ? jsx('div', { style: { fontSize: '0.78rem', color: C.muted, padding: 12 }, children: 'No cards match the current filter.' })
+                    : filteredExplorerCards.map((c, idx) => {
+                        const cid = str(c.id || c.card_id || idx)
+                        const rc = Number(c.run_count ?? c.runs ?? 0) || 0
+                        const mr = Math.max(1, Number(c.max_runs ?? 5) || 5)
+                        const rpct = Math.min(100, Math.round((rc / mr) * 100))
+                        return jsxs('div', {
+                          'data-slot': 'explorer-card-row',
+                          style: { display: 'flex', alignItems: 'center', gap: 10, padding: '7px 10px', borderRadius: 8, border: `1px solid ${C.border}`, fontSize: '0.78rem' },
+                          children: [
+                            jsx('span', { style: { width: 7, height: 7, borderRadius: '50%', background: loopToneColor(c.status) } }),
+                            jsx('span', { style: { flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', fontWeight: 550 }, children: str(c.title || cid) }),
+                            c.group ? jsx('span', { style: { fontSize: '0.7rem', color: C.muted }, children: str(c.group) }) : null,
+                            jsxs('div', {
+                              'data-slot': 'card-runs-bar',
+                              style: { display: 'inline-flex', alignItems: 'center', gap: 5, fontSize: '0.7rem', color: C.muted, fontVariantNumeric: 'tabular-nums' },
+                              children: [
+                                jsx('span', { children: `Runs ${rc}/${mr}` }),
+                                jsx('div', {
+                                  style: { width: 42, height: 5, borderRadius: 999, background: 'color-mix(in srgb, var(--foreground) 12%, transparent)', overflow: 'hidden' },
+                                  children: jsx('div', { style: { width: `${rpct}%`, height: '100%', background: rpct >= 80 ? '#f59e0b' : '#3b82f6' } })
+                                })
+                              ]
+                            }),
+                            jsx('button', {
+                              type: 'button',
+                              className: BTN,
+                              onClick: () => void store.openCardWorkingSession?.({ cardId: cid, workerSessionId: c.worker_session_id || '' }),
+                              children: '↗'
+                            })
+                          ]
+                        }, cid)
+                      })
+                })
+              ]
+            })
+          : null
+      ]
+    })
+  }
+
+  // ── Portfolio View (`mode === 'portfolio'`) ──────────────────────────────
+  return jsxs('div', {
+    'data-slot': 'loops-page',
+    'data-mode': 'portfolio',
+    style: { display: 'flex', flexDirection: 'column', gap: 16, padding: '18px 22px 32px', height: '100%', overflow: 'auto' },
+    children: [
+      jsxs('div', {
+        style: { display: 'flex', alignItems: 'center', gap: 10 },
+        children: [
+          jsx('h1', { style: { margin: 0, fontSize: '1.05rem', fontWeight: 700 }, children: 'Repo & Campaign Loops' }),
+          jsx('span', { style: { fontSize: '0.75rem', color: C.muted }, children: `${loops.length} active` }),
+          jsx('button', {
+            type: 'button',
+            className: BTN,
+            'data-action': 'refresh-loops',
+            style: { marginLeft: 'auto' },
+            onClick: () => void store.fetchLoops?.(),
+            children: loopsLoading ? 'Refreshing…' : '↻ Refresh'
+          })
+        ]
+      }),
+      loopsError ? jsx('div', { style: { color: '#ef4444', fontSize: '0.78rem' }, children: loopsError }) : null,
+      jsxs('div', {
+        'data-slot': 'loops-portfolio',
+        style: { display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(270px, 1fr))', gap: 12 },
+        children: loops.length
+          ? loops.map(loop => {
+              const settled = Number(loop.settled ?? loop.done ?? 0) || 0
+              const total = Math.max(settled, Number(loop.total ?? loop.total_cards ?? 0) || 0)
+              const pct = Number.isFinite(Number(loop.pct)) ? Math.round(Number(loop.pct)) : (total > 0 ? Math.round((settled / total) * 100) : 0)
+              const running = Number(loop.running ?? loop.active_runs ?? 0) || 0
+              const maxR = Number(loop.max_concurrent_runs ?? 4) || 4
+              const missingLane = loop.lane_status === 'missing_lane'
+              return jsxs('button', {
+                type: 'button',
+                'data-slot': 'loop-portfolio-card',
+                'data-lane': loop.lane,
+                onClick: () => store.openLoopDetail?.(loop.lane, 'progress'),
+                style: {
+                  textAlign: 'left',
+                  padding: 14,
+                  borderRadius: 10,
+                  border: `1px solid ${missingLane ? '#f59e0b' : C.border}`,
+                  background: 'color-mix(in srgb, var(--foreground) 2%, transparent)',
+                  color: 'inherit',
+                  cursor: 'pointer',
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: 8
+                },
+                children: [
+                  jsxs('div', {
+                    style: { display: 'flex', alignItems: 'center', gap: 6 },
+                    children: [
+                      jsx('strong', { style: { fontSize: '0.9rem', flex: 1 }, children: str(loop.title || loop.repo_name || loop.lane) }),
+                      missingLane
+                        ? jsx('span', { 'data-slot': 'missing-lane-badge', style: { padding: '1px 6px', borderRadius: 999, border: '1px solid #f59e0b', color: '#f59e0b', fontSize: '0.65rem', fontWeight: 650 }, children: 'missing_lane' })
+                        : jsx('span', { style: { fontSize: '0.72rem', color: running > 0 ? '#22c55e' : C.muted, fontVariantNumeric: 'tabular-nums' }, children: `${running}/${maxR}↻` })
+                    ]
+                  }),
+                  jsx('div', {
+                    style: { height: 6, borderRadius: 999, background: 'color-mix(in srgb, var(--foreground) 10%, transparent)', overflow: 'hidden' },
+                    children: jsx('div', { style: { width: `${pct}%`, height: '100%', background: '#22c55e' } })
+                  }),
+                  jsxs('div', {
+                    style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', fontSize: '0.72rem', color: C.muted, fontVariantNumeric: 'tabular-nums' },
+                    children: [
+                      jsx('span', { children: `${settled}/${total} (${pct}%)` }),
+                      loop.next_gate ? jsx('span', { style: { color: '#f59e0b' }, children: `Next Gate: ${str(loop.next_gate.title || loop.next_gate)}` }) : null
+                    ]
+                  })
+                ]
+              }, loop.lane)
+            })
+          : [jsx('div', { style: { fontSize: '0.8125rem', color: C.muted }, children: 'No configured repo loops found yet.' }, 'empty')]
+      }),
+      unconfigured.length > 0
+        ? jsxs('div', {
+            'data-slot': 'loop-unconfigured-list',
+            style: { display: 'flex', flexDirection: 'column', gap: 8 },
+            children: [
+              jsx('h2', { style: { margin: 0, fontSize: '0.85rem', fontWeight: 650, color: C.muted }, children: 'Unconfigured Repos' }),
+              ...unconfigured.map((repo, idx) => {
+                const rp = str(repo.repo_path || repo.path || '')
+                return jsxs('div', {
+                  'data-slot': 'unconfigured-repo-row',
+                  style: { display: 'flex', alignItems: 'center', gap: 10, padding: '8px 12px', borderRadius: 8, border: `1px solid ${C.border}`, fontSize: '0.8rem' },
+                  children: [
+                    jsx('span', { style: { fontWeight: 600 }, children: str(repo.repo_name || repo.name || rp) }),
+                    jsx('span', { style: { fontSize: '0.72rem', color: C.muted, flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }, children: rp }),
+                    jsx('button', {
+                      type: 'button',
+                      className: BTN,
+                      'data-action': 'setup-repo-loop',
+                      onClick: () => store.openLoopSetup?.(rp),
+                      children: 'Set up Repo Loop →'
+                    })
+                  ]
+                }, idx)
+              })
+            ]
+          })
+        : null
     ]
   })
 }
@@ -5879,7 +8137,7 @@ export function TitlebarNavTabs({ store }) {
 export default {
   id: ID,
   name: 'Inbox',
-  description: 'Unified Attention Inbox + left-pane Inbox of work needing you.',
+  description: 'Unified Attention Inbox, Horizontal Mail Top-Drawer, and Repo & Campaign Loops.',
   register(ctx) {
     const store = createStore(ctx)
     if (typeof window !== 'undefined') window.__inbox = { store, refresh: store.refresh }
@@ -5887,8 +8145,11 @@ export default {
     ctx.onDispose?.(() => syncCalmSidebarStyle(false))
     syncInboxSelectionStyle(true)
     ctx.onDispose?.(() => syncInboxSelectionStyle(false))
+    const disposeProjectPills = syncProjectHeaderPills(store)
+    ctx.onDispose?.(disposeProjectPills)
     ctx.onDispose?.(() => store.dispose())
     void store.refresh()
+    void store.fetchLoops({ silent: true })
     const subscribe = typeof ctx.onEvent === 'function' ? ctx.onEvent : host?.onEvent
     const offChanged = typeof subscribe === 'function' ? subscribe(CHANGED_EVENT, store.onChanged) : null
     if (typeof offChanged === 'function') ctx.onDispose?.(offChanged)
@@ -5896,13 +8157,13 @@ export default {
     if (typeof offPanel === 'function') ctx.onDispose?.(offPanel)
     const offGateway = typeof subscribe === 'function' ? subscribe('*', store.onGatewayEvent) : null
     if (typeof offGateway === 'function') ctx.onDispose?.(offGateway)
-    pollWhileVisible(ctx, () => void store.refresh(), POLL_MS, () => void store.onShow())
+    pollWhileVisible(ctx, () => { void store.refresh(); void store.fetchLoops({ silent: true }) }, POLL_MS, () => { void store.onShow(); void store.fetchLoops({ silent: true }) })
     // Focusing a message (from any door) marks it read.
     const unsub = host.state.focusedStoredSessionId?.listen?.(sid => store.markRead(itemFor(store.$items.get(), sid)))
     if (unsub) ctx.onDispose?.(unsub)
     // ⌘⇧A: archive + next inbox message (fork core; older cores archive via core).
     ctx.registerArchiveHotkeyHandler?.(store.archiveHotkey)
-    // Sync route state + sidebar collapse/restore on hash navigation.
+    // Sync route state on hash navigation (never auto-collapsing the left Sessions sidebar).
     if (typeof window !== 'undefined') {
       const onHashChange = () => store.syncRouteState()
       if (typeof ctx.addEventListener === 'function') {
@@ -5933,16 +8194,44 @@ export default {
       })
     }
     ctx.register({ id: 'nav-tabs', area: TITLEBAR_CENTER_AREA, order: 5, render: () => jsx(TitlebarNavTabs, { store }) })
+    ctx.register({
+      id: 'needs-you-drawer',
+      area: PANES_AREA,
+      data: {
+        id: NEEDS_YOU_DRAWER_PANE_ID,
+        title: 'Needs You',
+        placement: 'main',
+        dock: { pane: 'workspace', pos: 'top', enforce: true },
+        height: '178px',
+        collapsible: true,
+        hideOnly: true
+      },
+      render: () => jsx(HorizontalMailDrawer, { store })
+    })
+    ctx.register({
+      id: 'project-inbox-row-marker',
+      area: SESSION_ROW_TRAILING_AREA,
+      order: 90,
+      render: props => jsx(ProjectInboxRowMarker, props)
+    })
     ctx.register({ id: 'section', area: SIDEBAR_SECTIONS_AREA, order: 5, render: () => jsx(Section, { store }) })
     ctx.register({ id: 'attention-page', area: ROUTES_AREA, data: { path: ATTENTION_PATH }, render: () => jsx(AttentionInboxPage, { store }) })
+    ctx.register({ id: 'loops-page', area: ROUTES_AREA, data: { path: LOOPS_PATH }, render: () => jsx(LoopsPage, { store }) })
     ctx.register({ id: 'nav', area: SIDEBAR_NAV_AREA, data: { path: ATTENTION_PATH, label: 'Attention', codicon: 'inbox' } })
+    ctx.register({ id: 'nav-loops', area: SIDEBAR_NAV_AREA, data: { path: LOOPS_PATH, label: 'Loops', codicon: 'sync' } })
     const openAttention = () => store.openInboxTab()
+    const openLoops = () => store.openLoopsPortfolio()
     const openSession = () => store.openSessionTab()
     const openBots = () => store.openBotsTab()
     ctx.register({
       id: 'open-attention',
       area: PALETTE_AREA,
       data: { id: 'inbox.openAttention', action: 'inbox.openAttention', title: 'Open Attention Inbox', label: 'Open Attention Inbox', handler: openAttention, onSelect: openAttention, run: openAttention }
+    })
+    ctx.register({
+      id: 'open-loops',
+      area: PALETTE_AREA,
+      data: { id: 'inbox.openLoops', action: 'inbox.openLoops', title: 'Open Repo & Campaign Loops', label: 'Open Repo & Campaign Loops', handler: openLoops, onSelect: openLoops, run: openLoops }
     })
     ctx.register({
       id: 'open-session-tab',
@@ -5960,6 +8249,11 @@ export default {
       data: { id: 'inbox.openAttention', label: 'Open Attention Inbox', defaultBinding: 'Mod+Shift+I', defaults: ['mod+shift+i'], category: 'navigation', handler: openAttention, run: openAttention }
     })
     ctx.register({
+      id: 'keybind-loops',
+      area: KEYBINDS_AREA,
+      data: { id: 'inbox.openLoops', label: 'Open Repo & Campaign Loops', defaultBinding: 'Mod+Shift+L', defaults: ['mod+shift+l'], category: 'navigation', handler: openLoops, run: openLoops }
+    })
+    ctx.register({
       id: 'keybind-session-tab',
       area: KEYBINDS_AREA,
       data: { id: 'inbox.openSessionTab', label: 'Switch to Session', defaults: [], category: 'navigation', handler: openSession, run: openSession }
@@ -5972,7 +8266,7 @@ export default {
     if (TRANSCRIPT_DIRECTIVE_AREA) {
       ctx.register({ id: 'social-card', area: TRANSCRIPT_DIRECTIVE_AREA, data: { name: 'social-card', render: props => jsx(LegacySocialCard, { ctx, ...props }) } })
     }
-    // Cold-boot default view: open Attention Inbox full-screen on the main window.
+    // Cold-boot default view: open Attention Inbox in the middle pane while keeping left Sessions sidebar open.
     if (!isAuxiliaryDesktopWindow() && typeof window !== 'undefined' && !window.__hermesInboxBootRouted) {
       window.__hermesInboxBootRouted = true
       const initialPath = currentHashPath()

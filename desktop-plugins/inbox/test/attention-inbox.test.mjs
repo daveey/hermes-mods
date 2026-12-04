@@ -2473,36 +2473,40 @@ test('streamlined Attention Inbox: single-row header hides 0-count filters, side
   store.dispose()
 })
 
-test('Inbox-first full-screen layout: cold boot routes to /attention, TitlebarNavTabs renders Inbox/Session/Bots, and sidebar collapses/restores cleanly', async () => {
+test('Horizontal Mail Top-Drawer layout: keeps left sidebar open, calm Titlebar pills, single-stage /attention, Seam #2 openWorkingSession, ProjectInboxRowMarker, and Loop Provenance', async () => {
   const prevWin = globalThis.window
   const prevDoc = globalThis.document
   const prevFocus = host.state.focusedStoredSessionId
   const prevPaneVis = host.paneVisibility
   const prevRevealPane = host.revealPane
+  const prevUndismissPane = host.undismissPane
   const prevNavigate = host.navigate
   const prevViewport = host.state.viewport
   const prevOpenSession = host.openSession
 
-  const sessionsVisAtom = {
-    _v: true,
-    get() { return this._v },
-    set(v) { this._v = v }
-  }
-  const botsVisAtom = {
-    _v: false,
-    get() { return this._v },
-    set(v) { this._v = v }
-  }
+  const sessionsVisAtom = { _v: true, get() { return this._v }, set(v) { this._v = v } }
+  const drawerVisAtom = { _v: true, get() { return this._v }, set(v) { this._v = v } }
   const navCalls = []
   const revealCalls = []
+  const undismissCalls = []
   const runActionCalls = []
   const openedSessions = []
+  const desktopApiCalls = []
   const listeners = new Map()
   const registrations = []
   const disposers = []
 
   const fakeWin = {
     location: { hash: '#/', search: '' },
+    hermesDesktop: {
+      api: async req => {
+        desktopApiCalls.push(req)
+        if (req.path === '/api/plugins/session-panel/open-working-session') {
+          return { ok: true, worker_session_id: `card_sess_${req.body.card_id}` }
+        }
+        return { ok: true }
+      }
+    },
     addEventListener(type, fn) {
       if (!listeners.has(type)) listeners.set(type, [])
       listeners.get(type).push(fn)
@@ -2524,16 +2528,17 @@ test('Inbox-first full-screen layout: cold boot routes to /attention, TitlebarNa
     globalThis.document = { hidden: false, documentElement: { dataset: {} } }
     host.state.focusedStoredSessionId = { get: () => null, listen: () => () => {} }
     host.state.viewport = { get: () => ({ width: 1440, height: 900, narrow: false }) }
-    host.paneVisibility = id => (id === 'sessions' ? sessionsVisAtom : id === 'hermes-bots:pane' ? botsVisAtom : null)
+    host.paneVisibility = id => (
+      id === 'sessions' ? sessionsVisAtom : id === m.NEEDS_YOU_DRAWER_PANE_ID ? drawerVisAtom : null
+    )
     host.revealPane = id => {
       revealCalls.push(id)
-      if (id === 'sessions') {
-        sessionsVisAtom.set(true)
-        botsVisAtom.set(false)
-      } else if (id === 'hermes-bots:pane') {
-        sessionsVisAtom.set(false)
-        botsVisAtom.set(true)
-      }
+      if (id === 'sessions') sessionsVisAtom.set(true)
+      if (id === m.NEEDS_YOU_DRAWER_PANE_ID) drawerVisAtom.set(true)
+    }
+    host.undismissPane = id => {
+      undismissCalls.push(id)
+      if (id === m.NEEDS_YOU_DRAWER_PANE_ID) drawerVisAtom.set(true)
     }
     host.navigate = p => {
       navCalls.push(p)
@@ -2544,24 +2549,45 @@ test('Inbox-first full-screen layout: cold boot routes to /attention, TitlebarNa
       emitHash(`#/${sid}`)
     }
 
-    let toggleReady = false
     const ctx = {
       storage: { get: (_k, f) => f, set() {} },
-      rest: async () => ({
-        items: [],
-        asks: [
-          {
-            ask_id: 'ask-nav-1',
-            card_id: 'c_nav_1',
-            session_id: 'sess-worker-1',
-            ask_kind: 'decision',
-            title: 'Deploy canary?',
-            choices: [{ id: 'ship', label: 'Ship', recommended: true }]
+      rest: async path => {
+        if (path === '/loops') {
+          return {
+            available: true,
+            cp_available: true,
+            loops: [{ lane: 'babybear', repo_name: 'babybear', settled: 41, total: 100, pct: 41, running: 12, max_concurrent_runs: 16 }],
+            unconfigured_repos: []
           }
-        ],
-        asks_ok: true,
-        social_sessions: []
-      }),
+        }
+        return {
+          items: [],
+          asks: [
+            {
+              ask_id: 'ask-nav-1',
+              card_id: 'c_nav_1',
+              session_id: 'project_inbox_babybear',
+              lane: 'babybear',
+              waterfall_tier: 'T2',
+              fanout: 7,
+              spec_sections: [{ heading: 'Goal', text: 'Unblock GPU lane' }],
+              ask_kind: 'decision',
+              title: 'Deploy canary?',
+              choices: [{ id: 'ship', label: 'Ship', recommended: true }]
+            },
+            {
+              ask_id: 'ask-nav-2',
+              card_id: 'c_nav_2',
+              session_id: 'sess-worker-2',
+              ask_kind: 'decision',
+              title: 'Approve migration?',
+              choices: [{ id: 'yes', label: 'Approve', recommended: true }]
+            }
+          ],
+          asks_ok: true,
+          social_sessions: []
+        }
+      },
       setInterval() {},
       register: r => registrations.push(r),
       onDispose: fn => disposers.push(fn),
@@ -2571,99 +2597,108 @@ test('Inbox-first full-screen layout: cold boot routes to /attention, TitlebarNa
       },
       runAction: id => {
         runActionCalls.push(id)
-        if (id === 'view.toggleSidebar') {
-          if (!toggleReady) return { ok: false, reason: 'unavailable' }
-          const next = !(sessionsVisAtom.get() || botsVisAtom.get())
-          sessionsVisAtom.set(next)
-          botsVisAtom.set(false)
-          return { ok: true }
-        }
-        if (id === 'session.new') {
-          host.navigate('/')
-          return { ok: true }
-        }
         return { ok: true }
       }
     }
 
-    // 1. Cold boot navigates '#/' -> '/attention' once and registers TitlebarNavTabs in titleBar.center
+    // 1. Cold boot navigates '#/' -> '/attention' while keeping left Sessions sidebar OPEN (never calls view.toggleSidebar)
     m.default.register(ctx)
-    await sleep(5)
+    await sleep(10)
     assert.deepEqual(navCalls, ['/attention'])
-    const navTabReg = registrations.find(r => r.id === 'nav-tabs')
-    assert.ok(navTabReg, 'registers TitlebarNavTabs')
-    assert.equal(navTabReg.area, 'titleBar.center')
-    assert.ok(registrations.some(r => r.id === 'open-session-tab' && r.area === 'palette'))
-    assert.ok(registrations.some(r => r.id === 'open-bots-tab' && r.area === 'palette'))
+    assert.equal(sessionsVisAtom.get(), true, 'left Sessions sidebar stays open on cold boot')
+    assert.equal(runActionCalls.includes('view.toggleSidebar'), false, 'never auto-collapses left sidebar')
 
-    // Retries view.toggleSidebar when initially unavailable on cold boot, then collapses sidebar
-    toggleReady = true
-    await sleep(80)
-    assert.equal(sessionsVisAtom.get(), false, 'sidebar collapsed once toggleSidebar became available')
-    assert.ok(runActionCalls.filter(x => x === 'view.toggleSidebar').length >= 2)
+    // Registrations: horizontal top drawer, /loops single-segment route, sessionRow.trailing marker
+    const drawerReg = registrations.find(r => r.id === 'needs-you-drawer' && r.area === 'panes')
+    assert.ok(drawerReg, 'registers inbox:needs-you-drawer in panes area')
+    assert.deepEqual(drawerReg.data.dock, { pane: 'workspace', pos: 'top', enforce: true })
+    assert.equal(drawerReg.data.height, '178px')
+    assert.equal(drawerReg.data.collapsible, true)
+    assert.equal(drawerReg.data.hideOnly, true)
+
+    const loopsRouteReg = registrations.find(r => r.id === 'loops-page' && r.area === 'routes')
+    assert.ok(loopsRouteReg && loopsRouteReg.data.path === '/loops', 'registers exact single-segment /loops route')
+
+    const rowMarkerReg = registrations.find(r => r.id === 'project-inbox-row-marker' && r.area === 'sessionRow.trailing')
+    assert.ok(rowMarkerReg, 'registers ProjectInboxRowMarker in sessionRow.trailing')
+    const synthMarker = render(rowMarkerReg.render({ sessionId: 'project_inbox_babybear' }))
+    assert.equal(synthMarker.props['data-project-inbox-row'], 'project_inbox_babybear')
+    assert.equal(render(rowMarkerReg.render({ sessionId: 'sess-normal-1' })), null)
+    assert.ok(m.CALM_SIDEBAR_CSS.includes('data-project-inbox-row'), 'CALM_SIDEBAR_CSS hides synthetic project_inbox rows')
 
     const store = fakeWin.__inbox.store
     await store.refresh()
+    await store.fetchLoops()
 
-    // 2. TitlebarNavTabs renders Inbox (with badge 1), Session, Bots, and +
-    const tabsOnInbox = render(navTabReg.render())
-    const tabBtns = slot(tabsOnInbox, 'inbox-nav-tab')
-    assert.deepEqual(tabBtns.map(b => b.props['data-tab']), ['inbox', 'session', 'bots'])
-    assert.equal(tabBtns[0].props['aria-pressed'], 'true')
-    assert.equal(tabBtns[1].props['aria-pressed'], 'false')
-    assert.equal(tabBtns[2].props['aria-pressed'], 'false')
-    assert.equal(text(slot(tabsOnInbox, 'inbox-nav-badge')[0]), '1')
+    // 2. Calm Titlebar renders Needs You toggle pill [2] + Loops pill [12↻] (NO Session/Bots tabs, NO duplicate + button)
+    const navTabReg = registrations.find(r => r.id === 'nav-tabs' && r.area === 'titleBar.center')
+    assert.ok(navTabReg)
+    const barTree = render(navTabReg.render())
+    assert.equal(slot(barTree, 'inbox-nav-tab').length, 0, 'legacy 3-tab switcher removed')
+    assert.equal(slot(barTree, 'inbox-nav-new').length, 0, 'duplicate + button removed')
+    const togglePill = slot(barTree, 'needs-you-toggle-pill')[0]
+    assert.ok(togglePill, 'renders Needs You toggle pill')
+    assert.equal(togglePill.props['aria-pressed'], 'true')
+    assert.equal(text(slot(barTree, 'inbox-nav-badge')[0]), '2')
+    const loopsPill = slot(barTree, 'loops-nav-pill')[0]
+    assert.ok(loopsPill, 'renders Loops pill')
+    assert.equal(text(slot(barTree, 'loops-nav-badge')[0]), '12↻')
 
-    // 3. AttentionCardDetail shows Open in Session ↗ button which opens the session and restores sidebar
-    const pageTree = render(m.AttentionInboxPage({ store }))
-    const openInSessBtn = all(pageTree, n => n.type === 'button' && n.props?.['data-action'] === 'open-in-session')[0]
-    assert.ok(openInSessBtn, 'card header renders Open in Session button')
-    openInSessBtn.props.onClick()
-    await sleep(5)
-    assert.deepEqual(openedSessions, ['sess-worker-1'])
-    assert.equal(sessionsVisAtom.get(), true, 'opening a session from Inbox restores sessions sidebar')
-
-    const tabsOnSession = render(navTabReg.render())
-    assert.equal(slot(tabsOnSession, 'inbox-nav-tab')[1].props['aria-pressed'], 'true', 'Session tab becomes active')
-
-    // 4. Switching to Bots reveals hermes-bots:pane and marks Bots tab active; switching back restores Session route
-    slot(tabsOnSession, 'inbox-nav-tab')[2].props.onClick()
-    assert.equal(revealCalls.at(-1), 'hermes-bots:pane')
-    assert.equal(botsVisAtom.get(), true)
-    assert.equal(fakeWin.location.hash, '#/')
-    const tabsOnBots = render(navTabReg.render())
-    assert.equal(slot(tabsOnBots, 'inbox-nav-tab')[2].props['aria-pressed'], 'true', 'Bots tab becomes active')
-
-    emitHash('#/bot-chat-1')
-    slot(render(navTabReg.render()), 'inbox-nav-tab')[1].props.onClick()
-    assert.equal(fakeWin.location.hash, '#/sess-worker-1', 'Session tab restores remembered session route from Bots')
-    assert.equal(sessionsVisAtom.get(), true)
-    slot(render(navTabReg.render()), 'inbox-nav-tab')[2].props.onClick()
-    assert.equal(fakeWin.location.hash, '#/bot-chat-1', 'Bots tab remembers its own route')
-
-    // 5. Switching back to Inbox collapses sidebar again; Inbox Zero offers Browse Sessions
-    slot(tabsOnBots, 'inbox-nav-tab')[0].props.onClick()
+    // 3. HorizontalMailDrawer renders rows, filter pills, j/k nav, and clicking a row navigates to /attention
+    const drawerTree = render(drawerReg.render())
+    const mailRows = slot(drawerTree, 'horizontal-mail-row')
+    assert.equal(mailRows.length, 2)
+    assert.match(text(mailRows[0]), /Unblocks 7/)
+    mailRows[1].props.onClick()
+    assert.equal(store.$selectedUid.get(), store.$attention.get()[1].uid)
     assert.equal(fakeWin.location.hash, '#/attention')
-    assert.equal(sessionsVisAtom.get(), false)
-    assert.equal(botsVisAtom.get(), false)
 
-    store.$asks.set([])
-    const emptyTree = render(m.AttentionInboxPage({ store }))
-    const browseBtn = all(emptyTree, n => n.type === 'button' && n.props?.['data-action'] === 'browse-sessions')[0]
-    assert.ok(browseBtn, 'Inbox Zero offers Browse Sessions button')
-    browseBtn.props.onClick()
-    assert.equal(fakeWin.location.hash, '#/sess-worker-1', 'Session tab restores remembered session route')
-    assert.equal(sessionsVisAtom.get(), true)
+    // j/k keyboard navigation inside HorizontalMailDrawer
+    let prevented = false
+    drawerTree.props.onKeyDown({ key: 'k', preventDefault() { prevented = true } })
+    assert.equal(prevented, true)
+    assert.equal(store.$selectedUid.get(), store.$attention.get()[0].uid)
 
-    // 6. + New Session button reveals sessions and runs session.new
-    slot(render(navTabReg.render()), 'inbox-nav-tab')[0].props.onClick()
-    const newBtn = slot(render(navTabReg.render()), 'inbox-nav-new')[0]
-    newBtn.props.onClick()
-    assert.ok(runActionCalls.includes('session.new'))
-    assert.equal(fakeWin.location.hash, '#/')
-    assert.equal(sessionsVisAtom.get(), true)
+    // 4. Single-stage /attention when top drawer is open (no redundant left attention-queue) + Loop Provenance banner
+    const singleStageTree = render(m.AttentionInboxPage({ store }))
+    assert.equal(slot(singleStageTree, 'attention-single-stage').length, 1, 'renders single-stage when drawer is open')
+    assert.equal(slot(singleStageTree, 'attention-queue').length, 0, 'omits redundant left queue column when drawer is open')
+    const provBanner = slot(singleStageTree, 'attention-loop-provenance')[0]
+    assert.ok(provBanner, 'renders Campaign & Loop Provenance banner for loop-backed card')
+    assert.match(text(provBanner), /↻ babybear loop/)
+    assert.match(text(provBanner), /Waterfall T2/)
+    assert.match(text(provBanner), /unblocks 7/)
 
-    // 7. Auxiliary windows (?win=hud) and Portal shell do not hijack route or render classic tabs
+    // 5. Seam #2 Fix: Open in Session calls POST /api/plugins/session-panel/open-working-session and opens materialized card_sess_<card_id>
+    const openInSessBtn = all(singleStageTree, n => n.type === 'button' && n.props?.['data-action'] === 'open-in-session')[0]
+    assert.ok(openInSessBtn)
+    await openInSessBtn.props.onClick()
+    await sleep(5)
+    assert.equal(desktopApiCalls.length, 1)
+    assert.equal(desktopApiCalls[0].path, '/api/plugins/session-panel/open-working-session')
+    assert.equal(desktopApiCalls[0].body.card_id, 'c_nav_1')
+    assert.deepEqual(openedSessions, ['card_sess_c_nav_1'])
+
+    // 6. Collapsing the drawer via Titlebar toggle falls /attention back to classic split view; clicking again reveals drawer
+    togglePill.props.onClick()
+    assert.equal(store.$drawerCollapsed.get(), true)
+    const collapsedDrawerTree = render(drawerReg.render())
+    assert.equal(collapsedDrawerTree.props['data-collapsed'], 'true')
+    const splitFallbackTree = render(m.AttentionInboxPage({ store }))
+    assert.equal(slot(splitFallbackTree, 'attention-split-view').length, 1, 'falls back to split view when drawer collapsed')
+    assert.equal(slot(splitFallbackTree, 'attention-queue').length, 1)
+
+    render(navTabReg.render()).props.children[0].props.onClick()
+    assert.equal(store.$drawerCollapsed.get(), false)
+    assert.ok(undismissCalls.includes(m.NEEDS_YOU_DRAWER_PANE_ID))
+    assert.ok(revealCalls.includes(m.NEEDS_YOU_DRAWER_PANE_ID))
+
+    // 7. Clicking Loops pill navigates to /loops portfolio
+    loopsPill.props.onClick()
+    assert.equal(fakeWin.location.hash, '#/loops')
+    assert.equal(store.$loopsMode.get(), 'portfolio')
+
+    // 8. Auxiliary windows (?win=hud) and Portal shell skip boot redirect / hide TitlebarNavTabs
     fakeWin.location.search = '?win=hud'
     fakeWin.location.hash = '#/'
     delete fakeWin.__hermesInboxBootRouted
@@ -2679,6 +2714,7 @@ test('Inbox-first full-screen layout: cold boot routes to /attention, TitlebarNa
     host.state.focusedStoredSessionId = prevFocus
     host.paneVisibility = prevPaneVis
     host.revealPane = prevRevealPane
+    host.undismissPane = prevUndismissPane
     host.navigate = prevNavigate
     host.state.viewport = prevViewport
     host.openSession = prevOpenSession

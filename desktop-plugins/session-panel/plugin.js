@@ -1172,7 +1172,45 @@ function ResolveNoteBox({ resolving, onResolve }) {
   })
 }
 
-export function renderModel(model, { onChoose, onReply, onRetry, onAction, onResolve, onResolveBatch, panelHealth = null, expandedKeys = null, onToggleExpand = null, resolvingKeys = null, filterMode = 'all', onFilterChange = null, decisionStatus = () => null, onCheck, collapsed = false, onToggle, now = Date.now() / 1000, vouched = null, currentSession = null, companion = null } = {}) {
+export function detectSessionLane(model, currentSession = null) {
+  const fromHeader = str(model?.header?.lane).trim()
+  if (fromHeader) return fromHeader
+  for (const [section] of MODEL_SECTIONS) {
+    const rows = model?.sections?.[section]
+    if (!Array.isArray(rows)) continue
+    for (const row of rows) {
+      const lane = str(row?.lane || row?.metadata?.lane || row?.context?.lane).trim()
+      if (lane) return lane
+    }
+  }
+  const sid = str(currentSession || model?.session_id || '').trim()
+  if (sid.startsWith('project_inbox_')) return sid.slice('project_inbox_'.length)
+  return ''
+}
+
+export async function submitSessionIdea({ lane = '', title = '', priority = 'P2' } = {}, panel = panelRoute()) {
+  const cleanTitle = str(title).trim()
+  if (!cleanTitle) return false
+  const bridge = typeof window !== 'undefined' ? window.hermesDesktop?.api : null
+  if (typeof bridge !== 'function') return false
+  try {
+    await bridge({
+      path: '/api/plugins/inbox/loops/idea',
+      connectionId: panel?.connectionId,
+      profile: str(panel?.profile || 'default'),
+      method: 'POST',
+      timeoutMs: 15_000,
+      body: { lane: str(lane).trim() || undefined, title: cleanTitle, priority }
+    })
+    host.notify?.({ kind: 'info', message: `Idea recorded${lane ? ` for ${lane}` : ''}.` })
+    return true
+  } catch (e) {
+    host.notify?.({ kind: 'error', message: `Couldn’t record idea: ${e?.message || e}` })
+    return false
+  }
+}
+
+export function renderModel(model, { onChoose, onReply, onRetry, onAction, onResolve, onResolveBatch, onOpenLoop = null, onAddIdea = null, panelHealth = null, expandedKeys = null, onToggleExpand = null, resolvingKeys = null, filterMode = 'all', onFilterChange = null, decisionStatus = () => null, onCheck, collapsed = false, onToggle, now = Date.now() / 1000, vouched = null, currentSession = null, companion = null } = {}) {
   if (!validModel(model)) return companionFrame(companion)
   model = expireNativeWaits(expireDiagnostics(model, now), now, vouched)
   // Spec: hidden when there is neither open work nor finished history.
@@ -1722,6 +1760,37 @@ export function renderModel(model, { onChoose, onReply, onRetry, onAction, onRes
           ws.moreCount > 0 && jsx('span', { 'data-wait-summary-more': '', title: ws.moreTitle, style: { ...muted, fontSize: 10.5, border: '1px solid var(--border)', borderRadius: 4, padding: '0 4px', whiteSpace: 'nowrap' }, children: `+${ws.moreCount} more` })
         ] })
       })(),
+      (() => {
+        const lane = detectSessionLane(model, currentSession)
+        if (!lane && !onAddIdea) return null
+        return jsxs('span', {
+          'data-session-loop-controls': '',
+          style: { display: 'inline-flex', alignItems: 'center', gap: 5 },
+          children: [
+            lane && onOpenLoop
+              ? jsx('button', {
+                  type: 'button',
+                  'data-action': 'open-loop-from-panel',
+                  'data-lane': lane,
+                  title: `Inspect ${lane} Repo Loop`,
+                  onClick: e => { e.stopPropagation(); onOpenLoop(lane) },
+                  style: { ...ghostBtn, fontSize: 11, padding: '1px 6px', height: 18, borderRadius: 999, cursor: 'pointer', color: ACCENT_TEXT },
+                  children: `↻ ${lane}`
+                })
+              : null,
+            onAddIdea
+              ? jsx('button', {
+                  type: 'button',
+                  'data-action': 'add-loop-idea',
+                  title: lane ? `Add idea to ${lane} loop` : 'Add idea to repo loop',
+                  onClick: e => { e.stopPropagation(); onAddIdea(lane) },
+                  style: { ...ghostBtn, fontSize: 11, padding: '1px 6px', height: 18, borderRadius: 999, cursor: 'pointer' },
+                  children: '+ Idea'
+                })
+              : null
+          ]
+        })
+      })(),
       jsx('span', { 'data-panel-freshness': '', title: dated ? `Source snapshot ${ageText} old` : 'Source snapshot age unavailable', style: { ...muted, marginLeft: 'auto', fontSize: 11, opacity: dated && freshness.age < 60 && !freshness.stale ? 0.45 : 1, color: freshness.stale ? SECTION_COLOR.waiting : muted.color }, children: dated ? `data ${Math.floor(freshness.age / 60)}m old` : 'data age unknown' }),
       // Header counts are numbered card squares (the Desktop's shared look); the section words are the tooltip.
       ...model.header.pips.map((pip, i) => jsx('span', { 'data-model-pip': pip.section, 'data-pip-category': pipCategory(pip), title: `${pip.count} ${pip.label}`, 'aria-label': `${pip.count} ${pip.label}`,
@@ -2186,6 +2255,7 @@ export function Panel() {
   const [expandedKeys, setExpandedKeys] = useState(() => new Set())
   const [resolvingKeys, setResolvingKeys] = useState(() => new Set())
   const [filterMode, setFilterMode] = useState('all')
+  const [ideaPrompt, setIdeaPrompt] = useState(null) // { lane, value, submitting } | null
   useValue(host.state.focusedStoredSessionId)
   useValue(host.state.focusedSessionOwner || host.state.connectionId)
   useValue(host.state.connectionId)
@@ -2268,6 +2338,16 @@ export function Panel() {
         if (outcome === 'submitted') markResolving(entries.map(e => e.row.key))
       })
     },
+    onOpenLoop: lane => {
+      if (typeof window !== 'undefined' && window.__inbox?.store?.openLoopDetail) {
+        window.__inbox.store.openLoopDetail(lane, 'progress')
+      } else {
+        host.navigate?.('/loops')
+      }
+    },
+    onAddIdea: lane => {
+      setIdeaPrompt(prev => (prev ? null : { lane: str(lane), value: '', submitting: false }))
+    },
     onToggle: () => { writeCollapsed(scope, collapsed ? null : attentionKeys(model)); tick(v => v + 1) },
     onChoose: (row, option) => void chooseModelOption(row, option, route),
     onReply: (row, text) => void replyToAuroraAsk(row, text, route),
@@ -2340,9 +2420,53 @@ export function Panel() {
       void openTaskChip({ id: t.id, kind: 'kanban', gatewayId: t.gateway, profile: t.profile, board: t.board, connectionId })
     }
   })
-  return jsxs('div', {children: [panel, process?.scope === scope && jsx(ProcessView, {
-    target: process.target, route: process.route, onClose: () => setProcess(null)
-  })]})
+  return jsxs('div', {children: [
+    panel,
+    ideaPrompt && jsxs('div', {
+      'data-session-idea-bar': '',
+      style: { display: 'flex', alignItems: 'center', gap: 6, padding: '6px 12px', borderBottom: '1px solid var(--border)', fontSize: 12 },
+      children: [
+        jsx('input', {
+          type: 'text',
+          'data-session-idea-input': '',
+          value: ideaPrompt.value,
+          placeholder: ideaPrompt.lane ? `Idea for ${ideaPrompt.lane}…` : 'Record loop idea…',
+          onChange: e => setIdeaPrompt(p => (p ? { ...p, value: e.target.value } : p)),
+          onKeyDown: e => {
+            if (e.key === 'Escape') { setIdeaPrompt(null); return }
+            if (e.key === 'Enter' && ideaPrompt.value.trim() && !ideaPrompt.submitting) {
+              setIdeaPrompt(p => (p ? { ...p, submitting: true } : p))
+              void submitSessionIdea({ lane: ideaPrompt.lane, title: ideaPrompt.value }, route).then(ok => {
+                setIdeaPrompt(ok ? null : p => (p ? { ...p, submitting: false } : p))
+              })
+            }
+          },
+          style: { flex: 1, height: 24, padding: '0 8px', borderRadius: 5, border: '1px solid var(--border)', background: 'transparent', color: 'var(--foreground)', fontSize: 12 }
+        }),
+        jsx('button', {
+          type: 'button',
+          disabled: ideaPrompt.submitting || !ideaPrompt.value.trim(),
+          onClick: () => {
+            setIdeaPrompt(p => (p ? { ...p, submitting: true } : p))
+            void submitSessionIdea({ lane: ideaPrompt.lane, title: ideaPrompt.value }, route).then(ok => {
+              setIdeaPrompt(ok ? null : p => (p ? { ...p, submitting: false } : p))
+            })
+          },
+          style: { ...ghostBtn, fontSize: 11.5, padding: '2px 8px', cursor: 'pointer', color: ACCENT_TEXT },
+          children: ideaPrompt.submitting ? 'Saving…' : 'Save'
+        }),
+        jsx('button', {
+          type: 'button',
+          onClick: () => setIdeaPrompt(null),
+          style: { ...ghostBtn, fontSize: 11.5, padding: '2px 6px', cursor: 'pointer' },
+          children: '×'
+        })
+      ]
+    }),
+    process?.scope === scope && jsx(ProcessView, {
+      target: process.target, route: process.route, onClose: () => setProcess(null)
+    })
+  ]})
 }
 
 export default {

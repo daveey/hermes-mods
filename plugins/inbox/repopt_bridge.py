@@ -1,0 +1,848 @@
+"""Bridge between Hermes Inbox dashboard API, repoptimizer, and Aurora Control Plane.
+
+Provides:
+- Dynamic loading of `repoptimizer` (no hard packaging dependency on core).
+- Thread-safe 10s TTL caching for unified loop lists and RepoLoopView v2 payloads.
+- Safe repo discovery, bootstrap preview/apply, idea creation, doctor runs,
+  proposed-spec approval/rejection, lane governor updates, and best-effort
+  Inbox-to-Aurora card discussion comment mirroring.
+
+Zero unconditional `import yaml` or removed core module imports (complies with
+`tests/test_core_api_boundary.py`).
+"""
+from __future__ import annotations
+
+from datetime import date
+import importlib
+import importlib.util
+import logging
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import threading
+import time
+from types import SimpleNamespace
+from typing import Any, Optional
+import urllib.parse
+import uuid
+
+log = logging.getLogger("inbox.repopt_bridge")
+
+_TTL_S = 10.0
+_AURORA_CP_PATH = Path(__file__).resolve().parents[1] / "aurora_cp.py"
+
+_HELPER_LOCK = threading.Lock()
+_HELPER_CACHE: dict[str, tuple[tuple[int, int], Any]] = {}
+
+_REPOPT_LOCK = threading.Lock()
+
+_CACHE_LOCK = threading.Lock()
+_LIST_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
+_VIEW_CACHE: dict[tuple[str, str, Optional[str]], tuple[float, dict[str, Any]]] = {}
+
+
+def _load_helper_vars(path: Path | str) -> dict[str, Any]:
+    """Load a sibling helper file without touching `sys.argv`."""
+    fspath = os.fspath(path)
+    name = "_hermes_helper_%s_%s" % (os.path.splitext(os.path.basename(fspath))[0], uuid.uuid4().hex)
+    spec = importlib.util.spec_from_file_location(name, fspath)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"cannot load helper {fspath}")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    try:
+        spec.loader.exec_module(module)
+    finally:
+        sys.modules.pop(name, None)
+    return vars(module)
+
+
+def _aurora_cp():
+    key = str(_AURORA_CP_PATH)
+    with _HELPER_LOCK:
+        st = _AURORA_CP_PATH.stat()
+        stamp = (st.st_mtime_ns, st.st_size)
+        hit = _HELPER_CACHE.get(key)
+        if hit is not None and hit[0] == stamp:
+            return hit[1]
+        mod = SimpleNamespace(**_load_helper_vars(_AURORA_CP_PATH))
+        _HELPER_CACHE[key] = (stamp, mod)
+        return mod
+
+
+def _has_repopt_submodules(mod: Any) -> bool:
+    if mod is None:
+        return False
+    try:
+        lv = getattr(mod, "loop_view", None) or importlib.import_module("repoptimizer.loop_view")
+        tl = getattr(mod, "telemetry", None) or importlib.import_module("repoptimizer.telemetry")
+        return hasattr(lv, "build_unified_view") and hasattr(tl, "collect_snapshot")
+    except Exception:
+        return False
+
+
+def _load_repoptimizer():
+    """Dynamically load `repoptimizer` from sys.path or known local source checkouts."""
+    with _REPOPT_LOCK:
+        try:
+            import repoptimizer as existing  # type: ignore[import-not-found]
+            if _has_repopt_submodules(existing):
+                return existing
+        except Exception:
+            pass
+
+        candidates = [
+            os.environ.get("REPOPT_SRC"),
+            str(Path.home() / "code" / "repoptimizer" / "src"),
+            "/home/ubuntu/code/repoptimizer/src",
+            "/Users/daveey/code/repoptimizer/src",
+        ]
+        seen: set[str] = set()
+        for raw in candidates:
+            if not raw:
+                continue
+            src_str = str(Path(raw).expanduser())
+            if src_str in seen:
+                continue
+            seen.add(src_str)
+            pkg_dir = Path(src_str) / "repoptimizer"
+            init_py = pkg_dir / "__init__.py"
+            if not init_py.is_file():
+                continue
+            spec = importlib.util.spec_from_file_location(
+                "repoptimizer",
+                str(init_py),
+                submodule_search_locations=[str(pkg_dir)],
+            )
+            if spec is None or spec.loader is None:
+                continue
+            mod = importlib.util.module_from_spec(spec)
+            prev = sys.modules.get("repoptimizer")
+            sys.modules["repoptimizer"] = mod
+            try:
+                spec.loader.exec_module(mod)
+                if _has_repopt_submodules(mod):
+                    return mod
+            except Exception:
+                log.debug("repopt_bridge: failed loading repoptimizer from %s", init_py, exc_info=True)
+            if prev is None:
+                sys.modules.pop("repoptimizer", None)
+            else:
+                sys.modules["repoptimizer"] = prev
+        return None
+
+
+def _code_root() -> Path:
+    return Path.home() / "code"
+
+
+def _cp_config(hermes_home: Path) -> Optional[tuple[str, str]]:
+    cp = _aurora_cp()
+    home = Path(hermes_home).expanduser()
+    cfg = cp.config(home)
+    if cfg is not None:
+        return cfg
+    if home.parent.name == "profiles":
+        return cp.config(home.parent.parent)
+    return None
+
+
+def _cp_getter(base_url: str, token: str):
+    cp = _aurora_cp()
+
+    def _get(path: str, params: Optional[dict[str, Any]] = None) -> dict[str, Any]:
+        return cp.get(base_url, token, path, params=params, timeout=8.0)
+
+    return _get
+
+
+def _cp_request(
+    base_url: str,
+    token: str,
+    method: str,
+    path: str,
+    *,
+    params: Optional[dict[str, Any]] = None,
+    body: Any = None,
+    timeout: float = 8.0,
+) -> dict[str, Any]:
+    cp = _aurora_cp()
+    return cp.request_json(base_url, token, method, path, params=params, body=body, timeout=timeout)
+
+
+def invalidate_cache(lane: Optional[str] = None) -> None:
+    """Clear TTL cache entries (all entries if `lane` is None, else list + matching lane views)."""
+    with _CACHE_LOCK:
+        _LIST_CACHE.clear()
+        if lane is None:
+            _VIEW_CACHE.clear()
+        else:
+            for k in [k for k in _VIEW_CACHE if k[1] == lane]:
+                _VIEW_CACHE.pop(k, None)
+
+
+def _lane_summary(ln: Optional[dict[str, Any]]) -> dict[str, Any]:
+    if not isinstance(ln, dict):
+        return {
+            "status": "missing_lane",
+            "running": 0,
+            "ready": 0,
+            "blocked": 0,
+            "max_concurrent_runs": None,
+            "paused": False,
+            "settled": 0,
+            "total": 0,
+            "settled_pct": 0.0,
+            "in_ci_mq": 0,
+            "closed_today": 0,
+            "next_gate": None,
+            "title": None,
+        }
+    counts = ln.get("counts") if isinstance(ln.get("counts"), dict) else {}
+
+    def _int_field(*keys: str, default: int = 0) -> int:
+        for k in keys:
+            v = ln.get(k)
+            if v is None:
+                v = counts.get(k)
+            if v is not None:
+                try:
+                    return int(v)
+                except (TypeError, ValueError):
+                    continue
+        return default
+
+    running = _int_field("running")
+    ready = _int_field("ready")
+    blocked = _int_field("blocked")
+    in_ci_mq = _int_field("in_ci_mq", "ci_mq", "review")
+    settled = _int_field("settled", "done")
+    total = _int_field("total", default=running + ready + blocked + in_ci_mq + settled)
+    if ln.get("settled_pct") is not None:
+        try:
+            settled_pct = round(float(ln["settled_pct"]), 1)
+        except (TypeError, ValueError):
+            settled_pct = round((settled / total) * 100.0, 1) if total > 0 else 0.0
+    else:
+        settled_pct = round((settled / total) * 100.0, 1) if total > 0 else 0.0
+    closed_today = _int_field("closed_today", "done_24h")
+    paused = bool(ln.get("paused"))
+    return {
+        "status": "paused" if paused else "active",
+        "running": running,
+        "ready": ready,
+        "blocked": blocked,
+        "max_concurrent_runs": ln.get("max_concurrent_runs"),
+        "paused": paused,
+        "settled": settled,
+        "total": total,
+        "settled_pct": settled_pct,
+        "in_ci_mq": in_ci_mq,
+        "closed_today": closed_today,
+        "next_gate": ln.get("next_gate"),
+        "title": ln.get("title") or ln.get("display_name") or ln.get("name"),
+    }
+
+
+def _detect_subsystems_fallback(repo_dir: Path) -> list[str]:
+    found: list[str] = []
+    if (repo_dir / "Cargo.toml").exists():
+        found.append("rust")
+    if (repo_dir / "pyproject.toml").exists() or (repo_dir / "setup.py").exists():
+        found.append("python")
+    if (repo_dir / "package.json").exists():
+        found.append("web")
+    if (repo_dir / "Package.swift").exists():
+        found.append("swift")
+    if (repo_dir / "go.mod").exists():
+        found.append("go")
+    return sorted(found)
+
+
+def _discover_loops(hermes_home: Path, repopt: Any) -> list[dict[str, Any]]:
+    if repopt is None:
+        return []
+    loop_registry = importlib.import_module("repoptimizer.loop_registry")
+    code_dir = _code_root()
+    search_dirs = [code_dir] if code_dir.is_dir() else []
+    return list(loop_registry.discover(Path(hermes_home).expanduser(), search_dirs=search_dirs))
+
+
+def list_loops_and_repos(hermes_home: Path) -> dict[str, Any]:
+    """List configured `.repopt/` loops joined with Aurora lanes, Aurora-only lanes, and unconfigured repos."""
+    home = Path(hermes_home).expanduser()
+    cache_key = str(home)
+    now = time.monotonic()
+    with _CACHE_LOCK:
+        hit = _LIST_CACHE.get(cache_key)
+        if hit is not None and (now - hit[0]) < _TTL_S:
+            return hit[1]
+
+    repopt = _load_repoptimizer()
+    discovered = _discover_loops(home, repopt)
+
+    cp_cfg = _cp_config(home)
+    cp_available = False
+    raw_aurora_lanes: dict[str, dict[str, Any]] = {}
+    if cp_cfg is not None:
+        base_url, token = cp_cfg
+        try:
+            resp = _aurora_cp().get(base_url, token, "/v1/lanes", timeout=6.0)
+            lanes_list = resp.get("lanes") if isinstance(resp, dict) else None
+            if isinstance(lanes_list, list):
+                cp_available = True
+                for ln in lanes_list:
+                    if not isinstance(ln, dict):
+                        continue
+                    name = str(ln.get("name") or "").strip()
+                    if name:
+                        raw_aurora_lanes[name] = ln
+        except Exception:
+            log.debug("repopt_bridge: GET /v1/lanes failed", exc_info=True)
+
+    configured_lanes: set[str] = set()
+    configured_paths: set[Path] = set()
+    loops: list[dict[str, Any]] = []
+    for lp in discovered:
+        lane_name = str(lp.get("lane") or "").strip()
+        if not lane_name:
+            continue
+        configured_lanes.add(lane_name)
+        rp = lp.get("repo_path")
+        if rp:
+            try:
+                configured_paths.add(Path(rp).expanduser().resolve())
+            except OSError:
+                pass
+        summary = _lane_summary(raw_aurora_lanes.get(lane_name))
+        loops.append({
+            **lp,
+            **summary,
+            "title": summary.get("title") or lp.get("repo") or lane_name,
+        })
+
+    aurora_lanes: dict[str, dict[str, Any]] = {}
+    for name in sorted(raw_aurora_lanes):
+        raw_ln = raw_aurora_lanes[name]
+        summary = _lane_summary(raw_ln)
+        aurora_lanes[name] = {
+            **raw_ln,
+            **summary,
+            "name": name,
+            "lane": name,
+            "has_loop": name in configured_lanes,
+        }
+
+    lanes_without_loop = [
+        {
+            "lane": name,
+            "name": name,
+            **aurora_lanes[name],
+        }
+        for name in sorted(aurora_lanes)
+        if name not in configured_lanes
+    ]
+
+    init_cmd = importlib.import_module("repoptimizer.init_cmd") if repopt is not None else None
+    unconfigured_repos: list[dict[str, Any]] = []
+    code_dir = _code_root()
+    if code_dir.is_dir():
+        for child in sorted(code_dir.iterdir(), key=lambda p: p.name):
+            if not child.is_dir() or child.name.startswith((".", "_")):
+                continue
+            if not (child / ".git").exists():
+                continue
+            try:
+                resolved = child.resolve()
+            except OSError:
+                continue
+            if resolved in configured_paths:
+                continue
+            if (resolved / ".repopt" / "repo-loop.yaml").is_file() or (resolved / ".hermes" / "repo-loop.yaml").is_file():
+                continue
+            has_non_loop_hermes = (resolved / ".hermes").is_dir()
+            if init_cmd is not None:
+                repo_slug = init_cmd.detect_github_slug(resolved)
+                subs, _ = init_cmd.detect_subsystems_and_check(resolved)
+                detected_subsystems = sorted(subs.keys())
+            else:
+                repo_slug = None
+                detected_subsystems = _detect_subsystems_fallback(resolved)
+            unconfigured_repos.append({
+                "name": child.name,
+                "path": str(resolved),
+                "repo_slug": repo_slug,
+                "has_non_loop_hermes_dir": has_non_loop_hermes,
+                "detected_subsystems": detected_subsystems,
+            })
+
+    result = {
+        "available": repopt is not None,
+        "cp_available": cp_available,
+        "loops": loops,
+        "lanes_without_loop": lanes_without_loop,
+        "aurora_lanes": aurora_lanes,
+        "unconfigured_repos": unconfigured_repos,
+    }
+    with _CACHE_LOCK:
+        _LIST_CACHE[cache_key] = (time.monotonic(), result)
+    return result
+
+
+def get_loop_view(hermes_home: Path, lane: str, campaign_id: Optional[str] = None) -> dict[str, Any]:
+    """Build or return cached RepoLoopView v2 for a lane (supports `missing_lane` fallback)."""
+    lane_name = str(lane or "").strip()
+    if not lane_name:
+        raise ValueError("lane is required")
+    camp = str(campaign_id).strip() if campaign_id is not None and str(campaign_id).strip() else None
+
+    home = Path(hermes_home).expanduser()
+    cache_key = (str(home), lane_name, camp)
+    now = time.monotonic()
+    with _CACHE_LOCK:
+        hit = _VIEW_CACHE.get(cache_key)
+        if hit is not None and (now - hit[0]) < _TTL_S:
+            return hit[1]
+
+    repopt = _load_repoptimizer()
+    if repopt is None:
+        raise RuntimeError("repoptimizer is not available")
+
+    discovered = _discover_loops(home, repopt)
+    matched_loop = next((lp for lp in discovered if lp.get("lane") == lane_name), None)
+    matched_path: Optional[Path] = None
+    if matched_loop and matched_loop.get("repo_path"):
+        cand = Path(str(matched_loop["repo_path"])).expanduser().resolve()
+        if cand.is_dir():
+            matched_path = cand
+
+    cp_cfg = _cp_config(home)
+    base_url = cp_cfg[0] if cp_cfg else None
+    token = cp_cfg[1] if cp_cfg else None
+    getter = _cp_getter(base_url, token) if base_url and token is not None else None
+
+    loop_view = importlib.import_module("repoptimizer.loop_view")
+    try:
+        view = loop_view.build_unified_view(
+            getter,
+            lane_name,
+            loop=matched_loop,
+            repo_dir=matched_path,
+            cp_url=base_url,
+            cp_token=token,
+            campaign_id=camp,
+        )
+    except loop_view.LaneNotFound as exc:
+        raise KeyError(f"unknown lane: {lane_name}") from exc
+
+    with _CACHE_LOCK:
+        _VIEW_CACHE[cache_key] = (time.monotonic(), view)
+    return view
+
+
+def update_lane_governor(hermes_home: Path, lane: str, payload: dict[str, Any]) -> dict[str, Any]:
+    """Update an Aurora CP lane governor (`max_concurrent_runs`, `paused`, `reason`)."""
+    lane_name = str(lane or "").strip()
+    if not lane_name:
+        raise ValueError("lane is required")
+    if not isinstance(payload, dict):
+        raise ValueError("payload must be an object")
+
+    cp_cfg = _cp_config(Path(hermes_home).expanduser())
+    if cp_cfg is None:
+        raise RuntimeError("Aurora Control Plane is not configured")
+    base_url, token = cp_cfg
+
+    body: dict[str, Any] = {
+        "actor": str(payload.get("actor") or "operator:desktop").strip() or "operator:desktop",
+    }
+    if "max_concurrent_runs" in payload and payload["max_concurrent_runs"] is not None:
+        try:
+            val = int(payload["max_concurrent_runs"])
+        except (TypeError, ValueError) as exc:
+            raise ValueError("max_concurrent_runs must be an integer") from exc
+        if val < 0:
+            raise ValueError("max_concurrent_runs must be >= 0")
+        body["max_concurrent_runs"] = val
+    if "paused" in payload and payload["paused"] is not None:
+        body["paused"] = bool(payload["paused"])
+    if "reason" in payload and payload["reason"] is not None:
+        body["reason"] = str(payload["reason"]).strip()
+
+    invalidate_cache(lane_name)
+    res = _cp_request(
+        base_url,
+        token,
+        "PUT",
+        f"/v1/lanes/{urllib.parse.quote(lane_name, safe='')}",
+        body=body,
+        timeout=8.0,
+    )
+    if isinstance(res, dict):
+        return {"ok": True, "lane": lane_name, **res}
+    return {"ok": True, "lane": lane_name, "result": res}
+
+
+def _validate_code_repo_dir(repo_path: str) -> Path:
+    raw = str(repo_path or "").strip()
+    if not raw:
+        raise ValueError("repo_path is required")
+    if ".." in Path(raw).parts:
+        raise ValueError("repo_path must not contain '..'")
+    code_root = _code_root().expanduser().resolve()
+    target = Path(raw).expanduser().resolve()
+    if target == code_root or not target.is_relative_to(code_root):
+        raise ValueError(f"repo_path must be inside {code_root}")
+    if not target.is_dir():
+        raise ValueError(f"repo_path is not an existing directory: {target}")
+    return target
+
+
+def _resolve_repo_dir(hermes_home: Path, payload: dict[str, Any]) -> tuple[Path, Optional[str]]:
+    if not isinstance(payload, dict):
+        raise ValueError("payload must be an object")
+    raw_path = str(payload.get("repo_path") or "").strip()
+    lane = str(payload.get("lane") or "").strip() or None
+    if raw_path:
+        return _validate_code_repo_dir(raw_path), lane
+    if lane:
+        repopt = _load_repoptimizer()
+        if repopt is None:
+            raise RuntimeError("repoptimizer is not available")
+        discovered = _discover_loops(Path(hermes_home).expanduser(), repopt)
+        matched = next((lp for lp in discovered if lp.get("lane") == lane), None)
+        if not matched or not matched.get("repo_path"):
+            raise ValueError(f"no local repository found for lane '{lane}'")
+        return _validate_code_repo_dir(str(matched["repo_path"])), lane
+    raise ValueError("repo_path or lane is required")
+
+
+def _read_origin_remote(repo_dir: Path) -> str:
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(repo_dir), "remote", "get-url", "origin"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=3,
+        )
+        if proc.returncode == 0:
+            return proc.stdout.strip()
+    except Exception:
+        pass
+    return ""
+
+
+def preview_bootstrap(repo_path: str) -> dict[str, Any]:
+    """Inspect a repo under `~/code` and preview `.repopt/` bootstrap settings."""
+    repo_dir = _validate_code_repo_dir(repo_path)
+    repopt = _load_repoptimizer()
+    if repopt is None:
+        raise RuntimeError("repoptimizer is not available")
+    init_cmd = importlib.import_module("repoptimizer.init_cmd")
+
+    remote_url = init_cmd.sanitize_remote_url(_read_origin_remote(repo_dir))
+    repo_slug = init_cmd.detect_github_slug(repo_dir) or f"softmax-universe/{repo_dir.name}"
+    repo_name = repo_slug.split("/", 1)[-1]
+    lane = re.sub(r"[^a-z0-9_-]", "-", repo_name.lower()).strip("-_") or "default"
+    wf_info = init_cmd.scan_workflows(repo_dir)
+    merge_mode = "merge_queue" if wf_info.get("uses_merge_queue") else "squash"
+    subsystems, fast_check = init_cmd.detect_subsystems_and_check(repo_dir)
+
+    has_repopt_dir = (repo_dir / ".repopt" / "repo-loop.yaml").is_file()
+    has_legacy_loop = (repo_dir / ".hermes" / "repo-loop.yaml").is_file()
+    has_non_loop_hermes_dir = (repo_dir / ".hermes").is_dir() and not has_legacy_loop
+
+    probes = [
+        {
+            "id": f"{sname}_tests",
+            "command": str(sdef.get("fast_check") or fast_check),
+            "direction": "pass_required",
+        }
+        for sname, sdef in subsystems.items()
+    ]
+
+    return {
+        "ok": True,
+        "name": repo_dir.name,
+        "repo_path": str(repo_dir),
+        "remote_url": remote_url,
+        "repo_slug": repo_slug,
+        "lane": lane,
+        "merge_mode": merge_mode,
+        "uses_merge_queue": bool(wf_info.get("uses_merge_queue")),
+        "workflows": list(wf_info.get("files") or []),
+        "subsystems": subsystems,
+        "detected_subsystems": sorted(subsystems.keys()),
+        "fast_check": fast_check,
+        "probes": probes,
+        "has_repopt_dir": has_repopt_dir,
+        "has_legacy_loop": has_legacy_loop,
+        "has_non_loop_hermes_dir": has_non_loop_hermes_dir,
+        "protected_live_checkout": repo_dir.name == "hermes-mods",
+    }
+
+
+def apply_bootstrap(hermes_home: Path, payload: dict[str, Any]) -> dict[str, Any]:
+    """Initialize or migrate `.repopt/` in a repo under `~/code`, run doctor, and ensure Aurora lane."""
+    if not isinstance(payload, dict):
+        raise ValueError("payload must be an object")
+    repo_dir = _validate_code_repo_dir(str(payload.get("repo_path") or ""))
+    preview = preview_bootstrap(str(repo_dir))
+
+    if repo_dir.name == "hermes-mods":
+        return {
+            "ok": False,
+            "dry_run": True,
+            "error": "Refusing to mutate live ~/code/hermes-mods checkout; run bootstrap in a detached worktree.",
+            "preview": preview,
+        }
+    if bool(payload.get("dry_run")):
+        return {
+            "ok": True,
+            "dry_run": True,
+            "preview": preview,
+        }
+
+    init_cmd = importlib.import_module("repoptimizer.init_cmd")
+    doctor = importlib.import_module("repoptimizer.doctor")
+    loop_registry = importlib.import_module("repoptimizer.loop_registry")
+
+    if (repo_dir / ".hermes" / "repo-loop.yaml").is_file() and not (repo_dir / ".repopt" / "repo-loop.yaml").is_file():
+        action = "migrate"
+        init_res = init_cmd.migrate_repo(repo_dir)
+        manifest, _ = loop_registry.read_manifest(str(repo_dir))
+        eff_lane = str((manifest or {}).get("lane") or payload.get("lane") or preview["lane"])
+    else:
+        action = "init"
+        init_res = init_cmd.init_repo(
+            repo_dir,
+            repo_slug=payload.get("repo_slug") or None,
+            lane=payload.get("lane") or None,
+            merge_mode=payload.get("merge_mode") or None,
+            merge_command=payload.get("merge_command") or None,
+            force=bool(payload.get("force")),
+        )
+        eff_lane = str(init_res.get("lane") or payload.get("lane") or preview["lane"])
+
+    doctor_res = doctor.run_doctor(repo_dir, run_probes=False)
+
+    cp_lane: Optional[dict[str, Any]] = None
+    cp_lane_error: Optional[str] = None
+    cp_cfg = _cp_config(Path(hermes_home).expanduser())
+    if cp_cfg is not None:
+        base_url, token = cp_cfg
+        lane_body: dict[str, Any] = {
+            "actor": str(payload.get("actor") or "operator:desktop").strip() or "operator:desktop",
+            "max_concurrent_runs": int(payload.get("max_concurrent_runs") or 1),
+            "paused": bool(payload.get("paused", False)),
+        }
+        try:
+            cp_lane = _cp_request(
+                base_url,
+                token,
+                "PUT",
+                f"/v1/lanes/{urllib.parse.quote(eff_lane, safe='')}",
+                body=lane_body,
+                timeout=8.0,
+            )
+        except Exception as exc:
+            cp_lane_error = str(exc)
+
+    invalidate_cache(eff_lane)
+    return {
+        "ok": True,
+        "action": action,
+        "lane": eff_lane,
+        "repo_path": str(repo_dir),
+        "init": init_res,
+        "doctor": doctor_res,
+        "cp_lane": cp_lane,
+        "cp_lane_error": cp_lane_error,
+    }
+
+
+def create_repo_idea(hermes_home: Path, payload: dict[str, Any]) -> dict[str, Any]:
+    """Create a 1-page optimization idea under `<repo>/docs/ideas/`."""
+    repo_dir, lane = _resolve_repo_dir(hermes_home, payload)
+    if repo_dir.name == "hermes-mods":
+        raise ValueError("Refusing to mutate live ~/code/hermes-mods checkout")
+    title = str(payload.get("title") or "").strip()
+    if not title:
+        raise ValueError("title is required")
+
+    repopt = _load_repoptimizer()
+    if repopt is None:
+        raise RuntimeError("repoptimizer is not available")
+    idea_mod = importlib.import_module("repoptimizer.idea")
+
+    res = idea_mod.create_idea(
+        repo_dir,
+        title=title,
+        slug=str(payload.get("slug")).strip() if payload.get("slug") else None,
+        priority=str(payload.get("priority") or "medium").strip() or "medium",
+        source=str(payload.get("source") or "desktop").strip() or "desktop",
+        summary=str(payload.get("summary") or "").strip(),
+        create_github_issue=bool(payload.get("create_github_issue")),
+    )
+    invalidate_cache(lane)
+    return {"ok": True, **res}
+
+
+def run_repo_doctor(hermes_home: Path, payload: dict[str, Any]) -> dict[str, Any]:
+    """Run `repoptimizer.doctor.run_doctor` for a repo and invalidate its cache."""
+    repo_dir, lane = _resolve_repo_dir(hermes_home, payload)
+    repopt = _load_repoptimizer()
+    if repopt is None:
+        raise RuntimeError("repoptimizer is not available")
+    doctor_mod = importlib.import_module("repoptimizer.doctor")
+
+    res = doctor_mod.run_doctor(repo_dir, run_probes=bool(payload.get("run_probes")))
+    invalidate_cache(res.get("lane") or lane)
+    return res
+
+
+def _slugify_fallback(text: str) -> str:
+    s = re.sub(r"[^a-z0-9]+", "-", text.strip().lower()).strip("-")
+    return s[:64] or "rejected-spec"
+
+
+def decide_proposed_spec(hermes_home: Path, payload: dict[str, Any]) -> dict[str, Any]:
+    """Approve (move to `docs/specs/active/`) or reject (record rejected idea) a proposed spec."""
+    repo_dir, lane = _resolve_repo_dir(hermes_home, payload)
+    if repo_dir.name == "hermes-mods":
+        raise ValueError("Refusing to mutate live ~/code/hermes-mods checkout")
+
+    spec_file = str(payload.get("spec_file") or "").strip()
+    if (
+        not spec_file
+        or "/" in spec_file
+        or "\\" in spec_file
+        or ".." in spec_file
+        or Path(spec_file).name != spec_file
+        or not spec_file.endswith(".md")
+    ):
+        raise ValueError("spec_file must be a single .md filename inside docs/specs/proposed/")
+
+    decision = str(payload.get("decision") or "").strip().lower()
+    if decision not in ("approve", "reject"):
+        raise ValueError("decision must be 'approve' or 'reject'")
+
+    proposed_dir = (repo_dir / "docs" / "specs" / "proposed").resolve()
+    src = proposed_dir / spec_file
+    if src.is_symlink() or not src.is_file() or src.resolve().parent != proposed_dir:
+        raise FileNotFoundError(f"Proposed spec not found: docs/specs/proposed/{spec_file}")
+
+    if decision == "approve":
+        active_dir = repo_dir / "docs" / "specs" / "active"
+        active_dir.mkdir(parents=True, exist_ok=True)
+        dst = active_dir / spec_file
+        if dst.exists():
+            raise FileExistsError(f"Active spec already exists: docs/specs/active/{spec_file}")
+        shutil.move(str(src), str(dst))
+        invalidate_cache(lane)
+        return {
+            "ok": True,
+            "decision": "approve",
+            "spec_file": spec_file,
+            "dest": f"docs/specs/active/{spec_file}",
+        }
+
+    # Reject: remove from proposed/ and write a `status: rejected` idea file in docs/ideas/<slug>.md
+    raw_spec = src.read_text(encoding="utf-8", errors="replace")
+    title_match = re.search(r"^#\s+(.+)$", raw_spec, re.M)
+    title = title_match.group(1).strip() if title_match else Path(spec_file).stem
+    reason = str(payload.get("reason") or "").strip() or "Rejected during proposed spec review."
+
+    repopt = _load_repoptimizer()
+    if repopt is not None:
+        idea_mod = importlib.import_module("repoptimizer.idea")
+        base_slug = idea_mod.slugify(Path(spec_file).stem)
+    else:
+        base_slug = _slugify_fallback(Path(spec_file).stem)
+
+    ideas_dir = repo_dir / "docs" / "ideas"
+    ideas_dir.mkdir(parents=True, exist_ok=True)
+    eff_slug = base_slug
+    idx = 2
+    while (ideas_dir / f"{eff_slug}.md").exists():
+        eff_slug = f"{base_slug}-{idx}"
+        idx += 1
+
+    today_str = date.today().isoformat()
+    doc_path = ideas_dir / f"{eff_slug}.md"
+    doc_content = f"""---
+status: rejected
+priority: medium
+issue: null
+source: spec-review
+created: {today_str}
+---
+
+# {title}
+
+## Rejected Spec
+
+Originally proposed as `docs/specs/proposed/{spec_file}`.
+
+## Evidence & Outcome
+
+{reason}
+"""
+    doc_path.write_text(doc_content, encoding="utf-8")
+
+    readme_path = ideas_dir / "README.md"
+    if readme_path.is_file():
+        row = f"| [{title}]({eff_slug}.md) | `rejected` | medium | — | `spec-review` |\n"
+        txt = readme_path.read_text(encoding="utf-8")
+        if f"({eff_slug}.md)" not in txt:
+            if not txt.endswith("\n"):
+                txt += "\n"
+            readme_path.write_text(txt + row, encoding="utf-8")
+
+    src.unlink()
+    invalidate_cache(lane)
+    return {
+        "ok": True,
+        "decision": "reject",
+        "spec_file": spec_file,
+        "slug": eff_slug,
+        "idea_path": f"docs/ideas/{eff_slug}.md",
+    }
+
+
+def mirror_discuss_comment(
+    hermes_home: Path,
+    card_id: str,
+    text: str,
+    author: str = "operator:inbox-discuss",
+) -> bool:
+    """Best-effort mirror of an Inbox discussion note onto an Aurora CP card."""
+    cid = str(card_id or "").strip()
+    body_text = str(text or "").strip()[:1500]
+    if not cid or not body_text:
+        return False
+    try:
+        cp_cfg = _cp_config(Path(hermes_home).expanduser())
+        if cp_cfg is None:
+            return False
+        base_url, token = cp_cfg
+        _cp_request(
+            base_url,
+            token,
+            "POST",
+            f"/v1/cards/{urllib.parse.quote(cid, safe='')}/comments",
+            body={
+                "author": str(author or "operator:inbox-discuss").strip() or "operator:inbox-discuss",
+                "body": body_text,
+                "cb_exempt": True,
+            },
+            timeout=5.0,
+        )
+        return True
+    except Exception:
+        log.debug("repopt_bridge: mirror_discuss_comment failed for %s", cid, exc_info=True)
+        return False
