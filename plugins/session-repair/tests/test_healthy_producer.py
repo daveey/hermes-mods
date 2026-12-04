@@ -218,8 +218,17 @@ def test_card_waiting_on_a_producer_that_is_not_live_is_still_nudged(env, status
         assert out['_progress_snapshots'] == {}
         assert_manual_nudge_refused(load('_sr_nonlive_target_nudge',PLUGIN/'nudge.py'),finding)
         return
-    # Remaining branches retain the unresolved original local policy contract.
-    assert len(long_wait_hits(env, producer_card_wait(env, status, **kw))) == 1
+    from sr_helpers import current_wire_scan, unmatched_target_case
+    from test_current_scan import NOW
+    rows, details = unmatched_target_case(status=status, waited_s=40000, quiet_s=8000,
+                                          wake_in=kw.get('wake_in'))
+    out = current_wire_scan(rows, details, ['BS-long-wait'], now=NOW)
+    finding, = out['findings']
+    assert finding['variant'] == 'unmatched_target_quiet'
+    assert finding['evidence']['target_status'] == status
+    assert finding['evidence']['condition_satisfied'] is False
+    assert finding['evidence']['producer_state'] == 'unmatched'
+    assert finding['fix']['commands'] == []
 
 
 def observation_wait(env, monkeypatch, *, wake_in=3000, waited_s=3300, **changes):
@@ -235,22 +244,24 @@ def observation_wait(env, monkeypatch, *, wake_in=3000, waited_s=3300, **changes
 
 
 def test_bounded_unprobed_observation_wait_respects_owner_checkpoint():
-    from sr_helpers import current_wire_scan
-    from test_current_producer_wait import producer
-    from test_current_scan import NOW, iso
-    row,data=producer('deploy')
-    row['waits'][0]['created_at']=row['updated_at']=data['events'][0]['created_at']=iso(NOW-3300)
-    due=iso(NOW+3000)
-    row['waits'][0]['wake_deadline_at']=row['metadata']['scheduled_until']=data['events'][0]['payload']['wake_deadline_at']=due
-    out=current_wire_scan([row],{row['id']:data},['BS-long-wait'],now=NOW)
-    assert out['findings']==[] and not out['refusals']
-    assert out['coverage']['BS-long-wait']=='partial'
-
+    from sr_helpers import current_deploy_checkpoint, current_wire_scan
+    from test_current_scan import NOW
+    row, data = current_deploy_checkpoint()
+    out = current_wire_scan([row], {row['id']:data}, ['BS-long-wait'], now=NOW)
+    assert out['findings'] == [] and not out['refusals']
+    assert out['coverage']['BS-long-wait'] == 'partial'
 
 @pytest.mark.parametrize('wake_in', [0, -1, 3901])
 def test_observation_boundary_or_overlong_window_keeps_nudge(env, monkeypatch, wake_in):
-    assert len(long_wait_hits(env, observation_wait(env, monkeypatch, wake_in=wake_in))) == 1
-
+    from sr_helpers import current_deploy_checkpoint, current_wire_scan
+    from test_current_scan import NOW
+    row, data = current_deploy_checkpoint(wake_in=wake_in)
+    out = current_wire_scan([row], {row['id']:data}, ['BS-long-wait'], now=NOW)
+    f, = out['findings']
+    assert f['variant'] == 'local_checkpoint_unverified'
+    assert f['evidence']['waited_s'] == 3300
+    assert f['evidence']['condition_satisfied'] is False
+    assert f['fix']['commands'] == []
 
 @pytest.mark.parametrize('changes', [
     {'wake_check': 'python3 probe.py'},
@@ -260,15 +271,24 @@ def test_observation_boundary_or_overlong_window_keeps_nudge(env, monkeypatch, w
     {'wake_at': 'not-a-time'},
 ])
 def test_observation_guard_never_masks_pollable_or_invalid_waits(env, monkeypatch, changes):
+    from sr_helpers import current_invalid_producer_contract, current_deploy_checkpoint, current_wire_scan
+    from test_current_scan import NOW
     if 'wake_check' in changes or changes.get('awaiting',{}).get('ref') == '' or 'wake_at' in changes:
-        from sr_helpers import current_invalid_producer_contract
         kwargs = ({'predicate':{'wake_check':changes['wake_check']}} if 'wake_check' in changes
                   else {'target':''} if 'awaiting' in changes else {'deadline':changes['wake_at']})
         current_invalid_producer_contract(original_case='test_observation_guard_never_masks_pollable_or_invalid_waits', **kwargs)
         return
-    # Remaining branches retain the unresolved original local policy contract.
-    assert len(long_wait_hits(env, observation_wait(env, monkeypatch, **changes))) == 1
-
+    if changes['awaiting']['kind'] == 'ci':
+        from sr_helpers import checkpoint_policy_spec, checkpoint_policy_contract
+        spec = checkpoint_policy_spec(kind='ci')
+        checkpoint_policy_contract(spec, False, 'BS-long-wait:local-ci-rationale',
+            original_case='test_observation_guard_never_masks_pollable_or_invalid_waits', parameters=changes)
+        return
+    row, data = current_deploy_checkpoint(target=changes['awaiting']['ref'])
+    out = current_wire_scan([row], {row['id']:data}, ['BS-long-wait'], now=NOW)
+    f, = out['findings']
+    assert f['variant'] == 'local_checkpoint_unverified'
+    assert f['evidence']['condition_satisfied'] is False and f['fix']['commands'] == []
 
 @pytest.mark.parametrize('kind', ['wake_check_broken', 'wake_check_lost', 'wake_check_stale', 'condition_met'])
 def test_adverse_event_overrides_observation_checkpoint(kind):
@@ -325,23 +345,23 @@ def planned_batch(env, monkeypatch, **changes):
 
 
 def test_declared_bounded_batch_checkpoint_is_not_age_only_stall():
-    from sr_helpers import current_wire_scan
-    from test_current_producer_wait import producer
-    from test_current_scan import NOW, iso
-    row,data=producer('deploy')
-    row['waits'][0]['created_at']=row['updated_at']=data['events'][0]['created_at']=iso(NOW-11324)
-    due=iso(NOW+11100)
-    row['waits'][0]['wake_deadline_at']=row['metadata']['scheduled_until']=data['events'][0]['payload']['wake_deadline_at']=due
-    out=current_wire_scan([row],{row['id']:data},['BS-long-wait'],now=NOW)
-    assert out['findings']==[] and not out['refusals']
-    assert out['coverage']['BS-long-wait']=='partial'
-
+    from sr_helpers import checkpoint_policy_spec, checkpoint_policy_contract
+    spec = checkpoint_policy_spec(mode='batch', waited_s=11324, wake_in=11100,
+        target='workstation batch containing example-revision',
+        rationale='Named batched update observed pending; inspect after its window', clock_only=True)
+    checkpoint_policy_contract(spec, True, 'BS-long-wait:batch-declaration',
+        original_case='test_declared_bounded_batch_checkpoint_is_not_age_only_stall')
 
 @pytest.mark.parametrize('wake_in, suppressed', [(8 * 3600 - 11324, True),
                                                 (8 * 3600 - 11324 + 1, False), (0, False), (-1, False)])
 def test_declared_batch_exact_duration_and_deadline_boundary(env, monkeypatch, wake_in, suppressed):
-    assert bool(long_wait_hits(env, planned_batch(env, monkeypatch, wake_in=wake_in))) is not suppressed
-
+    from sr_helpers import checkpoint_policy_spec, checkpoint_policy_contract
+    spec = checkpoint_policy_spec(mode='batch', waited_s=11324, wake_in=wake_in,
+        target='workstation batch containing example-revision',
+        rationale='Named batched update observed pending; inspect after its window', clock_only=True)
+    checkpoint_policy_contract(spec, suppressed, 'BS-long-wait:batch-declaration',
+        original_case='test_declared_batch_exact_duration_and_deadline_boundary',
+        parameters=dict(wake_in=wake_in, suppressed=suppressed))
 
 def test_dependency_lookup_failure_is_not_a_stalled_child():
     from sr_helpers import current_wire_scan
@@ -373,21 +393,21 @@ def test_dependency_lookup_failure_is_not_a_stalled_child():
     {'awaiting': {'kind': 'deploy', 'ref': 'batch'}},
 ])
 def test_declared_batch_requires_all_evidence(env, monkeypatch, change):
+    from sr_helpers import checkpoint_policy_spec, checkpoint_policy_contract, current_invalid_producer_contract
     if 'wake_check' in change or 'wake_at' in change:
-        from sr_helpers import current_invalid_producer_contract
         kwargs = ({'predicate':{'wake_check':change['wake_check']}} if 'wake_check' in change
                   else {'deadline':change['wake_at']})
         current_invalid_producer_contract(original_case='test_declared_batch_requires_all_evidence', **kwargs)
         return
-    # Remaining branches retain the unresolved original local policy contract.
-    tid = planned_batch(env, monkeypatch)
-    row = env.conn.execute("SELECT id,payload FROM task_events WHERE task_id=? AND kind='scheduled' ORDER BY id DESC LIMIT 1", (tid,)).fetchone()
-    payload = json.loads(row[1])
-    payload.update(change)
-    env.conn.execute('UPDATE task_events SET payload=? WHERE id=?', (json.dumps(payload), row[0]))
-    env.conn.commit()
-    assert long_wait_hits(env, tid)
-
+    spec = checkpoint_policy_spec(mode='batch', waited_s=11324, wake_in=11100,
+        target='workstation batch containing example-revision',
+        rationale='Named batched update observed pending; inspect after its window', clock_only=True)
+    if 'clock_only' in change: spec['clock_only'] = change['clock_only']
+    if 'awaiting' in change:
+        spec['target'] = change['awaiting']['ref']
+        spec['rationale'] = change['awaiting'].get('why')
+    checkpoint_policy_contract(spec, False, 'BS-long-wait:batch-declaration',
+        original_case='test_declared_batch_requires_all_evidence', parameters=change)
 
 @pytest.mark.parametrize('kind', ['wake_check_broken', 'wake_check_lost', 'wake_check_stale', 'condition_met'])
 def test_declared_batch_never_hides_adverse_or_completed_condition(kind):

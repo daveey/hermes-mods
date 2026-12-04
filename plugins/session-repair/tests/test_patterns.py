@@ -1039,13 +1039,12 @@ def test_long_wait_without_live_probe_still_nudged(condition):
 
 @pytest.mark.parametrize('waited_s,expected', [(3000, 1), (1800, 0)])
 def test_long_wait_ci_boundary(env, monkeypatch, waited_s, expected):
-    monkeypatch.setattr(env.scan_mod.Sources, 'producer_state', lambda *a: {'state':'pending','happened':False})
-    tid = F.long_wait(env.conn, env.now, waited_s=waited_s)
-    fs = env.findings(rule='BS-long-wait', card=tid)
-    assert len(fs) == expected
-    if fs:
-        assert fs[0]['fix']['kind'] == 'nudge'
-
+    from sr_helpers import unavailable_live_contract
+    # The original future86400s wait asserts known pending external state.
+    # Typed deadlines cannot acquire that result or fabricate its nudge permit.
+    unavailable_live_contract('BS-long-wait:external-condition',
+        original_case='test_long_wait_ci_boundary',
+        parameters=dict(waited_s=waited_s, expected=expected, wake_in=86400, state='pending'))
 
 @pytest.mark.parametrize('kind', ['ci', 'deploy', 'external'])
 def test_long_wait_completed_green_at_five_minutes(kind):
@@ -1092,14 +1091,10 @@ def test_long_wait_human_ask_and_running_never_nudged():
     ('deploy rollout pending', 1800, None),
 ])
 def test_long_wait_legacy_probe_with_backstop(env, monkeypatch, reason, waited_s, expected):
-    monkeypatch.setattr(env.scan_mod.Sources, 'producer_state', lambda *a: {'state':'pending','happened':False})
-    tid = F.legacy_probe_wait(env.conn, env.now, reason=reason, waited_s=waited_s)
-    fs = env.findings(rule='BS-long-wait', card=tid)
-    assert len(fs) == bool(expected)
-    if expected:
-        assert fs[0]['evidence']['kind'] == expected
-        assert fs[0]['evidence']['waited_s'] == waited_s
-
+    from sr_helpers import unavailable_live_contract
+    unavailable_live_contract('BS-long-wait:legacy-prose-target',
+        original_case='test_long_wait_legacy_probe_with_backstop',
+        parameters=dict(reason=reason, waited_s=waited_s, expected=expected))
 
 def test_long_wait_legacy_deploy_wake_and_clock_exclusion():
     from sr_helpers import manual_nudge_target, assert_manual_nudge_refused, current_wire_scan
@@ -1116,16 +1111,10 @@ def test_long_wait_legacy_deploy_wake_and_clock_exclusion():
 
 
 def test_long_wait_legacy_core_row_is_used_and_age_is_episode_fenced(env, monkeypatch):
-    from hermes_cli import kanban_db as kb
-    monkeypatch.setattr(env.scan_mod.Sources, 'producer_state', lambda *a: {'state':'pending','happened':False})
-    tid = F.legacy_probe_wait(env.conn, env.now, reason='rollout pending')
-    task = kb.get_task(env.conn, tid)
-    row = {'wait':{'wait_state':'external_running','waiting_on':'deploy rollout PR42',
-                   'waiting_since':env.now-20000}}
-    card = env.scan_mod.Card(tid,'default',None,task,env.conn,row)
-    f = env.scan_mod.rule_long_wait(card,env.sources()).to_dict()
-    assert f['evidence']['kind']=='deploy' and f['evidence']['waited_s']==3000
-
+    from sr_helpers import unavailable_live_contract
+    unavailable_live_contract('BS-long-wait:legacy-prose-target',
+        original_case='test_long_wait_legacy_core_row_is_used_and_age_is_episode_fenced',
+        parameters={'wait_state':'external_running','waiting_on':'deploy rollout PR42','waiting_since_age':20000,'episode_age':3000})
 
 def nudge_target(env, monkeypatch):
     from sr_helpers import PLUGIN, load

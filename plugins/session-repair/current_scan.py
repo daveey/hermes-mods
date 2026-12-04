@@ -20,6 +20,32 @@ TERMINAL = frozenset({'done', 'archived', 'cancelled'})
 # A path-qualified key retires only the deleted owner-wake suppression path,
 # not the surviving BS-unexplained-wait diagnosis or current Inbox producers.
 CAPABILITIES = {
+    'BS-long-wait:batch-declaration': {
+        'coverage':'unavailable', 'reason':
+        'CanonicalSources current CP state_projection wait row and structural_state wait specs '
+        'have no qualified legacy scheduled.payload.clock_only plus awaiting.why declaration; '
+        'live typed wait.note is not that independent rationale or batch flag; '
+        '8h policy is retained in checkpoint_pacing, not acquired from a timer'},
+    'BS-long-wait:deploy-window-observation': {
+        'coverage':'unavailable', 'reason':
+        'CanonicalSources current CP state_projection wait row and structural_state wait specs '
+        'have no qualified scheduled.payload.awaiting.deploy_window state/observed_at plus awaiting.why; '
+        'live typed wait.created_at is not an observation stamp; 24h policy remains in checkpoint_pacing'},
+    'BS-long-wait:local-ci-rationale': {
+        'coverage':'unavailable', 'reason':
+        'CanonicalSources current CP wait.note/schedule_reason does not acquire the independent '
+        'legacy scheduled.payload.awaiting.why local-CI rationale or exact external not_resolvable state; '
+        'live CI producers are not retired; 2h policy remains in checkpoint_pacing'},
+    'BS-long-wait:legacy-prose-target': {
+        'coverage':'unavailable', 'reason':
+        'CanonicalSources has no qualified scan.wait_producer/_core_wait wait_state/waiting_on/'
+        'waiting_since acquisition; live typed target IDs and opaque scripts cannot establish '
+        'a target or producer kind inferred from legacy prose'},
+    'BS-long-wait:resource-target': {
+        'coverage':'unavailable', 'reason':
+        'CanonicalSources current CP wait specs have no resource kind/target/probe custody acquisition '
+        'for live hermes_cli.kanban_wait_info.LIVE_PRODUCER_KINDS/next_actor; '
+        'resource is not retired and a timer is not a resource availability observation'},
     'BS-fix-tracking:legacy-receipt': {
         'coverage': 'unavailable', 'reason':
         'scan.Sources.tracked/open_fix_card local ledger-live.jsonl and self_work_intake '
@@ -418,6 +444,8 @@ def diagnose(e, source, wanted, now, *, clock=None):
     if status != 'running' and live:
         return [], 'history_execution_owned'
     if status == 'scheduled':
+        if not e.waits:
+            return [], 'scheduled_without_typed_wait'
         if len(e.waits) == 1 and e.waits[0].get('kind') in ('card', 'card_state'):
             if 'BS-parent-done' not in relevant:
                 return [], None
@@ -622,6 +650,151 @@ def dependency_condition_investigation(e, source, now, producer):
     return [f], 'dependency'
 
 
+def checkpoint_pacing(spec, now):
+    """Pure bounded-policy reducer, not a producer or an acquisition adapter.
+
+    The complete shape keeps note, rationale, batch declaration and window
+    observation distinct. Current wait.note/created_at cannot manufacture the
+    latter three facts. Missing acquisition must use a closed capability path.
+    """
+    import re
+    fields = {'mode', 'kind', 'target', 'episode_at', 'deadline_at', 'note',
+              'rationale', 'clock_only', 'observed_at', 'window_state'}
+    if not isinstance(spec, Mapping) or set(spec) != fields:
+        raise EvidenceUnavailable('incomplete local checkpoint policy shape')
+    if spec['mode'] not in ('short', 'batch', 'window') or spec['kind'] not in ('ci', 'deploy'):
+        raise EvidenceUnavailable('unknown local checkpoint policy')
+    if (not isinstance(spec['target'], str) or not isinstance(spec['note'], (str, type(None)))
+            or not isinstance(spec['rationale'], (str, type(None)))
+            or type(spec['clock_only']) is not bool
+            or spec['window_state'] not in (None, 'blocked')):
+        raise EvidenceUnavailable('malformed local checkpoint policy facts')
+    if spec['observed_at'] is not None:
+        stamp(spec['observed_at'])  # validate even a non-selected observation field
+    if (spec['mode'] != 'window' and (spec['observed_at'] is not None or spec['window_state'] is not None)):
+        raise EvidenceUnavailable('foreign local checkpoint observation facts')
+    at, due = stamp(spec['episode_at']), stamp(spec['deadline_at'])
+    if not math.isfinite(now) or at > now or due < at:
+        raise EvidenceUnavailable('local checkpoint chronology unavailable')
+    if not at <= now < due:
+        return False
+    target = spec['target']
+    opaque = bool(re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_-]{0,127}', target))
+    pollable = bool(re.search(r'://|www\.', target, re.I))
+    rationale = bool(spec['rationale'] and spec['rationale'].strip())
+    if spec['mode'] == 'short':
+        return due-at <= 7200 and ((spec['kind'] == 'deploy' and opaque)
+            or (spec['kind'] == 'ci' and bool(target.strip()) and not pollable and rationale))
+    if spec['kind'] != 'deploy' or not target.strip() or not rationale:
+        return False
+    if spec['mode'] == 'batch':
+        return spec['clock_only'] and not pollable and due-at <= 8*3600
+    observed = spec['observed_at']
+    return (spec['window_state'] == 'blocked' and observed is not None
+            and 0 <= at-stamp(observed) <= 900 and due-at <= 24*3600)
+
+
+def local_checkpoint_investigation(e, source, now, producer):
+    """Apply acquired short rollout pacing and due-now checkpoint boundaries.
+
+    No current CP field carries legacy clock_only/deploy_window/awaiting.why.
+    Those independently named acquisitions stay unavailable; never derive them
+    from note, prose or wait creation. This adapter observes no external result.
+    """
+    if not source.complete or source.errors:
+        return [], 'source_unavailable'
+    last = chronology(e, now)
+    w, due = producer._wait(e, now, sys.modules[__name__])
+    why = producer._guard(e, now, sys.modules[__name__], w)
+    if why:
+        return [], why
+    if e.card.get('lease_expires_at') is not None or any(r.get('status') == 'running' for r in e.runs):
+        return [], 'history_execution_owned'
+    producer._external_shape(w, sys.modules[__name__])
+    if due is None:
+        return [], 'producer_deadline_unavailable'
+    # Rich refinements retain producer_rules semantics; this preserves only the
+    # generic rollout observation, not a lossy Git/CI predicate wrapper.
+    if w['kind'] not in ('ci', 'deploy') or any(w[k] is not None for k in producer.TARGETS):
+        return [], None
+    # Current due-now/600s-overdue CI investigation needs no invented rationale.
+    # Its future local-rationale exception remains a separate unavailable path.
+    if w['kind'] == 'ci' and due > now:
+        return [], None
+    spec = {'mode':'short', 'kind':w['kind'], 'target':w['target'],
+            'episode_at':w['created_at'], 'deadline_at':w['wake_deadline_at'],
+            'note':w['note'], 'rationale':None, 'clock_only':False,
+            'observed_at':None, 'window_state':None}
+    if checkpoint_pacing(spec, now) or now-last < 2700:
+        return [], None
+    return [finding(e, 'BS-long-wait', 'local_checkpoint_unverified',
+                    'typed checkpoint is due or outside the bounded local observation policy; investigate manually',
+                    {'wait_id':w['id'], 'wait_kind':w['kind'], 'target':w['target'],
+                     'deadline_at':w['wake_deadline_at'], 'waited_s':now-stamp(w['created_at']),
+                     'quiet_s':now-last, 'producer_state':'unobserved',
+                     'policy':'short_rollout_2h' if w['kind'] == 'deploy' else 'checkpoint_due_now', 'condition_satisfied':False})], None
+
+
+def unmatched_target_investigation(e, source, now, producer, *, clock=None):
+    """Investigate a quiet unmatched target, never satisfy its CP predicate.
+
+    Preserve the original four-hour waiter / one-hour producer policy without
+    changing producer_rules' default terminal predicate. Only exact independent
+    current reads count; a future target clock or any custody guard still wins.
+    """
+    if not source.complete or source.errors:
+        return [], 'source_unavailable'
+    if e.card['status'] != 'scheduled':
+        return [], None
+    last = chronology(e, now)
+    w, _ = producer._wait(e, now, sys.modules[__name__])
+    if w['kind'] not in ('card', 'card_state'):
+        return [], None
+    matches = producer._card_predicate(w, sys.modules[__name__])
+    # This is the historical unmatched-default investigation, not a substitute
+    # for explicitly chosen until/from statuses or a claim of condition_met.
+    if w['predicate'].get('until_statuses') or w['predicate'].get('from_statuses'):
+        return [], None
+    why = producer._guard(e, now, sys.modules[__name__], w)
+    if why:
+        return [], why
+    if e.card.get('lease_expires_at') is not None or any(r.get('status') == 'running' for r in e.runs):
+        return [], 'history_execution_owned'
+    target = source.detail(w['target_card_id'])
+    if target is None:
+        return [], 'target_source_unavailable'
+    now = clock() if clock is not None else now
+    if not source.complete or source.errors:
+        return [], 'source_unavailable'
+    why = producer._guard(e, now, sys.modules[__name__], w)
+    if why:
+        return [], 'waiter_' + why
+    target_last = chronology(target, now)
+    if matches(target.card['status']) or target.card['status'] not in ('ready', 'triage', 'scheduled'):
+        return [], None
+    why = producer._guard(target, now, sys.modules[__name__])
+    if why:
+        return [], 'producer_' + why
+    if target.card.get('lease_expires_at') is not None or any(r.get('status') == 'running' for r in target.runs):
+        return [], 'producer_execution_owned'
+    if target.waits:
+        tw, due = clock_wait(target, now)
+        if target.card['status'] != 'scheduled':
+            return [], 'producer_wait_unobserved'
+        if due > now:
+            return [], None
+    waited = now - max(last, stamp(w['created_at']))
+    quiet = now - target_last
+    if waited < 4 * 3600 or quiet < 3600:
+        return [], None
+    return [finding(e, 'BS-long-wait', 'unmatched_target_quiet',
+                    'the exact awaited card is quiet but its condition is not satisfied; investigate manually',
+                    {'wait_id': w['id'], 'wait_kind': w['kind'], 'target': w['target_card_id'],
+                     'target_status': target.card['status'], 'target_version': target.card['version'],
+                     'waited_s': waited, 'producer_quiet_s': quiet,
+                     'producer_state': 'unmatched', 'condition_satisfied': False})], None
+
+
 def integrated_diagnose(e, source, wanted, now, *, clock=None):
     """Dispatch finite rule ports; never fall back to retired fixture readers."""
     _, retired_reason = capability_diagnose(None, None, wanted, now)
@@ -671,9 +844,26 @@ def integrated_diagnose(e, source, wanted, now, *, clock=None):
             chronology(e, current)
             clock_wait(e, current)
             continue
+        if (name == 'producer_rules' and e.card['status'] == 'scheduled' and not e.waits):
+            # Current scheduled status may lack a structural wait. Its complete
+            # empty wait projection is observable, not a fabricated episode or
+            # a failed GET. Preserve a refusal for this card; it cannot destroy
+            # a separate qualified manual investigation of its idle target.
+            chronology(e, current)
+            reasons.append(refusal(e, current) or 'scheduled_without_typed_wait')
+            continue
         rows, refusal_reason = module.diagnose(e, source, wanted & selected, current, clock=clock)
         if name == 'producer_rules' and refusal_reason == 'dependency':
             rows, refusal_reason = dependency_condition_investigation(e, source, current, module)
+        elif (name == 'producer_rules' and not rows
+              and refusal_reason in (None, 'producer_wait_unobserved')
+              and e.card['status'] == 'scheduled' and len(e.waits) == 1
+              and e.waits[0].get('kind') in ('card', 'card_state')):
+            rows, refusal_reason = unmatched_target_investigation(e, source, current, module, clock=clock)
+        elif (name == 'producer_rules' and not rows and refusal_reason is None
+              and e.card['status'] == 'scheduled' and len(e.waits) == 1
+              and e.waits[0].get('kind') in ('ci', 'deploy')):
+            rows, refusal_reason = local_checkpoint_investigation(e, source, current, module)
         if (not isinstance(rows, list) or refusal_reason is not None and not isinstance(refusal_reason, str)
                 or any(not isinstance(row, dict) or row.get('id') not in selected
                        or row.get('fix', {}).get('commands') != [] for row in rows)):

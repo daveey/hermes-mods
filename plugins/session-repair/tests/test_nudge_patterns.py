@@ -89,16 +89,26 @@ def test_latest_park_and_run_boundary():
     assert not out['findings'] and out['refusals']
 
 def test_clock_never_and_resource_threshold(env):
-    assert not hits(env, wait(env, 99999, 'clock'))
-    assert hits(env, wait(env, 7201, 'resource'))
-    assert not hits(env, wait(env, 7199, 'resource'))
-
+    from sr_helpers import current_wire_scan, unavailable_live_contract
+    from test_current_scan import NOW, clock
+    row, data = clock()
+    assert not current_wire_scan([row], {row['id']:data}, ['BS-long-wait'], now=NOW)['findings']
+    for age, expected in ((7201,True),(7199,False)):
+        unavailable_live_contract('BS-long-wait:resource-target',
+            original_case='test_clock_never_and_resource_threshold', parameters=dict(age=age, expected=expected))
 def test_card_requires_quiet_producer(env):
-    producer = F.card(env.conn, 'Producer', status='ready', session=None)
-    tid = wait(env, 14401, 'card', producer)
-    assert not hits(env, tid)
-    F.age_all_events(env.conn, producer, env.now-3601)
-    assert hits(env, tid)
+    from sr_helpers import current_wire_scan, unmatched_target_case
+    from test_current_scan import NOW, iso
+    rows, details = unmatched_target_case(waited_s=14401, quiet_s=0)
+    assert not current_wire_scan(rows, details, ['BS-long-wait'], now=NOW)['findings']
+    rows[1]['updated_at'] = iso(NOW-3601)
+    out = current_wire_scan(rows, details, ['BS-long-wait'], now=NOW)
+    finding, = out['findings']
+    assert finding['variant'] == 'unmatched_target_quiet'
+    assert finding['evidence']['producer_quiet_s'] == 3601
+    assert finding['evidence']['waited_s'] == 14401
+    assert finding['evidence']['condition_satisfied'] is False
+    assert finding['fix']['commands'] == []
 
 def test_failed_readback_still_ages():
     from sr_helpers import unavailable_live_contract

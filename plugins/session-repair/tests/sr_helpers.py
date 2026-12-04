@@ -224,6 +224,65 @@ def keyed_fix_case(*, key=None, owner='owned', status='ready'):
     return [row, fix], {row['id']:detail(row), fix['id']:detail(fix)}
 
 
+def checkpoint_policy_spec(*, mode='short', kind='deploy', waited_s=3300, wake_in=3000,
+                           target='opaque-rollout', rationale=None, clock_only=False):
+    """Pure policy inputs, NOT fabricated current CP fields or a fixture mapper."""
+    from test_current_scan import NOW, iso
+    return {'mode':mode, 'kind':kind, 'target':target, 'episode_at':iso(NOW-waited_s),
+            'deadline_at':iso(NOW+wake_in), 'note':'Observe natural rollover at the scheduled checkpoint',
+            'rationale':rationale, 'clock_only':clock_only,
+            'observed_at':iso(NOW-waited_s) if mode == 'window' else None,
+            'window_state':'blocked' if mode == 'window' else None}
+
+
+def checkpoint_policy_contract(spec, expected, path, *, original_case, parameters=None):
+    """Retain exact pure policy, separately refuse unacquired live annotations.
+
+    A passing reducer is NOT current-wire coverage. The entire historical
+    positive obligation stays in the pending acquisition manifest.
+    """
+    from test_current_scan import NOW
+    mod = load('_session_repair_current_scan', PLUGIN/'current_scan.py')
+    assert mod.checkpoint_pacing(spec, NOW) is expected
+    unavailable_live_contract(path, original_case=original_case, parameters=parameters)
+
+
+def current_deploy_checkpoint(*, waited_s=3300, wake_in=3000, target='opaque-rollout'):
+    """Only real typed deploy fields, independent exact event projection."""
+    from test_current_producer_wait import producer
+    from test_current_scan import NOW, iso
+    row, data = producer('deploy')
+    w = row['waits'][0]
+    w['created_at'] = row['updated_at'] = data['events'][0]['created_at'] = iso(NOW-waited_s)
+    w['wake_deadline_at'] = row['metadata']['scheduled_until'] = data['events'][0]['payload']['wake_deadline_at'] = iso(NOW+wake_in)
+    w['target'] = row['metadata']['wait']['target'] = target
+    return row, data
+
+
+def unmatched_target_case(*, status='ready', waited_s=14401, quiet_s=3601, wake_in=None):
+    """Exact typed default predicate plus independent current target evidence."""
+    from test_current_card_wait import case
+    from test_current_scan import NOW, iso, clock
+    rows, details = case(status=status, created_s=waited_s, done_s=quiet_s)
+    waiter, target = rows
+    due = iso(NOW+86400)  # preserve the original future waiter backstop
+    waiter['waits'][0]['wake_deadline_at'] = waiter['metadata']['scheduled_until'] = due
+    details[waiter['id']]['events'][0]['payload']['wake_deadline_at'] = due
+    if wake_in is not None:
+        target, target_data = clock()
+        target['id'] = 't_target'
+        target['waits'][0]['card_id'] = target['id']
+        target['waits'][0]['created_at'] = target['updated_at'] = iso(NOW-quiet_s)
+        target_due = iso(NOW+wake_in)
+        target['waits'][0]['wake_deadline_at'] = target['metadata']['scheduled_until'] = target_due
+        event = target_data['events'][0]
+        event['created_at'] = iso(NOW-quiet_s)
+        event['payload']['wake_deadline_at'] = target_due
+        rows[1] = target
+        details[target['id']] = target_data
+    return rows, details
+
+
 class Env:
     """One test's world: board (writable, the test's own), state.db, and `scan()` with the real readers."""
 

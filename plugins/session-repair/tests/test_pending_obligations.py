@@ -82,10 +82,26 @@ def native_wait(e, monkeypatch, *, duration=3600, probe=False, kind='ci', reason
 
 
 def test_local_ci_wait_is_not_stuck_before_its_explicit_short_checkpoint(env,monkeypatch):
-    tid,_=native_wait(env,monkeypatch)
-    assert not env.findings(rule='BS-long-wait',card=tid)
-    assert env.findings(rule='BS-long-wait',card=tid,now=env.now+1200)
-
+    from sr_helpers import checkpoint_policy_spec, checkpoint_policy_contract, current_wire_scan
+    from test_current_producer_wait import producer
+    from test_current_scan import NOW, iso
+    spec = checkpoint_policy_spec(kind='ci', waited_s=3000, wake_in=600,
+        target='local native runner PID123; immutable /example/runner.sh',
+        rationale='Queued behind the existing active builder; collect terminal result at checkpoint')
+    checkpoint_policy_contract(spec, True, 'BS-long-wait:local-ci-rationale',
+        original_case='test_local_ci_wait_is_not_stuck_before_its_explicit_short_checkpoint')
+    from sr_helpers import load, PLUGIN
+    assert load('_sr_ci_policy', PLUGIN/'current_scan.py').checkpoint_pacing(spec, NOW+1200) is False
+    # Independent CURRENT due-now policy: no invented rationale or execution state.
+    row, data = producer('ci')
+    row['waits'][0]['created_at'] = row['updated_at'] = data['events'][0]['created_at'] = iso(NOW-3000)
+    due = iso(NOW+600)
+    row['waits'][0]['wake_deadline_at'] = row['metadata']['scheduled_until'] = data['events'][0]['payload']['wake_deadline_at'] = due
+    assert not current_wire_scan([row], {row['id']:data}, ['BS-long-wait'], now=NOW)['findings']
+    out = current_wire_scan([row], {row['id']:data}, ['BS-long-wait'], now=NOW+1200)
+    f, = out['findings']
+    assert f['variant'] == 'local_checkpoint_unverified'
+    assert f['evidence']['producer_state'] == 'unobserved' and f['fix']['commands'] == []
 @pytest.mark.parametrize('bad', ['too_long','no_reason','probe','completed','adverse','pollable','known_pending'])
 def test_local_ci_checkpoint_never_masks_other_evidence(env,monkeypatch,bad):
     if bad == 'adverse':
@@ -106,18 +122,14 @@ def test_local_ci_checkpoint_never_masks_other_evidence(env,monkeypatch,bad):
             original_case='test_local_ci_checkpoint_never_masks_other_evidence',
             parameters={'state':bad})
         return
-    # Remaining branches retain the unresolved original local policy contract.
-    tid,pid=native_wait(env,monkeypatch,duration=7201 if bad=='too_long' else 3600,
-                        probe=bad=='probe',reason=bad!='no_reason',state='pending' if bad=='known_pending' else 'not_resolvable')
-    if bad=='completed':
-        monkeypatch.setattr(env.scan_mod.Sources,'producer_state',lambda *a: {'state':'done','happened':True,'happened_at':env.now-601})
-    if bad=='adverse':F.event(env.conn,tid,'wake_check_broken',{},at=env.now-10)
-    if bad=='pollable':
-        raw=json.loads(env.conn.execute('select payload from task_events where id=?',(pid,)).fetchone()[0])
-        raw['awaiting']['ref']='https://example.invalid/job/123'
-        env.conn.execute('update task_events set payload=? where id=?',(json.dumps(raw),pid));env.conn.commit()
-    assert env.findings(rule='BS-long-wait',card=tid)
-
+    from sr_helpers import checkpoint_policy_spec, checkpoint_policy_contract
+    spec = checkpoint_policy_spec(kind='ci', waited_s=3000,
+        wake_in=7201-3000 if bad == 'too_long' else 600,
+        target='local native runner PID123; immutable /example/runner.sh',
+        rationale=None if bad == 'no_reason' else 'Queued behind the existing active builder; collect terminal result at checkpoint')
+    if bad == 'pollable': spec['target'] = 'https://example.invalid/job/123'
+    checkpoint_policy_contract(spec, False, 'BS-long-wait:local-ci-rationale',
+        original_case='test_local_ci_checkpoint_never_masks_other_evidence', parameters={'bad':bad})
 
 def test_long_wait_obeys_own_linked_prerequisite_even_when_scheduled():
     from sr_helpers import current_wire_scan

@@ -201,18 +201,11 @@ def test_deliberate_condition_missing_monitor_is_not_producer_stall(kind):
     assert out['_progress_snapshots']=={}
 
 def test_blocked_unprobed_deployment_checkpoint_is_not_early_nudge():
-    from sr_helpers import current_wire_scan
-    from test_current_producer_wait import producer
-    from test_current_scan import NOW, iso
-    row, data = producer('deploy')
-    due = iso(NOW+3000)
-    row['waits'][0]['wake_deadline_at'] = row['metadata']['scheduled_until'] = due
-    data['events'][0]['payload']['wake_deadline_at'] = due
-    out=current_wire_scan([row],{row['id']:data},['BS-long-wait'],now=NOW)
-    assert out['findings']==[] and not out['refusals']
-    assert out['coverage']['BS-long-wait']=='partial'
-    assert out['_progress_snapshots']=={}
-
+    from sr_helpers import checkpoint_policy_spec, checkpoint_policy_contract
+    spec = checkpoint_policy_spec(mode='window', waited_s=4*3600, wake_in=3600,
+        target='existing producer', rationale='Wait for its actual condition; no repeated followup')
+    checkpoint_policy_contract(spec, True, 'BS-long-wait:deploy-window-observation',
+        original_case='test_blocked_unprobed_deployment_checkpoint_is_not_early_nudge')
 def test_deliberate_condition_does_not_hide_completion():
     from sr_helpers import unavailable_live_contract
     # Exact external result acquisition is absent; deadline, PR terminal state
@@ -288,21 +281,18 @@ def test_blocked_deployment_guard_is_bounded_and_not_health(env,monkeypatch,chan
             original_case='test_blocked_deployment_guard_is_bounded_and_not_health',
             parameters={'state':'done'})
         return
-    # Remaining branches retain the unresolved original local policy contract.
-    tid,pid=wait(env,monkeypatch,kind='deploy',probe=False,window=True)
-    row=env.conn.execute('select payload from task_events where id=?',(pid,)).fetchone()
-    payload=json.loads(row[0])
-    at=env.now-4*3600
-    if change=='overdue':payload['wake_at']=env.now
-    if change=='too_long':payload['wake_at']=at+24*3600+1
-    if change=='missing_stamp':payload['awaiting']['deploy_window'].pop('observed_at')
-    if change=='stale_stamp':payload['awaiting']['deploy_window']['observed_at']=at-901
-    if change=='future_stamp':payload['awaiting']['deploy_window']['observed_at']=at+1
-    env.conn.execute('update task_events set payload=? where id=?',(json.dumps(payload),pid));env.conn.commit()
-    if change=='adverse':F.event(env.conn,tid,'condition_met',{},at=env.now-10)
-    if change=='completed':monkeypatch.setattr(env.scan_mod.Sources,'producer_state',lambda *a:{'state':'done','happened':True,'happened_at':env.now-601})
-    assert env.findings(rule='BS-long-wait',card=tid)
-
+    from sr_helpers import checkpoint_policy_spec, checkpoint_policy_contract
+    from test_current_scan import NOW, iso
+    spec = checkpoint_policy_spec(mode='window', waited_s=4*3600, wake_in=3600,
+        target='workstation batch containing example-revision', rationale='batch')
+    at = NOW-4*3600
+    if change == 'overdue': spec['deadline_at'] = iso(NOW)
+    if change == 'too_long': spec['deadline_at'] = iso(at+24*3600+1)
+    if change == 'missing_stamp': spec['observed_at'] = None
+    if change == 'stale_stamp': spec['observed_at'] = iso(at-901)
+    if change == 'future_stamp': spec['observed_at'] = iso(at+1)
+    checkpoint_policy_contract(spec, False, 'BS-long-wait:deploy-window-observation',
+        original_case='test_blocked_deployment_guard_is_bounded_and_not_health', parameters={'change':change})
 
 def test_stale_reserved_episode_cannot_protect_a_successor_park():
     from sr_helpers import current_wire_scan
@@ -356,23 +346,19 @@ def test_adverse_evidence_imported_before_older_origin_park_still_counts():
 
 @pytest.mark.parametrize('change',['valid','url','probe','too_long','no_reason'])
 def test_declared_batch_checkpoint_boundary(env,monkeypatch,change):
+    from sr_helpers import checkpoint_policy_spec, checkpoint_policy_contract, current_invalid_producer_contract
     if change == 'probe':
-        from sr_helpers import current_invalid_producer_contract
         current_invalid_producer_contract(original_case='test_declared_batch_checkpoint_boundary',
             predicate={'wake_check':'python3 exact_condition.py'})
         return
-    # Remaining branches retain the unresolved original local policy contract.
-    tid,pid=wait(env,monkeypatch,kind='deploy',probe=False)
-    payload=json.loads(env.conn.execute('select payload from task_events where id=?',(pid,)).fetchone()[0])
-    payload['clock_only']=True
-    if change=='url':payload['awaiting']['ref']='https://example.test/deployment'
-    if change=='probe':payload['wake_check']='python3 exact_condition.py'
-    if change=='too_long':payload['wake_at']=int(env.now-4*3600)+8*3600+1
-    if change=='no_reason':payload['awaiting']['why']=''
-    env.conn.execute('update task_events set payload=? where id=?',(json.dumps(payload),pid));env.conn.commit()
-    fs=env.findings(rule='BS-long-wait',card=tid)
-    assert bool(fs)==(change!='valid')
-
+    spec = checkpoint_policy_spec(mode='batch', waited_s=4*3600, wake_in=3600,
+        target='workstation batch containing example-revision', rationale='batch', clock_only=True)
+    from test_current_scan import NOW, iso
+    if change == 'url': spec['target'] = 'https://example.test/deployment'
+    if change == 'too_long': spec['deadline_at'] = iso(NOW-4*3600+8*3600+1)
+    if change == 'no_reason': spec['rationale'] = ''
+    checkpoint_policy_contract(spec, change == 'valid', 'BS-long-wait:batch-declaration',
+        original_case='test_declared_batch_checkpoint_boundary', parameters={'change':change})
 
 def test_event_liveness_ceiling_survives_snapshot_restart():
     from sr_helpers import current_runtime_control
