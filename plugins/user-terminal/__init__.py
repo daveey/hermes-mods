@@ -337,6 +337,14 @@ def _unset_prefix() -> str:
     return "unset " + " ".join(worker_identity_keys()) + "; "
 
 
+def watchdog_environment() -> dict[str, str]:
+    """Host-only completion observer config; never pass this to a terminal app."""
+    allowed = ('HERMES_CONTROL_PLANE_URL', 'HERMES_AURORA_CP_URL',
+        'HERMES_CONTROL_PLANE_TOKEN', 'HERMES_CP_API_TOKEN', 'HERMES_AURORA_CP_TOKEN',
+        'HERMES_AURORA_PRIMARY', 'HERMES_AURORA_SESSIONS')
+    return {**launch_env(), **{k: os.environ[k] for k in allowed if k in os.environ}}
+
+
 def _env_unset_prefix() -> str:
     """Same, for a command exec'd without a shell (iTerm): env -u KEY ..."""
     return "/usr/bin/env " + " ".join(f"-u {k}" for k in worker_identity_keys()) + " "
@@ -2749,7 +2757,7 @@ def spawn_watchdog(job: Path) -> None:
         logf = open(job / "watchdog.log", "ab")
         subprocess.Popen([watchdog_python(), str(Path(__file__).resolve()), "--watchdog", str(job)],
                          stdin=subprocess.DEVNULL, stdout=logf, stderr=logf,
-                         start_new_session=True, env=launch_env())
+                         start_new_session=True, env=watchdog_environment())
     except Exception as e:
         log.error("user_terminal: could not start the watchdog for %s: %s", job.name, e)
         try:
@@ -2982,6 +2990,10 @@ def handle(args: dict, session_id: str | None = None, **_kw: Any) -> str:
         refusal = _card_lifecycle_refusal(owner)
         if refusal:
             return _err(refusal)
+        if owner.get('board_backend') == 'cp' and (
+                not os.environ.get('HERMES_CONTROL_PLANE_LEASE_TOKEN')
+                or os.environ.get('HERMES_CONTROL_PLANE_RUN_ID') != owner.get('run_id')):
+            return _err('CP terminal execution unavailable: authenticated origin lease and live runner supervision required')
         job = create_job(command, str(args.get("reason") or ""), cwd, owner=owner)
         if owner.get("board_backend") == "cp":
             attached = attach_job(job, session_id)
