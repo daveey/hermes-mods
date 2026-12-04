@@ -55,7 +55,8 @@ export function fmtAgo(ms) {
 }
 const fmtK = (n) => (n == null ? '—' : n >= 1000 ? `${(n / 1000).toFixed(1)}k` : String(n))
 
-const isHubId = (id) => id === 'hermes-hub' || (id !== 'local' && /\bhub\b/i.test(String(id || '')))
+const isHubConn = (id, hubId = null) =>
+  (!!hubId && id === hubId) || id === 'hermes-hub' || (id !== 'local' && /\bhub\b/i.test(String(id || '')))
 
 function pickHubConnectionId(list) {
   const items = Array.isArray(list)
@@ -96,6 +97,7 @@ export async function resolveFleetConnectionId(hostRef = host, win = globalThis.
 // (30 s, 60 s ... 5 min) and keeps its last answer, shown as stale.
 export function createTransport(ctx, hostRef = host, clock = () => Date.now()) {
   const conns = new Map()
+  let resolvedHubId = null
   async function fetchConn(id, range, force) {
     const s = conns.get(id) || { id, failures: 0, nextAt: 0 }
     conns.set(id, s)
@@ -120,8 +122,8 @@ export function createTransport(ctx, hostRef = host, clock = () => Date.now()) {
   async function connectionIds() {
     const routes = (await hostRef.profileRoutes?.()) || []
     const ids = [...new Set(routes.map((r) => r?.connectionId).filter((x) => typeof x === 'string' && x.trim()))]
-    const hubId = await resolveFleetConnectionId(hostRef)
-    if (hubId && !ids.includes(hubId)) ids.unshift(hubId)
+    resolvedHubId = await resolveFleetConnectionId(hostRef)
+    if (resolvedHubId && !ids.includes(resolvedHubId)) ids.unshift(resolvedHubId)
     for (const k of conns.keys()) if (!ids.includes(k)) conns.delete(k)
     return ids
   }
@@ -160,17 +162,17 @@ export function createTransport(ctx, hostRef = host, clock = () => Date.now()) {
     return results.find(Boolean) || null
   }
   function view(range = '24h') {
-    return pick([...conns.values()], range, clock())
+    return pick([...conns.values()], range, clock(), resolvedHubId)
   }
   return { poll, applyPush, refresh, view, conns }
 }
 
 // The connection to show: hermes-hub first when configured, else the freshest configured one, else whatever answered.
-export function pick(states, range, now = Date.now()) {
+export function pick(states, range, now = Date.now(), hubId = null) {
   const answered = states.filter((s) => s.body)
   const configured = answered.filter((s) => s.body.configured)
-    .sort((a, b) => Number(isHubId(b.id)) - Number(isHubId(a.id)) || (b.body.generated_at || 0) - (a.body.generated_at || 0))
-  const fallback = [...answered].sort((a, b) => Number(isHubId(b.id)) - Number(isHubId(a.id)))
+    .sort((a, b) => Number(isHubConn(b.id, hubId)) - Number(isHubConn(a.id, hubId)) || (b.body.generated_at || 0) - (a.body.generated_at || 0))
+  const fallback = [...answered].sort((a, b) => Number(isHubConn(b.id, hubId)) - Number(isHubConn(a.id, hubId)))
   const s = configured[0] || fallback[0]
   if (!s) {
     const err = states.find((x) => x.error)
