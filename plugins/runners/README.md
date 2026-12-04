@@ -32,15 +32,29 @@ Aurora selection requires a resolved bearer token. Local explicit test paths sta
 SQLite unless forced; shared environment parsing comes from `plugins/aurora_cp.py`.
 
 The supported CP `records/batch-commit` atomically commits staged records, health
-and the collector snapshot cache. Nested rollback restores staged data and health
-prefetch. CP does not support retirement, pruning or refresh completion inside
-that batch: `retire_runner` and `prune` refuse inside an Aurora transaction, and
+and the collector snapshot cache. Retirement uses the distinct
+`records/batch-commit-retire` contract (deploy server support first); old servers
+fail before writes, never silently commit a stale snapshot. Nested/outer rollback
+also restores staged retirements and tombstone/read overlays.
+
+The collector restores the existing absence policy, not a new inventory cap:
+current complete enumeration, at least two complete absences, last listing at
+least one hour ago, no host/config binding and no active Job/Repair or domain
+runner reservation. At most 64 eligible identities retire per atomic tick;
+overflow awaits later complete observations. Fresh, listed, partial, unobserved
+and unconfigured-scope identities remain. Unknown lifecycle is never relabeled
+from names/churn. CP rechecks work/reservations and listing-timestamp CAS under
+its namespace lock. Tombstones and health remain under existing retention; only
+empty investigation contexts resolve, in the same transaction as the snapshot.
+Unknown-lifecycle history is not compacted. Tests: `test_aurora_store.py` covers
+bounded backlog convergence with 1,002 live identities, protections, nested/outer
+rollback and unsupported-server failure; `test_runner_retention.py` covers local
+absence policy. No approval, provider-budget or retention-policy changes.
+
+Pruning and refresh completion remain unsupported inside an Aurora batch;
 requested refreshes and repair verification fail closed before enqueueing or
-changing repair state. The collector leaves legacy refresh requests untouched
-and retains missing registrations instead of attempting unsupported retirement;
-periodic observations continue to advance. Pruning after commit remains supported.
-Enabling those unsupported transactional operations requires
-a server-side atomic contract, not a midtransaction flush.
+changing repair state. Legacy refresh requests remain untouched. Pruning after
+commit remains supported.
 
 Repair RMW sections retain the old same-host/process serialization boundary via
 a bounded, reentrant `flock` beside the state path. Lock failure refuses writes.

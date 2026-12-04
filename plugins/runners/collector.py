@@ -349,17 +349,27 @@ class Collector:
             return False
         return not (row.get('host_id') or any(b['runner_id'] == row['id'] for b in self.config['bindings']))
 
-    def _retire(self, ids, now):
+    def _retire(self, ids, now, listed_at=None):
         from .store import StoreError
-        # The supported Aurora batch cannot atomically retire records. Retain
-        # missing registrations (and their incidents), without stalling unrelated
-        # observations. Explicit Store retirement in a transaction still refuses.
-        if getattr(self.store, 'is_aurora', False):
-            return []
+        remote = getattr(self.store, 'is_aurora', False)
+        protected = set()
+        if remote and ids:
+            # Read once; CP rechecks reservations/work under its write lock.
+            protected.update(self.store.cp.request('GET', '/v1/stores/runners/retirement-protected',
+                params={'namespace': self.store.cp.namespace})['runner_ids'])
+            protected.update(j['assigned_runner_id'] for j in self.store.active('Job'))
+            protected.update(r['entity_id'] for r in self.store.active('Repair'))
         retired = []
         for rid in ids:
+            if rid in protected:
+                continue
+            if remote and len(retired) >= 64:
+                break  # Work bound, not an inventory cap; overflow stays active.
             try:
-                self.store.retire_runner(rid, at=now)
+                if remote:
+                    self.store.retire_runner(rid, at=now, expected_updated_at=(listed_at or {}).get(rid))
+                else:
+                    self.store.retire_runner(rid, at=now)
             except StoreError as error:
                 if error.args == ('active_work',):
                     continue  # active Job/Repair keeps the registration
@@ -644,7 +654,7 @@ class Collector:
                     self.store.save_health(row['id'], state)
                     if result.complete and self._retirable(row, state, listed_at.get(row['id']), now):
                         retire.append(row['id'])
-            self._retire(retire, now)
+            self._retire(retire, now, listed_at)
             complete=True
             for scope in scopes:
                 sid=scope['id']; saved=self.scope_results.get(sid)
