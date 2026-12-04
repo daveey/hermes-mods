@@ -615,6 +615,7 @@ class RepoptBridgeTests(unittest.TestCase):
                 "nextFanoutGate": {"nodeKey": "c_gate", "title": "Core Gate", "downstreamCount": 9},
                 "rootBlockers": [{"nodeKey": "c_gate", "title": "Core Gate", "transitiveUnblocks": 9}],
                 "burnSeries": [{"label": "D1", "scope": 100, "done": 60, "rem": 40}, {"label": "D2", "scope": 100, "done": 75, "rem": 25}],
+                "groups": [{"id": "g1", "total": 4, "settled": 4}, {"id": "g2", "total": "bad", "done": 1}],
                 "workers": [{"name": "worker-a1", "active": 6, "max": 16}],
             },
         }
@@ -643,6 +644,8 @@ class RepoptBridgeTests(unittest.TestCase):
         self.assertEqual(alpha["next_gate"]["title"], "Core Gate")
         self.assertEqual(alpha["root_blockers_count"], 1)
         self.assertEqual(len(alpha["burn_series"]), 2)
+        self.assertEqual(alpha["groups_total"], 2)
+        self.assertEqual(alpha["groups_done"], 1)
         self.assertEqual(res["workers"][0]["name"], "worker-a1")
 
     def test_role_mix_normalization_and_portfolio_aggregation(self) -> None:

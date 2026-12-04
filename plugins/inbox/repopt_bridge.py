@@ -502,7 +502,7 @@ def _extract_portfolio_telemetry(
                     done_groups += 1
             else:
                 gt = _opt_int(g, "total") or 0
-                gd = _opt_int(g, "done", "settled") or 0
+                gd = _opt_int(g, "done") or _opt_int(g, "settled") or 0
                 if gt > 0 and gd >= gt:
                     done_groups += 1
         out["groups_total"] = len(groups)
