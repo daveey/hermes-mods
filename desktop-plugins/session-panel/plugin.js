@@ -648,10 +648,10 @@ const parseEpochSeconds = v => {
 export function isDeferredWait(row, now = Date.now() / 1000) {
   if (!row) return false
   const b = row.blocker
+  if (row.is_deferred === true || b?.is_deferred === true
+    || row.effectively_deferred === true || b?.effectively_deferred === true) return true
   const isScheduled = b?.kind === 'TIMER' || row.wait_kind === 'clock' || row.status === 'scheduled'
-    || row.is_deferred === true || b?.is_deferred === true
   if (!isScheduled) return false
-  if (row.is_deferred === true || b?.is_deferred === true) return true
   const clockParts = b?.status?.clock_text?.text
   const clockDue = Array.isArray(clockParts)
     ? clockParts.find(p => p && typeof p === 'object' && p.format === 'remaining' && Number.isFinite(p.timestamp))?.timestamp
@@ -1047,6 +1047,9 @@ export function rowAnomaly(row, section, now, deferred = false, sidecarHealth = 
       return { state: 'stuck', label: str(h.label) || outcomeLabel, severity: 'error', attempts, recentEvents }
     }
     return { state: 'stuck', label: str(h.label) || (row?.attention === 'triage_overdue' ? 'Overdue triage' : 'Stuck'), severity: 'error', attempts, recentEvents }
+  }
+  if (section === 'waiting' && !deferred && row?.transitively_stuck === true) {
+    return { state: 'warn', label: 'Blocked on stuck prerequisite', severity: 'warning', attempts, recentEvents }
   }
   const b = row?.blocker
   const isExternalWait = section === 'waiting' && !deferred && b && !b.last_known && ['CI', 'PR', 'DEPLOY'].includes(b.kind)
