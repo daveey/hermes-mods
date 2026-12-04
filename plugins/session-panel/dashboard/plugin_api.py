@@ -4948,7 +4948,7 @@ def _try_materialize_takeover_worktree(
     wip_branch: Optional[str] = None,
     timeout_s: float = 25.0,
 ) -> tuple[Optional[str], Optional[str]]:
-    """Materialize ~/code/_card_wt/<card_id> via hermes_repo_init.py takeover, returning (worktree_path, error)."""
+    """Materialize ~/code/_card_wt/<card_id> via plugins/session-panel/takeover.py, returning (worktree_path, error)."""
     import signal as _sig
     import subprocess as _sp
 
@@ -4959,13 +4959,13 @@ def _try_materialize_takeover_worktree(
         return None, f'Checkout not found: {cand_repo}'
 
     candidates = (
-        Path(__file__).resolve().parents[3] / 'tools' / 'repo-loop' / 'hermes_repo_init.py',
-        Path.home() / 'code' / 'hermes-mods' / 'tools' / 'repo-loop' / 'hermes_repo_init.py',
-        Path.home() / '.hermes' / 'tools' / 'repo-loop' / 'hermes_repo_init.py',
+        Path(__file__).resolve().parents[1] / 'takeover.py',
+        Path.home() / 'code' / 'hermes-mods' / 'plugins' / 'session-panel' / 'takeover.py',
+        Path.home() / '.hermes' / 'plugins' / 'session-panel' / 'takeover.py',
     )
     script = next((p for p in candidates if p.is_file()), None)
     if script is None:
-        return None, 'hermes_repo_init.py not installed on gateway host'
+        return None, 'plugins/session-panel/takeover.py not installed on gateway host'
 
     cmd = [sys.executable, str(script), 'takeover', '--card-id', card_id, '--repo', str(cand_repo), '--json']
     if wip_branch and str(wip_branch).strip():

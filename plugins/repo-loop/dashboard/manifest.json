@@ -1,9 +1,0 @@
-{
-  "name": "repo-loop",
-  "label": "Loops",
-  "description": "Repo optimization loops: what is being worked on and what is queued, per lane.",
-  "icon": "RefreshCw",
-  "version": "0.1.0",
-  "tab": { "hidden": true },
-  "api": "plugin_api.py"
-}

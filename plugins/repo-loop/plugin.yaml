@@ -1,8 +1,0 @@
-name: repo-loop
-version: 0.1.0
-description: >
-  Repo optimization loops for the Desktop /loops page: GET /api/plugins/repo-loop/v1/loops (registry from
-  repo-manager cron jobs + ~/.hermes/repo-loop/loops.yaml) and GET /v1/view?lane= (one server-computed
-  RepoLoopView: being-worked-on rows with derived phases and lease health, queue sections, dependency tree,
-  limiter, hub counts). Read-only; a fixed number of control-plane reads per recompute, cached 10 s per lane.
-author: daveey
