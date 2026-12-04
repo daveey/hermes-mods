@@ -72,6 +72,7 @@ export const INBOX_SELECTION_CSS = [
   '[data-slot="attention-ask-choice"]{transition:border-color 120ms ease,background-color 120ms ease}',
   '[data-slot="attention-ask-choice"]:hover{border-color:color-mix(in srgb,var(--foreground) 24%,var(--border))}',
   '[data-slot="attention-ask-choice"][data-recommended="true"]:hover{border-color:var(--accent)}',
+  '[data-slot="attention-origin"][data-action="open-working-session"]:hover{color:var(--foreground);text-decoration:underline;text-underline-offset:2px}',
   '@media (max-width: 860px){[data-slot="attention-split-view"] [data-slot="attention-ask-choice"]{grid-template-columns:22px minmax(0,1fr)!important}[data-slot="attention-split-view"] [data-slot="attention-ask-choice"]>[data-slot="attention-choice-cta"]{grid-column:2;justify-self:start;margin-top:6px}}'
 ].join('')
 
@@ -1262,7 +1263,6 @@ export function createStore(ctx) {
   const $category = atom('all')
   const $layout = atom(ctx.storage?.get?.('attention.layout', 'split') || 'split')
   const $calmSidebar = atom(ctx.storage?.get?.('attention.calmSidebar', true) ?? true)
-  const $peekOpen = atom({})
   const $peekCache = atom({})
   const $peekLoading = atom({})
   const $nuanceDraft = atom(null)
@@ -2089,7 +2089,7 @@ export function createStore(ctx) {
     return rec.execute()
   }
 
-  /** Inline Peek Drawer: toggles transcript drawer and fetches `GET /peek?session=<peekSessionId>` if `peekMessages` is empty. */
+  /** Background transcript hydration (`GET /peek?session=<peekSessionId>`) for weekly-drafts fallback & discussion seed context. */
   const peekKeyFor = entry => `${entry.gateway || LOCAL}:${entry.profile || 'default'}:${entry.peekSessionId || entry.workerSessionId || entry.session_id || ''}`
 
   const fetchPeek = async entry => {
@@ -2116,20 +2116,6 @@ export function createStore(ctx) {
       const next = { ...$peekLoading.get() }
       delete next[key]
       $peekLoading.set(next)
-    }
-  }
-
-  const togglePeek = entry => {
-    if (!entry) return
-    const cur = !!$peekOpen.get()[entry.uid]
-    const next = !cur
-    $peekOpen.set({ ...$peekOpen.get(), [entry.uid]: next })
-    if (next) {
-      const key = peekKeyFor(entry)
-      const cached = $peekCache.get()[key]
-      if ((!entry.peekMessages || !entry.peekMessages.length) && !cached) {
-        void fetchPeek(entry)
-      }
     }
   }
 
@@ -2952,7 +2938,6 @@ export function createStore(ctx) {
     $category,
     $layout,
     $calmSidebar,
-    $peekOpen,
     $peekCache,
     $peekLoading,
     $nuanceDraft,
@@ -2990,7 +2975,6 @@ export function createStore(ctx) {
     schedulePublishWithUndo,
     undoPublish,
     flushPublishNow,
-    togglePeek,
     fetchPeek,
     peekKeyFor,
     knownDiscussSessionId,
@@ -3983,7 +3967,7 @@ function WeeklyDraftsBatchView({ store, entry, peekMessages, isPeekLoading, disa
           style: { padding: '12px 14px', borderRadius: 10, border: `1px solid ${C.border}`, fontSize: '0.8125rem', color: C.muted },
           children: isPeekLoading
             ? 'Loading weekly drafts…'
-            : 'No individual drafts found in this card yet. Click Peek Session or Open Working Session to inspect.'
+            : 'No individual drafts found in this card yet. Click the origin link above or ask Hermes below to inspect.'
         }),
         renderUnifiedBar()
       ]
@@ -4510,7 +4494,6 @@ export function AttentionDiscussSection({ store, entry }) {
 export function AttentionCardDetail({ store, entry, isActive = true }) {
   const busy = useValue(store.$busy)
   const selected = useValue(store.$selected)
-  const peekOpenMap = useValue(store.$peekOpen)
   const peekCacheMap = useValue(store.$peekCache)
   const peekLoadingMap = useValue(store.$peekLoading)
   const nuanceDraft = useValue(store.$nuanceDraft)
@@ -4518,7 +4501,7 @@ export function AttentionCardDetail({ store, entry, isActive = true }) {
 
   if (!entry) return null
   const disabled = Boolean(entry.resolvedByAgent) || busy === entry.uid || busy === entry.session_id
-  const isPeekOpen = !!peekOpenMap[entry.uid]
+  const workingSid = str(entry.workerSessionId || entry.session_id).trim()
   const peekKey = store.peekKeyFor(entry)
   const peekMessages = peekCacheMap[peekKey] || entry.peekMessages || []
   const isPeekLoading = !!peekLoadingMap[peekKey]
@@ -5193,32 +5176,34 @@ export function AttentionCardDetail({ store, entry, isActive = true }) {
             },
             children: entry.archetypeLabel
           }),
-          jsx('span', { 'data-slot': 'attention-origin', children: entry.origin }),
+          workingSid
+            ? jsxs('a', {
+                href: '#',
+                'data-slot': 'attention-origin',
+                'data-action': 'open-working-session',
+                title: `Open working session (${workingSid})`,
+                onClick: e => {
+                  e?.preventDefault?.()
+                  if (hasSelectionWithin(e)) return
+                  store.openWorkingSession(entry)
+                },
+                style: { color: 'inherit', textDecoration: 'none', cursor: 'pointer' },
+                children: [
+                  entry.origin,
+                  jsx('span', {
+                    'data-ui-chrome': 'true',
+                    'aria-hidden': 'true',
+                    style: { marginLeft: 3, fontSize: '0.6875rem', opacity: 0.75 },
+                    children: '↗'
+                  })
+                ]
+              })
+            : jsx('span', { 'data-slot': 'attention-origin', children: entry.origin }),
           ago(entry.updated_at || entry.created_at) ? jsx('span', { children: `· ${ago(entry.updated_at || entry.created_at)}` }) : null,
           jsx('span', {
             'data-slot': 'attention-impact',
-            style: { padding: '1px 7px', borderRadius: 999, border: `1px solid ${C.border}`, fontSize: '0.6875rem' },
+            style: { marginLeft: 'auto', padding: '1px 7px', borderRadius: 999, border: `1px solid ${C.border}`, fontSize: '0.6875rem' },
             children: entry.impact
-          }),
-          jsxs('div', {
-            style: { marginLeft: 'auto', display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 6 },
-            children: [
-              jsx('button', {
-                type: 'button',
-                className: BTN,
-                'data-action': 'peek-session',
-                'aria-expanded': isPeekOpen ? 'true' : 'false',
-                onClick: () => store.togglePeek(entry),
-                children: 'Peek Session (p)'
-              }),
-              jsx('button', {
-                type: 'button',
-                className: BTN,
-                'data-action': 'open-working-session',
-                onClick: () => store.openWorkingSession(entry),
-                children: 'Open Working Session ↗'
-              })
-            ]
           })
         ]
       }),
@@ -5436,58 +5421,7 @@ export function AttentionCardDetail({ store, entry, isActive = true }) {
       interactiveBody,
 
       // 4b. Inline Discussion Session (per-card hidden chat with Hermes)
-      jsx(AttentionDiscussSection, { store, entry }),
-
-      // 5. Inline Peek Drawer
-      isPeekOpen
-        ? jsxs('section', {
-            'data-slot': 'attention-peek',
-            style: {
-              marginTop: 4,
-              padding: '10px 12px',
-              borderRadius: 10,
-              border: `1px solid ${C.border}`,
-              background: 'color-mix(in srgb, var(--foreground) 4%, transparent)',
-              display: 'flex',
-              flexDirection: 'column',
-              gap: 8,
-              maxHeight: 280,
-              overflowY: 'auto'
-            },
-            children: [
-              jsxs('div', {
-                style: { display: 'flex', alignItems: 'center', gap: 8, fontSize: '0.75rem', color: C.muted },
-                children: [
-                  jsx('strong', { style: { color: 'var(--foreground)' }, children: `Transcript Peek · ${entry.peekSessionId || entry.session_id}` }),
-                  jsx('button', {
-                    type: 'button',
-                    className: BTN,
-                    style: { marginLeft: 'auto' },
-                    onClick: () => void store.fetchPeek(entry),
-                    children: 'Refresh'
-                  })
-                ]
-              }),
-              isPeekLoading && !peekMessages.length
-                ? jsx('div', { style: { fontSize: '0.75rem', color: C.muted }, children: 'Loading transcript…' })
-                : !peekMessages.length
-                  ? jsx('div', { style: { fontSize: '0.75rem', color: C.muted }, children: 'No transcript messages available.' })
-                  : peekMessages.map((msg, idx) =>
-                      jsxs('div', {
-                        'data-slot': 'attention-peek-message',
-                        style: { padding: '6px 8px', borderRadius: 6, border: `1px solid ${C.border}`, fontSize: '0.75rem' },
-                        children: [
-                          jsx('div', {
-                            style: { fontWeight: 600, fontSize: '0.6875rem', color: C.muted, textTransform: 'uppercase', marginBottom: 2 },
-                            children: str(msg.role || 'assistant')
-                          }),
-                          jsx('div', { style: { whiteSpace: 'pre-wrap' }, children: str(msg.content ?? msg.text ?? '') })
-                        ]
-                      }, idx)
-                    )
-            ]
-          })
-        : null
+      jsx(AttentionDiscussSection, { store, entry })
     ]
   })
 }
@@ -5603,9 +5537,6 @@ export function AttentionInboxPage({ store }) {
     } else if ((e.key === 'd' || e.key === 'r') && activeEntry) {
       e.preventDefault()
       store.openDiscuss(activeEntry, e.currentTarget)
-    } else if (e.key === 'p' && activeEntry) {
-      e.preventDefault()
-      store.togglePeek(activeEntry)
     } else if (e.key === 'e' && activeEntry && !activeEntry.resolvedByAgent && activeEntry.category === 'tweets' && activeEntry.kind === 'inbox' && !isWeeklyDraftsItem(activeEntry.raw)) {
       e.preventDefault()
       store.openInlineInput(activeEntry, 'edit')
