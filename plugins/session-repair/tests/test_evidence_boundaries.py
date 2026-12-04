@@ -59,23 +59,38 @@ def test_event_heartbeats_do_not_extend_four_hour_ceiling(env):
 
 
 @pytest.mark.parametrize('condition', ['completed', 'overdue', 'wake_check_broken', 'wake_check_lost'])
-def test_reserved_run_keeps_condition_evidence_as_investigation(env, monkeypatch, condition):
-    tid, pid = wait(env, monkeypatch)
-    F.event(env.conn, tid, 'terminal_run_reserved', {'park_event_id': pid}, at=env.now-100)
+def test_reserved_run_keeps_condition_evidence_as_investigation(condition):
+    from sr_helpers import current_wire_scan, assert_manual_nudge_refused, load, PLUGIN
+    from test_current_scan import NOW, iso
+    from test_current_producer_wait import producer
+    from test_current_card_wait import case
     if condition == 'completed':
-        monkeypatch.setattr(env.scan_mod.Sources, 'producer_state', lambda *a: {
-            'state': 'done', 'happened': True, 'happened_at': env.now-601})
-    elif condition == 'overdue':
-        payload = json.loads(env.conn.execute('select payload from task_events where id=?', (pid,)).fetchone()[0])
-        payload['wake_at'] = env.now-1801
-        env.conn.execute('update task_events set payload=? where id=?', (json.dumps(payload), pid))
-        env.conn.commit()
+        # Different, explicitly observable premise: a current typed card
+        # predicate, NOT the original opaque shell/external completion.
+        rows, data = case()
     else:
-        F.event(env.conn, tid, condition, {}, at=env.now-10)
-    fs = env.findings(rule='BS-long-wait', card=tid)
-    assert fs and fs[0]['fix']['kind'] == 'card'
-    assert fs[0]['evidence']['terminal_run_reserved'] is True
-    assert fs[0]['fix']['commands'] == []
+        row, target_data = producer()
+        rows, data = [row], {row['id']:target_data}
+    row = rows[0]
+    data[row['id']]['events'].append({'id':21,'kind':'terminal_run_reserved',
+        'payload':{'park_event_id':20},'created_at':iso(NOW-4000)})
+    out = current_wire_scan(rows,data,['BS-long-wait'],now=NOW)
+    finding, = out['findings']
+    assert finding['fix']['kind'] == 'card' and finding['fix']['commands'] == []
+    assert 'terminal_run_reserved' not in finding['evidence']
+    if condition == 'completed':
+        assert finding['variant'] == 'card_condition_observed'
+    else:
+        assert finding['variant'] == 'producer_backstop_overdue'
+        assert finding['evidence']['producer_state'] == 'unobserved'
+    assert_manual_nudge_refused(load('_sr_reserved_condition_nudge',PLUGIN/'nudge.py'),finding)
+    if condition in ('wake_check_broken','wake_check_lost'):
+        data[row['id']]['events'].append({'id':22,'kind':condition,
+            'payload':{},'created_at':iso(NOW-10)})
+        unavailable = current_wire_scan(rows,data,['BS-long-wait'],now=NOW)
+        assert unavailable['findings'] == [] and unavailable['error_count']
+        assert unavailable['coverage']['BS-long-wait'] == 'unavailable'
+        # Retired monitor labels do not supply a current adverse observation.
 
 
 def test_missing_private_reservation_reader_keeps_base_long_wait():
@@ -141,12 +156,26 @@ def wait(e,monkeypatch,*,kind='external',probe=True,window=False):
     pid=F.event(e.conn,tid,'scheduled',payload,at=at)
     return tid,pid
 
-def test_reserved_final_condition_never_gets_age_only_owner_nudge(env,monkeypatch):
-    from hermes_cli import kanban_continuation as kc
-    tid,pid=wait(env,monkeypatch)
-    F.event(env.conn,tid,'terminal_run_reserved',{'park_event_id':pid},at=env.now-100)
-    assert kc._reserved_for(env.conn,tid,kc.park_state(env.conn,tid))
-    assert not env.findings(rule='BS-long-wait',card=tid)
+def test_reserved_final_condition_never_gets_age_only_owner_nudge():
+    from sr_helpers import manual_nudge_target, assert_manual_nudge_refused, current_wire_scan
+    from test_current_producer_wait import producer
+    from test_current_scan import iso, NOW
+    mod, finding = manual_nudge_target()
+    finding['evidence']['saved_reservation'] = {'kind':'terminal_run_reserved','park_event_id':20}
+    assert_manual_nudge_refused(mod,finding)
+    row, data = producer()
+    due = iso(NOW+3600)
+    row['waits'][0]['wake_deadline_at'] = due
+    row['metadata']['scheduled_until'] = due
+    data['events'][0]['payload']['wake_deadline_at'] = due
+    pacing = current_wire_scan([row],{row['id']:data},['BS-long-wait'],now=NOW)
+    assert pacing['findings'] == [] and pacing['refusals'] == {}
+    assert pacing['coverage']['BS-long-wait'] == 'partial'
+    # Future typed pacing is not old exact_condition.py health/completion.
+    row['waits'][0]['predicate'] = {'shell':'python3 exact_condition.py'}
+    unknown = current_wire_scan([row],{row['id']:data},['BS-long-wait'],now=NOW)
+    assert unknown['findings'] == [] and unknown['error_count']
+    assert unknown['coverage']['BS-long-wait'] == 'unavailable'
 
 @pytest.mark.parametrize('kind',['external','deploy'])
 def test_deliberate_condition_missing_monitor_is_not_producer_stall(env,monkeypatch,kind):

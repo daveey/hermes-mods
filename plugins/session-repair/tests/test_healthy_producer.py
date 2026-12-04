@@ -328,15 +328,42 @@ def overdue_hits(env, tid):
     return env.findings(rule='BS-overdue-wake', card=tid)
 
 
-def test_superseded_park_before_core_backstop_is_not_overdue(env):
-    from hermes_cli import kanban_continuation as kc
-    tid = superseded_park(env, 2100)  # 35 min: past the 30 min generic limit, before core's grace
-    assert 2100 < kc.SUPERSEDED_PARK_GRACE_SECONDS
-    assert overdue_hits(env, tid) == []
+def test_superseded_park_before_core_backstop_is_not_overdue():
+    from sr_helpers import current_wire_scan
+    from test_current_scan import clock, NOW, iso
+    row, data = clock()
+    data['events'].append({'id':21,'kind':'lease.claimed','payload':{},'created_at':iso(NOW-2100)})
+    out = current_wire_scan([row],{row['id']:data},['BS-overdue-wake'],now=NOW)
+    assert out['findings'] == [] and out['error_count']
+    assert out['coverage']['BS-overdue-wake'] == 'unavailable'
+    # A new episode before its own deadline provides pacing, not a promise
+    # that the removed superseded-park monitor/backstop is functioning.
+    row, data = clock()
+    due = iso(NOW+3600)
+    row['waits'][0].update(id='replacement',wake_deadline_at=due)
+    row['metadata']['scheduled_until'] = due
+    data['events'][0]['id'] = 30
+    data['events'][0]['payload'].update(wait_id='replacement',wake_deadline_at=due)
+    data['events'].insert(0,{'id':21,'kind':'lease.claimed','payload':{},'created_at':iso(NOW-8000)})
+    replacement = current_wire_scan([row],{row['id']:data},['BS-overdue-wake'],now=NOW)
+    assert replacement['findings'] == [] and not replacement['error_count']
 
 
-def test_superseded_park_whose_core_backstop_failed_is_overdue(env):
-    from hermes_cli import kanban_continuation as kc
-    tid = superseded_park(env, kc.SUPERSEDED_PARK_GRACE_SECONDS + 3600)
-    hits = overdue_hits(env, tid)
-    assert len(hits) == 1 and hits[0]['variant'] == 'no_wake'
+def test_superseded_park_whose_core_backstop_failed_is_overdue():
+    from sr_helpers import current_wire_scan, assert_manual_nudge_refused, load, PLUGIN
+    from test_current_scan import clock, NOW, iso
+    row, data = clock()
+    data['events'].append({'id':21,'kind':'lease.claimed','payload':{},'created_at':iso(NOW-2100)})
+    old = current_wire_scan([row],{row['id']:data},['BS-overdue-wake'],now=NOW)
+    assert old['findings'] == [] and old['error_count']
+    # Only a qualified replacement deadline can be overdue; advancing time
+    # cannot revive the superseded episode or prove omitted wake publication.
+    row, data = clock()
+    row['waits'][0]['id'] = 'replacement'
+    data['events'][0]['id'] = 30
+    data['events'][0]['payload']['wait_id'] = 'replacement'
+    data['events'].insert(0,{'id':21,'kind':'lease.claimed','payload':{},'created_at':iso(NOW-8000)})
+    out = current_wire_scan([row],{row['id']:data},['BS-overdue-wake'],now=NOW)
+    finding, = out['findings']
+    assert finding['variant'] == 'clock_overdue' and finding['fix']['commands'] == []
+    assert_manual_nudge_refused(load('_sr_superseded_manual_nudge',PLUGIN/'nudge.py'),finding)

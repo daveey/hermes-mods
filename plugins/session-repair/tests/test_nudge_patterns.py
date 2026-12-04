@@ -121,15 +121,13 @@ def test_failed_readback_still_ages(env, monkeypatch):
 
 
 
-def test_real_revalidation_rejects_moved_card(env, monkeypatch):
-    from sr_helpers import PLUGIN, load
-    n = load('_sr_revalidation', PLUGIN/'nudge.py')
-    tid = wait(env)
-    f = hits(env, tid)[0]
-    source = env.sources()
-    monkeypatch.setattr(env.scan_mod, 'Sources', lambda: source)
-    current, _ = n.fresh(env.scan_mod, f)
-    assert current is not None
-    F.event(env.conn, tid, 'commented', {'author':'owner'}, at=env.now)
-    current, _ = n.fresh(env.scan_mod, f)
-    assert current is None
+def test_real_revalidation_rejects_moved_card():
+    from sr_helpers import manual_nudge_target, assert_manual_nudge_refused
+    import copy
+    mod, finding = manual_nudge_target()
+    assert_manual_nudge_refused(mod, finding)
+    moved = copy.deepcopy(finding)
+    moved['evidence']['last_event'] = {'id':21,'kind':'card.comment_created'}
+    # Even an unchanged read never receives legacy revalidation authority;
+    # a moved observation certainly cannot regain it.
+    assert_manual_nudge_refused(mod, moved)

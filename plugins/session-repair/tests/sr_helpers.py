@@ -74,6 +74,43 @@ def retained_producer_history_refusal(events):
     return result
 
 
+def manual_nudge_target(*, progress=False):
+    """A real current manual observation, never a legacy atomic write permit."""
+    from test_current_scan import NOW, running, iso
+    from test_current_producer_wait import producer
+    if progress:
+        row, data = running()
+        # Matching live lease/heartbeat makes this narrow board-visibility
+        # observation, not semantic session/process progress or a prediction.
+        row['lease_expires_at'] = iso(NOW+600)
+        row['last_heartbeat_at'] = iso(NOW-10)
+        row['updated_at'] = row['last_heartbeat_at']
+        data['runs'][0].update(started_at=iso(NOW-5*3600), last_heartbeat_at=iso(NOW-10),
+                               lease_expires_at=row['lease_expires_at'])
+        rule = 'BS-no-progress'
+    else:
+        row, data = producer()
+        rule = 'BS-long-wait'
+    out = current_wire_scan([row], {row['id']:data}, [rule], now=NOW)
+    finding, = out['findings']
+    assert finding['evidence']['source'] == 'canonical_cp'
+    assert finding['fix']['commands'] == []
+    return load('_sr_manual_nudge_target', PLUGIN/'nudge.py'), finding
+
+
+def assert_manual_nudge_refused(mod, finding, *, receipt=None, text=''):
+    """No source, SQL, transport, writer or result receipt may be touched."""
+    class NoIO:
+        def __getattr__(self, name):
+            raise AssertionError('canonical diagnostic touched legacy authority: '+name)
+    boundary = NoIO()
+    assert mod.fresh(boundary, finding) == (None, None)
+    result = mod.wake_owner(boundary, boundary, finding, receipt or {}, text)
+    assert result == {'outcome':'wake_refused','reason':'canonical diagnostic has no atomic wake permit'}
+    assert not any(result.get(k) for k in ('receipt','event_id','message_id','comment_id'))
+    return result
+
+
 class Env:
     """One test's world: board (writable, the test's own), state.db, and `scan()` with the real readers."""
 

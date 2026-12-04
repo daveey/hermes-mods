@@ -427,14 +427,14 @@ def diagnose(e, source, wanted, now, *, clock=None):
     if status == 'running':
         rid = e.card.get('current_run_id')
         if not isinstance(rid, str) or len(live) != 1 or live[0]['id'] != rid:
-            return [], 'current_run_unavailable'
+            raise EvidenceUnavailable('current_run_unavailable')
         run = live[0]
         if (run.get('ended_at') is not None or not isinstance(run.get('worker_id'), str)
                 or not run['worker_id'] or run['worker_id'] != e.card.get('lease_owner')):
-            return [], 'run_custody_mismatch'
+            raise EvidenceUnavailable('run_custody_mismatch')
         expiry = stamp(e.card.get('lease_expires_at'))
         if expiry != stamp(run.get('lease_expires_at')):
-            return [], 'lease_snapshot_changed'
+            raise EvidenceUnavailable('lease_snapshot_changed')
         if 'BS-stuck-run' not in relevant:
             return runtime_visibility(e, run, now)
         if now - expiry <= 300 and now - last <= 3600:
@@ -544,6 +544,13 @@ def integrated_diagnose(e, source, wanted, now, *, clock=None):
                 or any(not isinstance(row, dict) or row.get('id') not in selected
                        or row.get('fix', {}).get('commands') != [] for row in rows)):
             raise EvidenceUnavailable('malformed or authoritative rule result: ' + name)
+        if (name == 'progress_rules' and e.card['status'] == 'running'
+                and refusal_reason in {'current_run_unavailable', 'run_custody_mismatch',
+                                       'lease_snapshot_changed', 'heartbeat_snapshot_changed'}):
+            # A missing/mismatched current run is failed source qualification,
+            # not a healthy empty observation. Preserve the module's refusal
+            # API while discarding any earlier card's findings scan-wide.
+            raise EvidenceUnavailable(refusal_reason)
         if refusal_reason and refusal_reason.startswith('producer_evidence_unavailable: '):
             # The producer module uses its declared refusal channel for a
             # malformed/uninterpretable episode. This is failed qualification,

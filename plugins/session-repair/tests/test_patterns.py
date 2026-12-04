@@ -133,13 +133,33 @@ def test_clock_wake_only_slightly_late_is_fine():
 
 
 @pytest.mark.parametrize('factory', [F.overdue_clock, F.overdue_probe, F.scheduled_no_wake])
-def test_reserved_final_run_is_not_an_overdue_wake(env, factory):
-    from hermes_cli import kanban_continuation as kc
-    tid = factory(env.conn, env.now)
-    park = kc.park_state(env.conn, tid)
-    F.event(env.conn, tid, 'terminal_run_reserved', {'park_event_id': park['event_id']}, at=env.now - 60)
-    assert kc._reserved_for(env.conn, tid, park), 'fixture: core preserves the exact parked final run'
-    none(env, 'BS-overdue-wake', tid)
+def test_reserved_final_run_is_not_an_overdue_wake(factory):
+    from sr_helpers import current_wire_scan, assert_manual_nudge_refused, load, PLUGIN
+    from test_current_scan import clock, NOW, iso
+    from test_current_producer_wait import producer
+    # The exact parameter paths remain, but the old reservation suppression
+    # is retired, not restored via an invented _reserved_for compatibility API.
+    probe = factory is F.overdue_probe
+    row, data = producer() if probe else clock()
+    rule = 'BS-long-wait' if probe else 'BS-overdue-wake'
+    data['events'].append({'id':21,'kind':'terminal_run_reserved',
+        'payload':{'park_event_id':20},'created_at':iso(NOW-4000)})
+    if factory is F.scheduled_no_wake:
+        row['waits'] = []
+        data['events'] = data['events'][1:]
+        out = current_wire_scan([row], {row['id']:data}, [rule], now=NOW)
+        assert out['findings'] == [] and out['error_count']
+        assert out['coverage'][rule] == 'unavailable'
+    else:
+        out = current_wire_scan([row], {row['id']:data}, [rule], now=NOW)
+        finding, = out['findings']
+        assert finding['fix']['commands'] == []
+        assert 'terminal_run_reserved' not in finding['evidence']
+        assert finding['variant'] == ('producer_backstop_overdue' if probe else 'clock_overdue')
+        if probe: assert finding['evidence']['producer_state'] == 'unobserved'
+        assert_manual_nudge_refused(load('_sr_reserved_manual',PLUGIN/'nudge.py'),finding)
+    # No assertion here equates the removed local shell-reservation producer
+    # with typed pacing or current external-condition completion.
 
 
 def test_reservation_on_older_park_does_not_hide_a_genuinely_overdue_clock():
@@ -172,9 +192,20 @@ def test_reservation_on_older_park_does_not_hide_a_genuinely_overdue_clock():
         assert out['error_count'] and all(out['coverage'][r]=='unavailable' for r in rules)
 
 
-def test_scheduled_with_no_wake_published(env):
-    f = one(env, 'BS-overdue-wake', F.scheduled_no_wake(env.conn, env.now))
-    assert f['variant'] == 'no_wake' and f['fix']['kind'] == 'card'
+def test_scheduled_with_no_wake_published():
+    # Missing typed wake evidence is unavailable, not proof that the current
+    # dispatcher omitted publication. Keep an independent real overdue control.
+    from test_current_scan import clock, NOW
+    from sr_helpers import current_wire_scan
+    row, data = clock()
+    positive = current_wire_scan([row], {row['id']:data}, ['BS-overdue-wake'], now=NOW)
+    f, = positive['findings']
+    assert f['variant'] == 'clock_overdue' and f['fix']['commands'] == []
+    row['waits'] = []
+    data['events'] = []
+    out = current_wire_scan([row], {row['id']:data}, ['BS-overdue-wake'], now=NOW)
+    assert out['findings'] == [] and out['error_count']
+    assert out['coverage']['BS-overdue-wake'] == 'unavailable'
 
 
 def test_scheduled_with_no_wake_just_parked_is_fine(env):
@@ -459,12 +490,61 @@ def test_running_whose_lease_expired():
     assert f['evidence']['run_id'] == 'r1' and f['fix']['commands'] == []
 
 
-def test_running_with_no_claim_lease_or_run(env):
-    assert one(env, 'BS-stuck-run', F.running_no_claim(env.conn, env.now))['variant'] == 'no_claim'
+def test_running_with_no_claim_lease_or_run():
+    from test_current_scan import running, NOW
+    from sr_helpers import current_wire_scan
+    row, data = running()
+    positive = current_wire_scan([row], {row['id']:data}, ['BS-stuck-run'], now=NOW)
+    f, = positive['findings']
+    assert f['variant'] == 'lease_expired' and f['fix']['commands'] == []
+    row.update(current_run_id=None, lease_owner=None, lease_expires_at=None)
+    data['runs'] = []
+    out = current_wire_scan([row], {row['id']:data}, ['BS-stuck-run'], now=NOW)
+    # A missing run cannot attest reclaimability. The old no_claim positive
+    # becomes an explicit unavailable observation, not a healthy empty result.
+    assert out['findings'] == [] and out['refusals'][row['id']] == 'current_run_unavailable'
+    assert out['coverage']['BS-stuck-run'] == 'unavailable'
 
 
-def test_running_whose_claim_expired(env):
-    assert one(env, 'BS-stuck-run', F.running_claim_expired(env.conn, env.now))['variant'] == 'claim_expired'
+def test_running_whose_claim_expired():
+    from test_current_scan import running, NOW, iso
+    from sr_helpers import current_wire_scan
+    row, data = running()
+    out = current_wire_scan([row], {row['id']:data}, ['BS-stuck-run'], now=NOW)
+    f, = out['findings']
+    assert f['variant'] == 'lease_expired'
+    assert f['evidence']['run_id'] == row['current_run_id']
+    assert f['fix']['kind'] == 'card' and f['fix']['commands'] == []
+    # Refuse even an expired claim if its separate run read disagrees.
+    data['runs'][0]['lease_expires_at'] = iso(NOW-401)
+    denied = current_wire_scan([row], {row['id']:data}, ['BS-stuck-run'], now=NOW)
+    assert denied['findings'] == [] and denied['refusals'][row['id']] == 'lease_snapshot_changed'
+    assert denied['error_count'] and denied['coverage']['BS-stuck-run'] == 'unavailable'
+    # A valid first observation must not survive a later run-custody failure.
+    from test_current_scan import clock
+    first, first_data = clock()
+    first['id'] = 't_first'
+    first['waits'][0]['card_id'] = first['id']
+    rules = ['BS-overdue-wake', 'BS-stuck-run']
+    for broken in ('missing', 'worker', 'expiry', 'heartbeat'):
+        candidate, candidate_data = running()
+        if broken == 'missing':
+            candidate.update(current_run_id=None, lease_owner=None, lease_expires_at=None)
+            candidate_data['runs'] = []
+        elif broken == 'worker':
+            candidate_data['runs'][0]['worker_id'] = 'other-worker'
+        elif broken == 'expiry':
+            candidate_data['runs'][0]['lease_expires_at'] = iso(NOW-401)
+        else:
+            candidate['last_heartbeat_at'] = iso(NOW-(501 if broken=='heartbeat' else 500))
+        runtime_rules = ('BS-no-progress',) if broken == 'heartbeat' else ('BS-stuck-run','BS-no-progress')
+        for runtime_rule in runtime_rules:
+            selected = ['BS-overdue-wake',runtime_rule]
+            failed = current_wire_scan([first,candidate],
+                {first['id']:first_data,candidate['id']:candidate_data}, selected, now=NOW)
+            assert failed['findings'] == [] and failed['error_count'], (broken,runtime_rule)
+            assert all(failed['coverage'][rule] == 'unavailable' for rule in selected)
+            assert failed['_progress_snapshots'] == {}
 
 
 def test_running_and_heartbeating_is_fine():
@@ -595,13 +675,28 @@ def test_subscription_with_an_undelivered_event(env):
 
 
 # the chain: a card a linked card waits on is judged too
-def test_a_chain_card_of_another_chat_is_judged_through_the_linked_card(env):
-    parent = F.overdue_clock(env.conn, env.now)
-    env.conn.execute("UPDATE tasks SET session_id = NULL WHERE id = ?", (parent,))
-    child = F.card(env.conn, 'Waits on the parked parent', status='todo', parents=[parent])
-    env.conn.commit()
-    hits = env.findings(rule='BS-overdue-wake', card=parent)
-    assert len(hits) == 1 and hits[0]['chat'] == F.CHAT, (hits, child)
+def test_a_chain_card_of_another_chat_is_judged_through_the_linked_card():
+    # A dependency is not owner-discovery authority. Explicitly authorized
+    # cross-chat reads preserve the parent's true chat; removing authorization
+    # is unavailable, never a synthetic owner inherited from the child.
+    from test_canonical_sources import card, NOW
+    from test_current_scan import clock, detail, iso
+    from sr_helpers import current_wire_scan
+    parent, parent_data = clock()
+    parent.update(id='t_parent', owning_session_id='other-owned')
+    parent['waits'][0]['card_id'] = parent['id']
+    child = card(status='todo', updated_at=iso(NOW-7200))
+    data = {parent['id']:parent_data, child['id']:detail(child, dependencies=[parent['id']])}
+    rules = ['BS-overdue-wake','BS-parent-done']
+    authorized = current_wire_scan([child,parent], data, rules, now=NOW, owners=('owned','other-owned'))
+    f, = authorized['findings']
+    assert f['id'] == 'BS-overdue-wake' and f['card'] == parent['id']
+    assert f['chat'] == 'other-owned' and f['fix']['commands'] == []
+    for owner in ('other-owned', None):
+        parent['owning_session_id'] = owner
+        unavailable = current_wire_scan([child,parent], data, rules, now=NOW)
+        assert unavailable['findings'] == [] and unavailable['error_count']
+        assert all(unavailable['coverage'][r] == 'unavailable' for r in rules)
 
 
 def test_a_healthy_board_has_no_findings():
@@ -875,20 +970,42 @@ def test_future_healthy_park_is_not_stuck_even_if_pr_is_merged(env, monkeypatch,
 
 
 @pytest.mark.parametrize('condition', ['missing', 'stale', 'broken', 'wrong_command', 'old_episode', 'overdue'])
-def test_long_wait_without_live_probe_still_nudged(env, monkeypatch, condition):
-    monkeypatch.setattr(env.scan_mod.Sources, 'producer_state', lambda *a: {'state':'not_resolvable','happened':False})
-    tid = F.legacy_probe_wait(env.conn, env.now, waited_s=40000)
-    if condition != 'missing':
-        at = env.now - (30000 if condition == 'stale' else 50000 if condition == 'old_episode' else 20)
-        F.event(env.conn, tid, 'wake_check_alive', {'wake_check':
-                'python3 other.py' if condition == 'wrong_command' else 'python3 rollout_ready.py'}, at=at)
-    if condition == 'broken':
-        F.event(env.conn, tid, 'wake_check_broken', {}, at=env.now-10)
-    if condition == 'overdue':
-        env.conn.execute("UPDATE task_events SET payload=json_set(payload, '$.wake_at', ?) WHERE task_id=? AND kind='scheduled'",
-                         (env.now-1,tid))
-        env.conn.commit()
-    one(env, 'BS-long-wait', tid)
+def test_long_wait_without_live_probe_still_nudged(condition):
+    from sr_helpers import current_wire_scan, retained_producer_history_refusal, manual_nudge_target, assert_manual_nudge_refused
+    from test_current_producer_wait import producer
+    from test_current_scan import NOW, iso
+    mod, finding = manual_nudge_target()
+    assert_manual_nudge_refused(mod,finding)
+    if condition == 'missing':
+        row, data = producer()
+        # Absence of a shell-health receipt cannot qualify the old opaque
+        # command. A separate typed backstop positive above is not equivalence.
+        row['waits'][0]['predicate'] = {'shell':'python3 rollout_ready.py'}
+        out = current_wire_scan([row],{row['id']:data},['BS-long-wait'],now=NOW)
+        assert out['findings'] == [] and out['error_count']
+        assert out['coverage']['BS-long-wait'] == 'unavailable'
+    elif condition == 'old_episode':
+        row, data = producer()
+        # Exact old receipt predates the new episode and cannot shelter it.
+        data['events'].insert(0,{'id':10,'kind':'wake_check_alive',
+            'payload':{'wake_check':'python3 rollout_ready.py'},'created_at':iso(NOW-50000)})
+        out = current_wire_scan([row],{row['id']:data},['BS-long-wait'],now=NOW)
+        current, = out['findings']
+        assert current['variant'] == 'producer_backstop_overdue'
+        assert current['evidence']['producer_state'] == 'unobserved'
+        assert_manual_nudge_refused(mod,current)
+    else:
+        at = NOW-(30000 if condition=='stale' else 20)
+        payload = {'wake_check':'python3 other.py' if condition=='wrong_command' else 'python3 rollout_ready.py'}
+        events = [{'id':21,'kind':'wake_check_alive','payload':payload,'created_at':iso(at)}]
+        if condition == 'broken':
+            events.append({'id':22,'kind':'wake_check_broken','payload':{},'created_at':iso(NOW-10)})
+        if condition == 'overdue':
+            events.append({'id':22,'kind':'scheduled','payload':{
+                'wake_at':NOW-1,'wake_check':'python3 rollout_ready.py'},'created_at':iso(NOW-40000)})
+        retained_producer_history_refusal(events)
+    # Original opaque-monitor health and automatic successful nudge remain
+    # unobserved/unavailable; these are explicit retired mechanism controls.
 
 @pytest.mark.parametrize('waited_s,expected', [(3000, 1), (1800, 0)])
 def test_long_wait_ci_boundary(env, monkeypatch, waited_s, expected):
@@ -946,21 +1063,18 @@ def test_long_wait_legacy_probe_with_backstop(env, monkeypatch, reason, waited_s
         assert fs[0]['evidence']['waited_s'] == waited_s
 
 
-def test_long_wait_legacy_deploy_wake_and_clock_exclusion(env, monkeypatch):
-    from sr_helpers import PLUGIN, load
-    from hermes_cli import kanban_db as kb
-    mod = load('_sr_legacy_wake', PLUGIN/'nudge.py')
-    monkeypatch.setattr(env.scan_mod.Sources, 'producer_state', lambda *a: {'state':'pending','happened':False})
-    tid = F.legacy_probe_wait(env.conn, env.now)
-    f = one(env, 'BS-long-wait', tid)
-    text = mod.message(f, [])
-    cid = kb.add_comment(env.conn, tid, 'session-repair', text)
-    rec = {'comment_id':cid,'board':'default','card':tid}
-    assert mod.wake_owner(env.scan_mod, env.sources(), f, rec, text)['outcome'] == 'woken'
-    clock = F.long_wait(env.conn, env.now, kind='clock', waited_s=20000)
-    none(env, 'BS-long-wait', clock)
-    pure = F.legacy_probe_wait(env.conn, env.now, waited_s=20000, reason='deploy later', wake_check='')
-    none(env, 'BS-long-wait', pure)
+def test_long_wait_legacy_deploy_wake_and_clock_exclusion():
+    from sr_helpers import manual_nudge_target, assert_manual_nudge_refused, current_wire_scan
+    from test_current_scan import clock, NOW
+    mod, finding = manual_nudge_target()
+    text = mod.message(finding, [])
+    assert_manual_nudge_refused(mod, finding,
+        receipt={'comment_id':12,'board':'default','card':finding['card']}, text=text)
+    row, data = clock()
+    out = current_wire_scan([row], {row['id']:data}, ['BS-long-wait'], now=NOW)
+    assert out['findings'] == [] and out['refusals'] == {}
+    # This excludes a qualified pure clock, not an opaque shell predicate.
+    assert out['coverage']['BS-long-wait'] == 'partial'
 
 
 def test_long_wait_legacy_core_row_is_used_and_age_is_episode_fenced(env, monkeypatch):
@@ -987,16 +1101,16 @@ def nudge_target(env, monkeypatch):
     return mod, tid, f, text, {'comment_id':cid,'board':'default','card':tid}
 
 
-def test_scheduled_nudge_wakes_owner_with_exact_idempotent_receipt(env, monkeypatch):
-    from hermes_cli import kanban_db as kb
-    mod,tid,f,text,rec = nudge_target(env,monkeypatch)
-    result = mod.wake_owner(env.scan_mod, env.sources(), f, rec, text)
-    assert result['outcome']=='woken', result
-    assert kb.get_task(env.conn,tid).status=='ready'
-    event=env.conn.execute('SELECT payload FROM task_events WHERE id=?',(result['event_id'],)).fetchone()
-    assert json.loads(event[0])['session_repair_nudge']==rec['comment_id']
-    assert mod.wake_owner(env.scan_mod,env.sources(),f,rec,text)==result
-    assert len(env.scan_mod._events(env.conn,tid,kinds=('unblocked',),limit=10))==1
+def test_scheduled_nudge_wakes_owner_with_exact_idempotent_receipt():
+    # The historical successful atomic/idempotent write is unavailable. A
+    # manual diagnosis plus a receipt-shaped dict is explicitly NOT its port.
+    from sr_helpers import manual_nudge_target, assert_manual_nudge_refused
+    mod, finding = manual_nudge_target()
+    text = mod.message(finding, [])
+    rec = {'comment_id':12,'board':'default','card':finding['card']}
+    first = assert_manual_nudge_refused(mod, finding, receipt=rec, text=text)
+    second = assert_manual_nudge_refused(mod, finding, receipt=rec, text=text)
+    assert first == second and 'event_id' not in second
 
 
 @pytest.mark.parametrize('guard', ['human','running','clock','changed_park','new_comment','containment','spend','owner_event'])
@@ -1053,60 +1167,67 @@ def test_nudge_wake_transaction_refuses_changed_or_held_target(guard):
     assert not {'event_id','comment_id','message_id','receipt'} & result.keys()
 
 
-def test_nudge_transaction_rechecks_health_after_finding(env, monkeypatch):
-    mod,tid,f,text,rec = nudge_target(env,monkeypatch)
-    env.conn.execute("UPDATE task_events SET payload=json_set(payload, '$.wake_check', 'python3 rollout_ready.py') WHERE id=?",
-                     (f['evidence']['park_id'],))
-    env.conn.commit()
-    F.event(env.conn,tid,'wake_check_alive',{'wake_check':'python3 rollout_ready.py'},at=env.now)
-    monkeypatch.setattr(mod.time,'time',lambda:env.now)
-    result=mod.wake_owner(env.scan_mod,env.sources(),f,rec,text)
-    assert result['outcome']=='wake_refused', result
-    assert not env.scan_mod._events(env.conn,tid,kinds=('unblocked',),limit=1)
+def test_nudge_transaction_rechecks_health_after_finding():
+    from sr_helpers import manual_nudge_target, assert_manual_nudge_refused
+    mod, finding = manual_nudge_target()
+    # Adding the exact old post-observation healthy receipt cannot create a
+    # transaction permit. No revalidation GET+POST replacement is attempted.
+    finding['evidence']['saved_receipt'] = {
+        'kind':'wake_check_alive', 'wake_check':'python3 rollout_ready.py'}
+    assert_manual_nudge_refused(mod, finding, receipt={'comment_id':12})
 
 
-def test_tick_recovers_committed_wake_without_candidates(env, monkeypatch):
-    from sr_helpers import PLUGIN, load
-    mod,tid,f,text,rec = nudge_target(env,monkeypatch)
-    run = load('_sr_recovery_tick',PLUGIN/'run.py')
-    sd = env.home/'session-repair'; sd.mkdir()
-    (sd/'config.json').write_text(json.dumps({'nudge_mode':'live'}))
-    # The comment and wake committed, but the caller lost the acknowledgement.
-    wake = mod.wake_owner(env.scan_mod,env.sources(),f,rec,text)
-    assert wake['outcome']=='woken'
-    path = sd/'nudges-live.json'
-    run._write_json(path, {'fps':{f['fingerprint']:{'times':[], 'pending':{
-        'at':env.now-10, 'text':text, 'finding':f}}}, 'sent':[env.now-10]})
-    monkeypatch.setattr(run,'load_scan',lambda:env.scan_mod)
-    monkeypatch.setattr(run,'load_nudge',lambda:mod)
-    result = {'findings':[], 'errors':[]}
-    run.tick(home=env.home,scanner=lambda:result,now=env.now,run_mode='off')
-    assert run._read_json(path,{})['fps'][f['fingerprint']]['pending']
-    out = run.tick(home=env.home,scanner=lambda:result,now=env.now,run_mode='shadow')
-    assert out['nudges'][0]['recovered']
-    assert out['nudges'][0]['wake']['event_id']==wake['event_id']
-    h = run._read_json(path,{})['fps'][f['fingerprint']]
-    assert 'pending' not in h and h['times']==[env.now-10]
-    assert len(env.scan_mod._events(env.conn,tid,kinds=('unblocked',),limit=10))==1
-    assert env.conn.execute('SELECT COUNT(*) FROM task_comments WHERE task_id=?',(tid,)).fetchone()[0]==1
+def test_tick_recovers_committed_wake_without_candidates(tmp_path):
+    # A historical acknowledgement cannot be fabricated from a current manual
+    # finding. Keep frozen uncertain delivery intact, without legacy source I/O.
+    from sr_helpers import manual_nudge_target, PLUGIN, load
+    from test_current_scan import NOW
+    mod, finding = manual_nudge_target()
+    run = load('_sr_manual_recovery_run', PLUGIN/'run.py')
+    class NoIO:
+        def __getattr__(self, name):
+            raise AssertionError('manual recovery crossed legacy source: '+name)
+    sd = tmp_path/'session-repair'
+    sd.mkdir()
+    path = sd/'nudges-shadow.json'
+    state = {'fps':{finding['fingerprint']:{'times':[], 'pending':{
+        'at':NOW-10,'text':'frozen uncertain delivery','finding':finding}}},'sent':[NOW-10]}
+    run._write_json(path,state)
+    actions, escalations, mode = mod.process([],home=tmp_path,now=NOW,scan=NoIO(),runner=NoIO(),
+        argv=[],read_json=run._read_json,write_json=run._write_json,append=run._append,run_mode='shadow')
+    assert run._read_json(path,{}) == state
+    assert escalations == []
+    assert actions == [{'fingerprint':finding['fingerprint'],'outcome':'delivery_unknown',
+                        'pending_at':NOW-10,'reason':'canonical diagnostic has no atomic wake permit',
+                        'mode':'shadow'}]
+    assert mode == 'shadow'
 
 
-def test_probe_only_history_keeps_two_hour_cadence_and_escalation(env,monkeypatch):
-    from sr_helpers import PLUGIN, load
-    mod,tid,f,text,rec = nudge_target(env,monkeypatch)
-    run = load('_sr_wake_run',PLUGIN/'run.py')
-    src=env.sources()
-    monkeypatch.setattr(mod,'fresh',lambda *a:(f,src))
-    sd=env.home/'session-repair'; sd.mkdir()
-    def tick(now):
-        return mod.process([f],home=env.home,now=now,scan=env.scan_mod,runner=None,argv=[],
-                           read_json=run._read_json,write_json=run._write_json,append=run._append)
-    base=env.now
-    assert tick(base)[0][0]['nudge_count']==1
-    for i,kind in enumerate(('external_watch','wake_check_alive','wake_probe_unproven_notice')):
-        F.event(env.conn,tid,kind,at=base+100+i)
-    assert not tick(base+18*60)[0]
-    assert not tick(base+7140)[0]
-    assert tick(base+7260)[0][0]['nudge_count']==2
-    assert tick(base+14520)[0][0]['nudge_count']==3
-    assert len(tick(base+21780)[1])==1
+def test_probe_only_history_keeps_two_hour_cadence_and_escalation(tmp_path):
+    from sr_helpers import manual_nudge_target, PLUGIN, load
+    from test_current_scan import NOW
+    mod, finding = manual_nudge_target()
+    run = load('_sr_manual_cadence_run', PLUGIN/'run.py')
+    class NoIO:
+        def __getattr__(self, name):
+            raise AssertionError('manual cadence crossed legacy source: '+name)
+    sd = tmp_path/'session-repair'
+    sd.mkdir()
+    path = sd/'nudges-shadow.json'
+    times = [NOW-21780,NOW-14520,NOW-7260]
+    state = {'fps':{finding['fingerprint']:{'times':times}},'sent':times}
+    run._write_json(path,state)
+    # None of the exact old probe labels can convert an observation into a
+    # send or escalation. Saved cooldown/receipt custody is retained.
+    finding['evidence']['saved_probe_kinds'] = [
+        'external_watch','wake_check_alive','wake_probe_unproven_notice']
+    for offset in (0,18*60,7140,7260,14520,21780):
+        actions, escalations, mode = mod.process([finding],home=tmp_path,now=NOW+offset,
+            scan=NoIO(),runner=NoIO(),argv=[],read_json=run._read_json,
+            write_json=run._write_json,append=run._append,run_mode='shadow')
+        assert actions == [{'fingerprint':finding['fingerprint'],'outcome':'moved_on','mode':'shadow'}]
+        assert mode == 'shadow'
+        assert escalations == []
+        saved = run._read_json(path,{})
+        assert saved['fps'][finding['fingerprint']]['times'] == times
+        assert saved['sent'] == times

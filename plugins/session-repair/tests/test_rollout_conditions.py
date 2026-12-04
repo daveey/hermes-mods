@@ -160,11 +160,28 @@ def test_stale_review_object_does_not_restart_parked_reviewer(env,new_status):
 
 @pytest.mark.parametrize('recent', [True,False])
 @pytest.mark.parametrize('wake', ['continuation_woken','condition_met'])
-def test_review_wake_starts_new_idle_episode(env,recent,wake):
-    tid=F.card(env.conn,'Review',status='review')
-    F.event(env.conn,tid,'review_requested',{},at=env.now-7200)
-    F.event(env.conn,tid,wake,{},at=env.now-(10 if recent else 4000));env.conn.commit()
-    assert bool(env.findings(rule='BS-review-no-reviewer',card=tid)) != recent
+def test_review_wake_starts_new_idle_episode(recent,wake):
+    # The old labels are retained history, not claims that a current wake
+    # producer emits them. Complete CP activity (including any event) bounds
+    # manual review idleness; it never proves a wake, dispatch or ownership.
+    from test_canonical_sources import card, NOW
+    from test_current_scan import detail, iso
+    from sr_helpers import current_wire_scan
+    row = card(status='review', updated_at=iso(NOW-7200))
+    data = detail(row, events=[
+        {'id':20,'kind':'card.review_requested','payload':{},'created_at':iso(NOW-7200)},
+        {'id':21,'kind':wake,'payload':{},'created_at':iso(NOW-(10 if recent else 4000))}])
+    out = current_wire_scan([row], {row['id']:data}, ['BS-review-no-reviewer'], now=NOW)
+    assert not out['error_count']
+    assert bool(out['findings']) != recent
+    if not recent:
+        f, = out['findings']
+        assert f['variant'] == 'idle_manual_review' and f['fix']['commands'] == []
+        assert f['evidence']['idle_s'] == 4000
+    # Current holds remain effective even after the full idle interval.
+    row['holds'] = [{'id':'held-review','kind':'approval','active':True}]
+    denied = current_wire_scan([row], {row['id']:data}, ['BS-review-no-reviewer'], now=NOW)
+    assert denied['findings'] == [] and denied['refusals'][row['id']] == 'held'
 
 @pytest.mark.parametrize('rule,status',[('rule_ready_worker_free','ready'),('rule_review_no_reviewer','review')])
 def test_running_successor_not_diagnosed_from_idle_task_pointer(env,rule,status):

@@ -459,47 +459,42 @@ def test_replay_chat_whose_only_waits_are_two_bare_hub_processes(env, monkeypatc
     assert {f['fix']['kind'] for f in hits(r, chat=chat)} == {'card'}
 
 
-def test_overdue_producer_park_with_a_fresh_healthy_receipt_is_not_a_miss(env, monkeypatch):
-    """Review B2: an aged CI/probe park whose watcher keeps reporting healthy (unchanged facts, refreshed receipt)
-    is BS-long-wait's healthy producer, not a BS-no-progress miss."""
-    monkeypatch.setattr(env.scan_mod.Sources, 'producer_state', lambda *a: {'state': 'not_resolvable', 'happened': False})
-    now = int(env.now)
-    for kind in ('ci', 'external', None):
-        tid = F.card(env.conn, f'Waiting for producer {kind}', status='scheduled')
-        F.age_all_events(env.conn, tid, now - 4000)
-        park = {'reason': 'producer', 'wake_at': now + 86400, 'wake_check': 'python3 probe.py'}
-        if kind:
-            park['awaiting'] = {'kind': kind, 'ref': 'job'}
-        F.event(env.conn, tid, 'scheduled', park, at=now - 4000)
-    def watch(at):
-        for (tid,) in env.conn.execute("SELECT id FROM tasks WHERE status = 'scheduled'").fetchall():
-            F.event(env.conn, tid, 'external_watch', {
-                'schema': 1, 'adapter': 'shell', 'health': 'ok', 'state': 'external_running', 'observed_at': at - 100,
-                'next_due_at': at + 800, 'every': 900, 'consecutive_failures': 0, 'failing_since': None}, at=at - 100)
-    watch(now)
-    tick(env, now)
-    for k in (1, 2, 3, 5):
-        watch(now + k * 15 * M)
-        r = tick(env, now + k * 15 * M)
-        assert hits(r) == [] and verdict(r) in ('healthy_wait', 'long_wait'), (k, verdict(r))
-        assert not [f for f in r['findings'] if f['id'] == 'BS-long-wait'], 'and BS-long-wait agrees: healthy'
+def test_overdue_producer_park_with_a_fresh_healthy_receipt_is_not_a_miss():
+    from sr_helpers import current_wire_scan
+    from test_current_producer_wait import producer
+    from test_current_scan import NOW, iso
+    rules = ['BS-long-wait','BS-no-progress']
+    for kind in ('ci','external',None):
+        row, data = producer()
+        for k in (0,1,2,3,5):
+            at = NOW+k*15*M
+            payload = {'schema':1,'adapter':'shell','health':'ok','state':'external_running',
+                'observed_at':at-100,'next_due_at':at+800,'every':900,
+                'consecutive_failures':0,'failing_since':None}
+            if kind is not None: payload['awaiting'] = {'kind':kind,'ref':'job'}
+            data['events'].append({'id':21+k,'kind':'external_watch',
+                'payload':payload,'created_at':iso(at-100)})
+            out = current_wire_scan([row],{row['id']:data},rules,now=at)
+            assert out['findings'] == [] and out['error_count']
+            assert all(out['coverage'][r]=='unavailable' for r in rules)
+            assert out['_progress_snapshots'] == {} and out['progress'] == {}
+            assert any('retired receipt' in e['error'] for e in out['errors'])
+    # Refreshing historical receipts cannot prove healthy_wait, functioning
+    # monitoring, semantic progress or miss-rearm. Those original positive
+    # contracts are explicitly unresolved, not made green by empty snapshots.
 
 
 # ── the nudge lane (after the soak) ──────────────────────────────────────────────────────────────────────────────
-def test_nudge_revalidates_and_words_a_no_progress_finding(env, monkeypatch):
-    nudge = load('_sr_nudge_np', PLUGIN / 'nudge.py')
-    tid = F.running_quiet(env.conn, env.now)
-    tick(env, env.now)
-    (f,) = hits(tick(env, env.now + 31 * M), card=tid)
-    real = env.scan_mod.Sources
-    readers = env.sources().readers
-    monkeypatch.setattr(env.scan_mod, 'Sources', lambda: real(readers, now=env.now + 31 * M))
-    current, _src = nudge.fresh(env.scan_mod, f)
-    assert current == f
-    text = nudge.message(f, [])
-    assert text.startswith('[session-repair] No progress seen for 0h 31m') and 'non-heartbeat event' in text
-    F.event(env.conn, tid, 'commented', {'author': 'default', 'comment_id': 9}, at=env.now + 32 * M)
-    assert nudge.fresh(env.scan_mod, f)[0] is None, 'the owner moved: nothing to nudge'
+def test_nudge_revalidates_and_words_a_no_progress_finding():
+    from sr_helpers import manual_nudge_target, assert_manual_nudge_refused
+    mod, finding = manual_nudge_target(progress=True)
+    assert finding['variant'] == 'runtime_unverified'
+    text = mod.message(finding, [])
+    assert text.startswith('[session-repair] No progress seen for ')
+    # Board visibility is not restored semantic prediction or nudge authority.
+    assert_manual_nudge_refused(mod, finding, text=text)
+    finding['evidence']['last_event'] = {'id':21,'kind':'card.comment_created'}
+    assert_manual_nudge_refused(mod, finding, text=text)
 
 
 # ── the pure evaluator ───────────────────────────────────────────────────────────────────────────────────────────
