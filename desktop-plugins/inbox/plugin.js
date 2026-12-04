@@ -7610,23 +7610,68 @@ export function LoopsPage({ store }) {
                   children: str(header.r4_health || metrics.r4_health || 'R4 OK')
                 }),
                 jsxs('div', {
-                  style: { marginLeft: 'auto', display: 'inline-flex', alignItems: 'center', gap: 8 },
+                  style: { marginLeft: 'auto', display: 'inline-flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' },
                   children: [
-                    jsxs('label', {
-                      style: { display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: '0.75rem', color: C.muted },
-                      children: [
-                        jsx('span', { children: `Concurrency: ${maxConc}` }),
-                        jsx('input', {
-                          type: 'range',
-                          min: 1,
-                          max: 24,
-                          'data-slot': 'loops-concurrency-slider',
-                          value: maxConc,
-                          onChange: e => void store.updateLoopGovernor?.(selectedLane, { max_concurrent_runs: Number(e.target.value) }),
-                          style: { width: 92 }
-                        })
-                      ]
-                    }),
+                    (() => {
+                      const basePips = [1, 2, 4, 6, 8, 12, 16]
+                      const pips = basePips.includes(maxConc) ? basePips : [...basePips, maxConc].sort((a, b) => a - b)
+                      const setConc = n => {
+                        const clamped = Math.max(1, Math.min(24, Number(n) || 1))
+                        if (clamped === maxConc) return
+                        void store.updateLoopGovernor?.(selectedLane, { max_concurrent_runs: clamped })
+                      }
+                      return jsxs('div', {
+                        'data-slot': 'loops-concurrency-pips',
+                        role: 'group',
+                        'aria-label': 'Max concurrency',
+                        style: { display: 'inline-flex', alignItems: 'center', gap: 3, fontSize: '0.72rem', color: C.muted },
+                        children: [
+                          jsx('span', { style: { marginRight: 3, fontWeight: 600 }, children: 'Max:' }),
+                          jsx('button', {
+                            type: 'button',
+                            className: BTN,
+                            'data-action': 'concurrency-dec',
+                            title: 'Decrease max concurrency',
+                            disabled: Boolean(actionBusy) || maxConc <= 1,
+                            onClick: () => setConc(maxConc - 1),
+                            style: { height: 22, minWidth: 22, padding: '0 5px', fontSize: '0.75rem' },
+                            children: '−'
+                          }),
+                          ...pips.map(n => {
+                            const active = n === maxConc
+                            return jsx('button', {
+                              type: 'button',
+                              className: BTN,
+                              'data-slot': 'concurrency-pip',
+                              'data-value': String(n),
+                              'aria-pressed': active ? 'true' : 'false',
+                              disabled: Boolean(actionBusy),
+                              onClick: () => setConc(n),
+                              style: {
+                                height: 22,
+                                minWidth: 24,
+                                padding: '0 6px',
+                                fontSize: '0.7rem',
+                                fontWeight: active ? 700 : 500,
+                                fontVariantNumeric: 'tabular-nums',
+                                ...(active ? ACCENT : {})
+                              },
+                              children: String(n)
+                            }, n)
+                          }),
+                          jsx('button', {
+                            type: 'button',
+                            className: BTN,
+                            'data-action': 'concurrency-inc',
+                            title: 'Increase max concurrency',
+                            disabled: Boolean(actionBusy) || maxConc >= 24,
+                            onClick: () => setConc(maxConc + 1),
+                            style: { height: 22, minWidth: 22, padding: '0 5px', fontSize: '0.75rem' },
+                            children: '+'
+                          })
+                        ]
+                      })
+                    })(),
                     jsx('button', {
                       type: 'button',
                       className: BTN,
