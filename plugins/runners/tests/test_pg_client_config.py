@@ -21,6 +21,15 @@ def live_path(home):
     return home / 'runners' / 'state.sqlite'
 
 
+@pytest.mark.parametrize('primary', [None, '0', 'false'])
+def test_retired_live_runner_path_without_primary_refuses_sqlite(home, monkeypatch, primary):
+    monkeypatch.setenv('HERMES_AURORA_CP_URL', 'http://127.0.0.1:1')
+    if primary is not None:
+        monkeypatch.setenv('HERMES_AURORA_PRIMARY', primary)
+    with pytest.raises(pg_client.CPHTTPError, match='SQLite fallback refused'):
+        pg_client.aurora_runners_config(live_path(home))
+
+
 def test_primary_without_a_token_refuses_sqlite(home, monkeypatch):
     monkeypatch.setenv('HERMES_AURORA_PRIMARY', 'true')
     with pytest.raises(pg_client.CPHTTPError, match='SQLite fallback refused'):

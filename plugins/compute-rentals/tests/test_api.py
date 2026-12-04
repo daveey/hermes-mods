@@ -43,8 +43,16 @@ def test_factory_discovery_and_home_resolution(tmp_path, monkeypatch):
     import sys
     import types
     monkeypatch.setitem(sys.modules,'hermes_constants',types.SimpleNamespace(get_hermes_home=lambda:tmp_path/'home'))
+    # Exercise factory path resolution without opening a retired live SQLite path.
+    # Persistence behavior is covered by test_aurora_ledger's fail-closed cases.
+    inventory = load('inventory')
+    paths = []
+    def fixture_service(state_dir):
+        paths.append(state_dir)
+        return inventory.InventoryService(tmp_path / 'offline-store')
+    monkeypatch.setattr(plugin, '_inventory_module', lambda: types.SimpleNamespace(InventoryService=fixture_service))
     service = plugin.get_service()
-    assert service.state_dir == tmp_path/'home'/'compute-rentals'
+    assert paths == [tmp_path/'home'/'compute-rentals']
     assert all(p['status'] == 'unconfigured' for p in service.inventory()['providers'])
     fixture = tmp_path/'fixture'
     (fixture/'providers').mkdir(parents=True)
