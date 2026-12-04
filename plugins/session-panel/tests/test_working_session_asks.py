@@ -259,7 +259,7 @@ def test_open_working_session_client_fallback_and_plugin_api_takeover(tmp_path: 
         assert papi._normalize_git_remote_identity("https://example.invalid:badport/org/repo.git") == ""
         assert papi._sanitize_remote_url_for_display("https://[invalid-ipv6/org/repo.git") == "<redacted-url>"
 
-        # 5. Outer takeover timeout kills both hermes_repo_init.py and any descendant process in its process group
+        # 5. Outer takeover timeout kills both plugins/session-panel/takeover.py and any descendant process in its process group
         marker_pid_file = tmp_path / "descendant.pid"
         slow_origin = tmp_path / "slow-origin"
         slow_origin.write_text("#!/bin/sh\necho $$ > " + str(marker_pid_file) + "\nexec sleep 30\n", encoding="utf-8")
