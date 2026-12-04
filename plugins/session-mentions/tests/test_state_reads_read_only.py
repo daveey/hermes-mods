@@ -121,7 +121,10 @@ def test_sender_info_aurora_uses_exact_profile_without_local_fallback(
     assert len(calls) == 1
     request, auth = calls[0]
     assert request.path == "/v1/sessions/s1"
-    assert parse_qs(request.query) == {"profile_name": ["default"]}
+    # The typed exact-ID repository omits prefix-resolution query scope;
+    # it checks returned profile and exact ID before exposing the record.
+    # The foreign-profile and prefix responses above prove those refusals.
+    assert parse_qs(request.query) == {}
     assert auth == "Bearer fixture-token"
     assert stale.read_bytes() == before
     assert not stale.with_name("state.db-wal").exists()
