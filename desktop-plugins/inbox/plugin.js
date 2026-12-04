@@ -759,57 +759,30 @@ function normalizeAskEntry(ask) {
     raw: ask
   }
 
-  // Prefer canonical server normalization (`attention_normalized: true` from Aurora CP / `session-panel/aurora_asks.py`); structural fallback below covers minimal test mocks.
-  if (ask.attention_normalized) {
-    const rec = ask.recommendation && typeof ask.recommendation === 'object' ? ask.recommendation : {}
-    return {
-      ...baseEntry,
-      category: ask.category === 'handson' ? 'handson' : 'decisions',
-      archetypeLabel: str(ask.archetype_label || 'Decision'),
-      title: str(ask.title || (cardId ? `Card ${cardId}` : 'Needs your decision')),
-      question: str(ask.question || ''),
-      origin: str(ask.origin || cardId || sessionId || 'default'),
-      impact: str(ask.impact || 'Waiting on you'),
-      unblocksCount: Number(ask.unblocks_count) || 0,
-      choices: Array.isArray(ask.choices) ? ask.choices : [],
-      recommended: {
-        id: str(rec.id || rec.choice_id || 'approve'),
-        choice_id: rec.choice_id !== undefined ? rec.choice_id : str(rec.id || 'approve'),
-        ...(rec.action ? { action: str(rec.action) } : {}),
-        label: str(rec.label || 'Accept recommended'),
-        why: str(rec.why || 'Recommended action proposed by Hermes.')
-      },
-      isExtensionRecommended: Boolean(ask.is_extension_recommended),
-      whatChanges: str(ask.what_changes || ''),
-      whyExtendOverAlternatives: str(ask.why_extend_over_alternatives || ''),
-      command: str(ask.command || ''),
-      stepInstructions: str(ask.step_instructions || ''),
-      stepList: Array.isArray(ask.step_list) ? ask.step_list : [],
-      actionQuestion: str(ask.action_question || ''),
-      situation: str(ask.situation || ''),
-      tried: str(ask.tried || ''),
-      ifSkipped: str(ask.if_skipped || 'Card remains parked waiting on your input.')
-    }
-  }
-
   const interaction = str(ask.interaction || '').trim().toLowerCase()
-  const isHandsOn = HANDSON_ASK_KINDS.has(askKind) || HANDSON_HOLD_KINDS.has(holdKind) || HANDSON_HOLD_KINDS.has(askKind) || interaction === 'physical' || interaction === 'credential'
+  const isHandsOn =
+    ask.category === 'handson' ||
+    (ask.category !== 'decisions' &&
+      (HANDSON_ASK_KINDS.has(askKind) ||
+        HANDSON_HOLD_KINDS.has(holdKind) ||
+        HANDSON_HOLD_KINDS.has(askKind) ||
+        interaction === 'physical' ||
+        interaction === 'credential'))
   const lane = str(ask.lane || ask.repo || ask.board || 'default').trim() || 'default'
   const unblocksCount = Number(ask.unblocks_count ?? ask.unblocksCount ?? 0) || 0
   const title = str(ask.title || firstLine(ask.question) || (cardId ? `Card ${cardId}` : 'Needs your decision')).trim()
   const question = str(ask.question || '').trim()
-  const recChoiceId = str(ask.recommended_choice_id || ask.recommendation?.choice_id || ask.recommendation?.id || '').trim()
+  const upRec = ask.recommendation && typeof ask.recommendation === 'object' ? ask.recommendation : null
+  const recChoiceId = str(ask.recommended_choice_id || upRec?.choice_id || upRec?.id || '').trim()
   const choices = (Array.isArray(ask.choices) ? ask.choices : [])
     .filter(c => c && typeof c === 'object' && str(c.id || c.choice_id).trim())
     .map(c => {
       const id = str(c.id || c.choice_id).trim()
-      const consequence = str(c.consequence || c.description || c.explain || c.detail || '').trim()
       return {
         id,
         choice_id: id,
         label: str(c.label || c.name || c.title || id).trim() || id,
-        consequence,
-        hasExplicitConsequence: Boolean(consequence),
+        consequence: str(c.consequence || c.description || c.explain || c.detail || '').trim(),
         cost_estimate: str(c.cost_estimate || '').trim(),
         reason: str(c.reason || '').trim(),
         action: str(c.action || c.choice_action || '').trim(),
@@ -818,8 +791,15 @@ function normalizeAskEntry(ask) {
       }
     })
   const picked = choices.find(c => c.recommended) || choices[0] || null
-  const upRec = ask.recommendation && typeof ask.recommendation === 'object' ? ask.recommendation : null
-  const fallbackWhy = str(upRec?.why || upRec?.reason || picked?.consequence || ask.why_human || ask.unblock_effect || firstLine(question) || 'Recommended action proposed by Hermes.').trim()
+  const fallbackWhy = str(
+    upRec?.why ||
+      upRec?.reason ||
+      picked?.consequence ||
+      ask.why_human ||
+      ask.unblock_effect ||
+      firstLine(question) ||
+      (isHandsOn ? 'Complete this hands-on step so the worker can resume.' : 'Discuss with Hermes inline to unblock waiting work.')
+  ).trim()
   const recommended = picked
     ? ensureRecommended(upRec, { id: picked.id, choice_id: picked.id, action: picked.action, label: picked.label, why: fallbackWhy })
     : isHandsOn
@@ -827,15 +807,27 @@ function normalizeAskEntry(ask) {
           id: str(upRec?.choice_id || upRec?.id || 'release').trim() || 'release',
           choice_id: str(upRec?.choice_id || '').trim() || null,
           action: str(upRec?.action || 'release').trim() || 'release',
-          label: str(upRec?.label || ask.unblock_effect || 'Mark step done & unblock').trim() || 'Mark step done & unblock',
+          label: str(upRec?.label || ask.unblock_effect || 'Run / Verify & Unblock').trim() || 'Run / Verify & Unblock',
           why: fallbackWhy
         }
-      : ensureRecommended(upRec, { id: 'approve', choice_id: null, action: 'answer', label: 'Approve & unblock', why: fallbackWhy })
+      : {
+          id: str(upRec?.id || 'open_discuss').trim() || 'open_discuss',
+          choice_id: null,
+          action: upRec?.action === 'open_nuance' ? 'open_nuance' : 'open_discuss',
+          label: str(upRec?.label && upRec.label !== title ? upRec.label : 'Discuss with Hermes').trim() || 'Discuss with Hermes',
+          why: fallbackWhy
+        }
   const rawSteps = [ask.step_list, ask.steps, ask.context?.steps, ask.user_steps, ask.context?.user_steps].find(a => Array.isArray(a) && a.length > 0) || []
-  const stepList = rawSteps.map(s => str(typeof s === 'string' ? s : s?.text || s?.step || s?.label || '').replace(/^\s*(?:\d+[.)]\s+|[-*•]\s+)/, '').trim()).filter(Boolean)
-  const stepInstructions = str(ask.step_instructions || ask.instructions || ask.context?.instructions || '').trim()
-  const situation = str(ask.situation || ask.scope?.markdown || question || title || 'Worker needs your input to continue.').trim()
-  const actionQuestion = str(ask.action_question || (!stepList.length && !stepInstructions && question && question !== title && question !== situation ? question : '')).trim()
+  const stepList = ask.attention_normalized && Array.isArray(ask.step_list)
+    ? ask.step_list
+    : rawSteps.map(s => str(typeof s === 'string' ? s : s?.text || s?.step || s?.label || '').replace(/^\s*(?:\d+[.)]\s+|[-*•]\s+)/, '').trim()).filter(Boolean)
+  const stepInstructions = str(ask.step_instructions ?? ask.instructions ?? ask.context?.instructions ?? '').trim()
+  const situation = ask.attention_normalized
+    ? str(ask.situation || '')
+    : str(ask.situation || ask.scope?.markdown || question || title || 'Worker needs your input to continue.').trim()
+  const actionQuestion = ask.attention_normalized
+    ? str(ask.action_question || '')
+    : str(ask.action_question || (!stepList.length && !stepInstructions && question && question !== title && question !== situation ? question : '')).trim()
 
   return {
     ...baseEntry,
@@ -849,9 +841,9 @@ function normalizeAskEntry(ask) {
     choices,
     recommended,
     isExtensionRecommended: Boolean(ask.is_extension_recommended),
-    whatChanges: str(ask.what_changes || ask.context?.what_changes || '').trim(),
-    whyExtendOverAlternatives: str(ask.why_extend_over_alternatives || ask.context?.why_extend_over_alternatives || '').trim(),
-    command: str(ask.command || ask.step_command || ask.context?.command || '').trim(),
+    whatChanges: str(ask.what_changes ?? ask.context?.what_changes ?? '').trim(),
+    whyExtendOverAlternatives: str(ask.why_extend_over_alternatives ?? ask.context?.why_extend_over_alternatives ?? '').trim(),
+    command: str(ask.command ?? ask.step_command ?? ask.context?.command ?? '').trim(),
     stepInstructions,
     stepList,
     actionQuestion,
@@ -3900,52 +3892,48 @@ export function AttentionDiscussSection({ store, entry }) {
     ]
   })
 
-  if (!hasThreadActivity && isOpen) {
-    return jsx('section', {
-      'data-slot': 'attention-discuss',
-      'data-uid': entry.uid,
-      'data-compact': 'true',
-      'data-running': 'false',
-      style: {
-        paddingTop: 8,
-        borderTop: `1px solid ${C.border}`,
-        display: 'flex',
-        flexDirection: 'column',
-        gap: 6
-      },
-      children: composerRow
-    })
-  }
+  const isCompact = !hasThreadActivity && isOpen
 
   return jsxs('section', {
     'data-slot': 'attention-discuss',
     'data-uid': entry.uid,
+    'data-compact': isCompact ? 'true' : undefined,
     'data-running': running ? 'true' : 'false',
-    style: {
-      marginTop: 2,
-      padding: '10px 12px',
-      borderRadius: 10,
-      border: `1px solid ${running ? C.accent : C.border}`,
-      background: 'color-mix(in srgb, var(--foreground) 3%, transparent)',
-      display: 'flex',
-      flexDirection: 'column',
-      gap: 8
-    },
-    children: [
-      jsxs('div', {
-        'data-slot': 'attention-discuss-header',
-        'data-ui-chrome': 'true',
-        style: {
+    style: isCompact
+      ? {
+          paddingTop: 8,
+          borderTop: `1px solid ${C.border}`,
           display: 'flex',
-          flexWrap: 'wrap',
-          alignItems: 'center',
-          gap: 8,
-          fontSize: '0.75rem',
-          color: C.muted,
-          userSelect: 'none',
-          WebkitUserSelect: 'none'
+          flexDirection: 'column',
+          gap: 6
+        }
+      : {
+          marginTop: 2,
+          padding: '10px 12px',
+          borderRadius: 10,
+          border: `1px solid ${running ? C.accent : C.border}`,
+          background: 'color-mix(in srgb, var(--foreground) 3%, transparent)',
+          display: 'flex',
+          flexDirection: 'column',
+          gap: 8
         },
-        children: [
+    children: [
+      isCompact
+        ? null
+        : jsxs('div', {
+            'data-slot': 'attention-discuss-header',
+            'data-ui-chrome': 'true',
+            style: {
+              display: 'flex',
+              flexWrap: 'wrap',
+              alignItems: 'center',
+              gap: 8,
+              fontSize: '0.75rem',
+              color: C.muted,
+              userSelect: 'none',
+              WebkitUserSelect: 'none'
+            },
+            children: [
           jsx('strong', {
             style: { color: 'var(--foreground)', fontSize: '0.75rem', fontWeight: 650 },
             children: 'Discuss with Hermes'
@@ -4130,19 +4118,15 @@ export function AttentionCardDetail({ store, entry, isActive = true }) {
   const draft = nuanceDraft && nuanceDraft.uid === entry.uid ? nuanceDraft : null
   const verifyState = verifyingMap[entry.uid] || null
   const badgeColor = CAT_ACCENT[entry.category] || C.accent
-  const useChoiceCards =
-    entry.kind === 'ask' &&
-    Array.isArray(entry.choices) &&
-    (entry.choices.length >= 2 ||
-      (entry.choices.length === 1 &&
-        (charCount(entry.choices[0].label) > 48 || Boolean(entry.choices[0].hasExplicitConsequence))))
+  const hasChoices = entry.kind === 'ask' && Array.isArray(entry.choices) && entry.choices.length > 0
+  const showTopRecommended = entry.kind === 'inbox'
   const showIfSkipped = Boolean(entry.ifSkipped && !isBoilerplateIfSkipped(entry.ifSkipped))
 
   // Build category-specific interactive body
   let interactiveBody = null
   if (entry.kind === 'ask') {
     const shortcutsActive = Boolean(isActive && !entry.resolvedByAgent)
-    const choiceButtons = useChoiceCards
+    const choiceButtons = hasChoices
       ? jsxs('div', {
           'data-slot': 'attention-ask-choices',
           style: { display: 'flex', flexDirection: 'column', gap: 8 },
@@ -4203,17 +4187,30 @@ export function AttentionCardDetail({ store, entry, isActive = true }) {
                   (rawRecWhy.length >= 16 &&
                     (str(entry.situation).toLowerCase().includes(recWhyNorm) ||
                       str(entry.tried).toLowerCase().includes(recWhyNorm)))
-                const recWhyCandidate = isRec
-                  ? (entry.isExtensionRecommended || entry.whyExtendOverAlternatives
-                      ? `Why extend vs alternatives: ${entry.whyExtendOverAlternatives || rawRecWhy}`
-                      : choice.reason && choice.reason.toLowerCase() !== str(choice.consequence).toLowerCase()
-                        ? `Why: ${choice.reason}`
-                        : !isDupOrGenericRecWhy
-                          ? `Why: ${rawRecWhy}`
-                          : '')
-                  : (choice.reason && choice.reason.toLowerCase() !== str(choice.consequence).toLowerCase()
-                      ? `Why: ${choice.reason}`
-                      : '')
+                const recReasonLines = []
+                if (isRec && (entry.isExtensionRecommended || entry.whyExtendOverAlternatives)) {
+                  const extText = str(entry.whyExtendOverAlternatives || rawRecWhy).trim()
+                  if (extText) recReasonLines.push(`Why extend vs alternatives: ${extText}`)
+                  if (
+                    choice.reason &&
+                    choice.reason.toLowerCase() !== str(choice.consequence).toLowerCase() &&
+                    choice.reason.toLowerCase() !== extText.toLowerCase()
+                  ) {
+                    recReasonLines.push(`Why: ${choice.reason}`)
+                  }
+                } else {
+                  if (choice.reason && choice.reason.toLowerCase() !== str(choice.consequence).toLowerCase()) {
+                    recReasonLines.push(`Why: ${choice.reason}`)
+                  }
+                  if (
+                    isRec &&
+                    !isDupOrGenericRecWhy &&
+                    (!choice.reason || recWhyNorm !== choice.reason.trim().toLowerCase())
+                  ) {
+                    recReasonLines.push(`Why: ${rawRecWhy}`)
+                  }
+                }
+                const recWhyCandidate = recReasonLines.join('\n')
                 const showWhatChangesInChoice = isRec && Boolean(entry.whatChanges || entry.isExtensionRecommended)
 
                 return jsxs('div', {
@@ -4466,38 +4463,14 @@ export function AttentionCardDetail({ store, entry, isActive = true }) {
         })
       : null
 
-    const singleDecisionBar = entry.category !== 'handson' && !useChoiceCards
-      ? (() => {
-          const isOpenDiscuss = entry.recommended?.action === 'open_nuance' || entry.recommended?.action === 'open_discuss'
-          return jsxs('div', {
-            style: { display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8 },
-            children: [
-              jsx('button', {
-                type: 'button',
-                className: BTN,
-                'data-action': isOpenDiscuss ? 'focus-discuss' : 'decide-recommended',
-                style: { ...WRAP_BTN_STYLE, ...ACCENT },
-                disabled,
-                onClick: e => {
-                  if (isOpenDiscuss) store.openDiscuss(entry, e?.currentTarget?.closest?.('[data-slot="attention-inbox-page"]'))
-                  else void store.decideAsk(entry, entry.recommended)
-                },
-                children: `${entry.recommended.label} (⏎)`
-              })
-            ]
+    interactiveBody =
+      choiceButtons || handsOnBox
+        ? jsxs('div', {
+            'data-slot': 'attention-actions',
+            style: { display: 'flex', flexDirection: 'column', gap: 10 },
+            children: [choiceButtons, handsOnBox]
           })
-        })()
-      : null
-
-    interactiveBody = jsxs('div', {
-      'data-slot': 'attention-actions',
-      style: { display: 'flex', flexDirection: 'column', gap: 10 },
-      children: [
-        choiceButtons,
-        handsOnBox,
-        singleDecisionBar
-      ]
-    })
+        : null
   } else if (entry.category === 'tweets') {
     const isWeeklyBatch = entry.kind === 'inbox' && isWeeklyDraftsItem(entry.raw)
     const hasThread = !isWeeklyBatch && entry.raw && Boolean(parseThread(entry.raw))
@@ -4912,8 +4885,8 @@ export function AttentionCardDetail({ store, entry, isActive = true }) {
           })
         : null,
 
-      // 2. ★ Recommended Callout (omitted when multi-choice option cards already highlight the recommended choice inline)
-      !useChoiceCards
+      // 2. ★ Recommended Callout (rendered only for Inbox proposal/social items; asks use option cards or inline Discuss)
+      showTopRecommended
         ? jsxs('div', {
             'data-slot': 'attention-recommended',
             style: AI_STYLES.recommended,
@@ -5232,7 +5205,8 @@ export function AttentionInboxPage({ store }) {
       }
       if (activeEntry.kind === 'ask') {
         if (activeEntry.category === 'handson') void store.startVerifyAsk(activeEntry)
-        else void store.decideAsk(activeEntry, activeEntry.recommended)
+        else if (Array.isArray(activeEntry.choices) && activeEntry.choices.length > 0) void store.decideAsk(activeEntry, activeEntry.recommended)
+        else store.openDiscuss(activeEntry, e.currentTarget)
       } else if (activeEntry.category === 'tweets' && activeEntry.kind === 'inbox') {
         const primary = recommendedInboxAction(activeEntry, selected)
         if (primary) store.runAttentionAction(activeEntry, primary)
