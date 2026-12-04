@@ -476,7 +476,7 @@ def test_running_with_no_event_for_an_hour():
     from test_current_scan import running, iso, NOW
     row, data = running()
     row['lease_expires_at'] = data['runs'][0]['lease_expires_at'] = iso(NOW+3600)
-    data['runs'][0]['last_heartbeat_at'] = iso(NOW-4000)
+    row['last_heartbeat_at'] = data['runs'][0]['last_heartbeat_at'] = iso(NOW-4000)
     f, = canonical(row, data, 'BS-stuck-run')['findings']
     assert f['variant'] == 'quiet' and f['fix']['kind'] == 'card'
     assert f['fix']['commands'] == []
@@ -549,7 +549,7 @@ def test_running_whose_claim_expired():
 def test_running_and_heartbeating_is_fine():
     from test_current_scan import running, iso, NOW
     row, data = running()
-    data['runs'][0]['last_heartbeat_at'] = iso(NOW-30)
+    row['last_heartbeat_at'] = data['runs'][0]['last_heartbeat_at'] = iso(NOW-30)
     row['lease_expires_at'] = data['runs'][0]['lease_expires_at'] = iso(NOW+3600)
     out = canonical(row, data, 'BS-stuck-run')
     assert not out['findings'] and not out['error_count']
