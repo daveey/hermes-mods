@@ -184,3 +184,35 @@ def test_ai_credit_next_to_ci_wording_blocks_are_still_held():
     h = fresh()
     for r in AI_CREDIT_NEXT_TO_CI:
         assert h.credit_ask("kanban_block", {"reason": r}), r
+
+
+def test_kanban_ask_human_credit_ask_is_held_once_then_allowed():
+    h = fresh()
+    args = {
+        "ask_kind": "approval",
+        "title": "Add Anthropic API credit",
+        "situation": "The eval returned 400 'credit balance is too low'.",
+        "tried": "Checked key in token-broker.",
+        "why_human": "Open https://console.anthropic.com/settings/billing and add $250 of Anthropic credit.",
+        "choices": [
+            {"id": "done", "label": "Added credit", "consequence": "Resume eval"},
+            {"id": "cancel", "label": "Cancel", "consequence": "Stop"},
+        ],
+    }
+    first = h.pre_tool_call(tool_name="kanban_ask_human", args=args, session_id="s_ask1")
+    assert first and first["action"] == "block" and "pool" in first["message"]
+    assert h.pre_tool_call(tool_name="kanban_ask_human", args=args, session_id="s_ask1") is None
+
+    h2 = fresh()
+    h2.pre_tool_call(tool_name="terminal", args={"command": "hermes-pool-llm check"}, session_id="s_ask2")
+    assert h2.pre_tool_call(tool_name="kanban_ask_human", args=args, session_id="s_ask2") is None
+
+    gh_args = {
+        "ask_kind": "approval",
+        "title": "Raise GitHub Actions spending limit",
+        "situation": GH_ACTIONS_BLOCK,
+        "tried": "Verified Actions billing.",
+        "why_human": "Only David can change GitHub Actions billing.",
+    }
+    assert h.credit_ask("kanban_ask_human", gh_args) is None
+    assert h.pre_tool_call(tool_name="kanban_ask_human", args=gh_args, session_id="s_ask3") is None

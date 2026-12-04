@@ -150,7 +150,7 @@ moot (e.g. a `capability-owner ... ssh:<host>` wait on a card whose home gateway
 the park reason, then unblock on the card's home host (`tailnet_exec`). There, `hermes kanban unblock <id> --seen
 <newest comment id>` is the release; it refuses without `--seen` and prints the id to pass. `hermes kanban resume`
 only releases `active_pr` holds. `no_wake` (area card): the owner re-parks with a real wake
-(`kanban_schedule` with `awaiting`/`wake_at`/`wake_check`) or unblocks. **Done when:** the card left `scheduled`,
+(`kanban_wait` with typed `wait` + `deadline_at`, or legacy `kanban_schedule` with `awaiting`/`wake_at`/`wake_check`) or unblocks. **Done when:** the card left `scheduled`,
 or holds a future wake.
 
 ## BS-unexplained-wait: a block nobody can act on
@@ -174,8 +174,8 @@ The reason is the current episode's newest park event's (core
   24 h, or a claim with no result younger than chat-closeout's `CLAIM_TTL_S`; `too_old`, `error`, `refused`, `busy`
   and abandoned claims do not count): that chat was woken for exactly this.
 
-**Fix card** (area card): `invalid_human_request`: re-file the ask validly (action, why_human, interaction, scope,
-evidence) or clear the block if no person is needed (`auto-vetter`). `no_reason`: ask the owning chat; unblock or
+**Fix card** (area card): `invalid_human_request`: re-file the ask validly with `kanban_ask_human` (ask_kind, title,
+situation, tried, why_human, choices) or clear the block if no person is needed (`auto-vetter`). `no_reason`: ask the owning chat; unblock or
 block again with a typed kind and reason. `agent_owned_stalled`: an agent clears the block. **Done when:** the card
 is unblocked, or blocked on a valid ask.
 

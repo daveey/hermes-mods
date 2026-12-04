@@ -124,9 +124,9 @@ _QUOTED = re.compile(r"\"[^\"]*\"|“[^”]*”")
 # recurring owner decision uses a resolve-typed card its registry row lists (no "*" for agent owners), and that
 # title still passes the status/defect backstop.
 AGENT_OWNERS = frozenset({"kanban", "cron"})
-SELF_ATTESTED_MSG = ("this poster is agent-owned and the ask is self-attested. If David must act, block your card "
-                     "with kanban_block(human_request={...}) and the Inbox ask is derived from it; otherwise fix it "
-                     "or use a Kanban card")
+SELF_ATTESTED_MSG = ("this poster is agent-owned and the ask is self-attested. If David must act, ask on your card "
+                     "with kanban_ask_human(...) (which populates the card's human_request for the Inbox ask); "
+                     "otherwise fix it or use a Kanban card")
 
 
 def missing_poster_hint(home, type_name=None):

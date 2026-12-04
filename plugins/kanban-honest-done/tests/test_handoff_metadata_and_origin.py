@@ -184,9 +184,9 @@ def test_origin_chat_cross_gateway_hub_sub_allowed(tmp_path):
 
 def test_refusal_routes_are_worker_runnable(tmp_path):
     """Workers are fenced from `hermes kanban notify-subscribe` on their own board, so the refusal must not send
-    them there: it names the cross_session send + follow-through comment, and kanban_block as the fallback."""
+    them there: it names the cross_session send + follow-through comment, and kanban_ask_human as the fallback."""
     why = plugin.classify("kanban_complete", {"summary": "Shipped."}, OWN, make_board(tmp_path))
-    assert "notify-subscribe" not in why and "kanban_block" in why
+    assert "notify-subscribe" not in why and "kanban_ask_human" in why
     assert 'authenticated origin obligation' in why
 
 
