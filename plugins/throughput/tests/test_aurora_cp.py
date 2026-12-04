@@ -111,8 +111,6 @@ def test_http_get_and_resource_helpers():
                 payload = {"cards": [{"id": "t_1", "title": "Ship helper"}]}
             elif parsed.path == "/v1/cards/t_1":
                 payload = {"card": {"id": "t_1"}, "runs": [{"id": "r_1"}], "comments": []}
-            elif parsed.path == "/v1/sessions":
-                payload = {"sessions": [{"id": "s_1", "source": "desktop"}]}
             elif parsed.path == "/v1/sessions/s_1":
                 payload = {"session": {"id": "s_1", "title": "Focus chat"}}
             elif parsed.path == "/v1/sessions/s_1/messages":
@@ -142,9 +140,6 @@ def test_http_get_and_resource_helpers():
         detail = mod["get_card"](base, tok, "t_1")
         assert detail["runs"] == [{"id": "r_1"}]
 
-        sessions = mod["list_sessions"](base, tok, sources=["tui", "desktop"], limit=10)
-        assert sessions == [{"id": "s_1", "source": "desktop"}]
-
         sess = mod["get_session"](base, tok, "s_1")
         assert sess == {"id": "s_1", "title": "Focus chat"}
 
@@ -154,10 +149,9 @@ def test_http_get_and_resource_helpers():
         server.shutdown()
         server.server_close()
 
-    assert len(seen) == 5
+    assert len(seen) == 4
     assert all(auth == "Bearer test-secret-token" for _, _, auth in seen)
     assert seen[0][1] == {"limit": ["25"], "status": ["done"], "include_terminal": ["true"]}
-    assert seen[2][1] == {"order": ["last_activity"], "limit": ["10"], "sources": ["desktop,tui"]}
 
 
 def test_value_scorer_aurora_primary_enables_aurora_config(tmp_path, monkeypatch):

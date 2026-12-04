@@ -41,9 +41,8 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 
 from . import cards as cards_mod
-from .overhead import OVERHEAD_TITLE_PATTERNS as _OVERHEAD_TITLE_PATTERNS, classify_overhead_card
+from .overhead import classify_overhead_card
 from .sampler import hermes_root, ro_connect, state_dbs
-from .store import batch_rows
 from .value_store import (
     MAX_CALIBRATION_PROMPT,
     ValueStore,
