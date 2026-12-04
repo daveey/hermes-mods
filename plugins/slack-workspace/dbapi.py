@@ -239,4 +239,3 @@ class CPPostgresConnection:
         else:
             self.rollback()
 
-
