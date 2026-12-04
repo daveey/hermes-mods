@@ -191,7 +191,7 @@ def test_bounded_absence_retirement_preserves_live_and_uncertain(aurora):
         aurora.cp.times[row['id']] = 1
     aurora.cp.times[fresh['id']] = 9999
     aurora.cp.records['Job', F['Job']['id']] = dict(F['Job'], assigned_runner_id=busy['id'], status='running')
-    aurora.cp.records['Repair', F['Repair']['id']] = dict(F['Repair'], entity_id=repairing['id'], state='running')
+    aurora.cp.records['Repair', F['Repair']['id']] = dict(F['Repair'], entity_id=repairing['id'], state='creating')
     aurora.cp.protected = [reserved['id']]
     adapter = Adapter(clock, live)
     c = Collector(aurora, config(), adapter, clock=lambda: clock[0])
@@ -261,4 +261,43 @@ def test_unsupported_retirement_server_never_commits_partial_state(aurora, monke
     assert not aurora.cp.tombstones
     assert not aurora.cp.health
     assert not aurora._tx_retirements
+
+
+def test_config_binding_and_incident_history_preserved(aurora):
+    from test_runner_retention import runner, Adapter, config, HOST
+    clock = [10000.0]
+    bound, gone = runner(4000), runner(4001)
+    cfg = config()
+    cfg['bindings'] = [dict(runner_id=bound['id'], host_id=HOST)]
+    for row in (bound, gone):
+        aurora.cp.records['Runner', row['id']] = row
+        aurora.cp.times[row['id']] = 1
+    # Neither a real transition-bearing investigation nor another dimension resolves.
+    for n, dimension, transitions in [(1, 'investigation', [deepcopy(F['Transition'])]), (2, 'example', [])]:
+        key = 'incident_' + format(n, '016x')
+        aurora.cp.records['Incident', key] = dict(F['Incident'], id=key, entity_id=gone['id'], dimension=dimension, transitions=transitions)
+    c = Collector(aurora, cfg, Adapter(clock), clock=lambda: clock[0])
+    for _ in range(3):
+        clock[0] += 30
+        c._tick()
+    assert aurora.get('Runner', bound['id']) is not None
+    assert gone['id'] in aurora.cp.tombstones
+    retained = [i for i in aurora.active('Incident') if i['entity_id'] == gone['id']]
+    assert len(retained) == 2
+
+
+def test_direct_retirement_batch_limit_rolls_back(aurora):
+    from test_runner_retention import runner
+    for n in range(65):
+        row = runner(n)
+        aurora.cp.records['Runner', row['id']] = row
+        aurora.cp.times[row['id']] = 1
+    with pytest.raises(sm.StoreError, match='retirement_batch_limit'):
+        with aurora.transaction():
+            for n in range(65):
+                aurora.retire_runner(runner(n)['id'], at=10000, expected_updated_at=1)
+    assert len(aurora.active('Runner')) == 65
+    assert not writes(aurora)
+    assert not aurora._tx_retirements
+
 
