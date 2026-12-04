@@ -383,10 +383,16 @@ class CoreReaders:
         with self._boards_lock:
             if not self._boards_at:
                 selected = Path(kanban_db.kanban_db_path())
-                root = Path(kanban_db.boards_root())
-                self._boards = [(kanban_db.get_current_board(), selected)] if selected.is_file() else []
-                self._boards.extend((p.parent.name, p) for p in sorted(root.glob('*/kanban.db'))
-                                    if p.is_file() and p != selected)
+                candidates = [(kanban_db.get_current_board(), selected)]
+                if not os.environ.get('HERMES_KANBAN_DB', '').strip():
+                    candidates += [(entry['slug'], Path(entry['db_path']))
+                                   for entry in kanban_db.list_boards(include_archived=False)]
+                seen = set()
+                self._boards = []
+                for slug, path in candidates:
+                    if path.is_file() and path not in seen:
+                        seen.add(path)
+                        self._boards.append((slug, path))
                 self._boards_at = time.monotonic()
             return list(self._boards)
 
