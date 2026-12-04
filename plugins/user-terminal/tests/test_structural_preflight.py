@@ -73,6 +73,37 @@ def test_legacy_unknown_attempt_is_not_recreated_or_compensated(live):
     assert not (job / 'opened').exists() and not (job / 'start.lock').exists()
 
 
+def test_handler_refusal_fences_job_without_hold_receipt_or_execution(live, monkeypatch):
+    import shlex
+    import subprocess
+    home, service, old_job, sid, card, run, token = live
+    marker = home / 'must-not-execute'
+    before = set(ut.jobs_dir().iterdir())
+    result = json.loads(ut.handle({'command': 'touch ' + shlex.quote(str(marker)),
+        'reason': 'disposable nonexecution proof', 'cwd': str(home)}, session_id=sid))
+    assert result['ok'] is False
+    assert 'idempotent structural ask creation' in result['error']
+    created = set(ut.jobs_dir().iterdir()) - before
+    assert len(created) == 1
+    job = created.pop()
+    assert job != old_job
+    assert json.loads((job / structural.REQUEST).read_text())['state'] == 'refused_before_create'
+    assert ut.read_status(job)['status'] == 'failed'
+    # fail_job claims the start/final gates to fence the refused job. That does
+    # not mean a command ran; the original refusal-only runner remains intact.
+    assert (job / 'final.lock').is_dir()
+    assert not any((job / name).exists() for name in ('opened', 'cmd.pgid', 'supervision.json'))
+    probe = subprocess.run(['/bin/bash', str(job / 'runner.sh'), str(job)],
+                           input='\n', text=True, capture_output=True, timeout=10)
+    assert probe.returncode != 0
+    assert not marker.exists()
+    assert service.sql(f"select count(*) from card_holds where card_id='{card}'") == '0'
+    assert service.sql(f"select count(*) from terminal_job_bindings where job_id='{job.name}'") == '0'
+    assert service.sql(f"select count(*) from terminal_reconciliation_receipts where job_id='{job.name}'") == '0'
+    assert service.sql(f"select status from card_runs where id='{run}'") == 'running'
+    assert token not in ''.join(p.read_text(errors='replace') for p in job.rglob('*') if p.is_file())
+
+
 @pytest.mark.parametrize('capability', ['coherent_card_snapshot_v1',
     'current_run_attachment_v1', 'current_run_transfer_v1', 'terminal_reconciliations_v1'])
 def test_downstream_capability_refused_before_structural_intent(live, monkeypatch, capability):
