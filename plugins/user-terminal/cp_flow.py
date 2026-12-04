@@ -25,8 +25,12 @@ def module(name):
 
 
 def core_root():
-    import hermes_cli
-    return Path(hermes_cli.__file__).resolve().parent.parent
+    # The runtime has no public in-process checkout discovery contract. Accept
+    # only an explicitly supplied installation pin, never inspect private modules.
+    root = os.environ.get('HERMES_USER_TERMINAL_CORE_ROOT') or os.environ.get('HERMES_CORE_CHECKOUT')
+    if not root or not (Path(root) / 'hermes_cli' / '__init__.py').is_file():
+        raise PermissionError('public terminal runtime discovery unavailable; explicit core pin required')
+    return Path(root).resolve()
 
 
 def runner(job, original):
@@ -61,7 +65,7 @@ def runner(job, original):
     return wrapper, '#!/bin/bash\n' + check + '\n', result
 
 
-def stage(plugin, job, *, cli, env):
+def stage(plugin, job, *, env, cli=None):
     """Capture real originating authority while present, before detaching."""
     structural = module('structural_enrollment')
     if not plugin._attach_lock(job):

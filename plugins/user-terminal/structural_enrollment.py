@@ -56,62 +56,82 @@ def _witness(job, identity):
     return record
 
 
-def request_ask(job, home, *, cli, env, save, capture):
-    """Create via public structural tool while exact origin is current.
+# Public completion capabilities do not attest structural creation, request-key
+# lookup or witness-scoped compensation. Registry dispatch alone cannot recover
+# a hold committed before a failed exit-envelope stamp. Never create then guess.
+MISSING_STRUCTURAL_CONTRACT = (
+    'public idempotent structural ask creation with immutable payload CAS; '
+    'authoritative request-key to exact hold/ask lookup after lost response; '
+    'exact-witness nonexecuting compensation with successor protection'
+)
+REQUEST = 'terminal-structural-request.json'
 
-    Persist the exact returned IDs inside create_hold, BEFORE the public tool
-    stamps the blocked exit envelope. An interrupted/lost create response is
-    deliberately not rediscovered or blindly retried (the route has no request
-    idempotency key). A saved witness is replayable without another hold write.
-    ``env`` is the actual authorized invocation environment, never synthesized.
+
+def preflight(owner, home):
+    """Check every advertised downstream capability before any structural write.
+
+    This is observation only, not execution authority. Even a fully capable
+    completion repository does not supply the missing structural contract.
     """
-    from hermes_cli.aurora_structural import tool_ask_human
+    from persistence_assembly import open_persistence_reader, profile_scope, store_location
+    scope = profile_scope(home=Path(home).resolve())
+    if (store_location(scope) is not None or owner['profile_home'] != str(scope.profile_dir)
+            or owner['profile_name'] != scope.name):
+        raise PermissionError('terminal structural preflight profile/backend mismatch')
+    with open_persistence_reader(scope.profile_dir) as store:
+        caps = store.completions.capabilities()
+        if not caps.store_id or caps.store_id != owner['store_id']:
+            raise PermissionError('terminal structural preflight store mismatch')
+        for name in ('coherent_card_snapshot_v1', 'current_run_attachment_v1',
+                     'current_run_transfer_v1', 'terminal_reconciliations_v1'):
+            if getattr(caps, name) is not True:
+                raise PermissionError('terminal structural preflight unsupported: ' + name)
+
+
+def request_ask(job, home, *, env, save, capture, cli=None):
+    """Refuse new creates until a public exact-witness contract is available.
+
+    ``cli`` is accepted only to retain old caller/test compatibility; it is never
+    invoked. A public registry dispatch is not a durability/idempotency boundary.
+    Existing exact returned witnesses remain readable for typed enrollment. Old
+    ambiguous attempts remain unknown; neither prose scans nor a second create
+    may replace authoritative recovery. No hold/ask IDs are fabricated here.
+    """
+    import hashlib
     meta, owner, identity = _identity(job, home)
     _pending(job)
     if (job / WITNESS).exists():
         return _witness(job, identity)
     if (job / ATTEMPT).exists():
-        raise PermissionError('structural ask outcome unknown; refusing duplicate hold')
+        raise PermissionError('structural ask outcome unknown; exact public witness lookup unavailable')
     if (env.get('HERMES_CONTROL_PLANE_CARD_ID') != owner['task_id']
             or env.get('HERMES_CONTROL_PLANE_RUN_ID') != owner['run_id']
             or env.get('HERMES_SESSION_ID') != owner['session_id']
             or not env.get('HERMES_CONTROL_PLANE_LEASE_TOKEN')):
         raise PermissionError('structural ask requires actual originating invocation lease')
+    preflight(owner, home)
     cut = capture(owner, home)
     origin = next(r for r in cut.runs if r['id'] == owner['run_id'])
     if (cut.card.get('current_run_id') != owner['run_id']
             or origin.get('status') != 'running' or origin.get('ended_at') is not None):
         raise PermissionError('originating run is no longer current/running')
-    save(job / ATTEMPT, {'identity': identity, 'state': 'unknown'})
-    record = None
-
-    class DurableResponse:
-        def __getattr__(self, name):
-            return getattr(cli, name)
-
-        def create_hold(self, card_id, payload):
-            nonlocal record
-            response = cli.create_hold(card_id, payload)
-            hold = response.get('hold') or {}
-            hold_id, ask_id = hold.get('id'), response.get('ask_id')
-            if (not hold_id or not ask_id or hold.get('card_id') != owner['task_id']
-                    or hold.get('kind') != 'human_physical_step'
-                    or hold.get('ask_id') != ask_id):
-                raise PermissionError('structural hold response identity mismatch')
-            record = {'identity': identity, 'hold_id': hold_id, 'ask_id': ask_id}
-            save(job / WITNESS, record)
-            return response
-
-    args = {'ask_kind': 'user_terminal', 'title': 'Complete terminal job ' + job.name,
-            'situation': str(meta.get('reason') or 'An interactive terminal command is staged.'),
-            'tried': 'Command staged only; execution deferred until exact enrollment.',
-            'why_human': 'The command needs the user’s interactive terminal.',
-            'context': {'job_id': job.name}}
-    result = json.loads(tool_ask_human(args, cli=DurableResponse(), tid=owner['task_id'],
-        default_tid=owner['task_id'], actor='user-terminal', env=env))
-    if result.get('ok') is not True or record is None:
-        raise PermissionError('structural user_terminal ask was not created')
-    return record
+    payload = {'ask_kind': 'user_terminal', 'title': 'Complete terminal job ' + job.name,
+        'situation': str(meta.get('reason') or 'An interactive terminal command is staged.'),
+        'tried': 'Command staged only; execution deferred until exact enrollment.',
+        'why_human': 'The command needs the user’s interactive terminal.',
+        'context': {'job_id': job.name}}
+    frozen = {'identity': identity, 'payload': payload}
+    key = hashlib.sha256(json.dumps(frozen, sort_keys=True, separators=(',', ':'),
+                                   ensure_ascii=False).encode('utf-8')).hexdigest()
+    request = {**frozen, 'request_key': key, 'state': 'refused_before_create',
+               'missing_contract': MISSING_STRUCTURAL_CONTRACT}
+    path = job / REQUEST
+    if path.exists():
+        if json.loads(path.read_text()) != request:
+            raise PermissionError('terminal structural request identity/payload changed')
+    else:
+        save(path, request)
+    raise PermissionError('CP terminal structural creation unavailable: ' + MISSING_STRUCTURAL_CONTRACT)
 
 
 def enroll_when_settled(job, home, *, save, capture, enroll):

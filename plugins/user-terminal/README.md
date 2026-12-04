@@ -25,6 +25,27 @@ Outbox take-back uses this plugin's own atomic rename-and-unlink implementation.
 It does not import or execute `session-mentions/relay_files.py`; the wire protocol
 and courier claim-versus-cancel behavior are unchanged.
 
+## Current-core CP qualification limitation
+
+New CP-owned structural terminal asks currently refuse before hold creation. The
+public registry can dispatch `kanban_ask_human`, but it does not provide a stable
+request key, recoverable exact hold/ask witness across post-create failures, or
+witness-scoped nonexecuting compensation. Public completion capabilities cover
+snapshot, attachment/transfer and terminal reconciliation, not that missing
+structural transaction. The plugin checks all downstream capabilities before
+recording a deterministic, scoped, immutable refused request; it never sends that
+request or fabricates hold/ask IDs. Legacy unknown attempts remain refused rather
+than scanned by prose or recreated. Existing exact witnesses can still enter the
+typed enrollment path; that does not establish general cold setup recovery.
+
+This is safe containment, not functional parity: the retained positive structural
+flow tests must still pass before this path can be qualified. No ordinary user
+terminal window or product command is opened by the refused path. Bare-Python
+watchdogs no longer call private core dependency activation: their launching
+runtime must already supply dependencies. CP helper checkout selection requires
+an explicit installation pin, not inspection of a nonpublic root module. Native
+Mac opener/UI qualification is separate and remains unobserved on Linux.
+
 ## Tests
 
 From the repository root, run the complete suite and repository guards:
