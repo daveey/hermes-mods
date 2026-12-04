@@ -773,11 +773,12 @@ def _open_via_launchd(job: Path, python: Path, caller: dict) -> str:
 
 def open_window(job: Path) -> str:
     _, owner = _job_meta_owner(job)
-    refusal = _card_lifecycle_refusal(owner)
-    if refusal:
-        raise RuntimeError(refusal)
     if owner.get("board_backend") == "cp":
         _cp_open_guard(job)
+    else:
+        refusal = _card_lifecycle_refusal(owner)
+        if refusal:
+            raise RuntimeError(refusal)
     python = _signed_opener_python()
     if python is None:
         return _open_window_direct(job)
@@ -813,11 +814,12 @@ def _open_window_direct(job: Path) -> str:
     centring it, say) counts as opened: the next app is never tried, so the job never gets a second window.
     osascript errors get a bounded OPEN_GRACE_S watch for a late window; other errors are checked once."""
     _, owner = _job_meta_owner(job)
-    refusal = _card_lifecycle_refusal(owner)
-    if refusal:
-        raise RuntimeError(refusal)
     if owner.get("board_backend") == "cp":
         _cp_open_guard(job)
+    else:
+        refusal = _card_lifecycle_refusal(owner)
+        if refusal:
+            raise RuntimeError(refusal)
     run_cmd = f"/bin/bash {shlex.quote(str(job / 'runner.sh'))} {shlex.quote(str(job))}"
     shell_cmd = _unset_prefix() + run_cmd + "; exit"  # typed into an interactive shell (Terminal.app, cmux)
     errors, diagnosis, timed_out = [], None, False
@@ -2057,7 +2059,14 @@ def _cp_flow_module():
 
 
 def _cp_open_guard(job: Path) -> None:
+    _, owner = _job_meta_owner(job)
+    if not all(owner.get(k) for k in ('store_id', 'session_id', 'profile_home', 'profile_name', 'run_id')):
+        raise RuntimeError(CP_CARD_LIFECYCLE_UNAVAILABLE)
     try:
+        meta, owner = _job_meta_owner(job)
+        if (meta.get('home') != str(_home().resolve())
+                or owner.get('profile_home') != str(_home().resolve())):
+            raise PermissionError('foreign opener profile')
         _cp_flow_module().module('cp_supervision').check_supervision(job)
     except Exception:
         raise RuntimeError('CP terminal execution unavailable: live enrolled supervision required') from None
