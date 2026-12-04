@@ -12,6 +12,7 @@ Zero unconditional `import yaml` or removed core module imports (complies with
 """
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date
 import importlib
 import importlib.util
@@ -316,14 +317,20 @@ def _lane_summary(ln: Optional[dict[str, Any]]) -> dict[str, Any]:
             "status": "missing_lane",
             "running": 0,
             "ready": 0,
+            "scheduled": 0,
             "blocked": 0,
+            "remaining": 0,
             "max_concurrent_runs": None,
+            "max_concurrent_runs_reason": None,
+            "max_concurrent_runs_set_by": None,
+            "concurrency_capped": False,
             "paused": False,
             "settled": 0,
             "total": 0,
             "settled_pct": 0.0,
             "in_ci_mq": 0,
             "closed_today": 0,
+            "daily_cards_used": 0,
             "next_gate": None,
             "title": None,
         }
@@ -343,10 +350,12 @@ def _lane_summary(ln: Optional[dict[str, Any]]) -> dict[str, Any]:
 
     running = _int_field("running")
     ready = _int_field("ready")
+    scheduled = _int_field("scheduled")
     blocked = _int_field("blocked")
     in_ci_mq = _int_field("in_ci_mq", "ci_mq", "review")
     settled = _int_field("settled", "done")
-    total = _int_field("total", default=running + ready + blocked + in_ci_mq + settled)
+    total = _int_field("total", default=running + ready + scheduled + blocked + in_ci_mq + settled)
+    remaining = _int_field("remaining", default=max(0, total - settled))
     if ln.get("settled_pct") is not None:
         try:
             settled_pct = round(float(ln["settled_pct"]), 1)
@@ -355,22 +364,196 @@ def _lane_summary(ln: Optional[dict[str, Any]]) -> dict[str, Any]:
     else:
         settled_pct = round((settled / total) * 100.0, 1) if total > 0 else 0.0
     closed_today = _int_field("closed_today", "done_24h")
+    daily_cards_used = _int_field("daily_cards_used")
     paused = bool(ln.get("paused"))
     return {
         "status": "paused" if paused else "active",
         "running": running,
         "ready": ready,
+        "scheduled": scheduled,
         "blocked": blocked,
+        "remaining": remaining,
         "max_concurrent_runs": ln.get("max_concurrent_runs"),
+        "max_concurrent_runs_reason": ln.get("max_concurrent_runs_reason"),
+        "max_concurrent_runs_set_by": ln.get("max_concurrent_runs_set_by"),
+        "concurrency_capped": bool(ln.get("concurrency_capped")),
         "paused": paused,
         "settled": settled,
         "total": total,
         "settled_pct": settled_pct,
         "in_ci_mq": in_ci_mq,
         "closed_today": closed_today,
+        "daily_cards_used": daily_cards_used,
         "next_gate": ln.get("next_gate"),
         "title": ln.get("title") or ln.get("display_name") or ln.get("name"),
     }
+
+
+def _extract_portfolio_telemetry(
+    view: dict[str, Any],
+    base: dict[str, Any],
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """Project rich RepoLoopView v2 telemetry onto a compact portfolio loop card dict."""
+    out: dict[str, Any] = {}
+    if not isinstance(view, dict):
+        return out, []
+
+    tel = view.get("telemetry") if isinstance(view.get("telemetry"), dict) else {}
+    metrics = tel.get("metrics") if isinstance(tel.get("metrics"), dict) else {}
+    header = view.get("header") if isinstance(view.get("header"), dict) else {}
+    queue = view.get("queue") if isinstance(view.get("queue"), dict) else {}
+
+    def _opt_int(d: dict[str, Any], *keys: str) -> Optional[int]:
+        for k in keys:
+            v = d.get(k)
+            if v is not None:
+                try:
+                    return int(v)
+                except (TypeError, ValueError):
+                    continue
+        return None
+
+    def _opt_float(d: dict[str, Any], *keys: str) -> Optional[float]:
+        for k in keys:
+            v = d.get(k)
+            if v is not None:
+                try:
+                    return float(v)
+                except (TypeError, ValueError):
+                    continue
+        return None
+
+    m_total = _opt_int(metrics, "total")
+    m_done = _opt_int(metrics, "done", "settled")
+    base_total = int(base.get("total") or 0)
+    if m_total is not None and (m_total > 0 or base_total == 0):
+        done_val = m_done if m_done is not None else 0
+        total_val = max(done_val, m_total)
+        m_pct = _opt_float(metrics, "settledPct", "settled_pct")
+        settled_pct = round(m_pct, 1) if m_pct is not None else (round((done_val / total_val) * 100.0, 1) if total_val > 0 else 0.0)
+        out["settled"] = done_val
+        out["done"] = done_val
+        out["total"] = total_val
+        out["settled_pct"] = settled_pct
+        out["pct"] = settled_pct
+        m_built = _opt_float(metrics, "builtPct", "built_pct")
+        if m_built is not None:
+            out["built_pct"] = round(m_built, 1)
+        m_run = _opt_int(metrics, "running")
+        if m_run is not None:
+            out["running"] = m_run
+        m_sched = _opt_int(metrics, "scheduled")
+        if m_sched is not None:
+            out["scheduled"] = m_sched
+        m_blk = _opt_int(metrics, "blocked")
+        if m_blk is not None:
+            out["blocked"] = m_blk
+        m_rem = _opt_int(metrics, "remaining")
+        out["remaining"] = m_rem if m_rem is not None else max(0, total_val - done_val)
+
+    for src_keys, dst_key, cast in (
+        (("closedToday", "closed_today"), "closed_today", int),
+        (("closed24h", "closed_24h"), "closed_24h", int),
+        (("closed72h", "closed_72h"), "closed_72h", int),
+        (("cbTrippedCount", "cb_tripped"), "cb_tripped", int),
+        (("soakDays", "soak_days"), "soak_days", int),
+        (("rollingRatePerDay", "rolling_rate_per_day"), "rolling_rate_per_day", float),
+        (("burstRatePerDay", "burst_rate_per_day"), "burst_rate_per_day", float),
+        (("rollingEtaDays", "rolling_eta_days"), "rolling_eta_days", float),
+        (("burstEtaDays", "burst_eta_days"), "burst_eta_days", float),
+    ):
+        val = _opt_int(metrics, *src_keys) if cast is int else _opt_float(metrics, *src_keys)
+        if val is not None:
+            out[dst_key] = round(val, 2) if cast is float else val
+
+    next_gate = tel.get("nextFanoutGate")
+    if isinstance(next_gate, dict):
+        out["next_gate"] = next_gate
+
+    root_blockers = tel.get("rootBlockers")
+    if isinstance(root_blockers, list):
+        out["root_blockers_count"] = len(root_blockers)
+        out["top_blockers"] = [b for b in root_blockers[:5] if isinstance(b, dict)]
+
+    burn_series = tel.get("burnSeries")
+    if isinstance(burn_series, list) and burn_series:
+        out["burn_series"] = [
+            {
+                "label": p.get("label"),
+                "scope": p.get("scope"),
+                "done": p.get("done"),
+                "rem": p.get("rem"),
+                "closedWindow": p.get("closedWindow"),
+            }
+            for p in burn_series[-14:]
+            if isinstance(p, dict)
+        ]
+
+    active_list = view.get("active")
+    if isinstance(active_list, list):
+        out["active_count"] = len(active_list)
+
+    groups = tel.get("groups")
+    cards = tel.get("cards") if isinstance(tel.get("cards"), list) else []
+    if isinstance(groups, list) and groups:
+        done_groups = 0
+        for g in groups:
+            if not isinstance(g, dict):
+                continue
+            gid = str(g.get("id") or g.get("name") or "")
+            g_cards = [c for c in cards if isinstance(c, dict) and str(c.get("ms") or c.get("group") or "") == gid]
+            if g_cards:
+                if all(str(c.get("st") or c.get("status") or "").lower() in ("done", "settled", "completed") for c in g_cards):
+                    done_groups += 1
+            else:
+                gt = int(g.get("total") or 0)
+                gd = int(g.get("done") or g.get("settled") or 0)
+                if gt > 0 and gd >= gt:
+                    done_groups += 1
+        out["groups_total"] = len(groups)
+        out["groups_done"] = done_groups
+
+    outcomes = header.get("outcomes") if isinstance(header.get("outcomes"), dict) else {}
+    r4_ratio = _opt_float(outcomes, "r4_fail_timeout_ratio")
+    if r4_ratio is not None:
+        out["r4_fail_timeout_ratio"] = round(r4_ratio, 3)
+    if header.get("r4_health"):
+        out["r4_health"] = str(header["r4_health"])
+    elif r4_ratio is not None:
+        out["r4_health"] = "R4 OK" if r4_ratio <= 0.1 else f"R4 {max(0, round((1.0 - r4_ratio) * 100))}%"
+
+    conc = header.get("concurrency") if isinstance(header.get("concurrency"), dict) else {}
+    if isinstance(conc.get("limiter"), dict):
+        out["limiter"] = conc["limiter"]
+
+    probes = header.get("probes") if isinstance(header.get("probes"), list) else []
+    if probes:
+        passing = 0
+        failing = 0
+        for pr in probes:
+            if not isinstance(pr, dict):
+                continue
+            pts = pr.get("points") if isinstance(pr.get("points"), list) else []
+            if pts and isinstance(pts[-1], dict):
+                if pts[-1].get("passed") is True:
+                    passing += 1
+                elif pts[-1].get("passed") is False:
+                    failing += 1
+        out["probes_summary"] = {"total": len(probes), "passing": passing, "failing": failing}
+
+    proposed_specs = queue.get("proposed_specs") if isinstance(queue.get("proposed_specs"), list) else []
+    out["pending_specs"] = len(proposed_specs)
+
+    roles_roi = tel.get("rolesAndRoi") if isinstance(tel.get("rolesAndRoi"), dict) else {}
+    if isinstance(roles_roi.get("funnel"), dict):
+        out["roles_funnel"] = roles_roi["funnel"]
+
+    spine = tel.get("spineServices")
+    if isinstance(spine, list) and spine:
+        out["spine_services"] = spine
+
+    workers = tel.get("workers") if isinstance(tel.get("workers"), list) else []
+    return out, [w for w in workers if isinstance(w, dict)]
 
 
 def _detect_subsystems_fallback(repo_dir: Path) -> list[str]:
@@ -521,6 +704,29 @@ def list_loops_and_repos(hermes_home: Path) -> dict[str, Any]:
             "title": summary.get("title") or lp.get("repo") or lane_name,
         })
 
+    fleet_workers: list[dict[str, Any]] = []
+    if repopt is not None and loops:
+        def _enrich_one(entry: dict[str, Any]) -> tuple[str, dict[str, Any], list[dict[str, Any]]]:
+            lname = str(entry.get("lane") or "").strip()
+            try:
+                view = get_loop_view(home, lname)
+                patch, workers = _extract_portfolio_telemetry(view, entry)
+                return lname, patch, workers
+            except Exception:
+                log.debug("repopt_bridge: portfolio telemetry enrichment failed for %s", lname, exc_info=True)
+                return lname, {}, []
+
+        with ThreadPoolExecutor(max_workers=min(6, len(loops))) as pool:
+            enriched_results = list(pool.map(_enrich_one, loops))
+        by_lane_patch = {lname: patch for lname, patch, _ in enriched_results if patch}
+        for _, _, workers in enriched_results:
+            if workers and not fleet_workers:
+                fleet_workers = workers
+        for entry in loops:
+            patch = by_lane_patch.get(str(entry.get("lane") or "").strip())
+            if patch:
+                entry.update(patch)
+
     aurora_lanes: dict[str, dict[str, Any]] = {}
     for name in sorted(raw_aurora_lanes):
         raw_ln = raw_aurora_lanes[name]
@@ -550,6 +756,7 @@ def list_loops_and_repos(hermes_home: Path) -> dict[str, Any]:
         "available": repopt is not None,
         "cp_available": cp_available,
         "loops": loops,
+        "workers": fleet_workers,
         "lanes_without_loop": lanes_without_loop,
         "aurora_lanes": aurora_lanes,
         "unconfigured_repos": unconfigured_repos,

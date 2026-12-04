@@ -51,6 +51,7 @@ const byAction = (tree, a) => all(tree, n => n.props && n.props['data-action'] =
 const SAMPLE_LOOPS = {
   available: true,
   cp_available: true,
+  workers: [{ name: 'worker-a2', active: 12, max: 16 }],
   loops: [
     {
       lane: 'babybear',
@@ -59,9 +60,24 @@ const SAMPLE_LOOPS = {
       total: 100,
       pct: 41,
       running: 12,
+      scheduled: 5,
+      blocked: 14,
+      closed_today: 18,
+      closed_72h: 41,
+      rolling_rate_per_day: 22.5,
+      rolling_eta_days: 2.6,
+      cb_tripped: 2,
+      r4_health: 'R4 OK',
       max_concurrent_runs: 16,
+      max_concurrent_runs_reason: 'Throttle red_main_cap=1',
       status: 'active',
-      next_gate: { nodeKey: 'c_gate', title: 'GPU Scheduler V2', downstreamCount: 8 }
+      burn_series: [
+        { label: 'T-24h', scope: 100, done: 23, rem: 77 },
+        { label: 'Now', scope: 100, done: 41, rem: 59 }
+      ],
+      next_gate: { nodeKey: 'c_gate', title: 'GPU Scheduler V2', downstreamCount: 8, hasHumanHold: true },
+      root_blockers_count: 1,
+      top_blockers: [{ id: 'c_gate', nodeKey: 'c_gate', title: 'GPU Scheduler V2', st: 'triage', hold: true, fanout: 8, pr: 412 }]
     },
     {
       lane: 'unreg-repo',
@@ -208,20 +224,35 @@ test('LoopsPage covers exact v2 build_unified_view schema across portfolio, deta
 
   const store = m.createStore(ctx)
   try {
-    // 1. Portfolio mode (checks status === 'missing_lane')
+    // 1. Portfolio mode (rich telemetry + Add Repo tucked into settings/setup, NOT front-center)
     await store.fetchLoops()
     const portTree = render(m.LoopsPage({ store }))
     assert.equal(portTree.props['data-mode'], 'portfolio')
+    assert.equal(slot(portTree, 'loops-portfolio-kpis').length, 1)
+    assert.match(text(slot(portTree, 'portfolio-kpi-progress')[0]), /41\/110 \(37%\)/)
+    assert.match(text(slot(portTree, 'portfolio-kpi-throughput')[0]), /\+18 today/)
+    assert.match(text(slot(portTree, 'portfolio-kpi-health')[0]), /2 CB tripped/)
+    assert.match(text(slot(portTree, 'portfolio-worker-fleet')[0]), /worker-a2 12\/16/)
+    assert.equal(byAction(portTree, 'open-add-repo').length, 1)
+
     const cards = slot(portTree, 'loop-portfolio-card')
     assert.equal(cards.length, 2)
     assert.match(text(cards[0]), /41\/100 \(41%\)/)
     assert.match(text(cards[0]), /12\/16↻/)
+    assert.match(text(cards[0]), /ETA 2\.6d/)
+    assert.match(text(cards[0]), /2 CB tripped/)
+    assert.match(text(cards[0]), /Throttle red_main_cap=1/)
     assert.match(text(cards[0]), /Next Gate: GPU Scheduler V2/)
+    assert.equal(slot(cards[0], 'loop-mini-sparkline').length, 1)
     assert.equal(slot(cards[1], 'missing-lane-badge').length, 1)
 
-    const unconfRows = slot(portTree, 'unconfigured-repo-row')
-    assert.equal(unconfRows.length, 1)
-    assert.match(text(unconfRows[0]), /metta-eval/)
+    // Unconfigured repos must NOT clutter the main portfolio view
+    assert.equal(slot(portTree, 'unconfigured-repo-row').length, 0)
+
+    // Cross-loop top root blockers table renders and jumps to DAG
+    const portBlockers = slot(portTree, 'portfolio-blocker-row')
+    assert.equal(portBlockers.length, 1)
+    assert.match(text(portBlockers[0]), /babybear.*Unblocks 8.*#412.*GPU Scheduler V2/)
 
     // 2. Detail mode — Tab 1: Burndown & Tracks (exact v2 keys)
     store.openLoopDetail('babybear', 'progress')
@@ -392,11 +423,14 @@ test('LoopsPage covers exact v2 build_unified_view schema across portfolio, deta
     const progNoBlockers = render(m.LoopsPage({ store }))
     assert.equal(slot(progNoBlockers, 'loops-root-blockers').length, 0)
 
-    // 6. Setup Wizard mode (`merge_mode` options are `'pr'` and `'merge_queue'`)
+    // 6. Setup Wizard mode (`merge_mode` options are `'pr'` and `'merge_queue'`, includes unconfigured repos)
     store.openLoopSetup('/home/ubuntu/code/metta-eval')
     await store.previewLoopBootstrap('/home/ubuntu/code/metta-eval')
     const setupTree = render(m.LoopsPage({ store }))
     assert.equal(setupTree.props['data-mode'], 'setup')
+    const unconfRows = slot(setupTree, 'unconfigured-repo-row')
+    assert.equal(unconfRows.length, 1)
+    assert.match(text(unconfRows[0]), /metta-eval/)
     const mergeOpts = all(slot(setupTree, 'setup-merge-mode')[0], n => n.type === 'option').map(o => o.props.value)
     assert.deepEqual(mergeOpts, ['pr', 'merge_queue'])
     assert.equal(slot(setupTree, 'setup-preview-card').length, 1)
