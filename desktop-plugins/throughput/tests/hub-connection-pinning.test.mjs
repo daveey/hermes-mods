@@ -111,17 +111,17 @@ test('Throughput HUD pins fleet requests to hermes-hub and falls back unscoped i
       ['/v1/series?range=6h', null]
     ])
 
-    // Validation errors (409 Conflict) from hub must NOT double-post to local
+    // State-mutating requests (PUT/POST/DELETE other than /v1/watch) must NEVER double-post to local on transport OR 4xx errors
     calls.length = 0
-    const conflictCtx = {
+    const timeoutCtx = {
       rest: async (path, opts = {}) => {
         calls.push([path, opts.connectionId ?? null])
-        throw Object.assign(new Error('409: manual level active'), { status: 409 })
+        throw new Error('504 Gateway Timeout')
       }
     }
     await assert.rejects(
-      () => P.fleetRest(conflictCtx, '/v1/throttle/burst', { method: 'PUT', body: { factor: 2, hours: 1 } }),
-      /409/
+      () => P.fleetRest(timeoutCtx, '/v1/throttle/burst', { method: 'PUT', body: { factor: 2, hours: 1 } }),
+      /504/
     )
     assert.deepEqual(calls, [['/v1/throttle/burst', 'hermes-hub']])
   } finally {

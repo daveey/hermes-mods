@@ -136,15 +136,9 @@ export async function resolveFleetConnectionId(hostRef = sdk.host, win = globalT
   return null
 }
 
-function shouldFallbackFromHub(err, path, opts) {
-  const status = err?.status ?? err?.statusCode
-  const msg = String(err?.message || '')
-  if (status === 400 || status === 409 || status === 422 || /^(400|409|422)\b/.test(msg)) return false
+function isReadOrWatch(path, opts) {
   const method = String(opts?.method || 'GET').toUpperCase()
-  if (method !== 'GET' && path !== '/v1/watch') {
-    return !status || status === 404 || status === 502 || status === 503 || status === 504 || /^(404|502|503|504)\b/.test(msg)
-  }
-  return true
+  return method === 'GET' || path === '/v1/watch'
 }
 
 export async function fleetRest(ctx, path, opts = {}) {
@@ -154,7 +148,11 @@ export async function fleetRest(ctx, path, opts = {}) {
   try {
     return await ctx.rest(path, { ...opts, connectionId: connId })
   } catch (err) {
-    if (!shouldFallbackFromHub(err, path, opts)) throw err
+    // Never retry a state-mutating request on another gateway: a timeout/5xx may have already landed on the hub.
+    if (!isReadOrWatch(path, opts)) throw err
+    const status = err?.status ?? err?.statusCode
+    const msg = String(err?.message || '')
+    if (status === 400 || status === 409 || status === 422 || /^(400|409|422)\b/.test(msg)) throw err
     return ctx.rest(path, opts)
   }
 }
