@@ -42,3 +42,54 @@ This runs the plugin's complete pytest suite and repository guards. Set `HOME` a
 `XDG_CACHE_HOME`, `UV_CACHE_DIR`, and `TMPDIR` can keep tooling writes isolated too.
 Privacy regressions live under `tests/test_privacy*.py`. All Slack calls are fakes;
 these tests neither require a Slack token nor contact a workspace.
+
+## Aurora persistence and cutover
+
+With PRIMARY selected, canonical `<HERMES_HOME>/slack-workspace/observed.sqlite`
+(and configured root/profile homes) use the CP `slack_workspace` schema instead.
+Selection reads process environment, that home's `aurora-cp.env`, `.env`, then
+root-home files for named profiles. Authentication/connection failures never
+fall back to SQLite. Explicit noncanonical fixture stores keep SQLite.
+Namespaces combine stable host identity and resolved home; preserve both when
+backfilling. `HERMES_SLACK_WORKSPACE_HOST` optionally pins the host label.
+
+Production stores fail closed when PRIMARY is absent as well as when CP fails;
+SQLite is retained only for isolated test fixtures and this one-shot importer.
+Deploy CP migration `033_slack_workspace.sql` and the namespaced bridge first.
+Use online backfill separately for EACH configured home, without stopping a gateway:
+
+    python plugins/slack-workspace/migrate_to_pg.py --home <canonical-home> --online
+    python plugins/slack-workspace/migrate_to_pg.py --home <canonical-home> --online --apply
+
+The first invocation uses a real transaction, verifies full-row/key/count parity,
+rolls back and reads the target counts back. The second explicitly commits.
+Online mode preflights all ten tables before any DML, inserts only missing keys
+with `ON CONFLICT DO NOTHING`, and checks main/WAL/journal identity, mtime_ns and
+size throughout the copy and a quiet window (default two seconds). Source writes
+roll back the transaction so it can retry without a partially imported target.
+Changed overlapping rows or target-only keys fail closed, not a blind overwrite.
+The original strict snapshot mode remains available without `--online`.
+
+The importer is NOT writer activation or an ongoing synchronizer: a quiet-window
+fingerprint alone cannot exclude writes after it returns. Atomically activate the
+reviewed caller on each serving runtime, immediately repeat the online catch-up,
+and verify parity and all old writer handles. If mutable overlap differs, stop
+and reconcile; do not claim zero-gap cutover. Never stop the gateway or require a
+Desktop reconnect for exclusion. Observe main DB and WAL/journal for 24 hours
+with no new writes before moving originals to a 14-day quarantine. This PR does
+not authorize deletion. Audit root AND profiles: an old/empty root store does not
+prove a named-profile store is dormant.
+
+All ten tables include forced namespace RLS, including engagement failure,
+reply and courier claims. BEGIN IMMEDIATE uses a namespace advisory transaction
+lock; implicit writes commit/roll back with their connection context. New CP
+event IDs are negative, so preserved positive SQLite IDs cannot collide; event
+presentation continues ordering by `at`, not ID. SQL adaptation preserves SQLite
+REAL timestamp precision and the `user` column without rewriting literal text.
+
+`tests_pg.py` verifies dead-port selection/failure and fixture isolation.
+`tests_pg_wire.py` exercises backfill rollback/apply/replay, claims, timestamp
+precision, event IDs, atomic rollback and profile isolation over a real local CP.
+It skips unless `HERMES_TEST_SLACK_CP_URL` names a disposable loopback non-8780
+endpoint, with the fixture token; never point it at production Aurora.
+
