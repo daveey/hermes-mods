@@ -673,6 +673,9 @@ class RepoptBridgeTests(unittest.TestCase):
         mix_b = self.bridge._normalize_role_mix(raw_b)
         self.assertIsNotNone(mix_a)
         self.assertIsNotNone(mix_b)
+        self.assertEqual(len(mix_a["series"]), 2)
+        self.assertEqual(mix_a["series"][0], {"bucket": 0, "runs": 6, "active_minutes": 25.0, "tokens": 500_000, "cost_usd": 1.9})
+        self.assertEqual(mix_a["series"][1], {"bucket": 1, "runs": 8, "active_minutes": 45.0, "tokens": 750_000, "cost_usd": 3.1})
         agg = self.bridge._aggregate_role_mix([mix_a, mix_b])
         self.assertIsNotNone(agg)
         self.assertEqual(agg["totals"]["runs"], 19)
@@ -685,6 +688,94 @@ class RepoptBridgeTests(unittest.TestCase):
         self.assertEqual(builder["cost_pct"], 87.5)
         self.assertEqual(len(builder["series"]), 2)
         self.assertEqual(builder["series"][1]["tokens"], 1_100_000)
+
+    def test_list_loops_builds_project_role_mixes_across_configured_and_aurora_only_lanes(self) -> None:
+        self._setup_sample_repos()
+        role_calls: list[str] = []
+
+        def _fake_get(base, tok, path, params=None, timeout=6.0):
+            if path == "/v1/lanes":
+                return {
+                    "lanes": [
+                        {"name": "alpha", "title": "Alpha Loop", "paused": False, "running": 1, "total": 5},
+                        {"name": "hermes", "title": "Hermes Core", "paused": False, "running": 2, "total": 20},
+                        {"name": "askeve", "title": "AskEve", "paused": True, "running": 0, "total": 4},
+                    ]
+                }
+            if path == "/v1/lanes/alpha/role-telemetry":
+                role_calls.append("alpha")
+                return {
+                    "window_days": 7,
+                    "by_role": [
+                        {"role": "builder", "runs": 6, "completed_runs": 6, "active_work_seconds": 1800.0, "input_tokens": 400_000, "output_tokens": 100_000, "cost_usd": 2.5},
+                        {"role": "accelerate", "runs": 2, "completed_runs": 2, "active_work_seconds": 600.0, "input_tokens": 80_000, "output_tokens": 20_000, "cost_usd": 0.5},
+                    ],
+                    "role_series": {
+                        "builder": [{"bucket": i, "runs": 1 if i >= 8 else 0, "tokens": 50_000, "cost_usd": 0.2, "active_work_seconds": 120.0} for i in range(14)],
+                        "accelerate": [{"bucket": i, "runs": 1 if i >= 12 else 0, "tokens": 10_000, "cost_usd": 0.05, "active_work_seconds": 60.0} for i in range(14)],
+                    },
+                }
+            if path == "/v1/lanes/hermes/role-telemetry":
+                role_calls.append("hermes")
+                return {
+                    "window_days": 7,
+                    "by_role": [
+                        {"role": "builder", "runs": 12, "completed_runs": 11, "active_work_seconds": 5400.0, "input_tokens": 900_000, "output_tokens": 300_000, "cost_usd": 6.0},
+                        {"role": "retro", "runs": 3, "completed_runs": 3, "active_work_seconds": 600.0, "input_tokens": 150_000, "output_tokens": 50_000, "cost_usd": 1.0},
+                    ],
+                    "role_series": {
+                        "builder": [{"bucket": i, "runs": 1, "tokens": 100_000, "cost_usd": 0.5, "active_work_seconds": 360.0} for i in range(14)],
+                        "retro": [{"bucket": i, "runs": 0, "tokens": 10_000, "cost_usd": 0.05, "active_work_seconds": 30.0} for i in range(14)],
+                    },
+                }
+            if path == "/v1/lanes/askeve/role-telemetry":
+                role_calls.append("askeve")
+                return {"window_days": 7, "by_role": [], "role_series": {}}
+            return {}
+
+        fake_cp = SimpleNamespace(
+            config=lambda home: ("http://127.0.0.1:9999", "tok"),
+            get=_fake_get,
+        )
+        with (
+            mock.patch.object(self.bridge, "_code_root", return_value=self.code_root),
+            mock.patch.object(self.bridge, "_aurora_cp", return_value=fake_cp),
+            mock.patch.object(self.bridge, "get_loop_view", return_value={"version": 2, "lane": "alpha", "lane_status": "active"}),
+        ):
+            res = self.bridge.list_loops_and_repos(self.hermes_home)
+
+        # Each active Aurora lane is fetched once; missing_lane `beta` is skipped
+        self.assertEqual(sorted(role_calls), ["alpha", "askeve", "hermes"])
+
+        # Sorted descending by active_minutes: hermes (100m) then alpha (40m); empty askeve omitted
+        pmixes = res["project_role_mixes"]
+        self.assertEqual([p["lane"] for p in pmixes], ["hermes", "alpha"])
+        self.assertEqual(pmixes[0]["title"], "Hermes Core")
+        self.assertFalse(pmixes[0]["has_loop"])
+        self.assertEqual(pmixes[0]["status"], "active")
+        self.assertEqual(len(pmixes[0]["series"]), 14)
+        self.assertEqual(pmixes[0]["series"][0]["active_minutes"], 6.5)
+
+        self.assertEqual(pmixes[1]["title"], "Alpha Loop")
+        self.assertTrue(pmixes[1]["has_loop"])
+        self.assertEqual(len(pmixes[1]["series"]), 14)
+        self.assertEqual(pmixes[1]["series"][13]["runs"], 2)
+
+        # Attached to loops, aurora_lanes, and lanes_without_loop
+        alpha_loop = next(lp for lp in res["loops"] if lp["lane"] == "alpha")
+        beta_loop = next(lp for lp in res["loops"] if lp["lane"] == "beta")
+        self.assertIn("role_mix", alpha_loop)
+        self.assertNotIn("role_mix", beta_loop)
+        self.assertIn("role_mix", res["aurora_lanes"]["hermes"])
+        self.assertNotIn("role_mix", res["aurora_lanes"]["askeve"])
+        hermes_no_loop = next(x for x in res["lanes_without_loop"] if x["lane"] == "hermes")
+        self.assertIn("role_mix", hermes_no_loop)
+
+        # Portfolio role_mix sums alpha + hermes without double-counting alpha
+        self.assertEqual(res["role_mix"]["totals"]["runs"], 23)
+        self.assertEqual(res["role_mix"]["totals"]["active_minutes"], 140.0)
+        self.assertEqual(res["role_mix"]["totals"]["tokens"], 2_000_000)
+        self.assertEqual(res["role_mix"]["totals"]["cost_usd"], 10.0)
 
     def test_get_loop_view_active_missing_lane_and_unknown(self) -> None:
         self._setup_sample_repos()
