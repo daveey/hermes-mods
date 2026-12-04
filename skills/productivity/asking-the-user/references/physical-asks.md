@@ -61,8 +61,8 @@ Before filing a physical, on-device or sign-in `human_request`:
    scheduled wait. Put one `HUMAN_STEP: <outstanding act>` and one `OBSERVATION: <window and the card waiting on
    it>` line in scope, and make `resolved_check` read only the act's completion evidence, never elapsed time
    (otherwise doing the act early can never clear the ask and the person sees it "still blocked"). Once the act is
-   done (or `HUMAN_STEP: done`), no human ask is left: park the open test with `kanban_schedule`
-   (SCHEDULED_UNTIL = window end, wake_check = the test probe). Unknown completion stays unknown: read it, don't
+   done (or `HUMAN_STEP: done`), no human ask is left: park the open test with `kanban_wait`
+   (`wait={kind: "named_probe"|"timer", ...}`, `deadline_at` = window end, `wake_check` = the test probe). Unknown completion stays unknown: read it, don't
    assume it. A report that the act was done retires the human step only, never the test's acceptance. The
    ask-gate guard refuses a mixed ask with `physical_ask_phases`.
 

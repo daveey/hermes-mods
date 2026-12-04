@@ -155,7 +155,7 @@ local refusals, auth boundary, label bounds, concurrency).
 
 - `transform_terminal_output` / `transform_tool_result` (terminal, execute_code, process): output containing
   "credit balance is too low", "no credits remaining" or `insufficient_quota` gets one line naming the helper.
-- `pre_tool_call`: a `kanban_block`, blocked `kanban_create`, `inbox_post` or `action_request` asking the user to add
+- `pre_tool_call`: a `kanban_block`, `kanban_ask_human`, blocked `kanban_create`, `inbox_post` or `action_request` asking the user to add
   or buy API credit (or linking the Anthropic/OpenAI billing pages) is refused once per session when the session
   never ran the helper. Retrying goes through. Only LLM provider credit counts (the same `_about_llm_credit` check as
   the coach rule: the billing target nearest the ask, by sentence then paragraph, decides): an ask to raise the

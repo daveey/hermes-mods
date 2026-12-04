@@ -2,7 +2,7 @@
 
 - transform_terminal_output / transform_tool_result: output carrying a paid-key credit error ("credit balance is too
   low", "no credits remaining", "insufficient_quota") gets one line naming ``hermes-pool-llm``.
-- pre_tool_call: a kanban_block / kanban_create / inbox_post / action_request whose text asks the user to add or buy
+- pre_tool_call: a kanban_block / kanban_ask_human / kanban_create / inbox_post / action_request whose text asks the user to add or buy
   API credit (or links an Anthropic/OpenAI billing page) is refused ONCE per session when the session never ran the
   pool helper. The refusal says to try the pool first; a second attempt goes through (the pool may really be down).
   Only LLM provider credit counts: an ask whose nearest billing context is GitHub Actions/AWS/Vast/Cloudflare passes.
@@ -179,7 +179,7 @@ def _strings(v: Any):
             yield from _strings(x)
 
 
-ASK_TOOLS = {"kanban_block", "kanban_create", "inbox_post", "action_request"}
+ASK_TOOLS = {"kanban_block", "kanban_ask_human", "kanban_create", "inbox_post", "action_request"}
 HELPER_USE_RE = re.compile(r"hermes-pool-llm|pool_llm")
 REFUSAL = (f"{MARK} held once: this asks the user to add or buy API credit, but this session never tried the Hermes "
            f"account pool. Run the work on the pool first (`{HELPER} ask ...`, or `{HELPER} serve` for an SDK "

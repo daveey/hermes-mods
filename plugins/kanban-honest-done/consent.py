@@ -361,5 +361,5 @@ def relay_refusal(session_id: str, targets: list[str], stop: dict) -> str:
     return (f"[kanban-honest-done] Refused: the user's approval for an action on {', '.join(targets)} {how} at {when} "
             f"in chat {session_id}. Delegating it (a card, a comment, an operator request, a subagent or another "
             "chat) is the same action by another route, so it stays stopped until the user answers in that chat. "
-            "Ask them (end the turn with the question, or kanban_block needs_input with the exact ask); do not "
+            "Ask them (end the turn with the question, or call kanban_ask_human with the exact ask); do not "
             "report the action as done or pending.")
