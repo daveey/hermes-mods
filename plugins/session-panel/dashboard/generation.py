@@ -14,6 +14,14 @@ import types
 KEY = '_session_panel_feed_core'
 
 
+def _close_replaced_memo(readers):
+    # The cached predecessor can be the pruned version with no helper at all.
+    # Cleanup belongs to this lifecycle, never to that predecessor's interface.
+    memo = getattr(readers, '__dict__', {}).get('_describe_memo')
+    if memo is not None:
+        memo.close()
+
+
 def state():
     loader = sys.modules.setdefault('_session_panel_feed_loader', types.ModuleType('_session_panel_feed_loader'))
     loader.__dict__.setdefault('admission_lock', threading.RLock())
@@ -173,7 +181,7 @@ def replace(path, timeout=25.0):
                         custody = (readers, threading.current_thread())
                         pending.append(custody)
                         readers.release()
-                        core._close_replaced_memo(readers)
+                        _close_replaced_memo(readers)
                         pending.remove(custody)
                 for suffix in ('_feed', '_api'):
                     sys.modules.pop(name + suffix, None)
@@ -196,7 +204,7 @@ def _cleanup_retained_readers(previous, core, end):
                 if owner is not threading.current_thread():
                     raise RuntimeError('failed resume reader still belongs to another thread')
                 reader.release()
-                core._close_replaced_memo(reader)
+                _close_replaced_memo(reader)
                 pending.pop(0)
         finally:
             previous.lock.release()

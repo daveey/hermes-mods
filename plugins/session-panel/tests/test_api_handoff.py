@@ -47,8 +47,13 @@ def test_candidate_import_is_inert(isolated):
     assert api._load_feed() is core
 
 
-def test_register_upgrades_cached_pre_prune_generation(isolated, monkeypatch):
+@pytest.mark.parametrize('pruned_predecessor', [False, True])
+def test_register_upgrades_cached_pre_prune_generation(isolated, monkeypatch, pruned_predecessor):
     api, core, old = _held(isolated)
+    if pruned_predecessor:
+        # The deployed pruned feed lacks this entry point. Cleanup must use
+        # current lifecycle code, not ask the cached predecessor for the shim.
+        del core._close_replaced_memo
     legacy = load('_session_panel_generation', ROOT / 'tests/fixtures/generation_pre_prune.py')
     core.API_SHA = 'pre-prune'
     api._LOADER.handoff_pending = True
