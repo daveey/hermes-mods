@@ -120,6 +120,22 @@ def test_enrollment_omits_unsupported_aurora_refresh_and_verify(disk_api, monkey
     assert 'verify' not in response.json()['capabilities']
 
 
+@pytest.mark.parametrize('error', ['cp', 'sqlite', 'os'])
+def test_enrollment_capability_outage_is_503(api, monkeypatch, error):
+    from plugins.runners.pg_client import CPHTTPError
+    import sqlite3
+    module, client, backend = api
+    errors = {'cp': CPHTTPError(503, 'private backend detail'),
+              'sqlite': sqlite3.OperationalError('private backend detail'),
+              'os': OSError('private backend detail')}
+    def unavailable():
+        raise errors[error]
+    monkeypatch.setattr(backend, 'supports_refresh', unavailable)
+    response = client.get(PREFIX + '/enrollment', headers=TOKEN)
+    assert response.status_code == 503
+    assert response.json() == {'detail': 'configuration_unavailable'}
+
+
 def test_enrollment_discovery_reports_owner_without_store(disk_api):
     _, client, path, _, config, _ = disk_api
     (path.parent / 'runners/state.sqlite').unlink()

@@ -48,9 +48,23 @@ PATHS = {'compute_rentals': ('compute-rentals', 'registry.db'),
 def ledger_config(path, schema):
     relative = PATHS[schema]
     home = Path(os.environ.get('HERMES_HOME') or Path.home() / '.hermes').expanduser().resolve()
-    roots = [home, (Path.home() / '.hermes').resolve()]
+    # Profile ledgers are live too, even when accessed from the root process.
+    # Shared CP credentials/primary authority belong to the root, not the profile.
+    root = home.parent.parent if home.parent.name == 'profiles' else home
+    roots = [root, (Path.home() / '.hermes').resolve()]
     path = Path(path).expanduser().resolve()
-    matching = next((r for r in roots if path == r.joinpath(*relative)), None)
+    matching = None
+    for candidate in roots:
+        if path == candidate.joinpath(*relative):
+            matching = candidate
+            break
+        try:
+            parts = path.relative_to(candidate / 'profiles').parts
+        except ValueError:
+            continue
+        if len(parts) == 3 and parts[1:] == relative:
+            matching = candidate
+            break
     if matching is None:
         return None
     # Match configuration to the owning home and retain shared pytest isolation.
