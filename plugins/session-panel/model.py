@@ -756,6 +756,59 @@ def row_health(row, view, bundle, section):
     }
 
 
+def _first_epoch(*values):
+    """Return the first valid finite positive epoch (normalizing ms) from numeric or ISO 8601 values."""
+    for value in values:
+        ts = _epoch(value)
+        if ts is not None:
+            return ts / 1000 if ts > 1e11 else ts
+    return 0
+
+
+def _dependency_progress_timestamps(v, rows_by_key, bundle):
+    """Collect real execution/escalation timestamps from a waiting card's upstream CARD dependency."""
+    b = obj(v.get('blocker'))
+    if b.get('kind') != 'CARD':
+        return []
+    card_ref = obj(obj(b.get('target')).get('card'))
+    dep_id = card_ref.get('id')
+    if not dep_id:
+        return []
+    rec = owned_card(
+        {
+            'id': dep_id,
+            'gateway': card_ref.get('gateway'),
+            'board': card_ref.get('board'),
+            'profile': card_ref.get('profile'),
+        },
+        bundle,
+    )
+    detail = obj(rec.get('detail'))
+    task = obj(detail.get('task'))
+    if not task:
+        return []
+    out = []
+    if task.get('status') == 'running':
+        ts = _first_epoch(task.get('activity_at'), task.get('current_run_started_at'), task.get('updated_at'))
+        if ts > 0:
+            out.append(ts)
+    elif task.get('status') == 'blocked' and (
+        task.get('red') is True or task.get('block_kind') in ('human', 'needs_input')
+    ):
+        ts = _first_epoch(task.get('blocked_at'), task.get('updated_at'))
+        if ts > 0:
+            out.append(ts)
+    ts_done = _first_epoch(task.get('completed_at'))
+    if ts_done > 0:
+        out.append(ts_done)
+    for run in detail.get('runs') or []:
+        if isinstance(run, dict):
+            ts_run = _first_epoch(run.get('ended_at'), run.get('started_at'))
+            if ts_run > 0:
+                out.append(ts_run)
+    return out
+
+
 def session_momentum(sections, rows_by_key, bundle, row_health_map=None):
     """Additive session-level progress & health summary for the panel header."""
     done_count = len(sections['done'])
@@ -776,6 +829,8 @@ def session_momentum(sections, rows_by_key, bundle, row_health_map=None):
         ts = seconds(src.get('activity_at') or src.get('current_run_started_at'))
         if ts > 0:
             timestamps.append(ts)
+    for v in sections['waiting']:
+        timestamps.extend(_dependency_progress_timestamps(v, rows_by_key, bundle))
     return {
         'done': done_count,
         'open': open_count,
@@ -969,6 +1024,8 @@ def wait_target(row, bundle, detail):
         hydration = obj(rec.get('detail'))
         task = obj(hydration.get('task'))
         dep = {**linked, **task, **ref}
+        if hydration.get('source') and not dep.get('source'):
+            dep['source'] = hydration['source']
         if not dep.get('title'):
             continue
         dep['board'] = dep.get('board') or rec.get('board') or row.get('board') or 'default'
@@ -1001,6 +1058,8 @@ def wait_parents(dep, bundle, *, primary=True):
         rec = owned_card({'id': pid, **obj(linked.get(pid))}, bundle)
         detail = obj(rec.get('detail'))
         task = {**obj(linked.get(pid)), **obj(detail.get('task'))}
+        if detail.get('source') and not task.get('source'):
+            task['source'] = detail['source']
         if not task.get('title') or task.get('status') in TERMINAL:
             continue
         owner = detail.get('owner')
