@@ -1480,6 +1480,17 @@ def _settle_status(job: Path, st: dict) -> None:
         _write_status(job, st)
 
 
+def _cancel_unbound_structural_setup(job: Path) -> None:
+    """Best-effort exact cancellation; a failed read leaves durable retry intent."""
+    if ((job / 'terminal-structural-request.json').exists()
+            and not (job / 'terminal-enrollment-confirmed.json').exists()):
+        try:
+            _cp_flow_module().module('structural_enrollment').compensate_setup(job,
+                _home().resolve(), save=_completion_module().save)
+        except Exception:
+            log.warning('user_terminal: exact structural cancellation pending')
+
+
 def withdraw_job(job: Path, reason: str) -> dict:
     """Withdraw a job that is still waiting or running: marker JOB/withdraw (holds the reason; a runner that
     starts later refuses), then the final gate, then kill the command group and tell the runner. A job that
@@ -1487,6 +1498,7 @@ def withdraw_job(job: Path, reason: str) -> dict:
     reason = " ".join(str(reason or "withdrawn by Hermes").split())[:500] or "withdrawn by Hermes"
     st = read_status(job)
     if st.get("status") in FINAL:
+        _cancel_unbound_structural_setup(job)
         return st
     if is_legacy_job(job):
         if legacy_runner_live(job):  # honest: no marker, no final gate; the old window keeps its job
@@ -1509,6 +1521,7 @@ def withdraw_job(job: Path, reason: str) -> dict:
         pass
     _kill_command(job)
     _settle_status(job, new)
+    _cancel_unbound_structural_setup(job)
     return new
 
 
@@ -2992,7 +3005,9 @@ def handle(args: dict, session_id: str | None = None, **_kw: Any) -> str:
                 return _err(f"unknown job_id {job_id}")
             flow = _cp_flow_module()
             structural = flow.module('structural_enrollment')
-            if (job / structural.CANCEL).exists():
+            if ((job / structural.CANCEL).exists() or
+                    ((job / structural.REQUEST).exists() and (job / 'final.lock').exists()
+                     and not (job / 'terminal-enrollment-confirmed.json').exists())):
                 structural.compensate_setup(job, _home().resolve(), save=_completion_module().save)
             elif ((job / structural.REQUEST).exists() and not (job / 'final.lock').exists()
                     and not (job / 'supervision.json').exists()):

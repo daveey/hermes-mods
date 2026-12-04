@@ -220,3 +220,42 @@ def test_real_concurrent_enrollment_and_compensation_conserve_one_authority(live
     state = service.sql(f"select state from card_holds where id='{witness['hold_id']}'")
     assert state == ('cleared' if compensation_count else 'active')
     no_execution(live)
+
+@pytest.mark.parametrize('outage', [False, True])
+def test_withdraw_after_lost_create_keeps_exact_cancellation_recoverable(live, monkeypatch, outage):
+    from hermes_cli.control_plane import ControlPlaneClient
+    structural, kwargs = helpers(live)
+    home, service, job, sid, card, run, token = live
+    flow = ut._cp_flow_module()
+    real = ControlPlaneClient.request
+    committed = []
+    def lose(self, method, path, **options):
+        value = real(self, method, path, **options)
+        if method == 'POST' and path.endswith('/structural-ask-requests'):
+            committed.append(value)
+            raise TimeoutError('committed create response lost')
+        return value
+    monkeypatch.setattr(ControlPlaneClient, 'request', lose)
+    with pytest.raises(flow.StructuralRequestPending):
+        flow.setup(SimpleNamespace(**vars(ut)), job, env=dict(os.environ))
+    def unavailable(self, method, path, **options):
+        if '/structural-ask-requests/' in path:
+            raise TimeoutError('disposable observation unavailable during withdrawal')
+        return real(self, method, path, **options)
+    monkeypatch.setattr(ControlPlaneClient, 'request', unavailable if outage else real)
+    response = json.loads(ut.handle({'action': 'withdraw', 'job_id': job.name,
+        'reason': 'cancel isolated pending setup'}, session_id=sid))
+    assert response['status'] == 'withdrawn', response
+    assert (job / 'final.lock').is_dir() and (job / structural.CANCEL).exists()
+    if outage:
+        assert not (job / structural.COMPENSATION).exists()
+        assert service.sql(f"select state from card_holds where id='{committed[0]['hold_id']}'") == 'active'
+    monkeypatch.setattr(ControlPlaneClient, 'request', real)
+    result = cold(job, home, 'compensate')
+    assert result['witness'] == committed[0]
+    assert service.sql(f"select state from card_holds where id='{committed[0]['hold_id']}'") == 'cleared'
+    assert service.sql(f"select state from session_asks where id='{committed[0]['ask_id']}'") == 'withdrawn'
+    assert service.sql(f"select count(*) from structural_ask_compensations where request_key='{committed[0]['request_key']}'") == '1'
+    assert service.sql(f"select count(*) from terminal_reconciliation_receipts where job_id='{job.name}'") == '0'
+    assert not any((job / name).exists() for name in ('opened', 'cmd.pgid'))
+    assert token not in ''.join(p.read_text(errors='replace') for p in job.rglob('*') if p.is_file())
