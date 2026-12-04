@@ -44,8 +44,6 @@ let calls, reply
 beforeEach(() => {
  m.resetFeedForTests(); window.localStorage = memoryStorage(); calls = []; reply = () => answer()
  window.hermesDesktop = { api: async req => { calls.push(req); return reply(req) } }
- window.__sessionTasks = { ingestFeed: payload => { window.lastChipBundle = payload } }
- window.lastChipBundle = null
 })
 test('catch-up caches only the supplied model, with no claim of live transport', async () => {
  reply = () => answer({ bundles: { S1: bundle() } })
@@ -53,10 +51,7 @@ test('catch-up caches only the supplied model, with no claim of live transport',
  assert.deepEqual(m.cachedModel(route()), model('r1'))
  assert.equal(m.feedIsLive(route()), false)
  assert.equal(calls.length, 1)
- assert.deepEqual(window.lastChipBundle.model, m.cachedModel(route()))
  assert.equal(calls[0].body.response_encoding, 'gzip', 'catch-up negotiates lossless transport through the body')
- assert.equal(window.lastChipBundle.connectionId, 'C1')
- assert.equal(window.lastChipBundle.session, 'S1')
 })
 test('cache is qualified by connection, profile and stored session', () => {
  for (const r of [route(), route('S2'), route('S1', 'C2'), route('S1', 'C1', 'work')]) {

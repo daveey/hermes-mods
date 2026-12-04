@@ -23,15 +23,15 @@ export async function load(u,c,n){if(u.endsWith('/plugin.js')){const fs=await im
 const {processRoute,readProcessView,ProcessView}=await import('../plugin.js')
 const target=Object.freeze({id:'proc_owned',session:'stored-owner',gateway:'owner',profile:'work',title:'sleep 600'})
 const gateways=[{id:'owner-connection',kind:'remote'},{id:'ambient',kind:'local'}]
-const bridge={connectionForHubGateway:g=>g==='owner'?'owner-connection':null}
-const route=processRoute(target,bridge,gateways)
+window.localStorage.setItem('hermes.desktop.hubGatewayNames.v1',JSON.stringify({'owner-connection':'owner'}))
+const route=processRoute(target,gateways)
 test('owner routing pins named connection/profile and has no active-backend fallback',()=>{
  assert.deepEqual(route,{connectionId:'owner-connection',mode:'remote',profile:'work',targetProfile:'work'})
  assert.ok(Object.isFrozen(route))
- assert.throws(()=>processRoute({...target,gateway:'removed'},bridge,gateways),/not connected/)
- assert.throws(()=>processRoute(target,bridge,[]),/not connected/)
- for(const key of ['id','session','gateway','profile']) assert.throws(()=>processRoute({...target,[key]:''},bridge,gateways),/owner is unavailable/)
- assert.equal(processRoute(target,bridge,[{id:'owner-connection',kind:'local'}]).mode,'local')
+ assert.throws(()=>processRoute({...target,gateway:'removed'},gateways),/not connected/)
+ assert.throws(()=>processRoute(target,[]),/not connected/)
+ for(const key of ['id','session','gateway','profile']) assert.throws(()=>processRoute({...target,[key]:''},gateways),/owner is unavailable/)
+ assert.equal(processRoute(target,[{id:'owner-connection',kind:'local'}]).mode,'local')
 })
 test('process open uses exact owner session attach and scoped list, not ambient RPC or a command',async()=>{
  const calls=[]

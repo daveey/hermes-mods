@@ -5,12 +5,36 @@ import * as sdk from '@hermes/plugin-sdk'
 import { useEffect, useState } from 'react'
 import { jsx, jsxs } from 'react/jsx-runtime'
 
+const HUB_NAMES_KEY = 'hermes.desktop.hubGatewayNames.v1' // connection id -> hub gateway name (core store/hub-sync.ts)
+
+/** Registry connection id of a hub gateway name, from the map core learns. */
+export function connectionForHubGateway(
+  gateway,
+  storage = typeof window !== 'undefined' ? window.localStorage : (typeof localStorage !== 'undefined' ? localStorage : null)
+) {
+  try {
+    const map = JSON.parse(storage?.getItem(HUB_NAMES_KEY) || '{}')
+    return Object.keys(map).find(id => map[id] === gateway) || null
+  } catch {
+    return null
+  }
+}
+
+// A card on another gateway opens in the Kanban drawer on its owner (the board
+// falls back to the hub replica when that gateway is unreachable).
+export function openTaskChip(chip) {
+  const open = typeof window !== 'undefined' ? window.__hermesKanbanOpenTask : null
+  const connection = chip?.connectionId
+  if (typeof open !== 'function' || !connection || !chip?.profile || !open.supportsQualifiedOwners) return false
+  return open(chip.id, chip.board, connection, chip.profile) !== false
+}
+
 // Desktop's runtime loader accepts only @hermes/plugin-sdk and react imports: a sibling module
 // (`./x.js`) fails the whole plugin load, so the process viewer lives here, not in its own file.
 /** Resolve once per explicit open. Never fall back to the active backend for a named owner. */
-export function processRoute(target, bridge, gateways) {
+export function processRoute(target, gateways = host.state?.gateways?.get?.(), resolveConnection = connectionForHubGateway) {
   if (!target?.id || !target.session || !target.gateway || !target.profile) throw Error('Process owner is unavailable.')
-  const connectionId = bridge?.connectionForHubGateway?.(target.gateway)
+  const connectionId = typeof resolveConnection === 'function' ? resolveConnection(target.gateway) : connectionForHubGateway(target.gateway)
   const gateway = gateways?.find(g => g?.id === connectionId)
   if (!connectionId || !gateway) throw Error('The gateway that holds this process is not connected.')
   return Object.freeze({ connectionId, mode: gateway.kind === 'local' ? 'local' : 'remote',
@@ -168,7 +192,6 @@ const connKey = (connectionId, profile) => JSON.stringify([connectionId || '', p
 // One desktop.log line per feed state change (registered, no backend half, pushes started), like open-timing:
 // `[panel-feed] <connection>/<profile> <state> ...`.
 const feedLog = msg => { try { window.hermesDesktop?.logLine?.(`[panel-feed] ${msg}`) } catch {} }
-const tasksBridge = () => (typeof window !== 'undefined' ? window.__sessionTasks : null)
 const unsupportedFeed = route => feeds.get(connKey(route?.connectionId, route?.profile))?.unsupported === true
 /** Model coverage is separate from mounted presentation ownership. */
 export function covers(route) {
@@ -211,9 +234,6 @@ export function ingestBundle(connectionId, profile, b, version = null) {
       if (healthCache.size > MODEL_CACHE_MAX) healthCache.delete(healthCache.keys().next().value)
     }
   }
-  // Card chips consume the same final display model; raw tasks provide identity only.
-  tasksBridge()?.ingestFeed?.({ connectionId, profile, session: b.session,
-    lineage: b.lineage, tasks: b.tasks, model: b.model, trusted: true })
   modelChanged()
   return true
 }
@@ -1982,7 +2002,7 @@ export async function openSessionAction(action, panel = panelRoute()) {
   const t = action?.target
   if (!str(t?.session) || typeof host.openSession !== 'function') return false
   const profile = str(t.profile) || 'default'
-  const connectionId = t.gateway ? tasksBridge()?.connectionForHubGateway?.(t.gateway) : panel.connectionId
+  const connectionId = t.gateway ? connectionForHubGateway(t.gateway) : panel.connectionId
   if (!connectionId) { host.notify?.({ kind: 'error', message: 'The gateway that holds this session is not connected.' }); return false }
   let kind = null
   try { kind = (host.state?.gateways?.get?.() || []).find(g => g?.id === connectionId)?.kind || null } catch {}
@@ -1997,7 +2017,7 @@ export async function openWorkingSessionAction(action, panel = panelRoute()) {
   if (!cardId) return false
   const profile = str(t?.profile || panel?.profile || 'default')
   const isAurora = str(t?.gateway).toLowerCase() === 'aurora'
-  const connectionId = t?.gateway && !isAurora ? tasksBridge()?.connectionForHubGateway?.(t.gateway) : panel?.connectionId
+  const connectionId = t?.gateway && !isAurora ? connectionForHubGateway(t.gateway) : panel?.connectionId
   if (!connectionId) { host.notify?.({ kind: 'error', message: 'The gateway that holds this working session is not connected.' }); return false }
   const bridge = typeof window !== 'undefined' ? window.hermesDesktop?.api : null
   let sessionId = str(t?.session) || `card_sess_${cardId}`
@@ -2200,7 +2220,7 @@ export function Panel() {
         try {
           if (typeof host.requestProfile !== 'function' || !sdk.Dialog) throw Error('Opening processes requires a newer Desktop build.')
           const target = Object.freeze({...action.target, title: row.title, detail: row.detail})
-          const ownerRoute = processRoute(target, tasksBridge(), host.state?.gateways?.get?.())
+          const ownerRoute = processRoute(target, host.state?.gateways?.get?.())
           setProcess({target, route: ownerRoute, scope})
         } catch (e) { host.notify?.({kind: 'error', message: String(e?.message || e)}) }
         return
@@ -2209,7 +2229,7 @@ export function Panel() {
       if (!t?.id) return
       const isAuroraGateway = str(t.gateway).toLowerCase() === 'aurora'
       const connectionId = t.gateway && !isAuroraGateway
-        ? (tasksBridge()?.connectionForHubGateway?.(t.gateway) || null)
+        ? (connectionForHubGateway(t.gateway) || null)
         : route.connectionId
       if (!connectionId) { host.notify?.({ kind: 'error', message: 'Card owner connection unavailable.' }); return }
       if (action.kind === 'operator_release' || action.kind === 'operator_archive' || action.kind === 'operator_undefer') {
@@ -2256,7 +2276,7 @@ export function Panel() {
         })
         return
       }
-      void tasksBridge()?.openTaskChip?.({ id: t.id, kind: 'kanban', gatewayId: t.gateway, profile: t.profile, board: t.board, connectionId })
+      void openTaskChip({ id: t.id, kind: 'kanban', gatewayId: t.gateway, profile: t.profile, board: t.board, connectionId })
     }
   })
   return jsxs('div', {children: [panel, process?.scope === scope && jsx(ProcessView, {

@@ -250,32 +250,15 @@ def _waiting_cards(fleet, shadow_dir, boards=None):
 
 
 def _queue_context(boards=None):
-    """Best-effort paused lanes and per-card governor holds from core kanban_lanes / kanban_governors."""
-    paused_lanes = set()
-    lane_for = None
+    """Best-effort per-card governor holds from core kanban_governors."""
     holds = {}
     try:
         from hermes_constants import set_hermes_home_override, reset_hermes_home_override
         from hermes_cli.kanban_db import kanban_home
         token = set_hermes_home_override(kanban_home())
     except Exception:
-        return paused_lanes, lane_for, holds
+        return holds
     try:
-        try:
-            from hermes_cli import kanban_lanes
-            pol = kanban_lanes.policy()
-            if pol is not None and not pol.shadow and getattr(pol, 'lanes', None):
-                from hermes_cli.kanban_admission_score import _alarm_key
-                paused_lanes = {name for name, lane in pol.lanes.items() if getattr(lane, 'paused', False)}
-                def effective_lane(card):
-                    # Match core drop_paused: marked/alarm cards bypass a pause;
-                    # unknown or absent tenants resolve through the policy default.
-                    if card.get('admission_class') in ('capacity', 'urgent') or _alarm_key(card.get('idempotency_key')):
-                        return None
-                    return pol.lane_of(card.get('tenant'))
-                lane_for = effective_lane
-        except Exception:
-            pass
         try:
             from hermes_cli import kanban_governors, kanban_sync_client as ksc
             for slug, db_path in ksc.board_paths():
@@ -300,15 +283,15 @@ def _queue_context(boards=None):
             pass
     finally:
         reset_hermes_home_override(token)
-    return paused_lanes, lane_for, holds
+    return holds
 
 
 def _classify_queue(fleet, shadow_dir, boards=None, *, now_ms=None, leases=None):
-    """Classify claimable waiting, parked (scheduled/deps), and held (paced/refusal/paused-lane) cards."""
+    """Classify claimable waiting, parked (scheduled/deps), and held (paced/refusal) cards."""
     from hermes_constants import set_hermes_home_override, reset_hermes_home_override
     from hermes_cli.kanban_db import kanban_home
     from hermes_cli.kanban_db_dispatch import _profile_exists_fn
-    paused_lanes, lane_for, holds = _queue_context(boards)
+    holds = _queue_context(boards)
     token = set_hermes_home_override(kanban_home())
     try:
         return fleet.classify_queue(
@@ -317,8 +300,6 @@ def _classify_queue(fleet, shadow_dir, boards=None, *, now_ms=None, leases=None)
             boards=boards,
             now_ms=now_ms,
             leases=leases,
-            paused_lanes=paused_lanes,
-            lane_for=lane_for,
             holds=holds,
         )
     finally:
