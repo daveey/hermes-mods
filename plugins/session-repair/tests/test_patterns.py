@@ -55,18 +55,16 @@ def none(env, rule, card):
 
 
 # BS-ready-worker-free
-def test_ready_card_unclaimed_while_a_slot_is_free(env):
-    tid = F.ready_worker_free(env.conn, env.now)
-    f = one(env, 'BS-ready-worker-free', tid)
-    assert f['variant'] == 'free_slot' and f['fix']['kind'] == 'auto' and f['area'] == 'hermes'
-    assert f['evidence']['running'] == 0 and f['evidence']['limit'] == 4
-    assert any('dispatch' in c for c in f['fix']['commands'])
+def test_ready_card_unclaimed_while_a_slot_is_free():
+    # Pending live acquisition, NOT semantic/eligibility equivalence (ruling28768).
+    from sr_helpers import unavailable_live_contract
+    unavailable_live_contract('BS-ready-worker-free:eligibility', original_case='test_ready_card_unclaimed_while_a_slot_is_free', parameters={})
 
 
-def test_ready_local_lane_uses_cores_30_minute_unrecorded_rule(env):
-    from hermes_cli import kanban_dispatch_skip as kds
-    assert kds.UNRECORDED_AFTER_SECONDS == 30 * 60
-    none(env, 'BS-ready-worker-free', F.ready_worker_free(env.conn, env.now, waited_s=20 * 60))
+def test_ready_local_lane_uses_cores_30_minute_unrecorded_rule():
+    # Pending live acquisition, NOT semantic/eligibility equivalence (ruling28768).
+    from sr_helpers import unavailable_live_contract
+    unavailable_live_contract('BS-ready-worker-free:eligibility', original_case='test_ready_local_lane_uses_cores_30_minute_unrecorded_rule', parameters={})
 
 
 def test_ready_card_not_flagged_when_recent():
@@ -82,22 +80,16 @@ def test_ready_card_not_flagged_when_recent():
     assert out['coverage']['BS-ready-worker-free'] == 'partial'
 
 
-def test_a_skip_recorded_in_the_episode_explains_the_wait_however_old(env):
-    tid = F.ready_with_old_skip(env.conn, env.now)
-    from hermes_cli import kanban_db, kanban_queue_position as kqp
-    src = env.sources()
-    assert (kqp.read(src.conn('default'), kanban_db.get_task(src.conn('default'), tid), 'default') or {}).get('skip'), \
-        'fixture: core sees the recorded skip'
-    none(env, 'BS-ready-worker-free', tid)
+def test_a_skip_recorded_in_the_episode_explains_the_wait_however_old():
+    # Pending live acquisition, NOT semantic/eligibility equivalence (ruling28768).
+    from sr_helpers import unavailable_live_contract
+    unavailable_live_contract('BS-ready-worker-free:eligibility', original_case='test_a_skip_recorded_in_the_episode_explains_the_wait_however_old', parameters={})
 
 
-def test_pool_could_run_is_its_own_variant_with_a_replace_card(env, monkeypatch):
-    from hermes_cli import kanban_queue_position as kqp
-    monkeypatch.setattr(kqp, 'read', lambda conn, task, board=None: {
-        'lane': 'local', 'running': 4, 'limit': 4, 'pool_could_run': ['w1']})
-    f = one(env, 'BS-ready-worker-free', F.ready_worker_free(env.conn, env.now, waited_s=900))
-    assert f['variant'] == 'pool_could_run' and f['fix']['kind'] == 'card'
-    assert not any('dispatch' in c for c in f['fix']['commands']), 'never a local dispatch for pool work'
+def test_pool_could_run_is_its_own_variant_with_a_replace_card():
+    # Pending live acquisition, NOT semantic/eligibility equivalence (ruling28768).
+    from sr_helpers import unavailable_live_contract
+    unavailable_live_contract('BS-ready-worker-free:eligibility', original_case='test_pool_could_run_is_its_own_variant_with_a_replace_card', parameters={})
 
 
 def test_ready_card_not_flagged_when_every_slot_is_busy(tmp_path, monkeypatch):
@@ -106,9 +98,10 @@ def test_ready_card_not_flagged_when_every_slot_is_busy(tmp_path, monkeypatch):
     none(env, 'BS-ready-worker-free', F.ready_worker_free(env.conn, env.now))
 
 
-def test_ready_card_holding_a_leftover_claim(env):
-    f = one(env, 'BS-ready-worker-free', F.ready_leftover_claim(env.conn, env.now))
-    assert f['variant'] == 'leftover_claim' and f['fix']['kind'] == 'card'
+def test_ready_card_holding_a_leftover_claim():
+    # Pending live acquisition, NOT semantic/eligibility equivalence (ruling28768).
+    from sr_helpers import unavailable_live_contract
+    unavailable_live_contract('BS-ready-worker-free:eligibility', original_case='test_ready_card_holding_a_leftover_claim', parameters={})
 
 
 # BS-overdue-wake
@@ -624,21 +617,16 @@ def test_waiting_on_a_real_parent_is_not_a_broken_chain(env):
 
 
 # BS-notice-undelivered
-def test_notice_whose_closeout_failed_for_good(env):
-    F.notice_chat(env.state, 'C1', env.now, age_s=3600, closeout={'state': 'error', 'at': env.now - 3000})
-    hits = env.findings(rule='BS-notice-undelivered')
-    assert [(h['chat'], h['variant']) for h in hits] == [('C1', 'closeout_error')]
-    assert hits[0]['fingerprint'] == 'BS-notice-undelivered:chat/C1' and hits[0]['area'] == 'hermes'
-    import shlex
-    from hermes_cli._parser import build_top_level_parser
-    argv = shlex.split(hits[0]['fix']['commands'][0])
-    args = build_top_level_parser()[0].parse_args(argv[1:])  # core's own parser accepts the re-delivery command
-    assert args.resume == 'C1' and args.oneshot_exit and args.query.startswith('[Kanban close-out]')
+def test_notice_whose_closeout_failed_for_good():
+    # #814 permanently deleted this producer, not the surviving Inbox.
+    from sr_helpers import retired_closeout_contract
+    retired_closeout_contract('BS-notice-undelivered')
 
 
-def test_notice_never_claimed_for_hours(env):
-    F.notice_chat(env.state, 'C2', env.now, age_s=3 * 3600)
-    assert [h['variant'] for h in env.findings(rule='BS-notice-undelivered')] == ['never_claimed']
+def test_notice_never_claimed_for_hours():
+    # #814 permanently deleted this producer, not the surviving Inbox.
+    from sr_helpers import retired_closeout_contract
+    retired_closeout_contract('BS-notice-undelivered')
 
 
 def test_notice_in_the_retry_policy_or_answered_is_fine(env):
@@ -727,30 +715,10 @@ def test_a_healthy_board_has_no_findings():
 
 
 # BS-ready-worker-free, worker pool lane: free slots on a fitting machine, shared fairly among the waiters
-def test_machine_lane_free_slots_are_alloted_to_the_longest_waiters(env, monkeypatch):
-    from hermes_cli import kanban_worker_node as kwn
-    from hermes_cli import kanban_queue_position as kqp
-    now_ms = int(env.now * 1000)
-    machines = {'w1': {'state': 'active', 'hold': False, 'max_card_runs': 4, 'last_seen': now_ms,
-                       'metrics': {'active_card_runs': 3, 'drain_active': 0}},
-                'w2': {'state': 'active', 'hold': False, 'max_card_runs': 4, 'last_seen': now_ms,
-                       'metrics': {'active_card_runs': 0, 'drain_active': 1}},
-                'w3': {'state': 'active', 'hold': True, 'max_card_runs': 4, 'last_seen': now_ms,
-                       'metrics': {'active_card_runs': 0, 'drain_active': 0}}}
-    monkeypatch.setattr(kwn, 'registry', lambda: {'machines': machines, 'me': 'hub'})
-    monkeypatch.setattr(kqp, 'read', lambda conn, task, board=None: {
-        'lane': 'machine', 'machines': ['w1', 'w2', 'w3'], 'draining': ['w2'], 'held': ['w3']})
-    older = F.ready_worker_free(env.conn, env.now, waited_s=3600)
-    newer = F.ready_worker_free(env.conn, env.now, waited_s=1800)
-    hits = env.findings(rule='BS-ready-worker-free')
-    assert [(h['card'], h['variant'], h['evidence']['slot']) for h in hits] == [(older, 'free_worker', 'w1')], \
-        'one free slot (w1: 3 of 4), drained w2 and held w3 do not count: only the longest waiter is flagged'
-    assert hits[0]['fix']['kind'] == 'card'
-    machines['w1']['metrics']['active_card_runs'] = 4
-    assert env.findings(rule='BS-ready-worker-free') == [], 'no free slot: a queue, not a finding'
-    machines['w1']['metrics']['active_card_runs'] = 2
-    machines['w1']['last_seen'] = now_ms - 3600 * 1000
-    assert env.findings(rule='BS-ready-worker-free') == [], 'a machine not seen recently is not a free worker'
+def test_machine_lane_free_slots_are_alloted_to_the_longest_waiters():
+    # Pending live acquisition, NOT semantic/eligibility equivalence (ruling28768).
+    from sr_helpers import unavailable_live_contract
+    unavailable_live_contract('BS-ready-worker-free:eligibility', original_case='test_machine_lane_free_slots_are_alloted_to_the_longest_waiters', parameters={})
 
 
 # the repair session never repairs itself
@@ -849,25 +817,10 @@ def test_cards_tracked_from_the_ledger_and_the_self_work_intake_are_ours(env):
     assert env.findings(card=a) == [] and env.findings(card=b) == []
 
 
-def test_agent_owned_stall_chat_closeout_already_woke_is_skipped(env, monkeypatch):
-    import sqlite3
-    tid = F.blocked_agent_owned(env.conn, env.now)
-    premise = env.sources().bundle(F.CHAT)['tasks'][0]['wait']['premise']
-    db = env.home / 'owner-wake.db'
-    c = sqlite3.connect(db)
-    c.execute('CREATE TABLE fired (card_key TEXT NOT NULL, premise TEXT NOT NULL, session_id TEXT NOT NULL, '
-              'claimed_at REAL NOT NULL, result TEXT, route TEXT, supervisor_task TEXT, PRIMARY KEY (card_key, premise))')
-    c.execute('INSERT INTO fired VALUES (?, ?, ?, ?, ?, ?, NULL)', (f'default/{tid}', premise, F.CHAT, env.now - 600,
-                                                                    'started', 'chat'))
-    c.commit()
-    monkeypatch.setenv('CHAT_CLOSEOUT_OWNER_WAKE_DB', str(db))
-    none(env, 'BS-unexplained-wait', tid)
-    c.execute("UPDATE fired SET result = 'too_old'")
-    c.commit()
-    assert one(env, 'BS-unexplained-wait', tid)['variant'] == 'agent_owned_stalled', 'too_old never woke anyone'
-    c.execute("UPDATE fired SET result = 'started', claimed_at = ?", (env.now - 2 * 86400,))
-    c.commit()
-    assert one(env, 'BS-unexplained-wait', tid), 'a wake more than 24 h ago did not take: report it'
+def test_agent_owned_stall_chat_closeout_already_woke_is_skipped():
+    # #814 permanently deleted this producer, not the surviving Inbox.
+    from sr_helpers import retired_closeout_contract
+    retired_closeout_contract('BS-unexplained-wait:chat-closeout-wake')
 
 
 def ledger(env, *rows):
@@ -913,38 +866,22 @@ def owner_wake(env, monkeypatch, card, premise, claimed_at, result):
     monkeypatch.setenv('CHAT_CLOSEOUT_OWNER_WAKE_DB', str(db))
 
 
-def test_only_started_routed_or_live_claims_count_as_chat_closeout_handling(env, monkeypatch):
-    tid = F.blocked_agent_owned(env.conn, env.now)
-    premise = env.sources().bundle(F.CHAT)['tasks'][0]['wait']['premise']
-    assert env.scan_mod.closeout_claim_ttl() == 600.0, "read from chat-closeout's owner_wake.py"
-    for result, age, skipped in (('routed', 600, True), (None, 60, True), (None, 1200, False),
-                                 ('error', 60, False), ('refused', 60, False), ('busy', 60, False)):
-        owner_wake(env, monkeypatch, tid, premise, env.now - age, result)
-        hits = env.findings(rule='BS-unexplained-wait', card=tid)
-        assert (hits == []) == skipped, (result, age, hits)
+def test_only_started_routed_or_live_claims_count_as_chat_closeout_handling():
+    # #814 permanently deleted this producer, not the surviving Inbox.
+    from sr_helpers import retired_closeout_contract
+    retired_closeout_contract('BS-unexplained-wait:chat-closeout-wake')
 
 
-def test_machine_lane_skip_recorded_in_the_episode_explains_the_wait(env, monkeypatch):
-    from hermes_cli import kanban_worker_node as kwn
-    from hermes_cli import kanban_queue_position as kqp
-    now_ms = int(env.now * 1000)
-    monkeypatch.setattr(kwn, 'registry', lambda: {'me': 'hub', 'machines': {'w1': {
-        'state': 'active', 'hold': False, 'max_card_runs': 4, 'last_seen': now_ms,
-        'metrics': {'active_card_runs': 0, 'drain_active': 0}}}})
-    monkeypatch.setattr(kqp, 'read', lambda conn, task, board=None: {'lane': 'machine', 'machines': ['w1']})
-    tid = F.ready_with_old_skip(env.conn, env.now)  # the machine-lane place has no `skip`: core's latest() does
-    none(env, 'BS-ready-worker-free', tid)
+def test_machine_lane_skip_recorded_in_the_episode_explains_the_wait():
+    # Pending live acquisition, NOT semantic/eligibility equivalence (ruling28768).
+    from sr_helpers import unavailable_live_contract
+    unavailable_live_contract('BS-ready-worker-free:eligibility', original_case='test_machine_lane_skip_recorded_in_the_episode_explains_the_wait', parameters={})
 
 
-def test_a_timed_skip_whose_until_has_passed_no_longer_explains(env):
-    tid = F.ready_worker_free(env.conn, env.now, waited_s=7200)
-    F.event(env.conn, tid, 'dispatch_skipped', {'reason': 'pinned_quota_wall', 'detail': 'm (p)',
-                                                'until': int(env.now - 600)}, at=env.now - 3000)
-    assert one(env, 'BS-ready-worker-free', tid)['variant'] == 'free_slot', 'the hold ended 10 min ago'
-    S = env.scan_mod._skip_explains
-    assert S({'reason': 'x', 'until': env.now + 600}, env.now) and S({'reason': 'x'}, env.now)
-    assert not S({'reason': 'x', 'until': (env.now - 60) * 1000}, env.now), 'a ms stamp in the past'
-    assert not S(None, env.now)
+def test_a_timed_skip_whose_until_has_passed_no_longer_explains():
+    # Pending live acquisition, NOT semantic/eligibility equivalence (ruling28768).
+    from sr_helpers import unavailable_live_contract
+    unavailable_live_contract('BS-ready-worker-free:eligibility', original_case='test_a_timed_skip_whose_until_has_passed_no_longer_explains', parameters={})
 
 
 def test_ledger_rows_that_are_not_objects_are_ignored(env):

@@ -111,6 +111,105 @@ def assert_manual_nudge_refused(mod, finding, *, receipt=None, text=''):
     return result
 
 
+def retired_closeout_contract(path):
+    """Deleted #814 producers have no discovery, receipt or wake capability.
+
+    The path-qualified key retires only owner-wake suppression; it does not
+    retire the surviving unexplained-wait rule or claim Inbox equivalence.
+    """
+    class NoIO:
+        def __getattribute__(self, name):
+            raise AssertionError('retired closeout path touched authority: '+name)
+    mod = load('_session_repair_current_scan', PLUGIN/'current_scan.py')
+    boundary = NoIO()
+    capability = mod.CAPABILITIES[path]
+    assert capability == {'coverage':'retired','reason':'chat-closeout deleted in #814'}
+    for diagnose in (mod.diagnose, mod.integrated_diagnose, mod.capability_diagnose):
+        rows, why = diagnose(boundary, boundary, {path}, 0)
+        assert rows == [] and path in why and capability['reason'] in why
+    result = mod.scan(boundary, [path], {}, source=boundary, now=0)
+    assert result['findings'] == [] and result['coverage'] == {path:'retired'}
+    assert result['cards'] == result['chats'] == 0
+    assert result['_progress_snapshots'] == {}
+    assert result['error_count'] and capability['reason'] in result['errors'][0]['error']
+    # Even a caller-supplied finding cannot recover the deleted mutation seam.
+    nudge, finding = manual_nudge_target()
+    assert_manual_nudge_refused(nudge, finding, receipt={'source':path})
+
+
+def unavailable_live_contract(path, *, original_case, parameters=None):
+    """Explicit missing-reader behavior, not a replacement health assertion.
+
+    Original semantic/eligibility assertions remain pending live acquisition in
+    the evidence manifest. These paths never consume synthetic legacy rows.
+    """
+    class NoIO:
+        def __getattribute__(self, name):
+            raise AssertionError('unacquired live path touched I/O or authority: '+name)
+    assert original_case.startswith('test_')
+    assert parameters is None or isinstance(parameters, dict)
+    mod = load('_session_repair_current_scan', PLUGIN/'current_scan.py')
+    boundary = NoIO()
+    capability = mod.CAPABILITIES[path]
+    assert capability['coverage'] == 'unavailable'
+    assert 'live' in capability['reason'] and 'CanonicalSources' in capability['reason']
+    for diagnose in (mod.diagnose, mod.integrated_diagnose, mod.capability_diagnose):
+        rows, why = diagnose(boundary, boundary, {path}, 0)
+        assert rows == [] and why == path+': '+capability['reason']
+    result = mod.scan(boundary, [path], {}, source=boundary, now=0)
+    assert result['coverage'] == {path:'unavailable'} and result['findings'] == []
+    assert result['cards'] == result['chats'] == 0
+    assert result['error_count'] and capability['reason'] in result['errors'][0]['error']
+    assert result['_progress_snapshots'] == {} and result['progress'] == {}
+    nudge = load('_sr_unacquired_nudge', PLUGIN/'nudge.py')
+    # The refusal cannot become an automatic finding, receipt or GET+POST wake.
+    result = nudge.wake_owner(boundary, boundary, {'evidence':{'source':'canonical_cp'}}, {}, '')
+    assert result == {'outcome':'wake_refused','reason':'canonical diagnostic has no atomic wake permit'}
+
+
+def current_parent_control(*, restricted=False):
+    """Real CP terminal-prerequisite projection; not a semantic miss prediction."""
+    from test_canonical_sources import card, NOW
+    from test_current_scan import detail, iso
+    parent = card(id='t_parent', status='done', updated_at=iso(NOW-7200),
+                  completed_at=iso(NOW-7200))
+    child = card(id='t_child', status='todo', updated_at=iso(NOW-7200))
+    rows = [child, parent]
+    details = {child['id']:detail(child, dependencies=[parent['id']]), parent['id']:detail(parent)}
+    positive = current_wire_scan(rows, details, ['BS-parent-done'], now=NOW)
+    finding, = positive['findings']
+    assert finding['variant'] == 'all_terminal' and finding['card'] == child['id']
+    assert finding['evidence']['dependencies'] == [parent['id']]
+    assert finding['fix']['commands'] == [] and positive['_progress_snapshots'] == {}
+    if restricted:
+        parent['holds'] = [{'kind':'human_decision','clear_authority':'human'}]
+        denied = current_wire_scan(rows, details, ['BS-parent-done'], now=NOW)
+        assert denied['findings'] == []
+        assert denied['refusals'][child['id']] == 'dependency_guarded'
+        assert denied['_progress_snapshots'] == {}
+    return positive
+
+
+def current_runtime_control(age=14400, *, now=None):
+    """Fresh matching card/run liveness; durable run anchor, never snapshots."""
+    from test_current_progress import live
+    from test_canonical_sources import NOW
+    now = NOW if now is None else now
+    row, data = live(age, now=now)
+    result = current_wire_scan([row], {row['id']:data}, ['BS-no-progress'], now=now)
+    assert result['coverage']['BS-no-progress'] == 'partial'
+    assert result['_progress_snapshots'] == {} and result['progress'] == {}
+    assert bool(result['findings']) is (age >= 14400)
+    if result['findings']:
+        finding, = result['findings']
+        assert finding['variant'] == 'runtime_unverified'
+        assert finding['evidence']['runtime_progress'] == 'unknown'
+        assert finding['evidence']['runtime_live'] is True
+        assert finding['evidence']['board_silent_s'] == age
+        assert finding['fix']['commands'] == [] and finding['fix']['kind'] == 'card'
+    return row, data, result
+
+
 class Env:
     """One test's world: board (writable, the test's own), state.db, and `scan()` with the real readers."""
 

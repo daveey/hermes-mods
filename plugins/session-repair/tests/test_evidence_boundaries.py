@@ -42,20 +42,14 @@ def test_invalid_event_heartbeat_does_not_lend_runtime_liveness(env,offset,other
     F.event(env.conn,tid,'heartbeat',None,at=now+offset,run_id=None if other_run else rid)
     assert hits(tick(env,now),tid)
 
-def test_event_heartbeats_do_not_extend_four_hour_ceiling(env):
-    tid=F.running_quiet(env.conn,env.now,quiet_s=0)
-    rid=env.conn.execute('select current_run_id from tasks where id=?',(tid,)).fetchone()[0]
-    tick(env,env.now)
-    found=[]
-    for minutes in range(15,481,15):
-        now=env.now+minutes*60
-        F.event(env.conn,tid,'heartbeat',None,at=now-12,run_id=rid)
-        fs=hits(tick(env,now),tid)
-        if minutes<240: assert not fs
-        if minutes==240: assert fs
-        assert all(f['variant']=='runtime_unverified' and f['fix']['kind']=='card' for f in fs)
-        found+=fs
-    assert found
+def test_event_heartbeats_do_not_extend_four_hour_ceiling():
+    from sr_helpers import current_runtime_control
+    from test_canonical_sources import NOW
+    # Current CP heartbeat producer updates row fields, not heartbeat card_events.
+    for minutes in range(15, 481, 15):
+        current_runtime_control(minutes*60, now=NOW+minutes*60)
+    for seconds in (14399, 14400, 14401):
+        current_runtime_control(seconds, now=NOW+seconds)
 
 
 @pytest.mark.parametrize('condition', ['completed', 'overdue', 'wake_check_broken', 'wake_check_lost'])
@@ -298,15 +292,12 @@ def test_declared_batch_checkpoint_boundary(env,monkeypatch,change):
     assert bool(fs)==(change!='valid')
 
 
-def test_event_liveness_ceiling_survives_snapshot_restart(env):
-    tid=F.running_quiet(env.conn,env.now,quiet_s=0)
-    rid=env.conn.execute('select current_run_id from tasks where id=?',(tid,)).fetchone()[0]
-    start=env.now+5*3600
-    F.event(env.conn,tid,'heartbeat',None,at=start-12,run_id=rid)
-    tick(env,start)  # baseline after a restart cannot re-anchor the source ceiling
-    F.event(env.conn,tid,'heartbeat',None,at=start+31*60-12,run_id=rid)
-    fs=hits(tick(env,start+31*60),tid)
-    assert fs and fs[0]['variant']=='runtime_unverified' and fs[0]['fix']['kind']=='card'
+def test_event_liveness_ceiling_survives_snapshot_restart():
+    from sr_helpers import current_runtime_control
+    from test_canonical_sources import NOW
+    # Independent fresh acquisitions have no snapshot to re-anchor a run.
+    for age in (5*3600, 5*3600+31*60):
+        current_runtime_control(age, now=NOW+age)
 
 
 @pytest.mark.parametrize('case', ['superseded_failure', 'explicit_pr_probe', 'fresh_completion', 'not_yet_overdue'])

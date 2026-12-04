@@ -17,6 +17,43 @@ SUPPORTED = frozenset({'BS-overdue-wake', 'BS-parent-done', 'BS-stuck-run', 'BS-
 PARTIAL = frozenset({'BS-long-wait', 'BS-unexplained-wait', 'BS-no-progress'})
 TERMINAL = frozenset({'done', 'archived', 'cancelled'})
 
+# A path-qualified key retires only the deleted owner-wake suppression path,
+# not the surviving BS-unexplained-wait diagnosis or current Inbox producers.
+CAPABILITIES = {
+    'BS-no-progress:semantic': {
+        'coverage': 'unavailable', 'reason':
+        'gateway/session_stored_reads.py:transcript/_readable_target and '
+        'gateway/session_ancillary.py:read/process_snapshot are live; '
+        'CanonicalSources has no session:read/current-route/lineage/cursor or resident-registry acquisition; '
+        'prediction/snapshot/miss-rearm evidence unavailable, not healthy'},
+    'BS-no-progress:transcript': {
+        'coverage': 'unavailable', 'reason':
+        'gateway/session_stored_reads.py:transcript/_readable_target live; '
+        'CanonicalSources lacks authorized Connection/SessionRef, session:read, '
+        'current-route/lineage and bounded cursor acquisition'},
+    'BS-no-progress:process': {
+        'coverage': 'unavailable', 'reason':
+        'gateway/session_ancillary.py:read(kind=processes)/process_snapshot live; '
+        'CanonicalSources lacks resident-session/session:read/current-route/lineage/registry custody'},
+    'BS-ready-worker-free:eligibility': {
+        'coverage': 'unavailable', 'reason':
+        'CP3711 routes/scheduler.py:eligibility and routes/leases.py:eligibility are live; '
+        'CanonicalSources lacks authorized independent worker/capability envelopes and '
+        'timed-admission/maintenance/lane qualification; advertised slots/pending claim are not eligibility'},
+    'BS-notice-undelivered': {
+        'coverage': 'retired', 'reason': 'chat-closeout deleted in #814'},
+    'BS-unexplained-wait:chat-closeout-wake': {
+        'coverage': 'retired', 'reason': 'chat-closeout deleted in #814'},
+}
+
+
+def capability_diagnose(e, source, wanted, now, *, clock=None):
+    """Retired or unacquired paths are inert, never healthy observations."""
+    selected = set(wanted) & CAPABILITIES.keys()
+    if not selected:
+        return [], None
+    return [], '; '.join(f'{key}: {CAPABILITIES[key]["reason"]}' for key in sorted(selected))
+
 
 class EvidenceUnavailable(ValueError):
     pass
@@ -349,6 +386,8 @@ def runtime_visibility(e, run, now):
 
 
 def diagnose(e, source, wanted, now, *, clock=None):
+    if wanted and set(wanted) <= CAPABILITIES.keys():
+        return capability_diagnose(e, source, wanted, now, clock=clock)
     status = e.card['status']
     relevant = ({'scheduled': {'BS-overdue-wake', 'BS-long-wait', 'BS-parent-done'}, 'todo': {'BS-parent-done'},
                  'blocked': {'BS-parent-done', 'BS-unexplained-wait'}, 'running': {'BS-stuck-run', 'BS-no-progress'},
@@ -515,6 +554,10 @@ def rule_module(name):
 
 def integrated_diagnose(e, source, wanted, now, *, clock=None):
     """Dispatch finite rule ports; never fall back to retired fixture readers."""
+    _, retired_reason = capability_diagnose(None, None, wanted, now)
+    wanted = set(wanted) - CAPABILITIES.keys()
+    if not wanted:
+        return [], retired_reason
     delegated = set().union(*RULE_MODULES.values())
     generic = wanted - delegated
     if ('BS-long-wait' in wanted and e.card['status'] == 'scheduled'
@@ -527,7 +570,7 @@ def integrated_diagnose(e, source, wanted, now, *, clock=None):
         # it cannot silently treat a malformed/unsupported producer as fine.
         generic -= {'BS-overdue-wake', 'BS-parent-done'}
     found, why = diagnose(e, source, generic, now, clock=clock)
-    reasons = [why] if why else []
+    reasons = [reason for reason in (why, retired_reason) if reason]
     for name, selected in RULE_MODULES.items():
         if not wanted & selected:
             continue
@@ -579,6 +622,7 @@ def scan(source_module, rules, retired_paths, *, source=None, target=None, clien
             for rule in selected:
                 capabilities[rule] = {'coverage': 'unavailable',
                     'reason': type(exc).__name__ + ': current rule module unavailable'}
+    capabilities.update(CAPABILITIES)
     active = set(capabilities)
     unsupported = wanted - active - {'BS-quiet-chat'}
     coverage = {r: ('retired' if r == 'BS-quiet-chat' else
@@ -627,7 +671,10 @@ def scan(source_module, rules, retired_paths, *, source=None, target=None, clien
         acquisition_complete = src.complete and not src.errors and not rule_failed
 
     try:
-        if source is not None:
+        if wanted and wanted <= CAPABILITIES.keys():
+            # Closed capability queries must not open even the current source.
+            acquisition_complete = True
+        elif source is not None:
             acquire(source)
         else:
             with source_module.open_canonical_sources(target, client=client, clock=clock) as src:
@@ -642,7 +689,8 @@ def scan(source_module, rules, retired_paths, *, source=None, target=None, clien
         # Retired paths stay retired; source absence never un-retires them.
         findings.clear()
         for r in wanted & active:
-            coverage[r] = 'unavailable'
+            if capabilities[r]['coverage'] != 'retired':
+                coverage[r] = 'unavailable'
     finished_at = clock()
     fresh = []
     for f in findings:
@@ -654,7 +702,8 @@ def scan(source_module, rules, retired_paths, *, source=None, target=None, clien
     if len(fresh) != len(findings):
         fresh.clear()
         for r in wanted & active:
-            coverage[r] = 'unavailable'
+            if capabilities[r]['coverage'] != 'retired':
+                coverage[r] = 'unavailable'
     return {'source': 'canonical_cp', 'scanned_at': scanned_at, 'finished_at': finished_at,
             'duration_s': round(time.monotonic() - start, 3),
             'chats': len(chats), 'cards': cards, 'findings': fresh,

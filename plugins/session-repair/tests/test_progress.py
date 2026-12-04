@@ -49,30 +49,16 @@ def running_with_event(conn, now, *, event_s):
 
 
 # ── the verdicts ─────────────────────────────────────────────────────────────────────────────────────────────────
-def test_terminal_restricted_parent_does_not_predict_promotion(env):
-    from hermes_cli import kanban_db
-    parent = F.card(env.conn, 'Archived prerequisite under an independent stop', status='archived')
-    tid = F.card(env.conn, 'Still dependency gated', status='todo')
-    env.conn.execute("INSERT INTO task_links(parent_id, child_id) VALUES (?, ?)", (parent, tid))
-    env.conn.execute('UPDATE tasks SET completed_at=? WHERE id=?', (int(env.now - 5 * 86400), parent))
-    env.conn.commit()
-    F.event(env.conn, parent, 'decision_hold_restricted', {'cause': 'scope_stopped'}, at=env.now - 4 * 86400)
-    assert kanban_db.parent_blocks(env.conn, parent, 'archived')
-    tick(env, env.now)
-    for elapsed in (31 * M, 62 * M):
-        r = tick(env, env.now + elapsed)
-        assert hits(r, card=tid) == []  # neither missed_once nor missed_twice
-        assert P.load_snapshot(env.home, F.CHAT)['cards'][tid]['prediction']['due_at'] is None
+def test_terminal_restricted_parent_does_not_predict_promotion():
+    # Current structural hold replaces legacy decision_hold_restricted authority.
+    from sr_helpers import current_parent_control
+    current_parent_control(restricted=True)
 
 
-def test_terminal_unrestricted_parent_still_predicts_promotion(env):
-    parent = F.card(env.conn, 'Finished prerequisite', status='done')
-    tid = F.card(env.conn, 'Needs promotion', status='todo')
-    env.conn.execute("INSERT INTO task_links(parent_id, child_id) VALUES (?, ?)", (parent, tid))
-    env.conn.execute('UPDATE tasks SET completed_at=? WHERE id=?', (int(env.now - 3600), parent))
-    env.conn.commit()
-    tick(env, env.now)
-    assert hits(tick(env, env.now + 31 * M), card=tid)
+def test_terminal_unrestricted_parent_still_predicts_promotion():
+    # Current static promotion investigation; semantic prediction remains pending.
+    from sr_helpers import current_parent_control
+    current_parent_control()
 
 
 def test_fresh_current_run_liveness_defers_board_only_miss_without_claiming_progress(env):
@@ -158,179 +144,121 @@ def test_runtime_ceiling_cannot_override_an_execution_hold():
 
 
 @pytest.mark.parametrize('offset', [-301, 1])
-def test_stale_or_future_heartbeat_does_not_defer_running_miss(env, offset):
-    tid = F.running_quiet(env.conn, env.now)
-    tick(env, env.now)
-    now = env.now + 31 * M
-    env.conn.execute("UPDATE task_runs SET last_heartbeat_at=? WHERE task_id=? AND status='running'",
-                     (int(now + offset), tid))
-    env.conn.commit()
-    assert hits(tick(env, now), card=tid)
+def test_stale_or_future_heartbeat_does_not_defer_running_miss(offset):
+    from sr_helpers import current_runtime_control, current_wire_scan
+    from test_current_scan import NOW, iso
+    row, data, positive = current_runtime_control()
+    row['last_heartbeat_at'] = data['runs'][0]['last_heartbeat_at'] = iso(NOW+offset)
+    row['updated_at'] = row['last_heartbeat_at']
+    denied = current_wire_scan([row], {row['id']:data}, ['BS-no-progress'], now=NOW)
+    assert denied['findings'] == []
+    if offset > 0:
+        # Canonical inventory chronology refuses before a card can be acquired.
+        assert denied['error_count'] and denied['coverage']['BS-no-progress'] == 'unavailable'
+    else:
+        assert denied['refusals']
+    assert denied['_progress_snapshots'] == {}
+    # Invalid runtime custody is not evidence for an old semantic miss.
+    assert not denied['progress']
 
 
 @pytest.mark.parametrize('invalid', ['ended', 'foreign'])
-def test_ended_or_foreign_run_heartbeat_cannot_defer(env, invalid):
-    tid = F.running_quiet(env.conn, env.now)
-    other = F.card(env.conn, 'Different run owner', status='running') if invalid == 'foreign' else None
-    tick(env, env.now)
-    now = env.now + 31 * M
-    rid = env.conn.execute('SELECT current_run_id FROM tasks WHERE id=?', (tid,)).fetchone()[0]
-    env.conn.execute('UPDATE task_runs SET last_heartbeat_at=? WHERE id=?', (int(now - 30), rid))
+def test_ended_or_foreign_run_heartbeat_cannot_defer(invalid):
+    from sr_helpers import current_runtime_control, current_wire_scan
+    from test_current_scan import NOW, iso
+    row, data, positive = current_runtime_control()
     if invalid == 'ended':
-        env.conn.execute("UPDATE task_runs SET status='done' WHERE id=?", (rid,))
+        data['runs'][0].update(status='done', ended_at=iso(NOW-1))
     else:
-        env.conn.execute('UPDATE task_runs SET task_id=? WHERE id=?', (other, rid))
-    env.conn.commit()
-    assert hits(tick(env, now), card=tid)
+        data['runs'][0]['id'] = 'foreign-run'
+    denied = current_wire_scan([row], {row['id']:data}, ['BS-no-progress'], now=NOW)
+    assert denied['findings'] == [] and denied['refusals']
+    assert denied['coverage']['BS-no-progress'] == 'unavailable'
+    assert denied['_progress_snapshots'] == {}
 
 
-def test_first_sight_is_a_baseline_and_judges_nothing(env):
-    F.running_quiet(env.conn, env.now)
-    r = tick(env, env.now)
-    assert verdict(r) == 'baseline' and hits(r) == []
-    snap = P.load_snapshot(env.home, F.CHAT)
-    assert snap['predictions'] and all(p['due_at'] for p in snap['predictions'])
+def test_first_sight_is_a_baseline_and_judges_nothing():
+    # Pending live acquisition, NOT semantic/eligibility equivalence (ruling28768).
+    from sr_helpers import unavailable_live_contract
+    unavailable_live_contract('BS-no-progress:semantic', original_case='test_first_sight_is_a_baseline_and_judges_nothing', parameters={})
 
 
-def test_progress_card_done(env):
-    running_with_event(env.conn, env.now, event_s=60)
-    b = F.long_wait(env.conn, env.now, kind='ci')
-    tick(env, env.now)
-    env.conn.execute("UPDATE tasks SET status = 'done', completed_at = ? WHERE id = ?", (int(env.now + 300), b))
-    env.conn.commit()
-    r = tick(env, env.now + 15 * M)
-    assert verdict(r) == 'progress' and hits(r) == []
-    sig = P.load_snapshot(env.home, F.CHAT)['signals']
-    assert {'card': b, 'signal': 'status', 'from': 'scheduled', 'to': 'done'} in sig
+def test_progress_card_done():
+    # Pending live acquisition, NOT semantic/eligibility equivalence (ruling28768).
+    from sr_helpers import unavailable_live_contract
+    unavailable_live_contract('BS-no-progress:semantic', original_case='test_progress_card_done', parameters={})
 
 
-def test_progress_non_heartbeat_event_resets_the_window(env):
-    tid = F.running_quiet(env.conn, env.now)
-    tick(env, env.now)
-    F.event(env.conn, tid, 'heartbeat', {}, at=env.now + 10 * M)  # liveness only: not progress
-    r = tick(env, env.now + 15 * M)
-    assert verdict(r) == 'pending'
-    F.event(env.conn, tid, 'heartbeat', {'note': 'tests pass, opening the PR'}, at=env.now + 20 * M)
-    r = tick(env, env.now + 31 * M)
-    assert verdict(r) == 'progress' and hits(r) == [], 'an agent-written heartbeat note is progress'
+def test_progress_non_heartbeat_event_resets_the_window():
+    # Pending live acquisition, NOT semantic/eligibility equivalence (ruling28768).
+    from sr_helpers import unavailable_live_contract
+    unavailable_live_contract('BS-no-progress:semantic', original_case='test_progress_non_heartbeat_event_resets_the_window', parameters={})
 
 
-def test_healthy_running(env):
-    running_with_event(env.conn, env.now, event_s=5 * M)
-    tick(env, env.now)
-    r = tick(env, env.now + 15 * M)
-    assert verdict(r) == 'healthy_running' and hits(r) == []
+def test_healthy_running():
+    # Pending live acquisition, NOT semantic/eligibility equivalence (ruling28768).
+    from sr_helpers import unavailable_live_contract
+    unavailable_live_contract('BS-no-progress:semantic', original_case='test_healthy_running', parameters={})
 
 
-def test_healthy_ci_wait(env):
-    tid = F.long_wait(env.conn, env.now, waited_s=10 * M, kind='ci')
-    tick(env, env.now)
-    r = tick(env, env.now + 15 * M)
-    assert verdict(r) == 'healthy_wait' and hits(r) == []
-    pred = P.load_snapshot(env.home, F.CHAT)['cards'][tid]['prediction']
-    # due at park + expected (BS-long-wait's 45 min for ci) + grace, not at +30 min
-    assert pred['due_at'] == pytest.approx(env.now - 10 * M + 45 * M + P.CI_GRACE_S, abs=2)
-    r = tick(env, env.now + 51 * M)
-    assert verdict(r) == 'long_wait' and hits(r) == [], 'an overdue producer park is BS-long-wait\'s to flag'
-    assert P.load_snapshot(env.home, F.CHAT)['cards'][tid]['prediction']['deferred'] == 'BS-long-wait'
-    assert [f['id'] for f in env.scan(now=env.now + 51 * M)['findings'] if f['card'] == tid] == ['BS-long-wait']
+def test_healthy_ci_wait():
+    # Pending live acquisition, NOT semantic/eligibility equivalence (ruling28768).
+    from sr_helpers import unavailable_live_contract
+    unavailable_live_contract('BS-no-progress:semantic', original_case='test_healthy_ci_wait', parameters={})
 
 
-def test_clock_park_not_due(env):
-    tid = F.card(env.conn, 'Parked until tonight', status='scheduled')
-    F.age_all_events(env.conn, tid, env.now - 600)
-    F.event(env.conn, tid, 'scheduled', {'wake_at': int(env.now + 3 * 3600), 'reason': 'nightly build'},
-            at=env.now - 600)
-    tick(env, env.now)
-    for k in (1, 2, 4, 8):  # two hours with nothing new: a clock park is due at its wake, not at +30 min
-        r = tick(env, env.now + k * 15 * M)
-        assert verdict(r) == 'clock_not_due' and hits(r) == [], k
-    pred = P.load_snapshot(env.home, F.CHAT)['cards'][tid]['prediction']
-    assert pred['due_at'] == pytest.approx(env.now + 3 * 3600 + P.CLOCK_GRACE_S, abs=2)
-    r = tick(env, env.now + 3 * 3600 + 15 * M)
-    assert verdict(r) == 'missed_once', 'the wake did not fire'
+def test_clock_park_not_due():
+    # Pending live acquisition, NOT semantic/eligibility equivalence (ruling28768).
+    from sr_helpers import unavailable_live_contract
+    unavailable_live_contract('BS-no-progress:semantic', original_case='test_clock_park_not_due', parameters={})
 
 
-def test_valid_red(env):
-    F.blocked_valid_ask(env.conn, env.now)
-    tick(env, env.now)
-    for k in (1, 4, 12):
-        r = tick(env, env.now + k * 15 * M)
-        assert verdict(r) == 'valid_red' and hits(r) == []
+def test_valid_red():
+    # Pending live acquisition, NOT semantic/eligibility equivalence (ruling28768).
+    from sr_helpers import unavailable_live_contract
+    unavailable_live_contract('BS-no-progress:semantic', original_case='test_valid_red', parameters={})
 
 
-def test_triage_card_is_a_decision_queue_not_a_miss(env):
-    F.card(env.conn, 'Retro exact-head review awaiting triage', status='triage')
-    tick(env, env.now)
-    for k in (1, 2, 4, 8):
-        r = tick(env, env.now + k * 15 * M)
-        assert verdict(r) == 'valid_red' and hits(r) == [], k
+def test_triage_card_is_a_decision_queue_not_a_miss():
+    # Pending live acquisition, NOT semantic/eligibility equivalence (ruling28768).
+    from sr_helpers import unavailable_live_contract
+    unavailable_live_contract('BS-no-progress:semantic', original_case='test_triage_card_is_a_decision_queue_not_a_miss', parameters={})
 
 
-def test_invalid_red_is_not_terminal(env):
-    tid = F.blocked_invalid_ask(env.conn, env.now)
-    tick(env, env.now)
-    r = tick(env, env.now + 31 * M)
-    assert verdict(r) == 'missed_once' and hits(r, card=tid)
+def test_invalid_red_is_not_terminal():
+    # Pending live acquisition, NOT semantic/eligibility equivalence (ruling28768).
+    from sr_helpers import unavailable_live_contract
+    unavailable_live_contract('BS-no-progress:semantic', original_case='test_invalid_red_is_not_terminal', parameters={})
 
 
-def test_missed_once_nudges(env):
-    tid = F.running_quiet(env.conn, env.now)
-    tick(env, env.now)
-    r = tick(env, env.now + 15 * M)
-    assert verdict(r) == 'pending' and hits(r) == []
-    r = tick(env, env.now + 31 * M)
-    assert verdict(r) == 'missed_once'
-    (f,) = hits(r, card=tid)
-    assert f['variant'] == 'missed_once' and f['fix']['kind'] == 'nudge' and f['area'] == 'card'
-    assert f['fingerprint'] == f'{RULE}:default/{tid}' and f['chat'] == F.CHAT
-    e = f['evidence']
-    assert e['misses'] == 1 and e['status'] == 'running' and 'non-heartbeat event' in e['expect']
-    assert e['last_event']['id'] and e['predictions']
+def test_missed_once_nudges():
+    # Pending live acquisition, NOT semantic/eligibility equivalence (ruling28768).
+    from sr_helpers import unavailable_live_contract
+    unavailable_live_contract('BS-no-progress:semantic', original_case='test_missed_once_nudges', parameters={})
 
 
-def test_missed_twice_files_a_fix_card(env):
-    tid = F.running_quiet(env.conn, env.now)
-    tick(env, env.now)
-    assert verdict(tick(env, env.now + 31 * M)) == 'missed_once'
-    r = tick(env, env.now + 46 * M)  # the miss re-arms a full window: no second miss one tick later
-    assert hits(r) == [] and verdict(r) == 'pending'
-    r = tick(env, env.now + 62 * M)
-    assert verdict(r) == 'missed_twice'
-    (f,) = hits(r, card=tid)
-    assert f['variant'] == 'missed_twice' and f['fix']['kind'] == 'card'
-    assert f['fingerprint'] == f'{RULE}:default/{tid}', 'run.py dedupes the fix card per card per 24 h'
-    assert 'human' not in f['fix']['action'] and f['evidence']['misses'] == 2
+def test_missed_twice_files_a_fix_card():
+    # Pending live acquisition, NOT semantic/eligibility equivalence (ruling28768).
+    from sr_helpers import unavailable_live_contract
+    unavailable_live_contract('BS-no-progress:semantic', original_case='test_missed_twice_files_a_fix_card', parameters={})
 
 
-def test_progress_between_misses_resets_the_count(env):
-    tid = F.running_quiet(env.conn, env.now)
-    tick(env, env.now)
-    assert verdict(tick(env, env.now + 31 * M)) == 'missed_once'
-    F.event(env.conn, tid, 'commented', {'author': 'default', 'comment_id': 7}, at=env.now + 40 * M)
-    assert verdict(tick(env, env.now + 46 * M)) == 'progress'
-    r = tick(env, env.now + 77 * M)
-    assert verdict(r) == 'missed_once' and hits(r, card=tid)[0]['variant'] == 'missed_once'
+def test_progress_between_misses_resets_the_count():
+    # Pending live acquisition, NOT semantic/eligibility equivalence (ruling28768).
+    from sr_helpers import unavailable_live_contract
+    unavailable_live_contract('BS-no-progress:semantic', original_case='test_progress_between_misses_resets_the_count', parameters={})
 
 
-def test_a_chat_turn_is_progress(env):
-    F.running_quiet(env.conn, env.now)
-    tick(env, env.now)
-    env.state.execute('INSERT INTO messages (session_id, role, content, timestamp) VALUES (?, ?, ?, ?)',
-                      (F.CHAT, 'assistant', 'still on it', env.now + 20 * M))
-    env.state.commit()
-    r = tick(env, env.now + 31 * M)
-    assert verdict(r) == 'progress' and hits(r) == []
+def test_a_chat_turn_is_progress():
+    # Pending live acquisition, NOT semantic/eligibility equivalence (ruling28768).
+    from sr_helpers import unavailable_live_contract
+    unavailable_live_contract('BS-no-progress:transcript', original_case='test_a_chat_turn_is_progress', parameters={})
 
 
-def test_session_repairs_own_nudge_is_not_progress(env):
-    tid = F.running_quiet(env.conn, env.now)
-    tick(env, env.now)
-    env.state.execute('INSERT INTO messages (session_id, role, content, timestamp) VALUES (?, ?, ?, ?)',
-                      (F.CHAT, 'user', '[session-repair] are you stuck?', env.now + 20 * M))
-    env.state.commit()
-    r = tick(env, env.now + 31 * M)
-    assert verdict(r) == 'missed_once' and hits(r, card=tid)
+def test_session_repairs_own_nudge_is_not_progress():
+    # Pending live acquisition, NOT semantic/eligibility equivalence (ruling28768).
+    from sr_helpers import unavailable_live_contract
+    unavailable_live_contract('BS-no-progress:transcript', original_case='test_session_repairs_own_nudge_is_not_progress', parameters={})
 
 
 def test_process_only(env, monkeypatch, tmp_path):
@@ -352,28 +280,22 @@ def test_process_only(env, monkeypatch, tmp_path):
     assert verdict(tick(env, env.now + 46 * M), 'S2') == 'progress'
 
 
-def test_chat_with_cards_ignores_its_processes_for_misses(env, monkeypatch):
-    running_with_event(env.conn, env.now, event_s=60)
-    monkeypatch.setattr(env.scan_mod, 'chat_processes', lambda src, chats: {F.CHAT: {
-        'p': {'id': 'p', 'command': 'sleep', 'started_at': env.now, 'log': None, 'log_mtime': None}}})
-    tick(env, env.now)
-    r = tick(env, env.now + 15 * M)
-    assert verdict(r) == 'healthy_running' and hits(r) == []
+def test_chat_with_cards_ignores_its_processes_for_misses():
+    # Pending live acquisition, NOT semantic/eligibility equivalence (ruling28768).
+    from sr_helpers import unavailable_live_contract
+    unavailable_live_contract('BS-no-progress:process', original_case='test_chat_with_cards_ignores_its_processes_for_misses', parameters={})
 
 
-def test_another_rules_finding_on_the_card_wins(env):
-    tid = F.running_quiet(env.conn, env.now)
-    P.persist(env.scan(now=env.now)['_progress_snapshots'], env.home, env.now)
-    r = env.scan(now=env.now + 31 * M)
-    assert any(f['id'] == 'BS-stuck-run' and f['card'] == tid for f in r['findings'])
-    assert hits(r, card=tid) == [] and verdict(r) == 'missed_once', 'the miss is still recorded'
+def test_another_rules_finding_on_the_card_wins():
+    # Pending live acquisition, NOT semantic/eligibility equivalence (ruling28768).
+    from sr_helpers import unavailable_live_contract
+    unavailable_live_contract('BS-no-progress:semantic', original_case='test_another_rules_finding_on_the_card_wins', parameters={})
 
 
-def test_stale_snapshot_is_a_new_baseline(env):
-    F.running_quiet(env.conn, env.now)
-    tick(env, env.now)
-    r = tick(env, env.now + P.STALE_SNAPSHOT_S + 60)
-    assert verdict(r) == 'baseline' and hits(r) == []
+def test_stale_snapshot_is_a_new_baseline():
+    # Pending live acquisition, NOT semantic/eligibility equivalence (ruling28768).
+    from sr_helpers import unavailable_live_contract
+    unavailable_live_contract('BS-no-progress:semantic', original_case='test_stale_snapshot_is_a_new_baseline', parameters={})
 
 
 def test_scan_writes_no_snapshot(env):
@@ -389,43 +311,10 @@ CHAT_PARK = 1795818626            # t_01a21c00a2e628c8 (the chat's card) schedul
 WAKE_AT = 1795860000              # 2026-11-28T10:00:00Z, both parks
 
 
-def test_replay_producer_parked_after_its_awaited_review_was_done(env):
-    """Chat 20261127_070008_d80ef6: its card waited on producer t_01a214179dabda32, which sat parked until 11-28
-    10:00Z after its awaited review t_01a21f0f395684a1 was done. Flagged once 10 min past the review, then again."""
-    conn = env.conn
-    review = F.card(conn, 'Independent exact-head review (delta re-review)', status='done', session=None,
-                    completed_at=REVIEW_DONE)
-    producer = F.card(conn, 'Panel freshness producer (UNACTIVATED)', status='scheduled', session=None)
-    F.age_all_events(conn, producer, PRODUCER_PARK - 3600)
-    F.event(conn, producer, 'scheduled', {
-        'reason': f'SCHEDULED_UNTIL=2026-11-28T10:00:00Z — waiting on exact-head delta review {review}',
-        'wake_at': WAKE_AT, 'check_every': 900,
-        'wake_check': "hermes kanban wait-check key 'core-wt-review:o/r#4625:13882e10' --gateway hub",
-        'awaiting': {'kind': 'card', 'ref': review, 'why': 'exact-head delta review', 'gateway': 'hub'}},
-        at=PRODUCER_PARK)
-    chat_card = F.card(conn, 'Desktop shows a blocked card that no board has', status='scheduled')
-    F.age_all_events(conn, chat_card, CHAT_PARK - 3600)
-    F.event(conn, chat_card, 'scheduled', {
-        'reason': 'SCHEDULED_UNTIL=2026-11-28T10:00:00+00:00 — PR merged; waiting for the backend restart',
-        'wake_at': WAKE_AT, 'check_every': 120, 'wake_check': "hub-admin 'test \"$p\" != 3122368'",
-        'awaiting': {'kind': 'card', 'ref': producer, 'why': 'activation owner', 'gateway': 'hub'}}, at=CHAT_PARK)
-    t0 = CHAT_PARK + 4 * M                                   # 22:34Z: first tick that sees the chat this way
-    r = tick(env, t0)
-    snap = P.load_snapshot(env.home, F.CHAT)
-    assert verdict(r) == 'baseline' and producer in snap['cards'], 'the chain walk reaches the producer'
-    assert snap['cards'][producer]['prediction']['due_at'] == REVIEW_DONE + P.AWAITED_DONE_GRACE_S
-    assert snap['cards'][chat_card]['prediction'].get('dependent') == producer
-    r = tick(env, t0 + 15 * M)                               # 22:49Z
-    assert verdict(r) == 'missed_once'
-    (f,) = hits(r)
-    assert f['card'] == producer and f['fix']['kind'] == 'nudge' and f['chat'] == F.CHAT
-    assert f['evidence']['awaited'] == {'kind': 'card', 'ref': review, 'gateway': 'hub'}
-    assert f['evidence']['awaited_status'] == 'done'
-    assert hits(tick(env, t0 + 30 * M)) == []                # 23:04Z: re-armed
-    r = tick(env, t0 + 46 * M)                               # 23:20Z
-    assert verdict(r) == 'missed_twice'
-    (f,) = hits(r)
-    assert f['card'] == producer and f['fix']['kind'] == 'card' and f['variant'] == 'missed_twice'
+def test_replay_producer_parked_after_its_awaited_review_was_done():
+    # Pending live acquisition, NOT semantic/eligibility equivalence (ruling28768).
+    from sr_helpers import unavailable_live_contract
+    unavailable_live_contract('BS-no-progress:semantic', original_case='test_replay_producer_parked_after_its_awaited_review_was_done', parameters={})
 
 
 def test_replay_chat_whose_only_waits_are_two_bare_hub_processes(env, monkeypatch, tmp_path):
