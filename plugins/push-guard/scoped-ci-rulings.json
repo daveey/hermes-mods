@@ -29,5 +29,33 @@
         }
       }
     }
+  },
+  "t_7f299ae5a6db4258:34719": {
+    "body_sha256": "b0e2efc171a7ae8011f2a85d78559bad7a7a0e186485f551bc4ef189e7bd93ff",
+    "policy": {
+      "repo": "daveey/hermes-mods",
+      "pr": 754,
+      "head": "fa23a63ad371a0d0f8da879a511183a2c886bc51",
+      "owned_checks": [
+        "suites (3.11, 3)",
+        "suites (3.14, 3)",
+        "tests (3.11)",
+        "tests (3.14)",
+        "suite:plugins/throughput"
+      ],
+      "allowed_red": {
+        "suites (3.14, 1)": "t_f78bbcea3aab4f3c",
+        "suites (3.14, 2)": "t_f78bbcea3aab4f3c",
+        "suites (3.14, 6)": "t_f78bbcea3aab4f3c"
+      },
+      "suite_evidence": {
+        "suite:plugins/throughput": {
+          "artifact_id": 15837545282,
+          "run_id": 47325726628,
+          "check": "suites (3.14, 2)",
+          "sha256": "deb35fe4adf81bcfc09a8c839a97fa0b3f105464f7ddd6ad361084b65e5ad1b4"
+        }
+      }
+    }
   }
 }
