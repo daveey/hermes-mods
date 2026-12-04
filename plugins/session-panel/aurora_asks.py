@@ -1654,75 +1654,35 @@ class AuroraAsksClient:
         profile: str = 'default',
         gateway: Optional[str] = None,
     ) -> dict[str, list[dict[str, Any]]]:
-        """Batch-fetch active asks for many sessions using a single ``GET /v1/state`` call with fallback."""
+        """Batch-fetch active asks for many sessions via a single ``GET /v1/asks`` call."""
         if not lineages:
             return {}
-        by_sid: dict[str, dict[str, Any]] = {}
-        snapshot_ok = False
+
+        asks_by_sid: Optional[dict[str, list[dict[str, Any]]]] = None
+        asks_exhaustive = False
         try:
-            snap = self.get_all_state()
-            sessions_list = snap.get('sessions') if isinstance(snap.get('sessions'), list) else []
-            for entry in sessions_list:
-                if not isinstance(entry, dict):
+            raw_asks = self._unwrap_asks_response(self._request('GET', '/v1/asks', query={'limit': 500}))
+            asks_by_sid = {}
+            for ask in raw_asks:
+                if not isinstance(ask, Mapping):
                     continue
-                ident = entry.get('identity') if isinstance(entry.get('identity'), dict) else {}
-                sid = str(ident.get('id') or entry.get('session_id') or entry.get('id') or '').strip()
-                if sid:
-                    by_sid[sid] = entry
-            snapshot_ok = True
+                if str(ask.get('state') or 'open').strip().lower() not in ('open', 'needs_context'):
+                    continue
+                card_obj = ask.get('card') if isinstance(ask.get('card'), Mapping) else {}
+                owner_sid = str(ask.get('session_id') or card_obj.get('owning_session_id') or '').strip()
+                if owner_sid:
+                    asks_by_sid.setdefault(owner_sid, []).append(dict(ask))
+            asks_exhaustive = len(raw_asks) < 500
         except AuroraAsksError as exc:
             if exc.status not in (404, 405, 501):
                 raise
 
-        missing_sids = [
-            sid for sid in lineages
-            if not (snapshot_ok and sid in by_sid)
-        ]
-        asks_by_sid: Optional[dict[str, list[dict[str, Any]]]] = None
-        asks_exhaustive = False
-        if snapshot_ok and missing_sids:
-            try:
-                raw_asks = self._unwrap_asks_response(self._request('GET', '/v1/asks', query={'limit': 500}))
-                asks_by_sid = {}
-                for ask in raw_asks:
-                    if not isinstance(ask, Mapping):
-                        continue
-                    if str(ask.get('state') or 'open').strip().lower() not in ('open', 'needs_context'):
-                        continue
-                    card_obj = ask.get('card') if isinstance(ask.get('card'), Mapping) else {}
-                    owner_sid = str(ask.get('session_id') or card_obj.get('owning_session_id') or '').strip()
-                    if owner_sid:
-                        asks_by_sid.setdefault(owner_sid, []).append(dict(ask))
-                asks_exhaustive = len(raw_asks) < 500
-            except AuroraAsksError as exc:
-                if exc.status not in (404, 405, 501):
-                    raise
-
         result: dict[str, list[dict[str, Any]]] = {}
         for session_id, lineage_ids in lineages.items():
             ids = list(dict.fromkeys([str(session_id), *(str(x) for x in (lineage_ids or ()) if x)]))
-            seen: set[str] = set()
-            collected: list[dict[str, Any]] = []
-            if snapshot_ok and session_id in by_sid:
-                for member_id in ids:
-                    entry = by_sid.get(member_id)
-                    if entry is None:
-                        continue
-                    asks, _, cards_by_id = _extract_asks_from_state(entry, member_id)
-                    for ask in asks:
-                        self._append_unique_request(
-                            collected,
-                            seen,
-                            to_panel_request(
-                                ask,
-                                session_id=member_id,
-                                card=cards_by_id.get(str(ask.get('card_id') or '')),
-                                profile=profile,
-                                gateway=gateway,
-                            ),
-                        )
-                result[session_id] = collected
-            elif asks_by_sid is not None and asks_exhaustive:
+            if asks_by_sid is not None and asks_exhaustive:
+                seen: set[str] = set()
+                collected: list[dict[str, Any]] = []
                 for member_id in ids:
                     for ask in asks_by_sid.get(member_id, ()):
                         card_obj = ask.get('card') if isinstance(ask.get('card'), Mapping) else None

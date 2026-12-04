@@ -332,10 +332,11 @@ def test_direct_aurora_asks_read_and_reduce_model(fake_cp, tmp_path):
         for entry in fake_cp.requests_log
     )
 
-    # Batch decision_inputs_many hits /v1/state once.
+    # Batch decision_inputs_many hits /v1/asks once (never the heavy /v1/state snapshot).
     many = readers.decision_inputs_many({sid: [sid]})
     assert len(many[sid]['requests']) == 2
-    assert any(entry['method'] == 'GET' and entry['path'] == '/v1/state' for entry in fake_cp.requests_log)
+    assert any(entry['method'] == 'GET' and entry['path'] == '/v1/asks' for entry in fake_cp.requests_log)
+    assert not any(entry['method'] == 'GET' and entry['path'] == '/v1/state' for entry in fake_cp.requests_log)
 
     # Reduce into Desktop panel model: both asks render in needs_you with target='aurora'
     # and lettered options A/B; card-backed ask preserves source='card' and deduplicates with task row.
@@ -959,13 +960,6 @@ def test_aurora_asks_export_env_and_panel_requests_many_no_n_plus_one(tmp_path, 
 
     def fake_request(method, path, *, query=None, body=None):
         calls.append((method, path, query))
-        if path == '/v1/state':
-            assert query == {'include_archived': False, 'limit': 500}
-            return {
-                'sessions': [
-                    {'identity': {'id': 's1'}, 'asks': [], 'cards': []},
-                ],
-            }
         if path == '/v1/asks':
             assert query == {'limit': 500}
             return {
@@ -979,7 +973,7 @@ def test_aurora_asks_export_env_and_panel_requests_many_no_n_plus_one(tmp_path, 
                     },
                 ],
             }
-        raise AssertionError(f'unexpected N+1 call: {method} {path}')
+        raise AssertionError(f'unexpected call: {method} {path}')
 
     monkeypatch.setattr(client, '_request', fake_request)
     res = client.panel_requests_many({
@@ -991,7 +985,6 @@ def test_aurora_asks_export_env_and_panel_requests_many_no_n_plus_one(tmp_path, 
     assert len(res['s201']) == 1 and res['s201'][0]['ask_id'] == 'ask_201'
     assert res['s202'] == []
     assert calls == [
-        ('GET', '/v1/state', {'include_archived': False, 'limit': 500}),
         ('GET', '/v1/asks', {'limit': 500}),
     ]
 
@@ -1002,8 +995,6 @@ def test_panel_requests_many_truncated_asks_falls_back(monkeypatch):
     fallback_calls = []
 
     def fake_request(method, path, *, query=None, body=None):
-        if path == '/v1/state':
-            return {'sessions': []}
         if path == '/v1/asks':
             return {
                 'asks': [
