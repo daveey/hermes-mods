@@ -656,3 +656,96 @@ def test_inline_discussion_session_lazy_seed_resume_and_cli_decide(inbox_env, mo
     assert len(capped["messages"]) == 40
     assert capped["assistant_count"] == 26
     assert capped["last_assistant_id"] is not None
+
+
+def test_normalize_attention_ask_and_get_items_canonical_fields(inbox_env, monkeypatch):
+    """Canonical Python ask normalization strips working-session footers & boilerplate, splits Tried:, and guarantees recommendations."""
+    raw_open_decision = {
+        "card_id": "t_clean_1",
+        "ask_kind": "decision",
+        "lane": "acme-api",
+        "title": "Restore safe dashboard promotion blocked by fleet_sanity 404",
+        "question": "Owning-session repo coordination required, decide PR5101 supersession.",
+        "why_human": "Hold (human_decision) requires human action.",
+        "choices": [],
+        "recommendation": {
+            "choice_id": None,
+            "label": "Restore safe dashboard promotion blocked by fleet_sanity 404",
+            "why": "Required human step to unblock waiting work.",
+            "action": "answer",
+        },
+        "scope": {
+            "markdown": "Owning-session repo coordination required, decide **PR5101** supersession.\n\n**Working session**\n`card_sess_t_clean_1`",
+        },
+        "peek_messages": [
+            {"role": "assistant", "content": "Verified PR #5107 restored lanes; PR #5101 still needs coordination."}
+        ],
+    }
+    norm1 = api_mod.normalize_attention_ask(raw_open_decision)
+    assert norm1["attention_normalized"] is True
+    assert norm1["category"] == "decisions"
+    assert norm1["archetype_label"] == "Card Hold"
+    assert norm1["origin"] == "acme-api · t_clean_1"
+    assert "**Working session**" not in norm1["situation"]
+    assert "**PR5101**" not in norm1["situation"]
+    assert "Verified PR #5107 restored lanes" in norm1["tried"]
+    assert norm1["recommendation"]["action"] == "open_nuance"
+    assert norm1["recommendation"]["label"] == "Reply with guidance"
+    assert "requires human action" not in norm1["recommendation"]["why"].lower()
+
+    raw_handson = {
+        "ask_id": "ask-auth-1",
+        "card_id": "c_auth_1",
+        "session_id": "sess-auth-1",
+        "ask_kind": "physical_step",
+        "hold_kind": "auth_revoked",
+        "lane": "acme-cli",
+        "unblocks_count": 3,
+        "title": "Re-authenticate Acme CLI",
+        "why_human": "Tried: Checked cached OAuth token; received HTTP 401.\nInteractive browser SSO login is required.",
+        "context": {
+            "command": "acme auth login",
+            "steps": [
+                "1. Run acme auth login in Terminal.",
+                "2. Approve the browser prompt and click Done.",
+            ],
+        },
+    }
+    norm2 = api_mod.normalize_attention_ask(raw_handson)
+    assert norm2["category"] == "handson"
+    assert norm2["archetype_label"] == "Auth / Credential"
+    assert norm2["impact"] == "Unblocks 3 cards"
+    assert norm2["command"] == "acme auth login"
+    assert norm2["tried"] == "Checked cached OAuth token; received HTTP 401."
+    assert norm2["step_list"] == [
+        "Run acme auth login in Terminal.",
+        "Approve the browser prompt and click Done.",
+    ]
+    assert norm2["recommendation"]["action"] == "release"
+    assert norm2["recommendation"]["label"] == "Mark step done & unblock"
+    assert "Interactive browser SSO login" in norm2["recommendation"]["why"]
+
+    # Verify GET /items returns canonicalized asks when Aurora asks are enabled
+    class StubAsks:
+        @staticmethod
+        def is_configured(home=None):
+            return True
+
+        @staticmethod
+        def list_open_asks(profile="default", home=None):
+            return [raw_open_decision, raw_handson]
+
+    monkeypatch.setenv("HERMES_INBOX_ENABLE_AURORA_IN_TESTS", "1")
+    monkeypatch.setattr(api_mod, "_store", lambda: store_mod)
+    monkeypatch.setattr(api_mod, "_aurora_asks", lambda: StubAsks)
+    app = FastAPI()
+    app.include_router(api_mod.router)
+    client = TestClient(app)
+    resp = client.get("/items")
+    assert resp.status_code == 200
+    asks_out = resp.json()["asks"]
+    assert len(asks_out) == 2
+    assert all(a.get("attention_normalized") is True for a in asks_out)
+    assert asks_out[0]["recommendation"]["action"] == "open_nuance"
+    assert asks_out[1]["category"] == "handson"
+

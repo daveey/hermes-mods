@@ -120,7 +120,7 @@ def test_guard_catches_the_chat_closeout_shape(store, tmp_path):
         _replay(store, caller)
 
 
-def test_chat_closeout_is_refused_as_agent_fixable(store):
-    """Even with a 'Do it', a chat-closeout post is agent-fixable board state: refused with the Kanban hint."""
+def test_kanban_dispatcher_is_refused_as_agent_fixable(store):
+    """Even with a 'Do it', a kanban-dispatcher post is agent-fixable board state: refused with the Kanban hint."""
     with pytest.raises(store.AgentFixablePost, match="Kanban"):
-        store.Inbox().post("stuck chat", "b", "open the chat", key="k", poster="chat-closeout")
+        store.Inbox().post("stuck card", "b", "open the card", key="k", poster="kanban-dispatcher")

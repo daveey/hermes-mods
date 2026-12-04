@@ -1,4 +1,5 @@
-// node --test: Auto-Vetter Titlebar Chip, History Panel, Spot-Check Feedback, and Per-Card Vetting Badge.
+// node --test: Standalone Auto-Vetter plugin (`desktop-plugins/vetter/plugin.js`) —
+// Titlebar Chip, History Panel, Spot-Check Feedback, Cross-Plugin Recall Refresh, and `/api/plugins/inbox/vetting/*` routing.
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { register } from 'node:module'
@@ -8,12 +9,7 @@ export async function resolve(spec, ctx, next) {
   if (spec === '@hermes/plugin-sdk') return { url: 'data:text/javascript,' + encodeURIComponent(
     'export const host = globalThis.__host = { state: {} };' +
     'export const atom = v => { let x = v; return { get: () => x, set: n => { x = n } } };' +
-    'export const COMPOSER_AREAS = { top: "composer.top" }; export const SIDEBAR_SECTIONS_AREA = "sidebar.sections";' +
-    'export const ROUTES_AREA = "routes"; export const SIDEBAR_NAV_AREA = "sidebar.nav";' +
-    'export const PALETTE_AREA = "palette"; export const KEYBINDS_AREA = "keybinds";' +
-    'export const TRANSCRIPT_DIRECTIVE_AREA = "transcript.directives";' +
-    'export const SidebarSection = props => ({ type: "SidebarSection", props });' +
-    'export const SidebarSectionRow = props => ({ type: "SidebarSectionRow", props });' +
+    'export const PALETTE_AREA = "palette";' +
     'export const Popover = props => ({ type: "Popover", props });' +
     'export const PopoverTrigger = props => ({ type: "PopoverTrigger", props });' +
     'export const PopoverContent = props => ({ type: "PopoverContent", props });' +
@@ -114,7 +110,7 @@ const SAMPLE_RUNS = [
   {
     run_id: 'run-2',
     card_id: 'c_102',
-    card_title: 'Rotate prod Stripe key',
+    card_title: 'Rotate prod billing key',
     lane: 'billing',
     owning_session_id: 'local-def',
     pass_number: 1,
@@ -122,7 +118,7 @@ const SAMPLE_RUNS = [
     outcome: 'escalated',
     escalation_category: 'spend_approval',
     rationale: 'Production credential rotation requires explicit human approval.',
-    original_question: 'Approve rotating live Stripe key now?',
+    original_question: 'Approve rotating live billing key now?',
     context_sources: ['policy:secrets'],
     input_tokens: 3100,
     output_tokens: 500,
@@ -139,13 +135,12 @@ const SAMPLE_RUNS = [
 function makeCtx(routes = {}) {
   const calls = []
   host.state = {
-    gateways: { get: () => [{ id: 'local', kind: 'local' }] },
-    focusedStoredSessionId: { get: () => null, listen: () => () => {} }
+    gateways: { get: () => [{ id: 'local', kind: 'local' }] }
   }
   host.activeConnectionId = () => 'local'
   const ctx = {
     calls,
-    storage: { get: (k, d) => d, set() {} },
+    storage: { get: (_k, d) => d, set() {} },
     setInterval() {},
     onDispose() {},
     register() {},
@@ -156,13 +151,16 @@ function makeCtx(routes = {}) {
           return typeof handler === 'function' ? handler(path, opts) : handler
         }
       }
-      return { items: [], asks: [], social_sessions: [] }
+      return {}
     }
   }
   return ctx
 }
 
 test('pure helpers: rate, health, queue, tooltip, outcome, and downstream badges', () => {
+  assert.equal(m.default.id, 'vetter')
+  assert.equal(m.default.name, 'Auto-Vetter')
+
   assert.equal(m.formatVetRate(null), '— vet/m')
   assert.equal(m.formatVetRate({ auto_resolved_per_min: 0 }), '0 vet/m')
   assert.equal(m.formatVetRate(SAMPLE_SUMMARY), '0.42 vet/m')
@@ -194,17 +192,15 @@ test('pure helpers: rate, health, queue, tooltip, outcome, and downstream badges
   assert.deepEqual(m.vettingDownstreamMeta({ downstream_status: 're_blocked' }), { label: '→ Re-blocked', tone: 'amber' })
 })
 
-test('VetterTitlebarChip renders sparkline, rate, optional queue badge, health dot, and tooltip; registers in titleBar.tools.right', async () => {
+test('VetterTitlebarChip renders sparkline, rate, optional queue badge, health dot, and tooltip; registers titlebar + inbox.showVetter palette', async () => {
   const ctx = makeCtx({ '/vetting/summary': SAMPLE_SUMMARY })
   const store = m.createStore(ctx)
 
-  // Loading / empty state -> "— vet/m", no queue badge
   let tree = render(m.VetterTitlebarChip({ store, placement: 'titlebar' }))
   assert.equal(text(slot(tree, 'vetter-rate')[0]), '— vet/m')
   assert.equal(slot(tree, 'vetter-queue').length, 0)
   assert.equal(slot(tree, 'vetter-spark').length, 1)
 
-  // Loaded state -> "0.42 vet/m", "· 2q", green health dot, rich tooltip
   await store.fetchVettingSummary('6h')
   tree = render(m.VetterTitlebarChip({ store, placement: 'titlebar' }))
   assert.equal(text(slot(tree, 'vetter-rate')[0]), '0.42 vet/m')
@@ -212,7 +208,6 @@ test('VetterTitlebarChip renders sparkline, rate, optional queue badge, health d
   assert.equal(slot(tree, 'vetter-health-dot')[0].props['data-health'], 'healthy')
   assert.match(slot(tree, 'vetter-titlebar-chip')[0].props.title, /Deflection: 80%/)
 
-  // Registration check
   const regs = []
   m.default.register({
     ...ctx,
@@ -224,12 +219,13 @@ test('VetterTitlebarChip renders sparkline, rate, optional queue badge, health d
   assert.equal(tbReg.order, 45)
   assert.equal(tbReg.data.id, 'vetter')
   const palReg = regs.find(r => r.id === 'show-vetter')
-  assert.ok(palReg, 'registers command palette entry')
+  assert.ok(palReg, 'registers backwards-compatible inbox.showVetter command palette entry')
   assert.equal(palReg.area, 'palette')
+  assert.equal(palReg.data.id, 'inbox.showVetter')
   store.dispose()
 })
 
-test('VetterHistoryPanel: range selector, 5-metric health strip, filter pills, expand details, and Agree/Disagree spot-check', async () => {
+test('VetterHistoryPanel: range selector, 5-metric health strip, filter pills, expand details, Agree/Disagree spot-check, and cross-plugin Inbox recall refresh', async () => {
   const ctx = makeCtx({
     '/vetting/summary': SAMPLE_SUMMARY,
     '/vetting/history': { items: SAMPLE_RUNS },
@@ -288,77 +284,117 @@ test('VetterHistoryPanel: range selector, 5-metric health strip, filter pills, e
   tree = render(m.VetterHistoryPanel({ store }))
   assert.match(text(slot(tree, 'vetter-history-row')[0]), /👍 Agreed/)
 
-  // 7. 👎 Disagree opens inline form with note + Recall checkbox + Submit -> updates row + refreshes inbox
-  const itemsCallsBefore = ctx.calls.filter(([p]) => p === '/items').length
-  store.openVettingDisagree('run-2')
-  tree = render(m.VetterHistoryPanel({ store }))
-  assert.equal(slot(tree, 'vetter-disagree-form').length, 1)
-  store.updateVettingDisagree({ note: 'Should have checked staging first', recall_to_inbox: true })
-  await store.submitVettingFeedback('run-2', {
-    verdict: 'disagree',
-    note: 'Should have checked staging first',
-    recall_to_inbox: true
-  })
-  const disagreeCall = ctx.calls.find(([p, o]) => p === '/vetting/run-2/feedback' && o.method === 'POST')
-  assert.ok(disagreeCall)
-  assert.equal(disagreeCall[1].body.verdict, 'disagree')
-  assert.equal(disagreeCall[1].body.note, 'Should have checked staging first')
-  assert.equal(disagreeCall[1].body.recall_to_inbox, true)
-  tree = render(m.VetterHistoryPanel({ store }))
-  assert.match(text(slot(tree, 'vetter-history-row')[1]), /👎 Disagreed/)
-  assert.match(text(slot(tree, 'vetter-history-row')[1]), /Should have checked staging first/)
-  assert.match(text(slot(tree, 'vetter-history-row')[1]), /Recalled to Inbox/)
-  assert.ok(ctx.calls.filter(([p]) => p === '/items').length > itemsCallsBefore, 'recall_to_inbox refreshes inbox')
-  store.dispose()
+  // 7. 👎 Disagree + recall_to_inbox calls window.__inbox.refresh() AND dispatches hermes-inbox-refresh
+  let inboxRefreshCalls = 0
+  const dispatchedEvents = []
+  const prevWin = globalThis.window
+  globalThis.window = {
+    __inbox: { refresh: () => { inboxRefreshCalls++ } },
+    Event: class FakeEvent { constructor(type) { this.type = type } },
+    dispatchEvent: ev => dispatchedEvents.push(ev)
+  }
+  try {
+    store.openVettingDisagree('run-2')
+    tree = render(m.VetterHistoryPanel({ store }))
+    assert.equal(slot(tree, 'vetter-disagree-form').length, 1)
+    store.updateVettingDisagree({ note: 'Should have checked staging first', recall_to_inbox: true })
+    await store.submitVettingFeedback('run-2', {
+      verdict: 'disagree',
+      note: 'Should have checked staging first',
+      recall_to_inbox: true
+    })
+    const disagreeCall = ctx.calls.find(([p, o]) => p === '/vetting/run-2/feedback' && o.method === 'POST')
+    assert.ok(disagreeCall)
+    assert.equal(disagreeCall[1].body.verdict, 'disagree')
+    assert.equal(disagreeCall[1].body.note, 'Should have checked staging first')
+    assert.equal(disagreeCall[1].body.recall_to_inbox, true)
+    tree = render(m.VetterHistoryPanel({ store }))
+    assert.match(text(slot(tree, 'vetter-history-row')[1]), /👎 Disagreed/)
+    assert.match(text(slot(tree, 'vetter-history-row')[1]), /Should have checked staging first/)
+    assert.match(text(slot(tree, 'vetter-history-row')[1]), /Recalled to Inbox/)
+    assert.equal(inboxRefreshCalls, 1, 'calls window.__inbox.refresh() on recall')
+    assert.equal(dispatchedEvents.length, 1)
+    assert.equal(dispatchedEvents[0].type, m.INBOX_REFRESH_EVENT)
+    assert.equal(dispatchedEvents[0].__alreadyRefreshed, true)
+  } finally {
+    globalThis.window = prevWin
+    store.dispose()
+  }
 })
 
-test('Per-card Vetting Badge in AttentionCardDetail renders inline context and expandable rationale, or fetches by card_id', async () => {
-  const ctx = makeCtx({
-    '/vetting/history': { items: [SAMPLE_RUNS[1]] }
-  })
-  const store = m.createStore(ctx)
-
-  // Case A: ask with inline context vetting metadata
-  const askWithContext = {
-    ask_id: 'ask-vet-1',
-    card_id: 'c_102',
-    session_id: 'local-def',
-    title: 'Rotate prod Stripe key',
-    question: 'Approve rotating live Stripe key now?',
-    context: {
-      vetting_passes: 2,
-      vetted_by: 'auto-vetter',
-      escalation_category: 'spend_approval',
-      why_agent_could_not_decide: 'Production credential rotation exceeds autonomous authority.'
+test('inboxVettingRest routes to /api/plugins/inbox/* via window.hermesDesktop.api with active connectionId, and VetterHistoryPanel opts into selectable text + Mod+A', async () => {
+  const apiCalls = []
+  const prevWin = globalThis.window
+  const prevDoc = globalThis.document
+  const selectedNodes = []
+  try {
+    host.activeConnectionId = () => 'acme-remote'
+    globalThis.window = {
+      hermesDesktop: {
+        api: async req => {
+          apiCalls.push(req)
+          return SAMPLE_SUMMARY
+        }
+      },
+      getSelection: () => ({
+        removeAllRanges() {},
+        addRange(r) { selectedNodes.push(r.node) }
+      })
     }
-  }
-  const [entry] = m.buildAttentionItems({ asks: [askWithContext] })
-  let tree = render(m.AttentionCardDetail({ store, entry }))
-  const badge = slot(tree, 'card-vetting-badge')
-  assert.equal(badge.length, 1)
-  assert.equal(text(slot(tree, 'card-vetting-passes')[0]), 'Auto-vetted 2×')
-  assert.equal(text(slot(tree, 'card-vetting-category')[0]), 'spend approval')
-  assert.equal(slot(tree, 'card-vetting-rationale').length, 0)
+    globalThis.document = {
+      head: { children: [], querySelector: () => null, appendChild(el) { this.children.push(el) } },
+      createElement: tag => ({ tag, dataset: {}, setAttribute(k, v) { this[k] = v }, remove() {} }),
+      createRange: () => ({ node: null, selectNodeContents(n) { this.node = n } })
+    }
 
-  // Toggle rationale open
-  action(tree, 'toggle-card-vetting-rationale')[0].props.onClick()
-  tree = render(m.AttentionCardDetail({ store, entry }))
-  assert.equal(slot(tree, 'card-vetting-rationale').length, 1)
-  assert.match(text(slot(tree, 'card-vetting-rationale')[0]), /Production credential rotation exceeds autonomous authority\./)
+    const store = m.createStore({})
+    await store.fetchVettingSummary('1h')
+    assert.equal(apiCalls.length, 1)
+    assert.equal(apiCalls[0].path, '/api/plugins/inbox/vetting/summary?range=1h')
+    assert.equal(apiCalls[0].connectionId, 'acme-remote')
+    assert.equal('profile' in apiCalls[0], false)
 
-  // Case B: ask without inline context -> fetched via /vetting/history?card_id=c_102
-  const askNoContext = {
-    ask_id: 'ask-vet-2',
-    card_id: 'c_102',
-    session_id: 'local-def',
-    title: 'Rotate prod Stripe key'
+    // Explicit 'local' connectionId must be preserved (not stripped) + non-default active profile forwarded
+    host.activeConnectionId = () => 'local'
+    host.state = { ...host.state, profile: { get: () => 'acme-team' } }
+    await store.fetchVettingSummary('6h')
+    assert.equal(apiCalls.length, 2)
+    assert.equal(apiCalls[1].connectionId, 'local')
+    assert.equal(apiCalls[1].profile, 'acme-team')
+
+    // Null activeConnectionId + default profile omits both keys
+    host.activeConnectionId = () => null
+    host.state = { ...host.state, profile: { get: () => 'default' } }
+    await store.fetchVettingSummary('24h')
+    assert.equal(apiCalls.length, 3)
+    assert.equal('connectionId' in apiCalls[2], false)
+    assert.equal('profile' in apiCalls[2], false)
+
+    const styleEl = m.syncVetterStyle(true)
+    assert.match(styleEl.textContent, /\[data-slot="vetter-history-panel"\].*user-select:text/)
+
+    const vetTree = render(m.VetterHistoryPanel({ store }))
+    assert.equal(vetTree.props['data-selectable-text'], 'true')
+    assert.equal(vetTree.props.style.userSelect, 'text')
+
+    const mountEl = { id: 'mount-vetter' }
+    let prevented = false
+    vetTree.props.onKeyDown({
+      key: 'a',
+      metaKey: true,
+      ctrlKey: false,
+      altKey: false,
+      shiftKey: false,
+      defaultPrevented: false,
+      target: { tagName: 'SPAN' },
+      currentTarget: mountEl,
+      preventDefault: () => { prevented = true }
+    })
+    assert.equal(prevented, true)
+    assert.deepEqual(selectedNodes, [mountEl])
+    store.dispose()
+  } finally {
+    globalThis.window = prevWin
+    globalThis.document = prevDoc
   }
-  const [entry2] = m.buildAttentionItems({ asks: [askNoContext] })
-  await store.fetchCardVetting('c_102')
-  assert.ok(ctx.calls.some(([p]) => p === '/vetting/history?card_id=c_102&limit=10'))
-  tree = render(m.AttentionCardDetail({ store, entry: entry2 }))
-  assert.equal(slot(tree, 'card-vetting-badge').length, 1)
-  assert.equal(text(slot(tree, 'card-vetting-passes')[0]), 'Auto-vetted 1×')
-  assert.equal(text(slot(tree, 'card-vetting-category')[0]), 'spend approval')
-  store.dispose()
 })

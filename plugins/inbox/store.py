@@ -219,7 +219,7 @@ def junk_reason(title: str, key: Optional[str]) -> Optional[str]:
 
 
 # Posters that report board state an agent can fix: never the Inbox, always a Kanban comment/card.
-AGENT_FIXABLE_POSTERS = frozenset({"kanban-dispatcher", "chat-closeout"})
+AGENT_FIXABLE_POSTERS = frozenset({"kanban-dispatcher"})
 # A "Do it" that tells an agent to fix a Kanban card and unblock it is not a decision for David.
 _AGENT_FIX_PROMPT = re.compile(r"kanban\s+card\b.*\bfix\b.*\bunblock", re.I | re.S)
 

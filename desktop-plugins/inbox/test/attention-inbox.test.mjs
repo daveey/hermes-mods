@@ -812,20 +812,17 @@ test('signal hygiene: cross-gateway global dedup and clean non-repetitive open a
   releaseHung?.({ items: [] })
   progStore.dispose()
 
-  // Unified Section renders Open Attention Inbox + proposal row actions + hub icons even when asks & socialSessions are empty
+  // Unified Section renders Open Attention Inbox + proposal row actions even when asks & socialSessions are empty
   store.$asks.set([])
   store.$socialSessions.set([])
   store.$items.set([
-    { session_id: 'prop-only-1', key: 'prop-only-1', type: 'proposal', title: 'Proposal only item', unread: true, updated_at: 300 },
-    { session_id: 'hub-prop-1', key: 'hub-prop-1', type: 'proposal', title: 'Hub offline proposal', hub: { gateway: 'mini', version: 1, synced_at: 1 }, updated_at: 290 }
+    { session_id: 'prop-only-1', key: 'prop-only-1', type: 'proposal', title: 'Proposal only item', unread: true, updated_at: 300 }
   ])
   const propSec = render(m.Section({ store }))
   const propOpenRow = all(propSec, n => n.type === 'SidebarSectionRow' && n.props?.label === 'Open Attention Inbox')[0]
   assert.ok(propOpenRow, 'Open Attention Inbox row must render when only proposal items exist')
   const propRow = all(propSec, n => n.type === 'SidebarSectionRow' && n.props?.label === 'Proposal only item')[0]
   assert.ok(propRow && propRow.props?.actions, 'Proposal row still exposes inline RowActions')
-  const hubRow = all(propSec, n => n.type === 'SidebarSectionRow' && n.props?.label === 'Hub offline proposal')[0]
-  assert.equal(hubRow?.props?.icon, 'cloud', 'Hub offline proposal row must keep cloud icon')
 
   // mergeAsks drops malformed empty ask objects lacking identifiers and session_id
   assert.equal(m.mergeAsks([{ gateway: 'hub', profile: 'default', asks: [{}, { ask_id: 'a-valid', title: 'Valid' }] }]).length, 1)
@@ -1208,7 +1205,7 @@ test('weekly drafts batch UI: parses numbered drafts & threads, supports Yes/No/
   wStore.dispose()
 })
 
-test('AttentionCardDetail, SocialCardView, VetterHistoryPanel, Bar, and Editor opt into text selection and scope Mod+A to each surface', async () => {
+test('AttentionCardDetail, SocialCardView, Bar, and Editor opt into text selection and scope Mod+A to each surface', async () => {
   host.activeConnectionId = () => 'local'
   host.state.gateways = { get: () => [{ id: 'local', kind: 'local' }] }
   host.state.focusedStoredSessionId = { get: () => 'prop-sel-1' }
@@ -1263,7 +1260,7 @@ test('AttentionCardDetail, SocialCardView, VetterHistoryPanel, Bar, and Editor o
     assert.equal(col.props.style.overflowWrap, 'anywhere')
   }
 
-  // 2. SocialCardView, VetterHistoryPanel, Bar, and Editor also opt into selectable text
+  // 2. SocialCardView, Bar, and Editor also opt into selectable text
   const socialTree = render(m.SocialCardView({
     item: {
       type: 'x-reply-draft',
@@ -1280,10 +1277,6 @@ test('AttentionCardDetail, SocialCardView, VetterHistoryPanel, Bar, and Editor o
   }))
   assert.equal(socialTree.props['data-selectable-text'], 'true')
   assert.equal(socialTree.props.style.userSelect, 'text')
-
-  const vetTree = render(m.VetterHistoryPanel({ store }))
-  assert.equal(vetTree.props['data-selectable-text'], 'true')
-  assert.equal(vetTree.props.style.userSelect, 'text')
 
   const barTree = render(m.Bar({ store }))
   assert.equal(barTree.props['data-selectable-text'], 'true')
@@ -1304,7 +1297,7 @@ test('AttentionCardDetail, SocialCardView, VetterHistoryPanel, Bar, and Editor o
   assert.equal(editorTree.props['data-selectable-text'], 'true')
   assert.equal(editorTree.props.style.userSelect, 'text')
 
-  // 3. Injected style sheet covers selectable slots while keeping buttons/kbd non-selectable
+  // 3. Injected style sheet covers selectable slots (including attention-discuss) while keeping buttons/kbd non-selectable
   const fakeHead = { children: [], querySelector: () => null, appendChild(el) { this.children.push(el) } }
   const prevDoc = globalThis.document
   const prevWin = globalThis.window
@@ -1325,9 +1318,10 @@ test('AttentionCardDetail, SocialCardView, VetterHistoryPanel, Bar, and Editor o
         addRange(r) { selectedNodes.push(r.node) }
       })
     }
-    const styleEl = m.syncVetterStyle(true)
-    assert.match(styleEl.textContent, /\[data-slot="attention-card-detail"\].*user-select:text/)
+    const styleEl = m.syncInboxSelectionStyle(true)
+    assert.match(styleEl.textContent, /\[data-slot="attention-card-detail"\].*\[data-slot="attention-discuss"\].*user-select:text/)
     assert.match(styleEl.textContent, /\[data-slot="attention-card-detail"\] button:not\(\[data-slot="social-option"\]\).*user-select:none/)
+    assert.equal(m.syncInboxSelectionStyle(false), null)
 
     // 4. Mod+A on non-editable page target selects only the Attention Inbox stage card
     let prevented = false
@@ -1347,11 +1341,10 @@ test('AttentionCardDetail, SocialCardView, VetterHistoryPanel, Bar, and Editor o
     assert.equal(prevented, true, 'Mod+A prevents global window select-all when Attention Inbox handles it')
     assert.deepEqual(selectedNodes, [stageCardNode])
 
-    // 5. Independently mounted surfaces (Bar, SocialCardView, VetterHistoryPanel, Editor) also scope Mod+A to themselves
+    // 5. Independently mounted surfaces (Bar, SocialCardView, Editor) also scope Mod+A to themselves
     for (const [label, surfaceNode] of [
       ['bar', barTree],
       ['social', socialTree],
-      ['vetter', vetTree],
       ['editor', editorTree]
     ]) {
       const mountEl = { id: `mount-${label}` }
@@ -1373,7 +1366,7 @@ test('AttentionCardDetail, SocialCardView, VetterHistoryPanel, Bar, and Editor o
 
     // Mod+A inside an <input> must NOT be hijacked by page or surface handlers
     const countBefore = selectedNodes.length
-    for (const tree of [pageTree, barTree, vetTree, editorTree]) {
+    for (const tree of [pageTree, barTree, editorTree]) {
       let inputPrevented = false
       tree.props.onKeyDown({
         key: 'a',
@@ -1394,6 +1387,75 @@ test('AttentionCardDetail, SocialCardView, VetterHistoryPanel, Bar, and Editor o
     globalThis.window = prevWin
     store.dispose()
   }
+})
+
+test('Per-card Vetting Badge in AttentionCardDetail renders inline context and expandable rationale, or fetches by card_id', async () => {
+  const calls = []
+  host.activeConnectionId = () => 'local'
+  host.state.gateways = { get: () => [{ id: 'local', kind: 'local' }] }
+  const store = m.createStore({
+    rest: async (path, opts = {}) => {
+      calls.push([path, opts])
+      if (path.startsWith('/vetting/history')) {
+        return {
+          items: [
+            {
+              run_id: 'run-2',
+              card_id: 'c_102',
+              pass_number: 1,
+              vetted_by: 'auto-vetter',
+              escalation_category: 'spend_approval',
+              rationale: 'Production credential rotation requires explicit human approval.'
+            }
+          ]
+        }
+      }
+      return { items: [], asks: [], social_sessions: [] }
+    }
+  })
+
+  // Case A: ask with inline context vetting metadata
+  const askWithContext = {
+    ask_id: 'ask-vet-1',
+    card_id: 'c_102',
+    session_id: 'local-def',
+    title: 'Rotate prod billing key',
+    question: 'Approve rotating live billing key now?',
+    context: {
+      vetting_passes: 2,
+      vetted_by: 'auto-vetter',
+      escalation_category: 'spend_approval',
+      why_agent_could_not_decide: 'Production credential rotation exceeds autonomous authority.'
+    }
+  }
+  const [entry] = m.buildAttentionItems({ asks: [askWithContext] })
+  let tree = render(m.AttentionCardDetail({ store, entry }))
+  assert.equal(slot(tree, 'card-vetting-badge').length, 1)
+  assert.equal(text(slot(tree, 'card-vetting-passes')[0]), 'Auto-vetted 2×')
+  assert.equal(text(slot(tree, 'card-vetting-category')[0]), 'spend approval')
+  assert.equal(slot(tree, 'card-vetting-rationale').length, 0)
+
+  // Toggle rationale open
+  all(tree, n => n.props && n.props['data-action'] === 'toggle-card-vetting-rationale')[0].props.onClick()
+  tree = render(m.AttentionCardDetail({ store, entry }))
+  assert.equal(slot(tree, 'card-vetting-rationale').length, 1)
+  assert.match(text(slot(tree, 'card-vetting-rationale')[0]), /Production credential rotation exceeds autonomous authority\./)
+
+  // Case B: ask without inline context -> fetched via /vetting/history?card_id=c_102
+  const askNoContext = {
+    ask_id: 'ask-vet-2',
+    card_id: 'c_102',
+    session_id: 'local-def',
+    title: 'Rotate prod billing key'
+  }
+  const [entry2] = m.buildAttentionItems({ asks: [askNoContext] })
+  await store.fetchCardVetting('c_102')
+  assert.ok(calls.some(([p]) => p === '/vetting/history?card_id=c_102&limit=10'))
+  tree = render(m.AttentionCardDetail({ store, entry: entry2 }))
+  assert.equal(slot(tree, 'card-vetting-badge').length, 1)
+  assert.equal(text(slot(tree, 'card-vetting-passes')[0]), 'Auto-vetted 1×')
+  assert.equal(text(slot(tree, 'card-vetting-category')[0]), 'spend approval')
+  store.dispose()
 })
 
 test('Inline Discussion Session: lazy hidden session creation, live streaming + tool status, Stop interrupt, and resolved-in-place hold', async () => {
@@ -1448,7 +1510,6 @@ test('Inline Discussion Session: lazy hidden session creation, live streaming + 
 
   const store = m.createStore({
     storage: { get: (_k, f) => f, set() {} },
-    hubRest: async () => null,
     discussPollMs: 5000,
     rest: async (path, opts = {}) => {
       restCalls.push({ path, method: opts.method || 'GET', body: opts.body })
@@ -1619,7 +1680,6 @@ test('Inline Discussion vet guards: pre-submit Stop cancellation, failed interru
 
   const store = m.createStore({
     storage: { get: (_k, f) => f, set() {} },
-    hubRest: async () => null,
     discussPollMs: 25,
     rest: async (path, opts = {}) => {
       if (path === '/items') {
@@ -2072,4 +2132,86 @@ test('long decision choices render full-width numbered option cards with compact
   assert.equal(text(resolvedCta1), 'Choose')
 
   store.dispose()
+})
+
+test('server-normalized asks (attention_normalized: true) and hermes-inbox-refresh cross-plugin event', async () => {
+  const [entry] = m.buildAttentionItems({
+    asks: [
+      {
+        attention_normalized: true,
+        ask_id: 'ask-srv-1',
+        card_id: 'c_srv_1',
+        session_id: 'sess-srv-1',
+        gateway: 'local',
+        category: 'handson',
+        archetype_label: 'Auth / Credential',
+        origin: 'acme-api · c_srv_1',
+        impact: 'Unblocks 2 cards',
+        unblocks_count: 2,
+        title: 'Re-authenticate Acme CLI',
+        question: 'Run acme auth login.',
+        choices: [],
+        recommendation: {
+          id: 'release',
+          choice_id: null,
+          action: 'release',
+          label: 'Mark step done & unblock',
+          why: 'Re-auth restores CLI token.'
+        },
+        command: 'acme auth login',
+        step_instructions: '1. Run acme auth login\n2. Click Done',
+        step_list: ['Run acme auth login', 'Click Done'],
+        action_question: '',
+        situation: 'Token expired.',
+        tried: 'Verified 401 from API.',
+        if_skipped: 'Card remains parked waiting on your input.',
+        created_at: 500
+      }
+    ]
+  })
+  assert.equal(entry.category, 'handson')
+  assert.equal(entry.archetypeLabel, 'Auth / Credential')
+  assert.equal(entry.origin, 'acme-api · c_srv_1')
+  assert.equal(entry.unblocksCount, 2)
+  assert.equal(entry.command, 'acme auth login')
+  assert.deepEqual(entry.stepList, ['Run acme auth login', 'Click Done'])
+  assert.equal(entry.recommended.action, 'release')
+  assert.equal(entry.recommended.why, 'Re-auth restores CLI token.')
+
+  const listeners = new Map()
+  const disposers = []
+  let refreshes = 0
+  const prevWin = globalThis.window
+  globalThis.window = {
+    addEventListener: (ev, fn) => listeners.set(ev, fn),
+    removeEventListener: ev => listeners.delete(ev)
+  }
+  try {
+    host.activeConnectionId = () => 'local'
+    host.state.gateways = { get: () => [{ id: 'local', kind: 'local' }] }
+    host.state.focusedStoredSessionId = { get: () => null, listen: () => () => {} }
+    m.default.register({
+      storage: { get: (_k, f) => f, set() {} },
+      rest: async path => {
+        if (path === '/items') refreshes++
+        return { items: [], asks: [], asks_ok: true, social_sessions: [] }
+      },
+      setInterval() {},
+      register() {},
+      onDispose: fn => disposers.push(fn)
+    })
+    await sleep(10)
+    const before = refreshes
+    const refreshHandler = listeners.get(m.INBOX_REFRESH_EVENT)
+    assert.equal(typeof refreshHandler, 'function')
+    refreshHandler({ __alreadyRefreshed: true })
+    await sleep(10)
+    assert.equal(refreshes, before, '__alreadyRefreshed skips duplicate refresh')
+    refreshHandler({})
+    await sleep(10)
+    assert.equal(refreshes, before + 1, 'standalone hermes-inbox-refresh triggers store.refresh()')
+  } finally {
+    disposers.forEach(fn => fn())
+    globalThis.window = prevWin
+  }
 })

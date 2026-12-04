@@ -98,7 +98,6 @@ test('register: subscribes to the push, polls every 5 min only while visible, re
     let reads = 0
     m.default.register({
       storage: { get: (k, f) => f, set() {} },
-      hubRest: async () => null,
       rest: async () => { reads++; return { items: [], feed: 'f' } },
       setInterval: (fn, ms) => intervals.push({ fn, ms }),
       onEvent: (name, fn) => { subs.push(name); return () => subs.splice(subs.indexOf(name), 1) },
@@ -106,7 +105,7 @@ test('register: subscribes to the push, polls every 5 min only while visible, re
       onDispose: fn => disposers.push(fn)
     })
     await sleep(10)
-    assert.deepEqual(subs, [m.CHANGED_EVENT])
+    assert.deepEqual(subs, [m.CHANGED_EVENT, m.SESSION_PANEL_CHANGED_EVENT, '*'])
     assert.deepEqual(intervals.map(i => i.ms), [5 * 60_000])
     const base = reads
     doc.hidden = true
@@ -122,19 +121,16 @@ test('register: subscribes to the push, polls every 5 min only while visible, re
   } finally { delete globalThis.document }
 })
 
-test('refreshGateway replaces only that connection: other connections and hub replica rows stay', async () => {
+test('refreshGateway replaces only that connection while preserving other connections', async () => {
   globalThis.document = fakeDocument()
   try {
-    const { ctx, store, items } = setup()
-    ctx.hubGatewayName = id => ({ local: 'mbp', mini: 'mini' })[id] || ''
-    ctx.hubRest = async () => ({ gateway: 'mbp', items: [{ gateway: 'nous', session_id: 'h1', state: 'open', key: 'k', version: 1, synced_at: 1 }] })
+    const { store, items } = setup()
     await store.refresh()
     const key = () => store.$items.get().map(i => `${i.gateway}:${i.session_id}`).sort()
-    assert.deepEqual(key(), ['hub:nous:h1', 'local:a', 'mini:b'])
+    assert.deepEqual(key(), ['local:a', 'mini:b'])
     items.local = [{ session_id: 'a2', updated_at: 5 }]
     await store.refreshGateway('local')
-    assert.deepEqual(key(), ['hub:nous:h1', 'local:a2', 'mini:b'])
-    assert.ok(store.$items.get().find(i => i.session_id === 'h1').hub, 'the replica row keeps its hub marker')
+    assert.deepEqual(key(), ['local:a2', 'mini:b'])
   } finally { delete globalThis.document }
 })
 

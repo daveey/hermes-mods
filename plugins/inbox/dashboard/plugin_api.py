@@ -40,6 +40,7 @@ import contextvars
 import importlib.util
 import logging
 import os
+import re
 import socket
 import sys
 import threading
@@ -173,6 +174,476 @@ def _all_items() -> list:
     return out
 
 
+_WORKING_SESSION_FOOTER_RE = re.compile(r"\n{1,3}\*\*Working session\*\*\s*\n\s*`?[a-zA-Z0-9_:-]+`?\s*$", re.I)
+_BOILERPLATE_ASK_RE = re.compile(
+    r"^(?:hold \([^)]+\) requires human action|required human step to unblock waiting work|"
+    r"recommended (?:default )?(?:option|action) to unblock waiting work|"
+    r"recommended action proposed by hermes|worker validated preconditions before escalating to you|"
+    r"circuit\s+breaker\s+tripped\b[\s\S]*?(?:only\s+you\s+can|review\s+(?:prior\s+runs|thread|card\s+state)|approve\s+a\s+(?:budget|token))\b[\s\S]*|"
+    r"only\s+(?:you|a\s+human(?:\s+actor)?|david|the\s+owner)\s+can\s+(?:(?:extend|raise|bump)\s+(?:caps|max_runs|max_comments|budget|tokens)|clear\s+(?:a\s+)?[^\n]*?(?:circuit[- ]breaker|hold)|override\s+caps)[^\n]*|"
+    r"card\s+(?:exhausted\s+automatic\s+retries|reached\s+max\s+(?:runs|comments|budget|tokens))[^\n]*|"
+    r"deadline\s+elapsed\s+\d+/\d+\s+consecutive\s+times[^\n]*)\.?$",
+    re.I,
+)
+_STANDALONE_MIXED_SHA_RE = re.compile(
+    r"(?<![0-9A-Za-z_-])(?=[0-9a-fA-F]{16,40}(?![0-9A-Za-z_-]))(?=[0-9a-fA-F]*[0-9])(?=[0-9a-fA-F]*[a-fA-F])([0-9a-fA-F]{16,40})(?![0-9A-Za-z_-])"
+)
+_NOISY_RUN_PREFIX_RE = re.compile(r"(?:^|(?<=:\s))NOT\s+COMPLETE;\s*NO\s+HOST\s+RECOVERY\s+EXECUTED\.?\s*", re.I)
+_GENERIC_CB_PROMPT_RE = re.compile(r"^circuit\s+breaker\s+tripped:\s*card\s+reached\s+max\b[^\n]*\boverride\b[^\n]*$", re.I)
+_RUNS_LINE_RE = re.compile(r"^(?:[-*•]\s*)?Runs\s+\d+/\d+\b", re.I)
+_EXTEND_LABEL_RE = re.compile(r"\b(?:extend\s+caps|raise\s+(?:caps|max_runs|max_comments|budget))\b", re.I)
+_TRIED_PREFIX_RE = re.compile(r"^(?:What\s+Hermes\s+(?:already\s+)?tried|Tried):\s*([^\n]+)(?:\n+([\s\S]*))?$", re.I)
+_STEP_BULLET_RE = re.compile(r"^\s*(?:\d+[.)]\s+|[-*•]\s+)")
+_HANDSON_ASK_KINDS = frozenset({"physical_step", "user_terminal"})
+_HANDSON_HOLD_KINDS = frozenset({"human_physical_step", "capability_tcc", "auth_revoked"})
+
+
+def _str(val: Any) -> str:
+    return val if isinstance(val, str) else ("" if val is None else str(val))
+
+
+def _first_line(val: Any) -> str:
+    for line in _str(val).splitlines():
+        s = line.strip()
+        if s:
+            return s
+    return ""
+
+
+def _shorten_mixed_hex_shas(val: Any) -> str:
+    s = _str(val)
+    if not s:
+        return ""
+    parts = re.split(r"(https?://\S+)", s, flags=re.I)
+    return "".join(
+        p if idx % 2 == 1 else _STANDALONE_MIXED_SHA_RE.sub(lambda m: m.group(1)[:8], p)
+        for idx, p in enumerate(parts)
+    )
+
+
+def _clean_ask_text(val: Any) -> str:
+    s = _str(val).replace("\r\n", "\n")
+    s = _WORKING_SESSION_FOOTER_RE.sub("", s)
+    s = re.sub(r"\*\*([^*\n]+)\*\*", r"\1", s)
+    s = re.sub(r"^\s*Situation:\s*", "", s, flags=re.I)
+    s = _NOISY_RUN_PREFIX_RE.sub("", s)
+    return _shorten_mixed_hex_shas(s).strip()
+
+
+def _is_extension_choice_item(c: Any) -> bool:
+    if not isinstance(c, dict):
+        return False
+    act = _str(c.get("action") or c.get("choice_action")).strip().lower()
+    if act in ("retry", "raise_caps"):
+        return True
+    cid = _str(c.get("id") or c.get("choice_id")).strip().lower()
+    if cid in ("retry", "extend", "extend_caps", "raise_caps", "bump_caps"):
+        return True
+    return bool(_EXTEND_LABEL_RE.search(_str(c.get("label"))))
+
+
+def _default_choice_consequence(cid: str, label: str, action: str) -> str:
+    act = action.strip().lower()
+    cid_l = cid.strip().lower()
+    lbl_l = label.strip().lower()
+    if act == "raise_caps" or (act == "retry" and "extend caps" in lbl_l) or cid_l in ("extend", "extend_caps"):
+        return "Raises card caps and immediately queues a new worker run."
+    if act == "retry" or cid_l == "retry":
+        return (
+            "Raises card caps and immediately queues a new worker run."
+            if "extend caps" in lbl_l
+            else "Clears the hold and immediately queues a fresh retry run."
+        )
+    if act == "release" or cid_l in ("release", "release_guidance"):
+        return "Unblocks the card so you can steer scope or add guidance first."
+    if act == "archive" or cid_l == "archive":
+        return "Stops work and archives this card without running again."
+    return ""
+
+
+def _normalize_compare_line(line: Any) -> str:
+    s = _clean_ask_text(line)
+    s = re.sub(r"^\s*(?:[-*•]|\d+[.)])\s*", "", s)
+    return re.sub(r"\s+", " ", s).strip().lower()
+
+
+def _is_boilerplate_ask_text(val: Any, title: str = "") -> bool:
+    s = _clean_ask_text(val)
+    if not s or _BOILERPLATE_ASK_RE.match(s):
+        return True
+    t = _clean_ask_text(title)
+    return bool(t and s.lower() == t.lower())
+
+
+def _split_tried(text: Any) -> tuple[str, str]:
+    raw = _clean_ask_text(text)
+    if not raw:
+        return "", ""
+    m = _TRIED_PREFIX_RE.match(raw)
+    if not m:
+        return "", raw
+    return _str(m.group(1)).strip(), _str(m.group(2) or "").strip()
+
+
+def _summarize_peek_assistant(peek_messages: Any) -> str:
+    if not isinstance(peek_messages, list):
+        return ""
+    for m in reversed(peek_messages):
+        if not isinstance(m, dict) or _str(m.get("role")).lower() != "assistant":
+            continue
+        content = _clean_ask_text(m.get("content") if m.get("content") is not None else m.get("text"))
+        if not content or content.startswith("[tool_calls]"):
+            continue
+        paras = [p.strip() for p in re.split(r"\n{2,}", content) if p.strip()]
+        first_para = paras[0] if paras else content
+        return f"{first_para[:257].rstrip()}…" if len(first_para) > 260 else first_para
+    return ""
+
+
+def normalize_attention_ask(ask: Dict[str, Any]) -> Dict[str, Any]:
+    """Canonicalize an Aurora human ask / card hold for the Unified Attention Inbox."""
+    raw_ask_id = _str(ask.get("ask_id")).strip()
+    card_id = _str(ask.get("card_id") or (raw_ask_id[5:] if raw_ask_id.startswith("card:") else "")).strip() or None
+    ask_id = raw_ask_id if raw_ask_id and not raw_ask_id.startswith("card:") else None
+    owner = ask.get("owner") if isinstance(ask.get("owner"), dict) else {}
+    session_id = _str(ask.get("session_id") or owner.get("storedSessionId") or "").strip()
+
+    hold_obj = ask.get("hold") if isinstance(ask.get("hold"), dict) else {}
+    ctx_obj = ask.get("context") if isinstance(ask.get("context"), dict) else {}
+    ask_kind = _str(ask.get("ask_kind") or ask.get("kind") or "").strip().lower()
+    hold_kind = _str(ask.get("hold_kind") or hold_obj.get("kind") or ask.get("reason_kind") or "").strip().lower()
+    interaction = _str(ask.get("interaction") or "").strip().lower()
+    is_handson = (
+        ask_kind in _HANDSON_ASK_KINDS
+        or hold_kind in _HANDSON_HOLD_KINDS
+        or ask_kind in _HANDSON_HOLD_KINDS
+        or interaction in ("physical", "credential")
+    )
+    category = "handson" if is_handson else "decisions"
+
+    if is_handson:
+        if "auth_revoked" in (hold_kind, ask_kind):
+            archetype_label = "Auth / Credential"
+        elif "capability_tcc" in (hold_kind, ask_kind):
+            archetype_label = "System Permission"
+        else:
+            archetype_label = "Hands-On Step"
+    elif ask_kind == "pr_approval":
+        archetype_label = "PR Approval"
+    elif card_id and not ask_id:
+        archetype_label = "Card Hold"
+    else:
+        archetype_label = _str(ask.get("type_label")).strip() or "Decision"
+
+    aliases = ask.get("aliases") if isinstance(ask.get("aliases"), list) else []
+    alias_board = aliases[0].get("board") if aliases and isinstance(aliases[0], dict) else ""
+    lane = _str(ask.get("lane") or ask.get("repo") or ask.get("board") or alias_board or "default").strip() or "default"
+    origin = f"{lane} · {card_id}" if card_id else (_str(ask.get("session_title")).strip() or session_id or lane)
+
+    try:
+        unblocks_count = int(ask.get("unblocks_count") if ask.get("unblocks_count") is not None else (ask.get("unblocksCount") or 0))
+    except (TypeError, ValueError):
+        unblocks_count = 0
+    if unblocks_count > 0:
+        impact = f"Unblocks {unblocks_count} card{'' if unblocks_count == 1 else 's'}"
+    elif ask_kind == "pr_approval":
+        impact = "Ready to merge"
+    else:
+        impact = "Waiting on you"
+
+    title = _clean_ask_text(
+        ask.get("title") or _first_line(ask.get("question")) or (f"Card {card_id}" if card_id else "Needs your decision")
+    )
+    question = _clean_ask_text(ask.get("question") or "")
+    up_rec = ask.get("recommendation") if isinstance(ask.get("recommendation"), dict) else {}
+    raw_choices = ask.get("choices") if isinstance(ask.get("choices"), list) else []
+    explicit_rec_cid = _str(ask.get("recommended_choice_id") or "").strip()
+    up_rec_cid = _str(up_rec.get("choice_id") or up_rec.get("id") or "").strip()
+    has_explicit_choice_flag = any(isinstance(c, dict) and c.get("recommended") is True for c in raw_choices)
+
+    raw_what_changes = _clean_ask_text(ask.get("what_changes") or ctx_obj.get("what_changes") or up_rec.get("what_changes") or "")
+    what_changes = raw_what_changes if not _is_boilerplate_ask_text(raw_what_changes, title) else ""
+    raw_why_extend = _clean_ask_text(
+        ask.get("why_extend_over_alternatives")
+        or ctx_obj.get("why_extend_over_alternatives")
+        or up_rec.get("why_extend_over_alternatives")
+        or ""
+    )
+    why_extend = raw_why_extend if not _is_boilerplate_ask_text(raw_why_extend, title) else ""
+
+    why_tried, why_rest = _split_tried(ask.get("why_human") or "")
+    rec_tried, rec_rest = _split_tried(
+        ask.get("recommendation_why") or ask.get("recommendation_reason") or up_rec.get("why") or up_rec.get("reason") or ""
+    )
+    rec_only_reason = rec_rest if not _is_boilerplate_ask_text(rec_rest, title) else ""
+    has_justification_for_extend = bool(
+        what_changes or why_extend or rec_only_reason or explicit_rec_cid or has_explicit_choice_flag
+    )
+
+    if explicit_rec_cid:
+        effective_rec_cid = explicit_rec_cid
+    elif has_explicit_choice_flag or not up_rec_cid:
+        effective_rec_cid = ""
+    else:
+        up_match = next(
+            (c for c in raw_choices if isinstance(c, dict) and _str(c.get("id") or c.get("choice_id")).strip() == up_rec_cid),
+            None,
+        )
+        if up_match and _is_extension_choice_item(up_match) and not has_justification_for_extend:
+            rel = next(
+                (
+                    c
+                    for c in raw_choices
+                    if isinstance(c, dict)
+                    and (
+                        _str(c.get("id") or c.get("choice_id")).strip().lower() in ("release", "release_guidance")
+                        or _str(c.get("action") or c.get("choice_action")).strip().lower() == "release"
+                    )
+                ),
+                None,
+            )
+            effective_rec_cid = _str(rel.get("id") or rel.get("choice_id")).strip() if rel else up_rec_cid
+        else:
+            effective_rec_cid = up_rec_cid
+
+    choices = []
+    for c in raw_choices:
+        if not isinstance(c, dict):
+            continue
+        cid = _str(c.get("id") or c.get("choice_id")).strip()
+        if not cid:
+            continue
+        label = _str(c.get("label") or c.get("name") or c.get("title") or cid).strip() or cid
+        action = _str(c.get("action") or c.get("choice_action") or "").strip()
+        exp_cons = _clean_ask_text(c.get("consequence") or c.get("description") or c.get("explain") or c.get("detail") or "")
+        consequence = exp_cons or _default_choice_consequence(cid, label, action)
+        raw_reason = _clean_ask_text(c.get("reason") or "")
+        choices.append({
+            "id": cid,
+            "choice_id": cid,
+            "label": label,
+            "consequence": consequence,
+            "hasExplicitConsequence": bool(exp_cons),
+            "cost_estimate": _str(c.get("cost_estimate") or "").strip(),
+            "reason": raw_reason if raw_reason and raw_reason.lower() != consequence.lower() else "",
+            "action": action,
+            "effect": _str(c.get("effect") or "").strip(),
+            "recommended": bool(c.get("recommended") or (effective_rec_cid and cid == effective_rec_cid)),
+        })
+
+    scope = ask.get("scope") if isinstance(ask.get("scope"), dict) else {}
+    sit_raw = _clean_ask_text(
+        ask.get("situation") or scope.get("markdown") or question or title or "Worker needs your input to continue."
+    )
+    sit_tried, sit_rest = _split_tried(sit_raw)
+    situation = sit_rest or sit_raw
+    extracted_runs_tried = ""
+    exp_tried = _clean_ask_text(ask.get("tried") or "")
+    if not exp_tried and "\n" in situation:
+        sit_lines = [ln.strip() for ln in situation.splitlines() if ln.strip()]
+        run_lines = [ln for ln in sit_lines if _RUNS_LINE_RE.match(ln)]
+        other_lines = [ln for ln in sit_lines if not _RUNS_LINE_RE.match(ln)]
+        if run_lines and other_lines:
+            extracted_runs_tried = "\n".join(re.sub(r"^(?:[-*•]\s*)", "", ln) for ln in run_lines)
+            situation = "\n".join(re.sub(r"^(?:[-*•]\s*)", "", ln) for ln in other_lines)
+
+    tried_cand = (
+        (exp_tried if not _is_boilerplate_ask_text(exp_tried, title) else "")
+        or extracted_runs_tried
+        or rec_tried
+        or why_tried
+        or sit_tried
+        or _summarize_peek_assistant(ask.get("peek_messages"))
+    )
+    tried = tried_cand if not _is_boilerplate_ask_text(tried_cand, title) else ""
+
+    known_brief_lines = {
+        norm
+        for ln in (*situation.splitlines(), *tried.splitlines())
+        for norm in [_normalize_compare_line(ln)]
+        if norm
+    }
+    deduped_q_lines = []
+    for ln in question.splitlines():
+        s = ln.strip()
+        if not s:
+            continue
+        norm = _normalize_compare_line(s)
+        if not norm or norm in known_brief_lines:
+            continue
+        if any(len(k) >= 24 and (k in norm or norm in k) for k in known_brief_lines):
+            continue
+        deduped_q_lines.append(s)
+    deduped_question = "\n".join(deduped_q_lines).strip()
+
+    unblock_eff = _clean_ask_text(ask.get("unblock_effect") or "")
+    why_cand = (
+        why_extend
+        or rec_only_reason
+        or (unblock_eff if not _is_boilerplate_ask_text(unblock_eff, title) else "")
+        or (why_rest if not _is_boilerplate_ask_text(why_rest, title) else "")
+        or (
+            _first_line(deduped_question)
+            if not _is_boilerplate_ask_text(deduped_question, title) and not _GENERIC_CB_PROMPT_RE.match(deduped_question)
+            else ""
+        )
+        or (_first_line(situation) if not _is_boilerplate_ask_text(situation, title) else "")
+        or (_first_line(tried) if tried else "")
+    )
+
+    picked = next((c for c in choices if c["recommended"]), None)
+    if picked is None and choices:
+        if _is_extension_choice_item(choices[0]) and not has_justification_for_extend:
+            picked = next(
+                (
+                    c
+                    for c in choices
+                    if c["id"].lower() in ("release", "release_guidance") or c["action"].lower() == "release"
+                ),
+                choices[0],
+            )
+        else:
+            picked = choices[0]
+
+    if picked is not None:
+        picked_is_ext = _is_extension_choice_item(picked)
+        if picked_is_ext:
+            fb_why = (
+                why_extend
+                or rec_only_reason
+                or (
+                    "No explanation was provided for why extending beats releasing with guidance or archiving — check What Hermes Already Tried before restarting."
+                    if not has_justification_for_extend
+                    else picked["consequence"] or why_cand
+                )
+            )
+        elif not has_justification_for_extend and any(_is_extension_choice_item(c) for c in choices) and not rec_only_reason:
+            fb_why = "No change since the last run was recorded — steer with guidance rather than restarting against the same state."
+        else:
+            fb_why = rec_only_reason or picked["consequence"] or why_cand or "Recommended option to unblock waiting work."
+        use_up = bool(
+            up_rec
+            and (not effective_rec_cid or _str(up_rec.get("choice_id") or up_rec.get("id") or "").strip() == picked["id"])
+        )
+        src_rec = up_rec if use_up else {}
+        r_id = _str(src_rec.get("id") or src_rec.get("choice_id") or picked["id"]).strip() or picked["id"]
+        r_cid = _str(src_rec.get("choice_id") or src_rec.get("id") or picked["id"]).strip() or r_id
+        r_lbl = _str(src_rec.get("label") or picked["label"]).strip() or picked["label"]
+        r_why_raw = _str(src_rec.get("why") or src_rec.get("reason") or fb_why).strip() or fb_why
+        r_why = fb_why if _is_boilerplate_ask_text(r_why_raw, title) else r_why_raw
+        if picked_is_ext and why_extend:
+            r_why = why_extend
+        r_act = _str(src_rec.get("action") or picked["action"]).strip()
+        recommendation: Dict[str, Any] = {
+            "id": r_id,
+            "choice_id": r_cid,
+            "action": r_act,
+            "label": r_lbl,
+            "why": r_why,
+        }
+    elif is_handson:
+        raw_lbl = _clean_ask_text(up_rec.get("label") or ask.get("unblock_effect") or ask.get("action_label") or "")
+        concise_lbl = raw_lbl if raw_lbl and raw_lbl.lower() != title.lower() and len(raw_lbl) <= 64 else "Mark step done & unblock"
+        recommendation = {
+            "id": _str(up_rec.get("choice_id") or up_rec.get("id") or "release").strip() or "release",
+            "choice_id": _str(up_rec.get("choice_id") or "").strip() or None,
+            "action": "release",
+            "label": concise_lbl,
+            "why": why_cand or "Complete this hands-on step so the worker can resume.",
+        }
+    else:
+        up_cid = _str(up_rec.get("choice_id") or "").strip() or None
+        up_lbl = _clean_ask_text(up_rec.get("label") or "")
+        if up_cid or (up_lbl and up_lbl.lower() != title.lower() and len(up_lbl) <= 64):
+            recommendation = {
+                "id": _str(up_cid or up_rec.get("id") or "approve").strip() or "approve",
+                "choice_id": up_cid,
+                "action": _str(up_rec.get("action") or "answer").strip() or "answer",
+                "label": up_lbl or "Approve & unblock",
+                "why": why_cand or "Unblocks the waiting worker so execution can resume.",
+            }
+        else:
+            recommendation = {
+                "id": "open_nuance",
+                "choice_id": None,
+                "action": "open_nuance",
+                "label": "Reply with guidance",
+                "why": why_cand or "Needs your short direction or override to unblock waiting work.",
+            }
+
+    command = _str(ask.get("command") or ask.get("step_command") or ctx_obj.get("command") or "").strip()
+    raw_steps_arr: list[Any] = []
+    for cand in (ask.get("steps"), ctx_obj.get("steps"), ask.get("user_steps"), ctx_obj.get("user_steps")):
+        if isinstance(cand, list) and cand:
+            raw_steps_arr = cand
+            break
+    explicit_steps = [
+        cleaned
+        for s in raw_steps_arr
+        for cleaned in [
+            _STEP_BULLET_RE.sub(
+                "",
+                _clean_ask_text(s if isinstance(s, str) else (s.get("text") or s.get("step") or s.get("label") or "" if isinstance(s, dict) else "")),
+            ).strip()
+        ]
+        if cleaned
+    ]
+    explicit_instr = _clean_ask_text(ask.get("instructions") or ctx_obj.get("instructions") or ask.get("action") or "")
+    is_generic_cb_prompt = len(choices) >= 2 and bool(_GENERIC_CB_PROMPT_RE.match(deduped_question))
+    q_distinct = bool(
+        deduped_question
+        and not is_generic_cb_prompt
+        and not _is_boilerplate_ask_text(deduped_question, title)
+        and deduped_question.lower() != title.lower()
+        and deduped_question.lower() != situation.lower()
+        and deduped_question.lower() not in situation.lower()
+    )
+    step_instructions = (
+        explicit_instr
+        or ("\n".join(f"{i + 1}. {s}" for i, s in enumerate(explicit_steps)) if explicit_steps else "")
+        or (deduped_question if is_handson and deduped_question else "")
+    )
+    action_question = deduped_question if (not step_instructions and q_distinct) else ""
+    is_extension_recommended = bool(
+        picked is not None
+        and _is_extension_choice_item(picked)
+        and _str(recommendation.get("choice_id") or recommendation.get("id") or "").strip() == picked["id"]
+    )
+    numbered_src = step_instructions or action_question
+    parsed_steps: list[str] = []
+    if not explicit_steps and numbered_src:
+        lines = [ln.strip() for ln in numbered_src.splitlines() if ln.strip()]
+        if len(lines) >= 2 and all(_STEP_BULLET_RE.match(ln) for ln in lines):
+            parsed_steps = [s for ln in lines for s in [_STEP_BULLET_RE.sub("", ln).strip()] if s]
+    step_list = explicit_steps if explicit_steps else parsed_steps
+    if_skipped = _clean_ask_text(ask.get("if_skipped") or ask.get("archive_effect") or "Card remains parked waiting on your input.")
+
+    out = dict(ask)
+    out.update({
+        "attention_normalized": True,
+        "category": category,
+        "archetype_label": archetype_label,
+        "origin": origin,
+        "impact": impact,
+        "unblocks_count": unblocks_count,
+        "title": title,
+        "question": question,
+        "choices": choices,
+        "recommendation": recommendation,
+        "is_extension_recommended": is_extension_recommended,
+        "what_changes": what_changes,
+        "why_extend_over_alternatives": why_extend,
+        "command": command,
+        "step_instructions": step_instructions,
+        "step_list": step_list,
+        "action_question": action_question,
+        "situation": situation,
+        "tried": tried,
+        "if_skipped": if_skipped,
+    })
+    return out
+
+
 def _all_asks(prof: str) -> tuple[list, bool]:
     if not _aurora_allowed_in_items():
         return [], True
@@ -181,7 +652,8 @@ def _all_asks(prof: str) -> tuple[list, bool]:
         home = _store()._home()
         if not aa.is_configured(home=home):
             return [], True
-        return list(aa.list_open_asks(profile=prof, home=home)), True
+        raw_asks = aa.list_open_asks(profile=prof, home=home)
+        return [normalize_attention_ask(a) for a in raw_asks if isinstance(a, dict)], True
     except Exception:
         log.debug("inbox: list_open_asks failed", exc_info=True)
         return [], False
