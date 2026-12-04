@@ -798,7 +798,7 @@ def rule_overdue_wake(card: Card, src: Sources) -> Optional[Finding]:
                          'implied_wake_at': (missing or {}).get('wake_at'),
                          'park_reason': str((park.get('payload') or {}).get('reason') or '')[:300]},
                         {'kind': 'card', 'action': "find what the park waits on and re-park it with a real wake "
-                         "(`kanban_schedule` with awaiting/wake_at/wake_check), or unblock it",
+                         "(`kanban_wait` with typed wait + deadline_at), or unblock it",
                          'commands': [kanban_cmd(card.board, 'show', card.id)],
                          'why': 'only the card\'s owner knows what it waits for'})
     return None
