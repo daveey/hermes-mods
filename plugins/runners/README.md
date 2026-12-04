@@ -12,6 +12,20 @@ Optional [App inventory routing and shared PAT budget](APP-INVENTORY.md) include
 runtime fields, incomplete-cache semantics, and the required ledger-safe rollback
 order. Reverting code before migrating the capped ledger is not safe.
 
+## Test dependency compatibility
+
+Both the standalone runners workflow and `scripts/test-all` compose
+`scripts/test-constraints.txt`. FastAPI 0.165.1 requires OpenTelemetry API >=1.44,
+but its native telemetry still passes optional logger arguments positionally;
+API 1.46 changes those arguments to keyword-only. The supported test range is
+`opentelemetry-api>=1.44.0,<1.46.0` (currently resolves 1.45.3).
+This is a test-environment contract, not a production dependency migration.
+Telemetry stays enabled with its native defaults. Real `/healthz` and
+`/openapi.json` requests in `test_dependency_compatibility.py` exercise that ABI.
+The shared test site refreshes after missing or changed constraint receipts and
+records success only after installation completes. The isolated runners override
+remains core-free Python 3.14; the standalone workflow tests Python 3.11 and 3.14.
+
 ## CI panel inventory and freshness
 
 The panel discovers runners from complete GitHub scope enumerations, not host
