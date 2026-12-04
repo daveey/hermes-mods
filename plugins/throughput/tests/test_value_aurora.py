@@ -196,3 +196,27 @@ def test_real_cp_backfill_dry_run_commit_retry(local_cp, store_name, monkeypatch
     finally:
         pg.close()
 
+
+
+def test_real_cp_backfill_rejects_divergent_value_event_lineage(local_cp):
+    from throughput_under_test import migrate_aux_sqlite as migration
+    from throughput_under_test import sqlite_cp
+    source = local_cp / 'legacy-value.sqlite'
+    old = ValueStore(source)
+    item = 'card:' + uuid.uuid4().hex
+    old.apply_override(item, 3, now=10)
+    path = local_cp / 'cache/throughput/value.sqlite'
+    pg = sqlite_cp.open_store(path, 'cache/throughput/value.sqlite',
+                             'HERMES_AURORA_VALUE', 'throughput_value')
+    try:
+        migration.migrate(source, 'value', pg, commit=True)
+        old.apply_override(item, 5, now=20)
+        current = ValueStore(path)
+        current.apply_override(item, 7, now=30)
+        with pytest.raises(RuntimeError, match='Value catch-up conflict'):
+            migration.migrate(source, 'value', pg, commit=True)
+        assert current.get_item(item)['settled_value'] == 7
+        assert current.item_settled_delta(item) == 7  # never the corrupt 9
+        assert len(current.item_events(item)) == 2
+    finally:
+        pg.close()

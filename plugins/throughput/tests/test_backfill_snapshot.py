@@ -90,3 +90,21 @@ def test_snapshot_detects_source_change_before_destination_begin(tmp_path, monke
             assert not began
             assert snapshots and all(not p.parent.exists() for p in snapshots)
             assert pg.execute('SELECT COUNT(*) FROM selection').fetchone()[0] == 0
+
+
+def test_source_change_during_destination_work_rolls_back(tmp_path, monkeypatch):
+    path = tmp_path / 'selection.sqlite'
+    with closing(sqlite3.connect(path)) as writer, closing(Destination()) as pg:
+        writer.execute('CREATE TABLE selection(profile,session,provider,revision,model,account_id,state)')
+        writer.execute("INSERT INTO selection VALUES('p','s','v',1,'m','a','pending')")
+        writer.commit()
+        original = pg.executemany
+        def change_after_insert(sql, rows):
+            result = original(sql, rows)
+            writer.execute('UPDATE selection SET revision=2')
+            writer.commit()
+            return result
+        monkeypatch.setattr(pg, 'executemany', change_after_insert)
+        with pytest.raises(RuntimeError, match='Source changed'):
+            migration.migrate(path, 'selection', pg, commit=True)
+        assert pg.execute('SELECT COUNT(*) FROM selection').fetchone()[0] == 0
