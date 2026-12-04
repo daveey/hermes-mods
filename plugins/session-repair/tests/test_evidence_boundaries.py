@@ -386,8 +386,23 @@ def test_reserved_condition_negative_controls(case):
         due=iso(NOW-1799)
         row['waits'][0]['wake_deadline_at']=row['metadata']['scheduled_until']=due
         data['events'][0]['payload']['wake_deadline_at']=due
+        # The historical negative was protected by a terminal-run reservation.
+        # That writer is retired; the earlier typed port accidentally replaced
+        # it with the unrelated 1800s generic backstop grace. Preserve the exact
+        # -1799 deadline, retain the saved reservation as inert history, and
+        # prove the current manual observation still cannot nudge the owner.
+        data['events'].extend(events)
         out=current_wire_scan([row],{row['id']:data},['BS-long-wait'],now=NOW)
-        assert not out['findings'] and not out['refusals']
+        f, = out['findings']
+        assert f['variant'] == 'local_checkpoint_unverified'
+        assert f['evidence']['producer_state'] == 'unobserved'
+        assert f['fix']['kind'] == 'card' and f['fix']['commands'] == []
+        from sr_helpers import load, PLUGIN, assert_manual_nudge_refused
+        mod = load('_session_repair_current_scan', PLUGIN/'current_scan.py')
+        capability = mod.rule_module('producer_rules').CAPABILITIES['BS-long-wait']['contracts']['terminal_run_reservation']
+        assert capability['status'] == 'retired' and 'no authority' in capability['reason']
+        assert_manual_nudge_refused(load('_sr_reserved_negative_nudge', PLUGIN/'nudge.py'), f,
+                                    receipt={'kind':'terminal_run_reserved','park_event_id':20})
     else:
         unavailable_live_contract('BS-long-wait:external-condition',
             original_case='test_reserved_condition_negative_controls',parameters=dict(case=case))
