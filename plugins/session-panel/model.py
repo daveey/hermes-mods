@@ -872,12 +872,28 @@ def agent_hold(row, bundle):
     return False
 
 
+_CP_PANEL_BUCKETS = frozenset({
+    'needs_you', 'stuck', 'running', 'waiting', 'ready', 'done', 'failed_done', 'terminal',
+})
+
+
+def _cp_panel_bucket(row):
+    """Return Aurora CP's canonical ``panel_bucket`` when present on a readable card snapshot."""
+    if row.get('stale') or row.get('partial_source_unknown'):
+        return None
+    bucket = row.get('panel_bucket')
+    return bucket if isinstance(bucket, str) and bucket in _CP_PANEL_BUCKETS else None
+
+
 def human_owned(row):
-    """Use the shared attention contract only for readable card snapshots."""
+    """Consume CP's canonical ``panel_bucket`` first; fall back to the shared attention contract when omitted."""
     # Partial source coverage is panel-local evidence: an old mirror ask cannot
     # become current merely because core can still validate its stored request.
     if row.get('stale') or row.get('partial_source_unknown'):
         return False
+    cp_bucket = _cp_panel_bucket(row)
+    if cp_bucket is not None:
+        return cp_bucket == 'needs_you'
     if row.get('source') == 'aurora':
         state = row.get('status')
         if state in TERMINAL:
@@ -1840,7 +1856,10 @@ def reduce_panel(bundle, *, now, requests=None, subagents=None, processes=None, 
         if row.get('unfinished') and state not in ACTIVE:
             state = 'unknown'
         row['status'] = state
-        if state in TERMINAL and not (row.get('stale') or row.get('partial_source_unknown')):
+        cp_bucket = _cp_panel_bucket(row)
+        if cp_bucket in ('done', 'terminal'):
+            continue
+        if state in TERMINAL and cp_bucket not in ('stuck', 'failed_done') and not (row.get('stale') or row.get('partial_source_unknown')):
             continue
         seen.add(k)
         v = row_view(row)
@@ -2057,17 +2076,28 @@ def reduce_panel(bundle, *, now, requests=None, subagents=None, processes=None, 
             elif look == 'stalled':
                 look = 'waiting'
             on = dependency_text + ' · ' + actor if dependency else actor
+        if look == 'stalled':
+            v.update(reason='stalled', detail=f'stalled: {on or "agent-owned wait over 2 h"}')
+            sections['stuck'].append(v); continue
+        if cp_bucket in ('stuck', 'failed_done'):
+            if cp_bucket == 'failed_done' or state == 'done':
+                fstate = text(row.get('completion_outcome')) or 'failed'
+                v.update(reason='unsuccessful_outcome', completion_outcome=fstate, detail=f'completed · {fstate}')
+                v['details'].insert(0, f'Unresolved completion outcome: {fstate}')
+            else:
+                v.update(
+                    reason=v.get('reason') or text(row.get('block_kind')) or 'stuck',
+                    detail=on or text(row.get('last_error')) or _parked(row, on),
+                )
+            sections['stuck'].append(v); continue
         upstream = obj(row.get('blocked_upstream'))
-        if upstream and look != 'stalled':
+        if upstream:
             contained = obj(upstream.get('contained'))
             v['details'].append(f'Parent card: {upstream.get("id")} ({upstream.get("status") or "status unknown"})')
             if contained:
                 v['details'].append(f'Release by card: {obj(contained.get("authority")).get("id") or "unknown"}')
             v['detail'] = on or ('waiting on contained parent card' if contained else 'waiting on blocked parent card')
             sections['waiting'].append(v); continue
-        if look == 'stalled':
-            v.update(reason='stalled', detail=f'stalled: {on or "agent-owned wait over 2 h"}')
-            sections['stuck'].append(v); continue
         why = diagnostic(row, now)
         if state == 'ready' and why is not None:
             v['non_running_reason'] = why
@@ -2093,6 +2123,26 @@ def reduce_panel(bundle, *, now, requests=None, subagents=None, processes=None, 
                 age = short_dur(now - read_at)
                 v['detail'] += f' · as of {pacific(read_at)} (panel data {age} old)'
                 v['details'].append('Historical board status: the panel data is over 60 seconds old; this does not establish current execution or producer liveness.')
+            continue
+        if cp_bucket == 'running':
+            if state == 'running' and progress and now - progress >= STUCK_S:
+                v.update(reason='no-progress', last_at=progress, detail=f'running, no progress since {pacific(progress)} ({relative(progress, "ago") if wire else ago(progress, now)})' + (f' · last event: {row["activity_kind"]}' if row.get('activity_kind') else '') + (f' · {failures_text(row)}' if failures_text(row) else ''))
+                sections['stuck'].append(v)
+            else:
+                v.update(run_meta(row, state or 'running', progress, now, wire=wire))
+                sections['running'].append(v)
+            continue
+        if cp_bucket == 'ready':
+            v.update(detail=_ready(row, detail, now, wire=wire), queued=(state == 'todo'))
+            sections['ready'].append(_stamp_ready(v, row, bundle, now)); continue
+        if cp_bucket == 'waiting':
+            queued = state == 'todo' and not on and not obj(row.get('upstream')).get('id')
+            if state == 'ready' or queued:
+                v.update(detail=_ready(row, detail, now, wire=wire) if state == 'ready' else 'not started', queued=queued)
+                sections['ready'].append(_stamp_ready(v, row, bundle, now))
+            else:
+                v['detail'] = on or _parked(row, on)
+                sections['waiting'].append(v)
             continue
         ev = observation(row, now, 'card', projector)
         unknown = ev.get('state') == 'unknown'
@@ -2247,8 +2297,9 @@ def reduce_panel(bundle, *, now, requests=None, subagents=None, processes=None, 
         if done_age:
             v['details'].insert(0, f'completed {pacific(finished)}')
         cid = str(row.get('id') or '')
-        if cid in failed_cards and _ownership.matches_owner(row, status_ident, same_gateway):
-            fstate = failed_cards[cid]
+        done_bucket = _cp_panel_bucket(row)
+        if (cid in failed_cards and _ownership.matches_owner(row, status_ident, same_gateway)) or done_bucket in ('stuck', 'failed_done'):
+            fstate = failed_cards.get(cid) or text(row.get('completion_outcome')) or 'failed'
             v['reason'] = 'unsuccessful_outcome'
             v['completion_outcome'] = fstate
             # Put done_age last so wire=True relative-token stripping leaves no double separator.
