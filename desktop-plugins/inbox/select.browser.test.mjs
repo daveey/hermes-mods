@@ -141,6 +141,7 @@ export const SidebarSectionRow = () => null
 export const Popover = ({ children }) => children
 export const PopoverTrigger = ({ children }) => children
 export const PopoverContent = ({ children }) => children
+export const Streamdown = ({ children }) => children
 `
 
 test('Attention Inbox card text is mouse-drag selectable and Select-All (⌘A / execCommand) grabs all card text without chrome', async () => {
@@ -246,7 +247,8 @@ test('Attention Inbox card text is mouse-drag selectable and Select-All (⌘A / 
     assert.match(nativeAllText, /Card remains parked waiting on your input/)
     assert.doesNotMatch(nativeAllText, /SIDEBAR CHROME NON-SELECTABLE/, 'sidebar chrome stays excluded')
     assert.doesNotMatch(nativeAllText, /Peek Session \(p\)/, 'action buttons stay excluded from selection')
-    assert.doesNotMatch(nativeAllText, /Reply with Nuance/, 'reply button chrome stays excluded from selection')
+    assert.equal(await page.locator('[data-action="reply-nuance"]').count(), 0, 'legacy Reply with Nuance button removed')
+    assert.doesNotMatch(nativeAllText, /Discuss with Hermes/, 'discuss header chrome stays excluded from selection')
     assert.doesNotMatch(nativeAllText, /Options \(2\)/i, 'options chrome header stays excluded from selection')
     assert.doesNotMatch(nativeAllText, /Choose/, 'compact Choose CTA button stays excluded from selection')
 

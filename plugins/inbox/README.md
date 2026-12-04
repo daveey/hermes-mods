@@ -306,7 +306,7 @@ Tests: `tests/test_aurora_primary.py` (fake Aurora SessionDB; asserts `state.db`
 ## Desktop half & Unified Attention Inbox (`/attention`)
 
 `desktop-plugins/inbox/plugin.js`:
-- Registers the full-page **Attention Inbox** (`ROUTES_AREA` at `/attention`, `SIDEBAR_NAV_AREA`, `PALETTE_AREA`, `KEYBINDS_AREA` `Mod+Shift+I`) unifying Inbox proposals, social/tweet sessions (`::social-card` and active `pr` chats), Aurora human asks/holds, and hands-on verification steps with a mandatory **Recommended + Why** callout, Split Triage & Focused Stream views, inline `decide` / `riff` / `edit` / `peek` (`worker_session_id`), a 5-second Undo window on live social publish, and a Calm Sidebar toggle.
+- Registers the full-page **Attention Inbox** (`ROUTES_AREA` at `/attention`, `SIDEBAR_NAV_AREA`, `PALETTE_AREA`, `KEYBINDS_AREA` `Mod+Shift+I`) unifying Inbox proposals, social/tweet sessions (`::social-card` and active `pr` chats), Aurora human asks/holds, and hands-on verification steps with a mandatory **Recommended + Why** callout, Split Triage & Focused Stream views, inline `decide` / `edit` / `peek` (`worker_session_id`), per-card inline **Discuss with Hermes** (`d` / `r`) replacing standalone nuance/riff boxes, a 5-second Undo window on live social publish, and a Calm Sidebar toggle.
 - Registers a `SIDEBAR_SECTIONS_AREA` section (order 5, ahead of Kanban's Blocked at 10).
 - Reads `/items` on every gateway (`ctx.rest(…, {connectionId})`) on load, after each action, and when a gateway
   pushes `plugin.inbox.changed` {feed, seq}. Each `/items` answer carries `feed` (the gateway process, hostname:pid);

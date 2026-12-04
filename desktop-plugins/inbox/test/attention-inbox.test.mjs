@@ -640,7 +640,7 @@ test('vet regression guards: button Enter isolation, choice_action filter, recom
   await sleep(30)
   assert.equal(notifications.some(n => /Verified & unblocked/.test(n.message || '')), true, 'authoritative empty read completes verify')
 
-  // 5. Primary gateway switch mid-submit aborts BEFORE prompt.submit, and social_session riff failure restores snapshot & draft!
+  // 5. Primary gateway switch mid-submit aborts BEFORE prompt.submit, and social_session riff failure restores snapshot!
   let currentGw = 'local'
   host.activeConnectionId = () => currentGw
   host.composer = { submit: () => false }
@@ -657,15 +657,16 @@ test('vet regression guards: button Enter isolation, choice_action filter, recom
     { session_id: 'soc-fail-1', gateway: 'local', profile: 'default', title: 'Draft thread', drafting: false, riff_count: 0, updated_at: 500 }
   ])
   const socEntry = store.$attention.get().find(e => e.session_id === 'soc-fail-1')
+  store.$discussOpen.set({ [socEntry.uid]: false })
   store.openInlineInput(socEntry, 'riff')
-  store.$nuanceDraft.set({ ...store.$nuanceDraft.get(), value: 'Keep this unsent riff' })
+  assert.equal(store.$discussOpen.get()[socEntry.uid], true, 'non-edit openInlineInput routes straight to inline Discuss')
+  assert.notEqual(store.$nuanceDraft.get()?.uid, socEntry.uid, 'no separate riff draft box is created for social_session')
   const riffOk = await store.riffItem(socEntry, 'Keep this unsent riff')
   assert.equal(riffOk, false)
   assert.deepEqual(primaryRpcMethods, ['session.resume'], 'must abort before prompt.submit if active gateway switched')
   const restoredSoc = store.$socialSessions.get().find(s => s.session_id === 'soc-fail-1')
   assert.equal(restoredSoc.drafting, false, 'social_session drafting restored on failure')
   assert.equal(restoredSoc.riff_count, 0, 'social_session riff_count restored on failure')
-  assert.equal(store.$nuanceDraft.get()?.value, 'Keep this unsent riff', 'unsent riff text restored on failure')
 
   store.dispose()
 })
@@ -720,7 +721,7 @@ test('signal hygiene: cross-gateway global dedup and clean non-repetitive open a
   assert.doesNotMatch(entry.situation, /\*\*PR5101\*\*/)
   assert.match(entry.tried, /Verified PR #5107 restored lanes/, 'extracts concise peek assistant summary instead of boilerplate')
 
-  // Clicking Reply with guidance (or pressing Enter) opens inline nuance input instead of submitting card title!
+  // Clicking Reply with guidance (or pressing Enter) opens inline Discuss instead of submitting card title!
   host.activeConnectionId = () => 'hermes-hub'
   host.state.gateways = { get: () => [{ id: 'hermes-hub', kind: 'ssh' }] }
   const decideBodies = []
@@ -731,10 +732,12 @@ test('signal hygiene: cross-gateway global dedup and clean non-repetitive open a
       return {}
     }
   })
+  store.$discussOpen.set({ [entry.uid]: false })
   const openOk = await store.decideAsk(entry, entry.recommended)
   assert.equal(openOk, true)
-  assert.equal(decideBodies.length, 0, 'open_nuance must open inline input rather than posting card title as answer')
-  assert.equal(store.$nuanceDraft.get()?.uid, entry.uid)
+  assert.equal(decideBodies.length, 0, 'open_nuance must open inline Discuss rather than posting card title as answer')
+  assert.equal(store.$discussOpen.get()[entry.uid], true, 'open_nuance opens inline Discuss section')
+  assert.equal(store.$nuanceDraft.get(), null, 'no legacy nuance draft box is opened')
 
   const submitOk = await store.decideAsk(entry, { id: 'answer', action: 'answer', answerText: 'Supersede PR5101 cleanly' })
   assert.equal(submitOk, true)
@@ -827,7 +830,7 @@ test('signal hygiene: cross-gateway global dedup and clean non-repetitive open a
   // mergeAsks drops malformed empty ask objects lacking identifiers and session_id
   assert.equal(m.mergeAsks([{ gateway: 'hub', profile: 'default', asks: [{}, { ask_id: 'a-valid', title: 'Valid' }] }]).length, 1)
 
-  // Explicit Reply with Nuance on a choice-backed ask never inherits recommended choice_id or release action
+  // Unified Discuss UX: no legacy Reply with Nuance / Riff buttons or boxes render on any card type, 'r' & 'd' focus Discuss, and Edit & Post stays intact
   const nuanceCalls = []
   const nStore = m.createStore({
     rest: (path, opts = {}) => {
@@ -846,15 +849,105 @@ test('signal hygiene: cross-gateway global dedup and clean non-repetitive open a
         { id: 'canary', label: 'Canary 10%', choice_action: 'release', recommended: true },
         { id: 'full', label: 'Full 100%', choice_action: 'release' }
       ]
+    },
+    {
+      ask_id: 'ask-handson-clean',
+      session_id: 'sess-handson',
+      title: 'Add secret token',
+      ask_kind: 'physical_step',
+      command: 'echo ok'
     }
   ])
-  const nuanceEntry = nStore.$attention.get()[0]
-  nStore.openInlineInput(nuanceEntry, 'nuance')
-  nStore.$nuanceDraft.set({ uid: nuanceEntry.uid, mode: 'nuance', value: 'Use canary at 5% only' })
-  const nuanceTree = render(m.AttentionCardDetail({ store: nStore, entry: nuanceEntry }))
-  const sendBtn = all(nuanceTree, n => n.type === 'button' && n.props?.['data-action'] === 'submit-nuance')[0]
-  assert.ok(sendBtn, 'submit-nuance button renders when nuance draft is open')
-  await sendBtn.props.onClick()
+  nStore.$items.set([
+    {
+      session_id: 'tw-edit-kept',
+      key: 'tw-edit-kept',
+      type: 'x-post',
+      title: 'Single tweet draft',
+      fields: { text: 'Ship inline discuss' },
+      actions: [
+        { id: 'approve', label: 'Post', kind: 'resolve', style: 'primary' },
+        { id: 'edit', label: 'Edit', kind: 'resolve', input: { field: 'text', multiline: true, max: 280 } }
+      ],
+      updated_at: 210
+    },
+    {
+      session_id: 'prop-clean',
+      key: 'prop-clean',
+      type: 'proposal',
+      title: 'Cleanup proposal',
+      body: 'Remove redundant boxes',
+      updated_at: 205
+    }
+  ])
+  nStore.$socialSessions.set([
+    { session_id: 'soc-clean', title: 'Active PR draft thread', updated_at: 200 }
+  ])
+  for (const cardEntry of nStore.$attention.get()) {
+    const tree = render(m.AttentionCardDetail({ store: nStore, entry: cardEntry }))
+    assert.equal(
+      all(tree, n => n?.props && ['reply-nuance', 'riff-tweet', 'riff-proposal', 'submit-nuance', 'submit-riff', 'submit-proposal-riff'].includes(n.props['data-action'])).length,
+      0,
+      `no legacy nuance/riff buttons on ${cardEntry.category} (${cardEntry.kind})`
+    )
+    assert.equal(
+      all(tree, n => n?.props && ['attention-nuance-box', 'attention-riff-box'].includes(n.props['data-slot'])).length,
+      0,
+      `no legacy nuance/riff boxes on ${cardEntry.category} (${cardEntry.kind})`
+    )
+    assert.equal(
+      all(tree, n => n?.props?.['data-slot'] === 'attention-discuss').length,
+      1,
+      `inline Discuss section renders on ${cardEntry.category} (${cardEntry.kind})`
+    )
+  }
+
+  // Edit & Post (e) remains available on inbox tweet cards
+  const twKeep = nStore.$attention.get().find(e => e.session_id === 'tw-edit-kept')
+  const twTree = render(m.AttentionCardDetail({ store: nStore, entry: twKeep }))
+  const editBtn = all(twTree, n => n?.type === 'button' && n.props?.['data-action'] === 'edit-tweet')[0]
+  assert.ok(editBtn, 'Edit & Post (e) button remains rendered on inbox tweet card')
+  editBtn.props.onClick()
+  assert.equal(nStore.$nuanceDraft.get()?.mode, 'edit')
+  const twTreeEditing = render(m.AttentionCardDetail({ store: nStore, entry: twKeep }))
+  assert.equal(all(twTreeEditing, n => n?.props?.['data-slot'] === 'attention-tweet-editor').length, 1, 'inline tweet editor renders for Edit & Post')
+  nStore.$nuanceDraft.set(null)
+
+  // Both 'r' and 'd' shortcuts (and Enter on social_session) open & focus the active card's Discuss input
+  const focusCalls = []
+  const fakeInput = { focus: () => focusCalls.push('focused') }
+  const fakePageEl = { querySelector: sel => (sel.includes('attention-discuss-input') ? fakeInput : null) }
+  const pageTree = render(m.AttentionInboxPage({ store: nStore }))
+  const activeAsk = nStore.$attention.get()[0]
+  nStore.$discussOpen.set({ [activeAsk.uid]: false })
+  let preventedR = false
+  pageTree.props.onKeyDown({
+    key: 'r',
+    target: { tagName: 'DIV' },
+    currentTarget: fakePageEl,
+    preventDefault: () => { preventedR = true }
+  })
+  assert.equal(preventedR, true)
+  assert.equal(nStore.$discussOpen.get()[activeAsk.uid], true, "'r' shortcut expands collapsed Discuss section")
+  assert.ok(focusCalls.length >= 1, "'r' shortcut focuses Discuss textarea")
+
+  const socCard = nStore.$attention.get().find(e => e.kind === 'social_session')
+  nStore.$selectedUid.set(socCard.uid)
+  nStore.$discussOpen.set({ [socCard.uid]: false })
+  const pageTreeSoc = render(m.AttentionInboxPage({ store: nStore }))
+  const prevFocusCount = focusCalls.length
+  pageTreeSoc.props.onKeyDown({
+    key: 'Enter',
+    target: { tagName: 'DIV' },
+    currentTarget: fakePageEl,
+    preventDefault: () => {}
+  })
+  assert.equal(nStore.$discussOpen.get()[socCard.uid], true, 'Enter on social_session opens inline Discuss')
+  assert.ok(focusCalls.length > prevFocusCount, 'Enter on social_session focuses Discuss textarea')
+
+  // Programmatic isNuance answerText on decideAsk still never inherits recommended choice_id or release action
+  const choiceAsk = nStore.$attention.get().find(e => e.ask_id === 'ask-nuance-override')
+  await nStore.decideAsk(choiceAsk, { id: 'answer', action: 'answer', isNuance: true, answerText: 'Use canary at 5% only' })
   assert.equal(nuanceCalls.length, 1)
   assert.equal(nuanceCalls[0].choice_id, 'answer')
   assert.equal(nuanceCalls[0].choice_action, undefined)
