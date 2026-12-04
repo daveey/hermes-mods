@@ -262,20 +262,6 @@ def model_snapshot(dbs: list[Path]) -> tuple[dict[tuple[str, str, str], tuple[in
     return snap, capable
 
 
-def model_deltas(prev: Mapping, cur: Mapping) -> tuple[dict[str, int], dict[str, int]]:
-    """``({model: io delta}, {model: cache delta})`` between two model snapshots, with ``snapshot_delta``'s rules
-    per (session, model): new counts in full, vanished 0, lower 0."""
-    io: dict[str, int] = {}
-    cache: dict[str, int] = {}
-    for (db, sid, model), (cio, ccache) in cur.items():
-        pio, pcache = prev.get((db, sid, model), (0, 0))
-        if cio > pio:
-            io[model] = io.get(model, 0) + cio - pio
-        if ccache > pcache:
-            cache[model] = cache.get(model, 0) + ccache - pcache
-    return io, cache
-
-
 def registry_models(raw) -> tuple[dict[str, float], dict[str, float]]:
     """``tokens_by_model`` ``{model: [io, cache]}`` -> ``({model: io}, {model: cache})``. Anything malformed (not a
     mapping, bad pair, negative/non-finite/bool numbers) is skipped per model and per kind, never raised."""

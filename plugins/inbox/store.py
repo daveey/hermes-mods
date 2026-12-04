@@ -152,10 +152,6 @@ class ArchivedKey(ValueError):
     """David archived the newest card with this key; a re-post is refused (it goes to Kanban instead)."""
 
 
-class NoPoster(ValueError):
-    """A post with no sender: nothing could mute it, so it is refused."""
-
-
 class JunkPost(ValueError):
     """A test/probe/scratch post aimed at the real Inbox."""
 
