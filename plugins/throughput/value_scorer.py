@@ -829,7 +829,7 @@ class ValueScorer:
 
         for s in rows:
             sid_str = str(s.get("id") or "")
-            if not sid_str or sid_str.startswith("kanban_owner_"):
+            if not sid_str:
                 continue
             source = str(s.get("source") or "")
             if source not in INTERACTIVE_SOURCES:
@@ -1054,7 +1054,7 @@ class ValueScorer:
         sid_str = str(session_id or "").strip()
         if sid_str.startswith("session:"):
             sid_str = sid_str[len("session:"):]
-        if not sid_str or sid_str.startswith("kanban_owner_"):
+        if not sid_str:
             return False
         item_id = make_item_id("session", sid_str)
         ex = self.store.get_item(item_id)
@@ -1454,8 +1454,6 @@ class ValueScorer:
                     if str(source or "") not in INTERACTIVE_SOURCES:
                         continue
                     sid_str = str(sid)
-                    if sid_str.startswith("kanban_owner_"):
-                        continue
                     item_id = make_item_id("session", sid_str)
                     ts_start = float(started_at or now)
                     archived = bool(archived_flag)
@@ -2023,7 +2021,7 @@ def request_score_session(root: Path, session_id: str, local_gw: str = "local") 
     sid = str(session_id or "").strip()
     if sid.startswith("session:"):
         sid = sid[len("session:"):]
-    if not sid or sid.startswith("kanban_owner_"):
+    if not sid:
         return False
     now = time.monotonic()
     with _ondemand_lock:
