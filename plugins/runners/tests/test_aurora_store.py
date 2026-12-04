@@ -18,28 +18,42 @@ class FakeCP:
         self.records = {}
         self.cache = {}
         self.claims = []
+        self.times = {}
+        self.health = {}
+        self.tombstones = {}
+        self.protected = []
     def request(self, method, endpoint, **kw):
         self.calls.append((method, endpoint, deepcopy(kw)))
         p = kw.get('params', {})
-        if endpoint.endswith('/batch-commit'):
+        if endpoint.endswith('/retirement-protected'):
+            return {'runner_ids': self.protected}
+        if endpoint.endswith(('/batch-commit', '/batch-commit-retire')):
             data = kw['payload']
             for r in data['records']:
                 self.records[r['kind'], r['key']] = deepcopy(r['payload'])
+            for r in data.get('retirements', []):
+                rid = r['runner_id']
+                row = self.records.pop(('Runner', rid))
+                self.tombstones[rid] = dict(row, retired_at=r['at'])
+            for r in data['health']:
+                self.health[r['runner_id']] = deepcopy(r['payload'])
             for r in data['cache']:
                 self.cache[r['key']] = r['payload']
             return {'ok': True}
         if endpoint.endswith('/active'):
-            return {'records': [v for (k, _), v in self.records.items() if k == p['kind']]}
+            return {'records': [v for (k, _), v in self.records.items() if k == p['kind'] and sm._active(k, v)]}
         if endpoint.endswith('/get'):
             return {'payload': self.records.get((p['kind'], p['key']))}
         if endpoint.endswith('/put-times'):
-            return {'times': {}}
+            return {'times': self.times}
         if endpoint.endswith('/batch-get'):
-            return {'states': {}}
+            return {'states': deepcopy(self.health)}
         if endpoint.endswith('/prune'):
             return {'removed': 0}
-        if '/tombstones/' in endpoint or '/health/' in endpoint:
-            return {'payload': None}
+        if '/tombstones/' in endpoint:
+            return {'payload': deepcopy(self.tombstones.get(endpoint.rsplit('/', 1)[1]))}
+        if '/health/' in endpoint:
+            return {'payload': deepcopy(self.health.get(endpoint.rsplit('/', 1)[1]))}
         raise AssertionError((method, endpoint, kw))
     def get_cache(self, key):
         return {'payload': self.cache.get(key)}
@@ -58,7 +72,7 @@ def aurora(tmp_path, monkeypatch):
 def writes(s):
     return [c for c in s.cp.calls if c[0] != 'GET' and not c[1].endswith('/batch-get')]
 
-@pytest.mark.parametrize('operation', ['retire', 'prune'])
+@pytest.mark.parametrize('operation', ['prune'])
 def test_unsupported_transaction_operation_has_no_partial_write(aurora, operation):
     s = aurora
     with pytest.raises(sm.StoreError, match='unsupported'):
@@ -134,7 +148,7 @@ def test_collector_leaves_unsupported_refresh_unclaimed(aurora):
     assert aurora.cp.claims[0]['state'] == 'pending'
 
 
-def test_collector_retains_missing_runner_without_stalling_observations(aurora):
+def test_collector_retires_missing_runner_atomically(aurora):
     class Adapter:
         def enumerate(self, scope):
             return ProviderResult((), True, None, 10000, 1)
@@ -142,13 +156,16 @@ def test_collector_retains_missing_runner_without_stalling_observations(aurora):
     c = Collector(aurora, cfg, Adapter(), clock=lambda: 10000)
     rid = F['Runner']['id']
     aurora.cp.records['Runner', rid] = deepcopy(F['Runner'])
+    aurora.cp.times[rid] = 1
     # Isolate the retirement decision: every tick has an eligible missing runner.
     c._retirable = lambda *args: True
     c._tick()
     c._tick()
-    assert ('Runner', rid) in aurora.cp.records
+    assert ('Runner', rid) not in aurora.cp.records
+    assert rid in aurora.cp.tombstones
     assert len(writes(aurora)) == 2
-    assert all(call[1].endswith('/batch-commit') for call in writes(aurora))
+    assert writes(aurora)[0][1].endswith('/batch-commit-retire')
+    assert writes(aurora)[1][1].endswith('/batch-commit')
 
 
 def test_service_refresh_refuses_before_any_cp_call(tmp_path, monkeypatch):
@@ -159,3 +176,89 @@ def test_service_refresh_refuses_before_any_cp_call(tmp_path, monkeypatch):
     backend = service.Service(tmp_path / 'state.sqlite', cfg, clock=lambda: 1000)
     with pytest.raises(RuntimeError, match='aurora_transaction_refresh_unsupported'):
         backend.refresh(F['RefreshRequest'])
+
+def test_bounded_absence_retirement_preserves_live_and_uncertain(aurora):
+    from test_runner_retention import runner, Adapter, config, HOST
+    clock = [10000.0]
+    gone = [runner(n, lifecycle='unknown') for n in range(140)]
+    live = [runner(n + 1000) for n in range(1002)]
+    bound, fresh, busy, repairing, reserved, unobserved = [runner(n + 3000) for n in range(6)]
+    bound['host_id'] = HOST
+    unobserved['scope_id'] = 'scope_unconfigured'
+    rows = gone + live + [bound, fresh, busy, repairing, reserved, unobserved]
+    for row in rows:
+        aurora.cp.records['Runner', row['id']] = deepcopy(row)
+        aurora.cp.times[row['id']] = 1
+    aurora.cp.times[fresh['id']] = 9999
+    aurora.cp.records['Job', F['Job']['id']] = dict(F['Job'], assigned_runner_id=busy['id'], status='running')
+    aurora.cp.records['Repair', F['Repair']['id']] = dict(F['Repair'], entity_id=repairing['id'], state='running')
+    aurora.cp.protected = [reserved['id']]
+    adapter = Adapter(clock, live)
+    c = Collector(aurora, config(), adapter, clock=lambda: clock[0])
+    totals = []
+    for _ in range(4):
+        clock[0] += 30
+        snapshot = c._tick()
+        totals.append(len(aurora.cp.tombstones))
+        assert json.loads(aurora.cp.cache['snapshot']) == snapshot
+        assert len(snapshot['runners']) == len(rows) - totals[-1]
+        assert {r['id'] for r in live}.issubset({r['id'] for r in snapshot['runners']})
+    assert totals == [0, 64, 128, 140]
+    assert all(aurora.cp.tombstones[r['id']]['lifecycle'] == 'unknown' for r in gone)
+    assert all(aurora.cp.health[r['id']]['registration'] == 'missing' for r in gone)
+    assert not ({r['id'] for r in gone} & set(snapshot['states']))
+    assert not any(i['entity_id'] in aurora.cp.tombstones for i in aurora.active('Incident'))
+    for call in writes(aurora):
+        assert len(call[2]['payload'].get('retirements', [])) <= 64
+    # Partial observations never turn prior absence into retirement authority.
+    adapter.complete = False
+    clock[0] += 7200
+    c._tick()
+    assert len(aurora.cp.tombstones) == 140
+
+
+def test_staged_retirement_nested_and_outer_rollback(aurora):
+    rid = F['Runner']['id']
+    aurora.cp.records['Runner', rid] = deepcopy(F['Runner'])
+    aurora.cp.times[rid] = 1
+    with pytest.raises(ValueError):
+        with aurora.transaction():
+            with pytest.raises(ValueError):
+                with aurora.transaction():
+                    marker = aurora.retire_runner(rid, at=10000)
+                    assert aurora.get('Runner', rid) is None
+                    assert aurora.active('Runner') == []
+                    assert aurora.tombstone(rid) == marker
+                    with pytest.raises(sm.StoreError, match='retired_identity'):
+                        aurora.put('Runner', F['Runner'])
+                    raise ValueError()
+            assert aurora.get('Runner', rid) == F['Runner']
+            assert aurora.tombstone(rid) is None
+            aurora.retire_runner(rid, at=10000)
+            raise ValueError()
+    assert not writes(aurora)
+    assert not aurora._tx_retirements
+    assert aurora.get('Runner', rid) == F['Runner']
+
+
+def test_unsupported_retirement_server_never_commits_partial_state(aurora, monkeypatch):
+    rid = F['Runner']['id']
+    aurora.cp.records['Runner', rid] = deepcopy(F['Runner'])
+    aurora.cp.times[rid] = 1
+    original = aurora.cp.request
+    def request(method, endpoint, **kw):
+        if endpoint.endswith('/batch-commit-retire'):
+            raise sm.CPHTTPError(404, 'unsupported')
+        return original(method, endpoint, **kw)
+    monkeypatch.setattr(aurora.cp, 'request', request)
+    with pytest.raises(sm.CPHTTPError):
+        with aurora.transaction():
+            aurora.retire_runner(rid, at=10000)
+            aurora.save_health(rid, State(registration='missing'))
+            aurora._tx_cache['snapshot'] = '{}'
+    assert aurora.get('Runner', rid) == F['Runner']
+    assert not aurora.cp.cache
+    assert not aurora.cp.tombstones
+    assert not aurora.cp.health
+    assert not aurora._tx_retirements
+

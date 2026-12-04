@@ -88,6 +88,7 @@ class Store:
         self._tx_records: dict[tuple[str, str], dict] = {}
         self._tx_health: dict[str, dict] = {}
         self._tx_cache: dict[str, str] = {}
+        self._tx_retirements: dict[str, dict] = {}
         self._health_prefetch: dict[str, dict | None] | None = None
         self._tombstone_cache: dict[str, dict | None] = {}
         aurora = aurora_runners_config(self.path)
@@ -200,6 +201,8 @@ class Store:
                     elif rkey in by_key:
                         items[by_key[rkey][0]] = None
                 items = [x for x in items if x is not None]
+            if kind == "Runner":
+                items = [r for r in items if r["id"] not in self._tx_retirements]
             return items
         return [json.loads(row[0]) for row in self.connection.execute(
             'SELECT payload FROM runner_records WHERE kind=? AND active=1 ORDER BY updated_at, record_key', (kind,))]
@@ -274,7 +277,7 @@ class Store:
         self.close()
 
     def _flush_aurora_tx(self):
-        if not (self._tx_records or self._tx_health or self._tx_cache):
+        if not (self._tx_records or self._tx_health or self._tx_cache or self._tx_retirements):
             return
         payload = {
             "namespace": self.cp.namespace,
@@ -283,11 +286,16 @@ class Store:
             "cache": [{"key": k, "payload": v} for k, v in self._tx_cache.items()],
         }
         try:
-            self.cp.request("POST", "/v1/stores/runners/records/batch-commit", payload=payload, timeout=60.0)
+            endpoint = "/v1/stores/runners/records/batch-commit"
+            if self._tx_retirements:
+                endpoint += "-retire"
+                payload["retirements"] = list(self._tx_retirements.values())
+            self.cp.request("POST", endpoint, payload=payload, timeout=60.0)
         except CPHTTPError as exc:
             if exc.status == 409 and exc.detail:
                 raise StoreError(exc.detail) from exc
             raise
+        self._tx_retirements.clear()
         self._tx_records.clear()
         self._tx_health.clear()
         self._tx_cache.clear()
@@ -300,6 +308,8 @@ class Store:
             snap_records = dict(self._tx_records)
             snap_health = dict(self._tx_health)
             snap_cache = dict(self._tx_cache)
+            snap_retirements = dict(self._tx_retirements)
+            snap_tombstones = deepcopy(self._tombstone_cache)
             snap_prefetch = deepcopy(self._health_prefetch)
             self._depth += 1
             try:
@@ -311,10 +321,13 @@ class Store:
                     self._tx_records.clear()
                     self._tx_health.clear()
                     self._tx_cache.clear()
+                    self._tx_retirements.clear()
                 else:
                     self._tx_records = snap_records
                     self._tx_health = snap_health
                     self._tx_cache = snap_cache
+                    self._tx_retirements = snap_retirements
+                self._tombstone_cache = snap_tombstones
                 self._health_prefetch = snap_prefetch
                 raise
             finally:
@@ -401,6 +414,8 @@ class Store:
 
     def get(self, kind, key):
         if self.is_aurora:
+            if kind == "Runner" and key in self._tx_retirements:
+                return None
             if (kind, key) in self._tx_records:
                 return deepcopy(self._tx_records[(kind, key)]["payload"])
             res = self.cp.request(
@@ -456,11 +471,29 @@ class Store:
         row = self.connection.execute('SELECT payload FROM runner_tombstones WHERE record_key=?', (runner_id,)).fetchone()
         return json.loads(row[0]) if row else None
 
-    def retire_runner(self, runner_id, *, at=None):
+    def retire_runner(self, runner_id, *, at=None, expected_updated_at=None):
         stamp = _timestamp(at)
         if self.is_aurora:
             if self._depth > 0:
-                raise StoreError('aurora_transaction_retire_unsupported')
+                existing = self.tombstone(runner_id)
+                if existing is not None:
+                    return existing
+                runner = self.get('Runner', runner_id)
+                if runner is None:
+                    raise StoreError('not_found')
+                if runner_id not in self._tx_retirements and len(self._tx_retirements) >= 64:
+                    raise StoreError('retirement_batch_limit')
+                if expected_updated_at is None:
+                    expected_updated_at = self.put_times('Runner').get(runner_id)
+                if expected_updated_at is None:
+                    raise StoreError('missing_listing_timestamp')
+                expected_updated_at = _timestamp(expected_updated_at)
+                marker = {k: runner[k] for k in ('id', 'provider', 'endpoint', 'scope_id', 'provider_runner_id', 'lifecycle', 'replacement_of')}
+                marker['retired_at'] = stamp
+                self._tx_retirements[runner_id] = dict(runner_id=runner_id, at=float(stamp), expected_updated_at=float(expected_updated_at))
+                self._tx_records.pop(('Runner', runner_id), None)
+                self._tombstone_cache[runner_id] = marker
+                return deepcopy(marker)
             try:
                 res = self.cp.request(
                     "POST",
