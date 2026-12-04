@@ -3597,8 +3597,12 @@ export function Section({ store }) {
   const attention = useValue(store.$attention)
   const open = useValue(store.$open)
   const onAttentionRoute = useValue(store.$onAttentionRoute)
+  const layoutMode = useValue(store.$layoutMode || FALLBACK_LAYOUT_ATOM)
   const focused = useValue(host.state.focusedStoredSessionId)
   const [visible, setVisible] = useState(FIRST)
+
+  // In Horizontal Mail mode (⌘2), the top Needs You drawer replaces the left-sidebar Inbox section.
+  if (layoutMode === 'horizontal') return null
 
   const urgentCount = attention.filter(e => e.unread || e.kind === 'ask').length || attention.length
   const rows = onAttentionRoute
@@ -8579,7 +8583,9 @@ export default {
     ctx.onDispose?.(disposeProjectPills)
     ctx.onDispose?.(() => store.dispose())
     void store.refresh()
-    void store.fetchLoops({ silent: true })
+    // Defer initial loops fetch slightly so PROJECTS and Inbox hydrate first without contention.
+    const bootLoopsTimer = setTimeout(() => { void store.fetchLoops({ silent: true }) }, currentHashPath() === LOOPS_PATH ? 0 : 1200)
+    ctx.onDispose?.(() => clearTimeout(bootLoopsTimer))
     const subscribe = typeof ctx.onEvent === 'function' ? ctx.onEvent : host?.onEvent
     const offChanged = typeof subscribe === 'function' ? subscribe(CHANGED_EVENT, store.onChanged) : null
     if (typeof offChanged === 'function') ctx.onDispose?.(offChanged)
@@ -8648,9 +8654,12 @@ export default {
     ctx.register({
       id: 'needs-you-drawer',
       area: PANES_AREA,
+      title: 'Needs You',
       data: {
         id: NEEDS_YOU_DRAWER_PANE_ID,
         title: 'Needs You',
+        tabTitle: () => 'Needs You',
+        tabTitleText: () => 'Needs You',
         placement: 'main',
         dock: { pane: 'workspace', pos: 'top', enforce: true },
         height: '178px',

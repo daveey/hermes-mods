@@ -188,6 +188,7 @@ def invalidate_cache(lane: Optional[str] = None) -> None:
     """Clear TTL cache entries (all entries if `lane` is None, else list + matching lane views)."""
     with _CACHE_LOCK:
         _LIST_CACHE.clear()
+        _UNCONF_SCAN_CACHE.clear()
         if lane is None:
             _VIEW_CACHE.clear()
         else:
@@ -271,6 +272,70 @@ def _detect_subsystems_fallback(repo_dir: Path) -> list[str]:
     if (repo_dir / "go.mod").exists():
         found.append("go")
     return sorted(found)
+
+
+_GIT_REMOTE_URL_RE = re.compile(r"^\s*url\s*=\s*(.+?)\s*$")
+_GITHUB_SLUG_RE = re.compile(r"github\.com[:/]([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+?)(?:\.git)?/?$")
+_UNCONF_SCAN_TTL_S = 120.0
+_UNCONF_SCAN_CACHE: dict[str, tuple[float, list[dict[str, Any]]]] = {}
+
+
+def _read_git_origin_slug(repo_dir: Path) -> Optional[str]:
+    """Read GitHub owner/repo directly from `.git/config` without spawning a git subprocess."""
+    git_entry = repo_dir / ".git"
+    cfg_path = git_entry / "config" if git_entry.is_dir() else None
+    if cfg_path is None or not cfg_path.is_file():
+        return None
+    try:
+        in_origin = False
+        for line in cfg_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+            stripped = line.strip()
+            if stripped.startswith("["):
+                in_origin = stripped.lower() == '[remote "origin"]'
+                continue
+            if in_origin:
+                m = _GIT_REMOTE_URL_RE.match(line)
+                if m:
+                    url = m.group(1).strip()
+                    sm = _GITHUB_SLUG_RE.search(url)
+                    return sm.group(1) if sm else None
+    except OSError:
+        return None
+    return None
+
+
+def _scan_unconfigured_repos(code_dir: Path, configured_paths: set[Path]) -> list[dict[str, Any]]:
+    if not code_dir.is_dir():
+        return []
+    now = time.monotonic()
+    key = str(code_dir)
+    with _CACHE_LOCK:
+        hit = _UNCONF_SCAN_CACHE.get(key)
+        if hit is not None and (now - hit[0]) < _UNCONF_SCAN_TTL_S:
+            return [r for r in hit[1] if Path(r["path"]) not in configured_paths]
+
+    scanned: list[dict[str, Any]] = []
+    for child in sorted(code_dir.iterdir(), key=lambda p: p.name):
+        if not child.is_dir() or child.name.startswith((".", "_")):
+            continue
+        if not (child / ".git").exists():
+            continue
+        try:
+            resolved = child.resolve()
+        except OSError:
+            continue
+        if (resolved / ".repopt" / "repo-loop.yaml").is_file() or (resolved / ".hermes" / "repo-loop.yaml").is_file():
+            continue
+        scanned.append({
+            "name": child.name,
+            "path": str(resolved),
+            "repo_slug": _read_git_origin_slug(resolved),
+            "has_non_loop_hermes_dir": (resolved / ".hermes").is_dir(),
+            "detected_subsystems": _detect_subsystems_fallback(resolved),
+        })
+    with _CACHE_LOCK:
+        _UNCONF_SCAN_CACHE[key] = (now, scanned)
+    return [r for r in scanned if Path(r["path"]) not in configured_paths]
 
 
 def _repopt_submod(repopt: Any, name: str) -> Any:
@@ -364,38 +429,8 @@ def list_loops_and_repos(hermes_home: Path) -> dict[str, Any]:
         if name not in configured_lanes
     ]
 
-    init_cmd = _repopt_submod(repopt, "init_cmd") if repopt is not None else None
-    unconfigured_repos: list[dict[str, Any]] = []
     code_dir = _code_root()
-    if code_dir.is_dir():
-        for child in sorted(code_dir.iterdir(), key=lambda p: p.name):
-            if not child.is_dir() or child.name.startswith((".", "_")):
-                continue
-            if not (child / ".git").exists():
-                continue
-            try:
-                resolved = child.resolve()
-            except OSError:
-                continue
-            if resolved in configured_paths:
-                continue
-            if (resolved / ".repopt" / "repo-loop.yaml").is_file() or (resolved / ".hermes" / "repo-loop.yaml").is_file():
-                continue
-            has_non_loop_hermes = (resolved / ".hermes").is_dir()
-            if init_cmd is not None:
-                repo_slug = init_cmd.detect_github_slug(resolved)
-                subs, _ = init_cmd.detect_subsystems_and_check(resolved)
-                detected_subsystems = sorted(subs.keys())
-            else:
-                repo_slug = None
-                detected_subsystems = _detect_subsystems_fallback(resolved)
-            unconfigured_repos.append({
-                "name": child.name,
-                "path": str(resolved),
-                "repo_slug": repo_slug,
-                "has_non_loop_hermes_dir": has_non_loop_hermes,
-                "detected_subsystems": detected_subsystems,
-            })
+    unconfigured_repos = _scan_unconfigured_repos(code_dir, configured_paths)
 
     result = {
         "available": repopt is not None,

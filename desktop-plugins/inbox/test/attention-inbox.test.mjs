@@ -803,13 +803,15 @@ test('signal hygiene: cross-gateway global dedup and clean non-repetitive open a
   const send1Btns = all(cardTree, n => n && n.type === 'button' && /Send option 1/.test(text(n)))
   assert.equal(send1Btns.length, 1, 'primary Send option 1 button must appear once, not twice')
 
-  // Section keeps Open Attention Inbox reachable even at 0 items (e.g. when sidebar.nav is hidden)
+  // Section hides in horizontal mode (top drawer replaces it) and keeps Open Attention Inbox reachable in legacy mode
   const navCalls = []
   host.navigate = p => navCalls.push(p)
   host.state.focusedStoredSessionId = host.state.focusedStoredSessionId || { get: () => null }
   store.$items.set([])
   store.$asks.set([])
   store.$socialSessions.set([])
+  assert.equal(render(m.Section({ store })), null, 'Section is hidden in horizontal mode when top drawer is active')
+  store.$layoutMode.set('legacy')
   const emptySec = render(m.Section({ store }))
   const openRow = all(emptySec, n => n.type === 'SidebarSectionRow' && n.props?.label === 'Open Attention Inbox')[0]
   assert.ok(openRow, 'Open Attention Inbox row must render even when empty')
@@ -2440,7 +2442,8 @@ test('streamlined Attention Inbox: single-row header hides 0-count filters, side
     '0-count categories (handson, proposals) are hidden'
   )
 
-  // 3. Left sidebar Section hides duplicate per-item rows when AttentionInboxPage mounts (via useEffect) and restores them on unmount
+  // 3. Left sidebar Section hides duplicate per-item rows when AttentionInboxPage mounts (via useEffect) in legacy mode
+  store.$layoutMode.set('legacy')
   const secOffRoute = render(m.Section({ store }))
   assert.ok(all(secOffRoute, n => n.type === 'SidebarSectionRow').length >= 3, 'off-route Section shows Open Attention Inbox + preview rows')
 
