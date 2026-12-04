@@ -93,7 +93,7 @@ def test_merge_train_reads_newest_open_prs_first():
     q = collector.build_query(cfg({'repo': 'acme/widgets', 'mode': 'merge_train'}).repos, {})
     assert 'direction: DESC' in q and 'direction: ASC' not in q
     q = collector.build_query(cfg({'repo': 'acme/widgets', 'mode': 'pr_queue'}).repos, {})
-    assert 'direction: ASC' in q
+    assert 'field: UPDATED_AT, direction: DESC' in q
 
 
 def test_local_train_dir_is_read_only_and_bounded(tmp_path):
@@ -268,3 +268,18 @@ def test_pr_queue_surfaces_review_and_hold_gates():
 
     with pytest.raises(config.ConfigError):
         cfg({'repo': 'acme/widgets', 'required_contexts': 'not-a-list'})
+    with pytest.raises(config.ConfigError):
+        cfg({'repo': 'acme/widgets', 'mode': 'native_mq', 'required_contexts': ['antigravity/reviewed-merge']})
+
+
+def test_pr_queue_ignores_hermes_review_reply_comments_and_marks_blocked_repo_severity():
+    from merge_queues_under_test import service
+    p = pr(10, NOW - 600, auto=NOW - 300, roll=rollup('SUCCESS'))
+    p['comments'] = {'nodes': [{'body': '<!-- hermes-review-reply -->\nFixed VERDICT: REVISE on sha10',
+                                'createdAt': collector.iso(NOW - 10)}]}
+    t = FakeTransport(graphql={'r0': repo_node(mq=False, open_prs=[p])},
+                      rest={'/repos/acme/widgets/actions/runs': {'workflow_runs': []}})
+    col, _ = make(t)
+    r = col.collect(cfg({'repo': 'acme/widgets', 'mode': 'pr_queue'}))['repos'][0]
+    assert r['entries'][0]['state'] == 'MERGEABLE'
+    assert service._repo_severity({'repo': 'acme/widgets', 'depth': 1, 'entries': [{'state': 'UNMERGEABLE'}]}, []) == 'blocked'

@@ -270,7 +270,8 @@ def _repo_severity(r, bottlenecks) -> str:
     if r.get('error') and not r.get('entries'):
         return 'error'
     mine = [b for b in bottlenecks if b.get('repo') == r['repo']]
-    if any(b['severity'] == 'red' for b in mine) or (r.get('main_health') or {}).get('state') == 'failure':
+    has_blocked = any(e.get('state') in ('UNMERGEABLE', 'LOCKED') for e in r.get('entries') or [])
+    if has_blocked or any(b['severity'] == 'red' for b in mine) or (r.get('main_health') or {}).get('state') == 'failure':
         return 'blocked'
     if r.get('depth'):
         return 'queued' if mine else 'active'

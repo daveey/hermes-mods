@@ -30,7 +30,7 @@ except ImportError:  # pragma: no cover
 
 MAX_ENTRIES = 50
 MAX_OPEN = 30
-MAX_CONTEXTS = 30
+MAX_CONTEXTS = 60
 MAX_JOB_RUNS = 8
 MAX_DONE_RUNS = 4
 MAX_TRAIN_FILES = 50
@@ -90,11 +90,11 @@ def build_query(repos, merged_since: Dict[str, float]) -> str:
             ' comments(last: 10) { nodes { body createdAt } }'
             if r.mode != 'native_mq' else ''
         )
-        # Train PRs are the newest open PRs: oldest-first would hide them once a repo has more than MAX_OPEN open.
-        order = 'DESC' if r.mode in ('auto', 'merge_train') else 'ASC'
+        # Train PRs are the newest open PRs; pr_queue uses recently updated PRs so active ones aren't hidden by >MAX_OPEN stale PRs.
+        order_by = '{field: CREATED_AT, direction: DESC}' if r.mode in ('auto', 'merge_train') else '{field: UPDATED_AT, direction: DESC}'
         fields.append(
             f'open: pullRequests(states: OPEN, baseRefName: {_q(r.branch)}, first: {MAX_OPEN}, '
-            f'orderBy: {{field: CREATED_AT, direction: {order}}}) {{ totalCount nodes {{ number title url isDraft headRefName '
+            f'orderBy: {order_by}) {{ totalCount nodes {{ number title url isDraft headRefName '
             f'createdAt{extra_pr} autoMergeRequest {{ enabledAt }} commits(last: 1) {{ nodes {{ commit {{ oid committedDate {rollup} }} }} }} }} }}')
         parts.append(f'r{i}: repository(owner: {_q(r.owner)}, name: {_q(r.name)}) {{ {" ".join(fields)} }}')
         since = iso(merged_since.get(r.repo, 0) or 0)
@@ -173,61 +173,49 @@ def resolve_mode(r, node) -> str:
     return 'pr_queue'
 
 
-def _pr_checks(pr):
+def _pr_head(pr):
     commits = ((pr.get('commits') or {}).get('nodes')) or []
     commit = (commits[-1] or {}).get('commit') if commits else None
     commit = commit or {}
-    return commit.get('oid'), parse_checks(commit.get('statusCheckRollup'))
-
-
-def _pr_head_committed_at(pr) -> Optional[float]:
-    commits = ((pr.get('commits') or {}).get('nodes')) or []
-    commit = (commits[-1] or {}).get('commit') if commits else None
-    return parse_ts((commit or {}).get('committedDate'))
+    return commit.get('oid'), parse_ts(commit.get('committedDate')), parse_checks(commit.get('statusCheckRollup'))
 
 
 def _latest_review_signal(pr, head_sha: Optional[str], committed_at: Optional[float]):
     """Return ('revise'|'approve'|'stale_revise'|None, reason) from reviews and PR comments."""
     short = (head_sha or '')[:7]
-    current_events = []
-    stale_revise = False
+    items = []
     for rev in ((pr.get('reviews') or {}).get('nodes') or []):
         if not isinstance(rev, dict):
             continue
-        rstate = (rev.get('state') or '').upper()
-        rbody = rev.get('body') or ''
         ts = parse_ts(rev.get('submittedAt')) or 0.0
         rev_oid = (rev.get('commit') or {}).get('oid')
         is_current = (
             (head_sha and rev_oid == head_sha)
             or (not rev_oid and committed_at is not None and ts >= committed_at)
         )
-        if rstate == 'CHANGES_REQUESTED' or _REVISE_RE.search(rbody):
-            if is_current:
-                current_events.append((ts, 'revise'))
-            elif head_sha:
-                stale_revise = True
-        elif rstate == 'APPROVED' or _APPROVE_RE.search(rbody):
-            if is_current:
-                current_events.append((ts, 'approve'))
+        items.append((ts, is_current, (rev.get('state') or '').upper(), rev.get('body') or ''))
     for c in ((pr.get('comments') or {}).get('nodes') or []):
         if not isinstance(c, dict):
             continue
         cbody = c.get('body') or ''
+        if '<!-- hermes-review-reply -->' in cbody or '<!-- hermes-ci-review-bot -->' in cbody:
+            continue
         ts = parse_ts(c.get('createdAt')) or 0.0
-        mentions_head = bool(short and short in cbody)
-        is_current = mentions_head or (committed_at is not None and ts >= committed_at)
-        if _REVISE_RE.search(cbody):
+        is_current = bool(short and short in cbody) or (committed_at is not None and ts >= committed_at)
+        items.append((ts, is_current, '', cbody))
+    current_events = []
+    stale_revise = False
+    for ts, is_current, rstate, body in items:
+        if rstate == 'CHANGES_REQUESTED' or _REVISE_RE.search(body):
             if is_current:
                 current_events.append((ts, 'revise'))
             elif head_sha:
                 stale_revise = True
-        elif _APPROVE_RE.search(cbody) and is_current:
+        elif (rstate == 'APPROVED' or _APPROVE_RE.search(body)) and is_current:
             current_events.append((ts, 'approve'))
     if current_events:
         current_events.sort(key=lambda x: x[0])
-        kind = current_events[-1][1]
-        if kind == 'revise':
+        if current_events[-1][1] == 'revise':
             return 'revise', f'changes requested on {short}' if short else 'changes requested'
         return 'approve', None
     if stale_revise:
@@ -235,7 +223,8 @@ def _latest_review_signal(pr, head_sha: Optional[str], committed_at: Optional[fl
     return None, None
 
 
-def _pr_queue_gate(pr, head_sha: Optional[str], checks: Dict, required_contexts: tuple) -> tuple[str, Optional[str]]:
+def _pr_queue_gate(pr, head_sha: Optional[str], committed_at: Optional[float], checks: Dict,
+                   required_contexts: tuple) -> tuple[str, Optional[str]]:
     """Combine CI rollup with mergeability, explicit holds, review verdicts, and required contexts."""
     base = rollup_state(checks)
     if base == 'UNMERGEABLE':
@@ -248,7 +237,7 @@ def _pr_queue_gate(pr, head_sha: Optional[str], checks: Dict, required_contexts:
         return 'UNMERGEABLE', 'changes requested'
     if _HOLD_BODY_RE.search(pr.get('body') or ''):
         return 'UNMERGEABLE', 'PR marked DO NOT MERGE'
-    sig, sig_reason = _latest_review_signal(pr, head_sha, _pr_head_committed_at(pr))
+    sig, sig_reason = _latest_review_signal(pr, head_sha, committed_at)
     if sig == 'revise':
         return 'UNMERGEABLE', sig_reason
     if base == 'AWAITING_CHECKS':
@@ -298,7 +287,7 @@ def entries_for(r, mode, node, now) -> List[Dict]:
     if mode == 'merge_train':
         trains = [p for p in prs if (p.get('headRefName') or '').startswith(r.train_branch_prefix)]
         for i, p in enumerate(sorted(trains, key=lambda p: p.get('createdAt') or '')):
-            sha, checks = _pr_checks(p)
+            sha, _, checks = _pr_head(p)
             e = _entry(p.get('number'), p.get('title'), p.get('url'), p.get('headRefName'), sha, rollup_state(checks),
                        parse_ts(p.get('createdAt')), checks, now, position=i + 1)
             e['candidates'] = sorted({int(x) for x in PR_REF.findall(p.get('body') or '')} - {p.get('number')})[:20]
@@ -313,8 +302,8 @@ def entries_for(r, mode, node, now) -> List[Dict]:
         created = parse_ts(p.get('createdAt'))
         if not auto and (created is None or now - created > max_age):
             continue
-        sha, checks = _pr_checks(p)
-        state, hold_reason = _pr_queue_gate(p, sha, checks, r.required_contexts)
+        sha, committed_at, checks = _pr_head(p)
+        state, hold_reason = _pr_queue_gate(p, sha, committed_at, checks, r.required_contexts)
         e = _entry(p.get('number'), p.get('title'), p.get('url'), p.get('headRefName'), sha, state,
                    parse_ts(auto) or created, checks, now, position=0, alarm=bool(auto))
         if hold_reason:
