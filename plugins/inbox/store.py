@@ -51,6 +51,51 @@ _GROUPED_SOURCES = ("kanban", "desktop", "oneshot")
 
 _lock = threading.RLock()
 _UNSET = object()  # explicit expected=None is invalid, never an unconditional fallback
+_AURORA_CP_CACHE: Optional[dict[str, Any]] = None
+
+
+def _load_helper_vars(path):
+    """Load a sibling helper file and return its namespace without touching ``sys.argv``.
+
+    ``runpy.run_path`` rewrites the process-global ``sys.argv[0]`` while the helper executes,
+    which corrupts concurrent readers (gateway publication). importlib has no such side effect.
+    The module is registered in ``sys.modules`` only while executing (dataclasses/typing look
+    ``cls.__module__`` up there) under a unique name, so consumers keep isolated copies.
+    """
+    import importlib.util
+    import os
+    import sys
+    import uuid
+
+    path = os.fspath(path)
+    name = "_hermes_helper_%s_%s" % (os.path.splitext(os.path.basename(path))[0], uuid.uuid4().hex)
+    spec = importlib.util.spec_from_file_location(name, path)
+    if spec is None or spec.loader is None:
+        raise ImportError("cannot load helper %s" % path)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    try:
+        spec.loader.exec_module(module)
+    finally:
+        sys.modules.pop(name, None)
+    return vars(module)
+
+
+def _aurora_cp() -> dict[str, Any]:
+    global _AURORA_CP_CACHE
+    if _AURORA_CP_CACHE is None:
+        _AURORA_CP_CACHE = _load_helper_vars(str(Path(__file__).resolve().parents[1] / "aurora_cp.py"))
+    return _AURORA_CP_CACHE
+
+
+def is_aurora_primary(home: Optional[Path] = None) -> bool:
+    """Return True when sessions for *home* live in Aurora rather than local ``state.db``."""
+    return bool(
+        _aurora_cp()["is_flag_enabled"](
+            home,
+            ("HERMES_AURORA_PRIMARY", "HERMES_AURORA_SESSIONS"),
+        )
+    )
 
 
 @contextmanager
@@ -1813,7 +1858,7 @@ class Inbox:
         if not pr_dir:
             return []
         if self._read_factory is None and self._db_factory is None:
-            aurora_env = os.environ.get("HERMES_AURORA_PRIMARY", "").strip().lower() in ("1", "true", "yes", "on")
+            aurora_env = is_aurora_primary(self.home)
             if not aurora_env and not (self.home / "state.db").is_file():
                 return []
         tracked_ids: set[str] = set()
@@ -2473,7 +2518,7 @@ class Inbox:
         return bool(
             self._read_factory is not None
             or self._db_factory is not None
-            or os.environ.get("HERMES_AURORA_PRIMARY", "").strip().lower() in ("1", "true", "yes", "on")
+            or is_aurora_primary(self.home)
             or (self.home / "state.db").is_file()
         )
 
