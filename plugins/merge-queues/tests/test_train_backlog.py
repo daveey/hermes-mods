@@ -14,8 +14,8 @@ def settings():
 
 
 def comment(number, *, state='queued', position='position 2 in lane priority', created=None, updated=None,
-            bot='queue', **extra):
-    status = dict(pr=number, state=state, position=position, lane='priority', done=False, **extra)
+            bot='queue', done=False, **extra):
+    status = dict(pr=number, state=state, position=position, lane='priority', done=done, **extra)
     return dict(id=f'comment-{number}', author={'login': bot}, createdAt=collector.iso(created or NOW - 8 * 3600),
                 updatedAt=collector.iso(updated or NOW - 20),
                 body='queue status:\n<!-- queue-status ' + json.dumps(status) + ' -->')
@@ -57,6 +57,58 @@ def test_done_latest_status_excludes_still_open_pr():
     done['body'] = done['body'].replace('"done": false', '"done": true')
     p['comments']['nodes'].append(done)
     assert collector.backlog_entries(settings().repos[0], [p], NOW) == []
+
+
+def test_resubmitted_pr_wait_uses_current_cycle_after_done():
+    # Rejected 11h ago (originally queued 12h ago), then resubmitted 1h ago and held 30m ago.
+    c_old_queued = comment(10, state='queued', created=NOW - 12 * 3600, updated=NOW - 12 * 3600, done=False)
+    c_old_queued['id'] = 'c-10-1'
+    c_old_rejected = comment(10, state='rejected', created=NOW - 11 * 3600, updated=NOW - 11 * 3600, done=True)
+    c_old_rejected['id'] = 'c-10-2'
+    c_new_queued = comment(10, state='queued', created=NOW - 3600, updated=NOW - 3600, done=False)
+    c_new_queued['id'] = 'c-10-3'
+    c_new_held = comment(10, state='held', hold_kind='ci', created=NOW - 1800, updated=NOW - 1800, done=False)
+    c_new_held['id'] = 'c-10-4'
+    p = dict(pr(10, NOW - 2 * 86400), comments={'nodes': [c_old_queued, c_old_rejected, c_new_queued, c_new_held],
+                                                'pageInfo': {'hasNextPage': False}})
+    entries = collector.backlog_entries(settings().repos[0], [p], NOW)
+    assert len(entries) == 1
+    assert entries[0]['number'] == 10
+    assert entries[0]['train_state'] == 'held'
+    assert entries[0]['enqueued_at'] == NOW - 3600
+    assert entries[0]['wait_s'] == 3600
+
+
+def test_resubmitted_pr_wait_excludes_edited_done_and_multiple_prior_cycles():
+    # First cycle edited in place to done=True at NOW-11h; second cycle rejected at NOW-4h;
+    # third (active) cycle started 45m ago.
+    c1 = comment(12, state='rejected', created=NOW - 12 * 3600, updated=NOW - 11 * 3600, done=True)
+    c1['id'] = 'c-12-1'
+    c1_mid = comment(12, state='held', created=NOW - 11 * 3600 - 1800, updated=NOW - 11 * 3600 - 1800, done=False)
+    c1_mid['id'] = 'c-12-2'
+    c2 = comment(12, state='rejected', created=NOW - 5 * 3600, updated=NOW - 4 * 3600, done=True)
+    c2['id'] = 'c-12-3'
+    c3 = comment(12, state='queued', created=NOW - 2700, updated=NOW - 600, done=False)
+    c3['id'] = 'c-12-4'
+    p = dict(pr(12, NOW - 3 * 86400), comments={'nodes': [c1, c1_mid, c2, c3], 'pageInfo': {'hasNextPage': False}})
+    entries = collector.backlog_entries(settings().repos[0], [p], NOW)
+    assert len(entries) == 1
+    assert entries[0]['wait_s'] == 2700
+
+
+def test_continuously_queued_pr_without_done_preserves_first_queued_timestamp():
+    c1 = comment(11, state='queued', created=NOW - 10 * 3600, updated=NOW - 10 * 3600, done=False)
+    c1['id'] = 'c-11-1'
+    c2 = comment(11, state='held', hold_kind='ci', created=NOW - 6 * 3600, updated=NOW - 6 * 3600, done=False)
+    c2['id'] = 'c-11-2'
+    c3 = comment(11, state='queued', created=NOW - 3600, updated=NOW - 60, done=False)
+    c3['id'] = 'c-11-3'
+    p = dict(pr(11, NOW - 2 * 86400), comments={'nodes': [c1, c2, c3], 'pageInfo': {'hasNextPage': False}})
+    entries = collector.backlog_entries(settings().repos[0], [p], NOW)
+    assert len(entries) == 1
+    assert entries[0]['train_state'] == 'queued'
+    assert entries[0]['enqueued_at'] == NOW - 10 * 3600
+    assert entries[0]['wait_s'] == 10 * 3600
 
 
 class Scripted:

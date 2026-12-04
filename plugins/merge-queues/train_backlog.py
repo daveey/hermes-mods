@@ -104,11 +104,14 @@ def statuses(r, prs):
             found.append((c, payload))
         if not found:
             continue
-        latest, payload = max(found, key=lambda x: (x[0].get('updatedAt') or x[0].get('createdAt') or '', x[0].get('id') or ''))
+        ordered = sorted(found, key=lambda x: (x[0].get('updatedAt') or x[0].get('createdAt') or '', x[0].get('id') or ''))
+        latest, payload = ordered[-1]
         if payload.get('done') is True:
             continue
         state = str(payload.get('state') or '').lower()
         if state != 'queued' and not state.startswith(('held', 'in line candidate')) and not payload.get('hold_kind'):
             continue
-        first = min((c.get('createdAt') for c, _ in found if c.get('createdAt')), default=None)
+        last_done = max((i for i, (_, pl) in enumerate(ordered) if pl.get('done') is True), default=-1)
+        cycle = ordered[last_done + 1:]
+        first = min((c.get('createdAt') for c, _ in cycle if c.get('createdAt')), default=None)
         yield p, payload, first
