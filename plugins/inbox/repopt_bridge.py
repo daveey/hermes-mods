@@ -15,6 +15,7 @@ from __future__ import annotations
 from datetime import date
 import importlib
 import importlib.util
+import inspect
 import logging
 import os
 from pathlib import Path
@@ -38,6 +39,7 @@ _HELPER_LOCK = threading.Lock()
 _HELPER_CACHE: dict[str, tuple[tuple[int, int], Any]] = {}
 
 _REPOPT_LOCK = threading.Lock()
+_REPOPT_STAMP: Optional[tuple[str, int]] = None
 
 _CACHE_LOCK = threading.Lock()
 _LIST_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
@@ -95,18 +97,128 @@ def _has_repopt_submodules(mod: Any) -> bool:
         return False
 
 
+def _max_py_mtime_ns(pkg_dir: Path) -> int:
+    """Return the newest `st_mtime_ns` across `*.py` files under `pkg_dir` (0 if unreadable)."""
+    max_ns = 0
+    try:
+        for root, dirs, files in os.walk(pkg_dir):
+            dirs[:] = [d for d in dirs if d != "__pycache__" and not d.startswith(".")]
+            for fname in files:
+                if not fname.endswith(".py"):
+                    continue
+                try:
+                    ns = os.stat(os.path.join(root, fname)).st_mtime_ns
+                    if ns > max_ns:
+                        max_ns = ns
+                except OSError:
+                    continue
+    except OSError:
+        pass
+    return max_ns
+
+
+def _load_repoptimizer_from_pkg(pkg_dir: Path, init_py: Path) -> Optional[Any]:
+    """Purge `repoptimizer*` from `sys.modules` and load fresh from `pkg_dir`, restoring on failure."""
+    spec = importlib.util.spec_from_file_location(
+        "repoptimizer",
+        str(init_py),
+        submodule_search_locations=[str(pkg_dir)],
+    )
+    if spec is None or spec.loader is None:
+        return None
+    saved = {
+        k: v
+        for k, v in list(sys.modules.items())
+        if k == "repoptimizer" or k.startswith("repoptimizer.")
+    }
+    for k in saved:
+        sys.modules.pop(k, None)
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules["repoptimizer"] = mod
+    try:
+        spec.loader.exec_module(mod)
+        if _has_repopt_submodules(mod):
+            return mod
+    except Exception:
+        log.debug("repopt_bridge: failed loading repoptimizer from %s", init_py, exc_info=True)
+    for k in [k for k in list(sys.modules) if k == "repoptimizer" or k.startswith("repoptimizer.")]:
+        sys.modules.pop(k, None)
+    sys.modules.update(saved)
+    return None
+
+
 def _load_repoptimizer():
-    """Dynamically load `repoptimizer` from sys.path or known local source checkouts."""
+    """Dynamically load `repoptimizer` from sys.path or local checkouts, hot-reloading on `.py` mtime advance."""
+    global _REPOPT_STAMP
     with _REPOPT_LOCK:
-        try:
-            import repoptimizer as existing  # type: ignore[import-not-found]
-            if _has_repopt_submodules(existing):
-                return existing
-        except Exception:
-            pass
+        existing = sys.modules.get("repoptimizer")
+        if existing is None and "repoptimizer" not in sys.modules:
+            try:
+                import repoptimizer as imported  # type: ignore[import-not-found]
+                existing = imported
+            except Exception:
+                existing = None
+
+        configured_env_pkg: Optional[Path] = None
+        env_override_pkg: Optional[Path] = None
+        raw_env_src = os.environ.get("REPOPT_SRC")
+        if raw_env_src:
+            configured_env_pkg = Path(raw_env_src).expanduser() / "repoptimizer"
+            try:
+                if (configured_env_pkg / "__init__.py").is_file():
+                    env_override_pkg = configured_env_pkg
+            except OSError:
+                env_override_pkg = None
+
+        if existing is not None:
+            existing_file = getattr(existing, "__file__", None)
+            if not existing_file:
+                if env_override_pkg is None and _has_repopt_submodules(existing):
+                    return existing
+            else:
+                existing_pkg = Path(existing_file).parent
+                is_configured_env_pkg = (
+                    configured_env_pkg is not None and existing_pkg == configured_env_pkg
+                )
+                same_as_env = (
+                    is_configured_env_pkg
+                    or env_override_pkg is None
+                    or existing_pkg == env_override_pkg
+                )
+                if same_as_env:
+                    cur_mtime = _max_py_mtime_ns(existing_pkg)
+                    if _REPOPT_STAMP is None and _has_repopt_submodules(existing):
+                        _REPOPT_STAMP = (str(existing_pkg), cur_mtime)
+                        return existing
+                    if _REPOPT_STAMP is not None:
+                        prev_dir, prev_mtime = _REPOPT_STAMP
+                        if (
+                            str(existing_pkg) == prev_dir
+                            and cur_mtime <= prev_mtime
+                            and _has_repopt_submodules(existing)
+                        ):
+                            return existing
+                        init_py = existing_pkg / "__init__.py"
+                        can_reload = False
+                        try:
+                            can_reload = init_py.is_file()
+                        except OSError:
+                            can_reload = False
+                        if can_reload:
+                            reloaded = _load_repoptimizer_from_pkg(existing_pkg, init_py)
+                            if reloaded is not None:
+                                _REPOPT_STAMP = (str(existing_pkg), cur_mtime)
+                                invalidate_cache()
+                                return reloaded
+                            if _has_repopt_submodules(existing):
+                                return existing
+                            if is_configured_env_pkg:
+                                return None
+                        elif is_configured_env_pkg:
+                            return existing if _has_repopt_submodules(existing) else None
 
         candidates = [
-            os.environ.get("REPOPT_SRC"),
+            raw_env_src,
             str(Path.home() / "code" / "repoptimizer" / "src"),
             "/home/ubuntu/code/repoptimizer/src",
             "/Users/daveey/code/repoptimizer/src",
@@ -129,26 +241,22 @@ def _load_repoptimizer():
                 # Older pathlib versions propagate EACCES instead of False.
                 log.debug("repopt_bridge: cannot inspect candidate %s", init_py, exc_info=True)
                 continue
-            spec = importlib.util.spec_from_file_location(
-                "repoptimizer",
-                str(init_py),
-                submodule_search_locations=[str(pkg_dir)],
+            cur_mtime = _max_py_mtime_ns(pkg_dir)
+            had_prior = _REPOPT_STAMP is not None or existing is not None
+            mod = _load_repoptimizer_from_pkg(pkg_dir, init_py)
+            if mod is not None:
+                stamp_changed = _REPOPT_STAMP != (str(pkg_dir), cur_mtime)
+                _REPOPT_STAMP = (str(pkg_dir), cur_mtime)
+                if had_prior and stamp_changed:
+                    invalidate_cache()
+                return mod
+        if existing is not None:
+            existing_file = getattr(existing, "__file__", None)
+            matches_env = env_override_pkg is None or (
+                bool(existing_file) and Path(existing_file).parent == env_override_pkg
             )
-            if spec is None or spec.loader is None:
-                continue
-            mod = importlib.util.module_from_spec(spec)
-            prev = sys.modules.get("repoptimizer")
-            sys.modules["repoptimizer"] = mod
-            try:
-                spec.loader.exec_module(mod)
-                if _has_repopt_submodules(mod):
-                    return mod
-            except Exception:
-                log.debug("repopt_bridge: failed loading repoptimizer from %s", init_py, exc_info=True)
-            if prev is None:
-                sys.modules.pop("repoptimizer", None)
-            else:
-                sys.modules["repoptimizer"] = prev
+            if matches_env and _has_repopt_submodules(existing):
+                return existing
         return None
 
 
@@ -363,6 +471,7 @@ def _discover_loops(hermes_home: Path, repopt: Any) -> list[dict[str, Any]]:
 def list_loops_and_repos(hermes_home: Path) -> dict[str, Any]:
     """List configured `.repopt/` loops joined with Aurora lanes, Aurora-only lanes, and unconfigured repos."""
     home = Path(hermes_home).expanduser()
+    repopt = _load_repoptimizer()
     cache_key = str(home)
     now = time.monotonic()
     with _CACHE_LOCK:
@@ -370,7 +479,6 @@ def list_loops_and_repos(hermes_home: Path) -> dict[str, Any]:
         if hit is not None and (now - hit[0]) < _TTL_S:
             return hit[1]
 
-    repopt = _load_repoptimizer()
     discovered = _discover_loops(home, repopt)
 
     cp_cfg = _cp_config(home)
@@ -459,6 +567,7 @@ def get_loop_view(hermes_home: Path, lane: str, campaign_id: Optional[str] = Non
     camp = str(campaign_id).strip() if campaign_id is not None and str(campaign_id).strip() else None
 
     home = Path(hermes_home).expanduser()
+    repopt = _load_repoptimizer()
     cache_key = (str(home), lane_name, camp)
     now = time.monotonic()
     with _CACHE_LOCK:
@@ -466,7 +575,6 @@ def get_loop_view(hermes_home: Path, lane: str, campaign_id: Optional[str] = Non
         if hit is not None and (now - hit[0]) < _TTL_S:
             return hit[1]
 
-    repopt = _load_repoptimizer()
     if repopt is None:
         raise RuntimeError("repoptimizer is not available")
 
@@ -645,6 +753,28 @@ def preview_bootstrap(repo_path: str) -> dict[str, Any]:
     }
 
 
+def _invoke_run_doctor(
+    doctor_mod: Any,
+    repo_dir: Path,
+    *,
+    run_probes: bool,
+    run_quiz: bool,
+) -> dict[str, Any]:
+    """Invoke `doctor.run_doctor` passing `run_quiz` or `quiz` when supported by signature."""
+    kwargs: dict[str, Any] = {"run_probes": run_probes}
+    try:
+        params = inspect.signature(doctor_mod.run_doctor).parameters
+    except (TypeError, ValueError):
+        params = {}
+    if "run_quiz" in params:
+        kwargs["run_quiz"] = run_quiz
+    elif "quiz" in params:
+        kwargs["quiz"] = run_quiz
+    elif any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        kwargs["run_quiz"] = run_quiz
+    return doctor_mod.run_doctor(repo_dir, **kwargs)
+
+
 def apply_bootstrap(hermes_home: Path, payload: dict[str, Any]) -> dict[str, Any]:
     """Initialize or migrate `.repopt/` in a repo under `~/code`, run doctor, and ensure Aurora lane."""
     if not isinstance(payload, dict):
@@ -680,17 +810,26 @@ def apply_bootstrap(hermes_home: Path, payload: dict[str, Any]) -> dict[str, Any
         eff_lane = str((manifest or {}).get("lane") or payload.get("lane") or preview["lane"])
     else:
         action = "init"
-        init_res = init_cmd.init_repo(
-            repo_dir,
-            repo_slug=payload.get("repo_slug") or None,
-            lane=payload.get("lane") or None,
-            merge_mode=payload.get("merge_mode") or None,
-            merge_command=payload.get("merge_command") or None,
-            force=bool(payload.get("force")),
-        )
+        init_kwargs: dict[str, Any] = {
+            "repo_slug": payload.get("repo_slug") or None,
+            "lane": payload.get("lane") or None,
+            "merge_mode": payload.get("merge_mode") or None,
+            "merge_command": payload.get("merge_command") or None,
+            "force": bool(payload.get("force")),
+        }
+        try:
+            init_params = inspect.signature(init_cmd.init_repo).parameters
+        except (TypeError, ValueError):
+            init_params = {}
+        if "v2" in init_params or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in init_params.values()
+        ):
+            init_kwargs["v2"] = bool(payload.get("v2", True))
+        init_res = init_cmd.init_repo(repo_dir, **init_kwargs)
         eff_lane = str(init_res.get("lane") or payload.get("lane") or preview["lane"])
 
-    doctor_res = doctor.run_doctor(repo_dir, run_probes=False)
+    has_quiz = (repo_dir / ".repopt" / "pop-quiz.jsonl").is_file()
+    doctor_res = _invoke_run_doctor(doctor, repo_dir, run_probes=False, run_quiz=has_quiz)
 
     cp_lane: Optional[dict[str, Any]] = None
     cp_lane_error: Optional[str] = None
@@ -780,7 +919,17 @@ def run_repo_doctor(hermes_home: Path, payload: dict[str, Any]) -> dict[str, Any
         raise RuntimeError("repoptimizer is not available")
     doctor_mod = _repopt_submod(repopt, "doctor")
 
-    res = doctor_mod.run_doctor(repo_dir, run_probes=bool(payload.get("run_probes")))
+    has_quiz = (
+        bool(payload["run_quiz"])
+        if "run_quiz" in payload and payload["run_quiz"] is not None
+        else (repo_dir / ".repopt" / "pop-quiz.jsonl").is_file()
+    )
+    res = _invoke_run_doctor(
+        doctor_mod,
+        repo_dir,
+        run_probes=bool(payload.get("run_probes")),
+        run_quiz=has_quiz,
+    )
     invalidate_cache(res.get("lane") or lane)
     return res
 
