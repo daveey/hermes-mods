@@ -110,6 +110,9 @@ class DesktopPluginCI(unittest.TestCase):
             for legacy in ('blocked-panel', 'user-steps'):
                 self.assertFalse((ROOT / kind / legacy).exists(),
                                  f'legacy {kind}/{legacy} must remain removed')
+        for legacy in ('kanban-honest-done', 'session-repair'):
+            self.assertFalse((ROOT / 'plugins' / legacy).exists(),
+                             f'retired plugins/{legacy} must remain removed')
         with tempfile.TemporaryDirectory() as tmp:
             t = Path(tmp)
             bin_dir = t / 'bin'
@@ -124,6 +127,9 @@ class DesktopPluginCI(unittest.TestCase):
             (home / 'desktop-plugins').mkdir(parents=True)
             (home / 'plugins' / 'blocked-panel').symlink_to(t / 'nonexistent-plugin-bp')
             (home / 'plugins' / 'user-steps').symlink_to(t / 'nonexistent-plugin-us')
+            (home / 'plugins' / 'kanban-honest-done').symlink_to(t / 'nonexistent-plugin-khd')
+            (home / 'plugins' / 'session-repair').symlink_to(t / 'nonexistent-plugin-sr')
+            (home / 'plugins' / 'dangling-agent-plugin').symlink_to(t / 'nonexistent-dangling-agent')
             (home / 'desktop-plugins' / 'blocked-panel').symlink_to(t / 'nonexistent-bp')
             (home / 'desktop-plugins' / 'user-steps').symlink_to(t / 'nonexistent-us')
             (home / 'desktop-plugins' / 'dangling-old').symlink_to(t / 'nonexistent-dangling')
@@ -132,6 +138,9 @@ class DesktopPluginCI(unittest.TestCase):
             self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
             self.assertFalse((home / 'plugins' / 'blocked-panel').is_symlink())
             self.assertFalse((home / 'plugins' / 'user-steps').is_symlink())
+            self.assertFalse((home / 'plugins' / 'kanban-honest-done').is_symlink())
+            self.assertFalse((home / 'plugins' / 'session-repair').is_symlink())
+            self.assertFalse((home / 'plugins' / 'dangling-agent-plugin').is_symlink())
             self.assertFalse((home / 'desktop-plugins' / 'blocked-panel').is_symlink())
             self.assertFalse((home / 'desktop-plugins' / 'user-steps').is_symlink())
             self.assertFalse((home / 'desktop-plugins' / 'dangling-old').is_symlink())
@@ -139,6 +148,9 @@ class DesktopPluginCI(unittest.TestCase):
             calls = log_file.read_text()
             self.assertIn('hermes plugins disable blocked-panel', calls)
             self.assertIn('hermes plugins disable user-steps', calls)
+            self.assertIn('hermes plugins disable kanban-honest-done', calls)
+            self.assertIn('hermes plugins disable session-repair', calls)
+            self.assertIn('hermes plugins disable dangling-agent-plugin', calls)
 
     def test_guard_globs_come_from_the_workflow(self):
         self.assertEqual(ci_node_globs(self.text), [
