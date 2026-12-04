@@ -43,6 +43,15 @@ def extract(status, bundle, same_gateway, *, matches_status_identity):
     return {'cards': cards, 'non_cards': [(k, i, s) for (k, i), s in non_cards.items()]}
 
 
+def _is_turn_failed_view(v: dict) -> bool:
+    if v.get('ask_kind') == 'turn_failed':
+        return True
+    for field in ('ask_id', 'request_id', 'id'):
+        if _text(v.get(field)).startswith('turn_failed:'):
+            return True
+    return False
+
+
 def project_missing(
     extracted,
     *,
@@ -68,12 +77,26 @@ def project_missing(
     gw = ident.get('gateway') or bundle.get('gateway') or ''
     prof = ident.get('profile') or bundle.get('profile') or 'default'
 
+    visible_views = [
+        v
+        for s in ('needs_you', 'stuck', 'running', 'waiting', 'ready')
+        for v in sections.get(s) or []
+        if isinstance(v, dict)
+    ]
+
     if failed_cards:
         active_card_ids = {
             str(r.get('id') or '')
             for k, r in rows_by_key.items()
             if k in seen and matches_owner(r, ident, same_gateway)
         }
+        # Also skip cards already surfaced as materialized stuck_card/human asks in needs_you/stuck.
+        for v in visible_views:
+            if matches_owner(v, ident, same_gateway):
+                for cid_field in ('card_id', 'id'):
+                    val = _text(v.get(cid_field))
+                    if val and (cid_field == 'card_id' or v.get('kind') == 'card' or v.get('source') == 'card'):
+                        active_card_ids.add(val)
         for cid, fstate in failed_cards.items():
             if cid in surfaced_cards or cid in active_card_ids:
                 continue
@@ -102,10 +125,10 @@ def project_missing(
     if non_cards:
         visible_runtime = {
             (v.get('kind'), str(v.get('id') or ''))
-            for s in ('needs_you', 'stuck', 'running', 'waiting', 'ready')
-            for v in sections.get(s) or []
-            if isinstance(v, dict) and matches_owner(v, ident, same_gateway)
+            for v in visible_views
+            if matches_owner(v, ident, same_gateway)
         }
+        has_turn_failed_ask = any(_is_turn_failed_view(v) for v in visible_views)
         subagent_meta = {
             str(r.get('id') or r.get('subagent_id') or r.get('session_id') or ''): r
             for r in (bundle.get('subagents') or [])
@@ -118,26 +141,20 @@ def project_missing(
         }
         session_id = ident.get('session_id') or bundle.get('session') or ''
         for kind, fid, fstate in non_cards:
-            if (kind, fid) in visible_runtime:
+            if (kind, fid) in visible_runtime or (kind == 'turn' and has_turn_failed_ask):
                 continue
             if kind == 'subagent':
                 src = subagent_meta.get(fid) or {}
                 title = _text(src.get('title') or src.get('goal') or src.get('name')) or f'Subagent {fid}'
-                detail = f'subagent · {fstate}'
-                note = f'Unresolved subagent failure: {fstate}'
+                detail, note = f'subagent · {fstate}', f'Unresolved subagent failure: {fstate}'
             elif kind == 'process':
                 src = process_meta.get(fid) or {}
                 title = _text(src.get('title') or src.get('command') or src.get('name')) or f'Background process {fid}'
-                detail = f'process · {fstate}'
-                note = f'Unresolved process failure: {fstate}'
+                detail, note = f'process · {fstate}', f'Unresolved process failure: {fstate}'
             elif kind == 'turn':
-                title = 'Last turn failed'
-                detail = f'turn · {fstate}'
-                note = f'Unresolved turn failure: {fstate}'
+                title, detail, note = 'Last turn failed', f'turn · {fstate}', f'Unresolved turn failure: {fstate}'
             else:
-                title = fid
-                detail = f'failed · {fstate}'
-                note = f'Unresolved linked failure: {fstate}'
+                title, detail, note = fid, f'failed · {fstate}', f'Unresolved linked failure: {fstate}'
             row = {'id': fid, 'title': title, 'gateway': gw, 'profile': prof, 'board': 'default'}
             v = row_view(row, kind)
             v['key'] = f'{kind}:{gw}:{prof}:{session_id}:{fid}' if kind == 'turn' else f'{kind}:{v["key"]}'
