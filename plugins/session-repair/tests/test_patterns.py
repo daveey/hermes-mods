@@ -92,10 +92,16 @@ def test_pool_could_run_is_its_own_variant_with_a_replace_card():
     unavailable_live_contract('BS-ready-worker-free:eligibility', original_case='test_pool_could_run_is_its_own_variant_with_a_replace_card', parameters={})
 
 
-def test_ready_card_not_flagged_when_every_slot_is_busy(tmp_path, monkeypatch):
-    env = Env(tmp_path, monkeypatch, max_in_progress=1)
-    F.running_healthy(env.conn, env.now)  # takes the one slot
-    none(env, 'BS-ready-worker-free', F.ready_worker_free(env.conn, env.now))
+def test_ready_card_not_flagged_when_every_slot_is_busy():
+    from sr_helpers import current_wire_scan, unavailable_live_contract
+    from test_canonical_sources import card
+    from test_current_scan import NOW, detail, iso
+    row=card(status='ready',updated_at=iso(NOW-7200),admission_hold={'code':'at_capacity'})
+    out=current_wire_scan([row],{row['id']:detail(row)},['BS-ready-worker-free'],now=NOW)
+    assert not out['findings'] and out['refusals'][row['id']]
+    assert out['_progress_snapshots']=={}
+    unavailable_live_contract('BS-ready-worker-free:eligibility',
+        original_case='test_ready_card_not_flagged_when_every_slot_is_busy')
 
 
 def test_ready_card_holding_a_leftover_claim():
@@ -201,8 +207,20 @@ def test_scheduled_with_no_wake_published():
     assert out['coverage']['BS-overdue-wake'] == 'unavailable'
 
 
-def test_scheduled_with_no_wake_just_parked_is_fine(env):
-    none(env, 'BS-overdue-wake', F.scheduled_no_wake(env.conn, env.now, parked_s=300))
+def test_scheduled_with_no_wake_just_parked_is_fine():
+    from sr_helpers import current_wire_scan
+    from test_current_scan import clock, NOW, iso
+    row, data = clock()
+    at = iso(NOW-300)
+    row['waits'][0]['created_at'] = row['updated_at'] = at
+    data['events'][0]['created_at'] = at
+    # No deadline is unavailable evidence, not a healthy no-wake promise.
+    row['waits'][0]['wake_deadline_at'] = None
+    row['metadata'].pop('scheduled_until')
+    data['events'][0]['payload']['wake_deadline_at'] = None
+    out = current_wire_scan([row],{row['id']:data},['BS-overdue-wake'],now=NOW)
+    assert out['findings'] == [] and out['refusals'][row['id']]
+    assert out['_progress_snapshots'] == {}
 
 
 def test_wake_probe_past_its_next_run():
@@ -658,38 +676,62 @@ def test_waiting_on_a_real_parent_is_not_a_broken_chain():
 def test_notice_whose_closeout_failed_for_good():
     # #814 permanently deleted this producer, not the surviving Inbox.
     from sr_helpers import retired_closeout_contract
-    retired_closeout_contract('BS-notice-undelivered')
+    retired_closeout_contract('BS-notice-undelivered:chat-closeout')
 
 
 def test_notice_never_claimed_for_hours():
     # #814 permanently deleted this producer, not the surviving Inbox.
     from sr_helpers import retired_closeout_contract
-    retired_closeout_contract('BS-notice-undelivered')
+    retired_closeout_contract('BS-notice-undelivered:chat-closeout')
 
 
 def test_notice_in_the_retry_policy_or_answered_is_fine():
     from sr_helpers import retired_closeout_contract
-    retired_closeout_contract('BS-notice-undelivered')
+    retired_closeout_contract('BS-notice-undelivered:chat-closeout')
 
 
 def test_notice_about_a_card_blocked_on_a_person_is_left_alone():
     from sr_helpers import retired_closeout_contract
-    retired_closeout_contract('BS-notice-undelivered')
+    retired_closeout_contract('BS-notice-undelivered:chat-closeout')
 
 
-def test_subscription_with_an_undelivered_event(env):
-    tid = F.blocked_agent_owned(env.conn, env.now, waited_s=600)
-    F.session(env.state, 'C10', 'x')
-    env.state.commit()
-    env.conn.execute("INSERT INTO kanban_notify_subs (task_id, platform, chat_id, created_at, last_event_id) "
-                     "VALUES (?, 'tui', 'C10', ?, 0)", (tid, int(env.now - 7200)))
-    env.conn.execute("UPDATE task_events SET created_at = ? WHERE task_id = ?", (int(env.now - 7200), tid))
-    env.conn.commit()
-    hits = env.findings(rule='BS-notice-undelivered')
-    assert [(h['card'], h['chat'], h['variant']) for h in hits] == [(tid, 'C10', 'subscription_lag')]
-    env.conn.execute("UPDATE kanban_notify_subs SET last_event_id = (SELECT MAX(id) FROM task_events)")
-    env.conn.commit()
-    assert env.findings(rule='BS-notice-undelivered') == [], 'delivered: cursor past every event'
+def test_subscription_with_an_undelivered_event(tmp_path, monkeypatch):
+    from hermes_cli import kanban_db_notify as notify
+    from sr_helpers import unavailable_live_contract
+    # Exercise the surviving REAL local producer, not a fabricated CP envelope.
+    # This is a producer/reference audit only; no production SQLite fallback.
+    env = Env(tmp_path, monkeypatch)
+    try:
+        tid = F.blocked_agent_owned(env.conn, env.now, waited_s=600)
+        F.session(env.state, 'C10', 'x')
+        env.state.commit()
+        F.age_all_events(env.conn, tid, env.now-7200)
+        notify.add_notify_sub(env.conn, task_id=tid, platform='tui', chat_id='C10')
+        notify.advance_notify_cursor(env.conn, task_id=tid, platform='tui', chat_id='C10', new_cursor=0)
+        src = env.sources()
+        try:
+            before = env.conn.total_changes
+            hits = env.scan_mod.subscription_findings(src, lambda sid: sid == 'C10')
+            assert [(h.card,h.chat,h.variant) for h in hits] == [(tid,'C10','subscription_lag')]
+            assert env.conn.total_changes == before and not src.errors
+        finally:
+            src.readers.release()
+        _, new, events = notify.claim_unseen_events_for_sub(
+            env.conn, task_id=tid, platform='tui', chat_id='C10')
+        assert new > 0 and events
+        src = env.sources()
+        try:
+            assert env.scan_mod.subscription_findings(src, lambda sid: sid == 'C10') == []
+            assert not src.errors
+        finally:
+            src.readers.release()
+    finally:
+        env.conn.close()
+        env.state.close()
+    # Cursor claim is not delivery. CP-only canonical routing is still missing
+    # qualified subscription/recipient acquisition, and must say unavailable.
+    unavailable_live_contract('BS-notice-undelivered',
+        original_case='test_subscription_with_an_undelivered_event')
 
 
 # the chain: a card a linked card waits on is judged too
@@ -753,27 +795,38 @@ def test_machine_lane_free_slots_are_alloted_to_the_longest_waiters():
 
 
 # the repair session never repairs itself
-def test_the_repair_chat_and_its_own_cards_are_never_judged(env):
-    F.notice_chat(env.state, 'R1', env.now, age_s=3 * 3600, closeout={'state': 'error'})
-    env.state.execute("UPDATE sessions SET title = 'Session repair' WHERE id = 'R1'")
-    env.state.commit()
-    mine = F.card(env.conn, 'Filed by the repair chat', status='blocked', session='R1')
-    F.event(env.conn, mine, 'blocked', {}, at=env.now - 7200)
-    ours = F.repair_card(env.conn, env.now)
-    out = env.scan()
-    assert out['excluded_chats'] == ['R1']
-    assert [f for f in out['findings'] if f['chat'] == 'R1' or f['card'] in (mine, ours)] == [], out['findings']
+def test_the_repair_chat_and_its_own_cards_are_never_judged():
+    from sr_helpers import keyed_fix_case, current_wire_scan, unavailable_live_contract
+    from test_current_scan import NOW
+    rows, ds = keyed_fix_case()
+    out = current_wire_scan(rows,ds,['BS-unexplained-wait'],now=NOW)
+    finding, = out['findings']
+    assert finding['card'] == 't_owned' and finding['fix']['open_fix_card'] == 't_fix'
+    assert finding['evidence']['open_fix_card']['scope'] == 'same-owner keyed observation only' and finding['fix']['commands'] == []
+    assert not any(f['card']=='t_fix' for f in out['findings'])
+    # Title-based cross-session discovery is not present in the qualified CP
+    # owner scope. Do not reconstruct a session from a saved closeout notice.
+    unavailable_live_contract('BS-fix-tracking:legacy-receipt',
+        original_case='test_the_repair_chat_and_its_own_cards_are_never_judged')
 
 
 def test_chat_json_names_the_repair_chat_too():
     from sr_helpers import retired_closeout_contract
-    retired_closeout_contract('BS-notice-undelivered')
+    retired_closeout_contract('BS-notice-undelivered:chat-closeout')
 
 
-def test_no_fix_kind_human_is_emitted(env):
-    for build in (F.blocked_invalid_ask, F.blocked_no_reason, F.scheduled_no_wake, F.missing_parent):
-        build(env.conn, env.now)
-    assert {f['fix']['kind'] for f in env.scan()['findings']} <= {'auto', 'card'}
+def test_no_fix_kind_human_is_emitted():
+    from sr_helpers import current_wire_scan
+    from test_current_scan import clock, NOW
+    from test_current_producer_wait import producer
+    from test_current_unexplained_wait import case as orphan_case
+    for factory, rule in ((clock,'BS-overdue-wake'), (producer,'BS-long-wait'),
+                          (orphan_case,'BS-unexplained-wait')):
+        row, data = factory()
+        out = current_wire_scan([row],{row['id']:data},[rule],now=NOW)
+        assert out['findings'], 'positive control, not empty success'
+        assert {f['fix']['kind'] for f in out['findings']} == {'card'}
+        assert all(f['fix']['commands'] == [] for f in out['findings'])
 
 
 def test_chats_over_the_cap_are_counted_and_logged():
@@ -837,18 +890,17 @@ def test_open_fix_card_lookup_is_a_prefix_not_like():
         assert 'open_fix_card' not in f['fix']
 
 
-def test_cards_tracked_from_the_ledger_and_the_self_work_intake_are_ours(env):
-    a = F.blocked_no_reason(env.conn, env.now)
-    b = F.blocked_no_reason(env.conn, env.now)
-    (env.home / 'session-repair').mkdir()
-    (env.home / 'session-repair' / 'ledger-live.jsonl').write_text(
-        json.dumps({'outcome': 'card', 'filed': a}) + '\n' + json.dumps({'outcome': 'queued', 'filed': 'sw-req1'}) + '\n')
-    env.conn.execute('CREATE TABLE IF NOT EXISTS self_work_intake (request_id TEXT PRIMARY KEY NOT NULL, '
-                     'request_json TEXT NOT NULL, receipt_json TEXT NOT NULL)')
-    env.conn.execute('INSERT INTO self_work_intake VALUES (?, ?, ?)',
-                     ('sw-req1', json.dumps({'args': {'title': 'x'}}), json.dumps({'task_id': b, 'created': True})))
-    env.conn.commit()
-    assert env.findings(card=a) == [] and env.findings(card=b) == []
+def test_cards_tracked_from_the_ledger_and_the_self_work_intake_are_ours():
+    from sr_helpers import unavailable_live_contract, keyed_fix_case, current_wire_scan
+    from test_current_scan import NOW
+    unavailable_live_contract('BS-fix-tracking:legacy-receipt', original_case='test_cards_tracked_from_the_ledger_and_the_self_work_intake_are_ours')
+    rows, ds = keyed_fix_case()
+    out = current_wire_scan(rows,ds,['BS-unexplained-wait'],now=NOW)
+    finding, = out['findings']
+    assert finding['card'] == 't_owned' and finding['evidence']['open_fix_card']['scope'] == 'same-owner keyed observation only'
+    assert finding['fix']['open_fix_card'] == 't_fix'
+    assert all(f['card'] != 't_fix' for f in out['findings'])
+    assert finding['fix']['commands'] == []
 
 
 def test_agent_owned_stall_chat_closeout_already_woke_is_skipped():
@@ -918,25 +970,33 @@ def test_a_timed_skip_whose_until_has_passed_no_longer_explains():
     unavailable_live_contract('BS-ready-worker-free:eligibility', original_case='test_a_timed_skip_whose_until_has_passed_no_longer_explains', parameters={})
 
 
-def test_ledger_rows_that_are_not_objects_are_ignored(env):
-    tid = F.blocked_no_reason(env.conn, env.now)
-    (env.home / 'session-repair').mkdir()
-    (env.home / 'session-repair' / 'ledger-live.jsonl').write_text('[1, 2]\n"x"\n' + json.dumps(
-        {'fingerprint': 'f', 'outcome': 'card', 'filed': tid}) + '\n')
-    assert env.sources().tracked() == {'f': {tid}}
+def test_ledger_rows_that_are_not_objects_are_ignored():
+    from sr_helpers import unavailable_live_contract, keyed_fix_case, current_wire_scan
+    from test_current_scan import NOW
+    unavailable_live_contract('BS-fix-tracking:legacy-receipt', original_case='test_ledger_rows_that_are_not_objects_are_ignored')
+    rows, ds = keyed_fix_case()
+    out = current_wire_scan(rows,ds,['BS-unexplained-wait'],now=NOW)
+    finding, = out['findings']
+    assert finding['card'] == 't_owned' and finding['evidence']['open_fix_card']['scope'] == 'same-owner keyed observation only'
+    assert finding['fix']['open_fix_card'] == 't_fix'
+    assert all(f['card'] != 't_fix' for f in out['findings'])
+    assert finding['fix']['commands'] == []
 
 
 # BS-long-wait: fixed acceptance boundary fixtures.
 @pytest.mark.parametrize('event_kind', ['wake_check_alive', 'external_watch'])
 @pytest.mark.parametrize('happened', [False, True])
-def test_future_healthy_park_is_not_stuck_even_if_pr_is_merged(env, monkeypatch, event_kind, happened):
-    monkeypatch.setattr(env.scan_mod.Sources, 'producer_state', lambda *a: {'state':'merged','happened':happened})
-    tid = F.legacy_probe_wait(env.conn, env.now, waited_s=40000)
-    payload = ({'wake_check':'python3 rollout_ready.py'} if event_kind == 'wake_check_alive' else
-               {'health':'ok','state':'external_running','observed_at':env.now-20,
-                'next_due_at':env.now+880,'every':900,'consecutive_failures':0})
-    F.event(env.conn, tid, event_kind, payload, at=env.now-20)
-    none(env, 'BS-long-wait', tid)
+def test_future_healthy_park_is_not_stuck_even_if_pr_is_merged(event_kind, happened):
+    from sr_helpers import retained_producer_history_refusal, unavailable_live_contract
+    from test_current_scan import NOW, iso
+    payload = ({'wake_check':'python3 rollout_ready.py'} if event_kind=='wake_check_alive' else
+               {'health':'ok','state':'external_running','observed_at':NOW-20,
+                'next_due_at':NOW+880,'every':900,'consecutive_failures':0})
+    retained_producer_history_refusal([
+        {'id':21,'kind':event_kind,'payload':payload,'created_at':iso(NOW-20)}])
+    unavailable_live_contract('BS-long-wait:external-condition',
+        original_case='test_future_healthy_park_is_not_stuck_even_if_pr_is_merged',
+        parameters=dict(event_kind=event_kind,happened=happened))
 
 
 @pytest.mark.parametrize('condition', ['missing', 'stale', 'broken', 'wrong_command', 'old_episode', 'overdue'])
@@ -1006,9 +1066,22 @@ def test_deploy_wait_readback_age_fallback(state, waited_s, expected):
         original_case='test_deploy_wait_readback_age_fallback', parameters=dict(state=state, waited_s=waited_s, expected=expected))
 
 
-def test_long_wait_human_ask_and_running_never_nudged(env):
-    none(env, 'BS-long-wait', F.blocked_valid_ask(env.conn, env.now))
-    none(env, 'BS-long-wait', F.long_wait(env.conn, env.now, status='running'))
+def test_long_wait_human_ask_and_running_never_nudged():
+    from sr_helpers import current_wire_scan
+    from test_current_producer_wait import producer
+    from test_current_scan import NOW
+    for guard in ('hold','running'):
+        row, data = producer()
+        baseline = current_wire_scan([row],{row['id']:data},['BS-long-wait'],now=NOW)
+        assert baseline['findings']
+        if guard == 'hold':
+            row['holds'] = [{'kind':'human_decision','clear_authority':'human'}]
+        else:
+            row['status'] = 'running'
+        out = current_wire_scan([row],{row['id']:data},['BS-long-wait'],now=NOW)
+        assert out['findings'] == []
+        if guard == 'hold': assert out['refusals'][row['id']] == 'held'
+        assert out['_progress_snapshots'] == {}
 
 
 @pytest.mark.parametrize('reason,waited_s,expected', [

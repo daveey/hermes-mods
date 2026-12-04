@@ -52,6 +52,11 @@ CAPABILITIES = {
         'CanonicalSources lacks authorized independent worker/capability envelopes and '
         'timed-admission/maintenance/lane qualification; advertised slots/pending claim are not eligibility'},
     'BS-notice-undelivered': {
+        'coverage': 'unavailable', 'reason':
+        'live hermes_cli.kanban_db_notify subscription/cursor delivery producers survive; '
+        'CanonicalSources has no authorized subscription inventory, cursor/event or recipient-session '
+        'acquisition; chat-closeout deletion does not retire subscription_lag or Inbox'},
+    'BS-notice-undelivered:chat-closeout': {
         'coverage': 'retired', 'reason': 'chat-closeout deleted in #814'},
     'BS-unexplained-wait:chat-closeout-wake': {
         'coverage': 'retired', 'reason': 'chat-closeout deleted in #814'},

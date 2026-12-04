@@ -74,10 +74,11 @@ def test_a_scan_leaves_every_source_file_byte_identical(store):
             with C.open_canonical_sources(home, client=client, clock=lambda: NOW) as src:
                 out = S.current_scan(source=src, rules=S.RULES, now=NOW)
         unavailable = {name for name, state in out['coverage'].items() if state == 'unavailable'}
-        assert unavailable == set()
-        assert out['coverage']['BS-notice-undelivered'] == 'retired'
+        assert unavailable == {'BS-notice-undelivered'}
+        assert out['coverage']['BS-notice-undelivered'] == 'unavailable'
         assert any(error['where'] == 'BS-notice-undelivered' and
-                   error['error'] == 'chat-closeout deleted in #814' for error in out['errors'])
+                   'subscription/cursor' in error['error'] and
+                   'CanonicalSources' in error['error'] for error in out['errors'])
         partial = {'BS-ready-worker-free', 'BS-broken-chain', 'BS-long-wait',
                    'BS-unexplained-wait', 'BS-no-progress'}
         assert {error['where'] for error in out['errors']} == partial | {'BS-notice-undelivered'}

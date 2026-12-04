@@ -21,23 +21,17 @@ def test_missing_custody_provider_never_returns_safe_default(monkeypatch, verb):
     assert src._own == {} and src._copies == {}
 
 
-def test_failed_ownership_read_has_no_partial_linked_chat_or_wake(tmp_path, monkeypatch):
-    pytest.importorskip('hermes_cli.kanban_db')
-    from sr_helpers import Env, fixtures
-    env = Env(tmp_path, monkeypatch)
-    tid = fixtures().card(env.conn, 'Unknown custody', status='scheduled', session='chat')
-    before = [tuple(r) for r in env.conn.execute('SELECT * FROM tasks WHERE id=?', (tid,))]
-    events = [tuple(r) for r in env.conn.execute('SELECT * FROM task_events WHERE task_id=?', (tid,))]
-    src = env.sources()
-    def unavailable(*a):
-        raise OSError('canonical custody read failed')
-    monkeypatch.setattr(src, 'own_gateway', unavailable)
-    result = env.scan_mod.scan(src, rules=['BS-long-wait'])
-    assert result['chats'] == 0 and result['cards'] == 0 and result['findings'] == []
-    assert result['error_count'] >= 1
-    assert any('custody read failed' in e['error'] for e in result['errors'])
-    assert before == [tuple(r) for r in env.conn.execute('SELECT * FROM tasks WHERE id=?', (tid,))]
-    assert events == [tuple(r) for r in env.conn.execute('SELECT * FROM task_events WHERE task_id=?', (tid,))]
-    src.readers.release()
-    env.conn.close()
-    env.state.close()
+def test_failed_ownership_read_has_no_partial_linked_chat_or_wake():
+    pytest.importorskip('hermes_cli.control_plane')
+    from sr_helpers import current_wire_scan, manual_nudge_target, assert_manual_nudge_refused
+    from test_current_scan import NOW, clock
+    row,data=clock()
+    baseline=current_wire_scan([row],{row['id']:data},['BS-overdue-wake'],now=NOW)
+    assert baseline['findings']
+    result=current_wire_scan([row],{row['id']:data},['BS-overdue-wake'],now=NOW,
+        failures={'/v1/cards':503})
+    assert result['chats']==result['cards']==0 and result['findings']==[]
+    assert result['error_count'] and result['coverage']['BS-overdue-wake']=='unavailable'
+    assert result['_progress_snapshots']=={}
+    nudge,finding=manual_nudge_target()
+    assert_manual_nudge_refused(nudge,finding)

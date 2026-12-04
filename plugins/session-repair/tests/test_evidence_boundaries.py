@@ -182,17 +182,36 @@ def test_reserved_final_condition_never_gets_age_only_owner_nudge():
     assert unknown['coverage']['BS-long-wait'] == 'unavailable'
 
 @pytest.mark.parametrize('kind',['external','deploy'])
-def test_deliberate_condition_missing_monitor_is_not_producer_stall(env,monkeypatch,kind):
-    tid,_=wait(env,monkeypatch,kind=kind)
-    fs=env.findings(rule='BS-long-wait',card=tid)
-    assert fs and fs[0]['variant']=='producer_unverified'
-    assert fs[0]['fix']['kind']=='card'
-    assert fs[0]['evidence']['producer_progress']=='unknown'
-    assert 'continue' not in fs[0]['fix']['action']
+def test_deliberate_condition_missing_monitor_is_not_producer_stall(kind):
+    from sr_helpers import current_wire_scan, unavailable_live_contract
+    from test_current_producer_wait import producer
+    from test_current_scan import NOW
+    if kind=='external':
+        unavailable_live_contract('BS-long-wait:external-condition',
+            original_case='test_deliberate_condition_missing_monitor_is_not_producer_stall',
+            parameters=dict(kind=kind))
+        return
+    row, data = producer(kind)
+    out=current_wire_scan([row],{row['id']:data},['BS-long-wait'],now=NOW)
+    f,=out['findings']
+    assert f['variant']=='producer_backstop_overdue'
+    assert f['fix']['kind']=='card' and f['fix']['commands']==[]
+    assert f['evidence']['producer_state']=='unobserved'
+    assert 'continue' not in f['fix']['action']
+    assert out['_progress_snapshots']=={}
 
-def test_blocked_unprobed_deployment_checkpoint_is_not_early_nudge(env,monkeypatch):
-    tid,_=wait(env,monkeypatch,kind='deploy',probe=False,window=True)
-    assert not env.findings(rule='BS-long-wait',card=tid)
+def test_blocked_unprobed_deployment_checkpoint_is_not_early_nudge():
+    from sr_helpers import current_wire_scan
+    from test_current_producer_wait import producer
+    from test_current_scan import NOW, iso
+    row, data = producer('deploy')
+    due = iso(NOW+3000)
+    row['waits'][0]['wake_deadline_at'] = row['metadata']['scheduled_until'] = due
+    data['events'][0]['payload']['wake_deadline_at'] = due
+    out=current_wire_scan([row],{row['id']:data},['BS-long-wait'],now=NOW)
+    assert out['findings']==[] and not out['refusals']
+    assert out['coverage']['BS-long-wait']=='partial'
+    assert out['_progress_snapshots']=={}
 
 def test_deliberate_condition_does_not_hide_completion():
     from sr_helpers import unavailable_live_contract
@@ -319,25 +338,28 @@ def test_event_liveness_ceiling_survives_snapshot_restart():
 
 
 @pytest.mark.parametrize('case', ['superseded_failure', 'explicit_pr_probe', 'fresh_completion', 'not_yet_overdue'])
-def test_reserved_condition_negative_controls(env, monkeypatch, case):
-    tid, pid = wait(env, monkeypatch)
-    F.event(env.conn, tid, 'terminal_run_reserved', {'park_event_id': pid}, at=env.now-100)
-    if case == 'superseded_failure':
-        F.event(env.conn, tid, 'wake_check_broken', {}, at=env.now-20)
-        F.event(env.conn, tid, 'wake_check_alive', {'wake_check': 'python3 exact_condition.py'}, at=env.now-10)
-    if case in ('explicit_pr_probe', 'fresh_completion'):
-        monkeypatch.setattr(env.scan_mod.Sources, 'producer_state', lambda *a: {
-            'state': 'done', 'happened': True,
-            'happened_at': env.now-(601 if case == 'explicit_pr_probe' else 599)})
-    if case in ('explicit_pr_probe', 'not_yet_overdue'):
-        payload = json.loads(env.conn.execute('select payload from task_events where id=?', (pid,)).fetchone()[0])
-        if case == 'explicit_pr_probe':
-            payload['awaiting']['ref'] = 'https://github.com/example/repo/pull/1'
-        else:
-            payload['wake_at'] = env.now-1799
-        env.conn.execute('update task_events set payload=? where id=?', (json.dumps(payload), pid))
-        env.conn.commit()
-    assert not env.findings(rule='BS-long-wait', card=tid)
+def test_reserved_condition_negative_controls(case):
+    from sr_helpers import retained_producer_history_refusal, current_wire_scan, unavailable_live_contract
+    from test_current_producer_wait import producer
+    from test_current_scan import NOW, iso
+    events=[{'id':21,'kind':'terminal_run_reserved','payload':{'park_event_id':20},
+             'created_at':iso(NOW-100)}]
+    if case=='superseded_failure':
+        events.extend([
+            {'id':22,'kind':'wake_check_broken','payload':{},'created_at':iso(NOW-20)},
+            {'id':23,'kind':'wake_check_alive','payload':{'wake_check':'python3 exact_condition.py'},
+             'created_at':iso(NOW-10)}])
+        retained_producer_history_refusal(events)
+    elif case=='not_yet_overdue':
+        row,data=producer()
+        due=iso(NOW-1799)
+        row['waits'][0]['wake_deadline_at']=row['metadata']['scheduled_until']=due
+        data['events'][0]['payload']['wake_deadline_at']=due
+        out=current_wire_scan([row],{row['id']:data},['BS-long-wait'],now=NOW)
+        assert not out['findings'] and not out['refusals']
+    else:
+        unavailable_live_contract('BS-long-wait:external-condition',
+            original_case='test_reserved_condition_negative_controls',parameters=dict(case=case))
 
 
 @pytest.mark.parametrize('case', ['down', 'auth_failed', 'mismatch', 'missing_command', 'stale', 'healthy', 'healthy_overdue'])

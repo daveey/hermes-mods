@@ -85,8 +85,8 @@ def watched_wait(env, monkeypatch, kind='external', ref='job', park_check='pytho
     {},                                                  # shell probe ok, condition not yet met
     {'state': 'external_running'},                       # probe reports the producer running
 ])
-def test_shell_watched_live_producer_is_not_a_stalled_park(env, monkeypatch, kind, watch):
-    assert long_wait_hits(env, watched_wait(env, monkeypatch, kind=kind, **watch)) == []
+def test_shell_watched_live_producer_is_not_a_stalled_park(kind, watch):
+    retained_watch(kind=kind,**watch)
 
 
 @pytest.mark.parametrize('kind', ['external', 'ci', 'deploy'])
@@ -101,9 +101,8 @@ def test_shell_probe_reporting_degraded_does_not_hide_a_stall(kind):
     # PR checks still running: native GitHub watcher, no shell command
     (PR, 'github_pr_checks', {'health': 'ok', 'state': 'external_running'}),
 ])
-def test_native_github_watcher_on_the_exact_target_is_not_a_stalled_park(env, monkeypatch, ref, adapter, watch):
-    tid = watched_wait(env, monkeypatch, kind='ci', ref=ref, park_check='', adapter=adapter, url=ref, **watch)
-    assert long_wait_hits(env, tid) == []
+def test_native_github_watcher_on_the_exact_target_is_not_a_stalled_park(ref, adapter, watch):
+    retained_watch(kind='ci',ref=ref,park_check='',adapter=adapter,url=ref,**watch)
 
 
 @pytest.mark.parametrize('kw', [
@@ -155,12 +154,41 @@ def producer_card_wait(env, producer_status, *, wake_in=None, run=False):
     return tid
 
 
-def test_card_waiting_on_a_producer_parked_with_a_future_wake_is_not_stalled(env):
-    assert long_wait_hits(env, producer_card_wait(env, 'scheduled', wake_in=3600)) == []
+def test_card_waiting_on_a_producer_parked_with_a_future_wake_is_not_stalled():
+    from sr_helpers import current_wire_scan
+    from test_current_card_wait import case
+    from test_current_scan import clock, NOW, iso
+    rows,ds=case(status='scheduled')
+    target,target_data=clock()
+    target['id']='t_target'
+    target['waits'][0]['card_id']='t_target'
+    due=iso(NOW+3600)
+    target['waits'][0]['wake_deadline_at']=target['metadata']['scheduled_until']=due
+    target_data['events'][0]['payload']['wake_deadline_at']=due
+    rows[1]=target;ds['t_target']=target_data
+    out=current_wire_scan(rows,ds,['BS-long-wait'],now=NOW)
+    assert out['findings']==[] and not out['refusals']
+    assert out['coverage']['BS-long-wait']=='partial'
+    # Future exact clock paces only its target, never certifies worker health.
+    target['holds']=[{'kind':'approval','clear_authority':'human'}]
+    denied=current_wire_scan(rows,ds,['BS-long-wait'],now=NOW)
+    assert denied['findings']==[] and denied['refusals']['t_owned']
 
 
-def test_card_waiting_on_a_producer_with_a_live_run_is_not_stalled(env):
-    assert long_wait_hits(env, producer_card_wait(env, 'running', run=True)) == []
+def test_card_waiting_on_a_producer_with_a_live_run_is_not_stalled():
+    from sr_helpers import current_wire_scan
+    from test_current_card_wait import case
+    from test_current_progress import live
+    from test_current_scan import NOW
+    rows,ds=case(status='running')
+    target,target_data=live(7200)
+    target['id']='t_target'
+    rows[1]=target;ds['t_target']=target_data
+    out=current_wire_scan(rows,ds,['BS-long-wait'],now=NOW)
+    assert out['findings']==[] and not out['refusals']
+    target['lease_owner']='other-worker'
+    denied=current_wire_scan(rows,ds,['BS-long-wait'],now=NOW)
+    assert denied['findings']==[] and denied['refusals']['t_owned']=='producer_run_custody_mismatch'
 
 
 @pytest.mark.parametrize('status,kw', [
@@ -187,9 +215,17 @@ def observation_wait(env, monkeypatch, *, wake_in=3000, waited_s=3300, **changes
     return tid
 
 
-def test_bounded_unprobed_observation_wait_respects_owner_checkpoint(env, monkeypatch):
-    # Natural rollout/sweep was deliberately due in 50m, not stalled after 55m.
-    assert long_wait_hits(env, observation_wait(env, monkeypatch)) == []
+def test_bounded_unprobed_observation_wait_respects_owner_checkpoint():
+    from sr_helpers import current_wire_scan
+    from test_current_producer_wait import producer
+    from test_current_scan import NOW, iso
+    row,data=producer('deploy')
+    row['waits'][0]['created_at']=row['updated_at']=data['events'][0]['created_at']=iso(NOW-3300)
+    due=iso(NOW+3000)
+    row['waits'][0]['wake_deadline_at']=row['metadata']['scheduled_until']=data['events'][0]['payload']['wake_deadline_at']=due
+    out=current_wire_scan([row],{row['id']:data},['BS-long-wait'],now=NOW)
+    assert out['findings']==[] and not out['refusals']
+    assert out['coverage']['BS-long-wait']=='partial'
 
 
 @pytest.mark.parametrize('wake_in', [0, -1, 3901])
@@ -209,10 +245,11 @@ def test_observation_guard_never_masks_pollable_or_invalid_waits(env, monkeypatc
 
 
 @pytest.mark.parametrize('kind', ['wake_check_broken', 'wake_check_lost', 'wake_check_stale', 'condition_met'])
-def test_adverse_event_overrides_observation_checkpoint(env, monkeypatch, kind):
-    tid = observation_wait(env, monkeypatch)
-    F.event(env.conn, tid, kind, {}, at=env.now - 10)
-    assert len(long_wait_hits(env, tid)) == 1
+def test_adverse_event_overrides_observation_checkpoint(kind):
+    from sr_helpers import retained_producer_history_refusal
+    from test_current_scan import NOW, iso
+    retained_producer_history_refusal([
+        {'id':21,'kind':kind,'payload':{},'created_at':iso(NOW-10)}])
 
 
 def test_completed_producer_overrides_observation_checkpoint():
@@ -223,23 +260,34 @@ def test_completed_producer_overrides_observation_checkpoint():
         original_case='test_completed_producer_overrides_observation_checkpoint', parameters=dict())
 
 
-def test_dependency_wait_supersedes_old_external_park(env):
-    tid = F.long_wait(env.conn, env.now, kind='external', waited_s=9 * 3600)
-    parent = F.card(env.conn, 'Runner qualification', status='triage')
-    env.conn.execute("INSERT INTO task_links(parent_id, child_id) VALUES (?, ?)", (parent, tid))
-    env.conn.execute("UPDATE tasks SET status='todo' WHERE id=?", (tid,))
-    env.conn.commit()
-    F.event(env.conn, tid, 'promoted_manual', {'decision': 'wait_on', 'parent': parent}, at=env.now - 600)
-    assert long_wait_hits(env, tid) == []
+def test_dependency_wait_supersedes_old_external_park():
+    from sr_helpers import current_wire_scan
+    from test_canonical_sources import card
+    from test_current_scan import NOW, detail, iso
+    parent=card(id='t_parent',status='triage',updated_at=iso(NOW-7200))
+    child=card(status='todo',updated_at=iso(NOW-7200),unmet_dependencies=1)
+    ds={child['id']:detail(child,dependencies=[parent['id']],events=[
+        {'id':10,'kind':'scheduled','payload':{'awaiting':{'kind':'external','ref':'old-job'}},
+         'created_at':iso(NOW-32400)}]),parent['id']:detail(parent)}
+    out=current_wire_scan([child,parent],ds,['BS-long-wait','BS-parent-done'],now=NOW)
+    assert out['findings']==[] and out['refusals'][child['id']]=='dependency'
+    assert out['_progress_snapshots']=={}
 
 
-def test_satisfied_dependency_does_not_hide_stale_external_park(env):
-    tid = F.long_wait(env.conn, env.now, kind='external', waited_s=9 * 3600)
-    parent = F.card(env.conn, 'Qualified runner', status='done')
-    env.conn.execute("INSERT INTO task_links(parent_id, child_id) VALUES (?, ?)", (parent, tid))
-    env.conn.execute("UPDATE tasks SET status='todo' WHERE id=?", (tid,))
-    env.conn.commit()
-    assert long_wait_hits(env, tid)
+def test_satisfied_dependency_does_not_hide_stale_external_park():
+    from sr_helpers import current_wire_scan
+    from test_canonical_sources import card
+    from test_current_scan import NOW, detail, iso
+    parent=card(id='t_parent',status='done',updated_at=iso(NOW-7200),completed_at=iso(NOW-7200))
+    child=card(status='todo',updated_at=iso(NOW-7200))
+    ds={child['id']:detail(child,dependencies=[parent['id']],events=[
+        {'id':10,'kind':'scheduled','payload':{'awaiting':{'kind':'external','ref':'old-job'}},
+         'created_at':iso(NOW-32400)}]),parent['id']:detail(parent)}
+    out=current_wire_scan([child,parent],ds,['BS-parent-done','BS-long-wait'],now=NOW)
+    f,=out['findings']
+    assert f['id']=='BS-parent-done' and f['variant']=='all_terminal'
+    assert f['evidence']['dependencies']==['t_parent'] and f['fix']['commands']==[]
+    assert not any(f['id']=='BS-long-wait' for f in out['findings'])
 
 
 def planned_batch(env, monkeypatch, **changes):
@@ -250,8 +298,17 @@ def planned_batch(env, monkeypatch, **changes):
         **changes})
 
 
-def test_declared_bounded_batch_checkpoint_is_not_age_only_stall(env, monkeypatch):
-    assert long_wait_hits(env, planned_batch(env, monkeypatch)) == []
+def test_declared_bounded_batch_checkpoint_is_not_age_only_stall():
+    from sr_helpers import current_wire_scan
+    from test_current_producer_wait import producer
+    from test_current_scan import NOW, iso
+    row,data=producer('deploy')
+    row['waits'][0]['created_at']=row['updated_at']=data['events'][0]['created_at']=iso(NOW-11324)
+    due=iso(NOW+11100)
+    row['waits'][0]['wake_deadline_at']=row['metadata']['scheduled_until']=data['events'][0]['payload']['wake_deadline_at']=due
+    out=current_wire_scan([row],{row['id']:data},['BS-long-wait'],now=NOW)
+    assert out['findings']==[] and not out['refusals']
+    assert out['coverage']['BS-long-wait']=='partial'
 
 
 @pytest.mark.parametrize('wake_in, suppressed', [(8 * 3600 - 11324, True),
@@ -300,10 +357,11 @@ def test_declared_batch_requires_all_evidence(env, monkeypatch, change):
 
 
 @pytest.mark.parametrize('kind', ['wake_check_broken', 'wake_check_lost', 'wake_check_stale', 'condition_met'])
-def test_declared_batch_never_hides_adverse_or_completed_condition(env, monkeypatch, kind):
-    tid = planned_batch(env, monkeypatch)
-    F.event(env.conn, tid, kind, {}, at=env.now - 10)
-    assert long_wait_hits(env, tid)
+def test_declared_batch_never_hides_adverse_or_completed_condition(kind):
+    from sr_helpers import retained_producer_history_refusal
+    from test_current_scan import NOW, iso
+    retained_producer_history_refusal([
+        {'id':21,'kind':kind,'payload':{},'created_at':iso(NOW-10)}])
 
 
 def test_declared_batch_cannot_hide_completed_producer():
