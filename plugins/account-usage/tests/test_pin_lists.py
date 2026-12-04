@@ -137,6 +137,22 @@ class ShippedPins(unittest.TestCase):
         self.assertIn('0a67c9306390f7b8dbf9858007cacbc67202b7ca2feba1f686115b2d8f33b0b9',
                       accepted)
 
+    def test_model_provider_coherence_audit_is_shipped(self):
+        # Core dde67d528d changes billing-route validation and omits a debug
+        # request dump for model-not-found. See audit-dde67d528d.md.
+        pairs = {
+            'agent/agent_runtime_helpers.py': (
+                '5067f7e8829f67983a03d5c401b6c082e753b540172d1aedae5025545dfa992c',
+                '997e8c716603428b0d843b677f438388ff979b0c6d8fe21ffa94eb1abdf33ba8'),
+            'agent/turn_recovery.py': (
+                '55a2dee040fdb6ce6e3b518155c9bb450924ccefdf45c9d578757324900cf45d',
+                '2d3d092558e3b56a5b21347b80a827ea31f9117240557d8dc23a4d457fc18dba'),
+        }
+        for relative, digests in pairs.items():
+            for digest in digests:
+                with self.subTest(relative=relative, digest=digest):
+                    self.assertIn(digest, self.pins[relative])
+
     def test_previously_audited_hashes_stay_accepted(self):
         # f3603a4 = the audit against fork core b8a7f53 (hosts on d722024949 still run it).
         try:
