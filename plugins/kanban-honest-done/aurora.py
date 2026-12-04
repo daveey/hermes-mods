@@ -77,11 +77,38 @@ def _load_helper_vars(path):
     return vars(module)
 
 
+DEFAULT_CP_TIMEOUT_S = 10.0
+DETAIL_RETRY_SLEEP_S = 0.5
+
+
+def _is_transient_cp_error(exc: Exception) -> bool:
+    status = getattr(exc, "status", None) or getattr(exc, "code", None)
+    if isinstance(status, int):
+        return status >= 500 or status in (408, 429)
+    if isinstance(exc, (TimeoutError, ConnectionError, OSError)):
+        return True
+    name = type(exc).__name__.lower()
+    if "timeout" in name or "urlerror" in name or "connection" in name:
+        return True
+    return False
+
+
+def _refusal_with_cause(exc: Exception) -> str:
+    root = exc.__cause__ if isinstance(exc, Unavailable) and exc.__cause__ is not None else exc
+    if isinstance(root, Unavailable) and str(root).startswith(REFUSAL):
+        return str(root)
+    msg = " ".join(str(root).split())
+    if len(msg) > 160:
+        msg = msg[:157] + "..."
+    detail_str = f"{type(root).__name__}: {msg}" if msg else type(root).__name__
+    return f"{REFUSAL} (cause: {detail_str})"
+
+
 def client():
     try:
         from hermes_cli.aurora_kanban import AuroraKanbanClient
         # get_card is uncached outside core's explicitly scoped poller reads.
-        return AuroraKanbanClient(timeout_s=3)
+        return AuroraKanbanClient(timeout_s=int(DEFAULT_CP_TIMEOUT_S))
     except ImportError:
         from pathlib import Path
         cp_path = Path(__file__).resolve().parents[1] / "aurora_cp.py"
@@ -90,12 +117,19 @@ def client():
         cfg = cp_mod["config"](home, enable_keys=("HERMES_AURORA_KANBAN", "HERMES_AURORA_PRIMARY"))
         if cfg is None:
             raise Unavailable("Aurora control plane is not configured")
-        return _CpCardClient(cp_mod, cfg[0], cfg[1], timeout=3.0)
+        return _CpCardClient(cp_mod, cfg[0], cfg[1], timeout=DEFAULT_CP_TIMEOUT_S)
 
 
 def detail(task_id):
     try:
-        raw = client().get_card(task_id)
+        cli = client()
+        try:
+            raw = cli.get_card(task_id)
+        except Exception as first_exc:
+            if not _is_transient_cp_error(first_exc):
+                raise
+            time.sleep(DETAIL_RETRY_SLEEP_S)
+            raw = cli.get_card(task_id)
         card = raw['card']
         if not isinstance(card, dict) or card.get('id') != task_id:
             raise ValueError('wrong card')
@@ -119,8 +153,10 @@ def detail(task_id):
             if 'body' in event['payload'] and event['kind'] not in ('card.created', 'card.updated'):
                 raise ValueError('unknown body event')
         return raw
+    except Unavailable:
+        raise
     except Exception as exc:
-        raise Unavailable(REFUSAL) from exc
+        raise Unavailable(_refusal_with_cause(exc)) from exc
 
 
 def timestamp(value):
@@ -223,18 +259,18 @@ def check_handoff(core, task_id, summary, metadata, title=None, receipt_hits=())
         if any(gw or profile or sid != card['owning_session_id'] for gw, profile, sid in wanted):
             return REFUSAL + ' Scoped origin notification binding cannot be verified by this endpoint.'
         return None
-    except Unavailable:
-        return REFUSAL
-    except Exception:
-        return REFUSAL
+    except Unavailable as exc:
+        return _refusal_with_cause(exc)
+    except Exception as exc:
+        return _refusal_with_cause(exc)
 
 
 def check_review(core, task_id, summary, metadata):
     try:
         raw = detail(task_id)
         return core._thresholds_mod().check_thresholds(task_id, summary, metadata, raw['card']['body'] or '')
-    except Exception:
-        return REFUSAL
+    except Exception as exc:
+        return _refusal_with_cause(exc)
 
 
 def needs_attention(core, card):

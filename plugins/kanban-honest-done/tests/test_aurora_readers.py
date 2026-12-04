@@ -315,3 +315,41 @@ def test_missing_kind_and_unknown_body_kind_are_unavailable(remote):
         data[OWN]['events'] = [event]
         with pytest.raises(reader.Unavailable):
             reader.task_with_body_time(OWN)
+
+
+def test_detail_retries_transient_error_once_and_succeeds(remote, monkeypatch):
+    data, _ = remote
+    reader = core._sibling('aurora')
+    calls = []
+    sleeps = []
+
+    class FlakyClient:
+        def get_card(self, tid):
+            calls.append(tid)
+            if len(calls) == 1:
+                raise TimeoutError('read timed out')
+            return data[tid]
+
+    monkeypatch.setattr(reader, 'client', lambda: FlakyClient())
+    monkeypatch.setattr(reader.time, 'sleep', lambda s: sleeps.append(s))
+    raw = reader.detail(OWN)
+    assert raw['card']['id'] == OWN
+    assert calls == [OWN, OWN]
+    assert len(sleeps) == 1
+
+
+def test_refusal_includes_concrete_cause_on_persistent_failure(remote, monkeypatch):
+    reader = core._sibling('aurora')
+
+    class BrokenClient:
+        def get_card(self, tid):
+            raise TimeoutError('cp read timeout after 10s')
+
+    monkeypatch.setattr(reader, 'client', lambda: BrokenClient())
+    monkeypatch.setattr(reader.time, 'sleep', lambda s: None)
+    msg = reader.check_handoff(core, OWN, 'All checks passed.', {})
+    assert msg is not None
+    assert msg.startswith(reader.REFUSAL)
+    assert 'TimeoutError' in msg
+    assert 'cp read timeout after 10s' in msg
+    assert reader.DEFAULT_CP_TIMEOUT_S >= 10.0
