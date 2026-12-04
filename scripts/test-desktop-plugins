@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+CACHE_DIR="${HERMES_DESKTOP_DIR:-$HOME/.cache/hermes-mods-desktop-test-deps}"
+STAMP='react@19.3.0 react-dom@19.3.0 jsdom@29.1.1 @tanstack/react-query@5.104.1 radix-ui@1.7.0'
+
+if [[ ! -f "$CACHE_DIR/.stamp" || "$(cat "$CACHE_DIR/.stamp")" != "$STAMP" ]]; then
+  mkdir -p "$CACHE_DIR"
+  printf '{"private":true}\n' > "$CACHE_DIR/package.json"
+  # shellcheck disable=SC2086
+  npm install --prefix "$CACHE_DIR" --no-audit --no-fund --silent $STAMP
+  printf '%s' "$STAMP" > "$CACHE_DIR/.stamp"
+fi
+
+export HERMES_DESKTOP_DIR="$CACHE_DIR"
+export HERMES_DESKTOP_PACKAGE="$CACHE_DIR/package.json"
+
+cd "$ROOT"
+if [[ $# -gt 0 ]]; then
+  exec node --test --test-concurrency=1 "$@"
+fi
+
+shopt -s nullglob
+suites=(desktop-plugins/*/test/*.mjs desktop-plugins/*/tests/*.test.mjs plugins/*/tests/*.test.mjs)
+printf 'collected: %s\n' "${suites[@]}"
+exec node --test --test-concurrency=1 "${suites[@]}"

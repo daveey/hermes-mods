@@ -283,3 +283,33 @@ def test_pr_queue_ignores_hermes_review_reply_comments_and_marks_blocked_repo_se
     r = col.collect(cfg({'repo': 'acme/widgets', 'mode': 'pr_queue'}))['repos'][0]
     assert r['entries'][0]['state'] == 'MERGEABLE'
     assert service._repo_severity({'repo': 'acme/widgets', 'depth': 1, 'entries': [{'state': 'UNMERGEABLE'}]}, []) == 'blocked'
+
+
+def test_graphql_query_stays_within_502_complexity_budget():
+    assert collector.MAX_OPEN <= 20
+    assert collector.MAX_CONTEXTS <= 45
+    q = collector.build_query(cfg({'repo': 'acme/widgets', 'mode': 'pr_queue'},
+                                  {'repo': 'acme/train', 'mode': 'merge_train'}).repos, {})
+    assert 'reviews(last: 5)' in q and 'comments(last: 5)' in q
+    assert 'reviews(last: 10)' not in q and 'comments(last: 10)' not in q
+
+
+def test_graphql_502_falls_back_to_per_repo_queries():
+    class Split502Transport(FakeTransport):
+        def __call__(self, method, url, headers, body):
+            if method == 'POST':
+                q = json.loads(body.decode())['query']
+                if 'r1:' in q:
+                    return 502, {}, b'Bad Gateway'
+                if 'owner: "acme", name: "two"' in q:
+                    return 502, {}, b'Bad Gateway'
+                return 200, {}, json.dumps({'data': {'r0': repo_node(mq=False, open_prs=[pr(42, NOW - 60, auto=NOW - 60)]),
+                                                     'rateLimit': {'remaining': 4000, 'cost': 2}}, 'errors': []}).encode()
+            return super().__call__(method, url, headers, body)
+
+    t = Split502Transport(rest={'/repos/acme/one/actions/runs': {'workflow_runs': []}})
+    col, gh = make(t)
+    snap = col.collect(cfg({'repo': 'acme/one', 'mode': 'pr_queue'}, {'repo': 'acme/two', 'mode': 'pr_queue'}))
+    assert snap['repos'][0]['error'] is None and [e['number'] for e in snap['repos'][0]['entries']] == [42]
+    assert 'graphql_http_502' in (snap['repos'][1]['error'] or '')
+    assert gh.calls['graphql'] == 3
