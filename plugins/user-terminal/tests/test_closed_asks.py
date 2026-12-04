@@ -248,7 +248,7 @@ def watchdog_env(core: Path, python: str) -> dict:
     the committed environment under the Hermes home; an isolated test HOME (scripts/test-all, env -i)
     has none, and the runner supplied them only through PYTHONPATH site-packages. So when the child
     is this runner's own interpreter, forward those dependency entries alone (never core or a repo)."""
-    env = ut.launch_env()
+    env = ut.watchdog_environment()
     env["HERMES_USER_TERMINAL_CORE_ROOT"] = str(core)
     env.pop("PYTHONPATH", None)
     if os.path.realpath(python) == os.path.realpath(sys.executable):

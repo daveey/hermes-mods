@@ -225,6 +225,9 @@ def test_cp_staged_runner_cannot_execute_without_supervised_admission(live, remo
 
 def test_local_cp_new_prompt_refuses_before_staging_or_opening(live, monkeypatch):
     home, service, job, sid, card, run, token = live
+    # Raw snapshot/attachment availability is not a new tool invocation lease.
+    # The actual valid-lease path has a separate structural/supervisor positive.
+    monkeypatch.delenv('HERMES_CONTROL_PLANE_LEASE_TOKEN')
     calls = []
     monkeypatch.setattr(ut, 'create_job', lambda *a, **kw: calls.append('staging'))
     monkeypatch.setattr(ut, 'spawn_watchdog', lambda *a, **kw: calls.append('watchdog'))
