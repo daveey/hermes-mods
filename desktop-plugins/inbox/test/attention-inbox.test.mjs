@@ -2641,3 +2641,89 @@ test('Inbox-first full-screen layout: cold boot routes to /attention, TitlebarNa
     host.openSession = prevOpenSession
   }
 })
+
+test('decideAsk restores ask only when targeted ask/hold stays active, and unblockAskNow 404 fallback refreshes once', async () => {
+  const errors = []
+  const serverAsks = [
+    {
+      ask_id: 'ask-multi-1',
+      card_id: 'c_multi',
+      session_id: 'needs_you_inbox',
+      title: 'Multi-hold card',
+      question: 'Pick region?',
+      choices: [{ id: 'usw2', label: 'us-west-2', choice_action: 'select_value', recommended: true }]
+    },
+    {
+      card_id: 'c_still_red',
+      session_id: 'needs_you_inbox',
+      title: 'Still blocked card',
+      question: 'Keep parked?',
+      choices: [{ id: 'keep', label: 'Keep parked', choice_action: 'keep_parked', recommended: true }]
+    }
+  ]
+  let itemsPolls = 0
+  const ctx = {
+    rest: async (path, opts) => {
+      if (path === '/items') {
+        itemsPolls += 1
+        return { items: [], asks: serverAsks.slice(), social_sessions: [], feed: 'f' }
+      }
+      if (path === '/card-action') {
+        throw new Error('404 Not Found')
+      }
+      if (path === '/decide') {
+        const cid = opts?.body?.cardId
+        if (cid === 'c_multi') {
+          return {
+            ok: true,
+            result: {
+              card: {
+                id: 'c_multi',
+                status: 'blocked',
+                red: true,
+                holds: [{ id: 'h2', state: 'active', ask_id: 'ask-multi-2', clear_authority: 'human' }]
+              },
+              session: { id: 'needs_you_inbox', asks: [{ id: 'ask-multi-2', state: 'open' }] }
+            }
+          }
+        }
+        return { ok: true, result: { card: { id: 'c_still_red', status: 'blocked', red: true } } }
+      }
+      return { ok: true }
+    }
+  }
+  const prevNotifyError = host.notifyError
+  host.notifyError = (err, title) => errors.push({ message: String(err?.message || err), title })
+  const store = m.createStore(ctx)
+  try {
+    await store.refresh()
+
+    // 1. Multi-hold card: resolving ask-multi-1 leaves ask-multi-2 active (card still red+blocked),
+    //    so ask-multi-1 MUST NOT roll back!
+    const multiEntry = store.$attention.get().find(e => e.ask_id === 'ask-multi-1')
+    assert.ok(multiEntry)
+    const okMulti = await store.decideAsk(multiEntry, multiEntry.choices[0])
+    assert.equal(okMulti, true)
+    assert.equal(errors.length, 0)
+    assert.equal(store.$asks.get().some(a => a.ask_id === 'ask-multi-1'), false)
+
+    // 2. Synthesized card ask where server returns card still blocked+red without clearing it -> roll back & notify
+    const redEntry = store.$attention.get().find(e => e.card_id === 'c_still_red')
+    assert.ok(redEntry)
+    const okRed = await store.decideAsk(redEntry, redEntry.choices[0])
+    assert.equal(okRed, false)
+    assert.equal(errors.length, 1)
+    assert.equal(errors[0].title, 'Decision did not clear ask')
+    assert.ok(store.$asks.get().some(a => a.card_id === 'c_still_red'), 'restores ask instead of silently disappearing')
+
+    // 3. unblockAskNow 404 fallback invokes submitDecide once inside a single runOptimisticAskAction (single refresh)
+    const pollsBefore = itemsPolls
+    serverAsks.length = 0
+    await store.unblockAskNow({ uid: 'u-404', card_id: 'c_404', session_id: 's1', raw: { card_id: 'c_404' } })
+    await sleep(20)
+    assert.equal(itemsPolls - pollsBefore, 1, '404 fallback must trigger exactly one refresh')
+  } finally {
+    host.notifyError = prevNotifyError
+    store.dispose()
+  }
+})
