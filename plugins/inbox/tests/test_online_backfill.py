@@ -102,6 +102,40 @@ def test_quiet_window_write_rolls_back(stores, monkeypatch):
         assert db.execute("SELECT COUNT(*) FROM unmutes WHERE poster='new'").fetchone()[0] == 0
 
 
+@pytest.mark.parametrize('stage', ['source_open', 'remote_open', 'remote_begin'])
+def test_source_replacement_during_setup_refuses_before_dml(stores, monkeypatch, stage):
+    import shutil
+    home, source, target, remotes = stores
+    replacement = source.with_suffix('.replacement')
+    shutil.copyfile(source, replacement)
+    with sqlite3.connect(replacement) as db:
+        db.execute("UPDATE unmutes SET value='replacement'")
+    if stage == 'source_open':
+        original = migration.store._ro_connect
+        def racing_open(path):
+            db = original(path)
+            replacement.replace(source)
+            return db
+        monkeypatch.setattr(migration.store, '_ro_connect', racing_open)
+    elif stage == 'remote_open':
+        original = migration.bridge.open_connection
+        def racing_remote_open(home):
+            replacement.replace(source)
+            return original(home)
+        monkeypatch.setattr(migration.bridge, 'open_connection', racing_remote_open)
+    else:
+        original = fixtures.Remote.begin
+        def racing_begin(remote):
+            replacement.replace(source)
+            return original(remote)
+        monkeypatch.setattr(fixtures.Remote, 'begin', racing_begin)
+    with pytest.raises(RuntimeError, match='source changed'):
+        migration.backfill(home, apply=True, online=True, quiet_seconds=0)
+    assert remotes[-1].writes == 0
+    with sqlite3.connect(target) as db:
+        assert db.execute("SELECT value FROM unmutes").fetchone()[0] == 'value'
+
+
 def test_missing_primary_is_not_live_sqlite_fallback(tmp_path, monkeypatch):
     home = tmp_path / '.hermes'
     home.mkdir()

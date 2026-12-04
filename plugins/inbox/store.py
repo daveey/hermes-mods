@@ -1821,7 +1821,7 @@ class Inbox:
         if self.exists():
             con = None
             try:
-                con = _ro_connect(self.path, timeout=2)
+                con = self._pg_bridge().read_connection(self.home, timeout=2)
                 tracked_ids = {str(r[0]) for r in con.execute("SELECT session_id FROM items") if r and r[0]}
                 try:
                     tracked_ids |= {str(r[0]) for r in con.execute("SELECT session_id FROM discussions") if r and r[0]}
@@ -2449,7 +2449,7 @@ class Inbox:
             return {}
         con = None
         try:
-            con = _ro_connect(self.path, timeout=2)
+            con = self._pg_bridge().read_connection(self.home, timeout=2)
             rows = con.execute(
                 "SELECT target_key, session_id FROM discussions ORDER BY updated_at DESC LIMIT ?",
                 (max(1, min(int(limit or 200), 500)),),
@@ -2609,7 +2609,7 @@ class Inbox:
         row = None
         pending_raw = None
         try:
-            con = _ro_connect(self.path, timeout=2)
+            con = self._pg_bridge().read_connection(self.home, timeout=2)
             con.row_factory = sqlite3.Row
             cols = {r[1] for r in con.execute("PRAGMA table_info(discussions)")}
             sel_pending = ", pending_action_json" if "pending_action_json" in cols else ""
