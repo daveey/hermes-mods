@@ -96,7 +96,7 @@ def test_missing_sources_remain_in_watch_inventory(tmp_path):
     import threading
     api = api_module()
     # No core dependency: exercise the real inventory method against a supplied
-    # filesystem-only board discovery adapter, including missing replicas.
+    # filesystem-only local board discovery adapter. Retired replicas are not inputs.
     r = object.__new__(api.CoreReaders)
     r._state_db = tmp_path / 'state.db'
     r._boards_lock = threading.Lock()
@@ -104,11 +104,10 @@ def test_missing_sources_remain_in_watch_inventory(tmp_path):
     r._boards_at = 0
     board = tmp_path / 'boards' / 'late' / 'kanban.db'
     shadow = tmp_path / 'replicas' / 'late.db'
-    r.ksc = SimpleNamespace(board_paths=lambda: [('late', board)], shadow_path=lambda slug: shadow)
-    r.external_paths = lambda: [tmp_path / 'origin-ledger.db']
+    r.boards = lambda: [('late', board)]
     paths = r.watch_paths()
-    assert board in paths and shadow in paths
-    assert tmp_path / 'origin-ledger.db' in paths
+    assert board in paths and shadow not in paths
+    assert tmp_path / 'origin-ledger.db' not in paths
     assert r.state_db() in paths
     assert tmp_path / 'user-steps' / 'actions.sqlite3' not in paths
 

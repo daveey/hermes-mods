@@ -1,3 +1,6 @@
+> Current supported read/retirement boundary: [CURRENT_CORE_PORT.md](CURRENT_CORE_PORT.md).
+> Historical source-coordinator/explicit-home documents are not current producer authority.
+
 # session-panel (backend half)
 
 [daveey 2026-11-20] "precompute the status panel data on the hub, and then simply render it on the desktop ... use a websocket or some form of event streaming so that the desktop is always kept in sync without polling."

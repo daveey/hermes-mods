@@ -115,12 +115,12 @@ def test_group_listed_status_wins_over_hydrated_status():
     assert model.reduce_panel(b, now=NOW)['groups'][0]['status'] == 'triage'
 
 
-def test_explicit_triage_timestamp_without_events_is_supported():
-    pytest.importorskip('hermes_cli.kanban_triage_attention')
+def test_retired_local_triage_timestamp_has_no_current_attention_authority():
     parent = task(status='triage')
     b = bundle(parent, cards={parent['id']: {'detail': {
         'task': {**parent, 'triage_entered_at': NOW - 601}}}})
-    assert model.reduce_panel(b, now=NOW)['sections']['stuck'][0]['attention'] == 'triage_overdue'
+    result = model.reduce_panel(b, now=NOW)
+    assert all(row.get('attention') != 'triage_overdue' for rows in result['sections'].values() for row in rows)
 
 
 @pytest.mark.parametrize('field', ['gateway', 'profile', 'board'])

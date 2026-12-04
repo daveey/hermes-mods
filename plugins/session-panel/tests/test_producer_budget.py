@@ -77,7 +77,6 @@ def test_forget_drops_carried_work():
 
 
 def test_core_readers_reconcile_sources_is_noop():
-    pytest.importorskip('hermes_cli.kanban_sync_client')
     import importlib.util
     import sys
     spec = importlib.util.spec_from_file_location(
