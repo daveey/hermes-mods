@@ -130,7 +130,128 @@ def requirements(read, repo=REPO):
     return set(required)
 
 
-def ci(read, head, repo=REPO):
+_CARD_RE = re.compile(r"t_[0-9a-f]{16}")
+
+
+def control_plane_card(card_id):
+    """Authenticated CP read; reuse the shared isolated-test/config transport."""
+    helper = _load_helper_vars(Path(__file__).resolve().parents[1] / "aurora_cp.py")
+    cfg = helper["config"]()
+    if not cfg:
+        raise Refused("Scoped CI requires authenticated Control Plane configuration")
+    return helper["get_card"](*cfg, card_id)
+
+
+def legacy_rulings():
+    """Reviewed, deployed translations only; no CLI path or mutable per-home policy."""
+    return json.loads(Path(__file__).with_name("scoped-ci-rulings.json").read_text())
+
+
+def gh_bytes(*args):
+    result = subprocess.run(["gh", *args], capture_output=True, timeout=30)
+    if result.returncode or len(result.stdout) > 2_000_000:
+        raise Refused("Cannot read bounded hosted suite artifact")
+    return result.stdout
+
+
+def hosted_suite(read, head, repo, name, evidence, binary_read=None):
+    """Verify immutable Actions artifact, exact workflow head and a successful suite result."""
+    import io
+    import zipfile
+    try:
+        artifact_id, run_id = evidence["artifact_id"], evidence["run_id"]
+        digest = evidence["sha256"]
+        if not positive_id(artifact_id) or not positive_id(run_id) or not _SHA64_RE.fullmatch(digest):
+            raise ValueError("malformed artifact pin")
+        endpoint = f"repos/{repo}/actions/artifacts/{artifact_id}"
+        meta = read("api", endpoint)
+        if (meta.get("id") != artifact_id or meta.get("expired") is not False
+                or type(meta.get("size_in_bytes")) is not int or not 0 < meta["size_in_bytes"] <= 2_000_000
+                or meta.get("digest") != "sha256:" + digest
+                or meta.get("workflow_run", {}).get("id") != run_id
+                or meta.get("workflow_run", {}).get("head_sha") != head):
+            raise ValueError("artifact is not pinned exact-head workflow evidence")
+        blob = (binary_read or gh_bytes)("api", endpoint + "/zip")
+        if len(blob) != meta["size_in_bytes"] or hashlib.sha256(blob).hexdigest() != digest:
+            raise ValueError("artifact content digest/size mismatch")
+        with zipfile.ZipFile(io.BytesIO(blob)) as archive:
+            entries = [e for e in archive.infolist() if e.filename == "results.json"]
+            if len(entries) != 1 or entries[0].file_size > 2_000_000:
+                raise ValueError("missing/ambiguous/oversize results.json")
+            result = json.loads(archive.read(entries[0]))
+        rows = result["suites"]
+        if not isinstance(rows, list) or any(not isinstance(r, dict) for r in rows):
+            raise ValueError("malformed suite inventory")
+        matches = [r for r in rows if r.get("name") == name]
+        if len(matches) != 1:
+            raise ValueError("missing/ambiguous owned suite")
+        row = matches[0]
+        if (row.get("status") != "PASS" or type(row.get("rc")) is not int or row["rc"] != 0
+                or not positive_id(row.get("passed")) or row.get("failed") != 0 or row.get("errors") != 0):
+            raise ValueError("owned suite is not successful")
+        return {k: row.get(k) for k in ("name", "status", "passed", "skipped")}
+    except Exception as exc:
+        raise Refused(f"Cannot verify owned suite {name!r}: {exc}") from exc
+
+
+def scoped_policy(ref, owned, allowed, number, head, repo, cp_read=None):
+    if (not isinstance(ref, str) or not re.fullmatch(r"t_[0-9a-f]{16}:[1-9][0-9]*", ref)
+            or not isinstance(owned, list) or not owned or any(not identity(n) for n in owned)
+            or len(set(owned)) != len(owned) or not isinstance(allowed, dict) or not allowed
+            or any(not identity(n) or not isinstance(c, str) or not _CARD_RE.fullmatch(c)
+                   for n, c in allowed.items()) or set(owned) & set(allowed)):
+        raise Refused("Malformed or overlapping scoped CI ruling/owned checks/allowed red")
+    card_id, comment_id = ref.split(":")
+    try:
+        doc = (cp_read or control_plane_card)(card_id)
+        if not isinstance(doc, dict) or doc.get("card", {}).get("id") != card_id:
+            raise ValueError("wrong card")
+        comments = doc.get("comments")
+        if not isinstance(comments, list) or any(not isinstance(c, dict) for c in comments):
+            raise ValueError("unreadable comments")
+        matches = [c for c in comments if type(c.get("id")) is int and c["id"] == int(comment_id)]
+        if len(matches) != 1 or matches[0].get("author_kind") not in ("user", "human"):
+            raise ValueError("ruling is not a unique human-authored comment")
+        body = matches[0].get("body", "")
+        if not isinstance(body, str):
+            raise ValueError("unreadable human ruling body")
+        def unique_pairs(pairs):
+            result = {}
+            for key, value in pairs:
+                if key in result:
+                    raise ValueError("duplicate policy field")
+                result[key] = value
+            return result
+        if body.startswith("scoped-ci-v1\n"):
+            policy = json.loads(body[len("scoped-ci-v1\n"):], object_pairs_hook=unique_pairs)
+        else:
+            entry = legacy_rulings().get(ref, {})
+            if entry.get("body_sha256") != hashlib.sha256(body.encode()).hexdigest():
+                raise ValueError("no reviewed translation of this exact human ruling")
+            policy = entry.get("policy")
+        if not isinstance(policy, dict):
+            raise ValueError("malformed scoped policy")
+        evidence = policy.get("suite_evidence", {})
+        suite_names = {n for n in owned if n.startswith("suite:")}
+        if not isinstance(evidence, dict) or set(evidence) != suite_names:
+            raise ValueError("every owned suite needs pinned hosted evidence")
+        for ev in evidence.values():
+            if not isinstance(ev, dict) or ev.get("check") not in allowed:
+                raise ValueError("suite evidence must identify its allowed-red parent check")
+        expected = {"repo": repo, "pr": number, "head": head,
+                    "owned_checks": owned, "allowed_red": allowed}
+        if evidence:
+            expected["suite_evidence"] = evidence
+        if policy != expected or type(policy.get("pr")) is not int:
+            raise ValueError("ruling does not authorize this exact PR/head/check scope")
+    except Exception as exc:
+        raise Refused(f"Cannot verify scoped CI human ruling: {exc}") from exc
+    return {"ruling": ref, "owned_checks": owned, "allowed_red": allowed,
+            "suite_evidence": evidence,
+            "ruling_body_sha256": hashlib.sha256(body.encode()).hexdigest()}
+
+
+def ci(read, head, repo=REPO, *, scoped=None):
     required = requirements(read, repo)
     runs = pages(read, f"repos/{repo}/commits/{head}/check-runs?filter=latest", "check_runs")
     statuses = pages(read, f"repos/{repo}/commits/{head}/statuses")
@@ -147,25 +268,47 @@ def ci(read, head, repo=REPO):
         if not isinstance(app, dict) or not positive_id(app.get("id")):
             raise Refused("Check run lacks app identity")
         key = (run["name"], app["id"], "check", suite)
-        value = (run["id"], run.get("status") == "completed" and run.get("conclusion") == "success")
+        value = (run["id"], run.get("status") == "completed" and run.get("conclusion") == "success",
+                 run.get("status") == "completed" and run.get("conclusion") in ("failure", "cancelled", "timed_out", "action_required", "startup_failure"))
         if key not in latest or value[0] > latest[key][0]:
             latest[key] = value
     for status in statuses:
         if not identity(status.get("context")) or not positive_id(status.get("id")):
             raise Refused("Malformed commit status")
         key = (status["context"], None, "status", None)
-        value = (status["id"], status.get("state") == "success")
+        value = (status["id"], status.get("state") == "success", status.get("state") in ("failure", "error"))
         if key not in latest or value[0] > latest[key][0]:
             latest[key] = value
     if not latest:
         raise Refused("No exact-head CI evidence")
     if required:
         for name, app in required:
-            matches = [ok for (n, a, _, _), (_, ok) in latest.items()
+            matches = [ok for (n, a, _, _), (_, ok, _) in latest.items()
                        if n == name and (app in (None, -1) or a == app)]
             if not matches or not all(matches):
                 raise Refused(f"Required check {name!r} is missing or not successful")
-    elif not all(ok for _, ok in latest.values()):
+    elif scoped:
+        suite_results = {}
+        for name in scoped["owned_checks"]:
+            if name.startswith("suite:"):
+                ev = scoped["suite_evidence"][name]
+                parents = [r for r in runs if r["name"] == ev["check"]
+                           and r.get("status") == "completed"
+                           and r.get("details_url", "").startswith(
+                               f"https://github.com/{repo}/actions/runs/{ev['run_id']}/job/")
+                           and any(r["id"] == row[0] for row in latest.values())]
+                if len(parents) != 1:
+                    raise Refused("Owned suite lacks current completed parent check")
+                suite_results[name] = hosted_suite(read, head, repo, name[len("suite:"):], ev)
+                continue
+            matches = [ok for (n, _, _, _), (_, ok, _) in latest.items() if n == name]
+            if not matches or not all(matches):
+                raise Refused(f"Owned check {name!r} is missing or not successful")
+        for (name, _, _, _), (_, ok, terminal_red) in latest.items():
+            if not ok and (not terminal_red or name not in scoped["allowed_red"]):
+                raise Refused(f"Unlisted failure or unfinished check {name!r}")
+        return {"mode": "scoped", "observed": len(latest), **scoped, "owned_suite_results": suite_results}
+    elif not all(ok for _, ok, _ in latest.values()):
         raise Refused("No required checks configured: ALL exact-head checks/statuses must succeed")
     return {"mode": "required" if required else "all", "observed": len(latest)}
 
@@ -847,7 +990,8 @@ def verified_worktree(worktree, head):
     return path
 
 
-def land(number, head, review_task="", implementation_task="", read=gh, repo=REPO, worktree=""):
+def land(number, head, review_task="", implementation_task="", read=gh, repo=REPO, worktree="",
+         *, scoped_ci_ruling="", owned_checks=None, allowed_red=None, cp_read=None):
     if repo not in landing_repos():
         raise Refused("Repository is not configured for this landing path")
     if not re.fullmatch(r"[0-9a-f]{40}", head) or number <= 0:
@@ -856,8 +1000,13 @@ def land(number, head, review_task="", implementation_task="", read=gh, repo=REP
         raise Refused("Kanban review requires a distinct implementation task identity")
     worktree = verified_worktree(worktree, head)
     pr = current_pr(read, number, head, repo)
-    checks = ci(read, head, repo)
+    scoped = None
+    if scoped_ci_ruling or owned_checks is not None or allowed_red is not None:
+        scoped = scoped_policy(scoped_ci_ruling, owned_checks, allowed_red, number, head, repo, cp_read)
+    checks = ci(read, head, repo, scoped=scoped)
     review = approval(read, number, head, pr, review_task, implementation_task, repo, worktree)
+    if checks["mode"] == "scoped" and review.get("source") == "routine-waived":
+        raise Refused("Scoped CI always requires independent exact-head approval")
     if worktree and review.get("review_kind") == "delta":
         # review_chain fetches origin/main best-effort. A stale/foreign mirror can
         # otherwise widen the root's file coverage by supplying an older fork point.
@@ -892,10 +1041,22 @@ def main():
     parser.add_argument("--implementation-task", default="")
     parser.add_argument("--worktree", default="",
                         help="Git checkout at --head for verifying delta Kanban review chains")
+    parser.add_argument("--scoped-ci-ruling", default="", help="Human CP card_id:comment_id scoped-ci-v1 policy")
+    parser.add_argument("--owned-checks", action="append", help="Exact owned check name; repeat (commas are literal)")
+    parser.add_argument("--allowed-red", action="append", help="Exact check name=attributing_card_id; repeat")
     args = parser.parse_args()
     try:
+        allowed = None
+        if args.allowed_red is not None:
+            allowed = {}
+            for entry in args.allowed_red:
+                name, sep, card = entry.rpartition("=")
+                if not sep or name in allowed:
+                    raise Refused("Malformed or duplicate --allowed-red")
+                allowed[name] = card
         result = land(args.pr, args.head, args.review_task, args.implementation_task,
-                      repo=args.repo, worktree=args.worktree)
+                      repo=args.repo, worktree=args.worktree, scoped_ci_ruling=args.scoped_ci_ruling,
+                      owned_checks=args.owned_checks, allowed_red=allowed)
     except Exception as exc:
         print(f"PR LANDING REFUSED: {exc}", file=sys.stderr)
         return 1
