@@ -194,13 +194,18 @@ def compensate_setup(job, home, *, save):
     revision or a different witness. Unknown network outcomes stay recoverable.
     """
     from dataclasses import asdict
-    from persistence_assembly import open_persistence, profile_scope
-    _, owner, identity = _identity(job, home)
     path = job / REQUEST
     if not path.exists():
         return None
     request = json.loads(path.read_text())
-    if (request.get('version') != 1 or request.get('identity') != identity
+    # This local marker grants no authority. Write it even if current runtime
+    # observation is unavailable, so finalization cannot erase cancellation.
+    if request.get('version') != 1:
+        raise PermissionError('unknown legacy structural cancellation request')
+    save(job / CANCEL, {'identity': request['identity'], 'request_key': request['request_key']})
+    from persistence_assembly import open_persistence, profile_scope
+    _, owner, identity = _identity(job, home)
+    if (request.get('identity') != identity
             or request['request_key'] != _intent(json.loads((job / 'meta.json').read_text()), identity)['request_key']):
         raise PermissionError('unknown or changed structural cancellation request')
     save(job / CANCEL, {'identity': identity, 'request_key': request['request_key']})
