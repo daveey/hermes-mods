@@ -1723,12 +1723,22 @@ test('Inline Discussion Session: lazy hidden session creation, live streaming + 
     pageTree = render(m.AttentionInboxPage({ store }))
     assert.match(text(slot(pageTree, 'attention-discuss-stream')[0]), /PR #56 only covers enrollment; no retirement test\./)
 
+    // 3b. Stale post-message.complete GET /discuss (missing the just-streamed reply) must not clobber streamed reply
+    persistedDiscussMsgs = [
+      { role: 'user', content: 'Did PR #56 add a natural retirement test?', created_at: 201 }
+    ]
+    store.onGatewayEvent({ type: 'message.complete', session_id: 'rt-disc-99', payload: { text: 'PR #56 only covers enrollment; no retirement test.' } })
+    await sleep(20)
+    pageTree = render(m.AttentionInboxPage({ store }))
+    assert.equal(slot(pageTree, 'attention-discuss-message').length, 2)
+    assert.match(text(slot(pageTree, 'attention-discuss')[0]), /no retirement test/)
+
+    // Once server persistence catches up, refresh hydrates normally
     persistedDiscussMsgs = [
       { role: 'user', content: 'Did PR #56 add a natural retirement test?', created_at: 201 },
       { role: 'assistant', content: 'PR #56 only covers enrollment; no retirement test.', created_at: 202 }
     ]
-    store.onGatewayEvent({ type: 'message.complete', session_id: 'rt-disc-99', payload: { text: 'PR #56 only covers enrollment; no retirement test.' } })
-    await sleep(20)
+    await store.fetchDiscuss(active, { silent: true })
     pageTree = render(m.AttentionInboxPage({ store }))
     assert.equal(slot(pageTree, 'attention-discuss-message').length, 2)
     assert.match(text(slot(pageTree, 'attention-queue-discuss-pill')[0]), /Discussed/)

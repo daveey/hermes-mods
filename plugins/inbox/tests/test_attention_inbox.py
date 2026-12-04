@@ -794,10 +794,11 @@ def test_aurora_discuss_and_peek_fetch_latest_window_past_tool_rows(inbox_env, m
     monkeypatch.setattr(api_mod, "_store", lambda: store_mod)
     monkeypatch.setattr(api_mod, "_aurora_asks", lambda: StubAsks)
 
-    # 1. _aurora_remote_session_reader with limit=40 uses order=latest and large raw budget
+    # 1. _aurora_remote_session_reader with limit=40 uses order=latest, visible_only=true, and large raw budget
     remote = api_mod._aurora_remote_session_reader(home, sid, limit=40)
     assert remote is not None and remote["exists"] is True
     assert calls[-1][2]["order"] == "latest"
+    assert calls[-1][2]["visible_only"] == "true"
     assert calls[-1][2]["limit"] >= 200
     formatted, stats = inbox._format_discussion_messages_with_stats(remote["messages"], limit=40)
     assert [m["role"] for m in formatted] == ["user", "assistant"]
@@ -812,7 +813,7 @@ def test_aurora_discuss_and_peek_fetch_latest_window_past_tool_rows(inbox_env, m
     assert cwd_only["messages"] == []
     assert len(calls) == before
 
-    # 3. GET /peek fetches latest window and filters out empty tool-call assistant rows
+    # 3. GET /peek reuses _aurora_remote_session_reader (order=latest, visible_only=true) and filters empty rows
     app = FastAPI()
     app.include_router(api_mod.router)
     client = TestClient(app)
@@ -820,8 +821,23 @@ def test_aurora_discuss_and_peek_fetch_latest_window_past_tool_rows(inbox_env, m
     assert peek_resp.status_code == 200
     peek_msgs = peek_resp.json()["messages"]
     assert calls[-1][2]["order"] == "latest"
+    assert calls[-1][2]["visible_only"] == "true"
     assert calls[-1][2]["limit"] >= 100
     assert [m["role"] for m in peek_msgs] == ["assistant", "user", "assistant"]
     assert peek_msgs[-1]["content"] == "All three steps are done."
+
+    # 4. Shared aurora_cp.session_messages helper defaults to order=latest and supports visible_only
+    import aurora_cp as _acp
+    seen_params = []
+
+    def _fake_get(base_url, token, path, params=None, timeout=5.0):
+        seen_params.append((path, dict(params or {})))
+        return {"messages": [{"id": 1, "role": "assistant", "content": "ok"}]}
+
+    monkeypatch.setattr(_acp, "get", _fake_get)
+    _acp.session_messages("http://cp", "tok", sid, limit=20)
+    assert seen_params[-1] == (f"/v1/sessions/{sid}/messages", {"limit": 20, "order": "latest"})
+    _acp.session_messages("http://cp", "tok", sid, limit=20, visible_only=True)
+    assert seen_params[-1] == (f"/v1/sessions/{sid}/messages", {"limit": 20, "order": "latest", "visible_only": "true"})
 
 

@@ -850,55 +850,33 @@ async def peek(session: str, profile: Optional[str] = None) -> Dict[str, Any]:
 
         if not found_local and _aurora_allowed_in_items():
             try:
-                aa = _aurora_asks()
-                if aa.is_configured(home=inbox.home):
-                    client = aa.default_client(home=inbox.home)
-                    state = client.get_session_state(sid, include_lineage=False)
-                    raw_remote = None
-                    if isinstance(state, dict):
-                        for k in ("messages", "recent_messages", "peek_messages"):
-                            if isinstance(state.get(k), list):
-                                raw_remote = state[k]
-                                break
-                    if raw_remote is None:
-                        import urllib.parse
-                        try:
-                            mresp = client._request(
-                                "GET",
-                                f"/v1/sessions/{urllib.parse.quote(sid, safe='')}/messages",
-                                query={"limit": 200, "order": "latest"},
-                            )
-                            if isinstance(mresp, dict) and isinstance(mresp.get("messages"), list):
-                                raw_remote = mresp["messages"]
-                            elif isinstance(mresp, list):
-                                raw_remote = mresp
-                        except Exception:
-                            raw_remote = []
-                    if isinstance(raw_remote, list):
-                        ua = []
-                        for m in raw_remote:
-                            if not isinstance(m, dict):
-                                continue
-                            if m.get("active", 1) in (0, False):
-                                continue
-                            if m.get("role") not in ("user", "assistant"):
-                                continue
-                            clean = st.plain_message_text(m.get("content") or "")
-                            if not clean.strip():
-                                continue
-                            ua.append((m, clean))
-                        messages = [
-                            {
-                                "role": str(m["role"]),
-                                "content": clean[:8000],
-                                "created_at": (
-                                    m.get("created_at")
-                                    if m.get("created_at") is not None
-                                    else m.get("timestamp")
-                                ),
-                            }
-                            for m, clean in ua[-8:]
-                        ]
+                remote = _aurora_remote_session_reader(inbox.home, sid, limit=8)
+                raw_remote = remote.get("messages") if isinstance(remote, dict) else None
+                if isinstance(raw_remote, list):
+                    ua = []
+                    for m in raw_remote:
+                        if not isinstance(m, dict):
+                            continue
+                        if m.get("active", 1) in (0, False):
+                            continue
+                        if m.get("role") not in ("user", "assistant"):
+                            continue
+                        clean = st.plain_message_text(m.get("content") or "")
+                        if not clean.strip():
+                            continue
+                        ua.append((m, clean))
+                    messages = [
+                        {
+                            "role": str(m["role"]),
+                            "content": clean[:8000],
+                            "created_at": (
+                                m.get("created_at")
+                                if m.get("created_at") is not None
+                                else m.get("timestamp")
+                            ),
+                        }
+                        for m, clean in ua[-8:]
+                    ]
             except Exception:
                 log.debug("inbox: aurora peek failed for %s", sid, exc_info=True)
 
@@ -927,14 +905,14 @@ def _aurora_remote_session_reader(home: Path, sid: str, *, limit: int = 40) -> O
                 break
     if raw_remote is None and int(limit or 0) > 0:
         # Aurora CP stores every tool result and tool-call-only assistant step as a separate row
-        # and defaults to order=oldest. Fetch the latest window with a generous raw-row budget so
-        # tool-heavy turns do not truncate either the user prompt or the final assistant reply.
+        # and defaults to order=oldest. Request visible_only=true + order=latest (with a generous
+        # raw-row fallback budget for older CP versions) so tool-heavy turns never truncate replies.
         raw_limit = max(200, min(int(limit) * 15, 1000))
         try:
             mresp = client._request(
                 "GET",
                 f"/v1/sessions/{urllib.parse.quote(sid, safe='')}/messages",
-                query={"limit": raw_limit, "order": "latest"},
+                query={"limit": raw_limit, "order": "latest", "visible_only": "true"},
             )
             if isinstance(mresp, dict) and isinstance(mresp.get("messages"), list):
                 raw_remote = mresp["messages"]
