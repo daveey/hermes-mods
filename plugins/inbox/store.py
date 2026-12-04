@@ -95,7 +95,7 @@ def _ro_connect_fallback():
 _SQLITE_RO_CACHE = None
 
 
-def _sqlite_ro(path: Path, timeout: float = 2):
+def _ro_connect(path: Path, timeout: float = 2):
     global _SQLITE_RO_CACHE
     if _SQLITE_RO_CACHE is None:
         _SQLITE_RO_CACHE = _ro_connect_fallback()
@@ -1675,7 +1675,7 @@ class Inbox:
             return set()
         con = None
         try:
-            con = _sqlite_ro(sp, timeout=2)
+            con = _ro_connect(sp, timeout=2)
             return {
                 str(r[0])
                 for r in con.execute(
@@ -1721,7 +1721,7 @@ class Inbox:
                 sp = _state_db_path(db)
                 if sp is None or not sp.is_file():
                     return {}
-                con = _sqlite_ro(sp, timeout=2)
+                con = _ro_connect(sp, timeout=2)
                 con.row_factory = sqlite3.Row
                 close_con = True
             cols = {str(r[1]) for r in con.execute("PRAGMA table_info(messages)").fetchall()}
@@ -1879,7 +1879,7 @@ class Inbox:
                     if sp is not None and sp.is_file():
                         scon = None
                         try:
-                            scon = _sqlite_ro(sp, timeout=2)
+                            scon = _ro_connect(sp, timeout=2)
                             scon.row_factory = sqlite3.Row
                             cand = [
                                 dict(r)
