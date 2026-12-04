@@ -1987,7 +1987,7 @@ def _ensure_core():
     """Lazy core access for a bare-Python watchdog; never replace active modules.
 
     Detached launchers carry the parent's core root. Older jobs use the installed
-    root. Only a fresh core graph activates its committed dependency environment;
+    root. Dependencies must already be supplied by its launching runtime;
     an already-loaded backend keeps its own modules and dependency selection.
     """
     import importlib.util
@@ -2017,11 +2017,9 @@ def _ensure_core():
                     break
         if spec is None or not spec.origin:
             raise ImportError("user-terminal watchdog cannot locate Hermes core")
-        root = Path(spec.origin).resolve().parent.parent
-        # Unlike hermes_bootstrap this does not relaunch or change the command.
-        from pm.environments import activate_dependencies
-        activate_dependencies(root)
-    import hermes_cli  # Pin the graph; subsequent calls never replace it.
+        # Do not call private dependency activation. The launching runtime must
+        # already provide its dependencies; missing ones retain a visible refusal.
+    import hermes_cli.plugin_session  # Public module pins the graph without replacement.
 
 
 def _kanban_api():
@@ -3026,11 +3024,10 @@ def handle(args: dict, session_id: str | None = None, **_kw: Any) -> str:
             attached = attach_job(job, session_id)
             if not attached.get('attached'):
                 return json.dumps(fail_job(job, 'authenticated current-run attachment refused'))
-            from hermes_cli.control_plane import ControlPlaneClient
             from types import SimpleNamespace
             flow = _cp_flow_module()
             try:
-                flow.stage(SimpleNamespace(**globals()), job, cli=ControlPlaneClient(), env=dict(os.environ))
+                flow.stage(SimpleNamespace(**globals()), job, env=dict(os.environ))
                 supervision = flow.module('cp_supervision')
                 supervision.start_supervision(job, core_root=flow.core_root(),
                     observation_env={k: v for k, v in os.environ.items() if k in supervision.OBSERVATION_KEYS})

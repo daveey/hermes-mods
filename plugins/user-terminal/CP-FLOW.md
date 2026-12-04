@@ -1,5 +1,14 @@
 # Local CP terminal flow: engineering qualification
 
+Current limitation: new structural CP asks refuse BEFORE hold creation because
+the public core has no idempotent creation / exact request-witness recovery /
+witness-scoped nonexecuting compensation contract. See README.md. Descriptions
+below of the earlier private-dispatch experiment and its positive flow tests
+are engineering history, NOT a qualified current handler path. Those positive
+tests remain unchanged and may fail; safe refusal is not behavior parity. Native
+Mac qualification belongs to the parent integration owner, not this Linux gate.
+
+
 This is local source, not deployment or publication approval. Remote CP courier
 creation still refuses. Native signed-macOS execution and independent final
 source review remain unqualified; passing portable tests do not waive them.
