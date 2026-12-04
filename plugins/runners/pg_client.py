@@ -108,7 +108,6 @@ def aurora_runners_config(path: Path | str) -> Optional[tuple[str, str, str]]:
         explicit in truthy
         or os.environ.get("HERMES_AURORA_STORES_FORCE", "").strip().lower() in truthy
     )
-    is_live, namespace = is_live_runners_path(Path(path))
     if not force and not is_live:
         return None
     custom_ns = os.environ.get("HERMES_AURORA_STORE_NAMESPACE", "").strip()
