@@ -13,26 +13,36 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Iterable, Optional
 
-TRUTHY = frozenset({'1', 'true', 'yes', 'on'})
-TOKEN_KEYS = ('HERMES_AURORA_CP_TOKEN', 'HERMES_CP_API_TOKEN', 'HERMES_CONTROL_PLANE_TOKEN')
+def _load_helper_vars(path):
+    """Load a sibling helper file and return its namespace without touching ``sys.argv``.
+
+    ``runpy.run_path`` rewrites the process-global ``sys.argv[0]`` while the helper executes,
+    which corrupts concurrent readers (gateway publication). importlib has no such side effect.
+    The module is registered in ``sys.modules`` only while executing (dataclasses/typing look
+    ``cls.__module__`` up there) under a unique name, so consumers keep isolated copies.
+    """
+    import importlib.util
+    import os
+    import sys
+    import uuid
+
+    path = os.fspath(path)
+    name = "_hermes_helper_%s_%s" % (os.path.splitext(os.path.basename(path))[0], uuid.uuid4().hex)
+    spec = importlib.util.spec_from_file_location(name, path)
+    if spec is None or spec.loader is None:
+        raise ImportError("cannot load helper %s" % path)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    try:
+        spec.loader.exec_module(module)
+    finally:
+        sys.modules.pop(name, None)
+    return vars(module)
+
+
+_SHARED = _load_helper_vars(Path(__file__).resolve().parents[1] / "aurora_cp.py")
 PATHS = {'compute_rentals': ('compute-rentals', 'registry.db'),
          'worker_scaler': ('state', 'worker-scaler.db')}
-
-
-def _env_file(path):
-    try:
-        lines = path.read_text().splitlines()
-    except OSError:
-        return {}
-    out = {}
-    for line in lines:
-        line = line.strip()
-        if line.startswith('export '):
-            line = line[7:].lstrip()
-        if line and not line.startswith('#') and '=' in line:
-            key, value = line.split('=', 1)
-            out[key.strip()] = value.strip().strip('\"').strip("'")
-    return out
 
 
 def ledger_config(path, schema):
@@ -43,16 +53,14 @@ def ledger_config(path, schema):
     matching = next((r for r in roots if path == r.joinpath(*relative)), None)
     if matching is None:
         return None
-    # Read the configuration belonging to the matched home, not a different profile.
-    sources = [os.environ, _env_file(matching / '.env'), _env_file(matching / 'aurora-cp.env')]
-    def first(keys):
-        return next((str(s[k]).strip() for s in sources for k in keys if str(s.get(k, '')).strip()), '')
-    if first(('HERMES_AURORA_PRIMARY', 'HERMES_AURORA_STORES')).lower() not in TRUTHY:
+    # Match configuration to the owning home and retain shared pytest isolation.
+    primary_keys = ('HERMES_AURORA_PRIMARY', 'HERMES_AURORA_STORES')
+    if not _SHARED['is_flag_enabled'](matching, primary_keys):
         raise sqlite3.OperationalError('Live ledger requires Aurora primary; SQLite fallback refused')
-    token = first(TOKEN_KEYS)
-    if not token:
+    cfg = _SHARED['config'](matching, enable_keys=primary_keys)
+    if cfg is None:
         raise sqlite3.OperationalError('Aurora primary ledger requires a CP token; SQLite fallback refused')
-    return (first(('HERMES_AURORA_CP_URL',)) or 'http://127.0.0.1:8780').rstrip('/'), token
+    return cfg
 
 
 class PGRow:
@@ -169,6 +177,10 @@ class CPPostgresConnection:
         return self._tx_id is not None
 
     def _post(self, path: str, payload: dict[str, Any]) -> dict[str, Any]:
+        if _SHARED['is_real_urlopen'](urllib.request.urlopen):
+            refusal = _SHARED['live_cp_refusal_message'](self.base_url)
+            if refusal:
+                raise sqlite3.OperationalError(refusal)
         data = json.dumps(payload).encode("utf-8")
         headers = {"Content-Type": "application/json", "Accept": "application/json"}
         if self.token:

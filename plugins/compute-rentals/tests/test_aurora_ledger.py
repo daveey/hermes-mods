@@ -65,3 +65,42 @@ def test_live_path_without_primary_never_recreates_sqlite(tmp_path, monkeypatch,
     with pytest.raises(sqlite3.OperationalError, match='SQLite fallback refused'):
         load('pg_bridge').open_ledger_pg(path, schema)
     assert not path.exists()
+
+
+@pytest.mark.parametrize('schema,relative', [
+    ('compute_rentals', 'compute-rentals/registry.db'),
+    ('worker_scaler', 'state/worker-scaler.db'),
+])
+def test_shared_config_precedence_and_stores_alternative(tmp_path, monkeypatch, schema, relative):
+    monkeypatch.setenv('HERMES_HOME', str(tmp_path))
+    for key in ('HERMES_AURORA_PRIMARY', 'HERMES_AURORA_CP_TOKEN', 'HERMES_CP_API_TOKEN',
+                'HERMES_CONTROL_PLANE_TOKEN', 'HERMES_CONTROL_PLANE_URL'):
+        monkeypatch.delenv(key, raising=False)
+    (tmp_path / '.env').write_text('HERMES_AURORA_PRIMARY=0\nHERMES_AURORA_CP_TOKEN=dot-token\n')
+    (tmp_path / 'aurora-cp.env').write_text('HERMES_AURORA_PRIMARY=1\nHERMES_AURORA_CP_TOKEN=cp-token\n')
+    bridge = load('pg_bridge')
+    path = tmp_path / relative
+    assert bridge.ledger_config(path, schema) == ('http://127.0.0.1:1', 'cp-token')
+    monkeypatch.setenv('HERMES_AURORA_PRIMARY', '0')
+    with pytest.raises(sqlite3.OperationalError, match='SQLite fallback refused'):
+        bridge.ledger_config(path, schema)
+    monkeypatch.setenv('HERMES_AURORA_STORES', '1')
+    assert bridge.ledger_config(path, schema) == ('http://127.0.0.1:1', 'cp-token')
+    assert not path.exists()
+
+
+def test_cp_transport_checks_shared_pytest_guard_before_io(monkeypatch):
+    bridge = load('pg_bridge')
+    monkeypatch.setitem(bridge._SHARED, 'is_real_urlopen', lambda fn: True)
+    monkeypatch.setenv('HERMES_TEST_ISOLATION', '1')
+    monkeypatch.delenv('HERMES_AURORA_ALLOW_IN_PYTEST', raising=False)
+    calls = []
+    def forbidden_io(*args, **kwargs):
+        calls.append(args)
+        raise AssertionError('guard must refuse before I/O')
+    monkeypatch.setattr(bridge.urllib.request, 'urlopen', forbidden_io)
+    client = bridge.CPPostgresConnection('http://example.invalid:8780', 'offline-fixture')
+    with pytest.raises(sqlite3.OperationalError, match='Refusing live Aurora'):
+        client.execute('SELECT 1')
+    assert not calls
+
