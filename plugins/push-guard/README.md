@@ -41,6 +41,49 @@ Configuration must be deployed on every agent host that may land these repos and
 push-guard must be enabled in that profile. Missing configuration protects only the
 built-in repo; external clients and missing/disabled hooks are outside this boundary.
 
+## Human-ruled scoped CI (opt-in)
+
+Required invariant: the default remains all-green when no required checks exist.
+Required checks and rulesets are never waived. A scoped landing additionally requires
+independent exact-head approval even if its file inventory would otherwise be routine.
+No pending, neutral, skipped, malformed or unlisted non-success check is allowed.
+
+Suggested mechanism: pass `--scoped-ci-ruling card_id:comment_id`, repeated
+`--owned-checks 'exact check name'`, and repeated
+`--allowed-red 'exact check name=attributing_card_id'`. Commas in check names are
+literal, not separators. The authenticated Control Plane card detail must contain that
+unique comment with author_kind `human` or `user`; agent/system text cannot grant authority.
+For new rulings its complete body is `scoped-ci-v1`, a newline, then a JSON object:
+
+```json
+{"repo":"example/service","pr":7,"head":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","owned_checks":["tests"],"allowed_red":{"unrelated":"t_2222222222222222"}}
+```
+
+Repo, PR, full head and the complete check/attribution lists must match exactly.
+Existing prose rulings may only be translated in the deployed, source-reviewed
+`scoped-ci-rulings.json`, keyed by exact card/comment and SHA-256 of the entire
+human comment. Editing this registry is a policy change requiring normal green CI
+and independent review, not a runtime configuration or command-line escape hatch.
+The original authenticated human comment is still fetched and verified every time.
+The bundled translation is limited to its one immutable PR/head; it is not a blanket
+CI waiver or authority for future heads. No natural-language inference is performed.
+
+A successful owned suite inside an unrelated red shard uses `suite:plugins/name`.
+The ruling's `suite_evidence` maps that owned name to `artifact_id`, `run_id`, `check`
+(parent check name) and the archive `sha256`. The parent must be a current completed
+exact-head check from that workflow, and must be listed in allowed-red. The helper
+fetches authenticated Actions artifact metadata, verifies exact workflow head, ID,
+expiry, size and digest, then reads bounded `results.json` directly from the verified
+archive without extracting files. The suite must appear once, be PASS/rc=0, have
+positive passing tests and zero failures/errors. Missing/expired evidence refuses;
+skips are reported, not called passes. Review and all other landing guards remain.
+
+Successful output records the ruling reference/body hash, owned names, complete
+allowed-red attribution list and verified owned-suite results. It is the caller's
+responsibility to preserve this output in the implementation card's handoff.
+Tests `tests_scoped_ci.py` and `tests_scoped_suites.py` exercise the CAS boundary
+with synthetic CP/GitHub/artifact transports only; no tests contact live services.
+
 ## hermes-mods PR-only policy
 
 `daveey/hermes-mods` PRs use `python3 plugins/push-guard/land.py --pr N --head SHA`.
