@@ -123,6 +123,18 @@ const SAMPLE_LOOPS = {
       top_blockers: [{ id: 'c_gate', nodeKey: 'c_gate', title: 'GPU Scheduler V2', st: 'triage', hold: true, fanout: 8, pr: 412 }]
     },
     {
+      lane: 'healthy-prose',
+      repo_name: 'healthy-prose',
+      done: 8,
+      total: 10,
+      pct: 80,
+      running: 2,
+      max_concurrent_runs: 8,
+      concurrency_capped: false,
+      max_concurrent_runs_reason: 'Active train queue depth is not a throttle trigger.',
+      status: 'active'
+    },
+    {
       lane: 'unreg-repo',
       repo_name: 'unreg-repo',
       done: 0,
@@ -269,14 +281,14 @@ test('LoopsPage covers exact v2 build_unified_view schema across portfolio, deta
     const portTree = render(m.LoopsPage({ store }))
     assert.equal(portTree.props['data-mode'], 'portfolio')
     assert.equal(slot(portTree, 'loops-portfolio-kpis').length, 1)
-    assert.match(text(slot(portTree, 'portfolio-kpi-progress')[0]), /41\/110 \(37%\)/)
+    assert.match(text(slot(portTree, 'portfolio-kpi-progress')[0]), /49\/120 \(41%\)/)
     assert.match(text(slot(portTree, 'portfolio-kpi-throughput')[0]), /\+18 today/)
     assert.match(text(slot(portTree, 'portfolio-kpi-health')[0]), /2 CB tripped/)
     assert.match(text(slot(portTree, 'portfolio-worker-fleet')[0]), /worker-a2 12\/16/)
     assert.equal(byAction(portTree, 'open-add-repo').length, 1)
 
     const cards = slot(portTree, 'loop-portfolio-card')
-    assert.equal(cards.length, 2)
+    assert.equal(cards.length, 3)
     assert.match(text(cards[0]), /41\/100 \(41%\)/)
     assert.match(text(cards[0]), /12\/16↻/)
     assert.match(text(cards[0]), /ETA 2\.6d/)
@@ -284,7 +296,10 @@ test('LoopsPage covers exact v2 build_unified_view schema across portfolio, deta
     assert.match(text(cards[0]), /Throttle red_main_cap=1/)
     assert.match(text(cards[0]), /Next Gate: GPU Scheduler V2/)
     assert.equal(slot(cards[0], 'loop-mini-sparkline').length, 1)
-    assert.equal(slot(cards[1], 'missing-lane-badge').length, 1)
+    // Regression guard: healthy lane whose reason prose mentions "not a throttle trigger" must not trigger throttle UI
+    assert.equal(slot(cards[1], 'loop-throttled-badge').length, 0)
+    assert.equal(slot(cards[1], 'loop-throttle-reason').length, 0)
+    assert.equal(slot(cards[2], 'missing-lane-badge').length, 1)
 
     // Unconfigured repos must NOT clutter the main portfolio view
     assert.equal(slot(portTree, 'unconfigured-repo-row').length, 0)

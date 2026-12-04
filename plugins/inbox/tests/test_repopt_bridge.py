@@ -615,13 +615,18 @@ class RepoptBridgeTests(unittest.TestCase):
                 "nextFanoutGate": {"nodeKey": "c_gate", "title": "Core Gate", "downstreamCount": 9},
                 "rootBlockers": [{"nodeKey": "c_gate", "title": "Core Gate", "transitiveUnblocks": 9}],
                 "burnSeries": [{"label": "D1", "scope": 100, "done": 60, "rem": 40}, {"label": "D2", "scope": 100, "done": 75, "rem": 25}],
+                "groups": [{"id": "g1", "total": 4, "settled": 4}, {"id": "g2", "total": "bad", "done": 1}],
                 "workers": [{"name": "worker-a1", "active": 6, "max": 16}],
             },
         }
         with (
             mock.patch.object(self.bridge, "_code_root", return_value=self.code_root),
             mock.patch.object(self.bridge, "_aurora_cp", return_value=fake_cp),
-            mock.patch.object(self.bridge, "get_loop_view", side_effect=lambda home, lane: rich_view if lane == "alpha" else {}),
+            mock.patch.object(
+                self.bridge,
+                "get_loop_view",
+                side_effect=lambda home, lane, **_kw: rich_view if lane == "alpha" else {},
+            ),
         ):
             res = self.bridge.list_loops_and_repos(self.hermes_home)
 
@@ -639,6 +644,8 @@ class RepoptBridgeTests(unittest.TestCase):
         self.assertEqual(alpha["next_gate"]["title"], "Core Gate")
         self.assertEqual(alpha["root_blockers_count"], 1)
         self.assertEqual(len(alpha["burn_series"]), 2)
+        self.assertEqual(alpha["groups_total"], 2)
+        self.assertEqual(alpha["groups_done"], 1)
         self.assertEqual(res["workers"][0]["name"], "worker-a1")
 
     def test_role_mix_normalization_and_portfolio_aggregation(self) -> None:
