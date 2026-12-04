@@ -138,7 +138,7 @@ def test_stateless_host_uses_aurora_sink_without_session_primary(tmp_path, monke
     make_state_db(root / 'state.db', [('legacy', 'local', M, None, 999999, 0, 0, 0)])
     assert S.token_state_dbs(root) == []  # frozen legacy counters cannot report healthy zeros
     monkeypatch.setenv('HERMES_AURORA_THROUGHPUT', '0')
-    assert ST._aurora_throughput_config(path) is None  # explicit backend opt-out retained
+    assert ST._aurora_throughput_config(path)[0] == 'https://example.invalid'  # no live SQLite opt-out
 
 
 def test_aurora_gateway_identity_cache_is_host_scoped(tmp_path, monkeypatch):
