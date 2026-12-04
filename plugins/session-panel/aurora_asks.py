@@ -1901,13 +1901,33 @@ class AuroraAsksClient:
         note: Optional[str] = None,
         actor: str = 'human:desktop',
     ) -> dict[str, Any]:
-        """Execute a direct human card action (release/retry/archive/undefer) via Aurora CP."""
+        """Execute a direct human card action (release/retry/archive/undefer/dismiss_outcome) via Aurora CP."""
         act = str(action or '').strip().lower()
-        if act not in ('release', 'retry', 'archive', 'undefer'):
+        if act not in ('release', 'retry', 'archive', 'undefer', 'dismiss_outcome'):
             raise AuroraAsksError(400, f'Unsupported card action: {action}')
         cid = str(card_id or '').strip()
         if not cid:
             raise AuroraAsksError(400, 'card_action requires card_id')
+        if act == 'dismiss_outcome':
+            patch_body: dict[str, Any] = {
+                'metadata': {
+                    'completion_outcome_resolved': True,
+                    'completion_outcome_resolved_by': actor,
+                },
+                'actor': actor,
+            }
+            res = self._request('PATCH', f'/v1/cards/{urllib.parse.quote(cid, safe="")}', body=patch_body)
+            if session_id:
+                try:
+                    self._request(
+                        'POST',
+                        f'/v1/sessions/{urllib.parse.quote(str(session_id), safe="")}/refresh-outcome',
+                        body={},
+                    )
+                except AuroraAsksError:
+                    pass
+            invalidate_missing_session_cache(self.base_url, session_id)
+            return res if isinstance(res, dict) else {'ok': True, 'raw': res}
         if act == 'undefer':
             undefer_payload: dict[str, Any] = {
                 'card_ids': [cid],

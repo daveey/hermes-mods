@@ -452,3 +452,42 @@ test('modern askRow renders pill badge, top-right ✦ Resolve in session, struct
 
   unmount()
 })
+
+test('unsuccessful_outcome done card renders outcome label and Dismiss instead of Stuck and Release', async () => {
+  const m = sampleModel()
+  m.sections.stuck = [{
+    key: 'local:default:default:t_rev1',
+    id: 't_rev1',
+    kind: 'card',
+    source: 'card',
+    status: 'done',
+    reason: 'unsuccessful_outcome',
+    completion_outcome: 'failed',
+    title: 'Independent review PR1849',
+    detail: 'completed · failed',
+    details: ['Unresolved completion outcome: failed'],
+    actions: [{ kind: 'open_card', label: 'Open card', target: { id: 't_rev1', gateway: 'aurora', profile: 'default', board: 'default' } }],
+  }]
+  const actions = []
+  const { container, unmount } = paint(renderModel(m, {
+    now: NOW, vouched: true,
+    expandedKeys: new Set(['local:default:default:t_rev1']),
+    onAction: (_row, act) => actions.push(act.kind),
+  }))
+  await flush()
+
+  const rowEl = container.querySelector('[data-tree-node="local:default:default:t_rev1"]')
+  assert.ok(rowEl)
+  assert.match(rowEl.textContent, /Failed/, 'badge shows Failed instead of Stuck')
+  assert.equal(rowEl.querySelector('[data-operator-release="t_rev1"]'), null, 'done card must not render Release button')
+  assert.equal(rowEl.querySelector('[data-drawer-release="t_rev1"]'), null, 'drawer must not render Release to ready on done card')
+
+  const dismissBtn = rowEl.querySelector('[data-operator-dismiss="t_rev1"]')
+  assert.ok(dismissBtn, 'done unsuccessful_outcome card renders Dismiss button')
+  dismissBtn.click()
+  assert.deepEqual(actions, ['operator_dismiss_outcome'])
+
+  const drawerDismiss = rowEl.querySelector('[data-drawer-dismiss="t_rev1"]')
+  assert.ok(drawerDismiss, 'drawer renders Dismiss button on done card')
+  unmount()
+})

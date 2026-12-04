@@ -1041,6 +1041,11 @@ export function rowAnomaly(row, section, now, deferred = false, sidecarHealth = 
   if (baseState === 'quiet') return { state: 'quiet', label: str(h.label) || 'Quiet run', severity: 'warning', attempts, recentEvents }
   if (baseState === 'unknown') return { state: 'unknown', label: str(h.label) || 'Probe unknown', severity: 'warning', attempts, recentEvents }
   if (baseState === 'stuck' || section === 'stuck' || row?.attention === 'triage_overdue') {
+    if (row?.reason === 'unsuccessful_outcome') {
+      const co = str(row?.completion_outcome).toLowerCase()
+      const outcomeLabel = co === 'partial' ? 'Partial' : co === 'unverified' ? 'Unverified' : 'Failed'
+      return { state: 'stuck', label: str(h.label) || outcomeLabel, severity: 'error', attempts, recentEvents }
+    }
     return { state: 'stuck', label: str(h.label) || (row?.attention === 'triage_overdue' ? 'Overdue triage' : 'Stuck'), severity: 'error', attempts, recentEvents }
   }
   const b = row?.blocker
@@ -1228,10 +1233,22 @@ export function renderModel(model, { onChoose, onReply, onRetry, onAction, onRes
       || row.attention === 'triage_overdue' || row.kind === 'overdue'
     )
   }
+  const isFinishedOutcomeCard = row => str(row?.status) === 'done' || row?.reason === 'unsuccessful_outcome'
   const cardTarget = row => ownCard(row)?.target || row.actions?.find(a => a.target?.id)?.target || { id: row.id, gateway: row.gateway, profile: row.profile, board: row.board }
   const operatorButtons = (row, section) => {
     if (!onAction || !isBlockedOrStoppedCard(row, section)) return []
     const target = cardTarget(row)
+    if (isFinishedOutcomeCard(row)) {
+      return [
+        jsx('button', { type: 'button', 'data-operator-dismiss': row.id,
+          title: 'Mark this completed card outcome as resolved/acknowledged',
+          style: { ...ghostBtn, fontSize: 11.5, padding: '2px 8px', whiteSpace: 'nowrap', cursor: 'pointer' },
+          onClick: () => onAction(row, { kind: 'operator_dismiss_outcome', target }), children: 'Dismiss' }, 'op-dismiss'),
+        jsx('button', { type: 'button', 'data-operator-archive': row.id,
+          style: { ...ghostBtn, fontSize: 11.5, padding: '2px 8px', whiteSpace: 'nowrap', cursor: 'pointer' },
+          onClick: () => onAction(row, { kind: 'operator_archive', target }), children: 'Archive' }, 'op-archive'),
+      ]
+    }
     return [
       jsx('button', { type: 'button', 'data-operator-release': row.id,
         style: { ...ghostBtn, fontSize: 11.5, padding: '2px 8px', whiteSpace: 'nowrap', cursor: 'pointer' },
@@ -1414,10 +1431,14 @@ export function renderModel(model, { onChoose, onReply, onRetry, onAction, onRes
           onResolve: note => onResolve(row, { section, note })
         }),
         jsxs('div', { style: { display: 'flex', flexWrap: 'wrap', gap: 6, alignItems: 'center', paddingTop: 2 }, children: [
-          canActCard && deferred && jsx('button', { type: 'button', 'data-drawer-undefer': row.id,
+          canActCard && isFinishedOutcomeCard(row) && jsx('button', { type: 'button', 'data-drawer-dismiss': row.id,
+            title: 'Mark this completed card outcome as resolved/acknowledged',
+            style: { ...ghostBtn, minHeight: 22, fontSize: 11, padding: '1px 8px', cursor: 'pointer' },
+            onClick: () => onAction(row, { kind: 'operator_dismiss_outcome', target }), children: 'Dismiss' }),
+          canActCard && !isFinishedOutcomeCard(row) && deferred && jsx('button', { type: 'button', 'data-drawer-undefer': row.id,
             style: { ...ghostBtn, minHeight: 22, fontSize: 11, padding: '1px 8px', cursor: 'pointer', borderColor: SECTION_COLOR.waiting, color: SECTION_COLOR.waiting },
             onClick: () => onAction(row, { kind: 'operator_undefer', target }), children: 'Undefer' }),
-          canActCard && !deferred && jsx('button', { type: 'button', 'data-drawer-release': row.id,
+          canActCard && !isFinishedOutcomeCard(row) && !deferred && jsx('button', { type: 'button', 'data-drawer-release': row.id,
             style: { ...ghostBtn, minHeight: 22, fontSize: 11, padding: '1px 8px', cursor: 'pointer' },
             onClick: () => onAction(row, { kind: 'operator_release', target }), children: 'Release to ready' }),
           url && onAction && jsx('button', { type: 'button', 'data-drawer-open-url': '',
@@ -2293,10 +2314,12 @@ export function Panel() {
         ? (connectionForHubGateway(t.gateway) || null)
         : route.connectionId
       if (!connectionId) { host.notify?.({ kind: 'error', message: 'Card owner connection unavailable.' }); return }
-      if (action.kind === 'operator_release' || action.kind === 'operator_archive' || action.kind === 'operator_undefer') {
+      if (action.kind === 'operator_release' || action.kind === 'operator_archive' || action.kind === 'operator_undefer' || action.kind === 'operator_dismiss_outcome') {
         const profile = t.profile || route.profile || 'default'
+        const isDismiss = action.kind === 'operator_dismiss_outcome'
         const isUndefer = action.kind === 'operator_undefer'
         const isRelease = action.kind === 'operator_release' || isUndefer
+        const actionName = isDismiss ? 'dismiss_outcome' : (isUndefer ? 'undefer' : (isRelease ? 'release' : 'archive'))
         const legacyCall = () => {
           const boardQs = t.board && t.board !== 'default' ? `?board=${encodeURIComponent(t.board)}` : ''
           const path = isRelease
@@ -2314,7 +2337,7 @@ export function Panel() {
         const runAction = modelApi('/api/plugins/session-panel/card-action', {
           connectionId, profile,
           method: 'POST',
-          body: { cardId: t.id, action: isUndefer ? 'undefer' : (isRelease ? 'release' : 'archive'), session: route.session }
+          body: { cardId: t.id, action: actionName, session: route.session }
         }).catch(e => {
           const msg = stripRemotePrefix(e)
           if (isUndefer && /^400\b/.test(msg)) {
@@ -2324,13 +2347,14 @@ export function Panel() {
               body: { cardId: t.id, action: 'release', session: route.session }
             })
           }
-          if (/^404\b/.test(msg)) {
+          if (!isDismiss && /^404\b/.test(msg)) {
             return legacyCall()
           }
           throw e
         })
+        const verb = isDismiss ? 'Dismissed' : (isUndefer ? 'Undeferred' : isRelease ? 'Released' : 'Archived')
         void runAction.then(() => {
-          host.notify?.({ kind: 'success', message: `${isUndefer ? 'Undeferred' : isRelease ? 'Released' : 'Archived'} ${t.id}` })
+          host.notify?.({ kind: 'success', message: `${verb} ${t.id}` })
           void feedReconcile(route)
         }).catch(e => {
           host.notify?.({ kind: 'error', message: String(e?.message || e) })

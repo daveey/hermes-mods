@@ -563,6 +563,34 @@ def test_card_action_undefer_calls_bulk_undefer_and_falls_back_to_release_on_404
     )
 
 
+def test_card_action_dismiss_outcome_patches_card_and_refreshes_session():
+    aa = _load('_sp_direct_aa_dismiss', 'aurora_asks.py')
+    client = aa.AuroraAsksClient(base_url='http://fake.test', api_token='tok')
+    calls = []
+
+    def fake_req(method, path, *, body=None):
+        calls.append((method, path, body))
+        return {'ok': True}
+
+    client._request = fake_req
+    res = client.card_action(card_id='t_rev1', action='dismiss_outcome', session_id='s1')
+    assert res == {'ok': True}
+    assert calls == [
+        (
+            'PATCH',
+            '/v1/cards/t_rev1',
+            {
+                'metadata': {
+                    'completion_outcome_resolved': True,
+                    'completion_outcome_resolved_by': 'human:desktop',
+                },
+                'actor': 'human:desktop',
+            },
+        ),
+        ('POST', '/v1/sessions/s1/refresh-outcome', {}),
+    ]
+
+
 def test_to_panel_request_surfaces_cb_digest_even_with_whitespace_hr_scope():
     aa = _load('_sp_direct_aa_digest', 'aurora_asks.py')
     req = aa.to_panel_request(
