@@ -61,6 +61,10 @@ def isolated_stores(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     monkeypatch.setenv("HERMES_KANBAN_DB", str(tmp_path / "kanban.db"))
     monkeypatch.delenv("HERMES_KANBAN_TASK", raising=False)
+    # A worker/gateway shell carries HERMES_AURORA_KANBAN=1 and the live control-plane URL: the legacy SQLite
+    # tests must stay on their temp board, and nothing here may reach the live control plane.
+    monkeypatch.setenv("HERMES_AURORA_KANBAN", "0")
+    monkeypatch.delenv("HERMES_AURORA_PRIMARY", raising=False)
     monkeypatch.delenv("HERMES_KANBAN_WORKER_TASK", raising=False)
     monkeypatch.delenv("HERMES_CRON_SESSION", raising=False)
     # A Kanban worker's shell carries the core write fence (value = the real Hermes root). pytest's
