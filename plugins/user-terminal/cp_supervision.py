@@ -96,6 +96,19 @@ def policy_check(job, expected, *, capture, reason, read_attachment, now=None):
                  meta['reattach_grace_minutes'], clock)
     if why:
         raise PermissionError('CP lifetime policy withdrew request')
+    confirmed = job / 'terminal-enrollment-confirmed.json'
+    if confirmed.exists():
+        binding = json.loads(confirmed.read_text())
+        hold = next((h for h in snap.holds if h['id'] == binding['hold_id']), None)
+        ask = next((a for a in snap.asks if a['id'] == binding['ask_id']), None)
+        if (not hold or not ask or hold.get('state') != 'active'
+                or hold.get('cleared_at') is not None or ask.get('state') != 'open'
+                or hold.get('ask_id') != ask['id']):
+            raise PermissionError('enrolled structural attachment is no longer active')
+        structural = _load(Path(__file__).with_name('structural_enrollment.py'), '_ut_policy_structural')
+        frozen = json.loads((job / structural.OBSERVATION).read_text())
+        if frozen != structural.attachment_observation(hold, ask):
+            raise PermissionError('enrolled structural attachment payload changed')
     # Capture may block; a concurrent mutation/finalization must not get a yes.
     if identity(job) != expected or (job / 'withdraw').exists() or (job / 'final.lock').exists():
         raise PermissionError('job changed during observation')
