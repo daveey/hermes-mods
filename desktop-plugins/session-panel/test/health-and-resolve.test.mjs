@@ -478,6 +478,8 @@ test('unsuccessful_outcome done card renders outcome label and Dismiss instead o
 
   const rowEl = container.querySelector('[data-tree-node="local:default:default:t_rev1"]')
   assert.ok(rowEl)
+  assert.ok(container.querySelector('[data-model-section="failed_outcomes"]'), 'done unsuccessful_outcome renders in Failed outcomes section')
+  assert.equal(container.querySelector('[data-model-section="stuck"]'), null, 'active Stuck section is omitted when only finished outcomes exist')
   assert.match(rowEl.textContent, /Failed/, 'badge shows Failed instead of Stuck')
   assert.equal(rowEl.querySelector('[data-operator-release="t_rev1"]'), null, 'done card must not render Release button')
   assert.equal(rowEl.querySelector('[data-drawer-release="t_rev1"]'), null, 'drawer must not render Release to ready on done card')

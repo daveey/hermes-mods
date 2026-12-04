@@ -1835,8 +1835,40 @@ export function renderModel(model, { onChoose, onReply, onRetry, onAction, onRes
       }
       const tallyText = [...tally].map(([kind, count]) => `${count} ${{CARD: 'card', AGENT: 'agent decision', RUNNING: 'running', DEFERRED: 'deferred'}[kind] || kind}`).join(' · ')
       const heading = jsx('h3', { 'data-section': section.replaceAll('_', '-'), style: { display: 'inline', fontSize: 11, fontWeight: 700, letterSpacing: 0.4, textTransform: 'uppercase', margin: 0, color: section === 'needs_you' ? ALERT_TEXT : section === 'stuck' ? SECTION_COLOR.stuck : 'var(--muted-foreground)' }, children: `${label} · ${model.header.counts[section]}${tallyText ? ` · ${tallyText}` : ''}` })
-      const stalledInSection = (section === 'stuck' || section === 'waiting')
-        ? visibleRoots.filter(e => !isResolving(e.row.key) && (section === 'stuck' || rowAnomaly(e.row, section, now, isDeferredWait(e.row, now), rowHealthFor(e.row)).state !== 'ok'))
+      if (section === 'stuck') {
+        const activeStuckRoots = visibleRoots.filter(e => !isFinishedOutcomeCard(e.row))
+        const finishedOutcomeRoots = visibleRoots.filter(e => isFinishedOutcomeCard(e.row))
+        const blocks = []
+        if (activeStuckRoots.length) {
+          const activeHeading = jsx('h3', { 'data-section': 'stuck', style: { display: 'inline', fontSize: 11, fontWeight: 700, letterSpacing: 0.4, textTransform: 'uppercase', margin: 0, color: SECTION_COLOR.stuck }, children: `${label} · ${activeStuckRoots.length}` })
+          const stalledActive = activeStuckRoots.filter(e => !isResolving(e.row.key))
+          const activeBatchBtn = onResolveBatch && stalledActive.length > 1 && jsxs('button', {
+            type: 'button', 'data-resolve-all-stalled': 'stuck',
+            title: `Ask this session to inspect all ${stalledActive.length} stalled/looping cards and resolve them`,
+            onClick: () => onResolveBatch(stalledActive),
+            style: {
+              marginLeft: 'auto', border: 0, background: 'transparent', color: ACCENT_TEXT,
+              display: 'inline-flex', alignItems: 'center', gap: 4, fontSize: 11, fontWeight: 600,
+              padding: '1px 6px', borderRadius: 4, cursor: 'pointer', font: 'inherit'
+            },
+            children: [aiDiamondSvg(), jsx('span', { children: `Resolve all (${stalledActive.length})` })]
+          })
+          blocks.push(jsxs('div', { 'data-model-section': 'stuck', children: [
+            jsxs('div', { style: { margin: '12px 0 6px', display: 'flex', alignItems: 'center', gap: 8 }, children: [activeHeading, activeBatchBtn] }),
+            ...activeStuckRoots.map(entry => drawTree(entry))
+          ] }, 'stuck'))
+        }
+        if (finishedOutcomeRoots.length) {
+          const outHeading = jsx('h3', { 'data-section': 'failed-outcomes', style: { display: 'inline', fontSize: 11, fontWeight: 700, letterSpacing: 0.4, textTransform: 'uppercase', margin: 0, color: ALERT_TEXT }, children: `Failed outcomes · ${finishedOutcomeRoots.length}` })
+          blocks.push(jsxs('div', { 'data-model-section': 'failed_outcomes', children: [
+            jsxs('div', { style: { margin: '12px 0 6px', display: 'flex', alignItems: 'center', gap: 8 }, children: [outHeading] }),
+            ...finishedOutcomeRoots.map(entry => drawTree(entry))
+          ] }, 'failed_outcomes'))
+        }
+        return blocks
+      }
+      const stalledInSection = (section === 'waiting')
+        ? visibleRoots.filter(e => !isResolving(e.row.key) && rowAnomaly(e.row, section, now, isDeferredWait(e.row, now), rowHealthFor(e.row)).state !== 'ok')
         : []
       const batchBtn = onResolveBatch && stalledInSection.length > 1 && jsxs('button', {
         type: 'button', 'data-resolve-all-stalled': section,
@@ -2400,20 +2432,8 @@ export function Panel() {
         const isUndefer = action.kind === 'operator_undefer'
         const isRelease = action.kind === 'operator_release' || isUndefer
         const actionName = isDismiss ? 'dismiss_outcome' : (isUndefer ? 'undefer' : (isRelease ? 'release' : 'archive'))
-        const legacyCall = () => {
-          const boardQs = t.board && t.board !== 'default' ? `?board=${encodeURIComponent(t.board)}` : ''
-          const path = isRelease
-            ? `/api/plugins/kanban/tasks/${encodeURIComponent(t.id)}/release${boardQs}`
-            : `/api/plugins/kanban/tasks/${encodeURIComponent(t.id)}${boardQs}`
-          return modelApi(path, {
-            connectionId, profile,
-            method: isRelease ? 'POST' : 'PATCH',
-            body: isRelease ? { force: true } : { status: 'archived' }
-          })
-        }
         const stripRemotePrefix = e => String(e?.message || e).replace(/^Error invoking remote method '[^']*':\s*/, '').replace(/^Error:\s*/, '')
-        // Try unified Aurora /session-panel/card-action first; undefer falls back to release on older hubs (400),
-        // and any action falls back to legacy SQLite kanban endpoint on 404.
+        // Unified Aurora /session-panel/card-action; undefer falls back to release on older hubs (400).
         const runAction = modelApi('/api/plugins/session-panel/card-action', {
           connectionId, profile,
           method: 'POST',
@@ -2426,9 +2446,6 @@ export function Panel() {
               method: 'POST',
               body: { cardId: t.id, action: 'release', session: route.session }
             })
-          }
-          if (!isDismiss && /^404\b/.test(msg)) {
-            return legacyCall()
           }
           throw e
         })
