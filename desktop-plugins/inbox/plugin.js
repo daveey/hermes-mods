@@ -48,6 +48,52 @@ export const SESSIONS_PANE_ID = 'sessions'
 export const BOTS_PANE_ID = 'hermes-bots:pane'
 const OVERLAY_PATH_RE = /^\/(?:settings|command-center|agents|profiles|cron|webhooks|starmap|session-import)(?:\/|$)/
 const FALLBACK_BOOL_ATOM = atom(false)
+const EMPTY_LOOPS_ATOM = atom({ loops: [] })
+
+export function normalizeLoopSpecs(view) {
+  const kaizen = view?.telemetry?.kaizen || {}
+  const queue = view?.queue || {}
+  const out = []
+  const seen = new Set()
+  const pushSpec = (item, defaultStage) => {
+    if (!item) return
+    const obj = typeof item === 'string'
+      ? { file: item, title: item.split('/').pop(), stage: defaultStage }
+      : { ...item, stage: str(item.stage || item.status || defaultStage) }
+    const rawFile = str(obj.file || obj.path || obj.filename || obj.name || obj.id || '')
+    const basename = rawFile ? rawFile.split('/').pop() : ''
+    const key = `${str(obj.stage).toLowerCase()}:${basename || str(obj.title)}`
+    if (seen.has(key)) return
+    seen.add(key)
+    out.push({ ...obj, file: rawFile || basename, basename })
+  }
+  const proposed = Array.isArray(queue.proposed_specs) && queue.proposed_specs.length
+    ? queue.proposed_specs
+    : Array.isArray(kaizen?.specDetails?.proposed) && kaizen.specDetails.proposed.length
+      ? kaizen.specDetails.proposed
+      : Array.isArray(kaizen?.specs?.proposed)
+        ? kaizen.specs.proposed
+        : []
+  const active = Array.isArray(queue.active_specs) && queue.active_specs.length
+    ? queue.active_specs
+    : Array.isArray(kaizen?.specDetails?.active) && kaizen.specDetails.active.length
+      ? kaizen.specDetails.active
+      : Array.isArray(kaizen?.specs?.active)
+        ? kaizen.specs.active
+        : []
+  const implemented = Array.isArray(kaizen?.specDetails?.implemented) && kaizen.specDetails.implemented.length
+    ? kaizen.specDetails.implemented
+    : Array.isArray(kaizen?.specs?.implemented)
+      ? kaizen.specs.implemented
+      : []
+  for (const s of proposed) pushSpec(s, 'proposed')
+  for (const s of active) pushSpec(s, 'active')
+  for (const s of implemented) pushSpec(s, 'implemented')
+  if (Array.isArray(kaizen?.specs)) {
+    for (const s of kaizen.specs) pushSpec(s, 'proposed')
+  }
+  return out
+}
 
 // A burst of pushes (a poster updating several cards) becomes one read per connection.
 const COALESCE_MS = 400
@@ -1925,7 +1971,7 @@ export function createStore(ctx) {
   }
 
   const submitSpecDecision = async ({ lane = '', repo_path = '', spec_file = '', decision = 'approve', reason = '' } = {}) => {
-    const sf = str(spec_file).trim()
+    const sf = str(spec_file).trim().split('/').pop()
     if (!sf) return null
     $loopActionBusy.set(`spec:${sf}`)
     try {
@@ -2002,20 +2048,22 @@ export function createStore(ctx) {
     if (!lane) return null
     const view = $loopViewByLane.get()?.[lane] || null
     const cid = str(entry.card_id).trim()
-    const cards = view?.telemetry?.cards || []
-    const dagNodes = view?.telemetry?.dagNodes || []
-    const cardMatch = cid ? (cards.find(c => str(c.id || c.card_id) === cid) || dagNodes.find(n => str(n.card_id || n.id || n.key) === cid) || null) : null
+    const cards = Array.isArray(view?.telemetry?.cards) ? view.telemetry.cards : []
+    const dagNodes = Array.isArray(view?.telemetry?.dagNodes) ? view.telemetry.dagNodes : []
+    const cardMatch = cid ? (cards.find(c => str(c.id || c.card_id) === cid) || dagNodes.find(n => str(n.card_id || n.cardId || n.id || n.key) === cid) || null) : null
     const nextGate = view?.telemetry?.nextFanoutGate || loop?.next_gate || null
-    const gateMatch = nextGate && cid && (str(nextGate.card_id) === cid || str(nextGate.key) === cid) ? nextGate : null
-    const specs = view?.telemetry?.kaizen?.specs || []
+    const gateIds = nextGate ? [nextGate.nodeKey, nextGate.cardId, nextGate.card_id, nextGate.key, nextGate.id].map(v => str(v)).filter(Boolean) : []
+    const gateMatch = nextGate && cid && gateIds.includes(cid) ? nextGate : null
+    const specs = normalizeLoopSpecs(view)
+    const rawSpecBase = str(raw.spec_file).trim().split('/').pop()
     const specMatch = specs.find(s =>
       (cid && str(s.card_id) === cid) ||
-      (str(raw.spec_file) && str(s.file || s.path) === str(raw.spec_file)) ||
+      (rawSpecBase && (str(s.basename) === rawSpecBase || str(s.file || s.path) === str(raw.spec_file))) ||
       (entry.title && str(s.title) && str(entry.title).toLowerCase().includes(str(s.title).toLowerCase()))
     ) || null
     const specSections = raw.spec_sections || ctxObj.spec_guide || specMatch?.sections || null
     const tier = raw.waterfall_tier || ctxObj.waterfall_tier || meta.waterfall_tier || cardMatch?.tier || null
-    const fanout = gateMatch?.unblocks ?? cardMatch?.unblocks ?? cardMatch?.fanout ?? raw.fanout ?? ctxObj.fanout ?? null
+    const fanout = gateMatch?.downstreamCount ?? gateMatch?.unblocks ?? cardMatch?.unblocks ?? cardMatch?.fanout ?? raw.fanout ?? ctxObj.fanout ?? null
     return { lane, loop, view, cardMatch, gateMatch, specMatch, specSections, tier, fanout }
   }
 
@@ -6200,10 +6248,11 @@ export function TitlebarNavTabs({ store }) {
   const onLoopsRoute = useValue(store.$onLoopsRoute || FALLBACK_BOOL_ATOM)
   const currentRoutePath = useValue(store.$currentRoutePath || FALLBACK_BOOL_ATOM)
   const drawerCollapsed = Boolean(useValue(store.$drawerCollapsed || FALLBACK_BOOL_ATOM))
-  const drawerVisAtom = (typeof host.paneVisibility === 'function' ? host.paneVisibility(NEEDS_YOU_DRAWER_PANE_ID) : null) || FALLBACK_BOOL_ATOM
-  const hasDrawerVis = typeof host.paneVisibility === 'function' && Boolean(host.paneVisibility(NEEDS_YOU_DRAWER_PANE_ID))
-  const drawerVisible = hasDrawerVis ? Boolean(useValue(drawerVisAtom)) : true
-  const loopsData = useValue(store.$loopsData || atom({ loops: [] }))
+  const hostDrawerAtom = typeof host.paneVisibility === 'function' ? host.paneVisibility(NEEDS_YOU_DRAWER_PANE_ID) : null
+  const drawerVisAtom = hostDrawerAtom || FALLBACK_BOOL_ATOM
+  const drawerVisVal = useValue(drawerVisAtom)
+  const drawerVisible = hostDrawerAtom ? Boolean(drawerVisVal) : true
+  const loopsData = useValue(store.$loopsData || EMPTY_LOOPS_ATOM)
 
   if (isPortalShellActive()) return null
 
@@ -6430,80 +6479,102 @@ export function syncProjectHeaderPills(store) {
   }
 
   const normalizeName = v => str(v).trim().replace(/^.*\//, '').toLowerCase()
+  const setAttrIfChanged = (el, name, val) => {
+    if (el.getAttribute?.(name) !== val) el.setAttribute?.(name, val)
+  }
+  const removeAttrIfPresent = (el, name) => {
+    if (el.hasAttribute?.(name)) el.removeAttribute?.(name)
+  }
+
+  let observer = null
+  let disposed = false
 
   const applyPills = () => {
-    const data = store.$loopsData?.get?.() || {}
-    const loops = Array.isArray(data.loops) ? data.loops : []
-    const unconfigured = Array.isArray(data.unconfigured_repos) ? data.unconfigured_repos : []
-    const headers = document.querySelectorAll?.('[data-sessions-project]') || []
+    if (disposed) return
+    try { observer?.disconnect?.() } catch {}
+    try {
+      const data = store.$loopsData?.get?.() || {}
+      const loops = Array.isArray(data.loops) ? data.loops : []
+      const unconfigured = Array.isArray(data.unconfigured_repos) ? data.unconfigured_repos : []
+      const headers = document.querySelectorAll?.('[data-sessions-project]') || []
 
-    for (const hdr of headers) {
-      if (!hdr || typeof hdr.querySelector !== 'function') continue
-      const existing = hdr.querySelector('[data-slot="project-loop-pill"]')
-      const rawAttr = str(hdr.getAttribute?.('data-sessions-project') || hdr.dataset?.sessionsProject || hdr.dataset?.repoPath || '')
-      let labelText = rawAttr
-      if (!labelText) {
-        const cloneText = str(hdr.textContent || '')
-        const existingText = existing ? str(existing.textContent || '') : ''
-        labelText = existingText ? cloneText.replace(existingText, '').trim() : cloneText.trim()
-      }
-      const key = normalizeName(labelText)
-      if (!key) continue
-
-      const matchedLoop = loops.find(l => {
-        const lane = normalizeName(l.lane)
-        const rn = normalizeName(l.repo_name || l.name || l.repo_path)
-        return lane === key || rn === key
-      })
-      const matchedUnconf = !matchedLoop
-        ? unconfigured.find(r => {
-            const rn = normalizeName(r.repo_name || r.name || r.repo_path || r.path)
-            return rn === key
-          })
-        : null
-
-      if (!matchedLoop && !matchedUnconf) {
-        if (existing) existing.remove()
-        continue
-      }
-
-      const btn = existing || document.createElement('button')
-      btn.type = 'button'
-      btn.setAttribute('data-slot', 'project-loop-pill')
-      btn.setAttribute('data-row-actions', '')
-      if (matchedLoop) {
-        const settled = Number(matchedLoop.settled ?? matchedLoop.done ?? 0) || 0
-        const total = Number(matchedLoop.total ?? matchedLoop.total_cards ?? 0) || 0
-        const pct = Number.isFinite(Number(matchedLoop.pct)) ? Math.round(Number(matchedLoop.pct)) : (total > 0 ? Math.round((settled / total) * 100) : 0)
-        const running = Number(matchedLoop.running ?? matchedLoop.active_runs ?? 0) || 0
-        btn.setAttribute('data-lane', str(matchedLoop.lane))
-        btn.removeAttribute('data-repo-path')
-        btn.title = `Open ${matchedLoop.lane} Repo Loop (${settled}/${total} settled, ${running} running)`
-        btn.textContent = `${pct}% · ${running}↻`
-        btn.onclick = e => {
-          e?.preventDefault?.()
-          e?.stopPropagation?.()
-          store.openLoopDetail?.(matchedLoop.lane, 'progress')
+      for (const hdr of headers) {
+        if (!hdr || typeof hdr.querySelector !== 'function') continue
+        const existing = hdr.querySelector('[data-slot="project-loop-pill"]')
+        const rawAttr = str(hdr.getAttribute?.('data-sessions-project') || hdr.dataset?.sessionsProject || hdr.dataset?.repoPath || '')
+        let labelText = rawAttr
+        if (!labelText) {
+          const cloneText = str(hdr.textContent || '')
+          const existingText = existing ? str(existing.textContent || '') : ''
+          labelText = existingText ? cloneText.replace(existingText, '').trim() : cloneText.trim()
         }
-      } else {
-        const rp = str(matchedUnconf.repo_path || matchedUnconf.path || labelText)
-        btn.setAttribute('data-repo-path', rp)
-        btn.removeAttribute('data-lane')
-        btn.title = `Set up Repo Loop for ${labelText}`
-        btn.textContent = '+ Loop'
-        btn.onclick = e => {
-          e?.preventDefault?.()
-          e?.stopPropagation?.()
-          store.openLoopSetup?.(rp)
+        const key = normalizeName(labelText)
+        if (!key) continue
+
+        const matchedLoop = loops.find(l => {
+          const lane = normalizeName(l.lane)
+          const rn = normalizeName(l.repo_name || l.name || l.repo_path)
+          return lane === key || rn === key
+        })
+        const matchedUnconf = !matchedLoop
+          ? unconfigured.find(r => {
+              const rn = normalizeName(r.repo_name || r.name || r.repo_path || r.path)
+              return rn === key
+            })
+          : null
+
+        if (!matchedLoop && !matchedUnconf) {
+          if (existing) existing.remove()
+          continue
         }
+
+        const btn = existing || document.createElement('button')
+        if (!existing) btn.type = 'button'
+        setAttrIfChanged(btn, 'data-slot', 'project-loop-pill')
+        setAttrIfChanged(btn, 'data-row-actions', '')
+        if (matchedLoop) {
+          const settled = Number(matchedLoop.done ?? matchedLoop.settled ?? 0) || 0
+          const total = Number(matchedLoop.total ?? matchedLoop.total_cards ?? 0) || 0
+          const pct = Number.isFinite(Number(matchedLoop.pct)) ? Math.round(Number(matchedLoop.pct)) : (total > 0 ? Math.round((settled / total) * 100) : 0)
+          const running = Number(matchedLoop.running ?? matchedLoop.active_runs ?? 0) || 0
+          const nextLane = str(matchedLoop.lane)
+          const nextTitle = `Open ${matchedLoop.lane} Repo Loop (${settled}/${total} settled, ${running} running)`
+          const nextText = `${pct}% · ${running}↻`
+          setAttrIfChanged(btn, 'data-lane', nextLane)
+          removeAttrIfPresent(btn, 'data-repo-path')
+          if (btn.title !== nextTitle) btn.title = nextTitle
+          if (btn.textContent !== nextText) btn.textContent = nextText
+          btn.onclick = e => {
+            e?.preventDefault?.()
+            e?.stopPropagation?.()
+            store.openLoopDetail?.(matchedLoop.lane, 'progress')
+          }
+        } else {
+          const rp = str(matchedUnconf.repo_path || matchedUnconf.path || labelText)
+          const nextTitle = `Set up Repo Loop for ${labelText}`
+          const nextText = '+ Loop'
+          setAttrIfChanged(btn, 'data-repo-path', rp)
+          removeAttrIfPresent(btn, 'data-lane')
+          if (btn.title !== nextTitle) btn.title = nextTitle
+          if (btn.textContent !== nextText) btn.textContent = nextText
+          btn.onclick = e => {
+            e?.preventDefault?.()
+            e?.stopPropagation?.()
+            store.openLoopSetup?.(rp)
+          }
+        }
+        if (!existing) hdr.appendChild(btn)
       }
-      if (!existing) hdr.appendChild(btn)
+    } finally {
+      if (!disposed && observer && document.body) {
+        try { observer.observe(document.body, { childList: true, subtree: true }) } catch {}
+      }
     }
   }
 
   let scheduled = false
   const scheduleApply = () => {
-    if (scheduled) return
+    if (scheduled || disposed) return
     scheduled = true
     const run = () => {
       scheduled = false
@@ -6513,15 +6584,13 @@ export function syncProjectHeaderPills(store) {
     else setTimeout(run, 0)
   }
 
-  const observer = new MutationObserver(scheduleApply)
-  try {
-    observer.observe(document.body, { childList: true, subtree: true })
-  } catch {}
+  observer = new MutationObserver(scheduleApply)
   const unsubLoops = store.$loopsData?.listen?.(scheduleApply)
   applyPills()
 
   return () => {
-    try { observer.disconnect() } catch {}
+    disposed = true
+    try { observer?.disconnect?.() } catch {}
     try { unsubLoops?.() } catch {}
     try {
       const pills = document.querySelectorAll?.('[data-slot="project-loop-pill"]') || []
@@ -6931,7 +7000,7 @@ function LoopsBurnChart({ series = [], mode = 'burn' }) {
   }
 
   if (mode === 'velocity') {
-    const maxV = Math.max(1, ...pts.map(p => Number(p.velocity ?? p.delta ?? p.settled_12h ?? 0) || 0))
+    const maxV = Math.max(1, ...pts.map(p => Number(p.closedWindow ?? p.velocity ?? p.delta ?? p.settled_12h ?? 0) || 0))
     const barW = Math.max(6, Math.floor(innerW / pts.length) - 4)
     return jsxs('svg', {
       'data-slot': 'loops-burn-svg',
@@ -6941,14 +7010,15 @@ function LoopsBurnChart({ series = [], mode = 'burn' }) {
       children: [
         jsx('line', { x1: padL, y1: H - padB, x2: W - padR, y2: H - padB, stroke: 'currentColor', strokeOpacity: 0.2 }),
         ...pts.map((p, i) => {
-          const val = Number(p.velocity ?? p.delta ?? p.settled_12h ?? 0) || 0
+          const val = Number(p.closedWindow ?? p.velocity ?? p.delta ?? p.settled_12h ?? 0) || 0
+          const added = Number(p.addedWindow ?? 0) || 0
           const bh = Math.round((val / maxV) * innerH)
           const x = padL + Math.round((i / pts.length) * innerW) + 2
           const y = H - padB - bh
           return jsxs('g', {
             children: [
               jsx('rect', { x, y, width: barW, height: Math.max(2, bh), rx: 3, fill: '#3b82f6', fillOpacity: 0.85 }),
-              jsx('title', { children: `${str(p.label || p.ts || i)}: ${val} cards / 12h` })
+              jsx('title', { children: `${str(p.label || p.ts || i)}: ${val} closed${added ? ` / +${added} added` : ''}` })
             ]
           }, i)
         })
@@ -6956,11 +7026,14 @@ function LoopsBurnChart({ series = [], mode = 'burn' }) {
     })
   }
 
-  const maxY = Math.max(1, ...pts.map(p => Math.max(Number(p.total ?? 0), Number(p.settled ?? 0), Number(p.remaining ?? 0))))
+  const ptScope = p => Number(p.scope ?? p.total ?? 0) || 0
+  const ptDone = p => Number(p.done ?? p.settled ?? 0) || 0
+  const ptRem = p => Number(p.rem ?? p.remaining ?? Math.max(0, ptScope(p) - ptDone(p))) || 0
+  const maxY = Math.max(1, ...pts.map(p => Math.max(ptScope(p), ptDone(p), ptRem(p))))
   const toX = i => padL + (pts.length <= 1 ? innerW / 2 : (i / (pts.length - 1)) * innerW)
   const toY = v => padT + innerH - (Math.max(0, Number(v) || 0) / maxY) * innerH
-  const settledLine = pts.map((p, i) => `${toX(i).toFixed(1)},${toY(p.settled ?? 0).toFixed(1)}`).join(' ')
-  const remainingLine = pts.map((p, i) => `${toX(i).toFixed(1)},${toY(p.remaining ?? Math.max(0, (p.total ?? 0) - (p.settled ?? 0))).toFixed(1)}`).join(' ')
+  const settledLine = pts.map((p, i) => `${toX(i).toFixed(1)},${toY(ptDone(p)).toFixed(1)}`).join(' ')
+  const remainingLine = pts.map((p, i) => `${toX(i).toFixed(1)},${toY(ptRem(p)).toFixed(1)}`).join(' ')
 
   return jsxs('svg', {
     'data-slot': 'loops-burn-svg',
@@ -6972,7 +7045,7 @@ function LoopsBurnChart({ series = [], mode = 'burn' }) {
       jsx('polyline', { fill: 'none', stroke: '#22c55e', strokeWidth: 2.2, points: settledLine }),
       jsx('polyline', { fill: 'none', stroke: '#f59e0b', strokeWidth: 2, strokeDasharray: '4 3', points: remainingLine }),
       ...pts.map((p, i) =>
-        jsx('circle', { cx: toX(i), cy: toY(p.settled ?? 0), r: 3, fill: '#22c55e' }, `s-${i}`)
+        jsx('circle', { cx: toX(i), cy: toY(ptDone(p)), r: 3, fill: '#22c55e' }, `s-${i}`)
       )
     ]
   })
@@ -7318,8 +7391,7 @@ export function LoopsPage({ store }) {
                       style: { height: 26, padding: '0 6px', borderRadius: 6, border: `1px solid ${C.border}`, background: 'var(--background, #18181b)', color: 'var(--foreground)', fontSize: '0.78rem' },
                       children: [
                         jsx('option', { value: 'pr', children: 'PR' }),
-                        jsx('option', { value: 'merge-queue', children: 'Merge Queue' }),
-                        jsx('option', { value: 'direct', children: 'Direct' })
+                        jsx('option', { value: 'merge_queue', children: 'Merge Queue' })
                       ]
                     })
                   ]
@@ -7347,39 +7419,58 @@ export function LoopsPage({ store }) {
     const header = view?.header || {}
     const telemetry = view?.telemetry || {}
     const metrics = telemetry.metrics || {}
-    const settled = Number(metrics.settled ?? header.settled ?? 0) || 0
+    const cardSt = c => str(c.st ?? c.status).toLowerCase()
+    const cardMs = c => str(c.ms ?? c.group ?? c.milestone ?? '')
+    const cardRc = c => Number(c.rc ?? c.run_count ?? c.runs ?? 0) || 0
+    const cardMr = c => Math.max(1, Number(c.mr ?? c.max_runs ?? 5) || 5)
+    const cardPr = c => c.pr ?? c.pr_number ?? null
+    const cardWait = c => str(c.wait?.note ?? c.wait_note ?? '')
+    const cardWk = c => str(c.wk ?? c.worker ?? '')
+    const fmtEta = v => {
+      if (v == null || v === '') return '—'
+      if (typeof v === 'number' && Number.isFinite(v)) return `${Number(v.toFixed(1))}d`
+      return str(v)
+    }
+
+    const settled = Number(metrics.done ?? metrics.settled ?? header.done ?? header.settled ?? 0) || 0
     const running = Number(metrics.running ?? header.running ?? 0) || 0
-    const maxConc = Number(header.max_concurrent_runs ?? metrics.max_concurrent_runs ?? 4) || 4
+    const maxConc = Number(header.concurrency?.max ?? header.lane?.max_concurrent_runs ?? header.max_concurrent_runs ?? metrics.max_concurrent_runs ?? 4) || 4
     const total = Math.max(settled + running, Number(metrics.total ?? header.total ?? 0) || 0)
     const pct = total > 0 ? Math.round((settled / total) * 100) : 0
-    const cbTripped = Number(metrics.cb_tripped ?? 0) || 0
-    const paused = Boolean(header.paused)
+    const cbTripped = Number(metrics.cbTrippedCount ?? metrics.cb_tripped ?? 0) || 0
+    const paused = Boolean(header.lane_paused ?? header.paused)
     const nextGate = telemetry.nextFanoutGate || null
+    const nextGateKey = nextGate ? str(nextGate.nodeKey ?? nextGate.cardId ?? nextGate.key ?? nextGate.card_id ?? nextGate.id) : ''
+    const nextGateUnblocks = nextGate ? (Number(nextGate.downstreamCount ?? nextGate.unblocks ?? 0) || 0) : 0
+    const nextGateGroups = Array.isArray(nextGate?.unlockedGroups) ? nextGate.unlockedGroups : []
+    const nextGateHumanHold = Boolean(nextGate?.hasHumanHold)
     const spineServices = Array.isArray(telemetry.spineServices) ? telemetry.spineServices : []
     const workers = Array.isArray(telemetry.workers) ? telemetry.workers : []
     const groups = Array.isArray(telemetry.groups) ? telemetry.groups : []
     const allCards = Array.isArray(telemetry.cards) ? telemetry.cards : []
-    const inFlight = Array.isArray(view?.active) && view.active.length ? view.active : allCards.filter(c => ['running', 'in_progress', 'blocked', 'ci', 'merge_queue'].includes(str(c.status).toLowerCase()))
+    const inFlight = Array.isArray(view?.active) && view.active.length ? view.active : allCards.filter(c => ['running', 'in_progress', 'blocked', 'ci', 'merge_queue'].includes(cardSt(c)))
     const kaizen = telemetry.kaizen || {}
     const waterfall = Array.isArray(kaizen.waterfall) ? kaizen.waterfall : []
     const probes = Array.isArray(kaizen.probes) ? kaizen.probes : []
-    const specs = Array.isArray(kaizen.specs) ? kaizen.specs : []
+    const specs = normalizeLoopSpecs(view)
     const ideas = Array.isArray(kaizen.ideas) ? kaizen.ideas : []
 
-    const soakDays = Number(metrics.soak_days ?? 2) || 2
-    const baseEta = etaMode === 'burst' ? str(metrics.eta_burst || '—') : str(metrics.eta_rolling || metrics.eta || '—')
+    const soakDays = Number(metrics.soakDays ?? metrics.soak_days ?? 2) || 2
+    const baseEta = etaMode === 'burst'
+      ? fmtEta(metrics.burstEtaDays ?? metrics.eta_burst)
+      : fmtEta(metrics.rollingEtaDays ?? metrics.eta_rolling ?? metrics.eta)
     const etaDisplay = addSoak && baseEta !== '—' ? `${baseEta} + ${soakDays}d soak` : baseEta
 
     const filteredExplorerCards = allCards.filter(c => {
-      const st = str(c.status).toLowerCase()
+      const st = cardSt(c)
       if (explorerStatus === 'running' && !['running', 'in_progress'].includes(st)) return false
       if (explorerStatus === 'ci' && !['ci', 'merge_queue', 'ci_waiting'].includes(st)) return false
       if (explorerStatus === 'dep_gated' && !['dep_gated', 'blocked', 'waiting'].includes(st)) return false
       if (explorerStatus === 'done' && !['done', 'settled', 'completed'].includes(st)) return false
-      if (groupFilter && groupFilter !== 'all' && str(c.group || c.milestone || '') !== groupFilter) return false
+      if (groupFilter && groupFilter !== 'all' && cardMs(c) !== groupFilter) return false
       if (explorerQuery.trim()) {
         const q = explorerQuery.trim().toLowerCase()
-        if (!`${str(c.title)} ${str(c.id || c.card_id)} ${str(c.group)}`.toLowerCase().includes(q)) return false
+        if (!`${str(c.title)} ${str(c.id || c.card_id)} ${cardMs(c)}`.toLowerCase().includes(q)) return false
       }
       return true
     })
@@ -7565,15 +7656,17 @@ export function LoopsPage({ store }) {
               ? jsxs('div', {
                   'data-slot': 'loops-spine-pills',
                   style: { display: 'flex', flexWrap: 'wrap', gap: 6 },
-                  children: spineServices.map((svc, idx) =>
-                    jsxs('span', {
+                  children: spineServices.map((svc, idx) => {
+                    const isOk = svc.ok === true || ['ok', 'active', 'pass'].includes(str(svc.status).toLowerCase())
+                    const dotColor = isOk ? '#22c55e' : (svc.ok === false ? '#ef4444' : loopToneColor(svc.status))
+                    return jsxs('span', {
                       style: { display: 'inline-flex', alignItems: 'center', gap: 5, padding: '2px 8px', borderRadius: 999, border: `1px solid ${C.border}`, fontSize: '0.6875rem' },
                       children: [
-                        jsx('span', { style: { width: 6, height: 6, borderRadius: '50%', background: loopToneColor(svc.status) } }),
-                        jsx('span', { children: str(svc.name || svc.id) })
+                        jsx('span', { style: { width: 6, height: 6, borderRadius: '50%', background: dotColor } }),
+                        jsx('span', { children: str(svc.name ?? svc.label ?? svc.id) })
                       ]
                     }, idx)
-                  )
+                  })
                 })
               : null,
             workers.length > 0
@@ -7583,7 +7676,7 @@ export function LoopsPage({ store }) {
                   children: workers.map((w, idx) =>
                     jsx('span', {
                       style: { padding: '2px 7px', borderRadius: 6, border: `1px solid ${C.border}`, fontVariantNumeric: 'tabular-nums' },
-                      children: `${str(w.name || w.id)} ${Number(w.active ?? w.busy ?? 0)}/${Number(w.capacity ?? w.slots ?? 0)}`
+                      children: `${str(w.name || w.id)} ${Number(w.active ?? w.busy ?? 0)}/${Number(w.max ?? w.capacity ?? w.slots ?? 0)}`
                     }, idx)
                   )
                 })
@@ -7664,16 +7757,27 @@ export function LoopsPage({ store }) {
                       'data-slot': 'kpi-next-gate',
                       'data-action': 'jump-next-gate',
                       onClick: () => {
-                        if (nextGate) {
-                          store.$selectedDagKey.set(str(nextGate.key || nextGate.card_id || nextGate.id))
+                        if (nextGate && nextGateKey) {
+                          store.$selectedDagKey.set(nextGateKey)
                           store.$selectedLoopTab.set('dag')
                         }
                       },
                       style: { textAlign: 'left', padding: 12, borderRadius: 10, border: `1px solid ${nextGate ? 'color-mix(in srgb, #f59e0b 45%, var(--border))' : C.border}`, background: 'transparent', color: 'inherit', cursor: nextGate ? 'pointer' : 'default', display: 'flex', flexDirection: 'column', gap: 6 },
                       children: [
-                        jsx('div', { style: { fontSize: '0.7rem', color: '#f59e0b', textTransform: 'uppercase', fontWeight: 650 }, children: 'Next Fan-Out Gate' }),
-                        jsx('div', { style: { fontSize: '0.85rem', fontWeight: 650, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }, children: nextGate ? str(nextGate.title || nextGate.key) : 'None' }),
-                        jsx('div', { style: { fontSize: '0.72rem', color: C.muted }, children: nextGate ? `Unblocks ${Number(nextGate.unblocks ?? 0)} cards → DAG` : 'No gated fan-out' })
+                        jsxs('div', {
+                          style: { display: 'flex', alignItems: 'center', gap: 6, fontSize: '0.7rem', color: '#f59e0b', textTransform: 'uppercase', fontWeight: 650 },
+                          children: [
+                            jsx('span', { children: 'Next Fan-Out Gate' }),
+                            nextGateHumanHold ? jsx('span', { style: { padding: '0 5px', borderRadius: 999, border: '1px solid #f59e0b', fontSize: '0.6rem' }, children: 'Human Hold' }) : null
+                          ]
+                        }),
+                        jsx('div', { style: { fontSize: '0.85rem', fontWeight: 650, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }, children: nextGate ? str(nextGate.title || nextGateKey) : 'None' }),
+                        jsx('div', {
+                          style: { fontSize: '0.72rem', color: C.muted },
+                          children: nextGate
+                            ? `Unblocks ${nextGateUnblocks} cards${nextGateGroups.length ? ` (${nextGateGroups.join(', ')})` : ''} → DAG`
+                            : 'No gated fan-out'
+                        })
                       ]
                     }),
                     // KPI 4: Est. Code-Complete
@@ -7738,24 +7842,36 @@ export function LoopsPage({ store }) {
                       children: [
                         jsx('strong', { style: { fontSize: '0.82rem' }, children: 'Milestone & Subsystem Swimlanes' }),
                         ...groups.map((g, idx) => {
-                          const gs = Number(g.settled ?? g.done ?? 0) || 0
-                          const gt = Math.max(gs, Number(g.total ?? 0) || 0)
+                          const gid = str(g.id ?? g.name)
+                          const gCards = allCards.filter(c => cardMs(c) === gid || (g.name && cardMs(c) === str(g.name)))
+                          const gs = gCards.length
+                            ? gCards.filter(c => ['done', 'settled', 'completed'].includes(cardSt(c))).length
+                            : (Number(g.done ?? g.settled ?? 0) || 0)
+                          const gRun = gCards.length
+                            ? gCards.filter(c => ['running', 'in_progress'].includes(cardSt(c))).length
+                            : (Number(g.running ?? 0) || 0)
+                          const gt = gCards.length
+                            ? gCards.length
+                            : Math.max(gs, Number(g.total ?? 0) || 0)
                           const gpct = gt > 0 ? Math.round((gs / gt) * 100) : 0
                           return jsxs('button', {
                             type: 'button',
                             'data-slot': 'loops-swimlane-row',
                             onClick: () => {
-                              store.$explorerGroupFilter.set(str(g.name || g.id))
+                              store.$explorerGroupFilter.set(gid)
                               store.$selectedLoopTab.set('explorer')
                             },
                             style: { display: 'flex', alignItems: 'center', gap: 10, padding: '7px 10px', borderRadius: 8, border: `1px solid ${C.border}`, background: 'transparent', color: 'inherit', cursor: 'pointer', fontSize: '0.78rem' },
                             children: [
-                              jsx('span', { style: { minWidth: 140, textAlign: 'left', fontWeight: 600 }, children: str(g.name || g.id) }),
+                              jsx('span', { style: { minWidth: 140, textAlign: 'left', fontWeight: 600 }, children: str(g.name || g.label || gid) }),
                               jsx('div', {
-                                style: { flex: 1, height: 6, borderRadius: 999, background: 'color-mix(in srgb, var(--foreground) 10%, transparent)', overflow: 'hidden' },
-                                children: jsx('div', { style: { width: `${gpct}%`, height: '100%', background: '#22c55e' } })
+                                style: { flex: 1, height: 6, borderRadius: 999, background: 'color-mix(in srgb, var(--foreground) 10%, transparent)', overflow: 'hidden', display: 'flex' },
+                                children: [
+                                  jsx('div', { style: { width: `${gpct}%`, height: '100%', background: '#22c55e' } }, 'done'),
+                                  gRun > 0 && gt > 0 ? jsx('div', { style: { width: `${Math.round((gRun / gt) * 100)}%`, height: '100%', background: '#3b82f6' } }, 'run') : null
+                                ]
                               }),
-                              jsx('span', { style: { fontVariantNumeric: 'tabular-nums', color: C.muted, minWidth: 72, textAlign: 'right' }, children: `${gs}/${gt} (${gpct}%)` })
+                              jsx('span', { style: { fontVariantNumeric: 'tabular-nums', color: C.muted, minWidth: 82, textAlign: 'right' }, children: `${gs}/${gt} (${gpct}%)` })
                             ]
                           }, idx)
                         })
@@ -7773,15 +7889,20 @@ export function LoopsPage({ store }) {
                       ? jsx('div', { style: { fontSize: '0.78rem', color: C.muted }, children: 'No cards actively running right now.' })
                       : inFlight.map((c, idx) => {
                           const cid = str(c.id || c.card_id || idx)
-                          const runs = Number(c.run_count ?? c.runs ?? 0) || 0
-                          const maxR = Math.max(1, Number(c.max_runs ?? 5) || 5)
+                          const st = cardSt(c)
+                          const runs = cardRc(c)
+                          const maxR = cardMr(c)
+                          const prNum = cardPr(c)
+                          const waitNote = cardWait(c)
+                          const wk = cardWk(c)
                           const askMatch = attention.find(e => e.card_id && str(e.card_id) === cid)
                           return jsxs('div', {
                             'data-slot': 'inflight-card-row',
                             style: { display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8, padding: '8px 10px', borderRadius: 8, border: `1px solid ${C.border}`, fontSize: '0.78rem' },
                             children: [
-                              jsx('span', { style: { width: 7, height: 7, borderRadius: '50%', background: loopToneColor(c.status) } }),
+                              jsx('span', { style: { width: 7, height: 7, borderRadius: '50%', background: loopToneColor(st) } }),
                               jsx('span', { style: { fontWeight: 600, flex: '1 1 200px', minWidth: 0 }, children: str(c.title || cid) }),
+                              wk ? jsx('span', { style: { fontSize: '0.7rem', color: C.muted }, children: wk }) : null,
                               jsx('span', {
                                 'data-slot': 'run-heat-squares',
                                 title: `Runs ${runs}/${maxR}`,
@@ -7790,8 +7911,8 @@ export function LoopsPage({ store }) {
                                   jsx('span', { style: { width: 7, height: 7, borderRadius: 2, background: i < runs ? (runs >= maxR - 1 ? '#f59e0b' : '#3b82f6') : 'color-mix(in srgb, var(--foreground) 12%, transparent)' } }, i)
                                 )
                               }),
-                              c.pr_number ? jsx('span', { style: { fontSize: '0.7rem', color: C.accent }, children: `#${c.pr_number}` }) : null,
-                              c.wait_note ? jsx('span', { style: { fontSize: '0.7rem', color: C.muted }, children: str(c.wait_note) }) : null,
+                              prNum ? jsx('span', { style: { fontSize: '0.7rem', color: C.accent }, children: `#${prNum}` }) : null,
+                              waitNote ? jsx('span', { style: { fontSize: '0.7rem', color: C.muted }, children: waitNote }) : null,
                               askMatch
                                 ? jsx('button', { type: 'button', className: BTN, 'data-action': 'inflight-decide', style: ACCENT, onClick: () => store.openInAttention?.(askMatch.uid), children: 'Decide ↑' })
                                 : null,
@@ -7876,7 +7997,7 @@ export function LoopsPage({ store }) {
                     !specs.length
                       ? jsx('div', { style: { fontSize: '0.75rem', color: C.muted }, children: 'No specs in pipeline.' })
                       : specs.map((sp, idx) => {
-                          const sf = str(sp.file || sp.path || sp.id)
+                          const sf = str(sp.basename || str(sp.file || sp.path || sp.id).split('/').pop())
                           const stage = str(sp.stage || sp.status || 'proposed')
                           return jsxs('div', {
                             'data-slot': 'spec-row',
@@ -7969,7 +8090,7 @@ export function LoopsPage({ store }) {
                       style: { height: 26, borderRadius: 6, border: `1px solid ${C.border}`, background: 'var(--background, #18181b)', color: 'var(--foreground)', fontSize: '0.75rem' },
                       children: [
                         jsx('option', { value: 'all', children: 'All Milestones' }),
-                        ...groups.map(g => jsx('option', { value: str(g.name || g.id), children: str(g.name || g.id) }, str(g.name || g.id)))
+                        ...groups.map(g => jsx('option', { value: str(g.id ?? g.name), children: str(g.name || g.label || g.id) }, str(g.id ?? g.name)))
                       ]
                     }),
                     jsx('input', {
@@ -7989,16 +8110,18 @@ export function LoopsPage({ store }) {
                     ? jsx('div', { style: { fontSize: '0.78rem', color: C.muted, padding: 12 }, children: 'No cards match the current filter.' })
                     : filteredExplorerCards.map((c, idx) => {
                         const cid = str(c.id || c.card_id || idx)
-                        const rc = Number(c.run_count ?? c.runs ?? 0) || 0
-                        const mr = Math.max(1, Number(c.max_runs ?? 5) || 5)
+                        const st = cardSt(c)
+                        const grp = cardMs(c)
+                        const rc = cardRc(c)
+                        const mr = cardMr(c)
                         const rpct = Math.min(100, Math.round((rc / mr) * 100))
                         return jsxs('div', {
                           'data-slot': 'explorer-card-row',
                           style: { display: 'flex', alignItems: 'center', gap: 10, padding: '7px 10px', borderRadius: 8, border: `1px solid ${C.border}`, fontSize: '0.78rem' },
                           children: [
-                            jsx('span', { style: { width: 7, height: 7, borderRadius: '50%', background: loopToneColor(c.status) } }),
+                            jsx('span', { style: { width: 7, height: 7, borderRadius: '50%', background: loopToneColor(st) } }),
                             jsx('span', { style: { flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', fontWeight: 550 }, children: str(c.title || cid) }),
-                            c.group ? jsx('span', { style: { fontSize: '0.7rem', color: C.muted }, children: str(c.group) }) : null,
+                            grp ? jsx('span', { style: { fontSize: '0.7rem', color: C.muted }, children: grp }) : null,
                             jsxs('div', {
                               'data-slot': 'card-runs-bar',
                               style: { display: 'inline-flex', alignItems: 'center', gap: 5, fontSize: '0.7rem', color: C.muted, fontVariantNumeric: 'tabular-nums' },
@@ -8054,12 +8177,12 @@ export function LoopsPage({ store }) {
         style: { display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(270px, 1fr))', gap: 12 },
         children: loops.length
           ? loops.map(loop => {
-              const settled = Number(loop.settled ?? loop.done ?? 0) || 0
+              const settled = Number(loop.done ?? loop.settled ?? 0) || 0
               const total = Math.max(settled, Number(loop.total ?? loop.total_cards ?? 0) || 0)
               const pct = Number.isFinite(Number(loop.pct)) ? Math.round(Number(loop.pct)) : (total > 0 ? Math.round((settled / total) * 100) : 0)
               const running = Number(loop.running ?? loop.active_runs ?? 0) || 0
               const maxR = Number(loop.max_concurrent_runs ?? 4) || 4
-              const missingLane = loop.lane_status === 'missing_lane'
+              const missingLane = (loop.status || loop.lane_status) === 'missing_lane'
               return jsxs('button', {
                 type: 'button',
                 'data-slot': 'loop-portfolio-card',

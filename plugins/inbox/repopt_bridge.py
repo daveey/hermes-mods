@@ -262,10 +262,17 @@ def _detect_subsystems_fallback(repo_dir: Path) -> list[str]:
     return sorted(found)
 
 
+def _repopt_submod(repopt: Any, name: str) -> Any:
+    sub = getattr(repopt, name, None)
+    if sub is not None:
+        return sub
+    return importlib.import_module(f"repoptimizer.{name}")
+
+
 def _discover_loops(hermes_home: Path, repopt: Any) -> list[dict[str, Any]]:
     if repopt is None:
         return []
-    loop_registry = importlib.import_module("repoptimizer.loop_registry")
+    loop_registry = _repopt_submod(repopt, "loop_registry")
     code_dir = _code_root()
     search_dirs = [code_dir] if code_dir.is_dir() else []
     return list(loop_registry.discover(Path(hermes_home).expanduser(), search_dirs=search_dirs))
@@ -346,7 +353,7 @@ def list_loops_and_repos(hermes_home: Path) -> dict[str, Any]:
         if name not in configured_lanes
     ]
 
-    init_cmd = importlib.import_module("repoptimizer.init_cmd") if repopt is not None else None
+    init_cmd = _repopt_submod(repopt, "init_cmd") if repopt is not None else None
     unconfigured_repos: list[dict[str, Any]] = []
     code_dir = _code_root()
     if code_dir.is_dir():
@@ -424,7 +431,7 @@ def get_loop_view(hermes_home: Path, lane: str, campaign_id: Optional[str] = Non
     token = cp_cfg[1] if cp_cfg else None
     getter = _cp_getter(base_url, token) if base_url and token is not None else None
 
-    loop_view = importlib.import_module("repoptimizer.loop_view")
+    loop_view = _repopt_submod(repopt, "loop_view")
     try:
         view = loop_view.build_unified_view(
             getter,
@@ -542,7 +549,7 @@ def preview_bootstrap(repo_path: str) -> dict[str, Any]:
     repopt = _load_repoptimizer()
     if repopt is None:
         raise RuntimeError("repoptimizer is not available")
-    init_cmd = importlib.import_module("repoptimizer.init_cmd")
+    init_cmd = _repopt_submod(repopt, "init_cmd")
 
     remote_url = init_cmd.sanitize_remote_url(_read_origin_remote(repo_dir))
     repo_slug = init_cmd.detect_github_slug(repo_dir) or f"softmax-universe/{repo_dir.name}"
@@ -607,9 +614,12 @@ def apply_bootstrap(hermes_home: Path, payload: dict[str, Any]) -> dict[str, Any
             "preview": preview,
         }
 
-    init_cmd = importlib.import_module("repoptimizer.init_cmd")
-    doctor = importlib.import_module("repoptimizer.doctor")
-    loop_registry = importlib.import_module("repoptimizer.loop_registry")
+    repopt = _load_repoptimizer()
+    if repopt is None:
+        raise RuntimeError("repoptimizer is not available")
+    init_cmd = _repopt_submod(repopt, "init_cmd")
+    doctor = _repopt_submod(repopt, "doctor")
+    loop_registry = _repopt_submod(repopt, "loop_registry")
 
     if (repo_dir / ".hermes" / "repo-loop.yaml").is_file() and not (repo_dir / ".repopt" / "repo-loop.yaml").is_file():
         action = "migrate"
@@ -674,15 +684,33 @@ def create_repo_idea(hermes_home: Path, payload: dict[str, Any]) -> dict[str, An
     if not title:
         raise ValueError("title is required")
 
+    slug_val: Optional[str] = None
+    raw_slug = payload.get("slug")
+    if raw_slug is not None:
+        cand_slug = str(raw_slug).strip()
+        if cand_slug:
+            if (
+                "/" in cand_slug
+                or "\\" in cand_slug
+                or ".." in cand_slug
+                or Path(cand_slug).name != cand_slug
+                or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,80}", cand_slug)
+            ):
+                raise ValueError("invalid idea slug")
+            ideas_dir = (repo_dir / "docs" / "ideas").resolve()
+            if (ideas_dir / f"{cand_slug}.md").resolve().parent != ideas_dir:
+                raise ValueError("invalid idea slug")
+            slug_val = cand_slug
+
     repopt = _load_repoptimizer()
     if repopt is None:
         raise RuntimeError("repoptimizer is not available")
-    idea_mod = importlib.import_module("repoptimizer.idea")
+    idea_mod = _repopt_submod(repopt, "idea")
 
     res = idea_mod.create_idea(
         repo_dir,
         title=title,
-        slug=str(payload.get("slug")).strip() if payload.get("slug") else None,
+        slug=slug_val,
         priority=str(payload.get("priority") or "medium").strip() or "medium",
         source=str(payload.get("source") or "desktop").strip() or "desktop",
         summary=str(payload.get("summary") or "").strip(),
@@ -698,7 +726,7 @@ def run_repo_doctor(hermes_home: Path, payload: dict[str, Any]) -> dict[str, Any
     repopt = _load_repoptimizer()
     if repopt is None:
         raise RuntimeError("repoptimizer is not available")
-    doctor_mod = importlib.import_module("repoptimizer.doctor")
+    doctor_mod = _repopt_submod(repopt, "doctor")
 
     res = doctor_mod.run_doctor(repo_dir, run_probes=bool(payload.get("run_probes")))
     invalidate_cache(res.get("lane") or lane)
@@ -759,7 +787,7 @@ def decide_proposed_spec(hermes_home: Path, payload: dict[str, Any]) -> dict[str
 
     repopt = _load_repoptimizer()
     if repopt is not None:
-        idea_mod = importlib.import_module("repoptimizer.idea")
+        idea_mod = _repopt_submod(repopt, "idea")
         base_slug = idea_mod.slugify(Path(spec_file).stem)
     else:
         base_slug = _slugify_fallback(Path(spec_file).stem)

@@ -1,4 +1,4 @@
-// node --test: Unified Repo & Campaign Progress / Loops UI (`LoopsPage`: portfolio, detail 4 sub-tabs, setup wizard).
+// node --test: Unified Repo & Campaign Progress / Loops UI (`LoopsPage`: exact v2 `build_unified_view` / `collect_snapshot` schema + regression guards).
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { register } from 'node:module'
@@ -55,23 +55,23 @@ const SAMPLE_LOOPS = {
     {
       lane: 'babybear',
       repo_name: 'babybear',
-      settled: 41,
+      done: 41,
       total: 100,
       pct: 41,
       running: 12,
       max_concurrent_runs: 16,
-      lane_status: 'active',
-      next_gate: { key: 'c_gate', title: 'GPU Scheduler V2', unblocks: 8 }
+      status: 'active',
+      next_gate: { nodeKey: 'c_gate', title: 'GPU Scheduler V2', downstreamCount: 8 }
     },
     {
       lane: 'unreg-repo',
       repo_name: 'unreg-repo',
-      settled: 0,
+      done: 0,
       total: 10,
       pct: 0,
       running: 0,
       max_concurrent_runs: 4,
-      lane_status: 'missing_lane'
+      status: 'missing_lane'
     }
   ],
   unconfigured_repos: [
@@ -79,6 +79,7 @@ const SAMPLE_LOOPS = {
   ]
 }
 
+// Exact `repoptimizer.loop_view.build_unified_view()` / `collect_snapshot()` v2 payload shape
 const SAMPLE_VIEW = {
   version: 2,
   lane_status: 'missing_lane',
@@ -86,32 +87,40 @@ const SAMPLE_VIEW = {
     title: 'BabyBear Coglet Campaign',
     repo_name: 'babybear',
     repo_path: '/home/ubuntu/code/babybear',
-    max_concurrent_runs: 12,
-    paused: false,
+    concurrency: { active: 12, max: 16 },
+    lane_paused: false,
     r4_health: 'R4 98%',
     manager_log: ['[10:00] Dispatched 12 workers', '[10:05] Gate c_gate in CI']
   },
   active: [
-    { id: 'c_gate', title: 'GPU Scheduler V2', status: 'running', run_count: 3, max_runs: 5, pr_number: 412, wait_note: 'CI checks' }
+    { id: 'c_gate', title: 'GPU Scheduler V2', st: 'running', ms: 'scheduler', rc: 3, mr: 5, wk: 'worker-a2', pr: 412, wait: { note: 'CI checks' } }
   ],
-  telemetry: {
-    metrics: { settled: 41, running: 12, total: 100, cb_tripped: 1, eta_burst: '1.5d', eta_rolling: '3.2d', soak_days: 2 },
-    nextFanoutGate: { key: 'c_gate', card_id: 'c_gate', title: 'GPU Scheduler V2', unblocks: 8 },
-    burnSeries: [
-      { label: 'T-24h', total: 100, settled: 25, remaining: 75, velocity: 6 },
-      { label: 'T-12h', total: 100, settled: 34, remaining: 66, velocity: 9 },
-      { label: 'Now', total: 100, settled: 41, remaining: 59, velocity: 7 }
+  queue: {
+    proposed_specs: [
+      { file: 'docs/specs/proposed/gpu-v2.md', title: 'GPU Scheduler V2', sections: [{ heading: 'Goal', text: 'Unblock GPU lane' }] }
     ],
-    spineServices: [{ name: 'aurora-cp', status: 'pass' }, { name: 'merge-train', status: 'warn' }],
-    workers: [{ name: 'worker-a2', active: 12, capacity: 16 }],
+    active_specs: [
+      { file: 'docs/specs/active/telemetry.md', title: 'Telemetry Schema' }
+    ]
+  },
+  telemetry: {
+    metrics: { done: 41, running: 12, total: 100, cbTrippedCount: 1, burstEtaDays: 1.5, rollingEtaDays: 3.2, soakDays: 2 },
+    nextFanoutGate: { nodeKey: 'c_gate', cardId: 'c_gate', title: 'GPU Scheduler V2', downstreamCount: 8, unlockedGroups: ['runtime'], hasHumanHold: true },
+    burnSeries: [
+      { label: 'T-24h', scope: 100, done: 25, rem: 75, closedWindow: 6, addedWindow: 2 },
+      { label: 'T-12h', scope: 100, done: 34, rem: 66, closedWindow: 9, addedWindow: 1 },
+      { label: 'Now', scope: 100, done: 41, rem: 59, closedWindow: 7, addedWindow: 0 }
+    ],
+    spineServices: [{ id: 'aurora-cp', label: 'Aurora CP', ok: true }, { id: 'merge-train', name: 'merge-train', status: 'warn', ok: false }],
+    workers: [{ name: 'worker-a2', active: 12, max: 16 }],
     groups: [
-      { id: 'scheduler', name: 'Scheduler', settled: 14, total: 20 },
-      { id: 'runtime', name: 'Runtime', settled: 27, total: 80 }
+      { id: 'scheduler', name: 'Scheduler' },
+      { id: 'runtime', name: 'Runtime' }
     ],
     cards: [
-      { id: 'c_root', title: 'Base Types', status: 'done', group: 'Scheduler', run_count: 1, max_runs: 5 },
-      { id: 'c_gate', title: 'GPU Scheduler V2', status: 'running', group: 'Scheduler', run_count: 3, max_runs: 5 },
-      { id: 'c_child', title: 'Multi-GPU Fanout', status: 'dep_gated', group: 'Runtime', run_count: 0, max_runs: 5 }
+      { id: 'c_root', title: 'Base Types', st: 'done', ms: 'scheduler', rc: 1, mr: 5 },
+      { id: 'c_gate', title: 'GPU Scheduler V2', st: 'running', ms: 'scheduler', rc: 3, mr: 5, wk: 'worker-a2', pr: 412, wait: { note: 'CI checks' } },
+      { id: 'c_child', title: 'Multi-GPU Fanout', st: 'dep_gated', ms: 'runtime', rc: 0, mr: 5 }
     ],
     dagNodes: [
       { key: 'c_root', card_id: 'c_root', title: 'Base Types', status: 'done', depth: 0, deps: [] },
@@ -126,10 +135,16 @@ const SAMPLE_VIEW = {
         { tier: 'T4', label: 'Ideas', count: 4 }
       ],
       probes: [{ name: 'latency-p99', status: 'pass', message: '42ms < 50ms' }],
-      specs: [
-        { file: 'docs/specs/gpu-v2.md', title: 'GPU Scheduler V2', stage: 'proposed' },
-        { file: 'docs/specs/telemetry.md', title: 'Telemetry Schema', stage: 'approved' }
-      ],
+      // Object shape `{ proposed, active, implemented }` matching real telemetry.py!
+      specs: {
+        proposed: ['gpu-v2.md'],
+        active: ['telemetry.md'],
+        implemented: ['bootstrap.md']
+      },
+      specDetails: {
+        proposed: [{ file: 'docs/specs/proposed/gpu-v2.md', title: 'GPU Scheduler V2' }],
+        active: [{ file: 'docs/specs/active/telemetry.md', title: 'Telemetry Schema' }]
+      },
       ideas: [
         { title: 'Zero-copy ring buffer', status: 'open', priority: 'P1' },
         { title: 'Custom TCP framing', status: 'rejected', priority: 'P3' },
@@ -139,7 +154,7 @@ const SAMPLE_VIEW = {
   }
 }
 
-test('LoopsPage covers portfolio, detail (all 4 sub-tabs + governor/probes/specs), and setup wizard', async () => {
+test('LoopsPage covers exact v2 build_unified_view schema across portfolio, detail (4 tabs), setup wizard, and matchLoopForEntry', async () => {
   const restCalls = []
   const navCalls = []
   const prevNav = host.navigate
@@ -160,7 +175,7 @@ test('LoopsPage covers portfolio, detail (all 4 sub-tabs + governor/probes/specs
 
   const store = m.createStore(ctx)
   try {
-    // 1. Portfolio mode
+    // 1. Portfolio mode (checks status === 'missing_lane')
     await store.fetchLoops()
     const portTree = render(m.LoopsPage({ store }))
     assert.equal(portTree.props['data-mode'], 'portfolio')
@@ -175,20 +190,48 @@ test('LoopsPage covers portfolio, detail (all 4 sub-tabs + governor/probes/specs
     assert.equal(unconfRows.length, 1)
     assert.match(text(unconfRows[0]), /metta-eval/)
 
-    // 2. Detail mode — Tab 1: Burndown & Tracks (progress)
+    // 2. Detail mode — Tab 1: Burndown & Tracks (exact v2 keys)
     store.openLoopDetail('babybear', 'progress')
     await store.fetchLoopView('babybear')
     assert.equal(navCalls.at(-1), '/loops')
+
+    // Regression guard: matchLoopForEntry safely handles object `kaizen.specs` without TypeError
+    const match = store.matchLoopForEntry({
+      card_id: 'c_gate',
+      session_id: 'project_inbox_babybear',
+      title: 'Approve GPU Scheduler V2',
+      raw: { spec_file: 'gpu-v2.md' }
+    })
+    assert.equal(match.lane, 'babybear')
+    assert.equal(match.fanout, 8)
+    assert.ok(match.specMatch && match.specMatch.basename === 'gpu-v2.md')
+
     const progTree = render(m.LoopsPage({ store }))
     assert.equal(progTree.props['data-mode'], 'detail')
     assert.equal(slot(progTree, 'loops-missing-lane-banner').length, 1)
     assert.match(text(slot(progTree, 'loops-r4-pill')[0]), /R4 98%/)
     assert.match(text(slot(progTree, 'loops-worker-fleet')[0]), /worker-a2 12\/16/)
-    assert.equal(slot(progTree, 'loops-spine-pills').length, 1)
+    assert.match(text(slot(progTree, 'loops-spine-pills')[0]), /Aurora CP/)
+    assert.match(text(slot(progTree, 'kpi-live-exec')[0]), /12\/16 active/)
+    assert.match(text(slot(progTree, 'kpi-live-exec')[0]), /1 CB tripped/)
+    assert.match(text(slot(progTree, 'kpi-next-gate')[0]), /Unblocks 8 cards \(runtime\)/)
+    assert.match(text(slot(progTree, 'kpi-next-gate')[0]), /Human Hold/)
+    assert.match(text(slot(progTree, 'kpi-eta-value')[0]), /3\.2d/)
     assert.equal(slot(progTree, 'settled-3seg-bar').length, 1)
     assert.equal(slot(progTree, 'loops-burn-svg').length, 1)
-    assert.equal(slot(progTree, 'loops-swimlane-row').length, 2)
-    assert.equal(slot(progTree, 'inflight-card-row').length, 1)
+
+    // Swimlanes computed directly from compact `telemetry.cards` matching `c.ms === g.id`
+    const swimlanes = slot(progTree, 'loops-swimlane-row')
+    assert.equal(swimlanes.length, 2)
+    assert.match(text(swimlanes[0]), /Scheduler.*1\/2 \(50%\)/)
+    assert.match(text(swimlanes[1]), /Runtime.*0\/1 \(0%\)/)
+
+    // In-flight feed reads compact keys (`rc`, `mr`, `pr`, `wk`, `wait.note`)
+    const inflightRows = slot(progTree, 'inflight-card-row')
+    assert.equal(inflightRows.length, 1)
+    assert.match(text(inflightRows[0]), /worker-a2/)
+    assert.match(text(inflightRows[0]), /#412/)
+    assert.match(text(inflightRows[0]), /CI checks/)
     assert.equal(slot(progTree, 'run-heat-squares').length, 1)
 
     // Register Aurora Lane button calls PUT /loops/babybear/governor
@@ -199,12 +242,12 @@ test('LoopsPage covers portfolio, detail (all 4 sub-tabs + governor/probes/specs
     await byAction(progTree, 'toggle-loop-pause')[0].props.onClick()
     assert.ok(restCalls.some(c => c.path === '/loops/babybear/governor' && c.body?.paused === true))
 
-    // Clicking Next Fan-Out Gate jumps to DAG tab with c_gate selected
+    // Clicking Next Fan-Out Gate jumps to DAG tab with `nodeKey` (`c_gate`) selected
     byAction(progTree, 'jump-next-gate')[0].props.onClick()
     assert.equal(store.$selectedLoopTab.get(), 'dag')
     assert.equal(store.$selectedDagKey.get(), 'c_gate')
 
-    // 3. Detail mode — Tab 2: Critical-Path DAG (blast radius highlight + inspector)
+    // 3. Detail mode — Tab 2: Critical-Path DAG
     const dagTree = render(m.LoopsPage({ store }))
     assert.equal(slot(dagTree, 'loops-dag-svg').length, 1)
     const dagNodes = slot(dagTree, 'dag-node')
@@ -215,38 +258,102 @@ test('LoopsPage covers portfolio, detail (all 4 sub-tabs + governor/probes/specs
     byAction(dagTree, 'dag-reset')[0].props.onClick()
     assert.equal(store.$selectedDagKey.get(), null)
 
-    // 4. Detail mode — Tab 3: Supply, Specs & Probes (kaizen)
+    // 4. Detail mode — Tab 3: Supply, Specs & Probes (spec_file sends basename ONLY!)
     store.$selectedLoopTab.set('kaizen')
     const kaizenTree = render(m.LoopsPage({ store }))
     assert.equal(slot(kaizenTree, 'loops-waterfall').length, 1)
-    assert.equal(slot(kaizenTree, 'spec-row').length, 2)
+    assert.equal(slot(kaizenTree, 'spec-row').length, 3)
     const deadEndIdeas = slot(kaizenTree, 'idea-row').filter(n => n.props['data-dead-end'] === 'true')
-    assert.equal(deadEndIdeas.length, 2, 'highlights preserved rejected & weak-evidence dead ends')
+    assert.equal(deadEndIdeas.length, 2)
 
     await byAction(kaizenTree, 'run-probes')[0].props.onClick()
     assert.ok(restCalls.some(c => c.path === '/loops/doctor' && c.body?.run_probes === true))
 
     await byAction(kaizenTree, 'spec-approve')[0].props.onClick()
-    assert.ok(restCalls.some(c => c.path === '/loops/spec-decision' && c.body?.decision === 'approve' && c.body?.spec_file === 'docs/specs/gpu-v2.md'))
+    assert.ok(
+      restCalls.some(c => c.path === '/loops/spec-decision' && c.body?.decision === 'approve' && c.body?.spec_file === 'gpu-v2.md'),
+      'spec-decision must send basename only (gpu-v2.md)'
+    )
 
-    // 5. Detail mode — Tab 4: Card Explorer
+    // 5. Detail mode — Tab 4: Card Explorer (reads compact `st`, `ms`, `rc`, `mr`)
     store.$selectedLoopTab.set('explorer')
     const expTree = render(m.LoopsPage({ store }))
     assert.equal(slot(expTree, 'explorer-card-row').length, 3)
     assert.equal(slot(expTree, 'card-runs-bar').length, 3)
     assert.match(text(slot(expTree, 'card-runs-bar')[1]), /Runs 3\/5/)
 
-    // 6. Setup Wizard mode
+    // 6. Setup Wizard mode (`merge_mode` options are `'pr'` and `'merge_queue'`)
     store.openLoopSetup('/home/ubuntu/code/metta-eval')
     await store.previewLoopBootstrap('/home/ubuntu/code/metta-eval')
     const setupTree = render(m.LoopsPage({ store }))
     assert.equal(setupTree.props['data-mode'], 'setup')
+    const mergeOpts = all(slot(setupTree, 'setup-merge-mode')[0], n => n.type === 'option').map(o => o.props.value)
+    assert.deepEqual(mergeOpts, ['pr', 'merge_queue'])
     assert.equal(slot(setupTree, 'setup-preview-card').length, 1)
     assert.match(text(slot(setupTree, 'setup-preview-card')[0]), /OPTIMIZE\.md/)
     await byAction(setupTree, 'confirm-loop-bootstrap')[0].props.onClick()
     assert.ok(restCalls.some(c => c.path === '/loops/bootstrap' && c.body?.repo_path === '/home/ubuntu/code/metta-eval'))
   } finally {
     host.navigate = prevNav
+    store.dispose()
+  }
+})
+
+test('syncProjectHeaderPills disconnects observer around mutations and avoids redundant DOM writes', async () => {
+  const prevDoc = globalThis.document
+  const prevMO = globalThis.MutationObserver
+  let observeCalls = 0
+  let disconnectCalls = 0
+  let textWrites = 0
+  let observerCb = null
+
+  const fakeBtn = {
+    type: 'button',
+    _attrs: {},
+    _title: '',
+    _text: '',
+    get title() { return this._title },
+    set title(v) { this._title = v },
+    get textContent() { return this._text },
+    set textContent(v) { textWrites += 1; this._text = v; if (observeCalls > disconnectCalls) observerCb?.() },
+    getAttribute(k) { return this._attrs[k] ?? null },
+    hasAttribute(k) { return k in this._attrs },
+    setAttribute(k, v) { this._attrs[k] = String(v) },
+    removeAttribute(k) { delete this._attrs[k] },
+    remove() {}
+  }
+  const fakeHeader = {
+    _pill: null,
+    getAttribute(k) { return k === 'data-sessions-project' ? 'babybear' : null },
+    querySelector(sel) { return sel === '[data-slot="project-loop-pill"]' ? this._pill : null },
+    appendChild(el) { this._pill = el }
+  }
+  globalThis.MutationObserver = class {
+    constructor(cb) { observerCb = cb }
+    observe() { observeCalls += 1 }
+    disconnect() { disconnectCalls += 1 }
+  }
+  globalThis.document = {
+    body: {},
+    createElement: () => fakeBtn,
+    querySelectorAll: sel => (sel === '[data-sessions-project]' ? [fakeHeader] : [])
+  }
+
+  const store = m.createStore({ rest: async () => SAMPLE_LOOPS })
+  try {
+    await store.fetchLoops()
+    const dispose = m.syncProjectHeaderPills(store)
+    assert.equal(fakeBtn.textContent, '41% · 12↻')
+    assert.equal(textWrites, 1)
+    assert.ok(disconnectCalls >= 1 && observeCalls >= 1, 'observer disconnected before mutating and reconnected after')
+    // Triggering observer callback with unchanged data must NOT rewrite textContent
+    observerCb?.()
+    await new Promise(r => setTimeout(r, 5))
+    assert.equal(textWrites, 1, 'no redundant textContent writes on unchanged pill')
+    dispose()
+  } finally {
+    globalThis.document = prevDoc
+    globalThis.MutationObserver = prevMO
     store.dispose()
   }
 })

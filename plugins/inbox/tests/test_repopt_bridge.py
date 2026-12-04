@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import importlib.util
 from pathlib import Path
+import re
+import shutil
 import sys
 import tempfile
 import threading
@@ -57,6 +59,154 @@ subsystems:
     )
 
 
+def _build_fake_repoptimizer():
+    """Minimal faithful fake `repoptimizer` for CI runners without `~/code/repoptimizer`."""
+
+    class LaneNotFound(LookupError):
+        pass
+
+    def _read_manifest(repo_path):
+        if not repo_path:
+            return None, False
+        base = Path(repo_path).expanduser()
+        for rel in (Path(".repopt") / "repo-loop.yaml", Path(".hermes") / "repo-loop.yaml"):
+            p = base / rel
+            if not p.is_file():
+                continue
+            data = {}
+            for line in p.read_text(encoding="utf-8").splitlines():
+                m = re.match(r"^(lane|repo|merge_mode):\s*(\S+)", line.strip())
+                if m:
+                    data[m.group(1)] = m.group(2).strip("'\"")
+            return data, bool(data.get("lane"))
+        return None, False
+
+    def _discover(home=None, *, search_dirs=None, **_kw):
+        out = {}
+        for root in search_dirs or ():
+            rp = Path(root).expanduser()
+            if not rp.is_dir():
+                continue
+            for child in sorted(rp.iterdir(), key=lambda p: p.name):
+                if not child.is_dir() or child.name.startswith((".", "_")):
+                    continue
+                manifest, ok = _read_manifest(str(child))
+                if not ok or not manifest:
+                    continue
+                lane = manifest["lane"]
+                out.setdefault(
+                    lane,
+                    {
+                        "lane": lane,
+                        "repo": manifest.get("repo") or child.name,
+                        "repo_path": str(child),
+                        "manifest_ok": True,
+                        "merge_mode": manifest.get("merge_mode"),
+                        "source": "scan",
+                    },
+                )
+        return sorted(out.values(), key=lambda x: x["lane"])
+
+    def _build_unified_view(getter, lane_name, *, loop=None, repo_dir=None, **_kw):
+        matched_lane = None
+        if getter is not None:
+            lanes = (getter("/v1/lanes", None) or {}).get("lanes") or []
+            matched_lane = next((x for x in lanes if isinstance(x, dict) and x.get("name") == lane_name), None)
+        if matched_lane is None and loop is None and repo_dir is None:
+            raise LaneNotFound(lane_name)
+        if matched_lane is not None:
+            lane_status = "paused" if matched_lane.get("paused") else "active"
+        else:
+            lane_status = "missing_lane"
+        return {
+            "version": 2,
+            "lane": lane_name,
+            "lane_status": lane_status,
+            "header": {"banners": [], "probes": [], "pipeline": {}},
+            "queue": {"proposed_specs": [], "active_specs": []},
+            "telemetry": {"metrics": {"closed24h": 0}, "kaizen": {"probes": [], "specDetails": {}, "ideaCounts": {}}},
+        }
+
+    def _detect_subsystems_and_check(repo_dir):
+        subs = {}
+        if (repo_dir / "Cargo.toml").exists():
+            subs["rust"] = {"paths": ["src/", "Cargo.toml"], "fast_check": "cargo test --workspace"}
+        if (repo_dir / "pyproject.toml").exists() or (repo_dir / "setup.py").exists():
+            subs["python"] = {"paths": ["src/", "tests/"], "fast_check": "python3 -m unittest"}
+        if (repo_dir / "package.json").exists():
+            subs["web"] = {"paths": ["package.json"], "fast_check": "npm test"}
+        if not subs:
+            subs["core"] = {"paths": ["src/"], "fast_check": "python3 -m unittest"}
+        first_check = next(iter(subs.values()))["fast_check"]
+        return subs, first_check
+
+    def _init_repo(repo_dir, *, repo_slug=None, lane=None, merge_mode=None, merge_command=None, force=False):
+        rd = Path(repo_dir).resolve()
+        eff_slug = repo_slug or f"softmax-universe/{rd.name}"
+        eff_lane = lane or re.sub(r"[^a-z0-9_-]", "-", rd.name.lower()).strip("-_") or "default"
+        _write_minimal_repopt(rd, lane=eff_lane, slug=eff_slug)
+        return {"ok": True, "repo": eff_slug, "lane": eff_lane, "created": [".repopt/repo-loop.yaml"], "updated": [], "skipped": []}
+
+    def _migrate_repo(repo_dir):
+        rd = Path(repo_dir).resolve()
+        src = rd / ".hermes" / "repo-loop.yaml"
+        dst = rd / ".repopt" / "repo-loop.yaml"
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        if src.is_file() and not dst.exists():
+            shutil.move(str(src), str(dst))
+        return {"ok": True, "moved": [".hermes/repo-loop.yaml -> .repopt/repo-loop.yaml"], "rewritten": []}
+
+    def _run_doctor(repo_dir, *, run_probes=False):
+        rd = Path(repo_dir).resolve()
+        manifest, ok = _read_manifest(str(rd))
+        return {
+            "ok": bool(ok),
+            "repo_dir": str(rd),
+            "repo": (manifest or {}).get("repo"),
+            "lane": (manifest or {}).get("lane"),
+            "checks_passed": 8 if ok else 0,
+            "idea_count": 0,
+            "errors": [] if ok else ["missing manifest"],
+            "warnings": [],
+            "probes": [],
+        }
+
+    def _slugify(title):
+        s = re.sub(r"^idea:\s*", "", title.strip(), flags=re.I).lower()
+        s = re.sub(r"[^a-z0-9]+", "-", s).strip("-")
+        return s[:64] or "untitled-idea"
+
+    def _create_idea(repo_dir, *, title, slug=None, priority="medium", source="manual", summary="", create_github_issue=False):
+        rd = Path(repo_dir).resolve()
+        eff_slug = slug or _slugify(title)
+        ideas_dir = rd / "docs" / "ideas"
+        ideas_dir.mkdir(parents=True, exist_ok=True)
+        doc_path = ideas_dir / f"{eff_slug}.md"
+        if doc_path.exists():
+            raise FileExistsError(f"Idea file already exists: docs/ideas/{eff_slug}.md")
+        doc_path.write_text(
+            f"---\nstatus: idea\npriority: {priority}\nissue: null\nsource: {source}\ncreated: 2026-01-01\n---\n\n# {title}\n\n{summary}\n",
+            encoding="utf-8",
+        )
+        return {"slug": eff_slug, "path": f"docs/ideas/{eff_slug}.md", "issue": None, "issue_url": None}
+
+    return SimpleNamespace(
+        loop_registry=SimpleNamespace(discover=_discover, read_manifest=_read_manifest),
+        loop_view=SimpleNamespace(LaneNotFound=LaneNotFound, build_unified_view=_build_unified_view),
+        telemetry=SimpleNamespace(collect_snapshot=lambda *a, **kw: {}),
+        init_cmd=SimpleNamespace(
+            sanitize_remote_url=lambda u: (u or "").strip(),
+            detect_github_slug=lambda rd: None,
+            scan_workflows=lambda rd: {"files": [], "uses_merge_queue": False},
+            detect_subsystems_and_check=_detect_subsystems_and_check,
+            init_repo=_init_repo,
+            migrate_repo=_migrate_repo,
+        ),
+        doctor=SimpleNamespace(run_doctor=_run_doctor),
+        idea=SimpleNamespace(slugify=_slugify, create_idea=_create_idea),
+    )
+
+
 class RepoptBridgeTests(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
@@ -67,8 +217,15 @@ class RepoptBridgeTests(unittest.TestCase):
         self.code_root.mkdir()
         self.bridge = _load_module("_test_repopt_bridge", BRIDGE_PATH)
         self.bridge.invalidate_cache()
+        self._repopt_patcher = None
+        if self.bridge._load_repoptimizer() is None:
+            fake = _build_fake_repoptimizer()
+            self._repopt_patcher = mock.patch.object(self.bridge, "_load_repoptimizer", return_value=fake)
+            self._repopt_patcher.start()
 
     def tearDown(self) -> None:
+        if self._repopt_patcher is not None:
+            self._repopt_patcher.stop()
         self.bridge.invalidate_cache()
         sys.modules.pop("_test_repopt_bridge", None)
         self.tmp.cleanup()
@@ -278,6 +435,16 @@ class RepoptBridgeTests(unittest.TestCase):
             doc_res = self.bridge.run_repo_doctor(self.hermes_home, {"lane": "alpha", "run_probes": False})
             self.assertTrue(doc_res["ok"])
             self.assertEqual(doc_res["lane"], "alpha")
+
+    def test_create_repo_idea_rejects_malicious_slugs(self) -> None:
+        self._setup_sample_repos()
+        with mock.patch.object(self.bridge, "_code_root", return_value=self.code_root):
+            for bad_slug in ("../escape", "/tmp/pwn", "nested/path", "foo\\bar", ".."):
+                with self.assertRaises(ValueError, msg=f"expected ValueError for slug={bad_slug!r}"):
+                    self.bridge.create_repo_idea(
+                        self.hermes_home,
+                        {"lane": "alpha", "title": "Bad Slug Test", "slug": bad_slug},
+                    )
 
     def test_decide_proposed_spec_approve_and_reject(self) -> None:
         repos = self._setup_sample_repos()
