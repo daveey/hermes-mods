@@ -55,6 +55,12 @@ backfilling. `HERMES_SLACK_WORKSPACE_HOST` optionally pins the host label.
 
 Production stores fail closed when PRIMARY is absent as well as when CP fails;
 SQLite is retained only for isolated test fixtures and this one-shot importer.
+Plugin registration, context-only policy reads and token availability checks do
+not open that store. Hooks/tools still register with PRIMARY=0; the first
+store-backed call reports the selection error without creating SQLite. Store
+and engagement construction are lazy, serialized and retryable after failure.
+`tests_slack_workspace.py` covers registration with PRIMARY=0/1, no network
+during registration, and fail-closed first store access.
 Deploy CP migration `033_slack_workspace.sql` and the namespaced bridge first.
 Use online backfill separately for EACH configured home, without stopping a gateway:
 

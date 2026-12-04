@@ -159,6 +159,16 @@ DEFAULT_POLICY = {
 }
 
 
+def read_policy(path: Path) -> dict:
+    """Policy is file-backed and does not require database admission."""
+    p = dict(DEFAULT_POLICY)
+    try:
+        p.update(json.loads(path.read_text()))
+    except (OSError, ValueError):
+        pass
+    return p
+
+
 class Store:
     def __init__(self, root: Path):
         self.root = Path(root)
@@ -192,12 +202,7 @@ class Store:
 
     # ---- policy ---------------------------------------------------------------------------
     def policy(self) -> dict:
-        p = dict(DEFAULT_POLICY)
-        try:
-            p.update(json.loads(self.policy_path.read_text()))
-        except (OSError, ValueError):
-            pass
-        return p
+        return read_policy(self.policy_path)
 
     def update_policy(self, **changes) -> dict:
         with self._lock:

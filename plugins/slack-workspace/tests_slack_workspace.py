@@ -25,6 +25,32 @@ sw = _load()
 core = sw.core
 
 
+@pytest.mark.parametrize("primary", ["0", "1"])
+def test_registration_defers_store_access(tmp_path, monkeypatch, primary):
+    import sqlite3
+    monkeypatch.setenv('HERMES_HOME', str(tmp_path))
+    monkeypatch.setitem(sys.modules, 'hermes_constants', types.SimpleNamespace(get_hermes_home=lambda: tmp_path))
+    monkeypatch.setenv('HERMES_AURORA_PRIMARY', primary)
+    # Model production selection, not the fixture-only SQLite escape hatch.
+    bridge = core.Store._pg_bridge()
+    monkeypatch.setattr(bridge, 'test_sqlite_allowed', lambda: False)
+    monkeypatch.setattr(bridge.Connection, '_post', lambda *a, **kw: pytest.fail('network during registration'))
+    ctx = types.SimpleNamespace()
+    calls = []
+    for name in ('register_platform_handler', 'register_hook', 'register_slack_action_handler', 'register_tool'):
+        setattr(ctx, name, lambda *a, _name=name, **kw: calls.append((_name, a, kw)))
+    sw.register(ctx)
+    assert any(name == 'register_hook' for name, _, _ in calls)
+    assert any(name == 'register_tool' for name, _, _ in calls)
+    state = sw.STATE[str(tmp_path / 'slack-workspace')]
+    assert state.standalone_token() == ''
+    assert not (tmp_path / 'slack-workspace' / 'observed.sqlite').exists()
+    if primary == '0':
+        with pytest.raises(sqlite3.OperationalError, match='Aurora primary is required'):
+            state.store.kv_get('example')
+        assert not (tmp_path / 'slack-workspace' / 'observed.sqlite').exists()
+
+
 # ---------------------------------------------------------------------------------------------
 class FakeSlack:
     """Minimal Web API double."""
