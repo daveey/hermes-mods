@@ -122,7 +122,7 @@ From the companion mods checkout, selecting this isolated core explicitly:
 
 ```sh
 PYTEST_ADDOPTS='-k session_state_v2' scripts/test-all --exact \
-  -k plugins/session-panel -k plugins/lanes -k plugins/session-repair --hermes-core /path/to/core
+  -k plugins/session-panel -k plugins/lanes --hermes-core /path/to/core
 HERMES_CORE_SOURCE=/path/to/core HERMES_DESKTOP_DIR=/path/to/desktop-deps \
   node --test desktop-plugins/session-panel/test/session-state-v2.test.mjs
 ```

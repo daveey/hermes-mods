@@ -44,8 +44,3 @@ disabled_for_burnin:
   - name: ship-only-guard
     category: guard
     reason: Reactive worker ship-only guard
-
-  # Remaining retired / fork-coupled plugins (1) — kept while referenced by active suites
-  - name: kanban-honest-done
-    category: retired
-    reason: Legacy fork kanban completion gate

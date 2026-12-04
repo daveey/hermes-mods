@@ -99,7 +99,7 @@ def test_without_agent_markers_inbox_families_still_post(env, door, poster):
 def test_kanban_worker_with_human_request_posting_as_cli_gets_derived_ask(env, door):
     plugin, st, _, mp = env
     mp.setenv(*KANBAN_ENV)
-    mp.setattr(st, "card_human_request", lambda tid: ASK)
+    mp.setattr(st, "_aurora_card_human_request", lambda tid: ASK)
     assert post(door, plugin, "Needs David", "cli", ask=ASK)
     assert len(st.Inbox().list()) == 1
 

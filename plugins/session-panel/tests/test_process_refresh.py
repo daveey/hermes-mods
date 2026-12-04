@@ -24,32 +24,6 @@ def setup():
     return f, r, clock, calls
 
 
-def test_runtime_capture_does_not_certify_the_sidebar_pre_birth_cache(monkeypatch):
-    import pytest
-    import time
-    from test_inputs import inputs
-    producer = pytest.importorskip('hermes_cli.process_session_activity')
-    observations = pytest.importorskip('hermes_cli.kanban_execution_observations')
-    monkeypatch.setattr(observations, 'local_scope', lambda: ('edge', 'default'))
-    monkeypatch.setattr(producer, '_cache', (time.monotonic() + 100, {}))
-    monkeypatch.setattr(producer, '_details', {})
-    monkeypatch.setattr(producer, '_evidence', {})
-    calls = []
-    def capture():
-        calls.append('kernel probe')
-        producer._details = {'proc_birth': {'id': 'proc_birth', 'command': 'sleep 600'}}
-        producer._evidence = {'proc_birth': {
-            'id': 'proc_birth', 'pid': 12345, 'host_start_time': 999,
-            'pid_scope': 'host', 'profile': 'default', 'source': 'process.registry',
-            'observed_at': time.time(), 'owners': frozenset(['S1'])}}
-        return {'S1': frozenset(['proc_birth'])}
-    monkeypatch.setattr(producer, '_collect', capture)
-    rows = inputs.process_inputs('S1', ['S1'], 'default')
-    assert calls == ['kernel probe']
-    assert rows[0]['title'] == 'sleep 600'
-    assert rows[0]['execution_observations'][0]['state'] == 'running'
-
-
 def test_live_process_renews_from_probe_and_stable_stamps_do_not_skip_it():
     f, r, clock, calls = setup()
     assert f.refresh_decisions() == 1

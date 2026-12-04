@@ -67,7 +67,7 @@ def test_readonly_source_wal_fallback_and_missing_file(tmp_path, monkeypatch):
             c.execute('DELETE FROM marker')
     finally:
         c.close()
-    assert attempts == [path.as_uri() + '?mode=ro', path.as_uri() + '?mode=rw']
+    assert attempts == [path.resolve().as_uri() + '?mode=ro', path.resolve().as_uri() + '?mode=rw']
     missing = tmp_path / 'missing.sqlite'
     with pytest.raises(sqlite3.OperationalError):
         migrate_history._ro_connect(missing)

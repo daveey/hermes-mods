@@ -15,7 +15,27 @@ const MARK = 'data-hdd-hidden'
 const RULE_SELECTOR = 'span.h-px.min-w-4.flex-1[aria-hidden="true"]'
 const KEEP = new Set(['working', 'done'])
 
-function scan(root = document) {
+const SIDEBAR_SELECTOR = 'aside, nav, [data-sidebar], [data-slot="sidebar"], [data-pane="sidebar"]'
+const IGNORE_MUTATION_SELECTOR = '[data-slot="chat-panel"], [data-chat-messages], pre, code'
+
+function findSidebarRoot() {
+  const firstRule = document.querySelector(RULE_SELECTOR)
+  if (firstRule) {
+    const container = firstRule.closest(SIDEBAR_SELECTOR)
+    if (container) return container
+  }
+  return document.querySelector(SIDEBAR_SELECTOR)
+}
+
+function isIrrelevantMutation(rec) {
+  if (!rec) return false
+  if (rec.type === 'childList' && !rec.addedNodes?.length && !rec.removedNodes?.length) return true
+  const t = rec.target
+  if (t && typeof t.closest === 'function' && t.closest(IGNORE_MUTATION_SELECTOR)) return true
+  return false
+}
+
+function scan(root = findSidebarRoot() || document) {
   for (const rule of root.querySelectorAll(RULE_SELECTOR)) {
     const divider = rule.closest('div.select-none')
     if (!divider) continue
@@ -49,18 +69,37 @@ export default {
   register(ctx) {
     if (typeof document === 'undefined' || typeof MutationObserver === 'undefined') return
     let raf = 0
-    const schedule = () => {
+    let observedRoot = null
+    let observer = null
+    const attach = () => {
+      if (!observer) return
+      const sidebar = findSidebarRoot()
+      const target = sidebar || document.body
+      if (!target || (observedRoot === target && (sidebar || !observedRoot))) return
+      observer.disconnect()
+      observedRoot = target
+      // Scope full subtree observation strictly to the sidebar container; only watch direct children of body until sidebar mounts.
+      observer.observe(target, sidebar ? { childList: true, subtree: true } : { childList: true, subtree: false })
+    }
+    const schedule = records => {
+      if (Array.isArray(records) && records.length > 0 && records.every(isIrrelevantMutation)) return
+      attach()
       if (raf) return
       raf = requestAnimationFrame(() => {
         raf = 0
-        scan()
+        const sidebar = findSidebarRoot()
+        if (sidebar) scan(sidebar)
+        else scan()
+        attach()
       })
     }
-    const observer = new MutationObserver(schedule)
-    observer.observe(document.body, { childList: true, subtree: true, characterData: true })
+    observer = new MutationObserver(schedule)
+    attach()
     scan()
     ctx.onDispose?.(() => {
       observer.disconnect()
+      observer = null
+      observedRoot = null
       if (raf) cancelAnimationFrame(raf)
       unhideAll()
     })

@@ -103,18 +103,18 @@ class CPConnection:
         if self.closed:
             raise sqlite3.ProgrammingError('connection is closed')
         cp = _aurora_cp()
-        if cp['is_real_urlopen'](urllib.request.urlopen):
-            refusal = cp['live_cp_refusal_message'](self.url)
-            if refusal:
-                raise sqlite3.OperationalError(refusal)
-        headers = {'Content-Type': 'application/json', 'Accept': 'application/json'}
-        if self.token:
-            headers['Authorization'] = 'Bearer ' + self.token
-        req = urllib.request.Request(self.url + '/v1/stores/pg-schema/merge_queues/' + suffix,
-                                     data=json.dumps(body).encode(), headers=headers, method='POST')
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout) as response:
-                return json.loads(response.read())
+            return cp['request_json'](
+                self.url,
+                self.token,
+                'POST',
+                '/v1/stores/pg-schema/merge_queues/' + suffix,
+                body=body,
+                timeout=self.timeout,
+                urlopen_fn=urllib.request.urlopen,
+            )
+        except RuntimeError as exc:
+            raise sqlite3.OperationalError(str(exc)) from None
         except urllib.error.HTTPError as exc:
             # Do not include arbitrary server response bodies (or credentials) in errors.
             cls = sqlite3.IntegrityError if exc.code == 409 else sqlite3.OperationalError

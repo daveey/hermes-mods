@@ -1401,33 +1401,25 @@ class AuroraAsksClient:
         body: Optional[Mapping[str, Any]] = None,
     ) -> Any:
         guard = _aurora_guard()
-        if guard['is_real_urlopen'](urllib.request.urlopen):
-            refusal = guard['live_cp_refusal_message'](self.base_url)
-            if refusal:
-                raise AuroraAsksError(None, refusal)
-        url = f'{self.base_url}{path}'
+        params = None
         if query:
             params = {
                 k: str(v).lower() if isinstance(v, bool) else str(v)
                 for k, v in query.items()
                 if v is not None
             }
-            if params:
-                url = f'{url}?{urllib.parse.urlencode(params)}'
-        headers = {'Accept': 'application/json'}
-        if self.api_token:
-            headers['Authorization'] = f'Bearer {self.api_token}'
-        data = None
-        if body is not None:
-            data = json.dumps(body, separators=(',', ':')).encode('utf-8')
-            headers['Content-Type'] = 'application/json'
-        req = urllib.request.Request(url, data=data, headers=headers, method=method.upper())
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout_s) as resp:
-                raw = resp.read()
-                if not raw:
-                    return {}
-                return json.loads(raw.decode('utf-8'))
+            return guard['request_json'](
+                self.base_url,
+                self.api_token or '',
+                method.upper(),
+                path,
+                params=params,
+                body=body,
+                timeout=self.timeout_s,
+                allow_list=True,
+                urlopen_fn=urllib.request.urlopen,
+            )
         except urllib.error.HTTPError as exc:
             detail: Any = None
             raw_err = b''
@@ -1441,6 +1433,8 @@ class AuroraAsksClient:
             if isinstance(detail, dict) and detail.get('detail'):
                 msg = f'{msg}: {detail["detail"]}'
             raise AuroraAsksError(exc.code, msg, detail=detail) from exc
+        except RuntimeError as exc:
+            raise AuroraAsksError(None, str(exc)) from exc
         except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
             raise AuroraAsksError(None, f'Aurora CP {method.upper()} {path} failed: {exc}') from exc
 
@@ -2058,3 +2052,70 @@ def open_working_session(
         cwd=cwd,
         actor=actor,
     )
+
+
+def submit_decide(
+    *,
+    session_id: str = '',
+    ask_id: Optional[str] = None,
+    card_id: Optional[str] = None,
+    choice_id: Optional[str] = None,
+    choice_action: Optional[str] = None,
+    answer_text: Optional[str] = None,
+    idempotency_key: Optional[str] = None,
+    actor: str = 'human:desktop',
+    env: Optional[Mapping[str, str]] = None,
+    home: Optional[Path] = None,
+) -> dict[str, Any]:
+    """Shared /decide submission and response-envelope builder for session-panel and inbox."""
+    res = decide(
+        session_id=session_id,
+        ask_id=ask_id,
+        card_id=card_id,
+        choice_id=choice_id,
+        choice_action=choice_action,
+        answer_text=answer_text,
+        idempotency_key=idempotency_key,
+        actor=actor,
+        env=env,
+        home=home,
+    )
+    norm_ask_id, norm_card_id = normalize_decide_ids(ask_id, card_id)
+    return {
+        'ok': True,
+        'state': 'delivered',
+        'ask_id': norm_ask_id,
+        'card_id': norm_card_id,
+        'session': session_id,
+        'idempotency_key': idempotency_key,
+        'result': res,
+    }
+
+
+def submit_card_action(
+    *,
+    card_id: str,
+    action: str,
+    session_id: Optional[str] = None,
+    note: Optional[str] = None,
+    actor: str = 'human:desktop',
+    env: Optional[Mapping[str, str]] = None,
+    home: Optional[Path] = None,
+) -> dict[str, Any]:
+    """Shared /card-action submission and response-envelope builder for session-panel and inbox."""
+    res = card_action(
+        card_id=card_id,
+        action=action,
+        session_id=session_id,
+        note=note,
+        actor=actor,
+        env=env,
+        home=home,
+    )
+    return {
+        'ok': True,
+        'action': action,
+        'card_id': card_id,
+        'session': session_id,
+        'result': res,
+    }

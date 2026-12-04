@@ -31,10 +31,12 @@ def test_core_readers_linked_and_done_fallback_include_running_todo_triage(monke
 
     reader = object.__new__(mod.CoreReaders)
     seen = []
-    reader._explicit_home = lambda: Path("/tmp")
+    reader.boards = lambda: []
+    reader._aurora_primary = lambda: False
+    reader._aurora_kanban_active = lambda: False
     reader._session_tasks = lambda ids, statuses: (seen.append(tuple(statuses)), [])[1]
     reader._with_run_stats = lambda tasks: tasks
-    reader._origin_rows = lambda: []
+    monkeypatch.setattr(reader, 'require_scope', lambda _scope: None, raising=False)
     monkeypatch.setattr(mod, "_calm", lambda x: x)
     feed = MagicMock()
     feed.with_terminal_history.side_effect = lambda tasks, history, ids: tasks

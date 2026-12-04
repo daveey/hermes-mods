@@ -13,9 +13,8 @@ metadata:
 # Ambitious requests: Altitude, Depth, Range
 
 Source: Felix Rieseberg, "How to be more ambitious: A tutorial for humans with models"
-(felixrieseberg.com/how-to-be-more-ambitious-a-tutorial-for-humans-with-models). The `prompt-coach`
-plugin applies the same lenses automatically after each send. Use this skill when the user asks to
-"make this more ambitious", "improve my request", or wants the weekly prompt-coach digest explained.
+(felixrieseberg.com/how-to-be-more-ambitious-a-tutorial-for-humans-with-models). Use this skill when the user asks to
+"make this more ambitious", "improve my request", or wants help raising the altitude, depth, or range of a prompt.
 
 ## The lenses (pick the ONE with most upside)
 

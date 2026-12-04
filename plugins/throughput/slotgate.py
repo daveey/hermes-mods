@@ -52,14 +52,8 @@ def estimate_path(root: Path) -> Path:
 
 
 def active_runs() -> Optional[int]:
-    """This machine's running card count, as core's dispatcher counts it; None outside a Hermes runtime or on a
-    failed read."""
-    try:
-        from hermes_cli.machine_metrics import active_card_runs
-        value = active_card_runs()
-    except Exception:
-        return None
-    return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else None
+    """Deprecated SQLite dispatcher hook; returns None now that throughput runs standalone/Aurora."""
+    return None
 
 
 def window_totals(series_db: Path, me: str, now: float) -> Optional[tuple[float, float, float]]:

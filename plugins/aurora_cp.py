@@ -480,9 +480,11 @@ def request_json(
     params: Optional[dict[str, Any]] = None,
     body: Any = None,
     timeout: float = 5.0,
-) -> dict[str, Any]:
+    allow_list: bool = False,
+    urlopen_fn: Any = None,
+) -> Any:
     """Perform an authenticated JSON HTTP request against the Aurora Control Plane."""
-    opener = urlopen if not is_real_urlopen(urlopen) else urllib.request.urlopen
+    opener = urlopen_fn if urlopen_fn is not None else (urlopen if not is_real_urlopen(urlopen) else urllib.request.urlopen)
     if is_real_urlopen(opener):
         refusal = live_cp_refusal_message(base_url)
         if refusal:
@@ -528,6 +530,8 @@ def request_json(
                         _ETAG_CACHE.move_to_end(etag_key)
                         while len(_ETAG_CACHE) > _ETAG_CACHE_MAX:
                             _ETAG_CACHE.popitem(last=False)
+            if allow_list and isinstance(data, list):
+                return data
             return data if isinstance(data, dict) else {}
     except HTTPError as exc:
         if exc.code == 304 and cached_data is not None:
@@ -645,3 +649,34 @@ def session_messages(
         timeout=timeout,
     )
     return [m for m in (resp.get("messages") or []) if isinstance(m, dict)]
+
+
+def create_card(
+    base_url: str,
+    token: str,
+    payload: Mapping[str, Any],
+    *,
+    timeout: float = 10.0,
+) -> dict[str, Any]:
+    """Create (or return idempotent existing) card via ``POST /v1/cards``."""
+    return request_json(base_url, token, "POST", "/v1/cards", body=dict(payload), timeout=timeout)
+
+
+def add_card_comment(
+    base_url: str,
+    token: str,
+    card_id: str,
+    body: str,
+    *,
+    author: str = "inbox",
+    timeout: float = 10.0,
+) -> dict[str, Any]:
+    """Append a comment to a card via ``POST /v1/cards/<id>/comments``."""
+    return request_json(
+        base_url,
+        token,
+        "POST",
+        f"/v1/cards/{card_id}/comments",
+        body={"body": body, "author": author},
+        timeout=timeout,
+    )

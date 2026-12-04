@@ -29,12 +29,7 @@ not every board. **"What do you need me to do?" is wider**, and so is any "nothi
 as the close of a Kanban notice reply. He reads both against the Desktop "For you" panel, which lists every
 human-blocked or gave-up card on the gateway, not only the thread you were just discussing. The ask-gate's
 "Cards linked to this chat" list is not that set: it omits asks on cards this chat never created. Before any
-such line, sweep each board for `blocked` (`needs_input`/`capability`) and `gave_up` cards (`sqlite3 -readonly
-<board> "select id,status,title from tasks where status not in ('done','archived') and coalesce(human_request,'')<>''"`:
-the sidebar's "Asks outside chats" includes `triage` cards with a stamped ask, which `status='blocked'` misses), plus
-`hermes kanban list` for `gave_up`) and clear them. If a genuine ask remains, leave the line out rather than
-restate the ask; the panel already shows it. He calls an answer of "nothing" given while that panel still
-shows asks a lie.
+such line, query Aurora Control Plane (`GET $HERMES_AURORA_CP_URL/v1/asks` and `GET $HERMES_AURORA_CP_URL/v1/cards?status=blocked&limit=200` / `gave_up`) or run `hermes kanban list --status blocked` / `--status gave_up`, and clear them. On legacy SQLite-only hosts without Aurora, sweep each board for `blocked` (`needs_input`/`capability`) and `gave_up` cards (`sqlite3 -readonly <board> ...`). If a genuine ask remains, leave the line out rather than restate the ask; the panel already shows it. He calls an answer of "nothing" given while that panel still shows asks a lie.
 
 ## Zero open asks is not a healthy board (Aurora)
 
@@ -58,7 +53,7 @@ The card set for the session-scoped question: Find them from this session's own 
 task strip, then `kanban_show` each and report the blocked ones. For a session he links (`@session:<profile>/<id>`),
 query each board: `select id,status,block_kind,title from tasks where status not in ('done','archived') and
 (session_id='<id>' or id in (select task_id from task_chat_links where chat_session='<id>' and coalesce(released,0)=0))`.
-The system `sqlite3` is refused on live boards (SQLite live guard): run these queries as a small script under `~/.hermes/bin/hermes-core-python` with `sqlite3.connect('file:<abs path>?mode=ro', uri=True)`; its `-m sqlite3` form does not take a `file:` URI. The main board is `~/.hermes/kanban.db`; `kanban/kanban.db` has no `tasks` table. Cards and parents owned by other gateways exist only in `~/.hermes/kanban/sync-shadow/*.db`: union those with the main board before walking a chain, or remote parents read as missing.
+With Aurora active, `GET $HERMES_AURORA_CP_URL/v1/cards/<id>` and `GET $HERMES_AURORA_CP_URL/v1/cards?status=ready,running,blocked,scheduled` return every gateway's cards and dependencies directly (no `kanban.db` or `sync-shadow` needed). On legacy SQLite-only hosts, the system `sqlite3` is refused on live boards: run queries via `~/.hermes/bin/hermes-core-python` with `sqlite3.connect('file:<abs path>?mode=ro', uri=True)`.
 "Nothing running, all waiting" means: walk each card's open parents and its scheduled `wake_check` target down to
 the leaf that nothing will move (a decision card, a `ready` card whose events are only `skipped_nonspawnable`,
 a throttled queue, a PR wait whose PR is no longer queued: check its labels/timeline and the waiter's exit,
@@ -83,11 +78,7 @@ and read `core_update_drain_hold`, `at_capacity` and `skipped_ineligible` reason
 `waiting_for_worker_capacity`). Reach an EC2 worker that has no ssh/tailnet name via hub instance-role SSM:
 `aws --region us-west-2 ec2 describe-instances` filtered on tag `Name=hermes-worker-N`, then `ssm send-command`
 (`AWS-RunShellScript`) with a base64'd script run as `sudo -iu ubuntu bash`, so `hermes` and `~/.hermes` resolve.
-A card pinned `machine:worker-N` that sits `ready` with no worker: on that worker, `hermes kanban show <id>` prints
-"not imported here; last pickup skip: <reason>" (`hold`, `budget_exhausted`). For `hold`, read the Board registry
-(`python3 -c "from hermes_cli import kanban_worker_node as w; print(w.registry()['machines']['worker-N'])"` from
-`~/.hermes/hermes-agent`): `hold_reason` names the owner card and its release deadline (often a core-rollout
-drain). Don't move a card whose worktree lives on that worker; report the hold's owner and release time instead.
+A card pinned `machine:worker-N` that sits `ready` with no worker: inspect `GET $HERMES_AURORA_CP_URL/v1/workers` (or `/api/plugins/runners/v1/fleet` on the dashboard) and `GET $HERMES_AURORA_CP_URL/v1/cards/<id>` to see worker health, `hold_reason`, or lease history. Don't move a card whose worktree lives on that worker; report the hold's owner and release time instead.
 The fleet panel's header "waiting" counts unleased `ready` cards whose assignee is a dispatchable profile. Each machine
 row splits them into the cards it can take and those it can't (labels, pins), so read the row, not the header, to see
 whether that machine has real demand. Verify it live by fetching `/api/plugins/runners/v1/fleet` on the dashboard port
@@ -106,7 +97,7 @@ recovery must not create competing implementations. Also report two states that 
 "It shows waiting but isn't waiting on anything": he is reading the session panel's per-card row, not the sidebar's "Waiting on N cards" badge, so never answer "that's by design, the chat waits on its card". A card whose board status is `running` but whose `kanban_show` `execution_observations` say `state: unknown` (`adapter_error`, `missing_qualified_identity`) is drawn under Waiting with "evidence unknown": that is a display defect in the observation reader, not a wait. Say the card is running and the panel is wrong, then search open cards on every board for the panel's own wording (`title||body like '%evidence unknown%'` / the `unknown_reason`) before diagnosing further: the symptom hits every card on that board at once, so another chat has usually filed the owner card already. Comment this card on it as a second live case instead of starting a second fix.
 "Waiting on parent" with no parent shown running or blocked: walk the session's `todo` cards' open-parent chains (across sync-shadow) to the leaf. It is usually a `triage` card whose latest relevant event is `contained` (`kanban_contain` by a review/authority card): containment is never dispatched and never counts as blocked, so the panel lists it as "other" and every descendant reads "on parent". For each, read the contained event's `policy.authority.task_id` and its status, then search open cards for an owner of the release; a contained card whose authority is done/archived with no owner sits forever. If the leaf is not linked to this session at all, the chat adopted a child without its parents.
 The pink "Blocked upstream" section ("waiting on blocked parent t_x (blocked|triage)") paints the row red and names only the parent's status, not its reason, and its "nothing needed from you" header ignores asks on parents another chat owns. Answer with each parent's own reason: its `human_request`, its `spend_budget_triaged` comment or its `contained` event. Re-test that reason live before relaying it (a "put the checkout back on main" ask is disproved by `hub-worker-exec <w> -- 'git -C ~/.hermes/hermes-agent rev-parse --abbrev-ref HEAD'`). If it is stale, comment the evidence and unblock the parent yourself.
-"Nothing is blocked" is only half an answer when he can see red: in the same reply, name what paints it. The session row's stripe logs every change with its reasons in `~/.hermes/logs/desktop-stripe.jsonl` (`grep <session_id>`; e.g. `outcome:decision` = an open approval tile, `kanban-blocked:N`, `stalled`, `review:<pr>`). For the server's counts on that row, run `annotate_kanban_activity([{"id": "<session>"}])` from `hermes_cli.kanban_session_activity` (under `hermes-core-python`). `todo` cards waiting on a parent show up as `kanban_parked`, not blocked. A "Question" tile he already answered that reads "Decision recorded; delivery unconfirmed" is not a blocked card: it stays red until the owning chat returns an `action_request` receipt, which a chat stuck in a long tool call can't do. Say his answer is saved and nothing is left for him. Desktop UI strings may exist only in the newer Mac build: grep `apps/desktop/src` once, never whole `~/code` trees (minutes, and an update pause interrupts it). The status-bar task pill counts the whole board, so its red can come from other chats' asks. If none of these explains the red, ask him for the hover text.
+"Nothing is blocked" is only half an answer when he can see red: in the same reply, name what paints it. Check `GET $HERMES_AURORA_CP_URL/v1/asks` and the session row's stripe reasons in `~/.hermes/logs/desktop-stripe.jsonl` (`grep <session_id>`; e.g. `outcome:decision` = an open approval tile, `kanban-blocked:N`, `stalled`, `review:<pr>`), or `hermes sessions outcome <session> --json`. `todo` cards waiting on a parent show up as `kanban_parked`, not blocked. A "Question" tile he already answered that reads "Decision recorded; delivery unconfirmed" is not a blocked card: it stays red until the owning chat returns an `action_request` receipt, which a chat stuck in a long tool call can't do. Say his answer is saved and nothing is left for him. Desktop UI strings may exist only in the newer Mac build: grep `apps/desktop/src` once, never whole `~/code` trees (minutes, and an update pause interrupts it). The status-bar task pill counts the whole board, so its red can come from other chats' asks. If none of these explains the red, ask him for the hover text.
 
 Before presenting an unblock request:
 1. Read the latest task events; delayed crash notices do not establish current state. Distinguish worker failure from an explicit human ask—never substitute the task body's opening sentence.
@@ -219,18 +210,7 @@ uv run --with pytest python -m pytest -q -p no:cacheprovider skills/devops/kanba
   it `-readonly` with a busy timeout.
 - Inside a Kanban worker the `hermes kanban` CLI refuses mutations, so auto-unblock only works from cron or
   a normal session; run on-demand with `--no-unblock` there.
-- **Your own reply text can become an ask.** On Desktop, the user-steps output transform publishes any reply
-  sentence that tells the user to do or decide something as a "For you" prompt.
-  - Keep agent-owned work and already-answered steps out of closing action lists: prose reminders can create duplicate asks even when the card's human request is cleared.
-  - A `::user-step` directive holds only the one action he must take, never agent progress, a queued card's plan
-    or background facts about other cards: it renders as a For you ask with an answer box. Say those in plain prose
-    and that nothing needs him. Never reuse an open request's `us_…` id for other text: that id is the request's
-    alias, so an answer there lands on that request.
-  - State settled facts as statements. Put a genuine decision in one `action_request`; when one is already
-    open, don't restate it at all: the For you panel already shows it. Even a neutral closing list ("You still
-    have two decisions in For you: …") or a "Your choices: Yes / Change / No" block gets published as a duplicate.
-  - `session_outcome {kind: decide}` publishes its own For you tile. Don't also file an `action_request` for the same ask (that makes two tiles); pick one. Compute any count you put in the ask with code first: a miscounted tile can't be edited, only duplicated.
-  - After each reply, check the hook's open-request list for an auto-filed duplicate or stale prompt and
-    remove it with `action_request {"withdraw": {"requestId", "reason"}}` (alone, no `request`). It needs the full UUID: the hook's 8-char prefix returns 404, so grep the saved hook output file for `"requestId": "<prefix>`. Readback
-    shows `state: withdrawn`. To correct one that is still needed, re-send it with its `requestId` and
-    `expectedRevision` = current revision.
+- **Do not create duplicate For-you asks in prose.** Put a genuine decision in one `action_request` or `session_outcome(kind=decide)` (pick one, never both for the same ask); when one is already open, don't restate it or open a second tile—the For-you panel already shows it.
+  - Keep agent-owned work and already-answered steps out of closing action lists.
+  - State settled facts as statements. Compute any count you put in the ask with code first: a miscounted tile can't be edited, only withdrawn/re-sent.
+  - After each reply, check `/v1/asks` or open requests for a duplicate or stale prompt and remove it with `action_request {"withdraw": {"requestId", "reason"}}` (alone, no `request`). It needs the full UUID (not an 8-char prefix). Readback shows `state: withdrawn`. To correct one that is still needed, re-send it with its `requestId` and `expectedRevision` = current revision.

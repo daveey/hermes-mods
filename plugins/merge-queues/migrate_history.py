@@ -50,23 +50,29 @@ def transfer(source, target, *, commit=False, verify=False):
         source.rollback()
 
 
+def _load_sqlite_ro():
+    import importlib.util
+    import sys
+    import uuid
+    path = Path(__file__).resolve().parents[1] / "sqlite_ro.py"
+    name = f"_hermes_helper_sqlite_ro_{uuid.uuid4().hex}"
+    spec = importlib.util.spec_from_file_location(name, path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod
+    try:
+        spec.loader.exec_module(mod)
+    finally:
+        sys.modules.pop(name, None)
+    return mod.ro_connect
+
+
+_sqlite_ro_connect = _load_sqlite_ro()
+
+
 def _ro_connect(path):
-    """Read an existing WAL database even when SQLite needs to recreate sidecars."""
-    uri = Path(path).resolve().as_uri()
-    conn = None
-    try:
-        conn = sqlite3.connect(uri + '?mode=ro', uri=True)
-        conn.execute('SELECT 1 FROM sqlite_master LIMIT 1')
-    except sqlite3.OperationalError:
-        if conn is not None:
-            conn.close()
-        conn = sqlite3.connect(uri + '?mode=rw', uri=True)  # never create a missing file
-    try:
-        conn.execute('PRAGMA query_only=ON')
-        return conn
-    except Exception:
-        conn.close()
-        raise
+    """Read an existing WAL database via shared ``plugins/sqlite_ro.py``."""
+    return _sqlite_ro_connect(path, connect_fn=sqlite3.connect)
 
 
 def main():

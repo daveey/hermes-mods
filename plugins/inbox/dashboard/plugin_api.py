@@ -612,10 +612,24 @@ async def decide(payload: Dict[str, Any] = Body(...), profile: Optional[str] = N
     def _submit():
         home = inbox.home
         try:
-            res = aa.decide(
+            submit_fn = getattr(aa, "submit_decide", None)
+            if callable(submit_fn):
+                return submit_fn(
+                    session_id=session,
+                    ask_id=ask_id,
+                    card_id=card_id,
+                    choice_id=choice_id,
+                    choice_action=choice_action,
+                    answer_text=answer_text,
+                    idempotency_key=idempotency_key,
+                    actor="human:desktop",
+                    home=home,
+                )
+            norm_ask_id, norm_card_id = aa.normalize_decide_ids(ask_id, card_id)
+            return aa.decide(
                 session_id=session,
-                ask_id=ask_id,
-                card_id=card_id,
+                ask_id=norm_ask_id,
+                card_id=norm_card_id,
                 choice_id=choice_id,
                 choice_action=choice_action,
                 answer_text=answer_text,
@@ -626,16 +640,6 @@ async def decide(payload: Dict[str, Any] = Body(...), profile: Optional[str] = N
         except aa.AuroraAsksError as exc:
             code = exc.status if (exc.status is not None and 400 <= exc.status < 500) else 502
             raise HTTPException(status_code=code, detail=str(exc)) from exc
-        norm_ask_id, norm_card_id = aa.normalize_decide_ids(ask_id, card_id)
-        return {
-            "ok": True,
-            "state": "delivered",
-            "ask_id": norm_ask_id,
-            "card_id": norm_card_id,
-            "session": session,
-            "idempotency_key": idempotency_key,
-            "result": res,
-        }
 
     try:
         return await asyncio.to_thread(_submit)
@@ -662,7 +666,17 @@ async def card_action(payload: Dict[str, Any] = Body(...), profile: Optional[str
     def _submit():
         home = inbox.home
         try:
-            res = aa.card_action(
+            submit_fn = getattr(aa, "submit_card_action", None)
+            if callable(submit_fn):
+                return submit_fn(
+                    card_id=card_id,
+                    action=act,
+                    session_id=session,
+                    note=note,
+                    actor="human:desktop",
+                    home=home,
+                )
+            return aa.card_action(
                 card_id=card_id,
                 action=act,
                 session_id=session,
@@ -673,13 +687,6 @@ async def card_action(payload: Dict[str, Any] = Body(...), profile: Optional[str
         except aa.AuroraAsksError as exc:
             code = exc.status if (exc.status is not None and 400 <= exc.status < 500) else 502
             raise HTTPException(status_code=code, detail=str(exc)) from exc
-        return {
-            "ok": True,
-            "action": act,
-            "card_id": card_id,
-            "session": session,
-            "result": res,
-        }
 
     try:
         return await asyncio.to_thread(_submit)

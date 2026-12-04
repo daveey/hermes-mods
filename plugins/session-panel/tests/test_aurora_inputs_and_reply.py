@@ -43,8 +43,6 @@ def test_inputs_read_uses_aurora_session_outcomes_when_state_db_conn_is_none(tmp
     inputs = _load("_sp_test_inputs_aurora", "inputs.py")
 
     class FakeReader:
-        home_context = None
-
         def state_db(self):
             return tmp_path / "state.db"
 
@@ -119,20 +117,6 @@ def test_aurora_membership_stamp_moves_when_parent_changes(tmp_path, monkeypatch
     after = r.panel_stamps(["s1"])["s1"]
     assert after[2] == "parent-b" and after != before
     assert r.panel_stamp("s1") == after
-
-
-def test_explicit_home_refuses_outside_store(tmp_path):
-    api = _load("_sp_test_explicit_bridge", "dashboard/plugin_api.py")
-    home = tmp_path / "explicit"
-    home.mkdir()
-    reader = api.CoreReaders.__new__(api.CoreReaders)
-    reader.home_context = types.SimpleNamespace(home=home)
-    reader._local = threading.local()
-    reader._unavailable_lock = threading.Lock()
-    reader._unavailable_hits = set()
-    assert reader.conn(home / "state.db") is None
-    with pytest.raises(Exception, match="outside_home_store"):
-        reader.conn(tmp_path / "outside" / "state.db")
 
 
 def test_aurora_read_failure_is_not_cached_as_session_deletion(tmp_path, monkeypatch):
@@ -226,8 +210,6 @@ def test_inputs_read_batches_subagent_titles_and_isolates_fallback_errors(tmp_pa
     monkeypatch.setattr(parent, 'aurora_sessions', fake_as, raising=False)
 
     class FakeReader:
-        home_context = None
-
         def state_db(self):
             return tmp_path / 'state.db'
 
@@ -270,7 +252,6 @@ def test_aurora_primary_lineage_core_lineages_and_runtime_inputs(tmp_path, monke
     rows['root'] = {'id': 'root', 'parent_session_id': None, 'outcome': {'kind': 'done'}, '_lineage_ids': ['root', 's1']}
     rows['s1'] = {'id': 's1', 'parent_session_id': 'root', 'outcome': {'kind': 'waiting'}, '_lineage_ids': ['root', 's1']}
     r._local = threading.local()
-    r.home_context = None
     r.require_scope = lambda _name: None
 
     # No SessionDB or state.db should ever be imported/opened under Aurora primary.
@@ -298,7 +279,6 @@ def test_aurora_primary_lineage_core_lineages_and_runtime_inputs(tmp_path, monke
 def test_aurora_primary_session_tasks_card_fail_closed_and_done_skips_run_stats(tmp_path, monkeypatch):
     api, r, rows, calls = _fake_aurora_readers(tmp_path, monkeypatch)
     r._local = threading.local()
-    r.home_context = None
     monkeypatch.setenv('HERMES_AURORA_PRIMARY', '1')
     monkeypatch.setitem(sys.modules, 'hermes_cli.aurora_kanban', None)
 

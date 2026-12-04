@@ -41,7 +41,7 @@ def env(tmp_path, monkeypatch):
                      task_creator=lambda **kw: cards.append(kw) or "t_owner")
     monkeypatch.setenv("HERMES_KANBAN_TASK", "t_worker")
     hr = {"value": HR}
-    monkeypatch.setattr(st, "card_human_request", lambda task_id: hr["value"])
+    monkeypatch.setattr(st, "_aurora_card_human_request", lambda task_id: hr["value"])
     yield st, inbox, db, clock, cards, hr
     db.close()
 

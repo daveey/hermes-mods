@@ -31,12 +31,7 @@ Never wait on a worker inside a turn and never predict its result. For a user-re
 
 ## What to read on each sweep
 
-1. **Sessions:** `hermes sessions outcome-audit --json` first (see Classify), then `hermes sessions list --limit 60` (add `--workspace <repo>` to narrow). For
-   detail, query `~/.hermes/state.db` with `~/.hermes/bin/hermes-core-python -m sqlite3 ~/.hermes/state.db "<select>"`
-   (the system `sqlite3` is refused on live DBs, WAL-reset bug): `sessions` has `title`,
-   `source`, `parent_session_id`, `last_activity_at`, `last_activity_description`, `ended_at`,
-   `end_reason`, `archived`, `pinned`, `hidden`. Use `session_search` to read what a session last
-   said.
+1. **Sessions:** `hermes sessions outcome-audit --json` first (see Classify), then `hermes sessions list --limit 60` (add `--workspace <repo>` to narrow) or query Aurora Control Plane (`GET $HERMES_AURORA_CP_URL/v1/sessions` with bearer `$HERMES_AURORA_CP_TOKEN`). On legacy SQLite-only hosts, query `~/.hermes/state.db` via `~/.hermes/bin/hermes-core-python -m sqlite3 ~/.hermes/state.db "<select>"` (system `sqlite3` is refused on live DBs): `sessions` has `title`, `source`, `parent_session_id`, `last_activity_at`, `last_activity_description`, `ended_at`, `end_reason`, `archived`, `pinned`, `hidden`. Use `session_search` to read what a session last said.
 2. **Cards:** `hermes kanban list --status blocked`, `--status running`, `--status ready`,
    `--status review` (and `hermes kanban boards list` for other boards). `hermes kanban show <id>`
    for one card.
@@ -113,11 +108,7 @@ say what's running, never what needs the user.
   still alive`. That's a prompt stranded in an old Desktop `serve` that outlived the update. Re-send the user's
   exact text with `cross_session.send` (it runs, unlike the stranded copy), then check for other chats stranded
   by the same hold. A later replacement of that `serve` replays the marker too, so check for double delivery.
-- "I made a chat about X and can't find it": search user-role `messages` (not titles) in every gateway's
-  `state.db`: hub `~/.hermes/state.db` plus `profiles/*/state.db`, then MacBook and mini via `tailnet_exec`
-  (`mbp`, `mini`), last 2–4 days, archived/hidden included. Drop rows starting with `✔ ⏸ ⏳ ❓ [ #` (notices,
-  compaction replays, card prompts) and dedupe on the first 60 chars, or Kanban traffic floods the output
-  past 50k chars; then regex the topic words (and synonyms: "top bar" → strip/lane/pill/header). Also list
+- "I made a chat about X and can't find it": search Aurora sessions first (`GET $HERMES_AURORA_CP_URL/v1/sessions?limit=200` + `session_search`); on legacy SQLite-only hosts, search user-role `messages` (not titles) in local `state.db` / `profiles/*/state.db`, plus MacBook and mini via `tailnet_exec` (`mbp`, `mini`), last 2–4 days, archived/hidden included. Drop rows starting with `✔ ⏸ ⏳ ❓ [ #` (notices, compaction replays, card prompts) and dedupe on the first 60 chars, or Kanban traffic floods the output past 50k chars; then regex the topic words (and synonyms: "top bar" → strip/lane/pill/header). Also list
   desktop sessions with no user message (a send that never landed). A user's chat can also be an older chat where
   they asked a follow-up, so report near-matches by title. No match on any gateway = the prompt never left the app:
   say so plainly, point at the closest existing chat, and offer the work with a stated default.

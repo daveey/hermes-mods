@@ -175,13 +175,23 @@ def test_aurora_client_is_off_when_the_flag_is_off(monkeypatch):
     assert store._aurora_client() is None
 
 
-def test_import_error_when_aurora_disabled_keeps_legacy_sqlite_compatibility(monkeypatch):
+def test_aurora_client_uses_aurora_cp_when_aurora_kanban_module_absent(tmp_path, monkeypatch):
     local = _install_legacy_sqlite_trap(monkeypatch)
     _block_aurora_adapter_import(monkeypatch)
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     monkeypatch.delenv("HERMES_AURORA_KANBAN", raising=False)
-    monkeypatch.delenv("HERMES_AURORA_PRIMARY", raising=False)
-    assert make(idempotency_key="k1") == "t_local"
-    assert [k for k, _ in local] == ["connect_closing", "create_task"]
+    monkeypatch.setenv("HERMES_AURORA_PRIMARY", "1")
+    monkeypatch.setenv("HERMES_CP_API_TOKEN", "tok-fixture")
+    monkeypatch.setenv("HERMES_CONTROL_PLANE_URL", "http://127.0.0.1:9999")
+    captured = []
+    cp = store._aurora_guard()
+    monkeypatch.setitem(cp, "create_card", lambda base, tok, payload, timeout=10.0: (
+        captured.append((base, tok, payload)) or {"created": True, "card": {"id": "t_cp123"}}
+    ))
+    tid = make(title="Fix it", body="why", idempotency_key="k1")
+    assert tid == "t_cp123"
+    assert len(captured) == 1 and captured[0][0] == "http://127.0.0.1:9999" and captured[0][1] == "tok-fixture"
+    assert local == []
 
 
 @pytest.mark.parametrize(
@@ -192,14 +202,14 @@ def test_import_error_when_aurora_disabled_keeps_legacy_sqlite_compatibility(mon
         {"HERMES_AURORA_PRIMARY": "1"},
     ],
 )
-def test_import_error_when_aurora_enabled_in_env_fails_closed_without_sqlite(monkeypatch, env_vars):
+def test_missing_aurora_cp_when_aurora_enabled_fails_closed_without_sqlite(monkeypatch, env_vars):
     local = _install_legacy_sqlite_trap(monkeypatch)
-    _block_aurora_adapter_import(monkeypatch)
     monkeypatch.delenv("HERMES_AURORA_KANBAN", raising=False)
     monkeypatch.delenv("HERMES_AURORA_PRIMARY", raising=False)
     for k, v in env_vars.items():
         monkeypatch.setenv(k, v)
-    with pytest.raises(store.TaskError, match="aurora_kanban is unavailable"):
+    monkeypatch.setattr(store, "_aurora_guard", lambda: None)
+    with pytest.raises(store.TaskError, match="aurora_cp\\.py is unavailable"):
         make(idempotency_key="k1")
     assert local == []
 
@@ -214,21 +224,22 @@ def test_import_error_when_aurora_enabled_in_env_fails_closed_without_sqlite(mon
         (".env", "HERMES_AURORA_PRIMARY=1\n"),
     ],
 )
-def test_import_error_when_aurora_enabled_in_home_env_file_fails_closed(tmp_path, monkeypatch, filename, content):
+def test_aurora_enabled_in_home_env_file_fails_closed_when_cp_unavailable(tmp_path, monkeypatch, filename, content):
     local = _install_legacy_sqlite_trap(monkeypatch)
-    _block_aurora_adapter_import(monkeypatch)
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     monkeypatch.delenv("HERMES_AURORA_KANBAN", raising=False)
     monkeypatch.delenv("HERMES_AURORA_PRIMARY", raising=False)
     (tmp_path / filename).write_text(content, encoding="utf-8")
-    with pytest.raises(store.TaskError, match="aurora_kanban is unavailable"):
+    assert store._aurora_kanban_selected() is True
+    cp = store._aurora_guard()
+    monkeypatch.setitem(cp, "create_card", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("cp down")))
+    with pytest.raises(store.TaskError, match="Aurora card create failed"):
         make(idempotency_key="k1")
     assert local == []
 
 
-def test_import_error_with_explicit_kanban_zero_overrides_primary_or_env_file(tmp_path, monkeypatch):
+def test_explicit_kanban_zero_overrides_primary_or_env_file(tmp_path, monkeypatch):
     local = _install_legacy_sqlite_trap(monkeypatch)
-    _block_aurora_adapter_import(monkeypatch)
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     (tmp_path / "aurora-cp.env").write_text("HERMES_AURORA_PRIMARY=1\nHERMES_CP_API_TOKEN=tok-fixture\n", encoding="utf-8")
     monkeypatch.setenv("HERMES_AURORA_KANBAN", "0")
@@ -237,17 +248,12 @@ def test_import_error_with_explicit_kanban_zero_overrides_primary_or_env_file(tm
     assert [k for k, _ in local] == ["connect_closing", "create_task"]
 
 
-def test_client_constructor_failure_fails_closed_without_sqlite(monkeypatch):
+def test_cp_config_failure_fails_closed_without_sqlite(tmp_path, monkeypatch):
     local = _install_legacy_sqlite_trap(monkeypatch)
-    ak = types.ModuleType("hermes_cli.aurora_kanban")
-    ak.is_enabled = lambda: True
-
-    def broken_client():
-        raise ValueError("bad control-plane url")
-
-    ak.AuroraKanbanClient = broken_client
-    sys.modules["hermes_cli"].aurora_kanban = ak
-    monkeypatch.setitem(sys.modules, "hermes_cli.aurora_kanban", ak)
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setenv("HERMES_AURORA_KANBAN", "1")
+    cp = store._aurora_guard()
+    monkeypatch.setitem(cp, "config", lambda *a, **k: (_ for _ in ()).throw(ValueError("bad control-plane url")))
     with pytest.raises(store.TaskError, match="Aurora Kanban client setup failed"):
         make(idempotency_key="k1")
     assert local == []

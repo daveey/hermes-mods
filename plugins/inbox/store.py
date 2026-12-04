@@ -88,6 +88,20 @@ def _aurora_cp() -> dict[str, Any]:
     return _AURORA_CP_CACHE
 
 
+def _ro_connect_fallback():
+    return _load_helper_vars(str(Path(__file__).resolve().parents[1] / "sqlite_ro.py"))["ro_connect"]
+
+
+_SQLITE_RO_CACHE = None
+
+
+def _sqlite_ro(path: Path, timeout: float = 2):
+    global _SQLITE_RO_CACHE
+    if _SQLITE_RO_CACHE is None:
+        _SQLITE_RO_CACHE = _ro_connect_fallback()
+    return _SQLITE_RO_CACHE(path, timeout=timeout, connect_fn=sqlite3.connect)
+
+
 def is_aurora_primary(home: Optional[Path] = None) -> bool:
     """Return True when sessions for *home* live in Aurora rather than local ``state.db``."""
     return bool(
@@ -203,49 +217,28 @@ _SOCIAL_AUTOMATION_TITLE_RE = re.compile(
 _SOCIAL_MAX_IDLE_SECONDS = 14 * 86400
 
 
-def _ro_connect(path: Path, timeout: float = 5):
-    """Read-only open of a live WAL db. mode=ro fails (Apple SQLite) once writers deleted -wal/-shm, so fall back
-    to mode=rw + PRAGMA query_only: same data, never writes, and mode=rw never creates a missing db."""
-    import sqlite3
-    uri = Path(path).resolve().as_posix()
-    con = None
+def _aurora_card_human_request(task_id: str) -> Optional[dict[str, Any]]:
+    """Fetch the structured ``human_request`` dict of an Aurora card via CP HTTP, or None."""
     try:
-        con = sqlite3.connect(f"file:{uri}?mode=ro", uri=True, timeout=timeout)
-        con.execute("select 1 from sqlite_master limit 1")
-        return con
-    except sqlite3.OperationalError:
-        if con is not None:
-            con.close()
-        con = sqlite3.connect(f"file:{uri}?mode=rw", uri=True, timeout=timeout)
-        con.execute("PRAGMA query_only=ON")
-        return con
-
-
-def card_human_request(task_id: str):
-    """The structured human_request of a Kanban card (dict), or None. Read-only; never raises."""
-    import sqlite3
-    try:
-        from hermes_cli import kanban_db as kb
-        path = os.environ.get("HERMES_KANBAN_DB") or str(kb.kanban_db_path())
+        cli = _aurora_client()
     except Exception:
-        path = os.environ.get("HERMES_KANBAN_DB") or str(Path(os.environ.get("HERMES_HOME") or Path.home() / ".hermes") / "kanban.db")
-    try:
-        conn = _ro_connect(Path(path), timeout=5)
-    except sqlite3.Error:
+        return None
+    if cli is None or not hasattr(cli, "get_card"):
         return None
     try:
-        row = conn.execute("SELECT human_request FROM tasks WHERE id=?", (task_id,)).fetchone()
-    except sqlite3.Error:
+        resp = cli.get_card(str(task_id)) or {}
+    except Exception:
         return None
-    finally:
-        conn.close()
-    if not row or not row[0]:
+    card = resp.get("card") if isinstance(resp.get("card"), dict) else resp
+    if not isinstance(card, dict):
         return None
-    try:
-        value = json.loads(row[0])
-    except ValueError:
-        return None
-    return value if isinstance(value, dict) else None
+    hr = card.get("human_request")
+    if isinstance(hr, str) and hr.strip():
+        try:
+            hr = json.loads(hr)
+        except ValueError:
+            return None
+    return hr if isinstance(hr, dict) else None
 
 
 def junk_reason(title: str, key: Optional[str]) -> Optional[str]:
@@ -326,23 +319,51 @@ def _aurora_kanban_selected() -> bool:
     return any((cp_env.get(k) or "").strip() for k in guard["TOKEN_KEYS"])
 
 
+class _AuroraCPCardClient:
+    """Aurora Control Plane card client backed by shared ``plugins/aurora_cp.py``."""
+
+    def __init__(self, cp: dict[str, Any], base_url: str, token: str) -> None:
+        self._cp = cp
+        self.base_url = base_url
+        self.token = token
+
+    def create_card(self, payload: dict[str, Any]) -> dict[str, Any]:
+        return self._cp["create_card"](self.base_url, self.token, payload)
+
+    def add_comment(self, card_id: str, body: str, *, author: str = "inbox") -> dict[str, Any]:
+        return self._cp["add_card_comment"](self.base_url, self.token, card_id, body, author=author)
+
+    def get_card(self, card_id: str) -> dict[str, Any]:
+        return self._cp["get_card"](self.base_url, self.token, card_id)
+
+
 def _aurora_client():
-    """core's ``AuroraKanbanClient`` when Aurora is the card store here (``HERMES_AURORA_KANBAN``), else None.
+    """Aurora Control Plane card client when Aurora Kanban is active here, else None.
     With Aurora on, a ``kb.create_task`` lands on a local SQLite board nobody reads: an invisible card."""
-    try:
-        from hermes_cli import aurora_kanban as ak
-    except ImportError as exc:
-        if _aurora_kanban_selected():
-            raise TaskError(f"Aurora Kanban is enabled, but hermes_cli.aurora_kanban is unavailable: {exc}") from exc
+    if not _aurora_kanban_selected():
         return None
+    cp = _aurora_guard()
+    if cp is None:
+        raise TaskError("Aurora Kanban is enabled, but plugins/aurora_cp.py is unavailable")
     try:
-        enabled = ak.is_enabled()
-    except Exception as exc:
-        raise TaskError(f"Aurora Kanban enablement check failed: {exc}") from exc
-    if not enabled:
-        return None
-    try:
-        return ak.AuroraKanbanClient()
+        cfg = cp["config"](
+            _home(),
+            enable_keys=("HERMES_AURORA_KANBAN", "HERMES_AURORA_PRIMARY", *cp["DEFAULT_ENABLE_KEYS"]),
+            require_token=False,
+        )
+        if cfg is None:
+            # _aurora_kanban_selected() may be True via cp_env token alone; fall back to env/default URL + token.
+            root_env: dict[str, str] = {}
+            home = _home()
+            dirs = [home, *([home.parent.parent] if home.parent.name == "profiles" else [])]
+            for d in reversed(dirs):
+                root_env.update(cp["read_root_env"](d))
+            merged = {**root_env, **os.environ}
+            base_url = next((str(merged.get(k) or "").strip() for k in cp["URL_KEYS"] if str(merged.get(k) or "").strip()), cp["DEFAULT_CP_URL"]).rstrip("/")
+            token = next((str(merged.get(k) or "").strip() for k in cp["TOKEN_KEYS"] if str(merged.get(k) or "").strip()), "")
+        else:
+            base_url, token = cfg
+        return _AuroraCPCardClient(cp, base_url, token)
     except Exception as exc:
         raise TaskError(f"Aurora Kanban client setup failed: {exc}") from exc
 
@@ -352,11 +373,6 @@ def _aurora_create(cli, *, title, body, assignee, board, skills, key):
                "priority": 0, "created_by": "inbox", "human_approved": True, "assignee": assignee,
                "required_capabilities": [], "skills": list(skills or []), "workspace_kind": "scratch",
                "owning_session_id": None, "depends_on": [], "idempotency_key": key, "metadata": {"aurora_native": True}}
-    try:
-        from hermes_cli.aurora_kanban_dispatch import _create_stamp
-        payload["metadata"].update(_create_stamp("ready", []) or {})
-    except Exception:
-        pass
     try:
         res = cli.create_card(payload) or {}
     except Exception as exc:
@@ -1020,7 +1036,7 @@ class Inbox:
         task_id = os.environ.get("HERMES_KANBAN_TASK") or os.environ.get("HERMES_KANBAN_WORKER_TASK")
         if policy.family(poster) == "kanban" and task_id:
             # A blocked card's human_request IS the owner ask: no second hand-written copy to forget.
-            hr_ask = policy.ask_from_human_request(card_human_request(task_id))
+            hr_ask = policy.ask_from_human_request(_aurora_card_human_request(task_id))
             if hr_ask and (not ask or ask == hr_ask):
                 ask, from_hr = hr_ask, True
         refusal = policy.reason(home=self.home, poster=poster, ask=ask, actions=snap["actions"],
@@ -1656,7 +1672,7 @@ class Inbox:
             return set()
         con = None
         try:
-            con = _ro_connect(sp, timeout=2)
+            con = _sqlite_ro(sp, timeout=2)
             return {
                 str(r[0])
                 for r in con.execute(
@@ -1702,7 +1718,7 @@ class Inbox:
                 sp = _state_db_path(db)
                 if sp is None or not sp.is_file():
                     return {}
-                con = _ro_connect(sp, timeout=2)
+                con = _sqlite_ro(sp, timeout=2)
                 con.row_factory = sqlite3.Row
                 close_con = True
             cols = {str(r[1]) for r in con.execute("PRAGMA table_info(messages)").fetchall()}
@@ -1860,7 +1876,7 @@ class Inbox:
                     if sp is not None and sp.is_file():
                         scon = None
                         try:
-                            scon = _ro_connect(sp, timeout=2)
+                            scon = _sqlite_ro(sp, timeout=2)
                             scon.row_factory = sqlite3.Row
                             cand = [
                                 dict(r)

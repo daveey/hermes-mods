@@ -157,27 +157,22 @@ class RunnersCPClient:
         timeout: Optional[float] = None,
     ) -> dict[str, Any]:
         shared = _shared()
-        if shared["is_real_urlopen"](urllib.request.urlopen):
-            refusal = shared["live_cp_refusal_message"](self.base_url)
-            if refusal:
-                raise CPHTTPError(0, refusal)
-        url = f"{self.base_url}{endpoint}"
-        if params:
-            clean = {k: v for k, v in params.items() if v is not None}
-            if clean:
-                url = f"{url}?{urllib.parse.urlencode(clean)}"
-        headers = {"Accept": "application/json"}
-        if self.token:
-            headers["Authorization"] = f"Bearer {self.token}"
-        data = None
         if payload is not None:
-            data = json.dumps(payload, allow_nan=False).encode("utf-8")
-            headers["Content-Type"] = "application/json"
-        req = urllib.request.Request(url, data=data, headers=headers, method=method)
+            json.dumps(payload, allow_nan=False)
         for attempt in range(len(_RETRY_DELAYS) + 1):
             try:
-                with urllib.request.urlopen(req, timeout=timeout or self.timeout) as resp:
-                    return json.loads(resp.read().decode("utf-8"))
+                return shared["request_json"](
+                    self.base_url,
+                    self.token,
+                    method,
+                    endpoint,
+                    params=params,
+                    body=payload,
+                    timeout=timeout or self.timeout,
+                    urlopen_fn=urllib.request.urlopen,
+                )
+            except RuntimeError as exc:
+                raise CPHTTPError(0, str(exc)) from exc
             except urllib.error.HTTPError as exc:
                 if exc.code in _TRANSIENT_HTTP_STATUSES and attempt < len(_RETRY_DELAYS):
                     time.sleep(_RETRY_DELAYS[attempt])
