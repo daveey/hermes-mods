@@ -393,6 +393,12 @@ def test_reserved_condition_negative_controls(case):
         # prove the current manual observation still cannot nudge the owner.
         data['events'].extend(events)
         out=current_wire_scan([row],{row['id']:data},['BS-long-wait'],now=NOW)
+        assert not out['findings'] and not out['refusals']
+        # The actual recent reservation event is board activity, not current
+        # reservation authority. Once that activity is quiet, saved reservation
+        # history must not suppress the independent manual checkpoint diagnosis.
+        data['events'][-1]['created_at'] = iso(NOW-3000)
+        out=current_wire_scan([row],{row['id']:data},['BS-long-wait'],now=NOW)
         f, = out['findings']
         assert f['variant'] == 'local_checkpoint_unverified'
         assert f['evidence']['producer_state'] == 'unobserved'
