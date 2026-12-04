@@ -544,7 +544,14 @@ protection against concurrent main retargeting.
 To validate the route without changing the PR, run `guard.py --gh-args` with the
 same arguments (see below). It only classifies; never invoke real `gh pr merge`
 as a dry-run. After a genuine owner-controlled merge, read back MERGED/base/SHA
-and verify postmerge CI and deployment separately.
+and verify postmerge CI and deployment as separate gates on the same end-to-end
+owner card, not separate receipt/postmerge child cards. Use native Aurora
+`github_pr_checks` for exact-head checks and `github_run` for each actual
+merge-SHA push run. For asynchronous merges use `github_pr_merged` only once the
+installed caller/CP support it; check completion is not merge proof. Routine
+changes need green CI + vet; high-risk changes retain one bounded independent
+review request (and exact-head/carry validation), not a chain of receipt owners.
+See `skills/devops/auto-vetter/references/pr-owner-waits.md`.
 
 `tests_state.py` covers allowed and refused preflights, malformed/unreadable
 responses, transport failures, head/base changes, CI states, bounded rollups,

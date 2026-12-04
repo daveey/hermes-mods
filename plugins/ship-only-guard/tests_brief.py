@@ -127,6 +127,19 @@ def test_brief_exception_is_logged_and_downstream_guard_still_runs(monkeypatch, 
     assert str(records[0].exc_info[1]) == "fixture brief failure"
 
 
+@pytest.mark.parametrize("tool", ["kanban_create", "kanban_comment"])
+def test_single_owner_wait_guidance_preserves_review_and_carry(tool):
+    text = (
+        "State PR: retain one end-to-end owner through exact-head CI, independent review "
+        "when high-risk, guarded merge, postmerge CI and deploy. Use github_pr_checks, "
+        "github_pr_merged when supported, and github_run on this owner; no receipt "
+        "continuation/postmerge child. If update-branch changes the patch-id or resolves "
+        "a conflict, obtain renewed exact-head approval; unchanged clean carry remains valid.")
+    assert brief.check(tool, {"body": text}) is None
+    # The new workflow is not an exemption for unconditional per-head review churn.
+    assert brief.check(tool, {"body": "State PR: any new head needs a fresh review."}) == brief.MESSAGE
+
+
 def test_other_tools_and_bad_args_pass():
     assert brief.check("terminal", {"command": CARD_BODY}) is None
     assert brief.check("kanban_create", None) is None
