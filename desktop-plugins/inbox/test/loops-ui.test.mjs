@@ -348,8 +348,88 @@ test('syncProjectHeaderPills disconnects observer around mutations and avoids re
     assert.ok(disconnectCalls >= 1 && observeCalls >= 1, 'observer disconnected before mutating and reconnected after')
     // Triggering observer callback with unchanged data must NOT rewrite textContent
     observerCb?.()
-    await new Promise(r => setTimeout(r, 5))
+    await new Promise(r => setTimeout(r, 140))
     assert.equal(textWrites, 1, 'no redundant textContent writes on unchanged pill')
+    dispose()
+  } finally {
+    globalThis.document = prevDoc
+    globalThis.MutationObserver = prevMO
+    store.dispose()
+  }
+})
+
+test('syncProjectHeaderPills scopes observer to sidebar, ignores chat mutations, and debounces bursts', async () => {
+  const prevDoc = globalThis.document
+  const prevMO = globalThis.MutationObserver
+  const observedTargets = []
+  let queryAllCalls = 0
+  let observerCb = null
+
+  const sidebarParent = { id: 'shell' }
+  const sidebarRoot = { id: 'sidebar', parentNode: sidebarParent }
+  const fakeBtn = {
+    type: 'button',
+    _attrs: {},
+    title: '',
+    textContent: '',
+    getAttribute(k) { return this._attrs[k] ?? null },
+    hasAttribute(k) { return k in this._attrs },
+    setAttribute(k, v) { this._attrs[k] = String(v) },
+    removeAttribute(k) { delete this._attrs[k] },
+    remove() {}
+  }
+  const fakeHeader = {
+    _pill: null,
+    getAttribute(k) { return k === 'data-sessions-project' ? 'babybear' : null },
+    querySelector(sel) { return sel === '[data-slot="project-loop-pill"]' ? this._pill : null },
+    closest(sel) { return sel.includes('aside') ? sidebarRoot : null },
+    appendChild(el) { this._pill = el }
+  }
+  globalThis.MutationObserver = class {
+    constructor(cb) { observerCb = cb }
+    observe(target, opts) { observedTargets.push({ target, opts }) }
+    disconnect() {}
+  }
+  globalThis.document = {
+    body: { id: 'body' },
+    createElement: () => fakeBtn,
+    querySelector: sel => (sel === '[data-sessions-project]' ? fakeHeader : null),
+    querySelectorAll: sel => {
+      if (sel === '[data-sessions-project]') {
+        queryAllCalls += 1
+        return [fakeHeader]
+      }
+      return []
+    }
+  }
+
+  const store = m.createStore({ rest: async () => SAMPLE_LOOPS })
+  try {
+    await store.fetchLoops()
+    const dispose = m.syncProjectHeaderPills(store, { debounceMs: 30 })
+    assert.ok(
+      observedTargets.some(o => o.target === sidebarRoot && o.opts?.subtree === true),
+      'observer should scope subtree observation to sidebar container when present'
+    )
+    assert.ok(
+      observedTargets.some(o => o.target === sidebarParent && !o.opts?.subtree),
+      'observer should also watch sidebar parent childList (subtree=false) to catch sidebar remount'
+    )
+    const initialQueries = queryAllCalls
+
+    // Chat transcript mutations must be ignored completely (zero DOM scans)
+    const chatNode = { closest: sel => (sel.includes('chat-panel') ? {} : null) }
+    observerCb?.([{ type: 'childList', target: chatNode, addedNodes: [{}], removedNodes: [] }])
+    await new Promise(r => setTimeout(r, 50))
+    assert.equal(queryAllCalls, initialQueries, 'irrelevant chat mutations must not trigger DOM scans')
+
+    // Rapid burst of 20 sidebar mutations must coalesce into a single debounced scan
+    const sidebarNode = { closest: () => null }
+    for (let i = 0; i < 20; i++) {
+      observerCb?.([{ type: 'childList', target: sidebarNode, addedNodes: [{}], removedNodes: [] }])
+    }
+    await new Promise(r => setTimeout(r, 60))
+    assert.equal(queryAllCalls, initialQueries + 1, '20 rapid mutations should coalesce into 1 debounced scan')
     dispose()
   } finally {
     globalThis.document = prevDoc
