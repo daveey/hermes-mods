@@ -70,6 +70,8 @@ def test_deferred_cp_launch_grace_still_expires(tmp_path, monkeypatch):
     (tmp_path/'meta.json').write_text(json.dumps({'owner':owner,'created':100,
         'max_wait_minutes':10}))
     (tmp_path/'status.json').write_text('{"status":"waiting_for_user"}')
+    # Scheduling-only witness: this test exercises no execution or CP authority.
+    (tmp_path/'terminal-structural-ask.json').write_text('{}')
     monkeypatch.setattr(ut.time,'time',lambda:100+ut.LAUNCH_GRACE_S+1)
     assert ut._watch_once(tmp_path,{}) is None
     (tmp_path/'cp-open-attempt.json').write_text(json.dumps({'started_at':ut.time.time()}))

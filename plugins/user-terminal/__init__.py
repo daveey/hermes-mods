@@ -2280,7 +2280,8 @@ def _watch_once(job: Path, seen: dict) -> dict | None:
     # real errors). Fence the start gate, then abandoned: nothing ran, and a late window refuses. While macOS
     # consent is pending there is no grace yet; it starts when the retried open succeeds.
     launched = float(consent.get("opened_at") or 0) if consent else created
-    if not consent and owner.get('board_backend') == 'cp':
+    if (not consent and owner.get('board_backend') == 'cp'
+            and (job / 'terminal-structural-ask.json').is_file()):
         # Settlement/enrollment may take longer than window launch grace. The
         # lifetime and owner checks below still apply while opening is deferred.
         attempt = _sweep_json_object(job / 'cp-open-attempt.json') or {}
